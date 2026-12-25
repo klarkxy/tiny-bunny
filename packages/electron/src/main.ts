@@ -534,43 +534,107 @@ async function runVerifyM3Shell(
     throw new Error('Oversized message.append must reject before prompting confirmation.')
   }
 
-  // 2. Verify per-call confirmation boundary: first deny -> user_cancelled, then approve -> ok.
-  confirmState.nextDecision = false
-  const deniedError = (await helloHandle.view.webContents.executeJavaScript(`(async () => {
-    try {
-      await window.mcode.miniapp.message.append('draft-cancelled');
-      return '';
-    } catch (e) {
-      return e instanceof Error ? e.message : String(e);
+  // 2. Verify per-call confirmation boundary: first deny -> user_cancelled, then approve -> ok + composer.draft.appended event.
+  const draftAppendedEvents: Array<{ conversationId: string; text: string }> = []
+  const snapshotBeforeAppend = await manager.getSnapshot()
+  const unsubscribeDraftEvents = manager.subscribeEvents(
+    { afterCursor: snapshotBeforeAppend.cursor },
+    (ev) => {
+      if (ev.type === 'composer.draft.appended') {
+        draftAppendedEvents.push({ conversationId: ev.conversationId, text: ev.text })
+      }
+    },
+  )
+
+  let deniedError = ''
+  try {
+    confirmState.nextDecision = false
+    deniedError = (await helloHandle.view.webContents.executeJavaScript(`(async () => {
+      try {
+        await window.mcode.miniapp.message.append('draft-cancelled');
+        return '';
+      } catch (e) {
+        return e instanceof Error ? e.message : String(e);
+      }
+    })()`)) as string
+    if (deniedError !== 'user_cancelled') {
+      throw new Error(`Expected cancelled append to reject user_cancelled, got: ${deniedError}`)
     }
-  })()`)) as string
-  if (deniedError !== 'user_cancelled') {
-    throw new Error(`Expected cancelled append to reject user_cancelled, got: ${deniedError}`)
+
+    confirmState.nextDecision = true
+    const approvedError = (await helloHandle.view.webContents.executeJavaScript(`(async () => {
+      try {
+        await window.mcode.miniapp.message.append('draft-confirmed-m3');
+        return '';
+      } catch (e) {
+        return e instanceof Error ? e.message : String(e);
+      }
+    })()`)) as string
+    if (approvedError !== '') {
+      throw new Error(`Expected confirmed append to succeed, got error: ${approvedError}`)
+    }
+    const promptCount = Number(confirmState.calls.length)
+    if (promptCount !== 2) {
+      throw new Error(`Expected 2 per-call confirmations, observed ${promptCount}.`)
+    }
+
+    const draftDeadline = Date.now() + 5_000
+    while (draftAppendedEvents.length === 0 && Date.now() < draftDeadline) {
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    const matchedDraftEvent = draftAppendedEvents.find(
+      (ev) => ev.conversationId === 'hello-miniapp' && ev.text === 'draft-confirmed-m3',
+    )
+    if (!matchedDraftEvent) {
+      throw new Error(
+        `Expected composer.draft.appended event for hello-miniapp, observed: ${JSON.stringify(draftAppendedEvents)}`,
+      )
+    }
+  } finally {
+    unsubscribeDraftEvents()
   }
 
-  confirmState.nextDecision = true
-  const approvedError = (await helloHandle.view.webContents.executeJavaScript(`(async () => {
-    try {
-      await window.mcode.miniapp.message.append('draft-confirmed-m3');
-      return '';
-    } catch (e) {
-      return e instanceof Error ? e.message : String(e);
-    }
-  })()`)) as string
-  if (approvedError !== '') {
-    throw new Error(`Expected confirmed append to succeed, got error: ${approvedError}`)
-  }
-  const promptCount = Number(confirmState.calls.length)
-  if (promptCount !== 2) {
-    throw new Error(`Expected 2 per-call confirmations, observed ${promptCount}.`)
-  }
-
-  // 3. Verify cross-origin navigation is blocked inside MiniApp WebContentsView.
+  // 3. Verify cross-origin navigation is genuinely blocked (`will-frame-navigate` / `will-navigate` defaultPrevented === true).
   const urlBeforeNav = helloHandle.view.webContents.getURL()
-  await helloHandle.view.webContents.executeJavaScript(`(() => {
-    try { window.location.href = 'https://example.invalid/'; } catch {}
-  })()`)
-  await new Promise((r) => setTimeout(r, 150))
+  let crossOriginNavObserved = false
+  let crossOriginDefaultPrevented = false
+  const observeCrossOriginNav = (event: Electron.Event, targetUrl: string) => {
+    if (targetUrl.startsWith('https://example.invalid')) {
+      crossOriginNavObserved = true
+      if (event.defaultPrevented) {
+        crossOriginDefaultPrevented = true
+      }
+    }
+  }
+  const observeCrossOriginFrameNav = (event: Electron.Event<Electron.WebContentsWillFrameNavigateEventParams>) => {
+    if (event.isMainFrame && event.url.startsWith('https://example.invalid')) {
+      crossOriginNavObserved = true
+      if (event.defaultPrevented) {
+        crossOriginDefaultPrevented = true
+      }
+    }
+  }
+  helloHandle.view.webContents.on('will-navigate', observeCrossOriginNav)
+  helloHandle.view.webContents.on('will-frame-navigate', observeCrossOriginFrameNav)
+  try {
+    await helloHandle.view.webContents.executeJavaScript(`(() => {
+      try { window.location.href = 'https://example.invalid/'; } catch {}
+    })()`)
+    const navDeadline = Date.now() + 2_000
+    while (!crossOriginNavObserved && Date.now() < navDeadline) {
+      await new Promise((r) => setTimeout(r, 40))
+    }
+  } finally {
+    if (helloHandle.view.webContents && !helloHandle.view.webContents.isDestroyed()) {
+      helloHandle.view.webContents.removeListener('will-navigate', observeCrossOriginNav)
+      helloHandle.view.webContents.removeListener('will-frame-navigate', observeCrossOriginFrameNav)
+    }
+  }
+  if (!crossOriginNavObserved || !crossOriginDefaultPrevented) {
+    throw new Error(
+      `SECURITY FAILURE: expected cross-origin navigation to be intercepted (observed=${crossOriginNavObserved}, defaultPrevented=${crossOriginDefaultPrevented}).`,
+    )
+  }
   if (helloHandle.view.webContents.getURL() !== urlBeforeNav) {
     throw new Error('SECURITY FAILURE: MiniApp WebContentsView navigated cross-origin.')
   }
@@ -590,6 +654,10 @@ async function runVerifyM3Shell(
   }
 
   // 5. Verify popout (`mode: 'window'`) & return to inline on `timezone-guard` and `repo-xray`.
+  const expectedPopoutSizes: Record<'timezone-guard' | 'repo-xray', { width: number; height: number }> = {
+    'timezone-guard': { width: 560, height: 860 },
+    'repo-xray': { width: 1360, height: 900 },
+  }
   const popoutResults: Array<Record<string, unknown>> = []
   for (const appId of ['timezone-guard', 'repo-xray'] as const) {
     await viewManager.openMiniApp(appId)
@@ -656,9 +724,23 @@ async function runVerifyM3Shell(
       frameError: string
     }
 
+    const expectedSize = expectedPopoutSizes[appId]
     if (popoutProbe.bodyLength === 0) throw new Error(`${appId} rendered empty body.`)
     if (popoutProbe.modeAfterPopout !== 'window' || !popoutProbe.coalescedSameMode) {
       throw new Error(`${appId} failed to pop out into window mode.`)
+    }
+    if (
+      popoutProbe.popoutWidth !== expectedSize.width ||
+      popoutProbe.popoutHeight !== expectedSize.height
+    ) {
+      throw new Error(
+        `${appId}: expected popout size ${expectedSize.width}x${expectedSize.height}, got ${popoutProbe.popoutWidth}x${popoutProbe.popoutHeight}`,
+      )
+    }
+    if (!popoutProbe.observedModes.includes('window')) {
+      throw new Error(
+        `${appId}: onDidChangeState did not observe "window" mode (${JSON.stringify(popoutProbe.observedModes)})`,
+      )
     }
     if (popoutProbe.alwaysOnTopError !== 'not_permitted') {
       throw new Error(
@@ -671,19 +753,33 @@ async function runVerifyM3Shell(
       )
     }
 
-    // Return to inline via user gesture and assert stable opaque window.id.
+    // Return to inline via user gesture and assert stable opaque window.id + onDidChangeState.
     const inlineProbe = (await handle.view.webContents.executeJavaScript(`(async () => {
+      const observed = [];
+      const sub = window.mcode.miniapp.window.onDidChangeState((s) => observed.push(s.mode));
       const next = await window.mcode.miniapp.window.update({ mode: 'inline' });
       const live = await window.mcode.miniapp.window.getState();
+      sub.dispose();
       return {
         idAfterReturn: window.mcode.miniapp.window.id,
         nextMode: next.mode,
         liveMode: live.mode,
+        observedReturnModes: observed,
       };
-    })()`, true)) as { idAfterReturn: string; nextMode: string; liveMode: string }
+    })()`, true)) as {
+      idAfterReturn: string
+      nextMode: string
+      liveMode: string
+      observedReturnModes: string[]
+    }
 
     if (inlineProbe.nextMode !== 'inline' || inlineProbe.liveMode !== 'inline') {
       throw new Error(`${appId} did not return cleanly to inline mode.`)
+    }
+    if (!inlineProbe.observedReturnModes.includes('inline')) {
+      throw new Error(
+        `${appId}: onDidChangeState did not observe "inline" mode (${JSON.stringify(inlineProbe.observedReturnModes)})`,
+      )
     }
     if (inlineProbe.idAfterReturn !== popoutProbe.idBefore) {
       throw new Error(`${appId}: window.id changed across popout/return lifecycle.`)
@@ -694,6 +790,7 @@ async function runVerifyM3Shell(
       partition: handle.partition,
       bodyLength: popoutProbe.bodyLength,
       popoutSize: { width: popoutProbe.popoutWidth, height: popoutProbe.popoutHeight },
+      observedModes: [...popoutProbe.observedModes, ...inlineProbe.observedReturnModes],
       nonGestureRejected: nonGestureError,
       alwaysOnTopCeilingRejected: popoutProbe.alwaysOnTopError,
       frameMutationRejected: popoutProbe.frameError,
@@ -720,12 +817,14 @@ async function runVerifyM3Shell(
           hasMessageAppend: helloProbe.hasMessageAppend,
           hasWindowHandle: helloProbe.hasWindowHandle,
           agentRejected: helloProbe.agentError,
-          crossOriginBlocked: true,
+          crossOriginNavObserved,
+          crossOriginBlocked: crossOriginDefaultPrevented,
         },
         messageAppendBoundary: {
           oversizedRejected: helloProbe.tooLargeError,
           deniedRejected: deniedError,
           confirmedSucceeded: true,
+          draftEventEmitted: true,
           confirmationPromptsCount: confirmState.calls.length,
         },
         popoutApps: popoutResults,
@@ -927,6 +1026,24 @@ async function bootstrap(): Promise<void> {
   coreManager = new CoreManager({ fallbackDataDir })
   coreManager.onStatusChange((status) => updateTrayMenu(status))
 
+  const autoCreatedM3ShellDataDir =
+    verifyM3ShellMode && !process.env.TINY_BUNNY_DATA_DIR?.trim()
+      ? coreManager.dataDir
+      : undefined
+  const cleanupAutoM3ShellDataDir = () => {
+    if (!autoCreatedM3ShellDataDir) return
+    try {
+      rmSync(autoCreatedM3ShellDataDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 6,
+        retryDelay: 120,
+      })
+    } catch {
+      // Best-effort cleanup of auto-created verification directory.
+    }
+  }
+
   if (verifyM3ShellMode) {
     stageM3ShellSamples(coreManager.dataDir)
   }
@@ -985,6 +1102,7 @@ async function bootstrap(): Promise<void> {
     if (automatedVerifyMode) {
       console.error(error instanceof Error ? error.stack ?? error.message : String(error))
       await shutdownCoreWithTimeout(8_000)
+      cleanupAutoM3ShellDataDir()
       app.exit(1)
       return
     }
@@ -1010,15 +1128,17 @@ async function bootstrap(): Promise<void> {
   }
 
   if (verifyM3ShellMode) {
+    let exitCode = 0
     try {
       await runVerifyM3Shell(coreManager, miniAppViewManager, m3ConfirmState)
-      await shutdownCoreWithTimeout(8_000)
-      app.exit(0)
     } catch (error) {
+      exitCode = 1
       console.error(error instanceof Error ? error.stack ?? error.message : String(error))
+    } finally {
       await shutdownCoreWithTimeout(8_000)
-      app.exit(1)
+      cleanupAutoM3ShellDataDir()
     }
+    app.exit(exitCode)
     return
   }
 

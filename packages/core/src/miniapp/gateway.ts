@@ -48,6 +48,12 @@ export interface MiniAppBridgeExecutionContext {
   readonly hasTargetConversation: (appId: string) => boolean;
   /** Returns declared `surface.window` limits (if any) for policy enforcement. */
   readonly getSurfaceWindowSpec?: (appId: string) => MiniAppSurfaceWindowSpec | undefined;
+  /** Invoked immediately after a confirmed `message.append` mutates the unsent draft. */
+  readonly onDraftAppended?: (event: {
+    readonly appId: string;
+    readonly text: string;
+    readonly draftLength: number;
+  }) => void;
 }
 
 interface PendingViewTokenRecord {
@@ -120,7 +126,34 @@ function validateLaunchCoordinates(coords: MiniAppLaunchCoordinates): MiniAppLau
   const surfacePath = coords.surfacePath.startsWith('/')
     ? coords.surfacePath
     : `/${coords.surfacePath}`;
-  if (isHostReservedMavisPath(surfacePath)) {
+  if (
+    surfacePath.includes('\\') ||
+    surfacePath.includes('//') ||
+    surfacePath.includes('@') ||
+    surfacePath.includes('?') ||
+    surfacePath.includes('#')
+  ) {
+    throw new HttpError(
+      400,
+      'INVALID_LAUNCH_COORDINATES',
+      'MiniApp surface path must be a clean host-relative path without query, fragment, or authority characters.',
+    );
+  }
+  const canonicalOrigin = `http://127.0.0.1:${coords.port}`;
+  let resolvedSurfaceUrl: URL;
+  try {
+    resolvedSurfaceUrl = new URL(surfacePath, canonicalOrigin);
+  } catch {
+    throw new HttpError(400, 'INVALID_LAUNCH_COORDINATES', 'MiniApp surface path is invalid.');
+  }
+  if (resolvedSurfaceUrl.origin !== canonicalOrigin) {
+    throw new HttpError(
+      400,
+      'INVALID_LAUNCH_COORDINATES',
+      'MiniApp surface path must resolve strictly to the bound loopback origin.',
+    );
+  }
+  if (isHostReservedMavisPath(resolvedSurfaceUrl.pathname)) {
     throw new HttpError(
       400,
       'INVALID_LAUNCH_COORDINATES',
@@ -179,7 +212,9 @@ function validateWindowOptions(raw: unknown): MiniAppWindowOptions {
     minWidth < MIN_WINDOW_DIM ||
     minWidth > MAX_WINDOW_DIM ||
     minHeight < MIN_WINDOW_DIM ||
-    minHeight > MAX_WINDOW_DIM
+    minHeight > MAX_WINDOW_DIM ||
+    minWidth > width ||
+    minHeight > height
   ) {
     throw new HttpError(400, 'INVALID_REQUEST', 'invalid_request');
   }
@@ -327,6 +362,11 @@ export class MiniAppGateway {
   issueViewToken(coords: MiniAppLaunchCoordinates): string {
     this.pruneExpiredTokens();
     const validated = validateLaunchCoordinates(coords);
+    for (const [existingToken, record] of this.pendingTokens.entries()) {
+      if (record.appId === validated.appId) {
+        this.pendingTokens.delete(existingToken);
+      }
+    }
     const token = randomBytes(32).toString('hex');
     const now = this.nowMs();
 
@@ -345,17 +385,19 @@ export class MiniAppGateway {
    * Rejects replayed tokens (410), expired/retired tokens (410), and unknown/mismatched tokens (401).
    */
   redeemViewToken(appId: string, viewToken: string): MiniAppLaunchCoordinates {
-    this.pruneExpiredTokens();
     const trimmedAppId = appId.trim();
     const trimmedToken = viewToken.trim();
     if (!trimmedAppId || !trimmedToken) {
+      this.pruneExpiredTokens();
       throw new HttpError(401, 'INVALID_VIEW_TOKEN', 'Invalid or missing MiniApp viewToken.');
     }
 
     if (this.consumedTokens.has(trimmedToken)) {
+      this.pruneExpiredTokens();
       throw new HttpError(410, 'VIEW_TOKEN_CONSUMED', 'MiniApp viewToken has already been redeemed.');
     }
 
+    // Look up BEFORE pruning expired tokens so an expired token reliably returns 410 VIEW_TOKEN_EXPIRED.
     let matchedRecord: PendingViewTokenRecord | undefined;
     for (const record of this.pendingTokens.values()) {
       if (constantTimeEquals(record.token, trimmedToken)) {
@@ -365,9 +407,11 @@ export class MiniAppGateway {
     }
 
     if (!matchedRecord) {
+      this.pruneExpiredTokens();
       throw new HttpError(401, 'INVALID_VIEW_TOKEN', 'MiniApp viewToken is unknown or revoked.');
     }
     if (matchedRecord.appId !== trimmedAppId) {
+      this.pruneExpiredTokens();
       throw new HttpError(
         401,
         'INVALID_VIEW_TOKEN',
@@ -377,11 +421,13 @@ export class MiniAppGateway {
 
     // One-time consumption: delete before any validation error that retires this token.
     this.pendingTokens.delete(matchedRecord.token);
-    this.recordConsumedToken(matchedRecord.token);
+    this.pruneExpiredTokens();
 
     if (this.nowMs() > matchedRecord.expiresAtMs) {
       throw new HttpError(410, 'VIEW_TOKEN_EXPIRED', 'MiniApp viewToken has expired.');
     }
+
+    this.recordConsumedToken(matchedRecord.token);
 
     if (this.isGenerationCurrent && !this.isGenerationCurrent(matchedRecord.coords)) {
       throw new HttpError(
@@ -484,6 +530,11 @@ export class MiniAppGateway {
     const currentDraft = this.unsentDrafts.get(appId) ?? '';
     const nextDraft = `${currentDraft}${args.text}`;
     this.unsentDrafts.set(appId, nextDraft);
+    context.onDraftAppended?.({
+      appId,
+      text: args.text,
+      draftLength: nextDraft.length,
+    });
     return {
       appended: true,
       draftLength: nextDraft.length,
@@ -557,7 +608,16 @@ export class MiniAppGateway {
             skipTaskbar: spec?.skipTaskbar ?? false,
           };
 
-    const nextWindow: MiniAppWindowOptions = {
+    const nextResizable = patch.resizable ?? baseWindow.resizable;
+    if (
+      current.mode === 'window' &&
+      (patch.width !== undefined || patch.height !== undefined) &&
+      !nextResizable
+    ) {
+      throw new HttpError(400, 'INVALID_REQUEST', 'invalid_request');
+    }
+
+    const nextWindow: MiniAppWindowOptions = validateWindowOptions({
       ...baseWindow,
       ...(patch.width !== undefined ? { width: Math.round(patch.width) } : {}),
       ...(patch.height !== undefined ? { height: Math.round(patch.height) } : {}),
@@ -568,7 +628,7 @@ export class MiniAppGateway {
       ...(patch.alwaysOnTop !== undefined ? { alwaysOnTop: patch.alwaysOnTop } : {}),
       ...(patch.clickThrough !== undefined ? { clickThrough: patch.clickThrough } : {}),
       ...(patch.skipTaskbar !== undefined ? { skipTaskbar: patch.skipTaskbar } : {}),
-    };
+    });
     const nextState: MiniAppWindowState = { mode: 'window', window: nextWindow };
     this.windowStates.set(appId, nextState);
     return { ok: true, state: nextState };

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 
 import {
   BrowserWindow,
@@ -107,8 +107,10 @@ function errResult(errorCode: MiniAppBridgeErrorCode): MiniAppIpcResult<never> {
 }
 
 function sanitizePartitionId(appId: string): string {
-  const cleaned = appId.trim().replace(/[^a-zA-Z0-9._-]/gu, '_')
-  return cleaned || 'unknown'
+  const trimmed = appId.trim()
+  const prefix = (trimmed.replace(/[^a-zA-Z0-9._-]/gu, '_') || 'unknown').slice(0, 48)
+  const digest = createHash('sha256').update(trimmed).digest('hex').slice(0, 12)
+  return `${prefix}-${digest}`
 }
 
 export function buildMiniAppPartition(appId: string): string {
@@ -155,18 +157,56 @@ function isExactHttpNavigationUrl(targetUrl: string, expectedOrigin: string): bo
   }
 }
 
-function buildSurfaceEntryUrl(coords: MiniAppLaunchCoordinates): string {
+export function validateLaunchCoordinates(coords: MiniAppLaunchCoordinates): {
+  readonly expectedOrigin: string
+  readonly entryUrl: string
+} {
   const expected = parseExactLoopbackOrigin(coords.origin)
-  if (!expected) {
-    throw new Error(`Refusing non-loopback MiniApp origin: ${coords.origin}`)
+  if (!expected || Number(expected.port) !== coords.port) {
+    throw new Error(`Refusing invalid loopback MiniApp origin: ${coords.origin}`)
   }
-  const normalizedPath = coords.surfacePath.startsWith('/')
-    ? coords.surfacePath
-    : `/${coords.surfacePath}`
+  if (
+    !coords.loopbackHeader ||
+    typeof coords.loopbackHeader.name !== 'string' ||
+    !coords.loopbackHeader.name.trim() ||
+    typeof coords.loopbackHeader.value !== 'string' ||
+    !coords.loopbackHeader.value.trim()
+  ) {
+    throw new Error(`Refusing MiniApp launch without valid loopback credential header.`)
+  }
+  const rawPath = typeof coords.surfacePath === 'string' ? coords.surfacePath.trim() : ''
+  if (
+    !rawPath ||
+    rawPath.includes('\\') ||
+    rawPath.includes('//') ||
+    rawPath.includes('@') ||
+    rawPath.includes('?') ||
+    rawPath.includes('#') ||
+    /[\x00-\x1f\x7f]/u.test(rawPath)
+  ) {
+    throw new Error(`Refusing unsafe MiniApp surface path: ${coords.surfacePath}`)
+  }
+  const normalizedPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
   if (normalizedPath === '/__mavis' || normalizedPath.startsWith('/__mavis/')) {
     throw new Error(`Refusing Host-reserved MiniApp surface path: ${normalizedPath}`)
   }
-  return new URL(normalizedPath, expected.origin).toString()
+  let resolved: URL
+  try {
+    resolved = new URL(normalizedPath, expected.origin)
+  } catch {
+    throw new Error(`Refusing unparseable MiniApp surface URL: ${normalizedPath}`)
+  }
+  if (resolved.origin !== expected.origin) {
+    throw new Error(`Refusing cross-origin MiniApp surface URL: ${resolved.origin}`)
+  }
+  return {
+    expectedOrigin: expected.origin,
+    entryUrl: resolved.toString(),
+  }
+}
+
+function buildSurfaceEntryUrl(coords: MiniAppLaunchCoordinates): string {
+  return validateLaunchCoordinates(coords).entryUrl
 }
 
 function clampDim(value: number, min: number, max: number): number {
@@ -199,29 +239,33 @@ function mapCoreErrorToBridgeCode(
   if (error instanceof CoreHttpError) {
     const code = (error.errorCode ?? '').toUpperCase()
     const msg = error.message.toLowerCase()
-    if (code === 'NOT_PERMITTED' || msg === 'not_permitted' || error.statusCode === 403) {
-      return 'not_permitted'
-    }
-    if (code === 'TEXT_TOO_LARGE' || msg === 'text_too_large' || error.statusCode === 413) {
-      return 'text_too_large'
-    }
-    if (code === 'TARGET_UNAVAILABLE' || msg === 'target_unavailable' || error.statusCode === 404) {
-      return 'target_unavailable'
-    }
     if (code === 'NOT_ALLOWED' || msg === 'not_allowed') {
       return 'not_allowed'
     }
-    if (code === 'BUSY' || msg === 'busy' || error.statusCode === 409) {
+    if (code === 'NOT_PERMITTED' || msg === 'not_permitted') {
+      return 'not_permitted'
+    }
+    if (code === 'TEXT_TOO_LARGE' || msg === 'text_too_large') {
+      return 'text_too_large'
+    }
+    if (code === 'TARGET_UNAVAILABLE' || msg === 'target_unavailable') {
+      return 'target_unavailable'
+    }
+    if (code === 'BUSY' || msg === 'busy') {
       return 'busy'
     }
     if (
       code === 'VALIDATION_ERROR' ||
       code === 'INVALID_REQUEST' ||
-      msg === 'invalid_request' ||
-      error.statusCode === 400
+      msg === 'invalid_request'
     ) {
       return 'invalid_request'
     }
+    if (error.statusCode === 403) return 'not_permitted'
+    if (error.statusCode === 413) return 'text_too_large'
+    if (error.statusCode === 404) return 'target_unavailable'
+    if (error.statusCode === 409) return 'busy'
+    if (error.statusCode === 400) return 'invalid_request'
   }
   return fallback
 }
@@ -243,6 +287,7 @@ export class MiniAppViewManager {
 
   private readonly surfaces = new Map<string, ManagedMiniAppSurface>()
   private readonly surfaceByWebContentsId = new Map<number, ManagedMiniAppSurface>()
+  private readonly openSequenceByApp = new Map<string, number>()
   private activeInlineAppId: string | null = null
   private currentShellLayoutMode: ShellLayoutMode = 'narrow'
   private boundMainWindow: BrowserWindow | null = null
@@ -308,13 +353,25 @@ export class MiniAppViewManager {
     }
   }
 
+  private nextOpenSeq(appId: string): number {
+    const next = (this.openSequenceByApp.get(appId) ?? 0) + 1
+    this.openSequenceByApp.set(appId, next)
+    return next
+  }
+
+  private isOpenSeqCurrent(appId: string, seq: number): boolean {
+    return !this.disposed && this.openSequenceByApp.get(appId) === seq
+  }
+
   async openMiniApp(appId: string): Promise<void> {
     if (this.disposed) return
+    const seq = this.nextOpenSeq(appId)
     const viewToken = await this.coreManager.openMiniApp(appId)
+    if (!this.isOpenSeqCurrent(appId, seq)) return
     if (!viewToken) {
       throw new Error(`Core did not return a viewToken when opening MiniApp "${appId}".`)
     }
-    await this.openWithViewToken(appId, viewToken)
+    await this.openWithViewTokenInternal(appId, viewToken, seq)
   }
 
   async openFromSignal(signal: MiniAppPresenterSignal): Promise<void> {
@@ -346,13 +403,31 @@ export class MiniAppViewManager {
 
   async openWithViewToken(appId: string, viewToken: string): Promise<void> {
     if (this.disposed) return
+    const seq = this.nextOpenSeq(appId)
+    await this.openWithViewTokenInternal(appId, viewToken, seq)
+  }
+
+  private async openWithViewTokenInternal(
+    appId: string,
+    viewToken: string,
+    seq: number,
+  ): Promise<void> {
+    if (!this.isOpenSeqCurrent(appId, seq)) return
     const coords = await this.coreManager.redeemMiniAppLaunch(appId, viewToken)
-    await this.mountOrReloadSurface(coords)
+    if (!this.isOpenSeqCurrent(appId, seq)) return
+    await this.mountOrReloadSurface(coords, seq)
   }
 
   async closeMiniApp(appId: string): Promise<void> {
+    // Advance the per-app open sequence immediately so any in-flight open/redeem/mount aborts.
+    this.nextOpenSeq(appId)
     const surface = this.surfaces.get(appId)
-    if (!surface || surface.disposing) return
+    if (!surface || surface.disposing) {
+      if (this.activeInlineAppId === appId) {
+        this.activeInlineAppId = null
+      }
+      return
+    }
     surface.disposing = true
     this.surfaces.delete(appId)
     this.surfaceByWebContentsId.delete(surface.webContentsId)
@@ -405,7 +480,8 @@ export class MiniAppViewManager {
     }
   }
 
-  private async mountOrReloadSurface(coords: MiniAppLaunchCoordinates): Promise<void> {
+  private async mountOrReloadSurface(coords: MiniAppLaunchCoordinates, seq: number): Promise<void> {
+    if (!this.isOpenSeqCurrent(coords.appId, seq)) return
     const targetUrl = buildSurfaceEntryUrl(coords)
     const existing = this.surfaces.get(coords.appId)
 
@@ -574,9 +650,19 @@ export class MiniAppViewManager {
       this.surfaceByWebContentsId.delete(webContentsId)
     })
 
+    if (!this.isOpenSeqCurrent(coords.appId, seq)) {
+      await this.closeMiniApp(coords.appId)
+      return
+    }
+
     this.activeInlineAppId = coords.appId
     this.attachInlineSurface(surface)
     await view.webContents.loadURL(targetUrl)
+    if (!this.isOpenSeqCurrent(coords.appId, seq)) {
+      if (this.surfaces.get(coords.appId) === surface) {
+        await this.closeMiniApp(coords.appId)
+      }
+    }
   }
 
   private async recoverFromUnauthorized(appId: string, staleGeneration: string): Promise<void> {
@@ -660,6 +746,7 @@ export class MiniAppViewManager {
 
   private attachInlineSurface(surface: ManagedMiniAppSurface): void {
     if (surface.mode !== 'inline' || surface.disposing) return
+    if (this.currentShellLayoutMode !== 'desk') return
     const win = this.getMainWindow()
     if (!win || win.isDestroyed()) return
     this.ensureMainWindowResizeHook(win)

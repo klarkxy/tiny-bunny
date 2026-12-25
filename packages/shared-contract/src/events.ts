@@ -16,6 +16,7 @@ export type CoreEvent = { cursor: Cursor; at: Timestamp } & (
   | { type: 'library.added'; item: LibraryItem }
   | { type: 'card.changed'; card: InlineCard }
   | { type: 'miniapp.changed'; app: MiniApp }
+  | { type: 'composer.draft.appended'; conversationId: string; text: string }
   | { type: 'notice.changed'; notice: import('./workspace.js').BackgroundNotice }
   | { type: 'notice.read'; noticeId: string }
 )

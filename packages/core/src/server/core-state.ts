@@ -400,6 +400,8 @@ export class TinyBunnyCoreEngine {
   private readonly miniAppSurfaceWindows = new Map<string, MiniAppSurfaceWindowSpec>();
   /** Cached manifest `agentAccess` declarations per pluginId (M4 scope; denied in M3). */
   private readonly miniAppAgentAccess = new Map<string, readonly MiniAppAgentAccessScope[]>();
+  /** Dedupes redundant `syncAppDetails` writes when MiniApp metadata/models/plugins are unchanged. */
+  private lastAppDetailsSyncFingerprint?: string;
   private readonly runtimeCardMeta = new Map<string, RuntimeCardMeta>();
   private readonly conversationLocks = new Map<string, Promise<void>>();
   private readonly activeTurnControllers = new Map<string, AbortController>();
@@ -457,6 +459,8 @@ export class TinyBunnyCoreEngine {
       onClose: async ({ pluginId }) => {
         this.miniAppGateway.revokeApp(pluginId);
         this.activeMiniAppGenerations.delete(pluginId);
+        this.miniAppSurfaceWindows.delete(pluginId);
+        this.miniAppAgentAccess.delete(pluginId);
         const existing = this.state.board.miniapps.find((item) => item.id === pluginId);
         if (existing && existing.state !== 'stopped') {
           const stopped = this.upsertMiniAppRecord({
@@ -928,13 +932,18 @@ export class TinyBunnyCoreEngine {
 
       const meta = localMeta.get(id);
       if (meta?.surfaceWindow) {
-        this.miniAppSurfaceWindows.set(id, meta.surfaceWindow);
+        this.miniAppSurfaceWindows.set(id, { ...meta.surfaceWindow });
+      } else {
+        this.miniAppSurfaceWindows.delete(id);
       }
-      if (meta?.agentAccess) {
-        this.miniAppAgentAccess.set(id, meta.agentAccess);
+      if (meta?.agentAccess && meta.agentAccess.length > 0) {
+        this.miniAppAgentAccess.set(id, [...meta.agentAccess]);
+      } else {
+        this.miniAppAgentAccess.delete(id);
       }
 
       const existing = this.state.board.miniapps.find((a) => a.id === id);
+      const prevState = existing?.state;
       const nextState = mapSurfaceRuntimeState(item.runtime?.status);
       const nextErrorMessage =
         nextState === 'failed' && item.runtime?.errorCode ? item.runtime.errorCode : undefined;
@@ -973,10 +982,37 @@ export class TinyBunnyCoreEngine {
           }
         }
       } else if (nextState === 'stopped' || nextState === 'failed') {
-        if (this.activeMiniAppGenerations.has(id)) {
+        const wasActive =
+          prevState === 'running' ||
+          prevState === 'starting' ||
+          this.activeMiniAppGenerations.has(id);
+        if (wasActive) {
           this.activeMiniAppGenerations.delete(id);
           this.miniAppGateway.revokeApp(id);
+          this.miniAppPresenter.notifyClose(id);
         }
+      }
+    }
+
+    // Evict cached capability bounds and close views for uninstalled/disabled MiniApps.
+    for (const cachedId of [...this.miniAppSurfaceWindows.keys()]) {
+      if (!seenIds.has(cachedId)) this.miniAppSurfaceWindows.delete(cachedId);
+    }
+    for (const cachedId of [...this.miniAppAgentAccess.keys()]) {
+      if (!seenIds.has(cachedId)) this.miniAppAgentAccess.delete(cachedId);
+    }
+    for (const app of [...this.state.board.miniapps]) {
+      if (seenIds.has(app.id)) continue;
+      if (
+        app.state === 'running' ||
+        app.state === 'starting' ||
+        this.activeMiniAppGenerations.has(app.id)
+      ) {
+        this.activeMiniAppGenerations.delete(app.id);
+        this.miniAppGateway.revokeApp(app.id);
+        const stopped = this.upsertMiniAppRecord({ ...app, state: 'stopped' });
+        this.events.emit({ type: 'miniapp.changed', app: stopped });
+        this.miniAppPresenter.notifyClose(app.id);
       }
     }
 
@@ -997,7 +1033,8 @@ export class TinyBunnyCoreEngine {
     for (const [appId, detail] of Object.entries(this.state.details)) {
       const extras = detail.plugins
         .filter((plugin) => !plugin.own && plugin.active)
-        .map((plugin) => plugin.id);
+        .map((plugin) => plugin.id)
+        .sort();
       if (extras.length > 0) {
         extraMcpByPluginId[appId] = extras;
       }
@@ -1006,12 +1043,31 @@ export class TinyBunnyCoreEngine {
       }
     }
 
+    const fingerprint = JSON.stringify({
+      workerModel: workerModel ?? null,
+      detailOverrideModel: detailOverrideModel ?? null,
+      defaultWorkspaceDir: this.defaultWorkspaceDir ?? null,
+      miniapps: [...this.state.board.miniapps]
+        .map((app) => ({
+          id: app.id,
+          name: app.name,
+          purpose: app.purpose,
+          category: app.category,
+        }))
+        .sort((a, b) => a.id.localeCompare(b.id)),
+      extraMcpByPluginId: Object.entries(extraMcpByPluginId).sort(([a], [b]) => a.localeCompare(b)),
+    });
+    if (fingerprint === this.lastAppDetailsSyncFingerprint) {
+      return;
+    }
+
     await host.syncAppDetails({
       ...(workerModel ? { workerModel } : {}),
       ...(Object.keys(modelOverrides).length > 0 ? { modelOverrides } : {}),
       ...(Object.keys(extraMcpByPluginId).length > 0 ? { extraMcpByPluginId } : {}),
       ...(this.defaultWorkspaceDir ? { defaultWorkspaceDir: this.defaultWorkspaceDir } : {}),
     });
+    this.lastAppDetailsSyncFingerprint = fingerprint;
   }
 
   private async syncTasksFromLiveRuntime(host: TinyBunnyRuntimeHost): Promise<void> {
@@ -1857,9 +1913,13 @@ export class TinyBunnyCoreEngine {
     const agentAccess = launched.launch.agentAccess ?? localMeta?.agentAccess;
     if (surfaceWindow) {
       this.miniAppSurfaceWindows.set(trimmedId, { ...surfaceWindow });
+    } else {
+      this.miniAppSurfaceWindows.delete(trimmedId);
     }
-    if (agentAccess) {
+    if (agentAccess && agentAccess.length > 0) {
       this.miniAppAgentAccess.set(trimmedId, [...agentAccess]);
+    } else {
+      this.miniAppAgentAccess.delete(trimmedId);
     }
 
     const coords: MiniAppLaunchCoordinates = {
@@ -1921,6 +1981,8 @@ export class TinyBunnyCoreEngine {
     const trimmedId = appId.trim();
     this.miniAppGateway.revokeApp(trimmedId);
     this.activeMiniAppGenerations.delete(trimmedId);
+    this.miniAppSurfaceWindows.delete(trimmedId);
+    this.miniAppAgentAccess.delete(trimmedId);
     this.activeTurnControllers.get(`miniapp:${trimmedId}`)?.abort();
 
     let stoppedInRuntime = false;
@@ -1972,6 +2034,13 @@ export class TinyBunnyCoreEngine {
       getSurfaceWindowSpec: (id) =>
         this.miniAppSurfaceWindows.get(id) ??
         readLocalMiniAppManifestMetadata(this.dataDir).get(id)?.surfaceWindow,
+      onDraftAppended: ({ appId: targetAppId, text }) => {
+        this.events.emit({
+          type: 'composer.draft.appended',
+          conversationId: targetAppId,
+          text,
+        });
+      },
     });
   }
 
@@ -2291,6 +2360,9 @@ export class TinyBunnyCoreEngine {
     this.miniAppPresenter.closeAll();
     this.miniAppGateway.clear();
     this.activeMiniAppGenerations.clear();
+    this.miniAppSurfaceWindows.clear();
+    this.miniAppAgentAccess.clear();
+    this.lastAppDetailsSyncFingerprint = undefined;
     await Promise.allSettled([this.history.flush(), this.events.flush()]);
     this.persistState();
 

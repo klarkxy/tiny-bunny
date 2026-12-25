@@ -41,6 +41,7 @@ import {
   enforceZeroTelemetryEnvironment,
   resolveIsolatedDataDir,
 } from './data-dir.js';
+import { MiniAppGateway } from './miniapp/index.js';
 import { createTinyBunnyRuntimeHost } from './runtime-host.js';
 import { startCoreServer } from './server/index.js';
 
@@ -73,6 +74,8 @@ export interface M3VerifyOptions {
   readonly samplesDir?: string;
   readonly jsonOut?: string;
   readonly keepDataDir?: boolean;
+  /** Overall suite timeout guard in ms (default 180,000). */
+  readonly timeoutMs?: number;
 }
 
 export interface M3VerifyReport {
@@ -130,6 +133,8 @@ const EXPECTED_M4_AGENT_IDS = [
   'xinyu-daily',
 ] as const;
 
+const DEFAULT_SUITE_TIMEOUT_MS = 180_000;
+
 function sanitizeTextForReport(
   value: string,
   replacements: readonly { readonly raw: string; readonly label: string }[],
@@ -139,18 +144,41 @@ function sanitizeTextForReport(
     if (!raw) continue;
     const forward = raw.replaceAll('\\', '/');
     const backward = raw.replaceAll('/', '\\');
-    out = out.split(raw).join(label);
-    out = out.split(forward).join(label);
-    out = out.split(backward).join(label);
+    const jsonEscaped = backward.replaceAll('\\', '\\\\');
+    for (const variant of new Set([jsonEscaped, raw, backward, forward])) {
+      if (variant) out = out.split(variant).join(label);
+    }
   }
   return out;
+}
+
+function sanitizeValueRecursive(
+  value: unknown,
+  replacements: readonly { readonly raw: string; readonly label: string }[],
+): unknown {
+  if (typeof value === 'string') {
+    return sanitizeTextForReport(value, replacements);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeValueRecursive(item, replacements));
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      const cleanKey = sanitizeTextForReport(key, replacements);
+      out[cleanKey] = sanitizeValueRecursive(entry, replacements);
+    }
+    return out;
+  }
+  return value;
 }
 
 function sanitizeJsonValue<T>(
   input: T,
   replacements: readonly { readonly raw: string; readonly label: string }[],
 ): T {
-  const serialized = JSON.stringify(input);
+  const recursivelyCleaned = sanitizeValueRecursive(input, replacements);
+  const serialized = JSON.stringify(recursivelyCleaned);
   const cleaned = sanitizeTextForReport(serialized, replacements);
   return JSON.parse(cleaned) as T;
 }
@@ -317,12 +345,14 @@ interface MinimaxFileStat {
 interface MinimaxDirSnapshot {
   readonly exists: boolean;
   readonly topLevelMtimeMs: number | null;
+  readonly topLevelEntries: ReadonlySet<string>;
   readonly files: ReadonlyMap<string, MinimaxFileStat>;
 }
 
 interface MinimaxSnapshotDiff {
   readonly touched: boolean;
   readonly topLevelMtimeChanged: boolean;
+  readonly topLevelEntriesChanged: number;
   readonly addedCount: number;
   readonly removedCount: number;
   readonly modifiedCount: number;
@@ -345,6 +375,7 @@ const MINIMAX_CORE_SUBTREES = [
   'agents',
   path.join('v2', 'plugin-data'),
   path.join('v2', 'sqlite'),
+  path.join('v2', 'sessions'),
 ] as const;
 
 function isTransientHostTempFile(fileName: string): boolean {
@@ -361,15 +392,25 @@ function isTransientHostTempFile(fileName: string): boolean {
 function captureMinimaxSnapshot(): MinimaxDirSnapshot {
   const root = path.join(homedir(), '.minimax');
   const files = new Map<string, MinimaxFileStat>();
+  const topLevelEntries = new Set<string>();
   if (!existsSync(root)) {
-    return { exists: false, topLevelMtimeMs: null, files };
+    return { exists: false, topLevelMtimeMs: null, topLevelEntries, files };
   }
 
   let topLevelMtimeMs: number | null = null;
   try {
     topLevelMtimeMs = statSync(root).mtimeMs;
   } catch {
-    return { exists: true, topLevelMtimeMs: null, files };
+    return { exists: true, topLevelMtimeMs: null, topLevelEntries, files };
+  }
+
+  try {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (isTransientHostTempFile(entry.name)) continue;
+      topLevelEntries.add(entry.name);
+    }
+  } catch {
+    // Ignore transient read errors on top-level directory.
   }
 
   const recordFile = (relKey: string, fullPath: string): void => {
@@ -388,7 +429,7 @@ function captureMinimaxSnapshot(): MinimaxDirSnapshot {
     if (existsSync(full)) recordFile(name, full);
   }
 
-  const maxFiles = 4_000;
+  const maxFiles = 8_000;
   const walkSubtree = (dir: string, relPrefix: string, depth: number): void => {
     if (depth > 4 || files.size >= maxFiles || !existsSync(dir)) return;
     let entries;
@@ -415,7 +456,7 @@ function captureMinimaxSnapshot(): MinimaxDirSnapshot {
     walkSubtree(path.join(root, relSubtree), normalized, 0);
   }
 
-  return { exists: true, topLevelMtimeMs, files };
+  return { exists: true, topLevelMtimeMs, topLevelEntries, files };
 }
 
 function diffMinimaxSnapshots(
@@ -432,6 +473,20 @@ function diffMinimaxSnapshots(
   let addedCount = 0;
   let removedCount = 0;
   let modifiedCount = 0;
+  let topLevelEntriesChanged = 0;
+
+  for (const name of after.topLevelEntries) {
+    if (!before.topLevelEntries.has(name)) {
+      topLevelEntriesChanged += 1;
+      buckets.add('top-level');
+    }
+  }
+  for (const name of before.topLevelEntries) {
+    if (!after.topLevelEntries.has(name)) {
+      topLevelEntriesChanged += 1;
+      buckets.add('top-level');
+    }
+  }
 
   for (const [key, afterStat] of after.files) {
     const beforeStat = before.files.get(key);
@@ -451,10 +506,16 @@ function diffMinimaxSnapshots(
   }
 
   const newlyCreatedDir = !before.exists && after.exists;
-  const touched = newlyCreatedDir || addedCount > 0 || removedCount > 0 || modifiedCount > 0;
+  const touched =
+    newlyCreatedDir ||
+    topLevelEntriesChanged > 0 ||
+    addedCount > 0 ||
+    removedCount > 0 ||
+    modifiedCount > 0;
   return {
     touched,
     topLevelMtimeChanged,
+    topLevelEntriesChanged,
     addedCount,
     removedCount,
     modifiedCount,
@@ -559,11 +620,32 @@ function resolveBundledHostRunnerPath(): string {
   return candidates[0]!;
 }
 
-async function expectRejects(fn: () => Promise<unknown>, label: string): Promise<string> {
+async function expectRejects(
+  fn: () => Promise<unknown>,
+  label: string,
+  expectedPattern?: RegExp | string,
+): Promise<string> {
   try {
     await fn();
   } catch (error) {
-    return formatError(error);
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code ?? '')
+        : '';
+    const message = formatError(error);
+    const combined = code ? `[${code}] ${message}` : message;
+    if (expectedPattern !== undefined) {
+      const matched =
+        typeof expectedPattern === 'string'
+          ? combined.includes(expectedPattern)
+          : expectedPattern.test(combined);
+      if (!matched) {
+        throw new Error(
+          `Rejection for ${label} did not match expected ${String(expectedPattern)}: got ${combined}`,
+        );
+      }
+    }
+    return combined;
   }
   throw new Error(`Expected rejection for ${label}, but it succeeded.`);
 }
@@ -669,6 +751,7 @@ async function verifyU1ManifestsAndNegatives(
         'miniapp',
       ),
     'window width < 200',
+    'MINIAPP_SURFACE_INVALID',
   );
   const negWindowTooLarge = await expectRejects(
     () =>
@@ -679,6 +762,7 @@ async function verifyU1ManifestsAndNegatives(
         'miniapp',
       ),
     'window width > 10000',
+    'MINIAPP_SURFACE_INVALID',
   );
   const negWindowMinExceeds = await expectRejects(
     () =>
@@ -692,6 +776,7 @@ async function verifyU1ManifestsAndNegatives(
         'miniapp',
       ),
     'window minWidth > width',
+    'MINIAPP_SURFACE_INVALID',
   );
   const negWindowTransparentWithFrame = await expectRejects(
     () =>
@@ -705,6 +790,7 @@ async function verifyU1ManifestsAndNegatives(
         'miniapp',
       ),
     'transparent window with frame: true',
+    'MINIAPP_SURFACE_INVALID',
   );
 
   // Negative 2: Out-of-bounds agentConcurrency
@@ -717,6 +803,7 @@ async function verifyU1ManifestsAndNegatives(
         'miniapp',
       ),
     'agentConcurrency 0',
+    'MINIAPP_AGENT_CONCURRENCY_INVALID',
   );
   const negConcurrencyTooHigh = await expectRejects(
     () =>
@@ -727,6 +814,7 @@ async function verifyU1ManifestsAndNegatives(
         'miniapp',
       ),
     'agentConcurrency 33',
+    'MINIAPP_AGENT_CONCURRENCY_INVALID',
   );
 
   // Negative 3: Fabricated generic `permissions` top-level field
@@ -739,6 +827,7 @@ async function verifyU1ManifestsAndNegatives(
         'miniapp',
       ),
     'fabricated top-level permissions field',
+    'MINIAPP_MANIFEST_SCHEMA_INVALID',
   );
 
   // Negative 4: Reserved `/__mavis` and `/__mavis/...` routes
@@ -751,6 +840,7 @@ async function verifyU1ManifestsAndNegatives(
         'miniapp',
       ),
     'surface.path /__mavis',
+    'MINIAPP_ROUTE_PATH_INVALID',
   );
   const negMavisSub = await expectRejects(
     () =>
@@ -761,6 +851,7 @@ async function verifyU1ManifestsAndNegatives(
         'miniapp',
       ),
     'surface.path /__mavis/guard-ready',
+    'MINIAPP_ROUTE_PATH_INVALID',
   );
   const negMavisMcp = await expectRejects(
     () =>
@@ -771,6 +862,7 @@ async function verifyU1ManifestsAndNegatives(
         'miniapp',
       ),
     'mcpEndpoints path /__mavis/mcp',
+    'MINIAPP_ROUTE_PATH_INVALID',
   );
 
   return {
@@ -825,6 +917,7 @@ export async function start(context) {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     if (url.pathname === '/echo-headers') {
       const hasAuthHeader = Object.keys(req.headers).some((k) => k.toLowerCase() === '${MINIAPP_LOOPBACK_AUTH_HEADER}');
+      const distinctHasAuth = Object.keys(req.headersDistinct || {}).some((k) => k.toLowerCase() === '${MINIAPP_LOOPBACK_AUTH_HEADER}');
       const rawHasAuth = (req.rawHeaders || []).some((v, idx) => idx % 2 === 0 && String(v).toLowerCase() === '${MINIAPP_LOOPBACK_AUTH_HEADER}');
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({
@@ -833,6 +926,7 @@ export async function start(context) {
         wsUpgradeHits,
         lastWsHadAuth,
         hasAuthHeader,
+        distinctHasAuth,
         rawHasAuth,
         host: req.headers.host || '',
       }));
@@ -845,6 +939,7 @@ export async function start(context) {
     wsUpgradeHits += 1;
     lastWsHadAuth =
       Object.keys(req.headers).some((k) => k.toLowerCase() === '${MINIAPP_LOOPBACK_AUTH_HEADER}') ||
+      Object.keys(req.headersDistinct || {}).some((k) => k.toLowerCase() === '${MINIAPP_LOOPBACK_AUTH_HEADER}') ||
       (req.rawHeaders || []).some((v, idx) => idx % 2 === 0 && String(v).toLowerCase() === '${MINIAPP_LOOPBACK_AUTH_HEADER}');
     socket.write(
       'HTTP/1.1 101 Switching Protocols\\r\\n' +
@@ -1059,6 +1154,7 @@ export async function start(context) {
       wsUpgradeHits: number;
       lastWsHadAuth: boolean;
       hasAuthHeader: boolean;
+      distinctHasAuth: boolean;
       rawHasAuth: boolean;
     }>();
     assert.equal(
@@ -1072,6 +1168,11 @@ export async function start(context) {
       `Rejected WS upgrades must never execute upgrade handler (observed ${echo.wsUpgradeHits})`,
     );
     assert.equal(echo.hasAuthHeader, false, 'Credential header must be stripped from req.headers');
+    assert.equal(
+      echo.distinctHasAuth,
+      false,
+      'Credential header must be stripped from req.headersDistinct',
+    );
     assert.equal(echo.rawHasAuth, false, 'Credential header must be stripped from req.rawHeaders');
     assert.equal(echo.lastWsHadAuth, false, 'Credential header must be stripped from WS upgrade req');
   } finally {
@@ -1149,6 +1250,7 @@ export async function start(context) {
         onLog: () => undefined,
       }),
     'non-guarded raw net TCP server',
+    /READINESS_TIMEOUT|GUARD|RUNNER_START_FAILED|timed out/iu,
   );
 
   return {
@@ -1156,10 +1258,10 @@ export async function start(context) {
     name: 'M3-U2: HTTP 401/200 + header strip + WS upgrade + Host + non-guarded reject + rotation',
     passed: true,
     detail:
-      'Verified process-level node:http guard (HTTP + WS + Host allowlist + header stripping), rejected non-guarded TCP server, and confirmed old-generation token gets 401 after restart.',
+      'Verified process-level node:http guard (HTTP + WS + Host allowlist + 3-view header stripping), rejected non-guarded TCP server, and confirmed old-generation token gets 401 after restart.',
     evidence: {
       httpUnauthBlockedBeforeBusiness: true,
-      headerStrippedFromHeadersAndRawHeaders: true,
+      headerStrippedFromHeadersDistinctAndRawHeaders: true,
       wsUpgradeAuthAndStrippingVerified: true,
       forgedHostRejected: true,
       nonGuardedServerRejected: Boolean(unguardedFailure),
@@ -1520,6 +1622,7 @@ async function verifyCoreGatewayAndPresenter(
     assert.equal(tooLargeAppend.status, 413);
     assert.equal(tooLargeAppend.json<{ error: { code: string } }>().error.code, 'TEXT_TOO_LARGE');
 
+    const cursorBeforeAppend = server.engine.events.currentCursor();
     const okAppend = await rawHttpRequest({
       port: server.port,
       method: 'POST',
@@ -1538,6 +1641,16 @@ async function verifyCoreGatewayAndPresenter(
       0,
       'message.append must only append unsent draft and never mutate sent chat history',
     );
+    const appendedEvents = server.engine.events.listAfter(cursorBeforeAppend);
+    assert.ok(
+      appendedEvents.some(
+        (ev) =>
+          ev.type === 'composer.draft.appended' &&
+          ev.conversationId === 'timezone-guard' &&
+          ev.text === 'unsent draft line',
+      ),
+      'Confirmed message.append must emit composer.draft.appended ShellEvent',
+    );
 
     const badWindowCeiling = await rawHttpRequest({
       port: server.port,
@@ -1551,6 +1664,42 @@ async function verifyCoreGatewayAndPresenter(
     });
     assert.equal(badWindowCeiling.status, 403);
     assert.equal(badWindowCeiling.json<{ error: { code: string } }>().error.code, 'NOT_PERMITTED');
+
+    const badWindowMinDim = await rawHttpRequest({
+      port: server.port,
+      method: 'POST',
+      path: '/v1/miniapps/timezone-guard/bridge',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        method: 'window.update',
+        args: { mode: 'window', width: 300, height: 600 },
+      }),
+    });
+    assert.equal(
+      badWindowMinDim.status,
+      400,
+      'window.update width < manifest minWidth (400) must return 400 INVALID_REQUEST',
+    );
+
+    // 4b. Deterministic Gateway token supersede & TTL expiration (410 VIEW_TOKEN_EXPIRED)
+    let fakeNow = 1_000_000;
+    const ttlGateway = new MiniAppGateway({
+      viewTokenTtlMs: 1_000,
+      nowMs: () => fakeNow,
+    });
+    const tFirst = ttlGateway.issueViewToken(coords);
+    const tSecond = ttlGateway.issueViewToken(coords);
+    await expectRejects(
+      async () => ttlGateway.redeemViewToken(coords.appId, tFirst),
+      'superseded viewToken',
+      'INVALID_VIEW_TOKEN',
+    );
+    fakeNow += 2_000;
+    await expectRejects(
+      async () => ttlGateway.redeemViewToken(coords.appId, tSecond),
+      'expired viewToken',
+      'VIEW_TOKEN_EXPIRED',
+    );
 
     // 5. Presenter open/close emits Main-only signal
     const observedSignals: MiniAppPresenterSignal[] = [];
@@ -1763,7 +1912,11 @@ async function verifyMatrix13NonAgentSamples(
  */
 export async function runM3Verify(options: M3VerifyOptions = {}): Promise<M3VerifyReport> {
   enforceZeroTelemetryEnvironment();
-  const autoTemp = !options.dataDir;
+  // Only auto-remove when the directory was freshly auto-generated for this run (neither explicit nor env-provided).
+  const autoTemp =
+    !options.dataDir?.trim() &&
+    !process.env.TINY_BUNNY_DATA_DIR?.trim() &&
+    !process.env.MINIMAX_DATA_DIR?.trim();
   const dataDir = resolveIsolatedDataDir(
     options.dataDir,
     `m3-verify-${randomUUID().slice(0, 8)}`,
@@ -1776,6 +1929,16 @@ export async function runM3Verify(options: M3VerifyOptions = {}): Promise<M3Veri
   let matrix13: readonly M3SampleMatrixRow[] = [];
   // Keep the event loop referenced while upstream node-runtime uses unref'd retry timers.
   const runtimeKeepalive = setInterval(() => undefined, 30_000);
+  const suiteTimeoutMs = options.timeoutMs ?? DEFAULT_SUITE_TIMEOUT_MS;
+  let suiteTimedOut = false;
+  const suiteTimeoutHandle = setTimeout(() => {
+    suiteTimedOut = true;
+    console.error(
+      `[tiny-bunny] FATAL: M3 verification exceeded overall timeout (${suiteTimeoutMs}ms); forcing non-zero exit.`,
+    );
+    process.exit(1);
+  }, suiteTimeoutMs);
+  suiteTimeoutHandle.unref?.();
 
   const runGroup = async (
     id: string,
@@ -1848,13 +2011,16 @@ export async function runM3Verify(options: M3VerifyOptions = {}): Promise<M3Veri
     checks.push({
       id: 'm3-isolation-minimax-dir',
       name: 'User ~/.minimax file-snapshot zero-touch invariant',
-      passed: !minimaxDiff.touched,
+      passed: !minimaxDiff.touched && !suiteTimedOut,
       detail: minimaxDiff.touched
-        ? `Detected concrete file changes under ~/.minimax (added=${minimaxDiff.addedCount}, removed=${minimaxDiff.removedCount}, modified=${minimaxDiff.modifiedCount}, buckets=${minimaxDiff.changedBuckets.join(',') || 'none'}).`
-        : `Zero file changes across ~/.minimax core config/plugins/agents/v2 snapshots (${minimaxAfter.files.size} tracked files; topLevelMtimeChanged=${minimaxDiff.topLevelMtimeChanged}).`,
+        ? `Detected concrete changes under ~/.minimax (topLevelEntriesChanged=${minimaxDiff.topLevelEntriesChanged}, added=${minimaxDiff.addedCount}, removed=${minimaxDiff.removedCount}, modified=${minimaxDiff.modifiedCount}, buckets=${minimaxDiff.changedBuckets.join(',') || 'none'}).`
+        : `Zero file/entry changes across ~/.minimax core config/plugins/agents/v2/sessions snapshots (${minimaxAfter.files.size} tracked files, ${minimaxAfter.topLevelEntries.size} top-level entries; topLevelMtimeChanged=${minimaxDiff.topLevelMtimeChanged}).`,
       evidence: {
         trackedFilesBefore: minimaxBefore.files.size,
         trackedFilesAfter: minimaxAfter.files.size,
+        topLevelEntriesBefore: minimaxBefore.topLevelEntries.size,
+        topLevelEntriesAfter: minimaxAfter.topLevelEntries.size,
+        topLevelEntriesChanged: minimaxDiff.topLevelEntriesChanged,
         addedCount: minimaxDiff.addedCount,
         removedCount: minimaxDiff.removedCount,
         modifiedCount: minimaxDiff.modifiedCount,
@@ -1901,6 +2067,7 @@ export async function runM3Verify(options: M3VerifyOptions = {}): Promise<M3Veri
 
     return report;
   } finally {
+    clearTimeout(suiteTimeoutHandle);
     clearInterval(runtimeKeepalive);
     // Cleanup runs strictly AFTER writing --json-out and degrades to warning on Windows transient locks.
     if (autoTemp && !options.keepDataDir) {

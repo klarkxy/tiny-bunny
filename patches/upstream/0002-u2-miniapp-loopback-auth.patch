@@ -1,3 +1,15 @@
+diff --git a/packages/local-runtime-v2/src/application/session/miniapp-actions.ts b/packages/local-runtime-v2/src/application/session/miniapp-actions.ts
+index a998f90..3e5c1aa 100644
+--- a/packages/local-runtime-v2/src/application/session/miniapp-actions.ts
++++ b/packages/local-runtime-v2/src/application/session/miniapp-actions.ts
+@@ -451,6 +451,7 @@ const PREPARATION_REASON_BY_HOST_CODE: Readonly<Record<string, MiniAppFailureRea
+   WORKSPACE_INSTALL_FAILED: 'WORKSPACE_INSTALL_FAILED',
+   CANDIDATE_CHANGED: 'WORKSPACE_CHANGED',
+   RUNNER_START_FAILED: 'RUNTIME_START_FAILED',
++  RUNNER_IDENTITY_MISMATCH: 'RUNTIME_START_FAILED',
+   ENTRY_OUTSIDE_ARTIFACT: 'MINIAPP_RUNTIME_ENTRY_INVALID',
+   START_EXPORT_MISSING: 'RUNTIME_START_EXPORT_MISSING',
+   RUNNER_LIFECYCLE_INVALID: 'RUNTIME_LIFECYCLE_INVALID',
 diff --git a/packages/local-runtime-v2/src/index.ts b/packages/local-runtime-v2/src/index.ts
 index ba406e7..7c40fcf 100644
 --- a/packages/local-runtime-v2/src/index.ts
@@ -239,7 +251,7 @@ index 0000000..bd7c9c8
 +  }
 +}
 diff --git a/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts b/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts
-index 7582b71..4fc14c9 100644
+index 7582b71..dac8bcf 100644
 --- a/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts
 +++ b/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts
 @@ -1,9 +1,17 @@
@@ -268,7 +280,7 @@ index 7582b71..4fc14c9 100644
    readonly hostConnectorPolicy: MiniAppHostConnectorPolicy;
  }
  
-@@ -99,6 +108,189 @@ type StartResult = void | {
+@@ -99,6 +108,192 @@ type StartResult = void | {
    readonly [key: string]: unknown;
  };
  
@@ -284,6 +296,7 @@ index 7582b71..4fc14c9 100644
 +const GUARDED_HTTP_EVENTS = new Set<string | symbol>([
 +  'request',
 +  'upgrade',
++  'connect',
 +  'checkContinue',
 +  'checkExpectation',
 +]);
@@ -375,7 +388,7 @@ index 7582b71..4fc14c9 100644
 +        return origEmit.apply(this, [event, ...args] as Parameters<typeof origEmit>);
 +      }
 +
-+      if (event === 'upgrade') {
++      if (event === 'upgrade' || event === 'connect') {
 +        const req = args[0] as IncomingMessage | undefined;
 +        const socket = args[1] as Duplex | undefined;
 +        if (!req || !socket) return true;
@@ -389,14 +402,16 @@ index 7582b71..4fc14c9 100644
 +          return true;
 +        }
 +        stripRequestHeaderInPlace(req, guard.headerLower);
-+        const pathname = parseRequestPathname(req.url);
-+        if (!pathname) {
-+          rejectUpgradeSocket(socket, '400 Bad Request');
-+          return true;
-+        }
-+        if (pathname === '/__mavis' || pathname.startsWith('/__mavis/')) {
-+          rejectUpgradeSocket(socket, '404 Not Found');
-+          return true;
++        if (event === 'upgrade') {
++          const pathname = parseRequestPathname(req.url);
++          if (!pathname) {
++            rejectUpgradeSocket(socket, '400 Bad Request');
++            return true;
++          }
++          if (pathname === '/__mavis' || pathname.startsWith('/__mavis/')) {
++            rejectUpgradeSocket(socket, '404 Not Found');
++            return true;
++          }
 +        }
 +        return origEmit.apply(this, [event, ...args] as Parameters<typeof origEmit>);
 +      }
@@ -458,7 +473,7 @@ index 7582b71..4fc14c9 100644
  /** Loads the package entry and gives it only the frozen, Host-owned runtime context. */
  export async function startMiniAppModule(
    init: MiniAppRunnerInitMessage,
-@@ -106,6 +298,7 @@ export async function startMiniAppModule(
+@@ -106,6 +301,7 @@ export async function startMiniAppModule(
      readonly emit?: (message: MiniAppRunnerChildMessage) => void;
      readonly resolveRealPath?: (target: string) => Promise<string>;
      readonly loadModule?: (url: string) => Promise<unknown>;
@@ -466,7 +481,7 @@ index 7582b71..4fc14c9 100644
      readonly createHostConnector?: (input: {
        readonly pluginId: string;
        readonly processGeneration: string;
-@@ -115,8 +308,23 @@ export async function startMiniAppModule(
+@@ -115,8 +311,23 @@ export async function startMiniAppModule(
  ): Promise<RunningMiniAppModule> {
    const resolveRealPath = options.resolveRealPath ?? realpath;
    const packageRoot = await resolveRealPath(init.packageRoot);
@@ -492,7 +507,7 @@ index 7582b71..4fc14c9 100644
    const abortController = new AbortController();
    const logger = createLogger(options.emit);
    const hostConnector = options.createHostConnector?.({
-@@ -138,14 +346,22 @@ export async function startMiniAppModule(
+@@ -138,14 +349,22 @@ export async function startMiniAppModule(
    try {
      result = await start(context);
    } catch (error) {
@@ -516,7 +531,7 @@ index 7582b71..4fc14c9 100644
          abortController.abort();
          await dispose?.();
        })();
-@@ -378,6 +594,7 @@ async function startWithStdioConnector(
+@@ -378,6 +597,7 @@ async function startWithStdioConnector(
    try {
      const running = await startMiniAppModule(init, {
        emit,
@@ -524,7 +539,7 @@ index 7582b71..4fc14c9 100644
        createHostConnector:
          init.hostConnectorPolicy.kind === 'allowlist'
            ? () => {
-@@ -416,6 +633,7 @@ export function isMiniAppRunnerInitMessage(value: unknown): value is MiniAppRunn
+@@ -416,6 +636,7 @@ export function isMiniAppRunnerInitMessage(value: unknown): value is MiniAppRunn
      'dataDir',
      'listen',
      'readiness',
@@ -532,7 +547,7 @@ index 7582b71..4fc14c9 100644
      'hostConnectorPolicy',
    ];
    if (!hasExactKeys(value, keys)) return false;
-@@ -425,10 +643,22 @@ export function isMiniAppRunnerInitMessage(value: unknown): value is MiniAppRunn
+@@ -425,10 +646,22 @@ export function isMiniAppRunnerInitMessage(value: unknown): value is MiniAppRunn
      hasStringIdentityFields(value) &&
      isListenAddress(value.listen) &&
      isReadinessIdentity(value.readiness) &&

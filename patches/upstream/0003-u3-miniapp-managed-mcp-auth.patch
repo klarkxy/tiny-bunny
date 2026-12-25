@@ -34,7 +34,7 @@ index e4a09b1..9153e31 100644
 +export { PluginMcpRuntime, type PluginMcpRuntimeOptions } from './mcp/runtime.js';
 +export { SupervisedMiniAppPublicationParticipant } from './plugin/runtime/miniapp/publication.js';
 diff --git a/packages/local-runtime-v2/src/service/plugin-system/mcp/runtime.ts b/packages/local-runtime-v2/src/service/plugin-system/mcp/runtime.ts
-index 5efb160..7f97a1e 100644
+index 5efb160..5f6be59 100644
 --- a/packages/local-runtime-v2/src/service/plugin-system/mcp/runtime.ts
 +++ b/packages/local-runtime-v2/src/service/plugin-system/mcp/runtime.ts
 @@ -17,8 +17,13 @@ import {
@@ -95,7 +95,7 @@ index 5efb160..7f97a1e 100644
          },
          {
            ...options.poolOptions,
-@@ -181,6 +201,70 @@ export class PluginMcpRuntime implements PluginMcpRuntimePort {
+@@ -181,6 +201,81 @@ export class PluginMcpRuntime implements PluginMcpRuntimePort {
        );
    }
  
@@ -132,8 +132,19 @@ index 5efb160..7f97a1e 100644
 +      });
 +      return null;
 +    }
++    // Publication registers loopback credentials under the canonical plugin name
++    // (`candidate.pluginId === entry.pluginName === entry.pluginId.name`).
++    const canonicalPluginId = entry.pluginName.trim();
++    const structuredPluginName = entry.pluginId?.name?.trim();
++    if (!canonicalPluginId || (structuredPluginName && structuredPluginName !== canonicalPluginId)) {
++      this.logger.warn('Managed MiniApp MCP server rejected: plugin identity mismatch', {
++        pluginName: entry.pluginName,
++        serverName: entry.server.name,
++      });
++      return null;
++    }
 +    const credential = this.resolveManagedMiniAppCredential({
-+      pluginId: entry.pluginName,
++      pluginId: canonicalPluginId,
 +      processGeneration: entry.managedIdentity.processGeneration,
 +    });
 +    if (
