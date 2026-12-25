@@ -134,6 +134,7 @@ const sharedCoreEntries = {
   "core-daemon": "packages/core/src/core-daemon.ts",
   "m1-server-verify": "packages/core/src/m1-server-verify.ts",
   "m3-verify": "packages/core/src/m3-verify.ts",
+  "m4-verify": "packages/core/src/m4-verify.ts",
 };
 
 const standaloneWorkerEntries = {

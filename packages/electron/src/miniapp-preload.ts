@@ -1,6 +1,12 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 
 import type {
+  MiniAppAgentAgents,
+  MiniAppAgentModels,
+  MiniAppAgentRunEvent,
+  MiniAppAgentRunResult,
+  MiniAppAgentSessionInfo,
+  MiniAppAgentSessionsResult,
   MiniAppBridgeErrorCode,
   MiniAppWindowPatch,
   MiniAppWindowState,
@@ -9,6 +15,7 @@ import type {
 import { MINIAPP_IPC_CHANNELS } from './channels.js'
 
 const MAX_MESSAGE_APPEND_LENGTH = 100_000
+const MAX_AGENT_REQUEST_ID_LENGTH = 128
 
 const ALLOWED_WINDOW_PATCH_KEYS = new Set([
   'mode',
@@ -32,7 +39,11 @@ const KNOWN_ERROR_CODES = new Set<MiniAppBridgeErrorCode>([
   'not_permitted',
   'inline_mode',
   'busy',
+  'session_not_found',
+  'runtime_unavailable',
+  'cancelled',
   'result_unknown',
+  'request_not_found',
 ])
 
 interface MiniAppPreloadBootstrap {
@@ -345,32 +356,220 @@ function installMiniAppClientBridge(): void {
     },
   })
 
-  // ---- window.mcode.miniapp.agent (M3 scope: forwards to Main/Core, rejects not_permitted) ----
-  const invokeAgent = async (method: string, args: unknown): Promise<never> => {
-    assertOriginContext()
-    let response: MiniAppIpcResult<unknown> | undefined
+  // ---- window.mcode.miniapp.agent (M4 full page Agent Gateway + 3.1.4 session.read) ----
+  const activeAgentStreams = new Map<string, (event: MiniAppAgentRunEvent) => void>()
+  const activeAgentRequestIds = new Set<string>()
+  let nextAgentStreamSeq = 1
+
+  const onAgentStreamEvent = (
+    _event: IpcRendererEvent,
+    payload: { readonly streamId?: string; readonly event?: MiniAppAgentRunEvent },
+  ) => {
+    if (!isTopLevelSameOrigin(expectedOrigin)) return
+    if (!payload || typeof payload.streamId !== 'string' || !payload.event) return
+    const listener = activeAgentStreams.get(payload.streamId)
+    if (!listener) return
+    try {
+      listener(payload.event)
+    } catch {
+      // Isolate page listener exceptions.
+    }
+  }
+  ipcRenderer.on(MINIAPP_IPC_CHANNELS.agentStreamEvent, onAgentStreamEvent)
+
+  const cancelAllActiveAgentRuns = () => {
+    if (activeAgentRequestIds.size === 0 && activeAgentStreams.size === 0) return
+    activeAgentStreams.clear()
+    activeAgentRequestIds.clear()
+    try {
+      ipcRenderer.send(MINIAPP_IPC_CHANNELS.agentCancel, { cancelAll: true })
+    } catch {
+      // Ignore send errors while tearing down page.
+    }
+  }
+  window.addEventListener('pagehide', cancelAllActiveAgentRuns)
+  window.addEventListener('beforeunload', cancelAllActiveAgentRuns)
+
+  const assertAgentOrigin = (): void => {
+    if (!isTopLevelSameOrigin(expectedOrigin)) {
+      throw makeBridgeError('not_permitted')
+    }
+  }
+
+  const invokeAgentUnary = async <T>(
+    method: string,
+    args: unknown,
+    fallback: MiniAppBridgeErrorCode = 'runtime_unavailable',
+  ): Promise<T> => {
+    assertAgentOrigin()
+    let response: MiniAppIpcResult<T> | undefined
     try {
       response = (await ipcRenderer.invoke(MINIAPP_IPC_CHANNELS.agentCall, {
         method,
         args,
-      })) as MiniAppIpcResult<unknown>
+      })) as MiniAppIpcResult<T>
     } catch {
-      throw makeBridgeError('not_permitted')
+      throw makeBridgeError(fallback)
     }
-    throw makeBridgeError(normalizeErrorCode(response?.errorCode, 'not_permitted'))
+    return unwrapResult(response, fallback)
+  }
+
+  const invokeAgentStream = async (
+    method: 'agent.run' | 'agent.answer',
+    args: Record<string, unknown>,
+    options: unknown,
+  ): Promise<MiniAppAgentRunResult> => {
+    assertAgentOrigin()
+    if (options !== undefined && !isPlainObject(options)) {
+      throw makeBridgeError('invalid_request')
+    }
+    const onEvent = isPlainObject(options) ? options.onEvent : undefined
+    if (onEvent !== undefined && typeof onEvent !== 'function') {
+      throw makeBridgeError('invalid_request')
+    }
+
+    let requestId: string
+    if (args.requestId !== undefined) {
+      if (
+        typeof args.requestId !== 'string' ||
+        args.requestId.length < 1 ||
+        args.requestId.length > MAX_AGENT_REQUEST_ID_LENGTH
+      ) {
+        throw makeBridgeError('invalid_request')
+      }
+      if (activeAgentRequestIds.has(args.requestId)) {
+        throw makeBridgeError('invalid_request')
+      }
+      requestId = args.requestId
+    } else {
+      requestId = `pg-${windowId}-${nextAgentStreamSeq}`
+    }
+
+    const streamId = `as-${nextAgentStreamSeq++}`
+    activeAgentRequestIds.add(requestId)
+    if (typeof onEvent === 'function') {
+      activeAgentStreams.set(streamId, onEvent as (event: MiniAppAgentRunEvent) => void)
+    }
+
+    try {
+      let response: MiniAppIpcResult<MiniAppAgentRunResult> | undefined
+      try {
+        response = (await ipcRenderer.invoke(MINIAPP_IPC_CHANNELS.agentStreamStart, {
+          method,
+          streamId,
+          requestId,
+          hasEventListener: typeof onEvent === 'function',
+          args: { ...args, requestId },
+        })) as MiniAppIpcResult<MiniAppAgentRunResult>
+      } catch {
+        throw makeBridgeError('result_unknown')
+      }
+      return unwrapResult(response, 'result_unknown')
+    } finally {
+      activeAgentStreams.delete(streamId)
+      activeAgentRequestIds.delete(requestId)
+    }
   }
 
   const agentApi = Object.freeze({
-    run: (input: unknown) => invokeAgent('agent.run', input),
-    reply: (input: unknown) => invokeAgent('agent.reply', input),
-    answer: (input: unknown) => invokeAgent('agent.answer', input),
-    cancel: (_requestId: string): void => {
-      // No-op in M3 (no active agent runs).
+    async run(input: unknown, options?: unknown): Promise<MiniAppAgentRunResult> {
+      assertAgentOrigin()
+      if (!isPlainObject(input) || typeof input.text !== 'string') {
+        throw makeBridgeError('invalid_request')
+      }
+      if (input.text.length > MAX_MESSAGE_APPEND_LENGTH) {
+        throw makeBridgeError('invalid_request')
+      }
+      return invokeAgentStream('agent.run', input, options)
     },
-    open: (sessionId: string) => invokeAgent('agent.open', { sessionId }),
-    models: () => invokeAgent('agent.models', {}),
-    agents: () => invokeAgent('agent.agents', {}),
-    create: (input?: unknown) => invokeAgent('agent.create', input ?? {}),
+
+    async reply(input: unknown): Promise<void> {
+      assertAgentOrigin()
+      if (
+        !isPlainObject(input) ||
+        typeof input.sessionId !== 'string' ||
+        !input.sessionId.trim() ||
+        typeof input.requestId !== 'string' ||
+        !input.requestId.trim() ||
+        (input.decision !== 'allowOnce' && input.decision !== 'deny')
+      ) {
+        throw makeBridgeError('invalid_request')
+      }
+      await invokeAgentUnary<void>('agent.reply', input, 'runtime_unavailable')
+    },
+
+    async answer(input: unknown, options?: unknown): Promise<MiniAppAgentRunResult> {
+      assertAgentOrigin()
+      if (
+        !isPlainObject(input) ||
+        typeof input.sessionId !== 'string' ||
+        !input.sessionId.trim() ||
+        typeof input.questionId !== 'string' ||
+        !input.questionId.trim() ||
+        !Array.isArray(input.answers)
+      ) {
+        throw makeBridgeError('invalid_request')
+      }
+      return invokeAgentStream('agent.answer', input, options)
+    },
+
+    cancel(requestId: string): void {
+      if (!isTopLevelSameOrigin(expectedOrigin)) return
+      if (typeof requestId !== 'string' || !requestId.trim()) return
+      try {
+        ipcRenderer.send(MINIAPP_IPC_CHANNELS.agentCancel, { requestId })
+      } catch {
+        // Unknown or finished ids do nothing.
+      }
+    },
+
+    async open(sessionId: string): Promise<void> {
+      assertAgentOrigin()
+      if (typeof sessionId !== 'string' || !sessionId.trim()) {
+        throw makeBridgeError('invalid_request')
+      }
+      await invokeAgentUnary<void>('agent.open', { sessionId }, 'runtime_unavailable')
+    },
+
+    models(): Promise<MiniAppAgentModels> {
+      return invokeAgentUnary<MiniAppAgentModels>('agent.models', {}, 'runtime_unavailable')
+    },
+
+    agents(): Promise<MiniAppAgentAgents> {
+      return invokeAgentUnary<MiniAppAgentAgents>('agent.agents', {}, 'runtime_unavailable')
+    },
+
+    async create(input?: unknown): Promise<{ readonly sessionId: string }> {
+      assertAgentOrigin()
+      if (input !== undefined && !isPlainObject(input)) {
+        throw makeBridgeError('invalid_request')
+      }
+      return invokeAgentUnary<{ readonly sessionId: string }>(
+        'agent.create',
+        input ?? {},
+        'runtime_unavailable',
+      )
+    },
+
+    async session(sessionId?: string): Promise<MiniAppAgentSessionInfo> {
+      assertAgentOrigin()
+      if (sessionId !== undefined && (typeof sessionId !== 'string' || !sessionId.trim())) {
+        throw makeBridgeError('invalid_request')
+      }
+      return invokeAgentUnary<MiniAppAgentSessionInfo>(
+        'agent.session',
+        sessionId !== undefined ? { sessionId } : {},
+        'runtime_unavailable',
+      )
+    },
+
+    sessions(): Promise<MiniAppAgentSessionsResult> {
+      return invokeAgentUnary<MiniAppAgentSessionsResult>(
+        'agent.sessions',
+        {},
+        'runtime_unavailable',
+      )
+    },
   })
 
   contextBridge.exposeInMainWorld(

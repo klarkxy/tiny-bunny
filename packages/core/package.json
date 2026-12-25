@@ -48,6 +48,10 @@
     "./m3-verify": {
       "types": "./src/m3-verify.ts",
       "default": "./src/m3-verify.ts"
+    },
+    "./m4-verify": {
+      "types": "./src/m4-verify.ts",
+      "default": "./src/m4-verify.ts"
     }
   },
   "scripts": {

@@ -48,4 +48,7 @@ export const MINIAPP_IPC_CHANNELS = {
   windowFocus: 'tiny-bunny:miniapp:window:focus',
   windowStateChanged: 'tiny-bunny:miniapp:window:state-changed',
   agentCall: 'tiny-bunny:miniapp:agent:call',
+  agentStreamStart: 'tiny-bunny:miniapp:agent:stream-start',
+  agentStreamEvent: 'tiny-bunny:miniapp:agent:stream-event',
+  agentCancel: 'tiny-bunny:miniapp:agent:cancel',
 } as const

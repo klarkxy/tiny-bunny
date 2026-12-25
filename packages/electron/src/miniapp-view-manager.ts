@@ -13,6 +13,11 @@ import {
 } from 'electron'
 
 import type {
+  MiniAppAgentAnswerGatewayRequest,
+  MiniAppAgentCreateGatewayRequest,
+  MiniAppAgentReplyGatewayRequest,
+  MiniAppAgentRunGatewayRequest,
+  MiniAppAgentRunResult,
   MiniAppBridgeErrorCode,
   MiniAppLaunchCoordinates,
   MiniAppMessageAppendResult,
@@ -71,6 +76,10 @@ interface ManagedMiniAppSurface {
   readonly webContentsId: number
   readonly partition: string
   readonly view: WebContentsView
+  /** Latest open sequence that owns/adopted this surface (fixes concurrent open race). */
+  ownerSeq: number
+  /** Whether this MiniApp surface is currently opened inside a host chat context. */
+  inChat: boolean
   coords: MiniAppLaunchCoordinates
   mode: 'inline' | 'window'
   modeTransitionInFlight: boolean
@@ -89,6 +98,7 @@ interface ManagedMiniAppSurface {
   disposing: boolean
   unauthorizedRecoveryPromise: Promise<void> | null
   unauthorizedRecoveryTimestamps: number[]
+  readonly activeAgentRuns: Map<string, { readonly requestId: string; readonly controller: AbortController }>
   lastDraftAppend?: MiniAppMessageAppendResult
 }
 
@@ -254,7 +264,34 @@ function mapCoreErrorToBridgeCode(
     if (code === 'BUSY' || msg === 'busy') {
       return 'busy'
     }
+    if (code === 'SESSION_NOT_FOUND' || msg === 'session_not_found') {
+      return 'session_not_found'
+    }
+    if (code === 'REQUEST_NOT_FOUND' || msg === 'request_not_found') {
+      return 'request_not_found'
+    }
     if (
+      code === 'AGENT_UNAVAILABLE' ||
+      code === 'RUNTIME_UNAVAILABLE' ||
+      msg === 'runtime_unavailable'
+    ) {
+      return 'runtime_unavailable'
+    }
+    if (code === 'REQUEST_CANCELLED' || code === 'CANCELLED' || msg === 'cancelled') {
+      return 'cancelled'
+    }
+    if (
+      code === 'AGENT_OUTCOME_UNKNOWN' ||
+      code === 'RESULT_UNKNOWN' ||
+      msg === 'result_unknown'
+    ) {
+      return 'result_unknown'
+    }
+    if (code === 'INLINE_MODE' || msg === 'inline_mode') {
+      return 'inline_mode'
+    }
+    if (
+      code === 'INVALID_ARGUMENTS' ||
       code === 'VALIDATION_ERROR' ||
       code === 'INVALID_REQUEST' ||
       msg === 'invalid_request'
@@ -263,9 +300,11 @@ function mapCoreErrorToBridgeCode(
     }
     if (error.statusCode === 403) return 'not_permitted'
     if (error.statusCode === 413) return 'text_too_large'
-    if (error.statusCode === 404) return 'target_unavailable'
     if (error.statusCode === 409) return 'busy'
+    if (error.statusCode === 503) return 'runtime_unavailable'
+    if (error.statusCode === 502) return 'result_unknown'
     if (error.statusCode === 400) return 'invalid_request'
+    if (error.statusCode === 404) return fallback === 'result_unknown' ? 'target_unavailable' : fallback
   }
   return fallback
 }
@@ -312,6 +351,14 @@ export class MiniAppViewManager {
     return this.activeInlineAppId
   }
 
+  /** Sets whether a mounted surface is open in a chat context (used for chat-context enforcement/tests). */
+  setSurfaceInChat(appId: string, inChat: boolean): void {
+    const surface = this.surfaces.get(appId)
+    if (surface && !surface.disposing) {
+      surface.inChat = inChat
+    }
+  }
+
   /** Test/verification introspection (Main-process only; never exposed over Shell IPC). */
   getSurfaceHandle(appId: string):
     | {
@@ -323,6 +370,7 @@ export class MiniAppViewManager {
         readonly popoutWindow: BrowserWindow | null
         readonly origin: string
         readonly generation: string
+        readonly activeAgentRunCount: number
       }
     | undefined {
     const surface = this.surfaces.get(appId)
@@ -336,6 +384,7 @@ export class MiniAppViewManager {
       popoutWindow: surface.popoutWindow,
       origin: surface.coords.origin,
       generation: surface.coords.generation,
+      activeAgentRunCount: surface.activeAgentRuns.size,
     }
   }
 
@@ -428,20 +477,57 @@ export class MiniAppViewManager {
       }
       return
     }
+    await this.disposeSurface(surface)
+  }
+
+  private cancelAllSurfaceAgentRuns(surface: ManagedMiniAppSurface): void {
+    const hadRuns = surface.activeAgentRuns.size > 0
+    for (const active of surface.activeAgentRuns.values()) {
+      try {
+        active.controller.abort()
+      } catch {
+        // Ignore abort errors.
+      }
+    }
+    surface.activeAgentRuns.clear()
+    if (hadRuns) {
+      void this.coreManager
+        .cancelMiniAppAgent(surface.appId, {
+          cancelAll: true,
+          generation: surface.coords.generation,
+        })
+        .catch(() => undefined)
+    }
+  }
+
+  /**
+   * Disposes a specific surface instance without mutating `openSequenceByApp` or affecting
+   * any newer surface that may have replaced it.
+   */
+  private async disposeSurface(surface: ManagedMiniAppSurface): Promise<void> {
+    if (surface.disposing) return
     surface.disposing = true
-    this.surfaces.delete(appId)
-    this.surfaceByWebContentsId.delete(surface.webContentsId)
-    if (this.activeInlineAppId === appId) {
+    this.cancelAllSurfaceAgentRuns(surface)
+
+    if (this.surfaces.get(surface.appId) === surface) {
+      this.surfaces.delete(surface.appId)
+    }
+    if (this.surfaceByWebContentsId.get(surface.webContentsId) === surface) {
+      this.surfaceByWebContentsId.delete(surface.webContentsId)
+    }
+    if (this.activeInlineAppId === surface.appId && !this.surfaces.has(surface.appId)) {
       this.activeInlineAppId = null
     }
 
-    // Clear webRequest hooks bound to this isolated partition so no credentials linger.
-    try {
-      const viewSession = session.fromPartition(surface.partition)
-      viewSession.webRequest.onBeforeSendHeaders(null)
-      viewSession.webRequest.onCompleted(null)
-    } catch {
-      // Ignore session teardown errors.
+    // Clear webRequest hooks bound to this isolated partition only if no newer surface owns it.
+    if (!this.surfaces.has(surface.appId)) {
+      try {
+        const viewSession = session.fromPartition(surface.partition)
+        viewSession.webRequest.onBeforeSendHeaders(null)
+        viewSession.webRequest.onCompleted(null)
+      } catch {
+        // Ignore session teardown errors.
+      }
     }
 
     this.detachViewFromMainWindow(surface.view)
@@ -495,7 +581,12 @@ export class MiniAppViewManager {
         existing.coords.generation !== coords.generation ||
         existing.coords.origin !== coords.origin ||
         existing.coords.loopbackHeader.value !== coords.loopbackHeader.value
+      // Adopt ownership of the reused surface so an earlier overlapping open never tears it down.
+      existing.ownerSeq = seq
       existing.coords = coords
+      if (generationChanged) {
+        this.cancelAllSurfaceAgentRuns(existing)
+      }
       if (existing.popoutWindow && !existing.popoutWindow.isDestroyed()) {
         existing.popoutWindow.setTitle(coords.displayName)
       }
@@ -509,7 +600,11 @@ export class MiniAppViewManager {
         }
       }
       if (generationChanged || existing.view.webContents.getURL() !== targetUrl) {
-        await existing.view.webContents.loadURL(targetUrl)
+        try {
+          await existing.view.webContents.loadURL(targetUrl)
+        } catch {
+          // Ignore ERR_ABORTED when superseded by a newer reload.
+        }
       }
       return
     }
@@ -544,6 +639,8 @@ export class MiniAppViewManager {
       webContentsId,
       partition,
       view,
+      ownerSeq: seq,
+      inChat: true,
       coords,
       mode: 'inline',
       modeTransitionInFlight: false,
@@ -566,6 +663,7 @@ export class MiniAppViewManager {
       disposing: false,
       unauthorizedRecoveryPromise: null,
       unauthorizedRecoveryTimestamps: [],
+      activeAgentRuns: new Map(),
     }
 
     this.surfaces.set(coords.appId, surface)
@@ -646,22 +744,49 @@ export class MiniAppViewManager {
       }
     })
 
+    // Cancel all in-flight page Agent runs when the page reloads, navigates, or crashes.
+    view.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) {
+        this.cancelAllSurfaceAgentRuns(surface)
+      }
+    })
+    view.webContents.on('render-process-gone', () => {
+      this.cancelAllSurfaceAgentRuns(surface)
+    })
+
     view.webContents.once('destroyed', () => {
-      this.surfaceByWebContentsId.delete(webContentsId)
+      this.cancelAllSurfaceAgentRuns(surface)
+      if (this.surfaceByWebContentsId.get(webContentsId) === surface) {
+        this.surfaceByWebContentsId.delete(webContentsId)
+      }
     })
 
     if (!this.isOpenSeqCurrent(coords.appId, seq)) {
-      await this.closeMiniApp(coords.appId)
+      if (surface.ownerSeq === seq) {
+        await this.disposeSurface(surface)
+      }
       return
     }
 
     this.activeInlineAppId = coords.appId
     this.attachInlineSurface(surface)
-    await view.webContents.loadURL(targetUrl)
-    if (!this.isOpenSeqCurrent(coords.appId, seq)) {
-      if (this.surfaces.get(coords.appId) === surface) {
-        await this.closeMiniApp(coords.appId)
+    try {
+      await view.webContents.loadURL(targetUrl)
+    } catch (error) {
+      // If a newer concurrent open adopted this surface and restarted navigation, do not tear it down.
+      if (surface.ownerSeq !== seq) {
+        return
       }
+      if (!this.isOpenSeqCurrent(coords.appId, seq)) {
+        await this.disposeSurface(surface)
+        return
+      }
+      throw error
+    }
+    // Only dispose if this exact open call still owns the surface and was explicitly invalidated
+    // (never close a view that a newer concurrent open has already adopted!).
+    if (!this.isOpenSeqCurrent(coords.appId, seq) && surface.ownerSeq === seq) {
+      await this.disposeSurface(surface)
     }
   }
 
@@ -689,6 +814,7 @@ export class MiniAppViewManager {
         if (surface.disposing || this.disposed) return
         const current = this.surfaces.get(appId)
         if (!current || current !== surface) return
+        this.cancelAllSurfaceAgentRuns(current)
         current.coords = nextCoords
         const wc = current.view.webContents
         if (wc && !wc.isDestroyed()) {
@@ -1280,26 +1406,198 @@ export class MiniAppViewManager {
     return okResult(undefined)
   }
 
+  private readonly onAgentStreamStart = async (
+    event: IpcMainInvokeEvent,
+    payload: unknown,
+  ): Promise<MiniAppIpcResult<MiniAppAgentRunResult>> => {
+    const surface = this.resolveTrustedMiniAppSender(event)
+    if (!surface) return errResult('not_permitted')
+    if (
+      !isPlainObject(payload) ||
+      (payload.method !== 'agent.run' && payload.method !== 'agent.answer') ||
+      typeof payload.streamId !== 'string' ||
+      !payload.streamId.trim() ||
+      typeof payload.requestId !== 'string' ||
+      !payload.requestId.trim() ||
+      !isPlainObject(payload.args)
+    ) {
+      return errResult('invalid_request')
+    }
+
+    const streamId = payload.streamId
+    const requestId = payload.requestId
+    const hasEventListener = payload.hasEventListener === true
+    const generation = surface.coords.generation
+    const inChat = surface.inChat
+    const controller = new AbortController()
+    surface.activeAgentRuns.set(streamId, { requestId, controller })
+
+    const forwardEvent = (agentEvent: unknown) => {
+      if (surface.disposing) return
+      const wc = surface.view.webContents
+      if (!wc || wc.isDestroyed()) return
+      if (!isExactHttpNavigationUrl(wc.getURL(), surface.coords.origin)) return
+      try {
+        wc.send(MINIAPP_IPC_CHANNELS.agentStreamEvent, {
+          streamId,
+          event: agentEvent,
+        })
+      } catch {
+        // Ignore send errors on closing webContents.
+      }
+    }
+
+    try {
+      let result: MiniAppAgentRunResult
+      if (payload.method === 'agent.run') {
+        const rawArgs = payload.args
+        const reqBody: MiniAppAgentRunGatewayRequest = {
+          text: typeof rawArgs.text === 'string' ? rawArgs.text : '',
+          ...(typeof rawArgs.sessionId === 'string' ? { sessionId: rawArgs.sessionId } : {}),
+          ...(rawArgs.model !== undefined
+            ? { model: rawArgs.model as MiniAppAgentRunGatewayRequest['model'] }
+            : {}),
+          ...(typeof rawArgs.agent === 'string' ? { agent: rawArgs.agent } : {}),
+          requestId,
+          hasEventListener,
+          generation,
+          inChat,
+        }
+        result = await this.coreManager.streamMiniAppAgentRun(
+          surface.appId,
+          reqBody,
+          hasEventListener ? forwardEvent : undefined,
+          controller.signal,
+        )
+      } else {
+        const rawArgs = payload.args
+        const reqBody: MiniAppAgentAnswerGatewayRequest = {
+          sessionId: typeof rawArgs.sessionId === 'string' ? rawArgs.sessionId : '',
+          questionId: typeof rawArgs.questionId === 'string' ? rawArgs.questionId : '',
+          answers: Array.isArray(rawArgs.answers)
+            ? (rawArgs.answers as MiniAppAgentAnswerGatewayRequest['answers'])
+            : [],
+          ...(rawArgs.model !== undefined
+            ? { model: rawArgs.model as MiniAppAgentAnswerGatewayRequest['model'] }
+            : {}),
+          requestId,
+          hasEventListener,
+          generation,
+          inChat,
+        }
+        result = await this.coreManager.streamMiniAppAgentAnswer(
+          surface.appId,
+          reqBody,
+          hasEventListener ? forwardEvent : undefined,
+          controller.signal,
+        )
+      }
+      return okResult(result)
+    } catch (error) {
+      return errResult(mapCoreErrorToBridgeCode(error, 'result_unknown'))
+    } finally {
+      surface.activeAgentRuns.delete(streamId)
+    }
+  }
+
+  private readonly onAgentCancel = (event: IpcMainEvent, payload: unknown): void => {
+    const surface = this.resolveTrustedMiniAppSender(event)
+    if (!surface || !isPlainObject(payload)) return
+
+    if (payload.cancelAll === true) {
+      this.cancelAllSurfaceAgentRuns(surface)
+      return
+    }
+    if (typeof payload.requestId === 'string' && payload.requestId.trim()) {
+      // Forward cancel to Core while keeping the SSE stream open so Core returns the
+      // authoritative outcome (`status: 'aborted'` or `cancelled`).
+      void this.coreManager
+        .cancelMiniAppAgent(surface.appId, {
+          requestId: payload.requestId,
+          generation: surface.coords.generation,
+        })
+        .catch(() => undefined)
+    }
+  }
+
   private readonly onAgentCall = async (
     event: IpcMainInvokeEvent,
     payload: unknown,
   ): Promise<MiniAppIpcResult<unknown>> => {
     const surface = this.resolveTrustedMiniAppSender(event)
-    if (!surface) return errResult('not_allowed')
+    if (!surface) return errResult('not_permitted')
     if (!isPlainObject(payload) || typeof payload.method !== 'string') {
       return errResult('invalid_request')
     }
-    if (!payload.method.startsWith('agent.')) {
-      return errResult('invalid_request')
-    }
+    const args = isPlainObject(payload.args) ? payload.args : {}
+    const generation = surface.coords.generation
+    const inChat = surface.inChat
+    const inChatQuery: '0' | '1' = inChat ? '1' : '0'
+
     try {
-      const result = await this.coreManager.callMiniAppBridge(surface.appId, {
-        method: payload.method as `agent.${string}`,
-        args: payload.args ?? {},
-      })
-      return okResult(result)
+      switch (payload.method) {
+        case 'agent.reply': {
+          const reqBody: MiniAppAgentReplyGatewayRequest = {
+            sessionId: typeof args.sessionId === 'string' ? args.sessionId : '',
+            requestId: typeof args.requestId === 'string' ? args.requestId : '',
+            decision: args.decision as 'allowOnce' | 'deny',
+            generation,
+          }
+          await this.coreManager.replyMiniAppAgent(surface.appId, reqBody)
+          return okResult(undefined)
+        }
+        case 'agent.open': {
+          const sessionId = typeof args.sessionId === 'string' ? args.sessionId : ''
+          await this.coreManager.openMiniAppAgentSession(surface.appId, {
+            sessionId,
+            generation,
+            inChat,
+          })
+          return okResult(undefined)
+        }
+        case 'agent.create': {
+          const reqBody: MiniAppAgentCreateGatewayRequest = {
+            ...(typeof args.agent === 'string' ? { agent: args.agent } : {}),
+            generation,
+            inChat,
+          }
+          const created = await this.coreManager.createMiniAppAgentSession(surface.appId, reqBody)
+          return okResult(created)
+        }
+        case 'agent.models': {
+          const models = await this.coreManager.getMiniAppAgentModels(surface.appId, {
+            generation,
+            inChat: inChatQuery,
+          })
+          return okResult(models)
+        }
+        case 'agent.agents': {
+          const agents = await this.coreManager.getMiniAppAgentAgents(surface.appId, {
+            generation,
+            inChat: inChatQuery,
+          })
+          return okResult(agents)
+        }
+        case 'agent.session': {
+          const sessionInfo = await this.coreManager.getMiniAppAgentSession(surface.appId, {
+            ...(typeof args.sessionId === 'string' ? { sessionId: args.sessionId } : {}),
+            generation,
+            inChat: inChatQuery,
+          })
+          return okResult(sessionInfo)
+        }
+        case 'agent.sessions': {
+          const sessions = await this.coreManager.getMiniAppAgentSessions(surface.appId, {
+            generation,
+            inChat: inChatQuery,
+          })
+          return okResult(sessions)
+        }
+        default:
+          return errResult('invalid_request')
+      }
     } catch (error) {
-      return errResult(mapCoreErrorToBridgeCode(error, 'not_permitted'))
+      return errResult(mapCoreErrorToBridgeCode(error, 'runtime_unavailable'))
     }
   }
 
@@ -1310,6 +1608,8 @@ export class MiniAppViewManager {
     ipcMain.handle(MINIAPP_IPC_CHANNELS.windowUpdate, this.onWindowUpdate)
     ipcMain.handle(MINIAPP_IPC_CHANNELS.windowFocus, this.onWindowFocus)
     ipcMain.handle(MINIAPP_IPC_CHANNELS.agentCall, this.onAgentCall)
+    ipcMain.handle(MINIAPP_IPC_CHANNELS.agentStreamStart, this.onAgentStreamStart)
+    ipcMain.on(MINIAPP_IPC_CHANNELS.agentCancel, this.onAgentCancel)
   }
 
   private unregisterIpcHandlers(): void {
@@ -1319,5 +1619,7 @@ export class MiniAppViewManager {
     ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.windowUpdate)
     ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.windowFocus)
     ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.agentCall)
+    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.agentStreamStart)
+    ipcMain.removeListener(MINIAPP_IPC_CHANNELS.agentCancel, this.onAgentCancel)
   }
 }

@@ -9,6 +9,22 @@ import type {
   CoreIpcDescriptor,
   CoreSnapshot,
   FolderGrantInput,
+  MiniAppAgentAgents,
+  MiniAppAgentAnswerGatewayRequest,
+  MiniAppAgentCancelGatewayRequest,
+  MiniAppAgentContextQuery,
+  MiniAppAgentCreateGatewayRequest,
+  MiniAppAgentCreateResult,
+  MiniAppAgentModels,
+  MiniAppAgentOpenGatewayRequest,
+  MiniAppAgentReplyGatewayRequest,
+  MiniAppAgentRunEvent,
+  MiniAppAgentRunGatewayRequest,
+  MiniAppAgentRunResult,
+  MiniAppAgentSessionInfo,
+  MiniAppAgentSessionQuery,
+  MiniAppAgentSessionsResult,
+  MiniAppAgentStreamFrame,
   MiniAppCall,
   MiniAppLaunchCoordinates,
   MiniAppOpenResponse,
@@ -669,6 +685,300 @@ export class CoreManager {
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/bridge`,
       call,
+    )
+  }
+
+  private buildAgentQueryString(query?: MiniAppAgentSessionQuery): string {
+    if (!query) return ''
+    const params = new URLSearchParams()
+    if (query.generation) params.set('generation', query.generation)
+    if (query.hostSessionId) params.set('hostSessionId', query.hostSessionId)
+    if (query.inChat !== undefined) params.set('inChat', query.inChat)
+    if (query.sessionId !== undefined) params.set('sessionId', query.sessionId)
+    const encoded = params.toString()
+    return encoded ? `?${encoded}` : ''
+  }
+
+  private async streamMiniAppAgentPost(
+    routePath: string,
+    body: unknown,
+    onEvent?: (event: MiniAppAgentRunEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<MiniAppAgentRunResult> {
+    if (signal?.aborted) {
+      throw new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
+    }
+    const descriptor = await this.ensureDescriptor()
+    const payload = JSON.stringify(body)
+
+    return new Promise<MiniAppAgentRunResult>((resolve, reject) => {
+      let settled = false
+      let terminalReceived = false
+      const finish = (error?: Error, result?: MiniAppAgentRunResult) => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
+        if (error) reject(error)
+        else resolve(result!)
+      }
+
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: descriptor.port,
+          path: routePath,
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${descriptor.ownerToken}`,
+            Accept: 'text/event-stream, application/json',
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(payload),
+            Host: `127.0.0.1:${descriptor.port}`,
+          },
+        },
+        (res) => {
+          const status = res.statusCode ?? 0
+          const contentType = String(res.headers['content-type'] ?? '').toLowerCase()
+
+          if (status < 200 || status >= 300 || !contentType.includes('text/event-stream')) {
+            const chunks: Buffer[] = []
+            res.on('data', (chunk: Buffer) => chunks.push(chunk))
+            res.on('end', () => {
+              const text = Buffer.concat(chunks).toString('utf8').trim()
+              if (status >= 200 && status < 300 && text) {
+                try {
+                  finish(undefined, JSON.parse(text) as MiniAppAgentRunResult)
+                  return
+                } catch {
+                  finish(new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'))
+                  return
+                }
+              }
+              let detail = text || res.statusMessage || `HTTP ${status}`
+              let errorCode: string | undefined
+              if (text) {
+                try {
+                  const parsed = JSON.parse(text) as {
+                    error?: string | { code?: string; message?: string }
+                    message?: string
+                  }
+                  if (typeof parsed.error === 'string' && parsed.error) {
+                    detail = parsed.error
+                  } else if (parsed.error && typeof parsed.error === 'object') {
+                    if (typeof parsed.error.code === 'string' && parsed.error.code) {
+                      errorCode = parsed.error.code
+                    }
+                    if (typeof parsed.error.message === 'string' && parsed.error.message) {
+                      detail = parsed.error.message
+                    }
+                  } else if (typeof parsed.message === 'string' && parsed.message) {
+                    detail = parsed.message
+                  }
+                } catch {
+                  // Keep plain text detail.
+                }
+              }
+              finish(new CoreHttpError(status, detail, errorCode))
+            })
+            res.on('error', (error) => finish(error))
+            return
+          }
+
+          let buffer = ''
+          let dataLines: string[] = []
+
+          const flushFrame = () => {
+            if (dataLines.length === 0) return
+            const rawData = dataLines.join('\n').trim()
+            dataLines = []
+            if (!rawData) return
+            let frame: MiniAppAgentStreamFrame
+            try {
+              frame = JSON.parse(rawData) as MiniAppAgentStreamFrame
+            } catch {
+              return
+            }
+            if (!frame || typeof frame !== 'object') return
+            if (frame.type === 'event') {
+              try {
+                onEvent?.(frame.event)
+              } catch {
+                // Isolate event callback errors.
+              }
+              return
+            }
+            if (frame.type === 'result') {
+              terminalReceived = true
+              finish(undefined, frame.result)
+              return
+            }
+            if (frame.type === 'error') {
+              terminalReceived = true
+              const pageCode = frame.error?.code || 'result_unknown'
+              const nodeCode = frame.error?.nodeCode
+              finish(new CoreHttpError(500, pageCode, nodeCode ?? pageCode))
+            }
+          }
+
+          res.setEncoding('utf8')
+          res.on('data', (chunk: string) => {
+            if (settled) return
+            buffer += chunk.replace(/\r\n/g, '\n')
+            let idx = buffer.indexOf('\n')
+            while (idx !== -1) {
+              const line = buffer.slice(0, idx)
+              buffer = buffer.slice(idx + 1)
+              if (line === '') {
+                flushFrame()
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart())
+              }
+              idx = buffer.indexOf('\n')
+            }
+          })
+
+          res.on('end', () => {
+            flushFrame()
+            if (!terminalReceived && !settled) {
+              finish(
+                signal?.aborted
+                  ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
+                  : new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'),
+              )
+            }
+          })
+          res.on('error', () => {
+            finish(
+              signal?.aborted
+                ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
+                : new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'),
+            )
+          })
+        },
+      )
+
+      const onAbort = () => {
+        try {
+          req.destroy()
+        } catch {
+          // Ignore destroy error.
+        }
+        finish(new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED'))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+
+      req.on('error', () => {
+        finish(
+          signal?.aborted
+            ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
+            : new CoreHttpError(503, 'runtime_unavailable', 'AGENT_UNAVAILABLE'),
+        )
+      })
+      req.write(payload)
+      req.end()
+    })
+  }
+
+  streamMiniAppAgentRun(
+    appId: string,
+    input: MiniAppAgentRunGatewayRequest,
+    onEvent?: (event: MiniAppAgentRunEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<MiniAppAgentRunResult> {
+    return this.streamMiniAppAgentPost(
+      `/v1/miniapps/${encodeURIComponent(appId)}/agent/run`,
+      input,
+      onEvent,
+      signal,
+    )
+  }
+
+  streamMiniAppAgentAnswer(
+    appId: string,
+    input: MiniAppAgentAnswerGatewayRequest,
+    onEvent?: (event: MiniAppAgentRunEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<MiniAppAgentRunResult> {
+    return this.streamMiniAppAgentPost(
+      `/v1/miniapps/${encodeURIComponent(appId)}/agent/answer`,
+      input,
+      onEvent,
+      signal,
+    )
+  }
+
+  replyMiniAppAgent(appId: string, input: MiniAppAgentReplyGatewayRequest): Promise<void> {
+    return this.request<void>(
+      'POST',
+      `/v1/miniapps/${encodeURIComponent(appId)}/agent/reply`,
+      input,
+    )
+  }
+
+  cancelMiniAppAgent(appId: string, input: MiniAppAgentCancelGatewayRequest): Promise<void> {
+    return this.request<void>(
+      'POST',
+      `/v1/miniapps/${encodeURIComponent(appId)}/agent/cancel`,
+      input,
+    )
+  }
+
+  openMiniAppAgentSession(appId: string, input: MiniAppAgentOpenGatewayRequest): Promise<void> {
+    return this.request<void>(
+      'POST',
+      `/v1/miniapps/${encodeURIComponent(appId)}/agent/open`,
+      input,
+    )
+  }
+
+  createMiniAppAgentSession(
+    appId: string,
+    input: MiniAppAgentCreateGatewayRequest,
+  ): Promise<MiniAppAgentCreateResult> {
+    return this.request<MiniAppAgentCreateResult>(
+      'POST',
+      `/v1/miniapps/${encodeURIComponent(appId)}/agent/create`,
+      input,
+    )
+  }
+
+  getMiniAppAgentModels(
+    appId: string,
+    query?: MiniAppAgentContextQuery,
+  ): Promise<MiniAppAgentModels> {
+    return this.request<MiniAppAgentModels>(
+      'GET',
+      `/v1/miniapps/${encodeURIComponent(appId)}/agent/models${this.buildAgentQueryString(query)}`,
+    )
+  }
+
+  getMiniAppAgentAgents(
+    appId: string,
+    query?: MiniAppAgentContextQuery,
+  ): Promise<MiniAppAgentAgents> {
+    return this.request<MiniAppAgentAgents>(
+      'GET',
+      `/v1/miniapps/${encodeURIComponent(appId)}/agent/agents${this.buildAgentQueryString(query)}`,
+    )
+  }
+
+  getMiniAppAgentSession(
+    appId: string,
+    query?: MiniAppAgentSessionQuery,
+  ): Promise<MiniAppAgentSessionInfo> {
+    return this.request<MiniAppAgentSessionInfo>(
+      'GET',
+      `/v1/miniapps/${encodeURIComponent(appId)}/agent/session${this.buildAgentQueryString(query)}`,
+    )
+  }
+
+  getMiniAppAgentSessions(
+    appId: string,
+    query?: MiniAppAgentContextQuery,
+  ): Promise<MiniAppAgentSessionsResult> {
+    return this.request<MiniAppAgentSessionsResult>(
+      'GET',
+      `/v1/miniapps/${encodeURIComponent(appId)}/agent/sessions${this.buildAgentQueryString(query)}`,
     )
   }
 

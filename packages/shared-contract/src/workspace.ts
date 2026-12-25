@@ -48,6 +48,8 @@ export interface DetailState extends ChatState {
   source: { kind: 'miniapp'; appId: string }
   sessionId: string
   plugins: readonly PluginSelection[]
+  /** Unsent composer draft persisted in Core so closing/reopening the Shell preserves it (H5). */
+  draft?: string
 }
 export interface BackgroundNotice {
   id: string
