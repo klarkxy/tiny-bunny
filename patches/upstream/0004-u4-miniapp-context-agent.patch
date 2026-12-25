@@ -1,0 +1,1574 @@
+diff --git a/packages/local-runtime-v2/src/index.ts b/packages/local-runtime-v2/src/index.ts
+index 5786df7..9aa5503 100644
+--- a/packages/local-runtime-v2/src/index.ts
++++ b/packages/local-runtime-v2/src/index.ts
+@@ -32,6 +32,48 @@ export type {
+ export { createLocalRuntimeHost, createLocalRuntimeHostV2 } from './runtime.js';
+ export { switchRootlessV2Generation } from './infra/runtime-owner/rootless-v2-generation.js';
+ 
++export {
++  MINIAPP_AGENT_MAX_ORDINARY_PENDING,
++  MINIAPP_AGENT_MAX_REPLY_PENDING,
++  MINIAPP_AGENT_MAX_TEXT_LENGTH,
++  MiniAppAgentError,
++  createMiniAppAgentHostSession,
++  createMiniAppAgentRuntimeClient,
++  createMiniAppOrdinaryRequestBudget,
++  deserializeMiniAppAgentError,
++  getMiniAppAgentHostBridge,
++  isMiniAppAgentChildMessage,
++  isMiniAppAgentHostMessage,
++  serializeMiniAppAgentError,
++  setMiniAppAgentHostBridge,
++  type MiniAppAgentAgentOption,
++  type MiniAppAgentAgents,
++  type MiniAppAgentBusyReason,
++  type MiniAppAgentCallerContext,
++  type MiniAppAgentChildMessage,
++  type MiniAppAgentClient,
++  type MiniAppAgentErrorCode,
++  type MiniAppAgentHostBridge,
++  type MiniAppAgentHostMessage,
++  type MiniAppAgentHostSession,
++  type MiniAppAgentMethod,
++  type MiniAppAgentModelOption,
++  type MiniAppAgentModelSelection,
++  type MiniAppAgentModels,
++  type MiniAppAgentQuestionAnswer,
++  type MiniAppAgentQuestionMode,
++  type MiniAppAgentQuestionOption,
++  type MiniAppAgentQuestionStep,
++  type MiniAppAgentQuestionnaire,
++  type MiniAppAgentRunEvent,
++  type MiniAppAgentRunOptions,
++  type MiniAppAgentRunResult,
++  type MiniAppAgentRunStatus,
++  type MiniAppAgentRuntimeClient,
++  type MiniAppAgentWireError,
++  type MiniAppOrdinaryRequestBudget,
++} from './service/miniapp/agent-ipc.js';
++
+ export {
+   collectEvalMetaInfo,
+   createRuntimeTransportHost,
+diff --git a/packages/local-runtime-v2/src/service/miniapp/agent-ipc.ts b/packages/local-runtime-v2/src/service/miniapp/agent-ipc.ts
+new file mode 100644
+index 0000000..734380d
+--- /dev/null
++++ b/packages/local-runtime-v2/src/service/miniapp/agent-ipc.ts
+@@ -0,0 +1,1026 @@
++import type { MiniAppAgentAccessScope } from './contracts.js';
++
++export const MINIAPP_AGENT_MAX_ORDINARY_PENDING = 16;
++export const MINIAPP_AGENT_MAX_REPLY_PENDING = 16;
++export const MINIAPP_AGENT_MAX_TEXT_LENGTH = 100_000;
++
++export type MiniAppAgentRunStatus = 'finished' | 'error' | 'aborted';
++
++export type MiniAppAgentQuestionMode = 'questionnaire' | 'feature-enable' | 'plan';
++
++export interface MiniAppAgentQuestionOption {
++  readonly id: string;
++  readonly label: string;
++  readonly description?: string;
++}
++
++export interface MiniAppAgentQuestionStep {
++  readonly id: string;
++  readonly header?: string;
++  readonly question: string;
++  readonly description?: string;
++  readonly selectionMode: 'single' | 'multiple';
++  readonly options: readonly MiniAppAgentQuestionOption[];
++  readonly allowOther: true;
++}
++
++export interface MiniAppAgentQuestionnaire {
++  readonly schemaVersion: 2;
++  readonly id: string;
++  readonly title?: string;
++  readonly steps: readonly MiniAppAgentQuestionStep[];
++  readonly mode?: MiniAppAgentQuestionMode;
++  readonly modePayload?: Readonly<Record<string, unknown>>;
++  readonly expiresAt?: number;
++}
++
++export interface MiniAppAgentQuestionAnswer {
++  readonly stepId: string;
++  readonly selectedOptionIds: readonly string[];
++  readonly selectedOther: boolean;
++  readonly otherText?: string;
++  readonly skipped?: boolean;
++}
++
++export interface MiniAppAgentModelSelection {
++  readonly providerId: string;
++  readonly modelId: string;
++  readonly variant?: string;
++  readonly thinking?: { readonly effort: string };
++}
++
++export interface MiniAppAgentModelOption {
++  readonly providerId: string;
++  readonly modelId: string;
++  readonly displayName: string;
++  readonly variants?: readonly string[];
++  readonly thinking?: { readonly efforts: readonly string[]; readonly default?: string };
++}
++
++export interface MiniAppAgentModels {
++  readonly models: readonly MiniAppAgentModelOption[];
++  readonly default: MiniAppAgentModelSelection;
++}
++
++export interface MiniAppAgentAgentOption {
++  readonly name: string;
++  readonly displayName: string;
++  readonly primary: boolean;
++}
++
++export interface MiniAppAgentAgents {
++  readonly agents: readonly MiniAppAgentAgentOption[];
++}
++
++export interface MiniAppAgentRunResult {
++  readonly sessionId: string;
++  readonly turnId?: string;
++  readonly model?: MiniAppAgentModelSelection;
++  readonly status: MiniAppAgentRunStatus;
++  readonly text?: string;
++  readonly error?: { readonly code: string; readonly message: string };
++  readonly pendingQuestion?: {
++    readonly requestId: string;
++    readonly mode: MiniAppAgentQuestionMode;
++    readonly request: MiniAppAgentQuestionnaire;
++  };
++}
++
++export type MiniAppAgentRunEvent =
++  | { readonly type: 'run.queued'; readonly sessionId?: string; readonly position: number }
++  | {
++      readonly type: 'turn.started';
++      readonly sessionId: string;
++      readonly turnId: string;
++      readonly model: MiniAppAgentModelSelection;
++    }
++  | {
++      readonly type: 'text.delta';
++      readonly sessionId: string;
++      readonly turnId: string;
++      readonly text: string;
++    }
++  | {
++      readonly type: 'message.committed';
++      readonly sessionId: string;
++      readonly turnId: string;
++      readonly text: string;
++    }
++  | {
++      readonly type: 'tool.started';
++      readonly sessionId: string;
++      readonly turnId: string;
++      readonly name: string;
++    }
++  | {
++      readonly type: 'tool.finished';
++      readonly sessionId: string;
++      readonly turnId: string;
++      readonly name: string;
++      readonly ok: boolean;
++    }
++  | {
++      readonly type: 'permission.requested';
++      readonly sessionId: string;
++      readonly turnId?: string;
++      readonly requestId: string;
++      readonly toolName: string;
++      readonly toolInput?: string;
++      readonly reason: string;
++    }
++  | {
++      readonly type: 'question.requested';
++      readonly sessionId: string;
++      readonly turnId?: string;
++      readonly requestId: string;
++      readonly mode: MiniAppAgentQuestionMode;
++      readonly request: MiniAppAgentQuestionnaire;
++    }
++  | {
++      readonly type: 'turn.finished';
++      readonly sessionId: string;
++      readonly turnId: string;
++      readonly status: MiniAppAgentRunStatus;
++      readonly text?: string;
++      readonly error?: { readonly code: string; readonly message: string };
++    };
++
++export interface MiniAppAgentRunOptions {
++  readonly signal?: AbortSignal;
++  readonly onEvent?: (event: MiniAppAgentRunEvent) => void;
++}
++
++export type MiniAppAgentErrorCode =
++  | 'NOT_PERMITTED'
++  | 'BUSY'
++  | 'SESSION_NOT_FOUND'
++  | 'INVALID_ARGUMENTS'
++  | 'AGENT_UNAVAILABLE'
++  | 'REQUEST_CANCELLED'
++  | 'AGENT_OUTCOME_UNKNOWN'
++  | 'REQUEST_NOT_FOUND';
++
++export type MiniAppAgentBusyReason = 'session_busy' | 'queue_full';
++
++export interface MiniAppAgentWireError {
++  readonly code: MiniAppAgentErrorCode;
++  readonly message: string;
++  readonly retryable: boolean;
++  readonly reason?: MiniAppAgentBusyReason;
++}
++
++const KNOWN_AGENT_ERROR_CODES: ReadonlySet<string> = new Set<MiniAppAgentErrorCode>([
++  'NOT_PERMITTED',
++  'BUSY',
++  'SESSION_NOT_FOUND',
++  'INVALID_ARGUMENTS',
++  'AGENT_UNAVAILABLE',
++  'REQUEST_CANCELLED',
++  'AGENT_OUTCOME_UNKNOWN',
++  'REQUEST_NOT_FOUND',
++]);
++
++export class MiniAppAgentError extends Error {
++  override readonly name = 'MiniAppAgentError';
++  readonly code: MiniAppAgentErrorCode;
++  readonly retryable: boolean;
++  readonly reason?: MiniAppAgentBusyReason;
++
++  constructor(
++    code: MiniAppAgentErrorCode,
++    message: string,
++    options?: {
++      readonly retryable?: boolean;
++      readonly reason?: MiniAppAgentBusyReason;
++      readonly cause?: unknown;
++    },
++  ) {
++    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
++    this.code = code;
++    this.retryable =
++      code === 'AGENT_OUTCOME_UNKNOWN'
++        ? false
++        : (options?.retryable ?? defaultRetryableForCode(code));
++    if (options?.reason === 'session_busy' || options?.reason === 'queue_full') {
++      this.reason = options.reason;
++    }
++  }
++}
++
++export interface MiniAppAgentClient {
++  run(
++    input: {
++      readonly text: string;
++      readonly sessionId?: string;
++      readonly model?: MiniAppAgentModelSelection;
++      readonly agent?: string;
++    },
++    options?: MiniAppAgentRunOptions,
++  ): Promise<MiniAppAgentRunResult>;
++  reply(input: {
++    readonly sessionId: string;
++    readonly requestId: string;
++    readonly decision: 'allowOnce' | 'deny';
++  }): Promise<void>;
++  answer(
++    input: {
++      readonly sessionId: string;
++      readonly requestId: string;
++      readonly answers: readonly MiniAppAgentQuestionAnswer[];
++      readonly model?: MiniAppAgentModelSelection;
++    },
++    options?: MiniAppAgentRunOptions,
++  ): Promise<MiniAppAgentRunResult>;
++  models(): Promise<MiniAppAgentModels>;
++  agents(): Promise<MiniAppAgentAgents>;
++  create(input?: { readonly agent?: string }): Promise<{ readonly sessionId: string }>;
++}
++
++export interface MiniAppAgentCallerContext {
++  readonly pluginId: string;
++  readonly processGeneration: string;
++  readonly agentAccess: readonly MiniAppAgentAccessScope[];
++  readonly agentConcurrency?: number;
++}
++
++export interface MiniAppAgentHostBridge {
++  run(
++    caller: MiniAppAgentCallerContext,
++    input: {
++      readonly text: string;
++      readonly sessionId?: string;
++      readonly model?: MiniAppAgentModelSelection;
++      readonly agent?: string;
++    },
++    options: {
++      readonly signal: AbortSignal;
++      readonly hasEventListener: boolean;
++      readonly onEvent: (event: MiniAppAgentRunEvent) => void;
++    },
++  ): Promise<MiniAppAgentRunResult>;
++  answer(
++    caller: MiniAppAgentCallerContext,
++    input: {
++      readonly sessionId: string;
++      readonly requestId: string;
++      readonly answers: readonly MiniAppAgentQuestionAnswer[];
++      readonly model?: MiniAppAgentModelSelection;
++    },
++    options: {
++      readonly signal: AbortSignal;
++      readonly hasEventListener: boolean;
++      readonly onEvent: (event: MiniAppAgentRunEvent) => void;
++    },
++  ): Promise<MiniAppAgentRunResult>;
++  reply(
++    caller: MiniAppAgentCallerContext,
++    input: {
++      readonly sessionId: string;
++      readonly requestId: string;
++      readonly decision: 'allowOnce' | 'deny';
++    },
++  ): Promise<void>;
++  models(caller: MiniAppAgentCallerContext): Promise<MiniAppAgentModels>;
++  agents(caller: MiniAppAgentCallerContext): Promise<MiniAppAgentAgents>;
++  create(
++    caller: MiniAppAgentCallerContext,
++    input?: { readonly agent?: string },
++  ): Promise<{ readonly sessionId: string }>;
++  onProcessClosed?(input: {
++    readonly pluginId: string;
++    readonly processGeneration: string;
++  }): void;
++}
++
++export type MiniAppAgentMethod = 'run' | 'answer' | 'reply' | 'models' | 'agents' | 'create';
++
++export type MiniAppAgentChildMessage =
++  | {
++      readonly type: 'miniapp:agent:request';
++      readonly requestId: string;
++      readonly method: MiniAppAgentMethod;
++      readonly params: unknown;
++      readonly hasEventListener?: boolean;
++    }
++  | {
++      readonly type: 'miniapp:agent:cancel';
++      readonly requestId: string;
++    };
++
++export type MiniAppAgentHostMessage =
++  | {
++      readonly type: 'miniapp:agent:event';
++      readonly requestId: string;
++      readonly event: MiniAppAgentRunEvent;
++    }
++  | {
++      readonly type: 'miniapp:agent:response';
++      readonly requestId: string;
++      readonly ok: true;
++      readonly result: unknown;
++    }
++  | {
++      readonly type: 'miniapp:agent:response';
++      readonly requestId: string;
++      readonly ok: false;
++      readonly error: MiniAppAgentWireError;
++    };
++
++export interface MiniAppOrdinaryRequestBudget {
++  readonly limit: number;
++  readonly inFlight: number;
++  tryAcquire(): boolean;
++  release(): void;
++}
++
++let defaultAgentHostBridge: MiniAppAgentHostBridge | undefined;
++
++export function setMiniAppAgentHostBridge(bridge: MiniAppAgentHostBridge | undefined): void {
++  defaultAgentHostBridge = bridge;
++}
++
++export function getMiniAppAgentHostBridge(): MiniAppAgentHostBridge | undefined {
++  return defaultAgentHostBridge;
++}
++
++export function createMiniAppOrdinaryRequestBudget(
++  limit = MINIAPP_AGENT_MAX_ORDINARY_PENDING,
++): MiniAppOrdinaryRequestBudget {
++  let count = 0;
++  return {
++    get limit() {
++      return limit;
++    },
++    get inFlight() {
++      return count;
++    },
++    tryAcquire() {
++      if (count >= limit) return false;
++      count += 1;
++      return true;
++    },
++    release() {
++      if (count > 0) count -= 1;
++    },
++  };
++}
++
++function defaultRetryableForCode(code: MiniAppAgentErrorCode): boolean {
++  switch (code) {
++    case 'BUSY':
++    case 'AGENT_UNAVAILABLE':
++    case 'REQUEST_CANCELLED':
++      return true;
++    case 'AGENT_OUTCOME_UNKNOWN':
++    case 'NOT_PERMITTED':
++    case 'SESSION_NOT_FOUND':
++    case 'INVALID_ARGUMENTS':
++    case 'REQUEST_NOT_FOUND':
++      return false;
++  }
++}
++
++export function serializeMiniAppAgentError(error: unknown): MiniAppAgentWireError {
++  if (error instanceof MiniAppAgentError) {
++    return {
++      code: error.code,
++      message: error.message || error.code,
++      retryable: error.code === 'AGENT_OUTCOME_UNKNOWN' ? false : error.retryable,
++      ...(error.reason ? { reason: error.reason } : {}),
++    };
++  }
++  if (isRecord(error) && typeof error.code === 'string' && KNOWN_AGENT_ERROR_CODES.has(error.code)) {
++    const code = error.code as MiniAppAgentErrorCode;
++    const message = typeof error.message === 'string' && error.message ? error.message : code;
++    const retryable =
++      code === 'AGENT_OUTCOME_UNKNOWN'
++        ? false
++        : typeof error.retryable === 'boolean'
++          ? error.retryable
++          : defaultRetryableForCode(code);
++    const reason =
++      error.reason === 'session_busy' || error.reason === 'queue_full' ? error.reason : undefined;
++    return {
++      code,
++      message,
++      retryable,
++      ...(reason ? { reason } : {}),
++    };
++  }
++  const message = error instanceof Error ? error.message : String(error ?? 'Agent unavailable');
++  return {
++    code: 'AGENT_UNAVAILABLE',
++    message: message || 'Agent unavailable',
++    retryable: true,
++  };
++}
++
++export function deserializeMiniAppAgentError(wire: unknown): MiniAppAgentError {
++  if (!isRecord(wire) || typeof wire.code !== 'string' || !KNOWN_AGENT_ERROR_CODES.has(wire.code)) {
++    return new MiniAppAgentError('AGENT_UNAVAILABLE', 'Malformed agent error response', {
++      retryable: true,
++    });
++  }
++  const code = wire.code as MiniAppAgentErrorCode;
++  const message = typeof wire.message === 'string' && wire.message ? wire.message : code;
++  const retryable =
++    code === 'AGENT_OUTCOME_UNKNOWN'
++      ? false
++      : typeof wire.retryable === 'boolean'
++        ? wire.retryable
++        : defaultRetryableForCode(code);
++  const reason =
++    wire.reason === 'session_busy' || wire.reason === 'queue_full' ? wire.reason : undefined;
++  return new MiniAppAgentError(code, message, { retryable, reason });
++}
++
++const VALID_METHODS = new Set<MiniAppAgentMethod>([
++  'run',
++  'answer',
++  'reply',
++  'models',
++  'agents',
++  'create',
++]);
++
++export function isMiniAppAgentChildMessage(value: unknown): value is MiniAppAgentChildMessage {
++  if (!isRecord(value) || typeof value.type !== 'string' || typeof value.requestId !== 'string') {
++    return false;
++  }
++  if (!value.requestId || value.requestId.length > 128) return false;
++  if (value.type === 'miniapp:agent:cancel') {
++    return true;
++  }
++  if (value.type === 'miniapp:agent:request') {
++    return (
++      typeof value.method === 'string' &&
++      VALID_METHODS.has(value.method as MiniAppAgentMethod) &&
++      (value.hasEventListener === undefined || typeof value.hasEventListener === 'boolean')
++    );
++  }
++  return false;
++}
++
++export function isMiniAppAgentHostMessage(value: unknown): value is MiniAppAgentHostMessage {
++  if (!isRecord(value) || typeof value.type !== 'string' || typeof value.requestId !== 'string') {
++    return false;
++  }
++  if (value.type === 'miniapp:agent:event') {
++    return isRecord(value.event) && typeof value.event.type === 'string';
++  }
++  if (value.type === 'miniapp:agent:response') {
++    if (value.ok === true) return true;
++    if (value.ok === false) return isRecord(value.error);
++  }
++  return false;
++}
++
++interface PendingClientEntry {
++  readonly method: MiniAppAgentMethod;
++  readonly isReply: boolean;
++  readonly resolve: (value: unknown) => void;
++  readonly reject: (error: Error) => void;
++  readonly onEvent?: (event: MiniAppAgentRunEvent) => void;
++  abortCleanup?: () => void;
++}
++
++export interface MiniAppAgentRuntimeClient {
++  readonly client: MiniAppAgentClient;
++  handleMessage(message: MiniAppAgentHostMessage): void;
++  close(): void;
++}
++
++/** Child-process implementation of `context.agent` communicating over Node IPC. */
++export function createMiniAppAgentRuntimeClient(options: {
++  readonly send: (message: MiniAppAgentChildMessage) => boolean;
++  readonly isActivated: () => boolean;
++  readonly ordinaryBudget: MiniAppOrdinaryRequestBudget;
++  readonly replyLimit?: number;
++}): MiniAppAgentRuntimeClient {
++  const replyLimit = options.replyLimit ?? MINIAPP_AGENT_MAX_REPLY_PENDING;
++  const pending = new Map<string, PendingClientEntry>();
++  let replyInFlight = 0;
++  let nextId = 1n;
++  let closed = false;
++
++  const releaseSlot = (entry: PendingClientEntry) => {
++    if (entry.isReply) {
++      if (replyInFlight > 0) replyInFlight -= 1;
++    } else {
++      options.ordinaryBudget.release();
++    }
++  };
++
++  const settle = (
++    requestId: string,
++    entry: PendingClientEntry,
++    error?: Error,
++    result?: unknown,
++  ) => {
++    if (!pending.delete(requestId)) return;
++    entry.abortCleanup?.();
++    releaseSlot(entry);
++    if (error) entry.reject(error);
++    else entry.resolve(result);
++  };
++
++  const dispatch = (
++    method: MiniAppAgentMethod,
++    params: unknown,
++    callOptions?: MiniAppAgentRunOptions,
++  ): Promise<unknown> => {
++    if (!options.isActivated()) {
++      return Promise.reject(
++        new MiniAppAgentError(
++          'AGENT_UNAVAILABLE',
++          'context.agent cannot be called during start(context); call it from request handlers',
++          { retryable: true },
++        ),
++      );
++    }
++    if (closed) {
++      return Promise.reject(
++        new MiniAppAgentError('AGENT_UNAVAILABLE', 'Mini App agent IPC channel is closed', {
++          retryable: true,
++        }),
++      );
++    }
++    if (callOptions !== undefined && !isRecord(callOptions)) {
++      return Promise.reject(
++        new MiniAppAgentError('INVALID_ARGUMENTS', 'Agent call options must be an object', {
++          retryable: false,
++        }),
++      );
++    }
++    const rawSignal: unknown = callOptions?.signal;
++    if (rawSignal !== undefined && !isAbortSignal(rawSignal)) {
++      return Promise.reject(
++        new MiniAppAgentError('INVALID_ARGUMENTS', 'signal must be an AbortSignal', {
++          retryable: false,
++        }),
++      );
++    }
++    const signal: AbortSignal | undefined = rawSignal;
++    if (signal?.aborted) {
++      return Promise.reject(
++        new MiniAppAgentError('REQUEST_CANCELLED', 'Agent request was aborted before dispatch', {
++          retryable: true,
++        }),
++      );
++    }
++    const rawOnEvent: unknown = callOptions?.onEvent;
++    if (rawOnEvent !== undefined && typeof rawOnEvent !== 'function') {
++      return Promise.reject(
++        new MiniAppAgentError('INVALID_ARGUMENTS', 'onEvent must be a function', {
++          retryable: false,
++        }),
++      );
++    }
++    const onEvent: ((event: MiniAppAgentRunEvent) => void) | undefined =
++      typeof rawOnEvent === 'function'
++        ? (rawOnEvent as (event: MiniAppAgentRunEvent) => void)
++        : undefined;
++
++    const isReply = method === 'reply';
++    if (isReply) {
++      if (replyInFlight >= replyLimit) {
++        return Promise.reject(
++          new MiniAppAgentError(
++            'AGENT_UNAVAILABLE',
++            `Reply concurrency budget (${replyLimit}) exhausted`,
++            { retryable: true },
++          ),
++        );
++      }
++      replyInFlight += 1;
++    } else if (!options.ordinaryBudget.tryAcquire()) {
++      return Promise.reject(
++        new MiniAppAgentError(
++          'AGENT_UNAVAILABLE',
++          `Ordinary concurrency budget (${options.ordinaryBudget.limit}) exhausted`,
++          { retryable: true },
++        ),
++      );
++    }
++
++    const requestId = `ma-${nextId.toString()}`;
++    nextId += 1n;
++
++    return new Promise<unknown>((resolve, reject) => {
++      const entry: PendingClientEntry = {
++        method,
++        isReply,
++        resolve,
++        reject,
++        ...(onEvent ? { onEvent } : {}),
++      };
++      pending.set(requestId, entry);
++
++      const sent = options.send({
++        type: 'miniapp:agent:request',
++        requestId,
++        method,
++        params,
++        ...(method === 'run' || method === 'answer'
++          ? { hasEventListener: typeof onEvent === 'function' }
++          : {}),
++      });
++      if (!sent) {
++        settle(
++          requestId,
++          entry,
++          new MiniAppAgentError('AGENT_UNAVAILABLE', 'Failed to send agent request to Host', {
++            retryable: true,
++          }),
++        );
++        return;
++      }
++
++      if (signal) {
++        const onAbort = () => {
++          if (!pending.has(requestId)) return;
++          options.send({ type: 'miniapp:agent:cancel', requestId });
++        };
++        signal.addEventListener('abort', onAbort, { once: true });
++        entry.abortCleanup = () => signal.removeEventListener('abort', onAbort);
++        if (signal.aborted) {
++          onAbort();
++        }
++      }
++    });
++  };
++
++  const clientImpl: MiniAppAgentClient = {
++    async run(input, callOptions) {
++      if (!isRecord(input) || typeof input.text !== 'string') {
++        throw new MiniAppAgentError('INVALID_ARGUMENTS', 'run requires an input object with text', {
++          retryable: false,
++        });
++      }
++      if (input.text.length > MINIAPP_AGENT_MAX_TEXT_LENGTH) {
++        throw new MiniAppAgentError(
++          'INVALID_ARGUMENTS',
++          `run text exceeds ${MINIAPP_AGENT_MAX_TEXT_LENGTH} UTF-16 code units`,
++          { retryable: false },
++        );
++      }
++      return (await dispatch('run', input, callOptions)) as MiniAppAgentRunResult;
++    },
++    async reply(input) {
++      if (
++        !isRecord(input) ||
++        typeof input.sessionId !== 'string' ||
++        !input.sessionId.trim() ||
++        typeof input.requestId !== 'string' ||
++        !input.requestId.trim() ||
++        (input.decision !== 'allowOnce' && input.decision !== 'deny')
++      ) {
++        throw new MiniAppAgentError(
++          'INVALID_ARGUMENTS',
++          'reply requires sessionId, requestId, and decision ("allowOnce" | "deny")',
++          { retryable: false },
++        );
++      }
++      await dispatch('reply', input);
++    },
++    async answer(input, callOptions) {
++      if (
++        !isRecord(input) ||
++        typeof input.sessionId !== 'string' ||
++        !input.sessionId.trim() ||
++        typeof input.requestId !== 'string' ||
++        !input.requestId.trim() ||
++        !Array.isArray(input.answers)
++      ) {
++        throw new MiniAppAgentError(
++          'INVALID_ARGUMENTS',
++          'answer requires sessionId, requestId, and answers array',
++          { retryable: false },
++        );
++      }
++      return (await dispatch('answer', input, callOptions)) as MiniAppAgentRunResult;
++    },
++    async models() {
++      return (await dispatch('models', {})) as MiniAppAgentModels;
++    },
++    async agents() {
++      return (await dispatch('agents', {})) as MiniAppAgentAgents;
++    },
++    async create(input) {
++      if (input !== undefined && !isRecord(input)) {
++        throw new MiniAppAgentError('INVALID_ARGUMENTS', 'create input must be an object', {
++          retryable: false,
++        });
++      }
++      return (await dispatch('create', input ?? {})) as { readonly sessionId: string };
++    },
++  };
++  const client: MiniAppAgentClient = Object.freeze(clientImpl);
++
++  return {
++    client,
++    handleMessage(message) {
++      const entry = pending.get(message.requestId);
++      if (!entry) return;
++      if (message.type === 'miniapp:agent:event') {
++        try {
++          entry.onEvent?.(message.event);
++        } catch {
++          // Isolate plugin listener exceptions so IPC stays healthy.
++        }
++        return;
++      }
++      if (message.ok) {
++        settle(message.requestId, entry, undefined, message.result);
++      } else {
++        settle(message.requestId, entry, deserializeMiniAppAgentError(message.error));
++      }
++    },
++    close() {
++      if (closed) return;
++      closed = true;
++      for (const [requestId, entry] of [...pending.entries()]) {
++        const err =
++          entry.method === 'run' || entry.method === 'answer'
++            ? new MiniAppAgentError(
++                'AGENT_OUTCOME_UNKNOWN',
++                'Mini App process closed while agent turn was in flight',
++                { retryable: false },
++              )
++            : new MiniAppAgentError('AGENT_UNAVAILABLE', 'Mini App process closed', {
++                retryable: true,
++              });
++        settle(requestId, entry, err);
++      }
++    },
++  };
++}
++
++export interface MiniAppAgentHostSession {
++  activate(): void;
++  handleMessage(message: MiniAppAgentChildMessage): void;
++  close(): void;
++}
++
++/** Host-process session serving `miniapp:agent:*` IPC calls for a single MiniApp child process. */
++export function createMiniAppAgentHostSession(options: {
++  readonly caller: MiniAppAgentCallerContext;
++  readonly send: (message: MiniAppAgentHostMessage) => void;
++  readonly resolveBridge: () => MiniAppAgentHostBridge | undefined;
++  readonly ordinaryLimit?: number;
++  readonly replyLimit?: number;
++}): MiniAppAgentHostSession {
++  const ordinaryLimit = options.ordinaryLimit ?? MINIAPP_AGENT_MAX_ORDINARY_PENDING;
++  const replyLimit = options.replyLimit ?? MINIAPP_AGENT_MAX_REPLY_PENDING;
++  const controllers = new Map<string, AbortController>();
++  let ordinaryInFlight = 0;
++  let replyInFlight = 0;
++  let activated = false;
++  let closed = false;
++  let notifiedClose = false;
++
++  const safeSend = (message: MiniAppAgentHostMessage) => {
++    if (closed) return;
++    try {
++      options.send(message);
++    } catch {
++      // Child process may have already disconnected.
++    }
++  };
++
++  const respondError = (requestId: string, error: unknown) => {
++    safeSend({
++      type: 'miniapp:agent:response',
++      requestId,
++      ok: false,
++      error: serializeMiniAppAgentError(error),
++    });
++  };
++
++  const execute = async (
++    requestId: string,
++    method: MiniAppAgentMethod,
++    params: unknown,
++    hasEventListener: boolean,
++  ): Promise<void> => {
++    if (!activated) {
++      respondError(
++        requestId,
++        new MiniAppAgentError(
++          'AGENT_UNAVAILABLE',
++          'context.agent cannot be called during start(context); call it from request handlers',
++          { retryable: true },
++        ),
++      );
++      return;
++    }
++    if (!options.caller.agentAccess.includes('session.run')) {
++      respondError(
++        requestId,
++        new MiniAppAgentError(
++          'NOT_PERMITTED',
++          'Mini App manifest does not declare agentAccess "session.run"',
++          { retryable: false },
++        ),
++      );
++      return;
++    }
++    const bridge = options.resolveBridge();
++    if (!bridge) {
++      respondError(
++        requestId,
++        new MiniAppAgentError('AGENT_UNAVAILABLE', 'Host MiniApp agent bridge is unavailable', {
++          retryable: true,
++        }),
++      );
++      return;
++    }
++
++    const isReply = method === 'reply';
++    if (isReply) {
++      if (replyInFlight >= replyLimit) {
++        respondError(
++          requestId,
++          new MiniAppAgentError(
++            'AGENT_UNAVAILABLE',
++            `Reply concurrency budget (${replyLimit}) exhausted`,
++            { retryable: true },
++          ),
++        );
++        return;
++      }
++      replyInFlight += 1;
++    } else {
++      if (ordinaryInFlight >= ordinaryLimit) {
++        respondError(
++          requestId,
++          new MiniAppAgentError(
++            'AGENT_UNAVAILABLE',
++            `Ordinary concurrency budget (${ordinaryLimit}) exhausted`,
++            { retryable: true },
++          ),
++        );
++        return;
++      }
++      ordinaryInFlight += 1;
++    }
++
++    const controller = new AbortController();
++    controllers.set(requestId, controller);
++    try {
++      let result: unknown;
++      switch (method) {
++        case 'run': {
++          if (!isRecord(params) || typeof params.text !== 'string') {
++            throw new MiniAppAgentError('INVALID_ARGUMENTS', 'Invalid run input', {
++              retryable: false,
++            });
++          }
++          result = await bridge.run(
++            options.caller,
++            params as Parameters<MiniAppAgentHostBridge['run']>[1],
++            {
++              signal: controller.signal,
++              hasEventListener,
++              onEvent: (event) => {
++                safeSend({ type: 'miniapp:agent:event', requestId, event });
++              },
++            },
++          );
++          break;
++        }
++        case 'answer': {
++          if (!isRecord(params)) {
++            throw new MiniAppAgentError('INVALID_ARGUMENTS', 'Invalid answer input', {
++              retryable: false,
++            });
++          }
++          result = await bridge.answer(
++            options.caller,
++            params as Parameters<MiniAppAgentHostBridge['answer']>[1],
++            {
++              signal: controller.signal,
++              hasEventListener,
++              onEvent: (event) => {
++                safeSend({ type: 'miniapp:agent:event', requestId, event });
++              },
++            },
++          );
++          break;
++        }
++        case 'reply': {
++          if (!isRecord(params)) {
++            throw new MiniAppAgentError('INVALID_ARGUMENTS', 'Invalid reply input', {
++              retryable: false,
++            });
++          }
++          await bridge.reply(
++            options.caller,
++            params as Parameters<MiniAppAgentHostBridge['reply']>[1],
++          );
++          result = null;
++          break;
++        }
++        case 'models':
++          result = await bridge.models(options.caller);
++          break;
++        case 'agents':
++          result = await bridge.agents(options.caller);
++          break;
++        case 'create':
++          result = await bridge.create(
++            options.caller,
++            isRecord(params) ? (params as { readonly agent?: string }) : undefined,
++          );
++          break;
++      }
++      safeSend({ type: 'miniapp:agent:response', requestId, ok: true, result });
++    } catch (error) {
++      respondError(requestId, error);
++    } finally {
++      controllers.delete(requestId);
++      if (isReply) {
++        if (replyInFlight > 0) replyInFlight -= 1;
++      } else if (ordinaryInFlight > 0) {
++        ordinaryInFlight -= 1;
++      }
++    }
++  };
++
++  return {
++    activate() {
++      if (!closed) activated = true;
++    },
++    handleMessage(message) {
++      if (closed) return;
++      if (message.type === 'miniapp:agent:cancel') {
++        const controller = controllers.get(message.requestId);
++        if (controller && !controller.signal.aborted) {
++          controller.abort(
++            new MiniAppAgentError('REQUEST_CANCELLED', 'Agent request cancelled by Mini App', {
++              retryable: true,
++            }),
++          );
++        }
++        return;
++      }
++      if (controllers.has(message.requestId)) {
++        respondError(
++          message.requestId,
++          new MiniAppAgentError('INVALID_ARGUMENTS', 'Duplicate agent requestId', {
++            retryable: false,
++          }),
++        );
++        return;
++      }
++      void execute(
++        message.requestId,
++        message.method,
++        message.params,
++        message.hasEventListener === true,
++      );
++    },
++    close() {
++      if (closed) return;
++      closed = true;
++      activated = false;
++      for (const controller of controllers.values()) {
++        if (!controller.signal.aborted) {
++          controller.abort(
++            new MiniAppAgentError(
++              'REQUEST_CANCELLED',
++              'Mini App process closed or restarted',
++              { retryable: true },
++            ),
++          );
++        }
++      }
++      controllers.clear();
++      if (!notifiedClose) {
++        notifiedClose = true;
++        try {
++          options.resolveBridge()?.onProcessClosed?.({
++            pluginId: options.caller.pluginId,
++            processGeneration: options.caller.processGeneration,
++          });
++        } catch {
++          // Ignore cleanup errors during process teardown.
++        }
++      }
++    },
++  };
++}
++
++function isAbortSignal(value: unknown): value is AbortSignal {
++  return (
++    typeof value === 'object' &&
++    value !== null &&
++    typeof (value as { aborted?: unknown }).aborted === 'boolean' &&
++    typeof (value as { addEventListener?: unknown }).addEventListener === 'function' &&
++    typeof (value as { removeEventListener?: unknown }).removeEventListener === 'function'
++  );
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === 'object' && value !== null && !Array.isArray(value);
++}
+diff --git a/packages/local-runtime-v2/src/service/miniapp/index.ts b/packages/local-runtime-v2/src/service/miniapp/index.ts
+index bfe0fea..c635368 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/index.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/index.ts
+@@ -1,3 +1,44 @@
++export {
++  MINIAPP_AGENT_MAX_ORDINARY_PENDING,
++  MINIAPP_AGENT_MAX_REPLY_PENDING,
++  MINIAPP_AGENT_MAX_TEXT_LENGTH,
++  MiniAppAgentError,
++  createMiniAppAgentHostSession,
++  createMiniAppAgentRuntimeClient,
++  createMiniAppOrdinaryRequestBudget,
++  deserializeMiniAppAgentError,
++  getMiniAppAgentHostBridge,
++  isMiniAppAgentChildMessage,
++  isMiniAppAgentHostMessage,
++  serializeMiniAppAgentError,
++  setMiniAppAgentHostBridge,
++  type MiniAppAgentAgentOption,
++  type MiniAppAgentAgents,
++  type MiniAppAgentBusyReason,
++  type MiniAppAgentCallerContext,
++  type MiniAppAgentChildMessage,
++  type MiniAppAgentClient,
++  type MiniAppAgentErrorCode,
++  type MiniAppAgentHostBridge,
++  type MiniAppAgentHostMessage,
++  type MiniAppAgentHostSession,
++  type MiniAppAgentMethod,
++  type MiniAppAgentModelOption,
++  type MiniAppAgentModelSelection,
++  type MiniAppAgentModels,
++  type MiniAppAgentQuestionAnswer,
++  type MiniAppAgentQuestionMode,
++  type MiniAppAgentQuestionOption,
++  type MiniAppAgentQuestionStep,
++  type MiniAppAgentQuestionnaire,
++  type MiniAppAgentRunEvent,
++  type MiniAppAgentRunOptions,
++  type MiniAppAgentRunResult,
++  type MiniAppAgentRunStatus,
++  type MiniAppAgentRuntimeClient,
++  type MiniAppAgentWireError,
++  type MiniAppOrdinaryRequestBudget,
++} from './agent-ipc.js';
+ export type { MiniAppStatus, MiniAppSupervisor } from './contracts.js';
+ export {
+   MiniAppError,
+diff --git a/packages/local-runtime-v2/src/service/miniapp/initialize.ts b/packages/local-runtime-v2/src/service/miniapp/initialize.ts
+index f512d22..9ad73ea 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/initialize.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/initialize.ts
+@@ -3,6 +3,7 @@ import type { HostProcessConnectorGateway } from '../host-connector-system/index
+ import { HostMiniAppPortRegistry } from './process/node-runtime/port-registry.js';
+ import { DrizzleMiniAppStateStore } from './supervisor/state.repository.js';
+ import type { MiniAppCandidate, MiniAppSupervisor } from './contracts.js';
++import type { MiniAppAgentHostBridge } from './agent-ipc.js';
+ import { createMiniAppHostConnectorSessionFactory } from './process/host-connector/host-connector.js';
+ import { createMiniAppNodeRuntimeAdapter } from './process/node-runtime/node-runtime.js';
+ import { DefaultMiniAppSupervisor } from './supervisor/supervisor.js';
+@@ -21,6 +22,7 @@ export interface InitializeMiniAppSupervisorOptions {
+   readonly closeTimeoutMs?: number;
+   readonly idleTimeoutMs?: number;
+   readonly logCapacity?: number;
++  readonly agentBridge?: MiniAppAgentHostBridge;
+ }
+ 
+ /** Host-only production assembly seam. Recovery starts later through RuntimeServices.ready(). */
+@@ -37,6 +39,7 @@ export function initializeMiniAppSupervisor(
+     hostConnectorSessionFactory: createMiniAppHostConnectorSessionFactory({
+       gateway: options.connectorGateway,
+     }),
++    ...(options.agentBridge ? { agentBridge: options.agentBridge } : {}),
+   });
+   const supervisor = new DefaultMiniAppSupervisor({
+     stateStore: new DrizzleMiniAppStateStore(options.db),
+diff --git a/packages/local-runtime-v2/src/service/miniapp/process/host-connector/host-connector.ts b/packages/local-runtime-v2/src/service/miniapp/process/host-connector/host-connector.ts
+index d9d17c7..785d18c 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/process/host-connector/host-connector.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/process/host-connector/host-connector.ts
+@@ -11,6 +11,7 @@ import type {
+   MiniAppHostConnectorSessionFactory,
+   MiniAppHostConnectorWritable,
+ } from '../../contracts.js';
++import type { MiniAppOrdinaryRequestBudget } from '../../agent-ipc.js';
+ import {
+   encodeFrame,
+   HostConnectorProtocolError,
+@@ -100,6 +101,7 @@ export function createMiniAppHostConnectorRuntimeClient(options: {
+   readonly input: MiniAppHostConnectorReadable;
+   readonly output: MiniAppHostConnectorWritable;
+   readonly onFatal?: (error: Error) => void;
++  readonly ordinaryBudget?: MiniAppOrdinaryRequestBudget;
+ }): MiniAppHostConnectorRuntimeClient {
+   const pending = new Map<string, PendingChildRequest>();
+   let nextRequestId = 1n;
+@@ -147,6 +149,7 @@ export function createMiniAppHostConnectorRuntimeClient(options: {
+       error instanceof Error ? error : new HostConnectorProtocolError('Host Connector failed');
+     for (const [id, entry] of pending) {
+       entry.abortCleanup?.();
++      options.ordinaryBudget?.release();
+       entry.reject(disconnectedError(id, entry));
+     }
+     pending.clear();
+@@ -181,7 +184,9 @@ export function createMiniAppHostConnectorRuntimeClient(options: {
+   }
+ 
+   function settle(id: string, entry: PendingChildRequest, error?: Error, result?: unknown): void {
+-    pending.delete(id);
++    if (pending.delete(id)) {
++      options.ordinaryBudget?.release();
++    }
+     entry.abortCleanup?.();
+     if (error) entry.reject(error);
+     else entry.resolve(result);
+@@ -194,7 +199,6 @@ export function createMiniAppHostConnectorRuntimeClient(options: {
+   ): Promise<unknown> {
+     if (closed) return Promise.reject(unavailableError());
+     if (signal?.aborted) return Promise.reject(cancelledError());
+-    if (pending.size >= MAX_PENDING) return Promise.reject(unavailableError(true));
+     const id = allocateRequestId();
+     let frame: Buffer;
+     try {
+@@ -206,6 +210,11 @@ export function createMiniAppHostConnectorRuntimeClient(options: {
+           : new HostConnectorProtocolError('Host Connector list request is invalid'),
+       );
+     }
++    if (options.ordinaryBudget) {
++      if (!options.ordinaryBudget.tryAcquire()) return Promise.reject(unavailableError(true));
++    } else if (pending.size >= MAX_PENDING) {
++      return Promise.reject(unavailableError(true));
++    }
+     return new Promise((resolve, reject) => {
+       const entry: PendingChildRequest = { method, resolve, reject, written: false };
+       pending.set(id, entry);
+diff --git a/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts b/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts
+index dac8bcf..b505e5d 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts
+@@ -17,6 +17,16 @@ import {
+   type HostConnectorClient,
+   type MiniAppHostConnectorRuntimeClient,
+ } from '../host-connector/host-connector.js';
++import type { MiniAppAgentAccessScope } from '../../contracts.js';
++import {
++  createMiniAppAgentRuntimeClient,
++  createMiniAppOrdinaryRequestBudget,
++  isMiniAppAgentHostMessage,
++  type MiniAppAgentChildMessage,
++  type MiniAppAgentClient,
++  type MiniAppAgentHostMessage,
++  type MiniAppAgentRuntimeClient,
++} from '../../agent-ipc.js';
+ 
+ const MAX_LOG_MESSAGE_LENGTH = 4 * 1024;
+ const runnerObservations = new Set<Promise<void>>();
+@@ -44,6 +54,7 @@ const MINIAPP_RUNNER_ERROR_CODES: ReadonlySet<string> = new Set<MiniAppRunnerErr
+ export interface MiniAppRunnerInitMessage {
+   readonly type: 'miniapp:init';
+   readonly protocolVersion: 1;
++  readonly agentAccess: readonly MiniAppAgentAccessScope[];
+   readonly pluginId: string;
+   readonly processGeneration: string;
+   readonly packageRoot: string;
+@@ -69,7 +80,8 @@ export type MiniAppRunnerChildMessage =
+       readonly level: 'debug' | 'info' | 'warn' | 'error';
+       readonly message: string;
+       readonly fieldKeys: readonly string[];
+-    };
++    }
++  | MiniAppAgentChildMessage;
+ 
+ export class MiniAppRunnerError extends Error {
+   override readonly name = 'MiniAppRunnerError';
+@@ -101,6 +113,7 @@ interface MiniAppStartContext {
+     error(message: string, fields?: Readonly<Record<string, unknown>>): void;
+   };
+   readonly hostConnector?: HostConnectorClient;
++  readonly agent?: MiniAppAgentClient;
+ }
+ 
+ type StartResult = void | {
+@@ -307,6 +320,11 @@ export async function startMiniAppModule(
+       readonly processGeneration: string;
+       readonly policy: MiniAppHostConnectorPolicy;
+     }) => HostConnectorClient | undefined;
++    readonly createAgentClient?: (input: {
++      readonly pluginId: string;
++      readonly processGeneration: string;
++      readonly agentAccess: readonly MiniAppAgentAccessScope[];
++    }) => MiniAppAgentClient | undefined;
+   } = {},
+ ): Promise<RunningMiniAppModule> {
+   const resolveRealPath = options.resolveRealPath ?? realpath;
+@@ -335,6 +353,13 @@ export async function startMiniAppModule(
+     processGeneration: init.processGeneration,
+     policy: init.hostConnectorPolicy,
+   });
++  const agent = init.agentAccess.includes('session.run')
++    ? options.createAgentClient?.({
++        pluginId: init.pluginId,
++        processGeneration: init.processGeneration,
++        agentAccess: init.agentAccess,
++      })
++    : undefined;
+   const context = Object.freeze<MiniAppStartContext>({
+     pluginId: init.pluginId,
+     pluginRoot: packageRoot,
+@@ -344,6 +369,7 @@ export async function startMiniAppModule(
+     signal: abortController.signal,
+     logger,
+     ...(hostConnector ? { hostConnector } : {}),
++    ...(agent ? { agent } : {}),
+   });
+   let result: StartResult;
+   try {
+@@ -471,12 +497,13 @@ export function runMiniAppHostRunner(
+   } = {},
+ ): void {
+   const processPort = options.process ?? nativeProcessPort();
+-  const send = (message: MiniAppRunnerChildMessage) => {
+-    if (processPort.connected === false || !processPort.send) return;
++  const send = (message: MiniAppRunnerChildMessage): boolean => {
++    if (processPort.connected === false || !processPort.send) return false;
+     try {
+-      processPort.send(message);
++      return processPort.send(message);
+     } catch {
+       // Parent loss is handled by disconnect plus direct Node root ownership.
++      return false;
+     }
+   };
+   const sendStopped = () => flushRunnerMessage(processPort, { type: 'miniapp:stopped' });
+@@ -488,12 +515,19 @@ export function runMiniAppHostRunner(
+       // A concurrent parent disconnect already releases the IPC handle.
+     }
+   };
+-  const start = options.start ?? ((init) => startWithStdioConnector(init, send));
++  let agentRuntime: MiniAppAgentRuntimeClient | undefined;
++  const start =
++    options.start ??
++    ((init) =>
++      startWithStdioAndAgent(init, send, (runtime) => {
++        agentRuntime = runtime;
++      }));
+   let running: RunningMiniAppModule | undefined;
+   let initialized = false;
+   let stopping: Promise<void> | undefined;
+   const stop = (exitCode: number) => {
+     stopping ??= (async () => {
++      agentRuntime?.close();
+       await running?.stop();
+       await sendStopped();
+       processPort.exitCode = exitCode;
+@@ -512,6 +546,10 @@ export function runMiniAppHostRunner(
+     runnerObservations.add(observed);
+   };
+   processPort.on('message', (message: unknown) => {
++    if (isMiniAppAgentHostMessage(message)) {
++      agentRuntime?.handleMessage(message as MiniAppAgentHostMessage);
++      return;
++    }
+     dispatch(
+       (async () => {
+         if (isStopMessage(message)) {
+@@ -624,11 +662,78 @@ async function startWithStdioConnector(
+   }
+ }
+ 
++async function startWithStdioAndAgent(
++  init: MiniAppRunnerInitMessage,
++  emit: (message: MiniAppRunnerChildMessage) => boolean,
++  registerAgentRuntime: (runtime: MiniAppAgentRuntimeClient | undefined) => void,
++): Promise<RunningMiniAppModule> {
++  const ordinaryBudget = createMiniAppOrdinaryRequestBudget();
++  let connector: MiniAppHostConnectorRuntimeClient | undefined;
++  let agentRuntime: MiniAppAgentRuntimeClient | undefined;
++  let activated = false;
++  const closeResources = () => {
++    activated = false;
++    if (agentRuntime) {
++      agentRuntime.close();
++      agentRuntime = undefined;
++      registerAgentRuntime(undefined);
++    }
++    if (connector) {
++      connector.close();
++      connector = undefined;
++      process.stdin.pause();
++    }
++  };
++  try {
++    const running = await startMiniAppModule(init, {
++      emit,
++      lockHttpGuardPrototype: true,
++      createHostConnector:
++        init.hostConnectorPolicy.kind === 'allowlist'
++          ? () => {
++              connector = createMiniAppHostConnectorRuntimeClient({
++                input: process.stdin,
++                output: process.stdout,
++                ordinaryBudget,
++              });
++              return connector.client;
++            }
++          : undefined,
++      createAgentClient: init.agentAccess.includes('session.run')
++        ? () => {
++            agentRuntime = createMiniAppAgentRuntimeClient({
++              send: (message) => emit(message),
++              isActivated: () => activated,
++              ordinaryBudget,
++            });
++            registerAgentRuntime(agentRuntime);
++            return agentRuntime.client;
++          }
++        : undefined,
++    });
++    activated = true;
++    return {
++      async stop() {
++        activated = false;
++        try {
++          await running.stop();
++        } finally {
++          closeResources();
++        }
++      },
++    };
++  } catch (error) {
++    closeResources();
++    throw error;
++  }
++}
++
+ export function isMiniAppRunnerInitMessage(value: unknown): value is MiniAppRunnerInitMessage {
+   if (!isRecord(value)) return false;
+   const keys = [
+     'type',
+     'protocolVersion',
++    'agentAccess',
+     'pluginId',
+     'processGeneration',
+     'packageRoot',
+@@ -643,6 +748,7 @@ export function isMiniAppRunnerInitMessage(value: unknown): value is MiniAppRunn
+   return (
+     value.type === 'miniapp:init' &&
+     value.protocolVersion === 1 &&
++    isAgentAccessList(value.agentAccess) &&
+     hasStringIdentityFields(value) &&
+     isListenAddress(value.listen) &&
+     isReadinessIdentity(value.readiness) &&
+@@ -769,6 +875,13 @@ export function normalizeMiniAppRunnerFailureCode(code: string): MiniAppRunnerFa
+     : 'RUNNER_START_FAILED';
+ }
+ 
++function isAgentAccessList(value: unknown): value is readonly MiniAppAgentAccessScope[] {
++  return (
++    Array.isArray(value) &&
++    value.every((scope) => scope === 'session.run' || scope === 'session.read')
++  );
++}
++
+ function isRecord(value: unknown): value is Record<string, unknown> {
+   return typeof value === 'object' && value !== null && !Array.isArray(value);
+ }
+diff --git a/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/node-runtime.ts b/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/node-runtime.ts
+index e4aed25..cec3458 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/node-runtime.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/node-runtime.ts
+@@ -37,6 +37,13 @@ import {
+   MiniAppNodeRuntimeError,
+   runnerFailure,
+ } from './node-runtime-startup-error.js';
++import {
++  createMiniAppAgentHostSession,
++  getMiniAppAgentHostBridge,
++  isMiniAppAgentChildMessage,
++  type MiniAppAgentHostBridge,
++  type MiniAppAgentHostSession,
++} from '../../agent-ipc.js';
+ 
+ const LOOPBACK_HOST = '127.0.0.1' as const;
+ const PORT_MIN = 49_152;
+@@ -110,6 +117,7 @@ interface NodeRuntimeOptions {
+   readonly tcpConnectTimeoutMs?: number;
+   readonly tcpRetryMs?: number;
+   readonly maxPortAttempts?: number;
++  readonly agentBridge?: MiniAppAgentHostBridge;
+ }
+ 
+ type ResolvedOptions = Required<
+@@ -143,13 +151,14 @@ type ResolvedOptions = Required<
+     | 'maxPortAttempts'
+   >
+ > &
+-  Pick<NodeRuntimeOptions, 'reservePort' | 'hostConnectorSessionFactory'>;
++  Pick<NodeRuntimeOptions, 'reservePort' | 'hostConnectorSessionFactory' | 'agentBridge'>;
+ 
+ interface Attempt {
+   readonly child: ChildProcess;
+   readonly terminator: DirectNodeRootTerminator;
+   readonly init: MiniAppRunnerInitMessage;
+   readonly connector?: MiniAppHostConnectorSession;
++  readonly agentSession: MiniAppAgentHostSession;
+   readonly fatal: AbortController;
+   readonly closed: Promise<MiniAppRuntimeExit>;
+   readonly startupErrorCapture: ReturnType<typeof captureStartupError>;
+@@ -339,6 +348,7 @@ async function spawnAttempt(
+   const init: MiniAppRunnerInitMessage = {
+     type: 'miniapp:init',
+     protocolVersion: 1,
++    agentAccess: [...(input.candidate.agentAccess ?? [])],
+     pluginId: input.candidate.pluginId,
+     processGeneration: input.processGeneration,
+     packageRoot: input.candidate.packageRoot,
+@@ -392,6 +402,27 @@ async function spawnAttempt(
+   } catch (error) {
+     return proveSpawnCleanupAndThrow(startupErrorCapture, terminator, error);
+   }
++  const agentSession = createMiniAppAgentHostSession({
++    caller: {
++      pluginId: input.candidate.pluginId,
++      processGeneration: input.processGeneration,
++      agentAccess: init.agentAccess,
++      ...(input.candidate.agentConcurrency !== undefined
++        ? { agentConcurrency: input.candidate.agentConcurrency }
++        : {}),
++    },
++    send: (message) => {
++      if (child.connected !== false && child.send) {
++        child.send(message);
++      }
++    },
++    resolveBridge: () => input.options.agentBridge ?? getMiniAppAgentHostBridge(),
++  });
++  child.on('message', (raw: unknown) => {
++    if (isMiniAppAgentChildMessage(raw)) {
++      agentSession.handleMessage(raw);
++    }
++  });
+   captureChildLogs(child, {
+     processGeneration: input.processGeneration,
+     onLog: input.onLog,
+@@ -406,8 +437,12 @@ async function spawnAttempt(
+     rejectClosed = reject;
+   });
+   observeRuntimeOperation(ignoreClosedRejection(closed));
+-  child.once('error', (error) => fatal.abort(error));
++  child.once('error', (error) => {
++    agentSession.close();
++    fatal.abort(error);
++  });
+   child.once('exit', (code, signal) => {
++    agentSession.close();
+     const exit = { code, signal, shutdownRequested };
+     if (!exit.shutdownRequested) {
+       fatal.abort(
+@@ -422,6 +457,7 @@ async function spawnAttempt(
+     terminator,
+     init,
+     ...(connector ? { connector } : {}),
++    agentSession,
+     fatal,
+     closed,
+     startupErrorCapture,
+@@ -620,6 +656,9 @@ function waitForStarted(attempt: Attempt, signal: AbortSignal, timeoutMs: number
+           raw.processGeneration === attempt.init.processGeneration &&
+           raw.readiness.startupToken === attempt.init.readiness.startupToken &&
+           raw.readiness.nodeDigest === attempt.init.readiness.nodeDigest;
++        if (matches) {
++          attempt.agentSession.activate();
++        }
+         finish(
+           matches
+             ? undefined
+@@ -798,6 +837,11 @@ async function stopAttempt(
+   cleanupCause?: unknown,
+ ): Promise<{ readonly proven: true; readonly postStopErrors: readonly unknown[] }> {
+   const postStopErrors: unknown[] = [];
++  try {
++    attempt.agentSession.close();
++  } catch (error) {
++    postStopErrors.push(error);
++  }
+   try {
+     await attempt.connector?.retire();
+   } catch (error) {

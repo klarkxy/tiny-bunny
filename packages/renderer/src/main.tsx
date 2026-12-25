@@ -355,6 +355,23 @@ function App() {
         if (cancelled) return
         shellRef.current = snapshot.state
         setLiveShell(snapshot.state)
+        const restoredDrafts: Record<string, string> = {}
+        for (const [detailAppId, detail] of Object.entries(snapshot.state.details)) {
+          if (detail && typeof detail.draft === 'string' && detail.draft.length > 0) {
+            restoredDrafts[detailAppId] = detail.draft
+          }
+        }
+        if (Object.keys(restoredDrafts).length > 0) {
+          setDrafts(prev => {
+            const next = { ...prev }
+            for (const [detailAppId, draftText] of Object.entries(restoredDrafts)) {
+              if (!next[detailAppId]) {
+                next[detailAppId] = draftText
+              }
+            }
+            return next
+          })
+        }
         void refreshHistory('')
 
         unsubscribe = bridge.subscribe({ afterCursor: snapshot.cursor }, event => {
@@ -422,6 +439,9 @@ function App() {
             ...prev,
             details: { ...prev.details, [next.id]: detail },
           }))
+          if (typeof detail.draft === 'string' && detail.draft.length > 0) {
+            setDrafts(prev => (prev[next.id] ? prev : { ...prev, [next.id]: detail.draft! }))
+          }
         })
         .catch(() => undefined)
     }

@@ -1,7 +1,16 @@
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 
-import { isHostReservedMavisPath } from '../miniapp/index.js';
+import type {
+  MiniAppAgentPageErrorPayload,
+  MiniAppAgentRunEvent,
+  MiniAppAgentRunResult,
+  MiniAppAgentStreamFrame,
+} from '@tiny-bunny/core-contract';
+import {
+  MiniAppAgentGatewayError,
+  isHostReservedMavisPath,
+} from '../miniapp/index.js';
 import {
   generateOwnerToken,
   getIpcDescriptorPath,
@@ -15,10 +24,18 @@ import {
 } from './core-state.js';
 import {
   HttpError,
+  parseMiniAppAgentContextQuery,
+  parseMiniAppAgentSessionQuery,
   readJsonBody,
   validateDetailTurnOver,
   validateFolderGrantInput,
   validateHostHeader,
+  validateMiniAppAgentAnswerRequest,
+  validateMiniAppAgentCancelRequest,
+  validateMiniAppAgentCreateRequest,
+  validateMiniAppAgentOpenRequest,
+  validateMiniAppAgentReplyRequest,
+  validateMiniAppAgentRunRequest,
   validateMiniAppBridgeCall,
   validateMiniAppLaunchRedeemInput,
   validateMiniAppPluginsInput,
@@ -69,6 +86,51 @@ function sendNoContent(res: ServerResponse): void {
   res.end();
 }
 
+function toAgentPageErrorPayload(error: unknown): MiniAppAgentPageErrorPayload {
+  if (error instanceof MiniAppAgentGatewayError) {
+    return error.toPagePayload();
+  }
+  if (error instanceof HttpError) {
+    if (error.status === 400 || error.status === 413) {
+      return {
+        code: 'invalid_request',
+        nodeCode: 'INVALID_ARGUMENTS',
+        message: 'invalid_request',
+        retryable: false,
+      };
+    }
+    if (error.status === 403) {
+      return {
+        code: 'not_permitted',
+        nodeCode: 'NOT_PERMITTED',
+        message: 'not_permitted',
+        retryable: false,
+      };
+    }
+  }
+  return {
+    code: 'runtime_unavailable',
+    nodeCode: 'AGENT_UNAVAILABLE',
+    message: 'runtime_unavailable',
+    retryable: true,
+  };
+}
+
+function writeAgentSseFrame(res: ServerResponse, frame: MiniAppAgentStreamFrame): void {
+  if (res.writableEnded || res.destroyed) return;
+  try {
+    res.write(`data: ${JSON.stringify(frame)}\n\n`);
+  } catch {
+    // Ignore client socket write errors during disconnect.
+  }
+}
+
+function wantsEventStream(req: IncomingMessage): boolean {
+  const accept = req.headers.accept;
+  if (typeof accept !== 'string') return false;
+  return accept.toLowerCase().includes('text/event-stream');
+}
+
 function sendError(res: ServerResponse, error: unknown): void {
   if (res.headersSent) {
     try {
@@ -76,6 +138,12 @@ function sendError(res: ServerResponse, error: unknown): void {
     } catch {
       // ignore
     }
+    return;
+  }
+  if (error instanceof MiniAppAgentGatewayError) {
+    sendJson(res, error.httpStatus, {
+      error: error.toPagePayload(),
+    });
     return;
   }
   if (error instanceof HttpError) {
@@ -368,6 +436,176 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       return;
     }
 
+    // M4 Core Agent Gateway routes: `/v1/miniapps/:id/agent/*`
+    match = /^\/v1\/miniapps\/([^/]+)\/agent\/(run|answer|reply|cancel|open|create|models|agents|session|sessions)$/u.exec(
+      pathname,
+    );
+    if (match) {
+      const id = decodeSegment(match[1]);
+      const action = match[2];
+
+      if (method === 'GET' && action === 'models') {
+        const query = parseMiniAppAgentContextQuery(parsedUrl.searchParams);
+        sendJson(res, 200, engine.handleMiniAppAgentModels(id, query));
+        return;
+      }
+
+      if (method === 'GET' && action === 'agents') {
+        const query = parseMiniAppAgentContextQuery(parsedUrl.searchParams);
+        sendJson(res, 200, engine.handleMiniAppAgentAgents(id, query));
+        return;
+      }
+
+      if (method === 'GET' && action === 'session') {
+        const query = parseMiniAppAgentSessionQuery(parsedUrl.searchParams);
+        sendJson(res, 200, engine.handleMiniAppAgentSession(id, query));
+        return;
+      }
+
+      if (method === 'GET' && action === 'sessions') {
+        const query = parseMiniAppAgentContextQuery(parsedUrl.searchParams);
+        sendJson(res, 200, engine.handleMiniAppAgentSessions(id, query));
+        return;
+      }
+
+      if (method === 'POST' && action === 'create') {
+        let rawBody: unknown;
+        try {
+          rawBody = await readJsonBody(req, { optional: true });
+        } catch (err) {
+          throw new MiniAppAgentGatewayError(
+            'INVALID_ARGUMENTS',
+            err instanceof Error ? err.message : 'Invalid JSON body',
+          );
+        }
+        const body = validateMiniAppAgentCreateRequest(rawBody);
+        sendJson(res, 200, engine.handleMiniAppAgentCreate(id, body));
+        return;
+      }
+
+      if (method === 'POST' && action === 'open') {
+        let rawBody: unknown;
+        try {
+          rawBody = await readJsonBody(req);
+        } catch (err) {
+          throw new MiniAppAgentGatewayError(
+            'INVALID_ARGUMENTS',
+            err instanceof Error ? err.message : 'Invalid JSON body',
+          );
+        }
+        const body = validateMiniAppAgentOpenRequest(rawBody);
+        engine.handleMiniAppAgentOpen(id, body);
+        sendNoContent(res);
+        return;
+      }
+
+      if (method === 'POST' && action === 'reply') {
+        let rawBody: unknown;
+        try {
+          rawBody = await readJsonBody(req);
+        } catch (err) {
+          throw new MiniAppAgentGatewayError(
+            'INVALID_ARGUMENTS',
+            err instanceof Error ? err.message : 'Invalid JSON body',
+          );
+        }
+        const body = validateMiniAppAgentReplyRequest(rawBody);
+        engine.handleMiniAppAgentReply(id, body);
+        sendNoContent(res);
+        return;
+      }
+
+      if (method === 'POST' && action === 'cancel') {
+        let rawBody: unknown;
+        try {
+          rawBody = await readJsonBody(req, { optional: true });
+        } catch (err) {
+          throw new MiniAppAgentGatewayError(
+            'INVALID_ARGUMENTS',
+            err instanceof Error ? err.message : 'Invalid JSON body',
+          );
+        }
+        const body = validateMiniAppAgentCancelRequest(rawBody);
+        engine.handleMiniAppAgentCancel(id, body);
+        sendNoContent(res);
+        return;
+      }
+
+      if (method === 'POST' && (action === 'run' || action === 'answer')) {
+        let rawBody: unknown;
+        try {
+          rawBody = await readJsonBody(req);
+        } catch (err) {
+          throw new MiniAppAgentGatewayError(
+            'INVALID_ARGUMENTS',
+            err instanceof Error ? err.message : 'Invalid JSON body',
+          );
+        }
+
+        const isSse = wantsEventStream(req);
+        const abortController = new AbortController();
+        const onResponseClose = () => {
+          if (!res.writableEnded) {
+            abortController.abort();
+          }
+        };
+        res.once('close', onResponseClose);
+
+        const execute = async (
+          onEvent?: (event: MiniAppAgentRunEvent) => void,
+        ): Promise<MiniAppAgentRunResult> => {
+          if (action === 'run') {
+            const body = validateMiniAppAgentRunRequest(rawBody);
+            return engine.handleMiniAppAgentRun(id, body, {
+              signal: abortController.signal,
+              ...(onEvent ? { onEvent } : {}),
+            });
+          }
+          const body = validateMiniAppAgentAnswerRequest(rawBody);
+          return engine.handleMiniAppAgentAnswer(id, body, {
+            signal: abortController.signal,
+            ...(onEvent ? { onEvent } : {}),
+          });
+        };
+
+        if (isSse) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.flushHeaders?.();
+          try {
+            const result = await execute((event) => {
+              writeAgentSseFrame(res, { type: 'event', event });
+            });
+            writeAgentSseFrame(res, { type: 'result', result });
+          } catch (error) {
+            writeAgentSseFrame(res, {
+              type: 'error',
+              error: toAgentPageErrorPayload(error),
+            });
+          } finally {
+            res.off('close', onResponseClose);
+            if (!res.writableEnded && !res.destroyed) {
+              res.end();
+            }
+          }
+          return;
+        }
+
+        try {
+          const result = await execute();
+          sendJson(res, 200, result);
+        } finally {
+          res.off('close', onResponseClose);
+        }
+        return;
+      }
+    }
+
     throw new HttpError(404, 'NOT_FOUND', `Route not found: ${method} ${pathname}`);
   }
 }
@@ -388,6 +626,7 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
     defaultWorkspaceDir: options.defaultWorkspaceDir,
     maxRetainedEvents: options.maxRetainedEvents,
     runtimeReplyBridge: options.runtimeReplyBridge,
+    allowOfflineMiniAppAgentExecutor: options.allowOfflineMiniAppAgentExecutor,
   });
   await engine.init();
 

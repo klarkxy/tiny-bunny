@@ -31,7 +31,11 @@ const RESIZE_STEPS = 10
 const moduleDir = path.dirname(fileURLToPath(import.meta.url))
 const verifyH5Mode = process.argv.includes('--verify-h5')
 const verifyM3ShellMode = process.argv.includes('--verify-m3-shell')
-const automatedVerifyMode = verifyH5Mode || verifyM3ShellMode
+const verifyM4ShellMode = process.argv.includes('--verify-m4-shell')
+if (verifyM4ShellMode) {
+  process.env.TINY_BUNNY_OFFLINE_TEST_EXECUTOR = '1'
+}
+const automatedVerifyMode = verifyH5Mode || verifyM3ShellMode || verifyM4ShellMode
 const allowMultiInstance =
   automatedVerifyMode || process.env.TINY_BUNNY_ALLOW_MULTI_INSTANCE === '1'
 
@@ -427,6 +431,29 @@ function stageM3ShellSamples(dataDir: string): readonly string[] {
     const src = path.join(refRoot, sample.relPath)
     if (!existsSync(src)) {
       throw new Error(`Missing required M3 shell sample in reference repo: ${sample.relPath}`)
+    }
+    const dest = path.join(pluginsRoot, sample.pluginId)
+    rmSync(dest, { recursive: true, force: true })
+    cpSync(src, dest, { recursive: true })
+    installed.push(sample.pluginId)
+  }
+  return installed
+}
+
+function stageM4ShellSamples(dataDir: string): readonly string[] {
+  const refRoot = resolveMiniAppReferenceRoot()
+  const samples: Array<{ readonly pluginId: string; readonly relPath: string }> = [
+    { pluginId: 'hello-miniapp', relPath: 'examples/hello-miniapp' },
+    { pluginId: 'cq-viewer', relPath: 'plugins/hanzijie/cq-viewer' },
+    { pluginId: 'momo-collab', relPath: 'plugins/amszuidas/momo-collab' },
+  ]
+  const pluginsRoot = path.join(dataDir, 'plugins')
+  mkdirSync(pluginsRoot, { recursive: true })
+  const installed: string[] = []
+  for (const sample of samples) {
+    const src = path.join(refRoot, sample.relPath)
+    if (!existsSync(src)) {
+      throw new Error(`Missing required M4 shell sample in reference repo: ${sample.relPath}`)
     }
     const dest = path.join(pluginsRoot, sample.pluginId)
     rmSync(dest, { recursive: true, force: true })
@@ -982,6 +1009,395 @@ async function runVerifyH5(manager: CoreManager): Promise<void> {
   console.log(JSON.stringify(report, null, 2))
 }
 
+/**
+ * Automated M4 Electron shell verification (`electron dist/electron/main.js --verify-m4-shell`):
+ * - Stages `cq-viewer` (`session.run` + `session.read`), `momo-collab` (`session.run` only),
+ *   and `hello-miniapp` (no `agentAccess`) into an isolated temporary dataDir.
+ * - Verifies concurrent `openMiniApp` calls do not close the active view (M3 round-2 P2 fix).
+ * - Verifies `cq-viewer` 3.1.4 `agent.session()` & `agent.sessions()` succeed, while
+ *   `inChat=false` rejects `agent.session()` with `not_permitted`, and MiniApps without
+ *   `session.read` (`hello-miniapp`, `momo-collab`) reject `agent.session()` / `agent.sessions()`
+ *   with `not_permitted`.
+ * - Verifies page `agent.models()`, `agent.agents()`, `agent.create()`, `agent.run()` with
+ *   real-time `onEvent` streaming, `agent.open(sessionId)`, and `agent.cancel(requestId)`.
+ * - Verifies reloading the MiniApp page automatically cancels in-flight Agent runs and releases
+ *   the session slot.
+ * - Verifies H5 Shell close & reopen restores `DetailState.draft` into the live composer input.
+ */
+async function runVerifyM4Shell(
+  manager: CoreManager,
+  viewManager: MiniAppViewManager,
+  confirmState: {
+    nextDecision: boolean
+    readonly calls: Array<{ appId: string; textLength: number }>
+  },
+): Promise<void> {
+  const win1 = createShellWindow({ showOnReady: false })
+  await waitForWindowLoad(win1)
+  animateWindowWidth(win1, 'desk')
+
+  // 1. Concurrent openMiniApp regression check (M3 round-2 P2): overlapping opens must leave
+  //    the active WebContentsView mounted and usable.
+  await Promise.all([viewManager.openMiniApp('cq-viewer'), viewManager.openMiniApp('cq-viewer')])
+  const cqHandle = viewManager.getSurfaceHandle('cq-viewer')
+  if (!cqHandle) {
+    throw new Error('cq-viewer WebContentsView was closed or missing after concurrent openMiniApp.')
+  }
+  await waitForWebContentsLoad(cqHandle.view.webContents)
+
+  // 2. Verify cq-viewer `session.read`: `agent.session()` and `agent.sessions()` succeed.
+  const cqSessionRead = (await cqHandle.view.webContents.executeJavaScript(`(async () => {
+    const agent = window.mcode?.miniapp?.agent;
+    if (!agent || typeof agent.session !== 'function' || typeof agent.sessions !== 'function') {
+      throw new Error('window.mcode.miniapp.agent.session/sessions missing');
+    }
+    const current = await agent.session();
+    const list = await agent.sessions();
+    const byId = await agent.session(current.sessionId);
+    return {
+      sessionId: current.sessionId,
+      hasWorkspaceDir: typeof current.workspaceDir === 'string' && current.workspaceDir.length > 0,
+      hasCreatedAtMs: typeof current.createdAtMs === 'number' && current.createdAtMs > 0,
+      hasAgent: typeof current.agent === 'string' && current.agent.length > 0,
+      listCount: Array.isArray(list?.sessions) ? list.sessions.length : -1,
+      byIdMatches: byId?.sessionId === current.sessionId,
+    };
+  })()`)) as {
+    sessionId: string
+    hasWorkspaceDir: boolean
+    hasCreatedAtMs: boolean
+    hasAgent: boolean
+    listCount: number
+    byIdMatches: boolean
+  }
+
+  if (
+    !cqSessionRead.sessionId ||
+    !cqSessionRead.hasWorkspaceDir ||
+    !cqSessionRead.hasCreatedAtMs ||
+    !cqSessionRead.hasAgent ||
+    cqSessionRead.listCount < 1 ||
+    !cqSessionRead.byIdMatches
+  ) {
+    throw new Error(`cq-viewer session.read probe failed: ${JSON.stringify(cqSessionRead)}`)
+  }
+
+  // Verify `agent.session()` rejects with `not_permitted` when MiniApp is not open in a chat.
+  viewManager.setSurfaceInChat('cq-viewer', false)
+  const outOfChatSessionErr = (await cqHandle.view.webContents.executeJavaScript(`(async () => {
+    try {
+      await window.mcode.miniapp.agent.session();
+      return '';
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+  })()`)) as string
+  viewManager.setSurfaceInChat('cq-viewer', true)
+  if (outOfChatSessionErr !== 'not_permitted') {
+    throw new Error(
+      `Expected out-of-chat agent.session() to reject not_permitted, got: ${outOfChatSessionErr}`,
+    )
+  }
+
+  // 3. Verify page `agent.models()`, `agent.agents()`, `agent.create()`, `agent.run()` + `onEvent`,
+  //    `agent.open(sessionId)`, and `agent.cancel(requestId)` on `cq-viewer`.
+  const cqAgentApiProbe = (await cqHandle.view.webContents.executeJavaScript(`(async () => {
+    const agent = window.mcode.miniapp.agent;
+    const models = await agent.models();
+    const agents = await agent.agents();
+    const created = await agent.create();
+    const events = [];
+    const runResult = await agent.run(
+      { text: 'M4 page smoke check', sessionId: created.sessionId },
+      { onEvent: (ev) => events.push(ev.type) },
+    );
+    await agent.open(created.sessionId);
+
+    // Explicit cancel(requestId): issue a run with a deterministic requestId and cancel it
+    // on first streaming event (or immediately if still queued/starting).
+    let cancelOutcome = '';
+    const cancelReqId = 'm4-shell-cancel-req-1';
+    const cancelEvents = [];
+    try {
+      const p = agent.run(
+        { text: 'M4 cancel check [slow]', sessionId: created.sessionId, requestId: cancelReqId },
+        {
+          onEvent: (ev) => {
+            cancelEvents.push(ev.type);
+            if (cancelEvents.length === 1) {
+              agent.cancel(cancelReqId);
+            }
+          },
+        },
+      );
+      setTimeout(() => agent.cancel(cancelReqId), 20);
+      const res = await p;
+      cancelOutcome = 'resolved:' + res.status;
+    } catch (e) {
+      cancelOutcome = 'rejected:' + (e instanceof Error ? e.message : String(e));
+    }
+
+    // Calling cancel on an unknown/finished requestId must be a silent no-op.
+    agent.cancel('unknown-nonexistent-id');
+
+    return {
+      modelCount: Array.isArray(models?.models) ? models.models.length : 0,
+      hasDefaultModel: Boolean(models?.default?.providerId && models?.default?.modelId),
+      agentCount: Array.isArray(agents?.agents) ? agents.agents.length : 0,
+      createdSessionId: created.sessionId,
+      runStatus: runResult.status,
+      runSessionId: runResult.sessionId,
+      eventTypes: events,
+      cancelOutcome,
+      cancelEventCount: cancelEvents.length,
+    };
+  })()`)) as {
+    modelCount: number
+    hasDefaultModel: boolean
+    agentCount: number
+    createdSessionId: string
+    runStatus: string
+    runSessionId: string
+    eventTypes: string[]
+    cancelOutcome: string
+    cancelEventCount: number
+  }
+
+  if (!cqAgentApiProbe.hasDefaultModel || cqAgentApiProbe.modelCount < 1) {
+    throw new Error(`agent.models() returned invalid catalog: ${JSON.stringify(cqAgentApiProbe)}`)
+  }
+  if (cqAgentApiProbe.agentCount < 1) {
+    throw new Error(`agent.agents() returned empty list: ${JSON.stringify(cqAgentApiProbe)}`)
+  }
+  if (!cqAgentApiProbe.createdSessionId || cqAgentApiProbe.runSessionId !== cqAgentApiProbe.createdSessionId) {
+    throw new Error(`agent.create()/run() session mismatch: ${JSON.stringify(cqAgentApiProbe)}`)
+  }
+  if (cqAgentApiProbe.runStatus !== 'finished') {
+    throw new Error(`Expected finished run status, got: ${JSON.stringify(cqAgentApiProbe)}`)
+  }
+  if (
+    !cqAgentApiProbe.eventTypes.includes('turn.started') ||
+    !cqAgentApiProbe.eventTypes.includes('turn.finished')
+  ) {
+    throw new Error(
+      `Expected onEvent to receive turn.started and turn.finished, got: ${JSON.stringify(cqAgentApiProbe.eventTypes)}`,
+    )
+  }
+  if (
+    cqAgentApiProbe.cancelOutcome !== 'resolved:aborted' &&
+    cqAgentApiProbe.cancelOutcome !== 'rejected:cancelled'
+  ) {
+    throw new Error(`Expected cancel(requestId) to abort or cancel run, got: ${cqAgentApiProbe.cancelOutcome}`)
+  }
+
+  // 4. Verify page reload automatically cancels in-flight Agent runs and releases the session.
+  const reloadSessionId = cqAgentApiProbe.createdSessionId
+  await cqHandle.view.webContents.executeJavaScript(`(() => {
+    window.__m4ReloadRun = window.mcode.miniapp.agent
+      .run(
+        { text: 'M4 reload auto-cancel [slow]', sessionId: ${JSON.stringify(reloadSessionId)}, requestId: 'm4-reload-req' },
+        { onEvent: () => {} },
+      )
+      .catch(() => undefined);
+    return true;
+  })()`)
+
+  // Give IPC a brief beat so the in-flight run registers in MiniAppViewManager before reload.
+  const registerDeadline = Date.now() + 1_500
+  while (
+    (viewManager.getSurfaceHandle('cq-viewer')?.activeAgentRunCount ?? 0) === 0 &&
+    Date.now() < registerDeadline
+  ) {
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  const activeBeforeReload = viewManager.getSurfaceHandle('cq-viewer')?.activeAgentRunCount ?? 0
+  if (activeBeforeReload < 1) {
+    throw new Error(
+      `Expected at least 1 active in-flight run before page reload (activeBeforeReload=${activeBeforeReload}).`,
+    )
+  }
+
+  cqHandle.view.webContents.reload()
+  await waitForWebContentsLoad(cqHandle.view.webContents)
+
+  const clearDeadline = Date.now() + 3_000
+  while (
+    (viewManager.getSurfaceHandle('cq-viewer')?.activeAgentRunCount ?? 0) > 0 &&
+    Date.now() < clearDeadline
+  ) {
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  const activeAfterReload = viewManager.getSurfaceHandle('cq-viewer')?.activeAgentRunCount ?? 0
+  if (activeAfterReload !== 0) {
+    throw new Error(
+      `Expected page reload to cancel all in-flight runs (activeAfterReload=${activeAfterReload}).`,
+    )
+  }
+
+  // Follow-up run on the same session after reload must succeed (not stuck in `busy`).
+  const postReloadStatus = (await cqHandle.view.webContents.executeJavaScript(`(async () => {
+    const res = await window.mcode.miniapp.agent.run({
+      text: 'M4 post-reload follow-up',
+      sessionId: ${JSON.stringify(reloadSessionId)},
+    });
+    return res.status;
+  })()`)) as string
+  if (postReloadStatus !== 'finished') {
+    throw new Error(
+      `Expected post-reload follow-up run on same session to finish, got: ${postReloadStatus}`,
+    )
+  }
+
+  await viewManager.closeMiniApp('cq-viewer')
+  await manager.stopMiniApp('cq-viewer')
+
+  // 5. Verify MiniApps without `session.read` reject `agent.session()` / `agent.sessions()` with `not_permitted`.
+  await viewManager.openMiniApp('momo-collab')
+  const momoHandle = viewManager.getSurfaceHandle('momo-collab')
+  if (!momoHandle) throw new Error('momo-collab WebContentsView was not mounted.')
+  await waitForWebContentsLoad(momoHandle.view.webContents)
+
+  const momoPermissionProbe = (await momoHandle.view.webContents.executeJavaScript(`(async () => {
+    const agent = window.mcode.miniapp.agent;
+    const modelsOk = Boolean((await agent.models())?.default?.modelId);
+    let sessionErr = '';
+    try {
+      await agent.session();
+    } catch (e) {
+      sessionErr = e instanceof Error ? e.message : String(e);
+    }
+    let sessionsErr = '';
+    try {
+      await agent.sessions();
+    } catch (e) {
+      sessionsErr = e instanceof Error ? e.message : String(e);
+    }
+    return { modelsOk, sessionErr, sessionsErr };
+  })()`)) as { modelsOk: boolean; sessionErr: string; sessionsErr: string }
+
+  if (!momoPermissionProbe.modelsOk) {
+    throw new Error('momo-collab (session.run) should be allowed to call agent.models().')
+  }
+  if (
+    momoPermissionProbe.sessionErr !== 'not_permitted' ||
+    momoPermissionProbe.sessionsErr !== 'not_permitted'
+  ) {
+    throw new Error(
+      `momo-collab without session.read must reject session()/sessions() with not_permitted: ${JSON.stringify(momoPermissionProbe)}`,
+    )
+  }
+  await viewManager.closeMiniApp('momo-collab')
+  await manager.stopMiniApp('momo-collab')
+
+  // 6. Verify `hello-miniapp` (no `agentAccess`) rejects both `agent.run` and `agent.session` with `not_permitted`,
+  //    AND verify H5 draft persistence across Shell window close & reopen.
+  await viewManager.openMiniApp('hello-miniapp')
+  const helloHandle = viewManager.getSurfaceHandle('hello-miniapp')
+  if (!helloHandle) throw new Error('hello-miniapp WebContentsView was not mounted.')
+  await waitForWebContentsLoad(helloHandle.view.webContents)
+
+  confirmState.nextDecision = true
+  const draftText = 'M4-H5-persisted-draft-check'
+  const helloProbe = (await helloHandle.view.webContents.executeJavaScript(`(async () => {
+    let runErr = '';
+    try {
+      await window.mcode.miniapp.agent.run({ text: 'denied' });
+    } catch (e) {
+      runErr = e instanceof Error ? e.message : String(e);
+    }
+    let sessionErr = '';
+    try {
+      await window.mcode.miniapp.agent.session();
+    } catch (e) {
+      sessionErr = e instanceof Error ? e.message : String(e);
+    }
+    await window.mcode.miniapp.message.append(${JSON.stringify(draftText)});
+    return { runErr, sessionErr };
+  })()`)) as { runErr: string; sessionErr: string }
+
+  if (helloProbe.runErr !== 'not_permitted' || helloProbe.sessionErr !== 'not_permitted') {
+    throw new Error(
+      `hello-miniapp without agentAccess must reject agent calls with not_permitted: ${JSON.stringify(helloProbe)}`,
+    )
+  }
+
+  await viewManager.closeMiniApp('hello-miniapp')
+
+  // Close Shell window #1 completely while Core stays alive, then open Shell window #2
+  // and verify `detail.draft` is returned by Core snapshot AND hydrated into the Renderer composer.
+  const corePidBeforeClose = manager.getStatus().pid
+  await waitForWindowClosed(win1)
+  if (manager.getStatus().pid !== corePidBeforeClose) {
+    throw new Error('Core sidecar did not stay alive across H5 shell close during M4 verification.')
+  }
+
+  const win2 = createShellWindow({ showOnReady: false })
+  await waitForWindowLoad(win2)
+
+  const h5DraftProbe = (await win2.webContents.executeJavaScript(`(async () => {
+    const snap = await window.tinyBunny.getSnapshot();
+    const snapshotDraft = snap.state?.details?.['hello-miniapp']?.draft || '';
+    const detail = await window.tinyBunny.getMiniAppDetail('hello-miniapp');
+
+    // Open MiniApps panel and enter hello-miniapp in Renderer UI to verify composer hydration.
+    const miniAppsBtn = document.querySelector('button[title="小程序"]');
+    if (miniAppsBtn instanceof HTMLButtonElement) miniAppsBtn.click();
+    await new Promise((r) => setTimeout(r, 120));
+    const appButtons = [...document.querySelectorAll('button')];
+    const targetBtn = appButtons.find((b) => (b.textContent || '').includes('Hello') || (b.textContent || '').includes('hello-miniapp'));
+    if (targetBtn instanceof HTMLButtonElement) targetBtn.click();
+    await new Promise((r) => setTimeout(r, 200));
+    const textarea = document.querySelector('textarea');
+    const composerValue = textarea instanceof HTMLTextAreaElement ? textarea.value : '';
+
+    return {
+      snapshotDraft,
+      detailDraft: detail?.draft || '',
+      composerValue,
+    };
+  })()`)) as { snapshotDraft: string; detailDraft: string; composerValue: string }
+
+  await viewManager.closeMiniApp('hello-miniapp')
+  await manager.stopMiniApp('hello-miniapp')
+  await waitForWindowClosed(win2)
+
+  if (h5DraftProbe.snapshotDraft !== draftText || h5DraftProbe.detailDraft !== draftText) {
+    throw new Error(`H5 draft was not persisted in Core DetailState: ${JSON.stringify(h5DraftProbe)}`)
+  }
+  if (h5DraftProbe.composerValue !== draftText) {
+    throw new Error(
+      `H5 draft was not hydrated into Renderer composer on reopen: ${JSON.stringify(h5DraftProbe)}`,
+    )
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        concurrentOpenSafe: true,
+        cqViewerSessionRead: cqSessionRead,
+        outOfChatSessionRejected: outOfChatSessionErr,
+        cqViewerAgentApi: cqAgentApiProbe,
+        reloadAutoCancel: {
+          activeBeforeReload,
+          activeAfterReload,
+          postReloadStatus,
+        },
+        noSessionReadDenied: {
+          momoCollab: momoPermissionProbe,
+          helloMiniApp: helloProbe,
+        },
+        h5DraftRestored: {
+          matched: true,
+          length: h5DraftProbe.composerValue.length,
+        },
+      },
+      null,
+      2,
+    ),
+  )
+}
+
 async function bootstrap(): Promise<void> {
   if (!allowMultiInstance && !app.requestSingleInstanceLock()) {
     app.quit()
@@ -1015,25 +1431,27 @@ async function bootstrap(): Promise<void> {
 
   await app.whenReady()
 
+  const verifyShellDataDirPrefix = verifyM4ShellMode
+    ? `m4-shell-${Date.now()}`
+    : verifyM3ShellMode
+      ? `m3-shell-${Date.now()}`
+      : undefined
   const fallbackDataDir =
     process.platform === 'win32' && existsSync('H:\\') && !app.isPackaged
-      ? path.join(
-          'H:\\Temp\\tiny-bunny-dev',
-          verifyM3ShellMode ? `m3-shell-${Date.now()}` : 'desktop',
-        )
-      : path.join(app.getPath('userData'), verifyM3ShellMode ? `m3-shell-${Date.now()}` : 'core-data')
+      ? path.join('H:\\Temp\\tiny-bunny-dev', verifyShellDataDirPrefix ?? 'desktop')
+      : path.join(app.getPath('userData'), verifyShellDataDirPrefix ?? 'core-data')
 
   coreManager = new CoreManager({ fallbackDataDir })
   coreManager.onStatusChange((status) => updateTrayMenu(status))
 
-  const autoCreatedM3ShellDataDir =
-    verifyM3ShellMode && !process.env.TINY_BUNNY_DATA_DIR?.trim()
+  const autoCreatedVerifyShellDataDir =
+    (verifyM3ShellMode || verifyM4ShellMode) && !process.env.TINY_BUNNY_DATA_DIR?.trim()
       ? coreManager.dataDir
       : undefined
-  const cleanupAutoM3ShellDataDir = () => {
-    if (!autoCreatedM3ShellDataDir) return
+  const cleanupAutoVerifyShellDataDir = () => {
+    if (!autoCreatedVerifyShellDataDir) return
     try {
-      rmSync(autoCreatedM3ShellDataDir, {
+      rmSync(autoCreatedVerifyShellDataDir, {
         recursive: true,
         force: true,
         maxRetries: 6,
@@ -1046,9 +1464,11 @@ async function bootstrap(): Promise<void> {
 
   if (verifyM3ShellMode) {
     stageM3ShellSamples(coreManager.dataDir)
+  } else if (verifyM4ShellMode) {
+    stageM4ShellSamples(coreManager.dataDir)
   }
 
-  const m3ConfirmState = {
+  const shellConfirmState = {
     nextDecision: true,
     calls: [] as Array<{ appId: string; textLength: number }>,
   }
@@ -1057,12 +1477,12 @@ async function bootstrap(): Promise<void> {
     coreManager,
     getMainWindow: () => mainWindow,
     miniAppPreloadPath: resolveMiniAppPreloadPath(),
-    showPopoutWindows: !verifyM3ShellMode,
-    ...(verifyM3ShellMode
+    showPopoutWindows: !(verifyM3ShellMode || verifyM4ShellMode),
+    ...(verifyM3ShellMode || verifyM4ShellMode
       ? {
           confirmMessageAppend: async (req: MessageAppendConfirmRequest) => {
-            m3ConfirmState.calls.push({ appId: req.appId, textLength: req.text.length })
-            return m3ConfirmState.nextDecision
+            shellConfirmState.calls.push({ appId: req.appId, textLength: req.text.length })
+            return shellConfirmState.nextDecision
           },
         }
       : {}),
@@ -1102,7 +1522,7 @@ async function bootstrap(): Promise<void> {
     if (automatedVerifyMode) {
       console.error(error instanceof Error ? error.stack ?? error.message : String(error))
       await shutdownCoreWithTimeout(8_000)
-      cleanupAutoM3ShellDataDir()
+      cleanupAutoVerifyShellDataDir()
       app.exit(1)
       return
     }
@@ -1130,13 +1550,28 @@ async function bootstrap(): Promise<void> {
   if (verifyM3ShellMode) {
     let exitCode = 0
     try {
-      await runVerifyM3Shell(coreManager, miniAppViewManager, m3ConfirmState)
+      await runVerifyM3Shell(coreManager, miniAppViewManager, shellConfirmState)
     } catch (error) {
       exitCode = 1
       console.error(error instanceof Error ? error.stack ?? error.message : String(error))
     } finally {
       await shutdownCoreWithTimeout(8_000)
-      cleanupAutoM3ShellDataDir()
+      cleanupAutoVerifyShellDataDir()
+    }
+    app.exit(exitCode)
+    return
+  }
+
+  if (verifyM4ShellMode) {
+    let exitCode = 0
+    try {
+      await runVerifyM4Shell(coreManager, miniAppViewManager, shellConfirmState)
+    } catch (error) {
+      exitCode = 1
+      console.error(error instanceof Error ? error.stack ?? error.message : String(error))
+    } finally {
+      await shutdownCoreWithTimeout(8_000)
+      cleanupAutoVerifyShellDataDir()
     }
     app.exit(exitCode)
     return

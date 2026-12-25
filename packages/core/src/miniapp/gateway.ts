@@ -187,6 +187,7 @@ function validateLaunchCoordinates(coords: MiniAppLaunchCoordinates): MiniAppLau
     loopbackHeader: Object.freeze({ name: headerName, value: headerValue }),
     ...(coords.surfaceWindow ? { surfaceWindow: Object.freeze({ ...coords.surfaceWindow }) } : {}),
     ...(coords.agentAccess ? { agentAccess: Object.freeze([...coords.agentAccess]) } : {}),
+    ...(coords.agentConcurrency !== undefined ? { agentConcurrency: coords.agentConcurrency } : {}),
   });
 }
 
@@ -454,6 +455,14 @@ export class MiniAppGateway {
     return this.unsentDrafts.get(appId) ?? '';
   }
 
+  restoreDraft(appId: string, text: string): void {
+    if (text) {
+      this.unsentDrafts.set(appId, text);
+    } else {
+      this.unsentDrafts.delete(appId);
+    }
+  }
+
   clearDraft(appId: string): void {
     this.unsentDrafts.delete(appId);
   }
@@ -528,6 +537,9 @@ export class MiniAppGateway {
     }
 
     const currentDraft = this.unsentDrafts.get(appId) ?? '';
+    if (currentDraft.length + args.text.length > MAX_MESSAGE_APPEND_LENGTH) {
+      throw new HttpError(413, 'TEXT_TOO_LARGE', 'text_too_large');
+    }
     const nextDraft = `${currentDraft}${args.text}`;
     this.unsentDrafts.set(appId, nextDraft);
     context.onDraftAppended?.({

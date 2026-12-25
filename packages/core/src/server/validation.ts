@@ -5,9 +5,16 @@ import path from 'node:path';
 
 import type {
   FolderGrantInput,
+  MiniAppAgentAnswerGatewayRequest,
+  MiniAppAgentCancelGatewayRequest,
+  MiniAppAgentCreateGatewayRequest,
+  MiniAppAgentOpenGatewayRequest,
+  MiniAppAgentReplyGatewayRequest,
+  MiniAppAgentRunGatewayRequest,
   MiniAppCall,
   MiniAppLaunchRedeemInput,
 } from '@tiny-bunny/core-contract';
+import { MiniAppAgentGatewayError } from '../miniapp/agent-gateway.js';
 import type {
   Answer,
   Attachment,
@@ -529,4 +536,273 @@ export function validateMiniAppLaunchRedeemInput(raw: unknown): MiniAppLaunchRed
   assertOnlyKeys(raw, ['viewToken'], 'miniapp launch redeem');
   const viewToken = requireNonEmptyString(raw.viewToken, 'viewToken', 512);
   return { viewToken };
+}
+
+function assertAgentOnlyKeys(
+  obj: Record<string, unknown>,
+  allowed: readonly string[],
+  label: string,
+): void {
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(obj)) {
+    if (!allowedSet.has(key)) {
+      throw new MiniAppAgentGatewayError(
+        'INVALID_ARGUMENTS',
+        `Unexpected field "${key}" in ${label}.`,
+      );
+    }
+  }
+}
+
+function optionalAgentString(
+  raw: unknown,
+  field: string,
+  maxLength = 4096,
+): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', `${field} must be a string.`);
+  }
+  if (raw.length > maxLength) {
+    throw new MiniAppAgentGatewayError(
+      'INVALID_ARGUMENTS',
+      `${field} exceeds maximum length (${maxLength}).`,
+    );
+  }
+  return raw;
+}
+
+function optionalAgentBoolean(raw: unknown, field: string): boolean | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'boolean') {
+    throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', `${field} must be a boolean.`);
+  }
+  return raw;
+}
+
+export function validateMiniAppAgentRunRequest(raw: unknown): MiniAppAgentRunGatewayRequest {
+  if (!isPlainObject(raw)) {
+    throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'Agent run body must be an object.');
+  }
+  assertAgentOnlyKeys(
+    raw,
+    [
+      'text',
+      'sessionId',
+      'model',
+      'agent',
+      'requestId',
+      'hasEventListener',
+      'generation',
+      'hostSessionId',
+      'inChat',
+    ],
+    'agent.run',
+  );
+  if (typeof raw.text !== 'string') {
+    throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'run.text must be a string.');
+  }
+  const sessionId = optionalAgentString(raw.sessionId, 'run.sessionId', 512);
+  const agent = optionalAgentString(raw.agent, 'run.agent', 256);
+  const requestId = optionalAgentString(raw.requestId, 'run.requestId', 256);
+  const hasEventListener = optionalAgentBoolean(raw.hasEventListener, 'run.hasEventListener');
+  const generation = optionalAgentString(raw.generation, 'run.generation', 256);
+  const hostSessionId = optionalAgentString(raw.hostSessionId, 'run.hostSessionId', 512);
+  const inChat = optionalAgentBoolean(raw.inChat, 'run.inChat');
+
+  return {
+    text: raw.text,
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(raw.model !== undefined ? { model: raw.model as MiniAppAgentRunGatewayRequest['model'] } : {}),
+    ...(agent !== undefined ? { agent } : {}),
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(hasEventListener !== undefined ? { hasEventListener } : {}),
+    ...(generation !== undefined ? { generation } : {}),
+    ...(hostSessionId !== undefined ? { hostSessionId } : {}),
+    ...(inChat !== undefined ? { inChat } : {}),
+  };
+}
+
+export function validateMiniAppAgentAnswerRequest(raw: unknown): MiniAppAgentAnswerGatewayRequest {
+  if (!isPlainObject(raw)) {
+    throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'Agent answer body must be an object.');
+  }
+  assertAgentOnlyKeys(
+    raw,
+    [
+      'sessionId',
+      'questionId',
+      'answers',
+      'model',
+      'requestId',
+      'hasEventListener',
+      'generation',
+      'hostSessionId',
+      'inChat',
+    ],
+    'agent.answer',
+  );
+  if (typeof raw.sessionId !== 'string' || !raw.sessionId.trim()) {
+    throw new MiniAppAgentGatewayError(
+      'INVALID_ARGUMENTS',
+      'answer.sessionId must be a non-empty string.',
+    );
+  }
+  if (typeof raw.questionId !== 'string' || !raw.questionId.trim()) {
+    throw new MiniAppAgentGatewayError(
+      'INVALID_ARGUMENTS',
+      'answer.questionId must be a non-empty string.',
+    );
+  }
+  if (!Array.isArray(raw.answers)) {
+    throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'answer.answers must be an array.');
+  }
+  const requestId = optionalAgentString(raw.requestId, 'answer.requestId', 256);
+  const hasEventListener = optionalAgentBoolean(raw.hasEventListener, 'answer.hasEventListener');
+  const generation = optionalAgentString(raw.generation, 'answer.generation', 256);
+  const hostSessionId = optionalAgentString(raw.hostSessionId, 'answer.hostSessionId', 512);
+  const inChat = optionalAgentBoolean(raw.inChat, 'answer.inChat');
+
+  return {
+    sessionId: raw.sessionId,
+    questionId: raw.questionId,
+    answers: raw.answers as MiniAppAgentAnswerGatewayRequest['answers'],
+    ...(raw.model !== undefined
+      ? { model: raw.model as MiniAppAgentAnswerGatewayRequest['model'] }
+      : {}),
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(hasEventListener !== undefined ? { hasEventListener } : {}),
+    ...(generation !== undefined ? { generation } : {}),
+    ...(hostSessionId !== undefined ? { hostSessionId } : {}),
+    ...(inChat !== undefined ? { inChat } : {}),
+  };
+}
+
+export function validateMiniAppAgentReplyRequest(raw: unknown): MiniAppAgentReplyGatewayRequest {
+  if (!isPlainObject(raw)) {
+    throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'Agent reply body must be an object.');
+  }
+  assertAgentOnlyKeys(raw, ['sessionId', 'requestId', 'decision', 'generation'], 'agent.reply');
+  if (typeof raw.sessionId !== 'string' || !raw.sessionId.trim()) {
+    throw new MiniAppAgentGatewayError(
+      'INVALID_ARGUMENTS',
+      'reply.sessionId must be a non-empty string.',
+    );
+  }
+  if (typeof raw.requestId !== 'string' || !raw.requestId.trim()) {
+    throw new MiniAppAgentGatewayError(
+      'INVALID_ARGUMENTS',
+      'reply.requestId must be a non-empty string.',
+    );
+  }
+  if (raw.decision !== 'allowOnce' && raw.decision !== 'deny') {
+    throw new MiniAppAgentGatewayError(
+      'INVALID_ARGUMENTS',
+      'reply.decision must be "allowOnce" or "deny".',
+    );
+  }
+  const generation = optionalAgentString(raw.generation, 'reply.generation', 256);
+  return {
+    sessionId: raw.sessionId,
+    requestId: raw.requestId,
+    decision: raw.decision,
+    ...(generation !== undefined ? { generation } : {}),
+  };
+}
+
+export function validateMiniAppAgentCancelRequest(raw: unknown): MiniAppAgentCancelGatewayRequest {
+  if (raw === undefined) return {};
+  if (!isPlainObject(raw)) {
+    throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'Agent cancel body must be an object.');
+  }
+  assertAgentOnlyKeys(raw, ['requestId', 'cancelAll', 'generation'], 'agent.cancel');
+  const requestId = optionalAgentString(raw.requestId, 'cancel.requestId', 256);
+  const cancelAll = optionalAgentBoolean(raw.cancelAll, 'cancel.cancelAll');
+  const generation = optionalAgentString(raw.generation, 'cancel.generation', 256);
+  return {
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(cancelAll !== undefined ? { cancelAll } : {}),
+    ...(generation !== undefined ? { generation } : {}),
+  };
+}
+
+export function validateMiniAppAgentOpenRequest(raw: unknown): MiniAppAgentOpenGatewayRequest {
+  if (!isPlainObject(raw)) {
+    throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'Agent open body must be an object.');
+  }
+  assertAgentOnlyKeys(
+    raw,
+    ['sessionId', 'generation', 'hostSessionId', 'inChat'],
+    'agent.open',
+  );
+  if (typeof raw.sessionId !== 'string' || !raw.sessionId.trim()) {
+    throw new MiniAppAgentGatewayError(
+      'INVALID_ARGUMENTS',
+      'open.sessionId must be a non-empty string.',
+    );
+  }
+  const generation = optionalAgentString(raw.generation, 'open.generation', 256);
+  const hostSessionId = optionalAgentString(raw.hostSessionId, 'open.hostSessionId', 512);
+  const inChat = optionalAgentBoolean(raw.inChat, 'open.inChat');
+  return {
+    sessionId: raw.sessionId,
+    ...(generation !== undefined ? { generation } : {}),
+    ...(hostSessionId !== undefined ? { hostSessionId } : {}),
+    ...(inChat !== undefined ? { inChat } : {}),
+  };
+}
+
+export function validateMiniAppAgentCreateRequest(raw: unknown): MiniAppAgentCreateGatewayRequest {
+  if (raw === undefined) return {};
+  if (!isPlainObject(raw)) {
+    throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'Agent create body must be an object.');
+  }
+  assertAgentOnlyKeys(raw, ['agent', 'generation', 'hostSessionId', 'inChat'], 'agent.create');
+  const agent = optionalAgentString(raw.agent, 'create.agent', 256);
+  const generation = optionalAgentString(raw.generation, 'create.generation', 256);
+  const hostSessionId = optionalAgentString(raw.hostSessionId, 'create.hostSessionId', 512);
+  const inChat = optionalAgentBoolean(raw.inChat, 'create.inChat');
+  return {
+    ...(agent !== undefined ? { agent } : {}),
+    ...(generation !== undefined ? { generation } : {}),
+    ...(hostSessionId !== undefined ? { hostSessionId } : {}),
+    ...(inChat !== undefined ? { inChat } : {}),
+  };
+}
+
+export function parseMiniAppAgentContextQuery(searchParams: URLSearchParams): {
+  readonly generation?: string;
+  readonly hostSessionId?: string;
+  readonly inChat?: boolean;
+} {
+  const generation = searchParams.get('generation')?.trim() || undefined;
+  const hostSessionId = searchParams.get('hostSessionId')?.trim() || undefined;
+  const rawInChat = searchParams.get('inChat')?.trim();
+  const inChat =
+    rawInChat === '1' || rawInChat === 'true'
+      ? true
+      : rawInChat === '0' || rawInChat === 'false'
+        ? false
+        : hostSessionId !== undefined
+          ? true
+          : undefined;
+  return {
+    ...(generation !== undefined ? { generation } : {}),
+    ...(hostSessionId !== undefined ? { hostSessionId } : {}),
+    ...(inChat !== undefined ? { inChat } : {}),
+  };
+}
+
+export function parseMiniAppAgentSessionQuery(searchParams: URLSearchParams): {
+  readonly sessionId?: string;
+  readonly generation?: string;
+  readonly hostSessionId?: string;
+  readonly inChat?: boolean;
+} {
+  const ctx = parseMiniAppAgentContextQuery(searchParams);
+  const sessionId = searchParams.get('sessionId')?.trim() || undefined;
+  return {
+    ...ctx,
+    ...(sessionId !== undefined ? { sessionId } : {}),
+  };
 }

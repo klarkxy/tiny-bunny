@@ -64,6 +64,7 @@ export interface MiniAppLaunchCoordinates {
   readonly loopbackHeader: MiniAppLoopbackHeader
   readonly surfaceWindow?: MiniAppSurfaceWindowSpec
   readonly agentAccess?: readonly MiniAppAgentAccessScope[]
+  readonly agentConcurrency?: number
 }
 
 export interface MiniAppOpenResponse {
@@ -74,6 +75,26 @@ export interface MiniAppLaunchRedeemInput {
   readonly viewToken: string
 }
 
+export type MiniAppAgentPageErrorCode =
+  | 'invalid_request'
+  | 'not_permitted'
+  | 'busy'
+  | 'session_not_found'
+  | 'runtime_unavailable'
+  | 'cancelled'
+  | 'result_unknown'
+  | 'request_not_found'
+
+export type MiniAppAgentErrorCode =
+  | 'NOT_PERMITTED'
+  | 'BUSY'
+  | 'SESSION_NOT_FOUND'
+  | 'INVALID_ARGUMENTS'
+  | 'AGENT_UNAVAILABLE'
+  | 'REQUEST_CANCELLED'
+  | 'AGENT_OUTCOME_UNKNOWN'
+  | 'REQUEST_NOT_FOUND'
+
 export type MiniAppBridgeErrorCode =
   | 'user_cancelled'
   | 'invalid_request'
@@ -83,7 +104,253 @@ export type MiniAppBridgeErrorCode =
   | 'not_permitted'
   | 'inline_mode'
   | 'busy'
+  | 'session_not_found'
+  | 'runtime_unavailable'
+  | 'cancelled'
   | 'result_unknown'
+  | 'request_not_found'
+
+export type MiniAppAgentRunStatus = 'finished' | 'error' | 'aborted'
+
+export type MiniAppAgentQuestionMode = 'questionnaire' | 'feature-enable' | 'plan'
+
+export interface MiniAppAgentQuestionOption {
+  readonly id: string
+  readonly label: string
+  readonly description?: string
+}
+
+export interface MiniAppAgentQuestionStep {
+  readonly id: string
+  readonly header?: string
+  readonly question: string
+  readonly description?: string
+  readonly selectionMode: 'single' | 'multiple'
+  readonly options: readonly MiniAppAgentQuestionOption[]
+  readonly allowOther: true
+}
+
+export interface MiniAppAgentQuestionnaire {
+  readonly schemaVersion: 2
+  readonly id: string
+  readonly title?: string
+  readonly steps: readonly MiniAppAgentQuestionStep[]
+  readonly mode?: MiniAppAgentQuestionMode
+  readonly modePayload?: { readonly [key: string]: unknown }
+  readonly expiresAt?: number
+}
+
+export interface MiniAppAgentQuestionAnswer {
+  readonly stepId: string
+  readonly selectedOptionIds: readonly string[]
+  readonly selectedOther: boolean
+  readonly otherText?: string
+  readonly skipped?: boolean
+}
+
+export interface MiniAppAgentModelSelection {
+  readonly providerId: string
+  readonly modelId: string
+  /** `''` means thinking is off; preserved distinct from absent `variant`. */
+  readonly variant?: string
+  readonly thinking?: { readonly effort: string }
+}
+
+export interface MiniAppAgentModelOption {
+  readonly providerId: string
+  readonly modelId: string
+  readonly displayName: string
+  readonly variants?: readonly string[]
+  readonly thinking?: { readonly efforts: readonly string[]; readonly default?: string }
+}
+
+export interface MiniAppAgentModels {
+  readonly models: readonly MiniAppAgentModelOption[]
+  readonly default: MiniAppAgentModelSelection
+  readonly host?: MiniAppAgentModelSelection
+}
+
+export interface MiniAppAgentAgentOption {
+  readonly name: string
+  readonly displayName: string
+  readonly primary: boolean
+}
+
+export interface MiniAppAgentAgents {
+  readonly agents: readonly MiniAppAgentAgentOption[]
+}
+
+export interface MiniAppAgentRunResult {
+  readonly sessionId: string
+  readonly turnId?: string
+  readonly model?: MiniAppAgentModelSelection
+  readonly status: MiniAppAgentRunStatus
+  readonly text?: string
+  readonly error?: { readonly code: string; readonly message: string }
+  readonly pendingQuestion?: {
+    readonly requestId: string
+    readonly mode: MiniAppAgentQuestionMode
+    readonly request: MiniAppAgentQuestionnaire
+  }
+}
+
+export type MiniAppAgentRunEvent =
+  | { readonly type: 'run.queued'; readonly sessionId?: string; readonly position: number }
+  | {
+      readonly type: 'turn.started'
+      readonly sessionId: string
+      readonly turnId: string
+      readonly model: MiniAppAgentModelSelection
+    }
+  | {
+      readonly type: 'text.delta'
+      readonly sessionId: string
+      readonly turnId: string
+      readonly text: string
+    }
+  | {
+      readonly type: 'message.committed'
+      readonly sessionId: string
+      readonly turnId: string
+      readonly text: string
+    }
+  | {
+      readonly type: 'tool.started'
+      readonly sessionId: string
+      readonly turnId: string
+      readonly name: string
+    }
+  | {
+      readonly type: 'tool.finished'
+      readonly sessionId: string
+      readonly turnId: string
+      readonly name: string
+      readonly ok: boolean
+    }
+  | {
+      readonly type: 'permission.requested'
+      readonly sessionId: string
+      readonly turnId?: string
+      readonly requestId: string
+      readonly toolName: string
+      readonly toolInput?: string
+      readonly reason: string
+    }
+  | {
+      readonly type: 'question.requested'
+      readonly sessionId: string
+      readonly turnId?: string
+      readonly requestId: string
+      readonly mode: MiniAppAgentQuestionMode
+      readonly request: MiniAppAgentQuestionnaire
+    }
+  | {
+      readonly type: 'turn.finished'
+      readonly sessionId: string
+      readonly turnId: string
+      readonly status: MiniAppAgentRunStatus
+      readonly text?: string
+      readonly error?: { readonly code: string; readonly message: string }
+    }
+
+export interface MiniAppAgentRunGatewayRequest {
+  readonly text: string
+  readonly sessionId?: string
+  readonly model?: MiniAppAgentModelSelection
+  readonly agent?: string
+  readonly requestId?: string
+  readonly hasEventListener?: boolean
+  readonly generation?: string
+  readonly hostSessionId?: string
+  readonly inChat?: boolean
+}
+
+export interface MiniAppAgentAnswerGatewayRequest {
+  readonly sessionId: string
+  readonly questionId: string
+  readonly answers: readonly MiniAppAgentQuestionAnswer[]
+  readonly model?: MiniAppAgentModelSelection
+  readonly requestId?: string
+  readonly hasEventListener?: boolean
+  readonly generation?: string
+  readonly hostSessionId?: string
+  readonly inChat?: boolean
+}
+
+export interface MiniAppAgentReplyGatewayRequest {
+  readonly sessionId: string
+  readonly requestId: string
+  readonly decision: 'allowOnce' | 'deny'
+  readonly generation?: string
+}
+
+export interface MiniAppAgentCancelGatewayRequest {
+  readonly requestId?: string
+  readonly cancelAll?: boolean
+  readonly generation?: string
+}
+
+export interface MiniAppAgentOpenGatewayRequest {
+  readonly sessionId: string
+  readonly generation?: string
+  readonly hostSessionId?: string
+  readonly inChat?: boolean
+}
+
+export interface MiniAppAgentCreateGatewayRequest {
+  readonly agent?: string
+  readonly generation?: string
+  readonly hostSessionId?: string
+  readonly inChat?: boolean
+}
+
+export interface MiniAppAgentCreateResult {
+  readonly sessionId: string
+}
+
+export interface MiniAppAgentContextQuery {
+  readonly generation?: string
+  readonly hostSessionId?: string
+  readonly inChat?: '0' | '1'
+}
+
+export interface MiniAppAgentSessionQuery extends MiniAppAgentContextQuery {
+  readonly sessionId?: string
+}
+
+export interface MiniAppAgentSessionInfo {
+  readonly sessionId: string
+  readonly title: string
+  readonly agent: string
+  readonly status: string
+  readonly workspaceDir?: string
+  readonly isDefaultWorkspace?: boolean
+  readonly createdAtMs: number
+  readonly updatedAtMs: number
+  readonly model?: MiniAppAgentModelSelection
+  readonly lastAssistantText?: string
+}
+
+export interface MiniAppAgentSessionsResult {
+  readonly sessions: readonly MiniAppAgentSessionInfo[]
+}
+
+export interface MiniAppAgentPageErrorPayload {
+  readonly code: MiniAppAgentPageErrorCode
+  readonly nodeCode?: MiniAppAgentErrorCode
+  readonly message?: string
+  readonly retryable: boolean
+  readonly reason?: 'session_busy' | 'queue_full'
+}
+
+/**
+ * SSE stream frames emitted by `POST /v1/miniapps/:id/agent/run` and
+ * `POST /v1/miniapps/:id/agent/answer` when `Accept: text/event-stream` is requested.
+ */
+export type MiniAppAgentStreamFrame =
+  | { readonly type: 'event'; readonly event: MiniAppAgentRunEvent }
+  | { readonly type: 'result'; readonly result: MiniAppAgentRunResult }
+  | { readonly type: 'error'; readonly error: MiniAppAgentPageErrorPayload }
 
 export interface MiniAppMessageAppendArgs {
   readonly text: string
@@ -160,6 +427,24 @@ export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknow
   'POST /v1/miniapps/:id/stop': ById<Command>
   'PUT /v1/miniapps/:id/plugins': ById<Command<{ pluginIds: readonly string[] }>>
   'POST /v1/miniapps/:id/bridge': ById<Command<Call, Result>>
+  'POST /v1/miniapps/:id/agent/run': ById<
+    Command<MiniAppAgentRunGatewayRequest, MiniAppAgentRunResult>
+  >
+  'POST /v1/miniapps/:id/agent/answer': ById<
+    Command<MiniAppAgentAnswerGatewayRequest, MiniAppAgentRunResult>
+  >
+  'POST /v1/miniapps/:id/agent/reply': ById<Command<MiniAppAgentReplyGatewayRequest>>
+  'POST /v1/miniapps/:id/agent/cancel': ById<Command<MiniAppAgentCancelGatewayRequest>>
+  'POST /v1/miniapps/:id/agent/open': ById<Command<MiniAppAgentOpenGatewayRequest>>
+  'POST /v1/miniapps/:id/agent/create': ById<
+    Command<MiniAppAgentCreateGatewayRequest, MiniAppAgentCreateResult>
+  >
+  'GET /v1/miniapps/:id/agent/models': ById<Get<MiniAppAgentModels, MiniAppAgentContextQuery>>
+  'GET /v1/miniapps/:id/agent/agents': ById<Get<MiniAppAgentAgents, MiniAppAgentContextQuery>>
+  'GET /v1/miniapps/:id/agent/session': ById<Get<MiniAppAgentSessionInfo, MiniAppAgentSessionQuery>>
+  'GET /v1/miniapps/:id/agent/sessions': ById<
+    Get<MiniAppAgentSessionsResult, MiniAppAgentContextQuery>
+  >
   'GET /v1/miniapps/signals': { query: EventSubscription; event: MiniAppPresenterSignal }
   'GET /v1/settings': Get<Settings>
   'PUT /v1/settings': Command<SettingsChange, Settings>
