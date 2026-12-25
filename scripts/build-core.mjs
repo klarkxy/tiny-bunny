@@ -122,6 +122,8 @@ const bundleBanner =
 const coreEntries = {
   index: "packages/core/src/index.ts",
   "headless-smoke": "packages/core/src/headless-smoke.ts",
+  "core-daemon": "packages/core/src/core-daemon.ts",
+  "m1-server-verify": "packages/core/src/m1-server-verify.ts",
   "quickjs-worker":
     "vendor/minimax-code/packages/harness/src/agent-host/runner/ptc/quickjs-worker.ts",
   "browser-program-worker":

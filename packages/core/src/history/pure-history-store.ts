@@ -1,0 +1,295 @@
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFile, mkdir } from 'node:fs/promises';
+import path from 'node:path';
+
+import type {
+  ArtifactRef,
+  ChatMessage,
+  Conversation,
+  HistoryEntry,
+} from '@tiny-bunny/shared-contract';
+
+export interface PureHistorySearchOptions {
+  readonly source?: Conversation;
+  readonly limit?: number;
+}
+
+export interface PureHistoryStoreOptions {
+  readonly dataDir: string;
+}
+
+function normalizeArtifacts(artifacts: readonly ArtifactRef[] | undefined): readonly ArtifactRef[] {
+  if (!Array.isArray(artifacts) || artifacts.length === 0) return [];
+  const normalized: ArtifactRef[] = [];
+  for (const item of artifacts) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const title = typeof item.title === 'string' ? item.title.trim() : '';
+    if (!id || !title) continue;
+    normalized.push({ id, title });
+  }
+  return normalized;
+}
+
+function normalizeConversation(source: unknown): Conversation | undefined {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
+  const candidate = source as Record<string, unknown>;
+  if (candidate.kind === 'bunny') {
+    return { kind: 'bunny' };
+  }
+  if (candidate.kind === 'miniapp' && typeof candidate.appId === 'string' && candidate.appId.trim()) {
+    return { kind: 'miniapp', appId: candidate.appId.trim() };
+  }
+  return undefined;
+}
+
+/**
+ * Strictly projects an unknown record through the Pure History allowlist.
+ * Drops tool calls, MCP payloads, intermediate reasoning, streaming chunks, and unknown fields.
+ */
+export function sanitizeHistoryEntry(raw: unknown): HistoryEntry | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+  const at = typeof rec.at === 'string' ? rec.at.trim() : '';
+  const segmentId = typeof rec.segmentId === 'string' ? rec.segmentId.trim() : '';
+  const source = normalizeConversation(rec.source);
+  const text = typeof rec.text === 'string' ? rec.text.trim() : '';
+  if (!id || !at || !segmentId || !source || !text) return undefined;
+
+  const artifacts = normalizeArtifacts(rec.artifacts as readonly ArtifactRef[] | undefined);
+
+  if (rec.role === 'user') {
+    return {
+      id,
+      at,
+      source,
+      segmentId,
+      role: 'user',
+      text,
+      artifacts,
+    };
+  }
+  if (rec.role === 'assistant' && rec.phase === 'final') {
+    return {
+      id,
+      at,
+      source,
+      segmentId,
+      role: 'assistant',
+      phase: 'final',
+      text,
+      artifacts,
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Extracts Pure History entries from a conversation segment being turned over.
+ * Allowlist: user original words + assistant final replies + timestamps + source + segmentId + artifact pointers.
+ * Everything else (streaming deltas, progress, permission/question cards, notices, turn-over markers, tool noise) is dropped.
+ */
+export function extractPureHistoryEntries(
+  source: Conversation,
+  segmentId: string,
+  messages: readonly ChatMessage[],
+): HistoryEntry[] {
+  const entries: HistoryEntry[] = [];
+  const normalizedSource: Conversation =
+    source.kind === 'bunny' ? { kind: 'bunny' } : { kind: 'miniapp', appId: source.appId };
+
+  for (const message of messages) {
+    if (message.kind === 'user') {
+      const text = message.text.trim();
+      if (!text) continue;
+      entries.push({
+        id: `hist-${segmentId}-${message.id}`,
+        at: message.at,
+        source: normalizedSource,
+        segmentId,
+        role: 'user',
+        text,
+        artifacts: [],
+      });
+    } else if (message.kind === 'assistant' && message.phase === 'final') {
+      const text = message.text.trim();
+      if (!text) continue;
+      entries.push({
+        id: `hist-${segmentId}-${message.id}`,
+        at: message.at,
+        source: normalizedSource,
+        segmentId,
+        role: 'assistant',
+        phase: 'final',
+        text,
+        artifacts: normalizeArtifacts(message.artifacts),
+      });
+    }
+  }
+
+  return entries;
+}
+
+function sameConversation(left: Conversation, right: Conversation): boolean {
+  if (left.kind !== right.kind) return false;
+  if (left.kind === 'miniapp' && right.kind === 'miniapp') {
+    return left.appId === right.appId;
+  }
+  return true;
+}
+
+function buildSearchHaystack(entry: HistoryEntry): string {
+  const parts: string[] = [
+    entry.text,
+    entry.segmentId,
+    entry.source.kind === 'bunny' ? 'bunny' : `miniapp ${entry.source.appId}`,
+  ];
+  for (const artifact of entry.artifacts) {
+    parts.push(artifact.title);
+    parts.push(artifact.id);
+  }
+  return parts.join('\n').toLowerCase();
+}
+
+function cloneHistoryEntry(entry: HistoryEntry): HistoryEntry {
+  const base = {
+    id: entry.id,
+    at: entry.at,
+    source:
+      entry.source.kind === 'bunny'
+        ? ({ kind: 'bunny' } as const)
+        : ({ kind: 'miniapp', appId: entry.source.appId } as const),
+    segmentId: entry.segmentId,
+    artifacts: entry.artifacts.map((item) => ({ id: item.id, title: item.title })),
+  };
+  if (entry.role === 'user') {
+    return { ...base, role: 'user', text: entry.text };
+  }
+  return { ...base, role: 'assistant', phase: 'final', text: entry.text };
+}
+
+/**
+ * Append-only, case-insensitive searchable Pure History store persisted as JSONL under `<dataDir>/history/pure-history.jsonl`.
+ */
+export class PureHistoryStore {
+  readonly filePath: string;
+  private readonly entries: HistoryEntry[] = [];
+  private readonly seenIds = new Set<string>();
+  private writeQueue: Promise<void> = Promise.resolve();
+
+  constructor(options: PureHistoryStoreOptions) {
+    const historyDir = path.join(options.dataDir, 'history');
+    this.filePath = path.join(historyDir, 'pure-history.jsonl');
+    this.loadFromDisk();
+  }
+
+  private loadFromDisk(): void {
+    if (!existsSync(this.filePath)) return;
+    const raw = readFileSync(this.filePath, 'utf8');
+    const lines = raw.split(/\r?\n/u);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        const sanitized = sanitizeHistoryEntry(parsed);
+        if (!sanitized || this.seenIds.has(sanitized.id)) continue;
+        this.seenIds.add(sanitized.id);
+        this.entries.push(sanitized);
+      } catch {
+        // Ignore truncated/corrupted trailing line so restart recovery stays resilient.
+      }
+    }
+  }
+
+  count(): number {
+    return this.entries.length;
+  }
+
+  listAll(limit = 200): readonly HistoryEntry[] {
+    return this.search('', { limit });
+  }
+
+  /**
+   * Appends validated Pure History entries to memory and disk (serialized JSONL append).
+   */
+  async appendEntries(candidates: readonly HistoryEntry[]): Promise<readonly HistoryEntry[]> {
+    const accepted: HistoryEntry[] = [];
+    for (const candidate of candidates) {
+      const sanitized = sanitizeHistoryEntry(candidate);
+      if (!sanitized || this.seenIds.has(sanitized.id)) continue;
+      this.seenIds.add(sanitized.id);
+      this.entries.push(sanitized);
+      accepted.push(sanitized);
+    }
+
+    if (accepted.length === 0) return [];
+
+    const payload = `${accepted.map((entry) => JSON.stringify(entry)).join('\n')}\n`;
+    const runWrite = async (): Promise<void> => {
+      await mkdir(path.dirname(this.filePath), { recursive: true });
+      await appendFile(this.filePath, payload, 'utf8');
+    };
+
+    const next = this.writeQueue.then(runWrite, runWrite);
+    this.writeQueue = next.catch(() => undefined);
+    await next;
+
+    return accepted.map(cloneHistoryEntry);
+  }
+
+  /**
+   * Extracts and archives all Pure History entries from a conversation segment on turn-over.
+   */
+  async archiveSegment(
+    source: Conversation,
+    segmentId: string,
+    messages: readonly ChatMessage[],
+  ): Promise<readonly HistoryEntry[]> {
+    const extracted = extractPureHistoryEntries(source, segmentId, messages);
+    return this.appendEntries(extracted);
+  }
+
+  /**
+   * Case-insensitive substring/token search across Pure History entries, returned newest-first.
+   */
+  search(query: string, options: PureHistorySearchOptions = {}): readonly HistoryEntry[] {
+    const limit =
+      typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
+        ? Math.min(Math.floor(options.limit), 500)
+        : 200;
+    const normalizedQuery = query.trim().toLowerCase();
+    const tokens = normalizedQuery ? normalizedQuery.split(/\s+/u).filter(Boolean) : [];
+
+    const indexed = this.entries
+      .map((entry, idx) => ({ entry, idx }))
+      .filter(({ entry }) => {
+        if (options.source && !sameConversation(entry.source, options.source)) {
+          return false;
+        }
+        if (tokens.length === 0) return true;
+        const haystack = buildSearchHaystack(entry);
+        return tokens.every((token) => haystack.includes(token));
+      });
+
+    indexed.sort((a, b) => {
+      const timeCmp = b.entry.at.localeCompare(a.entry.at);
+      if (timeCmp !== 0) return timeCmp;
+      return b.idx - a.idx;
+    });
+
+    return indexed.slice(0, limit).map(({ entry }) => cloneHistoryEntry(entry));
+  }
+
+  /** Ensures any pending disk writes are flushed before shutdown. */
+  async flush(): Promise<void> {
+    await this.writeQueue;
+  }
+}
+
+export function ensureHistoryDirSync(dataDir: string): string {
+  const dir = path.join(dataDir, 'history');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}

@@ -1,0 +1,1360 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+import type { CoreSnapshot, FolderGrantInput, MiniAppCall } from '@tiny-bunny/core-contract';
+import type {
+  AgentStatus,
+  BackgroundNotice,
+  ChatMessage,
+  Conversation,
+  DetailState,
+  DetailTurnOver,
+  HistoryEntry,
+  InlineCard,
+  LibraryItem,
+  MiniApp,
+  PermissionResponse,
+  PluginSelection,
+  QuestionResponse,
+  Settings,
+  SettingsChange,
+  ShellState,
+  Task,
+  Wish,
+} from '@tiny-bunny/shared-contract';
+import type { SessionStreamFrameView } from '@mavis/local-runtime-v2/cli-service';
+
+import { PureHistoryStore } from '../history/pure-history-store.js';
+import {
+  assertSafeIsolatedDataDir,
+  enforceZeroTelemetryEnvironment,
+} from '../data-dir.js';
+import type { TinyBunnyRuntimeHost } from '../runtime-host.js';
+import { CoreEventLog } from './event-log.js';
+import { SettingsStore } from './settings-store.js';
+import { HttpError } from './validation.js';
+
+export type CoreRuntimeMode = 'auto' | 'offline' | 'live';
+
+export interface TinyBunnyCoreEngineOptions {
+  readonly dataDir: string;
+  readonly runtimeMode?: CoreRuntimeMode;
+  readonly enableLiveMcp?: boolean;
+  readonly defaultWorkspaceDir?: string;
+}
+
+interface PersistedCoreState {
+  schemaVersion: 1;
+  mode: ShellState['mode'];
+  bunnySegmentSeq: number;
+  bunny: ShellState['bunny'];
+  board: {
+    tasks: Task[];
+    library: LibraryItem[];
+    miniapps: MiniApp[];
+  };
+  details: Record<string, DetailState>;
+  miniAppSegmentSeq: Record<string, number>;
+  cards: InlineCard[];
+  notices: BackgroundNotice[];
+  sessionMessages: Record<string, ChatMessage[]>;
+}
+
+const IDLE_STATUS: AgentStatus = { state: 'idle', label: '我在' };
+const WORKING_STATUS: AgentStatus = { state: 'working', label: '正在思考' };
+const BACKGROUND_STATUS: AgentStatus = { state: 'background', label: '后台处理中' };
+const WAITING_STATUS: AgentStatus = { state: 'waiting', label: '等你决定' };
+const STOPPED_STATUS: AgentStatus = { state: 'stopped', label: '已停下' };
+const FAILED_STATUS: AgentStatus = { state: 'failed', label: '需要你帮忙' };
+
+function createInitialPersistedState(): PersistedCoreState {
+  return {
+    schemaVersion: 1,
+    mode: { kind: 'bunny' },
+    bunnySegmentSeq: 1,
+    bunny: {
+      source: { kind: 'bunny' },
+      segmentId: 'bunny-seg-1',
+      status: { ...IDLE_STATUS },
+      messages: [],
+    },
+    board: {
+      tasks: [],
+      library: [],
+      miniapps: [],
+    },
+    details: {},
+    miniAppSegmentSeq: {},
+    cards: [],
+    notices: [],
+    sessionMessages: {},
+  };
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  mkdirSync(path.dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  const payload = `${JSON.stringify(data, null, 2)}\n`;
+  try {
+    writeFileSync(tempPath, payload, 'utf8');
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      try {
+        renameSync(tempPath, filePath);
+        return;
+      } catch (error) {
+        lastError = error;
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (attempt < 5 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+          const until = Date.now() + 20 * attempt;
+          while (Date.now() < until) {
+            // brief Windows retry
+          }
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw lastError;
+  } catch (error) {
+    try {
+      if (existsSync(tempPath)) unlinkSync(tempPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw error;
+  }
+}
+
+function extractStreamFrameUpdate(frame: SessionStreamFrameView): {
+  textDelta?: string;
+  finalAssistantText?: string;
+  error?: string;
+  done?: boolean;
+} {
+  const payload = frame.dataJson?.trim();
+  if (!payload) return {};
+  if (payload === '[DONE]') return { done: true };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  const event = parsed as Record<string, unknown>;
+
+  if (event.type === 'error') {
+    const msg =
+      typeof event.error === 'string'
+        ? event.error
+        : typeof event.message === 'string'
+          ? event.message
+          : 'Runtime stream error';
+    return { error: msg };
+  }
+
+  if (event.type === 6 || event.type === 'agent_message_chunk') {
+    const chunk = (event.agent_message_chunk ?? event.agentMessageChunk) as
+      | Record<string, unknown>
+      | undefined;
+    if (chunk && typeof chunk === 'object') {
+      const content = chunk.msg_content ?? chunk.msgContent ?? chunk.content;
+      if (typeof content === 'string' && content.length > 0) {
+        return { textDelta: content };
+      }
+    }
+  }
+
+  if (event.type === 2 || event.type === 'agent_message') {
+    const msg = (event.agent_message ?? event.agentMessage) as Record<string, unknown> | undefined;
+    if (msg && typeof msg === 'object' && msg.role === 'assistant') {
+      const content = msg.msg_content ?? msg.msgContent ?? msg.content;
+      if (msg.finish_reason === 'error' || msg.finishReason === 'error') {
+        return { error: typeof content === 'string' ? content : 'Assistant turn failed' };
+      }
+      if (typeof content === 'string' && content.trim()) {
+        return { finalAssistantText: content };
+      }
+    }
+  }
+
+  return {};
+}
+
+function formatWishPrompt(wish: Wish, resolveFolderPath: (id: string) => string | undefined): string {
+  const lines: string[] = [wish.text];
+  if (wish.attachments.length > 0) {
+    lines.push(
+      `[Attachments: ${wish.attachments.map((a) => `${a.name} (${a.kind})`).join(', ')}]`,
+    );
+  }
+  if (wish.folders.length > 0) {
+    lines.push(
+      `[Folders: ${wish.folders
+        .map((f) => {
+          const resolved = resolveFolderPath(f.id);
+          return resolved ? `${f.name} (${f.kind}: ${resolved})` : `${f.name} (${f.kind})`;
+        })
+        .join(', ')}]`,
+    );
+  }
+  return lines.join('\n');
+}
+
+function mapAssignmentStateToTaskState(rawState: string): Task['state'] {
+  switch (rawState) {
+    case 'queued':
+      return 'queued';
+    case 'running':
+      return 'running';
+    case 'waiting_approval':
+    case 'waiting_answer':
+      return 'waiting';
+    case 'completed':
+      return 'completed';
+    case 'stopped':
+      return 'stopped';
+    case 'failed':
+    case 'review_failed':
+    default:
+      return 'failed';
+  }
+}
+
+export class TinyBunnyCoreEngine {
+  readonly dataDir: string;
+  readonly statePath: string;
+  readonly history: PureHistoryStore;
+  readonly settings: SettingsStore;
+  readonly events: CoreEventLog;
+
+  private readonly runtimeMode: CoreRuntimeMode;
+  private readonly enableLiveMcp: boolean;
+  private readonly defaultWorkspaceDir?: string;
+
+  private state: PersistedCoreState;
+  /** Private MiniApp view tokens, never serialized into ShellState or CoreEvent. */
+  private readonly viewTokens = new Map<string, string>();
+  private readonly activeTurnControllers = new Map<string, AbortController>();
+  private readonly activeTurnPromises = new Set<Promise<void>>();
+
+  private runtimeHost?: TinyBunnyRuntimeHost;
+  private runtimeInitPromise?: Promise<TinyBunnyRuntimeHost | undefined>;
+  private bunnyMainSessionId?: string;
+  private bunnyAgentName?: string;
+  private runtimeEventAbort?: AbortController;
+  private runtimeEventPump?: Promise<void>;
+  private closed = false;
+
+  constructor(options: TinyBunnyCoreEngineOptions) {
+    enforceZeroTelemetryEnvironment();
+    this.dataDir = assertSafeIsolatedDataDir(options.dataDir);
+    mkdirSync(this.dataDir, { recursive: true });
+
+    this.runtimeMode = options.runtimeMode ?? 'auto';
+    this.enableLiveMcp = options.enableLiveMcp !== false;
+    this.defaultWorkspaceDir = options.defaultWorkspaceDir;
+
+    this.statePath = path.join(this.dataDir, 'state.json');
+    this.history = new PureHistoryStore({ dataDir: this.dataDir });
+    this.settings = new SettingsStore(this.dataDir);
+    this.events = new CoreEventLog(this.dataDir);
+    this.state = this.loadState();
+  }
+
+  get isLiveRuntimeActive(): boolean {
+    return this.runtimeHost !== undefined;
+  }
+
+  private loadState(): PersistedCoreState {
+    if (!existsSync(this.statePath)) {
+      return createInitialPersistedState();
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(this.statePath, 'utf8')) as Partial<PersistedCoreState>;
+      const initial = createInitialPersistedState();
+      return {
+        schemaVersion: 1,
+        mode: parsed.mode ?? initial.mode,
+        bunnySegmentSeq:
+          typeof parsed.bunnySegmentSeq === 'number' && parsed.bunnySegmentSeq >= 1
+            ? parsed.bunnySegmentSeq
+            : 1,
+        bunny: parsed.bunny
+          ? {
+              source: { kind: 'bunny' },
+              segmentId:
+                typeof parsed.bunny.segmentId === 'string' && parsed.bunny.segmentId
+                  ? parsed.bunny.segmentId
+                  : 'bunny-seg-1',
+              status: parsed.bunny.status ?? { ...IDLE_STATUS },
+              messages: Array.isArray(parsed.bunny.messages) ? [...parsed.bunny.messages] : [],
+            }
+          : initial.bunny,
+        board: {
+          tasks: Array.isArray(parsed.board?.tasks) ? [...parsed.board.tasks] : [],
+          library: Array.isArray(parsed.board?.library) ? [...parsed.board.library] : [],
+          miniapps: Array.isArray(parsed.board?.miniapps) ? [...parsed.board.miniapps] : [],
+        },
+        details:
+          parsed.details && typeof parsed.details === 'object' && !Array.isArray(parsed.details)
+            ? { ...parsed.details }
+            : {},
+        miniAppSegmentSeq:
+          parsed.miniAppSegmentSeq &&
+          typeof parsed.miniAppSegmentSeq === 'object' &&
+          !Array.isArray(parsed.miniAppSegmentSeq)
+            ? { ...parsed.miniAppSegmentSeq }
+            : {},
+        cards: Array.isArray(parsed.cards) ? [...parsed.cards] : [],
+        notices: Array.isArray(parsed.notices) ? [...parsed.notices] : [],
+        sessionMessages:
+          parsed.sessionMessages &&
+          typeof parsed.sessionMessages === 'object' &&
+          !Array.isArray(parsed.sessionMessages)
+            ? { ...parsed.sessionMessages }
+            : {},
+      };
+    } catch {
+      return createInitialPersistedState();
+    }
+  }
+
+  private persistState(): void {
+    writeJsonAtomic(this.statePath, this.state);
+  }
+
+  /**
+   * Initializes live runtime host if requested (`live` mode, or `auto` mode when a MiniMax API key is present).
+   * In offline mode (no key), starts immediately with zero external dependencies.
+   */
+  async init(): Promise<void> {
+    if (this.runtimeMode === 'offline') return;
+    const hasMiniMaxKey = Boolean(this.settings.getApiKey('minimax'));
+    const forceRuntime =
+      this.runtimeMode === 'live' || process.env.TINY_BUNNY_ENABLE_RUNTIME === '1';
+    if (!hasMiniMaxKey && !forceRuntime) return;
+    await this.ensureLiveRuntime();
+  }
+
+  private async ensureLiveRuntime(): Promise<TinyBunnyRuntimeHost | undefined> {
+    if (this.closed || this.runtimeMode === 'offline') return undefined;
+    if (this.runtimeHost) return this.runtimeHost;
+    if (this.runtimeInitPromise) return this.runtimeInitPromise;
+
+    this.runtimeInitPromise = (async () => {
+      try {
+        const { createTinyBunnyRuntimeHost } = await import('../runtime-host.js');
+        const host = await createTinyBunnyRuntimeHost({
+          dataDir: this.dataDir,
+          profile: 'desktop',
+          enableLiveMcp: this.enableLiveMcp,
+          ...(this.defaultWorkspaceDir ? { defaultWorkspaceDir: this.defaultWorkspaceDir } : {}),
+        });
+        const apiKey = this.settings.getApiKey('minimax');
+        if (apiKey) {
+          await host.cliService.upsertMiniMaxApiKey({
+            apiKey,
+            saveAndUse: true,
+          });
+        }
+        const root = await host.cliService.getBunnyRoot();
+        this.runtimeHost = host;
+        this.bunnyMainSessionId = root.mainSessionId;
+        this.bunnyAgentName = root.agentName;
+        this.startRuntimeEventPump(host);
+        await this.syncFromLiveRuntime(host);
+        return host;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[tiny-bunny-core] Live runtime unavailable, staying in offline mode: ${message}`);
+        return undefined;
+      } finally {
+        this.runtimeInitPromise = undefined;
+      }
+    })();
+
+    return this.runtimeInitPromise;
+  }
+
+  private startRuntimeEventPump(host: TinyBunnyRuntimeHost): void {
+    this.runtimeEventAbort?.abort();
+    const abort = new AbortController();
+    this.runtimeEventAbort = abort;
+
+    this.runtimeEventPump = (async () => {
+      try {
+        for await (const event of host.cliService.watchEvents(abort.signal)) {
+          if (abort.signal.aborted) break;
+          if (event.type === 'assignment.updated' || event.type === 'workline.updated') {
+            await this.syncTasksFromLiveRuntime(host).catch(() => undefined);
+          }
+        }
+      } catch {
+        // Expected on abort during shutdown.
+      }
+    })();
+  }
+
+  private async syncFromLiveRuntime(host: TinyBunnyRuntimeHost): Promise<void> {
+    await this.syncTasksFromLiveRuntime(host).catch(() => undefined);
+    if (host.host.application?.miniApps) {
+      try {
+        const listed = await host.host.application.miniApps.list();
+        for (const item of listed.miniApps) {
+          const rec = item as unknown as Record<string, unknown>;
+          const id = typeof rec.id === 'string' ? rec.id : typeof rec.pluginId === 'string' ? rec.pluginId : '';
+          if (!id) continue;
+          const name = typeof rec.name === 'string' && rec.name ? rec.name : id;
+          const purpose = typeof rec.description === 'string' ? rec.description : '';
+          const category = typeof rec.category === 'string' ? rec.category : 'miniapp';
+          this.upsertMiniAppRecord({
+            id,
+            name,
+            purpose,
+            category,
+            state: 'stopped',
+          });
+        }
+      } catch {
+        // Ignore miniapp discovery failure in M1.
+      }
+    }
+  }
+
+  private async syncTasksFromLiveRuntime(host: TinyBunnyRuntimeHost): Promise<void> {
+    if (!this.bunnyMainSessionId) return;
+    const dispatched = await host.cliService.listDispatchedTaskSessions([this.bunnyMainSessionId], 50);
+    for (const item of dispatched) {
+      const state = mapAssignmentStateToTaskState(
+        item.assignmentCompletionState ?? item.status,
+      );
+      const task: Task = {
+        id: item.sessionId,
+        title: item.title?.trim() || item.sessionId,
+        label:
+          state === 'completed'
+            ? '已完成'
+            : state === 'running'
+              ? '正在处理中'
+              : state === 'waiting'
+                ? '等你决定'
+                : state === 'stopped'
+                  ? '已停下'
+                  : state === 'failed'
+                    ? item.errorMessage || '执行失败'
+                    : '排队中',
+        state,
+        updatedAt: new Date(item.updatedAtMs || Date.now()).toISOString(),
+        sessionId: item.sessionId,
+        artifacts: [],
+      };
+      this.upsertTask(task);
+    }
+  }
+
+  private upsertTask(task: Task): void {
+    const idx = this.state.board.tasks.findIndex((t) => t.id === task.id);
+    if (idx >= 0) {
+      this.state.board.tasks[idx] = task;
+    } else {
+      this.state.board.tasks.unshift(task);
+    }
+    this.persistState();
+    this.events.emit({ type: 'task.changed', task });
+  }
+
+  private upsertMiniAppRecord(app: MiniApp): MiniApp {
+    const idx = this.state.board.miniapps.findIndex((a) => a.id === app.id);
+    if (idx >= 0) {
+      this.state.board.miniapps[idx] = { ...this.state.board.miniapps[idx], ...app };
+    } else {
+      this.state.board.miniapps.push({ ...app });
+    }
+    this.settings.syncConnection({
+      id: app.id,
+      kind: 'miniapp',
+      name: app.name,
+      enabled: true,
+      state: app.state === 'failed' ? 'needs-attention' : 'connected',
+    });
+    this.persistState();
+    return this.state.board.miniapps.find((a) => a.id === app.id)!;
+  }
+
+  private ensureMiniAppDetail(appId: string): DetailState {
+    const existing = this.state.details[appId];
+    if (existing) return existing;
+
+    const app = this.state.board.miniapps.find((item) => item.id === appId);
+    const displayName = app?.name ?? appId;
+    const segSeq = (this.state.miniAppSegmentSeq[appId] ?? 0) + 1;
+    this.state.miniAppSegmentSeq[appId] = segSeq;
+
+    const detail: DetailState = {
+      source: { kind: 'miniapp', appId },
+      sessionId: `miniapp-${appId}-session`,
+      segmentId: `miniapp-${appId}-seg-${segSeq}`,
+      status: { ...IDLE_STATUS },
+      plugins: [
+        {
+          id: appId,
+          name: displayName,
+          own: true,
+          active: true,
+          selected: true,
+        },
+      ],
+      messages: [],
+    };
+    this.state.details[appId] = detail;
+    this.persistState();
+    return detail;
+  }
+
+  private setConversationStatus(source: Conversation, status: AgentStatus): void {
+    if (source.kind === 'bunny') {
+      this.state.bunny = {
+        ...this.state.bunny,
+        status: { ...status },
+      };
+    } else {
+      const detail = this.ensureMiniAppDetail(source.appId);
+      this.state.details[source.appId] = {
+        ...detail,
+        status: { ...status },
+      };
+    }
+    this.persistState();
+    this.events.emit({ type: 'status.changed', source, status: { ...status } });
+  }
+
+  private appendConversationMessage(source: Conversation, message: ChatMessage): void {
+    if (source.kind === 'bunny') {
+      const messages = [...this.state.bunny.messages];
+      const existingIdx = messages.findIndex((m) => m.id === message.id);
+      if (existingIdx >= 0) {
+        messages[existingIdx] = message;
+      } else {
+        messages.push(message);
+      }
+      this.state.bunny = { ...this.state.bunny, messages };
+      this.persistState();
+      this.events.emit({
+        type: 'message.upsert',
+        source,
+        segmentId: this.state.bunny.segmentId,
+        message,
+      });
+    } else {
+      const detail = this.ensureMiniAppDetail(source.appId);
+      const messages = [...detail.messages];
+      const existingIdx = messages.findIndex((m) => m.id === message.id);
+      if (existingIdx >= 0) {
+        messages[existingIdx] = message;
+      } else {
+        messages.push(message);
+      }
+      this.state.details[source.appId] = { ...detail, messages };
+      this.persistState();
+      this.events.emit({
+        type: 'message.upsert',
+        source,
+        segmentId: detail.segmentId,
+        message,
+      });
+    }
+  }
+
+  getSnapshot(): CoreSnapshot {
+    const state: ShellState = {
+      mode: { ...this.state.mode },
+      bunny: {
+        source: { kind: 'bunny' },
+        segmentId: this.state.bunny.segmentId,
+        status: { ...this.state.bunny.status },
+        messages: [...this.state.bunny.messages],
+      },
+      board: {
+        tasks: [...this.state.board.tasks],
+        library: [...this.state.board.library],
+        miniapps: [...this.state.board.miniapps],
+      },
+      details: Object.fromEntries(
+        Object.entries(this.state.details).map(([key, detail]) => [
+          key,
+          {
+            ...detail,
+            status: { ...detail.status },
+            plugins: detail.plugins.map((p) => ({ ...p })),
+            messages: [...detail.messages],
+          },
+        ]),
+      ),
+      cards: [...this.state.cards],
+      notices: [...this.state.notices],
+      settings: this.settings.getSettings(),
+    };
+    return {
+      state,
+      cursor: this.events.currentCursor(),
+    };
+  }
+
+  listTasks(): readonly Task[] {
+    return [...this.state.board.tasks];
+  }
+
+  listLibrary(): readonly LibraryItem[] {
+    return [...this.state.board.library];
+  }
+
+  listMiniApps(): readonly MiniApp[] {
+    return [...this.state.board.miniapps];
+  }
+
+  getMiniAppDetail(appId: string): DetailState {
+    const detail = this.ensureMiniAppDetail(appId);
+    return {
+      ...detail,
+      status: { ...detail.status },
+      plugins: detail.plugins.map((p) => ({ ...p })),
+      messages: [...detail.messages],
+    };
+  }
+
+  searchHistory(query: string): readonly HistoryEntry[] {
+    return this.history.search(query);
+  }
+
+  async readSessionMessages(sessionId: string): Promise<readonly ChatMessage[]> {
+    if (sessionId === 'bunny' || (this.bunnyMainSessionId && sessionId === this.bunnyMainSessionId)) {
+      return [...this.state.bunny.messages];
+    }
+    for (const detail of Object.values(this.state.details)) {
+      if (detail.sessionId === sessionId) {
+        return [...detail.messages];
+      }
+    }
+    if (this.state.sessionMessages[sessionId]) {
+      return [...this.state.sessionMessages[sessionId]];
+    }
+    if (this.runtimeHost) {
+      try {
+        const resp = await this.runtimeHost.cliService.getMessages({ id: sessionId, limit: 100 });
+        if (Array.isArray(resp.messages)) {
+          return resp.messages
+            .filter((m) => m.role === 'user' || m.role === 'assistant')
+            .map((m, idx): ChatMessage => {
+              const at = new Date().toISOString();
+              const text = m.msgContent ?? '';
+              if (m.role === 'user') {
+                return {
+                  id: `rt-${sessionId}-${idx}`,
+                  at,
+                  kind: 'user',
+                  text,
+                  attachments: [],
+                  folders: [],
+                };
+              }
+              return {
+                id: `rt-${sessionId}-${idx}`,
+                at,
+                kind: 'assistant',
+                phase: 'final',
+                text,
+                artifacts: [],
+              };
+            });
+        }
+      } catch {
+        // Fall through to 404.
+      }
+    }
+    throw new HttpError(404, 'NOT_FOUND', `Session "${sessionId}" was not found.`);
+  }
+
+  getSettings(): Settings {
+    return this.settings.getSettings();
+  }
+
+  async updateSettings(change: SettingsChange): Promise<Settings> {
+    const updated = this.settings.applyChange(change);
+
+    if (change.kind === 'set-key' && change.providerId === 'minimax') {
+      if (this.runtimeHost) {
+        await this.runtimeHost.cliService
+          .upsertMiniMaxApiKey({ apiKey: change.value, saveAndUse: true })
+          .catch(() => undefined);
+      } else if (this.runtimeMode === 'auto') {
+        void this.ensureLiveRuntime();
+      }
+    }
+
+    if (change.kind === 'models' && this.runtimeHost && this.bunnyMainSessionId) {
+      await this.runtimeHost.cliService
+        .selectModel({
+          providerId: change.roles.bunny.providerId,
+          modelId: change.roles.bunny.modelId,
+          sessionId: this.bunnyMainSessionId,
+        })
+        .catch(() => undefined);
+    }
+
+    return updated;
+  }
+
+  grantFolder(input: FolderGrantInput): Settings {
+    return this.settings.grantHostFolder(input);
+  }
+
+  async submitWish(wish: Wish): Promise<void> {
+    const source: Conversation = { kind: 'bunny' };
+    const now = new Date().toISOString();
+    const userMsg: ChatMessage = {
+      id: `msg-u-${randomUUID().slice(0, 8)}`,
+      at: now,
+      kind: 'user',
+      text: wish.text,
+      attachments: wish.attachments.map((a) => ({ ...a })),
+      folders: wish.folders.map((f) => ({ ...f })),
+    };
+    this.appendConversationMessage(source, userMsg);
+
+    const turnKey = 'bunny';
+    this.activeTurnControllers.get(turnKey)?.abort();
+    const controller = new AbortController();
+    this.activeTurnControllers.set(turnKey, controller);
+
+    const runPromise = this.executeConversationTurn(source, wish, controller.signal)
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        const message = error instanceof Error ? error.message : String(error);
+        this.appendConversationMessage(source, {
+          id: `msg-n-${randomUUID().slice(0, 8)}`,
+          at: new Date().toISOString(),
+          kind: 'notice',
+          tone: 'error',
+          text: `处理遇到问题：${message}`,
+        });
+        this.setConversationStatus(source, FAILED_STATUS);
+      })
+      .finally(() => {
+        if (this.activeTurnControllers.get(turnKey) === controller) {
+          this.activeTurnControllers.delete(turnKey);
+        }
+        this.activeTurnPromises.delete(runPromise);
+      });
+
+    this.activeTurnPromises.add(runPromise);
+  }
+
+  async chatMiniApp(appId: string, wish: Wish): Promise<void> {
+    const existingApp = this.state.board.miniapps.find((a) => a.id === appId);
+    if (!existingApp) {
+      const created = this.upsertMiniAppRecord({
+        id: appId,
+        name: appId,
+        purpose: '',
+        category: 'miniapp',
+        state: 'running',
+        lastUsedAt: new Date().toISOString(),
+      });
+      this.events.emit({ type: 'miniapp.changed', app: created });
+    }
+    this.ensureMiniAppDetail(appId);
+
+    const source: Conversation = { kind: 'miniapp', appId };
+    const userMsg: ChatMessage = {
+      id: `msg-u-${randomUUID().slice(0, 8)}`,
+      at: new Date().toISOString(),
+      kind: 'user',
+      text: wish.text,
+      attachments: wish.attachments.map((a) => ({ ...a })),
+      folders: wish.folders.map((f) => ({ ...f })),
+    };
+    this.appendConversationMessage(source, userMsg);
+
+    const turnKey = `miniapp:${appId}`;
+    this.activeTurnControllers.get(turnKey)?.abort();
+    const controller = new AbortController();
+    this.activeTurnControllers.set(turnKey, controller);
+
+    const runPromise = this.executeConversationTurn(source, wish, controller.signal)
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        const message = error instanceof Error ? error.message : String(error);
+        this.appendConversationMessage(source, {
+          id: `msg-n-${randomUUID().slice(0, 8)}`,
+          at: new Date().toISOString(),
+          kind: 'notice',
+          tone: 'error',
+          text: `施工处理遇到问题：${message}`,
+        });
+        this.setConversationStatus(source, FAILED_STATUS);
+      })
+      .finally(() => {
+        if (this.activeTurnControllers.get(turnKey) === controller) {
+          this.activeTurnControllers.delete(turnKey);
+        }
+        this.activeTurnPromises.delete(runPromise);
+      });
+
+    this.activeTurnPromises.add(runPromise);
+  }
+
+  private async executeConversationTurn(
+    source: Conversation,
+    wish: Wish,
+    signal: AbortSignal,
+  ): Promise<void> {
+    this.setConversationStatus(source, WORKING_STATUS);
+
+    const segmentId =
+      source.kind === 'bunny'
+        ? this.state.bunny.segmentId
+        : this.ensureMiniAppDetail(source.appId).segmentId;
+
+    // Live runtime path for Bunny main conversation when runtime host & API key are available.
+    if (
+      source.kind === 'bunny' &&
+      this.runtimeMode !== 'offline' &&
+      Boolean(this.settings.getApiKey('minimax'))
+    ) {
+      const host = await this.ensureLiveRuntime();
+      if (host && this.bunnyMainSessionId && !signal.aborted) {
+        const opened = await host.cliService.sendMessage({
+          id: this.bunnyMainSessionId,
+          content: formatWishPrompt(wish, (id) => this.settings.getFolderPath(id)),
+          turnId: `wish-${randomUUID().slice(0, 8)}`,
+        });
+        if (!opened.ok) {
+          throw new Error(`${opened.body.key}: ${opened.body.message}`);
+        }
+        const assistantId = `msg-a-${randomUUID().slice(0, 8)}`;
+        let streamedText = '';
+        let finalText = '';
+
+        for await (const frame of opened.source) {
+          if (signal.aborted) break;
+          const update = extractStreamFrameUpdate(frame);
+          if (update.error) {
+            throw new Error(update.error);
+          }
+          if (update.textDelta) {
+            streamedText += update.textDelta;
+            this.events.emit({
+              type: 'message.delta',
+              source,
+              segmentId,
+              messageId: assistantId,
+              text: update.textDelta,
+            });
+          }
+          if (update.finalAssistantText) {
+            finalText = update.finalAssistantText;
+          }
+          if (update.done) break;
+        }
+
+        if (signal.aborted) return;
+
+        const resolvedText = (finalText || streamedText).trim() || '已收到你的请求。';
+        this.appendConversationMessage(source, {
+          id: assistantId,
+          at: new Date().toISOString(),
+          kind: 'assistant',
+          phase: 'final',
+          text: resolvedText,
+          artifacts: [],
+        });
+
+        await this.syncTasksFromLiveRuntime(host).catch(() => undefined);
+        const hasOpenTasks = this.state.board.tasks.some(
+          (t) => t.state === 'running' || t.state === 'queued',
+        );
+        const hasPendingCards = this.state.cards.some((c) => c.state === 'pending');
+        this.setConversationStatus(
+          source,
+          hasPendingCards ? WAITING_STATUS : hasOpenTasks ? BACKGROUND_STATUS : IDLE_STATUS,
+        );
+        return;
+      }
+    }
+
+    // Offline graceful degradation path: streams realistic deltas + final reply with zero network dependency.
+    const assistantId = `msg-a-${randomUUID().slice(0, 8)}`;
+    const replyChunks =
+      source.kind === 'bunny'
+        ? [
+            `已记下你的愿望：「${wish.text}」。`,
+            '当前处于离线托管模式，可在设置中配置模型 API Key 以启用完整 Bunny 执行。',
+          ]
+        : [
+            `已在 ${source.appId} 施工上下文收到：「${wish.text}」。`,
+            '当前为离线模式，配置模型 API Key 后将直连细节 Agent 施工。',
+          ];
+
+    for (const chunk of replyChunks) {
+      await delayWithAbort(10, signal);
+      if (signal.aborted) return;
+      this.events.emit({
+        type: 'message.delta',
+        source,
+        segmentId,
+        messageId: assistantId,
+        text: chunk,
+      });
+    }
+
+    if (signal.aborted) return;
+    const finalText = replyChunks.join('');
+    this.appendConversationMessage(source, {
+      id: assistantId,
+      at: new Date().toISOString(),
+      kind: 'assistant',
+      phase: 'final',
+      text: finalText,
+      artifacts: [],
+    });
+
+    const hasPendingCards = this.state.cards.some((c) => c.state === 'pending');
+    this.setConversationStatus(source, hasPendingCards ? WAITING_STATUS : IDLE_STATUS);
+  }
+
+  async turnOverBunny(reason: 'manual' | 'automatic' = 'manual'): Promise<readonly HistoryEntry[]> {
+    const previousSegmentId = this.state.bunny.segmentId;
+    const messagesToArchive = [...this.state.bunny.messages];
+    const archived = await this.history.archiveSegment(
+      { kind: 'bunny' },
+      previousSegmentId,
+      messagesToArchive,
+    );
+
+    this.state.bunnySegmentSeq += 1;
+    const nextSegmentId = `bunny-seg-${this.state.bunnySegmentSeq}`;
+    this.state.bunny = {
+      source: { kind: 'bunny' },
+      segmentId: nextSegmentId,
+      status: { ...IDLE_STATUS },
+      messages: [],
+    };
+    this.persistState();
+
+    this.events.emit({
+      type: 'segment.changed',
+      source: { kind: 'bunny' },
+      previousSegmentId,
+      segmentId: nextSegmentId,
+      reason,
+    });
+    this.events.emit({
+      type: 'status.changed',
+      source: { kind: 'bunny' },
+      status: { ...IDLE_STATUS },
+    });
+
+    if (this.runtimeHost && this.bunnyMainSessionId && this.bunnyAgentName) {
+      await this.runtimeHost.cliService
+        .requestCompaction({ id: this.bunnyMainSessionId, name: this.bunnyAgentName })
+        .catch(() => undefined);
+    }
+
+    return archived;
+  }
+
+  async turnOverMiniApp(
+    appId: string,
+    input: DetailTurnOver = {},
+    reason: 'manual' | 'automatic' = 'manual',
+  ): Promise<readonly HistoryEntry[]> {
+    const detail = this.ensureMiniAppDetail(appId);
+    const previousSegmentId = detail.segmentId;
+    const archived = await this.history.archiveSegment(
+      { kind: 'miniapp', appId },
+      previousSegmentId,
+      detail.messages,
+    );
+
+    const nextSeq = (this.state.miniAppSegmentSeq[appId] ?? 1) + 1;
+    this.state.miniAppSegmentSeq[appId] = nextSeq;
+    const nextSegmentId = `miniapp-${appId}-seg-${nextSeq}`;
+
+    let nextPlugins: PluginSelection[] = detail.plugins.map((p) => ({ ...p }));
+    if (input.pluginIds !== undefined) {
+      const requested = new Set(input.pluginIds);
+      nextPlugins = nextPlugins.map((plugin) => ({
+        ...plugin,
+        selected: plugin.own ? true : requested.has(plugin.id),
+      }));
+      for (const requestedId of requested) {
+        if (!nextPlugins.some((plugin) => plugin.id === requestedId)) {
+          nextPlugins.push({
+            id: requestedId,
+            name: requestedId,
+            own: false,
+            active: false,
+            selected: true,
+          });
+        }
+      }
+    }
+    // Staged selections take effect on the new segment.
+    nextPlugins = nextPlugins.map((plugin) => ({
+      ...plugin,
+      active: plugin.own ? true : plugin.selected,
+    }));
+
+    this.state.details[appId] = {
+      ...detail,
+      segmentId: nextSegmentId,
+      status: { ...IDLE_STATUS },
+      plugins: nextPlugins,
+      messages: [],
+    };
+    this.persistState();
+
+    this.events.emit({
+      type: 'segment.changed',
+      source: { kind: 'miniapp', appId },
+      previousSegmentId,
+      segmentId: nextSegmentId,
+      reason,
+    });
+    this.events.emit({
+      type: 'status.changed',
+      source: { kind: 'miniapp', appId },
+      status: { ...IDLE_STATUS },
+    });
+
+    return archived;
+  }
+
+  updateMiniAppPlugins(appId: string, pluginIds: readonly string[]): void {
+    const detail = this.ensureMiniAppDetail(appId);
+    const selectedSet = new Set(pluginIds);
+    const updated: PluginSelection[] = detail.plugins.map((plugin) => ({
+      ...plugin,
+      selected: plugin.own ? true : selectedSet.has(plugin.id),
+    }));
+    for (const id of selectedSet) {
+      if (!updated.some((plugin) => plugin.id === id)) {
+        updated.push({
+          id,
+          name: id,
+          own: false,
+          active: false,
+          selected: true,
+        });
+      }
+    }
+    this.state.details[appId] = {
+      ...detail,
+      plugins: updated,
+    };
+    this.persistState();
+  }
+
+  openMiniApp(appId: string): { readonly viewToken: string } {
+    const now = new Date().toISOString();
+    const existing = this.state.board.miniapps.find((item) => item.id === appId);
+    const app = this.upsertMiniAppRecord({
+      id: appId,
+      name: existing?.name ?? appId,
+      purpose: existing?.purpose ?? '',
+      category: existing?.category ?? 'miniapp',
+      state: 'running',
+      lastUsedAt: now,
+    });
+    this.ensureMiniAppDetail(appId);
+
+    const viewToken = randomBytes(32).toString('hex');
+    this.viewTokens.set(appId, viewToken);
+    this.events.emit({ type: 'miniapp.changed', app });
+    return { viewToken };
+  }
+
+  stopMiniApp(appId: string): void {
+    this.viewTokens.delete(appId);
+    this.activeTurnControllers.get(`miniapp:${appId}`)?.abort();
+    const existing = this.state.board.miniapps.find((item) => item.id === appId);
+    if (!existing) {
+      throw new HttpError(404, 'NOT_FOUND', `MiniApp "${appId}" was not found.`);
+    }
+    const stopped = this.upsertMiniAppRecord({
+      ...existing,
+      state: 'stopped',
+    });
+    this.events.emit({ type: 'miniapp.changed', app: stopped });
+  }
+
+  handleMiniAppBridgeCall(appId: string, call: MiniAppCall): unknown {
+    this.ensureMiniAppDetail(appId);
+    if (call.method === 'message.append') {
+      const args = (call.args && typeof call.args === 'object' ? call.args : {}) as Record<
+        string,
+        unknown
+      >;
+      const text = typeof args.text === 'string' ? args.text.trim() : '';
+      if (!text) {
+        throw new HttpError(400, 'VALIDATION_ERROR', 'message.append requires non-empty args.text.');
+      }
+      const message: ChatMessage = {
+        id: `msg-bridge-${randomUUID().slice(0, 8)}`,
+        at: new Date().toISOString(),
+        kind: 'assistant',
+        phase: 'final',
+        text,
+        artifacts: [],
+      };
+      this.appendConversationMessage({ kind: 'miniapp', appId }, message);
+      return { ok: true, messageId: message.id };
+    }
+    return { ok: true, appId, method: call.method };
+  }
+
+  async stopAll(): Promise<void> {
+    for (const controller of this.activeTurnControllers.values()) {
+      controller.abort();
+    }
+    this.activeTurnControllers.clear();
+
+    if (this.runtimeHost && this.bunnyMainSessionId) {
+      await this.runtimeHost.cliService
+        .abortSession({ id: this.bunnyMainSessionId })
+        .catch(() => undefined);
+    }
+
+    const now = new Date().toISOString();
+    for (let i = 0; i < this.state.board.tasks.length; i += 1) {
+      const task = this.state.board.tasks[i];
+      if (task.state === 'running' || task.state === 'queued' || task.state === 'waiting') {
+        if (this.runtimeHost && task.sessionId) {
+          await this.runtimeHost.cliService
+            .abortSession({ id: task.sessionId })
+            .catch(() => undefined);
+        }
+        const stopped: Task = {
+          ...task,
+          state: 'stopped',
+          label: '已按你的要求停下',
+          updatedAt: now,
+        };
+        this.state.board.tasks[i] = stopped;
+        this.events.emit({ type: 'task.changed', task: stopped });
+      }
+    }
+
+    this.setConversationStatus({ kind: 'bunny' }, STOPPED_STATUS);
+    for (const appId of Object.keys(this.state.details)) {
+      const detail = this.state.details[appId];
+      if (detail.status.state === 'working' || detail.status.state === 'waiting') {
+        this.setConversationStatus({ kind: 'miniapp', appId }, STOPPED_STATUS);
+      }
+    }
+  }
+
+  async replyPermission(cardId: string, response: PermissionResponse): Promise<void> {
+    const idx = this.state.cards.findIndex((c) => c.id === cardId && c.kind === 'permission');
+    if (idx < 0) {
+      throw new HttpError(404, 'NOT_FOUND', `Permission request "${cardId}" was not found.`);
+    }
+    const card = this.state.cards[idx];
+    if (card.kind !== 'permission') {
+      throw new HttpError(400, 'VALIDATION_ERROR', `Card "${cardId}" is not a permission card.`);
+    }
+    if (card.state !== 'pending') {
+      throw new HttpError(409, 'CONFLICT', `Permission request "${cardId}" is already ${card.state}.`);
+    }
+
+    const resolved: InlineCard = {
+      ...card,
+      state: 'answered',
+      reply: response.reply,
+    };
+    this.state.cards[idx] = resolved;
+    this.persistState();
+    this.events.emit({ type: 'card.changed', card: resolved });
+
+    if (this.runtimeHost && this.bunnyAgentName) {
+      // Matches @mavis/protocol/local PermissionReply: AllowOnce = 0, Deny = 2.
+      const runtimeReply = response.reply === 'allow-once' ? 0 : 2;
+      await this.runtimeHost.cliService
+        .replyPermission({
+          name: this.bunnyAgentName,
+          requestId: cardId,
+          reply: runtimeReply,
+        })
+        .catch(() => undefined);
+    }
+
+    if (!this.state.cards.some((c) => c.state === 'pending')) {
+      this.setConversationStatus({ kind: 'bunny' }, IDLE_STATUS);
+    }
+  }
+
+  async answerQuestions(cardId: string, response: QuestionResponse): Promise<void> {
+    const idx = this.state.cards.findIndex((c) => c.id === cardId && c.kind === 'question');
+    if (idx < 0) {
+      throw new HttpError(404, 'NOT_FOUND', `Question card "${cardId}" was not found.`);
+    }
+    const card = this.state.cards[idx];
+    if (card.kind !== 'question') {
+      throw new HttpError(400, 'VALIDATION_ERROR', `Card "${cardId}" is not a question card.`);
+    }
+    if (card.state !== 'pending') {
+      throw new HttpError(409, 'CONFLICT', `Question card "${cardId}" is already ${card.state}.`);
+    }
+
+    // Verify required questions are answered.
+    const answeredById = new Map(response.answers.map((a) => [a.questionId, a]));
+    for (const q of card.questions) {
+      if (!q.required) continue;
+      const ans = answeredById.get(q.id);
+      if (!ans) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          `Required question "${q.id}" must be answered.`,
+        );
+      }
+      if (ans.kind === 'multiple' && ans.optionIds.length === 0) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          `Required multiple-choice question "${q.id}" must select at least one option.`,
+        );
+      }
+      if (ans.kind === 'text' && !ans.text.trim()) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          `Required text question "${q.id}" must not be empty.`,
+        );
+      }
+    }
+
+    const resolved: InlineCard = {
+      ...card,
+      state: 'answered',
+      answers: response.answers.map((a) =>
+        a.kind === 'multiple' ? { ...a, optionIds: [...a.optionIds] } : { ...a },
+      ),
+    };
+    this.state.cards[idx] = resolved;
+    this.persistState();
+    this.events.emit({ type: 'card.changed', card: resolved });
+
+    if (!this.state.cards.some((c) => c.state === 'pending')) {
+      this.setConversationStatus({ kind: 'bunny' }, IDLE_STATUS);
+    }
+  }
+
+  markNoticeRead(noticeId: string): void {
+    const before = this.state.notices.length;
+    this.state.notices = this.state.notices.filter((n) => n.id !== noticeId);
+    if (this.state.notices.length !== before) {
+      this.persistState();
+      this.events.emit({ type: 'notice.read', noticeId });
+    }
+  }
+
+  /**
+   * Core-internal helper to publish a card (used by runtime event bridge and offline tests).
+   */
+  publishCard(card: InlineCard): void {
+    const idx = this.state.cards.findIndex((c) => c.id === card.id);
+    if (idx >= 0) {
+      this.state.cards[idx] = card;
+    } else {
+      this.state.cards.push(card);
+    }
+    this.persistState();
+    this.events.emit({ type: 'card.changed', card });
+    if (card.state === 'pending') {
+      this.setConversationStatus({ kind: 'bunny' }, WAITING_STATUS);
+    }
+  }
+
+  /**
+   * Core-internal helper to publish a background notice.
+   */
+  publishNotice(notice: BackgroundNotice): void {
+    const idx = this.state.notices.findIndex((n) => n.id === notice.id);
+    if (idx >= 0) {
+      this.state.notices[idx] = notice;
+    } else {
+      this.state.notices.unshift(notice);
+    }
+    this.persistState();
+    this.events.emit({ type: 'notice.changed', notice });
+  }
+
+  /**
+   * Core-internal helper to add an artifact to the Library drawer.
+   */
+  addLibraryItem(item: LibraryItem): void {
+    const idx = this.state.board.library.findIndex((l) => l.id === item.id);
+    if (idx >= 0) {
+      this.state.board.library[idx] = item;
+    } else {
+      this.state.board.library.unshift(item);
+    }
+    this.persistState();
+    this.events.emit({ type: 'library.added', item });
+  }
+
+  /** Waits for any in-flight turns to settle (useful for deterministic tests and graceful drain). */
+  async waitForIdle(): Promise<void> {
+    while (this.activeTurnPromises.size > 0) {
+      await Promise.allSettled([...this.activeTurnPromises]);
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+
+    for (const controller of this.activeTurnControllers.values()) {
+      controller.abort();
+    }
+    this.activeTurnControllers.clear();
+    await Promise.allSettled([...this.activeTurnPromises]);
+
+    this.runtimeEventAbort?.abort();
+    if (this.runtimeEventPump) {
+      await Promise.race([
+        this.runtimeEventPump.catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+      ]);
+    }
+
+    this.events.closeAll();
+    await Promise.allSettled([this.history.flush(), this.events.flush()]);
+    this.persistState();
+
+    if (this.runtimeHost) {
+      await this.runtimeHost.close().catch(() => undefined);
+      this.runtimeHost = undefined;
+    }
+  }
+}
+
+function delayWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}

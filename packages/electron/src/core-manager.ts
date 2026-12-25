@@ -1,0 +1,842 @@
+import { spawn, type ChildProcess } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import http from 'node:http'
+import { homedir, tmpdir } from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import type {
+  CoreIpcDescriptor,
+  CoreSnapshot,
+  FolderGrantInput,
+} from '@tiny-bunny/core-contract'
+import type {
+  ChatMessage,
+  CoreEvent,
+  DetailTurnOver,
+  EventSubscription,
+  HistoryEntry,
+  LibraryItem,
+  MiniApp,
+  PermissionResponse,
+  QuestionResponse,
+  Settings,
+  SettingsChange,
+  Task,
+  Wish,
+} from '@tiny-bunny/shared-contract'
+
+export interface CoreManagerOptions {
+  /** Isolated data directory holding ipc.json, history, and runtime data. */
+  readonly dataDir?: string
+  /** Path to compiled Core sidecar entrypoint (default: dist/core/core-daemon.js). */
+  readonly coreEntryPath?: string
+  /** Working directory for the spawned Core process. */
+  readonly cwd?: string
+  /** Startup timeout waiting for ipc.json and healthy /v1/snapshot (ms). */
+  readonly startupTimeoutMs?: number
+  /** Optional fallback directory when env vars are unset (e.g. Electron userData). */
+  readonly fallbackDataDir?: string
+}
+
+export interface CoreStatus {
+  readonly running: boolean
+  readonly pid?: number
+  readonly managedByUs: boolean
+  readonly dataDir: string
+}
+
+class CoreHttpError extends Error {
+  readonly statusCode: number
+  constructor(statusCode: number, message: string) {
+    super(message)
+    this.name = 'CoreHttpError'
+    this.statusCode = statusCode
+  }
+}
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost'])
+const DEFAULT_STARTUP_TIMEOUT_MS = 25_000
+const SHUTDOWN_WAIT_MS = 3_500
+
+function canonicalizePathWithExistingAncestor(inputPath: string): string {
+  const resolved = path.resolve(inputPath)
+  const trailingSegments: string[] = []
+  let current = resolved
+
+  while (!existsSync(current)) {
+    const parent = path.dirname(current)
+    if (parent === current) break
+    trailingSegments.unshift(path.basename(current))
+    current = parent
+  }
+
+  let realBase = current
+  if (existsSync(current)) {
+    try {
+      realBase = realpathSync.native(current)
+    } catch {
+      try {
+        realBase = realpathSync(current)
+      } catch {
+        realBase = current
+      }
+    }
+  }
+
+  return trailingSegments.length > 0 ? path.join(realBase, ...trailingSegments) : realBase
+}
+
+function normalizeForComparison(inputPath: string): string {
+  const canonical = canonicalizePathWithExistingAncestor(inputPath)
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical
+}
+
+function isSameOrSubpath(candidatePath: string, forbiddenRoot: string): boolean {
+  const candidate = normalizeForComparison(candidatePath)
+  const root = normalizeForComparison(forbiddenRoot)
+  if (candidate === root) return true
+  const rel = path.relative(root, candidate)
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
+export function assertSafeElectronDataDir(dataDir: string): string {
+  const trimmed = dataDir.trim()
+  if (!trimmed) {
+    throw new Error('Tiny Bunny Electron requires a non-empty isolated dataDir.')
+  }
+  const resolved = canonicalizePathWithExistingAncestor(trimmed)
+  const userMinimaxDir = path.join(homedir(), '.minimax')
+  if (isSameOrSubpath(resolved, userMinimaxDir)) {
+    throw new Error(`Refusing to share user ~/.minimax dataDir (${resolved}).`)
+  }
+  if (process.platform === 'win32' && isSameOrSubpath(resolved, 'H:\\Code\\tiny-bunny')) {
+    throw new Error(`Refusing to place Core dataDir inside H:\\Code\\tiny-bunny (${resolved}).`)
+  }
+  return resolved
+}
+
+export function resolveElectronDataDir(explicit?: string, fallback?: string): string {
+  const candidate =
+    explicit?.trim() ||
+    process.env.TINY_BUNNY_DATA_DIR?.trim() ||
+    process.env.MINIMAX_DATA_DIR?.trim() ||
+    fallback?.trim()
+  if (candidate) {
+    return assertSafeElectronDataDir(candidate)
+  }
+  const defaultDir =
+    process.platform === 'win32' && existsSync('H:\\')
+      ? path.join('H:\\Temp\\tiny-bunny-dev', 'desktop')
+      : path.join(tmpdir(), 'tiny-bunny-dev', 'desktop')
+  return assertSafeElectronDataDir(defaultDir)
+}
+
+function resolveDefaultCoreEntry(): string {
+  const envEntry = process.env.TINY_BUNNY_CORE_ENTRY?.trim()
+  if (envEntry) return path.resolve(envEntry)
+
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url))
+  const candidates = [
+    path.resolve(moduleDir, '../core/core-daemon.js'),
+    path.resolve(moduleDir, '../../dist/core/core-daemon.js'),
+    path.resolve(process.cwd(), 'dist/core/core-daemon.js'),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  return candidates[0]!
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    return code === 'EPERM'
+  }
+}
+
+export function parseCoreIpcDescriptor(raw: unknown): CoreIpcDescriptor | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const record = raw as Record<string, unknown>
+  if (record.schemaVersion !== 1) return undefined
+  if (typeof record.pid !== 'number' || !Number.isInteger(record.pid) || record.pid <= 0) {
+    return undefined
+  }
+  if (
+    typeof record.port !== 'number' ||
+    !Number.isInteger(record.port) ||
+    record.port <= 0 ||
+    record.port > 65535
+  ) {
+    return undefined
+  }
+  if (typeof record.ownerToken !== 'string' || record.ownerToken.trim().length === 0) {
+    return undefined
+  }
+  if (typeof record.origin !== 'string') return undefined
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(record.origin)
+  } catch {
+    return undefined
+  }
+  if (parsedUrl.protocol !== 'http:') return undefined
+  if (!LOOPBACK_HOSTS.has(parsedUrl.hostname)) return undefined
+  const urlPort = parsedUrl.port ? Number(parsedUrl.port) : 80
+  if (urlPort !== record.port) return undefined
+
+  return {
+    schemaVersion: 1,
+    pid: record.pid,
+    origin: `http://${parsedUrl.hostname}:${record.port}`,
+    port: record.port,
+    ownerToken: record.ownerToken,
+  }
+}
+
+function readDescriptorFile(ipcPath: string): CoreIpcDescriptor | undefined {
+  if (!existsSync(ipcPath)) return undefined
+  try {
+    const raw = JSON.parse(readFileSync(ipcPath, 'utf8')) as unknown
+    return parseCoreIpcDescriptor(raw)
+  } catch {
+    return undefined
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+interface ActiveSubscription {
+  close(): void
+}
+
+/**
+ * Owns the Core sidecar process lifecycle, ipc.json + ownerToken credentials,
+ * MiniApp viewTokens, and authenticated loopback HTTP/SSE communication.
+ *
+ * Security invariant: ownerToken and viewTokens NEVER leave this Main-process class.
+ */
+export class CoreManager {
+  readonly dataDir: string
+  readonly ipcPath: string
+  private readonly coreEntryPath: string
+  private readonly cwd: string
+  private readonly startupTimeoutMs: number
+
+  private descriptor: CoreIpcDescriptor | undefined
+  private child: ChildProcess | undefined
+  private startPromise: Promise<CoreIpcDescriptor> | undefined
+  private stopping = false
+  private readonly miniAppViewTokens = new Map<string, string>()
+  private readonly activeSubscriptions = new Set<ActiveSubscription>()
+  private readonly statusListeners = new Set<(status: CoreStatus) => void>()
+
+  constructor(options: CoreManagerOptions = {}) {
+    this.dataDir = resolveElectronDataDir(options.dataDir, options.fallbackDataDir)
+    this.ipcPath = path.join(this.dataDir, 'ipc.json')
+    this.coreEntryPath = options.coreEntryPath
+      ? path.resolve(options.coreEntryPath)
+      : resolveDefaultCoreEntry()
+    this.cwd = options.cwd ?? path.dirname(path.dirname(this.coreEntryPath))
+    this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
+  }
+
+  getStatus(): CoreStatus {
+    return {
+      running: Boolean(this.descriptor),
+      pid: this.descriptor?.pid ?? this.child?.pid,
+      managedByUs: Boolean(this.child && this.child.exitCode === null),
+      dataDir: this.dataDir,
+    }
+  }
+
+  onStatusChange(listener: (status: CoreStatus) => void): () => void {
+    this.statusListeners.add(listener)
+    return () => {
+      this.statusListeners.delete(listener)
+    }
+  }
+
+  private emitStatus(): void {
+    const status = this.getStatus()
+    for (const listener of this.statusListeners) {
+      try {
+        listener(status)
+      } catch {
+        // Ignore observer errors.
+      }
+    }
+  }
+
+  /**
+   * Main-internal lookup for future M3 MiniApp WebContentsView header injection.
+   * Never exposed over Shell IPC.
+   */
+  getMiniAppViewToken(appId: string): string | undefined {
+    return this.miniAppViewTokens.get(appId)
+  }
+
+  async ensureRunning(): Promise<void> {
+    await this.ensureDescriptor()
+  }
+
+  private async ensureDescriptor(): Promise<CoreIpcDescriptor> {
+    if (this.stopping) {
+      throw new Error('CoreManager is shutting down.')
+    }
+    if (this.descriptor && (await this.probeDescriptor(this.descriptor))) {
+      return this.descriptor
+    }
+    if (!this.startPromise) {
+      this.startPromise = this.attachOrSpawn().finally(() => {
+        this.startPromise = undefined
+      })
+    }
+    return this.startPromise
+  }
+
+  private async attachOrSpawn(): Promise<CoreIpcDescriptor> {
+    mkdirSync(this.dataDir, { recursive: true })
+
+    // 1. Try attaching to an already running healthy Core daemon (supports H5 shell restarts).
+    const existing = readDescriptorFile(this.ipcPath)
+    if (existing && isProcessAlive(existing.pid) && (await this.probeDescriptor(existing))) {
+      this.descriptor = existing
+      this.emitStatus()
+      return existing
+    }
+
+    // 2. Remove stale ipc.json before spawning so we never read leftover credentials.
+    if (existsSync(this.ipcPath)) {
+      try {
+        rmSync(this.ipcPath, { force: true })
+      } catch {
+        // Core daemon overwrites ipc.json atomically on startup.
+      }
+    }
+
+    if (!existsSync(this.coreEntryPath)) {
+      throw new Error(
+        `Missing Tiny Bunny Core daemon bundle at ${this.coreEntryPath}. Run \`pnpm run build:core\` first.`,
+      )
+    }
+
+    // 3. Spawn Core strictly via Electron executable in Node mode (ELECTRON_RUN_AS_NODE=1).
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      MCODE_DISABLE_TELEMETRY: '1',
+      DO_NOT_TRACK: '1',
+      TINY_BUNNY_DATA_DIR: this.dataDir,
+      MINIMAX_DATA_DIR: this.dataDir,
+      MAVIS_DATA_DIR: this.dataDir,
+    }
+    delete childEnv.MINIMAX_PROFILE
+
+    const child = spawn(process.execPath, [this.coreEntryPath, '--data-dir', this.dataDir], {
+      cwd: existsSync(this.cwd) ? this.cwd : process.cwd(),
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    this.child = child
+
+    const stderrChunks: string[] = []
+    let spawnError: Error | undefined
+    let exitedEarly = false
+    let exitSummary = ''
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrChunks.push(chunk.toString('utf8'))
+      if (stderrChunks.length > 32) stderrChunks.shift()
+    })
+    child.stdout?.on('data', () => {
+      // Drain stdout so the sidecar never blocks on a full pipe buffer.
+    })
+    child.once('error', (error) => {
+      spawnError = error
+    })
+    child.once('exit', (code, signal) => {
+      exitedEarly = true
+      exitSummary = `code=${code ?? 'null'} signal=${signal ?? 'null'}`
+      if (this.child === child) {
+        this.child = undefined
+      }
+      if (this.descriptor?.pid === child.pid) {
+        this.descriptor = undefined
+      }
+      this.emitStatus()
+    })
+
+    const deadline = Date.now() + this.startupTimeoutMs
+    while (Date.now() < deadline) {
+      if (spawnError) {
+        throw new Error(`Failed to spawn Tiny Bunny Core: ${spawnError.message}`)
+      }
+      if (exitedEarly) {
+        const stderrTail = stderrChunks.join('').trim()
+        throw new Error(
+          `Tiny Bunny Core exited during startup (${exitSummary})${stderrTail ? `: ${stderrTail}` : ''}`,
+        )
+      }
+
+      const candidate = readDescriptorFile(this.ipcPath)
+      if (candidate && (!child.pid || candidate.pid === child.pid)) {
+        if (await this.probeDescriptor(candidate)) {
+          this.descriptor = candidate
+          this.emitStatus()
+          return candidate
+        }
+      }
+      await delay(100)
+    }
+
+    const stderrTail = stderrChunks.join('').trim()
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // Ignore cleanup errors.
+    }
+    throw new Error(
+      `Timed out waiting for Tiny Bunny Core (${this.ipcPath})${stderrTail ? `: ${stderrTail}` : ''}`,
+    )
+  }
+
+  private async probeDescriptor(descriptor: CoreIpcDescriptor): Promise<boolean> {
+    try {
+      await this.rawJsonRequest(descriptor, 'GET', '/v1/snapshot', undefined, 2_500)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private rawJsonRequest<T>(
+    descriptor: CoreIpcDescriptor,
+    method: 'GET' | 'POST' | 'PUT',
+    routePath: string,
+    body?: unknown,
+    timeoutMs = 30_000,
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const payload = body === undefined ? undefined : JSON.stringify(body)
+      const headers: Record<string, string | number> = {
+        Authorization: `Bearer ${descriptor.ownerToken}`,
+        Accept: 'application/json',
+        Host: `127.0.0.1:${descriptor.port}`,
+      }
+      if (payload !== undefined) {
+        headers['Content-Type'] = 'application/json; charset=utf-8'
+        headers['Content-Length'] = Buffer.byteLength(payload)
+      }
+
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: descriptor.port,
+          path: routePath,
+          method,
+          headers,
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk: Buffer) => chunks.push(chunk))
+          res.on('end', () => {
+            const status = res.statusCode ?? 0
+            const text = Buffer.concat(chunks).toString('utf8').trim()
+            if (status >= 200 && status < 300) {
+              if (!text || status === 204) {
+                resolve(undefined as T)
+                return
+              }
+              try {
+                resolve(JSON.parse(text) as T)
+              } catch (error) {
+                reject(
+                  new Error(
+                    `Invalid JSON response from Core ${method} ${routePath}: ${
+                      error instanceof Error ? error.message : String(error)
+                    }`,
+                  ),
+                )
+              }
+              return
+            }
+
+            let detail = text || res.statusMessage || `HTTP ${status}`
+            if (text) {
+              try {
+                const parsed = JSON.parse(text) as { error?: string; message?: string }
+                if (typeof parsed.error === 'string' && parsed.error) detail = parsed.error
+                else if (typeof parsed.message === 'string' && parsed.message) detail = parsed.message
+              } catch {
+                // Keep plain text error body.
+              }
+            }
+            reject(new CoreHttpError(status, detail))
+          })
+        },
+      )
+
+      req.on('timeout', () => {
+        req.destroy(new Error(`Core request timed out: ${method} ${routePath}`))
+      })
+      req.on('error', (error) => reject(error))
+      if (payload !== undefined) {
+        req.write(payload)
+      }
+      req.end()
+    })
+  }
+
+  private async request<T>(
+    method: 'GET' | 'POST' | 'PUT',
+    routePath: string,
+    body?: unknown,
+  ): Promise<T> {
+    let descriptor = await this.ensureDescriptor()
+    try {
+      return await this.rawJsonRequest<T>(descriptor, method, routePath, body)
+    } catch (error) {
+      const shouldRetry =
+        (error instanceof CoreHttpError && error.statusCode === 401) ||
+        (error instanceof Error &&
+          'code' in error &&
+          ['ECONNREFUSED', 'ECONNRESET', 'EPIPE'].includes(
+            String((error as NodeJS.ErrnoException).code),
+          ))
+      if (!shouldRetry || this.stopping) {
+        throw error
+      }
+      this.descriptor = undefined
+      descriptor = await this.ensureDescriptor()
+      return this.rawJsonRequest<T>(descriptor, method, routePath, body)
+    }
+  }
+
+  // ---- Typed Core API methods ----
+
+  getSnapshot(): Promise<CoreSnapshot> {
+    return this.request<CoreSnapshot>('GET', '/v1/snapshot')
+  }
+
+  wish(input: Wish): Promise<void> {
+    return this.request<void>('POST', '/v1/wish', input)
+  }
+
+  turnOver(): Promise<void> {
+    return this.request<void>('POST', '/v1/turn-over', {})
+  }
+
+  stopAll(): Promise<void> {
+    return this.request<void>('POST', '/v1/stop', {})
+  }
+
+  replyPermission(id: string, input: PermissionResponse): Promise<void> {
+    return this.request<void>('POST', `/v1/permissions/${encodeURIComponent(id)}`, input)
+  }
+
+  answerQuestions(id: string, input: QuestionResponse): Promise<void> {
+    return this.request<void>('POST', `/v1/questions/${encodeURIComponent(id)}`, input)
+  }
+
+  listTasks(): Promise<readonly Task[]> {
+    return this.request<readonly Task[]>('GET', '/v1/tasks')
+  }
+
+  listLibrary(): Promise<readonly LibraryItem[]> {
+    return this.request<readonly LibraryItem[]>('GET', '/v1/library')
+  }
+
+  searchHistory(q: string): Promise<readonly HistoryEntry[]> {
+    return this.request<readonly HistoryEntry[]>(
+      'GET',
+      `/v1/history/search?q=${encodeURIComponent(q)}`,
+    )
+  }
+
+  markNoticeRead(noticeId: string): Promise<void> {
+    return this.request<void>('POST', `/v1/notices/${encodeURIComponent(noticeId)}/read`, {})
+  }
+
+  readMessages(sessionId: string): Promise<readonly ChatMessage[]> {
+    return this.request<readonly ChatMessage[]>(
+      'GET',
+      `/v1/sessions/${encodeURIComponent(sessionId)}/messages`,
+    )
+  }
+
+  listMiniApps(): Promise<readonly MiniApp[]> {
+    return this.request<readonly MiniApp[]>('GET', '/v1/miniapps')
+  }
+
+  updateMiniAppPlugins(appId: string, pluginIds: readonly string[]): Promise<void> {
+    return this.request<void>(
+      'PUT',
+      `/v1/miniapps/${encodeURIComponent(appId)}/plugins`,
+      { pluginIds },
+    )
+  }
+
+  async openMiniApp(appId: string): Promise<void> {
+    const result = await this.request<{ viewToken: string }>(
+      'POST',
+      `/v1/miniapps/${encodeURIComponent(appId)}/open`,
+      {},
+    )
+    if (result && typeof result.viewToken === 'string' && result.viewToken.length > 0) {
+      this.miniAppViewTokens.set(appId, result.viewToken)
+    }
+  }
+
+  async stopMiniApp(appId: string): Promise<void> {
+    this.miniAppViewTokens.delete(appId)
+    await this.request<void>('POST', `/v1/miniapps/${encodeURIComponent(appId)}/stop`, {})
+  }
+
+  chatMiniApp(appId: string, input: Wish): Promise<void> {
+    return this.request<void>('POST', `/v1/miniapps/${encodeURIComponent(appId)}/chat`, input)
+  }
+
+  turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void> {
+    return this.request<void>(
+      'POST',
+      `/v1/miniapps/${encodeURIComponent(appId)}/turn-over`,
+      input ?? {},
+    )
+  }
+
+  getSettings(): Promise<Settings> {
+    return this.request<Settings>('GET', '/v1/settings')
+  }
+
+  updateSettings(change: SettingsChange): Promise<Settings> {
+    return this.request<Settings>('PUT', '/v1/settings', change)
+  }
+
+  grantFolder(input: FolderGrantInput): Promise<Settings> {
+    return this.request<Settings>('POST', '/v1/folders/grants', input)
+  }
+
+  /**
+   * Opens an authenticated SSE stream (`GET /v1/events?afterCursor=...`) in Electron Main
+   * and forwards parsed `CoreEvent` records to the caller. Automatically reconnects from
+   * the latest applied cursor if the connection drops while active.
+   */
+  subscribeEvents(
+    options: EventSubscription,
+    onEvent: (event: CoreEvent) => void,
+    onError?: (error: Error) => void,
+  ): () => void {
+    let closed = false
+    let currentReq: http.ClientRequest | undefined
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+    let lastCursor = options.afterCursor
+    let backoffMs = 400
+
+    const scheduleReconnect = () => {
+      if (closed || this.stopping || reconnectTimer) return
+      const wait = backoffMs
+      backoffMs = Math.min(backoffMs * 2, 5_000)
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined
+        void connect()
+      }, wait)
+    }
+
+    const connect = async () => {
+      if (closed || this.stopping) return
+      let descriptor: CoreIpcDescriptor
+      try {
+        descriptor = await this.ensureDescriptor()
+      } catch (error) {
+        onError?.(error instanceof Error ? error : new Error(String(error)))
+        scheduleReconnect()
+        return
+      }
+      if (closed || this.stopping) return
+
+      const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: descriptor.port,
+          path: `/v1/events${query}`,
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${descriptor.ownerToken}`,
+            Accept: 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Host: `127.0.0.1:${descriptor.port}`,
+          },
+        },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume()
+            if (res.statusCode === 401) {
+              this.descriptor = undefined
+            }
+            onError?.(new CoreHttpError(res.statusCode ?? 0, `SSE returned HTTP ${res.statusCode}`))
+            scheduleReconnect()
+            return
+          }
+
+          backoffMs = 400
+          let buffer = ''
+          let dataLines: string[] = []
+
+          const flushFrame = () => {
+            if (dataLines.length === 0) return
+            const rawData = dataLines.join('\n').trim()
+            dataLines = []
+            if (!rawData) return
+            try {
+              const parsed = JSON.parse(rawData) as CoreEvent
+              if (parsed && typeof parsed === 'object' && typeof parsed.cursor === 'string') {
+                lastCursor = parsed.cursor
+                onEvent(parsed)
+              }
+            } catch {
+              // Ignore malformed frames or heartbeats.
+            }
+          }
+
+          res.setEncoding('utf8')
+          res.on('data', (chunk: string) => {
+            if (closed) return
+            buffer += chunk.replace(/\r\n/g, '\n')
+            let newlineIdx = buffer.indexOf('\n')
+            while (newlineIdx !== -1) {
+              const line = buffer.slice(0, newlineIdx)
+              buffer = buffer.slice(newlineIdx + 1)
+              if (line === '') {
+                flushFrame()
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart())
+              }
+              newlineIdx = buffer.indexOf('\n')
+            }
+          })
+
+          res.on('end', () => {
+            flushFrame()
+            if (!closed && !this.stopping) {
+              scheduleReconnect()
+            }
+          })
+          res.on('error', (error) => {
+            if (!closed && !this.stopping) {
+              onError?.(error)
+              scheduleReconnect()
+            }
+          })
+        },
+      )
+
+      currentReq = req
+      req.on('error', (error) => {
+        if (!closed && !this.stopping) {
+          onError?.(error)
+          scheduleReconnect()
+        }
+      })
+      req.end()
+    }
+
+    const handle: ActiveSubscription = {
+      close: () => {
+        if (closed) return
+        closed = true
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = undefined
+        }
+        if (currentReq) {
+          try {
+            currentReq.destroy()
+          } catch {
+            // Ignore stream abort errors.
+          }
+          currentReq = undefined
+        }
+        this.activeSubscriptions.delete(handle)
+      },
+    }
+
+    this.activeSubscriptions.add(handle)
+    void connect()
+    return () => handle.close()
+  }
+
+  /**
+   * Gracefully shuts down the Core sidecar when the user explicitly exits the app
+   * from the system tray (never called when merely closing the Shell window).
+   */
+  async stop(): Promise<void> {
+    this.stopping = true
+    for (const sub of [...this.activeSubscriptions]) {
+      sub.close()
+    }
+    this.miniAppViewTokens.clear()
+
+    const descriptor = this.descriptor
+    const child = this.child
+    this.child = undefined
+    this.descriptor = undefined
+    this.emitStatus()
+
+    if (descriptor) {
+      try {
+        await this.rawJsonRequest(descriptor, 'POST', '/v1/shutdown', {}, 2_000)
+      } catch {
+        // Core may already be stopping or unreachable; fall back to child signal below.
+      }
+    }
+
+    if (!child || child.exitCode !== null || child.killed) {
+      return
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(graceTimer)
+        clearTimeout(killTimer)
+        resolve()
+      }
+
+      child.once('exit', finish)
+
+      // Give graceful /v1/shutdown a brief window before signalling the child process.
+      const graceTimer = setTimeout(() => {
+        if (child.exitCode === null) {
+          try {
+            child.kill('SIGTERM')
+          } catch {
+            finish()
+          }
+        }
+      }, 1_200)
+
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null) {
+          try {
+            child.kill('SIGKILL')
+          } catch {
+            // Ignore final kill errors.
+          }
+        }
+        finish()
+      }, SHUTDOWN_WAIT_MS)
+    })
+  }
+}

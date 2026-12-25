@@ -11,14 +11,21 @@
   "scripts": {
     "build": "pnpm run build:core",
     "build:core": "node scripts/build-core.mjs",
+    "build:renderer": "pnpm --filter @tiny-bunny/renderer build",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build:all": "pnpm run build:core && pnpm run build:renderer && pnpm run build:electron",
+    "start:app": "electron dist/electron/main.js",
     "sync:upstream": "node scripts/sync-upstream.mjs",
     "sync:upstream:check": "node scripts/sync-upstream.mjs --check",
     "rebuild:native": "node scripts/rebuild-native.mjs",
     "core:run": "node scripts/run-electron-node.mjs",
     "core:start": "node scripts/run-electron-node.mjs dist/core/index.js",
+    "core:daemon": "node scripts/run-electron-node.mjs dist/core/core-daemon.js",
     "smoke:probe": "node scripts/run-electron-node.mjs dist/core/headless-smoke.js --probe",
     "smoke:wish": "node scripts/run-electron-node.mjs dist/core/headless-smoke.js --wish",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "verify:m1-core": "node scripts/run-electron-node.mjs dist/core/m1-server-verify.js",
+    "verify:electron-h5": "electron dist/electron/main.js --verify-h5",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/electron/tsconfig.json && tsc --noEmit -p packages/renderer/tsconfig.json"
   },
   "dependencies": {
     "better-sqlite3": "12.11.1"

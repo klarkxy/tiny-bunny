@@ -1,18 +1,19 @@
 import { useState } from 'react'
 import { Calendar, ChevronRight, FileText, Flower2, History, Images, Paintbrush, Sheet, X } from 'lucide-react'
-import type { BoardTab, MiniApp } from '../../shared-contract/src/index'
-import { mockBoard as board, mockSettings as prefs } from '../../shared-contract/src/mock-data'
+import type { Board as BoardData, BoardTab, MiniApp, Settings as SettingsData, SettingsChange } from '@tiny-bunny/shared-contract'
+import { mockBoard, mockSettings } from '@tiny-bunny/shared-contract/mock-data'
 import { Progress } from './Chat'
 
 const tabs = { tasks: '正在做', library: '抽屉', miniapps: '小程序' }
 const icons = [FileText, Sheet, Paintbrush, Calendar, Images]
-export function Board({ tab, show, enter, history, decision }: {
+export function Board({ tab, show, enter, history, decision, board = mockBoard, onSearch }: {
   tab: BoardTab; show: (tab?: BoardTab) => void; enter: (app: MiniApp) => void
   history: { who: string; text: string }[]; decision?: string
+  board?: BoardData; onSearch?: (query: string) => void
 }) {
   const [query, search] = useState('')
   const term = query.trim().toLowerCase()
-  const results = history.filter(item => item.text.toLowerCase().includes(term))
+  const results = onSearch ? history : history.filter(item => item.text.toLowerCase().includes(term))
   return <aside>
     <header>{(Object.keys(tabs) as BoardTab[]).map(t => <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>{tabs[t]}</button>)}
       <button className="ml-auto" title="收起" onClick={() => show()}><X/></button></header>
@@ -33,7 +34,7 @@ export function Board({ tab, show, enter, history, decision }: {
           <div><strong>{app.name}</strong><p>{app.errorMessage ?? app.purpose}</p></div><ChevronRight className="ml-auto"/></button>
       })}
       <details className="history"><summary><History/>历史<ChevronRight className="ml-auto"/></summary>
-        <input type="search" placeholder="搜索原话和最终答复" value={query} onChange={e => search(e.target.value)}/>
+        <input type="search" placeholder="搜索原话和最终答复" value={query} onChange={e => { search(e.target.value); onSearch?.(e.target.value) }}/>
         {results.length ? results.map((item, i) => <p key={i}><b>{item.who}</b>　{item.text}</p>) : <p>没找到，换个词试试。</p>}
       </details>
     </div>
@@ -41,35 +42,66 @@ export function Board({ tab, show, enter, history, decision }: {
 }
 
 const roles = { bunny: 'Bunny · 对话', planner: 'Planner · 规划', worker: 'Worker · 执行', detail: '小程序 · 细节' }
-export function Settings({ visible, close, theme, setTheme }: {
+export function Settings({ visible, close, theme, setTheme, settings = mockSettings, onChange, live = false }: {
   visible: boolean; close: () => void; theme: string; setTheme: (theme: string) => void
+  settings?: SettingsData; onChange?: (change: SettingsChange) => void; live?: boolean
 }) {
   const [access, grant] = useState(true)
-  const provider = prefs.models.providers[0]
+  const provider = settings.models.providers[0]
   const [configured, configure] = useState(provider?.keyConfigured ?? false)
-  const [worker, select] = useState(prefs.models.roles.worker.modelId)
+  const [worker, select] = useState(settings.models.roles.worker.modelId)
+  const keyConfigured = live ? (provider?.keyConfigured ?? false) : configured
+  const workerModel = live ? settings.models.roles.worker.modelId : worker
+  const folders = live ? settings.files.folders : (access ? settings.files.folders : [])
   return <aside hidden={!visible}>
-    <header><strong>设置</strong><small>仅本次预览有效</small><button className="ml-auto" title="关闭设置" onClick={close}><X/></button></header>
+    <header><strong>设置</strong><small>{live ? '本地生效 · 无遥测' : '仅本次预览有效'}</small><button className="ml-auto" title="关闭设置" onClick={close}><X/></button></header>
     <div className="pages settings">
       <section><h3>模型与密钥</h3>
-        {provider ? <><div className="setting-action">{provider.name} · 自备密钥<button className="link ml-auto" onClick={() => configure(!configured)}>{configured ? '移除示例密钥' : '使用示例密钥'}</button></div>
+        {provider ? <><div className="setting-action">{provider.name} · 自备密钥<button className="link ml-auto" onClick={() => {
+          if (live && onChange) {
+            if (keyConfigured) onChange({ kind: 'remove-key', providerId: provider.id })
+          } else {
+            configure(!configured)
+          }
+        }}>{keyConfigured ? (live ? '移除密钥' : '移除示例密钥') : (live ? '未配置' : '使用示例密钥')}</button></div>
         {(Object.keys(roles) as (keyof typeof roles)[]).map(k => <label key={k}>{roles[k]}
-          <select defaultValue={k === 'detail' ? 'inherit' : prefs.models.roles[k].modelId} onChange={e => { if (k === 'worker') select(e.target.value) }}>
-            {k === 'detail' && <option value="inherit">跟随 Worker（{worker}）</option>}
+          <select value={k === 'detail' ? (settings.models.roles.detail.inheritWorker ? 'inherit' : settings.models.roles.detail.model.modelId) : settings.models.roles[k].modelId}
+            onChange={e => {
+              const next = e.target.value
+              if (k === 'worker') select(next)
+              if (onChange) {
+                const nextRoles = { ...settings.models.roles }
+                if (k === 'detail') {
+                  nextRoles.detail = next === 'inherit' ? { inheritWorker: true } : { inheritWorker: false, model: { providerId: provider.id, modelId: next } }
+                } else {
+                  nextRoles[k] = { providerId: provider.id, modelId: next }
+                }
+                onChange({ kind: 'models', roles: nextRoles })
+              }
+            }}>
+            {k === 'detail' && <option value="inherit">跟随 Worker（{workerModel}）</option>}
             {provider.models.map(name => <option key={name}>{name}</option>)}
           </select></label>)}</> : <p>尚未配置服务</p>}
       </section>
-      <section><h3>小程序与插件连接</h3>{prefs.connections.map(c => <label key={c.id}>{c.name}<input className="ml-auto" type="checkbox" defaultChecked={c.enabled}/></label>)}</section>
-      <section><h3>访问中的文件夹</h3>{access ? prefs.files.folders.map(f => <div className="setting-action" key={f.folder.id}>{f.folder.name}<small>{f.grantedAt.slice(0,10)} 授权</small>
-        <button className="link ml-auto" onClick={() => grant(false)}>撤销</button></div>) : <p>没有已授权的文件夹。</p>}</section>
-      <section><h3>外观、运行与数据</h3><label>外观<select value={theme} onChange={e => setTheme(e.target.value)}><option value="system">跟随系统</option><option value="light">暖白</option><option value="dark">夜梅</option></select></label>
-        <label>关窗后常驻托盘<input className="ml-auto" type="checkbox" defaultChecked={prefs.preferences.keepInTray}/></label>
+      <section><h3>小程序与插件连接</h3>{settings.connections.map(c => <label key={c.id}>{c.name}<input className="ml-auto" type="checkbox"
+        checked={live ? c.enabled : undefined} defaultChecked={live ? undefined : c.enabled}
+        onChange={e => onChange?.({ kind: 'connection', id: c.id, enabled: e.target.checked })}/></label>)}</section>
+      <section><h3>访问中的文件夹</h3>{folders.length ? folders.map(f => <div className="setting-action" key={f.folder.id}>{f.folder.name}<small>{f.grantedAt.slice(0,10)} 授权</small>
+        <button className="link ml-auto" onClick={() => { if (live && onChange) onChange({ kind: 'revoke-folder', folderId: f.folder.id }); else grant(false) }}>撤销</button></div>) : <p>没有已授权的文件夹。</p>}</section>
+      <section><h3>外观、运行与数据</h3><label>外观<select value={theme} onChange={e => {
+        const nextTheme = e.target.value as SettingsData['preferences']['theme']
+        setTheme(nextTheme)
+        onChange?.({ kind: 'preferences', preferences: { theme: nextTheme, keepInTray: settings.preferences.keepInTray } })
+      }}><option value="system">跟随系统</option><option value="light">暖白</option><option value="dark">夜梅</option></select></label>
+        <label>关窗后常驻托盘<input className="ml-auto" type="checkbox"
+          checked={live ? settings.preferences.keepInTray : undefined} defaultChecked={live ? undefined : settings.preferences.keepInTray}
+          onChange={e => onChange?.({ kind: 'preferences', preferences: { theme: settings.preferences.theme, keepInTray: e.target.checked } })}/></label>
         <p>无遥测。历史只保留你的原话和最终答复。</p></section>
     </div>
   </aside>
 }
 
-export function Paper({ app, edits, signature, back }: { app: MiniApp; edits: string[]; signature?: string; back: () => void }) {
+export function Paper({ app, edits, signature, back, board = mockBoard }: { app: MiniApp; edits: string[]; signature?: string; back: () => void; board?: BoardData }) {
   const item = board.library.find(i => i.appId === app.id)
   return <aside className="paper">
     <header><button className="mobile" onClick={back}>返回对话</button><strong>{item?.title ?? app.name}</strong><small className="ml-auto">预览</small></header>

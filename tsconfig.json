@@ -25,6 +25,18 @@
       "@tiny-bunny/core/headless-smoke": [
         "./packages/core/src/headless-smoke.ts"
       ],
+      "@tiny-bunny/shared-contract": [
+        "./packages/shared-contract/src/index.ts"
+      ],
+      "@tiny-bunny/shared-contract/mock-data": [
+        "./packages/shared-contract/src/mock-data.ts"
+      ],
+      "@tiny-bunny/core-contract": [
+        "./packages/core-contract/src/index.ts"
+      ],
+      "@tiny-bunny/electron": [
+        "./packages/electron/src/main.ts"
+      ],
       "@earendil-works/pi-agent-core": [
         "./vendor/minimax-code/third_party/pi-mono/packages/agent/src/index.ts"
       ],
@@ -611,6 +623,8 @@
   },
   "include": [
     "packages/core/src/**/*.ts",
+    "packages/core-contract/src/**/*.ts",
+    "packages/shared-contract/src/**/*.ts",
     "vendor/minimax-code/packages/local-runtime/src/types/*.d.ts",
     "vendor/minimax-code/third_party/pi-mono/packages/coding-agent/src/utils/*.d.ts"
   ]
