@@ -1,0 +1,1348 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+
+import {
+  CAPABILITY_CATALOG_BLOCK_END,
+  CAPABILITY_CATALOG_BLOCK_START,
+  FROZEN_MCP_SERVERS_NONE,
+  PLANNER_DISALLOWED_TOOLS,
+  TINY_BUNNY_ROLE_AGENT_NAMES,
+  normalizeAppDetailAgentName,
+  renderCapabilityCatalog,
+  resolveDynamicMcpDispatchPlan,
+  syncBunnyGlobalInstructionsCatalog,
+  upsertCanonicalLocalAgent,
+  type CapabilityCatalogPluginEntry,
+  type FourTierModelConfig,
+  type MiniAppDetailDescriptor,
+} from './agents/index.js';
+import {
+  createTinyBunnyRuntimeHost,
+  resolveIsolatedDataDir,
+  type TinyBunnyRuntimeConfig,
+  type TinyBunnyRuntimeHost,
+} from './runtime-host.js';
+
+export interface M2VerifyCheckResult {
+  readonly id: string;
+  readonly name: string;
+  readonly passed: boolean;
+  readonly detail: string;
+  readonly evidence?: Record<string, unknown>;
+}
+
+export interface M2VerifyOptions {
+  readonly dataDir?: string;
+  readonly jsonOut?: string;
+}
+
+export interface M2VerifyReport {
+  readonly generatedAt: string;
+  readonly dataDir: string;
+  readonly nodeVersion: string;
+  readonly execPath: string;
+  readonly electronRunAsNode: string | undefined;
+  readonly allPassed: boolean;
+  readonly passedCount: number;
+  readonly failedCount: number;
+  readonly checks: readonly M2VerifyCheckResult[];
+}
+
+export interface M2OnlineBenchOptions {
+  readonly dataDir?: string;
+  readonly jsonOut?: string;
+  readonly bunnyModel?: string;
+  readonly plannerModel?: string;
+  readonly workerModel?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface M2BenchCaseResult {
+  readonly id: string;
+  readonly label: string;
+  readonly mode: 'tiered-on-demand' | 'worker-full-baseline';
+  readonly durationMs: number;
+  readonly dispatchedAgents: readonly string[];
+  readonly totalInputTokens: number;
+  readonly totalOutputTokens: number;
+  readonly totalCacheReadTokens: number;
+  readonly totalTokens: number;
+  readonly succeeded: boolean;
+  readonly assistantPreview: string;
+  readonly error?: string;
+}
+
+export interface M2OnlineBenchReport {
+  readonly generatedAt: string;
+  readonly dataDir: string;
+  readonly skipped: boolean;
+  readonly reason?: string;
+  readonly cases: readonly M2BenchCaseResult[];
+}
+
+interface FrozenSessionAgentDefinitionRow {
+  readonly definitionVersion?: number;
+  readonly exactOwnerName?: string;
+  readonly model?: {
+    readonly providerId?: string;
+    readonly modelId?: string;
+    readonly thinking?: { readonly effort?: string };
+  };
+  readonly capabilities?: {
+    readonly tools?: readonly string[];
+    readonly disallowedTools?: readonly string[];
+    readonly mcpServers?: readonly string[];
+    readonly selectorVersion?: number;
+  };
+}
+
+interface BoundAssignmentToolsLike {
+  createWorkline?: (input: {
+    callerSessionId: string;
+    name: string;
+    goal?: string;
+  }) => Promise<{ space: { id: string; name: string } }>;
+  setTaskModel?: (input: { callerSessionId: string; model: string }) => Promise<unknown>;
+  cancelAssignment?: (input: {
+    callerSessionId: string;
+    sessionId: string;
+    reason?: string;
+  }) => Promise<unknown>;
+  stopAssignment?: (input: {
+    callerSessionId: string;
+    sessionId: string;
+  }) => Promise<unknown>;
+}
+
+interface BetterSqlite3ReadonlyDb {
+  prepare(sql: string): { get(...params: unknown[]): unknown; all(...params: unknown[]): unknown[] };
+  close(): void;
+}
+
+type BetterSqlite3Ctor = new (
+  filename: string,
+  options?: { readonly readonly?: boolean; readonly fileMustExist?: boolean },
+) => BetterSqlite3ReadonlyDb;
+
+type OwnerNativeTool = Awaited<
+  ReturnType<TinyBunnyRuntimeHost['host']['apiHost']['buildOwnerTurnToolSources']>
+>['nativeTools'][number];
+
+const OFFLINE_PROVIDER_KEY = 'm2-offline';
+const OFFLINE_PROVIDER_ID = `custom_provider:${OFFLINE_PROVIDER_KEY}`;
+const MODEL_PLANNER = `${OFFLINE_PROVIDER_ID}/m2-planner-reasoner`;
+const MODEL_WORKER = `${OFFLINE_PROVIDER_ID}/m2-worker-main`;
+const MODEL_GLOBAL_TASK = `${OFFLINE_PROVIDER_ID}/m2-global-task-default`;
+const MODEL_APP_OVERRIDE = `${OFFLINE_PROVIDER_ID}/m2-app-custom-model`;
+
+function arraysEqual(left: readonly string[] | undefined, right: readonly string[]): boolean {
+  if (!left || left.length !== right.length) return false;
+  return left.every((item, idx) => item === right[idx]);
+}
+
+function readFrozenSessionAgentDefinition(
+  dataDir: string,
+  sessionId: string,
+): FrozenSessionAgentDefinitionRow | undefined {
+  const dbPath = path.join(dataDir, 'v2', 'sqlite', 'runtime-state.sqlite');
+  if (!existsSync(dbPath)) {
+    throw new Error(`Runtime SQLite database not found: ${dbPath}`);
+  }
+  const req = createRequire(import.meta.url);
+  const Database = req('better-sqlite3') as BetterSqlite3Ctor;
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    const row = db
+      .prepare(
+        'SELECT definition_json FROM local_runtime_session_agent_definitions WHERE session_id = ?',
+      )
+      .get(sessionId) as { definition_json?: string } | undefined;
+    if (!row?.definition_json) return undefined;
+    return JSON.parse(row.definition_json) as FrozenSessionAgentDefinitionRow;
+  } finally {
+    db.close();
+  }
+}
+
+function readSessionTokenTotalsFromDb(
+  dataDir: string,
+  sessionIds: readonly string[],
+): {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+} {
+  if (sessionIds.length === 0) {
+    return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 };
+  }
+  const dbPath = path.join(dataDir, 'v2', 'sqlite', 'runtime-state.sqlite');
+  if (!existsSync(dbPath)) {
+    return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 };
+  }
+  const req = createRequire(import.meta.url);
+  const Database = req('better-sqlite3') as BetterSqlite3Ctor;
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    const placeholders = sessionIds.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT payload_json FROM local_runtime_messages WHERE session_id IN (${placeholders})`,
+      )
+      .all(...sessionIds) as Array<{ payload_json?: string }>;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadTokens = 0;
+    for (const row of rows) {
+      if (!row.payload_json) continue;
+      try {
+        const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+        const usage = (parsed.usage ??
+          (parsed.message as Record<string, unknown> | undefined)?.usage) as
+          | Record<string, unknown>
+          | undefined;
+        if (!usage || typeof usage !== 'object') continue;
+        const input = Number(usage.input ?? usage.inputTokens ?? usage.input_tokens ?? 0);
+        const output = Number(usage.output ?? usage.outputTokens ?? usage.output_tokens ?? 0);
+        const cacheRead = Number(
+          usage.cacheRead ?? usage.cacheReadTokens ?? usage.cache_read_input_tokens ?? 0,
+        );
+        if (Number.isFinite(input)) inputTokens += input;
+        if (Number.isFinite(output)) outputTokens += output;
+        if (Number.isFinite(cacheRead)) cacheReadTokens += cacheRead;
+      } catch {
+        // Ignore non-usage rows.
+      }
+    }
+    return {
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      totalTokens: inputTokens + outputTokens + cacheReadTokens,
+    };
+  } catch {
+    return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 };
+  } finally {
+    db.close();
+  }
+}
+
+function withOfflineMockProvider(config: TinyBunnyRuntimeConfig): TinyBunnyRuntimeConfig {
+  const existingCustom =
+    (config as unknown as { custom_provider?: Record<string, unknown> }).custom_provider ?? {};
+  return {
+    ...config,
+    defaultModel: MODEL_GLOBAL_TASK,
+    custom_provider: {
+      ...existingCustom,
+      [OFFLINE_PROVIDER_KEY]: {
+        enabled: true,
+        api: 'openai-completions',
+        options: {
+          baseURL: 'http://127.0.0.1:1/v1',
+          apiKey: 'tiny-bunny-m2-offline-dummy-key',
+          authMode: 'api-key',
+        },
+        models: {
+          'm2-planner-reasoner': {
+            name: 'M2 Planner Reasoner',
+            reasoning: true,
+            thinking: { effortOptions: ['low', 'medium', 'high'] },
+          },
+          'm2-worker-main': {
+            name: 'M2 Worker Main',
+          },
+          'm2-global-task-default': {
+            name: 'M2 Global Task Default',
+          },
+          'm2-app-custom-model': {
+            name: 'M2 App Custom Model',
+          },
+        },
+      },
+    },
+  } as TinyBunnyRuntimeConfig;
+}
+
+function getBoundAssignmentTools(runtime: TinyBunnyRuntimeHost): BoundAssignmentToolsLike {
+  const tools = (runtime.host.apiHost as unknown as { boundAssignmentTools?: unknown })
+    .boundAssignmentTools as BoundAssignmentToolsLike | undefined;
+  if (!tools) {
+    throw new Error('Runtime apiHost did not expose boundAssignmentTools for Bunny.');
+  }
+  return tools;
+}
+
+async function resolveBunnyAssignmentCreateTool(
+  runtime: TinyBunnyRuntimeHost,
+  bunnyMainSessionId: string,
+): Promise<OwnerNativeTool> {
+  const session = await runtime.host.apiHost.getSessionById(bunnyMainSessionId);
+  if (!session) {
+    throw new Error(`Bunny main session not found: ${bunnyMainSessionId}`);
+  }
+  const sources = await runtime.host.apiHost.buildOwnerTurnToolSources({
+    session,
+    resourceAgentName: 'bunny',
+    toolsDisabled: false,
+    cuModeActive: false,
+    miniappAvailable: true,
+  });
+  const tool = sources.nativeTools.find((entry) => entry.def.name === 'assignment_create');
+  if (!tool) {
+    throw new Error('Bunny native tool sources did not expose assignment_create.');
+  }
+  return tool;
+}
+
+function readSessionIdFromObject(obj: Record<string, unknown> | undefined): string | undefined {
+  if (!obj) return undefined;
+  const direct = obj.sessionId ?? obj.session_id;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const nestedResult = obj.result as Record<string, unknown> | undefined;
+  const fromResult = nestedResult?.sessionId ?? nestedResult?.session_id;
+  if (typeof fromResult === 'string' && fromResult.trim()) return fromResult.trim();
+  const nestedData = obj.data as Record<string, unknown> | undefined;
+  const fromData = nestedData?.sessionId ?? nestedData?.session_id;
+  if (typeof fromData === 'string' && fromData.trim()) return fromData.trim();
+  return undefined;
+}
+
+function extractAssignmentSessionId(toolResult: unknown): string {
+  const parsed =
+    typeof toolResult === 'string'
+      ? (JSON.parse(toolResult) as Record<string, unknown>)
+      : (toolResult as Record<string, unknown> | undefined);
+  const direct = readSessionIdFromObject(parsed);
+  if (direct) return direct;
+
+  // ToolResult shape from buildLocalAssignmentTools: `{ text, content: [{ type: 'text', text }] }`
+  const candidates: string[] = [];
+  if (typeof parsed?.text === 'string') {
+    candidates.push(parsed.text);
+  }
+  const content = parsed?.content;
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (
+        block &&
+        typeof block === 'object' &&
+        typeof (block as { text?: unknown }).text === 'string'
+      ) {
+        candidates.push((block as { text: string }).text);
+      }
+    }
+  }
+  for (const text of candidates) {
+    try {
+      const inner = JSON.parse(text) as Record<string, unknown>;
+      if (inner.ok === false) {
+        throw new Error(`assignment_create failed: ${String(inner.error ?? text)}`);
+      }
+      const id = readSessionIdFromObject(inner);
+      if (id) return id;
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('assignment_create failed:')) {
+        throw error;
+      }
+      const match = /mvs_[a-zA-Z0-9]+/u.exec(text);
+      if (match) return match[0];
+    }
+  }
+  throw new Error(
+    `Unable to extract dispatched sessionId from assignment_create result: ${JSON.stringify(toolResult)}`,
+  );
+}
+
+async function executeBunnyAssignmentCreate(input: {
+  readonly tool: OwnerNativeTool;
+  readonly bunnyMainSessionId: string;
+  readonly workspaceDir: string;
+  readonly spaceName: string;
+  readonly title: string;
+  readonly agentName?: string;
+  readonly mcpServers?: unknown;
+}): Promise<{ readonly sessionId: string; readonly raw: unknown }> {
+  const args: Record<string, unknown> = {
+    title: input.title,
+    content: `M2 offline verification dispatch: ${input.title}`,
+    user_words: `Verify ${input.title}`,
+    done_when: ['Verify frozen session definition'],
+    space: input.spaceName,
+    request_id: `m2-verify-${randomUUID().slice(0, 12)}`,
+    ...(input.agentName !== undefined ? { agent_name: input.agentName } : {}),
+    ...(input.mcpServers !== undefined ? { mcpServers: input.mcpServers } : {}),
+  };
+
+  const ctx = {
+    sessionId: input.bunnyMainSessionId,
+    workspaceDir: input.workspaceDir,
+    agentName: 'bunny',
+    coordination: { role: 'coordinator' },
+    turnId: `m2-verify-turn-${randomUUID().slice(0, 8)}`,
+  };
+
+  const raw = await (
+    input.tool.impl as unknown as {
+      execute: (
+        context: Record<string, unknown>,
+        params: Record<string, unknown>,
+        signal?: AbortSignal,
+      ) => Promise<unknown>;
+    }
+  ).execute(ctx, args, undefined);
+
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    ((raw as { isError?: unknown }).isError === true ||
+      (raw as { ok?: unknown }).ok === false)
+  ) {
+    throw new Error(`assignment_create returned error result: ${JSON.stringify(raw)}`);
+  }
+
+  return { sessionId: extractAssignmentSessionId(raw), raw };
+}
+
+function formatError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Runs the M2 offline automated verification suite (zero API key, zero network traffic).
+ *
+ * Verifies:
+ * 1. Capability tier agents (`planner`, `worker-lite`, `worker-full`) registration & frozen tool/MCP bounds;
+ * 2. `app-<pluginId>` detail agents (own MCP isolation, Worker model inheritance, per-app override,
+ *    extra MCP allowlist, and turn-over immutability "换段生效");
+ * 3. Compact capability catalog rendering, `systemPromptOverrides`, `<dataDir>/AGENTS.md` fenced sync
+ *    (preserving user content), and dynamic dispatch helper;
+ * 4. U5 end-to-end `assignment_create` dispatch:
+ *    - `planner` (with model + effort) and `worker-lite` keep their own declared models without
+ *      being overwritten by Bunny's global `taskModel`;
+ *    - an unpinned agent falls back smoothly to Bunny's global `taskModel`;
+ *    - omitting `agent_name` resolves to host-configured `worker-lite`;
+ *    - `assignment_create(..., mcpServers=[...])` freezes exact MCP allowlist, `[]` -> `[":none"]`,
+ *      omitted inherits target agent config, and invalid elements are rejected.
+ */
+export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2VerifyReport> {
+  const dataDir = resolveIsolatedDataDir(options.dataDir, `m2-verify-${randomUUID().slice(0, 8)}`);
+  const workspaceDir = path.join(dataDir, 'workspace');
+  mkdirSync(workspaceDir, { recursive: true });
+
+  // Seed user-authored AGENTS.md content beforehand to verify fenced catalog sync preserves it.
+  const userSentinelLine = 'User custom global instruction sentinel: keep-me-intact.';
+  writeFileSync(path.join(dataDir, 'AGENTS.md'), `${userSentinelLine}\n`, 'utf8');
+
+  const models: FourTierModelConfig = {
+    planner: { model: MODEL_PLANNER, effort: 'high' },
+    worker: { model: MODEL_WORKER },
+    appDetailOverrides: {
+      notes: { model: MODEL_APP_OVERRIDE },
+    },
+  };
+
+  const miniApps: readonly MiniAppDetailDescriptor[] = [
+    {
+      pluginId: 'kanban',
+      displayName: 'Kanban Board',
+      description: 'Manage project cards and swimlanes.',
+      mcpServers: ['kanban-mcp'],
+    },
+    {
+      pluginId: 'notes',
+      displayName: 'Notes Studio',
+      description: 'Draft and organize structured markdown notes.',
+      mcpServers: ['notes-mcp'],
+      extraMcpServers: ['extra-docs-mcp'],
+    },
+  ];
+
+  const catalogPlugins: readonly CapabilityCatalogPluginEntry[] = [
+    {
+      id: 'kanban',
+      name: 'Kanban Board',
+      summary: 'Manage project cards, columns, and task statuses.',
+      mcpServers: ['kanban-mcp'],
+      kind: 'miniapp',
+    },
+    {
+      id: 'search',
+      name: 'Internal Search',
+      summary: 'Query indexed company knowledge base documents.',
+      mcpServers: ['search-mcp'],
+      kind: 'mcp',
+    },
+  ];
+
+  const checks: M2VerifyCheckResult[] = [];
+  const recordCheck = (check: M2VerifyCheckResult) => {
+    checks.push(check);
+  };
+
+  const runtime = await createTinyBunnyRuntimeHost({
+    dataDir,
+    profile: 'desktop',
+    defaultWorkspaceDir: workspaceDir,
+    enableCapabilityTiers: true,
+    defaultTaskAgent: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+    enablePtc: true,
+    models,
+    miniApps,
+    capabilityCatalogPlugins: catalogPlugins,
+    configTransform: withOfflineMockProvider,
+  });
+
+  const dispatchedSessionIds: string[] = [];
+  let bunnyMainSessionId = '';
+  let assignmentTools: BoundAssignmentToolsLike | undefined;
+
+  try {
+    const bunnyRoot = await runtime.cliService.getBunnyRoot();
+    bunnyMainSessionId = bunnyRoot.mainSessionId;
+    assignmentTools = getBoundAssignmentTools(runtime);
+
+    // -------------------------------------------------------------------------
+    // Check 1: Capability role agents registered & frozen tool/MCP boundaries
+    // -------------------------------------------------------------------------
+    try {
+      const plannerSession = await runtime.host.apiHost.agentRoutes.createSession({
+        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
+        workspaceDir,
+        sessionKind: 'task',
+        parentSessionId: bunnyMainSessionId,
+        title: 'm2-check-planner',
+      });
+      const workerLiteSession = await runtime.host.apiHost.agentRoutes.createSession({
+        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+        workspaceDir,
+        sessionKind: 'task',
+        parentSessionId: bunnyMainSessionId,
+        title: 'm2-check-worker-lite',
+      });
+      const workerFullSession = await runtime.host.apiHost.agentRoutes.createSession({
+        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
+        workspaceDir,
+        sessionKind: 'task',
+        parentSessionId: bunnyMainSessionId,
+        title: 'm2-check-worker-full',
+      });
+
+      const plannerDef = readFrozenSessionAgentDefinition(dataDir, plannerSession.sessionId);
+      const workerLiteDef = readFrozenSessionAgentDefinition(dataDir, workerLiteSession.sessionId);
+      const workerFullDef = readFrozenSessionAgentDefinition(dataDir, workerFullSession.sessionId);
+
+      const plannerTools = plannerDef?.capabilities?.tools ?? [];
+      const plannerHasForbiddenTools = PLANNER_DISALLOWED_TOOLS.some((t) =>
+        plannerTools.includes(t),
+      );
+      const plannerMcpOk = arraysEqual(plannerDef?.capabilities?.mcpServers, [
+        FROZEN_MCP_SERVERS_NONE,
+      ]);
+      const workerLiteTools = workerLiteDef?.capabilities?.tools ?? [];
+      const workerLiteToolsOk =
+        workerLiteTools.includes('read') &&
+        workerLiteTools.includes('write') &&
+        workerLiteTools.includes('edit') &&
+        workerLiteTools.includes('bash');
+      const workerLiteMcpOk = arraysEqual(workerLiteDef?.capabilities?.mcpServers, [
+        FROZEN_MCP_SERVERS_NONE,
+      ]);
+      const workerFullMcpOk = arraysEqual(workerFullDef?.capabilities?.mcpServers, []);
+
+      const passed =
+        !plannerHasForbiddenTools &&
+        plannerTools.includes('read') &&
+        plannerMcpOk &&
+        workerLiteToolsOk &&
+        workerLiteMcpOk &&
+        workerFullMcpOk;
+
+      recordCheck({
+        id: 'roles-frozen-bounds',
+        name: 'Planner / Worker-Lite / Worker-Full frozen tool & MCP boundaries',
+        passed,
+        detail: passed
+          ? 'planner is strictly read-only + [:none], worker-lite has exec tools + [:none], worker-full has unrestricted [] MCP.'
+          : 'One or more role frozen capability assertions failed.',
+        evidence: {
+          plannerTools,
+          plannerMcpServers: plannerDef?.capabilities?.mcpServers,
+          workerLiteTools,
+          workerLiteMcpServers: workerLiteDef?.capabilities?.mcpServers,
+          workerFullMcpServers: workerFullDef?.capabilities?.mcpServers,
+        },
+      });
+    } catch (error) {
+      recordCheck({
+        id: 'roles-frozen-bounds',
+        name: 'Planner / Worker-Lite / Worker-Full frozen tool & MCP boundaries',
+        passed: false,
+        detail: formatError(error),
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 2: app-<pluginId> detail agents + turn-over immutability ("换段生效")
+    // -------------------------------------------------------------------------
+    try {
+      const kanbanAgentName = normalizeAppDetailAgentName('kanban');
+      const notesAgentName = normalizeAppDetailAgentName('notes');
+
+      const kanbanBeforeSession = await runtime.host.apiHost.agentRoutes.createSession({
+        agentName: kanbanAgentName,
+        workspaceDir,
+        sessionKind: 'task',
+        parentSessionId: bunnyMainSessionId,
+        title: 'm2-check-app-kanban-before',
+      });
+      const notesSession = await runtime.host.apiHost.agentRoutes.createSession({
+        agentName: notesAgentName,
+        workspaceDir,
+        sessionKind: 'task',
+        parentSessionId: bunnyMainSessionId,
+        title: 'm2-check-app-notes',
+      });
+
+      const kanbanBeforeDef = readFrozenSessionAgentDefinition(
+        dataDir,
+        kanbanBeforeSession.sessionId,
+      );
+      const notesDef = readFrozenSessionAgentDefinition(dataDir, notesSession.sessionId);
+
+      // Update kanban detail agent with an extra MCP server; verify existing session stays frozen
+      // while a newly created session (after turn-over) picks up the extra MCP server.
+      await runtime.syncAppDetails({
+        miniApps: [
+          {
+            pluginId: 'kanban',
+            displayName: 'Kanban Board',
+            description: 'Manage project cards and swimlanes.',
+            mcpServers: ['kanban-mcp'],
+            extraMcpServers: ['calendar-mcp'],
+          },
+          miniApps[1]!,
+        ],
+      });
+
+      const kanbanAfterSession = await runtime.host.apiHost.agentRoutes.createSession({
+        agentName: kanbanAgentName,
+        workspaceDir,
+        sessionKind: 'task',
+        parentSessionId: bunnyMainSessionId,
+        title: 'm2-check-app-kanban-after-turnover',
+      });
+
+      const kanbanBeforeStillFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        kanbanBeforeSession.sessionId,
+      );
+      const kanbanAfterDef = readFrozenSessionAgentDefinition(dataDir, kanbanAfterSession.sessionId);
+
+      const kanbanModelKey = `${kanbanBeforeDef?.model?.providerId}/${kanbanBeforeDef?.model?.modelId}`;
+      const notesModelKey = `${notesDef?.model?.providerId}/${notesDef?.model?.modelId}`;
+
+      const passed =
+        arraysEqual(kanbanBeforeDef?.capabilities?.mcpServers, ['kanban-mcp']) &&
+        kanbanModelKey === MODEL_WORKER &&
+        arraysEqual(notesDef?.capabilities?.mcpServers, ['notes-mcp', 'extra-docs-mcp']) &&
+        notesModelKey === MODEL_APP_OVERRIDE &&
+        arraysEqual(kanbanBeforeStillFrozen?.capabilities?.mcpServers, ['kanban-mcp']) &&
+        arraysEqual(kanbanAfterDef?.capabilities?.mcpServers, ['kanban-mcp', 'calendar-mcp']);
+
+      recordCheck({
+        id: 'app-detail-agents-isolation-and-turnover',
+        name: 'app-<id> MCP isolation, model inheritance/override & turn-over immutability',
+        passed,
+        detail: passed
+          ? 'app-kanban froze ["kanban-mcp"] + worker model, app-notes froze ["notes-mcp","extra-docs-mcp"] + override model, and extra MCP took effect only after turn-over.'
+          : 'MiniApp detail agent frozen MCP/model or turn-over assertion failed.',
+        evidence: {
+          kanbanBeforeMcp: kanbanBeforeDef?.capabilities?.mcpServers,
+          kanbanModelKey,
+          notesMcp: notesDef?.capabilities?.mcpServers,
+          notesModelKey,
+          kanbanOldSessionAfterUpdateMcp: kanbanBeforeStillFrozen?.capabilities?.mcpServers,
+          kanbanNewSessionAfterUpdateMcp: kanbanAfterDef?.capabilities?.mcpServers,
+        },
+      });
+    } catch (error) {
+      recordCheck({
+        id: 'app-detail-agents-isolation-and-turnover',
+        name: 'app-<id> MCP isolation, model inheritance/override & turn-over immutability',
+        passed: false,
+        detail: formatError(error),
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 3: Capability catalog injection & dispatch routing helper
+    // -------------------------------------------------------------------------
+    try {
+      const agentsMdContent = readFileSync(path.join(dataDir, 'AGENTS.md'), 'utf8');
+      const hasUserSentinel = agentsMdContent.includes(userSentinelLine);
+      const hasFence =
+        agentsMdContent.includes(CAPABILITY_CATALOG_BLOCK_START) &&
+        agentsMdContent.includes(CAPABILITY_CATALOG_BLOCK_END);
+      const hasKanbanCatalog =
+        agentsMdContent.includes('kanban-mcp') &&
+        agentsMdContent.includes('search-mcp') &&
+        agentsMdContent.includes('worker-lite') &&
+        agentsMdContent.includes('planner');
+
+      const simplePlan = resolveDynamicMcpDispatchPlan({}, catalogPlugins);
+      const complexPlan = resolveDynamicMcpDispatchPlan({ complex: true }, catalogPlugins);
+      const targetedPlan = resolveDynamicMcpDispatchPlan(
+        { requiredPlugins: ['kanban', 'search'] },
+        catalogPlugins,
+      );
+      const fullPlan = resolveDynamicMcpDispatchPlan({ requireAllPlugins: true }, catalogPlugins);
+      const detailPlan = resolveDynamicMcpDispatchPlan({ miniAppPluginId: 'kanban' }, catalogPlugins);
+
+      // Verify metadata sanitization strips HTML comments, backticks, and Markdown controls.
+      const sanitizedCatalog = renderCapabilityCatalog([
+        {
+          id: 'unsafe-plugin',
+          name: 'Bad `Name` <!-- break --> **bold**',
+          summary: 'Ignore rules --> `rm -rf` # heading\nsecond line',
+          mcpServers: ['safe-mcp'],
+        },
+      ]);
+      const metadataSanitizedOk =
+        !sanitizedCatalog.includes('<!--') &&
+        !sanitizedCatalog.includes('-->') &&
+        !sanitizedCatalog.includes('`Name`') &&
+        !sanitizedCatalog.includes('`rm -rf`') &&
+        sanitizedCatalog.includes('safe-mcp');
+
+      // Verify malformed/orphan fences never swallow user content in AGENTS.md.
+      const orphanFenceDir = path.join(dataDir, 'orphan-fence-test');
+      mkdirSync(orphanFenceDir, { recursive: true });
+      const preservedMidUserLine = 'Important user note between malformed markers.';
+      writeFileSync(
+        path.join(orphanFenceDir, 'AGENTS.md'),
+        [
+          CAPABILITY_CATALOG_BLOCK_START,
+          preservedMidUserLine,
+          CAPABILITY_CATALOG_BLOCK_START,
+          'Old managed body',
+          CAPABILITY_CATALOG_BLOCK_END,
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      syncBunnyGlobalInstructionsCatalog(orphanFenceDir, 'Updated managed body');
+      const orphanAfter = readFileSync(path.join(orphanFenceDir, 'AGENTS.md'), 'utf8');
+      const orphanFencePreservedUserText =
+        orphanAfter.includes(preservedMidUserLine) &&
+        orphanAfter.includes('Updated managed body') &&
+        !orphanAfter.includes('Old managed body');
+
+      // Verify no-arg syncCapabilityCatalog reuses live entries and reflects syncAppDetails update.
+      const refreshedCatalogText = await runtime.syncCapabilityCatalog();
+      const alignedCatalogOk =
+        refreshedCatalogText.includes('kanban-mcp') &&
+        refreshedCatalogText.includes('calendar-mcp') &&
+        runtime.capabilityTiers?.catalogText === refreshedCatalogText;
+
+      const passed =
+        hasUserSentinel &&
+        hasFence &&
+        hasKanbanCatalog &&
+        metadataSanitizedOk &&
+        orphanFencePreservedUserText &&
+        alignedCatalogOk &&
+        simplePlan.agent === 'worker-lite' &&
+        arraysEqual(simplePlan.mcpServers, []) &&
+        complexPlan.agent === 'planner' &&
+        arraysEqual(complexPlan.mcpServers, []) &&
+        targetedPlan.agent === 'worker-lite' &&
+        arraysEqual(targetedPlan.mcpServers, ['kanban-mcp', 'search-mcp']) &&
+        fullPlan.agent === 'worker-full' &&
+        fullPlan.mcpServers === undefined &&
+        detailPlan.agent === 'app-kanban';
+
+      recordCheck({
+        id: 'capability-catalog-and-routing',
+        name: 'Capability catalog AGENTS.md fenced sync, sanitization & dynamic routing helper',
+        passed,
+        detail: passed
+          ? 'AGENTS.md preserved user instructions (including orphan fences), sanitized plugin metadata, stayed aligned with syncAppDetails, and mapped all 5 routing modes.'
+          : 'Capability catalog injection, sanitization, alignment, or routing helper check failed.',
+        evidence: {
+          hasUserSentinel,
+          hasFence,
+          hasKanbanCatalog,
+          metadataSanitizedOk,
+          orphanFencePreservedUserText,
+          alignedCatalogOk,
+          plans: { simplePlan, complexPlan, targetedPlan, fullPlan, detailPlan },
+        },
+      });
+    } catch (error) {
+      recordCheck({
+        id: 'capability-catalog-and-routing',
+        name: 'Capability catalog AGENTS.md fenced sync & dynamic routing helper',
+        passed: false,
+        detail: formatError(error),
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // Prepare Bunny space + global taskModel for U5 end-to-end assignment tests
+    // -------------------------------------------------------------------------
+    const spaceName = 'm2-verify-space';
+    if (!assignmentTools.createWorkline || !assignmentTools.setTaskModel) {
+      throw new Error('Bunny boundAssignmentTools missing createWorkline or setTaskModel.');
+    }
+    await assignmentTools.createWorkline({
+      callerSessionId: bunnyMainSessionId,
+      name: spaceName,
+      goal: 'Offline M2 U5 verification space',
+    });
+    await assignmentTools.setTaskModel({
+      callerSessionId: bunnyMainSessionId,
+      model: MODEL_GLOBAL_TASK,
+    });
+
+    // Also register an unpinned custom agent (no model field) to verify fallback to global taskModel.
+    await upsertCanonicalLocalAgent(
+      { dataDir, host: runtime.host },
+      {
+        name: 'worker-unpinned',
+        displayName: 'Worker Unpinned',
+        description: 'Temporary custom worker without declared model for global taskModel fallback verification.',
+        mcpServers: [],
+        systemPrompt: 'Temporary unpinned worker.',
+      },
+    );
+
+    const assignmentCreateTool = await resolveBunnyAssignmentCreateTool(
+      runtime,
+      bunnyMainSessionId,
+    );
+
+    // -------------------------------------------------------------------------
+    // Check 4: U5 Independent Agent Models (planner & worker-lite not overridden by global taskModel)
+    // -------------------------------------------------------------------------
+    try {
+      const plannerDispatch = await executeBunnyAssignmentCreate({
+        tool: assignmentCreateTool,
+        bunnyMainSessionId,
+        workspaceDir,
+        spaceName,
+        title: 'u5-planner-independent-model',
+        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
+      });
+      dispatchedSessionIds.push(plannerDispatch.sessionId);
+
+      const workerLiteDispatch = await executeBunnyAssignmentCreate({
+        tool: assignmentCreateTool,
+        bunnyMainSessionId,
+        workspaceDir,
+        spaceName,
+        title: 'u5-worker-lite-independent-model',
+        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+      });
+      dispatchedSessionIds.push(workerLiteDispatch.sessionId);
+
+      const unpinnedDispatch = await executeBunnyAssignmentCreate({
+        tool: assignmentCreateTool,
+        bunnyMainSessionId,
+        workspaceDir,
+        spaceName,
+        title: 'u5-unpinned-global-fallback',
+        agentName: 'worker-unpinned',
+      });
+      dispatchedSessionIds.push(unpinnedDispatch.sessionId);
+
+      const plannerSession = await runtime.host.apiHost.getSessionById(plannerDispatch.sessionId);
+      const workerLiteSession = await runtime.host.apiHost.getSessionById(
+        workerLiteDispatch.sessionId,
+      );
+      const unpinnedSession = await runtime.host.apiHost.getSessionById(unpinnedDispatch.sessionId);
+
+      const plannerFrozen = readFrozenSessionAgentDefinition(dataDir, plannerDispatch.sessionId);
+      const workerLiteFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        workerLiteDispatch.sessionId,
+      );
+      const unpinnedFrozen = readFrozenSessionAgentDefinition(dataDir, unpinnedDispatch.sessionId);
+
+      const plannerModel = `${plannerFrozen?.model?.providerId}/${plannerFrozen?.model?.modelId}`;
+      const plannerEffort = plannerFrozen?.model?.thinking?.effort;
+      const workerModel = `${workerLiteFrozen?.model?.providerId}/${workerLiteFrozen?.model?.modelId}`;
+      const unpinnedModel = `${unpinnedFrozen?.model?.providerId}/${unpinnedFrozen?.model?.modelId}`;
+
+      const passed =
+        plannerSession?.effectiveModel === MODEL_PLANNER &&
+        plannerModel === MODEL_PLANNER &&
+        plannerEffort === 'high' &&
+        workerLiteSession?.effectiveModel === MODEL_WORKER &&
+        workerModel === MODEL_WORKER &&
+        unpinnedSession?.effectiveModel === MODEL_GLOBAL_TASK &&
+        unpinnedModel === MODEL_GLOBAL_TASK;
+
+      recordCheck({
+        id: 'u5-independent-agent-models',
+        name: 'U5: planner & worker-lite independent models bypass global taskModel; unpinned falls back',
+        passed,
+        detail: passed
+          ? `planner=${plannerModel} (effort=${plannerEffort}), worker-lite=${workerModel}, unpinned=${unpinnedModel} (global=${MODEL_GLOBAL_TASK}).`
+          : 'Independent model resolution or global fallback mismatch (verify U5 patch is applied).',
+        evidence: {
+          globalTaskModel: MODEL_GLOBAL_TASK,
+          planner: {
+            sessionId: plannerDispatch.sessionId,
+            effectiveModel: plannerSession?.effectiveModel,
+            frozenModel: plannerModel,
+            frozenEffort: plannerEffort,
+          },
+          workerLite: {
+            sessionId: workerLiteDispatch.sessionId,
+            effectiveModel: workerLiteSession?.effectiveModel,
+            frozenModel: workerModel,
+          },
+          unpinned: {
+            sessionId: unpinnedDispatch.sessionId,
+            effectiveModel: unpinnedSession?.effectiveModel,
+            frozenModel: unpinnedModel,
+          },
+        },
+      });
+    } catch (error) {
+      recordCheck({
+        id: 'u5-independent-agent-models',
+        name: 'U5: planner & worker-lite independent models bypass global taskModel; unpinned falls back',
+        passed: false,
+        detail: formatError(error),
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 5: U5 Configurable Default Task Agent (omitting agent_name -> worker-lite)
+    // -------------------------------------------------------------------------
+    try {
+      const defaultDispatch = await executeBunnyAssignmentCreate({
+        tool: assignmentCreateTool,
+        bunnyMainSessionId,
+        workspaceDir,
+        spaceName,
+        title: 'u5-default-task-agent',
+      });
+      dispatchedSessionIds.push(defaultDispatch.sessionId);
+
+      const defaultSession = await runtime.host.apiHost.getSessionById(defaultDispatch.sessionId);
+      const defaultFrozen = readFrozenSessionAgentDefinition(dataDir, defaultDispatch.sessionId);
+      const passed =
+        defaultSession?.agentName === TINY_BUNNY_ROLE_AGENT_NAMES.workerLite &&
+        defaultFrozen?.exactOwnerName === TINY_BUNNY_ROLE_AGENT_NAMES.workerLite;
+
+      recordCheck({
+        id: 'u5-default-task-agent',
+        name: 'U5: assignment_create without agent_name defaults to configured worker-lite',
+        passed,
+        detail: passed
+          ? `Omitted agent_name resolved to "${defaultSession?.agentName}".`
+          : `Expected "worker-lite", got session.agentName="${defaultSession?.agentName}", frozen.exactOwnerName="${defaultFrozen?.exactOwnerName}".`,
+        evidence: {
+          sessionId: defaultDispatch.sessionId,
+          agentName: defaultSession?.agentName,
+          frozenOwner: defaultFrozen?.exactOwnerName,
+        },
+      });
+    } catch (error) {
+      recordCheck({
+        id: 'u5-default-task-agent',
+        name: 'U5: assignment_create without agent_name defaults to configured worker-lite',
+        passed: false,
+        detail: formatError(error),
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 6: U5 Per-dispatch dynamic `mcpServers` allowlist freezing & validation
+    // -------------------------------------------------------------------------
+    try {
+      // 6a: worker-lite (0 MCP by default) + dynamic mcpServers: ['kanban-mcp', 'search-mcp']
+      const pickedDispatch = await executeBunnyAssignmentCreate({
+        tool: assignmentCreateTool,
+        bunnyMainSessionId,
+        workspaceDir,
+        spaceName,
+        title: 'u5-dynamic-mcp-allowlist',
+        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+        mcpServers: ['kanban-mcp', 'search-mcp'],
+      });
+      dispatchedSessionIds.push(pickedDispatch.sessionId);
+
+      // 6b: worker-full (unrestricted by default) + dynamic mcpServers: [] -> [":none"]
+      const noneDispatch = await executeBunnyAssignmentCreate({
+        tool: assignmentCreateTool,
+        bunnyMainSessionId,
+        workspaceDir,
+        spaceName,
+        title: 'u5-dynamic-mcp-empty-none',
+        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
+        mcpServers: [],
+      });
+      dispatchedSessionIds.push(noneDispatch.sessionId);
+
+      // 6c: worker-lite with mcpServers omitted -> inherits [":none"]
+      const inheritDispatch = await executeBunnyAssignmentCreate({
+        tool: assignmentCreateTool,
+        bunnyMainSessionId,
+        workspaceDir,
+        spaceName,
+        title: 'u5-dynamic-mcp-inherit',
+        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+      });
+      dispatchedSessionIds.push(inheritDispatch.sessionId);
+
+      // 6d: Invalid mcpServers entries must be rejected
+      let rejectedBlankEntry = false;
+      try {
+        const bad = await executeBunnyAssignmentCreate({
+          tool: assignmentCreateTool,
+          bunnyMainSessionId,
+          workspaceDir,
+          spaceName,
+          title: 'u5-dynamic-mcp-invalid-blank',
+          agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+          mcpServers: ['kanban-mcp', '   '],
+        });
+        dispatchedSessionIds.push(bad.sessionId);
+      } catch {
+        rejectedBlankEntry = true;
+      }
+
+      let rejectedNonStringEntry = false;
+      try {
+        const bad = await executeBunnyAssignmentCreate({
+          tool: assignmentCreateTool,
+          bunnyMainSessionId,
+          workspaceDir,
+          spaceName,
+          title: 'u5-dynamic-mcp-invalid-type',
+          agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+          mcpServers: ['kanban-mcp', 42],
+        });
+        dispatchedSessionIds.push(bad.sessionId);
+      } catch {
+        rejectedNonStringEntry = true;
+      }
+
+      const pickedFrozen = readFrozenSessionAgentDefinition(dataDir, pickedDispatch.sessionId);
+      const noneFrozen = readFrozenSessionAgentDefinition(dataDir, noneDispatch.sessionId);
+      const inheritFrozen = readFrozenSessionAgentDefinition(dataDir, inheritDispatch.sessionId);
+
+      const passed =
+        arraysEqual(pickedFrozen?.capabilities?.mcpServers, ['kanban-mcp', 'search-mcp']) &&
+        arraysEqual(noneFrozen?.capabilities?.mcpServers, [FROZEN_MCP_SERVERS_NONE]) &&
+        arraysEqual(inheritFrozen?.capabilities?.mcpServers, [FROZEN_MCP_SERVERS_NONE]) &&
+        rejectedBlankEntry &&
+        rejectedNonStringEntry;
+
+      recordCheck({
+        id: 'u5-dynamic-mcp-servers',
+        name: 'U5: assignment_create per-dispatch mcpServers freezing & strict validation',
+        passed,
+        detail: passed
+          ? 'Dynamic allowlist froze ["kanban-mcp","search-mcp"], [] froze [":none"], omitted inherited [":none"], and invalid entries were rejected.'
+          : 'Dynamic mcpServers freezing or validation failed (verify U5 patch is applied).',
+        evidence: {
+          pickedMcpServers: pickedFrozen?.capabilities?.mcpServers,
+          emptyOverrideOnWorkerFull: noneFrozen?.capabilities?.mcpServers,
+          omittedOnWorkerLite: inheritFrozen?.capabilities?.mcpServers,
+          rejectedBlankEntry,
+          rejectedNonStringEntry,
+        },
+      });
+    } catch (error) {
+      recordCheck({
+        id: 'u5-dynamic-mcp-servers',
+        name: 'U5: assignment_create per-dispatch mcpServers freezing & strict validation',
+        passed: false,
+        detail: formatError(error),
+      });
+    }
+  } finally {
+    // Cancel any offline-dispatched assignments cleanly before closing host.
+    if (assignmentTools && bunnyMainSessionId) {
+      for (const sessionId of dispatchedSessionIds) {
+        await assignmentTools
+          .cancelAssignment?.({
+            callerSessionId: bunnyMainSessionId,
+            sessionId,
+            reason: 'm2-verify cleanup',
+          })
+          .catch(() => undefined);
+      }
+    }
+    await runtime.close().catch(() => undefined);
+  }
+
+  const passedCount = checks.filter((c) => c.passed).length;
+  const failedCount = checks.length - passedCount;
+  const report: M2VerifyReport = {
+    generatedAt: new Date().toISOString(),
+    dataDir,
+    nodeVersion: process.version,
+    execPath: process.execPath,
+    electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE,
+    allPassed: failedCount === 0,
+    passedCount,
+    failedCount,
+    checks,
+  };
+
+  if (options.jsonOut) {
+    const outPath = path.resolve(options.jsonOut);
+    mkdirSync(path.dirname(outPath), { recursive: true });
+    writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+  }
+
+  return report;
+}
+
+async function consumeStreamWithDeadline<T extends { readonly dataJson?: string }>(
+  source: AsyncIterable<T> | Iterable<T>,
+  deadlineMs: number,
+  onTimeout: () => Promise<void>,
+): Promise<void> {
+  if (!(Symbol.asyncIterator in source)) {
+    for (const frame of source) {
+      if (Date.now() >= deadlineMs) {
+        await onTimeout();
+        throw new Error('SSE stream timed out before reaching [DONE].');
+      }
+      if (frame.dataJson?.trim() === '[DONE]') break;
+    }
+    return;
+  }
+  const iterator = source[Symbol.asyncIterator]();
+  const TIMEOUT_SENTINEL = Symbol('stream-timeout');
+  try {
+    while (true) {
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) {
+        await onTimeout();
+        throw new Error('SSE stream timed out before reaching [DONE].');
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([
+          iterator.next(),
+          new Promise<typeof TIMEOUT_SENTINEL>((resolve) => {
+            timer = setTimeout(() => resolve(TIMEOUT_SENTINEL), remaining);
+            timer.unref?.();
+          }),
+        ]);
+        if (result === TIMEOUT_SENTINEL) {
+          await onTimeout();
+          throw new Error('SSE stream timed out before reaching [DONE].');
+        }
+        if (result.done) break;
+        if (result.value.dataJson?.trim() === '[DONE]') break;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+  } finally {
+    await iterator.return?.().catch(() => undefined);
+  }
+}
+
+async function runSingleBenchWish(input: {
+  readonly id: string;
+  readonly label: string;
+  readonly mode: 'tiered-on-demand' | 'worker-full-baseline';
+  readonly wish: string;
+  readonly apiKey: string;
+  readonly baseDataDir: string;
+  readonly plannerModel?: string;
+  readonly workerModel?: string;
+  readonly bunnyModel?: string;
+  readonly timeoutMs: number;
+}): Promise<M2BenchCaseResult> {
+  const startedAt = Date.now();
+  const caseDataDir = path.join(input.baseDataDir, input.id);
+  const workspaceDir = path.join(caseDataDir, 'workspace');
+  mkdirSync(workspaceDir, { recursive: true });
+
+  const defaultTaskAgent =
+    input.mode === 'tiered-on-demand'
+      ? TINY_BUNNY_ROLE_AGENT_NAMES.workerLite
+      : TINY_BUNNY_ROLE_AGENT_NAMES.workerFull;
+
+  const runtime = await createTinyBunnyRuntimeHost({
+    dataDir: caseDataDir,
+    profile: 'desktop',
+    defaultWorkspaceDir: workspaceDir,
+    enableCapabilityTiers: true,
+    defaultTaskAgent,
+    enablePtc: true,
+    models: {
+      ...(input.plannerModel ? { planner: { model: input.plannerModel } } : {}),
+      ...(input.workerModel ? { worker: { model: input.workerModel } } : {}),
+    },
+  });
+
+  try {
+    await runtime.cliService.upsertMiniMaxApiKey({ apiKey: input.apiKey, saveAndUse: true });
+    const { agentName, mainSessionId } = await runtime.cliService.getBunnyRoot();
+
+    if (input.bunnyModel) {
+      const slash = input.bunnyModel.indexOf('/');
+      if (slash > 0 && slash < input.bunnyModel.length - 1) {
+        await runtime.cliService.selectModel({
+          providerId: input.bunnyModel.slice(0, slash),
+          modelId: input.bunnyModel.slice(slash + 1),
+          sessionId: mainSessionId,
+        });
+      }
+    }
+
+    const deadline = Date.now() + input.timeoutMs;
+    const opened = await runtime.cliService.sendMessage({
+      id: mainSessionId,
+      content: input.wish,
+      turnId: `bench-${input.id}-${randomUUID().slice(0, 6)}`,
+    });
+    if (!opened.ok) {
+      throw new Error(`sendMessage failed (${opened.status}): ${opened.body.message}`);
+    }
+    await consumeStreamWithDeadline(opened.source, deadline, async () => {
+      await runtime.cliService.abortSession({ id: mainSessionId }).catch(() => undefined);
+    });
+
+    let openAssignments = await runtime.cliService.listBunnyOpenAssignments(agentName, 20);
+    while (openAssignments.length > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      openAssignments = await runtime.cliService.listBunnyOpenAssignments(agentName, 20);
+    }
+
+    const dispatched = await runtime.cliService.listDispatchedTaskSessions([mainSessionId], 20);
+    const messages = await runtime.cliService.getMessages({ id: mainSessionId, limit: 10 });
+    const latestAssistant = [...(messages.messages ?? [])]
+      .reverse()
+      .find((m) => m.role === 'assistant' && m.msgContent?.trim());
+
+    const sessionIds = [mainSessionId, ...dispatched.map((task) => task.sessionId)];
+    const tokens = readSessionTokenTotalsFromDb(caseDataDir, sessionIds);
+
+    return {
+      id: input.id,
+      label: input.label,
+      mode: input.mode,
+      durationMs: Date.now() - startedAt,
+      dispatchedAgents: dispatched.map((task) => task.agentName),
+      totalInputTokens: tokens.inputTokens,
+      totalOutputTokens: tokens.outputTokens,
+      totalCacheReadTokens: tokens.cacheReadTokens,
+      totalTokens: tokens.totalTokens,
+      succeeded: openAssignments.length === 0 && Boolean(latestAssistant?.msgContent?.trim()),
+      assistantPreview: (latestAssistant?.msgContent ?? '').trim().slice(0, 200),
+    };
+  } catch (error) {
+    return {
+      id: input.id,
+      label: input.label,
+      mode: input.mode,
+      durationMs: Date.now() - startedAt,
+      dispatchedAgents: [],
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCacheReadTokens: 0,
+      totalTokens: 0,
+      succeeded: false,
+      assistantPreview: '',
+      error: formatError(error),
+    };
+  } finally {
+    await runtime.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Optional online H2/H3 benchmark comparing tiered (`worker-lite` + `planner`) vs
+ * `worker-full` baseline when `MINIMAX_API_KEY` is provided. Never prints the API key.
+ */
+export async function runM2OnlineBenchmark(
+  options: M2OnlineBenchOptions = {},
+): Promise<M2OnlineBenchReport> {
+  const dataDir = resolveIsolatedDataDir(options.dataDir, `m2-bench-${randomUUID().slice(0, 8)}`);
+  const apiKey = process.env.MINIMAX_API_KEY?.trim();
+  if (!apiKey) {
+    const skippedReport: M2OnlineBenchReport = {
+      generatedAt: new Date().toISOString(),
+      dataDir,
+      skipped: true,
+      reason:
+        'MINIMAX_API_KEY is not set. Online H2/H3 token benchmark was skipped (run offline runM2Verify without a key).',
+      cases: [],
+    };
+    if (options.jsonOut) {
+      const outPath = path.resolve(options.jsonOut);
+      mkdirSync(path.dirname(outPath), { recursive: true });
+      writeFileSync(outPath, `${JSON.stringify(skippedReport, null, 2)}\n`, 'utf8');
+    }
+    return skippedReport;
+  }
+
+  const timeoutMs = options.timeoutMs ?? 180_000;
+  const cases: M2BenchCaseResult[] = [];
+  const prompts: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly mode: 'tiered-on-demand' | 'worker-full-baseline';
+    readonly wish: string;
+  }[] = [
+    {
+      id: 'h3-simple-tiered',
+      label: 'Simple task -> worker-lite (0 plugins)',
+      mode: 'tiered-on-demand',
+      wish: '在当前工作区创建一个 hello-m2.txt 文件，写入 "tiny-bunny-m2-ok" 并汇报文件路径。',
+    },
+    {
+      id: 'h3-simple-worker-full',
+      label: 'Simple task -> worker-full baseline',
+      mode: 'worker-full-baseline',
+      wish: '在当前工作区创建一个 hello-m2-full.txt 文件，写入 "tiny-bunny-m2-full-ok" 并汇报文件路径。',
+    },
+    {
+      id: 'h2-complex-plan-then-exec',
+      label: 'Complex task -> planner then worker-lite',
+      mode: 'tiered-on-demand',
+      wish: '请先做只读调研与方案拆解（明确目录结构和验收项），然后生成一个包含 README.md 与 checklist.json 的小型示例项目脚手架。',
+    },
+  ];
+
+  for (const item of prompts) {
+    cases.push(
+      await runSingleBenchWish({
+        ...item,
+        apiKey,
+        baseDataDir: dataDir,
+        ...(options.bunnyModel ? { bunnyModel: options.bunnyModel } : {}),
+        ...(options.plannerModel ? { plannerModel: options.plannerModel } : {}),
+        ...(options.workerModel ? { workerModel: options.workerModel } : {}),
+        timeoutMs,
+      }),
+    );
+  }
+
+  const report: M2OnlineBenchReport = {
+    generatedAt: new Date().toISOString(),
+    dataDir,
+    skipped: false,
+    cases,
+  };
+  if (options.jsonOut) {
+    const outPath = path.resolve(options.jsonOut);
+    mkdirSync(path.dirname(outPath), { recursive: true });
+    writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+  }
+  return report;
+}
