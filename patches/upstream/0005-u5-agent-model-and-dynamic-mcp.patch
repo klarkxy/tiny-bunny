@@ -1,0 +1,987 @@
+From b29dc2ffd5bba248ac78a7e072ad54e4cedd8e0b Mon Sep 17 00:00:00 2001
+From: klarkxy <6316992+klarkxy@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:04:44 +0800
+Subject: [PATCH] feat(u5): per-agent model, default task agent, and dynamic
+ assignment mcpServers
+
+---
+ .../src/desktop/local-assignment-tools.ts     |  26 +++-
+ .../src/desktop/local-mavis-bunny.ts          |   1 +
+ packages/agent-tools/src/desktop/types.ts     |   6 +
+ packages/config/src/bunny-local-config.ts     |   8 ++
+ .../src/application/agent/profile-source.ts   |   2 -
+ .../application/session/bunny-composition.ts  | 117 ++++++++++++++++--
+ .../session/bunny-task-model-selection.ts     |  21 +++-
+ .../session/task-agent-binding-capture.ts     |  27 +++-
+ .../src/local/cli-contract.ts                 |  87 +++++++++++++
+ .../local-runtime-v2/src/local/cli-service.ts |  59 +++++++++
+ .../src/local/host-contract.ts                |   4 +
+ packages/local-runtime-v2/src/runtime.ts      |   5 +
+ .../src/service/assignment/contracts.ts       |   7 ++
+ .../orchestration/assignment.service.ts       |  16 ++-
+ .../assignment/permission/task-preparation.ts |   3 +-
+ .../src/service/assignment/task-input.ts      |  10 ++
+ .../lifecycle/record-service-fields.ts        |  11 ++
+ .../sessions/lifecycle/record-service.ts      |  20 ++-
+ .../session-system/sessions/repo/drizzle.ts   |   4 +-
+ .../preparation/local-agent-config-builder.ts |  19 +--
+ packages/local-runtime-v2/src/services.ts     |   5 +
+ 21 files changed, 424 insertions(+), 34 deletions(-)
+
+diff --git a/packages/agent-tools/src/desktop/local-assignment-tools.ts b/packages/agent-tools/src/desktop/local-assignment-tools.ts
+index c13465a..042ed1e 100644
+--- a/packages/agent-tools/src/desktop/local-assignment-tools.ts
++++ b/packages/agent-tools/src/desktop/local-assignment-tools.ts
+@@ -251,9 +251,17 @@ const createSchema = Type.Object({
+   ),
+   agent_name: Type.Optional(
+     requiredText(
+-      'Execution agent. Defaults to the user’s primary agent. Specify only when the user names an agent.',
++      'Execution agent. Defaults to the configured default task agent (or the user’s primary agent). Specify when routing to a specialized agent.',
+     ),
+   ),
++  mcpServers: Type.Optional(
++    Type.Array(requiredText('MCP server name to allow for this task'), {
++      description:
++        'Optional per-task MCP server allowlist override frozen into the new task session. ' +
++        'Omit to inherit the target agent’s own mcpServers config; pass [] to disable all MCP servers; ' +
++        'pass specific server names to allow only those MCP servers for this task.',
++    }),
++  ),
+   request_id: Type.Optional(requiredText('Idempotency key for retries')),
+   takes_over: Type.Optional(
+     requiredText(
+@@ -562,6 +570,18 @@ export function buildLocalAssignmentTools(deps: {
+             throw new Error('title, content, user_words and done_when must not be empty');
+           const invalidCheck = input.done_when.map(checkProblem).find(Boolean);
+           if (invalidCheck) throw new Error(invalidCheck);
++          let mcpServers: string[] | undefined;
++          if (input.mcpServers !== undefined) {
++            if (!Array.isArray(input.mcpServers)) {
++              throw new Error('mcpServers must be an array of non-empty strings');
++            }
++            mcpServers = input.mcpServers.map((entry) => {
++              if (typeof entry !== 'string' || !entry.trim()) {
++                throw new Error('mcpServers must only contain non-empty strings');
++              }
++              return entry.trim();
++            });
++          }
+           if (!adapter.createAssignment) throw new Error('Assignment creation is unavailable');
+           const computerUse = requireComputerUseGrant(ctx, input.computer_use);
+           if (!verdictGate && input.review_of !== undefined) {
+@@ -593,9 +613,9 @@ export function buildLocalAssignmentTools(deps: {
+                 // An empty list is passed on: it is how Bunny asks for no attachments at all.
+                 ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+                 project: input.project,
+-                // Unnamed: the runtime gives the user's primary Agent, which is `main`
+-                // rather than `mavis` on installs upgraded from older versions.
++                // Unnamed: the runtime gives the configured default task Agent (or primary Agent).
+                 agent: input.agent_name,
++                ...(mcpServers !== undefined ? { mcpServers } : {}),
+                 space: input.space,
+                 worktree: input.worktree,
+                 requestId: input.request_id,
+diff --git a/packages/agent-tools/src/desktop/local-mavis-bunny.ts b/packages/agent-tools/src/desktop/local-mavis-bunny.ts
+index cbe9a2b..23f02eb 100644
+--- a/packages/agent-tools/src/desktop/local-mavis-bunny.ts
++++ b/packages/agent-tools/src/desktop/local-mavis-bunny.ts
+@@ -133,6 +133,7 @@ export function buildCreateAssignmentRequest(
+     userWords: input.userWords,
+     ...(input.doneWhen !== undefined ? { doneWhen: input.doneWhen } : {}),
+     ...(input.agent ? { agent: input.agent } : {}),
++    ...(input.mcpServers !== undefined ? { mcpServers: [...input.mcpServers] } : {}),
+     ...(input.reportBack !== undefined ? { reportBack: input.reportBack } : {}),
+     ...(input.requestId ? { requestId: input.requestId } : {}),
+     ...(input.reviewOf ? { reviewOf: input.reviewOf } : {}),
+diff --git a/packages/agent-tools/src/desktop/types.ts b/packages/agent-tools/src/desktop/types.ts
+index 5a42bd1..fe55ac3 100644
+--- a/packages/agent-tools/src/desktop/types.ts
++++ b/packages/agent-tools/src/desktop/types.ts
+@@ -1676,6 +1676,12 @@ export interface LocalMavisSessionAdapter {
+       userWords: string;
+       doneWhen?: readonly string[];
+       agent?: string;
++      /**
++       * Optional per-dispatch MCP server allowlist override frozen into the task session.
++       * Omit to inherit the target Agent's own `mcpServers`; pass `[]` to disable all MCP
++       * servers (`[":none"]`); pass server names to restrict strictly to those servers.
++       */
++      mcpServers?: readonly string[];
+       reportBack?: boolean;
+       requestId?: string;
+       /** One of Bunny's open tasks this one takes over; it is stopped and closed first. */
+diff --git a/packages/config/src/bunny-local-config.ts b/packages/config/src/bunny-local-config.ts
+index db9f187..f70954c 100644
+--- a/packages/config/src/bunny-local-config.ts
++++ b/packages/config/src/bunny-local-config.ts
+@@ -43,6 +43,11 @@ export interface BunnyConfig {
+    * completion checks' results, as hints only). On unless config.yaml sets it to false.
+    */
+   reviewChecks?: boolean;
++  /**
++   * Optional default task execution agent when Bunny dispatches an assignment without naming
++   * `agent_name` (e.g. `worker-lite`). Absent falls back to the runtime primary execution agent.
++   */
++  defaultTaskAgent?: string;
+ }
+ 
+ export function parseBunnyConfig(raw: Record<string, unknown>): BunnyConfig {
+@@ -67,5 +72,8 @@ export function parseBunnyConfig(raw: Record<string, unknown>): BunnyConfig {
+     ...(typeof record.helperAgents === 'boolean' ? { helperAgents: record.helperAgents } : {}),
+     ...(typeof record.verdictGate === 'boolean' ? { verdictGate: record.verdictGate } : {}),
+     ...(typeof record.reviewChecks === 'boolean' ? { reviewChecks: record.reviewChecks } : {}),
++    ...(typeof record.defaultTaskAgent === 'string' && record.defaultTaskAgent.trim()
++      ? { defaultTaskAgent: record.defaultTaskAgent.trim() }
++      : {}),
+   };
+ }
+diff --git a/packages/local-runtime-v2/src/application/agent/profile-source.ts b/packages/local-runtime-v2/src/application/agent/profile-source.ts
+index 1cd319a..59b8096 100644
+--- a/packages/local-runtime-v2/src/application/agent/profile-source.ts
++++ b/packages/local-runtime-v2/src/application/agent/profile-source.ts
+@@ -22,7 +22,6 @@ import type {
+ import { resolveAgentPromptSurface } from '../../service/turn-system/index.js';
+ import {
+   isPeekSession,
+-  isTaskSession,
+   isCurrentSessionAgentDefinition,
+   type SessionRecord,
+   type SessionAgentDefinition,
+@@ -154,7 +153,6 @@ function requireCurrentDefinition(
+   forbiddenPluginNames: ReadonlySet<string>,
+   onlyOfficialPlugins = false,
+ ): Extract<SessionAgentDefinition['definition'], { readonly definitionVersion: 2 }> | undefined {
+-  if (!isTaskSession(session)) return undefined;
+   const { sessionId } = session;
+   if (!binding) return undefined;
+   if (binding.sessionId !== sessionId)
+diff --git a/packages/local-runtime-v2/src/application/session/bunny-composition.ts b/packages/local-runtime-v2/src/application/session/bunny-composition.ts
+index ea3ac02..50a6390 100644
+--- a/packages/local-runtime-v2/src/application/session/bunny-composition.ts
++++ b/packages/local-runtime-v2/src/application/session/bunny-composition.ts
+@@ -1,8 +1,11 @@
+ import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
+ import { isBunnyVerdictGateEnabledInConfig } from '@mavis/config';
+ import type { LocalMavisSessionAdapter } from '@mavis/agent-tools/desktop';
+-import type { RuntimeConversation } from '@mavis/conversation-contract';
+-import type { LocalAgentService } from '../../service/agent/index.js';
++import type {
++  ConversationModelSelection,
++  RuntimeConversation,
++} from '@mavis/conversation-contract';
++import { AgentServiceError, type LocalAgentService } from '../../service/agent/index.js';
+ import {
+   assignmentTaskId,
+   createMainSessionIndex,
+@@ -91,7 +94,12 @@ import {
+ } from '../../service/working-state/index.js';
+ import { resolvePluginServiceLogger } from './plugin-service-logger.js';
+ import type { PluginServiceLogger } from '../../service/plugin-system/index.js';
+-import type { LocalRuntimeConfig } from '../../service/model-system/index.js';
++import {
++  AgentModelSelectionError,
++  parseSourceQualifiedModelKey,
++  resolveEffectiveAgentModelSelection,
++  type LocalRuntimeConfig,
++} from '../../service/model-system/index.js';
+ import type { BunnyRemoteModelDefaults } from './bunny-model-defaults.js';
+ import { createBunnyModelPlans } from './bunny-model-plans.js';
+ import { bunnyCallerCheck, bunnyRootParticipant } from './bunny-root-participant.js';
+@@ -171,6 +179,8 @@ interface Options {
+   readonly bunnyDb: Parameters<typeof initializeBunny>[0]['bunnyDb'];
+   readonly dataDir: string;
+   readonly agentService: LocalAgentService;
++  /** Optional default execution Agent when Bunny dispatches a task without naming `agent_name`. */
++  readonly defaultTaskAgent?: string;
+   readonly eventBus: AssignmentOptions['events'] & { write(event: GlobalEvent): void };
+   readonly logger?: PluginServiceLogger;
+   /**
+@@ -835,6 +845,87 @@ function readBunnyVerdictGate(config: LocalRuntimeConfig | undefined): boolean {
+   );
+ }
+ 
++function readBunnyDefaultTaskAgent(config: LocalRuntimeConfig | undefined): string | undefined {
++  const raw = (config as { bunny?: { defaultTaskAgent?: unknown } } | undefined)?.bunny
++    ?.defaultTaskAgent;
++  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
++}
++
++/**
++ * Resolves a target Agent's own declared model (e.g. `planner` / `worker-lite` / `app-<id>`).
++ * Returns `undefined` when the Agent declares no model so Bunny's global taskModel applies.
++ */
++async function resolveTargetAgentModel(
++  agentService: LocalAgentService,
++  taskAgentName: string,
++  config: LocalRuntimeConfig | undefined,
++): Promise<ConversationModelSelection | undefined> {
++  let doc;
++  try {
++    doc = await agentService.getConfigDocument(`agent:${taskAgentName}`);
++  } catch (error) {
++    if (error instanceof AgentServiceError && error.code === 'AGENT_NOT_FOUND') {
++      return undefined;
++    }
++    throw error;
++  }
++  const configured = doc.configured;
++  const declaredModel = configured.model?.trim();
++  if (!declaredModel) return undefined;
++  if (config) {
++    try {
++      const resolved = resolveEffectiveAgentModelSelection({
++        config,
++        replaceRetired: true,
++        sources: [
++          {
++            source: 'session-target-agent',
++            selection: {
++              model: declaredModel,
++              ...(configured.effort ? { effort: configured.effort } : {}),
++              ...(configured.mavis?.contextWindow !== undefined
++                ? { contextWindow: configured.mavis.contextWindow }
++                : {}),
++              ...(configured.mavis?.maxOutputTokens !== undefined
++                ? { maxOutputTokens: configured.mavis.maxOutputTokens }
++                : {}),
++            },
++            requireCatalog: true,
++            allowCustomProviderPrefixFallback: true,
++            defaultMissingEffortOff: true,
++            dropUnavailableContextWindow: true,
++          },
++        ],
++      });
++      if (resolved) {
++        return {
++          providerId: resolved.providerId,
++          modelId: resolved.modelId,
++          ...(resolved.reasoning !== undefined ? { reasoning: resolved.reasoning } : {}),
++          ...(resolved.effort !== undefined ? { thinking: { effort: resolved.effort } } : {}),
++          ...(resolved.contextWindow !== undefined
++            ? { contextLimit: resolved.contextWindow }
++            : {}),
++        };
++      }
++    } catch (error) {
++      if (!(error instanceof AgentModelSelectionError)) throw error;
++    }
++  }
++  const parsed = parseSourceQualifiedModelKey(declaredModel);
++  if (!parsed) {
++    throw new Error(`Invalid model declared on agent "${taskAgentName}": ${declaredModel}`);
++  }
++  return {
++    providerId: parsed.providerId,
++    modelId: parsed.modelId,
++    ...(configured.effort ? { thinking: { effort: configured.effort } } : {}),
++    ...(configured.mavis?.contextWindow !== undefined
++      ? { contextLimit: configured.mavis.contextWindow }
++      : {}),
++  };
++}
++
+ /** What Bunny initialization stops, backs up and clears (spec 2.3). */
+ function composeBunnyResetData(
+   options: Options,
+@@ -1032,7 +1123,16 @@ export function composeBunnyOwners(
+       coordinators: sessionSystem.coordinatorOwnership.roster,
+       projects: sessionSystem.repositories.projects,
+       records: sessionSystem.sessions.records,
+-      taskModel: bunnyTaskModel(bunny, owners, logger, remoteModelDefaults),
++      taskModel: bunnyTaskModel(
++        bunny,
++        {
++          ...owners,
++          resolveTargetAgentModel: (taskAgentName, config) =>
++            resolveTargetAgentModel(options.agentService, taskAgentName, config),
++        },
++        logger,
++        remoteModelDefaults,
++      ),
+       ...(owners.taskModelCheck ? { checkModel: owners.taskModelCheck } : {}),
+       worklines,
+       ...(options.compatibility.sessionV2
+@@ -1047,10 +1147,13 @@ export function composeBunnyOwners(
+         displayName: async (name) => (await options.agentService.get(name)).displayName,
+         currentRoot: async (name) =>
+           (await sessionSystem.sessions.root.getRootSessionByAgent(name)).sessionId,
+-        // `mavis`, or `main` on an install upgraded from a version that never seeded `mavis`.
+-        // Any other Agent is used as named.
++        // Explicit agent -> host/config defaultTaskAgent -> primary execution Agent (`mavis`/`main`).
+         taskAgent: async (named) => {
+-          const requested = named?.trim() || options.agentService.defaultExecutionAgentName;
++          const requested =
++            named?.trim() ||
++            options.defaultTaskAgent?.trim() ||
++            readBunnyDefaultTaskAgent(owners.modelConfig?.()) ||
++            options.agentService.defaultExecutionAgentName;
+           const primary = await options.agentService.resolvePrimaryExecutionIdentity(requested);
+           return primary?.executionOwnerName ?? requested;
+         },
+diff --git a/packages/local-runtime-v2/src/application/session/bunny-task-model-selection.ts b/packages/local-runtime-v2/src/application/session/bunny-task-model-selection.ts
+index 29e6d42..af2ec61 100644
+--- a/packages/local-runtime-v2/src/application/session/bunny-task-model-selection.ts
++++ b/packages/local-runtime-v2/src/application/session/bunny-task-model-selection.ts
+@@ -14,6 +14,15 @@ export interface BunnyTaskModelOwners {
+   readonly modelConfig?: () => LocalRuntimeConfig;
+   /** Resolution-only task model check, run before a task is created and before a save. */
+   readonly taskModelCheck?: (model: ConversationModelSelection) => Promise<void>;
++  /**
++   * Resolves a target Agent's own declared model (e.g. `planner` / `worker-lite` / `app-<id>`).
++   * When present and returning a model selection, that Agent keeps its declared model instead of
++   * being overwritten by Bunny's global taskModel.
++   */
++  readonly resolveTargetAgentModel?: (
++    taskAgentName: string,
++    config: LocalRuntimeConfig | undefined,
++  ) => Promise<ConversationModelSelection | undefined>;
+ }
+ 
+ function bunnyTaskSelection(
+@@ -64,13 +73,21 @@ export function withTaskModelCheck(owners: BunnyTaskModelOwners, logger: PluginS
+  */
+ export function bunnyTaskModel(
+   bunny: Pick<BunnyService, 'taskModelState'>,
+-  owners: Pick<BunnyTaskModelOwners, 'modelConfig'>,
++  owners: Pick<BunnyTaskModelOwners, 'modelConfig' | 'resolveTargetAgentModel'>,
+   logger: PluginServiceLogger,
+   remote: () => BunnyRemoteModelDefaults | undefined,
+ ) {
+-  return async (agentName: string, named: ConversationModelSelection | undefined) => {
++  return async (
++    agentName: string,
++    named: ConversationModelSelection | undefined,
++    taskAgentName?: string,
++  ) => {
+     if (!isBunnyAgentName(agentName)) return named;
+     const config = owners.modelConfig?.();
++    if (taskAgentName && owners.resolveTargetAgentModel) {
++      const targetModel = await owners.resolveTargetAgentModel(taskAgentName, config);
++      if (targetModel) return targetModel;
++    }
+     const { stored, model } = await bunny.taskModelState();
+     const selection = model ? bunnyTaskSelection(model, config, logger) : undefined;
+     if (!config) return selection;
+diff --git a/packages/local-runtime-v2/src/application/session/task-agent-binding-capture.ts b/packages/local-runtime-v2/src/application/session/task-agent-binding-capture.ts
+index 4e44f5e..b667616 100644
+--- a/packages/local-runtime-v2/src/application/session/task-agent-binding-capture.ts
++++ b/packages/local-runtime-v2/src/application/session/task-agent-binding-capture.ts
+@@ -95,6 +95,8 @@ interface TaskAgentBindingCaptureInput {
+   readonly legacyDefinition?: LegacyFrozenAgentExecutionDefinition;
+   /** Trusted Plugin Agent from the parent Turn lease; replaces Agent row lookup. */
+   readonly pluginAgent?: ConversationPluginAgentDefinition;
++  /** Per-session override for frozen `capabilities.mcpServers` (e.g. `assignment_create`). */
++  readonly mcpServersOverride?: readonly string[];
+ }
+ 
+ export interface TaskAgentBindingCaptureOptions {
+@@ -174,7 +176,13 @@ async function captureDefinition(
+   const frozenSurface = input.legacyDefinition ?? {
+     systemPrompt: profile.agentSystemPrompt ?? '',
+     ...(profile.promptSnapshot ? { promptSnapshot: profile.promptSnapshot } : {}),
+-    capabilities: await freezeCapturedCapabilities(options, session, profile, input.pluginAgent),
++    capabilities: await freezeCapturedCapabilities(
++      options,
++      session,
++      profile,
++      input.pluginAgent,
++      input.mcpServersOverride,
++    ),
+   };
+   const ruleTrace: SubagentModelRuleTrace = {};
+   const decisionSink: SubagentModelRuleDecisionSink = {};
+@@ -230,8 +238,19 @@ async function freezeCapturedCapabilities(
+   session: SessionRecord,
+   profile: AgentExecutionProfile,
+   pluginAgent: ConversationPluginAgentDefinition | undefined,
++  mcpServersOverride?: readonly string[],
+ ) {
+-  const ready = await options.inventory.capture({ session, profile });
++  const effectiveProfile: AgentExecutionProfile =
++    mcpServersOverride === undefined
++      ? profile
++      : {
++          ...profile,
++          configSelection: {
++            ...profile.configSelection,
++            mcpServers: [...mcpServersOverride],
++          },
++        };
++  const ready = await options.inventory.capture({ session, profile: effectiveProfile });
+   const bindings = ready.desktopCapabilities?.runtimeToolBindings ?? [];
+   const inventoryToolNames = [
+     ...ready.sources.nativeTools,
+@@ -240,11 +259,11 @@ async function freezeCapturedCapabilities(
+     ...(ready.desktopCapabilities?.runtimeTools ?? []),
+   ].map((tool) => tool.def.name);
+   return freezeSelectorCapabilities(
+-    bindPluginAgentMcpSelectors(profile, pluginAgent, bindings, inventoryToolNames),
++    bindPluginAgentMcpSelectors(effectiveProfile, pluginAgent, bindings, inventoryToolNames),
+     ready,
+     // Decided from the list the author wrote: rebinding may replace a Plugin's
+     // `mcp__*` selectors with nothing, which must not turn it into a native list.
+-    resolveToolsAllowlistScope(profile.configSelection?.tools),
++    resolveToolsAllowlistScope(effectiveProfile.configSelection?.tools),
+     ptcScriptsEnabled(options.config()),
+   );
+ }
+diff --git a/packages/local-runtime-v2/src/local/cli-contract.ts b/packages/local-runtime-v2/src/local/cli-contract.ts
+index 962510e..af38bae 100644
+--- a/packages/local-runtime-v2/src/local/cli-contract.ts
++++ b/packages/local-runtime-v2/src/local/cli-contract.ts
+@@ -64,7 +64,89 @@ type CliBunnyAssignmentState =
+   | 'waiting_answer'
+   | 'review_failed';
+ 
++export interface CliBunnyTaskModel {
++  readonly providerId: string;
++  readonly modelId: string;
++  readonly variant?: string;
++  readonly effort?: string;
++  readonly contextLimit?: number;
++}
++
++export interface CliBunnyTaskModelState {
++  readonly stored: boolean;
++  readonly model?: CliBunnyTaskModel;
++}
++
++export interface CliBunnySpaceCreateInput {
++  readonly name: string;
++  readonly goal?: string;
++  readonly projects?: string[];
++}
++
++export interface CliBunnyAssignmentCreateInput {
++  readonly callerSessionId: string;
++  readonly project?: string;
++  readonly space?: string;
++  readonly worktree?: boolean;
++  readonly title: string;
++  readonly content: string;
++  readonly attachments?: readonly string[];
++  readonly userWords: string;
++  readonly doneWhen?: readonly string[];
++  readonly agent?: string;
++  readonly mcpServers?: readonly string[];
++  readonly reportBack?: boolean;
++  readonly requestId?: string;
++}
++
++export interface CliBunnyAssignmentAccepted {
++  readonly sessionId: string;
++  readonly title: string;
++  readonly projectDir: string;
++  readonly projectName: string;
++  readonly agentName: string;
++  readonly status: 'accepted';
++  readonly reused: boolean;
++  readonly space?: { readonly id: string; readonly name: string };
++  readonly locationHint?: string;
++  readonly executionLocation: { readonly directory: string; readonly label: string };
++  readonly queued?: boolean;
++  readonly worklineId?: string;
++  readonly reportBack: boolean;
++  readonly attachments?: readonly string[];
++}
++
++export interface CliFrozenAgentCapabilities {
++  readonly tools: readonly string[];
++  readonly disallowedTools?: readonly string[];
++  readonly mcpServers: readonly string[];
++  readonly skills: readonly string[];
++  readonly extensionSkills: readonly string[];
++  readonly preloadSkills?: readonly string[];
++  readonly selectorVersion?: 2;
++}
++
++export interface CliSessionAgentDefinition {
++  readonly sessionId: string;
++  readonly definition: {
++    readonly definitionVersion: 1 | 2;
++    readonly exactOwnerName?: string;
++    readonly ownerInstanceId?: string;
++    readonly systemPrompt: string;
++    readonly capabilities: CliFrozenAgentCapabilities;
++    readonly model?: {
++      readonly providerId: string;
++      readonly modelId: string;
++      readonly variant?: string;
++      readonly thinking?: { readonly effort?: string };
++      readonly contextWindow?: number;
++      readonly maxOutputTokens?: number;
++    };
++  };
++}
++
+ export interface CliBunnyAssignmentPort {
++  createFromTool?(input: CliBunnyAssignmentCreateInput): Promise<CliBunnyAssignmentAccepted>;
+   list(
+     agentName: string,
+     limit?: number,
+@@ -98,6 +180,11 @@ interface CliArtifactCatalogPort {
+ 
+ export interface CliSessionSystemPort {
+   readonly artifactCatalog?: CliArtifactCatalogPort;
++  readonly repositories?: {
++    readonly sessions?: {
++      getSessionAgentDefinition(sessionId: string): Promise<CliSessionAgentDefinition | undefined>;
++    };
++  };
+ }
+ 
+ export interface CliBunnySpace {
+diff --git a/packages/local-runtime-v2/src/local/cli-service.ts b/packages/local-runtime-v2/src/local/cli-service.ts
+index ec7390e..3f7f412 100644
+--- a/packages/local-runtime-v2/src/local/cli-service.ts
++++ b/packages/local-runtime-v2/src/local/cli-service.ts
+@@ -92,17 +92,30 @@ import type {
+   CliArtifactPage,
+   CliArtifactQuery,
+   CliBunnyAssignment,
++  CliBunnyAssignmentAccepted,
++  CliBunnyAssignmentCreateInput,
+   CliBunnyAssignmentPort,
+   CliBunnySpace,
++  CliBunnySpaceCreateInput,
++  CliBunnyTaskModel,
++  CliBunnyTaskModelState,
+   CliDispatchedTaskSession,
++  CliSessionAgentDefinition,
+   CliSessionSystemPort,
+ } from "./cli-contract.js";
+ export type {
+   CliArtifactPage,
+   CliArtifactQuery,
+   CliBunnyAssignment,
++  CliBunnyAssignmentAccepted,
++  CliBunnyAssignmentCreateInput,
+   CliBunnySpace,
++  CliBunnySpaceCreateInput,
++  CliBunnyTaskModel,
++  CliBunnyTaskModelState,
+   CliDispatchedTaskSession,
++  CliFrozenAgentCapabilities,
++  CliSessionAgentDefinition,
+ } from "./cli-contract.js";
+ import type {
+   ConversationApplication,
+@@ -130,10 +143,13 @@ interface CliBunnyPort {
+   ensure(): Promise<{ bunny: { agentName: string; mainSessionId: string } }>;
+   viewState(): CliBunnyViewState | undefined;
+   reportViewState(input: Omit<CliBunnyViewState, "reportedAtMs">): void;
++  taskModelState?(): Promise<CliBunnyTaskModelState>;
++  setTaskModel?(model: CliBunnyTaskModel | undefined): Promise<CliBunnyTaskModel | undefined>;
+ }
+ 
+ interface CliBunnyWorklinePort {
+   list(): Promise<readonly { id: string; name: string }[]>;
++  create?(input: CliBunnySpaceCreateInput): Promise<{ id: string; name: string }>;
+ }
+ 
+ export interface CliServiceOptions {
+@@ -1018,6 +1034,49 @@ export class CliService {
+     return (await worklines.list()).map(({ id, name }) => ({ id, name }));
+   }
+ 
++  async createBunnySpace(input: CliBunnySpaceCreateInput): Promise<CliBunnySpace> {
++    const worklines = this.options.worklines;
++    if (!worklines?.create) throw new Error("Runtime does not expose Bunny space creation.");
++    const created = await worklines.create({
++      name: input.name,
++      ...(input.goal === undefined ? {} : { goal: input.goal }),
++      ...(input.projects === undefined ? {} : { projects: [...input.projects] }),
++    });
++    return { id: created.id, name: created.name };
++  }
++
++  async getBunnyTaskModelState(): Promise<CliBunnyTaskModelState> {
++    const bunny = this.requireBunny();
++    if (!bunny.taskModelState) throw new Error("Runtime does not expose Bunny taskModelState.");
++    return bunny.taskModelState();
++  }
++
++  async setBunnyTaskModel(
++    model: CliBunnyTaskModel | undefined,
++  ): Promise<CliBunnyTaskModel | undefined> {
++    const bunny = this.requireBunny();
++    if (!bunny.setTaskModel) throw new Error("Runtime does not expose Bunny setTaskModel.");
++    return bunny.setTaskModel(model);
++  }
++
++  async createBunnyAssignment(
++    input: CliBunnyAssignmentCreateInput,
++  ): Promise<CliBunnyAssignmentAccepted> {
++    const assignments = this.options.assignments;
++    if (!assignments?.createFromTool) {
++      throw new Error("Runtime does not expose Bunny assignment creation.");
++    }
++    return assignments.createFromTool(input);
++  }
++
++  async getSessionAgentDefinition(
++    sessionId: string,
++  ): Promise<CliSessionAgentDefinition | undefined> {
++    const reader = this.options.sessionSystem?.repositories?.sessions;
++    if (!reader) throw new Error("Runtime does not expose Session Agent definitions.");
++    return reader.getSessionAgentDefinition(sessionId);
++  }
++
+   async listBunnyOpenAssignments(agentName: string, limit = 20): Promise<CliBunnyAssignment[]> {
+     const assignments = this.options.assignments;
+     if (!assignments) throw new Error("Runtime does not expose Bunny assignments.");
+diff --git a/packages/local-runtime-v2/src/local/host-contract.ts b/packages/local-runtime-v2/src/local/host-contract.ts
+index a4bd309..67b31b7 100644
+--- a/packages/local-runtime-v2/src/local/host-contract.ts
++++ b/packages/local-runtime-v2/src/local/host-contract.ts
+@@ -70,6 +70,8 @@ interface LocalRuntimeProductHostOptions extends V1LocalRuntimeProductHostOption
+   promptMode?: 'tui' | 'coding' | 'work';
+   /** Launch-scoped main-Agent prompt overrides; held in process memory and never persisted. */
+   systemPromptOverrides?: LocalRuntimeSystemPromptOverrides;
++  /** Optional default execution Agent for Bunny assignments when `agent_name` is omitted. */
++  readonly bunnyDefaultTaskAgent?: string;
+ }
+ 
+ /** Runtime V2 host options after process-local compatibility wiring. */
+@@ -108,6 +110,8 @@ interface CreateLocalRuntimeHostOptions extends V1CreateLocalRuntimeHostOptions
+   promptMode?: 'tui' | 'coding' | 'work';
+   /** Launch-scoped main-Agent prompt overrides; held in process memory and never persisted. */
+   systemPromptOverrides?: LocalRuntimeSystemPromptOverrides;
++  /** Optional default execution Agent for Bunny assignments when `agent_name` is omitted. */
++  readonly bunnyDefaultTaskAgent?: string;
+ }
+ 
+ /** Runtime V2 owner host with its process-local application facade. */
+diff --git a/packages/local-runtime-v2/src/runtime.ts b/packages/local-runtime-v2/src/runtime.ts
+index d1016ae..f9bac82 100644
+--- a/packages/local-runtime-v2/src/runtime.ts
++++ b/packages/local-runtime-v2/src/runtime.ts
+@@ -759,6 +759,7 @@ function configureV1HostOptions(
+     promptConfigKey,
+     promptMode,
+     systemPromptOverrides,
++    bunnyDefaultTaskAgent,
+     ...v1Options
+   } = options;
+   void browserAdapter;
+@@ -766,6 +767,7 @@ function configureV1HostOptions(
+   void promptConfigKey;
+   void promptMode;
+   void systemPromptOverrides;
++  void bunnyDefaultTaskAgent;
+   // V2 owns the channel startup point: the V1 shell must build stores, APIs,
+   // runner and registries without restoring a single transport.
+   if (compatibility) {
+@@ -877,6 +879,9 @@ async function initializeOwnerRuntime(input: {
+         : {}),
+       capabilityProfile: options.capabilityProfile,
+       systemPromptOverrides: options.systemPromptOverrides,
++      ...(options.bunnyDefaultTaskAgent
++        ? { bunnyDefaultTaskAgent: options.bunnyDefaultTaskAgent }
++        : {}),
+       getRunawayGuardConfig: options.getRunawayGuardConfig,
+       getPromptSuggestionPolicy: options.getPromptSuggestionPolicy,
+       promptSuggestionSurface: options.promptSuggestionSurface,
+diff --git a/packages/local-runtime-v2/src/service/assignment/contracts.ts b/packages/local-runtime-v2/src/service/assignment/contracts.ts
+index b25c192..f0ee168 100644
+--- a/packages/local-runtime-v2/src/service/assignment/contracts.ts
++++ b/packages/local-runtime-v2/src/service/assignment/contracts.ts
+@@ -94,6 +94,12 @@ export interface AssignmentCreateInput {
+   readonly userWords: string;
+   readonly doneWhen?: readonly string[];
+   readonly agent?: string;
++  /**
++   * Optional per-dispatch MCP server allowlist override frozen into the new task session.
++   * Omitted inherits the target Agent's own `mcpServers`; `[]` disables all MCP servers
++   * (frozen as `[":none"]`); non-empty restricts strictly to those server names.
++   */
++  readonly mcpServers?: readonly string[];
+   readonly model?: ConversationModelSelection;
+   readonly reportBack?: boolean;
+   readonly requestId?: string;
+@@ -279,6 +285,7 @@ export interface AssignmentOptions {
+   readonly taskModel?: (
+     agentName: string,
+     named: ConversationModelSelection | undefined,
++    taskAgentName?: string,
+   ) => Promise<ConversationModelSelection | undefined>;
+   /**
+    * Resolution-only check of the task model, run before any directory or
+diff --git a/packages/local-runtime-v2/src/service/assignment/orchestration/assignment.service.ts b/packages/local-runtime-v2/src/service/assignment/orchestration/assignment.service.ts
+index de2d4e5..8f72460 100644
+--- a/packages/local-runtime-v2/src/service/assignment/orchestration/assignment.service.ts
++++ b/packages/local-runtime-v2/src/service/assignment/orchestration/assignment.service.ts
+@@ -864,12 +864,13 @@ export class AssignmentService {
+   private async createSession(input: AssignmentCreateInput, target?: ReviewTarget) {
+     // Checked before any session or workspace side effect.
+     const caller = await this.requireAssigner(input.callerSessionId);
++    const taskAgentName = await this.options.agents.taskAgent(input.agent);
+     if (input.computerUse)
+       await checkComputerUseGrant(
+         this.options.computerUseGrants,
+         input.computerUse,
+         input.title,
+-        await this.options.agents.taskAgent(input.agent),
++        taskAgentName,
+       );
+     await requireReadableAttachments(input.attachments, input.callerTurnId, (turnId) =>
+       this.options.facts.messages(input.callerSessionId, turnId),
+@@ -879,7 +880,7 @@ export class AssignmentService {
+     const original = await this.takeoverOriginal(input.takesOver);
+     const sessionId = `mvs_${randomUUID().replaceAll('-', '')}`;
+     const spaceId = await this.routeSpace(this.successorSpace(input.space, original));
+-    const model = await checkedAssignmentModel(this.options, input, caller);
++    const model = await checkedAssignmentModel(this.options, input, caller, taskAgentName);
+     // A dispatched review that the gate would refuse is refused here, with the other checks:
+     // by this point a `takes_over` dispatch has not stopped anything yet, so a checked task
+     // with no finished round fails the create instead of leaving the user with a failed
+@@ -900,7 +901,7 @@ export class AssignmentService {
+       instruction,
+       takenOver: original?.assignment,
+     });
+-    const created = await this.recordSession(input, sessionId, location, model);
++    const created = await this.recordSession(input, sessionId, location, model, taskAgentName);
+     let session = created;
+     let locationHint: string | undefined;
+     try {
+@@ -981,12 +982,17 @@ export class AssignmentService {
+     sessionId: string,
+     location: Awaited<ReturnType<AssignmentService['executionLocation']>>,
+     model: ConversationModelSelection | undefined,
++    taskAgentName: string,
+   ): Promise<SessionRecord> {
+     const { project, workspaceDir, runLocation } = location;
++    const mcpServersOverride =
++      input.mcpServers === undefined
++        ? undefined
++        : input.mcpServers.map((entry) => entry.trim());
+     try {
+       return await this.options.records.createSession({
+         sessionId,
+-        agentName: await this.options.agents.taskAgent(input.agent),
++        agentName: taskAgentName,
+         workspaceDir,
+         // The space directory is allocated here, not by the caller: keep its identity.
+         isDefaultWorkspace: !project,
+@@ -1003,6 +1009,8 @@ export class AssignmentService {
+         // task, so the dispatch records it on the Session record too.
+         purpose: createBunnyAssignmentPurpose(input.callerSessionId),
+         visibility: project ? 'visible' : 'hidden',
++        freezeAgentDefinition: true,
++        ...(mcpServersOverride !== undefined ? { mcpServersOverride } : {}),
+         ...(model ? { model } : {}),
+       });
+     } catch (error) {
+diff --git a/packages/local-runtime-v2/src/service/assignment/permission/task-preparation.ts b/packages/local-runtime-v2/src/service/assignment/permission/task-preparation.ts
+index bd26ed2..d941bb3 100644
+--- a/packages/local-runtime-v2/src/service/assignment/permission/task-preparation.ts
++++ b/packages/local-runtime-v2/src/service/assignment/permission/task-preparation.ts
+@@ -17,9 +17,10 @@ export async function checkedAssignmentModel(
+   options: AssignmentOptions,
+   input: AssignmentCreateInput,
+   caller: SessionRecord,
++  taskAgentName?: string,
+ ) {
+   const model = options.taskModel
+-    ? await options.taskModel(caller.agentName, input.model)
++    ? await options.taskModel(caller.agentName, input.model, taskAgentName)
+     : input.model;
+   if (!model || !options.checkModel) return model;
+   try {
+diff --git a/packages/local-runtime-v2/src/service/assignment/task-input.ts b/packages/local-runtime-v2/src/service/assignment/task-input.ts
+index a93d892..83913f0 100644
+--- a/packages/local-runtime-v2/src/service/assignment/task-input.ts
++++ b/packages/local-runtime-v2/src/service/assignment/task-input.ts
+@@ -19,6 +19,16 @@ export function validateCreateInput(input: AssignmentCreateInput): void {
+     throw new Error('project must not be empty');
+   if (input.takesOver !== undefined && !input.takesOver.trim())
+     throw new Error('takes_over must not be empty');
++  if (input.mcpServers !== undefined) {
++    if (!Array.isArray(input.mcpServers)) {
++      throw new Error('mcpServers must be an array of non-empty strings');
++    }
++    for (const entry of input.mcpServers) {
++      if (typeof entry !== 'string' || !entry.trim()) {
++        throw new Error('mcpServers must only contain non-empty strings');
++      }
++    }
++  }
+   for (const field of ['title', 'content', 'userWords'] as const) {
+     if (!input[field]?.trim()) throw new Error(`${field} is required`);
+   }
+diff --git a/packages/local-runtime-v2/src/service/session-system/sessions/lifecycle/record-service-fields.ts b/packages/local-runtime-v2/src/service/session-system/sessions/lifecycle/record-service-fields.ts
+index 2c2590f..c737011 100644
+--- a/packages/local-runtime-v2/src/service/session-system/sessions/lifecycle/record-service-fields.ts
++++ b/packages/local-runtime-v2/src/service/session-system/sessions/lifecycle/record-service-fields.ts
+@@ -406,6 +406,17 @@ export interface SessionCreateInput {
+   readonly createdBySessionId?: string;
+   readonly effectiveModelContextWindow?: number;
+   readonly effectiveModelMaxOutputTokens?: number;
++  /**
++   * Trusted creator-only: capture and freeze a V2 SessionAgentDefinition at creation time
++   * even for non-`task` sessions (e.g., Bunny assignment sessions).
++   */
++  readonly freezeAgentDefinition?: boolean;
++  /**
++   * Trusted creator-only: per-session override for frozen `capabilities.mcpServers`.
++   * Omitted inherits the target Agent's own `mcpServers`; `[]` freezes as `[":none"]`;
++   * non-empty freezes strictly to the named MCP servers.
++   */
++  readonly mcpServersOverride?: readonly string[];
+ }
+ 
+ export interface InternalSessionCreateInput {
+diff --git a/packages/local-runtime-v2/src/service/session-system/sessions/lifecycle/record-service.ts b/packages/local-runtime-v2/src/service/session-system/sessions/lifecycle/record-service.ts
+index afff979..ae80523 100644
+--- a/packages/local-runtime-v2/src/service/session-system/sessions/lifecycle/record-service.ts
++++ b/packages/local-runtime-v2/src/service/session-system/sessions/lifecycle/record-service.ts
+@@ -190,6 +190,7 @@ export interface SessionRecordServiceDeps {
+       readonly requestedModel?: ConversationModelSelection;
+       readonly parentModel?: FrozenAgentExecutionDefinition['model'];
+       readonly pluginAgent?: ConversationPluginAgentDefinition;
++      readonly mcpServersOverride?: readonly string[];
+     }): Promise<CapturedTaskAgentBinding>;
+     captureSessionDefinition(input: {
+       readonly agentName: string;
+@@ -408,6 +409,10 @@ export class SessionRecordService
+     const taskCapture = await this.captureSessionAgentDefinition({
+       agentName: input.agentName,
+       ...(input.model ? { requestedModel: input.model } : {}),
++      ...(input.freezeAgentDefinition ? { freezeAgentDefinition: true } : {}),
++      ...(input.mcpServersOverride !== undefined
++        ? { mcpServersOverride: input.mcpServersOverride }
++        : {}),
+       session: sessionCaptureCandidate({
+         sessionId,
+         agentName: input.agentName,
+@@ -421,7 +426,8 @@ export class SessionRecordService
+         appMode,
+         effectiveModel: modelKey(input.model?.providerId, input.model?.modelId),
+         effectiveModelVariant: optionalModelVariant(input.model?.variant),
+-        effectiveModelContextWindow: input.effectiveModelContextWindow,
++        effectiveModelThinking: input.model?.thinking,
++        effectiveModelContextWindow: input.model?.contextLimit ?? input.effectiveModelContextWindow,
+         effectiveModelMaxOutputTokens: input.effectiveModelMaxOutputTokens,
+       }),
+       parent,
+@@ -697,9 +703,15 @@ export class SessionRecordService
+     readonly taskToolEntry?: ConversationTaskToolEntry;
+     readonly requestedModel?: ConversationModelSelection;
+     readonly pluginAgent?: ConversationPluginAgentDefinition;
++    readonly freezeAgentDefinition?: boolean;
++    readonly mcpServersOverride?: readonly string[];
+   }): Promise<CapturedTaskAgentBinding | undefined> {
+     assertPluginAgentTaskSession(input.session, input.pluginAgent);
+-    if (!isTaskSession(input.session)) return undefined;
++    const shouldCapture =
++      isTaskSession(input.session) ||
++      input.freezeAgentDefinition === true ||
++      input.mcpServersOverride !== undefined;
++    if (!shouldCapture) return undefined;
+     const capture = this.taskAgentBindingCapture;
+     if (!capture) {
+       throw new SessionServiceError(
+@@ -925,6 +937,7 @@ function optionalTaskCaptureFields(
+     readonly taskModelSelection?: ConversationTaskModelSelection;
+     readonly taskToolEntry?: ConversationTaskToolEntry;
+     readonly requestedModel?: ConversationModelSelection;
++    readonly mcpServersOverride?: readonly string[];
+   },
+   parentModel: FrozenAgentExecutionDefinition['model'] | undefined,
+ ) {
+@@ -933,6 +946,9 @@ function optionalTaskCaptureFields(
+     ...(input.appMode ? { appMode: input.appMode } : {}),
+     ...(parentModel?.parameterSnapshot ? { parentModel } : {}),
+     ...(input.requestedModel ? { requestedModel: input.requestedModel } : {}),
++    ...(input.mcpServersOverride !== undefined
++      ? { mcpServersOverride: input.mcpServersOverride }
++      : {}),
+     ...(hasConversationTaskModelSelection(input.taskModelSelection)
+       ? { taskModelSelection: input.taskModelSelection }
+       : {}),
+diff --git a/packages/local-runtime-v2/src/service/session-system/sessions/repo/drizzle.ts b/packages/local-runtime-v2/src/service/session-system/sessions/repo/drizzle.ts
+index cd4fc56..098618a 100644
+--- a/packages/local-runtime-v2/src/service/session-system/sessions/repo/drizzle.ts
++++ b/packages/local-runtime-v2/src/service/session-system/sessions/repo/drizzle.ts
+@@ -212,7 +212,7 @@ class DrizzleSessionRepository implements SessionRepository {
+     const nowMs = this.nowMs();
+     const record = recordFromCreate(input, nowMs);
+     const task = isTaskSession(record);
+-    const definitionInput = task ? (input.agentDefinition ?? input.taskAgentBinding) : undefined;
++    const definitionInput = input.agentDefinition ?? (task ? input.taskAgentBinding : undefined);
+     const definition = definitionInput
+       ? serializeSessionAgentDefinition(definitionInput)
+       : undefined;
+@@ -1131,7 +1131,7 @@ function assertSessionDefinitionCreate(
+   input: SessionCreateInput['agentDefinition'] | undefined,
+   serialized: ReturnType<typeof serializeSessionAgentDefinition> | undefined,
+ ): void {
+-  if (!isTaskSession(record)) return;
++  if (!isTaskSession(record) && !input) return;
+   if (!input || !serialized) {
+     throw new Error(`Session requires an Agent definition: ${record.sessionId}`);
+   }
+diff --git a/packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/local-agent-config-builder.ts b/packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/local-agent-config-builder.ts
+index ae5a646..2bfea5e 100644
+--- a/packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/local-agent-config-builder.ts
++++ b/packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/local-agent-config-builder.ts
+@@ -606,13 +606,15 @@ export class LocalAgentConfigBuilder {
+     input: AgentConfigBuildInput,
+     binding: TaskSessionBinding | undefined,
+   ): Promise<ReturnType<typeof savedSessionModel>> {
+-    if (binding?.definition.definitionVersion === 2) return binding.definition.model;
++    if (input.session.sessionKind === 'task' && binding?.definition.definitionVersion === 2) {
++      return binding.definition.model;
++    }
+     if (input.session.sessionKind === 'task' || input.model || !input.session.effectiveModel)
+       return undefined;
+-    const historical = await this.taskSessionBindings?.readSessionAgentRouting?.(
+-      input.session.sessionId,
+-    );
+-    const definition = historical?.definition?.definition;
++    const definition =
++      binding?.definition ??
++      (await this.taskSessionBindings?.readSessionAgentRouting?.(input.session.sessionId))
++        ?.definition?.definition;
+     return savedSessionModel(
+       input.session,
+       definition?.definitionVersion === 2 ? definition.model : undefined,
+@@ -646,8 +648,11 @@ export class LocalAgentConfigBuilder {
+   private async readOrBackfillTaskBinding(
+     session: SessionContext,
+   ): Promise<TaskSessionBinding | undefined> {
+-    if (session.sessionKind !== 'task') return undefined;
+-    return this.taskSessionBindings?.ensureSessionAgentDefinition(session.sessionId);
++    if (session.sessionKind === 'task') {
++      return this.taskSessionBindings?.ensureSessionAgentDefinition(session.sessionId);
++    }
++    const routed = await this.taskSessionBindings?.readSessionAgentRouting?.(session.sessionId);
++    return routed?.definition;
+   }
+ }
+ 
+diff --git a/packages/local-runtime-v2/src/services.ts b/packages/local-runtime-v2/src/services.ts
+index a75ca11..3174fc5 100644
+--- a/packages/local-runtime-v2/src/services.ts
++++ b/packages/local-runtime-v2/src/services.ts
+@@ -386,6 +386,8 @@ export interface CreateRuntimeServicesOptions
+   readonly capabilityProfile?: "cli";
+   /** Launch-scoped main-Agent prompt overrides; process memory only. */
+   readonly systemPromptOverrides?: SystemPromptOverrides;
++  /** Optional default execution Agent for Bunny assignments when `agent_name` is omitted. */
++  readonly bunnyDefaultTaskAgent?: string;
+   /** Electron owns greeting dispatch; embedded CLI only seeds V2 Agent/Root rows. */
+   readonly greetingEnabled?: boolean;
+   /** Live optional Runaway Guard override injected by the owning product. */
+@@ -708,6 +710,9 @@ export async function createRuntimeServices(
+     {
+       options: {
+         ...options,
++        ...(options.bunnyDefaultTaskAgent
++          ? { defaultTaskAgent: options.bunnyDefaultTaskAgent }
++          : {}),
+         bunnyStore,
+         bunnyDb,
+         userInputTurns: lateBunny.userInputTurns,

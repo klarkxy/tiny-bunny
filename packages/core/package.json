@@ -13,6 +13,10 @@
       "types": "./src/runtime-host.ts",
       "default": "./src/runtime-host.ts"
     },
+    "./agents": {
+      "types": "./src/agents/index.ts",
+      "default": "./src/agents/index.ts"
+    },
     "./smoke-runner": {
       "types": "./src/smoke-runner.ts",
       "default": "./src/smoke-runner.ts"
@@ -20,6 +24,14 @@
     "./headless-smoke": {
       "types": "./src/headless-smoke.ts",
       "default": "./src/headless-smoke.ts"
+    },
+    "./m2-verify": {
+      "types": "./src/m2-verify.ts",
+      "default": "./src/m2-verify.ts"
+    },
+    "./m2-bench": {
+      "types": "./src/m2-bench.ts",
+      "default": "./src/m2-bench.ts"
     }
   },
   "scripts": {
