@@ -3,7 +3,7 @@ import type { ChatMessage, HistoryEntry, Wish } from '../../shared-contract/src/
 import type { PermissionResponse, QuestionResponse } from '../../shared-contract/src/cards.js'
 import type { CoreEvent, EventSubscription } from '../../shared-contract/src/events.js'
 import type { Settings, SettingsChange } from '../../shared-contract/src/settings.js'
-import type { LibraryItem, MiniApp, Task } from '../../shared-contract/src/workspace.js'
+import type { DetailState, LibraryItem, MiniApp, Task } from '../../shared-contract/src/workspace.js'
 import type { FolderRef } from '../../shared-contract/src/conversation.js'
 import type { DetailTurnOver } from '../../shared-contract/src/bridge.js'
 
@@ -43,6 +43,7 @@ export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknow
   'POST /v1/miniapps/:id/chat': ById<Command<Wish>>
   'POST /v1/miniapps/:id/turn-over': ById<Command<DetailTurnOver>>
   'GET /v1/miniapps': Get<readonly MiniApp[]>
+  'GET /v1/miniapps/:id/detail': ById<Get<DetailState>>
   'POST /v1/miniapps/:id/open': ById<Command<never, { viewToken: string }>>
   'POST /v1/miniapps/:id/stop': ById<Command>
   'PUT /v1/miniapps/:id/plugins': ById<Command<{ pluginIds: readonly string[] }>>

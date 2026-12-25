@@ -27,7 +27,7 @@ export const IPC_CHANNELS = {
   chatMiniApp: 'tiny-bunny:chat-miniapp',
   turnOverMiniApp: 'tiny-bunny:turn-over-miniapp',
   chooseFolder: 'tiny-bunny:choose-folder',
-  resolveDroppedPaths: 'tiny-bunny:resolve-dropped-paths',
+  resolveDroppedFiles: 'tiny-bunny:resolve-dropped-files',
   getSettings: 'tiny-bunny:get-settings',
   updateSettings: 'tiny-bunny:update-settings',
   eventsSubscribe: 'tiny-bunny:events:subscribe',

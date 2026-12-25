@@ -13,6 +13,7 @@ import type {
 import type {
   ChatMessage,
   CoreEvent,
+  DetailState,
   DetailTurnOver,
   EventSubscription,
   HistoryEntry,
@@ -59,8 +60,19 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost'])
 const DEFAULT_STARTUP_TIMEOUT_MS = 25_000
 const SHUTDOWN_WAIT_MS = 3_500
 
+function stripWindowsExtendedPrefix(inputPath: string): string {
+  if (process.platform !== 'win32') return inputPath
+  if (inputPath.startsWith('\\\\?\\UNC\\')) {
+    return `\\\\${inputPath.slice('\\\\?\\UNC\\'.length)}`
+  }
+  if (inputPath.startsWith('\\\\?\\')) {
+    return inputPath.slice('\\\\?\\'.length)
+  }
+  return inputPath
+}
+
 function canonicalizePathWithExistingAncestor(inputPath: string): string {
-  const resolved = path.resolve(inputPath)
+  const resolved = path.resolve(stripWindowsExtendedPrefix(inputPath))
   const trailingSegments: string[] = []
   let current = resolved
 
@@ -117,10 +129,10 @@ export function assertSafeElectronDataDir(dataDir: string): string {
 }
 
 export function resolveElectronDataDir(explicit?: string, fallback?: string): string {
+  // Never read generic CLI MINIMAX_DATA_DIR to avoid colliding with mcode CLI profile/lease.
   const candidate =
     explicit?.trim() ||
     process.env.TINY_BUNNY_DATA_DIR?.trim() ||
-    process.env.MINIMAX_DATA_DIR?.trim() ||
     fallback?.trim()
   if (candidate) {
     return assertSafeElectronDataDir(candidate)
@@ -231,6 +243,7 @@ export class CoreManager {
 
   private descriptor: CoreIpcDescriptor | undefined
   private child: ChildProcess | undefined
+  private ownedSidecar = false
   private startPromise: Promise<CoreIpcDescriptor> | undefined
   private stopping = false
   private readonly miniAppViewTokens = new Map<string, string>()
@@ -251,7 +264,7 @@ export class CoreManager {
     return {
       running: Boolean(this.descriptor),
       pid: this.descriptor?.pid ?? this.child?.pid,
-      managedByUs: Boolean(this.child && this.child.exitCode === null),
+      managedByUs: this.ownedSidecar && Boolean(this.child && this.child.exitCode === null),
       dataDir: this.dataDir,
     }
   }
@@ -308,6 +321,7 @@ export class CoreManager {
     const existing = readDescriptorFile(this.ipcPath)
     if (existing && isProcessAlive(existing.pid) && (await this.probeDescriptor(existing))) {
       this.descriptor = existing
+      this.ownedSidecar = false
       this.emitStatus()
       return existing
     }
@@ -346,6 +360,7 @@ export class CoreManager {
       windowsHide: true,
     })
     this.child = child
+    this.ownedSidecar = true
 
     const stderrChunks: string[] = []
     let spawnError: Error | undefined
@@ -367,6 +382,7 @@ export class CoreManager {
       exitSummary = `code=${code ?? 'null'} signal=${signal ?? 'null'}`
       if (this.child === child) {
         this.child = undefined
+        this.ownedSidecar = false
       }
       if (this.descriptor?.pid === child.pid) {
         this.descriptor = undefined
@@ -473,9 +489,22 @@ export class CoreManager {
             let detail = text || res.statusMessage || `HTTP ${status}`
             if (text) {
               try {
-                const parsed = JSON.parse(text) as { error?: string; message?: string }
-                if (typeof parsed.error === 'string' && parsed.error) detail = parsed.error
-                else if (typeof parsed.message === 'string' && parsed.message) detail = parsed.message
+                const parsed = JSON.parse(text) as {
+                  error?: string | { code?: string; message?: string }
+                  message?: string
+                }
+                if (typeof parsed.error === 'string' && parsed.error) {
+                  detail = parsed.error
+                } else if (
+                  parsed.error &&
+                  typeof parsed.error === 'object' &&
+                  typeof parsed.error.message === 'string' &&
+                  parsed.error.message
+                ) {
+                  detail = parsed.error.message
+                } else if (typeof parsed.message === 'string' && parsed.message) {
+                  detail = parsed.message
+                }
               } catch {
                 // Keep plain text error body.
               }
@@ -575,6 +604,10 @@ export class CoreManager {
 
   listMiniApps(): Promise<readonly MiniApp[]> {
     return this.request<readonly MiniApp[]>('GET', '/v1/miniapps')
+  }
+
+  getMiniAppDetail(appId: string): Promise<DetailState> {
+    return this.request<DetailState>('GET', `/v1/miniapps/${encodeURIComponent(appId)}/detail`)
   }
 
   updateMiniAppPlugins(appId: string, pluginIds: readonly string[]): Promise<void> {
@@ -682,6 +715,9 @@ export class CoreManager {
             res.resume()
             if (res.statusCode === 401) {
               this.descriptor = undefined
+            } else if (res.statusCode === 409 || res.statusCode === 410) {
+              // Cursor fell outside the Core retention window; resume from live edge on next retry.
+              lastCursor = undefined
             }
             onError?.(new CoreHttpError(res.statusCode ?? 0, `SSE returned HTTP ${res.statusCode}`))
             scheduleReconnect()
@@ -788,9 +824,16 @@ export class CoreManager {
 
     const descriptor = this.descriptor
     const child = this.child
+    const owned = this.ownedSidecar
     this.child = undefined
     this.descriptor = undefined
+    this.ownedSidecar = false
     this.emitStatus()
+
+    // Never terminate an externally managed Core daemon that this Electron instance did not spawn.
+    if (!owned) {
+      return
+    }
 
     if (descriptor) {
       try {

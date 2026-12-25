@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
+import { homedir } from 'node:os';
+import path from 'node:path';
 
 import type { CoreSnapshot } from '@tiny-bunny/core-contract';
 import type {
@@ -9,13 +11,16 @@ import type {
   HistoryEntry,
   Settings,
 } from '@tiny-bunny/shared-contract';
+import { PermissionReply as RuntimePermissionReply } from '@mavis/protocol/local';
 
 import { resolveIsolatedDataDir } from './data-dir.js';
+import { PureHistoryStore } from './history/index.js';
 import {
   getIpcDescriptorPath,
   parseCursorSequence,
   readIpcDescriptor,
   startCoreServer,
+  type RuntimeReplyBridge,
 } from './server/index.js';
 
 interface RawHttpResult {
@@ -809,6 +814,282 @@ export async function runM1ServerVerify(options: {
     }
     assert.ok(!existsSync(getIpcDescriptorPath(dataDir)), '/v1/shutdown must remove ipc.json cleanly');
     pass('Shutdown, token rotation, state/history/cursor persistence across restart, and /v1/shutdown verified');
+
+    // 10. P1 #3: Concurrent wish + immediate turn-over serialization (no cross-segment reply leak)
+    const raceDir = path.join(dataDir, 'race-check');
+    const raceServer = await startCoreServer({
+      dataDir: raceDir,
+      runtimeMode: 'offline',
+      writeIpcFile: false,
+    });
+    try {
+      const raceWish = await rawHttpRequest({
+        port: raceServer.port,
+        method: 'POST',
+        path: '/v1/wish',
+        headers: authHeaders(raceServer.ownerToken, raceServer.port),
+        body: JSON.stringify({ text: 'RaceWishInFlight', attachments: [], folders: [] }),
+      });
+      assert.equal(raceWish.status, 204);
+      // Immediately trigger turn-over without waiting for offline streaming reply to finish.
+      const raceTurnOver = await rawHttpRequest({
+        port: raceServer.port,
+        method: 'POST',
+        path: '/v1/turn-over',
+        headers: authHeaders(raceServer.ownerToken, raceServer.port),
+      });
+      assert.equal(raceTurnOver.status, 204);
+      // Wait beyond offline streaming delay to prove no stale reply leaks into bunny-seg-2.
+      await new Promise((r) => setTimeout(r, 60));
+      const raceSnap = (
+        await rawHttpRequest({
+          port: raceServer.port,
+          method: 'GET',
+          path: '/v1/snapshot',
+          headers: authHeaders(raceServer.ownerToken, raceServer.port),
+        })
+      ).json<CoreSnapshot>();
+      assert.equal(raceSnap.state.bunny.segmentId, 'bunny-seg-2');
+      assert.equal(
+        raceSnap.state.bunny.messages.length,
+        0,
+        'In-flight turn must be aborted and drained so zero messages leak into the new segment',
+      );
+      pass('P1 #3 concurrent wish + immediate turn-over serialization verified (zero cross-segment leak)');
+    } finally {
+      await raceServer.close();
+    }
+
+    // 11. P1 #2: Runtime permission & questionnaire event projection + confirmed reply round-trip
+    const rtDir = path.join(dataDir, 'runtime-cards-check');
+    let permAttempt = 0;
+    let questAttempt = 0;
+    let lastPermReply: number | undefined;
+    let lastQuestPayload: unknown;
+    const mockBridge: RuntimeReplyBridge = {
+      async replyPermission(input) {
+        permAttempt += 1;
+        lastPermReply = input.reply;
+        if (permAttempt === 1) return { success: false };
+        return { success: true };
+      },
+      async replyQuestionnaire(input) {
+        questAttempt += 1;
+        lastQuestPayload = input;
+        if (questAttempt === 1) {
+          return {
+            ok: false,
+            requestId: input.requestId,
+            sessionId: 'sess-rt',
+            answeredAt: Date.now(),
+          };
+        }
+        return {
+          ok: true,
+          requestId: input.requestId,
+          sessionId: 'sess-rt',
+          answeredAt: Date.now(),
+        };
+      },
+    };
+    const rtServer = await startCoreServer({
+      dataDir: rtDir,
+      runtimeMode: 'offline',
+      writeIpcFile: false,
+      runtimeReplyBridge: mockBridge,
+    });
+    try {
+      await rtServer.engine.handleRuntimeGlobalEvent({
+        type: 'permission.ask',
+        payload: {
+          requestId: 'rt-perm-1',
+          sessionId: 'sess-rt',
+          agentName: 'bunny',
+          toolName: 'write_file',
+          ruleContents: ['report.md'],
+          reason: 'Write report',
+          allowAlwaysSupported: false,
+          createdAt: Date.now(),
+        },
+      });
+      await rtServer.engine.handleRuntimeGlobalEvent({
+        type: 'questionnaire.ask',
+        payload: {
+          requestId: 'rt-q-1',
+          sessionId: 'sess-rt',
+          agentName: 'bunny',
+          request: {
+            schemaVersion: 2,
+            id: 'rt-q-1',
+            title: 'Confirm style',
+            steps: [
+              {
+                id: 'tone',
+                question: 'Choose tone',
+                selectionMode: 'single',
+                options: [{ id: 'brief', label: 'Brief' }],
+                allowOther: true,
+                otherPlaceholder: 'Others...',
+                required: true,
+              },
+            ],
+          },
+        },
+      });
+
+      // First permission reply fails at runtime -> 502 and card MUST stay pending.
+      const permFail = await rawHttpRequest({
+        port: rtServer.port,
+        method: 'POST',
+        path: '/v1/permissions/rt-perm-1',
+        headers: authHeaders(rtServer.ownerToken, rtServer.port),
+        body: JSON.stringify({ reply: 'allow-once' }),
+      });
+      assert.equal(permFail.status, 502);
+      const snapAfterPermFail = rtServer.engine.getSnapshot();
+      assert.equal(
+        snapAfterPermFail.state.cards.find((c) => c.id === 'rt-perm-1')?.state,
+        'pending',
+        'Card must stay pending when runtime fails to confirm',
+      );
+
+      // Second permission reply succeeds -> 204, uses RuntimePermissionReply.AllowOnce (0), card becomes answered.
+      const permOk = await rawHttpRequest({
+        port: rtServer.port,
+        method: 'POST',
+        path: '/v1/permissions/rt-perm-1',
+        headers: authHeaders(rtServer.ownerToken, rtServer.port),
+        body: JSON.stringify({ reply: 'allow-once' }),
+      });
+      assert.equal(permOk.status, 204);
+      assert.equal(lastPermReply, RuntimePermissionReply.AllowOnce);
+      assert.equal(
+        rtServer.engine.getSnapshot().state.cards.find((c) => c.id === 'rt-perm-1')?.state,
+        'answered',
+      );
+
+      // First questionnaire reply fails at runtime -> 502 and card MUST stay pending.
+      const qFail = await rawHttpRequest({
+        port: rtServer.port,
+        method: 'POST',
+        path: '/v1/questions/rt-q-1',
+        headers: authHeaders(rtServer.ownerToken, rtServer.port),
+        body: JSON.stringify({
+          answers: [{ questionId: 'tone', kind: 'single', optionId: 'brief' }],
+        }),
+      });
+      assert.equal(qFail.status, 502);
+      assert.equal(
+        rtServer.engine.getSnapshot().state.cards.find((c) => c.id === 'rt-q-1')?.state,
+        'pending',
+      );
+
+      // Second questionnaire reply succeeds -> 204 and card becomes answered.
+      const qOk = await rawHttpRequest({
+        port: rtServer.port,
+        method: 'POST',
+        path: '/v1/questions/rt-q-1',
+        headers: authHeaders(rtServer.ownerToken, rtServer.port),
+        body: JSON.stringify({
+          answers: [{ questionId: 'tone', kind: 'single', optionId: 'brief' }],
+        }),
+      });
+      assert.equal(qOk.status, 204);
+      assert.ok(lastQuestPayload && (lastQuestPayload as { schemaVersion?: number }).schemaVersion === 2);
+      assert.equal(
+        rtServer.engine.getSnapshot().state.cards.find((c) => c.id === 'rt-q-1')?.state,
+        'answered',
+      );
+      pass('P1 #2 runtime permission/questionnaire projection and confirmed reply semantics verified');
+    } finally {
+      await rtServer.close();
+    }
+
+    // 12. P1 #1: PureHistoryStore commit-after-write & corrupt trailing JSONL repair
+    const histFailDir = path.join(dataDir, 'hist-atomicity');
+    const histStore = new PureHistoryStore({ dataDir: histFailDir });
+    // Create a directory at pure-history.jsonl path to deterministically force appendFile failure.
+    mkdirSync(histStore.filePath, { recursive: true });
+    const testEntry: HistoryEntry = {
+      id: 'hist-retry-1',
+      at: new Date().toISOString(),
+      source: { kind: 'bunny' },
+      segmentId: 'seg-1',
+      role: 'user',
+      text: 'Must survive disk write retry',
+      artifacts: [],
+    };
+    await assert.rejects(() => histStore.appendEntries([testEntry]));
+    assert.equal(histStore.count(), 0, 'Failed disk append must not pollute in-memory entries or seenIds');
+    rmSync(histStore.filePath, { recursive: true, force: true });
+
+    const retried = await histStore.appendEntries([testEntry]);
+    assert.equal(retried.length, 1);
+    assert.equal(histStore.count(), 1, 'Retrying after transient disk failure must succeed without dropping history');
+
+    // Simulate crash leaving corrupt partial JSON line at EOF without newline.
+    appendFileSync(histStore.filePath, '{"id":"corrupt-partial', 'utf8');
+    const repairedStore = new PureHistoryStore({ dataDir: histFailDir });
+    assert.equal(repairedStore.count(), 1);
+    await repairedStore.appendEntries([
+      {
+        ...testEntry,
+        id: 'hist-after-repair-2',
+        text: 'Clean append after tail truncation',
+      },
+    ]);
+    const reloadedStore = new PureHistoryStore({ dataDir: histFailDir });
+    assert.equal(reloadedStore.count(), 2, 'Repaired JSONL tail must allow subsequent appends to parse cleanly');
+    pass('P1 #1 PureHistoryStore commit-after-write rollback and JSONL tail repair verified');
+
+    // 13. P2: Event log cursor out-of-window (410) / ahead-of-head (409) & realpath ~/.minimax guard
+    const winDir = path.join(dataDir, 'window-check');
+    const winServer = await startCoreServer({
+      dataDir: winDir,
+      runtimeMode: 'offline',
+      writeIpcFile: false,
+      maxRetainedEvents: 3,
+    });
+    try {
+      for (let i = 0; i < 6; i += 1) {
+        winServer.engine.events.emit({
+          type: 'notice.read',
+          noticeId: `ev-win-${i}`,
+        });
+      }
+      const evictedRes = await rawHttpRequest({
+        port: winServer.port,
+        method: 'GET',
+        path: '/v1/events?afterCursor=ev-1',
+        headers: authHeaders(winServer.ownerToken, winServer.port),
+      });
+      assert.equal(evictedRes.status, 410, 'Evicted afterCursor must return 410 CURSOR_EXPIRED');
+
+      const aheadRes = await rawHttpRequest({
+        port: winServer.port,
+        method: 'GET',
+        path: '/v1/events?afterCursor=ev-9999',
+        headers: authHeaders(winServer.ownerToken, winServer.port),
+      });
+      assert.equal(aheadRes.status, 409, 'Ahead-of-head afterCursor must return 409 CURSOR_RESYNC_REQUIRED');
+
+      const minimaxDir = path.join(homedir(), '.minimax');
+      const minimaxForbidden = await rawHttpRequest({
+        port: winServer.port,
+        method: 'POST',
+        path: '/v1/folders/grants',
+        headers: authHeaders(winServer.ownerToken, winServer.port),
+        body: JSON.stringify({
+          folder: { id: 'bad-home', name: '.minimax', kind: 'folder' },
+          path: process.platform === 'win32' ? `\\\\?\\${minimaxDir}` : minimaxDir,
+          access: 'read',
+        }),
+      });
+      assert.equal(minimaxForbidden.status, 400, 'Granting ~/.minimax (including \\\\?\\ prefix) must be rejected');
+      pass('P2 cursor window eviction (410), ahead-of-head (409), and realpath ~/.minimax grant guard verified');
+    } finally {
+      await winServer.close();
+    }
 
     return {
       passed: true,

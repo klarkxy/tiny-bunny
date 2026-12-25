@@ -23,7 +23,7 @@ import type {
 } from '@tiny-bunny/shared-contract'
 
 import { IPC_CHANNELS, type ShellLayoutMode } from './channels.js'
-import type { CoreManager } from './core-manager.js'
+import { assertSafeElectronDataDir, type CoreManager } from './core-manager.js'
 
 export interface IpcBridgeOptions {
   readonly coreManager: CoreManager
@@ -127,6 +127,11 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
   const registerResolvedFolder = (rawPath: string): FolderRef | undefined => {
     const canonical = canonicalizeDirectoryPath(rawPath)
     if (!canonical) return undefined
+    try {
+      assertSafeElectronDataDir(canonical)
+    } catch {
+      return undefined
+    }
     const id = buildOpaqueFolderId(canonical)
     resolvedFolders.set(id, canonical)
     const name = path.basename(canonical) || canonical
@@ -237,23 +242,9 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       ],
       [
         IPC_CHANNELS.getMiniAppDetail,
-        async (event, appId): Promise<DetailState> => {
+        (event, appId): Promise<DetailState> => {
           assertTrustedSender(event)
-          const validAppId = assertNonEmptyString(appId, 'appId')
-          const snapshot = await coreManager.getSnapshot()
-          const existing = snapshot.state.details[validAppId]
-          if (existing) return existing
-          const app = snapshot.state.board.miniapps.find((item) => item.id === validAppId)
-          return {
-            source: { kind: 'miniapp', appId: validAppId },
-            sessionId: `${validAppId}-chat`,
-            segmentId: `${validAppId}-1`,
-            status: { state: 'idle', label: '我在' },
-            messages: [],
-            plugins: app
-              ? [{ id: app.id, name: app.name, own: true, active: true, selected: true }]
-              : [],
-          }
+          return coreManager.getMiniAppDetail(assertNonEmptyString(appId, 'appId'))
         },
       ],
       [
@@ -311,9 +302,10 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
         },
       ],
       [
-        IPC_CHANNELS.resolveDroppedPaths,
+        IPC_CHANNELS.resolveDroppedFiles,
         (event, paths): readonly FolderRef[] => {
           assertTrustedSender(event)
+          // Only invoked from sandboxed preload after verifying isTrusted native drop + webUtils.getPathForFile.
           const rawPaths = assertStringArray(paths, 'paths', MAX_DROPPED_PATHS)
           const deduped = new Map<string, FolderRef>()
           for (const rawPath of rawPaths) {
@@ -344,7 +336,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             const canonicalPath = resolvedFolders.get(change.folder?.id)
             if (!canonicalPath) {
               throw new Error(
-                'Folder must be selected via chooseFolder or resolveDroppedPaths before granting access.',
+                'Folder must be selected via chooseFolder or a native file drop before granting access.',
               )
             }
             return coreManager.grantFolder({
@@ -354,7 +346,9 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             })
           }
           const updated = await coreManager.updateSettings(change)
-          if (change.kind === 'preferences') {
+          if (change.kind === 'revoke-folder') {
+            resolvedFolders.delete(change.folderId)
+          } else if (change.kind === 'preferences') {
             onPreferencesChange?.(updated.preferences)
           }
           return updated

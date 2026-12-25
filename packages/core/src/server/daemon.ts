@@ -97,6 +97,20 @@ export async function runCoreDaemon(
 
   let running: RunningCoreServer | undefined;
   let shuttingDown = false;
+  let signalsCleaned = false;
+
+  const onSigInt = () => {
+    void shutdown('SIGINT');
+  };
+  const onSigTerm = () => {
+    void shutdown('SIGTERM');
+  };
+  const cleanupSignals = () => {
+    if (signalsCleaned) return;
+    signalsCleaned = true;
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+  };
 
   const shutdown = async (signalLabel: string): Promise<void> => {
     if (shuttingDown) return;
@@ -107,35 +121,32 @@ export async function runCoreDaemon(
     } catch (error) {
       console.error('[tiny-bunny-core] error during shutdown:', error);
       process.exitCode = 1;
+    } finally {
+      cleanupSignals();
     }
   };
 
-  running = await startCoreServer({
-    dataDir,
-    host: options.host,
-    port: options.port,
-    runtimeMode: options.runtimeMode,
-    onShutdownRequested: () => {
-      shuttingDown = true;
-      console.log('[tiny-bunny-core] shutdown requested via /v1/shutdown');
-    },
-  });
-
-  const onSigInt = () => {
-    void shutdown('SIGINT');
-  };
-  const onSigTerm = () => {
-    void shutdown('SIGTERM');
-  };
   process.on('SIGINT', onSigInt);
   process.on('SIGTERM', onSigTerm);
 
+  try {
+    running = await startCoreServer({
+      dataDir,
+      host: options.host,
+      port: options.port,
+      runtimeMode: options.runtimeMode,
+      onShutdownRequested: () => {
+        shuttingDown = true;
+        console.log('[tiny-bunny-core] shutdown requested via /v1/shutdown');
+      },
+      onClosed: cleanupSignals,
+    });
+  } catch (error) {
+    cleanupSignals();
+    throw error;
+  }
+
   const originalClose = running.close.bind(running);
-  const cleanupSignals = () => {
-    process.off('SIGINT', onSigInt);
-    process.off('SIGTERM', onSigTerm);
-  };
-  running.server.once('close', cleanupSignals);
 
   // Never log ownerToken.
   console.log(
@@ -146,8 +157,11 @@ export async function runCoreDaemon(
   return {
     ...running,
     close: async () => {
-      cleanupSignals();
-      await originalClose();
+      try {
+        await originalClose();
+      } finally {
+        cleanupSignals();
+      }
     },
   };
 }

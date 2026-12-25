@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, truncateSync } from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -186,20 +186,61 @@ export class PureHistoryStore {
 
   private loadFromDisk(): void {
     if (!existsSync(this.filePath)) return;
-    const raw = readFileSync(this.filePath, 'utf8');
-    const lines = raw.split(/\r?\n/u);
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
+    const rawBuf = readFileSync(this.filePath);
+    if (rawBuf.length === 0) return;
+
+    let offset = 0;
+    let lastValidLineEnd = 0;
+    let lastLineWasValid = false;
+    let hadTrailingCorruption = false;
+
+    while (offset < rawBuf.length) {
+      const nlIdx = rawBuf.indexOf(0x0a, offset);
+      const lineEnd = nlIdx >= 0 ? nlIdx + 1 : rawBuf.length;
+      const lineText = rawBuf.subarray(offset, nlIdx >= 0 ? nlIdx : rawBuf.length).toString('utf8');
+      const trimmed = lineText.trim();
+      const isLastLine = nlIdx < 0 || lineEnd === rawBuf.length;
+
+      if (!trimmed) {
+        if (nlIdx >= 0) {
+          lastValidLineEnd = lineEnd;
+        }
+        offset = lineEnd;
+        continue;
+      }
+
       try {
         const parsed = JSON.parse(trimmed) as unknown;
         const sanitized = sanitizeHistoryEntry(parsed);
-        if (!sanitized || this.seenIds.has(sanitized.id)) continue;
-        this.seenIds.add(sanitized.id);
-        this.entries.push(sanitized);
+        if (sanitized) {
+          if (!this.seenIds.has(sanitized.id)) {
+            this.seenIds.add(sanitized.id);
+            this.entries.push(sanitized);
+          }
+          lastValidLineEnd = lineEnd;
+          lastLineWasValid = true;
+        } else if (isLastLine) {
+          hadTrailingCorruption = true;
+          lastLineWasValid = false;
+        }
       } catch {
-        // Ignore truncated/corrupted trailing line so restart recovery stays resilient.
+        if (isLastLine) {
+          hadTrailingCorruption = true;
+          lastLineWasValid = false;
+        }
       }
+      offset = lineEnd;
+    }
+
+    // Repair incomplete trailing fragment or missing trailing newline so subsequent JSONL appends stay intact.
+    try {
+      if (hadTrailingCorruption && lastValidLineEnd < rawBuf.length) {
+        truncateSync(this.filePath, lastValidLineEnd);
+      } else if (lastLineWasValid && rawBuf[rawBuf.length - 1] !== 0x0a) {
+        appendFileSync(this.filePath, '\n', 'utf8');
+      }
+    } catch {
+      // Best-effort tail repair on startup.
     }
   }
 
@@ -212,31 +253,40 @@ export class PureHistoryStore {
   }
 
   /**
-   * Appends validated Pure History entries to memory and disk (serialized JSONL append).
+   * Appends validated Pure History entries to disk first, committing to memory ONLY after disk write succeeds.
    */
   async appendEntries(candidates: readonly HistoryEntry[]): Promise<readonly HistoryEntry[]> {
-    const accepted: HistoryEntry[] = [];
-    for (const candidate of candidates) {
-      const sanitized = sanitizeHistoryEntry(candidate);
-      if (!sanitized || this.seenIds.has(sanitized.id)) continue;
-      this.seenIds.add(sanitized.id);
-      this.entries.push(sanitized);
-      accepted.push(sanitized);
-    }
+    const runWrite = async (): Promise<readonly HistoryEntry[]> => {
+      const accepted: HistoryEntry[] = [];
+      const batchSeen = new Set<string>();
+      for (const candidate of candidates) {
+        const sanitized = sanitizeHistoryEntry(candidate);
+        if (!sanitized || this.seenIds.has(sanitized.id) || batchSeen.has(sanitized.id)) continue;
+        batchSeen.add(sanitized.id);
+        accepted.push(sanitized);
+      }
 
-    if (accepted.length === 0) return [];
+      if (accepted.length === 0) return [];
 
-    const payload = `${accepted.map((entry) => JSON.stringify(entry)).join('\n')}\n`;
-    const runWrite = async (): Promise<void> => {
+      const payload = `${accepted.map((entry) => JSON.stringify(entry)).join('\n')}\n`;
       await mkdir(path.dirname(this.filePath), { recursive: true });
       await appendFile(this.filePath, payload, 'utf8');
+
+      // Commit to in-memory index ONLY after durable disk append succeeds.
+      for (const entry of accepted) {
+        this.seenIds.add(entry.id);
+        this.entries.push(entry);
+      }
+
+      return accepted.map(cloneHistoryEntry);
     };
 
     const next = this.writeQueue.then(runWrite, runWrite);
-    this.writeQueue = next.catch(() => undefined);
-    await next;
-
-    return accepted.map(cloneHistoryEntry);
+    this.writeQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   /**

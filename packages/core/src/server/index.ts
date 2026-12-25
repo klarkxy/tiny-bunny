@@ -2,12 +2,14 @@ export {
   CoreEventLog,
   formatCursor,
   parseCursorSequence,
+  type CoreEventLogOptions,
   type CoreEventPayload,
 } from './event-log.js';
 
 export {
   TinyBunnyCoreEngine,
   type CoreRuntimeMode,
+  type RuntimeReplyBridge,
   type TinyBunnyCoreEngineOptions,
 } from './core-state.js';
 

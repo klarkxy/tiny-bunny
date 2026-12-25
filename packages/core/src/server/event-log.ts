@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, truncateSync } from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -22,8 +22,12 @@ interface SseClient {
 }
 
 const CURSOR_REGEX = /^ev-(\d+)$/u;
-const MAX_RETAINED_EVENTS = 2_000;
+const DEFAULT_MAX_RETAINED_EVENTS = 2_000;
 const HEARTBEAT_INTERVAL_MS = 15_000;
+
+export interface CoreEventLogOptions {
+  readonly maxRetainedEvents?: number;
+}
 
 export function parseCursorSequence(cursor: string): number {
   const match = CURSOR_REGEX.exec(cursor.trim());
@@ -51,38 +55,86 @@ function formatSseFrame(event: CoreEvent): string {
  */
 export class CoreEventLog {
   readonly filePath: string;
+  private readonly maxRetainedEvents: number;
   private readonly retained: StoredEventRecord[] = [];
   private readonly clients = new Set<SseClient>();
   private seq = 0;
   private writeQueue: Promise<void> = Promise.resolve();
+  private lastWriteError: Error | undefined;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, options: CoreEventLogOptions = {}) {
     this.filePath = path.join(dataDir, 'events.jsonl');
+    this.maxRetainedEvents =
+      typeof options.maxRetainedEvents === 'number' &&
+      Number.isInteger(options.maxRetainedEvents) &&
+      options.maxRetainedEvents > 0
+        ? options.maxRetainedEvents
+        : DEFAULT_MAX_RETAINED_EVENTS;
     this.loadFromDisk();
   }
 
   private loadFromDisk(): void {
     if (!existsSync(this.filePath)) return;
-    const raw = readFileSync(this.filePath, 'utf8');
-    const lines = raw.split(/\r?\n/u);
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
+    const rawBuf = readFileSync(this.filePath);
+    if (rawBuf.length === 0) return;
+
+    let offset = 0;
+    let lastValidLineEnd = 0;
+    let lastLineWasValid = false;
+    let hadTrailingCorruption = false;
+
+    while (offset < rawBuf.length) {
+      const nlIdx = rawBuf.indexOf(0x0a, offset);
+      const lineEnd = nlIdx >= 0 ? nlIdx + 1 : rawBuf.length;
+      const trimmed = rawBuf
+        .subarray(offset, nlIdx >= 0 ? nlIdx : rawBuf.length)
+        .toString('utf8')
+        .trim();
+      const isLastLine = nlIdx < 0 || lineEnd === rawBuf.length;
+
+      if (!trimmed) {
+        if (nlIdx >= 0) lastValidLineEnd = lineEnd;
+        offset = lineEnd;
+        continue;
+      }
+
       try {
         const event = JSON.parse(trimmed) as CoreEvent;
-        if (!event || typeof event !== 'object' || typeof event.cursor !== 'string') continue;
-        const match = CURSOR_REGEX.exec(event.cursor);
-        if (!match) continue;
-        const eventSeq = Number(match[1]);
-        if (!Number.isSafeInteger(eventSeq) || eventSeq <= 0) continue;
-        if (eventSeq > this.seq) this.seq = eventSeq;
-        this.retained.push({ seq: eventSeq, event });
+        const match =
+          event && typeof event === 'object' && typeof event.cursor === 'string'
+            ? CURSOR_REGEX.exec(event.cursor)
+            : null;
+        const eventSeq = match ? Number(match[1]) : NaN;
+        if (Number.isSafeInteger(eventSeq) && eventSeq > 0) {
+          if (eventSeq > this.seq) this.seq = eventSeq;
+          this.retained.push({ seq: eventSeq, event });
+          lastValidLineEnd = lineEnd;
+          lastLineWasValid = true;
+        } else if (isLastLine) {
+          hadTrailingCorruption = true;
+          lastLineWasValid = false;
+        }
       } catch {
-        // Ignore truncated trailing line on restart recovery.
+        if (isLastLine) {
+          hadTrailingCorruption = true;
+          lastLineWasValid = false;
+        }
       }
+      offset = lineEnd;
     }
-    if (this.retained.length > MAX_RETAINED_EVENTS) {
-      this.retained.splice(0, this.retained.length - MAX_RETAINED_EVENTS);
+
+    try {
+      if (hadTrailingCorruption && lastValidLineEnd < rawBuf.length) {
+        truncateSync(this.filePath, lastValidLineEnd);
+      } else if (lastLineWasValid && rawBuf[rawBuf.length - 1] !== 0x0a) {
+        appendFileSync(this.filePath, '\n', 'utf8');
+      }
+    } catch {
+      // Best-effort tail repair on startup.
+    }
+
+    if (this.retained.length > this.maxRetainedEvents) {
+      this.retained.splice(0, this.retained.length - this.maxRetainedEvents);
     }
   }
 
@@ -103,17 +155,20 @@ export class CoreEventLog {
     } as CoreEvent;
 
     this.retained.push({ seq: nextSeq, event });
-    if (this.retained.length > MAX_RETAINED_EVENTS) {
+    if (this.retained.length > this.maxRetainedEvents) {
       this.retained.shift();
     }
 
     const line = `${JSON.stringify(event)}\n`;
     const runWrite = async (): Promise<void> => {
-      await mkdir(path.dirname(this.filePath), { recursive: true });
-      await appendFile(this.filePath, line, 'utf8');
+      try {
+        await mkdir(path.dirname(this.filePath), { recursive: true });
+        await appendFile(this.filePath, line, 'utf8');
+      } catch (error) {
+        this.lastWriteError = error instanceof Error ? error : new Error(String(error));
+      }
     };
-    const queued = this.writeQueue.then(runWrite, runWrite);
-    this.writeQueue = queued.catch(() => undefined);
+    this.writeQueue = this.writeQueue.then(runWrite, runWrite);
 
     const frame = formatSseFrame(event);
     for (const client of [...this.clients]) {
@@ -133,19 +188,54 @@ export class CoreEventLog {
     return event;
   }
 
+  private validateReplayCursor(afterCursor: Cursor): number {
+    const afterSeq = parseCursorSequence(afterCursor);
+    if (afterSeq > this.seq) {
+      throw new HttpError(
+        409,
+        'CURSOR_RESYNC_REQUIRED',
+        `Cursor "${afterCursor}" is ahead of server cursor "${this.currentCursor()}"; fetch /v1/snapshot to resync.`,
+        {
+          reason: 'ahead',
+          afterCursor,
+          currentCursor: this.currentCursor(),
+        },
+      );
+    }
+    if (this.retained.length > 0) {
+      const earliestRetainedSeq = this.retained[0].seq;
+      if (afterSeq < earliestRetainedSeq - 1) {
+        throw new HttpError(
+          410,
+          'CURSOR_EXPIRED',
+          `Cursor "${afterCursor}" fell outside retained event window (earliest resumable cursor is "${formatCursor(earliestRetainedSeq - 1)}"); fetch /v1/snapshot to resync.`,
+          {
+            reason: 'evicted',
+            afterCursor,
+            earliestCursor: formatCursor(earliestRetainedSeq - 1),
+            currentCursor: this.currentCursor(),
+          },
+        );
+      }
+    }
+    return afterSeq;
+  }
+
   listAfter(afterCursor?: Cursor): readonly CoreEvent[] {
     if (!afterCursor) return [];
-    const afterSeq = parseCursorSequence(afterCursor);
+    const afterSeq = this.validateReplayCursor(afterCursor);
     return this.retained.filter((record) => record.seq > afterSeq).map((record) => record.event);
   }
 
   /**
    * Attaches an HTTP response as an SSE stream.
-   * When `afterCursor` is supplied, replays all retained events strictly after that cursor before live streaming.
+   * When `afterCursor` is supplied, validates it against the retained window and replays all events strictly after that cursor before live streaming.
+   * Rejects ahead-of-head (409) or evicted (410) cursors instead of silently dropping events.
    * When omitted, starts at the live edge.
    */
   attachSseClient(res: ServerResponse, afterCursor?: Cursor): () => void {
-    const replayAfterSeq = afterCursor !== undefined ? parseCursorSequence(afterCursor) : undefined;
+    const replayAfterSeq =
+      afterCursor !== undefined ? this.validateReplayCursor(afterCursor) : undefined;
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -198,6 +288,11 @@ export class CoreEventLog {
 
   async flush(): Promise<void> {
     await this.writeQueue;
+    if (this.lastWriteError) {
+      const error = this.lastWriteError;
+      this.lastWriteError = undefined;
+      throw error;
+    }
   }
 
   closeAll(): void {

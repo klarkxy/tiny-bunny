@@ -18,6 +18,11 @@ import type {
   Wish,
 } from '@tiny-bunny/shared-contract';
 
+import {
+  canonicalizePathWithExistingAncestor,
+  isSameOrSubpath,
+} from '../data-dir.js';
+
 export class HttpError extends Error {
   readonly status: number;
   readonly code: string;
@@ -304,20 +309,6 @@ function validateAccess(raw: unknown, field: string): FolderGrant['access'] {
   return raw;
 }
 
-function isInsideForbiddenDir(candidatePath: string, forbiddenDir: string): boolean {
-  const normCandidate =
-    process.platform === 'win32'
-      ? path.resolve(candidatePath).toLowerCase()
-      : path.resolve(candidatePath);
-  const normForbidden =
-    process.platform === 'win32'
-      ? path.resolve(forbiddenDir).toLowerCase()
-      : path.resolve(forbiddenDir);
-  if (normCandidate === normForbidden) return true;
-  const rel = path.relative(normForbidden, normCandidate);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
 export function validateFolderGrantInput(raw: unknown): FolderGrantInput {
   if (!isPlainObject(raw)) {
     throw new HttpError(400, 'VALIDATION_ERROR', 'Folder grant body must be an object.');
@@ -335,11 +326,17 @@ export function validateFolderGrantInput(raw: unknown): FolderGrantInput {
   if (rawPath.includes('\0')) {
     throw new HttpError(400, 'VALIDATION_ERROR', 'path must not contain NUL bytes.');
   }
-  if (!path.isAbsolute(rawPath)) {
+  const strippedPath =
+    process.platform === 'win32' && rawPath.startsWith('\\\\?\\')
+      ? rawPath.startsWith('\\\\?\\UNC\\')
+        ? `\\\\${rawPath.slice('\\\\?\\UNC\\'.length)}`
+        : rawPath.slice('\\\\?\\'.length)
+      : rawPath;
+  if (!path.isAbsolute(strippedPath)) {
     throw new HttpError(400, 'VALIDATION_ERROR', 'path must be an absolute host-resolved path.');
   }
-  const normalizedPath = path.resolve(rawPath);
-  if (isInsideForbiddenDir(normalizedPath, path.join(homedir(), '.minimax'))) {
+  const normalizedPath = canonicalizePathWithExistingAncestor(rawPath);
+  if (isSameOrSubpath(normalizedPath, path.join(homedir(), '.minimax'))) {
     throw new HttpError(
       400,
       'FORBIDDEN_PATH',

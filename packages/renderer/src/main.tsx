@@ -146,6 +146,7 @@ function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
   switch (event.type) {
     case 'message.delta': {
       if (event.source.kind === 'bunny') {
+        if (event.segmentId !== state.bunny.segmentId) return state
         return {
           ...state,
           bunny: {
@@ -154,13 +155,16 @@ function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
           },
         }
       }
-      const detail = ensureDetail(state, event.source.appId)
+      const existing = state.details[event.source.appId]
+      if (existing && event.segmentId !== existing.segmentId) return state
+      const detail = existing ?? ensureDetail(state, event.source.appId)
       return {
         ...state,
         details: {
           ...state.details,
           [event.source.appId]: {
             ...detail,
+            segmentId: event.segmentId,
             messages: applyMessageDelta(detail.messages, event.messageId, event.text, event.at),
           },
         },
@@ -168,6 +172,7 @@ function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
     }
     case 'message.upsert': {
       if (event.source.kind === 'bunny') {
+        if (event.segmentId !== state.bunny.segmentId) return state
         return {
           ...state,
           bunny: {
@@ -177,13 +182,16 @@ function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
         }
       }
       if (event.source.kind === 'miniapp') {
-        const detail = ensureDetail(state, event.source.appId)
+        const existing = state.details[event.source.appId]
+        if (existing && event.segmentId !== existing.segmentId) return state
+        const detail = existing ?? ensureDetail(state, event.source.appId)
         return {
           ...state,
           details: {
             ...state.details,
             [event.source.appId]: {
               ...detail,
+              segmentId: event.segmentId,
               messages: upsertById(detail.messages, event.message),
             },
           },
@@ -277,11 +285,14 @@ function App() {
   const [toast, notify] = useState('')
   const [preview, toggle] = useState(false)
   const [handled, markHandled] = useState<string[]>([])
+  const [submittingCardId, setSubmittingCardId] = useState<string>()
   const feed = useRef<HTMLDivElement>(null)
   const shellRef = useRef<ShellState>(liveShell)
+  const historySearchSeq = useRef(0)
   shellRef.current = liveShell
 
   const activeShell = isElectron ? liveShell : mockShell
+  const activeTheme = isElectron ? liveShell.settings.preferences.theme : theme
   const app = appId ? activeShell.board.miniapps.find(a => a.id === appId) : undefined
   const id = app?.id ?? 'bunny'
   const draft = drafts[id] ?? ''
@@ -318,9 +329,12 @@ function App() {
 
   const refreshHistory = useCallback(async (query = '') => {
     if (!bridge) return
+    const seq = ++historySearchSeq.current
     try {
       const items = await bridge.searchHistory(query)
-      setHistory(projectHistory(items, shellRef.current))
+      if (seq === historySearchSeq.current) {
+        setHistory(projectHistory(items, shellRef.current))
+      }
     } catch {
       // Keep previous history list when Core is offline.
     }
@@ -337,14 +351,9 @@ function App() {
       try {
         const snapshot = await bridge.getSnapshot()
         if (cancelled) return
+        shellRef.current = snapshot.state
         setLiveShell(snapshot.state)
-        setTheme(snapshot.state.settings.preferences.theme)
-        void bridge
-          .searchHistory('')
-          .then(entries => {
-            if (!cancelled) setHistory(projectHistory(entries, snapshot.state))
-          })
-          .catch(() => undefined)
+        void refreshHistory('')
 
         unsubscribe = bridge.subscribe({ afterCursor: snapshot.cursor }, event => {
           if (cancelled) return
@@ -486,18 +495,21 @@ function App() {
       x.id === pluginId ? { ...x, selected: !x.selected } : x,
     )
     if (bridge) {
-      setLiveShell(prev => {
-        const detail = ensureDetail(prev, app.id)
-        return {
-          ...prev,
-          details: { ...prev.details, [app.id]: { ...detail, plugins: nextList } },
-        }
-      })
+      const targetAppId = app.id
       void bridge
         .updateMiniAppPlugins(
-          app.id,
+          targetAppId,
           nextList.filter(p => p.selected).map(p => p.id),
         )
+        .then(() => {
+          setLiveShell(prev => {
+            const detail = ensureDetail(prev, targetAppId)
+            return {
+              ...prev,
+              details: { ...prev.details, [targetAppId]: { ...detail, plugins: nextList } },
+            }
+          })
+        })
         .catch(err => notify(err instanceof Error ? err.message : '更新插件选择失败'))
     } else {
       setMockPlugins({ ...mockPlugins, [id]: nextList })
@@ -506,28 +518,44 @@ function App() {
 
   function handleResolveCard(result: string, name?: string, payload?: RequestResolution) {
     if (!card) return
+    if (bridge) {
+      if (!payload || submittingCardId === card.id) return
+      const targetCardId = card.id
+      setSubmittingCardId(targetCardId)
+      const action =
+        payload.kind === 'permission'
+          ? bridge.replyPermission(targetCardId, { reply: payload.reply })
+          : bridge.answerQuestions(targetCardId, { answers: payload.answers })
+      void action
+        .then(() => {
+          if (targetCardId === 'signature' && name) setSignature(name)
+          setAnswers(prev => ({ ...prev, [targetCardId]: result }))
+          notify(result)
+        })
+        .catch(err => notify(err instanceof Error ? err.message : '提交回复失败'))
+        .finally(() => {
+          setSubmittingCardId(prev => (prev === targetCardId ? undefined : prev))
+        })
+      return
+    }
+
     if (card.id === 'signature' && name) setSignature(name)
     setAnswers(prev => ({ ...prev, [card.id]: result }))
     notify(result)
-
-    if (bridge && payload) {
-      const action =
-        payload.kind === 'permission'
-          ? bridge.replyPermission(card.id, { reply: payload.reply })
-          : bridge.answerQuestions(card.id, { answers: payload.answers })
-      void action.catch(err => notify(err instanceof Error ? err.message : '提交回复失败'))
-    }
   }
 
-  function handleSettingsChange(change: SettingsChange) {
-    if (!bridge) return
-    void bridge
-      .updateSettings(change)
-      .then(updated => {
-        setLiveShell(prev => ({ ...prev, settings: updated }))
-        setTheme(updated.preferences.theme)
-      })
-      .catch(err => notify(err instanceof Error ? err.message : '保存设置失败'))
+  async function handleSettingsChange(change: SettingsChange): Promise<boolean> {
+    if (!bridge) return false
+    try {
+      const updated = await bridge.updateSettings(change)
+      setLiveShell(prev => ({ ...prev, settings: updated }))
+      if (change.kind === 'set-key') notify('密钥已保存')
+      else if (change.kind === 'remove-key') notify('密钥已移除')
+      return true
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '保存设置失败')
+      return false
+    }
   }
 
   function handleDropFiles(files: readonly File[]) {
@@ -562,7 +590,7 @@ function App() {
 
   return (
     <main
-      data-theme={theme}
+      data-theme={activeTheme}
       className={`${app ? 'desk' : panel ? 'expanded' : ''} ${preview ? 'peek' : ''}`}
     >
       <section className="chat">
@@ -635,9 +663,16 @@ function App() {
           <button
             className="notice"
             onClick={() => {
-              markHandled(previous => [...previous, notice.id])
               if (bridge) {
-                void bridge.markNoticeRead(notice.id).catch(() => undefined)
+                const targetNoticeId = notice.id
+                void bridge
+                  .markNoticeRead(targetNoticeId)
+                  .then(() => {
+                    markHandled(previous => [...previous, targetNoticeId])
+                  })
+                  .catch(() => undefined)
+              } else {
+                markHandled(previous => [...previous, notice.id])
               }
               enter()
             }}
@@ -693,7 +728,7 @@ function App() {
       <Settings
         visible={panel === 'settings'}
         close={() => show(undefined)}
-        theme={theme}
+        theme={activeTheme}
         setTheme={setTheme}
         settings={activeShell.settings}
         onChange={isElectron ? handleSettingsChange : undefined}

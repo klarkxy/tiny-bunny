@@ -137,6 +137,32 @@ function animateWindowWidth(win: BrowserWindow, mode: ShellLayoutMode): void {
   tick()
 }
 
+function isAllowedRendererNavigation(
+  targetUrl: string,
+  entry: { kind: 'url'; target: string } | { kind: 'file'; target: string },
+): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(targetUrl)
+  } catch {
+    return false
+  }
+  if (entry.kind === 'url') {
+    const expected = new URL(entry.target)
+    return parsed.protocol === expected.protocol && parsed.origin === expected.origin
+  }
+  if (parsed.protocol !== 'file:') return false
+  try {
+    const targetPath = path.resolve(fileURLToPath(parsed))
+    const expectedPath = path.resolve(entry.target)
+    return process.platform === 'win32'
+      ? targetPath.toLowerCase() === expectedPath.toLowerCase()
+      : targetPath === expectedPath
+  } catch {
+    return false
+  }
+}
+
 function createShellWindow(options: { showOnReady?: boolean } = {}): BrowserWindow {
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (options.showOnReady !== false) {
@@ -174,14 +200,15 @@ function createShellWindow(options: { showOnReady?: boolean } = {}): BrowserWind
 
   mainWindow = win
 
-  // Never permit arbitrary popups or external navigation inside the Shell window.
+  // Never permit arbitrary popups, external navigation, or redirects inside the Shell window.
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    const allowed =
-      rendererEntry.kind === 'url'
-        ? targetUrl.startsWith(new URL(rendererEntry.target).origin)
-        : targetUrl.startsWith('file://')
-    if (!allowed) {
+    if (!isAllowedRendererNavigation(targetUrl, rendererEntry)) {
+      event.preventDefault()
+    }
+  })
+  win.webContents.on('will-redirect', (event, targetUrl) => {
+    if (!isAllowedRendererNavigation(targetUrl, rendererEntry)) {
       event.preventDefault()
     }
   })
@@ -335,6 +362,7 @@ async function runVerifyH5(manager: CoreManager): Promise<void> {
 
   const phase1 = (await win1.webContents.executeJavaScript(`(async () => {
     const hasBridge = Boolean(window.tinyBunny && typeof window.tinyBunny.getSnapshot === 'function');
+    const noArbitraryPathResolve = typeof window.tinyBunny?.resolveDroppedPaths === 'undefined';
     const leakedToken = JSON.stringify(Object.keys(window.tinyBunny || {})).includes(${JSON.stringify(ownerToken)})
       || document.documentElement.innerHTML.includes(${JSON.stringify(ownerToken)});
     const snap = await window.tinyBunny.getSnapshot();
@@ -349,9 +377,10 @@ async function runVerifyH5(manager: CoreManager): Promise<void> {
     }
     const lastCursor = received.length ? received[received.length - 1].cursor : snap.cursor;
     unsub();
-    return { hasBridge, leakedToken, initialCursor: snap.cursor, eventCount: received.length, lastCursor };
+    return { hasBridge, noArbitraryPathResolve, leakedToken, initialCursor: snap.cursor, eventCount: received.length, lastCursor };
   })()`)) as {
     hasBridge: boolean
+    noArbitraryPathResolve: boolean
     leakedToken: boolean
     initialCursor: string
     eventCount: number
@@ -359,6 +388,9 @@ async function runVerifyH5(manager: CoreManager): Promise<void> {
   }
 
   if (!phase1.hasBridge) throw new Error('window.tinyBunny bridge missing in Renderer.')
+  if (!phase1.noArbitraryPathResolve) {
+    throw new Error('SECURITY FAILURE: window.tinyBunny must not expose arbitrary resolveDroppedPaths.')
+  }
   if (phase1.leakedToken) throw new Error('SECURITY FAILURE: ownerToken leaked into Renderer.')
 
   // 2. Close Shell window completely; Core sidecar MUST remain running.

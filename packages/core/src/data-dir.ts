@@ -6,8 +6,20 @@ import path from 'node:path';
 /** Tracks the last dataDir written to process.env by this module so subsequent calls don't reuse it implicitly. */
 let lastSelfAppliedDataDir: string | undefined;
 
-function canonicalizePathWithExistingAncestor(inputPath: string): string {
-  const resolved = path.resolve(inputPath);
+function stripWindowsExtendedPrefix(inputPath: string): string {
+  if (process.platform !== 'win32') return inputPath;
+  if (inputPath.startsWith('\\\\?\\UNC\\')) {
+    return `\\\\${inputPath.slice('\\\\?\\UNC\\'.length)}`;
+  }
+  if (inputPath.startsWith('\\\\?\\')) {
+    return inputPath.slice('\\\\?\\'.length);
+  }
+  return inputPath;
+}
+
+export function canonicalizePathWithExistingAncestor(inputPath: string): string {
+  const cleaned = stripWindowsExtendedPrefix(inputPath);
+  const resolved = path.resolve(cleaned);
   const trailingSegments: string[] = [];
   let current = resolved;
 
@@ -21,10 +33,10 @@ function canonicalizePathWithExistingAncestor(inputPath: string): string {
   let realBase = current;
   if (existsSync(current)) {
     try {
-      realBase = realpathSync.native(current);
+      realBase = stripWindowsExtendedPrefix(realpathSync.native(current));
     } catch {
       try {
-        realBase = realpathSync(current);
+        realBase = stripWindowsExtendedPrefix(realpathSync(current));
       } catch {
         realBase = current;
       }
@@ -39,7 +51,7 @@ function normalizePathForComparison(inputPath: string): string {
   return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
-function isSameOrSubpath(candidatePath: string, forbiddenRoot: string): boolean {
+export function isSameOrSubpath(candidatePath: string, forbiddenRoot: string): boolean {
   const candidate = normalizePathForComparison(candidatePath);
   const root = normalizePathForComparison(forbiddenRoot);
   if (candidate === root) return true;

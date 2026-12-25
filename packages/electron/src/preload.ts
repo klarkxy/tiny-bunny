@@ -24,6 +24,45 @@ import { IPC_CHANNELS, type BunnyShellBridge, type ShellLayoutMode } from './cha
 
 let nextSubscriptionSeq = 0
 
+/**
+ * Tracks native host paths observed directly on Chromium-trusted (`event.isTrusted`) OS drop events.
+ * Prevents a compromised Renderer from passing arbitrary path strings or synthetic File objects.
+ */
+const TRUSTED_DROP_TTL_MS = 5_000
+const trustedDropPaths = new Map<string, number>()
+
+function pruneExpiredTrustedDrops(now: number): void {
+  for (const [droppedPath, expiresAt] of trustedDropPaths) {
+    if (expiresAt <= now) {
+      trustedDropPaths.delete(droppedPath)
+    }
+  }
+}
+
+window.addEventListener(
+  'drop',
+  (event: DragEvent) => {
+    if (!event.isTrusted) return
+    const files = event.dataTransfer?.files
+    if (!files || files.length === 0) return
+    const now = Date.now()
+    pruneExpiredTrustedDrops(now)
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files.item(i)
+      if (!file) continue
+      try {
+        const resolved = webUtils.getPathForFile(file)
+        if (resolved) {
+          trustedDropPaths.set(resolved, now + TRUSTED_DROP_TTL_MS)
+        }
+      } catch {
+        // Ignore files without a native OS path.
+      }
+    }
+  },
+  true,
+)
+
 const bridge: BunnyBridge = {
   subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void {
     const subscriptionId = `sub-${++nextSubscriptionSeq}`
@@ -117,10 +156,6 @@ const bridge: BunnyBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.chooseFolder)
   },
 
-  resolveDroppedPaths(paths: readonly string[]): Promise<readonly FolderRef[]> {
-    return ipcRenderer.invoke(IPC_CHANNELS.resolveDroppedPaths, paths)
-  },
-
   stopMiniApp(appId: string): Promise<void> {
     return ipcRenderer.invoke(IPC_CHANNELS.stopMiniApp, appId)
   },
@@ -148,17 +183,23 @@ const shellBridge: BunnyShellBridge = {
   },
 
   resolveDroppedFiles(files: readonly File[]): Promise<readonly FolderRef[]> {
+    const now = Date.now()
+    pruneExpiredTrustedDrops(now)
     const paths: string[] = []
     for (const file of files) {
+      if (!(file instanceof File)) continue
       try {
         const resolved = webUtils.getPathForFile(file)
-        if (resolved) paths.push(resolved)
+        if (resolved && trustedDropPaths.has(resolved)) {
+          trustedDropPaths.delete(resolved)
+          paths.push(resolved)
+        }
       } catch {
         // Ignore files without a host filesystem path.
       }
     }
     if (paths.length === 0) return Promise.resolve([])
-    return ipcRenderer.invoke(IPC_CHANNELS.resolveDroppedPaths, paths)
+    return ipcRenderer.invoke(IPC_CHANNELS.resolveDroppedFiles, paths)
   },
 }
 

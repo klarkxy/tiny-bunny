@@ -34,6 +34,7 @@ export interface StartCoreServerOptions extends TinyBunnyCoreEngineOptions {
   readonly ownerToken?: string;
   readonly writeIpcFile?: boolean;
   readonly onShutdownRequested?: () => void;
+  readonly onClosed?: () => void;
 }
 
 export interface RunningCoreServer {
@@ -365,6 +366,8 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
     runtimeMode: options.runtimeMode,
     enableLiveMcp: options.enableLiveMcp,
     defaultWorkspaceDir: options.defaultWorkspaceDir,
+    maxRetainedEvents: options.maxRetainedEvents,
+    runtimeReplyBridge: options.runtimeReplyBridge,
   });
   await engine.init();
 
@@ -427,17 +430,21 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
       if (!closingPromise) {
         closingPromise = (async () => {
           closed = true;
-          engine.events.closeAll();
-          for (const socket of sockets) {
-            socket.destroy();
-          }
-          sockets.clear();
-          await new Promise<void>((resolve) => {
-            server.close(() => resolve());
-          });
-          await engine.close();
-          if (writeIpcFile) {
-            removeIpcDescriptorIfOwned(engine.dataDir, process.pid, ownerToken);
+          try {
+            engine.events.closeAll();
+            for (const socket of sockets) {
+              socket.destroy();
+            }
+            sockets.clear();
+            await new Promise<void>((resolve) => {
+              server.close(() => resolve());
+            });
+            await engine.close();
+            if (writeIpcFile) {
+              removeIpcDescriptorIfOwned(engine.dataDir, process.pid, ownerToken);
+            }
+          } finally {
+            options.onClosed?.();
           }
         })();
       }
