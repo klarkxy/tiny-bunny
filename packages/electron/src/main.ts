@@ -32,6 +32,9 @@ const moduleDir = path.dirname(fileURLToPath(import.meta.url))
 const verifyH5Mode = process.argv.includes('--verify-h5')
 const verifyM3ShellMode = process.argv.includes('--verify-m3-shell')
 const verifyM4ShellMode = process.argv.includes('--verify-m4-shell')
+if (verifyM4ShellMode) {
+  process.env.TINY_BUNNY_OFFLINE_TEST_EXECUTOR = '1'
+}
 const automatedVerifyMode = verifyH5Mode || verifyM3ShellMode || verifyM4ShellMode
 const allowMultiInstance =
   automatedVerifyMode || process.env.TINY_BUNNY_ALLOW_MULTI_INSTANCE === '1'

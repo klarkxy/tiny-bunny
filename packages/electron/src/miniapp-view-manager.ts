@@ -106,14 +106,52 @@ interface MiniAppIpcResult<T> {
   readonly ok: boolean
   readonly value?: T
   readonly errorCode?: MiniAppBridgeErrorCode
+  readonly retryable?: boolean
+  readonly reason?: 'session_busy' | 'queue_full'
 }
 
 function okResult<T>(value: T): MiniAppIpcResult<T> {
   return { ok: true, value }
 }
 
-function errResult(errorCode: MiniAppBridgeErrorCode): MiniAppIpcResult<never> {
-  return { ok: false, errorCode }
+function errResult(
+  errorCode: MiniAppBridgeErrorCode,
+  meta?: { readonly retryable?: boolean; readonly reason?: 'session_busy' | 'queue_full' },
+): MiniAppIpcResult<never> {
+  return {
+    ok: false,
+    errorCode,
+    ...(errorCode === 'result_unknown'
+      ? { retryable: false }
+      : typeof meta?.retryable === 'boolean'
+        ? { retryable: meta.retryable }
+        : {}),
+    ...(meta?.reason === 'session_busy' || meta?.reason === 'queue_full'
+      ? { reason: meta.reason }
+      : {}),
+  }
+}
+
+function errResultFromCoreError(
+  error: unknown,
+  fallback: MiniAppBridgeErrorCode,
+): MiniAppIpcResult<never> {
+  const errorCode = mapCoreErrorToBridgeCode(error, fallback)
+  if (error instanceof CoreHttpError) {
+    return errResult(errorCode, {
+      retryable: error.retryable,
+      reason: error.reason,
+    })
+  }
+  return errResult(errorCode)
+}
+
+function isLoadAbortedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const candidate = error as { errno?: unknown; code?: unknown; message?: unknown }
+  if (candidate.errno === -3) return true
+  if (candidate.code === 'ERR_ABORTED') return true
+  return typeof candidate.message === 'string' && candidate.message.includes('ERR_ABORTED')
 }
 
 function sanitizePartitionId(appId: string): string {
@@ -602,8 +640,11 @@ export class MiniAppViewManager {
       if (generationChanged || existing.view.webContents.getURL() !== targetUrl) {
         try {
           await existing.view.webContents.loadURL(targetUrl)
-        } catch {
-          // Ignore ERR_ABORTED when superseded by a newer reload.
+        } catch (error) {
+          // Ignore ONLY expected navigation aborts (ERR_ABORTED / -3) when superseded by a newer reload.
+          if (!isLoadAbortedError(error)) {
+            throw error
+          }
         }
       }
       return
@@ -1494,7 +1535,7 @@ export class MiniAppViewManager {
       }
       return okResult(result)
     } catch (error) {
-      return errResult(mapCoreErrorToBridgeCode(error, 'result_unknown'))
+      return errResultFromCoreError(error, 'result_unknown')
     } finally {
       surface.activeAgentRuns.delete(streamId)
     }
@@ -1597,7 +1638,7 @@ export class MiniAppViewManager {
           return errResult('invalid_request')
       }
     } catch (error) {
-      return errResult(mapCoreErrorToBridgeCode(error, 'runtime_unavailable'))
+      return errResultFromCoreError(error, 'runtime_unavailable')
     }
   }
 

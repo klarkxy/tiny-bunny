@@ -70,11 +70,86 @@ export interface CoreStatus {
 export class CoreHttpError extends Error {
   readonly statusCode: number
   readonly errorCode?: string
-  constructor(statusCode: number, message: string, errorCode?: string) {
+  readonly retryable?: boolean
+  readonly reason?: 'session_busy' | 'queue_full'
+  constructor(
+    statusCode: number,
+    message: string,
+    errorCode?: string,
+    options?: {
+      readonly retryable?: boolean
+      readonly reason?: 'session_busy' | 'queue_full'
+    },
+  ) {
     super(message)
     this.name = 'CoreHttpError'
     this.statusCode = statusCode
     this.errorCode = errorCode
+    if (typeof options?.retryable === 'boolean') {
+      this.retryable = options.retryable
+    }
+    if (options?.reason === 'session_busy' || options?.reason === 'queue_full') {
+      this.reason = options.reason
+    }
+  }
+}
+
+function parseCoreHttpErrorBody(
+  text: string,
+  fallbackDetail: string,
+): {
+  readonly detail: string
+  readonly errorCode?: string
+  readonly retryable?: boolean
+  readonly reason?: 'session_busy' | 'queue_full'
+} {
+  let detail = fallbackDetail
+  let errorCode: string | undefined
+  let retryable: boolean | undefined
+  let reason: 'session_busy' | 'queue_full' | undefined
+  if (text) {
+    try {
+      const parsed = JSON.parse(text) as {
+        error?:
+          | string
+          | {
+              code?: string
+              message?: string
+              retryable?: unknown
+              reason?: unknown
+              details?: { retryable?: unknown; reason?: unknown }
+            }
+        message?: string
+      }
+      if (typeof parsed.error === 'string' && parsed.error) {
+        detail = parsed.error
+      } else if (parsed.error && typeof parsed.error === 'object') {
+        if (typeof parsed.error.code === 'string' && parsed.error.code) {
+          errorCode = parsed.error.code
+        }
+        if (typeof parsed.error.message === 'string' && parsed.error.message) {
+          detail = parsed.error.message
+        }
+        const rawRetryable = parsed.error.retryable ?? parsed.error.details?.retryable
+        if (typeof rawRetryable === 'boolean') {
+          retryable = rawRetryable
+        }
+        const rawReason = parsed.error.reason ?? parsed.error.details?.reason
+        if (rawReason === 'session_busy' || rawReason === 'queue_full') {
+          reason = rawReason
+        }
+      } else if (typeof parsed.message === 'string' && parsed.message) {
+        detail = parsed.message
+      }
+    } catch {
+      // Keep plain text error body.
+    }
+  }
+  return {
+    detail,
+    ...(errorCode ? { errorCode } : {}),
+    ...(retryable !== undefined ? { retryable } : {}),
+    ...(reason ? { reason } : {}),
   }
 }
 
@@ -508,31 +583,16 @@ export class CoreManager {
               return
             }
 
-            let detail = text || res.statusMessage || `HTTP ${status}`
-            let errorCode: string | undefined
-            if (text) {
-              try {
-                const parsed = JSON.parse(text) as {
-                  error?: string | { code?: string; message?: string }
-                  message?: string
-                }
-                if (typeof parsed.error === 'string' && parsed.error) {
-                  detail = parsed.error
-                } else if (parsed.error && typeof parsed.error === 'object') {
-                  if (typeof parsed.error.code === 'string' && parsed.error.code) {
-                    errorCode = parsed.error.code
-                  }
-                  if (typeof parsed.error.message === 'string' && parsed.error.message) {
-                    detail = parsed.error.message
-                  }
-                } else if (typeof parsed.message === 'string' && parsed.message) {
-                  detail = parsed.message
-                }
-              } catch {
-                // Keep plain text error body.
-              }
-            }
-            reject(new CoreHttpError(status, detail, errorCode))
+            const parsedError = parseCoreHttpErrorBody(
+              text,
+              text || res.statusMessage || `HTTP ${status}`,
+            )
+            reject(
+              new CoreHttpError(status, parsedError.detail, parsedError.errorCode, {
+                retryable: parsedError.retryable,
+                reason: parsedError.reason,
+              }),
+            )
           })
         },
       )
@@ -754,31 +814,16 @@ export class CoreManager {
                   return
                 }
               }
-              let detail = text || res.statusMessage || `HTTP ${status}`
-              let errorCode: string | undefined
-              if (text) {
-                try {
-                  const parsed = JSON.parse(text) as {
-                    error?: string | { code?: string; message?: string }
-                    message?: string
-                  }
-                  if (typeof parsed.error === 'string' && parsed.error) {
-                    detail = parsed.error
-                  } else if (parsed.error && typeof parsed.error === 'object') {
-                    if (typeof parsed.error.code === 'string' && parsed.error.code) {
-                      errorCode = parsed.error.code
-                    }
-                    if (typeof parsed.error.message === 'string' && parsed.error.message) {
-                      detail = parsed.error.message
-                    }
-                  } else if (typeof parsed.message === 'string' && parsed.message) {
-                    detail = parsed.message
-                  }
-                } catch {
-                  // Keep plain text detail.
-                }
-              }
-              finish(new CoreHttpError(status, detail, errorCode))
+              const parsedError = parseCoreHttpErrorBody(
+                text,
+                text || res.statusMessage || `HTTP ${status}`,
+              )
+              finish(
+                new CoreHttpError(status, parsedError.detail, parsedError.errorCode, {
+                  retryable: parsedError.retryable,
+                  reason: parsedError.reason,
+                }),
+              )
             })
             res.on('error', (error) => finish(error))
             return
@@ -816,7 +861,13 @@ export class CoreManager {
               terminalReceived = true
               const pageCode = frame.error?.code || 'result_unknown'
               const nodeCode = frame.error?.nodeCode
-              finish(new CoreHttpError(500, pageCode, nodeCode ?? pageCode))
+              finish(
+                new CoreHttpError(500, pageCode, nodeCode ?? pageCode, {
+                  retryable:
+                    pageCode === 'result_unknown' ? false : frame.error?.retryable,
+                  reason: frame.error?.reason,
+                }),
+              )
             }
           }
 

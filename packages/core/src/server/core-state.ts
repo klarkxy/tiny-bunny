@@ -112,6 +112,11 @@ export interface TinyBunnyCoreEngineOptions {
   readonly defaultWorkspaceDir?: string;
   readonly maxRetainedEvents?: number;
   readonly runtimeReplyBridge?: RuntimeReplyBridge;
+  /**
+   * Explicitly enables the deterministic offline test executor for MiniApp Agent Gateway
+   * (also enabled in `runtimeMode: 'offline'` or when `TINY_BUNNY_OFFLINE_TEST_EXECUTOR=1`).
+   */
+  readonly allowOfflineMiniAppAgentExecutor?: boolean;
 }
 
 interface RuntimeCardMeta {
@@ -509,7 +514,7 @@ export class TinyBunnyCoreEngine {
       },
       onClose: async ({ pluginId }) => {
         this.miniAppGateway.revokeApp(pluginId);
-        this.miniAppAgentGateway.cancelAppRuns(pluginId);
+        this.miniAppAgentGateway.cancelProcessRuns(pluginId);
         this.activeMiniAppGenerations.delete(pluginId);
         this.miniAppSurfaceWindows.delete(pluginId);
         this.miniAppAgentAccess.delete(pluginId);
@@ -524,8 +529,14 @@ export class TinyBunnyCoreEngine {
         }
       },
     });
+    const allowOfflineAgentExecutor =
+      this.runtimeMode === 'offline' ||
+      options.allowOfflineMiniAppAgentExecutor === true ||
+      process.env.TINY_BUNNY_OFFLINE_TEST_EXECUTOR === '1' ||
+      process.env.TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR === '1';
     this.miniAppAgentGateway = new MiniAppAgentGateway({
       dataDir: this.dataDir,
+      allowOfflineTestExecutor: allowOfflineAgentExecutor,
       callbacks: {
         getManifestMeta: (appId) => this.resolveMiniAppAgentManifestMeta(appId),
         getActiveGeneration: (appId) => this.activeMiniAppGenerations.get(appId),
@@ -1083,7 +1094,7 @@ export class TinyBunnyCoreEngine {
         if (liveCred) {
           this.activeMiniAppGenerations.set(id, liveCred.processGeneration);
           if (prevGen && prevGen !== liveCred.processGeneration) {
-            this.miniAppAgentGateway.cancelAppRuns(id, prevGen);
+            this.miniAppAgentGateway.cancelProcessRuns(id, prevGen);
             this.miniAppPresenter.notifyGenerationChanged({
               appId: id,
               generation: liveCred.processGeneration,
@@ -1098,7 +1109,7 @@ export class TinyBunnyCoreEngine {
         if (wasActive) {
           this.activeMiniAppGenerations.delete(id);
           this.miniAppGateway.revokeApp(id);
-          this.miniAppAgentGateway.cancelAppRuns(id);
+          this.miniAppAgentGateway.cancelProcessRuns(id);
           this.miniAppPresenter.notifyClose(id);
         }
       }
@@ -1123,7 +1134,7 @@ export class TinyBunnyCoreEngine {
       ) {
         this.activeMiniAppGenerations.delete(app.id);
         this.miniAppGateway.revokeApp(app.id);
-        this.miniAppAgentGateway.cancelAppRuns(app.id);
+        this.miniAppAgentGateway.cancelProcessRuns(app.id);
         const stopped = this.upsertMiniAppRecord({ ...app, state: 'stopped' });
         this.events.emit({ type: 'miniapp.changed', app: stopped });
         this.miniAppPresenter.notifyClose(app.id);
@@ -2087,7 +2098,7 @@ export class TinyBunnyCoreEngine {
     const previousGeneration = this.activeMiniAppGenerations.get(trimmedId);
     this.activeMiniAppGenerations.set(trimmedId, runId);
     if (previousGeneration && previousGeneration !== runId) {
-      this.miniAppAgentGateway.cancelAppRuns(trimmedId, previousGeneration);
+      this.miniAppAgentGateway.cancelProcessRuns(trimmedId, previousGeneration);
       if (!options.fromPresenter) {
         this.miniAppPresenter.notifyGenerationChanged({
           appId: trimmedId,
@@ -2130,7 +2141,7 @@ export class TinyBunnyCoreEngine {
   async stopMiniApp(appId: string): Promise<void> {
     const trimmedId = appId.trim();
     this.miniAppGateway.revokeApp(trimmedId);
-    this.miniAppAgentGateway.cancelAppRuns(trimmedId);
+    this.miniAppAgentGateway.cancelProcessRuns(trimmedId);
     this.activeMiniAppGenerations.delete(trimmedId);
     this.miniAppSurfaceWindows.delete(trimmedId);
     this.miniAppAgentAccess.delete(trimmedId);
@@ -2471,6 +2482,7 @@ export class TinyBunnyCoreEngine {
       !this.runtimeHost ||
       this.runtimeMode === 'offline' ||
       !this.settings.getApiKey('minimax') ||
+      process.env.TINY_BUNNY_OFFLINE_TEST_EXECUTOR === '1' ||
       process.env.TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR === '1'
     ) {
       return undefined;
@@ -2524,20 +2536,75 @@ export class TinyBunnyCoreEngine {
           };
         }
 
-        const onAbort = () => {
-          void host.cliService.abortSession({ id: runtimeSessionId }).catch(() => undefined);
-        };
-        input.signal.addEventListener('abort', onAbort, { once: true });
+        const ABORT_SENTINEL = Symbol('miniapp-agent-abort');
+        let resolveAbort!: () => void;
+        let abortPromiseTriggered = false;
+        let abortConfirmPromise: Promise<boolean> | undefined;
+        const abortPromise = new Promise<typeof ABORT_SENTINEL>((resolve) => {
+          resolveAbort = () => resolve(ABORT_SENTINEL);
+        });
 
+        const triggerAbort = (): Promise<boolean> => {
+          if (!abortConfirmPromise) {
+            abortConfirmPromise = Promise.race([
+              host.cliService
+                .abortSession({ id: runtimeSessionId })
+                .then(() => true)
+                .catch(() => false),
+              new Promise<boolean>((resolve) => {
+                const timer = setTimeout(() => resolve(false), 3_000);
+                timer.unref?.();
+              }),
+            ]);
+          }
+          if (!abortPromiseTriggered) {
+            abortPromiseTriggered = true;
+            resolveAbort();
+          }
+          return abortConfirmPromise;
+        };
+
+        const onAbort = () => {
+          void triggerAbort();
+        };
+        if (input.signal.aborted) {
+          onAbort();
+        } else {
+          input.signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        const source = opened.source;
+        const iterator: AsyncIterator<SessionStreamFrameView> | Iterator<SessionStreamFrameView> =
+          Symbol.asyncIterator in source
+            ? source[Symbol.asyncIterator]()
+            : source[Symbol.iterator]();
         let streamed = '';
         let finalText = '';
         try {
-          for await (const frame of opened.source) {
+          for (;;) {
             if (input.signal.aborted) {
-              await host.cliService.abortSession({ id: runtimeSessionId }).catch(() => undefined);
+              const confirmed = await triggerAbort();
+              if (!confirmed) {
+                throw new MiniAppAgentOutcomeUnknownError(
+                  'Live runtime did not confirm abort of in-flight MiniApp agent turn.',
+                );
+              }
               return { status: 'aborted', runtimeSessionId };
             }
-            const update = extractStreamFrameUpdate(frame);
+
+            const step = await Promise.race([Promise.resolve(iterator.next()), abortPromise]);
+            if (step === ABORT_SENTINEL || input.signal.aborted) {
+              const confirmed = await triggerAbort();
+              if (!confirmed) {
+                throw new MiniAppAgentOutcomeUnknownError(
+                  'Live runtime did not confirm abort of in-flight MiniApp agent turn.',
+                );
+              }
+              return { status: 'aborted', runtimeSessionId };
+            }
+
+            if (step.done) break;
+            const update = extractStreamFrameUpdate(step.value);
             if (update.error) {
               return {
                 status: 'error',
@@ -2566,6 +2633,12 @@ export class TinyBunnyCoreEngine {
             if (update.done) break;
           }
           if (input.signal.aborted) {
+            const confirmed = await triggerAbort();
+            if (!confirmed) {
+              throw new MiniAppAgentOutcomeUnknownError(
+                'Live runtime did not confirm abort of in-flight MiniApp agent turn.',
+              );
+            }
             return { status: 'aborted', runtimeSessionId };
           }
           const resolvedText = (finalText || streamed).trim();
@@ -2584,6 +2657,9 @@ export class TinyBunnyCoreEngine {
           };
         } finally {
           input.signal.removeEventListener('abort', onAbort);
+          if (typeof iterator.return === 'function') {
+            void Promise.resolve(iterator.return()).catch(() => undefined);
+          }
         }
       },
     };

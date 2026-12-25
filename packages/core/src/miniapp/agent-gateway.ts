@@ -231,7 +231,16 @@ export interface MiniAppAgentGatewayHostCallbacks {
     readonly sessionId: string;
     readonly hostSessionId?: string;
   }) => void;
-  /** Optional live runtime executor; if omitted or returning undefined, deterministic offline executor is used. */
+  /**
+   * Returns true only when a live Host side-panel permission card consumer is actively
+   * attached for this session and capable of settling `permission.requested`.
+   * Defaults to false so runs without `onEvent` never deadlock after `agent.open()`.
+   */
+  readonly canSidePanelAnswerPermissions?: (input: {
+    readonly appId: string;
+    readonly sessionId: string;
+  }) => boolean;
+  /** Optional live runtime executor; if omitted or returning undefined, falls back only when offline test executor is explicitly enabled. */
   readonly getLiveExecutor?: () => MiniAppAgentTurnExecutor | undefined;
 }
 
@@ -329,6 +338,7 @@ interface PersistedSessionsFile {
 interface ActiveRunHandle {
   readonly runId: string;
   readonly appId: string;
+  readonly source: 'node' | 'page';
   readonly caller: 'node' | 'page';
   readonly generation?: string;
   readonly externalRequestId?: string;
@@ -352,6 +362,8 @@ interface AppSlotState {
 
 interface PendingPermissionEntry {
   readonly appId: string;
+  readonly source: 'node' | 'page';
+  readonly generation?: string;
   readonly requestId: string;
   readonly sessionId: string;
   readonly rootSessionId: string;
@@ -684,6 +696,7 @@ export class MiniAppAgentGateway {
 
   private readonly callbacks: MiniAppAgentGatewayHostCallbacks;
   private readonly offlineExecutor: MiniAppAgentTurnExecutor;
+  private readonly allowOfflineTestExecutor: boolean;
 
   private readonly persistedGrants: PersistedGrantsFile;
   private readonly ownedSessions = new Map<string, MiniAppAgentHiddenSession>();
@@ -704,12 +717,20 @@ export class MiniAppAgentGateway {
     readonly dataDir: string;
     readonly callbacks: MiniAppAgentGatewayHostCallbacks;
     readonly offlineExecutor?: MiniAppAgentTurnExecutor;
+    /**
+     * Enables the deterministic offline test executor when no live runtime executor is active.
+     * Defaults to `false` so production `auto`/`live` runs fail with `AGENT_UNAVAILABLE` rather
+     * than returning synthetic responses or interpreting `[M4_TEST:*]` directives.
+     */
+    readonly allowOfflineTestExecutor?: boolean;
   }) {
     this.dataDir = options.dataDir;
     this.grantsPath = path.join(this.dataDir, 'miniapp-agent-grants.json');
     this.sessionsPath = path.join(this.dataDir, 'miniapp-agent-sessions.json');
     this.callbacks = options.callbacks;
     this.offlineExecutor = options.offlineExecutor ?? new DeterministicOfflineMiniAppAgentExecutor();
+    this.allowOfflineTestExecutor =
+      options.allowOfflineTestExecutor ?? options.offlineExecutor !== undefined;
     this.persistedGrants = this.loadGrants();
     this.loadSessions();
   }
@@ -1336,7 +1357,9 @@ export class MiniAppAgentGateway {
         !entry.settled
       ) {
         entry.settled = true;
-        this.pendingPermissions.delete(key);
+        if (this.pendingPermissions.get(key) === entry) {
+          this.pendingPermissions.delete(key);
+        }
         entry.resolve({ decision: 'deny', autoDenied: true });
       }
     }
@@ -1379,7 +1402,9 @@ export class MiniAppAgentGateway {
     }
 
     pending.settled = true;
-    this.pendingPermissions.delete(key);
+    if (this.pendingPermissions.get(key) === pending) {
+      this.pendingPermissions.delete(key);
+    }
     pending.resolve({
       decision: input.decision,
       autoDenied: false,
@@ -1550,6 +1575,7 @@ export class MiniAppAgentGateway {
     const handle: ActiveRunHandle = {
       runId,
       appId: params.appId,
+      source: params.ctx.caller,
       caller: params.ctx.caller,
       generation: params.ctx.generation,
       externalRequestId: params.externalRequestId,
@@ -1624,6 +1650,17 @@ export class MiniAppAgentGateway {
         session.pendingQuestion = undefined;
       }
 
+      const executor =
+        this.callbacks.getLiveExecutor?.() ??
+        (this.allowOfflineTestExecutor ? this.offlineExecutor : undefined);
+      if (!executor) {
+        throw new MiniAppAgentGatewayError(
+          'AGENT_UNAVAILABLE',
+          'MiniApp Agent runtime is unavailable; configure a model API key to run Agent turns.',
+          { retryable: true },
+        );
+      }
+
       const turnId = `turn_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
       const activeModel = cloneModelSelection(session.model);
 
@@ -1653,7 +1690,15 @@ export class MiniAppAgentGateway {
         if (controller.signal.aborted) {
           return { decision: 'deny', autoDenied: true };
         }
-        const canAnswer = params.hasEventListener || session.openedInSidePanel;
+        const sidePanelCanAnswer =
+          session.openedInSidePanel &&
+          Boolean(
+            this.callbacks.canSidePanelAnswerPermissions?.({
+              appId: params.appId,
+              sessionId: session.sessionId,
+            }),
+          );
+        const canAnswer = params.hasEventListener || sidePanelCanAnswer;
         if (!canAnswer) {
           return { decision: 'deny', autoDenied: true };
         }
@@ -1662,6 +1707,8 @@ export class MiniAppAgentGateway {
           const permKey = `${params.appId}:${prompt.requestId}`;
           const entry: PendingPermissionEntry = {
             appId: params.appId,
+            source: params.ctx.caller,
+            generation: params.ctx.generation,
             requestId: prompt.requestId,
             sessionId: prompt.sessionId,
             rootSessionId: session.sessionId,
@@ -1676,7 +1723,9 @@ export class MiniAppAgentGateway {
           const onAbortPerm = () => {
             if (entry.settled) return;
             entry.settled = true;
-            this.pendingPermissions.delete(permKey);
+            if (this.pendingPermissions.get(permKey) === entry) {
+              this.pendingPermissions.delete(permKey);
+            }
             entry.resolve({ decision: 'deny', autoDenied: true });
           };
           controller.signal.addEventListener('abort', onAbortPerm, { once: true });
@@ -1695,7 +1744,6 @@ export class MiniAppAgentGateway {
         });
       };
 
-      const executor = this.callbacks.getLiveExecutor?.() ?? this.offlineExecutor;
       let output: MiniAppAgentExecutorTurnOutput;
       try {
         output = await executor.executeTurn({
@@ -1735,11 +1783,14 @@ export class MiniAppAgentGateway {
           { retryable: false },
         );
       } finally {
-        // Release any lingering permission entries belonging to this run.
+        // Release any lingering permission entries belonging to this run (identity-checked).
         for (const entry of runPermissions) {
           if (!entry.settled) {
             entry.settled = true;
-            this.pendingPermissions.delete(`${entry.appId}:${entry.requestId}`);
+            const permKey = `${entry.appId}:${entry.requestId}`;
+            if (this.pendingPermissions.get(permKey) === entry) {
+              this.pendingPermissions.delete(permKey);
+            }
             entry.resolve({ decision: 'deny', autoDenied: true });
           }
         }
@@ -1814,6 +1865,8 @@ export class MiniAppAgentGateway {
 
   /**
    * Cancels one active/queued run by `requestId`, or all active/queued runs for an app/generation.
+   * Page-scoped `cancelAll: true` cancels ONLY `source === 'page'` runs so Node-side `context.agent`
+   * background runs survive page reloads/closes.
    * Unknown or already-finished `requestId` values are silently ignored per spec.
    */
   cancel(input: MiniAppAgentCancelCallInput): void {
@@ -1821,7 +1874,7 @@ export class MiniAppAgentGateway {
     if (!appId) return;
 
     if (input.cancelAll) {
-      this.cancelAppRuns(appId, input.generation);
+      this.cancelAppRuns(appId, input.generation, input.caller);
       return;
     }
 
@@ -1829,6 +1882,7 @@ export class MiniAppAgentGateway {
       const key = `${appId}:${input.requestId.trim()}`;
       const handle = this.activeExternalRequests.get(key);
       if (!handle) return;
+      if (input.caller && handle.source !== input.caller) return;
       if (handle.state === 'queued' && handle.cancelFromQueue) {
         handle.cancelFromQueue();
       } else {
@@ -1838,13 +1892,21 @@ export class MiniAppAgentGateway {
   }
 
   /**
-   * Immediately cancels all in-flight and queued runs for a MiniApp (optionally filtered to a generation).
-   * Called on process restart/rotation, MiniApp stop, or page close/reload.
+   * Cancels all in-flight and queued runs (both page and node) on process stop/restart/rotation.
    */
-  cancelAppRuns(appId: string, generation?: string): void {
+  cancelProcessRuns(appId: string, generation?: string): void {
+    this.cancelAppRuns(appId, generation, undefined);
+  }
+
+  /**
+   * Immediately cancels in-flight and queued runs for a MiniApp, optionally scoped by
+   * `generation` and/or `source` (`'page'` vs `'node'`).
+   */
+  cancelAppRuns(appId: string, generation?: string, source?: 'node' | 'page'): void {
     const trimmed = appId.trim();
     for (const handle of [...this.activeRuns.values()]) {
       if (handle.appId !== trimmed) continue;
+      if (source !== undefined && handle.source !== source) continue;
       if (generation !== undefined && handle.generation !== undefined && handle.generation !== generation) {
         continue;
       }
@@ -1856,17 +1918,17 @@ export class MiniAppAgentGateway {
     }
     for (const [key, entry] of [...this.pendingPermissions.entries()]) {
       if (entry.appId !== trimmed) continue;
+      if (source !== undefined && entry.source !== source) continue;
       if (entry.settled) continue;
       const run = this.activeRuns.get(entry.runId);
-      if (
-        generation !== undefined &&
-        run?.generation !== undefined &&
-        run.generation !== generation
-      ) {
+      const entryGen = run?.generation ?? entry.generation;
+      if (generation !== undefined && entryGen !== undefined && entryGen !== generation) {
         continue;
       }
       entry.settled = true;
-      this.pendingPermissions.delete(key);
+      if (this.pendingPermissions.get(key) === entry) {
+        this.pendingPermissions.delete(key);
+      }
       entry.resolve({ decision: 'deny', autoDenied: true });
     }
   }
@@ -1992,7 +2054,7 @@ export class MiniAppAgentGateway {
           ...(input?.agent !== undefined ? { agent: input.agent } : {}),
         }),
       onProcessClosed: ({ pluginId, processGeneration }) => {
-        this.cancelAppRuns(pluginId, processGeneration);
+        this.cancelProcessRuns(pluginId, processGeneration);
       },
     };
   }

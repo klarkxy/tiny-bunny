@@ -626,6 +626,7 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
     defaultWorkspaceDir: options.defaultWorkspaceDir,
     maxRetainedEvents: options.maxRetainedEvents,
     runtimeReplyBridge: options.runtimeReplyBridge,
+    allowOfflineMiniAppAgentExecutor: options.allowOfflineMiniAppAgentExecutor,
   });
   await engine.init();
 

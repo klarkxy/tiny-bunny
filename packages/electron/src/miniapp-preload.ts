@@ -55,6 +55,13 @@ interface MiniAppIpcResult<T> {
   readonly ok: boolean
   readonly value?: T
   readonly errorCode?: MiniAppBridgeErrorCode
+  readonly retryable?: boolean
+  readonly reason?: 'session_busy' | 'queue_full'
+}
+
+interface MiniAppBridgeErrorMeta {
+  readonly retryable?: boolean
+  readonly reason?: 'session_busy' | 'queue_full'
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -63,8 +70,31 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null
 }
 
-function makeBridgeError(code: MiniAppBridgeErrorCode): Error {
-  return new Error(code)
+function makeBridgeError(code: MiniAppBridgeErrorCode, meta?: MiniAppBridgeErrorMeta): Error {
+  const err = new Error(code) as Error & {
+    retryable?: boolean
+    reason?: 'session_busy' | 'queue_full'
+  }
+  if (code === 'result_unknown') {
+    err.retryable = false
+  } else if (typeof meta?.retryable === 'boolean') {
+    err.retryable = meta.retryable
+  }
+  if (meta?.reason === 'session_busy' || meta?.reason === 'queue_full') {
+    err.reason = meta.reason
+  }
+  return err
+}
+
+function generatePageInstanceId(): string {
+  try {
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+      return globalThis.crypto.randomUUID().replace(/-/gu, '').slice(0, 12)
+    }
+  } catch {
+    // Fall back to timestamp + random suffix below.
+  }
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
 }
 
 function normalizeErrorCode(raw: unknown, fallback: MiniAppBridgeErrorCode): MiniAppBridgeErrorCode {
@@ -186,7 +216,10 @@ function installMiniAppClientBridge(): void {
     if (response && response.ok) {
       return response.value as T
     }
-    throw makeBridgeError(normalizeErrorCode(response?.errorCode, fallbackCode))
+    throw makeBridgeError(normalizeErrorCode(response?.errorCode, fallbackCode), {
+      retryable: response?.retryable,
+      reason: response?.reason,
+    })
   }
 
   // ---- window.mcode.miniapp.message ----
@@ -357,6 +390,7 @@ function installMiniAppClientBridge(): void {
   })
 
   // ---- window.mcode.miniapp.agent (M4 full page Agent Gateway + 3.1.4 session.read) ----
+  const pageInstanceId = generatePageInstanceId()
   const activeAgentStreams = new Map<string, (event: MiniAppAgentRunEvent) => void>()
   const activeAgentRequestIds = new Set<string>()
   let nextAgentStreamSeq = 1
@@ -442,10 +476,10 @@ function installMiniAppClientBridge(): void {
       }
       requestId = args.requestId
     } else {
-      requestId = `pg-${windowId}-${nextAgentStreamSeq}`
+      requestId = `pg-${pageInstanceId}-${nextAgentStreamSeq}`
     }
 
-    const streamId = `as-${nextAgentStreamSeq++}`
+    const streamId = `as-${pageInstanceId}-${nextAgentStreamSeq++}`
     activeAgentRequestIds.add(requestId)
     if (typeof onEvent === 'function') {
       activeAgentStreams.set(streamId, onEvent as (event: MiniAppAgentRunEvent) => void)

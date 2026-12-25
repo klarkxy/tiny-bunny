@@ -715,6 +715,7 @@ async function verifyM4U4NodeAgentIpc(dataDir: string): Promise<M4VerifyCheckRes
 
   const gateway = new MiniAppAgentGateway({
     dataDir: u4Dir,
+    allowOfflineTestExecutor: true,
     callbacks: {
       getManifestMeta: (appId) => manifestMap.get(appId),
       getModels: () => ({
@@ -1256,6 +1257,7 @@ async function verifyM4PageGatewayAndSessionRead(
     dataDir: coreDir,
     runtimeMode: 'live',
     defaultWorkspaceDir: workspaceDir,
+    allowOfflineMiniAppAgentExecutor: true,
   });
 
   const authHeaders = (extra: Record<string, string> = {}) => ({
@@ -1453,6 +1455,181 @@ async function verifyM4PageGatewayAndSessionRead(
     );
     assert.equal(cancelledResult?.result.status, 'aborted');
 
+    // Page SSE permission.requested -> POST /agent/reply (allowOnce 204 + allowAlways 400 invalid_request)
+    let pagePermReplyStatus = 0;
+    let pageAllowAlwaysStatus = 0;
+    const permSse = await readAgentSseFrames({
+      port: server.port,
+      path: '/v1/miniapps/cq-viewer/agent/run',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        sessionId: cqHiddenSession,
+        text: '[M4_TEST:PERMISSION] page-reply-check',
+        hasEventListener: true,
+        inChat: true,
+      }),
+      onFrame: (frame) => {
+        if (frame.type === 'event' && frame.event.type === 'permission.requested') {
+          const reqId = frame.event.requestId;
+          const sessId = frame.event.sessionId;
+          void rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/miniapps/cq-viewer/agent/reply',
+            headers: authHeaders(),
+            body: JSON.stringify({ sessionId: sessId, requestId: reqId, decision: 'allowAlways' }),
+          })
+            .then((badRes) => {
+              pageAllowAlwaysStatus = badRes.status;
+              return rawHttpRequest({
+                port: server.port,
+                method: 'POST',
+                path: '/v1/miniapps/cq-viewer/agent/reply',
+                headers: authHeaders(),
+                body: JSON.stringify({ sessionId: sessId, requestId: reqId, decision: 'allowOnce' }),
+              });
+            })
+            .then((okRes) => {
+              pagePermReplyStatus = okRes.status;
+            });
+        }
+      },
+    });
+    assert.equal(permSse.status, 200);
+    const permResultFrame = permSse.frames.find(
+      (f): f is { type: 'result'; result: MiniAppAgentRunResult } => f.type === 'result',
+    );
+    assert.equal(pageAllowAlwaysStatus, 400, 'Page reply allowAlways must be rejected with 400');
+    assert.equal(pagePermReplyStatus, 204, 'Page reply allowOnce must succeed with 204');
+    assert.equal(permResultFrame?.result.status, 'finished');
+    assert.ok(permResultFrame?.result.text?.includes('permission=allowOnce'));
+
+    // Opened session without onEvent MUST auto-deny cleanly (no deadlock while side-panel consumer is absent)
+    const openedNoListenerRes = await rawHttpRequest({
+      port: server.port,
+      method: 'POST',
+      path: '/v1/miniapps/cq-viewer/agent/run',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        sessionId: cqHiddenSession,
+        text: '[M4_TEST:PERMISSION] open-no-listener',
+        hasEventListener: false,
+        inChat: true,
+      }),
+    });
+    assert.equal(openedNoListenerRes.status, 200);
+    const openedNoListenerBody = openedNoListenerRes.json<MiniAppAgentRunResult>();
+    assert.equal(openedNoListenerBody.status, 'finished');
+    assert.ok(openedNoListenerBody.text?.includes('auto-denied'));
+
+    // Page SSE question.requested -> POST /agent/answer via SSE
+    const qSse = await readAgentSseFrames({
+      port: server.port,
+      path: '/v1/miniapps/cq-viewer/agent/run',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        sessionId: cqHiddenSession,
+        text: '[M4_TEST:QUESTION] page-answer-check',
+        hasEventListener: true,
+        inChat: true,
+      }),
+    });
+    assert.equal(qSse.status, 200);
+    const qResultFrame = qSse.frames.find(
+      (f): f is { type: 'result'; result: MiniAppAgentRunResult } => f.type === 'result',
+    );
+    const pageQuestionId = qResultFrame?.result.pendingQuestion?.requestId;
+    assert.ok(pageQuestionId, 'Page SSE run must return pendingQuestion.requestId');
+
+    const ansSse = await readAgentSseFrames({
+      port: server.port,
+      path: '/v1/miniapps/cq-viewer/agent/answer',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        sessionId: cqHiddenSession,
+        questionId: pageQuestionId,
+        answers: [{ stepId: 'step-1', selectedOptionIds: ['detailed'], selectedOther: false }],
+        hasEventListener: true,
+        inChat: true,
+      }),
+    });
+    assert.equal(ansSse.status, 200);
+    const ansResultFrame = ansSse.frames.find(
+      (f): f is { type: 'result'; result: MiniAppAgentRunResult } => f.type === 'result',
+    );
+    assert.equal(ansResultFrame?.result.status, 'finished');
+    assert.ok(ansResultFrame?.result.text?.includes('detailed'));
+
+    // Page cancelAll MUST NOT cancel a concurrent Node-originated run on the same MiniApp
+    const nodeRunPromise = server.engine.miniAppAgentGateway.run({
+      appId: 'cq-viewer',
+      caller: 'node',
+      text: '[M4_TEST:DELAY:250] node-survives-page-cancel',
+    });
+    const pageRunPromise = readAgentSseFrames({
+      port: server.port,
+      path: '/v1/miniapps/cq-viewer/agent/run',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        text: '[M4_TEST:DELAY:3000] page-gets-cancelled',
+        requestId: 'page-cancel-all-target',
+        hasEventListener: true,
+        inChat: true,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    const cancelAllRes = await rawHttpRequest({
+      port: server.port,
+      method: 'POST',
+      path: '/v1/miniapps/cq-viewer/agent/cancel',
+      headers: authHeaders(),
+      body: JSON.stringify({ cancelAll: true }),
+    });
+    assert.equal(cancelAllRes.status, 204);
+    const [nodeRunResult, pageRunResult] = await Promise.all([nodeRunPromise, pageRunPromise]);
+    assert.equal(
+      nodeRunResult.status,
+      'finished',
+      'Page cancelAll must NEVER cancel a Node-originated background run',
+    );
+    const pageCancelledResult = pageRunResult.frames.find(
+      (f): f is { type: 'result'; result: MiniAppAgentRunResult } => f.type === 'result',
+    );
+    assert.equal(pageCancelledResult?.result.status, 'aborted');
+
+    // Production default boundary: gateway without allowOfflineTestExecutor & without live executor rejects AGENT_UNAVAILABLE
+    const strictProdGateway = new MiniAppAgentGateway({
+      dataDir: path.join(coreDir, 'strict-prod-gateway'),
+      callbacks: {
+        getManifestMeta: () => ({ agentAccess: ['session.run'] }),
+        getModels: () => models,
+        getAgents: () => agents.agents,
+      },
+    });
+    try {
+      let prodErrCode = '';
+      let prodErrRetryable: boolean | undefined;
+      try {
+        await strictProdGateway.run({
+          appId: 'cq-viewer',
+          caller: 'page',
+          text: '[M4_TEST:PERMISSION] must-not-use-offline-executor',
+          inChat: true,
+        });
+      } catch (err) {
+        prodErrCode =
+          err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+        prodErrRetryable =
+          err && typeof err === 'object' && 'retryable' in err
+            ? Boolean((err as { retryable?: unknown }).retryable)
+            : undefined;
+      }
+      assert.equal(prodErrCode, 'AGENT_UNAVAILABLE');
+      assert.equal(prodErrRetryable, true);
+    } finally {
+      strictProdGateway.close();
+    }
+
     // 3. 3.1.4 session.read on cq-viewer vs rejection on momo-collab
     const curSessionRes = await rawHttpRequest({
       port: server.port,
@@ -1572,6 +1749,9 @@ async function verifyM4PageGatewayAndSessionRead(
         visibleSessionsCount: sessionsList.sessions.length,
         hiddenSessionExcludedFromUserList: true,
         sseEventTypes: sseEvents,
+        pageReplyAndAnswerVerified: true,
+        pageCancelAllIsolatedFromNodeRuns: true,
+        strictProductionUnavailableBoundaryVerified: true,
         cumulativeDraftBoundaryEnforced: true,
       },
     };
@@ -1634,6 +1814,7 @@ async function verifyM4Matrix21OfficialSamples(
 
   const matrixGateway = new MiniAppAgentGateway({
     dataDir: matrixDataDir,
+    allowOfflineTestExecutor: true,
     callbacks: {
       getManifestMeta: (appId) => manifestMetaByPlugin.get(appId),
       getModels: () => ({
