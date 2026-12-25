@@ -33,6 +33,10 @@
       "types": "./src/server/index.ts",
       "default": "./src/server/index.ts"
     },
+    "./miniapp": {
+      "types": "./src/miniapp/index.ts",
+      "default": "./src/miniapp/index.ts"
+    },
     "./m2-verify": {
       "types": "./src/m2-verify.ts",
       "default": "./src/m2-verify.ts"
@@ -40,6 +44,10 @@
     "./m2-bench": {
       "types": "./src/m2-bench.ts",
       "default": "./src/m2-bench.ts"
+    },
+    "./m3-verify": {
+      "types": "./src/m3-verify.ts",
+      "default": "./src/m3-verify.ts"
     }
   },
   "scripts": {

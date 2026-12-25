@@ -42,7 +42,8 @@ const workspaceSourcePlugin = {
 
 const mainEntry = path.join(root, "packages/electron/src/main.ts");
 const preloadEntry = path.join(root, "packages/electron/src/preload.ts");
-for (const entry of [mainEntry, preloadEntry]) {
+const miniAppPreloadEntry = path.join(root, "packages/electron/src/miniapp-preload.ts");
+for (const entry of [mainEntry, preloadEntry, miniAppPreloadEntry]) {
   if (!existsSync(entry)) {
     throw new Error(`Missing Electron build entry: ${path.relative(root, entry)}`);
   }
@@ -79,6 +80,19 @@ await Promise.all([
     plugins: [workspaceSourcePlugin],
     logLevel: "info",
   }),
+  build({
+    absWorkingDir: root,
+    entryPoints: [miniAppPreloadEntry],
+    outfile: path.join(outdir, "miniapp-preload.cjs"),
+    external: ["electron"],
+    bundle: true,
+    format: "cjs",
+    platform: "node",
+    target: "node24",
+    sourcemap: true,
+    plugins: [workspaceSourcePlugin],
+    logLevel: "info",
+  }),
 ]);
 
 writeFileSync(
@@ -96,5 +110,5 @@ writeFileSync(
 );
 
 console.log(
-  `Built Tiny Bunny Electron ${version} (main.js + preload.cjs) -> ${path.relative(root, outdir)}`,
+  `Built Tiny Bunny Electron ${version} (main.js + preload.cjs + miniapp-preload.cjs) -> ${path.relative(root, outdir)}`,
 );

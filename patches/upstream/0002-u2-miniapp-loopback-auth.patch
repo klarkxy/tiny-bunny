@@ -1,0 +1,901 @@
+diff --git a/packages/local-runtime-v2/src/index.ts b/packages/local-runtime-v2/src/index.ts
+index ba406e7..7c40fcf 100644
+--- a/packages/local-runtime-v2/src/index.ts
++++ b/packages/local-runtime-v2/src/index.ts
+@@ -9,3 +9,15 @@ export {
+   resetDefaultLocalRuntimeConfig,
+   resolveLocalRuntimeMode,
+ } from '@mavis/local-runtime';
++
++export {
++  MINIAPP_GUARD_HEALTH_PATH,
++  MINIAPP_LOOPBACK_AUTH_HEADER,
++  createMiniAppLoopbackAuthStore,
++  defaultMiniAppLoopbackAuthStore,
++  getActiveMiniAppLoopbackCredential,
++  getMiniAppLoopbackCredential,
++  type MiniAppLoopbackAuthStore,
++  type MiniAppLoopbackCredential,
++} from './service/miniapp/loopback-auth.js';
++export { createMiniAppNodeRuntimeAdapter } from './service/miniapp/process/node-runtime/node-runtime.js';
+diff --git a/packages/local-runtime-v2/src/service/miniapp/contracts.ts b/packages/local-runtime-v2/src/service/miniapp/contracts.ts
+index 59d4463..cb55f20 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/contracts.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/contracts.ts
+@@ -220,6 +220,11 @@ export interface MiniAppSupervisor extends MiniAppPublicationCoordinator {
+   ready(): Promise<void>;
+   /** Synchronous, side-effect-free fence for an operation on a managed runtime endpoint. */
+   assertCurrentRun(input: { readonly pluginId: string; readonly runId: string }): undefined;
++  /** Host-internal lookup for per-generation loopback credentials; never expose to renderers. */
++  getLoopbackCredential?(input: {
++    readonly pluginId: string;
++    readonly processGeneration?: string;
++  }): import('./loopback-auth.js').MiniAppLoopbackCredential | undefined;
+   acquire(input: {
+     readonly pluginId: string;
+     readonly expectedMiniAppGeneration?: string;
+@@ -241,4 +246,5 @@ export interface MiniAppSupervisorOptions {
+   readonly logCapacity?: number;
+   readonly idleTimeoutMs?: number;
+   readonly scheduleIdle?: (delayMs: number, callback: () => void) => { cancel(): void };
++  readonly loopbackAuthStore?: import('./loopback-auth.js').MiniAppLoopbackAuthStore;
+ }
+diff --git a/packages/local-runtime-v2/src/service/miniapp/index.ts b/packages/local-runtime-v2/src/service/miniapp/index.ts
+index 1d10abf..bfe0fea 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/index.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/index.ts
+@@ -13,3 +13,17 @@ export {
+   type RuntimeMiniAppServiceOptions,
+   type RuntimeMiniAppServices,
+ } from './composition.js';
++export {
++  MINIAPP_GUARD_HEALTH_PATH,
++  MINIAPP_LOOPBACK_AUTH_HEADER,
++  createMiniAppLoopbackAuthStore,
++  defaultMiniAppLoopbackAuthStore,
++  getActiveMiniAppLoopbackCredential,
++  getMiniAppLoopbackCredential,
++  isValidLoopbackHostHeader,
++  stripRequestHeaderInPlace,
++  verifyLoopbackAuthToken,
++  type MiniAppLoopbackAuthStore,
++  type MiniAppLoopbackCredential,
++} from './loopback-auth.js';
++export { createMiniAppNodeRuntimeAdapter } from './process/node-runtime/node-runtime.js';
+diff --git a/packages/local-runtime-v2/src/service/miniapp/loopback-auth.ts b/packages/local-runtime-v2/src/service/miniapp/loopback-auth.ts
+new file mode 100644
+index 0000000..bd7c9c8
+--- /dev/null
++++ b/packages/local-runtime-v2/src/service/miniapp/loopback-auth.ts
+@@ -0,0 +1,170 @@
++import { timingSafeEqual } from 'node:crypto';
++import type { IncomingMessage } from 'node:http';
++
++export const MINIAPP_LOOPBACK_AUTH_HEADER = 'x-mavis-miniapp-auth';
++export const MINIAPP_GUARD_HEALTH_PATH = '/__mavis/guard-ready';
++
++export interface MiniAppLoopbackCredential {
++  readonly pluginId: string;
++  readonly processGeneration: string;
++  readonly origin: string;
++  readonly port: number;
++  readonly headerName: string;
++  readonly token: string;
++}
++
++export interface MiniAppLoopbackAuthStore {
++  register(credential: MiniAppLoopbackCredential): void;
++  get(pluginId: string, processGeneration: string): MiniAppLoopbackCredential | undefined;
++  getLatestForPlugin(pluginId: string): MiniAppLoopbackCredential | undefined;
++  revoke(pluginId: string, processGeneration: string): void;
++  revokePlugin(pluginId: string): void;
++  clear(): void;
++}
++
++function credentialKey(pluginId: string, processGeneration: string): string {
++  return `${pluginId}\0${processGeneration}`;
++}
++
++export function createMiniAppLoopbackAuthStore(): MiniAppLoopbackAuthStore {
++  const byGeneration = new Map<string, MiniAppLoopbackCredential>();
++  const latestByPlugin = new Map<string, string>();
++
++  return {
++    register(credential) {
++      const frozen = Object.freeze({ ...credential });
++      const key = credentialKey(frozen.pluginId, frozen.processGeneration);
++      byGeneration.set(key, frozen);
++      latestByPlugin.set(frozen.pluginId, frozen.processGeneration);
++    },
++    get(pluginId, processGeneration) {
++      return byGeneration.get(credentialKey(pluginId, processGeneration));
++    },
++    getLatestForPlugin(pluginId) {
++      const latestGen = latestByPlugin.get(pluginId);
++      if (!latestGen) return undefined;
++      return byGeneration.get(credentialKey(pluginId, latestGen));
++    },
++    revoke(pluginId, processGeneration) {
++      const key = credentialKey(pluginId, processGeneration);
++      byGeneration.delete(key);
++      if (latestByPlugin.get(pluginId) === processGeneration) {
++        latestByPlugin.delete(pluginId);
++        // Fall back to any remaining live generation for this plugin (if any during cutover).
++        for (const candidate of byGeneration.values()) {
++          if (candidate.pluginId === pluginId) {
++            latestByPlugin.set(pluginId, candidate.processGeneration);
++            break;
++          }
++        }
++      }
++    },
++    revokePlugin(pluginId) {
++      latestByPlugin.delete(pluginId);
++      for (const [key, candidate] of byGeneration.entries()) {
++        if (candidate.pluginId === pluginId) {
++          byGeneration.delete(key);
++        }
++      }
++    },
++    clear() {
++      byGeneration.clear();
++      latestByPlugin.clear();
++    },
++  };
++}
++
++export const defaultMiniAppLoopbackAuthStore: MiniAppLoopbackAuthStore =
++  createMiniAppLoopbackAuthStore();
++
++export function getMiniAppLoopbackCredential(
++  pluginId: string,
++  processGeneration: string,
++): MiniAppLoopbackCredential | undefined {
++  return defaultMiniAppLoopbackAuthStore.get(pluginId, processGeneration);
++}
++
++export function getActiveMiniAppLoopbackCredential(
++  pluginId: string,
++): MiniAppLoopbackCredential | undefined {
++  return defaultMiniAppLoopbackAuthStore.getLatestForPlugin(pluginId);
++}
++
++/**
++ * Enforces strict loopback Host allowlist (`127.0.0.1` or `localhost`, optional matching port).
++ * Rejects DNS rebinding, arbitrary domains, malformed ports, or multi-valued Host headers.
++ */
++export function isValidLoopbackHostHeader(
++  hostHeader: string | string[] | undefined,
++  expectedPort?: number,
++): boolean {
++  if (typeof hostHeader !== 'string') return false;
++  const trimmed = hostHeader.trim();
++  if (!trimmed) return false;
++  const match = /^(127\.0\.0\.1|localhost)(?::(\d{1,5}))?$/iu.exec(trimmed);
++  if (!match) return false;
++  const portRaw = match[2];
++  if (portRaw !== undefined) {
++    const parsedPort = Number(portRaw);
++    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) return false;
++    if (expectedPort !== undefined && parsedPort !== expectedPort) return false;
++  }
++  return true;
++}
++
++/** Constant-time verification of a single-valued loopback credential header. */
++export function verifyLoopbackAuthToken(
++  headerValue: string | string[] | undefined,
++  expectedToken: string,
++): boolean {
++  if (typeof headerValue !== 'string' || !expectedToken) return false;
++  const provided = headerValue.trim();
++  if (!provided) return false;
++  const providedBuf = Buffer.from(provided, 'utf8');
++  const expectedBuf = Buffer.from(expectedToken, 'utf8');
++  if (providedBuf.length !== expectedBuf.length) return false;
++  return timingSafeEqual(providedBuf, expectedBuf);
++}
++
++/**
++ * Removes the loopback credential header from every header view on `IncomingMessage`
++ * (`headers`, `headersDistinct`, `rawHeaders`) before plugin business callbacks execute.
++ *
++ * IMPORTANT (Node 24+): `req.headers` and `req.headersDistinct` are lazy getters populated
++ * from `req.rawHeaders` using the parser's original `kHeadersCount`. Always materialize and
++ * delete from `headers` and `headersDistinct` FIRST, then splice `rawHeaders` last so lazy
++ * hydration never reads past a shortened `rawHeaders` array.
++ */
++export function stripRequestHeaderInPlace(req: IncomingMessage, headerName: string): void {
++  const targetLower = headerName.toLowerCase();
++  const headers = req.headers;
++  if (headers) {
++    for (const key of Object.keys(headers)) {
++      if (key.toLowerCase() === targetLower) {
++        delete headers[key];
++      }
++    }
++  }
++  const distinct = (req as IncomingMessage & { headersDistinct?: Record<string, string[]> })
++    .headersDistinct;
++  if (distinct && typeof distinct === 'object') {
++    for (const key of Object.keys(distinct)) {
++      if (key.toLowerCase() === targetLower) {
++        delete distinct[key];
++      }
++    }
++  }
++  if (Array.isArray(req.rawHeaders) && req.rawHeaders.length > 0) {
++    const filtered: string[] = [];
++    for (let i = 0; i < req.rawHeaders.length; i += 2) {
++      const name = req.rawHeaders[i];
++      const value = req.rawHeaders[i + 1];
++      if (typeof name === 'string' && name.toLowerCase() === targetLower) {
++        continue;
++      }
++      if (name !== undefined) filtered.push(name);
++      if (value !== undefined) filtered.push(value);
++    }
++    req.rawHeaders.splice(0, req.rawHeaders.length, ...filtered);
++  }
++}
+diff --git a/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts b/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts
+index 7582b71..4fc14c9 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts
+@@ -1,9 +1,17 @@
+ import { realpath } from 'node:fs/promises';
++import http, { type IncomingMessage, type ServerResponse } from 'node:http';
++import type { Duplex } from 'node:stream';
+ import path from 'node:path';
+ import { fileURLToPath, pathToFileURL } from 'node:url';
+ 
+ import type { MiniAppHostConnectorPolicy } from '../../contracts.js';
+ import { boundMiniAppRuntimeErrorText } from '../../errors.js';
++import {
++  isValidLoopbackHostHeader,
++  MINIAPP_GUARD_HEALTH_PATH,
++  stripRequestHeaderInPlace,
++  verifyLoopbackAuthToken,
++} from '../../loopback-auth.js';
+ import {
+   createMiniAppHostConnectorRuntimeClient,
+   type HostConnectorClient,
+@@ -43,6 +51,7 @@ export interface MiniAppRunnerInitMessage {
+   readonly dataDir: string;
+   readonly listen: { readonly host: '127.0.0.1'; readonly port: number };
+   readonly readiness: { readonly startupToken: string; readonly nodeDigest: string };
++  readonly loopbackAuth: { readonly headerName: string; readonly token: string };
+   readonly hostConnectorPolicy: MiniAppHostConnectorPolicy;
+ }
+ 
+@@ -99,6 +108,189 @@ type StartResult = void | {
+   readonly [key: string]: unknown;
+ };
+ 
++interface ActiveLoopbackGuardState {
++  readonly pluginId: string;
++  readonly processGeneration: string;
++  readonly port: number;
++  readonly headerLower: string;
++  readonly token: string;
++  revoked: boolean;
++}
++
++const GUARDED_HTTP_EVENTS = new Set<string | symbol>([
++  'request',
++  'upgrade',
++  'checkContinue',
++  'checkExpectation',
++]);
++
++let originalHttpServerEmit: typeof http.Server.prototype.emit | undefined;
++let activeLoopbackGuard: ActiveLoopbackGuardState | undefined;
++
++function parseRequestPathname(rawUrl: string | undefined): string | undefined {
++  try {
++    return new URL(rawUrl ?? '/', 'http://127.0.0.1').pathname;
++  } catch {
++    return undefined;
++  }
++}
++
++function sendHttpRejection(res: ServerResponse, statusCode: number, body: string): void {
++  if (res.writableEnded || res.destroyed) return;
++  res.writeHead(statusCode, {
++    'Content-Type': 'text/plain; charset=utf-8',
++    'Cache-Control': 'no-store',
++    'X-Content-Type-Options': 'nosniff',
++    Connection: 'close',
++    'Content-Length': Buffer.byteLength(body, 'utf8'),
++  });
++  res.end(body);
++}
++
++function sendJsonResponse(res: ServerResponse, statusCode: number, payload: unknown): void {
++  if (res.writableEnded || res.destroyed) return;
++  const body = JSON.stringify(payload);
++  res.writeHead(statusCode, {
++    'Content-Type': 'application/json; charset=utf-8',
++    'Cache-Control': 'no-store',
++    'X-Content-Type-Options': 'nosniff',
++    'Content-Length': Buffer.byteLength(body, 'utf8'),
++  });
++  res.end(body);
++}
++
++function rejectUpgradeSocket(socket: Duplex, statusLine: string): void {
++  try {
++    if (!socket.destroyed && socket.writable) {
++      socket.end(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
++    }
++  } catch {
++    // Ignore socket write errors while terminating an unauthorized upgrade.
++  }
++  try {
++    socket.destroy();
++  } catch {
++    // Ignore destroy errors.
++  }
++}
++
++/**
++ * Installs a process-wide `node:http` Server guard BEFORE plugin code is imported.
++ * Protects HTTP `request` (and `checkContinue`/`checkExpectation`) + WebSocket `upgrade`,
++ * enforces strict loopback Host allowlist, verifies the per-generation credential,
++ * strips the credential header prior to business callbacks, and owns `/__mavis/*`.
++ */
++export function installMiniAppLoopbackHttpGuard(input: {
++  readonly pluginId: string;
++  readonly processGeneration: string;
++  readonly port: number;
++  readonly headerName: string;
++  readonly token: string;
++  readonly lockPrototype?: boolean;
++}): { revoke(): void } {
++  const state: ActiveLoopbackGuardState = {
++    pluginId: input.pluginId,
++    processGeneration: input.processGeneration,
++    port: input.port,
++    headerLower: input.headerName.toLowerCase(),
++    token: input.token,
++    revoked: false,
++  };
++  activeLoopbackGuard = state;
++
++  if (!originalHttpServerEmit) {
++    const origEmit = http.Server.prototype.emit;
++    originalHttpServerEmit = origEmit;
++    const guardedEmit = function (
++      this: http.Server,
++      event: string | symbol,
++      ...args: unknown[]
++    ): boolean {
++      const guard = activeLoopbackGuard;
++      if (!guard || !GUARDED_HTTP_EVENTS.has(event)) {
++        return origEmit.apply(this, [event, ...args] as Parameters<typeof origEmit>);
++      }
++
++      if (event === 'upgrade') {
++        const req = args[0] as IncomingMessage | undefined;
++        const socket = args[1] as Duplex | undefined;
++        if (!req || !socket) return true;
++        const localPort = req.socket?.localPort || guard.port;
++        if (!isValidLoopbackHostHeader(req.headers.host, localPort)) {
++          rejectUpgradeSocket(socket, '403 Forbidden');
++          return true;
++        }
++        if (guard.revoked || !verifyLoopbackAuthToken(req.headers[guard.headerLower], guard.token)) {
++          rejectUpgradeSocket(socket, '401 Unauthorized');
++          return true;
++        }
++        stripRequestHeaderInPlace(req, guard.headerLower);
++        const pathname = parseRequestPathname(req.url);
++        if (!pathname) {
++          rejectUpgradeSocket(socket, '400 Bad Request');
++          return true;
++        }
++        if (pathname === '/__mavis' || pathname.startsWith('/__mavis/')) {
++          rejectUpgradeSocket(socket, '404 Not Found');
++          return true;
++        }
++        return origEmit.apply(this, [event, ...args] as Parameters<typeof origEmit>);
++      }
++
++      const req = args[0] as IncomingMessage | undefined;
++      const res = args[1] as ServerResponse | undefined;
++      if (!req || !res) return true;
++      const localPort = req.socket?.localPort || guard.port;
++      if (!isValidLoopbackHostHeader(req.headers.host, localPort)) {
++        sendHttpRejection(res, 403, 'Forbidden: invalid loopback Host header');
++        return true;
++      }
++      if (guard.revoked || !verifyLoopbackAuthToken(req.headers[guard.headerLower], guard.token)) {
++        sendHttpRejection(res, 401, 'Unauthorized');
++        return true;
++      }
++      stripRequestHeaderInPlace(req, guard.headerLower);
++      const pathname = parseRequestPathname(req.url);
++      if (!pathname) {
++        sendHttpRejection(res, 400, 'Bad Request');
++        return true;
++      }
++      if (pathname === MINIAPP_GUARD_HEALTH_PATH) {
++        sendJsonResponse(res, 200, {
++          ok: true,
++          guarded: true,
++          pluginId: guard.pluginId,
++          processGeneration: guard.processGeneration,
++        });
++        return true;
++      }
++      if (pathname === '/__mavis' || pathname.startsWith('/__mavis/')) {
++        sendJsonResponse(res, 404, {
++          error: { code: 'NOT_FOUND', message: 'Reserved host route' },
++        });
++        return true;
++      }
++      return origEmit.apply(this, [event, ...args] as Parameters<typeof origEmit>);
++    };
++
++    Object.defineProperty(http.Server.prototype, 'emit', {
++      value: guardedEmit,
++      writable: input.lockPrototype === true ? false : true,
++      configurable: input.lockPrototype === true ? false : true,
++      enumerable: false,
++    });
++  }
++
++  return {
++    revoke() {
++      state.revoked = true;
++      if (activeLoopbackGuard === state) {
++        activeLoopbackGuard = { ...state, revoked: true };
++      }
++    },
++  };
++}
++
+ /** Loads the package entry and gives it only the frozen, Host-owned runtime context. */
+ export async function startMiniAppModule(
+   init: MiniAppRunnerInitMessage,
+@@ -106,6 +298,7 @@ export async function startMiniAppModule(
+     readonly emit?: (message: MiniAppRunnerChildMessage) => void;
+     readonly resolveRealPath?: (target: string) => Promise<string>;
+     readonly loadModule?: (url: string) => Promise<unknown>;
++    readonly lockHttpGuardPrototype?: boolean;
+     readonly createHostConnector?: (input: {
+       readonly pluginId: string;
+       readonly processGeneration: string;
+@@ -115,8 +308,23 @@ export async function startMiniAppModule(
+ ): Promise<RunningMiniAppModule> {
+   const resolveRealPath = options.resolveRealPath ?? realpath;
+   const packageRoot = await resolveRealPath(init.packageRoot);
+-  const start = await loadStartFunction(init, packageRoot, resolveRealPath, options.loadModule);
+-  assertConnectorAvailable(init, options.createHostConnector);
++  // Install process-wide node:http guard BEFORE importing any plugin module code.
++  const loopbackGuard = installMiniAppLoopbackHttpGuard({
++    pluginId: init.pluginId,
++    processGeneration: init.processGeneration,
++    port: init.listen.port,
++    headerName: init.loopbackAuth.headerName,
++    token: init.loopbackAuth.token,
++    lockPrototype: options.lockHttpGuardPrototype,
++  });
++  let start: (context: MiniAppStartContext) => StartResult | Promise<StartResult>;
++  try {
++    start = await loadStartFunction(init, packageRoot, resolveRealPath, options.loadModule);
++    assertConnectorAvailable(init, options.createHostConnector);
++  } catch (error) {
++    loopbackGuard.revoke();
++    throw error;
++  }
+   const abortController = new AbortController();
+   const logger = createLogger(options.emit);
+   const hostConnector = options.createHostConnector?.({
+@@ -138,14 +346,22 @@ export async function startMiniAppModule(
+   try {
+     result = await start(context);
+   } catch (error) {
++    loopbackGuard.revoke();
+     abortController.abort();
+     throw error;
+   }
+-  const dispose = readDispose(result, abortController);
++  let dispose: (() => void | Promise<void>) | undefined;
++  try {
++    dispose = readDispose(result, abortController);
++  } catch (error) {
++    loopbackGuard.revoke();
++    throw error;
++  }
+   let stopPromise: Promise<void> | undefined;
+   return {
+     stop() {
+       stopPromise ??= (async () => {
++        loopbackGuard.revoke();
+         abortController.abort();
+         await dispose?.();
+       })();
+@@ -378,6 +594,7 @@ async function startWithStdioConnector(
+   try {
+     const running = await startMiniAppModule(init, {
+       emit,
++      lockHttpGuardPrototype: true,
+       createHostConnector:
+         init.hostConnectorPolicy.kind === 'allowlist'
+           ? () => {
+@@ -416,6 +633,7 @@ export function isMiniAppRunnerInitMessage(value: unknown): value is MiniAppRunn
+     'dataDir',
+     'listen',
+     'readiness',
++    'loopbackAuth',
+     'hostConnectorPolicy',
+   ];
+   if (!hasExactKeys(value, keys)) return false;
+@@ -425,10 +643,22 @@ export function isMiniAppRunnerInitMessage(value: unknown): value is MiniAppRunn
+     hasStringIdentityFields(value) &&
+     isListenAddress(value.listen) &&
+     isReadinessIdentity(value.readiness) &&
++    isLoopbackAuth(value.loopbackAuth) &&
+     isConnectorPolicy(value.hostConnectorPolicy)
+   );
+ }
+ 
++function isLoopbackAuth(value: unknown): boolean {
++  return (
++    isRecord(value) &&
++    hasExactKeys(value, ['headerName', 'token']) &&
++    typeof value.headerName === 'string' &&
++    /^[a-z0-9-]+$/iu.test(value.headerName) &&
++    typeof value.token === 'string' &&
++    value.token.length >= 16
++  );
++}
++
+ function hasStringIdentityFields(value: Record<string, unknown>): boolean {
+   return ['pluginId', 'processGeneration', 'packageRoot', 'nodeEntry', 'dataDir'].every(
+     (field) => typeof value[field] === 'string',
+diff --git a/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/node-runtime.ts b/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/node-runtime.ts
+index 03297dc..e4aed25 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/node-runtime.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/node-runtime.ts
+@@ -1,6 +1,7 @@
+ import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+-import { createHash, randomUUID } from 'node:crypto';
++import { createHash, randomBytes, randomUUID } from 'node:crypto';
+ import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
++import http from 'node:http';
+ import { createConnection } from 'node:net';
+ import os from 'node:os';
+ import path from 'node:path';
+@@ -16,6 +17,12 @@ import type {
+ } from '../../contracts.js';
+ import { selectFailureAfterCleanup } from '../../supervisor/cleanup-settlement.js';
+ import { MiniAppCleanupUnprovenError, markMiniAppRootTerminationProven } from '../../errors.js';
++import {
++  defaultMiniAppLoopbackAuthStore,
++  MINIAPP_GUARD_HEALTH_PATH,
++  MINIAPP_LOOPBACK_AUTH_HEADER,
++  type MiniAppLoopbackAuthStore,
++} from '../../loopback-auth.js';
+ import { sanitizeMiniAppRuntimeLogEvent } from '../../runtime-log.js';
+ import type { MiniAppRunnerInitMessage } from './host-runner.js';
+ import {
+@@ -48,6 +55,17 @@ interface TcpConnectInput {
+   readonly signal: AbortSignal;
+ }
+ 
++interface GuardReadyProbeInput {
++  readonly host: typeof LOOPBACK_HOST;
++  readonly port: number;
++  readonly pluginId: string;
++  readonly processGeneration: string;
++  readonly headerName: string;
++  readonly token: string;
++  readonly timeoutMs: number;
++  readonly signal: AbortSignal;
++}
++
+ interface PathStat {
+   isDirectory(): boolean;
+   isSymbolicLink(): boolean;
+@@ -73,6 +91,9 @@ interface NodeRuntimeOptions {
+   readonly env?: NodeJS.ProcessEnv;
+   readonly spawn?: SpawnLike;
+   readonly connectPort?: (input: TcpConnectInput) => Promise<void>;
++  readonly verifyGuardReady?: (input: GuardReadyProbeInput) => Promise<void>;
++  readonly loopbackAuthStore?: MiniAppLoopbackAuthStore;
++  readonly makeLoopbackAuthToken?: () => string;
+   readonly createTerminator?: (
+     child: ChildProcess,
+     options: DirectNodeRootTerminatorOptions,
+@@ -104,6 +125,9 @@ type ResolvedOptions = Required<
+     | 'env'
+     | 'spawn'
+     | 'connectPort'
++    | 'verifyGuardReady'
++    | 'loopbackAuthStore'
++    | 'makeLoopbackAuthToken'
+     | 'createTerminator'
+     | 'createRuntimeDir'
+     | 'lstatPath'
+@@ -242,12 +266,24 @@ async function prepareRuntime(input: {
+         readinessSignal,
+         Math.min(input.options.runnerStartTimeoutMs, remaining(deadline, input.options.nowMs)),
+       );
+-      await waitForTcp({
++      await waitForGuardReady({
+         options: input.options,
+         port,
++        pluginId: input.candidate.pluginId,
++        processGeneration: input.processGeneration,
++        headerName: attempt.init.loopbackAuth.headerName,
++        token: attempt.init.loopbackAuth.token,
+         signal: readinessSignal,
+         deadline,
+       });
++      input.options.loopbackAuthStore.register({
++        pluginId: input.candidate.pluginId,
++        processGeneration: input.processGeneration,
++        origin: `http://${LOOPBACK_HOST}:${port}`,
++        port,
++        headerName: attempt.init.loopbackAuth.headerName,
++        token: attempt.init.loopbackAuth.token,
++      });
+       attempt.startupErrorCapture.complete();
+       return preparedRuntime({
+         ...input,
+@@ -256,6 +292,7 @@ async function prepareRuntime(input: {
+         reservation,
+       });
+     } catch (error) {
++      input.options.loopbackAuthStore.revoke(input.candidate.pluginId, input.processGeneration);
+       const failure = await selectFailureAfterCleanup(error, () =>
+         cleanupFailedPreparation(attempt, reservation, error),
+       );
+@@ -312,6 +349,10 @@ async function spawnAttempt(
+       startupToken: input.options.makeStartupToken(),
+       nodeDigest: input.candidate.nodeDigest,
+     },
++    loopbackAuth: {
++      headerName: MINIAPP_LOOPBACK_AUTH_HEADER,
++      token: input.options.makeLoopbackAuthToken(),
++    },
+     hostConnectorPolicy: input.candidate.hostConnectorPolicy,
+   };
+   const physicalRoot = input.physicalRoots.acquire(input.candidate.pluginId);
+@@ -607,9 +648,13 @@ function waitForStarted(attempt: Attempt, signal: AbortSignal, timeoutMs: number
+   });
+ }
+ 
+-async function waitForTcp(input: {
++async function waitForGuardReady(input: {
+   readonly options: ResolvedOptions;
+   readonly port: number;
++  readonly pluginId: string;
++  readonly processGeneration: string;
++  readonly headerName: string;
++  readonly token: string;
+   readonly signal: AbortSignal;
+   readonly deadline: number;
+ }): Promise<void> {
+@@ -617,9 +662,13 @@ async function waitForTcp(input: {
+   for (;;) {
+     throwIfAborted(input.signal);
+     try {
+-      await input.options.connectPort({
++      await input.options.verifyGuardReady({
+         host: LOOPBACK_HOST,
+         port: input.port,
++        pluginId: input.pluginId,
++        processGeneration: input.processGeneration,
++        headerName: input.headerName,
++        token: input.token,
+         timeoutMs: Math.min(
+           input.options.tcpConnectTimeoutMs,
+           remaining(input.deadline, input.options.nowMs),
+@@ -636,9 +685,11 @@ async function waitForTcp(input: {
+     );
+     await input.options.wait(delay, input.signal);
+     if (input.options.nowMs() >= input.deadline) {
+-      throw new MiniAppNodeRuntimeError('READINESS_TIMEOUT', 'TCP readiness timed out', {
+-        cause: lastError,
+-      });
++      throw new MiniAppNodeRuntimeError(
++        'READINESS_TIMEOUT',
++        'Mini App loopback HTTP guard readiness verification timed out',
++        { cause: lastError },
++      );
+     }
+   }
+ }
+@@ -654,7 +705,11 @@ function preparedRuntime(
+   let cleanupPromise: Promise<{ readonly proven: boolean }> | undefined;
+   let removeRuntimeDirPromise: Promise<void> | undefined;
+   let reservationReleased = false;
++  const revokeLoopbackAuth = () => {
++    input.options.loopbackAuthStore.revoke(input.candidate.pluginId, input.processGeneration);
++  };
+   const releaseReservation = () => {
++    revokeLoopbackAuth();
+     if (reservationReleased) return;
+     input.reservation?.release();
+     reservationReleased = true;
+@@ -701,6 +756,7 @@ function preparedRuntime(
+     ...(input.attempt.connector ? { hostConnectorSession: input.attempt.connector } : {}),
+     closed: input.attempt.closed,
+     stop() {
++      revokeLoopbackAuth();
+       input.attempt.markShutdown();
+       stopPromise ??= cleanup();
+       return stopPromise;
+@@ -778,6 +834,9 @@ function resolveOptions(options: NodeRuntimeOptions): ResolvedOptions {
+     env: process.env,
+     spawn: nodeSpawn,
+     connectPort: connectMiniAppPort,
++    verifyGuardReady: verifyMiniAppLoopbackGuard,
++    loopbackAuthStore: defaultMiniAppLoopbackAuthStore,
++    makeLoopbackAuthToken: () => randomBytes(32).toString('hex'),
+     createTerminator: createDirectNodeRootTerminator,
+     createRuntimeDir: () => mkdtemp(path.join(os.tmpdir(), 'mavis-miniapp-')),
+     lstatPath: lstat,
+@@ -866,6 +925,116 @@ function runnerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+   return result;
+ }
+ 
++function requestGuardHealth(input: {
++  readonly host: typeof LOOPBACK_HOST;
++  readonly port: number;
++  readonly headers: Record<string, string>;
++  readonly timeoutMs: number;
++  readonly signal: AbortSignal;
++}): Promise<{ readonly statusCode: number; readonly body: string }> {
++  if (input.signal.aborted) return Promise.reject(input.signal.reason);
++  return new Promise((resolve, reject) => {
++    let settled = false;
++    const finish = (error?: unknown, response?: { readonly statusCode: number; readonly body: string }) => {
++      if (settled) return;
++      settled = true;
++      clearTimeout(timer);
++      input.signal.removeEventListener('abort', onAbort);
++      if (error) reject(error);
++      else resolve(response!);
++    };
++    const req = http.request(
++      {
++        hostname: input.host,
++        port: input.port,
++        path: MINIAPP_GUARD_HEALTH_PATH,
++        method: 'GET',
++        headers: input.headers,
++        agent: false,
++      },
++      (res) => {
++        const chunks: Buffer[] = [];
++        res.on('data', (chunk: Buffer) => chunks.push(chunk));
++        res.on('end', () => {
++          finish(undefined, {
++            statusCode: res.statusCode ?? 0,
++            body: Buffer.concat(chunks).toString('utf8'),
++          });
++        });
++        res.on('error', (error) => finish(error));
++      },
++    );
++    const onAbort = () => {
++      req.destroy();
++      finish(input.signal.reason);
++    };
++    const timer = setTimeout(() => {
++      req.destroy();
++      finish(new MiniAppNodeRuntimeError('TCP_CONNECT_TIMEOUT', 'Guard health probe timed out'));
++    }, Math.max(1, input.timeoutMs));
++    timer.unref();
++    req.once('error', (error) => finish(error));
++    input.signal.addEventListener('abort', onAbort, { once: true });
++    req.end();
++  });
++}
++
++async function verifyMiniAppLoopbackGuard(input: GuardReadyProbeInput): Promise<void> {
++  const hostHeader = `${input.host}:${input.port}`;
++  // Step 1: Unauthenticated request MUST be rejected with 401 by the process-level guard.
++  const unauth = await requestGuardHealth({
++    host: input.host,
++    port: input.port,
++    headers: { Host: hostHeader },
++    timeoutMs: input.timeoutMs,
++    signal: input.signal,
++  });
++  if (unauth.statusCode !== 401) {
++    throw new MiniAppNodeRuntimeError(
++      'RUNNER_START_FAILED',
++      `Loopback HTTP guard did not reject unauthenticated health probe (HTTP ${unauth.statusCode})`,
++    );
++  }
++  // Step 2: Authenticated request MUST succeed via the Host-owned guard route with matching identity.
++  const auth = await requestGuardHealth({
++    host: input.host,
++    port: input.port,
++    headers: {
++      Host: hostHeader,
++      [input.headerName]: input.token,
++    },
++    timeoutMs: input.timeoutMs,
++    signal: input.signal,
++  });
++  if (auth.statusCode !== 200) {
++    throw new MiniAppNodeRuntimeError(
++      'RUNNER_START_FAILED',
++      `Loopback HTTP guard health probe returned HTTP ${auth.statusCode}`,
++    );
++  }
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(auth.body);
++  } catch {
++    throw new MiniAppNodeRuntimeError(
++      'RUNNER_START_FAILED',
++      'Loopback HTTP guard health probe returned invalid JSON',
++    );
++  }
++  if (
++    !isRecord(parsed) ||
++    parsed.ok !== true ||
++    parsed.guarded !== true ||
++    parsed.pluginId !== input.pluginId ||
++    parsed.processGeneration !== input.processGeneration
++  ) {
++    throw new MiniAppNodeRuntimeError(
++      'RUNNER_IDENTITY_MISMATCH',
++      'Loopback HTTP guard health probe identity did not match candidate',
++    );
++  }
++}
++
+ function connectMiniAppPort(input: TcpConnectInput): Promise<void> {
+   if (input.signal.aborted) return Promise.reject(input.signal.reason);
+   return new Promise((resolve, reject) => {
+diff --git a/packages/local-runtime-v2/src/service/miniapp/supervisor/supervisor.ts b/packages/local-runtime-v2/src/service/miniapp/supervisor/supervisor.ts
+index 8251377..8c952c9 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/supervisor/supervisor.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/supervisor/supervisor.ts
+@@ -20,6 +20,10 @@ import * as cleanup from './cleanup-settlement.js';
+ import * as errors from '../errors.js';
+ import { MiniAppError } from '../errors.js';
+ import { sanitizeMiniAppRuntimeLogEvent } from '../runtime-log.js';
++import {
++  defaultMiniAppLoopbackAuthStore,
++  type MiniAppLoopbackCredential,
++} from '../loopback-auth.js';
+ import {
+   activeStatusPhase,
+   assertGenerationRunCurrent,
+@@ -451,6 +455,27 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
+     });
+   }
+ 
++  getLoopbackCredential(input: {
++    readonly pluginId: string;
++    readonly processGeneration?: string;
++  }): MiniAppLoopbackCredential | undefined {
++    if (
++      this.closed ||
++      this.disabled.has(input.pluginId) ||
++      this.quarantined.has(input.pluginId)
++    ) {
++      return undefined;
++    }
++    const store = this.options.loopbackAuthStore ?? defaultMiniAppLoopbackAuthStore;
++    if (input.processGeneration) {
++      return store.get(input.pluginId, input.processGeneration);
++    }
++    const generation = this.active.get(input.pluginId);
++    const activeProcessGeneration = generation?.view.processGeneration;
++    if (!generation?.accepting || !activeProcessGeneration) return undefined;
++    return store.get(input.pluginId, activeProcessGeneration);
++  }
++
+   prepareStop(
+     pluginId: string,
+     options: MiniAppStopOptions = {},

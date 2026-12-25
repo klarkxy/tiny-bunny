@@ -1,6 +1,7 @@
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 
+import { isHostReservedMavisPath } from '../miniapp/index.js';
 import {
   generateOwnerToken,
   getIpcDescriptorPath,
@@ -19,6 +20,7 @@ import {
   validateFolderGrantInput,
   validateHostHeader,
   validateMiniAppBridgeCall,
+  validateMiniAppLaunchRedeemInput,
   validateMiniAppPluginsInput,
   validateOriginHeader,
   validatePermissionResponse,
@@ -156,6 +158,11 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     const method = (req.method ?? 'GET').toUpperCase();
     const pathname = parsedUrl.pathname;
 
+    // Host-reserved /__mavis prefix always returns 404 on Core HTTP API.
+    if (isHostReservedMavisPath(pathname)) {
+      throw new HttpError(404, 'NOT_FOUND', `Host-reserved route not found: ${method} ${pathname}`);
+    }
+
     // Static /v1/* routes
     if (method === 'GET' && pathname === '/v1/health') {
       sendJson(res, 200, {
@@ -230,7 +237,12 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     }
 
     if (method === 'GET' && pathname === '/v1/miniapps') {
-      sendJson(res, 200, engine.listMiniApps());
+      sendJson(res, 200, await engine.listMiniApps());
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/v1/miniapps/signals') {
+      engine.miniAppPresenter.attachSignalClient(res);
       return;
     }
 
@@ -318,14 +330,22 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     match = /^\/v1\/miniapps\/([^/]+)\/open$/u.exec(pathname);
     if (match && method === 'POST') {
       const id = decodeSegment(match[1]);
-      sendJson(res, 200, engine.openMiniApp(id));
+      sendJson(res, 200, await engine.openMiniApp(id));
+      return;
+    }
+
+    match = /^\/v1\/miniapps\/([^/]+)\/launch$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      const body = validateMiniAppLaunchRedeemInput(await readJsonBody(req));
+      sendJson(res, 200, engine.redeemMiniAppLaunch(id, body.viewToken));
       return;
     }
 
     match = /^\/v1\/miniapps\/([^/]+)\/stop$/u.exec(pathname);
     if (match && method === 'POST') {
       const id = decodeSegment(match[1]);
-      engine.stopMiniApp(id);
+      await engine.stopMiniApp(id);
       sendNoContent(res);
       return;
     }

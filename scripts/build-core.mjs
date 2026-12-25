@@ -119,11 +119,24 @@ const bundleBanner =
   "const require = __tb_cR(__tb_bundleEntryUrl); " +
   "const __dirname = __tb_bundleRoot;";
 
-const coreEntries = {
+// Self-contained banner for standalone child-process / worker entrypoints:
+// preserves real `import.meta.url` so direct CLI/IPC entrypoint guards always match.
+const standaloneBanner =
+  'import { createRequire as __tb_cR } from "module"; ' +
+  'import { dirname as __tb_dirname } from "path"; ' +
+  'import { fileURLToPath as __tb_fileURLToPath } from "url"; ' +
+  "const require = __tb_cR(import.meta.url); " +
+  "const __dirname = __tb_dirname(__tb_fileURLToPath(import.meta.url));";
+
+const sharedCoreEntries = {
   index: "packages/core/src/index.ts",
   "headless-smoke": "packages/core/src/headless-smoke.ts",
   "core-daemon": "packages/core/src/core-daemon.ts",
   "m1-server-verify": "packages/core/src/m1-server-verify.ts",
+  "m3-verify": "packages/core/src/m3-verify.ts",
+};
+
+const standaloneWorkerEntries = {
   "quickjs-worker":
     "vendor/minimax-code/packages/harness/src/agent-host/runner/ptc/quickjs-worker.ts",
   "browser-program-worker":
@@ -132,7 +145,9 @@ const coreEntries = {
     "vendor/minimax-code/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts",
 };
 
-for (const [name, relPath] of Object.entries(coreEntries)) {
+const allEntries = { ...sharedCoreEntries, ...standaloneWorkerEntries };
+
+for (const [name, relPath] of Object.entries(allEntries)) {
   const fullPath = path.join(root, relPath);
   if (!existsSync(fullPath)) {
     throw new Error(`Missing core build entry "${name}": ${relPath}`);
@@ -151,33 +166,71 @@ rmSync(outdir, { recursive: true, force: true });
 mkdirSync(outdir, { recursive: true });
 
 const version = rootManifest.version ?? "0.1.0";
-const result = await build({
-  absWorkingDir: root,
-  entryPoints: coreEntries,
-  external: externalModules,
-  outdir,
-  bundle: true,
-  splitting: true,
-  format: "esm",
-  platform: "node",
-  target: "node24",
-  sourcemap: true,
-  chunkNames: "chunks/[name]-[hash]",
-  banner: { js: bundleBanner },
-  plugins: [sourcePlugin],
-  metafile: true,
-  define: {
-    "import.meta.url": "__tb_bundleEntryUrl",
-    __CLI_VERSION__: JSON.stringify(version),
-    __CLI_CHANNEL__: '"source"',
-    __IS_NPM_BUILD__: "true",
-    __BUILD_PROFILE__: '"tiny-bunny"',
-    __TUI_BUILD_ENV__: '"prod"',
-    __TUI_BUILD_VARIANT__: '"standard"',
-    __TUI_NPM_DIST_TAG__: '"latest"',
-  },
-  logLevel: "info",
-});
+const commonDefines = {
+  __CLI_VERSION__: JSON.stringify(version),
+  __CLI_CHANNEL__: '"source"',
+  __IS_NPM_BUILD__: "true",
+  __BUILD_PROFILE__: '"tiny-bunny"',
+  __TUI_BUILD_ENV__: '"prod"',
+  __TUI_BUILD_VARIANT__: '"standard"',
+  __TUI_NPM_DIST_TAG__: '"latest"',
+};
+
+const [sharedResult, ...workerResults] = await Promise.all([
+  build({
+    absWorkingDir: root,
+    entryPoints: sharedCoreEntries,
+    external: externalModules,
+    outdir,
+    bundle: true,
+    splitting: true,
+    format: "esm",
+    platform: "node",
+    target: "node24",
+    sourcemap: true,
+    chunkNames: "chunks/[name]-[hash]",
+    banner: { js: bundleBanner },
+    plugins: [sourcePlugin],
+    metafile: true,
+    define: {
+      "import.meta.url": "__tb_bundleEntryUrl",
+      ...commonDefines,
+    },
+    logLevel: "info",
+  }),
+  ...Object.entries(standaloneWorkerEntries).map(([name, relPath]) =>
+    build({
+      absWorkingDir: root,
+      entryPoints: { [name]: relPath },
+      external: externalModules,
+      outdir,
+      bundle: true,
+      splitting: false,
+      format: "esm",
+      platform: "node",
+      target: "node24",
+      sourcemap: true,
+      banner: { js: standaloneBanner },
+      plugins: [sourcePlugin],
+      metafile: true,
+      define: commonDefines,
+      logLevel: "info",
+    }),
+  ),
+]);
+
+const mergedMetafile = {
+  inputs: Object.assign(
+    {},
+    sharedResult.metafile.inputs,
+    ...workerResults.map((item) => item.metafile.inputs),
+  ),
+  outputs: Object.assign(
+    {},
+    sharedResult.metafile.outputs,
+    ...workerResults.map((item) => item.metafile.outputs),
+  ),
+};
 
 // Copy local-runtime + local-runtime-v2 canonical assets (agents, prompts, skills, models-dev catalog).
 copyLocalRuntimeAssets({
@@ -231,9 +284,9 @@ writeFileSync(
 
 writeFileSync(
   path.join(outdir, "metafile.json"),
-  JSON.stringify(result.metafile, null, 2) + "\n",
+  JSON.stringify(mergedMetafile, null, 2) + "\n",
 );
 
 console.log(
-  `Built Tiny Bunny Core ${version} (${Object.keys(coreEntries).length} entries, ${Object.keys(result.metafile.inputs).length} source inputs) -> ${path.relative(root, outdir)}`,
+  `Built Tiny Bunny Core ${version} (${Object.keys(allEntries).length} entries, ${Object.keys(mergedMetafile.inputs).length} source inputs) -> ${path.relative(root, outdir)}`,
 );

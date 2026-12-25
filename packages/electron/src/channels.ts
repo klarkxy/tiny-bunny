@@ -35,3 +35,17 @@ export const IPC_CHANNELS = {
   eventsData: 'tiny-bunny:events:data',
   shellLayoutMode: 'tiny-bunny:shell:layout-mode',
 } as const
+
+/**
+ * Isolated IPC channels bound strictly to managed MiniApp WebContentsView frames.
+ * Main verifies sender webContents identity and exact origin on every call.
+ */
+export const MINIAPP_IPC_CHANNELS = {
+  bootstrap: 'tiny-bunny:miniapp:bootstrap',
+  messageAppend: 'tiny-bunny:miniapp:message-append',
+  windowGetState: 'tiny-bunny:miniapp:window:get-state',
+  windowUpdate: 'tiny-bunny:miniapp:window:update',
+  windowFocus: 'tiny-bunny:miniapp:window:focus',
+  windowStateChanged: 'tiny-bunny:miniapp:window:state-changed',
+  agentCall: 'tiny-bunny:miniapp:agent:call',
+} as const
