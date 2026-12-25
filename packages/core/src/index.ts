@@ -66,6 +66,43 @@ export {
 } from './smoke-runner.js';
 
 export {
+  PureHistoryStore,
+  ensureHistoryDirSync,
+  extractPureHistoryEntries,
+  sanitizeHistoryEntry,
+  type PureHistorySearchOptions,
+  type PureHistoryStoreOptions,
+} from './history/index.js';
+
+export {
+  CoreEventLog,
+  HttpError,
+  SettingsStore,
+  TinyBunnyCoreEngine,
+  createCoreHttpServer,
+  formatCursor,
+  generateOwnerToken,
+  getIpcDescriptorPath,
+  parseCoreDaemonArgs,
+  parseCursorSequence,
+  readIpcDescriptor,
+  removeIpcDescriptorIfOwned,
+  runCoreDaemon,
+  startCoreServer,
+  writeIpcDescriptorAtomic,
+  type CoreDaemonCliOptions,
+  type CoreEventLogOptions,
+  type CoreEventPayload,
+  type CoreIpcFile,
+  type CoreRuntimeMode,
+  type CreateCoreHttpServerOptions,
+  type RunningCoreServer,
+  type RuntimeReplyBridge,
+  type StartCoreServerOptions,
+  type TinyBunnyCoreEngineOptions,
+} from './server/index.js';
+
+export {
   runM2OnlineBenchmark,
   runM2Verify,
   type M2BenchCaseResult,

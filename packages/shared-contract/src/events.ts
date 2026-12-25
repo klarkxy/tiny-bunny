@@ -4,7 +4,7 @@ import type { LibraryItem, MiniApp, Task } from './workspace.js'
 
 /** Opaque resume position, not a numeric sequence. Replay starts after the last applied cursor. */
 export type Cursor = string
-export interface EventSubscription { after?: Cursor }
+export interface EventSubscription { afterCursor?: Cursor }
 
 /** Only displayable deltas and fully projected records cross the IPC boundary. */
 export type CoreEvent = { cursor: Cursor; at: Timestamp } & (
@@ -16,4 +16,6 @@ export type CoreEvent = { cursor: Cursor; at: Timestamp } & (
   | { type: 'library.added'; item: LibraryItem }
   | { type: 'card.changed'; card: InlineCard }
   | { type: 'miniapp.changed'; app: MiniApp }
+  | { type: 'notice.changed'; notice: import('./workspace.js').BackgroundNotice }
+  | { type: 'notice.read'; noticeId: string }
 )

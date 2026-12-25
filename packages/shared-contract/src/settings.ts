@@ -26,6 +26,7 @@ export interface Connection {
 export interface FolderGrant {
   folder: FolderRef
   access: 'read' | 'read-write'
+  /** Assigned by Core when a grant is accepted; callers must not supply it. */
   grantedAt: Timestamp
 }
 export interface Settings {
@@ -50,6 +51,6 @@ export type SettingsChange =
   | { kind: 'set-key'; providerId: string; value: string }
   | { kind: 'remove-key'; providerId: string }
   | { kind: 'connection'; id: string; enabled: boolean }
-  | { kind: 'grant-folder'; folderId: string; access: FolderGrant['access'] }
+  | { kind: 'grant-folder'; folder: FolderRef; access: FolderGrant['access'] }
   | { kind: 'revoke-folder'; folderId: string }
   | { kind: 'preferences'; preferences: Pick<Settings['preferences'], 'theme' | 'keepInTray'> }

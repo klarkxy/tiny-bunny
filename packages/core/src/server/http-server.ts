@@ -1,0 +1,468 @@
+import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
+
+import {
+  generateOwnerToken,
+  getIpcDescriptorPath,
+  removeIpcDescriptorIfOwned,
+  writeIpcDescriptorAtomic,
+  type CoreIpcFile,
+} from './ipc-descriptor.js';
+import {
+  TinyBunnyCoreEngine,
+  type TinyBunnyCoreEngineOptions,
+} from './core-state.js';
+import {
+  HttpError,
+  readJsonBody,
+  validateDetailTurnOver,
+  validateFolderGrantInput,
+  validateHostHeader,
+  validateMiniAppBridgeCall,
+  validateMiniAppPluginsInput,
+  validateOriginHeader,
+  validatePermissionResponse,
+  validateQuestionResponse,
+  validateSettingsChange,
+  validateWish,
+  verifyBearerToken,
+} from './validation.js';
+
+export interface StartCoreServerOptions extends TinyBunnyCoreEngineOptions {
+  readonly host?: string;
+  readonly port?: number;
+  readonly ownerToken?: string;
+  readonly writeIpcFile?: boolean;
+  readonly onShutdownRequested?: () => void;
+  readonly onClosed?: () => void;
+}
+
+export interface RunningCoreServer {
+  readonly server: Server;
+  readonly engine: TinyBunnyCoreEngine;
+  readonly descriptor: CoreIpcFile;
+  readonly ipcFilePath: string | undefined;
+  readonly origin: string;
+  readonly port: number;
+  readonly ownerToken: string;
+  close(): Promise<void>;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Length': Buffer.byteLength(payload, 'utf8'),
+  });
+  res.end(payload);
+}
+
+function sendNoContent(res: ServerResponse): void {
+  res.writeHead(204, {
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end();
+}
+
+function sendError(res: ServerResponse, error: unknown): void {
+  if (res.headersSent) {
+    try {
+      res.end();
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  if (error instanceof HttpError) {
+    sendJson(res, error.status, {
+      error: {
+        code: error.code,
+        message: error.message,
+        ...(error.details !== undefined ? { details: error.details } : {}),
+      },
+    });
+    return;
+  }
+  const message = error instanceof Error ? error.message : 'Internal server error';
+  sendJson(res, 500, {
+    error: {
+      code: 'INTERNAL_ERROR',
+      message,
+    },
+  });
+}
+
+function decodeSegment(raw: string): string {
+  try {
+    const decoded = decodeURIComponent(raw);
+    if (!decoded.trim()) {
+      throw new HttpError(400, 'INVALID_URL', 'Path parameter must not be empty.');
+    }
+    return decoded;
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(400, 'INVALID_URL', 'Malformed URL path parameter.');
+  }
+}
+
+export interface CreateCoreHttpServerOptions {
+  readonly engine: TinyBunnyCoreEngine;
+  readonly ownerToken: string;
+  readonly getListeningPort: () => number;
+  readonly startedAt: string;
+  readonly requestShutdown?: () => void;
+}
+
+export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Server {
+  const { engine, ownerToken, getListeningPort, startedAt, requestShutdown } = options;
+
+  return http.createServer((req: IncomingMessage, res: ServerResponse) => {
+    void handleRequest(req, res).catch((error) => {
+      sendError(res, error);
+    });
+  });
+
+  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const listeningPort = getListeningPort();
+    validateHostHeader(req.headers.host, listeningPort);
+    validateOriginHeader(req.headers.origin, listeningPort);
+
+    const rawUrl = req.url ?? '/';
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl, `http://127.0.0.1:${listeningPort}`);
+    } catch {
+      throw new HttpError(400, 'INVALID_URL', 'Malformed request URL.');
+    }
+
+    if (
+      parsedUrl.searchParams.has('token') ||
+      parsedUrl.searchParams.has('ownerToken') ||
+      parsedUrl.searchParams.has('access_token')
+    ) {
+      throw new HttpError(
+        401,
+        'UNAUTHORIZED',
+        'Credentials must be sent via Authorization: Bearer header, not URL query parameters.',
+      );
+    }
+
+    // All /v1/* (and all server routes) require valid Bearer ownerToken.
+    verifyBearerToken(req.headers.authorization, ownerToken);
+
+    const method = (req.method ?? 'GET').toUpperCase();
+    const pathname = parsedUrl.pathname;
+
+    // Static /v1/* routes
+    if (method === 'GET' && pathname === '/v1/health') {
+      sendJson(res, 200, {
+        ok: true,
+        pid: process.pid,
+        mode: engine.isLiveRuntimeActive ? 'live' : 'offline',
+        cursor: engine.events.currentCursor(),
+        startedAt,
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/v1/shutdown') {
+      sendJson(res, 202, { ok: true });
+      if (requestShutdown) {
+        setImmediate(requestShutdown);
+      }
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/v1/events') {
+      const lastEventIdHeader =
+        typeof req.headers['last-event-id'] === 'string'
+          ? req.headers['last-event-id'].trim() || undefined
+          : undefined;
+      const afterCursor =
+        parsedUrl.searchParams.get('afterCursor')?.trim() ||
+        parsedUrl.searchParams.get('after')?.trim() ||
+        lastEventIdHeader;
+      engine.events.attachSseClient(res, afterCursor);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/v1/snapshot') {
+      sendJson(res, 200, engine.getSnapshot());
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/v1/wish') {
+      const body = validateWish(await readJsonBody(req));
+      await engine.submitWish(body);
+      sendNoContent(res);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/v1/turn-over') {
+      await engine.turnOverBunny('manual');
+      sendNoContent(res);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/v1/stop') {
+      await engine.stopAll();
+      sendNoContent(res);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/v1/tasks') {
+      sendJson(res, 200, engine.listTasks());
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/v1/library') {
+      sendJson(res, 200, engine.listLibrary());
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/v1/history/search') {
+      const q = parsedUrl.searchParams.get('q') ?? '';
+      sendJson(res, 200, engine.searchHistory(q));
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/v1/miniapps') {
+      sendJson(res, 200, engine.listMiniApps());
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/v1/settings') {
+      sendJson(res, 200, engine.getSettings());
+      return;
+    }
+
+    if (method === 'PUT' && pathname === '/v1/settings') {
+      const body = validateSettingsChange(await readJsonBody(req));
+      const updated = await engine.updateSettings(body);
+      sendJson(res, 200, updated);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/v1/folders/grants') {
+      const body = validateFolderGrantInput(await readJsonBody(req));
+      const updated = engine.grantFolder(body);
+      sendJson(res, 200, updated);
+      return;
+    }
+
+    // Parameterized /v1/* routes
+    let match: RegExpExecArray | null;
+
+    match = /^\/v1\/permissions\/([^/]+)$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      const body = validatePermissionResponse(await readJsonBody(req));
+      await engine.replyPermission(id, body);
+      sendNoContent(res);
+      return;
+    }
+
+    match = /^\/v1\/questions\/([^/]+)$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      const body = validateQuestionResponse(await readJsonBody(req));
+      await engine.answerQuestions(id, body);
+      sendNoContent(res);
+      return;
+    }
+
+    match = /^\/v1\/notices\/([^/]+)\/read$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      engine.markNoticeRead(id);
+      sendNoContent(res);
+      return;
+    }
+
+    match = /^\/v1\/sessions\/([^/]+)\/messages$/u.exec(pathname);
+    if (match && method === 'GET') {
+      const id = decodeSegment(match[1]);
+      const messages = await engine.readSessionMessages(id);
+      sendJson(res, 200, messages);
+      return;
+    }
+
+    match = /^\/v1\/miniapps\/([^/]+)\/detail$/u.exec(pathname);
+    if (match && method === 'GET') {
+      const id = decodeSegment(match[1]);
+      sendJson(res, 200, engine.getMiniAppDetail(id));
+      return;
+    }
+
+    match = /^\/v1\/miniapps\/([^/]+)\/chat$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      const body = validateWish(await readJsonBody(req));
+      await engine.chatMiniApp(id, body);
+      sendNoContent(res);
+      return;
+    }
+
+    match = /^\/v1\/miniapps\/([^/]+)\/turn-over$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      const body = validateDetailTurnOver(await readJsonBody(req, { optional: true }));
+      await engine.turnOverMiniApp(id, body, 'manual');
+      sendNoContent(res);
+      return;
+    }
+
+    match = /^\/v1\/miniapps\/([^/]+)\/open$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      sendJson(res, 200, engine.openMiniApp(id));
+      return;
+    }
+
+    match = /^\/v1\/miniapps\/([^/]+)\/stop$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      engine.stopMiniApp(id);
+      sendNoContent(res);
+      return;
+    }
+
+    match = /^\/v1\/miniapps\/([^/]+)\/plugins$/u.exec(pathname);
+    if (match && method === 'PUT') {
+      const id = decodeSegment(match[1]);
+      const body = validateMiniAppPluginsInput(await readJsonBody(req));
+      engine.updateMiniAppPlugins(id, body.pluginIds);
+      sendNoContent(res);
+      return;
+    }
+
+    match = /^\/v1\/miniapps\/([^/]+)\/bridge$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      const body = validateMiniAppBridgeCall(await readJsonBody(req));
+      const result = engine.handleMiniAppBridgeCall(id, body);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    throw new HttpError(404, 'NOT_FOUND', `Route not found: ${method} ${pathname}`);
+  }
+}
+
+export async function startCoreServer(options: StartCoreServerOptions): Promise<RunningCoreServer> {
+  const host = options.host ?? '127.0.0.1';
+  if (host !== '127.0.0.1' && host !== 'localhost') {
+    throw new Error(`Tiny Bunny Core refuses to bind to non-loopback host: ${host}`);
+  }
+  const requestedPort = options.port ?? 0;
+  const ownerToken = options.ownerToken ?? generateOwnerToken();
+  const startedAt = new Date().toISOString();
+
+  const engine = new TinyBunnyCoreEngine({
+    dataDir: options.dataDir,
+    runtimeMode: options.runtimeMode,
+    enableLiveMcp: options.enableLiveMcp,
+    defaultWorkspaceDir: options.defaultWorkspaceDir,
+    maxRetainedEvents: options.maxRetainedEvents,
+    runtimeReplyBridge: options.runtimeReplyBridge,
+  });
+  await engine.init();
+
+  let listeningPort = requestedPort;
+  let closed = false;
+  let closingPromise: Promise<void> | undefined;
+  const sockets = new Set<Socket>();
+
+  let closeFn: () => Promise<void> = async () => undefined;
+
+  const server = createCoreHttpServer({
+    engine,
+    ownerToken,
+    getListeningPort: () => listeningPort,
+    startedAt,
+    requestShutdown: () => {
+      options.onShutdownRequested?.();
+      void closeFn();
+    },
+  });
+
+  server.on('connection', (socket: Socket) => {
+    sockets.add(socket);
+    socket.once('close', () => {
+      sockets.delete(socket);
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(requestedPort, host, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+
+    const address = server.address() as AddressInfo | null;
+    if (!address || typeof address.port !== 'number') {
+      throw new Error('Core HTTP server failed to obtain a listening port.');
+    }
+    listeningPort = address.port;
+    const origin = `http://127.0.0.1:${listeningPort}`;
+    const descriptor: CoreIpcFile = {
+      schemaVersion: 1,
+      pid: process.pid,
+      origin,
+      port: listeningPort,
+      ownerToken,
+      startedAt,
+    };
+
+    const writeIpcFile = options.writeIpcFile !== false;
+    const ipcFilePath = writeIpcFile
+      ? writeIpcDescriptorAtomic(engine.dataDir, descriptor)
+      : undefined;
+
+    closeFn = async () => {
+      if (closed) return;
+      if (!closingPromise) {
+        closingPromise = (async () => {
+          closed = true;
+          try {
+            engine.events.closeAll();
+            for (const socket of sockets) {
+              socket.destroy();
+            }
+            sockets.clear();
+            await new Promise<void>((resolve) => {
+              server.close(() => resolve());
+            });
+            await engine.close();
+            if (writeIpcFile) {
+              removeIpcDescriptorIfOwned(engine.dataDir, process.pid, ownerToken);
+            }
+          } finally {
+            options.onClosed?.();
+          }
+        })();
+      }
+      await closingPromise;
+    };
+
+    return {
+      server,
+      engine,
+      descriptor,
+      ipcFilePath: ipcFilePath ?? getIpcDescriptorPath(engine.dataDir),
+      origin,
+      port: listeningPort,
+      ownerToken,
+      close: closeFn,
+    };
+  } catch (error) {
+    await engine.close().catch(() => undefined);
+    throw error;
+  }
+}

@@ -21,9 +21,17 @@
       "types": "./src/smoke-runner.ts",
       "default": "./src/smoke-runner.ts"
     },
-    "./headless-smoke": {
-      "types": "./src/headless-smoke.ts",
-      "default": "./src/headless-smoke.ts"
+    "./data-dir": {
+      "types": "./src/data-dir.ts",
+      "default": "./src/data-dir.ts"
+    },
+    "./history": {
+      "types": "./src/history/index.ts",
+      "default": "./src/history/index.ts"
+    },
+    "./server": {
+      "types": "./src/server/index.ts",
+      "default": "./src/server/index.ts"
     },
     "./m2-verify": {
       "types": "./src/m2-verify.ts",
@@ -39,7 +47,9 @@
   },
   "dependencies": {
     "@mavis/local-runtime-v2": "workspace:*",
-    "@mavis/protocol": "workspace:*"
+    "@mavis/protocol": "workspace:*",
+    "@tiny-bunny/core-contract": "workspace:*",
+    "@tiny-bunny/shared-contract": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^20.19.0",

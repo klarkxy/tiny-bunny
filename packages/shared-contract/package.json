@@ -6,7 +6,6 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
-    "./core": "./src/core.ts",
     "./mock-data": "./src/mock-data.ts"
   },
   "scripts": {

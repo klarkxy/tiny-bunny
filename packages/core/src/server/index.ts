@@ -1,0 +1,56 @@
+export {
+  CoreEventLog,
+  formatCursor,
+  parseCursorSequence,
+  type CoreEventLogOptions,
+  type CoreEventPayload,
+} from './event-log.js';
+
+export {
+  TinyBunnyCoreEngine,
+  type CoreRuntimeMode,
+  type RuntimeReplyBridge,
+  type TinyBunnyCoreEngineOptions,
+} from './core-state.js';
+
+export {
+  parseCoreDaemonArgs,
+  runCoreDaemon,
+  type CoreDaemonCliOptions,
+} from './daemon.js';
+
+export {
+  createCoreHttpServer,
+  startCoreServer,
+  type CreateCoreHttpServerOptions,
+  type RunningCoreServer,
+  type StartCoreServerOptions,
+} from './http-server.js';
+
+export {
+  generateOwnerToken,
+  getIpcDescriptorPath,
+  readIpcDescriptor,
+  removeIpcDescriptorIfOwned,
+  writeIpcDescriptorAtomic,
+  type CoreIpcFile,
+} from './ipc-descriptor.js';
+
+export { SettingsStore } from './settings-store.js';
+
+export {
+  HttpError,
+  readJsonBody,
+  validateDetailTurnOver,
+  validateFolderGrantInput,
+  validateFolderRef,
+  validateHostHeader,
+  validateMiniAppBridgeCall,
+  validateMiniAppPluginsInput,
+  validateOriginHeader,
+  validatePermissionResponse,
+  validateQuestionResponse,
+  validateSettingsChange,
+  validateWish,
+  verifyBearerToken,
+} from './validation.js';

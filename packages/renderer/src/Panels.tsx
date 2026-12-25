@@ -1,18 +1,26 @@
-import { useState } from 'react'
+import { useState, type FormEvent } from 'react'
 import { Calendar, ChevronRight, FileText, Flower2, History, Images, Paintbrush, Sheet, X } from 'lucide-react'
-import type { BoardTab, MiniApp } from '../../shared-contract/src/index'
-import { mockBoard as board, mockSettings as prefs } from '../../shared-contract/src/mock-data'
+import type {
+  Board as BoardData,
+  BoardTab,
+  MiniApp,
+  ModelRef,
+  Settings as SettingsData,
+  SettingsChange,
+} from '@tiny-bunny/shared-contract'
+import { mockBoard, mockSettings } from '@tiny-bunny/shared-contract/mock-data'
 import { Progress } from './Chat'
 
 const tabs = { tasks: '正在做', library: '抽屉', miniapps: '小程序' }
 const icons = [FileText, Sheet, Paintbrush, Calendar, Images]
-export function Board({ tab, show, enter, history, decision }: {
+export function Board({ tab, show, enter, history, decision, board = mockBoard, onSearch }: {
   tab: BoardTab; show: (tab?: BoardTab) => void; enter: (app: MiniApp) => void
   history: { who: string; text: string }[]; decision?: string
+  board?: BoardData; onSearch?: (query: string) => void
 }) {
   const [query, search] = useState('')
   const term = query.trim().toLowerCase()
-  const results = history.filter(item => item.text.toLowerCase().includes(term))
+  const results = onSearch ? history : history.filter(item => item.text.toLowerCase().includes(term))
   return <aside>
     <header>{(Object.keys(tabs) as BoardTab[]).map(t => <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>{tabs[t]}</button>)}
       <button className="ml-auto" title="收起" onClick={() => show()}><X/></button></header>
@@ -33,7 +41,7 @@ export function Board({ tab, show, enter, history, decision }: {
           <div><strong>{app.name}</strong><p>{app.errorMessage ?? app.purpose}</p></div><ChevronRight className="ml-auto"/></button>
       })}
       <details className="history"><summary><History/>历史<ChevronRight className="ml-auto"/></summary>
-        <input type="search" placeholder="搜索原话和最终答复" value={query} onChange={e => search(e.target.value)}/>
+        <input type="search" placeholder="搜索原话和最终答复" value={query} onChange={e => { search(e.target.value); onSearch?.(e.target.value) }}/>
         {results.length ? results.map((item, i) => <p key={i}><b>{item.who}</b>　{item.text}</p>) : <p>没找到，换个词试试。</p>}
       </details>
     </div>
@@ -41,35 +49,163 @@ export function Board({ tab, show, enter, history, decision }: {
 }
 
 const roles = { bunny: 'Bunny · 对话', planner: 'Planner · 规划', worker: 'Worker · 执行', detail: '小程序 · 细节' }
-export function Settings({ visible, close, theme, setTheme }: {
+
+function encodeModelRef(ref: ModelRef): string {
+  return `${encodeURIComponent(ref.providerId)}:${encodeURIComponent(ref.modelId)}`
+}
+
+function decodeModelRef(raw: string): ModelRef | undefined {
+  const sep = raw.indexOf(':')
+  if (sep <= 0) return undefined
+  try {
+    const providerId = decodeURIComponent(raw.slice(0, sep))
+    const modelId = decodeURIComponent(raw.slice(sep + 1))
+    if (!providerId || !modelId) return undefined
+    return { providerId, modelId }
+  } catch {
+    return undefined
+  }
+}
+
+export function Settings({ visible, close, theme, setTheme, settings = mockSettings, onChange, live = false }: {
   visible: boolean; close: () => void; theme: string; setTheme: (theme: string) => void
+  settings?: SettingsData; onChange?: (change: SettingsChange) => Promise<boolean> | void; live?: boolean
 }) {
   const [access, grant] = useState(true)
-  const provider = prefs.models.providers[0]
-  const [configured, configure] = useState(provider?.keyConfigured ?? false)
-  const [worker, select] = useState(prefs.models.roles.worker.modelId)
+  const providers = settings.models.providers
+  const [selectedProviderId, setSelectedProviderId] = useState(providers[0]?.id ?? '')
+  const activeProvider = providers.find(p => p.id === selectedProviderId) ?? providers[0]
+  const [keyDraft, setKeyDraft] = useState('')
+  const [savingKey, setSavingKey] = useState(false)
+  const [configured, configure] = useState(activeProvider?.keyConfigured ?? false)
+  const [worker, select] = useState(settings.models.roles.worker.modelId)
+  const keyConfigured = live ? (activeProvider?.keyConfigured ?? false) : configured
+  const workerModel = live ? settings.models.roles.worker.modelId : worker
+  const folders = live ? settings.files.folders : (access ? settings.files.folders : [])
+
+  const knownModelKeys = new Set<string>()
+  for (const p of providers) {
+    for (const modelId of p.models) {
+      knownModelKeys.add(encodeModelRef({ providerId: p.id, modelId }))
+    }
+  }
+
+  async function submitKey(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!live || !onChange || !activeProvider) return
+    const trimmed = keyDraft.trim()
+    if (!trimmed) return
+    setSavingKey(true)
+    try {
+      const ok = await onChange({ kind: 'set-key', providerId: activeProvider.id, value: trimmed })
+      if (ok !== false) {
+        setKeyDraft('')
+      }
+    } finally {
+      setSavingKey(false)
+    }
+  }
+
+  async function removeKey() {
+    if (!live || !onChange || !activeProvider) return
+    setSavingKey(true)
+    try {
+      await onChange({ kind: 'remove-key', providerId: activeProvider.id })
+    } finally {
+      setSavingKey(false)
+    }
+  }
+
   return <aside hidden={!visible}>
-    <header><strong>设置</strong><small>仅本次预览有效</small><button className="ml-auto" title="关闭设置" onClick={close}><X/></button></header>
+    <header><strong>设置</strong><small>{live ? '本地生效 · 无遥测' : '仅本次预览有效'}</small><button className="ml-auto" title="关闭设置" onClick={close}><X/></button></header>
     <div className="pages settings">
       <section><h3>模型与密钥</h3>
-        {provider ? <><div className="setting-action">{provider.name} · 自备密钥<button className="link ml-auto" onClick={() => configure(!configured)}>{configured ? '移除示例密钥' : '使用示例密钥'}</button></div>
-        {(Object.keys(roles) as (keyof typeof roles)[]).map(k => <label key={k}>{roles[k]}
-          <select defaultValue={k === 'detail' ? 'inherit' : prefs.models.roles[k].modelId} onChange={e => { if (k === 'worker') select(e.target.value) }}>
-            {k === 'detail' && <option value="inherit">跟随 Worker（{worker}）</option>}
-            {provider.models.map(name => <option key={name}>{name}</option>)}
-          </select></label>)}</> : <p>尚未配置服务</p>}
+        {activeProvider ? <>
+          {live && providers.length > 1 && <label>密钥服务商
+            <select value={activeProvider.id} onChange={e => { setSelectedProviderId(e.target.value); setKeyDraft('') }}>
+              {providers.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+          </label>}
+          <div className="setting-action">
+            {activeProvider.name} · 自备密钥
+            {live ? <>
+              <small>{keyConfigured ? '已配置' : '未配置'}</small>
+              {keyConfigured && <button type="button" className="link ml-auto" disabled={savingKey} onClick={() => void removeKey()}>移除密钥</button>}
+            </> : <button type="button" className="link ml-auto" onClick={() => configure(!configured)}>{configured ? '移除示例密钥' : '使用示例密钥'}</button>}
+          </div>
+          {live && <form className="mt-1 flex items-center gap-2" onSubmit={e => void submitKey(e)}>
+            <input
+              type="password"
+              aria-label={`${activeProvider.name} API 密钥`}
+              autoComplete="off"
+              spellCheck={false}
+              className="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
+              placeholder={keyConfigured ? '输入新密钥以更新（不回显）' : '输入自备 API 密钥（不回显）'}
+              value={keyDraft}
+              disabled={savingKey}
+              onChange={e => setKeyDraft(e.target.value)}
+            />
+            <button type="submit" className="primary shrink-0" disabled={savingKey || !keyDraft.trim()}>保存密钥</button>
+          </form>}
+          {(Object.keys(roles) as (keyof typeof roles)[]).map(k => {
+            const currentRef = k === 'detail'
+              ? (settings.models.roles.detail.inheritWorker ? undefined : settings.models.roles.detail.model)
+              : settings.models.roles[k]
+            const currentValue = k === 'detail' && !currentRef ? 'inherit' : encodeModelRef(currentRef!)
+            const hasUnknownCurrent = currentRef && !knownModelKeys.has(currentValue)
+            return <label key={k}>{roles[k]}
+              <select value={currentValue}
+                onChange={e => {
+                  const next = e.target.value
+                  if (k === 'detail') {
+                    if (next === 'inherit') {
+                      void onChange?.({ kind: 'models', roles: { ...settings.models.roles, detail: { inheritWorker: true } } })
+                    } else {
+                      const decoded = decodeModelRef(next)
+                      if (decoded) {
+                        void onChange?.({ kind: 'models', roles: { ...settings.models.roles, detail: { inheritWorker: false, model: decoded } } })
+                      }
+                    }
+                    return
+                  }
+                  const decoded = decodeModelRef(next)
+                  if (!decoded) return
+                  if (k === 'worker') select(decoded.modelId)
+                  void onChange?.({ kind: 'models', roles: { ...settings.models.roles, [k]: decoded } })
+                }}>
+                {k === 'detail' && <option value="inherit">跟随 Worker（{workerModel}）</option>}
+                {hasUnknownCurrent && currentRef && <option value={currentValue}>{currentRef.modelId}（{currentRef.providerId}）</option>}
+                {providers.length > 1
+                  ? providers.map(p => <optgroup key={p.id} label={p.name}>
+                      {p.models.map(modelId => <option key={encodeModelRef({ providerId: p.id, modelId })} value={encodeModelRef({ providerId: p.id, modelId })}>{modelId}</option>)}
+                    </optgroup>)
+                  : activeProvider.models.map(modelId => <option key={encodeModelRef({ providerId: activeProvider.id, modelId })} value={encodeModelRef({ providerId: activeProvider.id, modelId })}>{modelId}</option>)}
+              </select></label>
+          })}
+        </> : <p>尚未配置服务</p>}
       </section>
-      <section><h3>小程序与插件连接</h3>{prefs.connections.map(c => <label key={c.id}>{c.name}<input className="ml-auto" type="checkbox" defaultChecked={c.enabled}/></label>)}</section>
-      <section><h3>访问中的文件夹</h3>{access ? prefs.files.folders.map(f => <div className="setting-action" key={f.folder.id}>{f.folder.name}<small>{f.grantedAt.slice(0,10)} 授权</small>
-        <button className="link ml-auto" onClick={() => grant(false)}>撤销</button></div>) : <p>没有已授权的文件夹。</p>}</section>
-      <section><h3>外观、运行与数据</h3><label>外观<select value={theme} onChange={e => setTheme(e.target.value)}><option value="system">跟随系统</option><option value="light">暖白</option><option value="dark">夜梅</option></select></label>
-        <label>关窗后常驻托盘<input className="ml-auto" type="checkbox" defaultChecked={prefs.preferences.keepInTray}/></label>
+      <section><h3>小程序与插件连接</h3>{settings.connections.map(c => <label key={c.id}>{c.name}<input className="ml-auto" type="checkbox"
+        checked={live ? c.enabled : undefined} defaultChecked={live ? undefined : c.enabled}
+        onChange={e => void onChange?.({ kind: 'connection', id: c.id, enabled: e.target.checked })}/></label>)}</section>
+      <section><h3>访问中的文件夹</h3>{folders.length ? folders.map(f => <div className="setting-action" key={f.folder.id}>{f.folder.name}<small>{f.grantedAt.slice(0,10)} 授权</small>
+        <button className="link ml-auto" onClick={() => { if (live && onChange) void onChange({ kind: 'revoke-folder', folderId: f.folder.id }); else grant(false) }}>撤销</button></div>) : <p>没有已授权的文件夹。</p>}</section>
+      <section><h3>外观、运行与数据</h3><label>外观<select value={theme} onChange={e => {
+        const nextTheme = e.target.value as SettingsData['preferences']['theme']
+        if (live && onChange) {
+          void onChange({ kind: 'preferences', preferences: { theme: nextTheme, keepInTray: settings.preferences.keepInTray } })
+        } else {
+          setTheme(nextTheme)
+        }
+      }}><option value="system">跟随系统</option><option value="light">暖白</option><option value="dark">夜梅</option></select></label>
+        <label>关窗后常驻托盘<input className="ml-auto" type="checkbox"
+          checked={live ? settings.preferences.keepInTray : undefined} defaultChecked={live ? undefined : settings.preferences.keepInTray}
+          onChange={e => void onChange?.({ kind: 'preferences', preferences: { theme: settings.preferences.theme, keepInTray: e.target.checked } })}/></label>
         <p>无遥测。历史只保留你的原话和最终答复。</p></section>
     </div>
   </aside>
 }
 
-export function Paper({ app, edits, signature, back }: { app: MiniApp; edits: string[]; signature?: string; back: () => void }) {
+export function Paper({ app, edits, signature, back, board = mockBoard }: { app: MiniApp; edits: string[]; signature?: string; back: () => void; board?: BoardData }) {
   const item = board.library.find(i => i.appId === app.id)
   return <aside className="paper">
     <header><button className="mobile" onClick={back}>返回对话</button><strong>{item?.title ?? app.name}</strong><small className="ml-auto">预览</small></header>
