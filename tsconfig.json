@@ -1,0 +1,617 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "lib": ["ES2024"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": false,
+    "noImplicitOverride": false,
+    "verbatimModuleSyntax": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@tiny-bunny/core": [
+        "./packages/core/src/index.ts"
+      ],
+      "@tiny-bunny/core/runtime-host": [
+        "./packages/core/src/runtime-host.ts"
+      ],
+      "@tiny-bunny/core/headless-smoke": [
+        "./packages/core/src/headless-smoke.ts"
+      ],
+      "@earendil-works/pi-agent-core": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/agent/src/index.ts"
+      ],
+      "@earendil-works/pi-agent-core/node": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/agent/src/node.ts"
+      ],
+      "@earendil-works/pi-agent-core/package.json": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/agent/package.json"
+      ],
+      "@earendil-works/pi-ai": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/ai/src/index.ts"
+      ],
+      "@earendil-works/pi-ai/anthropic": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/ai/src/providers/anthropic.ts"
+      ],
+      "@earendil-works/pi-ai/azure-openai-responses": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/ai/src/providers/azure-openai-responses.ts"
+      ],
+      "@earendil-works/pi-ai/bedrock-provider": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/ai/src/bedrock-provider.ts"
+      ],
+      "@earendil-works/pi-ai/google": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/ai/src/providers/google.ts"
+      ],
+      "@earendil-works/pi-ai/google-vertex": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/ai/src/providers/google-vertex.ts"
+      ],
+      "@earendil-works/pi-ai/mistral": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/ai/src/providers/mistral.ts"
+      ],
+      "@earendil-works/pi-ai/oauth": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/ai/src/oauth.ts"
+      ],
+      "@earendil-works/pi-ai/openai-codex-responses": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/ai/src/providers/openai-codex-responses.ts"
+      ],
+      "@earendil-works/pi-ai/openai-completions": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/ai/src/providers/openai-completions.ts"
+      ],
+      "@earendil-works/pi-ai/openai-responses": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/ai/src/providers/openai-responses.ts"
+      ],
+      "@earendil-works/pi-coding-agent": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/coding-agent/src/index.ts"
+      ],
+      "@earendil-works/pi-coding-agent/auth-storage": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/coding-agent/src/core/auth-storage.ts"
+      ],
+      "@earendil-works/pi-coding-agent/compaction": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/coding-agent/src/core/compaction/compaction.ts"
+      ],
+      "@earendil-works/pi-coding-agent/image-resize": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/coding-agent/src/utils/image-resize.ts"
+      ],
+      "@earendil-works/pi-coding-agent/messages": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/coding-agent/src/core/messages.ts"
+      ],
+      "@earendil-works/pi-coding-agent/shell": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/coding-agent/src/utils/shell.ts"
+      ],
+      "@earendil-works/pi-coding-agent/tools": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/coding-agent/src/core/tools/index.ts"
+      ],
+      "@earendil-works/pi-tui": [
+        "./vendor/minimax-code/third_party/pi-mono/packages/tui/src/index.ts"
+      ],
+      "@mavis/agent-core": [
+        "./vendor/minimax-code/packages/agent-core/src/index.ts"
+      ],
+      "@mavis/agent-core/bash-subprocess-env": [
+        "./vendor/minimax-code/packages/agent-core/src/bash-subprocess-env.ts"
+      ],
+      "@mavis/agent-core/event-bridge": [
+        "./vendor/minimax-code/packages/agent-core/src/event-bridge/index.ts"
+      ],
+      "@mavis/agent-core/pi-turn-runner": [
+        "./vendor/minimax-code/packages/agent-core/src/pi-turn-runner/index.ts"
+      ],
+      "@mavis/agent-core/prompt-read": [
+        "./vendor/minimax-code/packages/agent-core/src/prompt-read.ts"
+      ],
+      "@mavis/agent-core/protocol": [
+        "./vendor/minimax-code/packages/agent-core/src/protocol/index.ts"
+      ],
+      "@mavis/agent-core/protocol/agent-message": [
+        "./vendor/minimax-code/packages/agent-core/src/protocol/agent-message.ts"
+      ],
+      "@mavis/agent-core/protocol/runtime-event": [
+        "./vendor/minimax-code/packages/agent-core/src/protocol/runtime-event.ts"
+      ],
+      "@mavis/agent-core/tools": [
+        "./vendor/minimax-code/packages/agent-core/src/tools/index.ts"
+      ],
+      "@mavis/agent-extension": [
+        "./vendor/minimax-code/packages/agent-extension/src/index.ts"
+      ],
+      "@mavis/agent-extension/miniapp-diagnostics": [
+        "./vendor/minimax-code/packages/agent-extension/src/miniapp-diagnostics.ts"
+      ],
+      "@mavis/agent-extension/output-limit-recovery": [
+        "./vendor/minimax-code/packages/agent-extension/src/output-limit-recovery.ts"
+      ],
+      "@mavis/agent-extension/request-media": [
+        "./vendor/minimax-code/packages/agent-extension/src/request-media.ts"
+      ],
+      "@mavis/agent-extension/tool-output-budget": [
+        "./vendor/minimax-code/packages/agent-extension/src/tool-output-budget.ts"
+      ],
+      "@mavis/agent-runtime": [
+        "./vendor/minimax-code/packages/agent-runtime/src/index.ts"
+      ],
+      "@mavis/agent-runtime/testing": [
+        "./vendor/minimax-code/packages/agent-runtime/src/testing/index.ts"
+      ],
+      "@mavis/agent-tools": [
+        "./vendor/minimax-code/packages/agent-tools/src/index.ts"
+      ],
+      "@mavis/agent-tools/ask-user": [
+        "./vendor/minimax-code/packages/agent-tools/src/ask-user/index.ts"
+      ],
+      "@mavis/agent-tools/core-tools": [
+        "./vendor/minimax-code/packages/agent-tools/src/core-tools/index.ts"
+      ],
+      "@mavis/agent-tools/cron": [
+        "./vendor/minimax-code/packages/agent-tools/src/cron/tool-defs.ts"
+      ],
+      "@mavis/agent-tools/desktop": [
+        "./vendor/minimax-code/packages/agent-tools/src/desktop/index.ts"
+      ],
+      "@mavis/agent-tools/desktop/managed-routing": [
+        "./vendor/minimax-code/packages/agent-tools/src/desktop/managed-routing.ts"
+      ],
+      "@mavis/agent-tools/desktop/matrix-client": [
+        "./vendor/minimax-code/packages/agent-tools/src/desktop/matrix-client.ts"
+      ],
+      "@mavis/agent-tools/desktop/matrix-mcp-stdio": [
+        "./vendor/minimax-code/packages/agent-tools/src/desktop/matrix-mcp-stdio.ts"
+      ],
+      "@mavis/agent-tools/desktop/space-drive-backend": [
+        "./vendor/minimax-code/packages/agent-tools/src/desktop/space-drive-backend.ts"
+      ],
+      "@mavis/agent-tools/desktop/subagent-roles": [
+        "./vendor/minimax-code/packages/agent-tools/src/desktop/subagent-roles.ts"
+      ],
+      "@mavis/agent-tools/matrix": [
+        "./vendor/minimax-code/packages/agent-tools/src/cloud/matrix-tools/index.ts"
+      ],
+      "@mavis/agent-tools/mcp-disclosure": [
+        "./vendor/minimax-code/packages/agent-tools/src/mcp-disclosure/mcp-disclosure.ts"
+      ],
+      "@mavis/agent-tools/multimodal-attachments": [
+        "./vendor/minimax-code/packages/agent-tools/src/shared/multimodal-attachments.ts"
+      ],
+      "@mavis/agent-tools/namespaced-tools": [
+        "./vendor/minimax-code/packages/agent-tools/src/namespaced-tools/index.ts"
+      ],
+      "@mavis/agent-tools/plugin-hooks": [
+        "./vendor/minimax-code/packages/agent-tools/src/plugin-hooks/index.ts"
+      ],
+      "@mavis/agent-tools/plugin-hooks/vendor-tool-response": [
+        "./vendor/minimax-code/packages/agent-tools/src/plugin-hooks/vendor-tool-response.ts"
+      ],
+      "@mavis/agent-tools/ptc": [
+        "./vendor/minimax-code/packages/agent-tools/src/ptc/index.ts"
+      ],
+      "@mavis/agent-tools/ptc-script": [
+        "./vendor/minimax-code/packages/agent-tools/src/ptc-script/index.ts"
+      ],
+      "@mavis/agent-tools/read-contract": [
+        "./vendor/minimax-code/packages/agent-tools/src/shared/read-contract.ts"
+      ],
+      "@mavis/agent-tools/send-to-user": [
+        "./vendor/minimax-code/packages/agent-tools/src/send-to-user/index.ts"
+      ],
+      "@mavis/agent-tools/shell-quote": [
+        "./vendor/minimax-code/packages/agent-tools/src/shared/shell-quote.ts"
+      ],
+      "@mavis/agent-tools/skill-catalog-window": [
+        "./vendor/minimax-code/packages/agent-tools/src/skill-catalog-window/index.ts"
+      ],
+      "@mavis/agent-tools/space": [
+        "./vendor/minimax-code/packages/agent-tools/src/space/index.ts"
+      ],
+      "@mavis/agent-tools/tool-policy": [
+        "./vendor/minimax-code/packages/agent-tools/src/tool-policy/index.ts"
+      ],
+      "@mavis/background-task": [
+        "./vendor/minimax-code/packages/agent-modules/background-task/src/index.ts"
+      ],
+      "@mavis/background-task/local": [
+        "./vendor/minimax-code/packages/agent-modules/background-task/src/local.ts"
+      ],
+      "@mavis/browser-core": [
+        "./vendor/minimax-code/packages/browser-core/src/index.ts"
+      ],
+      "@mavis/config": [
+        "./vendor/minimax-code/packages/config/src/index.ts"
+      ],
+      "@mavis/config/cu-backend": [
+        "./vendor/minimax-code/packages/config/src/cu-backend.ts"
+      ],
+      "@mavis/config/data-dir": [
+        "./vendor/minimax-code/packages/config/src/data-dir.ts"
+      ],
+      "@mavis/config/model-availability": [
+        "./vendor/minimax-code/packages/config/src/model-availability.ts"
+      ],
+      "@mavis/config/ptc-default-config": [
+        "./vendor/minimax-code/packages/config/src/ptc-default-config.ts"
+      ],
+      "@mavis/config/sandbox-settings": [
+        "./vendor/minimax-code/packages/config/src/sandbox-settings.ts"
+      ],
+      "@mavis/config/worktree-config": [
+        "./vendor/minimax-code/packages/config/src/worktree-config.ts"
+      ],
+      "@mavis/context-manager": [
+        "./vendor/minimax-code/packages/agent-modules/context-manager/src/index.ts"
+      ],
+      "@mavis/conversation-contract": [
+        "./vendor/minimax-code/packages/agent-modules/conversation-contract/src/index.ts"
+      ],
+      "@mavis/cron": [
+        "./vendor/minimax-code/packages/agent-modules/cron/src/index.ts"
+      ],
+      "@mavis/goal": [
+        "./vendor/minimax-code/packages/agent-modules/goal/src/index.ts"
+      ],
+      "@mavis/harness": [
+        "./vendor/minimax-code/packages/harness/src/index.ts"
+      ],
+      "@mavis/harness/compaction": [
+        "./vendor/minimax-code/packages/harness/src/compaction/index.ts"
+      ],
+      "@mavis/harness/testing": [
+        "./vendor/minimax-code/packages/harness/src/testing/index.ts"
+      ],
+      "@mavis/local-runtime": [
+        "./vendor/minimax-code/packages/local-runtime/src/index.ts"
+      ],
+      "@mavis/local-runtime-v2": [
+        "./vendor/minimax-code/packages/local-runtime-v2/src/index.ts"
+      ],
+      "@mavis/local-runtime-v2/agent": [
+        "./vendor/minimax-code/packages/local-runtime-v2/src/service/agent/public.ts"
+      ],
+      "@mavis/local-runtime-v2/canonical-history": [
+        "./vendor/minimax-code/packages/local-runtime-v2/src/infra/file/canonical-history.ts"
+      ],
+      "@mavis/local-runtime-v2/cli-service": [
+        "./vendor/minimax-code/packages/local-runtime-v2/src/local/index.ts"
+      ],
+      "@mavis/local-runtime-v2/logging": [
+        "./vendor/minimax-code/packages/local-runtime-v2/src/infra/logging/index.ts"
+      ],
+      "@mavis/local-runtime-v2/process-local": [
+        "./vendor/minimax-code/packages/local-runtime-v2/src/local/host-contract.ts"
+      ],
+      "@mavis/local-runtime-v2/session-system": [
+        "./vendor/minimax-code/packages/local-runtime-v2/src/service/session-system/index.ts"
+      ],
+      "@mavis/local-runtime-v2/turn-system": [
+        "./vendor/minimax-code/packages/local-runtime-v2/src/service/turn-system/index.ts"
+      ],
+      "@mavis/mcode-tools-host": [
+        "./vendor/minimax-code/packages/mcode-tools-host/src/index.ts"
+      ],
+      "@mavis/mcp": [
+        "./vendor/minimax-code/packages/agent-modules/mcp/src/index.ts"
+      ],
+      "@mavis/mcp/oauth": [
+        "./vendor/minimax-code/packages/agent-modules/mcp/src/oauth.ts"
+      ],
+      "@mavis/mcp/runtime/connection-pool": [
+        "./vendor/minimax-code/packages/agent-modules/mcp/src/runtime/connection-pool.ts"
+      ],
+      "@mavis/mcp/runtime/transport/factory": [
+        "./vendor/minimax-code/packages/agent-modules/mcp/src/runtime/transport/factory.ts"
+      ],
+      "@mavis/mcp/runtime/transport/http": [
+        "./vendor/minimax-code/packages/agent-modules/mcp/src/runtime/transport/http.ts"
+      ],
+      "@mavis/mcp/runtime/transport/stdio": [
+        "./vendor/minimax-code/packages/agent-modules/mcp/src/runtime/transport/stdio.ts"
+      ],
+      "@mavis/mcp/runtime/types": [
+        "./vendor/minimax-code/packages/agent-modules/mcp/src/runtime/types.ts"
+      ],
+      "@mavis/oauth-core": [
+        "./vendor/minimax-code/packages/oauth-core/src/index.ts"
+      ],
+      "@mavis/oauth-lease-protocol": [
+        "./vendor/minimax-code/packages/oauth-lease-protocol/src/index.ts"
+      ],
+      "@mavis/permission": [
+        "./vendor/minimax-code/packages/agent-modules/permission/src/index.ts"
+      ],
+      "@mavis/permission/plugin-hook-permission-port": [
+        "./vendor/minimax-code/packages/agent-modules/permission/src/plugin-hook-permission-port.ts"
+      ],
+      "@mavis/plugin-hooks": [
+        "./vendor/minimax-code/packages/agent-modules/plugin-hooks/src/index.ts"
+      ],
+      "@mavis/protocol": [
+        "./vendor/minimax-code/packages/protocol/src/index.ts"
+      ],
+      "@mavis/protocol/local": [
+        "./vendor/minimax-code/packages/protocol/src/local.ts"
+      ],
+      "@mavis/runaway-guard": [
+        "./vendor/minimax-code/packages/agent-modules/runaway-guard/src/index.ts"
+      ],
+      "@mavis/session-report": [
+        "./vendor/minimax-code/packages/agent-modules/session-report/src/index.ts"
+      ],
+      "@mavis/shared": [
+        "./vendor/minimax-code/packages/shared/src/index.ts"
+      ],
+      "@mavis/shared/advisor-call": [
+        "./vendor/minimax-code/packages/shared/src/advisor-call.ts"
+      ],
+      "@mavis/shared/agent-avatar": [
+        "./vendor/minimax-code/packages/shared/src/agent-avatar.ts"
+      ],
+      "@mavis/shared/agent-coordination": [
+        "./vendor/minimax-code/packages/shared/src/agent-coordination.ts"
+      ],
+      "@mavis/shared/agent-mention": [
+        "./vendor/minimax-code/packages/shared/src/agent-mention/index.ts"
+      ],
+      "@mavis/shared/asset-markup": [
+        "./vendor/minimax-code/packages/shared/src/asset-markup/index.ts"
+      ],
+      "@mavis/shared/base64": [
+        "./vendor/minimax-code/packages/shared/src/base64.ts"
+      ],
+      "@mavis/shared/bounded-json-stringify": [
+        "./vendor/minimax-code/packages/shared/src/bounded-json-stringify.ts"
+      ],
+      "@mavis/shared/bunny-assignment-purpose": [
+        "./vendor/minimax-code/packages/shared/src/bunny-assignment-purpose.ts"
+      ],
+      "@mavis/shared/bunny-links": [
+        "./vendor/minimax-code/packages/shared/src/bunny-links.ts"
+      ],
+      "@mavis/shared/bunny-task-report": [
+        "./vendor/minimax-code/packages/shared/src/bunny-task-report.ts"
+      ],
+      "@mavis/shared/byok-error-attribution": [
+        "./vendor/minimax-code/packages/shared/src/byok-error-attribution.ts"
+      ],
+      "@mavis/shared/cron-model": [
+        "./vendor/minimax-code/packages/shared/src/cron-model.ts"
+      ],
+      "@mavis/shared/cron-purpose": [
+        "./vendor/minimax-code/packages/shared/src/cron-purpose.ts"
+      ],
+      "@mavis/shared/daily-signin": [
+        "./vendor/minimax-code/packages/shared/src/daily-signin.ts"
+      ],
+      "@mavis/shared/drive-assets": [
+        "./vendor/minimax-code/packages/shared/src/drive-assets.ts"
+      ],
+      "@mavis/shared/eval-meta-info": [
+        "./vendor/minimax-code/packages/shared/src/eval-meta-info.ts"
+      ],
+      "@mavis/shared/fetched-web-sources": [
+        "./vendor/minimax-code/packages/shared/src/fetched-web-sources.ts"
+      ],
+      "@mavis/shared/file-source-citation": [
+        "./vendor/minimax-code/packages/shared/src/file-source-citation.ts"
+      ],
+      "@mavis/shared/global-events": [
+        "./vendor/minimax-code/packages/shared/src/global-events.ts"
+      ],
+      "@mavis/shared/goal-verifier-purpose": [
+        "./vendor/minimax-code/packages/shared/src/goal-verifier-purpose.ts"
+      ],
+      "@mavis/shared/hard-link-support": [
+        "./vendor/minimax-code/packages/shared/src/hard-link-support.ts"
+      ],
+      "@mavis/shared/image-dimensions": [
+        "./vendor/minimax-code/packages/shared/src/image-dimensions.ts"
+      ],
+      "@mavis/shared/keyed-operation-lane": [
+        "./vendor/minimax-code/packages/shared/src/keyed-operation-lane.ts"
+      ],
+      "@mavis/shared/llm-error-classifier": [
+        "./vendor/minimax-code/packages/shared/src/llm-error-classifier.ts"
+      ],
+      "@mavis/shared/llm-retry-event": [
+        "./vendor/minimax-code/packages/shared/src/llm-retry-event.ts"
+      ],
+      "@mavis/shared/local-resource-errors": [
+        "./vendor/minimax-code/packages/shared/src/local-resource-errors.ts"
+      ],
+      "@mavis/shared/local-runtime-diagnostics": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-diagnostics/index.ts"
+      ],
+      "@mavis/shared/local-runtime-diagnostics/event-sink": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-diagnostics/event-sink.ts"
+      ],
+      "@mavis/shared/local-runtime-diagnostics/jsonl-file-sink": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-diagnostics/jsonl-file-sink.ts"
+      ],
+      "@mavis/shared/local-runtime-diagnostics/redaction": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-diagnostics/redaction.ts"
+      ],
+      "@mavis/shared/local-runtime-diagnostics/types": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-diagnostics/types.ts"
+      ],
+      "@mavis/shared/local-runtime-logging": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-logging/index.ts"
+      ],
+      "@mavis/shared/local-runtime-logging/im-logger": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-logging/im-logger.ts"
+      ],
+      "@mavis/shared/local-runtime-logging/logger": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-logging/logger.ts"
+      ],
+      "@mavis/shared/local-runtime-logging/metric-registry": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-logging/metric-registry.ts"
+      ],
+      "@mavis/shared/local-runtime-logging/metrics": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-logging/metrics.ts"
+      ],
+      "@mavis/shared/local-runtime-managed-skills": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-managed-skills.ts"
+      ],
+      "@mavis/shared/local-runtime-paths": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-paths.ts"
+      ],
+      "@mavis/shared/local-runtime-safety": [
+        "./vendor/minimax-code/packages/shared/src/local-runtime-safety.ts"
+      ],
+      "@mavis/shared/local-user-input": [
+        "./vendor/minimax-code/packages/shared/src/local-user-input.ts"
+      ],
+      "@mavis/shared/logging": [
+        "./vendor/minimax-code/packages/shared/src/logging/index.ts"
+      ],
+      "@mavis/shared/logging/provider-error-summary": [
+        "./vendor/minimax-code/packages/shared/src/logging/provider-error-summary.ts"
+      ],
+      "@mavis/shared/logging/redact-log-secret": [
+        "./vendor/minimax-code/packages/shared/src/logging/redact-log-secret.ts"
+      ],
+      "@mavis/shared/mavis-tags": [
+        "./vendor/minimax-code/packages/shared/src/mavis-tags.ts"
+      ],
+      "@mavis/shared/mavis-widget-types": [
+        "./vendor/minimax-code/packages/shared/src/mavis-widget-types.ts"
+      ],
+      "@mavis/shared/mcode-context-mode": [
+        "./vendor/minimax-code/packages/shared/src/mcode-context-mode.ts"
+      ],
+      "@mavis/shared/mcp-invoke-arguments": [
+        "./vendor/minimax-code/packages/shared/src/mcp-invoke-arguments.ts"
+      ],
+      "@mavis/shared/media-asset-meta": [
+        "./vendor/minimax-code/packages/shared/src/media-asset-meta.ts"
+      ],
+      "@mavis/shared/memory-context-budget": [
+        "./vendor/minimax-code/packages/shared/src/memory-context-budget.ts"
+      ],
+      "@mavis/shared/memory-limits": [
+        "./vendor/minimax-code/packages/shared/src/memory-limits.ts"
+      ],
+      "@mavis/shared/memory-version": [
+        "./vendor/minimax-code/packages/shared/src/memory-version.ts"
+      ],
+      "@mavis/shared/metrics-proxy": [
+        "./vendor/minimax-code/packages/shared/src/metrics-proxy.ts"
+      ],
+      "@mavis/shared/miniapp-suggestion": [
+        "./vendor/minimax-code/packages/shared/src/miniapp-suggestion.ts"
+      ],
+      "@mavis/shared/miniapp-surface": [
+        "./vendor/minimax-code/packages/shared/src/miniapp-surface.ts"
+      ],
+      "@mavis/shared/models-dev": [
+        "./vendor/minimax-code/packages/shared/src/models-dev.ts"
+      ],
+      "@mavis/shared/navigation-text": [
+        "./vendor/minimax-code/packages/shared/src/navigation-text.ts"
+      ],
+      "@mavis/shared/nested-runtime-guard": [
+        "./vendor/minimax-code/packages/shared/src/nested-runtime-guard.ts"
+      ],
+      "@mavis/shared/next-step": [
+        "./vendor/minimax-code/packages/shared/src/next-step.ts"
+      ],
+      "@mavis/shared/platform-error-codes": [
+        "./vendor/minimax-code/packages/shared/src/platform-error-codes.ts"
+      ],
+      "@mavis/shared/plugin-id": [
+        "./vendor/minimax-code/packages/shared/src/plugin-id.ts"
+      ],
+      "@mavis/shared/plugin-mention": [
+        "./vendor/minimax-code/packages/shared/src/plugin-mention.ts"
+      ],
+      "@mavis/shared/pptx-rendering": [
+        "./vendor/minimax-code/packages/shared/src/pptx-rendering.ts"
+      ],
+      "@mavis/shared/product-build-identity": [
+        "./vendor/minimax-code/packages/shared/src/product-build-identity.ts"
+      ],
+      "@mavis/shared/product-time": [
+        "./vendor/minimax-code/packages/shared/src/product-time.ts"
+      ],
+      "@mavis/shared/project-bound-miniapp": [
+        "./vendor/minimax-code/packages/shared/src/project-bound-miniapp.ts"
+      ],
+      "@mavis/shared/project-icon": [
+        "./vendor/minimax-code/packages/shared/src/project-icon.ts"
+      ],
+      "@mavis/shared/questionnaire": [
+        "./vendor/minimax-code/packages/shared/src/questionnaire.ts"
+      ],
+      "@mavis/shared/rollout-bucket": [
+        "./vendor/minimax-code/packages/shared/src/rollout-bucket.ts"
+      ],
+      "@mavis/shared/runtime-boundary-env": [
+        "./vendor/minimax-code/packages/shared/src/runtime-boundary-env.ts"
+      ],
+      "@mavis/shared/runtime-i18n": [
+        "./vendor/minimax-code/packages/shared/src/runtime-i18n/index.ts"
+      ],
+      "@mavis/shared/runtime-transport": [
+        "./vendor/minimax-code/packages/shared/src/runtime-transport/index.ts"
+      ],
+      "@mavis/shared/safety-check-v2": [
+        "./vendor/minimax-code/packages/shared/src/safety-check-v2.ts"
+      ],
+      "@mavis/shared/segment-context-budget": [
+        "./vendor/minimax-code/packages/shared/src/segment-context-budget.ts"
+      ],
+      "@mavis/shared/sensitive-paths": [
+        "./vendor/minimax-code/packages/shared/src/sensitive-paths.ts"
+      ],
+      "@mavis/shared/shell-source-stages": [
+        "./vendor/minimax-code/packages/shared/src/shell-source-stages.ts"
+      ],
+      "@mavis/shared/source-citation-id": [
+        "./vendor/minimax-code/packages/shared/src/source-citation-id.ts"
+      ],
+      "@mavis/shared/source-provenance": [
+        "./vendor/minimax-code/packages/shared/src/source-provenance.ts"
+      ],
+      "@mavis/shared/storage-cleanup": [
+        "./vendor/minimax-code/packages/shared/src/storage-cleanup.ts"
+      ],
+      "@mavis/shared/subagent-model-rules": [
+        "./vendor/minimax-code/packages/shared/src/subagent-model-rules.ts"
+      ],
+      "@mavis/shared/subagent-roles": [
+        "./vendor/minimax-code/packages/shared/src/subagent-roles.ts"
+      ],
+      "@mavis/shared/thinking-effort": [
+        "./vendor/minimax-code/packages/shared/src/thinking-effort.ts"
+      ],
+      "@mavis/shared/turn-identity": [
+        "./vendor/minimax-code/packages/shared/src/turn-identity.ts"
+      ],
+      "@mavis/shared/turn-message-kind": [
+        "./vendor/minimax-code/packages/shared/src/turn-message-kind.ts"
+      ],
+      "@mavis/skills": [
+        "./vendor/minimax-code/packages/agent-modules/skills/src/index.ts"
+      ],
+      "@mavis/system-reminder": [
+        "./vendor/minimax-code/packages/agent-modules/system-reminder/src/index.ts"
+      ],
+      "@minimax/mcode-sandbox-runtime": [
+        "./vendor/minimax-code/third_party/sandbox-runtime/src/index.ts"
+      ],
+      "@minimax/mcode-sandbox-runtime/dist/sandbox/sandbox-manager.js": [
+        "./vendor/minimax-code/third_party/sandbox-runtime/src/sandbox/sandbox-manager.ts"
+      ],
+      "@minimax/mcode-sandbox-runtime/package.json": [
+        "./vendor/minimax-code/third_party/sandbox-runtime/package.json"
+      ]
+    }
+  },
+  "include": [
+    "packages/core/src/**/*.ts",
+    "vendor/minimax-code/packages/local-runtime/src/types/*.d.ts",
+    "vendor/minimax-code/third_party/pi-mono/packages/coding-agent/src/utils/*.d.ts"
+  ]
+}

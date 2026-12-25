@@ -1,0 +1,33 @@
+{
+  "name": "tiny-bunny",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight Agent Desktop Environment built on MiniMax Code local-runtime-v2.",
+  "engines": {
+    "node": ">=22.19 <23 || >=24.2 <27"
+  },
+  "scripts": {
+    "build": "pnpm run build:core",
+    "build:core": "node scripts/build-core.mjs",
+    "sync:upstream": "node scripts/sync-upstream.mjs",
+    "sync:upstream:check": "node scripts/sync-upstream.mjs --check",
+    "rebuild:native": "node scripts/rebuild-native.mjs",
+    "core:run": "node scripts/run-electron-node.mjs",
+    "core:start": "node scripts/run-electron-node.mjs dist/core/index.js",
+    "smoke:probe": "node scripts/run-electron-node.mjs dist/core/headless-smoke.js --probe",
+    "smoke:wish": "node scripts/run-electron-node.mjs dist/core/headless-smoke.js --wish",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "better-sqlite3": "12.11.1"
+  },
+  "devDependencies": {
+    "@electron/rebuild": "^4.2.1",
+    "@types/node": "^20.19.0",
+    "electron": "42.11.18",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  },
+  "license": "MIT"
+}

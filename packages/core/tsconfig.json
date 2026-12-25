@@ -1,0 +1,8 @@
+{
+  "extends": "../../tsconfig.json",
+  "include": [
+    "src/**/*.ts",
+    "../../vendor/minimax-code/packages/local-runtime/src/types/*.d.ts",
+    "../../vendor/minimax-code/third_party/pi-mono/packages/coding-agent/src/utils/*.d.ts"
+  ]
+}

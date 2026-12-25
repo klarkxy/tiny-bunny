@@ -1,0 +1,63 @@
+packages:
+  - "packages/*"
+  - "vendor/minimax-code/third_party/pi-mono/packages/agent"
+  - "vendor/minimax-code/third_party/pi-mono/packages/ai"
+  - "vendor/minimax-code/third_party/pi-mono/packages/coding-agent"
+  - "vendor/minimax-code/third_party/pi-mono/packages/tui"
+  - "vendor/minimax-code/third_party/sandbox-runtime"
+  - "vendor/minimax-code/packages/agent-core"
+  - "vendor/minimax-code/packages/agent-extension"
+  - "vendor/minimax-code/packages/agent-runtime"
+  - "vendor/minimax-code/packages/agent-tools"
+  - "vendor/minimax-code/packages/agent-modules/background-task"
+  - "vendor/minimax-code/packages/agent-modules/context-manager"
+  - "vendor/minimax-code/packages/agent-modules/conversation-contract"
+  - "vendor/minimax-code/packages/agent-modules/cron"
+  - "vendor/minimax-code/packages/agent-modules/goal"
+  - "vendor/minimax-code/packages/agent-modules/mcp"
+  - "vendor/minimax-code/packages/agent-modules/permission"
+  - "vendor/minimax-code/packages/agent-modules/plugin-hooks"
+  - "vendor/minimax-code/packages/agent-modules/runaway-guard"
+  - "vendor/minimax-code/packages/agent-modules/session-report"
+  - "vendor/minimax-code/packages/agent-modules/skills"
+  - "vendor/minimax-code/packages/agent-modules/system-reminder"
+  - "vendor/minimax-code/packages/browser-core"
+  - "vendor/minimax-code/packages/config"
+  - "vendor/minimax-code/packages/harness"
+  - "vendor/minimax-code/packages/local-runtime"
+  - "vendor/minimax-code/packages/local-runtime-v2"
+  - "vendor/minimax-code/packages/mcode-tools-host"
+  - "vendor/minimax-code/packages/oauth-core"
+  - "vendor/minimax-code/packages/oauth-lease-protocol"
+  - "vendor/minimax-code/packages/protocol"
+  - "vendor/minimax-code/packages/shared"
+
+nodeLinker: hoisted
+resolutionMode: highest
+# pnpm 11 defaults minimumReleaseAge to 1440m; with mirror registries this makes
+# non-latest major ranges fall back to pickLowest() (e.g. croner@9.0.0, pino-pretty@11.0.0).
+minimumReleaseAge: 0
+
+allowBuilds:
+  "@google/genai": false
+  "@vscode/ripgrep": true
+  better-sqlite3: true
+  canvas: false
+  electron: true
+  esbuild: true
+  protobufjs: false
+
+patchedDependencies:
+  "@google/genai@2.32.0": "vendor/minimax-code/patches/@google__genai@2.32.0.patch"
+
+overrides:
+  react: "18.3.1"
+  react-dom: "18.3.1"
+  "@modelcontextprotocol/sdk>@hono/node-server": "2.0.12"
+  "minimatch@>=10.2.5>brace-expansion": "5.0.9"
+  "ajv>fast-uri": "3.1.6"
+  "express-rate-limit>ip-address": "10.4.0"
+  vitest: "4.1.11"
+  "@vitest/coverage-v8": "4.1.11"
+  vite: "7.3.6"
+  hono: "4.13.5"
