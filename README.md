@@ -1,19 +1,88 @@
 # Tiny Bunny
 
-A lightweight desktop Agent Desktop Environment (ADE) powered by the open-source [MiniMax Code](https://github.com/MiniMax-AI/minimax-code) Bunny coordinator runtime, with full compatibility for official MiniApps.
+A lightweight Agent Desktop Environment (ADE) built on the open-source [MiniMax Code](https://github.com/MiniMax-AI/minimax-code) Bunny coordinator. Start with one conversation. Open a MiniApp alongside its own assistant when you need hands-on control.
 
-> **Status**: Design finalized; M0 bootstrap in progress.  
-> **Disclaimer**: Independent community/experimental project, not affiliated with or endorsed by MiniMax.
+> **Status:** M0–M4 are merged into `main`. The Electron desktop app runs locally. All **21/21 official samples** passed the offline host matrix (13 non-Agent + 8 Agent). Online BYOK testing is ready to start; model quality, token savings and end-to-end cloud workflows have **not** been verified.
+>
+> **Disclaimer:** Independent community experiment, not affiliated with or endorsed by MiniMax.
 
-## Core Design
+## Run the desktop app
 
-- **Narrow vertical Bunny chat by default**: Talk directly without managing projects, workspaces, or session lists; expand to inspect active work, the deliverable drawer, MiniApps, and settings.
-- **Per-MiniApp clean context**: Switch into MiniApp detail mode when hands-on work is needed; each MiniApp has its own clean context backed by a dedicated detail Agent (`worker-lite` + that MiniApp's own MCP, inheriting the Worker model by default and independently overridable), without polluting the main Bunny thread.
-- **Role-tiered models & on-demand plugin mounting**: Separate configurable models for `Bunny`, `Planner`, `Worker`, and `MiniApp Detail Agent`, with per-dispatch dynamic `mcpServers` selection so routine tasks stay lean.
-- **Segment handoff with clean history archival**: Automatic or manual segment rollover archives clean `user + final assistant reply` history (stripping tool noise) for natural retrieval without a permanent session sidebar.
-- **Persistent Core, detachable Shell**: Electron UI shell backed by a persistent local Node Core sidecar (`ELECTRON_RUN_AS_NODE=1`) so background tasks continue after closing the window.
+Use a Git checkout, Git with submodule support, Node.js `>=22.19 <23 || >=24.2 <27` (Node 24 LTS recommended), and pnpm `11.7.0`. Run these commands from the repository root. The initial setup needs network access for the upstream checkout, dependencies and Electron binaries.
 
-See the full design specification in [docs/design/tiny-bunny-design.md](docs/design/tiny-bunny-design.md).
+```sh
+pnpm run sync:upstream
+pnpm run sync:upstream:check
+pnpm install --frozen-lockfile
+pnpm run rebuild:native
+pnpm run typecheck
+pnpm run build:all
+pnpm run start:app
+```
+
+- Sync initializes `vendor/minimax-code` at the pinned commit `83d6ef8` and applies the five [upstream patches](patches/upstream/) in filename order. Do this **before installing**: the workspace and a dependency patch refer to the submodule. The check alone does not apply patches. On a fresh checkout, `sync:upstream` prints five `[apply]` entries, and `sync:upstream:check` then confirms five `[ok]` entries. Do not use `--reset` on a checkout with work to keep: it discards local submodule changes and cleans untracked files.
+- `rebuild:native` checks `better-sqlite3` against Electron's Node ABI. If no prebuilt binary is available, install Python and a native C++ build toolchain for your platform. Repeat after changing Electron or reinstalling dependencies. Core scripts launch through Electron in Node mode; do not set `ELECTRON_RUN_AS_NODE` globally for the desktop shell.
+- `build` builds only Core. `build:all` also builds the renderer and Electron shell. Closing the window normally keeps Core alive in the tray. Use **退出 Tiny Bunny** to stop it. To choose a persistent application directory, set `TINY_BUNNY_DATA_DIR` before launch to a dedicated private folder outside the checkout, never the MiniMax CLI profile.
+
+## Bring your own key (BYOK)
+
+You can open the shell without a key. For live MiniMax requests, go to **设置 → 模型与密钥**, select MiniMax, enter your key, choose **保存密钥**, and select the role models. Alternatively, supply `MINIMAX_API_KEY` through the launching process's environment using a secret manager. Fully quit and relaunch after changing the environment; reopening the window reuses the running Core. A saved key takes precedence over the environment.
+
+By default (when `TINY_BUNNY_DATA_DIR` is unset), the desktop app and headless runs use separate local directories; if you set `TINY_BUNNY_DATA_DIR` in your shell, unset it or pass `--data-dir` before running headless or verification commands so they do not touch your desktop profile. The online CLI commands below read `MINIMAX_API_KEY` from their **own environment**, not the desktop form. Treat runtime data directories as sensitive: the runtime can save provider credentials locally. Do not commit them, print keys or publish raw logs and reports.
+
+## What to expect
+
+- **Bunny:** a narrow chat without a session list. Expand it to see active work, the deliverable drawer and MiniApps. Turn over a segment to archive user messages and final replies without tool traffic.
+- **Roles:** Bunny coordinates, Planner investigates, and Worker executes with a per-dispatch `mcpServers` selection. The detail assistant inherits the Worker model by default and can override it.
+- **MiniApps:** each app keeps its own conversation and draft, separate from Bunny. The host mediates page and Node requests. Use trusted plugins only: an isolated view and loopback authentication do not sandbox arbitrary Node code.
+
+## Verify a build
+
+Run after `build:all`. Use a clean test environment without provider keys for offline checks. Fully quit the normal desktop app first. Unset inherited `MINIMAX_DATA_DIR` and `TINY_BUNNY_DATA_DIR` so test runs do not reuse real profiles. **For H5 explicitly set `TINY_BUNNY_DATA_DIR` to a fresh disposable directory** because its default can be the desktop profile. Unset it again before the matrix checks. Run suites serially. Electron shell checks require a graphical session, including on CI.
+
+| Stage | Command | What it checks |
+| --- | --- | --- |
+| M0 | `pnpm run smoke:probe` | Isolated startup, desktop vs CLI host, model precedence and skill discovery |
+| M1 | `pnpm run verify:m1-core` | Core HTTP/SSE, state, cards, rollover and clean history |
+| H5 | `pnpm run verify:electron-h5` | Real window close/reopen, Core continuity, event replay and owner credential isolation |
+| M2 | `pnpm run verify:m2` | Six offline groups including SQLite capability snapshots, model routing and dynamic MCP selection |
+| M3 | `pnpm run verify:m3-core` | Manifest validation, loopback guard, managed MCP, Gateway and 13 non-Agent cold starts |
+| M3 | `pnpm run verify:m3-shell` | Isolated views, draft confirmation and pop-out/return behavior |
+| M4 | `pnpm run verify:m4-core` | Node Agent IPC, page HTTP/SSE, session permissions and all 21 samples |
+| M4 | `pnpm run verify:m4-shell` | Page Agent calls, 3.1.4 session reads, cancellation, reload and restored drafts |
+
+### MiniApp samples for M3/M4
+
+Clone the [official sample repository](https://github.com/MiniMax-AI/MiniMax-Code-MiniApps) separately. On developer machines and CI, set `TINY_BUNNY_MINIAPP_SAMPLES_DIR` to its **repository root**, containing both `plugins/` and `examples/`, not to `plugins/` itself. The reference snapshot `62773d1` contains 20 plugins plus the `hello-miniapp` example. For a sibling checkout, use one of the following before running the four matrix commands:
+
+```powershell
+$env:TINY_BUNNY_MINIAPP_SAMPLES_DIR = (Resolve-Path ../MiniMax-Code-MiniApps).Path
+```
+
+```sh
+export TINY_BUNNY_MINIAPP_SAMPLES_DIR="$(cd ../MiniMax-Code-MiniApps && pwd)"
+```
+
+The variable supplies test fixtures, not a desktop plugin installation path. The 21/21 result covers cold starts, unauthenticated/authenticated page responses (401/200) and credential revocation. Seven of eight MCP endpoints listed tools; `minimax-video` returned the expected 401/503 on its **MCP endpoint** in offline setup mode, not on its page. Agent protocol checks use a deterministic test executor. See the reports for individual coverage and limitations.
+
+### Optional online checks (billable)
+
+With `MINIMAX_API_KEY` supplied securely in the environment and test-only offline executor flags unset, run in a fresh, private test environment:
+
+```sh
+pnpm run smoke:wish "Create a short checklist and report the result."
+node scripts/run-electron-node.mjs dist/core/headless-smoke.js --m2-bench
+```
+
+The wish requires a key; the benchmark reports `skipped: true` without one. Check each case, dispatched roles, token totals, cache reads, duration and actual outputs, not just the process exit code. The benchmark compares two simple cases and observes a separate planning task. It may create files in its test workspace. Redact local paths, session identifiers and personal data before sharing diagnostics.
+
+## Design and reports
+
+- [Product design and original hypotheses](docs/design/tiny-bunny-design.md)
+- [M0 · Runtime findings](docs/reports/m0-runtime-findings.md)
+- [M3 · Non-Agent MiniApp matrix](docs/reports/m3-miniapp-matrix.md)
+- [M4 · Full MiniApp matrix](docs/reports/m4-miniapp-matrix.md)
+- [M5 · Experiment summary, remaining online checks and Dorothy comparison](docs/reports/m5-experiment-summary.md)
 
 ## License & Attribution
 
