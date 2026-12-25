@@ -1,0 +1,19 @@
+import type { AgentStatus, ChatMessage, Conversation, Source, Timestamp, TurnOverReason } from './conversation.js'
+import type { InlineCard } from './cards.js'
+import type { LibraryItem, MiniApp, Task } from './workspace.js'
+
+/** Opaque resume position, not a numeric sequence. Replay starts after the last applied cursor. */
+export type Cursor = string
+export interface EventSubscription { after?: Cursor }
+
+/** Only displayable deltas and fully projected records cross the IPC boundary. */
+export type CoreEvent = { cursor: Cursor; at: Timestamp } & (
+  | { type: 'message.delta'; source: Conversation; segmentId: string; messageId: string; text: string }
+  | { type: 'message.upsert'; source: Source; segmentId: string; message: ChatMessage }
+  | { type: 'status.changed'; source: Conversation; status: AgentStatus }
+  | { type: 'segment.changed'; source: Conversation; previousSegmentId: string; segmentId: string; reason: TurnOverReason }
+  | { type: 'task.changed'; task: Task }
+  | { type: 'library.added'; item: LibraryItem }
+  | { type: 'card.changed'; card: InlineCard }
+  | { type: 'miniapp.changed'; app: MiniApp }
+)
