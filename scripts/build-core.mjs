@@ -11,9 +11,6 @@ import {
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { copyLocalRuntimeAssets } from "../vendor/minimax-code/scripts/lib/local-runtime-assets.mjs";
-import { shouldCopyTuiRuntimeResource } from "../vendor/minimax-code/scripts/lib/tui-package-privacy.mjs";
-import { readExtraction } from "../vendor/minimax-code/scripts/lib/release-metadata.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const vendorRoot = path.join(root, "vendor/minimax-code");
@@ -24,6 +21,16 @@ if (!existsSync(path.join(vendorRoot, "package.json"))) {
     "Missing vendor/minimax-code submodule. Run `pnpm run sync:upstream` (or `git submodule update --init vendor/minimax-code`) first.",
   );
 }
+
+const [
+  { copyLocalRuntimeAssets },
+  { shouldCopyTuiRuntimeResource },
+  { readExtraction },
+] = await Promise.all([
+  import("../vendor/minimax-code/scripts/lib/local-runtime-assets.mjs"),
+  import("../vendor/minimax-code/scripts/lib/tui-package-privacy.mjs"),
+  import("../vendor/minimax-code/scripts/lib/release-metadata.mjs"),
+]);
 
 const rootManifest = JSON.parse(
   readFileSync(path.join(root, "package.json"), "utf8"),

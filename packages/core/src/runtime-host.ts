@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -78,9 +78,40 @@ const NOOP_METRICS_REPORTER: NonNullable<CreateLocalRuntimeHostOptions['metricsR
   },
 };
 
-function normalizePathForComparison(inputPath: string): string {
+/** Tracks the last dataDir written to process.env by this module so subsequent calls don't reuse it implicitly. */
+let lastSelfAppliedDataDir: string | undefined;
+
+function canonicalizePathWithExistingAncestor(inputPath: string): string {
   const resolved = path.resolve(inputPath);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const trailingSegments: string[] = [];
+  let current = resolved;
+
+  while (!existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    trailingSegments.unshift(path.basename(current));
+    current = parent;
+  }
+
+  let realBase = current;
+  if (existsSync(current)) {
+    try {
+      realBase = realpathSync.native(current);
+    } catch {
+      try {
+        realBase = realpathSync(current);
+      } catch {
+        realBase = current;
+      }
+    }
+  }
+
+  return trailingSegments.length > 0 ? path.join(realBase, ...trailingSegments) : realBase;
+}
+
+function normalizePathForComparison(inputPath: string): string {
+  const canonical = canonicalizePathWithExistingAncestor(inputPath);
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
 function isSameOrSubpath(candidatePath: string, forbiddenRoot: string): boolean {
@@ -93,14 +124,15 @@ function isSameOrSubpath(candidatePath: string, forbiddenRoot: string): boolean 
 
 /**
  * Guards against accidentally sharing or mutating the user's `~/.minimax` profile
- * or the primary `H:\Code\tiny-bunny` repository directory.
+ * or the primary `H:\Code\tiny-bunny` repository directory (including via symlinks,
+ * junctions, or Windows 8.3 short paths).
  */
 export function assertSafeIsolatedDataDir(dataDir: string): string {
   const trimmed = dataDir.trim();
   if (!trimmed) {
     throw new Error('Tiny Bunny requires a non-empty isolated MINIMAX_DATA_DIR.');
   }
-  const resolved = path.resolve(trimmed);
+  const resolved = canonicalizePathWithExistingAncestor(trimmed);
   const userMinimaxDir = path.join(homedir(), '.minimax');
   if (isSameOrSubpath(resolved, userMinimaxDir)) {
     throw new Error(
@@ -116,14 +148,28 @@ export function assertSafeIsolatedDataDir(dataDir: string): string {
   return resolved;
 }
 
+function readExternalMinimaxDataDirEnv(): string | undefined {
+  const envValue = process.env.MINIMAX_DATA_DIR?.trim();
+  if (!envValue) return undefined;
+  if (
+    lastSelfAppliedDataDir !== undefined &&
+    normalizePathForComparison(envValue) === normalizePathForComparison(lastSelfAppliedDataDir)
+  ) {
+    return undefined;
+  }
+  return envValue;
+}
+
 /**
  * Resolves the isolated MINIMAX_DATA_DIR for Tiny Bunny headless or desktop runs.
+ * Ignores `MINIMAX_DATA_DIR` values written earlier in this same process by `createTinyBunnyRuntimeHost`
+ * so creating a second host without an explicit `dataDir` always gets a fresh directory.
  */
 export function resolveIsolatedDataDir(explicitDataDir?: string, runId?: string): string {
   const candidate =
     explicitDataDir?.trim() ||
     process.env.TINY_BUNNY_DATA_DIR?.trim() ||
-    process.env.MINIMAX_DATA_DIR?.trim();
+    readExternalMinimaxDataDirEnv();
   if (candidate) {
     return assertSafeIsolatedDataDir(candidate);
   }
@@ -146,6 +192,7 @@ export function enforceZeroTelemetryEnvironment(): void {
 }
 
 function applyIsolatedDataDirEnvironment(dataDir: string): void {
+  lastSelfAppliedDataDir = dataDir;
   process.env.MINIMAX_DATA_DIR = dataDir;
   process.env.MAVIS_DATA_DIR = dataDir;
   delete process.env.MINIMAX_PROFILE;
@@ -240,6 +287,7 @@ export async function createTinyBunnyRuntimeHost(
     await host.apiHost.ensureBuiltinAgents();
 
     let closed = false;
+    let closingPromise: Promise<void> | undefined;
     return {
       host,
       cliService: host.cliService,
@@ -250,17 +298,29 @@ export async function createTinyBunnyRuntimeHost(
       telemetryDisabled: true,
       close: async () => {
         if (closed) return;
-        closed = true;
-        await host.apiHost.close();
+        if (!closingPromise) {
+          closingPromise = host.apiHost
+            .close()
+            .then(() => {
+              closed = true;
+            })
+            .finally(() => {
+              closingPromise = undefined;
+            });
+        }
+        await closingPromise;
       },
     };
   } catch (error) {
     try {
       await host.apiHost.close();
     } catch (cleanupError) {
+      const startupSummary = error instanceof Error ? error.message : String(error);
+      const cleanupSummary =
+        cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
       throw new AggregateError(
         [error, cleanupError],
-        'Tiny Bunny runtime host startup cleanup failed.',
+        `Tiny Bunny runtime host startup failed (${startupSummary}); cleanup also failed (${cleanupSummary}).`,
       );
     }
     throw error;

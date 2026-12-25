@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -20,7 +20,7 @@ export interface ProbeReport {
     readonly MINIMAX_DATA_DIR: string | undefined;
     readonly MCODE_DISABLE_TELEMETRY: string | undefined;
     readonly DO_NOT_TRACK: string | undefined;
-    readonly userMinimaxDirTouched: false;
+    readonly userMinimaxDirTouched: boolean;
   };
   readonly bootstrap: {
     readonly dataDir: string;
@@ -106,6 +106,37 @@ function setDiff(left: readonly string[], right: readonly string[]): string[] {
 function formatError(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+interface DirMtimeSnapshot {
+  readonly exists: boolean;
+  readonly mtimeMs: number | null;
+}
+
+function snapshotDirMtime(targetPath: string): DirMtimeSnapshot {
+  if (!existsSync(targetPath)) {
+    return { exists: false, mtimeMs: null };
+  }
+  try {
+    return { exists: true, mtimeMs: statSync(targetPath).mtimeMs };
+  } catch {
+    return { exists: true, mtimeMs: null };
+  }
+}
+
+async function awaitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 function prepareProbeWorkspace(baseDir: string): {
@@ -278,6 +309,7 @@ export async function runProbe(options: {
   const workspace = prepareProbeWorkspace(path.join(baseDataDir, 'workspaces'));
 
   const userMinimaxPath = path.join(homedir(), '.minimax');
+  const userMinimaxBefore = snapshotDirMtime(userMinimaxPath);
   const desktopHost = await createTinyBunnyRuntimeHost({
     dataDir: desktopDataDir,
     profile: 'desktop',
@@ -381,6 +413,11 @@ export async function runProbe(options: {
       ? await listNativeToolNamesForSession(cliHost, cliSessionId, 'mavis', false)
       : [];
 
+    const userMinimaxAfter = snapshotDirMtime(userMinimaxPath);
+    const userMinimaxDirTouched =
+      userMinimaxBefore.exists !== userMinimaxAfter.exists ||
+      userMinimaxBefore.mtimeMs !== userMinimaxAfter.mtimeMs;
+
     const report: ProbeReport = {
       generatedAt: new Date().toISOString(),
       nodeVersion: process.version,
@@ -390,7 +427,7 @@ export async function runProbe(options: {
         MINIMAX_DATA_DIR: process.env.MINIMAX_DATA_DIR,
         MCODE_DISABLE_TELEMETRY: process.env.MCODE_DISABLE_TELEMETRY,
         DO_NOT_TRACK: process.env.DO_NOT_TRACK,
-        userMinimaxDirTouched: false,
+        userMinimaxDirTouched,
       },
       bootstrap: {
         dataDir: desktopDataDir,
@@ -412,7 +449,7 @@ export async function runProbe(options: {
           'miniapp tool is registered via createMiniAppControlExtension (AgentExtension) rather than buildOwnerTurnToolSources; ' +
           'desktopHasMiniAppApplication=true confirms MiniApp Supervisor & control extension mounted under runtimeOwnerKind="electron", ' +
           'while cliHasMiniAppApplication=false confirms they are absent under runtimeOwnerKind="tui"/capabilityProfile="cli". ' +
-          `user ~/.minimax exists=${existsSync(userMinimaxPath)} (untouched).`,
+          `user ~/.minimax exists=${userMinimaxAfter.exists}, touched=${userMinimaxDirTouched} (verified via before/after stat mtime).`,
       },
       finding2AgentModelVsTaskModel: finding2,
       finding3SkillsAndCapabilityProfile: {
@@ -712,7 +749,7 @@ export async function runWish(options: WishRunOptions): Promise<WishRunResult> {
   } finally {
     eventAbort.abort();
     if (eventPump) {
-      await eventPump.catch(() => undefined);
+      await awaitWithTimeout(eventPump, 2_000);
     }
     await runtime.close();
   }

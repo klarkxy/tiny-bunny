@@ -8,12 +8,12 @@
 
 ## 结论总览
 
-| 编号 | 核查项 | 静态源码结论 | 对后续里程碑的直接影响 | 实跑 `--probe` 状态 |
+| 编号 | 核查项 | 静态源码结论 | 对后续里程碑的直接影响 | 验证状态与实测范围 |
 | --- | --- | --- | --- | --- |
-| 1 | coordinator 模式下 Bunny 主会话能否直接调 `miniapp` 工具 | **`runtimeOwnerKind === 'electron'` 下可以直调，但 `action: 'open'` 需注入 `miniAppSurface`；`cli`/`tui` 模式下完全不可用** | Tiny Bunny Core 必须以 `runtimeOwnerKind: 'electron'` 启动（禁 `tui`/`cli`）；M3 注入 `MiniAppPresenter` 后主会话与 Core API 均可直控 MiniApp | **已实证**：`desktopHasMiniAppApplication=true`（`miniApps.list()` 返回 `0`），`cliHasMiniAppApplication=false` |
-| 2 | 自定义 `agent.md` 的 `model` 会否被全局 `taskModel` 覆盖 | **会被覆盖（双层机制）**：Bunny 派发任务经 `bunnyTaskModel` 写入 `session.effectiveModel` 后优先级高于 `session-target-agent`（`agent.md`） | U5 必须同时在 `bunnyTaskModel` / `assignment.service.ts` 源头按目标 Agent（Planner / Worker / 细节 Agent）区分模型，不能仅靠 `agent.md` 声明 | **已实证**：`probe-planner`（声明 `MiniMax-M2.5`）未传覆盖时 `effectiveModel=null`，传全局 `taskModel` 后变为 `minimax/MiniMax-M2.7`（`overriddenByTaskModel=true`） |
-| 3A | `.agents/skills` 在任务会话中的发现路径 | 默认开启（`walkUp: true`, priority `55`），从 `workspaceDir` 向上至 `.git` 根扫描；无 `.git` 时仅扫当前目录；且会默认扫宿主机 `~/.agents/skills` 等用户外部源 | 任务跑在 Git 仓库/Worktree 内会自动发现根 `.agents/skills`；跑在 Space `artifacts/`（无 `.git`）仅扫该目录；如需完全隔离宿主机技能需关闭 `skills.external.sources.user-*` | **已实证**：嵌套子目录 `nested=true`、无 `.git` 独立目录 `standalone=false`；同时实测确认宿主机 `~/.agents/skills` 确被一并发现 |
-| 3B | `capabilityProfile`（`cli` vs `desktop`）工具上限差异 | 类型为 `'cli' \| undefined`（无 `'desktop'` 字面量）；`cli` + `tui/cliEmbedded` 会强制关闭 `mavis`、MiniApp、Memory、Cron、CU，并隐藏 `mavis-doctor`/`plugin-creator` | Tiny Bunny 必须采用 Desktop profile（`runtimeOwnerKind: 'electron'`, `capabilityProfile: undefined`） | **已实证（宿主层）**：宿主层 MiniApp 能力分化已证实（`true` vs `false`）；`buildOwnerTurnToolSources` / `listRuntimeSkills` 属 turn 级权限裁切前的原始源，返回 diff 为空（见下方实测注记） |
+| 1 | coordinator 模式下 Bunny 主会话能否直接调 `miniapp` 工具 | **`runtimeOwnerKind === 'electron'` 下可以直调，但 `action: 'open'` 需注入 `miniAppSurface`；`cli`/`tui` 模式下完全不可用** | Tiny Bunny Core 必须以 `runtimeOwnerKind: 'electron'` 启动（禁 `tui`/`cli`）；M3 注入 `MiniAppPresenter` 后主会话与 Core API 均可直控 MiniApp | **宿主层已实证 / 待在线实测**：离线 `--probe` 证实 `desktopHasMiniAppApplication=true`（`miniApps.list()` 返回 `0`）vs `cliHasMiniAppApplication=false`；主会话 LLM 直调 `miniapp` 及 `action: 'open'` 留待在线 `--wish` 与 M3 注入 `miniAppSurface` 后端到端实测 |
+| 2 | 自定义 `agent.md` 的 `model` 会否被全局 `taskModel` 覆盖 | **会被覆盖（双层机制）**：Bunny 派发任务经 `bunnyTaskModel` 写入 `session.effectiveModel` 后优先级高于 `session-target-agent`（`agent.md`） | U5 必须同时在 `bunnyTaskModel` / `assignment.service.ts` 源头按目标 Agent（Planner / Worker / 细节 Agent）区分模型，不能仅靠 `agent.md` 声明 | **静态结论 + 会话层已实证 / 待在线实测**：离线 `--probe` 证实 `probe-planner`（声明 `MiniMax-M2.5`）未传覆盖时 `effectiveModel=null`，传全局 `taskModel` 后被覆盖为 `minimax/MiniMax-M2.7`（`overriddenByTaskModel=true`）；真实 LLM 派发链路待在线 `--wish` 补充验证 |
+| 3A | `.agents/skills` 在任务会话中的发现路径 | 默认开启（`walkUp: true`, priority `55`），从 `workspaceDir` 向上至 `.git` 根扫描；无 `.git` 时仅扫当前目录；且会默认扫宿主机 `~/.agents/skills` 等用户外部源 | 任务跑在 Git 仓库/Worktree 内会自动发现根 `.agents/skills`；跑在 Space `artifacts/`（无 `.git`）仅扫该目录；如需完全隔离宿主机技能需关闭 `skills.external.sources.user-*` | **已实证（离线 `--probe`）**：嵌套子目录 `nested=true`、无 `.git` 独立目录 `standalone=false`，并实测确认宿主机 `~/.agents/skills` 用户技能确被一并扫入 |
+| 3B | `capabilityProfile`（`cli` vs `desktop`）工具上限差异 | 类型为 `'cli' \| undefined`（无 `'desktop'` 字面量）；`cli` + `tui/cliEmbedded` 会强制关闭 `mavis`、MiniApp、Memory、Cron、CU，并隐藏 `mavis-doctor`/`plugin-creator` | Tiny Bunny 必须采用 Desktop profile（`runtimeOwnerKind: 'electron'`, `capabilityProfile: undefined`） | **静态结论 + 宿主层已实证 / Turn 级裁切待在线实测**：宿主层 MiniApp 能力分化已实证（`true` vs `false`）；`buildOwnerTurnToolSources` / `listRuntimeSkills` 为 turn 级裁切前原始源，diff 为空（见下方实测注记） |
 
 ---
 
@@ -127,19 +127,19 @@
 
 ## Mago 实跑 `--probe` 实证回填区
 
-> Mago 已在 `H:\Worktrees\tiny-bunny-m0` 完成串行 `pnpm install` → `rebuild:native` → `sync:upstream:check` → `typecheck` → `build:core` → 空目录 `--probe` 实测，以下全部为真实运行输出证据。
+> Mago 已在隔离 worktree（`<worktree>`）完成串行 `pnpm install` → `rebuild:native` → `sync:upstream:check` → `typecheck` → `build:core` → 空目录 `--probe` 实测；下方为脱敏后的真实运行输出证据（本机绝对路径、会话 ID 与宿主机个人技能名已替换为占位符/统计描述）。
 
 ### 1. 执行环境与命令
-- 执行日期：`2026-12-26`（`generatedAt: 2026-12-25T17:29:26.573Z`）
-- 执行命令：`pnpm run smoke:probe -- --data-dir H:\Temp\tiny-bunny-dev\m0-probe-1 --json-out H:\Temp\tiny-bunny-dev\m0-probe-1\probe-report.json`
-- Node / Electron ABI（`process.version` / `ELECTRON_RUN_AS_NODE`）：`v24.19.0` / `ELECTRON_RUN_AS_NODE=1`（Electron `42.11.18`，`ABI=146`，`execPath: H:\Worktrees\tiny-bunny-m0\node_modules\electron\dist\electron.exe`；`rebuild:native` 实测 `better-sqlite3` 在该 ABI 下 `:memory:` 建表查询通过）
+- 执行日期：`2026-12-26`
+- 执行命令：`pnpm run smoke:probe -- --data-dir <dataDir> --json-out <dataDir>/probe-report.json`
+- Node / Electron ABI（`process.version` / `ELECTRON_RUN_AS_NODE`）：`v24.19.0` / `ELECTRON_RUN_AS_NODE=1`（Electron `42.11.18`，`ABI=146`，`execPath: <worktree>/node_modules/electron/dist/electron.exe`；`rebuild:native` 实测 `better-sqlite3` 在该 ABI 下 `:memory:` 建表查询通过）
 - 退出码：`0`
 
 ### 2. 基础引导与隔离核验
-- `dataDir`：`H:\Temp\tiny-bunny-dev\m0-probe-1\desktop`（CLI 对比宿主隔离在 `H:\Temp\tiny-bunny-dev\m0-probe-1\cli`）
-- `bunnyAgentName` / `bunnyMainSessionId`：`bunny` / `mvs_e016632a31614a639a46c3f722d7ae6a`（`bunnyMainSessionModel: minimax/MiniMax-M3.1-Flash`，`thinking: {"effort":"low"}`，`bunnySpacesCount: 0`）
+- `dataDir`：`<dataDir>/desktop`（CLI 对比宿主隔离在 `<dataDir>/cli`）
+- `bunnyAgentName` / `bunnyMainSessionId`：`bunny` / `<bunnyMainSessionId>`（`bunnyMainSessionModel: minimax/MiniMax-M3.1-Flash`，`thinking: {"effort":"low"}`，`bunnySpacesCount: 0`）
 - `MCODE_DISABLE_TELEMETRY` / `DO_NOT_TRACK`：`1` / `1`（`desktopDiagnosticsSummary.auth.tokenPresent: false`，`byok.minimaxApiKeyPresent: false`）
-- 用户 `~/.minimax` 未被触碰确认：实跑前后独立检查 `~/.minimax` 目录 `LastWriteTimeUtc` 均为 `2026-12-25T17:24:56.6306807Z`（零修改）
+- 用户 `~/.minimax` 未被触碰确认：`userMinimaxDirTouched=false`（跑前与跑后独立比对 `~/.minimax` 目录 `stat` mtime 完全一致，零修改）
 
 ### 3. 三项底牌实测输出对照
 - **底牌 ①（MiniApp）**：
@@ -148,12 +148,12 @@
   - `desktopMiniAppsListedCount`：`0`（`host.application.miniApps.list()` 正常返回空列表，无报错；`desktopBunnyToolSourcesCount: 50`，`runtimeOwner.kind: "electron"`）
 - **底牌 ②（`agent.md` model vs 全局 `taskModel`）**：
   - `customAgentRegistered`：`true`（`probe-planner`，声明 `model: minimax/MiniMax-M2.5`）
-  - `sessionWithoutExplicitModel.effectiveModel`：`null`（`sessionId: mvs_80db716690f64e09910bc05fbdc6ba82`）
-  - `sessionWithGlobalTaskModelOverride.effectiveModel` / `overriddenByTaskModel`：`minimax/MiniMax-M2.7` / `true`（`sessionId: mvs_c5b0fb8894c5495f8e78e05313727ff9`）
+  - `sessionWithoutExplicitModel.effectiveModel`：`null`（`sessionId: <sessionId-no-override>`）
+  - `sessionWithGlobalTaskModelOverride.effectiveModel` / `overriddenByTaskModel`：`minimax/MiniMax-M2.7` / `true`（`sessionId: <sessionId-with-override>`）
 - **底牌 ③（`.agents/skills` & `cli` vs `desktop` diff）**：
   - `nestedWorkspaceDiscoveredProbeSkill`：`true`（`probe-git-repo/packages/subpkg` 向上扫描命中 `probe-git-repo/.agents/skills/probe-workspace-skill`）
   - `standaloneDirDiscoveredProbeSkill`：`false`（无 `.git` 的 `probe-no-git-dir` 未命中）
-  - 宿主机用户技能外溢实证：`nestedWorkspaceSkillNames`（共 30 项）中确实包含宿主机 `~/.agents/skills` 的用户技能（如 `doro-code-mode`、`frontend-design`、`playwright-cli`、`repo-chat-history`、`shadcn`、`skill-vetter`、`versioning-policy`、`zhihu-search`），印证上文“仅隔离 `MINIMAX_DATA_DIR` 仍会默认扫宿主机外部技能源”的工程提醒。
+  - 宿主机用户技能外溢实证：`nestedWorkspaceSkillNames` 共 30 项，包含工作区探针技能及宿主机 `~/.agents/skills` 下的用户技能，印证上文“仅隔离 `MINIMAX_DATA_DIR` 仍会默认扫宿主机外部技能源”的工程提醒。
   - `desktopOnlyTools` / `cliOnlyTools`：`[]` / `[]`（两边 `buildOwnerTurnToolSources` 均返回相同 50 个原始 native tool）
   - `desktopOnlySkills` / `cliOnlySkills`：`[]` / `[]`（两边 `listRuntimeSkills` 均返回相同 30 个 skill）
   - 实测注记：`buildOwnerTurnToolSources` 与 `listRuntimeSkills` 取的是 turn 级 `local-turn-tool-authority` 与 `AgentExtension` 裁切前的原始集合，因此这两个字段为空 diff 属预期边界；`cli` vs `desktop` 在运行时的实质分化已在宿主层直接证实（`desktopHasMiniAppApplication: true` vs `cliHasMiniAppApplication: false`、`capabilities.electronHost: true / cliEmbedded: false`）。

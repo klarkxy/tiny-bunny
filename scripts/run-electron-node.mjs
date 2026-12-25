@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,19 +36,48 @@ const childEnv = {
   MCODE_DISABLE_TELEMETRY: process.env.MCODE_DISABLE_TELEMETRY ?? "1",
 };
 
-const result = spawnSync(electronBinary, cliArgs, {
+const child = spawn(electronBinary, cliArgs, {
   cwd: process.cwd(),
   env: childEnv,
   stdio: "inherit",
 });
 
-if (result.error) {
-  console.error(`Failed to launch Electron in Node mode: ${result.error.message}`);
+const forwardSignal = (signal) => {
+  if (!child.killed && child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill(signal);
+    } catch {
+      // Child may have already exited.
+    }
+  }
+};
+
+const onSigInt = () => forwardSignal("SIGINT");
+const onSigTerm = () => forwardSignal("SIGTERM");
+
+process.on("SIGINT", onSigInt);
+process.on("SIGTERM", onSigTerm);
+
+const cleanupListeners = () => {
+  process.off("SIGINT", onSigInt);
+  process.off("SIGTERM", onSigTerm);
+};
+
+child.once("error", (error) => {
+  cleanupListeners();
+  console.error(`Failed to launch Electron in Node mode: ${error.message}`);
   process.exit(1);
-}
+});
 
-if (result.signal) {
-  process.kill(process.pid, result.signal);
-}
-
-process.exit(result.status ?? 0);
+child.once("exit", (code, signal) => {
+  cleanupListeners();
+  if (signal) {
+    try {
+      process.kill(process.pid, signal);
+    } catch {
+      process.exit(1);
+    }
+    return;
+  }
+  process.exit(code ?? 0);
+});

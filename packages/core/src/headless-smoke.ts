@@ -1,5 +1,20 @@
 import { runProbe, runWish } from './smoke-runner.js';
 
+function requireOptionValue(flag: string, value: string | undefined): string {
+  if (value === undefined || value.trim() === '' || value.startsWith('--')) {
+    throw new Error(`Option ${flag} requires a non-empty value (got: ${value ?? '<missing>'}).`);
+  }
+  return value;
+}
+
+function parsePositiveTimeoutMs(raw: string): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`Option --timeout-ms requires a positive number of milliseconds (got: ${raw}).`);
+  }
+  return parsed;
+}
+
 function parseCliArgs(argv: readonly string[]): {
   mode: 'probe' | 'wish' | 'help';
   wish?: string;
@@ -17,31 +32,37 @@ function parseCliArgs(argv: readonly string[]): {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === undefined) continue;
     if (arg === '--probe') {
       mode = 'probe';
     } else if (arg === '--wish') {
       mode = 'wish';
-      wish = argv[++i];
-    } else if (arg?.startsWith('--wish=')) {
+      wish = requireOptionValue('--wish', argv[++i]);
+    } else if (arg.startsWith('--wish=')) {
       mode = 'wish';
-      wish = arg.slice('--wish='.length);
+      wish = requireOptionValue('--wish', arg.slice('--wish='.length));
     } else if (arg === '--data-dir') {
-      dataDir = argv[++i];
-    } else if (arg?.startsWith('--data-dir=')) {
-      dataDir = arg.slice('--data-dir='.length);
+      dataDir = requireOptionValue('--data-dir', argv[++i]);
+    } else if (arg.startsWith('--data-dir=')) {
+      dataDir = requireOptionValue('--data-dir', arg.slice('--data-dir='.length));
     } else if (arg === '--json-out') {
-      jsonOut = argv[++i];
-    } else if (arg?.startsWith('--json-out=')) {
-      jsonOut = arg.slice('--json-out='.length);
+      jsonOut = requireOptionValue('--json-out', argv[++i]);
+    } else if (arg.startsWith('--json-out=')) {
+      jsonOut = requireOptionValue('--json-out', arg.slice('--json-out='.length));
     } else if (arg === '--model') {
-      model = argv[++i];
-    } else if (arg?.startsWith('--model=')) {
-      model = arg.slice('--model='.length);
+      model = requireOptionValue('--model', argv[++i]);
+    } else if (arg.startsWith('--model=')) {
+      model = requireOptionValue('--model', arg.slice('--model='.length));
     } else if (arg === '--timeout-ms') {
-      const parsed = Number(argv[++i]);
-      if (Number.isFinite(parsed) && parsed > 0) timeoutMs = parsed;
+      timeoutMs = parsePositiveTimeoutMs(requireOptionValue('--timeout-ms', argv[++i]));
+    } else if (arg.startsWith('--timeout-ms=')) {
+      timeoutMs = parsePositiveTimeoutMs(
+        requireOptionValue('--timeout-ms', arg.slice('--timeout-ms='.length)),
+      );
     } else if (arg === '--help' || arg === '-h') {
       mode = 'help';
+    } else {
+      throw new Error(`Unknown CLI argument: ${arg}`);
     }
   }
 

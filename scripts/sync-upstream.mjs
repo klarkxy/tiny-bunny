@@ -17,11 +17,15 @@ if (args.has("--help") || args.has("-h")) {
     [
       "Usage: node scripts/sync-upstream.mjs [--check] [--reset]",
       "",
-      "  --check   Verify submodule state and check patches/upstream/*.patch without modifying files.",
-      "  --reset   Reset vendor/minimax-code to its pinned commit before re-applying all patches.",
+      "  --check   Verify submodule HEAD matches pinned gitlink, working tree is clean, and check patches/upstream/*.patch.",
+      "  --reset   Reset vendor/minimax-code to the pinned gitlink commit before re-applying all patches.",
     ].join("\n"),
   );
   process.exit(0);
+}
+
+if (checkOnly && resetSubmodule) {
+  throw new Error("--reset cannot be combined with --check.");
 }
 
 function runGit(gitArgs, cwd = root, options = {}) {
@@ -41,10 +45,37 @@ function tryGit(gitArgs, cwd = root) {
   }
 }
 
+function resolvePinnedGitlinkSha() {
+  const fromHead = runGit(["ls-tree", "HEAD", "--", submoduleRelPath], root).trim();
+  const headMatch = /^160000\s+commit\s+([0-9a-f]{40})\t/u.exec(fromHead);
+  if (headMatch) {
+    return headMatch[1];
+  }
+
+  const fromIndex = runGit(
+    ["ls-files", "--stage", "--", submoduleRelPath],
+    root,
+  ).trim();
+  const indexMatch = /^160000\s+([0-9a-f]{40})\s+\d+\t/u.exec(fromIndex);
+  if (indexMatch) {
+    return indexMatch[1];
+  }
+
+  throw new Error(
+    `Unable to resolve pinned gitlink commit for ${submoduleRelPath} from HEAD or index.`,
+  );
+}
+
+function readDirtyStatus() {
+  return runGit(["status", "--porcelain"], submoduleDir).trim();
+}
+
+const pinnedSha = resolvePinnedGitlinkSha();
+
 if (!existsSync(path.join(submoduleDir, ".git"))) {
   if (checkOnly) {
     throw new Error(
-      `Submodule ${submoduleRelPath} is not initialized. Run \`pnpm run sync:upstream\` to initialize it.`,
+      `Submodule ${submoduleRelPath} is not initialized (expected ${pinnedSha}). Run \`pnpm run sync:upstream\` to initialize it.`,
     );
   }
   console.log(`Initializing submodule ${submoduleRelPath}...`);
@@ -53,17 +84,47 @@ if (!existsSync(path.join(submoduleDir, ".git"))) {
   });
 }
 
-const headSha = runGit(["rev-parse", "HEAD"], submoduleDir).trim();
-console.log(`Upstream submodule ${submoduleRelPath} @ ${headSha}`);
-
 if (resetSubmodule) {
-  if (checkOnly) {
-    throw new Error("--reset cannot be combined with --check.");
+  console.log(`Resetting ${submoduleRelPath} to pinned gitlink ${pinnedSha}...`);
+  if (!tryGit(["cat-file", "-e", `${pinnedSha}^{commit}`], submoduleDir)) {
+    runGit(["submodule", "update", "--init", "--force", submoduleRelPath], root, {
+      inherit: true,
+    });
   }
-  console.log(`Resetting ${submoduleRelPath} working tree to pinned HEAD...`);
-  runGit(["checkout", "--force", "HEAD"], submoduleDir, { inherit: true });
+  runGit(["checkout", "--force", pinnedSha], submoduleDir, { inherit: true });
   runGit(["clean", "-fd"], submoduleDir, { inherit: true });
 }
+
+let headSha = runGit(["rev-parse", "HEAD"], submoduleDir).trim();
+
+if (headSha !== pinnedSha) {
+  if (checkOnly) {
+    throw new Error(
+      `Submodule ${submoduleRelPath} HEAD (${headSha}) does not match pinned gitlink (${pinnedSha}). Run \`pnpm run sync:upstream -- --reset\` to align.`,
+    );
+  }
+  const dirtyBeforeCheckout = readDirtyStatus();
+  if (dirtyBeforeCheckout.length > 0) {
+    throw new Error(
+      `Submodule ${submoduleRelPath} HEAD (${headSha}) differs from pinned gitlink (${pinnedSha}) and has local modifications. Re-run with \`--reset\` to discard changes and align.`,
+    );
+  }
+  console.log(`Aligning ${submoduleRelPath} from ${headSha} to pinned ${pinnedSha}...`);
+  if (!tryGit(["cat-file", "-e", `${pinnedSha}^{commit}`], submoduleDir)) {
+    runGit(["submodule", "update", "--init", submoduleRelPath], root, {
+      inherit: true,
+    });
+  }
+  runGit(["checkout", "--detach", pinnedSha], submoduleDir, { inherit: true });
+  headSha = runGit(["rev-parse", "HEAD"], submoduleDir).trim();
+  if (headSha !== pinnedSha) {
+    throw new Error(
+      `Failed to align ${submoduleRelPath} to pinned gitlink ${pinnedSha} (current HEAD: ${headSha}).`,
+    );
+  }
+}
+
+console.log(`Upstream submodule ${submoduleRelPath} @ ${headSha} (matches pinned gitlink)`);
 
 const patchFiles = existsSync(patchesDir)
   ? readdirSync(patchesDir)
@@ -71,9 +132,25 @@ const patchFiles = existsSync(patchesDir)
       .sort((a, b) => a.localeCompare(b, "en"))
   : [];
 
+const dirtyStatus = readDirtyStatus();
+
 if (patchFiles.length === 0) {
-  console.log("No upstream patches found in patches/upstream/ (0 to apply).");
+  if (dirtyStatus.length > 0) {
+    throw new Error(
+      `Submodule ${submoduleRelPath} working tree is dirty with 0 patches configured:\n${dirtyStatus}`,
+    );
+  }
+  console.log("No upstream patches found in patches/upstream/ (0 to apply, working tree clean).");
   process.exit(0);
+}
+
+const untrackedLines = dirtyStatus
+  .split(/\r?\n/u)
+  .filter((line) => line.startsWith("?? "));
+if (checkOnly && untrackedLines.length > 0) {
+  throw new Error(
+    `Submodule ${submoduleRelPath} contains untracked files:\n${untrackedLines.join("\n")}`,
+  );
 }
 
 console.log(

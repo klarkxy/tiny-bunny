@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Lightweight Agent Desktop Environment built on MiniMax Code local-runtime-v2.",
+  "packageManager": "pnpm@11.7.0",
   "engines": {
     "node": ">=22.19 <23 || >=24.2 <27"
   },
