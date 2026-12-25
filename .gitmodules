@@ -1,0 +1,3 @@
+[submodule "vendor/minimax-code"]
+	path = vendor/minimax-code
+	url = https://github.com/MiniMax-AI/minimax-code

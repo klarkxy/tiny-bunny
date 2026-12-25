@@ -1,0 +1,36 @@
+{
+  "name": "@tiny-bunny/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Tiny Bunny headless runtime host wrapper and M0 verification harness over @mavis/local-runtime-v2 (bundled by root scripts/build-core.mjs into dist/core).",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./runtime-host": {
+      "types": "./src/runtime-host.ts",
+      "default": "./src/runtime-host.ts"
+    },
+    "./smoke-runner": {
+      "types": "./src/smoke-runner.ts",
+      "default": "./src/smoke-runner.ts"
+    },
+    "./headless-smoke": {
+      "types": "./src/headless-smoke.ts",
+      "default": "./src/headless-smoke.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@mavis/local-runtime-v2": "workspace:*",
+    "@mavis/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "typescript": "^5.9.3"
+  }
+}
