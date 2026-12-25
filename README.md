@@ -20,7 +20,7 @@ pnpm run build:all
 pnpm run start:app
 ```
 
-- Sync initializes `vendor/minimax-code` at the pinned commit `83d6ef8` and applies the five [upstream patches](patches/upstream/) in filename order. Do this **before installing**: the workspace and a dependency patch refer to the submodule. The check alone does not apply patches. After sync, expect five `[ok]` entries. Do not use `--reset` on a checkout with work to keep: it discards local submodule changes and cleans untracked files.
+- Sync initializes `vendor/minimax-code` at the pinned commit `83d6ef8` and applies the five [upstream patches](patches/upstream/) in filename order. Do this **before installing**: the workspace and a dependency patch refer to the submodule. The check alone does not apply patches. On a fresh checkout, `sync:upstream` prints five `[apply]` entries, and `sync:upstream:check` then confirms five `[ok]` entries. Do not use `--reset` on a checkout with work to keep: it discards local submodule changes and cleans untracked files.
 - `rebuild:native` checks `better-sqlite3` against Electron's Node ABI. If no prebuilt binary is available, install Python and a native C++ build toolchain for your platform. Repeat after changing Electron or reinstalling dependencies. Core scripts launch through Electron in Node mode; do not set `ELECTRON_RUN_AS_NODE` globally for the desktop shell.
 - `build` builds only Core. `build:all` also builds the renderer and Electron shell. Closing the window normally keeps Core alive in the tray. Use **退出 Tiny Bunny** to stop it. To choose a persistent application directory, set `TINY_BUNNY_DATA_DIR` before launch to a dedicated private folder outside the checkout, never the MiniMax CLI profile.
 
@@ -28,7 +28,7 @@ pnpm run start:app
 
 You can open the shell without a key. For live MiniMax requests, go to **设置 → 模型与密钥**, select MiniMax, enter your key, choose **保存密钥**, and select the role models. Alternatively, supply `MINIMAX_API_KEY` through the launching process's environment using a secret manager. Fully quit and relaunch after changing the environment; reopening the window reuses the running Core. A saved key takes precedence over the environment.
 
-The desktop and headless runs use separate local state. The online CLI commands below read `MINIMAX_API_KEY` from their **own environment**, not the desktop form. Treat runtime data directories as sensitive: the runtime can save provider credentials locally. Do not commit them, print keys or publish raw logs and reports.
+By default (when `TINY_BUNNY_DATA_DIR` is unset), the desktop app and headless runs use separate local directories; if you set `TINY_BUNNY_DATA_DIR` in your shell, unset it or pass `--data-dir` before running headless or verification commands so they do not touch your desktop profile. The online CLI commands below read `MINIMAX_API_KEY` from their **own environment**, not the desktop form. Treat runtime data directories as sensitive: the runtime can save provider credentials locally. Do not commit them, print keys or publish raw logs and reports.
 
 ## What to expect
 
