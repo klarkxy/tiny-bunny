@@ -1,0 +1,544 @@
+diff --git a/packages/local-runtime-v2/src/application/session/miniapp-actions.ts b/packages/local-runtime-v2/src/application/session/miniapp-actions.ts
+index a998f90..3186cc5 100644
+--- a/packages/local-runtime-v2/src/application/session/miniapp-actions.ts
++++ b/packages/local-runtime-v2/src/application/session/miniapp-actions.ts
+@@ -446,6 +446,8 @@ const PREPARATION_REASON_BY_HOST_CODE: Readonly<Record<string, MiniAppFailureRea
+   MINIAPP_RUNTIME_INVALID: 'MINIAPP_RUNTIME_INVALID',
+   MINIAPP_RUNTIME_ENTRY_NOT_ARTIFACT: 'MINIAPP_RUNTIME_ENTRY_INVALID',
+   MINIAPP_SURFACE_INVALID: 'MINIAPP_SURFACE_INVALID',
++  MINIAPP_AGENT_ACCESS_INVALID: 'MINIAPP_MANIFEST_INVALID',
++  MINIAPP_AGENT_CONCURRENCY_INVALID: 'MINIAPP_MANIFEST_INVALID',
+   MINIAPP_MCP_ENDPOINTS_INVALID: 'MINIAPP_MCP_ENDPOINTS_INVALID',
+   MINIAPP_HOST_CONNECTOR_ACCESS_INVALID: 'MINIAPP_CONNECTOR_ACCESS_INVALID',
+   WORKSPACE_INSTALL_FAILED: 'WORKSPACE_INSTALL_FAILED',
+diff --git a/packages/local-runtime-v2/src/application/session/process-local-application-contract.ts b/packages/local-runtime-v2/src/application/session/process-local-application-contract.ts
+index e4ce746..35f9558 100644
+--- a/packages/local-runtime-v2/src/application/session/process-local-application-contract.ts
++++ b/packages/local-runtime-v2/src/application/session/process-local-application-contract.ts
+@@ -21,6 +21,10 @@ import type {
+   MutatePluginResult as MutatePluginResp,
+ } from "@mavis/protocol/local";
+ import type { MiniAppSurfaceSummary } from "@mavis/shared/miniapp-surface";
++import type {
++  MiniAppAgentAccessScope,
++  MiniAppSurfaceWindow,
++} from "../../service/miniapp/contracts.js";
+ import type { SessionReportManifest } from "../../service/session-system/index.js";
+ import type {
+   ByokProviderPresetView,
+@@ -55,6 +59,9 @@ export interface ProcessLocalMiniAppLaunch {
+     readonly origin: string;
+     readonly surfacePath: string;
+     readonly runId: string;
++    readonly surfaceWindow?: MiniAppSurfaceWindow;
++    readonly agentAccess?: readonly MiniAppAgentAccessScope[];
++    readonly agentConcurrency?: number;
+   };
+ }
+ 
+diff --git a/packages/local-runtime-v2/src/application/session/process-local-miniapp-application.ts b/packages/local-runtime-v2/src/application/session/process-local-miniapp-application.ts
+index 01ef3a7..0ac52d6 100644
+--- a/packages/local-runtime-v2/src/application/session/process-local-miniapp-application.ts
++++ b/packages/local-runtime-v2/src/application/session/process-local-miniapp-application.ts
+@@ -50,6 +50,11 @@ export function createProcessLocalMiniAppApplication(
+         origin: active.origin,
+         surfacePath: active.surfacePath,
+         runId: active.processGeneration,
++        ...(active.surfaceWindow ? { surfaceWindow: { ...active.surfaceWindow } } : {}),
++        ...(active.agentAccess !== undefined ? { agentAccess: [...active.agentAccess] } : {}),
++        ...(active.agentConcurrency !== undefined
++          ? { agentConcurrency: active.agentConcurrency }
++          : {}),
+       },
+     };
+   };
+diff --git a/packages/local-runtime-v2/src/index.ts b/packages/local-runtime-v2/src/index.ts
+index ba406e7..37396d7 100644
+--- a/packages/local-runtime-v2/src/index.ts
++++ b/packages/local-runtime-v2/src/index.ts
+@@ -1,3 +1,34 @@
++export {
++  readMiniAppManifest,
++} from './service/plugin-system/plugin/package/miniapp/validation.js';
++export {
++  readOptionalMiniAppContribution,
++} from './service/plugin-system/plugin/package/miniapp/reader.js';
++export { canonicalizePluginRoot } from './service/plugin-system/plugin/package/filesystem.js';
++export {
++  sameMiniAppCandidate,
++  miniAppCandidateFromPackage,
++  type PluginMiniAppCandidate,
++} from './service/plugin-system/plugin/runtime/miniapp/candidate.js';
++export { publishedView } from './service/miniapp/supervisor/supervisor-generation.js';
++export {
++  PluginMcpRuntime,
++  type PluginMcpRuntimeOptions,
++} from './service/plugin-system/mcp/runtime.js';
++export { SupervisedMiniAppPublicationParticipant } from './service/plugin-system/plugin/runtime/miniapp/publication.js';
++export type {
++  MiniAppAgentAccessScope,
++  MiniAppContribution,
++  MiniAppSurface,
++  MiniAppSurfaceWindow,
++} from './service/plugin-system/plugin/package/types.js';
++export type {
++  MiniAppCandidate,
++  MiniAppPublishedView,
++  MiniAppStatus,
++  MiniAppSupervisor,
++} from './service/miniapp/contracts.js';
++
+ export { createLocalRuntimeHost, createLocalRuntimeHostV2 } from './runtime.js';
+ export { switchRootlessV2Generation } from './infra/runtime-owner/rootless-v2-generation.js';
+ 
+diff --git a/packages/local-runtime-v2/src/local/host-contract.ts b/packages/local-runtime-v2/src/local/host-contract.ts
+index a4bd309..2819577 100644
+--- a/packages/local-runtime-v2/src/local/host-contract.ts
++++ b/packages/local-runtime-v2/src/local/host-contract.ts
+@@ -7,6 +7,7 @@ import type {
+ import type { LocalBrowserAdapter, LocalBrowserToolExposure } from '@mavis/agent-tools/desktop';
+ import type {
+   MiniAppPresenter,
++  ProcessLocalMiniAppLaunch,
+   LocalRuntimeApplication,
+   LocalRuntimePendingPermission,
+ } from '../application/session/process-local-application-contract.js';
+@@ -122,5 +123,7 @@ export type {
+   LocalRuntimeApplication,
+   LocalRuntimePendingPermission,
+   LocalRuntimeProductHostOptions,
++  MiniAppPresenter,
++  ProcessLocalMiniAppLaunch,
+   ToolResultCompactionConfig,
+ };
+diff --git a/packages/local-runtime-v2/src/service/miniapp/contracts.ts b/packages/local-runtime-v2/src/service/miniapp/contracts.ts
+index 59d4463..b186f06 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/contracts.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/contracts.ts
+@@ -1,3 +1,18 @@
++export type MiniAppAgentAccessScope = 'session.run' | 'session.read';
++
++export interface MiniAppSurfaceWindow {
++  readonly width?: number;
++  readonly height?: number;
++  readonly minWidth?: number;
++  readonly minHeight?: number;
++  readonly resizable?: boolean;
++  readonly frame?: boolean;
++  readonly transparent?: boolean;
++  readonly alwaysOnTop?: boolean;
++  readonly skipTaskbar?: boolean;
++  readonly clickThrough?: boolean;
++}
++
+ export type MiniAppHostConnectorPolicy =
+   | { readonly kind: 'deny-all' }
+   | { readonly kind: 'allowlist'; readonly providers: readonly string[] };
+@@ -8,6 +23,7 @@ interface MiniAppCandidateBase {
+   readonly packageDigest: string;
+   readonly clientDigest: string;
+   readonly surfacePath: string;
++  readonly surfaceWindow?: MiniAppSurfaceWindow;
+ }
+ 
+ export interface ProcessMiniAppCandidate extends MiniAppCandidateBase {
+@@ -19,6 +35,8 @@ export interface ProcessMiniAppCandidate extends MiniAppCandidateBase {
+     readonly path: string;
+   }[];
+   readonly hostConnectorPolicy: MiniAppHostConnectorPolicy;
++  readonly agentAccess?: readonly MiniAppAgentAccessScope[];
++  readonly agentConcurrency?: number;
+ }
+ 
+ /** Process-only package contract consumed by the PluginSystem composition layer. */
+@@ -130,10 +148,13 @@ export interface MiniAppPublishedView {
+   readonly packageDigest: string;
+   readonly clientDigest: string;
+   readonly surfacePath: string;
++  readonly surfaceWindow?: MiniAppSurfaceWindow;
+   readonly nodeDigest: string;
+   readonly processGeneration?: string;
+   readonly lifecycle: 'on-demand';
+   readonly origin?: string;
++  readonly agentAccess?: readonly MiniAppAgentAccessScope[];
++  readonly agentConcurrency?: number;
+ }
+ 
+ export interface MiniAppGenerationLease {
+diff --git a/packages/local-runtime-v2/src/service/miniapp/supervisor/supervisor-generation.ts b/packages/local-runtime-v2/src/service/miniapp/supervisor/supervisor-generation.ts
+index bd6146e..3b31004 100644
+--- a/packages/local-runtime-v2/src/service/miniapp/supervisor/supervisor-generation.ts
++++ b/packages/local-runtime-v2/src/service/miniapp/supervisor/supervisor-generation.ts
+@@ -42,8 +42,13 @@ export function publishedView(
+     packageDigest: candidate.packageDigest,
+     clientDigest: candidate.clientDigest,
+     surfacePath: candidate.surfacePath,
++    ...(candidate.surfaceWindow ? { surfaceWindow: { ...candidate.surfaceWindow } } : {}),
+     nodeDigest: candidate.nodeDigest,
+     lifecycle: candidate.lifecycle,
++    ...(candidate.agentAccess !== undefined ? { agentAccess: [...candidate.agentAccess] } : {}),
++    ...(candidate.agentConcurrency !== undefined
++      ? { agentConcurrency: candidate.agentConcurrency }
++      : {}),
+     ...(runtime ? { processGeneration: runtime.processGeneration, origin: runtime.origin } : {}),
+   };
+ }
+@@ -128,15 +133,25 @@ export function scheduleTimeout(delayMs: number, callback: () => void): { cancel
+   return { cancel: () => clearTimeout(timer) };
+ }
+ 
++const DEFAULT_AGENT_CONCURRENCY = 4;
++
+ function sameProcessContract(current: MiniAppCandidate, candidate: MiniAppCandidate): boolean {
+   return (
+     current.nodeDigest === candidate.nodeDigest &&
+     current.nodeEntry === candidate.nodeEntry &&
+     canonicalMcpEndpoints(current) === canonicalMcpEndpoints(candidate) &&
+-    canonicalHostConnectorPolicy(current) === canonicalHostConnectorPolicy(candidate)
++    canonicalHostConnectorPolicy(current) === canonicalHostConnectorPolicy(candidate) &&
++    canonicalAgentAccess(current) === canonicalAgentAccess(candidate) &&
++    (current.agentConcurrency ?? DEFAULT_AGENT_CONCURRENCY) ===
++      (candidate.agentConcurrency ?? DEFAULT_AGENT_CONCURRENCY)
+   );
+ }
+ 
++function canonicalAgentAccess(candidate: MiniAppCandidate): string {
++  const scopes = candidate.agentAccess ?? [];
++  return JSON.stringify([...new Set(scopes)].sort());
++}
++
+ function hasRuntimeTransition(generation: MiniAppGeneration): boolean {
+   return Boolean(
+     generation.startPromise ||
+diff --git a/packages/local-runtime-v2/src/service/plugin-system/plugin/package/miniapp/validation.ts b/packages/local-runtime-v2/src/service/plugin-system/plugin/package/miniapp/validation.ts
+index f7b2051..bb16118 100644
+--- a/packages/local-runtime-v2/src/service/plugin-system/plugin/package/miniapp/validation.ts
++++ b/packages/local-runtime-v2/src/service/plugin-system/plugin/package/miniapp/validation.ts
+@@ -9,10 +9,13 @@ import {
+ import { validatePluginPortablePath } from '../package-contract.js';
+ import { PluginReaderError, readerFail } from '../reader-errors.js';
+ import type {
++  MiniAppAgentAccessScope,
+   MiniAppArtifacts,
+   MiniAppContribution,
+   MiniAppMcpEndpoint,
+   MiniAppProcessRuntime,
++  MiniAppSurface,
++  MiniAppSurfaceWindow,
+ } from '../types.js';
+ import { isMiniAppRuntimePayloadExcludedPath, isPathCoveredByRoots } from './path.js';
+ 
+@@ -23,10 +26,29 @@ const MINIAPP_FIELDS = new Set([
+   'surface',
+   'mcpEndpoints',
+   'hostConnectorAccess',
++  'agentAccess',
++  'agentConcurrency',
+ ]);
+ const ARTIFACT_FIELDS = new Set(['client', 'node']);
+ const PROCESS_RUNTIME_FIELDS = new Set(['kind', 'entry', 'lifecycle']);
+-const SURFACE_FIELDS = new Set(['path']);
++const SURFACE_FIELDS = new Set(['path', 'window']);
++const SURFACE_WINDOW_FIELDS = new Set([
++  'width',
++  'height',
++  'minWidth',
++  'minHeight',
++  'resizable',
++  'frame',
++  'transparent',
++  'alwaysOnTop',
++  'skipTaskbar',
++  'clickThrough',
++]);
++const AGENT_ACCESS_SCOPES = new Set<MiniAppAgentAccessScope>(['session.run', 'session.read']);
++const WINDOW_DIMENSION_MIN = 200;
++const WINDOW_DIMENSION_MAX = 10_000;
++const AGENT_CONCURRENCY_MIN = 1;
++const AGENT_CONCURRENCY_MAX = 32;
+ const MCP_ENDPOINT_FIELDS = new Set(['server', 'path']);
+ const HOST_CONNECTOR_ACCESS_FIELDS = new Set(['providers']);
+ const CONNECTOR_PROVIDER = /^[a-z0-9_-]{1,64}$/u;
+@@ -46,12 +68,16 @@ export async function readMiniAppManifest(
+   const surface = readSurface(value.surface);
+   const mcpEndpoints = readMcpEndpoints(value.mcpEndpoints, mcpServerNames);
+   const hostConnectorAccess = readHostConnectorAccess(value.hostConnectorAccess);
++  const agentAccess = readAgentAccess(value.agentAccess);
++  const agentConcurrency = readAgentConcurrency(value.agentConcurrency);
+   return {
+     artifacts,
+     runtime,
+     surface,
+     mcpEndpoints,
+     ...(hostConnectorAccess ? { hostConnectorAccess } : {}),
++    ...(agentAccess !== undefined ? { agentAccess } : {}),
++    ...(agentConcurrency !== undefined ? { agentConcurrency } : {}),
+   };
+ }
+ 
+@@ -134,11 +160,112 @@ async function readProcessRuntime(
+   return { kind: 'process', entry, lifecycle: 'on-demand' };
+ }
+ 
+-function readSurface(value: unknown): { path: string } {
++function readSurface(value: unknown): MiniAppSurface {
+   if (!isRecord(value) || hasUnknownField(value, SURFACE_FIELDS)) {
+-    miniAppFail('SURFACE_INVALID', 'surface must contain only path');
++    miniAppFail('SURFACE_INVALID', 'surface contains an invalid or unknown field');
++  }
++  const routePath = normalizeRoutePath(value.path, 'surface.path');
++  const window =
++    value.window === undefined ? undefined : readSurfaceWindow(value.window);
++  return {
++    path: routePath,
++    ...(window ? { window } : {}),
++  };
++}
++
++function readSurfaceWindow(value: unknown): MiniAppSurfaceWindow {
++  if (!isRecord(value) || hasUnknownField(value, SURFACE_WINDOW_FIELDS)) {
++    miniAppFail('SURFACE_INVALID', 'surface.window contains an invalid or unknown field');
+   }
+-  return { path: normalizeRoutePath(value.path, 'surface.path') };
++  const width = readOptionalWindowDimension(value.width, 'surface.window.width');
++  const height = readOptionalWindowDimension(value.height, 'surface.window.height');
++  const minWidth = readOptionalWindowDimension(value.minWidth, 'surface.window.minWidth');
++  const minHeight = readOptionalWindowDimension(value.minHeight, 'surface.window.minHeight');
++  if (width !== undefined && minWidth !== undefined && minWidth > width) {
++    miniAppFail('SURFACE_INVALID', 'surface.window.minWidth must not exceed width');
++  }
++  if (height !== undefined && minHeight !== undefined && minHeight > height) {
++    miniAppFail('SURFACE_INVALID', 'surface.window.minHeight must not exceed height');
++  }
++  const resizable = readOptionalBoolean(value.resizable, 'surface.window.resizable');
++  const frame = readOptionalBoolean(value.frame, 'surface.window.frame');
++  const transparent = readOptionalBoolean(value.transparent, 'surface.window.transparent');
++  const alwaysOnTop = readOptionalBoolean(value.alwaysOnTop, 'surface.window.alwaysOnTop');
++  const skipTaskbar = readOptionalBoolean(value.skipTaskbar, 'surface.window.skipTaskbar');
++  const clickThrough = readOptionalBoolean(value.clickThrough, 'surface.window.clickThrough');
++  if (transparent === true && frame !== false) {
++    miniAppFail('SURFACE_INVALID', 'surface.window.transparent requires frame: false');
++  }
++  return {
++    ...(width !== undefined ? { width } : {}),
++    ...(height !== undefined ? { height } : {}),
++    ...(minWidth !== undefined ? { minWidth } : {}),
++    ...(minHeight !== undefined ? { minHeight } : {}),
++    ...(resizable !== undefined ? { resizable } : {}),
++    ...(frame !== undefined ? { frame } : {}),
++    ...(transparent !== undefined ? { transparent } : {}),
++    ...(alwaysOnTop !== undefined ? { alwaysOnTop } : {}),
++    ...(skipTaskbar !== undefined ? { skipTaskbar } : {}),
++    ...(clickThrough !== undefined ? { clickThrough } : {}),
++  };
++}
++
++function readOptionalWindowDimension(value: unknown, label: string): number | undefined {
++  if (value === undefined) return undefined;
++  if (
++    typeof value !== 'number' ||
++    !Number.isInteger(value) ||
++    value < WINDOW_DIMENSION_MIN ||
++    value > WINDOW_DIMENSION_MAX
++  ) {
++    miniAppFail(
++      'SURFACE_INVALID',
++      `${label} must be an integer between ${WINDOW_DIMENSION_MIN} and ${WINDOW_DIMENSION_MAX}`,
++    );
++  }
++  return value;
++}
++
++function readOptionalBoolean(value: unknown, label: string): boolean | undefined {
++  if (value === undefined) return undefined;
++  if (typeof value !== 'boolean') {
++    miniAppFail('SURFACE_INVALID', `${label} must be a boolean`);
++  }
++  return value;
++}
++
++function readAgentAccess(value: unknown): MiniAppAgentAccessScope[] | undefined {
++  if (value === undefined) return undefined;
++  if (
++    !Array.isArray(value) ||
++    value.some(
++      (scope) =>
++        typeof scope !== 'string' || !AGENT_ACCESS_SCOPES.has(scope as MiniAppAgentAccessScope),
++    )
++  ) {
++    miniAppFail('AGENT_ACCESS_INVALID', 'agentAccess must only contain session.run or session.read');
++  }
++  const scopes = value as MiniAppAgentAccessScope[];
++  if (new Set(scopes).size !== scopes.length) {
++    miniAppFail('AGENT_ACCESS_INVALID', 'agentAccess contains a duplicate scope');
++  }
++  return scopes;
++}
++
++function readAgentConcurrency(value: unknown): number | undefined {
++  if (value === undefined) return undefined;
++  if (
++    typeof value !== 'number' ||
++    !Number.isInteger(value) ||
++    value < AGENT_CONCURRENCY_MIN ||
++    value > AGENT_CONCURRENCY_MAX
++  ) {
++    miniAppFail(
++      'AGENT_CONCURRENCY_INVALID',
++      `agentConcurrency must be an integer between ${AGENT_CONCURRENCY_MIN} and ${AGENT_CONCURRENCY_MAX}`,
++    );
++  }
++  return value;
+ }
+ 
+ function readMcpEndpoints(value: unknown, mcpServerNames: readonly string[]): MiniAppMcpEndpoint[] {
+@@ -255,6 +382,9 @@ function normalizeRoutePath(value: unknown, label: string): string {
+   if (path.posix.normalize(withSlash) !== withSlash) {
+     miniAppFail('ROUTE_PATH_INVALID', `${label} must be canonical`);
+   }
++  if (withSlash === '/__mavis' || withSlash.startsWith('/__mavis/')) {
++    miniAppFail('ROUTE_PATH_INVALID', `${label} must not use the Host-reserved /__mavis prefix`);
++  }
+   return withSlash;
+ }
+ 
+diff --git a/packages/local-runtime-v2/src/service/plugin-system/plugin/package/types.ts b/packages/local-runtime-v2/src/service/plugin-system/plugin/package/types.ts
+index eb6a1f4..fa5295c 100644
+--- a/packages/local-runtime-v2/src/service/plugin-system/plugin/package/types.ts
++++ b/packages/local-runtime-v2/src/service/plugin-system/plugin/package/types.ts
+@@ -141,13 +141,35 @@ export interface MiniAppMcpEndpoint {
+   readonly path: string;
+ }
+ 
++export type MiniAppAgentAccessScope = 'session.run' | 'session.read';
++
++export interface MiniAppSurfaceWindow {
++  readonly width?: number;
++  readonly height?: number;
++  readonly minWidth?: number;
++  readonly minHeight?: number;
++  readonly resizable?: boolean;
++  readonly frame?: boolean;
++  readonly transparent?: boolean;
++  readonly alwaysOnTop?: boolean;
++  readonly skipTaskbar?: boolean;
++  readonly clickThrough?: boolean;
++}
++
++export interface MiniAppSurface {
++  readonly path: string;
++  readonly window?: MiniAppSurfaceWindow;
++}
++
+ export interface MiniAppContribution {
+   readonly manifestPath: string;
+   readonly artifacts: MiniAppArtifacts;
+   readonly runtime: MiniAppProcessRuntime;
+-  readonly surface: { readonly path: string };
++  readonly surface: MiniAppSurface;
+   readonly mcpEndpoints: readonly MiniAppMcpEndpoint[];
+   readonly hostConnectorAccess?: { readonly providers: readonly string[] };
++  readonly agentAccess?: readonly MiniAppAgentAccessScope[];
++  readonly agentConcurrency?: number;
+ }
+ 
+ type ScannedMiniAppContribution = MiniAppContribution & {
+diff --git a/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/candidate.ts b/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/candidate.ts
+index 8167985..6a21974 100644
+--- a/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/candidate.ts
++++ b/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/candidate.ts
+@@ -1,5 +1,9 @@
+ import { PluginSystemError } from '../../../errors.js';
+-import type { RuntimeEligibleScannedReadPluginPackage } from '../../package/types.js';
++import type {
++  MiniAppAgentAccessScope,
++  MiniAppSurfaceWindow,
++  RuntimeEligibleScannedReadPluginPackage,
++} from '../../package/types.js';
+ import type { PluginSnapshot } from '../snapshot-builder.js';
+ 
+ /** Candidate projection consumed by PluginSystem's publication participant. */
+@@ -9,6 +13,7 @@ export interface PluginMiniAppCandidate {
+   readonly packageDigest: string;
+   readonly clientDigest: string;
+   readonly surfacePath: string;
++  readonly surfaceWindow?: MiniAppSurfaceWindow;
+   readonly lifecycle: 'on-demand';
+   readonly nodeDigest: string;
+   readonly nodeEntry: string;
+@@ -16,6 +21,8 @@ export interface PluginMiniAppCandidate {
+   readonly hostConnectorPolicy:
+     | { readonly kind: 'deny-all' }
+     | { readonly kind: 'allowlist'; readonly providers: readonly string[] };
++  readonly agentAccess?: readonly MiniAppAgentAccessScope[];
++  readonly agentConcurrency?: number;
+ }
+ 
+ export interface MiniAppDefinition {
+@@ -75,6 +82,7 @@ export function miniAppCandidateFromPackage(packageEntry: {
+     packageDigest: miniapp.contentDigest,
+     clientDigest: miniapp.clientDigest,
+     surfacePath: miniapp.surface.path,
++    ...(miniapp.surface.window ? { surfaceWindow: { ...miniapp.surface.window } } : {}),
+     lifecycle: miniapp.runtime.lifecycle,
+     nodeDigest: miniapp.nodeDigest,
+     nodeEntry: miniapp.runtime.entry,
+@@ -82,6 +90,10 @@ export function miniAppCandidateFromPackage(packageEntry: {
+     hostConnectorPolicy: miniapp.hostConnectorAccess?.providers.length
+       ? { kind: 'allowlist', providers: [...miniapp.hostConnectorAccess.providers] }
+       : { kind: 'deny-all' },
++    ...(miniapp.agentAccess !== undefined ? { agentAccess: [...miniapp.agentAccess] } : {}),
++    ...(miniapp.agentConcurrency !== undefined
++      ? { agentConcurrency: miniapp.agentConcurrency }
++      : {}),
+   };
+ }
+ 
+diff --git a/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/publication.ts b/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/publication.ts
+index 1ab31cb..15e4635 100644
+--- a/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/publication.ts
++++ b/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/publication.ts
+@@ -26,6 +26,11 @@ import {
+   type PackageInput,
+ } from './projection.js';
+ 
++import type {
++  MiniAppAgentAccessScope,
++  MiniAppSurfaceWindow,
++} from '../../package/types.js';
++
+ interface PluginMiniAppPublishedView {
+   readonly pluginId: string;
+   readonly miniAppGeneration: string;
+@@ -33,10 +38,13 @@ interface PluginMiniAppPublishedView {
+   readonly packageDigest: string;
+   readonly clientDigest: string;
+   readonly surfacePath: string;
++  readonly surfaceWindow?: MiniAppSurfaceWindow;
+   readonly nodeDigest: string;
+   readonly processGeneration?: string;
+   readonly lifecycle: 'on-demand';
+   readonly origin?: string;
++  readonly agentAccess?: readonly MiniAppAgentAccessScope[];
++  readonly agentConcurrency?: number;
+ }
+ 
+ interface PluginMiniAppGenerationLease {
+@@ -1081,8 +1089,17 @@ function stoppedAcceptedMiniApp(
+       packageDigest: item.candidate.packageDigest,
+       clientDigest: item.candidate.clientDigest,
+       surfacePath: item.candidate.surfacePath,
++      ...(item.candidate.surfaceWindow
++        ? { surfaceWindow: { ...item.candidate.surfaceWindow } }
++        : {}),
+       nodeDigest: item.candidate.nodeDigest,
+       lifecycle: item.candidate.lifecycle,
++      ...(item.candidate.agentAccess !== undefined
++        ? { agentAccess: [...item.candidate.agentAccess] }
++        : {}),
++      ...(item.candidate.agentConcurrency !== undefined
++        ? { agentConcurrency: item.candidate.agentConcurrency }
++        : {}),
+     },
+   };
+ }

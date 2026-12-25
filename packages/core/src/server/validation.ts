@@ -3,7 +3,11 @@ import type { IncomingMessage } from 'node:http';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-import type { FolderGrantInput, MiniAppCall } from '@tiny-bunny/core-contract';
+import type {
+  FolderGrantInput,
+  MiniAppCall,
+  MiniAppLaunchRedeemInput,
+} from '@tiny-bunny/core-contract';
 import type {
   Answer,
   Attachment,
@@ -516,4 +520,13 @@ export function validateMiniAppBridgeCall(raw: unknown): MiniAppCall {
     method: method as MiniAppCall['method'],
     args: raw.args,
   };
+}
+
+export function validateMiniAppLaunchRedeemInput(raw: unknown): MiniAppLaunchRedeemInput {
+  if (!isPlainObject(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'MiniApp launch redeem body must be an object.');
+  }
+  assertOnlyKeys(raw, ['viewToken'], 'miniapp launch redeem');
+  const viewToken = requireNonEmptyString(raw.viewToken, 'viewToken', 512);
+  return { viewToken };
 }

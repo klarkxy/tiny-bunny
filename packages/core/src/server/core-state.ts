@@ -1,8 +1,24 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 
-import type { CoreSnapshot, FolderGrantInput, MiniAppCall } from '@tiny-bunny/core-contract';
+import type {
+  CoreSnapshot,
+  FolderGrantInput,
+  MiniAppAgentAccessScope,
+  MiniAppCall,
+  MiniAppLaunchCoordinates,
+  MiniAppOpenResponse,
+  MiniAppSurfaceWindowSpec,
+} from '@tiny-bunny/core-contract';
 import type {
   AgentStatus,
   BackgroundNotice,
@@ -27,6 +43,10 @@ import type {
   Task,
   Wish,
 } from '@tiny-bunny/shared-contract';
+import {
+  getActiveMiniAppLoopbackCredential,
+  getMiniAppLoopbackCredential,
+} from '@mavis/local-runtime-v2';
 import type { SessionStreamFrameView } from '@mavis/local-runtime-v2/cli-service';
 import {
   PermissionReply as RuntimePermissionReply,
@@ -37,11 +57,13 @@ import {
   type ReplyQuestionnaireResult,
 } from '@mavis/protocol/local';
 
+import type { AgentModelSpec } from '../agents/index.js';
 import { PureHistoryStore } from '../history/pure-history-store.js';
 import {
   assertSafeIsolatedDataDir,
   enforceZeroTelemetryEnvironment,
 } from '../data-dir.js';
+import { MiniAppGateway, TinyBunnyMiniAppPresenter } from '../miniapp/index.js';
 import type { TinyBunnyRuntimeHost } from '../runtime-host.js';
 import { CoreEventLog } from './event-log.js';
 import { SettingsStore } from './settings-store.js';
@@ -67,6 +89,115 @@ interface RuntimeCardMeta {
   readonly kind: 'permission' | 'question';
   readonly agentName: string;
   readonly sessionId: string;
+}
+
+interface LocalMiniAppManifestMeta {
+  readonly id: string;
+  readonly displayName?: string;
+  readonly description?: string;
+  readonly category?: string;
+  readonly surfaceWindow?: MiniAppSurfaceWindowSpec;
+  readonly agentAccess?: readonly MiniAppAgentAccessScope[];
+}
+
+function readJsonObjectSafe(filePath: string): Record<string, unknown> | undefined {
+  if (!existsSync(filePath)) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readLocalMiniAppManifestMetadata(dataDir: string): Map<string, LocalMiniAppManifestMeta> {
+  const result = new Map<string, LocalMiniAppManifestMeta>();
+  const pluginsRoot = path.join(dataDir, 'plugins');
+  if (!existsSync(pluginsRoot)) return result;
+
+  let entries;
+  try {
+    entries = readdirSync(pluginsRoot, { withFileTypes: true });
+  } catch {
+    return result;
+  }
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const pkgRoot = path.join(pluginsRoot, entry.name);
+    const pluginJson = readJsonObjectSafe(path.join(pkgRoot, '.minimax-plugin', 'plugin.json'));
+    const miniAppJson =
+      readJsonObjectSafe(path.join(pkgRoot, 'miniapp', 'miniapp.json')) ??
+      readJsonObjectSafe(path.join(pkgRoot, 'liveboard', 'liveboard.json'));
+    if (!pluginJson || !miniAppJson) continue;
+
+    const id =
+      typeof pluginJson.name === 'string' && pluginJson.name.trim()
+        ? pluginJson.name.trim()
+        : entry.name;
+    const displayName =
+      typeof pluginJson.displayName === 'string' && pluginJson.displayName.trim()
+        ? pluginJson.displayName.trim()
+        : undefined;
+    const description =
+      typeof pluginJson.description === 'string' && pluginJson.description.trim()
+        ? pluginJson.description.trim()
+        : undefined;
+    const category =
+      typeof pluginJson.category === 'string' && pluginJson.category.trim()
+        ? pluginJson.category.trim()
+        : undefined;
+
+    const rawSurface =
+      miniAppJson.surface && typeof miniAppJson.surface === 'object'
+        ? (miniAppJson.surface as Record<string, unknown>)
+        : undefined;
+    const rawWindow =
+      rawSurface?.window && typeof rawSurface.window === 'object' && !Array.isArray(rawSurface.window)
+        ? (rawSurface.window as MiniAppSurfaceWindowSpec)
+        : undefined;
+    const rawAgentAccess = Array.isArray(miniAppJson.agentAccess)
+      ? miniAppJson.agentAccess.filter(
+          (item): item is MiniAppAgentAccessScope =>
+            item === 'session.run' || item === 'session.read',
+        )
+      : undefined;
+
+    result.set(id, {
+      id,
+      ...(displayName ? { displayName } : {}),
+      ...(description ? { description } : {}),
+      ...(category ? { category } : {}),
+      ...(rawWindow ? { surfaceWindow: { ...rawWindow } } : {}),
+      ...(rawAgentAccess && rawAgentAccess.length > 0 ? { agentAccess: rawAgentAccess } : {}),
+    });
+  }
+
+  return result;
+}
+
+function mapSurfaceRuntimeState(rawStatus: string | undefined): MiniApp['state'] {
+  switch (rawStatus) {
+    case 'running':
+      return 'running';
+    case 'starting':
+      return 'starting';
+    case 'stopping':
+      return 'stopping';
+    case 'failed':
+      return 'failed';
+    default:
+      return 'stopped';
+  }
+}
+
+function formatRoleModelSpec(ref: { readonly providerId: string; readonly modelId: string }): AgentModelSpec | undefined {
+  const provider = ref.providerId.trim();
+  const model = ref.modelId.trim();
+  if (!provider || !model) return undefined;
+  return { model: `${provider}/${model}` };
 }
 
 interface PersistedCoreState {
@@ -254,6 +385,8 @@ export class TinyBunnyCoreEngine {
   readonly history: PureHistoryStore;
   readonly settings: SettingsStore;
   readonly events: CoreEventLog;
+  readonly miniAppGateway: MiniAppGateway;
+  readonly miniAppPresenter: TinyBunnyMiniAppPresenter;
 
   private readonly runtimeMode: CoreRuntimeMode;
   private readonly enableLiveMcp: boolean;
@@ -261,8 +394,14 @@ export class TinyBunnyCoreEngine {
   private readonly runtimeReplyBridgeOverride?: RuntimeReplyBridge;
 
   private state: PersistedCoreState;
-  /** Private MiniApp view tokens, never serialized into ShellState or CoreEvent. */
-  private readonly viewTokens = new Map<string, string>();
+  /** Latest known live processGeneration per pluginId for rotation detection. */
+  private readonly activeMiniAppGenerations = new Map<string, string>();
+  /** Cached manifest `surface.window` limits per pluginId for bridge policy checks. */
+  private readonly miniAppSurfaceWindows = new Map<string, MiniAppSurfaceWindowSpec>();
+  /** Cached manifest `agentAccess` declarations per pluginId (M4 scope; denied in M3). */
+  private readonly miniAppAgentAccess = new Map<string, readonly MiniAppAgentAccessScope[]>();
+  /** Dedupes redundant `syncAppDetails` writes when MiniApp metadata/models/plugins are unchanged. */
+  private lastAppDetailsSyncFingerprint?: string;
   private readonly runtimeCardMeta = new Map<string, RuntimeCardMeta>();
   private readonly conversationLocks = new Map<string, Promise<void>>();
   private readonly activeTurnControllers = new Map<string, AbortController>();
@@ -294,6 +433,43 @@ export class TinyBunnyCoreEngine {
       ...(options.maxRetainedEvents !== undefined
         ? { maxRetainedEvents: options.maxRetainedEvents }
         : {}),
+    });
+    this.miniAppGateway = new MiniAppGateway({
+      isGenerationCurrent: (coords) => {
+        if (!this.runtimeHost) return true;
+        const cred = getMiniAppLoopbackCredential(coords.appId, coords.generation);
+        return Boolean(
+          cred &&
+            cred.origin === coords.origin &&
+            cred.token === coords.loopbackHeader.value,
+        );
+      },
+    });
+    this.miniAppPresenter = new TinyBunnyMiniAppPresenter({
+      onOpen: async ({ pluginId, signal }) => {
+        const opened = await this.openMiniApp(pluginId, {
+          signal,
+          fromPresenter: true,
+        });
+        return {
+          viewToken: opened.viewToken,
+          generation: this.activeMiniAppGenerations.get(pluginId),
+        };
+      },
+      onClose: async ({ pluginId }) => {
+        this.miniAppGateway.revokeApp(pluginId);
+        this.activeMiniAppGenerations.delete(pluginId);
+        this.miniAppSurfaceWindows.delete(pluginId);
+        this.miniAppAgentAccess.delete(pluginId);
+        const existing = this.state.board.miniapps.find((item) => item.id === pluginId);
+        if (existing && existing.state !== 'stopped') {
+          const stopped = this.upsertMiniAppRecord({
+            ...existing,
+            state: 'stopped',
+          });
+          this.events.emit({ type: 'miniapp.changed', app: stopped });
+        }
+      },
     });
     this.state = this.loadState();
   }
@@ -360,16 +536,22 @@ export class TinyBunnyCoreEngine {
     writeJsonAtomic(this.statePath, this.state);
   }
 
+  private hasInstalledLocalMiniApps(): boolean {
+    return readLocalMiniAppManifestMetadata(this.dataDir).size > 0;
+  }
+
   /**
-   * Initializes live runtime host if requested (`live` mode, or `auto` mode when a MiniMax API key is present).
-   * In offline mode (no key), starts immediately with zero external dependencies.
+   * Initializes live runtime host if requested (`live` mode, `auto` mode with a MiniMax API key,
+   * or `auto` mode when local MiniApps are already staged under `<dataDir>/plugins`).
+   * In offline mode, starts immediately with zero external dependencies.
    */
   async init(): Promise<void> {
     if (this.runtimeMode === 'offline') return;
     const hasMiniMaxKey = Boolean(this.settings.getApiKey('minimax'));
     const forceRuntime =
       this.runtimeMode === 'live' || process.env.TINY_BUNNY_ENABLE_RUNTIME === '1';
-    if (!hasMiniMaxKey && !forceRuntime) return;
+    const hasMiniApps = this.hasInstalledLocalMiniApps();
+    if (!hasMiniMaxKey && !forceRuntime && !hasMiniApps) return;
     await this.ensureLiveRuntime();
   }
 
@@ -385,6 +567,7 @@ export class TinyBunnyCoreEngine {
           dataDir: this.dataDir,
           profile: 'desktop',
           enableLiveMcp: this.enableLiveMcp,
+          miniAppSurface: this.miniAppPresenter,
           ...(this.defaultWorkspaceDir ? { defaultWorkspaceDir: this.defaultWorkspaceDir } : {}),
         });
         const apiKey = this.settings.getApiKey('minimax');
@@ -473,6 +656,17 @@ export class TinyBunnyCoreEngine {
     readonly type: string;
     readonly payload?: unknown;
   }): Promise<void> {
+    if (
+      event.type === 'plugin.updated' ||
+      event.type === 'plugins.updated' ||
+      event.type.startsWith('miniapp.')
+    ) {
+      if (this.runtimeHost) {
+        await this.syncMiniAppsFromLiveRuntime(this.runtimeHost).catch(() => undefined);
+      }
+      return;
+    }
+
     if (event.type === 'assignment.updated' || event.type === 'workline.updated') {
       if (this.runtimeHost) {
         await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(() => undefined);
@@ -720,28 +914,160 @@ export class TinyBunnyCoreEngine {
       }
     }
 
-    if (host.host.application?.miniApps) {
-      try {
-        const listed = await host.host.application.miniApps.list();
-        for (const item of listed.miniApps) {
-          const rec = item as unknown as Record<string, unknown>;
-          const id = typeof rec.id === 'string' ? rec.id : typeof rec.pluginId === 'string' ? rec.pluginId : '';
-          if (!id) continue;
-          const name = typeof rec.name === 'string' && rec.name ? rec.name : id;
-          const purpose = typeof rec.description === 'string' ? rec.description : '';
-          const category = typeof rec.category === 'string' ? rec.category : 'miniapp';
-          this.upsertMiniAppRecord({
-            id,
-            name,
-            purpose,
-            category,
-            state: 'stopped',
-          });
+    await this.syncMiniAppsFromLiveRuntime(host).catch(() => undefined);
+  }
+
+  private async syncMiniAppsFromLiveRuntime(host: TinyBunnyRuntimeHost): Promise<void> {
+    const miniAppsApi = host.host.application?.miniApps;
+    if (!miniAppsApi) return;
+
+    const localMeta = readLocalMiniAppManifestMetadata(this.dataDir);
+    const listed = await miniAppsApi.list();
+    const seenIds = new Set<string>();
+
+    for (const item of listed.miniApps) {
+      const id = item.pluginId?.trim();
+      if (!id) continue;
+      seenIds.add(id);
+
+      const meta = localMeta.get(id);
+      if (meta?.surfaceWindow) {
+        this.miniAppSurfaceWindows.set(id, { ...meta.surfaceWindow });
+      } else {
+        this.miniAppSurfaceWindows.delete(id);
+      }
+      if (meta?.agentAccess && meta.agentAccess.length > 0) {
+        this.miniAppAgentAccess.set(id, [...meta.agentAccess]);
+      } else {
+        this.miniAppAgentAccess.delete(id);
+      }
+
+      const existing = this.state.board.miniapps.find((a) => a.id === id);
+      const prevState = existing?.state;
+      const nextState = mapSurfaceRuntimeState(item.runtime?.status);
+      const nextErrorMessage =
+        nextState === 'failed' && item.runtime?.errorCode ? item.runtime.errorCode : undefined;
+
+      const updated = this.upsertMiniAppRecord({
+        id,
+        name: item.displayName || meta?.displayName || existing?.name || id,
+        purpose: item.description || meta?.description || existing?.purpose || '',
+        category: meta?.category || existing?.category || 'miniapp',
+        state: nextState,
+        ...(existing?.lastUsedAt ? { lastUsedAt: existing.lastUsedAt } : {}),
+        ...(nextErrorMessage ? { errorMessage: nextErrorMessage } : {}),
+      });
+
+      if (
+        !existing ||
+        existing.state !== updated.state ||
+        existing.name !== updated.name ||
+        existing.purpose !== updated.purpose ||
+        existing.errorMessage !== updated.errorMessage
+      ) {
+        this.events.emit({ type: 'miniapp.changed', app: updated });
+      }
+
+      // Detect process generation rotation on running MiniApps and alert Electron Main.
+      if (nextState === 'running') {
+        const liveCred = getActiveMiniAppLoopbackCredential(id);
+        const prevGen = this.activeMiniAppGenerations.get(id);
+        if (liveCred) {
+          this.activeMiniAppGenerations.set(id, liveCred.processGeneration);
+          if (prevGen && prevGen !== liveCred.processGeneration) {
+            this.miniAppPresenter.notifyGenerationChanged({
+              appId: id,
+              generation: liveCred.processGeneration,
+            });
+          }
         }
-      } catch {
-        // Ignore miniapp discovery failure in M1.
+      } else if (nextState === 'stopped' || nextState === 'failed') {
+        const wasActive =
+          prevState === 'running' ||
+          prevState === 'starting' ||
+          this.activeMiniAppGenerations.has(id);
+        if (wasActive) {
+          this.activeMiniAppGenerations.delete(id);
+          this.miniAppGateway.revokeApp(id);
+          this.miniAppPresenter.notifyClose(id);
+        }
       }
     }
+
+    // Evict cached capability bounds and close views for uninstalled/disabled MiniApps.
+    for (const cachedId of [...this.miniAppSurfaceWindows.keys()]) {
+      if (!seenIds.has(cachedId)) this.miniAppSurfaceWindows.delete(cachedId);
+    }
+    for (const cachedId of [...this.miniAppAgentAccess.keys()]) {
+      if (!seenIds.has(cachedId)) this.miniAppAgentAccess.delete(cachedId);
+    }
+    for (const app of [...this.state.board.miniapps]) {
+      if (seenIds.has(app.id)) continue;
+      if (
+        app.state === 'running' ||
+        app.state === 'starting' ||
+        this.activeMiniAppGenerations.has(app.id)
+      ) {
+        this.activeMiniAppGenerations.delete(app.id);
+        this.miniAppGateway.revokeApp(app.id);
+        const stopped = this.upsertMiniAppRecord({ ...app, state: 'stopped' });
+        this.events.emit({ type: 'miniapp.changed', app: stopped });
+        this.miniAppPresenter.notifyClose(app.id);
+      }
+    }
+
+    if (seenIds.size > 0) {
+      await this.syncAppDetailsWithSettings(host).catch(() => undefined);
+    }
+  }
+
+  private async syncAppDetailsWithSettings(host: TinyBunnyRuntimeHost): Promise<void> {
+    const roles = this.settings.getSettings().models.roles;
+    const workerModel = formatRoleModelSpec(roles.worker);
+    const detailOverrideModel = !roles.detail.inheritWorker
+      ? formatRoleModelSpec(roles.detail.model)
+      : undefined;
+
+    const extraMcpByPluginId: Record<string, readonly string[]> = {};
+    const modelOverrides: Record<string, AgentModelSpec> = {};
+    for (const [appId, detail] of Object.entries(this.state.details)) {
+      const extras = detail.plugins
+        .filter((plugin) => !plugin.own && plugin.active)
+        .map((plugin) => plugin.id)
+        .sort();
+      if (extras.length > 0) {
+        extraMcpByPluginId[appId] = extras;
+      }
+      if (detailOverrideModel) {
+        modelOverrides[appId] = detailOverrideModel;
+      }
+    }
+
+    const fingerprint = JSON.stringify({
+      workerModel: workerModel ?? null,
+      detailOverrideModel: detailOverrideModel ?? null,
+      defaultWorkspaceDir: this.defaultWorkspaceDir ?? null,
+      miniapps: [...this.state.board.miniapps]
+        .map((app) => ({
+          id: app.id,
+          name: app.name,
+          purpose: app.purpose,
+          category: app.category,
+        }))
+        .sort((a, b) => a.id.localeCompare(b.id)),
+      extraMcpByPluginId: Object.entries(extraMcpByPluginId).sort(([a], [b]) => a.localeCompare(b)),
+    });
+    if (fingerprint === this.lastAppDetailsSyncFingerprint) {
+      return;
+    }
+
+    await host.syncAppDetails({
+      ...(workerModel ? { workerModel } : {}),
+      ...(Object.keys(modelOverrides).length > 0 ? { modelOverrides } : {}),
+      ...(Object.keys(extraMcpByPluginId).length > 0 ? { extraMcpByPluginId } : {}),
+      ...(this.defaultWorkspaceDir ? { defaultWorkspaceDir: this.defaultWorkspaceDir } : {}),
+    });
+    this.lastAppDetailsSyncFingerprint = fingerprint;
   }
 
   private async syncTasksFromLiveRuntime(host: TinyBunnyRuntimeHost): Promise<void> {
@@ -931,7 +1257,17 @@ export class TinyBunnyCoreEngine {
     return [...this.state.board.library];
   }
 
-  listMiniApps(): readonly MiniApp[] {
+  async listMiniApps(): Promise<readonly MiniApp[]> {
+    if (this.runtimeMode !== 'offline') {
+      if (this.runtimeHost) {
+        await this.syncMiniAppsFromLiveRuntime(this.runtimeHost).catch(() => undefined);
+      } else if (this.hasInstalledLocalMiniApps()) {
+        const host = await this.ensureLiveRuntime();
+        if (host) {
+          await this.syncMiniAppsFromLiveRuntime(host).catch(() => undefined);
+        }
+      }
+    }
     return [...this.state.board.miniapps];
   }
 
@@ -1014,14 +1350,17 @@ export class TinyBunnyCoreEngine {
       }
     }
 
-    if (change.kind === 'models' && this.runtimeHost && this.bunnyMainSessionId) {
-      await this.runtimeHost.cliService
-        .selectModel({
-          providerId: change.roles.bunny.providerId,
-          modelId: change.roles.bunny.modelId,
-          sessionId: this.bunnyMainSessionId,
-        })
-        .catch(() => undefined);
+    if (change.kind === 'models' && this.runtimeHost) {
+      if (this.bunnyMainSessionId) {
+        await this.runtimeHost.cliService
+          .selectModel({
+            providerId: change.roles.bunny.providerId,
+            modelId: change.roles.bunny.modelId,
+            sessionId: this.bunnyMainSessionId,
+          })
+          .catch(() => undefined);
+      }
+      await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
     }
 
     return updated;
@@ -1150,6 +1489,7 @@ export class TinyBunnyCoreEngine {
       }
       const detail = this.ensureMiniAppDetail(appId);
       const expectedSegmentId = detail.segmentId;
+      this.miniAppGateway.clearDraft(appId);
 
       const userMsg: ChatMessage = {
         id: `msg-u-${randomUUID().slice(0, 8)}`,
@@ -1452,6 +1792,10 @@ export class TinyBunnyCoreEngine {
         status: { ...IDLE_STATUS },
       });
 
+      if (this.runtimeHost) {
+        await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
+      }
+
       return archived;
     });
   }
@@ -1481,62 +1825,223 @@ export class TinyBunnyCoreEngine {
     this.persistState();
   }
 
-  openMiniApp(appId: string): { readonly viewToken: string } {
+  async openMiniApp(
+    appId: string,
+    options: { readonly signal?: AbortSignal; readonly fromPresenter?: boolean } = {},
+  ): Promise<MiniAppOpenResponse> {
+    const trimmedId = appId.trim();
+    if (!trimmedId) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'MiniApp appId must not be empty.');
+    }
     const now = new Date().toISOString();
-    const existing = this.state.board.miniapps.find((item) => item.id === appId);
+
+    if (this.runtimeMode === 'offline') {
+      const existing = this.state.board.miniapps.find((item) => item.id === trimmedId);
+      const app = this.upsertMiniAppRecord({
+        id: trimmedId,
+        name: existing?.name ?? trimmedId,
+        purpose: existing?.purpose ?? '',
+        category: existing?.category ?? 'miniapp',
+        state: 'running',
+        lastUsedAt: now,
+      });
+      this.ensureMiniAppDetail(trimmedId);
+      const viewToken = randomBytes(32).toString('hex');
+      this.events.emit({ type: 'miniapp.changed', app });
+      return { viewToken };
+    }
+
+    const host = await this.ensureLiveRuntime();
+    const miniAppsApi = host?.host.application?.miniApps;
+    if (!host || !miniAppsApi) {
+      throw new HttpError(
+        503,
+        'RUNTIME_UNAVAILABLE',
+        `MiniApp runtime is unavailable to open "${trimmedId}".`,
+      );
+    }
+
+    // Refresh local plugins if the requested MiniApp was staged after initial runtime boot.
+    const availableBefore = await miniAppsApi.list();
+    if (!availableBefore.miniApps.some((item) => item.pluginId === trimmedId)) {
+      await host.host.application?.plugins?.refresh().catch(() => undefined);
+    }
+
+    let launched;
+    try {
+      launched = await miniAppsApi.open({
+        pluginId: trimmedId,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (error) {
+      const code =
+        error instanceof Error && 'code' in error
+          ? String((error as Error & { code?: unknown }).code)
+          : '';
+      const message = error instanceof Error ? error.message : String(error);
+      if (code === 'NOT_FOUND' || code === 'PLUGIN_NOT_FOUND') {
+        throw new HttpError(404, 'NOT_FOUND', `MiniApp "${trimmedId}" is not installed.`);
+      }
+      if (code === 'BUSY') {
+        throw new HttpError(409, 'BUSY', `MiniApp "${trimmedId}" is currently busy: ${message}`);
+      }
+      throw new HttpError(
+        502,
+        'MINIAPP_OPEN_FAILED',
+        `Failed to start MiniApp "${trimmedId}": ${message}`,
+      );
+    }
+
+    const runId = launched.launch.runId;
+    const cred =
+      getMiniAppLoopbackCredential(trimmedId, runId) ??
+      getActiveMiniAppLoopbackCredential(trimmedId);
+    if (!cred || cred.processGeneration !== runId) {
+      throw new HttpError(
+        503,
+        'LOOPBACK_AUTH_UNAVAILABLE',
+        `Loopback credential is unavailable for MiniApp "${trimmedId}" generation "${runId}".`,
+      );
+    }
+
+    const localMeta = readLocalMiniAppManifestMetadata(this.dataDir).get(trimmedId);
+    const existing = this.state.board.miniapps.find((item) => item.id === trimmedId);
+    const displayName =
+      launched.miniApp.displayName || localMeta?.displayName || existing?.name || trimmedId;
+
+    const surfaceWindow = launched.launch.surfaceWindow ?? localMeta?.surfaceWindow;
+    const agentAccess = launched.launch.agentAccess ?? localMeta?.agentAccess;
+    if (surfaceWindow) {
+      this.miniAppSurfaceWindows.set(trimmedId, { ...surfaceWindow });
+    } else {
+      this.miniAppSurfaceWindows.delete(trimmedId);
+    }
+    if (agentAccess && agentAccess.length > 0) {
+      this.miniAppAgentAccess.set(trimmedId, [...agentAccess]);
+    } else {
+      this.miniAppAgentAccess.delete(trimmedId);
+    }
+
+    const coords: MiniAppLaunchCoordinates = {
+      appId: trimmedId,
+      displayName,
+      origin: cred.origin,
+      port: cred.port,
+      surfacePath: launched.launch.surfacePath,
+      generation: runId,
+      loopbackHeader: {
+        name: cred.headerName,
+        value: cred.token,
+      },
+      ...(surfaceWindow ? { surfaceWindow: { ...surfaceWindow } } : {}),
+      ...(agentAccess && agentAccess.length > 0 ? { agentAccess: [...agentAccess] } : {}),
+    };
+
+    const previousGeneration = this.activeMiniAppGenerations.get(trimmedId);
+    this.activeMiniAppGenerations.set(trimmedId, runId);
+    if (!options.fromPresenter && previousGeneration && previousGeneration !== runId) {
+      this.miniAppPresenter.notifyGenerationChanged({
+        appId: trimmedId,
+        generation: runId,
+      });
+    }
+
+    const viewToken = this.miniAppGateway.issueViewToken(coords);
     const app = this.upsertMiniAppRecord({
-      id: appId,
-      name: existing?.name ?? appId,
-      purpose: existing?.purpose ?? '',
-      category: existing?.category ?? 'miniapp',
+      id: trimmedId,
+      name: displayName,
+      purpose: launched.miniApp.description || localMeta?.description || existing?.purpose || '',
+      category: localMeta?.category || existing?.category || 'miniapp',
       state: 'running',
       lastUsedAt: now,
     });
-    this.ensureMiniAppDetail(appId);
-
-    const viewToken = randomBytes(32).toString('hex');
-    this.viewTokens.set(appId, viewToken);
+    this.ensureMiniAppDetail(trimmedId);
     this.events.emit({ type: 'miniapp.changed', app });
+    await this.syncAppDetailsWithSettings(host).catch(() => undefined);
+
     return { viewToken };
   }
 
-  stopMiniApp(appId: string): void {
-    this.viewTokens.delete(appId);
-    this.activeTurnControllers.get(`miniapp:${appId}`)?.abort();
-    const existing = this.state.board.miniapps.find((item) => item.id === appId);
-    if (!existing) {
-      throw new HttpError(404, 'NOT_FOUND', `MiniApp "${appId}" was not found.`);
+  /**
+   * Main-process-only one-time redemption of `viewToken` into exact launch coordinates
+   * and per-generation loopback credentials. Never reachable from Shell UI Renderer.
+   */
+  redeemMiniAppLaunch(appId: string, viewToken: string): MiniAppLaunchCoordinates {
+    if (this.runtimeMode === 'offline') {
+      throw new HttpError(
+        503,
+        'RUNTIME_UNAVAILABLE',
+        'MiniApp launch redemption is unavailable in offline mode.',
+      );
     }
-    const stopped = this.upsertMiniAppRecord({
-      ...existing,
-      state: 'stopped',
-    });
-    this.events.emit({ type: 'miniapp.changed', app: stopped });
+    return this.miniAppGateway.redeemViewToken(appId, viewToken);
+  }
+
+  async stopMiniApp(appId: string): Promise<void> {
+    const trimmedId = appId.trim();
+    this.miniAppGateway.revokeApp(trimmedId);
+    this.activeMiniAppGenerations.delete(trimmedId);
+    this.miniAppSurfaceWindows.delete(trimmedId);
+    this.miniAppAgentAccess.delete(trimmedId);
+    this.activeTurnControllers.get(`miniapp:${trimmedId}`)?.abort();
+
+    let stoppedInRuntime = false;
+    if (this.runtimeHost?.host.application?.miniApps) {
+      try {
+        await this.runtimeHost.host.application.miniApps.stop({ pluginId: trimmedId });
+        stoppedInRuntime = true;
+      } catch (error) {
+        const code =
+          error instanceof Error && 'code' in error
+            ? String((error as Error & { code?: unknown }).code)
+            : '';
+        if (code !== 'NOT_FOUND' && code !== 'MINIAPP_NOT_ACCEPTED') {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new HttpError(
+            502,
+            'MINIAPP_STOP_FAILED',
+            `Failed to stop MiniApp "${trimmedId}": ${message}`,
+          );
+        }
+      }
+    }
+
+    const existing = this.state.board.miniapps.find((item) => item.id === trimmedId);
+    if (!existing && !stoppedInRuntime) {
+      throw new HttpError(404, 'NOT_FOUND', `MiniApp "${trimmedId}" was not found.`);
+    }
+    if (existing) {
+      const stopped = this.upsertMiniAppRecord({
+        ...existing,
+        state: 'stopped',
+      });
+      this.events.emit({ type: 'miniapp.changed', app: stopped });
+    }
+    this.miniAppPresenter.notifyClose(trimmedId);
   }
 
   handleMiniAppBridgeCall(appId: string, call: MiniAppCall): unknown {
-    this.ensureMiniAppDetail(appId);
-    if (call.method === 'message.append') {
-      const args = (call.args && typeof call.args === 'object' ? call.args : {}) as Record<
-        string,
-        unknown
-      >;
-      const text = typeof args.text === 'string' ? args.text.trim() : '';
-      if (!text) {
-        throw new HttpError(400, 'VALIDATION_ERROR', 'message.append requires non-empty args.text.');
-      }
-      const message: ChatMessage = {
-        id: `msg-bridge-${randomUUID().slice(0, 8)}`,
-        at: new Date().toISOString(),
-        kind: 'assistant',
-        phase: 'final',
-        text,
-        artifacts: [],
-      };
-      this.appendConversationMessage({ kind: 'miniapp', appId }, message);
-      return { ok: true, messageId: message.id };
-    }
-    return { ok: true, appId, method: call.method };
+    const trimmedId = appId.trim();
+    return this.miniAppGateway.handleBridgeCall(trimmedId, call, {
+      hasTargetConversation: (id) => {
+        if (this.state.details[id]) return true;
+        if (this.state.board.miniapps.some((app) => app.id === id)) {
+          this.ensureMiniAppDetail(id);
+          return true;
+        }
+        return false;
+      },
+      getSurfaceWindowSpec: (id) =>
+        this.miniAppSurfaceWindows.get(id) ??
+        readLocalMiniAppManifestMetadata(this.dataDir).get(id)?.surfaceWindow,
+      onDraftAppended: ({ appId: targetAppId, text }) => {
+        this.events.emit({
+          type: 'composer.draft.appended',
+          conversationId: targetAppId,
+          text,
+        });
+      },
+    });
   }
 
   async stopAll(): Promise<void> {
@@ -1852,6 +2357,12 @@ export class TinyBunnyCoreEngine {
     }
 
     this.events.closeAll();
+    this.miniAppPresenter.closeAll();
+    this.miniAppGateway.clear();
+    this.activeMiniAppGenerations.clear();
+    this.miniAppSurfaceWindows.clear();
+    this.miniAppAgentAccess.clear();
+    this.lastAppDetailsSyncFingerprint = undefined;
     await Promise.allSettled([this.history.flush(), this.events.flush()]);
     this.persistState();
 

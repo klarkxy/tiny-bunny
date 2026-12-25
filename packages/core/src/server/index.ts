@@ -46,6 +46,7 @@ export {
   validateFolderRef,
   validateHostHeader,
   validateMiniAppBridgeCall,
+  validateMiniAppLaunchRedeemInput,
   validateMiniAppPluginsInput,
   validateOriginHeader,
   validatePermissionResponse,

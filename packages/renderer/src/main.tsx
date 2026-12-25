@@ -250,6 +250,8 @@ function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
         ...state,
         board: { ...state.board, miniapps: upsertById(state.board.miniapps, event.app) },
       }
+    case 'composer.draft.appended':
+      return state
     case 'notice.changed':
       return { ...state, notices: upsertById(state.notices, event.notice, 'start') }
     case 'notice.read':
@@ -358,6 +360,12 @@ function App() {
         unsubscribe = bridge.subscribe({ afterCursor: snapshot.cursor }, event => {
           if (cancelled) return
           setLiveShell(prev => applyCoreEvent(prev, event))
+          if (event.type === 'composer.draft.appended') {
+            setDrafts(prev => {
+              const current = prev[event.conversationId] ?? ''
+              return { ...prev, [event.conversationId]: current + event.text }
+            })
+          }
           if (event.type === 'segment.changed') {
             void refreshHistory('')
           }

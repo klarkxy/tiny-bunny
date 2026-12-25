@@ -9,6 +9,10 @@ import type {
   CoreIpcDescriptor,
   CoreSnapshot,
   FolderGrantInput,
+  MiniAppCall,
+  MiniAppLaunchCoordinates,
+  MiniAppOpenResponse,
+  MiniAppPresenterSignal,
 } from '@tiny-bunny/core-contract'
 import type {
   ChatMessage,
@@ -47,12 +51,14 @@ export interface CoreStatus {
   readonly dataDir: string
 }
 
-class CoreHttpError extends Error {
+export class CoreHttpError extends Error {
   readonly statusCode: number
-  constructor(statusCode: number, message: string) {
+  readonly errorCode?: string
+  constructor(statusCode: number, message: string, errorCode?: string) {
     super(message)
     this.name = 'CoreHttpError'
     this.statusCode = statusCode
+    this.errorCode = errorCode
   }
 }
 
@@ -487,6 +493,7 @@ export class CoreManager {
             }
 
             let detail = text || res.statusMessage || `HTTP ${status}`
+            let errorCode: string | undefined
             if (text) {
               try {
                 const parsed = JSON.parse(text) as {
@@ -495,13 +502,13 @@ export class CoreManager {
                 }
                 if (typeof parsed.error === 'string' && parsed.error) {
                   detail = parsed.error
-                } else if (
-                  parsed.error &&
-                  typeof parsed.error === 'object' &&
-                  typeof parsed.error.message === 'string' &&
-                  parsed.error.message
-                ) {
-                  detail = parsed.error.message
+                } else if (parsed.error && typeof parsed.error === 'object') {
+                  if (typeof parsed.error.code === 'string' && parsed.error.code) {
+                    errorCode = parsed.error.code
+                  }
+                  if (typeof parsed.error.message === 'string' && parsed.error.message) {
+                    detail = parsed.error.message
+                  }
                 } else if (typeof parsed.message === 'string' && parsed.message) {
                   detail = parsed.message
                 }
@@ -509,7 +516,7 @@ export class CoreManager {
                 // Keep plain text error body.
               }
             }
-            reject(new CoreHttpError(status, detail))
+            reject(new CoreHttpError(status, detail, errorCode))
           })
         },
       )
@@ -618,15 +625,51 @@ export class CoreManager {
     )
   }
 
-  async openMiniApp(appId: string): Promise<void> {
-    const result = await this.request<{ viewToken: string }>(
+  async openMiniApp(appId: string): Promise<string> {
+    const result = await this.request<MiniAppOpenResponse>(
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/open`,
       {},
     )
-    if (result && typeof result.viewToken === 'string' && result.viewToken.length > 0) {
-      this.miniAppViewTokens.set(appId, result.viewToken)
+    const token = result?.viewToken?.trim() ?? ''
+    if (token) {
+      this.miniAppViewTokens.set(appId, token)
     }
+    return token
+  }
+
+  /**
+   * Main-process-only one-time redemption of `viewToken` into MiniApp launch coordinates
+   * (origin, port, generation, loopback credential header, surface.window).
+   */
+  async redeemMiniAppLaunch(
+    appId: string,
+    viewToken: string,
+  ): Promise<MiniAppLaunchCoordinates> {
+    const trimmed = viewToken.trim()
+    if (!trimmed) {
+      throw new Error(`Missing viewToken when redeeming MiniApp launch for "${appId}".`)
+    }
+    const coords = await this.request<MiniAppLaunchCoordinates>(
+      'POST',
+      `/v1/miniapps/${encodeURIComponent(appId)}/launch`,
+      { viewToken: trimmed },
+    )
+    if (this.miniAppViewTokens.get(appId) === trimmed) {
+      this.miniAppViewTokens.delete(appId)
+    }
+    return coords
+  }
+
+  /**
+   * Main-process-only bridge call to Core (`message.append`, `window.*`, `agent.*`).
+   */
+  callMiniAppBridge<Result = unknown>(appId: string, call: MiniAppCall): Promise<Result> {
+    return this.request<Result>(
+      'POST',
+      `/v1/miniapps/${encodeURIComponent(appId)}/bridge`,
+      call,
+    )
   }
 
   async stopMiniApp(appId: string): Promise<void> {
@@ -738,6 +781,161 @@ export class CoreManager {
               if (parsed && typeof parsed === 'object' && typeof parsed.cursor === 'string') {
                 lastCursor = parsed.cursor
                 onEvent(parsed)
+              }
+            } catch {
+              // Ignore malformed frames or heartbeats.
+            }
+          }
+
+          res.setEncoding('utf8')
+          res.on('data', (chunk: string) => {
+            if (closed) return
+            buffer += chunk.replace(/\r\n/g, '\n')
+            let newlineIdx = buffer.indexOf('\n')
+            while (newlineIdx !== -1) {
+              const line = buffer.slice(0, newlineIdx)
+              buffer = buffer.slice(newlineIdx + 1)
+              if (line === '') {
+                flushFrame()
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart())
+              }
+              newlineIdx = buffer.indexOf('\n')
+            }
+          })
+
+          res.on('end', () => {
+            flushFrame()
+            if (!closed && !this.stopping) {
+              scheduleReconnect()
+            }
+          })
+          res.on('error', (error) => {
+            if (!closed && !this.stopping) {
+              onError?.(error)
+              scheduleReconnect()
+            }
+          })
+        },
+      )
+
+      currentReq = req
+      req.on('error', (error) => {
+        if (!closed && !this.stopping) {
+          onError?.(error)
+          scheduleReconnect()
+        }
+      })
+      req.end()
+    }
+
+    const handle: ActiveSubscription = {
+      close: () => {
+        if (closed) return
+        closed = true
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = undefined
+        }
+        if (currentReq) {
+          try {
+            currentReq.destroy()
+          } catch {
+            // Ignore stream abort errors.
+          }
+          currentReq = undefined
+        }
+        this.activeSubscriptions.delete(handle)
+      },
+    }
+
+    this.activeSubscriptions.add(handle)
+    void connect()
+    return () => handle.close()
+  }
+
+  /**
+   * Main-process-only SSE stream for MiniApp Presenter open/close and generation-rotation signals.
+   * NEVER forward these signals (which may carry one-time `viewToken`s) to the Shell UI Renderer.
+   */
+  subscribeMiniAppSignals(
+    onSignal: (signal: MiniAppPresenterSignal) => void,
+    onError?: (error: Error) => void,
+  ): () => void {
+    let closed = false
+    let currentReq: http.ClientRequest | undefined
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+    let backoffMs = 400
+
+    const scheduleReconnect = () => {
+      if (closed || this.stopping || reconnectTimer) return
+      const wait = backoffMs
+      backoffMs = Math.min(backoffMs * 2, 5_000)
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined
+        void connect()
+      }, wait)
+    }
+
+    const connect = async () => {
+      if (closed || this.stopping) return
+      let descriptor: CoreIpcDescriptor
+      try {
+        descriptor = await this.ensureDescriptor()
+      } catch (error) {
+        onError?.(error instanceof Error ? error : new Error(String(error)))
+        scheduleReconnect()
+        return
+      }
+      if (closed || this.stopping) return
+
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: descriptor.port,
+          path: '/v1/miniapps/signals',
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${descriptor.ownerToken}`,
+            Accept: 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Host: `127.0.0.1:${descriptor.port}`,
+          },
+        },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume()
+            if (res.statusCode === 401) {
+              this.descriptor = undefined
+            }
+            onError?.(
+              new CoreHttpError(
+                res.statusCode ?? 0,
+                `MiniApp signals SSE returned HTTP ${res.statusCode}`,
+              ),
+            )
+            scheduleReconnect()
+            return
+          }
+
+          backoffMs = 400
+          let buffer = ''
+          let dataLines: string[] = []
+
+          const flushFrame = () => {
+            if (dataLines.length === 0) return
+            const rawData = dataLines.join('\n').trim()
+            dataLines = []
+            if (!rawData) return
+            try {
+              const parsed = JSON.parse(rawData) as MiniAppPresenterSignal
+              if (
+                parsed &&
+                typeof parsed === 'object' &&
+                typeof parsed.kind === 'string' &&
+                typeof parsed.appId === 'string'
+              ) {
+                onSignal(parsed)
               }
             } catch {
               // Ignore malformed frames or heartbeats.

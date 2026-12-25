@@ -24,9 +24,11 @@ import type {
 
 import { IPC_CHANNELS, type ShellLayoutMode } from './channels.js'
 import { assertSafeElectronDataDir, type CoreManager } from './core-manager.js'
+import type { MiniAppViewManager } from './miniapp-view-manager.js'
 
 export interface IpcBridgeOptions {
   readonly coreManager: CoreManager
+  readonly miniAppViewManager?: MiniAppViewManager
   readonly getMainWindow: () => BrowserWindow | null
   readonly onLayoutModeChange?: (mode: ShellLayoutMode) => void
   readonly onPreferencesChange?: (
@@ -104,7 +106,13 @@ function buildOpaqueFolderId(canonicalPath: string): string {
 }
 
 export function registerIpcBridge(options: IpcBridgeOptions): () => void {
-  const { coreManager, getMainWindow, onLayoutModeChange, onPreferencesChange } = options
+  const {
+    coreManager,
+    miniAppViewManager,
+    getMainWindow,
+    onLayoutModeChange,
+    onPreferencesChange,
+  } = options
 
   /** Maps opaque FolderRef.id -> canonical host path (kept strictly in Main process). */
   const resolvedFolders = new Map<string, string>()
@@ -261,15 +269,22 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
         IPC_CHANNELS.openMiniApp,
         async (event, appId): Promise<void> => {
           assertTrustedSender(event)
-          // Core returns { viewToken }, which CoreManager retains strictly in Main memory.
-          await coreManager.openMiniApp(assertNonEmptyString(appId, 'appId'))
+          const validAppId = assertNonEmptyString(appId, 'appId')
+          // Launch coordinates, viewToken, and loopback credentials remain strictly in Main.
+          if (miniAppViewManager) {
+            await miniAppViewManager.openMiniApp(validAppId)
+          } else {
+            await coreManager.openMiniApp(validAppId)
+          }
         },
       ],
       [
         IPC_CHANNELS.stopMiniApp,
-        (event, appId) => {
+        async (event, appId): Promise<void> => {
           assertTrustedSender(event)
-          return coreManager.stopMiniApp(assertNonEmptyString(appId, 'appId'))
+          const validAppId = assertNonEmptyString(appId, 'appId')
+          await miniAppViewManager?.closeMiniApp(validAppId)
+          await coreManager.stopMiniApp(validAppId)
         },
       ],
       [

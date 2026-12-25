@@ -1,0 +1,299 @@
+diff --git a/packages/local-runtime-v2/src/application/session/miniapp-actions.ts b/packages/local-runtime-v2/src/application/session/miniapp-actions.ts
+index a998f90..e437989 100644
+--- a/packages/local-runtime-v2/src/application/session/miniapp-actions.ts
++++ b/packages/local-runtime-v2/src/application/session/miniapp-actions.ts
+@@ -458,6 +458,7 @@ const PREPARATION_REASON_BY_HOST_CODE: Readonly<Record<string, MiniAppFailureRea
+   TCP_CONNECT_TIMEOUT: 'RUNTIME_NOT_READY',
+   RUNNER_EXITED: 'RUNTIME_NOT_READY',
+   MINIAPP_MCP_RUNTIME_NOT_READY: 'MCP_PUBLICATION_INVALID',
++  MINIAPP_MCP_AUTH_UNAVAILABLE: 'MCP_PUBLICATION_INVALID',
+   MINIAPP_MCP_SERVER_MISSING: 'MCP_PUBLICATION_INVALID',
+   HOST_CONNECTOR_UNAVAILABLE: 'HOST_CONNECTOR_UNAVAILABLE',
+   HOST_CONNECTOR_PROTOCOL_VIOLATION: 'HOST_CONNECTOR_PROTOCOL_INVALID',
+diff --git a/packages/local-runtime-v2/src/local/host-contract.ts b/packages/local-runtime-v2/src/local/host-contract.ts
+index a4bd309..7fd0033 100644
+--- a/packages/local-runtime-v2/src/local/host-contract.ts
++++ b/packages/local-runtime-v2/src/local/host-contract.ts
+@@ -12,6 +12,8 @@ import type {
+ } from '../application/session/process-local-application-contract.js';
+ 
+ export type { LocalRuntimeAuthContext, LocalRuntimeConfig } from '@mavis/local-runtime';
++export { PluginMcpRuntime, type PluginMcpRuntimeOptions } from '../service/plugin-system/mcp/runtime.js';
++export { SupervisedMiniAppPublicationParticipant } from '../service/plugin-system/plugin/runtime/miniapp/publication.js';
+ 
+ /** Process-local DTO; runtime.ts checks compatibility with the DB-owned observation. */
+ type DatabaseMigrationObservation = {
+diff --git a/packages/local-runtime-v2/src/service/plugin-system/index.ts b/packages/local-runtime-v2/src/service/plugin-system/index.ts
+index e4a09b1..9153e31 100644
+--- a/packages/local-runtime-v2/src/service/plugin-system/index.ts
++++ b/packages/local-runtime-v2/src/service/plugin-system/index.ts
+@@ -13,3 +13,5 @@ export { PluginSystemCloudTransportError } from './cloud-transport.js';
+ export { PluginSystemError } from './errors.js';
+ export { PluginDesktopFacadeError } from './plugin/runtime/desktop-facade.js';
+ export { createPluginNameReservations } from './initialize.js';
++export { PluginMcpRuntime, type PluginMcpRuntimeOptions } from './mcp/runtime.js';
++export { SupervisedMiniAppPublicationParticipant } from './plugin/runtime/miniapp/publication.js';
+diff --git a/packages/local-runtime-v2/src/service/plugin-system/mcp/runtime.ts b/packages/local-runtime-v2/src/service/plugin-system/mcp/runtime.ts
+index 5efb160..5f6be59 100644
+--- a/packages/local-runtime-v2/src/service/plugin-system/mcp/runtime.ts
++++ b/packages/local-runtime-v2/src/service/plugin-system/mcp/runtime.ts
+@@ -17,8 +17,13 @@ import {
+   type McpRuntimeLogger,
+   type McpToolCallResult,
+   type McpToolInfo,
++  type ResolvedMcpServer,
+ } from '@mavis/mcp';
+ 
++import {
++  getMiniAppLoopbackCredential,
++  type MiniAppLoopbackCredential,
++} from '../../miniapp/index.js';
+ import type {
+   PluginSnapshotDiagnostic,
+   PluginSnapshotMcpServer,
+@@ -121,6 +126,14 @@ export interface PluginMcpRuntimeOptions {
+    * plugin for the calling turn; it must not throw or block (failures are swallowed).
+    */
+   readonly onManagedMiniAppToolCall?: (call: ManagedMiniAppToolCall) => void;
++  /**
++   * Resolves the ephemeral loopback credential for a managed MiniApp MCP endpoint
++   * at connection resolution time without mutating snapshot or configJson state.
++   */
++  readonly resolveManagedMiniAppCredential?: (input: {
++    readonly pluginId: string;
++    readonly processGeneration: string;
++  }) => MiniAppLoopbackCredential | undefined;
+ }
+ 
+ export interface PluginMcpReconcileResult {
+@@ -154,6 +167,10 @@ export class PluginMcpRuntime implements PluginMcpRuntimePort {
+   private readonly disconnectTimeoutMs: number;
+   private readonly shutdownTimeoutMs: number;
+   private readonly onManagedMiniAppToolCall: ((call: ManagedMiniAppToolCall) => void) | undefined;
++  private readonly resolveManagedMiniAppCredential: (input: {
++    readonly pluginId: string;
++    readonly processGeneration: string;
++  }) => MiniAppLoopbackCredential | undefined;
+   private closed = false;
+   private readonly names: McpNameRegistry;
+ 
+@@ -166,12 +183,15 @@ export class PluginMcpRuntime implements PluginMcpRuntimePort {
+     this.disconnectTimeoutMs = options.disconnectTimeoutMs ?? 5_000;
+     this.shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5_000;
+     this.onManagedMiniAppToolCall = options.onManagedMiniAppToolCall;
++    this.resolveManagedMiniAppCredential =
++      options.resolveManagedMiniAppCredential ??
++      (({ pluginId, processGeneration }) =>
++        getMiniAppLoopbackCredential(pluginId, processGeneration));
+     this.pool =
+       options.pool ??
+       new McpConnectionPool(
+         {
+-          getResolvedServer: (serverName) =>
+-            this.servers.get(serverName)?.server.resolvedServer ?? null,
++          getResolvedServer: (serverName) => this.resolvePoolServer(serverName),
+         },
+         {
+           ...options.poolOptions,
+@@ -181,6 +201,81 @@ export class PluginMcpRuntime implements PluginMcpRuntimePort {
+       );
+   }
+ 
++  private resolvePoolServer(serverName: string): ResolvedMcpServer | null {
++    const entry = this.servers.get(serverName);
++    if (!entry) return null;
++    const base = entry.server.resolvedServer;
++    if (entry.managedIdentity?.kind !== 'miniapp') {
++      return base;
++    }
++    const transport = base.transport;
++    if (transport.type !== 'http' && transport.type !== 'sse') {
++      this.logger.warn('Managed MiniApp MCP server rejected: unsupported transport', {
++        pluginName: entry.pluginName,
++        serverName: entry.server.name,
++        transportType: transport.type,
++      });
++      return null;
++    }
++    let parsedUrl: URL;
++    try {
++      parsedUrl = new URL(transport.url);
++    } catch {
++      this.logger.warn('Managed MiniApp MCP server rejected: invalid URL', {
++        pluginName: entry.pluginName,
++        serverName: entry.server.name,
++      });
++      return null;
++    }
++    if (parsedUrl.protocol !== 'http:' || parsedUrl.hostname !== '127.0.0.1') {
++      this.logger.warn('Managed MiniApp MCP server rejected: non-loopback target', {
++        pluginName: entry.pluginName,
++        serverName: entry.server.name,
++      });
++      return null;
++    }
++    // Publication registers loopback credentials under the canonical plugin name
++    // (`candidate.pluginId === entry.pluginName === entry.pluginId.name`).
++    const canonicalPluginId = entry.pluginName.trim();
++    const structuredPluginName = entry.pluginId?.name?.trim();
++    if (!canonicalPluginId || (structuredPluginName && structuredPluginName !== canonicalPluginId)) {
++      this.logger.warn('Managed MiniApp MCP server rejected: plugin identity mismatch', {
++        pluginName: entry.pluginName,
++        serverName: entry.server.name,
++      });
++      return null;
++    }
++    const credential = this.resolveManagedMiniAppCredential({
++      pluginId: canonicalPluginId,
++      processGeneration: entry.managedIdentity.processGeneration,
++    });
++    if (
++      !credential ||
++      !credential.headerName.trim() ||
++      !credential.token.trim() ||
++      credential.origin !== parsedUrl.origin
++    ) {
++      this.logger.warn('Managed MiniApp MCP server rejected: loopback credential unavailable', {
++        pluginName: entry.pluginName,
++        serverName: entry.server.name,
++      });
++      return null;
++    }
++    // Ephemerally inject auth header strictly for the bound loopback origin and
++    // enable protectHeadersOnRedirect so cross-origin redirects strip the header.
++    return {
++      ...base,
++      transport: {
++        ...transport,
++        headers: {
++          ...(transport.headers ?? {}),
++          [credential.headerName]: credential.token,
++        },
++        protectHeadersOnRedirect: true,
++      },
++    };
++  }
++
+   async reconcile(
+     entries: readonly PluginSnapshotMcpServer[],
+     options: PluginMcpReconcileOptions = {},
+diff --git a/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/publication.ts b/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/publication.ts
+index 1ab31cb..0e23acb 100644
+--- a/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/publication.ts
++++ b/packages/local-runtime-v2/src/service/plugin-system/plugin/runtime/miniapp/publication.ts
+@@ -1,4 +1,9 @@
+-import { miniAppBusyReason, miniAppFailureReasonCode } from '../../../../miniapp/index.js';
++import {
++  getMiniAppLoopbackCredential,
++  miniAppBusyReason,
++  miniAppFailureReasonCode,
++  type MiniAppLoopbackCredential,
++} from '../../../../miniapp/index.js';
+ 
+ import type { PluginSnapshotBuildInputs, PluginSnapshotBuildOptions } from '../../../contracts.js';
+ import { PluginSystemError } from '../../../errors.js';
+@@ -145,7 +150,15 @@ export class SupervisedMiniAppPublicationParticipant {
+   private closed = false;
+   private stopRequest: { readonly pluginId: string; readonly signal?: AbortSignal } | undefined;
+ 
+-  constructor(private readonly options: { readonly supervisor: MiniAppPublicationSupervisor }) {}
++  constructor(
++    private readonly options: {
++      readonly supervisor: MiniAppPublicationSupervisor;
++      readonly resolveLoopbackCredential?: (
++        pluginId: string,
++        processGeneration: string,
++      ) => MiniAppLoopbackCredential | undefined;
++    },
++  ) {}
+ 
+   static recover(
+     error: unknown,
+@@ -473,7 +486,9 @@ export class SupervisedMiniAppPublicationParticipant {
+     accepted: ReadonlyMap<string, PreparedAcceptedMiniApp>,
+     rosterSource: PluginSnapshot = snapshot,
+   ): PluginSnapshot {
+-    const rewritten = rewriteManagedMcpServers(snapshot, accepted);
++    const resolveCredential =
++      this.options.resolveLoopbackCredential ?? getMiniAppLoopbackCredential;
++    const rewritten = rewriteManagedMcpServers(snapshot, accepted, resolveCredential);
+     const rosteredSnapshot = withEnabledPluginRoster(rewritten, rosterSource);
+     const context = this.buildContexts.get(snapshot);
+     if (context) this.recordBuildContext(rosteredSnapshot, context);
+@@ -833,8 +848,12 @@ function inactivePublication(
+ function rewriteManagedMcpServers(
+   snapshot: PluginSnapshot,
+   accepted: ReadonlyMap<string, PreparedAcceptedMiniApp>,
++  resolveLoopbackCredential: (
++    pluginId: string,
++    processGeneration: string,
++  ) => MiniAppLoopbackCredential | undefined,
+ ): PluginSnapshot {
+-  const replacements = managedReplacements(accepted);
++  const replacements = managedReplacements(accepted, resolveLoopbackCredential);
+   const expected = managedEndpointKeys(accepted);
+   const used = new Set<string>();
+   const mcpServers = snapshot.mcpServers.flatMap((entry) => {
+@@ -846,6 +865,8 @@ function rewriteManagedMcpServers(
+       return [];
+     }
+     used.add(key);
++    // Never embed plaintext loopback credentials in transport or configJson;
++    // credentials are injected ephemerally in PluginMcpRuntime's getResolvedServer.
+     const transport = {
+       type: 'http' as const,
+       url: new URL(replacement.path, replacement.origin).toString(),
+@@ -866,7 +887,9 @@ function rewriteManagedMcpServers(
+     };
+     return [rewritten];
+   });
+-  if (used.size !== expected.size) throw publicationError('MINIAPP_MCP_SERVER_MISSING');
++  for (const key of replacements.keys()) {
++    if (!used.has(key)) throw publicationError('MINIAPP_MCP_SERVER_MISSING');
++  }
+   return Object.freeze({ ...snapshot, mcpServers: Object.freeze(mcpServers) });
+ }
+ 
+@@ -878,18 +901,41 @@ interface ManagedReplacement {
+   readonly processGeneration: string;
+ }
+ 
++function isBoundLoopbackOrigin(origin: string): boolean {
++  try {
++    const parsed = new URL(origin);
++    return parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1';
++  } catch {
++    return false;
++  }
++}
++
+ function managedReplacements(
+   accepted: ReadonlyMap<string, PreparedAcceptedMiniApp>,
++  resolveLoopbackCredential: (
++    pluginId: string,
++    processGeneration: string,
++  ) => MiniAppLoopbackCredential | undefined,
+ ): ReadonlyMap<string, ManagedReplacement> {
+   const replacements = new Map<string, ManagedReplacement>();
+   for (const [pluginId, item] of accepted) {
+     if (item.candidate.mcpEndpoints.length === 0) continue;
++    if (item.runtimeStopped) continue;
+     const origin = item.target.origin;
+     const processGeneration = item.target.processGeneration;
+     if (!origin || !processGeneration) {
+-      if (item.runtimeStopped) continue;
+       throw publicationError('MINIAPP_MCP_RUNTIME_NOT_READY');
+     }
++    const credential = resolveLoopbackCredential(pluginId, processGeneration);
++    if (
++      !credential ||
++      !credential.headerName.trim() ||
++      !credential.token.trim() ||
++      !isBoundLoopbackOrigin(origin) ||
++      credential.origin !== origin
++    ) {
++      throw publicationError('MINIAPP_MCP_AUTH_UNAVAILABLE');
++    }
+     for (const declaration of item.candidate.mcpEndpoints) {
+       replacements.set(managedKey(pluginId, declaration.id), {
+         endpointId: declaration.id,

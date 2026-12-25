@@ -75,6 +75,18 @@ export {
 } from './history/index.js';
 
 export {
+  MAX_MESSAGE_APPEND_LENGTH,
+  MiniAppGateway,
+  TinyBunnyMiniAppPresenter,
+  isHostReservedMavisPath,
+  type MiniAppBridgeExecutionContext,
+  type MiniAppGatewayOptions,
+  type MiniAppPresenterOpenResult,
+  type TinyBunnyMiniAppPresenterOptions,
+  type UpstreamMiniAppPresenter,
+} from './miniapp/index.js';
+
+export {
   CoreEventLog,
   HttpError,
   SettingsStore,
