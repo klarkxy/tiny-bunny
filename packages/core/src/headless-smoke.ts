@@ -1,3 +1,4 @@
+import { runM2OnlineBenchmark, runM2Verify } from './m2-verify.js';
 import { runProbe, runWish } from './smoke-runner.js';
 
 function requireOptionValue(flag: string, value: string | undefined): string {
@@ -16,18 +17,22 @@ function parsePositiveTimeoutMs(raw: string): number {
 }
 
 function parseCliArgs(argv: readonly string[]): {
-  mode: 'probe' | 'wish' | 'help';
+  mode: 'probe' | 'wish' | 'm2-verify' | 'm2-bench' | 'help';
   wish?: string;
   dataDir?: string;
   jsonOut?: string;
   model?: string;
+  plannerModel?: string;
+  workerModel?: string;
   timeoutMs: number;
 } {
-  let mode: 'probe' | 'wish' | 'help' = 'help';
+  let mode: 'probe' | 'wish' | 'm2-verify' | 'm2-bench' | 'help' = 'help';
   let wish: string | undefined;
   let dataDir: string | undefined;
   let jsonOut: string | undefined;
   let model: string | undefined;
+  let plannerModel: string | undefined;
+  let workerModel: string | undefined;
   let timeoutMs = 180_000;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -35,6 +40,10 @@ function parseCliArgs(argv: readonly string[]): {
     if (arg === undefined) continue;
     if (arg === '--probe') {
       mode = 'probe';
+    } else if (arg === '--m2-verify') {
+      mode = 'm2-verify';
+    } else if (arg === '--m2-bench') {
+      mode = 'm2-bench';
     } else if (arg === '--wish') {
       mode = 'wish';
       wish = requireOptionValue('--wish', argv[++i]);
@@ -53,6 +62,14 @@ function parseCliArgs(argv: readonly string[]): {
       model = requireOptionValue('--model', argv[++i]);
     } else if (arg.startsWith('--model=')) {
       model = requireOptionValue('--model', arg.slice('--model='.length));
+    } else if (arg === '--planner-model') {
+      plannerModel = requireOptionValue('--planner-model', argv[++i]);
+    } else if (arg.startsWith('--planner-model=')) {
+      plannerModel = requireOptionValue('--planner-model', arg.slice('--planner-model='.length));
+    } else if (arg === '--worker-model') {
+      workerModel = requireOptionValue('--worker-model', argv[++i]);
+    } else if (arg.startsWith('--worker-model=')) {
+      workerModel = requireOptionValue('--worker-model', arg.slice('--worker-model='.length));
     } else if (arg === '--timeout-ms') {
       timeoutMs = parsePositiveTimeoutMs(requireOptionValue('--timeout-ms', argv[++i]));
     } else if (arg.startsWith('--timeout-ms=')) {
@@ -66,17 +83,19 @@ function parseCliArgs(argv: readonly string[]): {
     }
   }
 
-  return { mode, wish, dataDir, jsonOut, model, timeoutMs };
+  return { mode, wish, dataDir, jsonOut, model, plannerModel, workerModel, timeoutMs };
 }
 
 function printUsage(): void {
   console.log(
     [
-      'Tiny Bunny M0 Headless Smoke Runner',
+      'Tiny Bunny Headless Smoke & M2 Verification Runner',
       '',
       'Usage:',
       '  pnpm run smoke:probe [-- --data-dir <dir> --json-out <file>]',
       '  MINIMAX_API_KEY=<key> pnpm run smoke:wish -- "<text>" [--data-dir <dir> --model <provider/model> --timeout-ms <ms>]',
+      '  node scripts/run-electron-node.mjs dist/core/headless-smoke.js --m2-verify [--data-dir <dir>] [--json-out <file>]',
+      '  MINIMAX_API_KEY=<key> node scripts/run-electron-node.mjs dist/core/headless-smoke.js --m2-bench [--data-dir <dir>] [--json-out <file>] [--model <p/m>] [--planner-model <p/m>] [--worker-model <p/m>]',
       '',
       'Direct invocation (under ELECTRON_RUN_AS_NODE=1):',
       '  node scripts/run-electron-node.mjs dist/core/headless-smoke.js --probe [--data-dir <dir>] [--json-out <file>]',
@@ -123,6 +142,51 @@ async function main(): Promise<void> {
       `Finding 3 (desktop vs cli skills): desktopOnly=${JSON.stringify(report.finding3SkillsAndCapabilityProfile.desktopOnlySkills)}, cliOnly=${JSON.stringify(report.finding3SkillsAndCapabilityProfile.cliOnlySkills)}`,
     );
     console.log('\n--- JSON PROBE REPORT ---');
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+
+  if (parsed.mode === 'm2-verify') {
+    const report = await runM2Verify({
+      ...(parsed.dataDir ? { dataDir: parsed.dataDir } : {}),
+      ...(parsed.jsonOut ? { jsonOut: parsed.jsonOut } : {}),
+    });
+    console.log('=== Tiny Bunny M2 Offline Verification ===');
+    console.log(`DataDir: ${report.dataDir}`);
+    console.log(
+      `Result: ${report.allPassed ? 'PASS' : 'FAIL'} (${report.passedCount}/${report.checks.length})`,
+    );
+    for (const check of report.checks) {
+      console.log(`  [${check.passed ? 'PASS' : 'FAIL'}] ${check.id}: ${check.detail}`);
+    }
+    console.log('\n--- JSON M2 VERIFY REPORT ---');
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.allPassed) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (parsed.mode === 'm2-bench') {
+    const report = await runM2OnlineBenchmark({
+      ...(parsed.dataDir ? { dataDir: parsed.dataDir } : {}),
+      ...(parsed.jsonOut ? { jsonOut: parsed.jsonOut } : {}),
+      ...(parsed.model ? { bunnyModel: parsed.model } : {}),
+      ...(parsed.plannerModel ? { plannerModel: parsed.plannerModel } : {}),
+      ...(parsed.workerModel ? { workerModel: parsed.workerModel } : {}),
+      timeoutMs: parsed.timeoutMs,
+    });
+    console.log('=== Tiny Bunny M2 Online Benchmark (H2/H3) ===');
+    if (report.skipped) {
+      console.log(`Skipped: ${report.reason}`);
+    } else {
+      for (const item of report.cases) {
+        console.log(
+          `  [${item.succeeded ? 'OK' : 'ERR'}] ${item.id} (${item.mode}): totalTokens=${item.totalTokens} (in=${item.totalInputTokens}, out=${item.totalOutputTokens}, cacheRead=${item.totalCacheReadTokens}), agents=${JSON.stringify(item.dispatchedAgents)}, durationMs=${item.durationMs}`,
+        );
+      }
+    }
+    console.log('\n--- JSON M2 BENCH REPORT ---');
     console.log(JSON.stringify(report, null, 2));
     return;
   }
