@@ -11,7 +11,8 @@ export function Board({ tab, show, enter, history, decision }: {
   history: { who: string; text: string }[]; decision?: string
 }) {
   const [query, search] = useState('')
-  const results = history.filter(item => item.text.includes(query.trim()))
+  const term = query.trim().toLowerCase()
+  const results = history.filter(item => item.text.toLowerCase().includes(term))
   return <aside>
     <header>{(Object.keys(tabs) as BoardTab[]).map(t => <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>{tabs[t]}</button>)}
       <button className="ml-auto" title="收起" onClick={() => show()}><X/></button></header>
@@ -44,18 +45,19 @@ export function Settings({ visible, close, theme, setTheme }: {
   visible: boolean; close: () => void; theme: string; setTheme: (theme: string) => void
 }) {
   const [access, grant] = useState(true)
-  const [configured, configure] = useState(prefs.models.providers[0].keyConfigured)
+  const provider = prefs.models.providers[0]
+  const [configured, configure] = useState(provider?.keyConfigured ?? false)
   const [worker, select] = useState(prefs.models.roles.worker.modelId)
   return <aside hidden={!visible}>
     <header><strong>设置</strong><small>仅本次预览有效</small><button className="ml-auto" title="关闭设置" onClick={close}><X/></button></header>
     <div className="pages settings">
       <section><h3>模型与密钥</h3>
-        <div className="setting-action">{prefs.models.providers[0].name} · 自备密钥<button className="link ml-auto" onClick={() => configure(!configured)}>{configured ? '移除示例密钥' : '使用示例密钥'}</button></div>
+        {provider ? <><div className="setting-action">{provider.name} · 自备密钥<button className="link ml-auto" onClick={() => configure(!configured)}>{configured ? '移除示例密钥' : '使用示例密钥'}</button></div>
         {(Object.keys(roles) as (keyof typeof roles)[]).map(k => <label key={k}>{roles[k]}
           <select defaultValue={k === 'detail' ? 'inherit' : prefs.models.roles[k].modelId} onChange={e => { if (k === 'worker') select(e.target.value) }}>
             {k === 'detail' && <option value="inherit">跟随 Worker（{worker}）</option>}
-            {prefs.models.providers[0].models.map(name => <option key={name}>{name}</option>)}
-          </select></label>)}
+            {provider.models.map(name => <option key={name}>{name}</option>)}
+          </select></label>)}</> : <p>尚未配置服务</p>}
       </section>
       <section><h3>小程序与插件连接</h3>{prefs.connections.map(c => <label key={c.id}>{c.name}<input className="ml-auto" type="checkbox" defaultChecked={c.enabled}/></label>)}</section>
       <section><h3>访问中的文件夹</h3>{access ? prefs.files.folders.map(f => <div className="setting-action" key={f.folder.id}>{f.folder.name}<small>{f.grantedAt.slice(0,10)} 授权</small>

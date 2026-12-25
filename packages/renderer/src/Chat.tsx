@@ -45,15 +45,21 @@ export function Feed({ messages, enter, answers, detail }: {
 }
 
 export function Request({ card, resolve }: { card: InlineCard; resolve: (value: string, name?: string) => void }) {
+  const [error, setError] = useState('')
   return <article className="request">
     <small><ShieldCheck/>{card.requester} · {card.target}</small><h3>{card.action}</h3>
     {card.reason && <p>{card.reason}</p>}
     {card.kind === 'permission' ? <div className="actions">
       <button onClick={() => resolve('已保留原表')}>保留原表</button>
       <button className="primary" onClick={() => resolve('已同意本次替换')}>仅允许这次</button>
-    </div> : <form onSubmit={event => {
+    </div> : <form onChange={() => setError('')} onSubmit={event => {
       event.preventDefault()
       const data = new FormData(event.currentTarget)
+      const missing = card.questions.find(q => q.kind === 'multiple' && q.required && !data.has(q.id))
+      if (missing) {
+        setError(`「${missing.prompt}」请至少选择一项。`)
+        return
+      }
       const values = card.questions.flatMap(q => data.getAll(q.id).map(String).map(s => s.trim()).filter(Boolean))
       resolve(values.join('、') || '已提交', String(data.get('name') ?? '').trim())
     }}>
@@ -62,13 +68,8 @@ export function Request({ card, resolve }: { card: InlineCard; resolve: (value: 
           q.options.map(o => <label key={o.id}><input type={q.kind === 'single' ? 'radio' : 'checkbox'} name={q.id} value={o.label}
             required={q.kind === 'single' && q.required}/>{o.label}</label>)}
       </fieldset>)}
-      <div className="actions"><button className="primary" onClick={event => {
-        const form = event.currentTarget.form!
-        for (const q of card.questions) if (q.kind === 'multiple' && q.required) {
-          const choices = Array.from(form.elements).filter((e): e is HTMLInputElement => e instanceof HTMLInputElement && e.name === q.id)
-          choices[0].required = !choices.some(c => c.checked)
-        }
-      }}>提交</button></div>
+      {error && <p role="alert">{error}</p>}
+      <div className="actions"><button className="primary" type="submit">提交</button></div>
     </form>}
   </article>
 }

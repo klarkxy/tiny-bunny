@@ -7,6 +7,8 @@ import { Composer, Feed, Request } from './Chat'
 import { Board, Paper, Settings } from './Panels'
 import './style.css'
 
+let messageNumber = 0
+const nextId = () => `local-${++messageNumber}`
 const initialThreads: Record<string, readonly ChatMessage[]> = { bunny: shell.bunny.messages }
 const initialPlugins: Record<string, readonly PluginSelection[]> = {}
 for (const app of shell.board.miniapps) {
@@ -38,7 +40,10 @@ function App() {
   const pending = shell.cards.filter(c => c.state === 'pending' && !answers[c.id])
   const card = pending.find(c => c.source.kind !== 'miniapp' ? !app : !app || c.source.appId === id)
   const status = card ? mockStatuses.waiting : app ? mockStatuses.idle : mockStatuses.background
-  const notice = shell.notices.find(n => n.target.kind !== 'request' || !answers[n.target.requestId])
+  const boardOpen = !!panel && panel !== 'settings'
+  const [handled, markHandled] = useState<string[]>([])
+  const notice = shell.notices.find(n => !handled.includes(n.id) &&
+    (n.target.kind !== 'request' || !answers[n.target.requestId]))
   useEffect(() => {
     if (!toast) return
     const timer = window.setTimeout(() => notify(''), 2300)
@@ -60,8 +65,8 @@ function App() {
     const at = new Date().toISOString()
     if (app) setEdits({ ...edits, [id]: [...(edits[id] ?? []), text] })
     setThreads({ ...threads, [id]: [...messages,
-      { kind: 'user', text, at, id: at, attachments: [], folders: [] },
-      { kind: 'assistant', phase: 'final', at, id: `${at}-reply`, artifacts: [],
+      { kind: 'user', text, at, id: nextId(), attachments: [], folders: [] },
+      { kind: 'assistant', phase: 'final', at, id: nextId(), artifacts: [],
         text: app ? '已把这条修改意见记在预览下方。' : '愿望记下了。这是演示版，不会改动你的文件。' }] })
     setDrafts({ ...drafts, [id]: '' })
   }
@@ -80,11 +85,14 @@ function App() {
         <span className="avatar"><Rabbit size={23}/></span><strong className="brand">Bunny</strong>
         <span className="pill">{status.label}</span>
         <nav className="ml-auto flex">
-          <button title={panel ? '收起看板' : '展开看板'} aria-pressed={!!panel} onClick={() => show(panel ? undefined : 'tasks')}><PanelRight/></button>
+          <button title={boardOpen ? '收起看板' : '展开看板'} aria-pressed={boardOpen} onClick={() => show(boardOpen ? undefined : 'tasks')}><PanelRight/></button>
           <button title="小程序" aria-pressed={panel === 'miniapps'} onClick={() => show('miniapps')}><LayoutGrid/></button>
           <button title="设置" aria-pressed={panel === 'settings'} onClick={() => show('settings')}><Settings2/></button>
         </nav></>}</header>
-      {app && notice && <button className="notice" onClick={() => enter()}><Rabbit/> {notice.text}<span className="ml-auto">返回 Bunny</span></button>}
+      {app && notice && <button className="notice" onClick={() => {
+        markHandled(previous => [...previous, notice.id])
+        enter()
+      }}><Rabbit/> {notice.text}<span className="ml-auto">返回 Bunny</span></button>}
       <div className="feed" key={`feed-${id}`} ref={feed}>
         <Feed detail={!!app} messages={messages} enter={enter} answers={answers} />
         {card && <Request key={card.id} card={card} resolve={(result, name) => {
