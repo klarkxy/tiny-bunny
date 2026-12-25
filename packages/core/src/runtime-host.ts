@@ -335,6 +335,47 @@ function buildCatalogEntriesFromInputs(
 }
 
 /**
+ * Aligns catalog entries with the actual MCP server names resolved/frozen onto each synced
+ * `app-<pluginId>` detail agent so Bunny's catalog never disagrees with the detail agent snapshot.
+ */
+function alignCatalogEntriesWithSyncedAppDetails(
+  baseEntries: readonly CapabilityCatalogPluginEntry[],
+  syncedApps: SyncAppDetailAgentsResult['synced'],
+): readonly CapabilityCatalogPluginEntry[] {
+  const byId = new Map<string, CapabilityCatalogPluginEntry>();
+  for (const entry of baseEntries) {
+    const id = entry.id.trim();
+    if (!id) continue;
+    byId.set(id.toLowerCase(), entry);
+  }
+  for (const synced of syncedApps) {
+    const key = synced.pluginId.trim().toLowerCase();
+    if (!key) continue;
+    const resolvedMcp = synced.mcpServers ?? [...synced.ownMcpServers, ...synced.extraMcpServers];
+    const existing = byId.get(key);
+    if (existing) {
+      byId.set(key, {
+        ...existing,
+        mcpServers: [...resolvedMcp],
+        ...(existing.kind === 'miniapp' || existing.kind === undefined
+          ? { kind: 'miniapp' as const, detailAgentName: synced.name }
+          : {}),
+      });
+    } else {
+      byId.set(key, {
+        id: synced.pluginId,
+        name: synced.displayName,
+        summary: `MiniApp detail capability for ${synced.pluginId}.`,
+        mcpServers: [...resolvedMcp],
+        kind: 'miniapp',
+        detailAgentName: synced.name,
+      });
+    }
+  }
+  return [...byId.values()];
+}
+
+/**
  * Creates a process-local Tiny Bunny Runtime V2 host with:
  * - strictly isolated `MINIMAX_DATA_DIR` (never touching `~/.minimax`);
  * - zero telemetry (`MCODE_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`, noop telemetry & metrics);
@@ -433,14 +474,18 @@ export async function createTinyBunnyRuntimeHost(
     await host.apiHost.ensureBuiltinAgents();
 
     const registryHandle = { dataDir, host };
-    let capabilityTiers: TinyBunnyCapabilityTiersState | undefined;
+    let currentCatalogEntries: readonly CapabilityCatalogPluginEntry[] = initialCatalogEntries;
+    let currentRoles: EnsureCapabilityRoleAgentsResult | undefined;
+    let currentAppDetails: SyncAppDetailAgentsResult | undefined;
+    let currentCatalogText: string | undefined = initialCatalogText;
+    let currentGlobalInstructionsPath: string | undefined = globalInstructionsPath;
 
     if (enableCapabilityTiers) {
-      const roles = await ensureCapabilityRoleAgents(registryHandle, {
+      currentRoles = await ensureCapabilityRoleAgents(registryHandle, {
         models: options.models,
         defaultWorkspaceDir: options.defaultWorkspaceDir,
       });
-      const appDetails = await syncAppDetailAgents(registryHandle, {
+      currentAppDetails = await syncAppDetailAgents(registryHandle, {
         ...(options.miniApps !== undefined ? { miniApps: options.miniApps } : {}),
         ...(options.models?.worker ? { workerModel: options.models.worker } : {}),
         ...(options.models?.appDetailOverrides
@@ -449,31 +494,32 @@ export async function createTinyBunnyRuntimeHost(
         ...(options.defaultWorkspaceDir ? { defaultWorkspaceDir: options.defaultWorkspaceDir } : {}),
       });
 
-      const resolvedCatalogEntries =
-        options.capabilityCatalogPlugins !== undefined || options.miniApps !== undefined
-          ? initialCatalogEntries
-          : appDetails.synced.map((item) => ({
-              id: item.pluginId,
-              name: item.displayName,
-              summary: `MiniApp detail capability for ${item.pluginId}.`,
-              mcpServers: item.ownMcpServers,
-              kind: 'miniapp' as const,
-              detailAgentName: item.name,
-            }));
+      currentCatalogEntries = alignCatalogEntriesWithSyncedAppDetails(
+        initialCatalogEntries,
+        currentAppDetails.synced,
+      );
 
-      const catalogText = renderCapabilityCatalog(resolvedCatalogEntries, catalogRenderOptions);
+      currentCatalogText = renderCapabilityCatalog(currentCatalogEntries, catalogRenderOptions);
       if (injectGlobalCatalog) {
-        globalInstructionsPath = syncBunnyGlobalInstructionsCatalog(dataDir, catalogText).filePath;
+        currentGlobalInstructionsPath = syncBunnyGlobalInstructionsCatalog(
+          dataDir,
+          currentCatalogText,
+        ).filePath;
       }
-
-      capabilityTiers = {
-        roles,
-        appDetails,
-        catalogText,
-        defaultTaskAgent: effectiveDefaultTaskAgent ?? TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
-        ...(globalInstructionsPath ? { globalInstructionsPath } : {}),
-      };
     }
+
+    const buildCapabilityTiersSnapshot = (): TinyBunnyCapabilityTiersState | undefined => {
+      if (!enableCapabilityTiers || !currentRoles || !currentAppDetails) return undefined;
+      return {
+        roles: currentRoles,
+        appDetails: currentAppDetails,
+        catalogText: currentCatalogText ?? '',
+        defaultTaskAgent: effectiveDefaultTaskAgent ?? TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+        ...(currentGlobalInstructionsPath
+          ? { globalInstructionsPath: currentGlobalInstructionsPath }
+          : {}),
+      };
+    };
 
     let closed = false;
     let closingPromise: Promise<void> | undefined;
@@ -485,18 +531,25 @@ export async function createTinyBunnyRuntimeHost(
       runtimeOwnerKind,
       capabilityProfile,
       telemetryDisabled: true,
-      ...(capabilityTiers ? { capabilityTiers } : {}),
+      get capabilityTiers(): TinyBunnyCapabilityTiersState | undefined {
+        return buildCapabilityTiersSnapshot();
+      },
       syncCapabilityCatalog: async (entries, overrideCatalogOptions) => {
-        const nextEntries = entries ?? initialCatalogEntries;
-        const text = renderCapabilityCatalog(nextEntries, {
+        if (entries !== undefined) {
+          currentCatalogEntries = entries;
+        }
+        const text = renderCapabilityCatalog(currentCatalogEntries, {
           ...catalogRenderOptions,
           ...overrideCatalogOptions,
         });
-        syncBunnyGlobalInstructionsCatalog(dataDir, text);
+        currentCatalogText = text;
+        if (injectGlobalCatalog) {
+          currentGlobalInstructionsPath = syncBunnyGlobalInstructionsCatalog(dataDir, text).filePath;
+        }
         return text;
       },
-      syncAppDetails: async (syncOptions = {}) =>
-        syncAppDetailAgents(registryHandle, {
+      syncAppDetails: async (syncOptions = {}) => {
+        const nextAppDetails = await syncAppDetailAgents(registryHandle, {
           ...(options.models?.worker ? { workerModel: options.models.worker } : {}),
           ...(options.models?.appDetailOverrides
             ? { modelOverrides: options.models.appDetailOverrides }
@@ -505,7 +558,14 @@ export async function createTinyBunnyRuntimeHost(
             ? { defaultWorkspaceDir: options.defaultWorkspaceDir }
             : {}),
           ...syncOptions,
-        }),
+        });
+        currentAppDetails = nextAppDetails;
+        currentCatalogEntries = alignCatalogEntriesWithSyncedAppDetails(
+          currentCatalogEntries,
+          nextAppDetails.synced,
+        );
+        return nextAppDetails;
+      },
       close: async () => {
         if (closed) return;
         if (!closingPromise) {

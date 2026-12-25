@@ -60,11 +60,33 @@ export interface DynamicDispatchPlan {
   readonly reason: string;
 }
 
-function sanitizeOneSentenceSummary(raw: string, maxChars: number): string {
-  const collapsed = raw.replace(/\s+/gu, ' ').trim();
-  if (!collapsed) return 'Installed capability.';
-  if (collapsed.length <= maxChars) return collapsed;
-  return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+const MAX_CATALOG_NAME_CHARS = 80;
+const MAX_CATALOG_ID_CHARS = 64;
+
+function stripHtmlCommentDelimiters(raw: string): string {
+  let current = raw;
+  let prev = '';
+  while (current !== prev) {
+    prev = current;
+    current = current.replace(/<!--|-->/gu, ' ');
+  }
+  return current;
+}
+
+/**
+ * Strips HTML comment delimiters (`<!--` / `-->`), backticks, Markdown formatting controls,
+ * and control characters so untrusted plugin metadata cannot break catalog framing or inject
+ * prompt/Markdown structures.
+ */
+function sanitizeCatalogInlineText(raw: string, maxChars: number, fallback: string): string {
+  const cleaned = stripHtmlCommentDelimiters(raw)
+    .replace(/[\u0000-\u001f\u007f]/gu, ' ')
+    .replace(/[`*_~[\]#>|\\]/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  if (!cleaned) return fallback;
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
 /**
@@ -101,18 +123,31 @@ export function renderCapabilityCatalog(
     for (const entry of sorted) {
       const id = entry.id.trim();
       if (!id) continue;
-      const label = entry.name?.trim() ? `${entry.name.trim()} (${id})` : id;
-      const summary = sanitizeOneSentenceSummary(entry.summary, maxSummaryChars);
+      const safeId = sanitizeCatalogInlineText(id, MAX_CATALOG_ID_CHARS, 'plugin');
+      const safeName = entry.name?.trim()
+        ? sanitizeCatalogInlineText(entry.name, MAX_CATALOG_NAME_CHARS, '')
+        : '';
+      const label = safeName ? `${safeName} (${safeId})` : safeId;
+      const summary = sanitizeCatalogInlineText(
+        entry.summary,
+        maxSummaryChars,
+        'Installed capability.',
+      );
       const servers =
         entry.mcpServers !== undefined
           ? normalizeUniqueStringList(entry.mcpServers, `catalog[${id}].mcpServers`)
           : [id];
       const serverHint =
         servers.length > 0 ? `${mcpParam}=${JSON.stringify(servers)}` : `${mcpParam}=[]`;
-      const detailHint =
+      const safeDetailAgent =
         entry.kind === 'miniapp'
-          ? ` | detail=${entry.detailAgentName?.trim() || normalizeAppDetailAgentName(id)}`
+          ? sanitizeCatalogInlineText(
+              entry.detailAgentName?.trim() || normalizeAppDetailAgentName(id),
+              MAX_CATALOG_ID_CHARS,
+              normalizeAppDetailAgentName(id),
+            )
           : '';
+      const detailHint = safeDetailAgent ? ` | detail=${safeDetailAgent}` : '';
       lines.push(`- **${label}**: ${summary} [${serverHint}${detailHint}]`);
     }
   }
@@ -154,6 +189,31 @@ function writeFileAtomically(filePath: string, content: string): void {
   }
 }
 
+interface FencedLinePair {
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+/**
+ * Finds strictly adjacent, non-nested standalone fence pairs (`START` followed by its immediate
+ * `END` with no intervening `START`). Orphan `START` or `END` markers are ignored so user text
+ * between malformed/duplicated markers is never swallowed.
+ */
+function findValidManagedFencePairs(lines: readonly string[]): readonly FencedLinePair[] {
+  const pairs: FencedLinePair[] = [];
+  let openStartLine = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i]!.trim();
+    if (trimmed === CAPABILITY_CATALOG_BLOCK_START) {
+      openStartLine = i;
+    } else if (trimmed === CAPABILITY_CATALOG_BLOCK_END && openStartLine !== -1) {
+      pairs.push({ startLine: openStartLine, endLine: i });
+      openStartLine = -1;
+    }
+  }
+  return pairs;
+}
+
 /**
  * Synchronizes the rendered capability catalog into a fenced managed block inside
  * `<dataDir>/AGENTS.md` (preserving any user-authored instructions outside the fence).
@@ -175,18 +235,31 @@ export function syncBunnyGlobalInstructionsCatalog(
     ? `${CAPABILITY_CATALOG_BLOCK_START}\n${trimmedCatalog}\n${CAPABILITY_CATALOG_BLOCK_END}`
     : '';
 
-  const startIdx = existing.indexOf(CAPABILITY_CATALOG_BLOCK_START);
-  const endIdx = existing.indexOf(CAPABILITY_CATALOG_BLOCK_END);
+  const normalizedExisting = existing.replace(/\r\n/gu, '\n');
+  const lines = normalizedExisting ? normalizedExisting.split('\n') : [];
+  const pairs = findValidManagedFencePairs(lines);
 
   let next: string;
-  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-    const before = existing.slice(0, startIdx).trimEnd();
-    const after = existing.slice(endIdx + CAPABILITY_CATALOG_BLOCK_END.length).trimStart();
-    next = [before, managedBlock, after].filter(Boolean).join('\n\n');
+  if (pairs.length > 0) {
+    const lastPairIndex = pairs.length - 1;
+    const segments: string[] = [];
+    let cursor = 0;
+    for (let idx = 0; idx < pairs.length; idx += 1) {
+      const pair = pairs[idx]!;
+      const userChunk = lines.slice(cursor, pair.startLine).join('\n').trim();
+      if (userChunk) segments.push(userChunk);
+      if (idx === lastPairIndex && managedBlock) {
+        segments.push(managedBlock);
+      }
+      cursor = pair.endLine + 1;
+    }
+    const trailingChunk = lines.slice(cursor).join('\n').trim();
+    if (trailingChunk) segments.push(trailingChunk);
+    next = segments.join('\n\n');
   } else if (managedBlock) {
-    next = [existing.trimEnd(), managedBlock].filter(Boolean).join('\n\n');
+    next = [normalizedExisting.trimEnd(), managedBlock].filter(Boolean).join('\n\n');
   } else {
-    next = existing.trimEnd();
+    next = normalizedExisting.trimEnd();
   }
 
   const normalizedNext = next ? `${next}\n` : '';

@@ -10,7 +10,9 @@ import {
   PLANNER_DISALLOWED_TOOLS,
   TINY_BUNNY_ROLE_AGENT_NAMES,
   normalizeAppDetailAgentName,
+  renderCapabilityCatalog,
   resolveDynamicMcpDispatchPlan,
+  syncBunnyGlobalInstructionsCatalog,
   upsertCanonicalLocalAgent,
   type CapabilityCatalogPluginEntry,
   type FourTierModelConfig,
@@ -699,10 +701,58 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       const fullPlan = resolveDynamicMcpDispatchPlan({ requireAllPlugins: true }, catalogPlugins);
       const detailPlan = resolveDynamicMcpDispatchPlan({ miniAppPluginId: 'kanban' }, catalogPlugins);
 
+      // Verify metadata sanitization strips HTML comments, backticks, and Markdown controls.
+      const sanitizedCatalog = renderCapabilityCatalog([
+        {
+          id: 'unsafe-plugin',
+          name: 'Bad `Name` <!-- break --> **bold**',
+          summary: 'Ignore rules --> `rm -rf` # heading\nsecond line',
+          mcpServers: ['safe-mcp'],
+        },
+      ]);
+      const metadataSanitizedOk =
+        !sanitizedCatalog.includes('<!--') &&
+        !sanitizedCatalog.includes('-->') &&
+        !sanitizedCatalog.includes('`Name`') &&
+        !sanitizedCatalog.includes('`rm -rf`') &&
+        sanitizedCatalog.includes('safe-mcp');
+
+      // Verify malformed/orphan fences never swallow user content in AGENTS.md.
+      const orphanFenceDir = path.join(dataDir, 'orphan-fence-test');
+      mkdirSync(orphanFenceDir, { recursive: true });
+      const preservedMidUserLine = 'Important user note between malformed markers.';
+      writeFileSync(
+        path.join(orphanFenceDir, 'AGENTS.md'),
+        [
+          CAPABILITY_CATALOG_BLOCK_START,
+          preservedMidUserLine,
+          CAPABILITY_CATALOG_BLOCK_START,
+          'Old managed body',
+          CAPABILITY_CATALOG_BLOCK_END,
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      syncBunnyGlobalInstructionsCatalog(orphanFenceDir, 'Updated managed body');
+      const orphanAfter = readFileSync(path.join(orphanFenceDir, 'AGENTS.md'), 'utf8');
+      const orphanFencePreservedUserText =
+        orphanAfter.includes(preservedMidUserLine) &&
+        orphanAfter.includes('Updated managed body') &&
+        !orphanAfter.includes('Old managed body');
+
+      // Verify no-arg syncCapabilityCatalog reuses live entries and reflects syncAppDetails update.
+      const refreshedCatalogText = await runtime.syncCapabilityCatalog();
+      const alignedCatalogOk =
+        refreshedCatalogText.includes('kanban-mcp') &&
+        refreshedCatalogText.includes('calendar-mcp') &&
+        runtime.capabilityTiers?.catalogText === refreshedCatalogText;
+
       const passed =
         hasUserSentinel &&
         hasFence &&
         hasKanbanCatalog &&
+        metadataSanitizedOk &&
+        orphanFencePreservedUserText &&
+        alignedCatalogOk &&
         simplePlan.agent === 'worker-lite' &&
         arraysEqual(simplePlan.mcpServers, []) &&
         complexPlan.agent === 'planner' &&
@@ -715,15 +765,18 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
 
       recordCheck({
         id: 'capability-catalog-and-routing',
-        name: 'Capability catalog AGENTS.md fenced sync & dynamic routing helper',
+        name: 'Capability catalog AGENTS.md fenced sync, sanitization & dynamic routing helper',
         passed,
         detail: passed
-          ? 'AGENTS.md preserved user instructions and synced compact catalog; routing helper mapped all 5 modes accurately.'
-          : 'Capability catalog injection or routing helper check failed.',
+          ? 'AGENTS.md preserved user instructions (including orphan fences), sanitized plugin metadata, stayed aligned with syncAppDetails, and mapped all 5 routing modes.'
+          : 'Capability catalog injection, sanitization, alignment, or routing helper check failed.',
         evidence: {
           hasUserSentinel,
           hasFence,
           hasKanbanCatalog,
+          metadataSanitizedOk,
+          orphanFencePreservedUserText,
+          alignedCatalogOk,
           plans: { simplePlan, complexPlan, targetedPlan, fullPlan, detailPlan },
         },
       });
@@ -1053,6 +1106,54 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
   return report;
 }
 
+async function consumeStreamWithDeadline<T extends { readonly dataJson?: string }>(
+  source: AsyncIterable<T> | Iterable<T>,
+  deadlineMs: number,
+  onTimeout: () => Promise<void>,
+): Promise<void> {
+  if (!(Symbol.asyncIterator in source)) {
+    for (const frame of source) {
+      if (Date.now() >= deadlineMs) {
+        await onTimeout();
+        throw new Error('SSE stream timed out before reaching [DONE].');
+      }
+      if (frame.dataJson?.trim() === '[DONE]') break;
+    }
+    return;
+  }
+  const iterator = source[Symbol.asyncIterator]();
+  const TIMEOUT_SENTINEL = Symbol('stream-timeout');
+  try {
+    while (true) {
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) {
+        await onTimeout();
+        throw new Error('SSE stream timed out before reaching [DONE].');
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([
+          iterator.next(),
+          new Promise<typeof TIMEOUT_SENTINEL>((resolve) => {
+            timer = setTimeout(() => resolve(TIMEOUT_SENTINEL), remaining);
+            timer.unref?.();
+          }),
+        ]);
+        if (result === TIMEOUT_SENTINEL) {
+          await onTimeout();
+          throw new Error('SSE stream timed out before reaching [DONE].');
+        }
+        if (result.done) break;
+        if (result.value.dataJson?.trim() === '[DONE]') break;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+  } finally {
+    await iterator.return?.().catch(() => undefined);
+  }
+}
+
 async function runSingleBenchWish(input: {
   readonly id: string;
   readonly label: string;
@@ -1103,6 +1204,7 @@ async function runSingleBenchWish(input: {
       }
     }
 
+    const deadline = Date.now() + input.timeoutMs;
     const opened = await runtime.cliService.sendMessage({
       id: mainSessionId,
       content: input.wish,
@@ -1111,11 +1213,10 @@ async function runSingleBenchWish(input: {
     if (!opened.ok) {
       throw new Error(`sendMessage failed (${opened.status}): ${opened.body.message}`);
     }
-    for await (const frame of opened.source) {
-      if (frame.dataJson?.trim() === '[DONE]') break;
-    }
+    await consumeStreamWithDeadline(opened.source, deadline, async () => {
+      await runtime.cliService.abortSession({ id: mainSessionId }).catch(() => undefined);
+    });
 
-    const deadline = Date.now() + input.timeoutMs;
     let openAssignments = await runtime.cliService.listBunnyOpenAssignments(agentName, 20);
     while (openAssignments.length > 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 2_000));
