@@ -1,0 +1,18 @@
+Tiny Bunny
+Copyright (c) 2026 klarkxy
+
+This project is an independent, unofficial desktop Agent Desktop Environment (ADE)
+built on top of open-source components from MiniMax Code.
+
+Upstream Attribution:
+- MiniMax Code (https://github.com/MiniMax-AI/minimax-code)
+  Copyright (c) 2026 MiniMax Code
+  First-party source licensed under the MIT License.
+  See THIRD_PARTY_NOTICES.md as well as upstream LICENSE, NOTICE,
+  LICENSE-STATUS.md, and THIRD_PARTY_NOTICES.md for retained third-party
+  component licenses (including Apache-2.0 for third_party/sandbox-runtime,
+  MIT for third_party/pi-mono and models.dev, and MPL-2.0 for Mediabunny).
+
+The root MIT License of Tiny Bunny applies to original first-party code in this
+repository and does not relicense or replace upstream or third-party licenses,
+copyright notices, or attributions.
