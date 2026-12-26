@@ -377,12 +377,18 @@ function App() {
     isElectron ? [] : PREVIEW_SLASH_COMMANDS,
   )
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false)
+  const [slashCommandsStatus, setSlashCommandsStatus] = useState<'loading' | 'ready' | 'error'>(
+    isElectron ? 'loading' : 'ready',
+  )
   const [activeBtw, setActiveBtw] = useState<{
+    readonly seq: number
     readonly conversationId: ConversationId
     readonly question: string
+    readonly pending?: boolean
     readonly result: CliBtwResult
   } | null>(null)
   const slashLoadSeqRef = useRef(0)
+  const btwSeqRef = useRef(0)
 
   const show = useCallback((next?: BoardTab | 'settings') => {
     setPanel(next)
@@ -438,6 +444,8 @@ function App() {
       ? (liveShell.details[app.id]?.conversationId ?? conversationKey)
       : (liveShell.bunny.conversationId ?? 'bunny')
     : conversationKey
+  const conversationIdRef = useRef(conversationId)
+  conversationIdRef.current = conversationId
   const activeSegmentId = isElectron
     ? app
       ? (liveShell.details[app.id]?.segmentId ?? '')
@@ -677,18 +685,22 @@ function App() {
     const cliChat = bridge?.cliChat
     if (!cliChat) {
       setSlashCommands(PREVIEW_SLASH_COMMANDS)
+      setSlashCommandsStatus('ready')
       return
     }
     const seq = ++slashLoadSeqRef.current
     setSlashCommandsLoading(true)
+    setSlashCommandsStatus(prev => (prev === 'ready' ? 'ready' : 'loading'))
     void cliChat
       .listCommands(conversationId)
       .then(list => {
         if (seq !== slashLoadSeqRef.current) return
         setSlashCommands(list)
+        setSlashCommandsStatus('ready')
       })
       .catch(() => {
         if (seq !== slashLoadSeqRef.current) return
+        setSlashCommandsStatus(prev => (prev === 'ready' ? 'ready' : 'error'))
       })
       .finally(() => {
         if (seq === slashLoadSeqRef.current) setSlashCommandsLoading(false)
@@ -701,12 +713,13 @@ function App() {
 
   // Poll live /btw side question until terminal state without interrupting main thread.
   useEffect(() => {
-    if (!activeBtw) return
+    if (!activeBtw || activeBtw.pending) return
     const cliChat = bridge?.cliChat
     if (!cliChat) return
     if (activeBtw.result.state !== 'accepted' && activeBtw.result.state !== 'running') return
     let cancelled = false
     let polls = 0
+    const targetSeq = activeBtw.seq
     const targetConvId = activeBtw.conversationId
     const targetBtwId = activeBtw.result.id
 
@@ -716,16 +729,29 @@ function App() {
       void cliChat
         .getBtw(targetConvId, targetBtwId)
         .then(next => {
-          if (cancelled) return
+          if (
+            cancelled ||
+            targetSeq !== btwSeqRef.current ||
+            conversationIdRef.current !== targetConvId
+          ) {
+            return
+          }
           setActiveBtw(prev =>
-            prev && prev.result.id === targetBtwId ? { ...prev, result: next } : prev,
+            prev && prev.seq === targetSeq && prev.result.id === targetBtwId
+              ? { ...prev, result: next }
+              : prev,
           )
           if (next.state === 'accepted' || next.state === 'running') {
             timer = window.setTimeout(tick, 900)
           }
         })
         .catch(() => {
-          if (!cancelled && polls < 60) {
+          if (
+            !cancelled &&
+            polls < 60 &&
+            targetSeq === btwSeqRef.current &&
+            conversationIdRef.current === targetConvId
+          ) {
             timer = window.setTimeout(tick, 1500)
           }
         })
@@ -736,10 +762,17 @@ function App() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [activeBtw?.conversationId, activeBtw?.result.id, activeBtw?.result.state])
+  }, [
+    activeBtw?.seq,
+    activeBtw?.pending,
+    activeBtw?.conversationId,
+    activeBtw?.result.id,
+    activeBtw?.result.state,
+  ])
 
-  // Dismiss stale /btw card when switching conversations.
+  // Invalidate in-flight /btw requests and dismiss stale card when switching conversations.
   useEffect(() => {
+    btwSeqRef.current += 1
     setActiveBtw(prev => (prev && prev.conversationId !== conversationId ? null : prev))
   }, [conversationId])
 
@@ -747,10 +780,12 @@ function App() {
     async (rawQuestion: string) => {
       const question = rawQuestion.trim()
       if (!question) return
-      const targetConvId = conversationId
+      const targetConvId = conversationIdRef.current
+      const seq = ++btwSeqRef.current
       const cliChat = bridge?.cliChat
       if (!cliChat) {
         setActiveBtw({
+          seq,
           conversationId: targetConvId,
           question,
           result: {
@@ -761,18 +796,55 @@ function App() {
         })
         return
       }
+      setActiveBtw({
+        seq,
+        conversationId: targetConvId,
+        question,
+        pending: true,
+        result: { id: `pending-btw-${seq}`, state: 'accepted' },
+      })
       try {
         const res = await cliChat.askBtw(targetConvId, {
           text: question,
           requestId: nextRequestId(),
         })
-        setActiveBtw({ conversationId: targetConvId, question, result: res })
+        if (seq !== btwSeqRef.current || conversationIdRef.current !== targetConvId) {
+          return
+        }
+        setActiveBtw({ seq, conversationId: targetConvId, question, pending: false, result: res })
       } catch (err) {
+        if (seq !== btwSeqRef.current || conversationIdRef.current !== targetConvId) {
+          return
+        }
+        setActiveBtw(prev => (prev && prev.seq === seq ? null : prev))
         notify(err instanceof Error ? err.message : '发起旁问失败，主对话未受影响')
       }
     },
-    [conversationId],
+    [],
   )
+
+  async function handleUnmatchedSlashCommand(token: string, args: string) {
+    const targetKey = conversationKey
+    const name = normalizeCommandName(token)
+    if (name === 'btw' || name === 'side') {
+      if (!args.trim()) {
+        setDrafts(prev => ({ ...prev, [targetKey]: '/btw ' }))
+        notify('请在 /btw 后写下想顺手问的问题')
+        return
+      }
+      setDrafts(prev => ({ ...prev, [targetKey]: '' }))
+      await handleAskBtw(args)
+      return
+    }
+    if (slashCommandsStatus === 'loading' || slashCommandsLoading) {
+      notify('命令目录正在加载，已为你保留输入，请稍候再试')
+      return
+    }
+    if (slashCommandsStatus === 'error') {
+      loadSlashCommands()
+      notify('命令目录暂未就绪，正在重试加载，已为你保留输入')
+    }
+  }
 
   async function handleExecuteSlashCommand(command: CliSlashCommand, args: string) {
     const targetKey = conversationKey
@@ -803,18 +875,22 @@ function App() {
 
     if (name === 'plan') {
       const cliChat = bridge?.cliChat
-      if (!cliChat || !args.trim()) {
+      const trimmedArgs = args.trim()
+      const lower = trimmedArgs.toLowerCase()
+      if (!cliChat || !trimmedArgs || lower === 'status' || lower === 'view') {
         openChatDrawer('workflow')
         return
       }
-      const lower = args.trim().toLowerCase()
       const kind = lower === 'exit' || lower === 'off' ? 'plan-exit' : 'plan-entry'
+      const text =
+        kind === 'plan-exit'
+          ? '请退出计划模式并开始按确认方案执行。'
+          : lower === 'enter' || lower === 'on' || lower === 'start'
+            ? '请先为当前需求制定一份清晰的实现计划。'
+            : trimmedArgs
       try {
         await cliChat.send(targetConvId, {
-          text:
-            kind === 'plan-exit'
-              ? '请退出计划模式并开始按确认方案执行。'
-              : args.trim(),
+          text,
           attachments: [],
           folders: [],
           requestId: nextRequestId(),
@@ -853,7 +929,7 @@ function App() {
       if (name === 'usage' || name === 'cost') openChatDrawer('usage')
       else if (name === 'sessions' || name === 'resume') openChatDrawer('sessions')
       else if (name === 'goal') openChatDrawer('workflow')
-      else if (name === 'tasks') show('tasks')
+      else if (name === 'tasks' || name === 'space') show('tasks')
       else if (name === 'library') show('library')
       else if (name === 'account' || name === 'security') show('settings')
       else notify(`已触发 /${name}（预览模式）`)
@@ -873,11 +949,11 @@ function App() {
       if (result.status === 'open-panel') {
         if (result.panel === 'usage') openChatDrawer('usage')
         else if (result.panel === 'sessions') openChatDrawer('sessions')
-        else if (result.panel === 'tasks') show('tasks')
+        else if (result.panel === 'tasks') show(name === 'library' ? 'library' : 'tasks')
         else show('settings')
       } else if (result.status === 'handled') {
         if (name === 'library') show('library')
-        else if (name === 'space') show('miniapps')
+        else if (name === 'space') show('tasks')
         refreshSnapshotFromCore()
         notify(`已执行 /${name}`)
       } else if (result.reason === 'invalid-arguments') {
@@ -1907,11 +1983,14 @@ function App() {
             />
           )}
         </div>
-        {activeBtw && (
+        {activeBtw && activeBtw.conversationId === conversationId && (
           <BtwCard
             question={activeBtw.question}
             result={activeBtw.result}
-            onClose={() => setActiveBtw(null)}
+            onClose={() => {
+              btwSeqRef.current += 1
+              setActiveBtw(null)
+            }}
           />
         )}
         <Composer
@@ -1958,8 +2037,10 @@ function App() {
           }
           slashCommands={slashCommands}
           slashCommandsLoading={slashCommandsLoading}
+          slashCommandsReady={slashCommandsStatus === 'ready'}
           onSlashMenuOpen={loadSlashCommands}
           onExecuteSlashCommand={handleExecuteSlashCommand}
+          onUnmatchedSlashCommand={handleUnmatchedSlashCommand}
         />
       </section>
       {chatDrawer ? (

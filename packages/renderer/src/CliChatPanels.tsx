@@ -407,6 +407,8 @@ export function CliChatDrawer({
   const [sessionsLoading, setSessionsLoading] = useState(false)
   const [sessionBusy, setSessionBusy] = useState(false)
   const [selectedSession, setSelectedSession] = useState<CliSession | null>(null)
+  const [loadedDetailSessionId, setLoadedDetailSessionId] = useState<string | null>(null)
+  const [detailError, setDetailError] = useState<string | null>(null)
   const [sessionTree, setSessionTree] = useState<CliSessionTree | null>(null)
   const [sessionMessages, setSessionMessages] = useState<readonly ChatMessage[]>([])
   const [detailLoading, setDetailLoading] = useState(false)
@@ -420,6 +422,8 @@ export function CliChatDrawer({
   const [rewindPreview, setRewindPreview] = useState<CliRewindPreview | null>(null)
   const sessionsSeqRef = useRef(0)
   const detailSeqRef = useRef(0)
+  const selectedSessionIdRef = useRef<string | undefined>(selectedSession?.id)
+  selectedSessionIdRef.current = selectedSession?.id
   const sessionQueryRef = useRef(sessionQuery)
   sessionQueryRef.current = sessionQuery
   const includeArchivedRef = useRef(includeArchived)
@@ -511,16 +515,22 @@ export function CliChatDrawer({
 
   const openSessionDetail = useCallback(
     async (session: CliSession) => {
+      const seq = ++detailSeqRef.current
       setSelectedSession(session)
+      setLoadedDetailSessionId(null)
+      setDetailError(null)
+      setSessionTree(null)
+      setSessionMessages([])
       setEditingMsgId(null)
+      setEditingMsgText('')
       setRewindTargetMsgId(null)
       setRewindPreview(null)
       if (!cliChat) {
         setSessionTree({ session, children: [] })
         setSessionMessages([])
+        setLoadedDetailSessionId(session.id)
         return
       }
-      const seq = ++detailSeqRef.current
       setDetailLoading(true)
       try {
         const [tree, msgs] = await Promise.all([
@@ -530,9 +540,14 @@ export function CliChatDrawer({
         if (seq !== detailSeqRef.current) return
         setSessionTree(tree)
         setSessionMessages(msgs)
+        setLoadedDetailSessionId(session.id)
+        setDetailError(null)
       } catch (err) {
         if (seq !== detailSeqRef.current) return
-        setBanner({ ok: false, text: err instanceof Error ? err.message : '读取会话详情失败' })
+        const msg = err instanceof Error ? err.message : '读取会话详情失败'
+        setLoadedDetailSessionId(null)
+        setDetailError(msg)
+        setBanner({ ok: false, text: msg })
       } finally {
         if (seq === detailSeqRef.current) setDetailLoading(false)
       }
@@ -721,7 +736,7 @@ export function CliChatDrawer({
     try {
       const updated = await cliChat.updateSession(session.id, { title: nextTitle })
       setSessions(prev => prev.map(item => (item.id === updated.id ? updated : item)))
-      if (selectedSession?.id === updated.id) setSelectedSession(updated)
+      setSelectedSession(curr => (curr?.id === updated.id ? updated : curr))
       setRenamingSessionId(null)
       setRenameTitle('')
       report(true, '会话标题已更新')
@@ -737,12 +752,12 @@ export function CliChatDrawer({
     setSessionBusy(true)
     try {
       const updated = await cliChat.updateSession(session.id, { archived: !session.archived })
-      if (!includeArchived && updated.archived) {
+      if (!includeArchivedRef.current && updated.archived) {
         setSessions(prev => prev.filter(item => item.id !== updated.id))
       } else {
         setSessions(prev => prev.map(item => (item.id === updated.id ? updated : item)))
       }
-      if (selectedSession?.id === updated.id) setSelectedSession(updated)
+      setSelectedSession(curr => (curr?.id === updated.id ? updated : curr))
       report(true, updated.archived ? '会话已归档' : '已取消归档')
     } catch (err) {
       report(false, err instanceof Error ? err.message : '更新归档状态失败')
@@ -753,6 +768,7 @@ export function CliChatDrawer({
 
   async function handleForkSession(session: CliSession, messageId?: string) {
     if (!cliChat || sessionBusy) return
+    const startDetailSeq = detailSeqRef.current
     setSessionBusy(true)
     try {
       const forked = await cliChat.forkSession(session.id, {
@@ -760,7 +776,9 @@ export function CliChatDrawer({
         isolateWorktree: forkIsolateWorktree,
       })
       await loadSessions()
-      await openSessionDetail(forked)
+      if (detailSeqRef.current === startDetailSeq) {
+        await openSessionDetail(forked)
+      }
       report(true, `已创建分叉会话「${forked.title}」`)
     } catch (err) {
       report(false, err instanceof Error ? err.message : '创建会话分叉失败')
@@ -769,8 +787,16 @@ export function CliChatDrawer({
     }
   }
 
+  const detailReady = Boolean(
+    selectedSession &&
+      !detailLoading &&
+      !detailError &&
+      loadedDetailSessionId === selectedSession.id,
+  )
+
   async function handleSaveMessageEdit(messageId: string) {
-    if (!cliChat || !selectedSession || sessionBusy) return
+    if (!cliChat || !selectedSession || !detailReady || sessionBusy) return
+    const targetSession = selectedSession
     const nextText = editingMsgText.trim()
     if (!nextText) {
       report(false, '消息内容不能为空')
@@ -778,10 +804,12 @@ export function CliChatDrawer({
     }
     setSessionBusy(true)
     try {
-      await cliChat.editMessage(selectedSession.id, messageId, nextText)
+      await cliChat.editMessage(targetSession.id, messageId, nextText)
       setEditingMsgId(null)
       setEditingMsgText('')
-      await openSessionDetail(selectedSession)
+      if (selectedSessionIdRef.current === targetSession.id) {
+        await openSessionDetail(targetSession)
+      }
       onConversationMutated?.()
       report(true, '已更新该条消息')
     } catch (err) {
@@ -792,15 +820,18 @@ export function CliChatDrawer({
   }
 
   async function handlePreviewRewind(messageId: string) {
-    if (!cliChat || !selectedSession || sessionBusy) return
+    if (!cliChat || !selectedSession || !detailReady || sessionBusy) return
+    const targetSessionId = selectedSession.id
     setSessionBusy(true)
     setRewindPreview(null)
     try {
-      const preview = await cliChat.previewRewind(selectedSession.id, {
+      const preview = await cliChat.previewRewind(targetSessionId, {
         messageId,
         includeFileChanges: rewindIncludeFiles,
       })
-      setRewindPreview(preview)
+      if (selectedSessionIdRef.current === targetSessionId) {
+        setRewindPreview(preview)
+      }
     } catch (err) {
       report(false, err instanceof Error ? err.message : '生成回退预览失败')
     } finally {
@@ -809,14 +840,17 @@ export function CliChatDrawer({
   }
 
   async function handleConfirmRewind() {
-    if (!cliChat || !selectedSession || !rewindPreview || sessionBusy) return
+    if (!cliChat || !selectedSession || !detailReady || !rewindPreview || sessionBusy) return
+    const targetSession = selectedSession
     setSessionBusy(true)
     try {
-      const res = await cliChat.rewindSession(selectedSession.id, rewindPreview.previewId)
+      const res = await cliChat.rewindSession(targetSession.id, rewindPreview.previewId)
       if (res.status === 'applied') {
         setRewindTargetMsgId(null)
         setRewindPreview(null)
-        await openSessionDetail(selectedSession)
+        if (selectedSessionIdRef.current === targetSession.id) {
+          await openSessionDetail(targetSession)
+        }
         onConversationMutated?.()
         report(true, '已按预览完成会话回退')
       } else {
@@ -832,7 +866,7 @@ export function CliChatDrawer({
   }
 
   async function handleCopyMarkdown() {
-    if (!selectedSession) return
+    if (!selectedSession || !detailReady) return
     const md = formatSessionMarkdown(selectedSession.title, sessionMessages)
     try {
       await navigator.clipboard.writeText(md)
@@ -843,7 +877,7 @@ export function CliChatDrawer({
   }
 
   function handleExportMarkdown() {
-    if (!selectedSession) return
+    if (!selectedSession || !detailReady) return
     const md = formatSessionMarkdown(selectedSession.title, sessionMessages)
     downloadMarkdown(selectedSession.title || selectedSession.id, md)
     report(true, '已导出 Markdown 文件')
@@ -1169,6 +1203,7 @@ export function CliChatDrawer({
                     <button
                       type="button"
                       className="mini-btn"
+                      disabled={!detailReady}
                       onClick={() => void handleCopyMarkdown()}
                     >
                       <Copy size={12} /> 复制
@@ -1176,6 +1211,7 @@ export function CliChatDrawer({
                     <button
                       type="button"
                       className="mini-btn"
+                      disabled={!detailReady}
                       onClick={handleExportMarkdown}
                     >
                       <Download size={12} /> 导出
@@ -1192,7 +1228,7 @@ export function CliChatDrawer({
                   <span>分叉时隔离代码工作树</span>
                 </label>
 
-                {sessionTree && (
+                {detailReady && sessionTree && (
                   <div className="candidate-box">
                     <small>分支关系</small>
                     <SessionTreeNode
@@ -1206,6 +1242,19 @@ export function CliChatDrawer({
 
                 {detailLoading ? (
                   <p className="account-hint">正在读取会话消息…</p>
+                ) : detailError ? (
+                  <div className="account-banner" role="alert" data-tone="error">
+                    <span>{detailError}</span>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => void openSessionDetail(selectedSession)}
+                    >
+                      重试
+                    </button>
+                  </div>
+                ) : !detailReady ? (
+                  <p className="account-hint">正在同步会话详情…</p>
                 ) : sessionMessages.length === 0 ? (
                   <p className="account-hint">该会话暂无可展示消息。</p>
                 ) : (
@@ -1260,7 +1309,7 @@ export function CliChatDrawer({
                             <p className="session-msg-body">{formatChatMessageText(msg)}</p>
                           )}
 
-                          {msg.kind === 'user' && !isEditing && (
+                          {msg.kind === 'user' && !isEditing && detailReady && (
                             <div className="account-actions">
                               <button
                                 type="button"
@@ -1277,20 +1326,25 @@ export function CliChatDrawer({
                                 type="button"
                                 className="mini-btn"
                                 disabled={sessionBusy}
-                                onClick={() => void handleForkSession(selectedSession, msg.id)}
-                              >
-                                <GitBranch size={12} /> 从此分叉
-                              </button>
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                disabled={sessionBusy}
                                 onClick={() => {
                                   setRewindTargetMsgId(isRewindTarget ? null : msg.id)
                                   setRewindPreview(null)
                                 }}
                               >
                                 <RotateCcw size={12} /> 回退到此
+                              </button>
+                            </div>
+                          )}
+
+                          {msg.kind === 'assistant' && detailReady && (
+                            <div className="account-actions">
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                disabled={sessionBusy}
+                                onClick={() => void handleForkSession(selectedSession, msg.id)}
+                              >
+                                <GitBranch size={12} /> 从此分叉
                               </button>
                             </div>
                           )}

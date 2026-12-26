@@ -81,6 +81,7 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import {
   getActiveMiniAppLoopbackCredential,
+  getDefaultLocalRuntimeConfig,
   getMiniAppAgentHostBridge,
   getMiniAppLoopbackCredential,
   setMiniAppAgentHostBridge,
@@ -1545,10 +1546,12 @@ export class TinyBunnyCoreEngine {
     return {
       ...config,
       ...(permissionMode ? { permissionMode } : {}),
-      ...(explicitPtc !== undefined && config.beta
+      ...(explicitPtc !== undefined
         ? {
             beta: {
-              ...config.beta,
+              ...((config.beta ??
+                getDefaultLocalRuntimeConfig().beta ??
+                {}) as NonNullable<TinyBunnyRuntimeConfig['beta']>),
               ptc: explicitPtc,
             },
           }

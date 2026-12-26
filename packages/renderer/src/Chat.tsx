@@ -271,11 +271,13 @@ export interface ComposerProps {
   onDismissTurnOverError?: () => void
   slashCommands?: readonly CliSlashCommand[]
   slashCommandsLoading?: boolean
+  slashCommandsReady?: boolean
   onSlashMenuOpen?: () => void
   onExecuteSlashCommand?: (
     command: CliSlashCommand,
     args: string,
   ) => Promise<void> | void
+  onUnmatchedSlashCommand?: (token: string, args: string) => Promise<void> | void
 }
 
 export function Composer({
@@ -312,8 +314,10 @@ export function Composer({
   onDismissTurnOverError,
   slashCommands = [],
   slashCommandsLoading = false,
+  slashCommandsReady = true,
   onSlashMenuOpen,
   onExecuteSlashCommand,
+  onUnmatchedSlashCommand,
 }: ComposerProps) {
   const [drag, highlight] = useState(false)
   const [queueOpen, setQueueOpen] = useState(false)
@@ -439,6 +443,13 @@ export function Composer({
       if (exact) {
         setSlashDismissed(false)
         void onExecuteSlashCommand(exact, parsedSlash.args)
+        return
+      }
+      const normalizedToken = normalizeCommandName(parsedSlash.commandToken)
+      const isDirectSideCommand = normalizedToken === 'btw' || normalizedToken === 'side'
+      if (isDirectSideCommand || !slashCommandsReady || slashCommandsLoading) {
+        setSlashDismissed(false)
+        void onUnmatchedSlashCommand?.(parsedSlash.commandToken, parsedSlash.args)
         return
       }
     }

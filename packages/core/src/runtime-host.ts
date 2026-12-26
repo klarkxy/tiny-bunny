@@ -188,10 +188,10 @@ function buildRuntimeConfig(
       enabled: enableBunny,
       ...(options.defaultTaskAgent ? { defaultTaskAgent: options.defaultTaskAgent } : {}),
     },
-    ...(options.enablePtc !== undefined && base.beta
+    ...(options.enablePtc !== undefined
       ? {
           beta: {
-            ...base.beta,
+            ...((base.beta ?? {}) as NonNullable<TinyBunnyRuntimeConfig['beta']>),
             ptc: options.enablePtc,
           },
         }

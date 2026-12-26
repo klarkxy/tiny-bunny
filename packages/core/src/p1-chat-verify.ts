@@ -567,12 +567,19 @@ export async function runP1ChatVerify(
     });
 
     // Deterministic fork, two-step rewind preview/apply (conflict, stale, applied) & editMessage
-    const mockMessages: Array<{ msgId: string; role: string; msgContent: string; timestamp: number }> = [
+    const mockMessages: Array<{
+      msgId: string;
+      role: string;
+      msgContent: string;
+      editContent?: string;
+      timestamp: number;
+    }> = [
       { msgId: 'u-msg-1', role: 'user', msgContent: 'First question', timestamp: Date.now() - 2000 },
       { msgId: 'a-msg-1', role: 'assistant', msgContent: 'First answer', timestamp: Date.now() - 1000 },
       { msgId: 'u-msg-2', role: 'user', msgContent: 'Second question', timestamp: Date.now() },
     ];
     let mockConflict = true;
+    let mockMultiTurnLateConflict = false;
     let editedText = '';
     const forkedChildSession = await liveHost.cliService.createSession({
       name: 'bunny',
@@ -610,18 +617,41 @@ export async function runP1ChatVerify(
     })) as typeof liveHost.cliService.forkSession;
 
     liveHost.cliService.getSessionRewindPreview = (async () => ({
-      turns: [
-        {
-          turnId: 'turn-1',
-          files: [
+      turns: mockMultiTurnLateConflict
+        ? [
             {
-              filePath: 'C:\\Users\\secret-user\\repo\\src\\app.ts',
-              action: 'modify',
-              skipped: mockConflict,
+              turnId: 'turn-1',
+              files: [
+                {
+                  filePath: 'C:\\Users\\secret-user\\repo\\src\\app.ts',
+                  action: 'modify',
+                  skipped: false,
+                },
+              ],
+            },
+            {
+              turnId: 'turn-2',
+              files: [
+                {
+                  filePath: 'C:\\Users\\secret-user\\repo\\src\\app.ts',
+                  action: 'modify',
+                  skipped: true,
+                },
+              ],
+            },
+          ]
+        : [
+            {
+              turnId: 'turn-1',
+              files: [
+                {
+                  filePath: 'C:\\Users\\secret-user\\repo\\src\\app.ts',
+                  action: 'modify',
+                  skipped: mockConflict,
+                },
+              ],
             },
           ],
-        },
-      ],
     })) as typeof liveHost.cliService.getSessionRewindPreview;
 
     liveHost.cliService.rewindSession = (async () => ({
@@ -696,8 +726,90 @@ export async function runP1ChatVerify(
     ).json<CliRewindResult>();
     assert.deepEqual(applyConflictRes, { status: 'rejected', reason: 'conflict' });
 
-    // Stale preview rejection when session messages mutate between preview and apply
+    // Multi-turn same file: turn 1 ready + turn 2 skipped -> merged as `conflict` (conflict wins)
+    mockMultiTurnLateConflict = true;
+    const multiTurnConflictPreview = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
+      })
+    ).json<CliRewindPreview>();
+    assert.equal(multiTurnConflictPreview.files.length, 1);
+    assert.equal(multiTurnConflictPreview.files[0]?.label, 'src/app.ts');
+    assert.equal(
+      multiTurnConflictPreview.files[0]?.state,
+      'conflict',
+      'Later turn skipped=true must override earlier turn ready for the same file path',
+    );
+    const applyMultiTurnConflict = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ previewId: multiTurnConflictPreview.previewId }),
+      })
+    ).json<CliRewindResult>();
+    assert.deepEqual(applyMultiTurnConflict, { status: 'rejected', reason: 'conflict' });
+    mockMultiTurnLateConflict = false;
+
+    // Equal-length content edit & editContent mutation must invalidate rewind preview as `stale`
     mockConflict = false;
+    const equalLenPreview = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
+      })
+    ).json<CliRewindPreview>();
+    assert.equal(mockMessages[2]!.msgContent.length, 'Second questioX'.length);
+    mockMessages[2]!.msgContent = 'Second questioX';
+    const applyEqualLenStale = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ previewId: equalLenPreview.previewId }),
+      })
+    ).json<CliRewindResult>();
+    assert.deepEqual(
+      applyEqualLenStale,
+      { status: 'rejected', reason: 'stale' },
+      'Equal-length message content mutation must invalidate stale rewind preview',
+    );
+
+    const editContentPreview = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
+      })
+    ).json<CliRewindPreview>();
+    mockMessages[2]!.editContent = 'Edited variant';
+    const applyEditContentStale = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ previewId: editContentPreview.previewId }),
+      })
+    ).json<CliRewindResult>();
+    assert.deepEqual(
+      applyEditContentStale,
+      { status: 'rejected', reason: 'stale' },
+      'editContent mutation must invalidate stale rewind preview',
+    );
+
+    // Stale preview rejection when session messages mutate between preview and apply
     const stalePreview = (
       await rawHttpRequest({
         port: server1.port,
@@ -805,7 +917,70 @@ export async function runP1ChatVerify(
     });
     assert.equal(btwGetRes.status, 200);
     assert.equal(btwGetRes.json<CliBtwResult>().id, btw1.id);
-    pass('/btw side question (idempotency, conflict guard, readback & zero parent pollution) verified');
+
+    // Regression (a35f05f04b09): in-flight /btw record must never be evicted by terminal LRU pruning
+    const origCreateSessionBtw = liveHost.cliService.createSession.bind(liveHost.cliService);
+    const origSendMessageBtw = liveHost.cliService.sendMessage.bind(liveHost.cliService);
+    let releaseSlowBtw!: () => void;
+    const slowBtwGate = new Promise<void>((resolve) => {
+      releaseSlowBtw = resolve;
+    });
+    let slowBtwStarted!: () => void;
+    const slowBtwStartedPromise = new Promise<void>((resolve) => {
+      slowBtwStarted = resolve;
+    });
+    liveHost.cliService.createSession = (async (req: { title?: string }) => {
+      if (req.title?.includes('inflight-keep-alive')) {
+        slowBtwStarted();
+        await slowBtwGate;
+      }
+      return { sessionId: `side-${Date.now()}-${Math.random().toString(16).slice(2)}` };
+    }) as typeof liveHost.cliService.createSession;
+    liveHost.cliService.sendMessage = (async () => ({
+      ok: true as const,
+      source: (async function* () {
+        yield { dataJson: JSON.stringify({ type: 'delta', text: 'side ok' }) };
+      })(),
+    })) as unknown as typeof liveHost.cliService.sendMessage;
+
+    const activeCliChat1 = server1.engine.cliChat;
+    const slowBtwPromise = activeCliChat1.askBtw('bunny', {
+      requestId: 'btw-inflight-1',
+      text: 'inflight-keep-alive question',
+    });
+    await slowBtwStartedPromise;
+    for (let i = 0; i < 105; i += 1) {
+      await activeCliChat1.askBtw('bunny', {
+        requestId: `btw-burst-${i}`,
+        text: `burst side question ${i}`,
+      });
+    }
+    const inflightRetry = await activeCliChat1.askBtw('bunny', {
+      requestId: 'btw-inflight-1',
+      text: 'inflight-keep-alive question',
+    });
+    assert.equal(
+      inflightRetry.state,
+      'running',
+      'In-flight /btw must stay indexed and running despite >100 terminal /btw completions',
+    );
+    await assert.rejects(
+      () =>
+        activeCliChat1.askBtw('bunny', {
+          requestId: 'btw-inflight-1',
+          text: 'different inflight text',
+        }),
+      (err: unknown) => (err as { status?: number })?.status === 409,
+      'In-flight /btw must still enforce 409 conflict for mismatched text',
+    );
+    releaseSlowBtw();
+    const settledSlowBtw = await slowBtwPromise;
+    assert.equal(settledSlowBtw.id, inflightRetry.id);
+    assert.equal(settledSlowBtw.state, 'finished');
+    liveHost.cliService.createSession = origCreateSessionBtw;
+    liveHost.cliService.sendMessage = origSendMessageBtw;
+
+    pass('/btw side question (idempotency, conflict guard, in-flight LRU protection, readback & zero parent pollution) verified');
 
     // 6. Slash command catalog (/cost alias, Bunny commands, dynamic skill, internal guard & execution)
     liveHost.cliService.listRuntimeSkills = (async () => ({
@@ -933,6 +1108,80 @@ export async function runP1ChatVerify(
     assert.equal(restartedSugg.configured, true, 'promptSuggestion=true must persist across restart');
     assert.equal(restartedSugg.effective, true);
     assert.equal(restartedSugg.applies, 'now');
+
+    // Regression (7463f0608771): explicit ptc=false must project even when upstream config.beta is absent
+    const projectedWithoutBeta = (
+      server2.engine as unknown as {
+        applyRuntimeProviderConfig: (cfg: Record<string, unknown>) => {
+          beta?: { ptc?: boolean };
+        };
+      }
+    ).applyRuntimeProviderConfig({});
+    assert.equal(
+      projectedWithoutBeta.beta?.ptc,
+      false,
+      'applyRuntimeProviderConfig must synthesize beta.ptc even when config.beta is missing',
+    );
+
+    // Regression (7463f0608771): unconditional boot reconciliation & configured/effective separation
+    const liveHost2 = server2.engine.getLiveRuntimeHost();
+    assert.ok(liveHost2, 'Restarted live runtime host must exist');
+    const origGetPtc2 = liveHost2.cliService.getPtcEnabled.bind(liveHost2.cliService);
+    const origSetPtc2 = liveHost2.cliService.setPtcEnabled.bind(liveHost2.cliService);
+    let bootReconcileTarget: boolean | undefined;
+    liveHost2.cliService.getPtcEnabled = (async () => true) as typeof liveHost2.cliService.getPtcEnabled;
+    liveHost2.cliService.setPtcEnabled = (async (val: boolean) => {
+      bootReconcileTarget = val;
+      throw new Error('simulated runtime ptc write failure');
+    }) as typeof liveHost2.cliService.setPtcEnabled;
+    await server2.engine.cliChat.syncPersistedFlagsToLiveHost(liveHost2);
+    assert.equal(
+      bootReconcileTarget,
+      false,
+      'syncPersistedFlagsToLiveHost must unconditionally reconcile explicit persisted ptc=false',
+    );
+    const separatedPtc = await server2.engine.cliChat.getFlag('ptc');
+    assert.equal(
+      separatedPtc.configured,
+      false,
+      'getFlag must preserve explicit persisted configured=false even when live runtime reports true',
+    );
+    assert.equal(
+      separatedPtc.effective,
+      true,
+      'getFlag must honestly report live effective=true when reconciliation could not update live host',
+    );
+    liveHost2.cliService.getPtcEnabled = origGetPtc2;
+    liveHost2.cliService.setPtcEnabled = origSetPtc2;
+    await server2.engine.cliChat.syncPersistedFlagsToLiveHost(liveHost2);
+
+    // Regression (08de4db3f562): promptSuggestion runtime failure rolls back persisted state
+    const origSetSugg2 = liveHost2.cliService.setPromptSuggestionEnabled.bind(liveHost2.cliService);
+    liveHost2.cliService.setPromptSuggestionEnabled = (async () => {
+      throw new Error('simulated runtime promptSuggestion failure');
+    }) as typeof liveHost2.cliService.setPromptSuggestionEnabled;
+    const failedSuggRes = await rawHttpRequest({
+      port: server2.port,
+      method: 'PUT',
+      path: '/v1/cli/chat/flags/promptSuggestion',
+      headers: authHeaders(server2.ownerToken, server2.port),
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.ok(failedSuggRes.status >= 400, 'Non-whitelist promptSuggestion failure must return error');
+    liveHost2.cliService.setPromptSuggestionEnabled = origSetSugg2;
+    const afterFailedSugg = (
+      await rawHttpRequest({
+        port: server2.port,
+        method: 'GET',
+        path: '/v1/cli/chat/flags/promptSuggestion',
+        headers: authHeaders(server2.ownerToken, server2.port),
+      })
+    ).json<CliChatFlagState>();
+    assert.equal(
+      afterFailedSugg.configured,
+      true,
+      'Failed promptSuggestion update must roll back persisted configured value to true',
+    );
 
     const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
     assert.equal(

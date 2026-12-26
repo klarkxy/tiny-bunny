@@ -44,6 +44,7 @@ const SESSION_HANDLE_PREFIX = 'session:';
 const REWIND_PREVIEW_TTL_MS = 2 * 60_000;
 const MAX_REWIND_PREVIEWS = 50;
 const MAX_BTW_RECORDS = 100;
+const MAX_ACTIVE_BTW_RECORDS = 32;
 const BTW_SIDE_SESSION_PURPOSE = 'peek_btw_session';
 const SAFE_HANDLE_RE = /^session:[a-f0-9]{16}$/u;
 const SAFE_MINIAPP_CONV_RE = /^miniapp:[A-Za-z0-9._-]{1,128}$/u;
@@ -367,6 +368,19 @@ function mapUpstreamMessages(rawMessages: readonly Record<string, unknown>[]): C
   return out;
 }
 
+function stableStringify(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys
+    .map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`)
+    .join(',')}}`;
+}
+
 export class CliChatService {
   private readonly deps: CliChatServiceDeps;
   private readonly handlesFilePath: string;
@@ -380,7 +394,7 @@ export class CliChatService {
   private readonly rewindPreviews = new Map<string, StoredRewindPreview>();
   private readonly btwById = new Map<string, StoredBtwRecord>();
   private readonly btwByRequestKey = new Map<string, string>();
-  private readonly rewindLocks = new Map<string, Promise<void>>();
+  private readonly sessionWriteLocks = new Map<string, Promise<void>>();
   private flagMutationChain: Promise<void> = Promise.resolve();
 
   constructor(deps: CliChatServiceDeps) {
@@ -552,39 +566,119 @@ export class CliChatService {
   }
 
   async syncPersistedFlagsToLiveHost(host: TinyBunnyRuntimeHost): Promise<void> {
-    if (this.flagsState.ptc.pendingSync) {
+    if (this.flagsState.ptc.explicit || this.flagsState.ptc.pendingSync) {
+      let livePtc: boolean | undefined;
       try {
-        const applied = await host.cliService.setPtcEnabled(this.flagsState.ptc.configured);
-        this.commitFlags({
-          ...this.flagsState,
-          ptc: {
-            configured: typeof applied === 'boolean' ? applied : this.flagsState.ptc.configured,
-            explicit: true,
-            pendingSync: false,
-          },
-        });
+        const readVal = await host.cliService.getPtcEnabled();
+        if (typeof readVal === 'boolean') livePtc = readVal;
       } catch {
-        // Keep pendingSync=true for next boot.
+        // Proceed to reconcile below.
+      }
+      if (livePtc !== this.flagsState.ptc.configured || this.flagsState.ptc.pendingSync) {
+        try {
+          const applied = await host.cliService.setPtcEnabled(this.flagsState.ptc.configured);
+          const nextConfigured =
+            typeof applied === 'boolean' ? applied : this.flagsState.ptc.configured;
+          if (
+            this.flagsState.ptc.pendingSync ||
+            nextConfigured !== this.flagsState.ptc.configured ||
+            !this.flagsState.ptc.explicit
+          ) {
+            this.commitFlags({
+              ...this.flagsState,
+              ptc: {
+                configured: nextConfigured,
+                explicit: true,
+                pendingSync: false,
+              },
+            });
+          }
+        } catch {
+          if (!this.flagsState.ptc.pendingSync) {
+            try {
+              this.commitFlags({
+                ...this.flagsState,
+                ptc: {
+                  ...this.flagsState.ptc,
+                  pendingSync: true,
+                },
+              });
+            } catch {
+              // Best-effort flag marker update.
+            }
+          }
+        }
       }
     }
-    if (this.flagsState.promptSuggestion.pendingSync) {
+
+    if (this.flagsState.promptSuggestion.explicit || this.flagsState.promptSuggestion.pendingSync) {
+      let liveSugg: boolean | undefined;
       try {
-        const applied = await host.cliService.setPromptSuggestionEnabled(
-          this.flagsState.promptSuggestion.configured,
-        );
-        this.commitFlags({
-          ...this.flagsState,
-          promptSuggestion: {
-            configured:
-              typeof applied === 'boolean' ? applied : this.flagsState.promptSuggestion.configured,
-            explicit: true,
-            pendingSync: false,
-          },
-        });
+        const readVal = await host.cliService.getPromptSuggestionEnabled();
+        if (typeof readVal === 'boolean') liveSugg = readVal;
       } catch {
-        // Keep pendingSync=true for next boot.
+        // Proceed to reconcile below.
+      }
+      if (
+        liveSugg !== this.flagsState.promptSuggestion.configured ||
+        this.flagsState.promptSuggestion.pendingSync
+      ) {
+        try {
+          const applied = await host.cliService.setPromptSuggestionEnabled(
+            this.flagsState.promptSuggestion.configured,
+          );
+          const nextConfigured =
+            typeof applied === 'boolean' ? applied : this.flagsState.promptSuggestion.configured;
+          if (
+            this.flagsState.promptSuggestion.pendingSync ||
+            nextConfigured !== this.flagsState.promptSuggestion.configured ||
+            !this.flagsState.promptSuggestion.explicit
+          ) {
+            this.commitFlags({
+              ...this.flagsState,
+              promptSuggestion: {
+                configured: nextConfigured,
+                explicit: true,
+                pendingSync: false,
+              },
+            });
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (
+            /cannot update config field\s+"promptSuggestion\.enabled"/iu.test(message) &&
+            liveSugg === this.flagsState.promptSuggestion.configured
+          ) {
+            if (this.flagsState.promptSuggestion.pendingSync) {
+              try {
+                this.commitFlags({
+                  ...this.flagsState,
+                  promptSuggestion: {
+                    ...this.flagsState.promptSuggestion,
+                    pendingSync: false,
+                  },
+                });
+              } catch {
+                // Keep pendingSync=true for next boot.
+              }
+            }
+          } else if (!this.flagsState.promptSuggestion.pendingSync) {
+            try {
+              this.commitFlags({
+                ...this.flagsState,
+                promptSuggestion: {
+                  ...this.flagsState.promptSuggestion,
+                  pendingSync: true,
+                },
+              });
+            } catch {
+              // Keep pendingSync=true for next boot.
+            }
+          }
+        }
       }
     }
+
     try {
       const currentPtc = await host.cliService.getPtcEnabled();
       if (typeof currentPtc === 'boolean') {
@@ -592,6 +686,28 @@ export class CliChatService {
       }
     } catch {
       // ignore
+    }
+  }
+
+  private async withSessionWriteLock<T>(
+    sessionHandle: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.sessionWriteLocks.get(sessionHandle) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const nextChain = previous.then(() => gate, () => gate);
+    this.sessionWriteLocks.set(sessionHandle, nextChain);
+    await previous.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.sessionWriteLocks.get(sessionHandle) === nextChain) {
+        this.sessionWriteLocks.delete(sessionHandle);
+      }
     }
   }
 
@@ -664,38 +780,40 @@ export class CliChatService {
     };
 
     if (conversationId.startsWith(SESSION_HANDLE_PREFIX)) {
-      const { runtimeSessionId } = this.resolveVisibleSessionHandle(conversationId);
+      const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(conversationId);
       const host = await this.requireLiveHost();
-      const baseText = input.text.trim();
-      const content = extras.promptPrefix
-        ? baseText
-          ? `${extras.promptPrefix}\n\n${baseText}`
-          : extras.promptPrefix
-        : baseText;
-      const opened = await host.cliService.sendMessage({
-        id: runtimeSessionId,
-        content,
-        turnId: `sess-${randomUUID().slice(0, 8)}`,
-        ...(extras.clientIntent ? { clientIntent: extras.clientIntent } : {}),
-        ...(extras.reviewRequest ? { reviewRequest: extras.reviewRequest } : {}),
+      return this.withSessionWriteLock(handle, async () => {
+        const baseText = input.text.trim();
+        const content = extras.promptPrefix
+          ? baseText
+            ? `${extras.promptPrefix}\n\n${baseText}`
+            : extras.promptPrefix
+          : baseText;
+        const opened = await host.cliService.sendMessage({
+          id: runtimeSessionId,
+          content,
+          turnId: `sess-${randomUUID().slice(0, 8)}`,
+          ...(extras.clientIntent ? { clientIntent: extras.clientIntent } : {}),
+          ...(extras.reviewRequest ? { reviewRequest: extras.reviewRequest } : {}),
+        });
+        if (!opened.ok) {
+          throw new HttpError(
+            opened.status >= 400 ? opened.status : 502,
+            opened.body.key || 'RUNTIME_ERROR',
+            opened.body.message || 'Runtime rejected turn.',
+          );
+        }
+        if (input.clientIntent) {
+          this.planActiveByConversation.set(
+            conversationId,
+            input.clientIntent.kind === 'plan-entry',
+          );
+        }
+        return {
+          deliveryMode: 'send',
+          requestId: input.requestId,
+        };
       });
-      if (!opened.ok) {
-        throw new HttpError(
-          opened.status >= 400 ? opened.status : 502,
-          opened.body.key || 'RUNTIME_ERROR',
-          opened.body.message || 'Runtime rejected turn.',
-        );
-      }
-      if (input.clientIntent) {
-        this.planActiveByConversation.set(
-          conversationId,
-          input.clientIntent.kind === 'plan-entry',
-        );
-      }
-      return {
-        deliveryMode: 'send',
-        requestId: input.requestId,
-      };
     }
 
     const result = await this.deps.sendConversationMessage(
@@ -1191,87 +1309,91 @@ export class CliChatService {
     rawSessionId: string,
     patch: CoreUpdateSessionInput,
   ): Promise<CliSession> {
-    const { runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
+    const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
     const host = await this.requireLiveHost();
     if (patch.title === undefined && patch.archived === undefined) {
       throw new HttpError(400, 'VALIDATION_ERROR', 'At least one of title or archived must be provided.');
     }
-    try {
-      const info = await host.cliService.getSession({ id: runtimeSessionId });
-      if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
-        throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+    return this.withSessionWriteLock(handle, async () => {
+      try {
+        const info = await host.cliService.getSession({ id: runtimeSessionId });
+        if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
+          throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+        }
+        if (patch.title !== undefined) {
+          await host.cliService.updateSession({
+            id: runtimeSessionId,
+            title: patch.title,
+          });
+        }
+        if (patch.archived !== undefined) {
+          await host.cliService.archiveSession({
+            id: runtimeSessionId,
+            archived: patch.archived,
+          });
+        }
+        const refreshed = await host.cliService.getSession({ id: runtimeSessionId });
+        const mapped = refreshed.session
+          ? this.mapVisibleSession(refreshed.session as unknown as Record<string, unknown>)
+          : undefined;
+        if (!mapped) {
+          throw new HttpError(500, 'INTERNAL_ERROR', 'Updated session could not be read back.');
+        }
+        return mapped;
+      } catch (error) {
+        throw mapRuntimeError(error, 'Failed to update session.');
       }
-      if (patch.title !== undefined) {
-        await host.cliService.updateSession({
-          id: runtimeSessionId,
-          title: patch.title,
-        });
-      }
-      if (patch.archived !== undefined) {
-        await host.cliService.archiveSession({
-          id: runtimeSessionId,
-          archived: patch.archived,
-        });
-      }
-      const refreshed = await host.cliService.getSession({ id: runtimeSessionId });
-      const mapped = refreshed.session
-        ? this.mapVisibleSession(refreshed.session as unknown as Record<string, unknown>)
-        : undefined;
-      if (!mapped) {
-        throw new HttpError(500, 'INTERNAL_ERROR', 'Updated session could not be read back.');
-      }
-      return mapped;
-    } catch (error) {
-      throw mapRuntimeError(error, 'Failed to update session.');
-    }
+    });
   }
 
   async forkSession(
     rawSessionId: string,
     input: CliSessionForkInput,
   ): Promise<CliSession> {
-    const { runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
+    const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
     const host = await this.requireLiveHost();
-    try {
-      const info = await host.cliService.getSession({ id: runtimeSessionId });
-      if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
-        throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+    return this.withSessionWriteLock(handle, async () => {
+      try {
+        const info = await host.cliService.getSession({ id: runtimeSessionId });
+        if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
+          throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+        }
+        const options = await host.cliService.getSessionForkOptions({
+          id: runtimeSessionId,
+          ...(input.messageId ? { assistantMessageId: input.messageId } : {}),
+        });
+        if (!options.canFork) {
+          throw new HttpError(
+            409,
+            'FORK_UNAVAILABLE',
+            options.unavailableReason || 'Session cannot be forked in its current state.',
+          );
+        }
+        if (input.isolateWorktree && !options.worktreeEligible) {
+          throw new HttpError(
+            409,
+            'WORKTREE_UNAVAILABLE',
+            options.worktreeUnavailableReason || 'Isolated worktree fork is unavailable for this session.',
+          );
+        }
+        const forked = await host.cliService.forkSession({
+          id: runtimeSessionId,
+          ...(input.messageId ? { assistantMessageId: input.messageId } : {}),
+          clientRequestId: `fork-${randomUUID().slice(0, 12)}`,
+          useSuggestedTitle: true,
+          createIsolatedWorktree: input.isolateWorktree === true,
+        });
+        const mapped = forked.session
+          ? this.mapVisibleSession(forked.session as unknown as Record<string, unknown>)
+          : undefined;
+        if (!mapped) {
+          throw new HttpError(502, 'FORK_FAILED', 'Runtime did not return a visible forked session.');
+        }
+        return mapped;
+      } catch (error) {
+        throw mapRuntimeError(error, 'Failed to fork session.');
       }
-      const options = await host.cliService.getSessionForkOptions({
-        id: runtimeSessionId,
-        ...(input.messageId ? { assistantMessageId: input.messageId } : {}),
-      });
-      if (!options.canFork) {
-        throw new HttpError(
-          409,
-          'FORK_UNAVAILABLE',
-          options.unavailableReason || 'Session cannot be forked in its current state.',
-        );
-      }
-      if (input.isolateWorktree && !options.worktreeEligible) {
-        throw new HttpError(
-          409,
-          'WORKTREE_UNAVAILABLE',
-          options.worktreeUnavailableReason || 'Isolated worktree fork is unavailable for this session.',
-        );
-      }
-      const forked = await host.cliService.forkSession({
-        id: runtimeSessionId,
-        ...(input.messageId ? { assistantMessageId: input.messageId } : {}),
-        clientRequestId: `fork-${randomUUID().slice(0, 12)}`,
-        useSuggestedTitle: true,
-        createIsolatedWorktree: input.isolateWorktree === true,
-      });
-      const mapped = forked.session
-        ? this.mapVisibleSession(forked.session as unknown as Record<string, unknown>)
-        : undefined;
-      if (!mapped) {
-        throw new HttpError(502, 'FORK_FAILED', 'Runtime did not return a visible forked session.');
-      }
-      return mapped;
-    } catch (error) {
-      throw mapRuntimeError(error, 'Failed to fork session.');
-    }
+    });
   }
 
   private pruneExpiredRewindPreviews(): void {
@@ -1297,13 +1419,29 @@ export class CliChatService {
   }> {
     const resp = await host.cliService.getMessages({ id: runtimeSessionId, limit: 500 });
     const messages = (resp.messages ?? []) as unknown as Record<string, unknown>[];
-    const fingerprint = messages
-      .map((m) => `${String(m.msgId ?? '')}:${String(m.role ?? '')}:${String(m.msgContent ?? '').length}`)
-      .join('|');
-    const revision = createHash('sha256')
-      .update(`${runtimeSessionId}|${resp.lastMsgId ?? ''}|${messages.length}|${fingerprint}`)
-      .digest('hex')
-      .slice(0, 16);
+    const hash = createHash('sha256');
+    hash.update(
+      stableStringify({
+        runtimeSessionId,
+        lastMsgId: resp.lastMsgId ?? null,
+        count: messages.length,
+        messages: messages.map((m) => ({
+          msgId: m.msgId ?? m.id ?? null,
+          role: m.role ?? null,
+          msgContent: m.msgContent ?? null,
+          content: m.content ?? null,
+          editContent: m.editContent ?? null,
+          timestamp: m.timestamp ?? null,
+          updatedAt: m.updatedAt ?? null,
+          editedAt: m.editedAt ?? null,
+          status: m.status ?? null,
+          attachments: m.attachments ?? null,
+          parts: m.parts ?? null,
+          toolCalls: m.toolCalls ?? null,
+        })),
+      }),
+    );
+    const revision = hash.digest('hex').slice(0, 32);
     return { revision, messages };
   }
 
@@ -1313,47 +1451,59 @@ export class CliChatService {
   ): Promise<CliRewindPreview> {
     const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
     const host = await this.requireLiveHost();
-    this.pruneExpiredRewindPreviews();
 
-    try {
-      const info = await host.cliService.getSession({ id: runtimeSessionId });
-      if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
-        throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
-      }
-      const { revision, messages } = await this.computeSessionRevision(host, runtimeSessionId);
-      const targetIdx = messages.findIndex(
-        (m) => String(m.msgId ?? '') === input.messageId && m.role === 'user',
-      );
-      if (targetIdx < 0) {
-        throw new HttpError(
-          404,
-          'MESSAGE_NOT_FOUND',
-          `User message "${input.messageId}" was not found in this session.`,
+    return this.withSessionWriteLock(handle, async () => {
+      this.pruneExpiredRewindPreviews();
+
+      try {
+        const info = await host.cliService.getSession({ id: runtimeSessionId });
+        if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
+          throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+        }
+        const { revision, messages } = await this.computeSessionRevision(host, runtimeSessionId);
+        const targetIdx = messages.findIndex(
+          (m) => String(m.msgId ?? '') === input.messageId && m.role === 'user',
         );
-      }
-      const messagesAffected = Math.max(1, messages.length - targetIdx);
+        if (targetIdx < 0) {
+          throw new HttpError(
+            404,
+            'MESSAGE_NOT_FOUND',
+            `User message "${input.messageId}" was not found in this session.`,
+          );
+        }
+        const messagesAffected = Math.max(1, messages.length - targetIdx);
 
-      const files: Array<{
-        readonly id: string;
-        readonly label: string;
-        readonly state: 'ready' | 'conflict' | 'unavailable';
-      }> = [];
-      let hasConflicts = false;
-      let unsupported = false;
+        const files: Array<{
+          readonly id: string;
+          readonly label: string;
+          readonly state: 'ready' | 'conflict' | 'unavailable';
+        }> = [];
+        let hasConflicts = false;
+        let unsupported = false;
 
-      if (input.includeFileChanges) {
-        try {
-          const previewResp = await host.cliService.getSessionRewindPreview({
-            id: runtimeSessionId,
-            userMessageId: input.messageId,
-          });
-          const seenFileKeys = new Set<string>();
-          for (const turn of previewResp.turns ?? []) {
-            for (const f of turn.files ?? []) {
-              const rawFilePath = typeof f.filePath === 'string' ? f.filePath : '';
-              if (!rawFilePath || seenFileKeys.has(rawFilePath)) continue;
-              seenFileKeys.add(rawFilePath);
-              const state: 'ready' | 'conflict' | 'unavailable' = f.skipped ? 'conflict' : 'ready';
+        if (input.includeFileChanges) {
+          try {
+            const previewResp = await host.cliService.getSessionRewindPreview({
+              id: runtimeSessionId,
+              userMessageId: input.messageId,
+            });
+            // Merge statuses across all turns for each file path before deduplicating:
+            // any turn reporting `skipped` or `conflict` wins over `ready`.
+            const fileStates = new Map<string, 'ready' | 'conflict'>();
+            for (const turn of previewResp.turns ?? []) {
+              for (const f of turn.files ?? []) {
+                const rawFilePath = typeof f.filePath === 'string' ? f.filePath : '';
+                if (!rawFilePath) continue;
+                const isConflict =
+                  f.skipped === true || (f as { status?: unknown }).status === 'conflict';
+                const prev = fileStates.get(rawFilePath);
+                fileStates.set(
+                  rawFilePath,
+                  prev === 'conflict' || isConflict ? 'conflict' : 'ready',
+                );
+              }
+            }
+            for (const [rawFilePath, state] of fileStates.entries()) {
               if (state === 'conflict') hasConflicts = true;
               const fileId = `file-${createHash('sha256')
                 .update(`${runtimeSessionId}|${rawFilePath}`)
@@ -1365,61 +1515,52 @@ export class CliChatService {
                 state,
               });
             }
-          }
-        } catch (error) {
-          const mapped = mapRuntimeError(error, 'Rewind file preview failed.');
-          if (mapped.status === 501) {
-            unsupported = true;
-            files.push({
-              id: 'file-unsupported',
-              label: '文件变更回退当前不可用',
-              state: 'unavailable',
-            });
-          } else {
-            throw mapped;
+          } catch (error) {
+            const mapped = mapRuntimeError(error, 'Rewind file preview failed.');
+            if (mapped.status === 501) {
+              unsupported = true;
+              files.push({
+                id: 'file-unsupported',
+                label: '文件变更回退当前不可用',
+                state: 'unavailable',
+              });
+            } else {
+              throw mapped;
+            }
           }
         }
+
+        const previewId = `rwnd-${randomUUID().slice(0, 16)}`;
+        const expiresAtMs = Date.now() + REWIND_PREVIEW_TTL_MS;
+        this.rewindPreviews.set(previewId, {
+          previewId,
+          sessionHandle: handle,
+          runtimeSessionId,
+          messageId: input.messageId,
+          includeFileChanges: input.includeFileChanges,
+          expectedSessionRevision: revision,
+          hasConflicts,
+          unsupported,
+          expiresAtMs,
+        });
+
+        return {
+          previewId,
+          expiresAt: new Date(expiresAtMs).toISOString(),
+          messagesAffected,
+          files,
+        };
+      } catch (error) {
+        throw mapRuntimeError(error, 'Failed to preview session rewind.');
       }
-
-      const previewId = `rwnd-${randomUUID().slice(0, 16)}`;
-      const expiresAtMs = Date.now() + REWIND_PREVIEW_TTL_MS;
-      this.rewindPreviews.set(previewId, {
-        previewId,
-        sessionHandle: handle,
-        runtimeSessionId,
-        messageId: input.messageId,
-        includeFileChanges: input.includeFileChanges,
-        expectedSessionRevision: revision,
-        hasConflicts,
-        unsupported,
-        expiresAtMs,
-      });
-
-      return {
-        previewId,
-        expiresAt: new Date(expiresAtMs).toISOString(),
-        messagesAffected,
-        files,
-      };
-    } catch (error) {
-      throw mapRuntimeError(error, 'Failed to preview session rewind.');
-    }
+    });
   }
 
   async rewindSession(rawSessionId: string, previewId: string): Promise<CliRewindResult> {
     const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
     const host = await this.requireLiveHost();
 
-    const previous = this.rewindLocks.get(handle) ?? Promise.resolve();
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const nextChain = previous.then(() => gate, () => gate);
-    this.rewindLocks.set(handle, nextChain);
-    await previous.catch(() => undefined);
-
-    try {
+    return this.withSessionWriteLock(handle, async () => {
       this.pruneExpiredRewindPreviews();
       const entry = this.rewindPreviews.get(previewId);
       if (!entry || entry.sessionHandle !== handle || entry.runtimeSessionId !== runtimeSessionId) {
@@ -1474,51 +1615,62 @@ export class CliChatService {
         }
         throw mapped;
       }
-    } finally {
-      release();
-      if (this.rewindLocks.get(handle) === nextChain) {
-        this.rewindLocks.delete(handle);
-      }
-    }
+    });
   }
 
   async editMessage(rawSessionId: string, messageId: string, text: string): Promise<void> {
-    const { runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
+    const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
     const host = await this.requireLiveHost();
     const trimmed = text.trim();
     if (!trimmed) {
       throw new HttpError(400, 'VALIDATION_ERROR', 'Edited message text must not be empty.');
     }
-    try {
-      const info = await host.cliService.getSession({ id: runtimeSessionId });
-      if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
-        throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+    return this.withSessionWriteLock(handle, async () => {
+      try {
+        const info = await host.cliService.getSession({ id: runtimeSessionId });
+        if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
+          throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+        }
+        await host.cliService.editSessionMessage({
+          id: runtimeSessionId,
+          userMessageId: messageId,
+          clientRequestId: `edit-${randomUUID().slice(0, 12)}`,
+          content: trimmed,
+        });
+      } catch (error) {
+        throw mapRuntimeError(error, 'Failed to edit session message.');
       }
-      await host.cliService.editSessionMessage({
-        id: runtimeSessionId,
-        userMessageId: messageId,
-        clientRequestId: `edit-${randomUUID().slice(0, 12)}`,
-        content: trimmed,
-      });
-    } catch (error) {
-      throw mapRuntimeError(error, 'Failed to edit session message.');
-    }
+    });
   }
 
   // ---------------------------------------------------------------------------
   // 5. /btw Side Question (idempotent by requestId, zero parent pollution)
   // ---------------------------------------------------------------------------
 
-  private pruneOldBtwRecords(): void {
-    while (this.btwById.size > MAX_BTW_RECORDS) {
-      const oldest = this.btwById.keys().next().value;
-      if (!oldest) break;
-      const rec = this.btwById.get(oldest);
-      this.btwById.delete(oldest);
-      if (rec) {
-        this.btwByRequestKey.delete(`${rec.conversationId}|${rec.requestId}`);
-      }
+  private pruneTerminalBtwRecords(): void {
+    let terminalCount = 0;
+    for (const rec of this.btwById.values()) {
+      if (rec.state !== 'running') terminalCount += 1;
     }
+    if (terminalCount <= MAX_BTW_RECORDS) return;
+    for (const [id, rec] of this.btwById.entries()) {
+      if (terminalCount <= MAX_BTW_RECORDS) break;
+      if (rec.state === 'running') continue;
+      this.btwById.delete(id);
+      const reqKey = `${rec.conversationId}|${rec.requestId}`;
+      if (this.btwByRequestKey.get(reqKey) === id) {
+        this.btwByRequestKey.delete(reqKey);
+      }
+      terminalCount -= 1;
+    }
+  }
+
+  private countRunningBtwRecords(): number {
+    let active = 0;
+    for (const rec of this.btwById.values()) {
+      if (rec.state === 'running') active += 1;
+    }
+    return active;
   }
 
   private toBtwView(record: StoredBtwRecord): CliBtwResult {
@@ -1547,7 +1699,15 @@ export class CliChatService {
       }
     }
 
-    this.pruneOldBtwRecords();
+    if (this.countRunningBtwRecords() >= MAX_ACTIVE_BTW_RECORDS) {
+      throw new HttpError(
+        429,
+        'TOO_MANY_ACTIVE_BTW',
+        'Too many side questions are currently running. Please wait for one to finish.',
+      );
+    }
+
+    this.pruneTerminalBtwRecords();
     const id = `btw-${randomUUID().slice(0, 12)}`;
     const record: StoredBtwRecord = {
       id,
@@ -1571,6 +1731,7 @@ export class CliChatService {
         : '（当前对话尚无历史上下文）';
       record.state = 'finished';
       record.text = `${contextHint}旁问已收到：「${input.text}」。当前处于离线模式，未中断主对话。`;
+      this.pruneTerminalBtwRecords();
       return this.toBtwView(record);
     }
 
@@ -1633,6 +1794,8 @@ export class CliChatService {
           ? error.message.trim()
           : '旁问执行失败。';
       return this.toBtwView(record);
+    } finally {
+      this.pruneTerminalBtwRecords();
     }
   }
 
@@ -1652,19 +1815,22 @@ export class CliChatService {
   async getFlag(flag: CliChatFlag): Promise<CliChatFlagState> {
     const host = this.deps.getLiveRuntimeHost();
     if (flag === 'ptc') {
-      let configured = this.flagsState.ptc.configured;
-      if (host && !this.flagsState.ptc.pendingSync) {
+      let liveVal: boolean | undefined;
+      if (host) {
         try {
-          const liveVal = await host.cliService.getPtcEnabled();
-          if (typeof liveVal === 'boolean') {
-            configured = liveVal;
-          }
+          const readVal = await host.cliService.getPtcEnabled();
+          if (typeof readVal === 'boolean') liveVal = readVal;
         } catch {
           // Fall back to persisted state.
         }
       }
+      const configured = this.flagsState.ptc.explicit
+        ? this.flagsState.ptc.configured
+        : (liveVal ?? this.flagsState.ptc.configured);
       const effective =
-        this.runtimeBootPtcEffective !== undefined ? this.runtimeBootPtcEffective : configured;
+        this.runtimeBootPtcEffective !== undefined
+          ? this.runtimeBootPtcEffective
+          : (liveVal ?? configured);
       return {
         configured,
         effective,
@@ -1672,20 +1838,22 @@ export class CliChatService {
       };
     }
 
-    let configured = this.flagsState.promptSuggestion.configured;
-    if (host && !this.flagsState.promptSuggestion.pendingSync) {
+    let liveVal: boolean | undefined;
+    if (host) {
       try {
-        const liveVal = await host.cliService.getPromptSuggestionEnabled();
-        if (typeof liveVal === 'boolean') {
-          configured = liveVal;
-        }
+        const readVal = await host.cliService.getPromptSuggestionEnabled();
+        if (typeof readVal === 'boolean') liveVal = readVal;
       } catch {
         // Fall back to persisted state.
       }
     }
+    const configured = this.flagsState.promptSuggestion.explicit
+      ? this.flagsState.promptSuggestion.configured
+      : (liveVal ?? this.flagsState.promptSuggestion.configured);
+    const effective = liveVal !== undefined ? liveVal : configured;
     return {
       configured,
-      effective: configured,
+      effective,
       applies: 'now',
     };
   }
@@ -1703,10 +1871,11 @@ export class CliChatService {
       const host = this.deps.getLiveRuntimeHost();
       if (flag === 'ptc') {
         const prevFlags = this.flagsState;
-        // Persist first so `configTransform` reflects the explicit user choice when `cliService` reads back.
+        // Persist first with `pendingSync: true` so disk/configTransform reflect the intent
+        // atomically before mutating live runtime; rollback if live application fails.
         this.commitFlags({
           ...this.flagsState,
-          ptc: { configured: enabled, explicit: true, pendingSync: !host },
+          ptc: { configured: enabled, explicit: true, pendingSync: true },
         });
         let applied = enabled;
         if (host) {
@@ -1714,14 +1883,20 @@ export class CliChatService {
             const res = await host.cliService.setPtcEnabled(enabled);
             if (typeof res === 'boolean') applied = res;
           } catch (error) {
-            this.commitFlags(prevFlags);
+            try {
+              this.commitFlags(prevFlags);
+            } catch {
+              // Keep pendingSync: true on disk for deterministic next-boot reconciliation.
+            }
             throw mapRuntimeError(error, 'Failed to update PTC flag.');
           }
-          if (applied !== this.flagsState.ptc.configured || this.flagsState.ptc.pendingSync) {
+          try {
             this.commitFlags({
               ...this.flagsState,
               ptc: { configured: applied, explicit: true, pendingSync: false },
             });
+          } catch {
+            // Disk already holds configured=enabled with pendingSync=true for deterministic recovery.
           }
         }
         const effective =
@@ -1733,34 +1908,55 @@ export class CliChatService {
         };
       }
 
+      const prevFlags = this.flagsState;
+      // Persist first with `pendingSync: true` so a write failure never leaves live runtime diverged.
+      this.commitFlags({
+        ...this.flagsState,
+        promptSuggestion: { configured: enabled, explicit: true, pendingSync: true },
+      });
       let applied = enabled;
-      let pendingSync = true;
       if (host) {
         try {
           const res = await host.cliService.setPromptSuggestionEnabled(enabled);
           if (typeof res === 'boolean') applied = res;
-          pendingSync = false;
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (/cannot update config field\s+"promptSuggestion\.enabled"/iu.test(message)) {
             // Upstream local-runtime updateConfig whitelist omits `promptSuggestion.enabled`.
-            // Persist in Core's private-chat-flags.json and project via Core's `configTransform`
-            // so `host.cliService.getPromptSuggestionEnabled()` and runtime reads stay authoritative
+            // Persisting in Core's private-chat-flags.json + projecting via `configTransform`
+            // keeps `host.cliService.getPromptSuggestionEnabled()` authoritative immediately and
             // across restarts with zero upstream patches.
             applied = enabled;
-            pendingSync = false;
           } else {
+            try {
+              this.commitFlags(prevFlags);
+            } catch {
+              // Keep pendingSync: true on disk for deterministic next-boot reconciliation.
+            }
             throw mapRuntimeError(error, 'Failed to update prompt suggestion flag.');
           }
         }
+        try {
+          this.commitFlags({
+            ...this.flagsState,
+            promptSuggestion: { configured: applied, explicit: true, pendingSync: false },
+          });
+        } catch {
+          // Disk already holds configured=enabled with pendingSync=true for deterministic recovery.
+        }
       }
-      this.commitFlags({
-        ...this.flagsState,
-        promptSuggestion: { configured: applied, explicit: true, pendingSync },
-      });
+      let effective = applied;
+      if (host) {
+        try {
+          const liveVal = await host.cliService.getPromptSuggestionEnabled();
+          if (typeof liveVal === 'boolean') effective = liveVal;
+        } catch {
+          // fall back to applied
+        }
+      }
       return {
         configured: applied,
-        effective: applied,
+        effective,
         applies: 'now',
       };
     } finally {
