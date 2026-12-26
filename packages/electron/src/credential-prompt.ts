@@ -68,6 +68,14 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;')
 }
 
+function safeInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+}
+
 export function assertSafeExternalHttpsUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim()
   if (!trimmed) {
@@ -249,7 +257,6 @@ function buildPromptHtml(
             <input
               id="secret-input"
               type="${secretInput ? 'password' : 'text'}"
-              maxlength="${maxLength}"
               autocomplete="off"
               spellcheck="false"
               placeholder="${escapeHtml(options.placeholder ?? '')}"
@@ -266,11 +273,11 @@ function buildPromptHtml(
   </form>
   <script>
     (() => {
-      const nonce = ${JSON.stringify(nonce)};
-      const isDeviceConfirm = ${JSON.stringify(isDeviceConfirm)};
-      const maxLength = ${JSON.stringify(maxLength)};
-      const externalUrl = ${JSON.stringify(options.externalUrl ?? '')};
-      const userCode = ${JSON.stringify(options.userCode?.trim() ?? '')};
+      const nonce = ${safeInlineJson(nonce)};
+      const isDeviceConfirm = ${safeInlineJson(isDeviceConfirm)};
+      const maxLength = ${safeInlineJson(maxLength)};
+      const externalUrl = ${safeInlineJson(options.externalUrl ?? '')};
+      const userCode = ${safeInlineJson(options.userCode?.trim() ?? '')};
       const input = document.getElementById('secret-input');
       const submitBtn = document.getElementById('submit-btn');
       const cancelBtn = document.getElementById('cancel-btn');
@@ -288,7 +295,8 @@ function buildPromptHtml(
           cancelBtn.disabled = busy;
           return;
         }
-        submitBtn.disabled = busy || !input || !input.value.trim();
+        const trimmedLen = input ? input.value.trim().length : 0;
+        submitBtn.disabled = busy || trimmedLen === 0 || trimmedLen > maxLength;
         cancelBtn.disabled = busy;
       };
       if (input) {

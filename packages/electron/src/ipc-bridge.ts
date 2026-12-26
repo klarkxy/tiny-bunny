@@ -1045,12 +1045,23 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             // If only a plain verificationUrl + separate userCode was provided, show the trusted
             // device confirmation window so the user can view/copy the userCode and confirm.
             if (!completeUrl && userCode) {
-              const confirmed = await credentialManager.promptDeviceAuthorizationConfirmation({
-                providerLabel,
-                authorizationUrl: authUrl,
-                userCode,
-                autoOpenedBrowser: true,
-              })
+              let confirmed = false
+              try {
+                confirmed = await credentialManager.promptDeviceAuthorizationConfirmation({
+                  providerLabel,
+                  authorizationUrl: authUrl,
+                  userCode,
+                  autoOpenedBrowser: true,
+                })
+              } catch (err) {
+                await coreManager
+                  .cancelCliOAuth({ provider: input.provider, attemptId: started.state.attemptId })
+                  .catch(() => undefined)
+                return {
+                  state: 'failed',
+                  reason: err instanceof Error ? err.message : '打开授权确认窗口失败',
+                }
+              }
               if (!confirmed) {
                 return coreManager.cancelCliOAuth({
                   provider: input.provider,
@@ -1066,12 +1077,23 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           }
 
           // Manual interaction: display safe URL + device userCode for user confirmation (no bogus code input).
-          const confirmed = await credentialManager.promptDeviceAuthorizationConfirmation({
-            providerLabel,
-            authorizationUrl: authUrl,
-            userCode,
-            autoOpenedBrowser: false,
-          })
+          let confirmed = false
+          try {
+            confirmed = await credentialManager.promptDeviceAuthorizationConfirmation({
+              providerLabel,
+              authorizationUrl: authUrl,
+              userCode,
+              autoOpenedBrowser: false,
+            })
+          } catch (err) {
+            await coreManager
+              .cancelCliOAuth({ provider: input.provider, attemptId: started.state.attemptId })
+              .catch(() => undefined)
+            return {
+              state: 'failed',
+              reason: err instanceof Error ? err.message : '打开授权确认窗口失败',
+            }
+          }
           if (!confirmed) {
             return coreManager.cancelCliOAuth({
               provider: input.provider,

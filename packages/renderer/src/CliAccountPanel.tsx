@@ -118,7 +118,14 @@ function formatProviderTestResult(result: CliProviderTestResult): { ok: boolean;
 
 function isRevisionConflictError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err)
-  return /409|conflict|revision|过期|冲突/iu.test(msg)
+  if (/credential|密钥录入/iu.test(msg)) return false
+  return /409|PROVIDER_REVISION_CONFLICT|expectedRevision|\brevision\b|版本冲突|版本已变化|版本已过期/iu.test(
+    msg,
+  )
+}
+
+function toModelScopeKey(scope: 'global' | 'conversation', conversationId?: string): string {
+  return scope === 'conversation' && conversationId ? `conv:${conversationId}` : 'global'
 }
 
 function parseModelsText(
@@ -155,8 +162,9 @@ function deriveDraftFromModelOption(model?: CliModelOption): {
   if (details && details.variant !== undefined) {
     variant = details.variant === '' ? 'off' : details.variant
   }
-  const effort = details?.thinking?.effort ?? model.thinking?.default ?? ''
-  const limitValue = details?.contextLimit ?? model.contextLimit
+  // Only populate explicitly selected overrides; leave inherited defaults empty so re-applying doesn't pin them.
+  const effort = details?.thinking?.effort ?? ''
+  const limitValue = details?.contextLimit
   const contextLimit =
     typeof limitValue === 'number' && Number.isFinite(limitValue) && limitValue > 0
       ? String(limitValue)
@@ -223,6 +231,8 @@ export function CliAccountPanel({
 
   // Model detail selection (scoped to global or activeConversationId)
   const [modelScope, setModelScope] = useState<'global' | 'conversation'>('global')
+  const [loadedScopeKey, setLoadedScopeKey] = useState<string | null>(null)
+  const [modelsLoadError, setModelsLoadError] = useState<string | null>(null)
   const [selectedModelKey, setSelectedModelKey] = useState('')
   const [variantChoice, setVariantChoice] = useState<'default' | 'off' | string>('default')
   const [effortChoice, setEffortChoice] = useState('')
@@ -230,6 +240,7 @@ export function CliAccountPanel({
   const [applyingModel, setApplyingModel] = useState(false)
   const [advisorBusy, setAdvisorBusy] = useState(false)
 
+  const currentScopeKey = toModelScopeKey(modelScope, activeConversationId)
   const refreshSeqRef = useRef(0)
   const modelsLoadSeqRef = useRef(0)
   const advisorMutationSeqRef = useRef(0)
@@ -242,6 +253,18 @@ export function CliAccountPanel({
   modelScopeRef.current = modelScope
   const activeConversationIdRef = useRef(activeConversationId)
   activeConversationIdRef.current = activeConversationId
+  const activeScopeKeyRef = useRef(currentScopeKey)
+  activeScopeKeyRef.current = currentScopeKey
+
+  const resetModelSelectionDraft = useCallback(() => {
+    setLoadedScopeKey(null)
+    setModelsLoadError(null)
+    setSelectedModelKey('')
+    setVariantChoice('default')
+    setEffortChoice('')
+    setContextLimitDraft('')
+    modelDraftDirtyRef.current = false
+  }, [])
 
   const report = useCallback(
     (ok: boolean, text: string) => {
@@ -252,8 +275,14 @@ export function CliAccountPanel({
   )
 
   const applyModelsCatalog = useCallback(
-    (nextModels: readonly CliModelOption[], options?: { readonly preserveDraft?: boolean }) => {
+    (
+      nextModels: readonly CliModelOption[],
+      targetScopeKey: string,
+      options?: { readonly preserveDraft?: boolean },
+    ) => {
       setModels(nextModels)
+      setLoadedScopeKey(targetScopeKey)
+      setModelsLoadError(null)
       const preserveDraft = Boolean(options?.preserveDraft) && modelDraftDirtyRef.current
       const currentKey = selectedModelKeyRef.current
       const existingMatch = currentKey
@@ -279,23 +308,32 @@ export function CliAccountPanel({
   const loadModelsForScope = useCallback(
     async (
       scope: 'global' | 'conversation',
-      options?: { readonly preserveDraft?: boolean },
+      options?: { readonly preserveDraft?: boolean; readonly conversationIdOverride?: string },
     ) => {
+      const targetConvId =
+        scope === 'conversation'
+          ? (options?.conversationIdOverride ?? activeConversationIdRef.current)
+          : undefined
+      const targetScopeKey = toModelScopeKey(scope, targetConvId)
       const seq = ++modelsLoadSeqRef.current
-      const targetConvId = scope === 'conversation' ? activeConversationIdRef.current : undefined
+      if (!options?.preserveDraft) {
+        resetModelSelectionDraft()
+      } else {
+        setModelsLoadError(null)
+      }
       try {
         const nextModels = await cliAccount.listModels(targetConvId)
-        if (seq !== modelsLoadSeqRef.current) return
-        applyModelsCatalog(nextModels, options)
+        if (seq !== modelsLoadSeqRef.current || activeScopeKeyRef.current !== targetScopeKey) return
+        applyModelsCatalog(nextModels, targetScopeKey, options)
       } catch (err) {
-        if (seq !== modelsLoadSeqRef.current) return
-        setBanner({
-          ok: false,
-          text: err instanceof Error ? err.message : '读取模型列表失败，请稍后重试',
-        })
+        if (seq !== modelsLoadSeqRef.current || activeScopeKeyRef.current !== targetScopeKey) return
+        const msg = err instanceof Error ? err.message : '读取当前范围的模型配置失败，请重试'
+        setLoadedScopeKey(null)
+        setModelsLoadError(msg)
+        setBanner({ ok: false, text: msg })
       }
     },
-    [cliAccount, applyModelsCatalog],
+    [cliAccount, applyModelsCatalog, resetModelSelectionDraft],
   )
 
   const refreshAll = useCallback(
@@ -303,8 +341,12 @@ export function CliAccountPanel({
       const seq = ++refreshSeqRef.current
       const modelsSeq = ++modelsLoadSeqRef.current
       const startAdvisorSeq = advisorMutationSeqRef.current
-      const targetConvId =
-        modelScopeRef.current === 'conversation' ? activeConversationIdRef.current : undefined
+      const scope = modelScopeRef.current
+      const targetConvId = scope === 'conversation' ? activeConversationIdRef.current : undefined
+      const targetScopeKey = toModelScopeKey(scope, targetConvId)
+      if (!options?.preserveModelDraft) {
+        resetModelSelectionDraft()
+      }
       setLoading(true)
       try {
         const [nextStatus, nextPresets, nextProviders, nextModels, nextAdvisor] = await Promise.all([
@@ -318,8 +360,8 @@ export function CliAccountPanel({
         setStatus(nextStatus)
         setPresets(nextPresets)
         setProviders(nextProviders)
-        if (modelsSeq === modelsLoadSeqRef.current) {
-          applyModelsCatalog(nextModels, {
+        if (modelsSeq === modelsLoadSeqRef.current && activeScopeKeyRef.current === targetScopeKey) {
+          applyModelsCatalog(nextModels, targetScopeKey, {
             preserveDraft: options?.preserveModelDraft ?? false,
           })
         }
@@ -328,23 +370,27 @@ export function CliAccountPanel({
         }
       } catch (err) {
         if (seq !== refreshSeqRef.current) return
-        setBanner({
-          ok: false,
-          text: err instanceof Error ? err.message : '读取账号与模型信息失败，请稍后重试',
-        })
+        const msg = err instanceof Error ? err.message : '读取账号与模型信息失败，请稍后重试'
+        if (modelsSeq === modelsLoadSeqRef.current && activeScopeKeyRef.current === targetScopeKey) {
+          setLoadedScopeKey(null)
+          setModelsLoadError(msg)
+        }
+        setBanner({ ok: false, text: msg })
       } finally {
         if (seq === refreshSeqRef.current) setLoading(false)
       }
     },
-    [cliAccount, applyModelsCatalog],
+    [cliAccount, applyModelsCatalog, resetModelSelectionDraft],
   )
 
   // Reset scope to global if no conversation is active.
   useEffect(() => {
     if (!activeConversationId && modelScope === 'conversation') {
       setModelScope('global')
+      activeScopeKeyRef.current = 'global'
+      resetModelSelectionDraft()
     }
-  }, [activeConversationId, modelScope])
+  }, [activeConversationId, modelScope, resetModelSelectionDraft])
 
   // Load fresh state whenever settings opens (never preserve stale model draft across opens).
   useEffect(() => {
@@ -356,8 +402,10 @@ export function CliAccountPanel({
   // When switching active conversation while in conversation scope, reload that conversation's model.
   useEffect(() => {
     if (!visible || modelScope !== 'conversation') return
-    modelDraftDirtyRef.current = false
-    void loadModelsForScope('conversation', { preserveDraft: false })
+    void loadModelsForScope('conversation', {
+      preserveDraft: false,
+      conversationIdOverride: activeConversationId,
+    })
   }, [visible, modelScope, activeConversationId, loadModelsForScope])
 
   // Poll gently while either authorization flow is actively waiting.
@@ -411,9 +459,14 @@ export function CliAccountPanel({
 
   function handleSwitchModelScope(nextScope: 'global' | 'conversation') {
     if (nextScope === modelScope) return
+    const nextConvId = nextScope === 'conversation' ? activeConversationId : undefined
+    modelScopeRef.current = nextScope
+    activeScopeKeyRef.current = toModelScopeKey(nextScope, nextConvId)
     setModelScope(nextScope)
-    modelDraftDirtyRef.current = false
-    void loadModelsForScope(nextScope, { preserveDraft: false })
+    void loadModelsForScope(nextScope, {
+      preserveDraft: false,
+      conversationIdOverride: nextConvId,
+    })
   }
 
   async function handleSwitchMiniMaxSource(source: MiniMaxModelSource) {
@@ -506,7 +559,7 @@ export function CliAccountPanel({
         report(
           true,
           nextState.interaction === 'manual'
-            ? '请在安全窗口查看授权链接和核对码，完成网页授权后确认'
+            ? '网页授权确认已提交，正在等待账号状态同步…'
             : '已打开浏览器授权页，请在浏览器完成登录',
         )
       } else if (nextState.state === 'cancelled') {
@@ -689,7 +742,12 @@ export function CliAccountPanel({
 
   async function handleRevisionConflictInEditor(message: string) {
     clearCandidateState()
-    setEditor(prev => (prev ? { ...prev, staleConflict: true, credentialEditId: undefined } : prev))
+    setEditor(prev => {
+      if (!prev) return prev
+      return prev.mode === 'edit'
+        ? { ...prev, staleConflict: true, credentialEditId: undefined }
+        : { ...prev, credentialEditId: undefined }
+    })
     await refreshAll({ preserveModelDraft: true })
     report(false, message)
   }
@@ -894,6 +952,10 @@ export function CliAccountPanel({
 
   async function handleApplyModel() {
     if (!selectedModel || applyingModel) return
+    if (loadedScopeKey !== currentScopeKey || modelsLoadError) {
+      report(false, '当前范围的模型配置尚未加载完成，请稍后重试')
+      return
+    }
     const rawLimit = contextLimitDraft.trim()
     let validatedContextLimit: number | undefined
     if (rawLimit.length > 0) {
@@ -908,11 +970,18 @@ export function CliAccountPanel({
         return
       }
       if (parsed % CONTEXT_LIMIT_STEP !== 0 && parsed !== maxLimit) {
-        report(false, `上下文上限请填写 ${CONTEXT_LIMIT_STEP} 的整数倍（或模型最大值 ${maxLimit ?? ''}）`)
+        report(
+          false,
+          `上下文上限请填写 ${CONTEXT_LIMIT_STEP} 的整数倍（或模型最大值 ${maxLimit ?? ''}）`,
+        )
         return
       }
       validatedContextLimit = parsed
     }
+
+    const capturedScope = modelScope
+    const capturedConvId = capturedScope === 'conversation' ? activeConversationId : undefined
+    const capturedScopeKey = toModelScopeKey(capturedScope, capturedConvId)
 
     setApplyingModel(true)
     try {
@@ -928,14 +997,18 @@ export function CliAccountPanel({
         ...(effortChoice ? { thinking: { effort: effortChoice } } : {}),
         ...(validatedContextLimit !== undefined ? { contextLimit: validatedContextLimit } : {}),
       }
-      const targetConv = modelScope === 'conversation' ? activeConversationId : undefined
-      const applied = await cliAccount.selectModel(selection, targetConv)
-      modelDraftDirtyRef.current = false
-      await loadModelsForScope(modelScope, { preserveDraft: false })
+      const applied = await cliAccount.selectModel(selection, capturedConvId)
+      if (activeScopeKeyRef.current === capturedScopeKey) {
+        modelDraftDirtyRef.current = false
+        await loadModelsForScope(capturedScope, {
+          preserveDraft: false,
+          conversationIdOverride: capturedConvId,
+        })
+      }
       onAccountUpdated?.()
       report(
         true,
-        targetConv
+        capturedConvId
           ? `当前对话已切换为 ${applied.modelId}`
           : `默认模型已切换为 ${applied.modelId}`,
       )
@@ -948,7 +1021,6 @@ export function CliAccountPanel({
 
   async function handleToggleAdvisor(enabled: boolean) {
     if (advisorBusy) return
-    advisorMutationSeqRef.current += 1
     setAdvisorBusy(true)
     try {
       const next = await cliAccount.setAdvisorEnabled(enabled)
@@ -965,7 +1037,6 @@ export function CliAccountPanel({
   async function handleSelectAdvisorModel(encoded: string) {
     const decoded = decodeModelKey(encoded)
     if (!decoded || advisorBusy) return
-    advisorMutationSeqRef.current += 1
     setAdvisorBusy(true)
     try {
       const next = await cliAccount.selectAdvisor(decoded)
@@ -1598,7 +1669,20 @@ export function CliAccountPanel({
           )}
         </div>
 
-        {models.length === 0 ? (
+        {modelsLoadError ? (
+          <div className="account-banner" role="alert" data-tone="error">
+            <span>{modelsLoadError}</span>
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() => void loadModelsForScope(modelScope, { preserveDraft: false })}
+            >
+              重试
+            </button>
+          </div>
+        ) : loadedScopeKey !== currentScopeKey ? (
+          <p className="account-hint">正在读取当前范围的模型设置…</p>
+        ) : models.length === 0 ? (
           <p className="account-hint">暂无可用模型，请先登录 MiniMax 或添加自定义模型来源。</p>
         ) : (
           <>
@@ -1606,7 +1690,7 @@ export function CliAccountPanel({
               选择模型
               <select
                 value={selectedModelKey}
-                disabled={applyingModel}
+                disabled={applyingModel || loadedScopeKey !== currentScopeKey}
                 onChange={e => handleSelectModelKey(e.target.value)}
               >
                 {groupedModels.map(([providerId, list]) => (
@@ -1720,7 +1804,12 @@ export function CliAccountPanel({
               <button
                 type="button"
                 className="mini-btn primary-soft"
-                disabled={applyingModel || !selectedModel}
+                disabled={
+                  applyingModel ||
+                  !selectedModel ||
+                  loadedScopeKey !== currentScopeKey ||
+                  Boolean(modelsLoadError)
+                }
                 onClick={() => void handleApplyModel()}
               >
                 {applyingModel ? '应用中…' : '应用模型设置'}

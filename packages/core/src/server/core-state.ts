@@ -148,12 +148,12 @@ function readExplicitConfigYamlFlags(dataDir: string): {
   }
   try {
     const raw = readFileSync(configPath, 'utf8');
-    const defaultModelMatch = /^defaultModel[ \t]*:[ \t]*([^\r\n#]*)/mu.exec(raw);
+    const defaultModelMatch = /^['"]?defaultModel['"]?[ \t]*:[ \t]*([^\r\n#]*)/mu.exec(raw);
     const defaultModelVal = defaultModelMatch?.[1]?.trim().replace(/^['"]|['"]$/gu, '') ?? '';
     const hasDefaultModel =
       defaultModelVal.length > 0 && defaultModelVal !== 'null' && defaultModelVal !== '~';
     const hasMiniMaxModelSource =
-      /^minimaxModelSource[ \t]*:[ \t]*['"]?(?:token_plan|minimax_api_key)['"]?(?:[ \t]*(?:#.*)?)$/mu.test(
+      /^['"]?minimaxModelSource['"]?[ \t]*:[ \t]*['"]?(?:token_plan|minimax_api_key)['"]?(?:[ \t]*(?:#.*)?)$/mu.test(
         raw,
       );
     return { hasDefaultModel, hasMiniMaxModelSource };
@@ -1366,8 +1366,16 @@ export class TinyBunnyCoreEngine {
         return preferred;
       }
       // 2. Check if `preferred` is directly runnable in legacy SettingsStore.
+      // For MiniMax, only allow pre-migration legacy saved keys before config.yaml explicitly
+      // pins `minimaxModelSource` (and before runtimeHost is active); once `token_plan` is
+      // active without OAuth, an unenabled key MUST NOT steal fallback away from a custom source.
       const legacyCustom = this.settings.getCustomProvidersForRuntime();
-      if (providerId === 'minimax' && Boolean(this.settings.getApiKey('minimax'))) {
+      if (
+        providerId === 'minimax' &&
+        !this.runtimeHost &&
+        !readExplicitConfigYamlFlags(this.dataDir).hasMiniMaxModelSource &&
+        Boolean(this.settings.getSavedApiKey('minimax'))
+      ) {
         return preferred;
       }
       if (
@@ -2743,6 +2751,12 @@ export class TinyBunnyCoreEngine {
           if (this.runtimeInitPromise) {
             await this.runtimeInitPromise.catch(() => undefined);
           }
+          if (this.runtimeHost) {
+            // Also clear runtime `minimax_api` credentials so legacy `remove-key` takes effect immediately.
+            await this.runtimeHost.cliService
+              .deleteUserModelProvider({ providerId: 'minimax_api' })
+              .catch(() => undefined);
+          }
           const latestRoles = this.settings.getSettings().models.roles;
           if (
             this.runtimeHost &&
@@ -2806,7 +2820,8 @@ export class TinyBunnyCoreEngine {
   }
 
   grantFolder(input: FolderGrantInput): Settings {
-    return this.settings.grantHostFolder(input);
+    this.settings.grantHostFolder(input);
+    return this.getSettings();
   }
 
   registerAttachments(input: RegisterAttachmentsInput): readonly AttachmentRef[] {

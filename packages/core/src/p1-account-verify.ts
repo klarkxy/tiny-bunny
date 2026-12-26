@@ -396,92 +396,108 @@ function parseVerifyArgs(argv: readonly string[]): {
 }
 
 /**
- * Resolves a safe isolated data directory for verification:
- * - Never marks externally provided `--data-dir`, `TINY_BUNNY_DATA_DIR`, or `MINIMAX_DATA_DIR` for deletion.
- * - When no external directory is supplied, creates a brand-new unique directory via `mkdtempSync`
- *   and ONLY cleans up that freshly created directory on exit.
+ * Resolves a 100% exclusive per-run workspace under a safe parent directory:
+ * - Treats externally supplied `--data-dir`, `TINY_BUNNY_DATA_DIR`, or `MINIMAX_DATA_DIR` strictly
+ *   as a parent container and creates a brand-new unique `p1-account-run-*` child via `mkdtempSync`.
+ * - Never writes into, overwrites, or deletes pre-existing files in the caller's external directory.
  */
-function resolveVerifyDataDir(options: {
+function resolveVerifyWorkspace(options: {
   readonly explicitDir?: string;
   readonly env?: NodeJS.ProcessEnv;
-}): { readonly dataDir: string; readonly ownedTempDir?: string } {
+}): { readonly parentDir: string; readonly runRoot: string } {
   const env = options.env ?? process.env;
   const externalDir =
     options.explicitDir?.trim() ||
     env.TINY_BUNNY_DATA_DIR?.trim() ||
     env.MINIMAX_DATA_DIR?.trim();
-  if (externalDir) {
-    const resolved = assertSafeIsolatedDataDir(externalDir);
-    mkdirSync(resolved, { recursive: true });
-    return { dataDir: resolved };
-  }
-  const baseParent = path.dirname(resolveIsolatedDataDir(undefined, 'p1-account-base'));
-  mkdirSync(baseParent, { recursive: true });
-  const created = assertSafeIsolatedDataDir(
-    mkdtempSync(path.join(baseParent, 'p1-account-verify-')),
+  const parentDir = externalDir
+    ? assertSafeIsolatedDataDir(externalDir)
+    : path.dirname(resolveIsolatedDataDir(undefined, 'p1-account-base'));
+  mkdirSync(parentDir, { recursive: true });
+  const runRoot = assertSafeIsolatedDataDir(
+    mkdtempSync(path.join(parentDir, 'p1-account-run-')),
   );
-  return { dataDir: created, ownedTempDir: created };
+  return { parentDir, runRoot };
 }
 
 export async function runP1AccountVerify(
   cliOptions: { readonly dataDir?: string; readonly keepDataDir?: boolean } = {},
 ): Promise<void> {
-  const { dataDir, ownedTempDir } = resolveVerifyDataDir({
+  const { runRoot } = resolveVerifyWorkspace({
     explicitDir: cliOptions.dataDir,
   });
 
-  const checks: string[] = [];
-  const pass = (label: string) => {
-    checks.push(label);
-    console.log(`[PASS] ${label}`);
-  };
-
-  // #1 CRITICAL self-check: external MINIMAX_DATA_DIR must NEVER be marked as ownedTempDir for deletion.
-  const externalProbeDir = path.join(dataDir, 'external-dir-guard-probe');
-  const externalProbe = resolveVerifyDataDir({
-    env: { MINIMAX_DATA_DIR: externalProbeDir },
-  });
-  assert.equal(
-    externalProbe.ownedTempDir,
-    undefined,
-    'Externally supplied MINIMAX_DATA_DIR must never be scheduled for recursive cleanup',
-  );
-  rmSync(externalProbeDir, { recursive: true, force: true });
-
-  // Snapshot ~/.minimax state before test to prove zero-touch isolation.
-  const homeMinimaxDir = path.join(homedir(), '.minimax');
-  const homeMinimaxBefore = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
-
-  // Save & clear MiniMax env vars so tests control env detection deterministically.
+  // Enter try/finally immediately after creating `runRoot` so even early initialization
+  // failures never leave an orphaned temporary workspace behind.
   const savedEnv: Record<string, string | undefined> = {
     MINIMAX_API_KEY: process.env.MINIMAX_API_KEY,
     MINIMAX_CODING_API_KEY: process.env.MINIMAX_CODING_API_KEY,
   };
-  delete process.env.MINIMAX_API_KEY;
-  delete process.env.MINIMAX_CODING_API_KEY;
-
-  const stub = await startFourProtocolStubServer();
-  const oauthHarness = createMockMiniMaxOAuthHarness();
+  let stub: Awaited<ReturnType<typeof startFourProtocolStubServer>> | undefined;
   let server1: Awaited<ReturnType<typeof startCoreServer>> | undefined;
   let server2: Awaited<ReturnType<typeof startCoreServer>> | undefined;
 
-  const assertZeroSecretsInBody = (body: string, context: string) => {
-    for (const secret of [
-      ...Object.values(PROTOCOL_SECRETS),
-      oauthHarness.accessTokenSecret,
-      oauthHarness.refreshTokenSecret,
-      'sk-minimax-saved-secret-555',
-      'sk-env-probe-secret-666',
-      'x-custom-secret-header-val-777',
-    ]) {
-      assert.ok(
-        !body.includes(secret),
-        `Secret leaked in HTTP response (${context})`,
-      );
-    }
-  };
-
   try {
+    const dataDir = path.join(runRoot, 'main-run');
+    mkdirSync(dataDir, { recursive: true });
+
+    const checks: string[] = [];
+    const pass = (label: string) => {
+      checks.push(label);
+      console.log(`[PASS] ${label}`);
+    };
+
+    // #1 CRITICAL self-check: external directory containing pre-existing user files is NEVER modified or deleted.
+    const simExternalParent = mkdtempSync(path.join(runRoot, 'external-parent-guard-'));
+    const sentinelFile = path.join(simExternalParent, 'notes.txt');
+    writeFileSync(sentinelFile, 'pre-existing-user-notes-must-stay-intact\n', 'utf8');
+    const probeWorkspace = resolveVerifyWorkspace({
+      env: { MINIMAX_DATA_DIR: simExternalParent },
+    });
+    assert.notEqual(
+      path.resolve(probeWorkspace.runRoot),
+      path.resolve(simExternalParent),
+      'Verification workspace must be an exclusive child inside external MINIMAX_DATA_DIR, never the directory itself',
+    );
+    assert.equal(
+      path.resolve(path.dirname(probeWorkspace.runRoot)),
+      path.resolve(simExternalParent),
+      'Exclusive verification workspace must be nested inside the supplied external parent',
+    );
+    rmSync(probeWorkspace.runRoot, { recursive: true, force: true });
+    assert.equal(
+      readFileSync(sentinelFile, 'utf8'),
+      'pre-existing-user-notes-must-stay-intact\n',
+      'Pre-existing notes.txt in external directory must remain 100% untouched after workspace cleanup',
+    );
+
+    // Snapshot ~/.minimax state before test to prove zero-touch isolation.
+    const homeMinimaxDir = path.join(homedir(), '.minimax');
+    const homeMinimaxBefore = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+
+    // Clear MiniMax env vars so tests control env detection deterministically.
+    delete process.env.MINIMAX_API_KEY;
+    delete process.env.MINIMAX_CODING_API_KEY;
+
+    stub = await startFourProtocolStubServer();
+    const oauthHarness = createMockMiniMaxOAuthHarness();
+
+    const assertZeroSecretsInBody = (body: string, context: string) => {
+      for (const secret of [
+        ...Object.values(PROTOCOL_SECRETS),
+        oauthHarness.accessTokenSecret,
+        oauthHarness.refreshTokenSecret,
+        'sk-minimax-saved-secret-555',
+        'sk-env-probe-secret-666',
+        'x-custom-secret-header-val-777',
+      ]) {
+        assert.ok(
+          !body.includes(secret),
+          `Secret leaked in HTTP response (${context})`,
+        );
+      }
+    };
+
     // 1. Zero MiniMax Key startup + status & presets read
     server1 = await startCoreServer({
       dataDir,
@@ -1307,10 +1323,13 @@ export async function runP1AccountVerify(
     );
     pass('Restart persistence, zero-MiniMax-Key Bunny/MiniApp/AgentGateway live execution, role fallback & ~/.minimax isolation verified');
 
-    // 7. Margo R1 dedicated lifecycle regressions:
+    // 7. Margo R1/R2 dedicated lifecycle regressions:
     // (#5) OAuth-only user cold restart auto-recovers online without opening Settings
     // (#6) Legacy saved MiniMax key first-time migration preserves BYOK source vs explicit token_plan
-    const oauthOnlyDir = path.join(dataDir, 'r1-oauth-only-restart');
+    // (R2 dfe2a41d42cc) token_plan + saveAndUse:false must NOT steal fallback away from custom provider
+    // (R2 7384d1455752) Codex OAuth-only user activates live runtime and appears in runnable catalog
+    // (R2 424abf869603 / ec7c8cd39420) Built-in-named CLI provider stays visible in getSettings() & grantFolder()
+    const oauthOnlyDir = path.join(runRoot, 'r1-oauth-only-restart');
     const oauthOnlyHarness = createMockMiniMaxOAuthHarness();
     oauthOnlyHarness.allowGrant = true;
     const oauthOnlyServer1 = await startCoreServer({
@@ -1367,7 +1386,7 @@ export async function runP1AccountVerify(
 
     // #6: First-time migration of legacy saved MiniMax key activates minimax_api_key;
     // explicit token_plan in config.yaml stays token_plan.
-    const legacyMigrateDir = path.join(dataDir, 'r1-legacy-minimax-migrate');
+    const legacyMigrateDir = path.join(runRoot, 'r1-legacy-minimax-migrate');
     mkdirSync(legacyMigrateDir, { recursive: true });
     writeFileSync(
       path.join(legacyMigrateDir, 'private-secrets.json'),
@@ -1401,7 +1420,7 @@ export async function runP1AccountVerify(
     }
 
     // #6 negative case: when config.yaml ALREADY explicitly selected token_plan, keep token_plan.
-    const explicitTokenPlanDir = path.join(dataDir, 'r1-legacy-explicit-token-plan');
+    const explicitTokenPlanDir = path.join(runRoot, 'r1-legacy-explicit-token-plan');
     mkdirSync(explicitTokenPlanDir, { recursive: true });
     writeFileSync(
       path.join(explicitTokenPlanDir, 'config.yaml'),
@@ -1437,20 +1456,162 @@ export async function runP1AccountVerify(
     } finally {
       await explicitTokenPlanServer.close().catch(() => undefined);
     }
-    pass('Margo R1 lifecycle regressions (OAuth-only auto restart recovery, legacy MiniMax key migration & external dataDir safety) verified');
+
+    // R2 dfe2a41d42cc: Under token_plan without OAuth, saveAndUse:false MiniMax key MUST NOT
+    // mark MiniMax runnable or steal Worker fallback away from an enabled custom provider.
+    const saveOnlyDir = path.join(runRoot, 'r2-token-plan-save-only');
+    mkdirSync(saveOnlyDir, { recursive: true });
+    writeFileSync(
+      path.join(saveOnlyDir, 'config.yaml'),
+      [
+        'minimaxModelSource: token_plan',
+        'minimax_api:',
+        '  apiKey: sk-minimax-unenabled-save-only-888',
+        'custom_provider:',
+        '  openai:',
+        '    enabled: true',
+        '    name: Custom OpenAI CLI',
+        '    api: openai-completions',
+        '    options:',
+        `      baseURL: ${stub.baseUrl}/openai-comp`,
+        `      apiKey: ${PROTOCOL_SECRETS['openai-completions']}`,
+        '    models:',
+        '      cli-only-model-x:',
+        '        name: CLI Only Model X',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const saveOnlyServer = await startCoreServer({
+      dataDir: saveOnlyDir,
+      runtimeMode: 'auto',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    try {
+      assert.equal(saveOnlyServer.engine.isLiveRuntimeActive, true);
+      const saveOnlyCatalog = saveOnlyServer.engine.cliAccount.getRunnableCliModelCatalog();
+      assert.equal(
+        saveOnlyCatalog.minimaxReady,
+        false,
+        'token_plan without OAuth must keep minimaxReady=false even when an unenabled minimax_api key is saved',
+      );
+      assert.equal(
+        saveOnlyCatalog.defaultModel?.providerId,
+        'custom_provider:openai',
+        'Fallback defaultModel must stay on the enabled custom provider rather than unlogged-in MiniMax',
+      );
+      assert.ok(
+        saveOnlyServer.engine.capabilityTiers?.roles.workerLite.model?.includes('custom_provider:openai'),
+        `Worker role must stay on custom_provider:openai under token_plan saveAndUse:false; got ${saveOnlyServer.engine.capabilityTiers?.roles.workerLite.model}`,
+      );
+      // 424abf869603 + ec7c8cd39420: CLI provider sharing bare name `openai` stays visible in getSettings() & grantFolder()
+      const settingsWithBuiltinCollision = saveOnlyServer.engine.getSettings();
+      assert.ok(
+        settingsWithBuiltinCollision.models.providers.some(
+          (p) => p.id === 'custom_provider:openai' && p.models.includes('cli-only-model-x'),
+        ),
+        'CLI provider whose bare key matches built-in `openai` must still appear in getSettings().models.providers',
+      );
+      const grantedFolderPath = path.join(runRoot, 'r2-grant-folder-target');
+      mkdirSync(grantedFolderPath, { recursive: true });
+      const settingsAfterGrant = saveOnlyServer.engine.grantFolder({
+        folder: { id: 'r2-grant-folder', kind: 'folder', name: 'R2 Grant Check' },
+        path: grantedFolderPath,
+        access: 'read',
+      });
+      assert.ok(
+        settingsAfterGrant.models.providers.some(
+          (p) => p.id === 'custom_provider:openai' && p.models.includes('cli-only-model-x'),
+        ),
+        'grantFolder() must return merged settings retaining CLI providers',
+      );
+    } finally {
+      await saveOnlyServer.close().catch(() => undefined);
+    }
+
+    // R2 7384d1455752: Codex OAuth-only user (zero MiniMax key, zero non-OAuth custom providers)
+    // must be recognized as a runnable live source and activate live runtime in `auto` mode.
+    const codexOnlyDir = path.join(runRoot, 'r2-codex-only-live');
+    mkdirSync(codexOnlyDir, { recursive: true });
+    writeFileSync(
+      path.join(codexOnlyDir, 'codex-auth.json'),
+      `${JSON.stringify(
+        {
+          'openai-codex': {
+            type: 'oauth',
+            access: 'codex-oauth-access-token-r2-test',
+            refresh: 'codex-oauth-refresh-token-r2-test',
+            expires: Date.now() + 3_600_000,
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
+    writeFileSync(
+      path.join(codexOnlyDir, 'config.yaml'),
+      [
+        'minimaxModelSource: token_plan',
+        'custom_provider:',
+        '  openai-codex:',
+        '    enabled: true',
+        '    kind: oauth',
+        '    name: OpenAI Codex',
+        '    api: openai-codex-responses',
+        '    options:',
+        '      authMode: oauth',
+        '    models:',
+        '      gpt-5.3-codex:',
+        '        name: GPT-5.3 Codex',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const codexOnlyServer = await startCoreServer({
+      dataDir: codexOnlyDir,
+      runtimeMode: 'auto',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    try {
+      const codexCatalog = codexOnlyServer.engine.cliAccount.getRunnableCliModelCatalog();
+      assert.equal(codexCatalog.minimaxReady, false);
+      assert.ok(
+        codexCatalog.providers.some(
+          (p) => p.id === 'custom_provider:openai-codex' && p.models.includes('gpt-5.3-codex'),
+        ),
+        'Connected Codex OAuth provider must appear in runnable CLI model catalog',
+      );
+      assert.equal(
+        codexOnlyServer.engine.cliAccount.hasRunnableRuntimeSource(),
+        true,
+        'Codex OAuth-only profile must report hasRunnableRuntimeSource() === true',
+      );
+      assert.equal(
+        codexOnlyServer.engine.isLiveRuntimeActive,
+        true,
+        'Codex OAuth-only user must activate live runtime on auto startup rather than falling back to offline mode',
+      );
+    } finally {
+      await codexOnlyServer.close().catch(() => undefined);
+    }
+
+    pass('Margo R1/R2 lifecycle regressions (exclusive workspace, OAuth-only recovery, token_plan source gating, Codex OAuth live readiness & built-in name merge) verified');
 
     console.log(`\n[tiny-bunny] P1-A account & 4-protocol verification PASSED (${checks.length} check groups).`);
   } finally {
     await server1?.close().catch(() => undefined);
     await server2?.close().catch(() => undefined);
-    await stub.close().catch(() => undefined);
+    await stub?.close().catch(() => undefined);
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    if (ownedTempDir && !cliOptions.keepDataDir) {
+    if (!cliOptions.keepDataDir) {
       try {
-        rmSync(ownedTempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       } catch {
         // best-effort cleanup
       }
