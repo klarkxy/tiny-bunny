@@ -124,6 +124,8 @@ export interface CliExtensionsServiceDeps {
   readonly refreshRuntimeCapabilities: () => Promise<void>;
   readonly syncAuthoritativeConnection: (connection: Connection) => void;
   readonly removeAuthoritativeConnection: (id: string) => void;
+  readonly listConnections: () => readonly Connection[];
+  readonly hasBoardMiniApp: (appId: string) => boolean;
   readonly onSkillsChanged?: () => void;
 }
 
@@ -131,6 +133,7 @@ interface PersistedExtensionsState {
   readonly version: 1;
   readonly sessionMcpOverrides: Record<string, readonly string[]>;
   readonly managedPluginConnectionIds: readonly string[];
+  readonly managedPluginConnectionIdsInitialized: boolean;
 }
 
 interface InternalMcpEntry {
@@ -728,6 +731,7 @@ export class CliExtensionsService {
       version: 1,
       sessionMcpOverrides: {},
       managedPluginConnectionIds: [],
+      managedPluginConnectionIdsInitialized: false,
     };
     if (!existsSync(this.stateFilePath)) return fallback;
     try {
@@ -750,15 +754,25 @@ export class CliExtensionsService {
         version: 1,
         sessionMcpOverrides: { ...overrides },
         managedPluginConnectionIds: managedIds,
+        managedPluginConnectionIdsInitialized: parsed.managedPluginConnectionIdsInitialized === true,
       };
     } catch {
       return fallback;
     }
   }
 
-  private commitState(next: PersistedExtensionsState): void {
+  /**
+   * Synchronously derives the next persisted state from the latest in-memory `this.state`,
+   * writes atomically to disk, and commits in memory so concurrent MCP/plugin mutations never
+   * clobber each other's fields.
+   */
+  private updateState(
+    updater: (current: PersistedExtensionsState) => PersistedExtensionsState,
+  ): PersistedExtensionsState {
+    const next = updater(this.state);
     writeJsonAtomic(this.stateFilePath, next, 0o600);
     this.state = next;
+    return next;
   }
 
   private async enqueueMcpMutation<T>(fn: () => Promise<T>): Promise<T> {
@@ -849,6 +863,15 @@ export class CliExtensionsService {
         this.activeMcpAttempts.delete(attemptId);
       }
     }
+  }
+
+  private findActiveAttemptIdForServer(serverId: string): string | undefined {
+    for (const [attemptId, tracked] of this.activeMcpAttempts.entries()) {
+      if (tracked.serverId === serverId) {
+        return attemptId;
+      }
+    }
+    return undefined;
   }
 
   // ---------------------------------------------------------------------------
@@ -1561,10 +1584,10 @@ export class CliExtensionsService {
             })
             .catch(() => undefined);
         }
-        this.commitState({
-          ...this.state,
+        this.updateState((current) => ({
+          ...current,
           sessionMcpOverrides: nextOverrides,
-        });
+        }));
       }
 
       await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
@@ -1664,13 +1687,13 @@ export class CliExtensionsService {
     const filtered = stored.filter((sid) => validSet.has(sid));
     if (filtered.length !== stored.length) {
       try {
-        this.commitState({
-          ...this.state,
+        this.updateState((current) => ({
+          ...current,
           sessionMcpOverrides: {
-            ...this.state.sessionMcpOverrides,
+            ...current.sessionMcpOverrides,
             [resolved.conversationId]: filtered,
           },
-        });
+        }));
       } catch {
         // Best-effort cleanup on read.
       }
@@ -1693,22 +1716,25 @@ export class CliExtensionsService {
         );
       }
 
-      const inventory = await this.collectMcpInventory(host, {
-        sessionId: resolved.sessionId,
-        workspaceDir: resolved.workspaceDir,
-        strictUserList: true,
-      });
       const previousOverride = this.state.sessionMcpOverrides[resolved.conversationId];
 
-      const restorePreviousRuntime = async (): Promise<void> => {
+      const restorePreviousRuntime = async (
+        preloadedInventory?: readonly InternalMcpEntry[],
+      ): Promise<void> => {
         try {
           if (!previousOverride) {
             await host.cliService.clearSessionMcpServers(resolved.sessionId);
           } else {
+            const inv =
+              preloadedInventory ??
+              (await this.collectMcpInventory(host, {
+                sessionId: resolved.sessionId,
+                workspaceDir: resolved.workspaceDir,
+              }));
             const prevValid = previousOverride.filter((sid) =>
-              inventory.some((item) => item.view.id === sid),
+              inv.some((item) => item.view.id === sid),
             );
-            const { servers } = this.buildSessionServerEntries(prevValid, inventory);
+            const { servers } = this.buildSessionServerEntries(prevValid, inv);
             await host.cliService.configureSessionMcpServers({
               sessionId: resolved.sessionId,
               servers: [...servers],
@@ -1719,16 +1745,18 @@ export class CliExtensionsService {
         }
       };
 
+      // Restoring `{ kind: 'inherit' }` must NOT depend on reading the personal MCP list.
       if (input.kind === 'inherit') {
-        const nextOverrides = { ...this.state.sessionMcpOverrides };
-        delete nextOverrides[resolved.conversationId];
-        const nextState: PersistedExtensionsState = {
-          ...this.state,
-          sessionMcpOverrides: nextOverrides,
-        };
         await host.cliService.clearSessionMcpServers(resolved.sessionId);
         try {
-          this.commitState(nextState);
+          this.updateState((current) => {
+            const nextOverrides = { ...current.sessionMcpOverrides };
+            delete nextOverrides[resolved.conversationId];
+            return {
+              ...current,
+              sessionMcpOverrides: nextOverrides,
+            };
+          });
         } catch (error) {
           await restorePreviousRuntime();
           throw mapRuntimeError(error, '持久化会话 MCP 范围失败，已恢复原状态。');
@@ -1736,23 +1764,27 @@ export class CliExtensionsService {
         return { kind: 'inherit' };
       }
 
+      const inventory = await this.collectMcpInventory(host, {
+        sessionId: resolved.sessionId,
+        workspaceDir: resolved.workspaceDir,
+        strictUserList: true,
+      });
       const { dedupedIds, servers } = this.buildSessionServerEntries(input.serverIds, inventory);
-      const nextState: PersistedExtensionsState = {
-        ...this.state,
-        sessionMcpOverrides: {
-          ...this.state.sessionMcpOverrides,
-          [resolved.conversationId]: dedupedIds,
-        },
-      };
 
       await host.cliService.configureSessionMcpServers({
         sessionId: resolved.sessionId,
         servers: [...servers],
       });
       try {
-        this.commitState(nextState);
+        this.updateState((current) => ({
+          ...current,
+          sessionMcpOverrides: {
+            ...current.sessionMcpOverrides,
+            [resolved.conversationId]: dedupedIds,
+          },
+        }));
       } catch (error) {
-        await restorePreviousRuntime();
+        await restorePreviousRuntime(inventory);
         throw mapRuntimeError(error, '持久化会话 MCP 范围失败，已恢复原状态。');
       }
       return { kind: 'replace', serverIds: [...dedupedIds] };
@@ -1768,23 +1800,33 @@ export class CliExtensionsService {
       return { state: 'not-required' };
     }
     const bunnySessionId = this.deps.getBunnyMainSessionId();
-    const { states } = await host.cliService
-      .listMcpAuthStates({ ...(bunnySessionId ? { sessionId: bunnySessionId } : {}) })
-      .catch(() => ({ states: [] as McpAuthStateView[] }));
+    let states: readonly McpAuthStateView[];
+    try {
+      const resp = await host.cliService.listMcpAuthStates({
+        ...(bunnySessionId ? { sessionId: bunnySessionId } : {}),
+      });
+      states = resp.states ?? [];
+    } catch (error) {
+      // Preserve active attempt tracking on transient query failure so in-flight cancel stays usable.
+      throw mapRuntimeError(error, '查询 MCP 授权状态失败。');
+    }
     const matched = states.find((s) => this.matchesAuthTarget(s.target, entry.authTarget));
     const state = mapMcpAuthState(matched?.authState, entry.view.transport, false);
+    let resolvedAttemptId = matched?.attemptId;
     if (state !== 'authorizing') {
       this.removeAttemptsForServer(entry.view.id);
-    } else if (matched?.attemptId) {
-      this.removeAttemptsForServer(entry.view.id, matched.attemptId);
-      this.activeMcpAttempts.set(matched.attemptId, {
+    } else if (resolvedAttemptId) {
+      this.removeAttemptsForServer(entry.view.id, resolvedAttemptId);
+      this.activeMcpAttempts.set(resolvedAttemptId, {
         serverId: entry.view.id,
         createdAtMs: Date.now(),
       });
+    } else {
+      resolvedAttemptId = this.findActiveAttemptIdForServer(entry.view.id);
     }
     return {
       state,
-      ...(matched?.attemptId ? { attemptId: matched.attemptId } : {}),
+      ...(resolvedAttemptId ? { attemptId: resolvedAttemptId } : {}),
     };
   }
 
@@ -2043,6 +2085,20 @@ export class CliExtensionsService {
         this.deps.removeAuthoritativeConnection(prevManagedId);
       }
     }
+    // On first authoritative reconciliation (including empty plugin list) after upgrade from
+    // legacy state lacking `managedPluginConnectionIdsInitialized`, prune any stale legacy
+    // plugin-origin connections that were removed outside the app.
+    if (!this.state.managedPluginConnectionIdsInitialized) {
+      for (const existingConn of this.deps.listConnections()) {
+        if (currentIds.has(existingConn.id)) continue;
+        if (
+          existingConn.kind === 'plugin' ||
+          (existingConn.kind === 'miniapp' && !this.deps.hasBoardMiniApp(existingConn.id))
+        ) {
+          this.deps.removeAuthoritativeConnection(existingConn.id);
+        }
+      }
+    }
     for (const plugin of plugins) {
       this.deps.syncAuthoritativeConnection({
         id: plugin.id,
@@ -2060,14 +2116,16 @@ export class CliExtensionsService {
     const nextManagedIds = [...currentIds].sort();
     const prevSorted = [...this.state.managedPluginConnectionIds].sort();
     const changed =
+      !this.state.managedPluginConnectionIdsInitialized ||
       nextManagedIds.length !== prevSorted.length ||
       nextManagedIds.some((id, idx) => id !== prevSorted[idx]);
     if (changed) {
       try {
-        this.commitState({
-          ...this.state,
+        this.updateState((current) => ({
+          ...current,
           managedPluginConnectionIds: nextManagedIds,
-        });
+          managedPluginConnectionIdsInitialized: true,
+        }));
       } catch {
         // Best-effort tracking write.
       }
@@ -2255,12 +2313,24 @@ export class CliExtensionsService {
         if (!createdTargetDir) return;
         const dirToRemove = createdTargetDir;
         createdTargetDir = undefined;
+        await host.cliService
+          .uninstallPlugin({
+            pluginName: manifest.name,
+            source: InstalledPluginSource.LOCAL,
+          })
+          .catch(() => undefined);
         try {
           rmSync(dirToRemove, { recursive: true, force: true });
         } catch {
           // ignore cleanup failure
         }
+        try {
+          this.deps.removeAuthoritativeConnection(manifest.name);
+        } catch {
+          // ignore cleanup failure
+        }
         await host.cliService.refreshPlugins().catch(() => undefined);
+        await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
       };
 
       try {
@@ -2293,11 +2363,15 @@ export class CliExtensionsService {
             `本地插件 "${manifest.name}" 启用后未在已安装列表中回读到。`,
           );
         }
-        // Installation is now committed in runtime; clear rollback guard before best-effort sync.
-        createdTargetDir = undefined;
         await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
         this.syncInstalledPluginsToSettingsConnections(installed);
-        this.deps.onSkillsChanged?.();
+        // Only clear rollback guard after durable connection sync succeeds so retries never hit 409.
+        createdTargetDir = undefined;
+        try {
+          this.deps.onSkillsChanged?.();
+        } catch {
+          // Best-effort post-commit notification.
+        }
         return found;
       } catch (error) {
         await rollbackTargetDir();
@@ -2359,10 +2433,23 @@ export class CliExtensionsService {
    */
   async trySyncPluginConnectionToggle(id: string, enabled: boolean): Promise<boolean> {
     const trimmedId = id.trim();
+    const existingConn = this.deps.listConnections().find((c) => c.id === trimmedId);
     const isKnownManagedPlugin = this.state.managedPluginConnectionIds.includes(trimmedId);
+    const hasPluginDirOnDisk =
+      SAFE_PLUGIN_NAME_RE.test(trimmedId) &&
+      existsSync(path.join(this.deps.dataDir, 'plugins', trimmedId));
+    // Before the first authoritative plugin sync completes, any pre-existing Settings connection
+    // could belong to a legacy pre-upgrade plugin and must never fall back to a fake local toggle.
+    const isLegacyUnreconciledConnection =
+      !this.state.managedPluginConnectionIdsInitialized && Boolean(existingConn);
+    const isPluginBackedConnection =
+      isKnownManagedPlugin ||
+      existingConn?.kind === 'plugin' ||
+      isLegacyUnreconciledConnection ||
+      hasPluginDirOnDisk;
 
     if (this.deps.isOfflineMode()) {
-      if (isKnownManagedPlugin) {
+      if (isPluginBackedConnection) {
         throw new HttpError(
           503,
           'RUNTIME_UNAVAILABLE',
@@ -2372,12 +2459,16 @@ export class CliExtensionsService {
       return false;
     }
 
-    const host = await this.requireLiveHost();
     let rawInstalled: { readonly plugins?: readonly InstalledPluginSummary[] };
     try {
+      const host = await this.requireLiveHost();
       rawInstalled = await host.cliService.listInstalledPlugins({ limit: 200 });
     } catch (error) {
-      throw mapRuntimeError(error, `读取已安装插件列表失败，无法确认连接 "${trimmedId}" 归属。`);
+      if (isPluginBackedConnection) {
+        throw mapRuntimeError(error, `读取已安装插件列表失败，无法确认连接 "${trimmedId}" 归属。`);
+      }
+      // Confirmed non-plugin connections (or unknown IDs that will 404 in settings) are not blocked.
+      return false;
     }
 
     const exists = (rawInstalled.plugins ?? []).some((p) => p.name === trimmedId);
@@ -2385,7 +2476,7 @@ export class CliExtensionsService {
       await this.setPluginEnabled(trimmedId, enabled);
       return true;
     }
-    if (isKnownManagedPlugin) {
+    if (isKnownManagedPlugin || existingConn?.kind === 'plugin') {
       throw new HttpError(
         404,
         'PLUGIN_NOT_FOUND',
@@ -2422,10 +2513,12 @@ export class CliExtensionsService {
       const nextManaged = this.state.managedPluginConnectionIds.filter((item) => item !== trimmedId);
       if (nextManaged.length !== this.state.managedPluginConnectionIds.length) {
         try {
-          this.commitState({
-            ...this.state,
-            managedPluginConnectionIds: nextManaged,
-          });
+          this.updateState((current) => ({
+            ...current,
+            managedPluginConnectionIds: current.managedPluginConnectionIds.filter(
+              (item) => item !== trimmedId,
+            ),
+          }));
         } catch {
           // Best-effort tracking update.
         }

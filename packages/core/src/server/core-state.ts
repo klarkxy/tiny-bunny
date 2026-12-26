@@ -938,7 +938,27 @@ export class TinyBunnyCoreEngine {
           : [...this.ensureMiniAppDetail(source.appId).messages];
       },
       resolveConversationSkillScope: async (rawConversationId) => {
-        const resolved = await this.resolveVisibleConversationSessionContext(rawConversationId).catch(
+        const trimmed = rawConversationId.trim();
+        if (trimmed.startsWith('miniapp:')) {
+          const appId = trimmed.slice('miniapp:'.length).trim();
+          if (appId && !FORBIDDEN_APP_KEYS.has(appId)) {
+            const hidden = this.miniAppRuntimeSessions.get(appId);
+            let agentName = hidden?.agentName || normalizeAppDetailAgentName(appId);
+            let workspaceDir = this.defaultWorkspaceDir;
+            if (hidden?.runtimeSessionId && this.runtimeHost) {
+              const info = await this.runtimeHost.cliService
+                .getSession({ id: hidden.runtimeSessionId })
+                .catch(() => undefined);
+              if (info?.session?.agentName) agentName = info.session.agentName;
+              if (info?.session?.workspaceDir) workspaceDir = info.session.workspaceDir;
+            }
+            return {
+              agentName,
+              ...(workspaceDir ? { workspaceDir } : {}),
+            };
+          }
+        }
+        const resolved = await this.resolveVisibleConversationSessionContext(trimmed).catch(
           () => undefined,
         );
         if (resolved) {
@@ -964,7 +984,7 @@ export class TinyBunnyCoreEngine {
         this.resolveVisibleConversationSessionContext(rawConversationId),
       stopMiniAppIfRunning: async (appId) => {
         const active = this.state.board.miniapps.find((a) => a.id === appId);
-        const detailBusy = this.state.details[appId]?.status.state === 'working';
+        const detailBusy = getOwn(this.state.details, appId)?.status.state === 'working';
         const turnActive = this.activeTurnControllers.has(`miniapp:${appId}`);
         if (
           active?.state === 'running' ||
@@ -998,6 +1018,8 @@ export class TinyBunnyCoreEngine {
       removeAuthoritativeConnection: (id) => {
         this.settings.removeConnection(id);
       },
+      listConnections: () => this.settings.getSettings().connections,
+      hasBoardMiniApp: (appId) => this.state.board.miniapps.some((a) => a.id === appId),
     });
     this.events = new CoreEventLog(this.dataDir, {
       ...(options.maxRetainedEvents !== undefined
@@ -2288,26 +2310,11 @@ export class TinyBunnyCoreEngine {
     for (const cachedId of [...this.miniAppAgentConcurrency.keys()]) {
       if (!seenIds.has(cachedId)) this.miniAppAgentConcurrency.delete(cachedId);
     }
-    let boardRemoved = false;
     for (const app of [...this.state.board.miniapps]) {
       if (seenIds.has(app.id)) continue;
-      if (
-        app.state === 'running' ||
-        app.state === 'starting' ||
-        this.activeMiniAppGenerations.has(app.id)
-      ) {
-        this.activeMiniAppGenerations.delete(app.id);
-        this.miniAppGateway.revokeApp(app.id);
-        this.miniAppAgentGateway.cancelProcessRuns(app.id);
-        this.miniAppPresenter.notifyClose(app.id);
-      }
-      // Remove uninstalled/disabled MiniApps from the launchable board while preserving
-      // `this.state.details[app.id]`, `this.state.miniAppDrafts[app.id]`, and PureHistory archives.
-      this.state.board.miniapps = this.state.board.miniapps.filter((item) => item.id !== app.id);
-      boardRemoved = true;
-    }
-    if (boardRemoved) {
-      this.persistState();
+      // Remove uninstalled/disabled MiniApps from the launchable board (and emit SSE state event)
+      // while preserving `this.state.details[app.id]`, `this.state.miniAppDrafts[app.id]`, and archives.
+      this.removeMiniAppFromBoard(app.id);
     }
 
     if (seenIds.size > 0) {
@@ -2554,10 +2561,14 @@ export class TinyBunnyCoreEngine {
     this.miniAppSurfaceWindows.delete(trimmedId);
     this.miniAppAgentAccess.delete(trimmedId);
     this.miniAppAgentConcurrency.delete(trimmedId);
-    const before = this.state.board.miniapps.length;
-    this.state.board.miniapps = this.state.board.miniapps.filter((item) => item.id !== trimmedId);
-    if (this.state.board.miniapps.length !== before) {
+    const removed = this.state.board.miniapps.find((item) => item.id === trimmedId);
+    if (removed) {
+      this.state.board.miniapps = this.state.board.miniapps.filter((item) => item.id !== trimmedId);
       this.persistState();
+      this.events.emit({
+        type: 'miniapp.changed',
+        app: { ...removed, state: 'stopped' },
+      });
     }
     this.miniAppPresenter.notifyClose(trimmedId);
   }
@@ -5416,7 +5427,7 @@ export class TinyBunnyCoreEngine {
     // so detail status cleanly transitions back to idle/stopped while preserving pending queue.
     if (
       this.activeTurnControllers.has(convId) ||
-      this.state.details[trimmedId]?.status.state === 'working'
+      getOwn(this.state.details, trimmedId)?.status.state === 'working'
     ) {
       await this.stopCurrent(convId);
     }
@@ -5467,7 +5478,7 @@ export class TinyBunnyCoreEngine {
     const trimmedId = appId.trim();
     return this.miniAppGateway.handleBridgeCall(trimmedId, call, {
       hasTargetConversation: (id) => {
-        if (this.state.details[id]) return true;
+        if (getOwn(this.state.details, id)) return true;
         if (this.state.board.miniapps.some((app) => app.id === id)) {
           this.ensureMiniAppDetail(id);
           return true;
@@ -5752,7 +5763,7 @@ export class TinyBunnyCoreEngine {
       const exact = all.find((s) => s.sessionId === input.hostSessionId!.trim());
       if (exact) return exact;
     }
-    const detail = this.state.details[input.appId];
+    const detail = getOwn(this.state.details, input.appId);
     if (detail) {
       const detailMatch = all.find((s) => s.sessionId === detail.sessionId);
       if (detailMatch) return detailMatch;

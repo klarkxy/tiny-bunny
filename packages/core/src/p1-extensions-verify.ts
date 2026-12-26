@@ -704,6 +704,23 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
     assert.equal(authStarted.attempt.attemptId, 'mcp-att-1');
     assert.equal(authStarted.launch?.authUrl, 'https://auth.example.com/authorize?client_id=test');
 
+    // Regression (3f861ae959fe): transient listMcpAuthStates failure in GET /auth must preserve active attempt for cancel
+    const curListAuthStates = liveHost.cliService.listMcpAuthStates;
+    liveHost.cliService.listMcpAuthStates = (async () => {
+      throw new Error('transient auth state lookup timeout');
+    }) as typeof liveHost.cliService.listMcpAuthStates;
+    const transientAuthGetRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/extensions/mcp/servers/remote-api/auth',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.ok(
+      transientAuthGetRes.status >= 500,
+      'Transient auth state query error must propagate instead of silently wiping attempt',
+    );
+    liveHost.cliService.listMcpAuthStates = curListAuthStates;
+
     const authCancelRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
@@ -1037,12 +1054,15 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
       'Uninstalled MiniApp must be removed from launchable board list',
     );
 
-    // Regression (#19): failed local import refresh must roll back created plugin dir so retry succeeds
+    // Regression (#19 + 06fbb0550158): failed local import refresh AFTER copy must roll back created plugin dir
     const origRefreshPlugins = liveHost.cliService.refreshPlugins.bind(liveHost.cliService);
+    const copiedPluginPath = path.join(dataDir, 'plugins', 'p1d-demo-plugin');
     let failRefreshOnce = true;
+    let sawCopiedDirBeforeFailure = false;
     liveHost.cliService.refreshPlugins = (async () => {
       if (failRefreshOnce) {
         failRefreshOnce = false;
+        sawCopiedDirBeforeFailure = existsSync(copiedPluginPath);
         throw new Error('simulated refresh failure after copy');
       }
       return origRefreshPlugins();
@@ -1055,12 +1075,53 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
       body: JSON.stringify({ source: 'local', localDirectoryPath: validLocalPluginSrc }),
     });
     assert.ok(failedImportRes.status >= 400);
+    assert.equal(failRefreshOnce, false, 'Mocked refreshPlugins failure must actually execute');
     assert.equal(
-      existsSync(path.join(dataDir, 'plugins', 'p1d-demo-plugin')),
+      sawCopiedDirBeforeFailure,
+      true,
+      'Local plugin directory must have been copied into place before refreshPlugins threw',
+    );
+    assert.equal(
+      existsSync(copiedPluginPath),
       false,
       'Failed local import must roll back copied plugin directory',
     );
     liveHost.cliService.refreshPlugins = origRefreshPlugins;
+
+    // Regression (91239a75da37): resetting session MCP override to `inherit` must NOT depend on personal MCP list
+    const setBeforeInherit = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/extensions/mcp/sessions/bunny',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ kind: 'replace', serverIds: ['local-tool'] }),
+    });
+    assert.equal(setBeforeInherit.status, 200);
+    const mcpSvc = liveHost.host.apiHost.mcpService;
+    const origCreateMavisAdapter = mcpSvc.createMavisAdapter.bind(mcpSvc);
+    mcpSvc.createMavisAdapter = ((...args: Parameters<typeof mcpSvc.createMavisAdapter>) => {
+      const adapter = origCreateMavisAdapter(...args);
+      return {
+        ...adapter,
+        listServers: async () => {
+          throw new Error('simulated personal MCP list error');
+        },
+      };
+    }) as typeof mcpSvc.createMavisAdapter;
+    const inheritRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/extensions/mcp/sessions/bunny',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ kind: 'inherit' }),
+    });
+    assert.equal(
+      inheritRes.status,
+      200,
+      'Resetting session MCP to inherit must succeed even when personal MCP list fails',
+    );
+    assert.deepEqual(inheritRes.json<CliMcpSessionOverride>(), { kind: 'inherit' });
+    mcpSvc.createMavisAdapter = origCreateMavisAdapter;
     pass('Plugins & MiniApp (local install guards, rollback, real enable/disable, Settings connections sync, board cleanup, marketplace, refresh & uninstall) verified');
 
     // 5. Skills classification, builtin protection, SkillHub honest states, previewId single-use & dynamic `/` refresh
@@ -1401,13 +1462,143 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
       'Restarted skills list must include installed hub skill',
     );
 
+    // Regression (479a0400e4eb + 1a3c01c9fd3b): legacy state missing `managedPluginConnectionIds`
+    // MUST refuse offline toggle with 503 (never fake-write 200) and prune stale connections on first live sync.
+    const legacyDataDir = path.join(runRoot, 'legacy-conn-data');
+    mkdirSync(legacyDataDir, { recursive: true });
+    writeFileSync(
+      path.join(legacyDataDir, 'settings.json'),
+      JSON.stringify(
+        {
+          connections: [
+            {
+              id: 'legacy-removed-plugin',
+              kind: 'plugin',
+              name: 'Legacy Removed Plugin',
+              enabled: true,
+              state: 'connected',
+            },
+            {
+              id: 'legacy-removed-miniapp',
+              kind: 'miniapp',
+              name: 'Legacy Removed MiniApp',
+              enabled: true,
+              state: 'connected',
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    writeFileSync(
+      path.join(legacyDataDir, 'private-extensions-state.json'),
+      JSON.stringify({ version: 1, sessionMcpOverrides: {} }, null, 2),
+      'utf8',
+    );
+
+    const legacyOfflineServer = await startCoreServer({
+      dataDir: legacyDataDir,
+      runtimeMode: 'offline',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    try {
+      const legacyPluginToggle = await rawHttpRequest({
+        port: legacyOfflineServer.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(legacyOfflineServer.ownerToken, legacyOfflineServer.port),
+        body: JSON.stringify({ kind: 'connection', id: 'legacy-removed-plugin', enabled: false }),
+      });
+      assert.equal(
+        legacyPluginToggle.status,
+        503,
+        'Offline toggle of legacy plugin connection without managedPluginConnectionIds must return 503',
+      );
+      const legacyMiniAppToggle = await rawHttpRequest({
+        port: legacyOfflineServer.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(legacyOfflineServer.ownerToken, legacyOfflineServer.port),
+        body: JSON.stringify({ kind: 'connection', id: 'legacy-removed-miniapp', enabled: false }),
+      });
+      assert.equal(
+        legacyMiniAppToggle.status,
+        503,
+        'Offline toggle of unreconciled legacy miniapp connection must return 503',
+      );
+      const legacySettingsStillIntact = (
+        await rawHttpRequest({
+          port: legacyOfflineServer.port,
+          method: 'GET',
+          path: '/v1/settings',
+          headers: authHeaders(legacyOfflineServer.ownerToken, legacyOfflineServer.port),
+        })
+      ).json<Settings>();
+      assert.equal(
+        legacySettingsStillIntact.connections.find((c) => c.id === 'legacy-removed-plugin')?.enabled,
+        true,
+        'Rejected offline plugin toggle must leave Settings connection state unchanged',
+      );
+      assert.equal(
+        legacySettingsStillIntact.connections.find((c) => c.id === 'legacy-removed-miniapp')?.enabled,
+        true,
+        'Rejected offline miniapp toggle must leave Settings connection state unchanged',
+      );
+    } finally {
+      await legacyOfflineServer.close();
+    }
+
+    const legacyLiveServer = await startCoreServer({
+      dataDir: legacyDataDir,
+      runtimeMode: 'live',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    try {
+      const reconciledRefreshRes = await rawHttpRequest({
+        port: legacyLiveServer.port,
+        method: 'POST',
+        path: '/v1/cli/extensions/plugins/refresh',
+        headers: authHeaders(legacyLiveServer.ownerToken, legacyLiveServer.port),
+      });
+      assert.equal(reconciledRefreshRes.status, 200);
+      const settingsAfterLegacySync = (
+        await rawHttpRequest({
+          port: legacyLiveServer.port,
+          method: 'GET',
+          path: '/v1/settings',
+          headers: authHeaders(legacyLiveServer.ownerToken, legacyLiveServer.port),
+        })
+      ).json<Settings>();
+      assert.equal(
+        settingsAfterLegacySync.connections.some(
+          (c) => c.id === 'legacy-removed-plugin' || c.id === 'legacy-removed-miniapp',
+        ),
+        false,
+        'First authoritative live sync (even empty list) must prune stale legacy plugin connections',
+      );
+      const persistedExtState = JSON.parse(
+        readFileSync(path.join(legacyDataDir, 'private-extensions-state.json'), 'utf8'),
+      ) as { managedPluginConnectionIdsInitialized?: boolean };
+      assert.equal(
+        persistedExtState.managedPluginConnectionIdsInitialized,
+        true,
+        'First authoritative live sync must persist managedPluginConnectionIdsInitialized=true',
+      );
+    } finally {
+      await legacyLiveServer.close();
+    }
+
     const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
     assert.equal(
       homeMinimaxAfter,
       homeMinimaxBefore,
       '~/.minimax must remain completely untouched by P1-D verification',
     );
-    pass('MCP/Skills restart readback & ~/.minimax zero-touch isolation verified');
+    pass('MCP/Skills restart readback, legacy plugin connection guard/reconciliation & ~/.minimax zero-touch isolation verified');
 
     console.log(`\n[tiny-bunny] P1-D extensions verification PASSED (${checks.length} check groups).`);
   } finally {

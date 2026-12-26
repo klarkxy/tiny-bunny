@@ -195,33 +195,6 @@ export function CliExtensionsPanel({
       ])
       if (seq !== mcpSeqRef.current || mcpMutationSeqRef.current !== startMutationSeq) return
 
-      const prevById = new Map(mcpServersRef.current.map(s => [s.id, s]))
-      const nextIds = new Set(servers.map(s => s.id))
-      setProbeById(prev => {
-        let changed = false
-        const next: Record<string, CliMcpProbeResult> = {}
-        for (const [id, result] of Object.entries(prev)) {
-          if (!nextIds.has(id)) {
-            changed = true
-            continue
-          }
-          const oldSrv = prevById.get(id)
-          const newSrv = servers.find(s => s.id === id)
-          if (
-            oldSrv &&
-            newSrv &&
-            (oldSrv.auth !== newSrv.auth ||
-              oldSrv.enabled !== newSrv.enabled ||
-              oldSrv.transport !== newSrv.transport)
-          ) {
-            changed = true
-            continue
-          }
-          next[id] = result
-        }
-        return changed ? next : prev
-      })
-
       const authorizingServers = servers.filter(s => s.auth === 'authorizing')
       const recoveredAttempts =
         authorizingServers.length > 0
@@ -247,6 +220,34 @@ export function CliExtensionsPanel({
         return server
       })
 
+      const prevById = new Map(mcpServersRef.current.map(s => [s.id, s]))
+      const reconciledById = new Map(reconciledServers.map(s => [s.id, s]))
+      setProbeById(prev => {
+        let changed = false
+        const next: Record<string, CliMcpProbeResult> = {}
+        for (const [id, result] of Object.entries(prev)) {
+          const newSrv = reconciledById.get(id)
+          if (!newSrv) {
+            changed = true
+            continue
+          }
+          const recovered = recoveredMap.get(id)
+          const oldSrv = prevById.get(id)
+          if (
+            (recovered && recovered.state !== 'authorizing') ||
+            (oldSrv &&
+              (oldSrv.auth !== newSrv.auth ||
+                oldSrv.enabled !== newSrv.enabled ||
+                oldSrv.transport !== newSrv.transport))
+          ) {
+            changed = true
+            continue
+          }
+          next[id] = result
+        }
+        return changed ? next : prev
+      })
+
       setMcpServers(reconciledServers)
       setAuthAttemptById(prev => {
         const next: Record<string, CliMcpAuthAttempt> = {}
@@ -254,7 +255,11 @@ export function CliExtensionsPanel({
           if (srv.auth !== 'authorizing') continue
           const recovered = recoveredMap.get(srv.id)
           if (recovered && recovered.state === 'authorizing') {
-            next[srv.id] = recovered
+            const preservedAttemptId = recovered.attemptId ?? prev[srv.id]?.attemptId
+            next[srv.id] = {
+              state: 'authorizing',
+              ...(preservedAttemptId ? { attemptId: preservedAttemptId } : {}),
+            }
           } else if (prev[srv.id]?.state === 'authorizing') {
             next[srv.id] = prev[srv.id]!
           }
@@ -293,16 +298,16 @@ export function CliExtensionsPanel({
           cliExtensions.listMarketplacePlugins().catch(() => [] as readonly CliPluginListing[]),
           cliExtensions.listLocalPlugins().catch(() => [] as readonly CliPluginListing[]),
         ])
+        if (forceRefresh) {
+          onExtensionsUpdatedRef.current?.()
+          onSkillsChangedRef.current?.()
+        }
         if (seq !== pluginsSeqRef.current || pluginsMutationSeqRef.current !== startMutationSeq) {
           return
         }
         setInstalledPlugins(installed)
         setMarketplacePlugins(market)
         setLocalPlugins(local)
-        if (forceRefresh) {
-          onExtensionsUpdatedRef.current?.()
-          onSkillsChangedRef.current?.()
-        }
       } catch (err) {
         if (seq !== pluginsSeqRef.current) return
         setBanner({ ok: false, text: err instanceof Error ? err.message : '读取插件列表失败' })
@@ -416,8 +421,15 @@ export function CliExtensionsPanel({
           const next = { ...prev }
           for (const [id, attempt] of results) {
             if (!attempt) continue
-            if (attempt.state === 'authorizing') next[id] = attempt
-            else delete next[id]
+            if (attempt.state === 'authorizing') {
+              const preservedAttemptId = attempt.attemptId ?? prev[id]?.attemptId
+              next[id] = {
+                state: 'authorizing',
+                ...(preservedAttemptId ? { attemptId: preservedAttemptId } : {}),
+              }
+            } else {
+              delete next[id]
+            }
           }
           return next
         })

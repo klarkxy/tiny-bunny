@@ -84,7 +84,8 @@ const MIN_TIMEOUT_MS = 1_000
 const VALID_TRANSPORTS = new Set<CliMcpTransport>(['stdio', 'http', 'streamable-http', 'sse'])
 const VALID_SECRET_MODES = new Set<McpConfigSecretMode>(['keep', 'merge', 'replace', 'clear'])
 const SAFE_MCP_SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/u
-const RESERVED_MCP_ORIGIN_PREFIXES = ['project:', 'plugin:', 'builtin:'] as const
+const FORBIDDEN_MCP_NAMES = new Set(['__proto__', 'prototype', 'constructor'])
+const RESERVED_MCP_ORIGIN_PREFIXES = ['project:', 'plugin:', 'builtin:', 'user:'] as const
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/u
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u
 const PLUGIN_MANIFEST_CANDIDATES = [
@@ -238,14 +239,22 @@ function validateSubmittedPayload(
       throw new Error('不支持修改已有外部工具的名称，请保持原名称不变。')
     }
   } else {
-    if (!name || name.length > MAX_NAME_LENGTH || !SAFE_MCP_SERVER_NAME_RE.test(name)) {
+    if (
+      !name ||
+      name.length > MAX_NAME_LENGTH ||
+      FORBIDDEN_MCP_NAMES.has(name) ||
+      !SAFE_MCP_SERVER_NAME_RE.test(name)
+    ) {
       throw new Error(
         '工具名称须以英文字母或数字开头，仅可包含字母、数字和 . _ : @ -（最多 128 字符，如 my-knowledge-base）。',
       )
     }
+    if (name.includes('..') || name.includes('/') || name.includes('\\')) {
+      throw new Error('工具名称不允许包含连续点号（..）或路径分隔符。')
+    }
     const lowerName = name.toLowerCase()
     if (RESERVED_MCP_ORIGIN_PREFIXES.some((prefix) => lowerName.startsWith(prefix))) {
-      throw new Error('工具名称不能使用保留前缀 project:、plugin: 或 builtin:。')
+      throw new Error('工具名称不能使用保留前缀 project:、plugin:、builtin: 或 user:。')
     }
   }
 
@@ -327,8 +336,9 @@ function validateSubmittedPayload(
     }
   }
 
+  const switchingToRemote = mode === 'update' && previousTransport === 'stdio'
   const rawUrl = typeof body.url === 'string' ? body.url.trim() : ''
-  if ((mode === 'create' || transportChanged) && !rawUrl) {
+  if ((mode === 'create' || switchingToRemote) && !rawUrl) {
     throw new Error('远程服务模式需要填写服务地址。')
   }
   const url = rawUrl ? assertSafeMcpRemoteUrl(rawUrl) : undefined
