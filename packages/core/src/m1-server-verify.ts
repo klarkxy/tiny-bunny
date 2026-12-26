@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -3084,6 +3093,533 @@ export async function runM1ServerVerify(options: {
     } finally {
       await p0R1Server.close().catch(() => undefined);
       await p0R1Restarted?.close().catch(() => undefined);
+    }
+
+    // 21. P0 Margo R2 blockers & P2 regressions:
+    // (1) Cross-file atomic MiniApp turn-over when `private-runtime-sessions.json` write fails + strict startup segment matching
+    // (2) Lost hidden session after restart: transient getSession error preserves binding; confirmed missing rebuilds & replays segment context once
+    // (3) Symlink swap of registered attachment rejected with ATTACHMENT_CHANGED
+    // (4) ISO BMFF `ftyp` msf1 HEIF classified as image/heif; unknown brand falls back to extension
+    const p0R2AtomicDir = path.join(dataDir, 'p0-r2-atomic-turnover');
+    let failRuntimeSessionPersist = false;
+    let hiddenSeq = 0;
+    const p0R2AtomicServer = await startCoreServer({
+      dataDir: p0R2AtomicDir,
+      runtimeMode: 'offline',
+      writeIpcFile: false,
+      runtimeLifecycleBridge: {
+        async createHiddenSession({ appId }) {
+          hiddenSeq += 1;
+          return { sessionId: `hidden-${appId}-${hiddenSeq}` };
+        },
+        beforePersistRuntimeSessions() {
+          if (failRuntimeSessionPersist) {
+            throw new Error('EIO: simulated private-runtime-sessions.json write failure');
+          }
+        },
+      },
+    });
+    const p0R2AtomicSse = await openSseStream({
+      port: p0R2AtomicServer.port,
+      token: p0R2AtomicServer.ownerToken,
+    });
+    let p0R2AtomicRestarted: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    try {
+      // Seed atomicapp seg-1 and cleanly turn over once so seg-2 has an active persisted hidden binding.
+      await rawHttpRequest({
+        port: p0R2AtomicServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Aatomicapp/messages',
+        headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-atomic-seed',
+          deliveryMode: 'send',
+          text: 'InitialSeg1',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0R2AtomicServer.engine.waitForIdle();
+      const prepSeed = (
+        await rawHttpRequest({
+          port: p0R2AtomicServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aatomicapp/turn-over/prepare',
+          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        })
+      ).json<TurnOverConfirmation>();
+      const okSeed = (
+        await rawHttpRequest({
+          port: p0R2AtomicServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aatomicapp/turn-over',
+          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+          body: JSON.stringify({ confirmationId: prepSeed.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      assert.equal(okSeed.status, 'turned-over');
+      assert.equal(p0R2AtomicServer.engine.getMiniAppDetail('atomicapp').segmentId, 'miniapp-atomicapp-seg-2');
+      const seg2BindingId = p0R2AtomicServer.engine.getMiniAppHiddenRuntimeSessionId('atomicapp');
+      assert.equal(seg2BindingId, 'hidden-atomicapp-1');
+
+      // Add a message + queued item in seg-2, then fail `private-runtime-sessions.json` write during turn-over.
+      await rawHttpRequest({
+        port: p0R2AtomicServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Aatomicapp/messages',
+        headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-atomic-s2',
+          deliveryMode: 'send',
+          text: 'MustSurvivePrivateWriteFail',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0R2AtomicServer.engine.waitForIdle();
+      await rawHttpRequest({
+        port: p0R2AtomicServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Aatomicapp/messages',
+        headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-atomic-q2',
+          deliveryMode: 'enqueue',
+          text: 'QueuedMustSurvivePrivateWriteFail',
+          attachments: [],
+          folders: [],
+        }),
+      });
+
+      const segEventsBeforeFail = p0R2AtomicSse.events.filter((e) => e.type === 'segment.changed').length;
+      const prepFailWrite = (
+        await rawHttpRequest({
+          port: p0R2AtomicServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aatomicapp/turn-over/prepare',
+          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        })
+      ).json<TurnOverConfirmation>();
+      failRuntimeSessionPersist = true;
+      const failedWriteRes = (
+        await rawHttpRequest({
+          port: p0R2AtomicServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aatomicapp/turn-over',
+          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+          body: JSON.stringify({ confirmationId: prepFailWrite.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      failRuntimeSessionPersist = false;
+
+      assert.deepEqual(
+        failedWriteRes,
+        {
+          status: 'failed',
+          code: 'reset-failed',
+          preservedSegmentId: 'miniapp-atomicapp-seg-2',
+        },
+        'MiniApp turn-over must fail cleanly when private-runtime-sessions.json write fails',
+      );
+      const detailAfterWriteFail = p0R2AtomicServer.engine.getMiniAppDetail('atomicapp');
+      assert.equal(detailAfterWriteFail.segmentId, 'miniapp-atomicapp-seg-2');
+      assert.ok(
+        detailAfterWriteFail.messages.some(
+          (m) => m.kind === 'user' && m.text === 'MustSurvivePrivateWriteFail',
+        ),
+        'Original MiniApp messages must remain intact when private-runtime-sessions.json write fails',
+      );
+      const queueAfterWriteFail = await p0R2AtomicServer.engine.listConversationQueue('miniapp:atomicapp');
+      assert.equal(
+        queueAfterWriteFail.messages.length,
+        1,
+        'Original MiniApp queue must remain intact when private-runtime-sessions.json write fails',
+      );
+      assert.equal(
+        p0R2AtomicServer.engine.getMiniAppHiddenRuntimeSessionId('atomicapp'),
+        seg2BindingId,
+        'Original hidden session binding must remain active when private-runtime-sessions.json write fails',
+      );
+      assert.equal(
+        p0R2AtomicSse.events.filter((e) => e.type === 'segment.changed').length,
+        segEventsBeforeFail,
+        'Zero segment.changed events may be emitted when private-runtime-sessions.json write fails',
+      );
+
+      // Verify strict startup segment matching & crash recovery between Phase 2 and Phase 3:
+      // Simulate state.json already on seg-3 while private-runtime-sessions.json still has active=seg-2
+      // and bySegment contains seg-3, PLUS a mismatched stale app entry with no matching segment.
+      await p0R2AtomicServer.close();
+      const stateFilePath = path.join(p0R2AtomicDir, 'state.json');
+      const rawState = JSON.parse(readFileSync(stateFilePath, 'utf8')) as {
+        details: Record<string, DetailState>;
+        miniAppSegmentSeq: Record<string, number>;
+      };
+      rawState.details.atomicapp = {
+        ...rawState.details.atomicapp!,
+        segmentId: 'miniapp-atomicapp-seg-3',
+      };
+      rawState.miniAppSegmentSeq.atomicapp = 3;
+      rawState.details.staleapp = {
+        conversationId: 'miniapp:staleapp',
+        source: { kind: 'miniapp', appId: 'staleapp' },
+        sessionId: 'miniapp-staleapp-session',
+        segmentId: 'miniapp-staleapp-seg-2',
+        status: { state: 'idle', label: '我在' },
+        plugins: [],
+        messages: [],
+      };
+      writeFileSync(stateFilePath, `${JSON.stringify(rawState, null, 2)}\n`, 'utf8');
+      writeFileSync(
+        path.join(p0R2AtomicDir, 'private-runtime-sessions.json'),
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            active: {
+              atomicapp: {
+                runtimeSessionId: 'hidden-atomicapp-1',
+                segmentId: 'miniapp-atomicapp-seg-2',
+                agentName: 'app-atomicapp',
+              },
+              staleapp: {
+                runtimeSessionId: 'hidden-staleapp-old',
+                segmentId: 'miniapp-staleapp-seg-1',
+                agentName: 'app-staleapp',
+              },
+            },
+            bySegment: {
+              'atomicapp::miniapp-atomicapp-seg-2': {
+                runtimeSessionId: 'hidden-atomicapp-1',
+                segmentId: 'miniapp-atomicapp-seg-2',
+                agentName: 'app-atomicapp',
+              },
+              'atomicapp::miniapp-atomicapp-seg-3': {
+                runtimeSessionId: 'hidden-atomicapp-3',
+                segmentId: 'miniapp-atomicapp-seg-3',
+                agentName: 'app-atomicapp',
+              },
+            },
+            retired: {},
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+      p0R2AtomicRestarted = await startCoreServer({
+        dataDir: p0R2AtomicDir,
+        runtimeMode: 'offline',
+        writeIpcFile: false,
+      });
+      assert.equal(
+        p0R2AtomicRestarted.engine.getMiniAppHiddenRuntimeSessionId('atomicapp'),
+        'hidden-atomicapp-3',
+        'Startup recovery must activate the bySegment binding matching committed state.json segmentId',
+      );
+      assert.equal(
+        p0R2AtomicRestarted.engine.getMiniAppHiddenRuntimeSessionId('staleapp'),
+        undefined,
+        'Startup loader must quarantine mismatched segment bindings instead of activating them',
+      );
+    } finally {
+      await p0R2AtomicSse.close();
+      await p0R2AtomicServer.close().catch(() => undefined);
+      await p0R2AtomicRestarted?.close().catch(() => undefined);
+    }
+
+    // (2) Lost hidden session after restart: transient getSession error preserves binding,
+    // confirmed missing session rebuilds with needsContextReplay & replays prior segment dialogue once.
+    const p0R2ReplayDir = path.join(dataDir, 'p0-r2-context-replay');
+    const p0R2Live1 = await startCoreServer({
+      dataDir: p0R2ReplayDir,
+      runtimeMode: 'live',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    let p0R2Live2: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    try {
+      const configureReplayProvider = await rawHttpRequest({
+        port: p0R2Live1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(p0R2Live1.ownerToken, p0R2Live1.port),
+        body: JSON.stringify({
+          kind: 'configure-provider',
+          providerId: 'custom-openai',
+          baseUrl: 'http://127.0.0.1:18080/v1',
+          models: ['r2-test-model'],
+        }),
+      });
+      assert.equal(
+        configureReplayProvider.status,
+        200,
+        `Expected 200 configuring custom-openai, got ${configureReplayProvider.status}: ${configureReplayProvider.body}`,
+      );
+      assert.equal(p0R2Live1.engine.settings.hasConfiguredLiveProvider(), true);
+      const seededBinding = await p0R2Live1.engine.ensureMiniAppHiddenRuntimeSession('replayapp');
+      assert.ok(seededBinding?.runtimeSessionId, 'Initial live hidden session must be created');
+      const liveHost1 = p0R2Live1.engine.getLiveRuntimeHost();
+      assert.ok(liveHost1, 'Live runtime host must be active');
+
+      // Spy live sendMessage on run 1 to record Turn 1 (project codename ORION-7749) into segment history without network.
+      const origSend1 = liveHost1.cliService.sendMessage.bind(liveHost1.cliService);
+      liveHost1.cliService.sendMessage = (async () => ({
+        ok: true as const,
+        source: (async function* () {
+          yield {
+            dataJson: JSON.stringify({
+              type: 'agent_message',
+              agent_message: {
+                role: 'assistant',
+                content: 'Recorded project codename ORION-7749.',
+              },
+            }),
+          };
+          yield { dataJson: '[DONE]' };
+        })(),
+      })) as typeof liveHost1.cliService.sendMessage;
+
+      await rawHttpRequest({
+        port: p0R2Live1.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Areplayapp/messages',
+        headers: authHeaders(p0R2Live1.ownerToken, p0R2Live1.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-replay-t1',
+          deliveryMode: 'send',
+          text: 'Remember project codename ORION-7749 for this segment.',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0R2Live1.engine.waitForIdle();
+      liveHost1.cliService.sendMessage = origSend1;
+      await p0R2Live1.close();
+
+      // Restart Core on same dataDir with live runtime.
+      p0R2Live2 = await startCoreServer({
+        dataDir: p0R2ReplayDir,
+        runtimeMode: 'live',
+        enableLiveMcp: false,
+        writeIpcFile: false,
+      });
+      // Boot live host cleanly by ensuring another session first so `getLiveRuntimeHost()` is populated.
+      await p0R2Live2.engine.ensureMiniAppHiddenRuntimeSession('bootstrap-app');
+      const liveHost2 = p0R2Live2.engine.getLiveRuntimeHost();
+      assert.ok(liveHost2, 'Restarted live runtime host must be active');
+      assert.equal(
+        p0R2Live2.engine.getMiniAppHiddenRuntimeSessionId('replayapp'),
+        seededBinding.runtimeSessionId,
+      );
+
+      // Transient getSession failure must NOT overwrite or discard the persisted binding.
+      const origGetSession2 = liveHost2.cliService.getSession.bind(liveHost2.cliService);
+      liveHost2.cliService.getSession = (async () => {
+        throw new Error('SQLITE_BUSY: transient database lock');
+      }) as typeof liveHost2.cliService.getSession;
+      await assert.rejects(
+        () => p0R2Live2!.engine.ensureMiniAppHiddenRuntimeSession('replayapp'),
+        /SQLITE_BUSY/,
+      );
+      assert.equal(
+        p0R2Live2.engine.getMiniAppHiddenRuntimeSessionId('replayapp'),
+        seededBinding.runtimeSessionId,
+        'Transient getSession error must preserve original persisted hidden session binding',
+      );
+      liveHost2.cliService.getSession = origGetSession2;
+
+      // Delete the persisted upstream hidden session so real `getSession` throws 404 SESSION_NOT_FOUND.
+      await liveHost2.cliService.deleteSession({ id: seededBinding.runtimeSessionId });
+
+      const capturedSends: Array<{ readonly id: string; readonly content: string }> = [];
+      liveHost2.cliService.sendMessage = (async (req: { id: string; content: string }) => {
+        capturedSends.push({ id: req.id, content: req.content });
+        return {
+          ok: true as const,
+          source: (async function* () {
+            yield {
+              dataJson: JSON.stringify({
+                type: 'agent_message',
+                agent_message: {
+                  role: 'assistant',
+                  content: 'Acknowledged with recovered context.',
+                },
+              }),
+            };
+            yield { dataJson: '[DONE]' };
+          })(),
+        };
+      }) as typeof liveHost2.cliService.sendMessage;
+
+      await rawHttpRequest({
+        port: p0R2Live2.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Areplayapp/messages',
+        headers: authHeaders(p0R2Live2.ownerToken, p0R2Live2.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-replay-t2',
+          deliveryMode: 'send',
+          text: 'What is our project codename?',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0R2Live2.engine.waitForIdle();
+
+      const rebuiltBinding = p0R2Live2.engine.getMiniAppHiddenRuntimeSessionBinding('replayapp');
+      assert.ok(rebuiltBinding, 'Rebuilt hidden session binding must exist');
+      assert.notEqual(
+        rebuiltBinding.runtimeSessionId,
+        seededBinding.runtimeSessionId,
+        'Lost hidden session must be replaced with a fresh hidden session ID',
+      );
+      assert.equal(
+        rebuiltBinding.needsContextReplay,
+        undefined,
+        'needsContextReplay flag must be cleared once the first recovered turn succeeds',
+      );
+      assert.equal(capturedSends.length, 1);
+      assert.equal(capturedSends[0]?.id, rebuiltBinding.runtimeSessionId);
+      assert.ok(
+        capturedSends[0]?.content.includes('[上下文恢复：本段此前对话记录]'),
+        'First turn on a rebuilt hidden session must prepend segment context recovery header',
+      );
+      assert.ok(
+        capturedSends[0]?.content.includes('ORION-7749'),
+        'Segment context recovery must replay prior segment dialogue (codename ORION-7749)',
+      );
+      assert.ok(
+        capturedSends[0]?.content.includes('Recorded project codename ORION-7749.'),
+        'Segment context recovery must include prior assistant reply',
+      );
+      assert.ok(
+        capturedSends[0]?.content.endsWith('What is our project codename?'),
+        'Current turn prompt must appear after the recovered context header without duplication',
+      );
+
+      // Subsequent Turn 3 must NOT re-inject the context recovery prefix.
+      await rawHttpRequest({
+        port: p0R2Live2.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Areplayapp/messages',
+        headers: authHeaders(p0R2Live2.ownerToken, p0R2Live2.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-replay-t3',
+          deliveryMode: 'send',
+          text: 'Continue with step two.',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0R2Live2.engine.waitForIdle();
+      assert.equal(capturedSends.length, 2);
+      assert.ok(
+        !capturedSends[1]?.content.includes('[上下文恢复：本段此前对话记录]'),
+        'Subsequent turns after context replay must not re-inject recovery prefix',
+      );
+    } finally {
+      await p0R2Live1.close().catch(() => undefined);
+      await p0R2Live2?.close().catch(() => undefined);
+    }
+
+    // (3) Symlink replacement rejected on revalidation & (4) HEIF msf1 + unknown ISO BMFF brand classification.
+    const p0R2AttDir = path.join(dataDir, 'p0-r2-att-regressions');
+    const p0R2FixtureDir = path.join(dataDir, 'p0-r2-att-fixtures');
+    mkdirSync(p0R2FixtureDir, { recursive: true });
+    const heifMsf1Path = path.join(p0R2FixtureDir, 'burst.heif');
+    writeFileSync(
+      heifMsf1Path,
+      Buffer.from([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, // size + 'ftyp'
+        0x6d, 0x73, 0x66, 0x31, 0x00, 0x00, 0x00, 0x00, // 'msf1' + minor
+        0x6d, 0x73, 0x66, 0x31, 0x68, 0x65, 0x76, 0x63, // compatible brands
+      ]),
+    );
+    const m4aUnknownBrandPath = path.join(p0R2FixtureDir, 'voice.m4a');
+    writeFileSync(
+      m4aUnknownBrandPath,
+      Buffer.from([
+        0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, // size + 'ftyp'
+        0x4d, 0x34, 0x41, 0x20, 0x00, 0x00, 0x00, 0x00, // 'M4A '
+        0x4d, 0x34, 0x41, 0x20,
+      ]),
+    );
+    const origSwapDir = path.join(p0R2FixtureDir, 'orig-dir');
+    const swappedOtherDir = path.join(p0R2FixtureDir, 'other-dir');
+    mkdirSync(origSwapDir, { recursive: true });
+    mkdirSync(swappedOtherDir, { recursive: true });
+    const origSwapPath = path.join(origSwapDir, 'orig-target.txt');
+    const swappedSecretPath = path.join(swappedOtherDir, 'orig-target.txt');
+    writeFileSync(origSwapPath, 'original benign text', 'utf8');
+    writeFileSync(swappedSecretPath, 'swapped target content', 'utf8');
+
+    const p0R2AttServer = await startCoreServer({
+      dataDir: p0R2AttDir,
+      runtimeMode: 'offline',
+      writeIpcFile: false,
+    });
+    try {
+      const regHeifRes = await rawHttpRequest({
+        port: p0R2AttServer.port,
+        method: 'POST',
+        path: '/v1/attachments/register',
+        headers: authHeaders(p0R2AttServer.ownerToken, p0R2AttServer.port),
+        body: JSON.stringify({
+          source: 'picker',
+          paths: [heifMsf1Path, m4aUnknownBrandPath, origSwapPath],
+        }),
+      });
+      assert.equal(regHeifRes.status, 200, `Expected 200 registering R2 fixtures, got ${regHeifRes.body}`);
+      const r2Refs = regHeifRes.json<AttachmentRef[]>();
+      assert.equal(r2Refs.length, 3);
+      assert.equal(r2Refs[0]?.kind, 'image', 'HEIF file with msf1 ftyp brand must classify as image');
+      assert.equal(r2Refs[0]?.mimeType, 'image/heif');
+      assert.equal(
+        r2Refs[1]?.kind,
+        'file',
+        'Unknown ISO BMFF brand (M4A) must fall back to extension instead of video/mp4',
+      );
+
+      // Replace registered file (or its parent directory via unprivileged Windows NTFS junction)
+      // with a link pointing to another target -> must reject with ATTACHMENT_CHANGED.
+      const registeredRef = r2Refs[2]!;
+      unlinkSync(origSwapPath);
+      try {
+        symlinkSync(swappedSecretPath, origSwapPath, 'file');
+      } catch (symlinkErr) {
+        const code = (symlinkErr as NodeJS.ErrnoException | undefined)?.code;
+        if (process.platform === 'win32' && code === 'EPERM') {
+          rmSync(origSwapDir, { recursive: true, force: true });
+          symlinkSync(swappedOtherDir, origSwapDir, 'junction');
+        } else {
+          throw symlinkErr;
+        }
+      }
+      const sendSwappedRes = await rawHttpRequest({
+        port: p0R2AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0R2AttServer.ownerToken, p0R2AttServer.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-symlink-swap',
+          deliveryMode: 'send',
+          text: 'Try sending symlink-swapped file',
+          attachments: [registeredRef],
+          folders: [],
+        }),
+      });
+      assert.equal(
+        sendSwappedRes.status,
+        400,
+        `Symlink-swapped attachment must be rejected with 400, got ${sendSwappedRes.status}: ${sendSwappedRes.body}`,
+      );
+      assert.equal(
+        sendSwappedRes.json<{ error?: { code?: string } }>().error?.code,
+        'ATTACHMENT_CHANGED',
+      );
+      pass('P0 Margo R2 regressions (atomic MiniApp turn-over, lost hidden session context replay, symlink swap & msf1 HEIF) verified');
+    } finally {
+      await p0R2AttServer.close().catch(() => undefined);
     }
 
     return {

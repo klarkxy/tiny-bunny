@@ -144,6 +144,8 @@ export interface RuntimeLifecycleBridge {
     readonly agentName: string;
     readonly workspaceDir: string;
   }): Promise<{ readonly sessionId: string }>;
+  /** Optional fault-injection hook invoked immediately before persisting `private-runtime-sessions.json`. */
+  beforePersistRuntimeSessions?(): void;
 }
 
 export interface TinyBunnyCoreEngineOptions {
@@ -326,12 +328,118 @@ interface MiniAppHiddenRuntimeSession {
   readonly runtimeSessionId: string;
   readonly segmentId: string;
   readonly agentName: string;
+  /** Set when a segment's persisted hidden session was lost and recreated so the next turn replays prior segment dialogue. */
+  readonly needsContextReplay?: boolean;
 }
 
 interface PrivateRuntimeSessionsFile {
   schemaVersion: 1;
   active: Record<string, MiniAppHiddenRuntimeSession>;
+  /**
+   * Segment-indexed bindings (`${appId}::${segmentId}`) holding both committed active bindings
+   * and any staged next-segment candidate during two-phase MiniApp turn-over.
+   */
+  bySegment?: Record<string, MiniAppHiddenRuntimeSession>;
   retired: Record<string, { readonly appId: string; readonly segmentId: string }>;
+}
+
+const MAX_CONTEXT_REPLAY_TURNS = 24;
+const MAX_CONTEXT_REPLAY_CHARS = 8_000;
+const MAX_CONTEXT_REPLAY_ENTRY_CHARS = 1_200;
+
+function toSegmentBindingKey(appId: string, segmentId: string): string {
+  return `${appId}::${segmentId}`;
+}
+
+function parseHiddenRuntimeSessionRecord(raw: unknown): MiniAppHiddenRuntimeSession | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.runtimeSessionId !== 'string' ||
+    !rec.runtimeSessionId.trim() ||
+    typeof rec.segmentId !== 'string' ||
+    !rec.segmentId.trim() ||
+    typeof rec.agentName !== 'string' ||
+    !rec.agentName.trim()
+  ) {
+    return undefined;
+  }
+  return {
+    runtimeSessionId: rec.runtimeSessionId.trim(),
+    segmentId: rec.segmentId.trim(),
+    agentName: rec.agentName.trim(),
+    ...(rec.needsContextReplay === true ? { needsContextReplay: true } : {}),
+  };
+}
+
+function isConfirmedSessionNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const rec = error as {
+    status?: unknown;
+    statusCode?: unknown;
+    key?: unknown;
+    code?: unknown;
+    reason?: unknown;
+  };
+  if (rec.status === 404 || rec.statusCode === 404) return true;
+  if (rec.reason === 'session-not-found') return true;
+  const normalizedCode = extractErrorCode(error).toLowerCase();
+  return (
+    normalizedCode === 'session_not_found' ||
+    normalizedCode === 'session-not-found' ||
+    normalizedCode === 'not_found' ||
+    normalizedCode === 'local_session_not_found' ||
+    normalizedCode === 'enoent'
+  );
+}
+
+function hasReplayableSegmentHistory(
+  messages: readonly ChatMessage[],
+  excludeMessageId?: string,
+): boolean {
+  return messages.some(
+    (m) =>
+      m.id !== excludeMessageId &&
+      (m.kind === 'user' || m.kind === 'assistant') &&
+      m.text.trim().length > 0,
+  );
+}
+
+function buildSegmentContextReplayPrefix(
+  messages: readonly ChatMessage[],
+  excludeMessageId?: string,
+): string | undefined {
+  const entries: string[] = [];
+  let totalChars = 0;
+
+  // Walk newest-first so we always preserve the most recent public dialogue within bounds.
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg || msg.id === excludeMessageId) continue;
+    if (msg.kind !== 'user' && msg.kind !== 'assistant') continue;
+    const trimmed = msg.text.trim();
+    if (!trimmed) continue;
+
+    const clipped =
+      trimmed.length > MAX_CONTEXT_REPLAY_ENTRY_CHARS
+        ? `${trimmed.slice(0, MAX_CONTEXT_REPLAY_ENTRY_CHARS - 1)}…`
+        : trimmed;
+    const line = `${msg.kind === 'user' ? '用户' : '助手'}：${clipped}`;
+    if (entries.length > 0 && totalChars + line.length + 1 > MAX_CONTEXT_REPLAY_CHARS) {
+      break;
+    }
+    entries.push(line);
+    totalChars += line.length + 1;
+    if (entries.length >= MAX_CONTEXT_REPLAY_TURNS) break;
+  }
+
+  if (entries.length === 0) return undefined;
+  entries.reverse();
+  return [
+    '[上下文恢复：本段此前对话记录]',
+    ...entries,
+    '[以上为本段此前对话记录，请结合上述上下文继续回复以下最新消息]',
+  ].join('\n');
 }
 
 interface PendingStartupSteer {
@@ -597,6 +705,8 @@ export class TinyBunnyCoreEngine {
   private readonly miniAppAgentConcurrency = new Map<string, number>();
   /** Dedicated hidden runtime sessions bound to each MiniApp detail conversation segment. */
   private readonly miniAppRuntimeSessions = new Map<string, MiniAppHiddenRuntimeSession>();
+  /** In-flight staged next-segment hidden bindings keyed by `${appId}::${segmentId}` during two-phase turn-over. */
+  private readonly stagedMiniAppRuntimeSessions = new Map<string, MiniAppHiddenRuntimeSession>();
   /** Retired MiniApp hidden runtime session IDs so late upstream prompts never become worker cards. */
   private readonly retiredMiniAppRuntimeSessions = new Map<
     string,
@@ -746,27 +856,7 @@ export class TinyBunnyCoreEngine {
       const parsed = JSON.parse(
         readFileSync(this.runtimeSessionsFilePath, 'utf8'),
       ) as Partial<PrivateRuntimeSessionsFile>;
-      if (parsed.active && typeof parsed.active === 'object' && !Array.isArray(parsed.active)) {
-        for (const [appId, rec] of Object.entries(parsed.active)) {
-          if (
-            !FORBIDDEN_APP_KEYS.has(appId) &&
-            rec &&
-            typeof rec === 'object' &&
-            typeof rec.runtimeSessionId === 'string' &&
-            rec.runtimeSessionId.trim() &&
-            typeof rec.segmentId === 'string' &&
-            rec.segmentId.trim() &&
-            typeof rec.agentName === 'string' &&
-            rec.agentName.trim()
-          ) {
-            this.miniAppRuntimeSessions.set(appId, {
-              runtimeSessionId: rec.runtimeSessionId.trim(),
-              segmentId: rec.segmentId.trim(),
-              agentName: rec.agentName.trim(),
-            });
-          }
-        }
-      }
+
       if (parsed.retired && typeof parsed.retired === 'object' && !Array.isArray(parsed.retired)) {
         for (const [sessionId, meta] of Object.entries(parsed.retired)) {
           if (
@@ -783,15 +873,76 @@ export class TinyBunnyCoreEngine {
           }
         }
       }
+
+      // Collect candidate bindings from both `active` and segment-indexed `bySegment`.
+      // Only activate bindings whose `segmentId` strictly matches the committed `state.json`
+      // detail segment; quarantine any mismatched or uncommitted records into `retired`.
+      const candidates: Array<{ readonly appId: string; readonly rec: MiniAppHiddenRuntimeSession }> = [];
+      const seenSessionIds = new Set<string>();
+      const collect = (appId: string, raw: unknown) => {
+        if (!appId || FORBIDDEN_APP_KEYS.has(appId)) return;
+        const rec = parseHiddenRuntimeSessionRecord(raw);
+        if (!rec || seenSessionIds.has(rec.runtimeSessionId)) return;
+        seenSessionIds.add(rec.runtimeSessionId);
+        candidates.push({ appId, rec });
+      };
+
+      if (parsed.active && typeof parsed.active === 'object' && !Array.isArray(parsed.active)) {
+        for (const [appId, raw] of Object.entries(parsed.active)) {
+          collect(appId, raw);
+        }
+      }
+      if (parsed.bySegment && typeof parsed.bySegment === 'object' && !Array.isArray(parsed.bySegment)) {
+        for (const [key, raw] of Object.entries(parsed.bySegment)) {
+          const sep = key.indexOf('::');
+          if (sep <= 0) continue;
+          const appId = key.slice(0, sep);
+          collect(appId, raw);
+        }
+      }
+
+      for (const { appId, rec } of candidates) {
+        const committedDetail = getOwn(this.state.details, appId);
+        if (committedDetail && committedDetail.segmentId === rec.segmentId) {
+          const prevActive = this.miniAppRuntimeSessions.get(appId);
+          if (prevActive && prevActive.runtimeSessionId !== rec.runtimeSessionId) {
+            this.retiredMiniAppRuntimeSessions.set(prevActive.runtimeSessionId, {
+              appId,
+              segmentId: prevActive.segmentId,
+            });
+          }
+          this.miniAppRuntimeSessions.set(appId, rec);
+        } else {
+          this.retiredMiniAppRuntimeSessions.set(rec.runtimeSessionId, {
+            appId,
+            segmentId: rec.segmentId,
+          });
+        }
+      }
+
+      while (this.retiredMiniAppRuntimeSessions.size > MAX_RETIRED_RUNTIME_SESSIONS) {
+        const oldest = this.retiredMiniAppRuntimeSessions.keys().next().value;
+        if (oldest === undefined) break;
+        this.retiredMiniAppRuntimeSessions.delete(oldest);
+      }
     } catch {
       // Ignore corrupt private runtime session cache.
     }
   }
 
   private persistRuntimeSessionBindings(): void {
+    this.runtimeLifecycleBridgeOverride?.beforePersistRuntimeSessions?.();
+    const bySegment: Record<string, MiniAppHiddenRuntimeSession> = {};
+    for (const [appId, rec] of this.miniAppRuntimeSessions.entries()) {
+      bySegment[toSegmentBindingKey(appId, rec.segmentId)] = rec;
+    }
+    for (const [key, rec] of this.stagedMiniAppRuntimeSessions.entries()) {
+      bySegment[key] = rec;
+    }
     const file: PrivateRuntimeSessionsFile = {
       schemaVersion: 1,
       active: Object.fromEntries(this.miniAppRuntimeSessions.entries()),
+      bySegment,
       retired: Object.fromEntries(this.retiredMiniAppRuntimeSessions.entries()),
     };
     writeJsonAtomic(this.runtimeSessionsFilePath, file);
@@ -799,6 +950,107 @@ export class TinyBunnyCoreEngine {
       chmodSync(this.runtimeSessionsFilePath, 0o600);
     } catch {
       // Best-effort on Windows.
+    }
+  }
+
+  /**
+   * Phase 1 of two-phase MiniApp turn-over: durably persist the candidate next-segment
+   * binding in `bySegment` while keeping the previous segment's `active` binding intact.
+   * If writing `private-runtime-sessions.json` fails, memory is rolled back and `state.json`
+   * remains untouched.
+   */
+  private stageCandidateMiniAppHiddenSession(
+    appId: string,
+    candidate: MiniAppHiddenRuntimeSession,
+  ): void {
+    const key = toSegmentBindingKey(appId, candidate.segmentId);
+    const prevStaged = this.stagedMiniAppRuntimeSessions.get(key);
+    this.stagedMiniAppRuntimeSessions.set(key, candidate);
+    try {
+      this.persistRuntimeSessionBindings();
+    } catch (error) {
+      if (prevStaged) {
+        this.stagedMiniAppRuntimeSessions.set(key, prevStaged);
+      } else {
+        this.stagedMiniAppRuntimeSessions.delete(key);
+      }
+      throw error;
+    }
+  }
+
+  /** Best-effort cleanup of an uncommitted staged candidate if `state.json` write fails. */
+  private unstageCandidateMiniAppHiddenSessionBestEffort(
+    appId: string,
+    segmentId: string,
+  ): void {
+    const key = toSegmentBindingKey(appId, segmentId);
+    if (!this.stagedMiniAppRuntimeSessions.delete(key)) return;
+    try {
+      this.persistRuntimeSessionBindings();
+    } catch {
+      // Even if cleanup write fails or process crashes, startup strictly matches `detail.segmentId`.
+    }
+  }
+
+  /**
+   * Phase 3 of two-phase MiniApp turn-over (invoked strictly AFTER `state.json` succeeds):
+   * promotes the staged binding in memory, retires the old binding, and refreshes the private
+   * session file best-effort (crash-safe because Phase 1 already persisted `bySegment[next]`).
+   */
+  private promoteMiniAppHiddenSessionAfterStateCommit(
+    appId: string,
+    candidate: MiniAppHiddenRuntimeSession | undefined,
+    nextSegmentId: string,
+  ): void {
+    this.stagedMiniAppRuntimeSessions.delete(toSegmentBindingKey(appId, nextSegmentId));
+    const previous = this.miniAppRuntimeSessions.get(appId);
+    if (previous && (!candidate || previous.runtimeSessionId !== candidate.runtimeSessionId)) {
+      this.retiredMiniAppRuntimeSessions.set(previous.runtimeSessionId, {
+        appId,
+        segmentId: previous.segmentId,
+      });
+      while (this.retiredMiniAppRuntimeSessions.size > MAX_RETIRED_RUNTIME_SESSIONS) {
+        const oldest = this.retiredMiniAppRuntimeSessions.keys().next().value;
+        if (oldest === undefined) break;
+        this.retiredMiniAppRuntimeSessions.delete(oldest);
+      }
+    }
+    if (candidate) {
+      this.miniAppRuntimeSessions.set(appId, candidate);
+      this.verifiedLiveSessionIds.add(candidate.runtimeSessionId);
+    } else {
+      this.miniAppRuntimeSessions.delete(appId);
+    }
+    if (candidate || previous) {
+      try {
+        this.persistRuntimeSessionBindings();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(
+          `[tiny-bunny-core] Best-effort runtime session cleanup failed after state commit for "${appId}": ${message}`,
+        );
+      }
+    }
+  }
+
+  private clearMiniAppContextReplayFlag(appId: string, runtimeSessionId: string): void {
+    const current = this.miniAppRuntimeSessions.get(appId);
+    if (!current || current.runtimeSessionId !== runtimeSessionId || !current.needsContextReplay) {
+      return;
+    }
+    const updated: MiniAppHiddenRuntimeSession = {
+      runtimeSessionId: current.runtimeSessionId,
+      segmentId: current.segmentId,
+      agentName: current.agentName,
+    };
+    this.miniAppRuntimeSessions.set(appId, updated);
+    try {
+      this.persistRuntimeSessionBindings();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `[tiny-bunny-core] Failed to persist cleared context replay flag for "${appId}": ${message}`,
+      );
     }
   }
 
@@ -860,6 +1112,12 @@ export class TinyBunnyCoreEngine {
   /** Core-internal accessor for a MiniApp's hidden runtime session ID (never exposed to Renderer). */
   getMiniAppHiddenRuntimeSessionId(appId: string): string | undefined {
     return this.miniAppRuntimeSessions.get(appId)?.runtimeSessionId;
+  }
+
+  /** Core-internal accessor for a MiniApp's hidden runtime session binding (for verification tests only). */
+  getMiniAppHiddenRuntimeSessionBinding(appId: string): MiniAppHiddenRuntimeSession | undefined {
+    const rec = this.miniAppRuntimeSessions.get(appId);
+    return rec ? { ...rec } : undefined;
   }
 
   /** Core-internal accessor for the active live runtime host (for verification tests only). */
@@ -1952,6 +2210,7 @@ export class TinyBunnyCoreEngine {
   async ensureMiniAppHiddenRuntimeSession(
     appId: string,
     expectedSegmentId?: string,
+    excludeMessageId?: string,
   ): Promise<MiniAppHiddenRuntimeSession | undefined> {
     const host = await this.ensureLiveRuntime();
     if (!host) return undefined;
@@ -1964,14 +2223,18 @@ export class TinyBunnyCoreEngine {
         return existing;
       }
       // Verify persisted binding still exists in the active runtime host after restart/reload.
+      // Distinguish transient errors (rethrow & keep binding for retry) from confirmed missing sessions.
       try {
         const inspected = await host.cliService.getSession({ id: existing.runtimeSessionId });
         if (inspected?.session?.sessionId === existing.runtimeSessionId) {
           this.verifiedLiveSessionIds.add(existing.runtimeSessionId);
           return existing;
         }
-      } catch {
-        // Upstream session no longer exists; fall through to create & commit a fresh hidden session.
+      } catch (error) {
+        if (!isConfirmedSessionNotFoundError(error)) {
+          throw error;
+        }
+        // Confirmed missing upstream session; fall through to create & commit a fresh hidden session.
       }
     }
 
@@ -1980,11 +2243,18 @@ export class TinyBunnyCoreEngine {
     if (inflight) return inflight;
 
     const createPromise = (async () => {
-      const candidate = await this.createCandidateMiniAppHiddenSession(
+      const candidateBase = await this.createCandidateMiniAppHiddenSession(
         host,
         appId,
         targetSegmentId,
       );
+      const currentDetail = this.ensureMiniAppDetail(appId);
+      const needsReplay =
+        currentDetail.segmentId === targetSegmentId &&
+        hasReplayableSegmentHistory(currentDetail.messages, excludeMessageId);
+      const candidate: MiniAppHiddenRuntimeSession = needsReplay
+        ? { ...candidateBase, needsContextReplay: true }
+        : candidateBase;
       if (this.currentSegmentId({ kind: 'miniapp', appId }) === targetSegmentId) {
         this.commitMiniAppHiddenSession(appId, candidate);
       }
@@ -2761,6 +3031,7 @@ export class TinyBunnyCoreEngine {
     const runPromise = this.executeConversationTurn({
       source,
       turnKey,
+      currentUserMessageId: userMsg.id,
       text,
       legacyAttachments,
       resolvedAttachments,
@@ -3383,6 +3654,7 @@ export class TinyBunnyCoreEngine {
   private async executeConversationTurn(input: {
     readonly source: Conversation;
     readonly turnKey: string;
+    readonly currentUserMessageId: string;
     readonly text: string;
     readonly legacyAttachments: readonly Attachment[];
     readonly resolvedAttachments: readonly ResolvedAttachment[];
@@ -3393,6 +3665,7 @@ export class TinyBunnyCoreEngine {
     const {
       source,
       turnKey,
+      currentUserMessageId,
       text,
       legacyAttachments,
       resolvedAttachments,
@@ -3416,22 +3689,37 @@ export class TinyBunnyCoreEngine {
     if (this.runtimeMode !== 'offline' && this.settings.hasConfiguredLiveProvider()) {
       const host = await this.ensureLiveRuntime();
       let targetSessionId: string | undefined;
+      let miniAppBinding: MiniAppHiddenRuntimeSession | undefined;
       if (host && isStillCurrent()) {
         if (source.kind === 'bunny') {
           targetSessionId = this.bunnyMainSessionId;
         } else {
-          const hidden = await this.ensureMiniAppHiddenRuntimeSession(source.appId, segmentId);
-          targetSessionId = hidden?.runtimeSessionId;
+          miniAppBinding = await this.ensureMiniAppHiddenRuntimeSession(
+            source.appId,
+            segmentId,
+            currentUserMessageId,
+          );
+          targetSessionId = miniAppBinding?.runtimeSessionId;
         }
       }
 
       if (host && targetSessionId && isStillCurrent()) {
-        const promptContent = formatWishPrompt(
+        const basePromptContent = formatWishPrompt(
           text,
           folders,
           (id) => this.resolveAuthorizedFolderPath(id),
           unresolvedLegacy,
         );
+        const replayPrefix =
+          source.kind === 'miniapp' && miniAppBinding?.needsContextReplay
+            ? buildSegmentContextReplayPrefix(
+                this.ensureMiniAppDetail(source.appId).messages,
+                currentUserMessageId,
+              )
+            : undefined;
+        const promptContent = replayPrefix
+          ? `${replayPrefix}\n\n${basePromptContent}`
+          : basePromptContent;
         const opened = await host.cliService.sendMessage({
           id: targetSessionId,
           content: promptContent,
@@ -3440,6 +3728,9 @@ export class TinyBunnyCoreEngine {
         });
         if (!opened.ok) {
           throw new Error(`${opened.body.key}: ${opened.body.message}`);
+        }
+        if (source.kind === 'miniapp' && miniAppBinding?.needsContextReplay) {
+          this.clearMiniAppContextReplayFlag(source.appId, miniAppBinding.runtimeSessionId);
         }
 
         // Flush any steer messages that arrived while the live hidden session was initializing.
@@ -4015,6 +4306,26 @@ export class TinyBunnyCoreEngine {
         }
       }
 
+      // Phase 1: durably stage candidate next-segment binding in `private-runtime-sessions.json`
+      // while keeping the previous segment's active binding intact. If this fails, `state.json`,
+      // memory state, pending queue, and events remain completely untouched.
+      if (candidateHiddenSession) {
+        try {
+          this.stageCandidateMiniAppHiddenSession(appId, candidateHiddenSession);
+        } catch {
+          if (syncedStagedPlugins && this.runtimeHost) {
+            await this.rollbackAppDetailsSync(this.runtimeHost, appId);
+          }
+          return {
+            status: 'failed',
+            code: 'reset-failed',
+            preservedSegmentId,
+          };
+        }
+      }
+
+      // Phase 2: archive segment & atomically persist `state.json`.
+      let hadQueued = false;
       try {
         await this.history.archiveSegment(
           { kind: 'miniapp', appId },
@@ -4022,7 +4333,7 @@ export class TinyBunnyCoreEngine {
           detail.messages,
         );
 
-        const hadQueued = (getOwn(this.state.queues, conversationId)?.messages.length ?? 0) > 0;
+        hadQueued = (getOwn(this.state.queues, conversationId)?.messages.length ?? 0) > 0;
         const nextQueues = { ...this.state.queues };
         if (hadQueued) {
           const prevQueue = nextQueues[conversationId]!;
@@ -4052,30 +4363,27 @@ export class TinyBunnyCoreEngine {
         };
 
         writeJsonAtomic(this.statePath, nextState);
+        // Phase 3: strictly AFTER `state.json` succeeds, switch in-memory state, promote binding,
+        // refresh private session file best-effort, then emit queue/segment/status events.
         this.state = nextState;
-        if (hadQueued) {
-          this.emitQueueChanged(conversationId);
-        }
-        if (candidateHiddenSession) {
-          this.commitMiniAppHiddenSession(appId, candidateHiddenSession);
-        } else {
-          const prevBinding = this.miniAppRuntimeSessions.get(appId);
-          if (prevBinding) {
-            this.retiredMiniAppRuntimeSessions.set(prevBinding.runtimeSessionId, {
-              appId,
-              segmentId: prevBinding.segmentId,
-            });
-            this.miniAppRuntimeSessions.delete(appId);
-            this.persistRuntimeSessionBindings();
-          }
-        }
+        this.promoteMiniAppHiddenSessionAfterStateCommit(
+          appId,
+          candidateHiddenSession,
+          nextSegmentId,
+        );
       } catch (commitError) {
+        if (candidateHiddenSession) {
+          this.unstageCandidateMiniAppHiddenSessionBestEffort(appId, nextSegmentId);
+        }
         if (syncedStagedPlugins && this.runtimeHost) {
           await this.rollbackAppDetailsSync(this.runtimeHost, appId);
         }
         throw commitError;
       }
 
+      if (hadQueued) {
+        this.emitQueueChanged(conversationId);
+      }
       this.events.emit({
         type: 'segment.changed',
         source: { kind: 'miniapp', appId },
@@ -4273,7 +4581,26 @@ export class TinyBunnyCoreEngine {
         }
       }
 
+      // Phase 1: durably stage candidate next-segment binding BEFORE mutating `state.json`.
+      if (candidateHiddenSession) {
+        try {
+          this.stageCandidateMiniAppHiddenSession(appId, candidateHiddenSession);
+        } catch (stageError) {
+          if (syncedStagedPlugins && this.runtimeHost) {
+            await this.rollbackAppDetailsSync(this.runtimeHost, appId);
+          }
+          const message = stageError instanceof Error ? stageError.message : String(stageError);
+          throw new HttpError(
+            500,
+            'RUNTIME_SESSION_PERSIST_FAILED',
+            `Failed to persist next MiniApp runtime session binding for "${appId}": ${message}`,
+          );
+        }
+      }
+
+      // Phase 2: archive segment & atomically persist `state.json`.
       let archived: readonly HistoryEntry[];
+      let hadQueued = false;
       try {
         archived = await this.history.archiveSegment(
           { kind: 'miniapp', appId },
@@ -4281,7 +4608,7 @@ export class TinyBunnyCoreEngine {
           detail.messages,
         );
 
-        const hadQueued = (getOwn(this.state.queues, conversationId)?.messages.length ?? 0) > 0;
+        hadQueued = (getOwn(this.state.queues, conversationId)?.messages.length ?? 0) > 0;
         const nextQueues = { ...this.state.queues };
         if (hadQueued) {
           const prevQueue = nextQueues[conversationId]!;
@@ -4311,30 +4638,26 @@ export class TinyBunnyCoreEngine {
         };
 
         writeJsonAtomic(this.statePath, nextState);
+        // Phase 3: promote binding after durable `state.json` commit, then emit events.
         this.state = nextState;
-        if (hadQueued) {
-          this.emitQueueChanged(conversationId);
-        }
-        if (candidateHiddenSession) {
-          this.commitMiniAppHiddenSession(appId, candidateHiddenSession);
-        } else {
-          const prevBinding = this.miniAppRuntimeSessions.get(appId);
-          if (prevBinding) {
-            this.retiredMiniAppRuntimeSessions.set(prevBinding.runtimeSessionId, {
-              appId,
-              segmentId: prevBinding.segmentId,
-            });
-            this.miniAppRuntimeSessions.delete(appId);
-            this.persistRuntimeSessionBindings();
-          }
-        }
+        this.promoteMiniAppHiddenSessionAfterStateCommit(
+          appId,
+          candidateHiddenSession,
+          nextSegmentId,
+        );
       } catch (commitError) {
+        if (candidateHiddenSession) {
+          this.unstageCandidateMiniAppHiddenSessionBestEffort(appId, nextSegmentId);
+        }
         if (syncedStagedPlugins && this.runtimeHost) {
           await this.rollbackAppDetailsSync(this.runtimeHost, appId);
         }
         throw commitError;
       }
 
+      if (hadQueued) {
+        this.emitQueueChanged(conversationId);
+      }
       this.events.emit({
         type: 'segment.changed',
         source: { kind: 'miniapp', appId },
@@ -5752,6 +6075,7 @@ export class TinyBunnyCoreEngine {
     this.miniAppAgentAccess.clear();
     this.miniAppAgentConcurrency.clear();
     this.miniAppRuntimeSessions.clear();
+    this.stagedMiniAppRuntimeSessions.clear();
     this.retiredMiniAppRuntimeSessions.clear();
     this.pendingMiniAppSessionCreates.clear();
     this.verifiedLiveSessionIds.clear();

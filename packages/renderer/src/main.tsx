@@ -59,9 +59,10 @@ function toConversationKey(targetAppId?: string): string {
   return targetAppId ? `miniapp:${targetAppId}` : 'bunny'
 }
 
-function fromCoreConversationId(rawId: string): string {
-  if (rawId === 'bunny' || rawId.startsWith('miniapp:')) return rawId
-  return `miniapp:${rawId}`
+function toMiniAppDraftKey(rawAppOrConversationId: string): string {
+  return rawAppOrConversationId.startsWith('miniapp:')
+    ? rawAppOrConversationId
+    : toConversationKey(rawAppOrConversationId)
 }
 
 function parseQueueRevision(revision: string): number | undefined {
@@ -543,7 +544,7 @@ function App() {
           if (cancelled) return
           setLiveShell(prev => applyCoreEvent(prev, event))
           if (event.type === 'composer.draft.appended') {
-            const draftKey = fromCoreConversationId(event.conversationId)
+            const draftKey = toMiniAppDraftKey(event.conversationId)
             setDrafts(prev => {
               const current = prev[draftKey] ?? ''
               return { ...prev, [draftKey]: current + event.text }
@@ -1073,8 +1074,9 @@ function App() {
     } catch (err) {
       const fresh = await realtime.listQueue(targetConversationId).catch(() => undefined)
       if (fresh) {
-        applyQueueSnapshot(fresh, { force: true })
-        if (!fresh.messages.some(m => m.id === messageId)) {
+        applyQueueSnapshot(fresh)
+        const latest = queuesRef.current[targetConversationId] ?? fresh
+        if (!latest.messages.some(m => m.id === messageId)) {
           setDrafts(prev => ({
             ...prev,
             [targetKey]: prev[targetKey] ? `${prev[targetKey]}\n${trimmed}` : trimmed,
@@ -1122,7 +1124,7 @@ function App() {
     } catch (err) {
       void realtime
         .listQueue(targetConversationId)
-        .then(fresh => applyQueueSnapshot(fresh, { force: true }))
+        .then(fresh => applyQueueSnapshot(fresh))
         .catch(() => undefined)
       notify(err instanceof Error ? err.message : '排队顺序刚发生变化，已刷新请重试')
     }
@@ -1156,7 +1158,7 @@ function App() {
     } catch (err) {
       void realtime
         .listQueue(targetConversationId)
-        .then(fresh => applyQueueSnapshot(fresh, { force: true }))
+        .then(fresh => applyQueueSnapshot(fresh))
         .catch(() => undefined)
       notify(err instanceof Error ? err.message : '排队列表刚发生变化，已刷新请重试')
     }

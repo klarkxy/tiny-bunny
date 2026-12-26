@@ -141,6 +141,32 @@ interface SniffedAttachmentType {
   readonly ebmlFallback?: boolean;
 }
 
+const FTYP_AVIF_BRANDS = new Set(['avif', 'avis']);
+const FTYP_HEIC_BRANDS = new Set(['heic', 'heix']);
+const FTYP_HEIF_BRANDS = new Set(['hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1']);
+const FTYP_MP4_VIDEO_BRANDS = new Set([
+  'isom',
+  'iso2',
+  'iso3',
+  'iso4',
+  'iso5',
+  'iso6',
+  'mp41',
+  'mp42',
+  'mp71',
+  'avc1',
+  'm4v ',
+  'm4vh',
+  'm4vp',
+  'dash',
+  '3gp4',
+  '3gp5',
+  '3gp6',
+  '3g2a',
+  'f4v ',
+  'msnv',
+]);
+
 function sniffMimeFromMagic(header: Buffer): SniffedAttachmentType | undefined {
   if (header.length >= 8 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47) {
     return { mimeType: 'image/png', kind: 'image' };
@@ -173,16 +199,23 @@ function sniffMimeFromMagic(header: Buffer): SniffedAttachmentType | undefined {
   }
   if (header.length >= 12 && header.subarray(4, 8).toString('ascii') === 'ftyp') {
     const brand = header.subarray(8, 12).toString('ascii').toLowerCase();
-    if (brand === 'avif' || brand === 'avis') {
+    if (FTYP_AVIF_BRANDS.has(brand)) {
       return { mimeType: 'image/avif', kind: 'image' };
     }
-    if (brand === 'heic' || brand === 'heix' || brand === 'mif1') {
+    if (FTYP_HEIC_BRANDS.has(brand)) {
       return { mimeType: 'image/heic', kind: 'image' };
+    }
+    if (FTYP_HEIF_BRANDS.has(brand)) {
+      return { mimeType: 'image/heif', kind: 'image' };
     }
     if (brand === 'qt  ') {
       return { mimeType: 'video/quicktime', kind: 'video' };
     }
-    return { mimeType: 'video/mp4', kind: 'video' };
+    if (FTYP_MP4_VIDEO_BRANDS.has(brand)) {
+      return { mimeType: 'video/mp4', kind: 'video' };
+    }
+    // Unknown ISO BMFF brand (e.g. audio containers like M4A): fall back to extension classification.
+    return undefined;
   }
   if (header.length >= 5 && header.subarray(0, 5).toString('ascii') === '%PDF-') {
     return { mimeType: 'application/pdf', kind: 'file' };
@@ -217,12 +250,23 @@ function classifyAttachment(filePath: string): { mimeType: string; kind: Attachm
   return { mimeType: 'application/octet-stream', kind: 'file' };
 }
 
-function sameResolvedPath(a: string, b: string): boolean {
-  const normA = canonicalizePathWithExistingAncestor(a);
-  const normB = canonicalizePathWithExistingAncestor(b);
-  return process.platform === 'win32'
-    ? normA.toLowerCase() === normB.toLowerCase()
-    : normA === normB;
+function normalizeStoredRealPath(filePath: string): string {
+  let normalized = path.resolve(filePath);
+  if (process.platform === 'win32') {
+    if (normalized.startsWith('\\\\?\\UNC\\')) {
+      normalized = `\\\\${normalized.slice('\\\\?\\UNC\\'.length)}`;
+    } else if (normalized.startsWith('\\\\?\\')) {
+      normalized = normalized.slice('\\\\?\\'.length);
+    }
+    normalized = normalized.toLowerCase();
+  }
+  return normalized;
+}
+
+function sameResolvedPath(currentRealPath: string, storedRealPath: string): boolean {
+  // Pure string/case normalization without calling realpathSync on `storedRealPath`,
+  // so replacing the registered file with a symlink to another target is always detected.
+  return normalizeStoredRealPath(currentRealPath) === normalizeStoredRealPath(storedRealPath);
 }
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
