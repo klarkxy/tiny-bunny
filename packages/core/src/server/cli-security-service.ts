@@ -79,6 +79,39 @@ const ALL_PATH_ACTIONS: readonly LocalPermissionAction[] = [
   'network',
 ];
 
+/** Tools that perform write/delete/execute operations and must not be allow-listed on read-only folders. */
+const READ_ONLY_INCOMPATIBLE_TOOLS: ReadonlySet<string> = new Set([
+  'write',
+  'edit',
+  'apply_patch',
+  'delete',
+  'remove',
+  'rm',
+  'mv',
+  'move',
+  'mkdir',
+  'bash',
+  'shell',
+  'exec',
+  'run_command',
+  'run_code',
+  'fs',
+]);
+
+function isWriteOrExecuteTool(toolName: string): boolean {
+  const lower = toolName.trim().toLowerCase();
+  if (READ_ONLY_INCOMPATIBLE_TOOLS.has(lower)) return true;
+  return (
+    lower.includes('write') ||
+    lower.includes('edit') ||
+    lower.includes('delete') ||
+    lower.includes('remove') ||
+    lower.includes('patch') ||
+    lower.includes('bash') ||
+    lower.includes('exec')
+  );
+}
+
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const SAFE_TOOL_NAME_RE = /^[A-Za-z0-9_.:/@-]{1,128}$/u;
 const SAFE_CONVERSATION_APP_RE = /^[A-Za-z0-9._-]{1,128}$/u;
@@ -123,7 +156,6 @@ interface PersistedSecurityFile {
   globalPermissionMode: CliPermissionMode;
   globalPermissionModeExplicit: boolean;
   globalPermissionModePendingSync: boolean;
-  conversationPermissionModes: Record<string, CliPermissionMode>;
   sandbox: CliSandboxConfig;
 }
 
@@ -199,10 +231,13 @@ function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
   }
 }
 
-function normalizePathForCompare(rawPath: string): string {
+function normalizePathForCompare(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const resolved = path.resolve(rawPath.replaceAll('\\', path.sep));
   const posix = resolved.split(path.sep).join('/').replace(/\/+$/u, '') || '/';
-  return process.platform === 'win32' ? posix.toLowerCase() : posix;
+  return platform === 'win32' ? posix.toLowerCase() : posix;
 }
 
 function toFolderPathPattern(folderPath: string): string {
@@ -217,6 +252,35 @@ function stripTrailingGlob(pattern: string): string {
   if (normalized.endsWith('/**')) return normalized.slice(0, -3) || '/';
   if (normalized.endsWith('/*')) return normalized.slice(0, -2) || '/';
   return normalized || '/';
+}
+
+/**
+ * Extracts the static directory/path prefix occurring before the first glob metacharacter
+ * (`*`, `?`, `[`) so revocation & downgrade cleanup catches nested rules like `/dir/**\/sub/*.txt`.
+ */
+function extractStaticGlobPrefix(pattern: string): string | undefined {
+  const posix = pattern.replaceAll('\\', '/');
+  const metaIdx = posix.search(/[*?[]/u);
+  if (metaIdx < 0) {
+    const trimmed = posix.replace(/\/+$/u, '');
+    return trimmed || '/';
+  }
+  const beforeMeta = posix.slice(0, metaIdx);
+  if (!beforeMeta) return undefined;
+  const lastSlash = beforeMeta.lastIndexOf('/');
+  if (lastSlash < 0) return undefined;
+  if (lastSlash === 0) return '/';
+  const dirPart = beforeMeta.slice(0, lastSlash);
+  if (/^[A-Za-z]:$/u.test(dirPart)) {
+    return `${dirPart}/`;
+  }
+  return dirPart;
+}
+
+function isSameOrSubpath(parentNormalized: string, candidateNormalized: string): boolean {
+  if (candidateNormalized === parentNormalized) return true;
+  if (parentNormalized === '/') return candidateNormalized.startsWith('/');
+  return candidateNormalized.startsWith(`${parentNormalized}/`);
 }
 
 function isValidPermissionMode(value: unknown): value is CliPermissionMode {
@@ -310,7 +374,10 @@ export function assertValidSandboxDeniedDomain(pattern: string): string {
   return trimmed;
 }
 
-function canonicalMatcherFingerprint(value: LocalPermissionRuleValue): string {
+function canonicalMatcherFingerprint(
+  value: LocalPermissionRuleValue,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const matcher = value.matcher;
   if (!matcher || matcher.kind === 'tool') {
     return `${value.toolName}|tool`;
@@ -319,7 +386,7 @@ function canonicalMatcherFingerprint(value: LocalPermissionRuleValue): string {
     return `${value.toolName}|command|${matcher.pattern}`;
   }
   const actions = matcher.actions?.length ? [...matcher.actions].sort().join(',') : 'all';
-  return `${value.toolName}|path|${normalizePathForCompare(stripTrailingGlob(matcher.pattern))}|${actions}`;
+  return `${value.toolName}|path|${normalizePathForCompare(stripTrailingGlob(matcher.pattern), platform)}|${actions}`;
 }
 
 function computeRuleId(source: CliPermissionRule['source'], effect: CliPermissionRuleEffect, key: string): string {
@@ -390,7 +457,6 @@ export class CliSecurityService {
       globalPermissionMode: 'default',
       globalPermissionModeExplicit: false,
       globalPermissionModePendingSync: false,
-      conversationPermissionModes: {},
       sandbox: defaultSandboxConfig(),
     };
     if (!existsSync(this.securityFilePath)) {
@@ -403,29 +469,12 @@ export class CliSecurityService {
         : 'default';
       const globalPermissionModeExplicit = parsed.globalPermissionModeExplicit === true;
       const globalPermissionModePendingSync = parsed.globalPermissionModePendingSync === true;
-      const conversationPermissionModes: Record<string, CliPermissionMode> = {};
-      if (
-        parsed.conversationPermissionModes &&
-        typeof parsed.conversationPermissionModes === 'object' &&
-        !Array.isArray(parsed.conversationPermissionModes)
-      ) {
-        for (const [key, val] of Object.entries(parsed.conversationPermissionModes)) {
-          if (FORBIDDEN_KEYS.has(key) || !isValidPermissionMode(val)) continue;
-          try {
-            const normalizedKey = normalizeConversationScopeId(key);
-            if (normalizedKey) conversationPermissionModes[normalizedKey] = val;
-          } catch {
-            // Skip invalid stored scope key.
-          }
-        }
-      }
       const sandbox = this.sanitizeLoadedSandbox(parsed.sandbox);
       return {
         version: 1,
         globalPermissionMode,
         globalPermissionModeExplicit,
         globalPermissionModePendingSync,
-        conversationPermissionModes,
         sandbox,
       };
     } catch {
@@ -580,25 +629,11 @@ export class CliSecurityService {
   }
 
   async getPermissionMode(conversationId?: string): Promise<CliPermissionModeState> {
-    const scope = normalizeConversationScopeId(conversationId);
+    // Validate optional conversationId syntax even though runtime permission mode is process-wide.
+    normalizeConversationScopeId(conversationId);
     const globalMode = await this.readGlobalPermissionMode();
-    if (!scope) {
-      return {
-        configured: globalMode,
-        effective: globalMode,
-      };
-    }
-    const conversationOverride = Object.prototype.hasOwnProperty.call(
-      this.persisted.conversationPermissionModes,
-      scope,
-    )
-      ? this.persisted.conversationPermissionModes[scope]
-      : undefined;
-    // Honest effective reporting: upstream local-runtime-v2 enforces a single process-wide
-    // `config.permissionMode` across sessions, so per-conversation preferences report their
-    // stored `configured` value alongside the real runtime-enforced `effective` mode.
     return {
-      configured: conversationOverride ?? globalMode,
+      configured: globalMode,
       effective: globalMode,
     };
   }
@@ -612,53 +647,44 @@ export class CliSecurityService {
       );
     }
     const scope = normalizeConversationScopeId(input.conversationId);
+    if (scope) {
+      throw new HttpError(
+        400,
+        'CONVERSATION_PERMISSION_MODE_UNSUPPORTED',
+        '当前运行时权限模式为全局生效，暂不支持单独覆盖某个会话的权限模式。',
+      );
+    }
     return this.runSerialized(
       () => this.modeMutationChain,
       (next) => {
         this.modeMutationChain = next;
       },
       async () => {
-        if (!scope) {
-          const host = this.deps.getLiveRuntimeHost();
-          let effective: CliPermissionMode = input.mode;
-          let pendingSync = true;
-          if (host) {
-            try {
-              await host.cliService.setPermissionMode({ mode: input.mode });
-              const readback = await host.cliService.getPermissionMode();
-              if (isValidPermissionMode(readback)) {
-                effective = readback;
-              }
-              pendingSync = false;
-            } catch (error) {
-              throw mapRuntimeError(error, 'Failed to update runtime permission mode.');
+        const host = this.deps.getLiveRuntimeHost();
+        let effective: CliPermissionMode = input.mode;
+        let pendingSync = true;
+        if (host) {
+          try {
+            await host.cliService.setPermissionMode({ mode: input.mode });
+            const readback = await host.cliService.getPermissionMode();
+            if (isValidPermissionMode(readback)) {
+              effective = readback;
             }
+            pendingSync = false;
+          } catch (error) {
+            throw mapRuntimeError(error, 'Failed to update runtime permission mode.');
           }
-          const next: PersistedSecurityFile = {
-            ...this.persisted,
-            globalPermissionMode: effective,
-            globalPermissionModeExplicit: true,
-            globalPermissionModePendingSync: pendingSync,
-          };
-          this.commitPersistedSecurity(next);
-          return {
-            configured: effective,
-            effective,
-          };
         }
-
-        const globalMode = await this.readGlobalPermissionMode();
         const next: PersistedSecurityFile = {
           ...this.persisted,
-          conversationPermissionModes: {
-            ...this.persisted.conversationPermissionModes,
-            [scope]: input.mode,
-          },
+          globalPermissionMode: effective,
+          globalPermissionModeExplicit: true,
+          globalPermissionModePendingSync: pendingSync,
         };
         this.commitPersistedSecurity(next);
         return {
-          configured: input.mode,
-          effective: globalMode,
+          configured: effective,
+          effective,
         };
       },
     );
@@ -828,15 +854,26 @@ export class CliSecurityService {
     return this.fallbackRuleStore;
   }
 
+  private effectivePlatform(): NodeJS.Platform {
+    return this.deps.platform ?? process.platform;
+  }
+
   private buildAuthorizedFolderIndex(): Map<string, string> {
+    const platform = this.effectivePlatform();
     const byNormalizedPath = new Map<string, string>();
     const folders = this.deps.settings.getSettings().files.folders;
     for (const grant of folders) {
       const hostPath = this.deps.settings.getFolderPath(grant.folder.id);
       if (!hostPath) continue;
-      byNormalizedPath.set(normalizePathForCompare(hostPath), grant.folder.id);
+      byNormalizedPath.set(normalizePathForCompare(hostPath, platform), grant.folder.id);
     }
     return byNormalizedPath;
+  }
+
+  private getFolderGrantAccess(folderId: string): 'read' | 'read-write' | undefined {
+    return this.deps.settings
+      .getSettings()
+      .files.folders.find((grant) => grant.folder.id === folderId)?.access;
   }
 
   private readManagedRules(folderIndex: ReadonlyMap<string, string>): CliPermissionRule[] {
@@ -898,6 +935,7 @@ export class CliSecurityService {
 
   private async loadResolvedRules(): Promise<readonly ResolvedRuleEntry[]> {
     const store = this.getRuleStore();
+    const platform = this.effectivePlatform();
     const folderIndex = this.buildAuthorizedFolderIndex();
     const rawRules = await store.listRules({ source: 'global' });
     const entries: ResolvedRuleEntry[] = [];
@@ -907,21 +945,24 @@ export class CliSecurityService {
       const matcher = raw.ruleValue.matcher;
       const toolName = raw.ruleValue.toolName;
       const effect = raw.ruleBehavior;
-      const fingerprint = canonicalMatcherFingerprint(raw.ruleValue);
+      const fingerprint = canonicalMatcherFingerprint(raw.ruleValue, platform);
 
       let source: CliPermissionRule['source'] = 'user';
       let target: CliPermissionRuleTarget = { kind: 'tool', toolName };
+      let editable = true;
 
       if (matcher?.kind === 'path') {
-        const basePath = normalizePathForCompare(stripTrailingGlob(matcher.pattern));
+        const basePath = normalizePathForCompare(stripTrailingGlob(matcher.pattern), platform);
         const matchedFolderId = folderIndex.get(basePath);
         if (matchedFolderId) {
           source = 'workspace';
           target = { kind: 'folder', toolName, folderId: matchedFolderId };
         } else {
-          // Never leak raw host filesystem paths to Shell UI for non-authorized/external rules.
+          // Never leak raw host filesystem paths to Shell UI for non-authorized/external rules,
+          // and mark them read-only so users cannot accidentally edit/delete hidden external path rules.
           source = 'user';
           target = { kind: 'tool', toolName };
+          editable = false;
         }
       }
 
@@ -932,7 +973,7 @@ export class CliSecurityService {
         view: {
           id,
           source,
-          editable: true,
+          editable,
           effect,
           target,
         },
@@ -976,11 +1017,23 @@ export class CliSecurityService {
       throw new HttpError(400, 'VALIDATION_ERROR', 'rule.target.folderId must not be empty.');
     }
     const authorizedPath = this.deps.resolveAuthorizedFolderPath(folderId);
+    const access = this.getFolderGrantAccess(folderId) ?? 'read';
+    let actions: readonly LocalPermissionAction[] = [...ALL_PATH_ACTIONS];
+    if (access === 'read' && input.effect === 'allow') {
+      if (isWriteOrExecuteTool(toolName)) {
+        throw new HttpError(
+          403,
+          'FOLDER_READ_ONLY',
+          `Folder "${folderId}" only has read-only access and cannot allow write/delete/execute tool "${toolName}".`,
+        );
+      }
+      actions = ['read'];
+    }
     const pattern = toFolderPathPattern(authorizedPath);
     const matcher: LocalPermissionMatcher = {
       kind: 'path',
       pattern,
-      actions: [...ALL_PATH_ACTIONS],
+      actions: [...actions],
     };
     return {
       source: 'workspace',
@@ -1050,12 +1103,13 @@ export class CliSecurityService {
         }
 
         const store = this.getRuleStore();
+        const platform = this.effectivePlatform();
         if (input.kind === 'create') {
           const built = this.buildRuntimeRuleValue(input.rule);
           const candidateId = computeRuleId(
             built.source,
             input.rule.effect,
-            canonicalMatcherFingerprint(built.ruleValue),
+            canonicalMatcherFingerprint(built.ruleValue, platform),
           );
           if (entries.some((entry) => entry.view.id === candidateId)) {
             throw new HttpError(409, 'DUPLICATE_RULE', 'An identical permission rule already exists.');
@@ -1112,7 +1166,7 @@ export class CliSecurityService {
           const nextId = computeRuleId(
             built.source,
             input.rule.effect,
-            canonicalMatcherFingerprint(built.ruleValue),
+            canonicalMatcherFingerprint(built.ruleValue, platform),
           );
           if (nextId !== targetId && entries.some((entry) => entry.view.id === nextId)) {
             throw new HttpError(409, 'DUPLICATE_RULE', 'An identical permission rule already exists.');
@@ -1166,8 +1220,82 @@ export class CliSecurityService {
   }
 
   /**
+   * Synchronizes permission rules when an existing folder grant is downgraded from `read-write`
+   * to `read`: removes write/delete/execute allow rules targeting the folder or its subpaths and
+   * tightens any remaining read-compatible allow rules to `actions: ['read']`.
+   */
+  async onFolderAccessDowngradedToRead(
+    folderId: string,
+    resolvedFolderPath?: string,
+  ): Promise<void> {
+    if (!folderId.trim() || !resolvedFolderPath) return;
+    await this.runSerialized(
+      () => this.ruleMutationChain,
+      (next) => {
+        this.ruleMutationChain = next;
+      },
+      async () => {
+        const platform = this.effectivePlatform();
+        const normalizedFolder = normalizePathForCompare(resolvedFolderPath, platform);
+        const store = this.getRuleStore();
+        const rawRules = await store.listRules({ source: 'global' });
+        const toRemove: Record<string, unknown>[] = [];
+        const toTighten: Record<string, unknown>[] = [];
+        for (const raw of rawRules) {
+          if (raw.ruleBehavior !== 'allow') continue;
+          const matcher = raw.ruleValue.matcher;
+          if (matcher?.kind !== 'path') continue;
+          const staticPrefix = extractStaticGlobPrefix(matcher.pattern);
+          if (!staticPrefix) continue;
+          const normalizedPrefix = normalizePathForCompare(staticPrefix, platform);
+          if (!isSameOrSubpath(normalizedFolder, normalizedPrefix)) continue;
+          const hasNonReadAction =
+            !matcher.actions ||
+            matcher.actions.length === 0 ||
+            matcher.actions.some((a) => a !== 'read');
+          if (isWriteOrExecuteTool(raw.ruleValue.toolName)) {
+            toRemove.push(this.toWireRulePayload(raw.ruleValue));
+          } else if (hasNonReadAction) {
+            toRemove.push(this.toWireRulePayload(raw.ruleValue));
+            toTighten.push({
+              tool_name: raw.ruleValue.toolName,
+              matcher: {
+                kind: 'path',
+                pattern: matcher.pattern,
+                actions: ['read'],
+              },
+            });
+          }
+        }
+        try {
+          if (toTighten.length > 0) {
+            await store.applyUpdate({
+              type: 'addRules',
+              source: 'global',
+              destination: 'global',
+              behavior: 'allow',
+              rules: toTighten,
+            });
+          }
+          if (toRemove.length > 0) {
+            await store.applyUpdate({
+              type: 'removeRules',
+              source: 'global',
+              destination: 'global',
+              behavior: 'allow',
+              rules: toRemove,
+            });
+          }
+        } catch (error) {
+          throw mapRuntimeError(error, 'Failed to tighten folder permission rules after read-only downgrade.');
+        }
+      },
+    );
+  }
+
+  /**
    * Synchronizes permission rules and sandbox folder references when a folder grant is revoked
-   * so revoked folders cannot retain stale workspace rules or deny lists.
+   * so revoked folders cannot retain stale workspace rules (including nested glob patterns) or deny lists.
    */
   async onFolderRevoked(folderId: string, resolvedFolderPath?: string): Promise<void> {
     const trimmedId = folderId.trim();
@@ -1180,7 +1308,8 @@ export class CliSecurityService {
       },
       async () => {
         if (!resolvedFolderPath) return;
-        const normalizedTarget = normalizePathForCompare(resolvedFolderPath);
+        const platform = this.effectivePlatform();
+        const normalizedTarget = normalizePathForCompare(resolvedFolderPath, platform);
         const store = this.getRuleStore();
         try {
           const rawRules = await store.listRules({ source: 'global' });
@@ -1188,8 +1317,10 @@ export class CliSecurityService {
           for (const raw of rawRules) {
             const matcher = raw.ruleValue.matcher;
             if (matcher?.kind !== 'path') continue;
-            const base = normalizePathForCompare(stripTrailingGlob(matcher.pattern));
-            if (base !== normalizedTarget) continue;
+            const staticPrefix = extractStaticGlobPrefix(matcher.pattern);
+            if (!staticPrefix) continue;
+            const normalizedPrefix = normalizePathForCompare(staticPrefix, platform);
+            if (!isSameOrSubpath(normalizedTarget, normalizedPrefix)) continue;
             const list = toRemoveByBehavior.get(raw.ruleBehavior) ?? [];
             list.push(this.toWireRulePayload(raw.ruleValue));
             toRemoveByBehavior.set(raw.ruleBehavior, list);
@@ -1204,8 +1335,8 @@ export class CliSecurityService {
               rules,
             });
           }
-        } catch {
-          // Best-effort cleanup; SettingsStore revocation already committed.
+        } catch (error) {
+          throw mapRuntimeError(error, 'Failed to remove permission rules for revoked folder.');
         }
       },
     );

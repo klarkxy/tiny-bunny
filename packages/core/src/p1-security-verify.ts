@@ -279,7 +279,7 @@ export async function runP1SecurityVerify(
     });
     assert.equal(badConvRes.status, 400);
 
-    // Per-conversation mode persists `configured` while honestly reporting global `effective` ('auto')
+    // R1 [ERROR 0a6acaeece34]: Per-conversation setPermissionMode must be rejected (400), never silently stored as a fake override
     const convSetRes = await rawHttpRequest({
       port: server1.port,
       method: 'PUT',
@@ -287,13 +287,30 @@ export async function runP1SecurityVerify(
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({ mode: 'bypassPermissions', conversationId: 'bunny' }),
     });
-    assert.equal(convSetRes.status, 200);
-    assert.deepEqual(convSetRes.json<CliPermissionModeState>(), {
-      configured: 'bypassPermissions',
+    assert.equal(
+      convSetRes.status,
+      400,
+      'Per-conversation setPermissionMode must return 400 CONVERSATION_PERMISSION_MODE_UNSUPPORTED',
+    );
+    assert.ok(
+      convSetRes.body.includes('CONVERSATION_PERMISSION_MODE_UNSUPPORTED'),
+      'Rejection must report CONVERSATION_PERMISSION_MODE_UNSUPPORTED',
+    );
+
+    // Querying with conversationId honestly returns the active global mode
+    const convGetRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/security/permission-mode?conversationId=bunny',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(convGetRes.status, 200);
+    assert.deepEqual(convGetRes.json<CliPermissionModeState>(), {
+      configured: 'auto',
       effective: 'auto',
     });
 
-    // Global mode remains 'auto' (not overwritten by conversation scope)
+    // Global mode remains 'auto'
     const globalCheckRes = await rawHttpRequest({
       port: server1.port,
       method: 'GET',
@@ -304,7 +321,7 @@ export async function runP1SecurityVerify(
       configured: 'auto',
       effective: 'auto',
     });
-    pass('All 5 permission modes (global & conversation scope + validation) verified');
+    pass('All 5 permission modes (global enforcement, conversation override rejection & validation) verified');
 
     // 2. Pending permissions & strict allowAlways enforcement + cross-session rule persistence
     const liveHost = server1.engine.getLiveRuntimeHost();
@@ -617,6 +634,73 @@ export async function runP1SecurityVerify(
       'Superseded "ask" tool rule must be removed on update',
     );
 
+    // R1 [WARNING d3d7c8dbe996]: Read-only folder grant must reject write/execute allow rules (403)
+    // and restrict read-compatible allow rules to `actions: ['read']` only.
+    const readOnlyFolderPath = path.join(runRoot, 'authorized-readonly-folder');
+    mkdirSync(readOnlyFolderPath, { recursive: true });
+    const grantRoRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/folders/grants',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        folder: { id: 'folder-p1b-ro', kind: 'folder', name: 'ReadOnly Docs' },
+        path: readOnlyFolderPath,
+        access: 'read',
+      }),
+    });
+    assert.equal(grantRoRes.status, 200);
+
+    const roWriteRuleRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/security/rules/change',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        kind: 'create',
+        expectedRevision: rules3.revision,
+        rule: {
+          effect: 'allow',
+          target: { kind: 'folder', toolName: 'write', folderId: 'folder-p1b-ro' },
+        },
+      }),
+    });
+    assert.equal(
+      roWriteRuleRes.status,
+      403,
+      'Read-only folder grant must reject allow rule for write tool with 403 FOLDER_READ_ONLY',
+    );
+    assert.ok(roWriteRuleRes.body.includes('FOLDER_READ_ONLY'));
+
+    const roReadRuleRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/security/rules/change',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        kind: 'create',
+        expectedRevision: rules3.revision,
+        rule: {
+          effect: 'allow',
+          target: { kind: 'folder', toolName: 'grep', folderId: 'folder-p1b-ro' },
+        },
+      }),
+    });
+    assert.equal(roReadRuleRes.status, 200);
+    const rawGlobalRulesAfterRo = await permCtx.permissionRules.listRules({ source: 'global' });
+    const storedRoRule = rawGlobalRulesAfterRo.find(
+      (r) =>
+        r.ruleValue.toolName === 'grep' &&
+        r.ruleValue.matcher?.kind === 'path' &&
+        r.ruleValue.matcher.pattern.toLowerCase().includes('authorized-readonly-folder'),
+    );
+    assert.ok(storedRoRule && storedRoRule.ruleValue.matcher?.kind === 'path');
+    assert.deepEqual(
+      storedRoRule.ruleValue.matcher.actions,
+      ['read'],
+      'Read-only folder allow rule must be restricted strictly to actions: ["read"]',
+    );
+
     // Verify folder rule is genuinely enforced by upstream LocalPermissionRuleStore
     const insideFolderCheck = await permCtx.permissionRules.check({
       toolName: 'glob',
@@ -632,7 +716,7 @@ export async function runP1SecurityVerify(
       sessionId: 'sess-p1b-folder-check',
     });
     assert.equal(outsideFolderCheck.behavior, 'ask', 'Folder rule must NOT allow glob outside granted folder');
-    pass('Permission rules CRUD, expectedRevision 409, managed read-only, folder scoping & zero raw path leak verified');
+    pass('Permission rules CRUD, expectedRevision 409, managed read-only, read-only folder restriction & zero raw path leak verified');
 
     // 4. Cross-platform honest sandbox (Windows disabled/unsupported, invalid domain/folder rejection)
     const initialSandboxRes = await rawHttpRequest({
@@ -770,7 +854,7 @@ export async function runP1SecurityVerify(
         headers: authHeaders(server2.ownerToken, server2.port),
       })
     ).json<CliPermissionModeState>();
-    assert.deepEqual(restartedConvMode, { configured: 'bypassPermissions', effective: 'auto' });
+    assert.deepEqual(restartedConvMode, { configured: 'auto', effective: 'auto' });
 
     // Rules survive restart
     const restartedRules = (
@@ -809,7 +893,88 @@ export async function runP1SecurityVerify(
     assert.equal(restartedSandbox.state, 'unsupported');
     assert.deepEqual(restartedSandbox.configured, enabledSandboxConfig);
 
-    // Revoking folder cleans up BOTH workspace permission rule AND sandbox denyWriteFolderIds
+    // R1 [WARNING 8a51ecb6e60b] + Gemini: seed a nested subpath glob rule `<grantedFolderPath>/**/sub/*.txt`
+    // and an external path rule `<outsideFolderPath>/**` before revoking `folder-p1b-1`.
+    const liveHost2 = server2.engine.getLiveRuntimeHost();
+    assert.ok(liveHost2);
+    const permCtx2 = liveHost2.host.apiHost.permissionRouteContext();
+    const grantedPosix = grantedFolderPath.split(path.sep).join('/');
+    const outsidePosix = outsideFolderPath.split(path.sep).join('/');
+    const nestedGlobPattern = `${grantedPosix}/**/sub/*.txt`;
+    const externalPathPattern = `${outsidePosix}/**`;
+    await permCtx2.permissionRules.applyUpdate({
+      type: 'addRules',
+      source: 'global',
+      destination: 'global',
+      behavior: 'allow',
+      rules: [
+        {
+          tool_name: 'read',
+          matcher: { kind: 'path', pattern: nestedGlobPattern, actions: ['read'] },
+        },
+        {
+          tool_name: 'list',
+          matcher: { kind: 'path', pattern: externalPathPattern, actions: ['read'] },
+        },
+      ],
+    });
+    // External unmatched path rule must be projected as read-only (`editable: false`)
+    const rulesWithExternal = (
+      await rawHttpRequest({
+        port: server2.port,
+        method: 'GET',
+        path: '/v1/cli/security/rules',
+        headers: authHeaders(server2.ownerToken, server2.port),
+      })
+    ).json<CliPermissionRules>();
+    const externalListRule = rulesWithExternal.rules.find(
+      (r) => r.target.kind === 'tool' && r.target.toolName === 'list' && r.editable === false,
+    );
+    assert.ok(
+      externalListRule,
+      'External unmatched path rule must be projected as editable: false so users cannot blindly mutate hidden paths',
+    );
+    const deleteExternalRes = await rawHttpRequest({
+      port: server2.port,
+      method: 'POST',
+      path: '/v1/cli/security/rules/change',
+      headers: authHeaders(server2.ownerToken, server2.port),
+      body: JSON.stringify({
+        kind: 'delete',
+        expectedRevision: rulesWithExternal.revision,
+        id: externalListRule.id,
+      }),
+    });
+    assert.equal(deleteExternalRes.status, 403, 'Deleting read-only external path rule must return 403');
+
+    // Downgrading `folder-p1b-1` from read-write -> read must tighten its `glob` rule to actions: ['read']
+    const downgradeRes = await rawHttpRequest({
+      port: server2.port,
+      method: 'POST',
+      path: '/v1/folders/grants',
+      headers: authHeaders(server2.ownerToken, server2.port),
+      body: JSON.stringify({
+        folder: { id: 'folder-p1b-1', kind: 'folder', name: 'Workspace Docs' },
+        path: grantedFolderPath,
+        access: 'read',
+      }),
+    });
+    assert.equal(downgradeRes.status, 200);
+    const rawAfterDowngrade = await permCtx2.permissionRules.listRules({ source: 'global' });
+    const downgradedGlobRule = rawAfterDowngrade.find(
+      (r) =>
+        r.ruleValue.toolName === 'glob' &&
+        r.ruleValue.matcher?.kind === 'path' &&
+        r.ruleValue.matcher.pattern.toLowerCase().includes('authorized-workspace-folder'),
+    );
+    assert.ok(downgradedGlobRule && downgradedGlobRule.ruleValue.matcher?.kind === 'path');
+    assert.deepEqual(
+      downgradedGlobRule.ruleValue.matcher.actions,
+      ['read'],
+      'Downgrading folder grant to read must tighten existing allow rule actions to ["read"]',
+    );
+
+    // Revoking folder cleans up root workspace rule, nested `/**/sub/*.txt` rule AND sandbox denyWriteFolderIds
     const revokeRes = await rawHttpRequest({
       port: server2.port,
       method: 'PUT',
@@ -818,6 +983,24 @@ export async function runP1SecurityVerify(
       body: JSON.stringify({ kind: 'revoke-folder', folderId: 'folder-p1b-1' }),
     });
     assert.equal(revokeRes.status, 200);
+
+    const rawAfterRevoke = await permCtx2.permissionRules.listRules({ source: 'global' });
+    assert.ok(
+      !rawAfterRevoke.some(
+        (r) =>
+          r.ruleValue.matcher?.kind === 'path' &&
+          r.ruleValue.matcher.pattern === nestedGlobPattern,
+      ),
+      'Revoking a folder must also remove nested subpath glob rules like /folder/**/sub/*.txt',
+    );
+    assert.ok(
+      rawAfterRevoke.some(
+        (r) =>
+          r.ruleValue.matcher?.kind === 'path' &&
+          r.ruleValue.matcher.pattern === externalPathPattern,
+      ),
+      'Revoking a folder must NOT remove unrelated external path rules',
+    );
 
     const rulesAfterRevoke = (
       await rawHttpRequest({

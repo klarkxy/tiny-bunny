@@ -2757,6 +2757,12 @@ export class TinyBunnyCoreEngine {
       return this.getSettings();
     }
 
+    if (change.kind === 'grant-folder' && change.access === 'read') {
+      const folderPath = this.settings.getFolderPath(change.folder.id);
+      await this.cliSecurity.onFolderAccessDowngradedToRead(change.folder.id, folderPath);
+      return this.getSettings();
+    }
+
     if (change.kind === 'configure-provider') {
       if (this.runtimeMode !== 'offline') {
         if (this.runtimeHost || this.runtimeInitPromise) {
@@ -2889,6 +2895,19 @@ export class TinyBunnyCoreEngine {
 
   grantFolder(input: FolderGrantInput): Settings {
     this.settings.grantHostFolder(input);
+    if (input.access === 'read') {
+      void this.cliSecurity
+        .onFolderAccessDowngradedToRead(input.folder.id, input.path)
+        .catch(() => undefined);
+    }
+    return this.getSettings();
+  }
+
+  async grantFolderAsync(input: FolderGrantInput): Promise<Settings> {
+    this.settings.grantHostFolder(input);
+    if (input.access === 'read') {
+      await this.cliSecurity.onFolderAccessDowngradedToRead(input.folder.id, input.path);
+    }
     return this.getSettings();
   }
 

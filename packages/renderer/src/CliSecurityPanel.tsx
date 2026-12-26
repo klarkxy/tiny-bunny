@@ -78,11 +78,49 @@ const FS_MODE_OPTIONS: readonly {
   { id: 'full_access', label: '完全访问' },
 ]
 
-const DOMAIN_PATTERN =
-  /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/iu
+function isValidSandboxPort(port: string | undefined): boolean {
+  if (port === undefined) return true
+  const value = Number(port)
+  return /^[1-9][0-9]{0,4}$/u.test(port) && Number.isInteger(value) && value <= 65_535
+}
 
-function toModeScopeKey(scope: 'global' | 'conversation', conversationId?: string): string {
-  return scope === 'conversation' && conversationId ? `conv:${conversationId}` : 'global'
+function isValidSandboxIpv6(host: string): boolean {
+  if (!host.includes(':') || /\s|%/u.test(host)) return false
+  try {
+    const parsed = new URL(`http://[${host}]/`)
+    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+  } catch {
+    return false
+  }
+}
+
+function isValidSandboxDomainHost(host: string): boolean {
+  if (host.includes('://') || host.includes('/') || host.includes(':') || /\s/u.test(host)) {
+    return false
+  }
+  if (host === 'localhost') return true
+  if (host.startsWith('*.')) {
+    const parts = host.slice(2).split('.')
+    return parts.length >= 2 && parts.every(part => part.length > 0 && !part.includes('*'))
+  }
+  if (host.includes('*')) return false
+  return host.includes('.') && !host.startsWith('.') && !host.endsWith('.')
+}
+
+function isValidSandboxDeniedDomain(pattern: string): boolean {
+  const trimmed = pattern.trim()
+  if (!trimmed || trimmed.length > 255) return false
+  const bracketedIpv6 = /^\[([^\]]+)\](?::(.+))?$/u.exec(trimmed)
+  if (bracketedIpv6) {
+    return isValidSandboxIpv6(bracketedIpv6[1] ?? '') && isValidSandboxPort(bracketedIpv6[2])
+  }
+  if ((trimmed.match(/:/gu) ?? []).length > 1) return false
+  const portSeparator = trimmed.lastIndexOf(':')
+  const host = portSeparator > -1 ? trimmed.slice(0, portSeparator) : trimmed
+  const port = portSeparator > -1 ? trimmed.slice(portSeparator + 1) : undefined
+  if (!isValidSandboxPort(port)) return false
+  if (host === '*') return true
+  return isValidSandboxDomainHost(host)
 }
 
 function isRevisionConflictError(err: unknown): boolean {
@@ -100,17 +138,12 @@ function parseDeniedDomains(raw: string): {
     new Set(
       raw
         .split(/[,，\n\s]+/u)
-        .map(s => s.trim().toLowerCase())
+        .map(s => s.trim())
         .filter(Boolean),
     ),
   )
   for (const domain of items) {
-    if (
-      domain.includes('://') ||
-      domain.includes('/') ||
-      domain.includes(':') ||
-      !DOMAIN_PATTERN.test(domain)
-    ) {
+    if (!isValidSandboxDeniedDomain(domain)) {
       return { domains: [], invalid: domain }
     }
   }
@@ -164,7 +197,6 @@ export interface CliSecurityPanelProps {
 export function CliSecurityPanel({
   cliSecurity,
   visible,
-  activeConversationId,
   authorizedFolders,
   onChooseAndGrantFolder,
   onRevokeFolder,
@@ -174,9 +206,7 @@ export function CliSecurityPanel({
   const [loading, setLoading] = useState(false)
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
 
-  // 1. Permission mode (strict scoped state machine)
-  const [modeScope, setModeScope] = useState<'global' | 'conversation'>('global')
-  const [loadedModeScopeKey, setLoadedModeScopeKey] = useState<string | null>(null)
+  // 1. Permission mode (process-wide global setting)
   const [modeLoadError, setModeLoadError] = useState<string | null>(null)
   const [modeState, setModeState] = useState<CliPermissionModeState | null>(null)
   const [savingMode, setSavingMode] = useState(false)
@@ -195,19 +225,12 @@ export function CliSecurityPanel({
   // 4. Folder grant action state
   const [folderBusy, setFolderBusy] = useState(false)
 
-  const currentModeScopeKey = toModeScopeKey(modeScope, activeConversationId)
   const refreshSeqRef = useRef(0)
   const modeLoadSeqRef = useRef(0)
   const rulesMutationSeqRef = useRef(0)
   const sandboxMutationSeqRef = useRef(0)
   const sandboxDirtyRef = useRef(false)
   const prevFoldersFingerprintRef = useRef<string | null>(null)
-  const modeScopeRef = useRef<'global' | 'conversation'>(modeScope)
-  modeScopeRef.current = modeScope
-  const activeConversationIdRef = useRef(activeConversationId)
-  activeConversationIdRef.current = activeConversationId
-  const activeModeScopeKeyRef = useRef(currentModeScopeKey)
-  activeModeScopeKeyRef.current = currentModeScopeKey
 
   const folderNameById = useMemo(() => {
     const map = new Map<string, string>()
@@ -230,40 +253,21 @@ export function CliSecurityPanel({
     [onNotify],
   )
 
-  const loadPermissionModeForScope = useCallback(
-    async (
-      scope: 'global' | 'conversation',
-      options?: { readonly conversationIdOverride?: string },
-    ) => {
-      const targetConvId =
-        scope === 'conversation'
-          ? (options?.conversationIdOverride ?? activeConversationIdRef.current)
-          : undefined
-      const targetScopeKey = toModeScopeKey(scope, targetConvId)
-      const seq = ++modeLoadSeqRef.current
-      setLoadedModeScopeKey(null)
+  const loadPermissionMode = useCallback(async () => {
+    const seq = ++modeLoadSeqRef.current
+    setModeLoadError(null)
+    try {
+      const nextMode = await cliSecurity.getPermissionMode()
+      if (seq !== modeLoadSeqRef.current) return
+      setModeState(nextMode)
       setModeLoadError(null)
-      setModeState(null)
-      try {
-        const nextMode = await cliSecurity.getPermissionMode(targetConvId)
-        if (seq !== modeLoadSeqRef.current || activeModeScopeKeyRef.current !== targetScopeKey) {
-          return
-        }
-        setModeState(nextMode)
-        setLoadedModeScopeKey(targetScopeKey)
-        setModeLoadError(null)
-      } catch (err) {
-        if (seq !== modeLoadSeqRef.current || activeModeScopeKeyRef.current !== targetScopeKey) {
-          return
-        }
-        const msg = err instanceof Error ? err.message : '读取当前范围的权限模式失败，请重试'
-        setLoadedModeScopeKey(null)
-        setModeLoadError(msg)
-        setBanner({ ok: false, text: msg })
-      }
-    },
-    [cliSecurity],
-  )
+    } catch (err) {
+      if (seq !== modeLoadSeqRef.current) return
+      const msg = err instanceof Error ? err.message : '读取权限模式失败，请重试'
+      setModeLoadError(msg)
+      setBanner({ ok: false, text: msg })
+    }
+  }, [cliSecurity])
 
   const refreshAll = useCallback(
     async (options?: { readonly preserveSandboxDraft?: boolean }) => {
@@ -271,23 +275,19 @@ export function CliSecurityPanel({
       const modeSeq = ++modeLoadSeqRef.current
       const startRulesSeq = rulesMutationSeqRef.current
       const startSandboxSeq = sandboxMutationSeqRef.current
-      const scope = modeScopeRef.current
-      const targetConvId = scope === 'conversation' ? activeConversationIdRef.current : undefined
-      const targetScopeKey = toModeScopeKey(scope, targetConvId)
       if (!options?.preserveSandboxDraft) {
         sandboxDirtyRef.current = false
       }
       setLoading(true)
       try {
         const [nextMode, nextRules, nextSandbox] = await Promise.all([
-          cliSecurity.getPermissionMode(targetConvId),
+          cliSecurity.getPermissionMode(),
           cliSecurity.listRules(),
           cliSecurity.getSandbox(),
         ])
         if (seq !== refreshSeqRef.current) return
-        if (modeSeq === modeLoadSeqRef.current && activeModeScopeKeyRef.current === targetScopeKey) {
+        if (modeSeq === modeLoadSeqRef.current) {
           setModeState(nextMode)
-          setLoadedModeScopeKey(targetScopeKey)
           setModeLoadError(null)
         }
         if (rulesMutationSeqRef.current === startRulesSeq) {
@@ -303,8 +303,7 @@ export function CliSecurityPanel({
       } catch (err) {
         if (seq !== refreshSeqRef.current) return
         const msg = err instanceof Error ? err.message : '读取权限与沙箱配置失败，请稍后重试'
-        if (modeSeq === modeLoadSeqRef.current && activeModeScopeKeyRef.current === targetScopeKey) {
-          setLoadedModeScopeKey(null)
+        if (modeSeq === modeLoadSeqRef.current) {
           setModeLoadError(msg)
         }
         setBanner({ ok: false, text: msg })
@@ -315,29 +314,11 @@ export function CliSecurityPanel({
     [cliSecurity],
   )
 
-  // Reset scope to global if active conversation disappears.
-  useEffect(() => {
-    if (!activeConversationId && modeScope === 'conversation') {
-      setModeScope('global')
-      activeModeScopeKeyRef.current = 'global'
-      setLoadedModeScopeKey(null)
-      setModeState(null)
-    }
-  }, [activeConversationId, modeScope])
-
   useEffect(() => {
     if (!visible) return
     sandboxDirtyRef.current = false
     void refreshAll({ preserveSandboxDraft: false })
   }, [visible, refreshAll])
-
-  // Reload conversation-scoped mode when switching conversations.
-  useEffect(() => {
-    if (!visible || modeScope !== 'conversation') return
-    void loadPermissionModeForScope('conversation', {
-      conversationIdOverride: activeConversationId,
-    })
-  }, [visible, modeScope, activeConversationId, loadPermissionModeForScope])
 
   // Sync rules and prune revoked folders from sandbox draft whenever authorized folders change.
   const authorizedFoldersFingerprint = useMemo(
@@ -398,40 +379,27 @@ export function CliSecurityPanel({
     }
   }, [visible, authorizedFoldersFingerprint, authorizedFolderIdSet, cliSecurity])
 
-  function handleSwitchModeScope(nextScope: 'global' | 'conversation') {
-    if (nextScope === modeScope || savingMode) return
-    const nextConvId = nextScope === 'conversation' ? activeConversationId : undefined
-    modeScopeRef.current = nextScope
-    activeModeScopeKeyRef.current = toModeScopeKey(nextScope, nextConvId)
-    setModeScope(nextScope)
-    void loadPermissionModeForScope(nextScope, { conversationIdOverride: nextConvId })
-  }
-
   async function handleSelectMode(nextMode: CliPermissionMode) {
     if (savingMode) return
-    if (loadedModeScopeKey !== currentModeScopeKey || modeLoadError) {
-      report(false, '当前范围的权限模式尚未加载完成，请稍后重试')
+    if (!modeState || modeLoadError) {
+      report(false, '权限模式尚未加载完成，请稍后重试')
       return
     }
-    const capturedScope = modeScope
-    const capturedConvId = capturedScope === 'conversation' ? activeConversationId : undefined
-    const capturedScopeKey = toModeScopeKey(capturedScope, capturedConvId)
     const seq = ++modeLoadSeqRef.current
 
     setSavingMode(true)
     try {
-      const updated = await cliSecurity.setPermissionMode(nextMode, capturedConvId)
-      if (seq === modeLoadSeqRef.current && activeModeScopeKeyRef.current === capturedScopeKey) {
+      const updated = await cliSecurity.setPermissionMode(nextMode)
+      if (seq === modeLoadSeqRef.current) {
         setModeState(updated)
-        setLoadedModeScopeKey(capturedScopeKey)
         setModeLoadError(null)
       }
       onSecurityUpdated?.()
       report(
         true,
-        capturedConvId
-          ? `当前对话权限模式已设为「${MODE_LABELS[updated.effective]}」`
-          : `默认权限模式已设为「${MODE_LABELS[updated.effective]}」`,
+        updated.configured === updated.effective
+          ? `全局权限模式已设为「${MODE_LABELS[updated.effective]}」`
+          : `全局权限模式已保存为「${MODE_LABELS[updated.configured]}」（当前生效「${MODE_LABELS[updated.effective]}」）`,
       )
     } catch (err) {
       report(false, err instanceof Error ? err.message : '保存权限模式失败')
@@ -581,7 +549,7 @@ export function CliSecurityPanel({
     if (parsedDomains.invalid) {
       report(
         false,
-        `域名「${parsedDomains.invalid}」格式无效，请填写纯域名（如 example.com 或 *.example.com）`,
+        `域名「${parsedDomains.invalid}」格式无效，可填域名、localhost、通配符或带端口地址（如 example.com、*.internal.local:8443）`,
       )
       return
     }
@@ -646,7 +614,7 @@ export function CliSecurityPanel({
     }
   }
 
-  const modeReady = loadedModeScopeKey === currentModeScopeKey && !modeLoadError && Boolean(modeState)
+  const modeReady = !modeLoadError && Boolean(modeState)
   const isAdvancedModeSelected =
     modeState?.configured === 'acceptEdits' || modeState?.configured === 'off'
 
@@ -685,29 +653,12 @@ export function CliSecurityPanel({
           <strong>
             <Shield size={14} /> 权限模式
           </strong>
-          {activeConversationId && (
-            <div className="delivery-switch ml-auto" role="group" aria-label="权限模式作用范围">
-              <button
-                type="button"
-                aria-pressed={modeScope === 'global'}
-                disabled={savingMode}
-                onClick={() => handleSwitchModeScope('global')}
-              >
-                全局默认
-              </button>
-              <button
-                type="button"
-                aria-pressed={modeScope === 'conversation'}
-                disabled={savingMode}
-                onClick={() => handleSwitchModeScope('conversation')}
-              >
-                仅本页
-              </button>
-            </div>
-          )}
+          <small className="ml-auto">全局生效</small>
         </div>
 
-        <p className="account-hint">控制执行文件改动、命令或工具前是否先询问你确认。</p>
+        <p className="account-hint">
+          全局生效（适用于主对话与所有小程序），控制执行文件改动、命令或工具前是否先询问你确认。
+        </p>
 
         {modeLoadError ? (
           <div className="account-banner" role="alert" data-tone="error">
@@ -715,13 +666,13 @@ export function CliSecurityPanel({
             <button
               type="button"
               className="mini-btn"
-              onClick={() => void loadPermissionModeForScope(modeScope)}
+              onClick={() => void loadPermissionMode()}
             >
               重试
             </button>
           </div>
         ) : !modeReady || !modeState ? (
-          <p className="account-hint">正在读取当前范围的权限模式…</p>
+          <p className="account-hint">正在读取权限模式…</p>
         ) : (
           <>
             {modeState.configured !== modeState.effective && (
@@ -1186,7 +1137,7 @@ export function CliSecurityPanel({
               <input
                 type="text"
                 className="composer-input"
-                placeholder="逗号分隔，例如 example.com, *.corp.local"
+                placeholder="逗号分隔，例如 example.com, localhost:8080, *.internal.local:8443"
                 value={sandboxDraft.deniedDomainsText}
                 disabled={savingSandbox}
                 onChange={e => {

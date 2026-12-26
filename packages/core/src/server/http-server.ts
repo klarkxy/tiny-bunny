@@ -366,7 +366,7 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
 
     if (method === 'POST' && pathname === '/v1/folders/grants') {
       const body = validateFolderGrantInput(await readJsonBody(req));
-      const updated = engine.grantFolder(body);
+      const updated = await engine.grantFolderAsync(body);
       sendJson(res, 200, updated);
       return;
     }
