@@ -10,11 +10,19 @@ import type {
   CoreEditMessageInput,
   CoreExecuteCommandInput,
   CoreIpcDescriptor,
+  CoreMcpAuthCancelInput,
+  CoreMcpAuthCompleteInput,
+  CoreMcpAuthStartInput,
+  CoreMcpAuthStartResponse,
+  CoreMcpServerCreateInput,
+  CoreMcpServerEditMeta,
+  CoreMcpServerUpdateInput,
   CoreOAuthCancelInput,
   CoreOAuthCompleteInput,
   CoreOAuthLogoutInput,
   CoreOAuthLogoutResponse,
   CoreOAuthStartResponse,
+  CorePluginInstallInput,
   CoreProviderDeleteInput,
   CoreProviderDiscoverInput,
   CoreProviderSaveCandidateInput,
@@ -26,10 +34,13 @@ import type {
   CoreSelectAdvisorInput,
   CoreSelectModelInput,
   CoreSetChatFlagInput,
+  CoreSetEnabledInput,
   CoreSetMiniMaxApiKeyInput,
   CoreSetMiniMaxBaseUrlInput,
   CoreSetModelFavoriteInput,
   CoreSetPermissionModeInput,
+  CoreSkillInstallInput,
+  CoreSkillPreviewInput,
   CoreSnapshot,
   CoreUpdateSessionInput,
   FolderGrantInput,
@@ -69,6 +80,11 @@ import type {
   CliGoal,
   CliGoalInput,
   CliGoalPatch,
+  CliInstalledPlugin,
+  CliMcpAuthAttempt,
+  CliMcpProbeResult,
+  CliMcpServer,
+  CliMcpSessionOverride,
   CliModelOption,
   CliModelSelection,
   CliOAuthStartInput,
@@ -78,6 +94,7 @@ import type {
   CliPermissionRuleChange,
   CliPermissionRules,
   CliPlanState,
+  CliPluginListing,
   CliProviderCandidate,
   CliProviderPreset,
   CliProviderTestResult,
@@ -92,6 +109,9 @@ import type {
   CliSessionListQuery,
   CliSessionRewindInput,
   CliSessionTree,
+  CliSkill,
+  CliSkillHubCatalog,
+  CliSkillPreview,
   CliSlashCommand,
   CliUsageSummary,
   CompactionInput,
@@ -1197,6 +1217,220 @@ export class CoreManager {
       input,
       { retryOnTransportError: false },
     )
+  }
+
+  // ---- P1-D: Extensions Center — MCP, Plugins & MiniApps, Skills & SkillHub ----
+
+  listCliMcpServers(): Promise<readonly CliMcpServer[]> {
+    return this.request<readonly CliMcpServer[]>('GET', '/v1/cli/extensions/mcp/servers')
+  }
+
+  getCliMcpServer(id: string): Promise<CliMcpServer> {
+    return this.request<CliMcpServer>(
+      'GET',
+      `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}`,
+    )
+  }
+
+  getCliMcpServerEditMeta(id: string): Promise<CoreMcpServerEditMeta> {
+    return this.request<CoreMcpServerEditMeta>(
+      'GET',
+      `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/edit-meta`,
+    )
+  }
+
+  createCliMcpServer(input: CoreMcpServerCreateInput): Promise<CliMcpServer> {
+    return this.request<CliMcpServer>('POST', '/v1/cli/extensions/mcp/servers', input, {
+      retryOnTransportError: false,
+    })
+  }
+
+  updateCliMcpServer(id: string, input: CoreMcpServerUpdateInput): Promise<CliMcpServer> {
+    return this.request<CliMcpServer>(
+      'PUT',
+      `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  setCliMcpServerEnabled(id: string, input: CoreSetEnabledInput): Promise<CliMcpServer> {
+    return this.request<CliMcpServer>(
+      'PUT',
+      `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/enabled`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  deleteCliMcpServer(id: string): Promise<void> {
+    return this.request<void>(
+      'DELETE',
+      `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}`,
+      undefined,
+      { retryOnTransportError: false },
+    )
+  }
+
+  probeCliMcpServer(id: string): Promise<CliMcpProbeResult> {
+    return this.request<CliMcpProbeResult>(
+      'POST',
+      `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/probe`,
+      {},
+      { retryOnTransportError: false },
+    )
+  }
+
+  getCliSessionMcp(conversationId: ConversationId): Promise<CliMcpSessionOverride> {
+    return this.request<CliMcpSessionOverride>(
+      'GET',
+      `/v1/cli/extensions/mcp/sessions/${encodeURIComponent(conversationId)}`,
+    )
+  }
+
+  setCliSessionMcp(
+    conversationId: ConversationId,
+    input: CliMcpSessionOverride,
+  ): Promise<CliMcpSessionOverride> {
+    return this.request<CliMcpSessionOverride>(
+      'PUT',
+      `/v1/cli/extensions/mcp/sessions/${encodeURIComponent(conversationId)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  getCliMcpAuth(id: string): Promise<CliMcpAuthAttempt> {
+    return this.request<CliMcpAuthAttempt>(
+      'GET',
+      `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/auth`,
+    )
+  }
+
+  startCliMcpAuth(
+    id: string,
+    input: CoreMcpAuthStartInput = {},
+  ): Promise<CoreMcpAuthStartResponse> {
+    return this.request<CoreMcpAuthStartResponse>(
+      'POST',
+      `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/auth/start`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  completeCliMcpAuth(id: string, input: CoreMcpAuthCompleteInput): Promise<CliMcpAuthAttempt> {
+    return this.request<CliMcpAuthAttempt>(
+      'POST',
+      `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/auth/complete`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  cancelCliMcpAuth(id: string, input: CoreMcpAuthCancelInput): Promise<CliMcpAuthAttempt> {
+    return this.request<CliMcpAuthAttempt>(
+      'POST',
+      `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/auth/cancel`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  clearCliMcpAuth(id: string): Promise<CliMcpAuthAttempt> {
+    return this.request<CliMcpAuthAttempt>(
+      'DELETE',
+      `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/auth`,
+      undefined,
+      { retryOnTransportError: false },
+    )
+  }
+
+  listCliMarketplacePlugins(q?: string): Promise<readonly CliPluginListing[]> {
+    const query = q ? `?q=${encodeURIComponent(q)}` : ''
+    return this.request<readonly CliPluginListing[]>(
+      'GET',
+      `/v1/cli/extensions/plugins/marketplace${query}`,
+    )
+  }
+
+  listCliLocalPlugins(q?: string): Promise<readonly CliPluginListing[]> {
+    const query = q ? `?q=${encodeURIComponent(q)}` : ''
+    return this.request<readonly CliPluginListing[]>(
+      'GET',
+      `/v1/cli/extensions/plugins/local${query}`,
+    )
+  }
+
+  listCliInstalledPlugins(): Promise<readonly CliInstalledPlugin[]> {
+    return this.request<readonly CliInstalledPlugin[]>(
+      'GET',
+      '/v1/cli/extensions/plugins/installed',
+    )
+  }
+
+  installCliPlugin(input: CorePluginInstallInput): Promise<CliInstalledPlugin> {
+    return this.request<CliInstalledPlugin>('POST', '/v1/cli/extensions/plugins/install', input, {
+      retryOnTransportError: false,
+    })
+  }
+
+  setCliPluginEnabled(id: string, input: CoreSetEnabledInput): Promise<CliInstalledPlugin> {
+    return this.request<CliInstalledPlugin>(
+      'PUT',
+      `/v1/cli/extensions/plugins/${encodeURIComponent(id)}/enabled`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  uninstallCliPlugin(id: string): Promise<void> {
+    return this.request<void>(
+      'DELETE',
+      `/v1/cli/extensions/plugins/${encodeURIComponent(id)}`,
+      undefined,
+      { retryOnTransportError: false },
+    )
+  }
+
+  refreshCliPlugins(): Promise<readonly CliInstalledPlugin[]> {
+    return this.request<readonly CliInstalledPlugin[]>(
+      'POST',
+      '/v1/cli/extensions/plugins/refresh',
+      {},
+      { retryOnTransportError: false },
+    )
+  }
+
+  listCliSkills(conversationId?: ConversationId): Promise<readonly CliSkill[]> {
+    const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : ''
+    return this.request<readonly CliSkill[]>('GET', `/v1/cli/extensions/skills${query}`)
+  }
+
+  setCliSkillEnabled(id: string, input: CoreSetEnabledInput): Promise<CliSkill> {
+    return this.request<CliSkill>(
+      'PUT',
+      `/v1/cli/extensions/skills/${encodeURIComponent(id)}/enabled`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  listCliSkillHub(q?: string): Promise<CliSkillHubCatalog> {
+    const query = q ? `?q=${encodeURIComponent(q)}` : ''
+    return this.request<CliSkillHubCatalog>('GET', `/v1/cli/extensions/skills/hub${query}`)
+  }
+
+  previewCliSkill(input: CoreSkillPreviewInput): Promise<CliSkillPreview> {
+    return this.request<CliSkillPreview>('POST', '/v1/cli/extensions/skills/preview', input, {
+      retryOnTransportError: false,
+    })
+  }
+
+  installCliSkill(input: CoreSkillInstallInput): Promise<CliSkill> {
+    return this.request<CliSkill>('POST', '/v1/cli/extensions/skills/install', input, {
+      retryOnTransportError: false,
+    })
   }
 
   replyPermission(id: string, input: PermissionResponse): Promise<void> {

@@ -14,9 +14,16 @@ import type {
   CliChatFlagState,
   CliChatSendInput,
   CliCommandResult,
+  CliExtensionsBridge,
   CliGoal,
   CliGoalInput,
   CliGoalPatch,
+  CliInstalledPlugin,
+  CliMcpAuthAttempt,
+  CliMcpProbeResult,
+  CliMcpServer,
+  CliMcpServerEdit,
+  CliMcpSessionOverride,
   CliModelOption,
   CliModelSelection,
   CliOAuthProvider,
@@ -29,6 +36,8 @@ import type {
   CliPermissionRuleChange,
   CliPermissionRules,
   CliPlanState,
+  CliPluginInstallInput,
+  CliPluginListing,
   CliProviderCandidate,
   CliProviderCandidateTarget,
   CliProviderDraft,
@@ -48,6 +57,9 @@ import type {
   CliSessionListQuery,
   CliSessionRewindInput,
   CliSessionTree,
+  CliSkill,
+  CliSkillHubCatalog,
+  CliSkillPreview,
   CliSlashCommand,
   CliUsageSummary,
   CompactionResult,
@@ -514,11 +526,127 @@ const cliChat: CliChatBridge = Object.freeze({
   },
 })
 
+const cliExtensions: CliExtensionsBridge = Object.freeze({
+  listMcpServers(): Promise<readonly CliMcpServer[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsListMcpServers)
+  },
+
+  getMcpServer(id: string): Promise<CliMcpServer> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsGetMcpServer, id)
+  },
+
+  beginMcpServerEdit(id?: string): Promise<CliMcpServerEdit | undefined> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsBeginMcpServerEdit, id)
+  },
+
+  createMcpServer(input: CliMcpServerEdit): Promise<CliMcpServer> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsCreateMcpServer, input)
+  },
+
+  updateMcpServer(id: string, input: CliMcpServerEdit): Promise<CliMcpServer> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsUpdateMcpServer, id, input)
+  },
+
+  setMcpServerEnabled(id: string, enabled: boolean): Promise<CliMcpServer> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsSetMcpServerEnabled, id, enabled)
+  },
+
+  deleteMcpServer(id: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsDeleteMcpServer, id)
+  },
+
+  probeMcpServer(id: string): Promise<CliMcpProbeResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsProbeMcpServer, id)
+  },
+
+  getSessionMcp(conversationId: ConversationId): Promise<CliMcpSessionOverride> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsGetSessionMcp, conversationId)
+  },
+
+  setSessionMcp(
+    conversationId: ConversationId,
+    input: CliMcpSessionOverride,
+  ): Promise<CliMcpSessionOverride> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsSetSessionMcp, conversationId, input)
+  },
+
+  getMcpAuth(id: string): Promise<CliMcpAuthAttempt> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsGetMcpAuth, id)
+  },
+
+  startMcpAuth(id: string): Promise<CliMcpAuthAttempt> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsStartMcpAuth, id)
+  },
+
+  cancelMcpAuth(id: string, attemptId: string): Promise<CliMcpAuthAttempt> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsCancelMcpAuth, id, attemptId)
+  },
+
+  clearMcpAuth(id: string): Promise<CliMcpAuthAttempt> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsClearMcpAuth, id)
+  },
+
+  listMarketplacePlugins(): Promise<readonly CliPluginListing[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsListMarketplacePlugins)
+  },
+
+  listLocalPlugins(): Promise<readonly CliPluginListing[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsListLocalPlugins)
+  },
+
+  listInstalledPlugins(): Promise<readonly CliInstalledPlugin[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsListInstalledPlugins)
+  },
+
+  pickLocalPlugin(): Promise<{ readonly packageSelectionId: string; readonly name: string } | undefined> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsPickLocalPlugin)
+  },
+
+  installPlugin(input: CliPluginInstallInput): Promise<CliInstalledPlugin> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsInstallPlugin, input)
+  },
+
+  setPluginEnabled(id: string, enabled: boolean): Promise<CliInstalledPlugin> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsSetPluginEnabled, id, enabled)
+  },
+
+  uninstallPlugin(id: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsUninstallPlugin, id)
+  },
+
+  refreshPlugins(): Promise<readonly CliInstalledPlugin[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsRefreshPlugins)
+  },
+
+  listSkills(conversationId?: ConversationId): Promise<readonly CliSkill[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsListSkills, conversationId)
+  },
+
+  setSkillEnabled(id: string, enabled: boolean): Promise<CliSkill> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsSetSkillEnabled, id, enabled)
+  },
+
+  listSkillHub(query?: string): Promise<CliSkillHubCatalog> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsListSkillHub, query)
+  },
+
+  previewSkill(
+    source: { readonly catalogId: string } | { readonly url: string },
+  ): Promise<CliSkillPreview> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsPreviewSkill, source)
+  },
+
+  installSkill(previewId: string): Promise<CliSkill> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliExtensionsInstallSkill, previewId)
+  },
+})
+
 const bridge: BunnyBridge = {
   realtime,
   cliAccount,
   cliSecurity,
   cliChat,
+  cliExtensions,
   subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void {
     const subscriptionId = `${docSubscriptionPrefix}-sub-${++nextSubscriptionSeq}`
     let active = true

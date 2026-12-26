@@ -728,6 +728,24 @@ export class SettingsStore {
     this.persistSettings();
   }
 
+  upsertAuthoritativeConnection(connection: Connection): void {
+    const index = this.stored.connections.findIndex((item) => item.id === connection.id);
+    if (index >= 0) {
+      this.stored.connections[index] = { ...connection };
+    } else {
+      this.stored.connections.push({ ...connection });
+    }
+    this.persistSettings();
+  }
+
+  removeConnection(id: string): void {
+    const before = this.stored.connections.length;
+    this.stored.connections = this.stored.connections.filter((item) => item.id !== id);
+    if (this.stored.connections.length !== before) {
+      this.persistSettings();
+    }
+  }
+
   applyChange(change: SettingsChange): Settings {
     switch (change.kind) {
       case 'models': {

@@ -25,6 +25,7 @@ import {
 import { handleCliAccountHttpRoute } from './cli-account-routes.js';
 import { handleCliSecurityHttpRoute } from './cli-security-routes.js';
 import { handleCliChatHttpRoute } from './cli-chat-routes.js';
+import { handleCliExtensionsHttpRoute } from './cli-extensions-routes.js';
 import {
   HttpError,
   parseMiniAppAgentContextQuery,
@@ -276,6 +277,22 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
         sendJson,
         sendNoContent,
       })
+    ) {
+      return;
+    }
+
+    // P1-D CLI Extensions: MCP CRUD/session/OAuth/probe, Plugins & MiniApp lifecycle, Skills & SkillHub
+    if (
+      await handleCliExtensionsHttpRoute(
+        req,
+        res,
+        method,
+        pathname,
+        parsedUrl,
+        engine.cliExtensions,
+        sendJson,
+        sendNoContent,
+      )
     ) {
       return;
     }

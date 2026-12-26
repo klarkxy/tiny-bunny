@@ -30,6 +30,11 @@ import type {
   CliSessionList, CliSessionListQuery, CliSessionRewindInput, CliSessionTree,
   CliSlashCommand, CliUsageSummary,
 } from '../../shared-contract/src/cli-chat.js'
+import type {
+  CliInstalledPlugin, CliMcpAuthAttempt, CliMcpProbeResult, CliMcpServer,
+  CliMcpSessionOverride, CliMcpTransport, CliPluginListing, CliSkill,
+  CliSkillHubCatalog, CliSkillPreview,
+} from '../../shared-contract/src/cli-extensions.js'
 import type { Timestamp } from '../../shared-contract/src/conversation.js'
 
 /** Only Electron Main may supply paths verified from a native picker or a trusted OS drop. */
@@ -572,6 +577,106 @@ export interface CoreExecuteCommandInput {
   readonly args: string
 }
 
+/** Main-only safe metadata for pre-filling the trusted MCP editor window (never exposes secret env/header values). */
+export interface CoreMcpServerEditMeta {
+  readonly id: string
+  readonly name: string
+  readonly transport: CliMcpTransport
+  readonly enabled: boolean
+  readonly editable: boolean
+  readonly timeoutMs?: number
+  readonly command?: string
+  readonly args?: readonly string[]
+  /** Configured remote URL (Main-only; never forwarded to Renderer). */
+  readonly url?: string
+  /** Existing env variable names only — values are never echoed. */
+  readonly envKeys?: readonly string[]
+  /** Existing header names only — values are never echoed. */
+  readonly headerKeys?: readonly string[]
+}
+
+/** Private Main ↔ Core input for creating a user MCP server (Main redeems `configEditId`). */
+export interface CoreMcpServerCreateInput {
+  readonly name: string
+  readonly transport: CliMcpTransport
+  readonly enabled?: boolean
+  readonly timeoutMs?: number
+  readonly command?: string
+  readonly args?: readonly string[]
+  readonly env?: Readonly<Record<string, string>>
+  readonly url?: string
+  readonly headers?: Readonly<Record<string, string>>
+}
+
+/**
+ * Private Main ↔ Core input for updating a user MCP server.
+ * Unmodified existing `env` / `headers` keys are preserved unless explicitly replaced in `env`/`headers`,
+ * removed via `removeEnvKeys`/`removeHeaderKeys`, or cleared via `clearEnv`/`clearHeaders`.
+ */
+export interface CoreMcpServerUpdateInput {
+  readonly name?: string
+  readonly transport?: CliMcpTransport
+  readonly enabled?: boolean
+  readonly timeoutMs?: number | null
+  readonly command?: string
+  readonly args?: readonly string[]
+  readonly env?: Readonly<Record<string, string>>
+  readonly removeEnvKeys?: readonly string[]
+  readonly clearEnv?: boolean
+  readonly url?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly removeHeaderKeys?: readonly string[]
+  readonly clearHeaders?: boolean
+}
+
+export interface CoreSetEnabledInput {
+  readonly enabled: boolean
+}
+
+export interface CoreMcpAuthStartInput {
+  readonly force?: boolean
+}
+
+/** Private Main ↔ Core MCP OAuth start response; `launch` stays in Main, only `attempt` goes to Renderer. */
+export interface CoreMcpAuthStartResponse {
+  readonly attempt: CliMcpAuthAttempt
+  readonly launch?: {
+    readonly authUrl: string
+    readonly requiresConfirmation: boolean
+    readonly sourceLabel?: string
+    readonly serverOrigin?: string
+    readonly issuer?: string
+    readonly authorizationHost?: string
+  }
+}
+
+export interface CoreMcpAuthCompleteInput {
+  readonly attemptId: string
+  readonly callbackUrl: string
+}
+
+export interface CoreMcpAuthCancelInput {
+  readonly attemptId: string
+}
+
+export interface CoreMcpClientSecretInput {
+  readonly secret: string | null
+}
+
+/** Private Main ↔ Core plugin install input; Main redeems `packageSelectionId` into a verified `localDirectoryPath`. */
+export type CorePluginInstallInput =
+  | { readonly source: 'marketplace'; readonly listingId: string }
+  | { readonly source: 'local'; readonly listingId: string }
+  | { readonly source: 'local'; readonly localDirectoryPath: string }
+
+export type CoreSkillPreviewInput =
+  | { readonly catalogId: string }
+  | { readonly url: string }
+
+export interface CoreSkillInstallInput {
+  readonly previewId: string
+}
+
 export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknown> {
   'GET /v1/events': { query: EventSubscription; event: CoreEvent }
   'GET /v1/snapshot': Get<CoreSnapshot>
@@ -683,6 +788,35 @@ export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknow
   'PUT /v1/cli/chat/flags/:flag': Command<CoreSetChatFlagInput, CliChatFlagState> & { params: { flag: CliChatFlag } }
   'GET /v1/cli/chat/conversations/:id/commands': ById<Get<readonly CliSlashCommand[]>>
   'POST /v1/cli/chat/conversations/:id/commands/execute': ById<Command<CoreExecuteCommandInput, CliCommandResult>>
+  // P1-D: Extensions Center — MCP CRUD/session/OAuth/probe, Plugins & MiniApp lifecycle, Skills & SkillHub
+  'GET /v1/cli/extensions/mcp/servers': Get<readonly CliMcpServer[]>
+  'GET /v1/cli/extensions/mcp/servers/:id': ById<Get<CliMcpServer>>
+  'GET /v1/cli/extensions/mcp/servers/:id/edit-meta': ById<Get<CoreMcpServerEditMeta>>
+  'POST /v1/cli/extensions/mcp/servers': Command<CoreMcpServerCreateInput, CliMcpServer>
+  'PUT /v1/cli/extensions/mcp/servers/:id': ById<Command<CoreMcpServerUpdateInput, CliMcpServer>>
+  'PUT /v1/cli/extensions/mcp/servers/:id/enabled': ById<Command<CoreSetEnabledInput, CliMcpServer>>
+  'DELETE /v1/cli/extensions/mcp/servers/:id': ById<Command>
+  'POST /v1/cli/extensions/mcp/servers/:id/probe': ById<Command<never, CliMcpProbeResult>>
+  'GET /v1/cli/extensions/mcp/sessions/:id': ById<Get<CliMcpSessionOverride>>
+  'PUT /v1/cli/extensions/mcp/sessions/:id': ById<Command<CliMcpSessionOverride, CliMcpSessionOverride>>
+  'GET /v1/cli/extensions/mcp/servers/:id/auth': ById<Get<CliMcpAuthAttempt>>
+  'POST /v1/cli/extensions/mcp/servers/:id/auth/start': ById<Command<CoreMcpAuthStartInput, CoreMcpAuthStartResponse>>
+  'POST /v1/cli/extensions/mcp/servers/:id/auth/complete': ById<Command<CoreMcpAuthCompleteInput, CliMcpAuthAttempt>>
+  'POST /v1/cli/extensions/mcp/servers/:id/auth/cancel': ById<Command<CoreMcpAuthCancelInput, CliMcpAuthAttempt>>
+  'DELETE /v1/cli/extensions/mcp/servers/:id/auth': ById<Command<never, CliMcpAuthAttempt>>
+  'PUT /v1/cli/extensions/mcp/servers/:id/auth/client-secret': ById<Command<CoreMcpClientSecretInput, { readonly configured: boolean }>>
+  'GET /v1/cli/extensions/plugins/marketplace': Get<readonly CliPluginListing[], { readonly q?: string }>
+  'GET /v1/cli/extensions/plugins/local': Get<readonly CliPluginListing[], { readonly q?: string }>
+  'GET /v1/cli/extensions/plugins/installed': Get<readonly CliInstalledPlugin[]>
+  'POST /v1/cli/extensions/plugins/install': Command<CorePluginInstallInput, CliInstalledPlugin>
+  'PUT /v1/cli/extensions/plugins/:id/enabled': ById<Command<CoreSetEnabledInput, CliInstalledPlugin>>
+  'DELETE /v1/cli/extensions/plugins/:id': ById<Command>
+  'POST /v1/cli/extensions/plugins/refresh': Command<never, readonly CliInstalledPlugin[]>
+  'GET /v1/cli/extensions/skills': Get<readonly CliSkill[], { readonly conversationId?: string }>
+  'PUT /v1/cli/extensions/skills/:id/enabled': ById<Command<CoreSetEnabledInput, CliSkill>>
+  'GET /v1/cli/extensions/skills/hub': Get<CliSkillHubCatalog, { readonly q?: string }>
+  'POST /v1/cli/extensions/skills/preview': Command<CoreSkillPreviewInput, CliSkillPreview>
+  'POST /v1/cli/extensions/skills/install': Command<CoreSkillInstallInput, CliSkill>
 }
 
 export interface CoreSnapshot {

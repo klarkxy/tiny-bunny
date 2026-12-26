@@ -17,6 +17,9 @@ import type {
   CliChatSendInput,
   CliGoalInput,
   CliGoalPatch,
+  CliMcpAuthAttempt,
+  CliMcpServerEdit,
+  CliMcpSessionOverride,
   CliModelSelection,
   CliOAuthProvider,
   CliOAuthStartInput,
@@ -28,6 +31,7 @@ import type {
   CliPermissionRuleInput,
   CliPermissionRuleTarget,
   CliPlanIntent,
+  CliPluginInstallInput,
   CliProviderCandidateTarget,
   CliProviderDraft,
   CliProviderProtocol,
@@ -59,7 +63,11 @@ import type {
   UpdateQueuedMessageInput,
   Wish,
 } from '@tiny-bunny/shared-contract'
-import type { CoreProviderSecretDraft } from '@tiny-bunny/core-contract'
+import type {
+  CorePluginInstallInput,
+  CoreProviderSecretDraft,
+  CoreSkillPreviewInput,
+} from '@tiny-bunny/core-contract'
 
 import { IPC_CHANNELS, type ShellLayoutMode } from './channels.js'
 import { assertSafeElectronDataDir, type CoreManager } from './core-manager.js'
@@ -67,6 +75,13 @@ import {
   MainCredentialManager,
   type CredentialEditTarget,
 } from './credential-prompt.js'
+import {
+  MainLocalPluginSelectionStore,
+  MainMcpConfigManager,
+  assertSafeMcpAuthUrl,
+  toCoreMcpCreateInput,
+  toCoreMcpUpdateInput,
+} from './mcp-config-prompt.js'
 import type { MiniAppViewManager } from './miniapp-view-manager.js'
 
 export interface IpcBridgeOptions {
@@ -567,6 +582,114 @@ function assertCliExecuteCommandInput(value: unknown): {
   return { commandId, args: candidate.args }
 }
 
+function assertCliMcpServerEditHandle(value: unknown): CliMcpServerEdit {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid MCP server edit handle.')
+  }
+  const candidate = value as Record<string, unknown>
+  const configEditId = assertNonEmptyString(candidate.configEditId, 'configEditId')
+  const name = assertNonEmptyString(candidate.name, 'name')
+  if (typeof candidate.enabled !== 'boolean') {
+    throw new Error('Invalid enabled: expected boolean.')
+  }
+  let timeoutMs: number | undefined
+  if (candidate.timeoutMs !== undefined) {
+    if (
+      typeof candidate.timeoutMs !== 'number' ||
+      !Number.isInteger(candidate.timeoutMs) ||
+      candidate.timeoutMs <= 0
+    ) {
+      throw new Error('Invalid timeoutMs: expected positive integer.')
+    }
+    timeoutMs = candidate.timeoutMs
+  }
+  return {
+    configEditId,
+    name,
+    enabled: candidate.enabled,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  }
+}
+
+function assertCliMcpSessionOverride(value: unknown): CliMcpSessionOverride {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid session MCP override.')
+  }
+  const candidate = value as { kind?: unknown; serverIds?: unknown }
+  if (candidate.kind === 'inherit') {
+    return { kind: 'inherit' }
+  }
+  if (candidate.kind === 'replace') {
+    const serverIds = Array.from(
+      new Set(
+        assertStringArray(candidate.serverIds, 'serverIds', 128).map((id) =>
+          assertNonEmptyString(id, 'serverIds[]'),
+        ),
+      ),
+    )
+    return { kind: 'replace', serverIds }
+  }
+  throw new Error('Invalid session MCP override kind.')
+}
+
+function assertCliPluginInstallInput(value: unknown): CliPluginInstallInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid plugin install input.')
+  }
+  const candidate = value as Record<string, unknown>
+  if (candidate.source === 'marketplace') {
+    return {
+      source: 'marketplace',
+      listingId: assertNonEmptyString(candidate.listingId, 'listingId'),
+    }
+  }
+  if (candidate.source === 'local') {
+    if (typeof candidate.packageSelectionId === 'string') {
+      return {
+        source: 'local',
+        packageSelectionId: assertNonEmptyString(
+          candidate.packageSelectionId,
+          'packageSelectionId',
+        ),
+      }
+    }
+    if (typeof candidate.listingId === 'string') {
+      return {
+        source: 'local',
+        listingId: assertNonEmptyString(candidate.listingId, 'listingId'),
+      }
+    }
+    throw new Error('Invalid local plugin install input: expected listingId or packageSelectionId.')
+  }
+  throw new Error('Invalid plugin install source.')
+}
+
+function assertCliSkillPreviewSource(value: unknown): CoreSkillPreviewInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid skill preview source.')
+  }
+  const candidate = value as { catalogId?: unknown; url?: unknown }
+  const hasCatalog = candidate.catalogId !== undefined
+  const hasUrl = candidate.url !== undefined
+  if (hasCatalog === hasUrl) {
+    throw new Error('Invalid skill preview source: specify exactly one of catalogId or url.')
+  }
+  if (hasCatalog) {
+    return { catalogId: assertNonEmptyString(candidate.catalogId, 'catalogId') }
+  }
+  const rawUrl = assertNonEmptyString(candidate.url, 'url')
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new Error('技能链接格式无效，仅支持远端 https:// 链接。')
+  }
+  if (parsed.protocol !== 'https:' || !parsed.hostname) {
+    throw new Error('技能链接仅支持远端 https:// 链接，不支持本地路径或明文 HTTP。')
+  }
+  return { url: parsed.toString() }
+}
+
 function assertWish(value: unknown): Wish {
   if (!value || typeof value !== 'object') {
     throw new Error('Invalid wish payload.')
@@ -965,6 +1088,12 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
 
   /** Main-process-only trusted credential & manual OAuth code manager. */
   const credentialManager = new MainCredentialManager({ getParentWindow: getMainWindow })
+
+  /** Main-process-only trusted MCP server config editor & OAuth launch manager. */
+  const mcpConfigManager = new MainMcpConfigManager({ getParentWindow: getMainWindow })
+
+  /** Main-process-only TTL + single-use registry for picked local plugin directories. */
+  const localPluginStore = new MainLocalPluginSelectionStore()
 
   /** Active SSE unsubscribers grouped by webContents.id -> subscriptionId -> close(). */
   const subscriptionsByContents = new Map<number, Map<string, () => void>>()
@@ -2024,6 +2153,311 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           )
         },
       ],
+      // ---- P1-D: Extensions Center ----
+      [
+        IPC_CHANNELS.cliExtensionsListMcpServers,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.listCliMcpServers()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsGetMcpServer,
+        (event, id) => {
+          assertTrustedSender(event)
+          return coreManager.getCliMcpServer(assertNonEmptyString(id, 'serverId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsBeginMcpServerEdit,
+        async (event, id): Promise<CliMcpServerEdit | undefined> => {
+          assertTrustedSender(event)
+          if (id === undefined || id === null) {
+            return mcpConfigManager.beginEdit({ mode: 'create' })
+          }
+          const serverId = assertNonEmptyString(id, 'serverId')
+          const meta = await coreManager.getCliMcpServerEditMeta(serverId)
+          if (!meta.editable) {
+            throw new Error('仅个人配置的外部工具允许编辑。')
+          }
+          return mcpConfigManager.beginEdit({ mode: 'update', meta })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsCreateMcpServer,
+        (event, rawEdit) => {
+          assertTrustedSender(event)
+          const edit = assertCliMcpServerEditHandle(rawEdit)
+          const draft = mcpConfigManager.consumeEdit(edit.configEditId, 'create')
+          return coreManager.createCliMcpServer(toCoreMcpCreateInput(draft))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsUpdateMcpServer,
+        (event, id, rawEdit) => {
+          assertTrustedSender(event)
+          const serverId = assertNonEmptyString(id, 'serverId')
+          const edit = assertCliMcpServerEditHandle(rawEdit)
+          const draft = mcpConfigManager.consumeEdit(edit.configEditId, 'update', serverId)
+          return coreManager.updateCliMcpServer(serverId, toCoreMcpUpdateInput(draft))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsSetMcpServerEnabled,
+        (event, id, enabled) => {
+          assertTrustedSender(event)
+          if (typeof enabled !== 'boolean') {
+            throw new Error('Invalid enabled: expected boolean.')
+          }
+          return coreManager.setCliMcpServerEnabled(assertNonEmptyString(id, 'serverId'), {
+            enabled,
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsDeleteMcpServer,
+        (event, id) => {
+          assertTrustedSender(event)
+          return coreManager.deleteCliMcpServer(assertNonEmptyString(id, 'serverId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsProbeMcpServer,
+        (event, id) => {
+          assertTrustedSender(event)
+          return coreManager.probeCliMcpServer(assertNonEmptyString(id, 'serverId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsGetSessionMcp,
+        (event, conversationId) => {
+          assertTrustedSender(event)
+          return coreManager.getCliSessionMcp(
+            assertNonEmptyString(conversationId, 'conversationId'),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsSetSessionMcp,
+        (event, conversationId, rawOverride) => {
+          assertTrustedSender(event)
+          return coreManager.setCliSessionMcp(
+            assertNonEmptyString(conversationId, 'conversationId'),
+            assertCliMcpSessionOverride(rawOverride),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsGetMcpAuth,
+        (event, id) => {
+          assertTrustedSender(event)
+          return coreManager.getCliMcpAuth(assertNonEmptyString(id, 'serverId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsStartMcpAuth,
+        async (event, id): Promise<CliMcpAuthAttempt> => {
+          assertTrustedSender(event)
+          const serverId = assertNonEmptyString(id, 'serverId')
+          const started = await coreManager.startCliMcpAuth(serverId, {})
+          if (!started.launch) {
+            return started.attempt
+          }
+          let safeUrl: string
+          try {
+            safeUrl = assertSafeMcpAuthUrl(started.launch.authUrl)
+          } catch (err) {
+            if (started.attempt.attemptId) {
+              await coreManager
+                .cancelCliMcpAuth(serverId, { attemptId: started.attempt.attemptId })
+                .catch(() => undefined)
+            }
+            throw err
+          }
+          if (started.launch.requiresConfirmation) {
+            const outcome = await mcpConfigManager.promptOAuthLaunch({
+              serverName: started.launch.sourceLabel || serverId,
+              authUrl: safeUrl,
+              sourceLabel: started.launch.sourceLabel,
+              authorizationHost: started.launch.authorizationHost,
+              requiresConfirmation: true,
+            })
+            if (outcome.action === 'cancel') {
+              if (started.attempt.attemptId) {
+                return coreManager.cancelCliMcpAuth(serverId, {
+                  attemptId: started.attempt.attemptId,
+                })
+              }
+              return { state: 'not-connected' }
+            }
+            if (outcome.action === 'complete' && started.attempt.attemptId) {
+              return coreManager.completeCliMcpAuth(serverId, {
+                attemptId: started.attempt.attemptId,
+                callbackUrl: outcome.callbackUrl,
+              })
+            }
+            return coreManager.getCliMcpAuth(serverId).catch(() => started.attempt)
+          }
+          try {
+            await mcpConfigManager.openExternalAuthUrl(safeUrl)
+          } catch (err) {
+            if (started.attempt.attemptId) {
+              await coreManager
+                .cancelCliMcpAuth(serverId, { attemptId: started.attempt.attemptId })
+                .catch(() => undefined)
+            }
+            throw err
+          }
+          return started.attempt
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsCancelMcpAuth,
+        (event, id, attemptId) => {
+          assertTrustedSender(event)
+          return coreManager.cancelCliMcpAuth(assertNonEmptyString(id, 'serverId'), {
+            attemptId: assertNonEmptyString(attemptId, 'attemptId'),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsClearMcpAuth,
+        (event, id) => {
+          assertTrustedSender(event)
+          return coreManager.clearCliMcpAuth(assertNonEmptyString(id, 'serverId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsListMarketplacePlugins,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.listCliMarketplacePlugins()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsListLocalPlugins,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.listCliLocalPlugins()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsListInstalledPlugins,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.listCliInstalledPlugins()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsPickLocalPlugin,
+        async (event): Promise<{ readonly packageSelectionId: string; readonly name: string } | undefined> => {
+          assertTrustedSender(event)
+          const win = getMainWindow()
+          const result = win
+            ? await dialog.showOpenDialog(win, {
+                title: '选择本地插件目录',
+                properties: ['openDirectory'],
+              })
+            : await dialog.showOpenDialog({
+                title: '选择本地插件目录',
+                properties: ['openDirectory'],
+              })
+          if (result.canceled || result.filePaths.length === 0) return undefined
+          return localPluginStore.registerSelectedDirectory(
+            result.filePaths[0]!,
+            coreManager.dataDir,
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsInstallPlugin,
+        (event, rawInput) => {
+          assertTrustedSender(event)
+          const parsed = assertCliPluginInstallInput(rawInput)
+          if (parsed.source === 'local' && 'packageSelectionId' in parsed) {
+            const localDirectoryPath = localPluginStore.consumeSelection(parsed.packageSelectionId)
+            const coreInput: CorePluginInstallInput = {
+              source: 'local',
+              localDirectoryPath,
+            }
+            return coreManager.installCliPlugin(coreInput)
+          }
+          return coreManager.installCliPlugin(parsed)
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsSetPluginEnabled,
+        (event, id, enabled) => {
+          assertTrustedSender(event)
+          if (typeof enabled !== 'boolean') {
+            throw new Error('Invalid enabled: expected boolean.')
+          }
+          return coreManager.setCliPluginEnabled(assertNonEmptyString(id, 'pluginId'), { enabled })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsUninstallPlugin,
+        async (event, id): Promise<void> => {
+          assertTrustedSender(event)
+          const pluginId = assertNonEmptyString(id, 'pluginId')
+          await miniAppViewManager?.closeMiniApp(pluginId).catch(() => undefined)
+          await coreManager.uninstallCliPlugin(pluginId)
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsRefreshPlugins,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.refreshCliPlugins()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsListSkills,
+        (event, conversationId) => {
+          assertTrustedSender(event)
+          const validConvId =
+            conversationId !== undefined
+              ? assertNonEmptyString(conversationId, 'conversationId')
+              : undefined
+          return coreManager.listCliSkills(validConvId)
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsSetSkillEnabled,
+        (event, id, enabled) => {
+          assertTrustedSender(event)
+          if (typeof enabled !== 'boolean') {
+            throw new Error('Invalid enabled: expected boolean.')
+          }
+          return coreManager.setCliSkillEnabled(assertNonEmptyString(id, 'skillId'), { enabled })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsListSkillHub,
+        (event, query) => {
+          assertTrustedSender(event)
+          if (query !== undefined && typeof query !== 'string') {
+            throw new Error('Invalid query: expected string.')
+          }
+          return coreManager.listCliSkillHub(query)
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsPreviewSkill,
+        (event, rawSource) => {
+          assertTrustedSender(event)
+          return coreManager.previewCliSkill(assertCliSkillPreviewSource(rawSource))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliExtensionsInstallSkill,
+        (event, previewId) => {
+          assertTrustedSender(event)
+          return coreManager.installCliSkill({
+            previewId: assertNonEmptyString(previewId, 'previewId'),
+          })
+        },
+      ],
     ]
 
   for (const [channel, handler] of invokeHandlers) {
@@ -2179,5 +2613,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     lifecycleCleanupsByContents.clear()
     resolvedFolders.clear()
     credentialManager.dispose()
+    mcpConfigManager.dispose()
+    localPluginStore.dispose()
   }
 }

@@ -5,6 +5,7 @@ import type {
   BoardTab,
   CliAccountBridge,
   CliChatBridge,
+  CliExtensionsBridge,
   CliSecurityBridge,
   MiniApp,
   ModelRef,
@@ -15,6 +16,7 @@ import { mockBoard, mockSettings } from '@tiny-bunny/shared-contract/mock-data'
 import { Progress } from './Chat'
 import { CliAccountPanel } from './CliAccountPanel'
 import { CliChatFlagsSection, type CliChatDrawerTab } from './CliChatPanels'
+import { CliExtensionsPanel, type ExtensionsTab } from './CliExtensionsPanel'
 import { CliSecurityPanel } from './CliSecurityPanel'
 
 const tabs = { tasks: '正在做', library: '抽屉', miniapps: '小程序' }
@@ -98,11 +100,17 @@ export function Settings({
   cliAccount,
   cliSecurity,
   cliChat,
+  cliExtensions,
+  extensionsTab = 'mcp',
+  extensionsFocusSeq = 0,
   activeConversationId,
   onChooseAndGrantFolder,
   onRevokeFolder,
   onNotify,
   onAccountUpdated,
+  onExtensionsUpdated,
+  onSkillsChanged,
+  onOpenMiniApp,
 }: {
   visible: boolean
   close: () => void
@@ -114,11 +122,17 @@ export function Settings({
   cliAccount?: CliAccountBridge
   cliSecurity?: CliSecurityBridge
   cliChat?: CliChatBridge
+  cliExtensions?: CliExtensionsBridge
+  extensionsTab?: ExtensionsTab
+  extensionsFocusSeq?: number
   activeConversationId?: string
   onChooseAndGrantFolder?: () => Promise<void> | void
   onRevokeFolder?: (folderId: string) => Promise<void> | void
   onNotify?: (message: string) => void
   onAccountUpdated?: () => void
+  onExtensionsUpdated?: () => void
+  onSkillsChanged?: () => void
+  onOpenMiniApp?: (pluginId: string) => void
 }) {
   const [access, grant] = useState(true)
   const providers = settings.models.providers
@@ -136,6 +150,7 @@ export function Settings({
   const activeProviderIdRef = useRef(activeProviderId)
   activeProviderIdRef.current = activeProviderId
   const latestSaveSeqByProviderRef = useRef<Record<string, number>>({})
+  const extensionsSectionRef = useRef<HTMLElement>(null)
   const savingEndpoint = (savingProviderCounts[activeProviderId] ?? 0) > 0
   const baseUrlInputId = useId()
   const modelsInputId = useId()
@@ -153,6 +168,11 @@ export function Settings({
   useEffect(() => {
     setEndpointFeedback(null)
   }, [activeProviderId])
+
+  useEffect(() => {
+    if (!visible || extensionsFocusSeq <= 0) return
+    extensionsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [visible, extensionsFocusSeq])
 
   const knownModelKeys = new Set<string>()
   for (const p of providers) {
@@ -414,6 +434,21 @@ export function Settings({
       <section><h3>小程序与插件连接</h3>{settings.connections.map(c => <label key={c.id}>{c.name}<input className="ml-auto" type="checkbox"
         checked={live ? c.enabled : undefined} defaultChecked={live ? undefined : c.enabled}
         onChange={e => void onChange?.({ kind: 'connection', id: c.id, enabled: e.target.checked })}/></label>)}</section>
+      {live && cliExtensions && (
+        <section ref={extensionsSectionRef}>
+          <CliExtensionsPanel
+            cliExtensions={cliExtensions}
+            visible={visible}
+            initialTab={extensionsTab}
+            activeConversationId={activeConversationId}
+            connectionsFingerprint={settings.connections.map(c => `${c.id}:${c.enabled}`).join(',')}
+            onNotify={onNotify}
+            onExtensionsUpdated={onExtensionsUpdated ?? onAccountUpdated}
+            onSkillsChanged={onSkillsChanged}
+            onOpenMiniApp={onOpenMiniApp}
+          />
+        </section>
+      )}
       {live && cliSecurity ? (
         <section>
           <CliSecurityPanel

@@ -451,6 +451,19 @@ export class CliChatService {
     return handle;
   }
 
+  resolveVisibleSessionForExtensions(rawHandle: string): {
+    readonly handle: ConversationId;
+    readonly runtimeSessionId: string;
+  } | undefined {
+    const trimmed = rawHandle.trim();
+    if (!SAFE_HANDLE_RE.test(trimmed)) return undefined;
+    const runtimeSessionId = this.handleToRuntime.get(trimmed);
+    if (!runtimeSessionId || this.deps.isHiddenRuntimeSessionId(runtimeSessionId)) {
+      return undefined;
+    }
+    return { handle: trimmed, runtimeSessionId };
+  }
+
   private resolveVisibleSessionHandle(rawHandle: string): {
     readonly handle: ConversationId;
     readonly runtimeSessionId: string;

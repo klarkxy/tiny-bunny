@@ -136,6 +136,7 @@ import {
   CliChatService,
   type SendConversationRuntimeExtras,
 } from './cli-chat-service.js';
+import { CliExtensionsService } from './cli-extensions-service.js';
 import { ConversationQueueEventHub, CoreEventLog } from './event-log.js';
 import { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
@@ -726,6 +727,7 @@ export class TinyBunnyCoreEngine {
   readonly cliAccount: CliAccountService;
   readonly cliSecurity: CliSecurityService;
   readonly cliChat: CliChatService;
+  readonly cliExtensions: CliExtensionsService;
   readonly events: CoreEventLog;
   readonly queueEvents: ConversationQueueEventHub;
   readonly miniAppGateway: MiniAppGateway;
@@ -934,6 +936,74 @@ export class TinyBunnyCoreEngine {
         return source.kind === 'bunny'
           ? [...this.state.bunny.messages]
           : [...this.ensureMiniAppDetail(source.appId).messages];
+      },
+    });
+    this.cliExtensions = new CliExtensionsService({
+      dataDir: this.dataDir,
+      getLiveRuntimeHost: () => this.runtimeHost,
+      ensureLiveRuntime: () => this.ensureLiveRuntime(),
+      getBunnyMainSessionId: () => this.bunnyMainSessionId,
+      getBunnyAgentName: () => this.bunnyAgentName ?? 'bunny',
+      resolveVisibleConversationSession: async (rawConversationId) => {
+        const trimmed = rawConversationId.trim();
+        if (!trimmed || trimmed.startsWith('miniapp:')) return undefined;
+        if (trimmed === 'bunny') {
+          if (!this.runtimeHost && this.runtimeMode !== 'offline') {
+            await this.ensureLiveRuntime();
+          }
+          if (!this.bunnyMainSessionId) return undefined;
+          let workspaceDir = this.defaultWorkspaceDir;
+          if (this.runtimeHost) {
+            const info = await this.runtimeHost.cliService
+              .getSession({ id: this.bunnyMainSessionId })
+              .catch(() => undefined);
+            if (info?.session?.workspaceDir) workspaceDir = info.session.workspaceDir;
+          }
+          return {
+            conversationId: 'bunny',
+            sessionId: this.bunnyMainSessionId,
+            agentName: this.bunnyAgentName ?? 'bunny',
+            ...(workspaceDir ? { workspaceDir } : {}),
+          };
+        }
+        const visible = this.cliChat.resolveVisibleSessionForExtensions(trimmed);
+        if (!visible) return undefined;
+        let workspaceDir = this.defaultWorkspaceDir;
+        let agentName = this.bunnyAgentName ?? 'bunny';
+        if (this.runtimeHost) {
+          const info = await this.runtimeHost.cliService
+            .getSession({ id: visible.runtimeSessionId })
+            .catch(() => undefined);
+          if (info?.session?.workspaceDir) workspaceDir = info.session.workspaceDir;
+          if (info?.session?.agentName) agentName = info.session.agentName;
+        }
+        return {
+          conversationId: visible.handle,
+          sessionId: visible.runtimeSessionId,
+          agentName,
+          ...(workspaceDir ? { workspaceDir } : {}),
+        };
+      },
+      stopMiniAppIfRunning: async (appId) => {
+        const active = this.state.board.miniapps.find((a) => a.id === appId);
+        if (
+          active?.state === 'running' ||
+          active?.state === 'starting' ||
+          this.activeMiniAppGenerations.has(appId)
+        ) {
+          await this.stopMiniApp(appId);
+        }
+      },
+      refreshRuntimeCapabilities: async () => {
+        if (!this.runtimeHost) return;
+        await this.syncMiniAppsFromLiveRuntime(this.runtimeHost).catch(() => undefined);
+        await this.syncAppDetailsWithSettings(this.runtimeHost, { force: true }).catch(() => undefined);
+      },
+      syncAuthoritativeConnection: (connection) => {
+        this.settings.upsertAuthoritativeConnection(connection);
+      },
+      removeAuthoritativeConnection: (id) => {
+        this.settings.removeConnection(id);
       },
     });
     this.events = new CoreEventLog(this.dataDir, {
@@ -1696,6 +1766,7 @@ export class TinyBunnyCoreEngine {
         await this.cliSecurity.syncPersistedModeToLiveHost(host);
         await this.cliChat.syncPersistedFlagsToLiveHost(host);
         await this.syncFromLiveRuntime(host);
+        await this.cliExtensions.syncConnectionsFromInstalledPlugins().catch(() => undefined);
         return host;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -2823,6 +2894,16 @@ export class TinyBunnyCoreEngine {
   }
 
   async updateSettings(change: SettingsChange): Promise<Settings> {
+    if (change.kind === 'connection') {
+      const handledByPlugin = await this.cliExtensions.trySyncPluginConnectionToggle(
+        change.id,
+        change.enabled,
+      );
+      if (handledByPlugin) {
+        return this.getSettings();
+      }
+    }
+
     const prevBunnyRole = this.settings.getSettings().models.roles.bunny;
     const revokedFolderPath =
       change.kind === 'revoke-folder' ? this.settings.getFolderPath(change.folderId) : undefined;
