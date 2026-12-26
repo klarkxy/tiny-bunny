@@ -7,6 +7,22 @@ import { fileURLToPath } from 'node:url'
 
 import type {
   CoreIpcDescriptor,
+  CoreOAuthCancelInput,
+  CoreOAuthCompleteInput,
+  CoreOAuthLogoutInput,
+  CoreOAuthLogoutResponse,
+  CoreOAuthStartResponse,
+  CoreProviderDeleteInput,
+  CoreProviderDiscoverInput,
+  CoreProviderSaveCandidateInput,
+  CoreProviderSecretDraft,
+  CoreProviderTestInput,
+  CoreProviderUpdateInput,
+  CoreSelectAdvisorInput,
+  CoreSelectModelInput,
+  CoreSetMiniMaxApiKeyInput,
+  CoreSetMiniMaxBaseUrlInput,
+  CoreSetModelFavoriteInput,
   CoreSnapshot,
   FolderGrantInput,
   MiniAppAgentAgents,
@@ -34,6 +50,16 @@ import type {
 import type {
   AttachmentRef,
   ChatMessage,
+  CliAccountStatus,
+  CliAdvisorState,
+  CliModelOption,
+  CliModelSelection,
+  CliOAuthStartInput,
+  CliOAuthState,
+  CliProviderCandidate,
+  CliProviderPreset,
+  CliProviderTestResult,
+  CliProviderView,
   CompactionInput,
   CompactionResult,
   ConfirmTurnOverInput,
@@ -48,6 +74,7 @@ import type {
   HistoryEntry,
   LibraryItem,
   MiniApp,
+  MiniMaxModelSource,
   PermissionResponse,
   QuestionResponse,
   ReorderQueuedMessagesInput,
@@ -627,19 +654,21 @@ export class CoreManager {
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     routePath: string,
     body?: unknown,
+    options?: { readonly retryOnTransportError?: boolean },
   ): Promise<T> {
     let descriptor = await this.ensureDescriptor()
     try {
       return await this.rawJsonRequest<T>(descriptor, method, routePath, body)
     } catch (error) {
-      const shouldRetry =
-        (error instanceof CoreHttpError && error.statusCode === 401) ||
-        (error instanceof Error &&
-          'code' in error &&
-          ['ECONNREFUSED', 'ECONNRESET', 'EPIPE'].includes(
-            String((error as NodeJS.ErrnoException).code),
-          ))
-      if (!shouldRetry || this.stopping) {
+      const isAuthRetry = error instanceof CoreHttpError && error.statusCode === 401
+      const isTransportRetry =
+        options?.retryOnTransportError !== false &&
+        error instanceof Error &&
+        'code' in error &&
+        ['ECONNREFUSED', 'ECONNRESET', 'EPIPE'].includes(
+          String((error as NodeJS.ErrnoException).code),
+        )
+      if ((!isAuthRetry && !isTransportRetry) || this.stopping) {
         throw error
       }
       this.descriptor = undefined
@@ -765,6 +794,130 @@ export class CoreManager {
       `/v1/conversations/${encodeURIComponent(conversationId)}/turn-over`,
       input,
     )
+  }
+
+  // ---- P1-A: Account, OAuth, 4-protocol providers, model capabilities & advisor ----
+
+  getCliAccountStatus(): Promise<CliAccountStatus> {
+    return this.request<CliAccountStatus>('GET', '/v1/cli/account/status')
+  }
+
+  setMiniMaxModelSource(source: MiniMaxModelSource): Promise<CliAccountStatus> {
+    return this.request<CliAccountStatus>('PUT', '/v1/cli/account/minimax/source', { source })
+  }
+
+  setMiniMaxApiKey(input: CoreSetMiniMaxApiKeyInput): Promise<CliAccountStatus> {
+    return this.request<CliAccountStatus>('PUT', '/v1/cli/account/minimax/api-key', input)
+  }
+
+  removeMiniMaxApiKey(): Promise<CliAccountStatus> {
+    return this.request<CliAccountStatus>('DELETE', '/v1/cli/account/minimax/api-key')
+  }
+
+  setMiniMaxBaseUrl(input: CoreSetMiniMaxBaseUrlInput): Promise<CliAccountStatus> {
+    return this.request<CliAccountStatus>('PUT', '/v1/cli/account/minimax/base-url', input)
+  }
+
+  startCliOAuth(input: CliOAuthStartInput): Promise<CoreOAuthStartResponse> {
+    return this.request<CoreOAuthStartResponse>('POST', '/v1/cli/account/oauth/start', input)
+  }
+
+  cancelCliOAuth(input: CoreOAuthCancelInput): Promise<CliOAuthState> {
+    return this.request<CliOAuthState>('POST', '/v1/cli/account/oauth/cancel', input)
+  }
+
+  completeCliOAuth(input: CoreOAuthCompleteInput): Promise<CliOAuthState> {
+    return this.request<CliOAuthState>('POST', '/v1/cli/account/oauth/complete', input)
+  }
+
+  logoutCliOAuth(input: CoreOAuthLogoutInput): Promise<CoreOAuthLogoutResponse> {
+    return this.request<CoreOAuthLogoutResponse>('POST', '/v1/cli/account/oauth/logout', input)
+  }
+
+  listCliProviderPresets(): Promise<readonly CliProviderPreset[]> {
+    return this.request<readonly CliProviderPreset[]>('GET', '/v1/cli/account/provider-presets')
+  }
+
+  listCliProviders(): Promise<readonly CliProviderView[]> {
+    return this.request<readonly CliProviderView[]>('GET', '/v1/cli/account/providers')
+  }
+
+  createCliProvider(input: CoreProviderSecretDraft): Promise<CliProviderView> {
+    return this.request<CliProviderView>('POST', '/v1/cli/account/providers', input)
+  }
+
+  updateCliProvider(id: string, input: CoreProviderUpdateInput): Promise<CliProviderView> {
+    return this.request<CliProviderView>(
+      'PUT',
+      `/v1/cli/account/providers/${encodeURIComponent(id)}`,
+      input,
+    )
+  }
+
+  deleteCliProvider(id: string, input: CoreProviderDeleteInput): Promise<void> {
+    return this.request<void>(
+      'DELETE',
+      `/v1/cli/account/providers/${encodeURIComponent(id)}`,
+      input,
+    )
+  }
+
+  discoverCliProviderModels(input: CoreProviderDiscoverInput): Promise<CliProviderCandidate> {
+    return this.request<CliProviderCandidate>('POST', '/v1/cli/account/providers/discover', input)
+  }
+
+  saveCliProviderCandidate(
+    candidateId: string,
+    input: CoreProviderSaveCandidateInput,
+  ): Promise<CliProviderView> {
+    return this.request<CliProviderView>(
+      'POST',
+      `/v1/cli/account/providers/candidates/${encodeURIComponent(candidateId)}/save`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  testCliProvider(id: string, input: CoreProviderTestInput): Promise<CliProviderTestResult> {
+    return this.request<CliProviderTestResult>(
+      'POST',
+      `/v1/cli/account/providers/${encodeURIComponent(id)}/test`,
+      input,
+    )
+  }
+
+  listCliModels(conversationId?: string): Promise<readonly CliModelOption[]> {
+    const query = conversationId
+      ? `?conversationId=${encodeURIComponent(conversationId)}`
+      : ''
+    return this.request<readonly CliModelOption[]>('GET', `/v1/cli/account/models${query}`)
+  }
+
+  selectCliModel(input: CoreSelectModelInput): Promise<CliModelSelection> {
+    return this.request<CliModelSelection>('POST', '/v1/cli/account/models/select', input)
+  }
+
+  setCliModelFavorite(input: CoreSetModelFavoriteInput): Promise<{ readonly favorite: boolean }> {
+    return this.request<{ readonly favorite: boolean }>(
+      'POST',
+      '/v1/cli/account/models/favorite',
+      input,
+    )
+  }
+
+  getCliAdvisor(conversationId?: string): Promise<CliAdvisorState> {
+    const query = conversationId
+      ? `?conversationId=${encodeURIComponent(conversationId)}`
+      : ''
+    return this.request<CliAdvisorState>('GET', `/v1/cli/account/advisor${query}`)
+  }
+
+  setCliAdvisorEnabled(enabled: boolean): Promise<CliAdvisorState> {
+    return this.request<CliAdvisorState>('PUT', '/v1/cli/account/advisor/enabled', { enabled })
+  }
+
+  selectCliAdvisor(input: CoreSelectAdvisorInput): Promise<CliAdvisorState> {
+    return this.request<CliAdvisorState>('PUT', '/v1/cli/account/advisor/model', input)
   }
 
   replyPermission(id: string, input: PermissionResponse): Promise<void> {

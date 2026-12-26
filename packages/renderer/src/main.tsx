@@ -495,6 +495,17 @@ function App() {
     [],
   )
 
+  const refreshSettingsFromCore = useCallback(() => {
+    if (!bridge) return
+    void bridge
+      .getSettings()
+      .then(updated => {
+        shellRef.current = { ...shellRef.current, settings: updated }
+        setLiveShell(prev => ({ ...prev, settings: updated }))
+      })
+      .catch(() => undefined)
+  }, [])
+
   const refreshHistory = useCallback(async (query = '') => {
     if (!bridge) return
     const seq = ++historySearchSeq.current
@@ -1603,6 +1614,10 @@ function App() {
         settings={activeShell.settings}
         onChange={isElectron ? handleSettingsChange : undefined}
         live={isElectron}
+        cliAccount={bridge?.cliAccount}
+        activeConversationId={conversationId}
+        onNotify={notify}
+        onAccountUpdated={refreshSettingsFromCore}
       />
       {toast && <output role="status">{toast}</output>}
     </main>

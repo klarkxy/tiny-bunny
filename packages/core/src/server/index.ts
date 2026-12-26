@@ -8,6 +8,12 @@ export {
 } from './attachment-registry.js';
 
 export {
+  CliAccountService,
+  SUPPORTED_CLI_PROVIDER_PROTOCOLS,
+  type CliAccountServiceDeps,
+} from './cli-account-service.js';
+
+export {
   ConversationQueueEventHub,
   CoreEventLog,
   formatCursor,

@@ -124,6 +124,10 @@ export interface TinyBunnyRuntimeHostOptions {
   readonly injectCapabilityCatalogToGlobalInstructions?: boolean;
   /** Enable Programmatic Tool Calling (`beta.ptc`) for new sessions (needed for worker-lite `run_code`). */
   readonly enablePtc?: boolean;
+  /** Optional shared OAuth auth context provider wired into local-runtime-v2. */
+  readonly authContextGetter?: CreateLocalRuntimeHostOptions['authContextGetter'];
+  /** Optional 401 auth context invalidation/recovery hook wired into local-runtime-v2. */
+  readonly authContextInvalidator?: CreateLocalRuntimeHostOptions['authContextInvalidator'];
   /** Optional config transformer applied after base defaults and isolation guards. */
   readonly configTransform?: (config: TinyBunnyRuntimeConfig) => TinyBunnyRuntimeConfig;
 }
@@ -340,6 +344,10 @@ export async function createTinyBunnyRuntimeHost(
       : {}),
     ...(effectiveDefaultTaskAgent
       ? { bunnyDefaultTaskAgent: effectiveDefaultTaskAgent }
+      : {}),
+    ...(options.authContextGetter ? { authContextGetter: options.authContextGetter } : {}),
+    ...(options.authContextInvalidator
+      ? { authContextInvalidator: options.authContextInvalidator }
       : {}),
     isContextWindowUsageEnabled: () => true,
     telemetry: NOOP_TELEMETRY,

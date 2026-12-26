@@ -471,6 +471,29 @@ export class SettingsStore {
     return false;
   }
 
+  /** Returns true when environment-variable fallback was explicitly suppressed via legacy `remove-key`. */
+  isEnvApiKeySuppressed(providerId: string): boolean {
+    return this.secrets.removedEnvProviders.includes(providerId);
+  }
+
+  /** Returns only an explicitly saved local key (never environment variables). */
+  getSavedApiKey(providerId: string): string | undefined {
+    return getOwnNonEmptyString(this.secrets.apiKeys, providerId);
+  }
+
+  /** Clears a saved local key atomically (persist-before-commit) without suppressing environment detection. */
+  clearSavedApiKey(providerId: string): void {
+    if (getOwnNonEmptyString(this.secrets.apiKeys, providerId) === undefined) return;
+    const nextApiKeys = { ...this.secrets.apiKeys };
+    delete nextApiKeys[providerId];
+    const nextSecrets: PrivateSecretsFile = {
+      ...this.secrets,
+      apiKeys: nextApiKeys,
+    };
+    writeJsonAtomic(this.secretsPath, nextSecrets, 0o600);
+    this.secrets = nextSecrets;
+  }
+
   /**
    * Core-internal lookup for BYOK / environment API keys. Never expose to Renderer or events.
    */

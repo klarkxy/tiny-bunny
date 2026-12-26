@@ -12,6 +12,14 @@ import {
 
 import type {
   AttachmentRef,
+  CliModelSelection,
+  CliOAuthProvider,
+  CliOAuthStartInput,
+  CliOAuthState,
+  CliProviderCandidateTarget,
+  CliProviderDraft,
+  CliProviderProtocol,
+  CliProviderUpdate,
   ComposerInput,
   ConfirmTurnOverInput,
   ConversationQueueEvent,
@@ -21,6 +29,7 @@ import type {
   DetailState,
   DetailTurnOver,
   FolderRef,
+  MiniMaxModelSource,
   PermissionResponse,
   QuestionResponse,
   ReorderQueuedMessagesInput,
@@ -30,9 +39,14 @@ import type {
   UpdateQueuedMessageInput,
   Wish,
 } from '@tiny-bunny/shared-contract'
+import type { CoreProviderSecretDraft } from '@tiny-bunny/core-contract'
 
 import { IPC_CHANNELS, type ShellLayoutMode } from './channels.js'
 import { assertSafeElectronDataDir, type CoreManager } from './core-manager.js'
+import {
+  MainCredentialManager,
+  type CredentialEditTarget,
+} from './credential-prompt.js'
 import type { MiniAppViewManager } from './miniapp-view-manager.js'
 
 export interface IpcBridgeOptions {
@@ -49,10 +63,19 @@ const VALID_LAYOUT_MODES = new Set<ShellLayoutMode>(['narrow', 'expanded', 'desk
 const VALID_DELIVERY_MODES = new Set<DeliveryMode>(['send', 'steer', 'enqueue'])
 const VALID_ATTACHMENT_KINDS = new Set<AttachmentRef['kind']>(['image', 'video', 'file'])
 const VALID_FOLDER_KINDS = new Set<FolderRef['kind']>(['folder', 'repository'])
+const VALID_MINIMAX_SOURCES = new Set<MiniMaxModelSource>(['token_plan', 'minimax_api_key'])
+const VALID_OAUTH_PROVIDERS = new Set<CliOAuthProvider>(['minimax', 'codex'])
+const VALID_CLI_PROTOCOLS = new Set<CliProviderProtocol>([
+  'openai-completions',
+  'openai-responses',
+  'anthropic-messages',
+  'google-generative-ai',
+])
 const MAX_DROPPED_PATHS = 64
 const CORE_ATTACHMENT_REGISTER_BATCH_SIZE = 20
 const MAX_ATTACHMENTS_PER_MESSAGE = 64
 const MAX_FOLDERS_PER_MESSAGE = 64
+const MAX_PROVIDER_MODELS = 256
 
 function assertNonEmptyString(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
@@ -219,6 +242,190 @@ function assertConfirmTurnOverInput(value: unknown): ConfirmTurnOverInput {
   }
 }
 
+function assertMiniMaxModelSource(value: unknown): MiniMaxModelSource {
+  if (typeof value !== 'string' || !VALID_MINIMAX_SOURCES.has(value as MiniMaxModelSource)) {
+    throw new Error('Invalid MiniMax model source.')
+  }
+  return value as MiniMaxModelSource
+}
+
+function assertCliOAuthProvider(value: unknown): CliOAuthProvider {
+  if (typeof value !== 'string' || !VALID_OAUTH_PROVIDERS.has(value as CliOAuthProvider)) {
+    throw new Error('Invalid OAuth provider.')
+  }
+  return value as CliOAuthProvider
+}
+
+function assertCliProviderProtocol(value: unknown, field = 'protocol'): CliProviderProtocol {
+  if (typeof value !== 'string' || !VALID_CLI_PROTOCOLS.has(value as CliProviderProtocol)) {
+    throw new Error(`Invalid ${field}: unsupported provider protocol.`)
+  }
+  return value as CliProviderProtocol
+}
+
+function assertCredentialEditTarget(value: unknown): CredentialEditTarget {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid credential edit target.')
+  }
+  const candidate = value as Record<string, unknown>
+  if (candidate.kind === 'minimax') {
+    return { kind: 'minimax' }
+  }
+  if (candidate.kind === 'custom') {
+    const providerId =
+      candidate.providerId !== undefined
+        ? assertNonEmptyString(candidate.providerId, 'target.providerId')
+        : undefined
+    const protocol = assertCliProviderProtocol(candidate.protocol, 'target.protocol')
+    const baseUrl = assertNonEmptyString(candidate.baseUrl, 'target.baseUrl')
+    return {
+      kind: 'custom',
+      ...(providerId ? { providerId } : {}),
+      protocol,
+      baseUrl,
+    }
+  }
+  throw new Error('Invalid credential edit target kind.')
+}
+
+function assertCliOAuthStartInput(value: unknown): CliOAuthStartInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid OAuth start input.')
+  }
+  const candidate = value as Record<string, unknown>
+  if (candidate.provider === 'codex') {
+    return { provider: 'codex' }
+  }
+  if (candidate.provider === 'minimax') {
+    const region = candidate.region
+    const interaction = candidate.interaction
+    if (region !== 'cn' && region !== 'global') {
+      throw new Error('Invalid MiniMax OAuth region.')
+    }
+    if (interaction !== 'browser' && interaction !== 'manual') {
+      throw new Error('Invalid MiniMax OAuth interaction mode.')
+    }
+    return { provider: 'minimax', region, interaction }
+  }
+  throw new Error('Invalid OAuth start provider.')
+}
+
+function assertCliProviderDraft(value: unknown, field = 'provider'): CliProviderDraft {
+  if (!value || typeof value !== 'object') {
+    throw new Error(`Invalid ${field}.`)
+  }
+  const candidate = value as Record<string, unknown>
+  const name = assertNonEmptyString(candidate.name, `${field}.name`)
+  const protocol = assertCliProviderProtocol(candidate.protocol, `${field}.protocol`)
+  const baseUrl = assertNonEmptyString(candidate.baseUrl, `${field}.baseUrl`)
+  if (typeof candidate.enabled !== 'boolean') {
+    throw new Error(`Invalid ${field}.enabled: expected boolean.`)
+  }
+  if (!Array.isArray(candidate.models) || candidate.models.length > MAX_PROVIDER_MODELS) {
+    throw new Error(`Invalid ${field}.models: expected array.`)
+  }
+  const models: Array<{ readonly id: string; readonly displayName?: string }> = []
+  for (const item of candidate.models) {
+    if (!item || typeof item !== 'object') {
+      throw new Error(`Invalid ${field}.models entry.`)
+    }
+    const entry = item as Record<string, unknown>
+    const id = assertNonEmptyString(entry.id, `${field}.models[].id`)
+    const displayName =
+      typeof entry.displayName === 'string' && entry.displayName.trim().length > 0
+        ? entry.displayName.trim()
+        : undefined
+    models.push(displayName ? { id, displayName } : { id })
+  }
+  const credentialEditId =
+    candidate.credentialEditId !== undefined
+      ? assertNonEmptyString(candidate.credentialEditId, `${field}.credentialEditId`)
+      : undefined
+  return {
+    name,
+    protocol,
+    baseUrl,
+    enabled: candidate.enabled,
+    models,
+    ...(credentialEditId ? { credentialEditId } : {}),
+  }
+}
+
+function assertCliProviderUpdate(value: unknown): CliProviderUpdate {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid provider update input.')
+  }
+  const candidate = value as Record<string, unknown>
+  return {
+    expectedRevision: assertNonEmptyString(candidate.expectedRevision, 'expectedRevision'),
+    provider: assertCliProviderDraft(candidate.provider, 'provider'),
+  }
+}
+
+function assertCliProviderCandidateTarget(value: unknown): CliProviderCandidateTarget {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid provider candidate target.')
+  }
+  const candidate = value as Record<string, unknown>
+  if (candidate.kind === 'new') {
+    return { kind: 'new' }
+  }
+  if (candidate.kind === 'existing') {
+    return {
+      kind: 'existing',
+      providerId: assertNonEmptyString(candidate.providerId, 'target.providerId'),
+      expectedRevision: assertNonEmptyString(candidate.expectedRevision, 'target.expectedRevision'),
+    }
+  }
+  throw new Error('Invalid provider candidate target kind.')
+}
+
+function assertCliModelSelection(value: unknown, field = 'selection'): CliModelSelection {
+  if (!value || typeof value !== 'object') {
+    throw new Error(`Invalid ${field}.`)
+  }
+  const candidate = value as Record<string, unknown>
+  const providerId = assertNonEmptyString(candidate.providerId, `${field}.providerId`)
+  const modelId = assertNonEmptyString(candidate.modelId, `${field}.modelId`)
+  let variant: string | undefined
+  if (candidate.variant !== undefined) {
+    if (typeof candidate.variant !== 'string') {
+      throw new Error(`Invalid ${field}.variant: expected string.`)
+    }
+    // Preserve explicit '' (thinking/variant off) distinct from omission.
+    variant = candidate.variant
+  }
+  let thinking: { readonly effort: string } | undefined
+  if (candidate.thinking !== undefined) {
+    if (!candidate.thinking || typeof candidate.thinking !== 'object') {
+      throw new Error(`Invalid ${field}.thinking.`)
+    }
+    const effort = assertNonEmptyString(
+      (candidate.thinking as Record<string, unknown>).effort,
+      `${field}.thinking.effort`,
+    )
+    thinking = { effort }
+  }
+  let contextLimit: number | undefined
+  if (candidate.contextLimit !== undefined) {
+    if (
+      typeof candidate.contextLimit !== 'number' ||
+      !Number.isFinite(candidate.contextLimit) ||
+      candidate.contextLimit <= 0
+    ) {
+      throw new Error(`Invalid ${field}.contextLimit: expected positive number.`)
+    }
+    contextLimit = Math.round(candidate.contextLimit)
+  }
+  return {
+    providerId,
+    modelId,
+    ...(variant !== undefined ? { variant } : {}),
+    ...(thinking ? { thinking } : {}),
+    ...(contextLimit !== undefined ? { contextLimit } : {}),
+  }
+}
+
 function canonicalizeFilePath(rawPath: string): string | undefined {
   // Preserve exact native characters (including trailing spaces on POSIX filesystems).
   if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.includes('\0')) {
@@ -287,6 +494,9 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
   /** Maps opaque FolderRef.id -> canonical host path (kept strictly in Main process). */
   const resolvedFolders = new Map<string, string>()
 
+  /** Main-process-only trusted credential & manual OAuth code manager. */
+  const credentialManager = new MainCredentialManager({ getParentWindow: getMainWindow })
+
   /** Active SSE unsubscribers grouped by webContents.id -> subscriptionId -> close(). */
   const subscriptionsByContents = new Map<number, Map<string, () => void>>()
   /** Per-webContents lifecycle cleanup disposers (navigation / crash / destroy). */
@@ -352,6 +562,23 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       }
     }
     return [...deduped.values()]
+  }
+
+  const redeemCustomProviderDraft = (
+    draft: CliProviderDraft,
+    providerId?: string,
+  ): CoreProviderSecretDraft => {
+    const { credentialEditId, ...spec } = draft
+    if (!credentialEditId) {
+      return spec
+    }
+    const apiKey = credentialManager.consumeCredentialEdit(credentialEditId, {
+      kind: 'custom',
+      ...(providerId ? { providerId } : {}),
+      protocol: draft.protocol,
+      baseUrl: draft.baseUrl,
+    })
+    return { ...spec, apiKey }
   }
 
   const cleanupSubscriptionsForContents = (contentsId: number): void => {
@@ -729,6 +956,310 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           )
         },
       ],
+      [
+        IPC_CHANNELS.cliAccountGetStatus,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.getCliAccountStatus()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountSetMiniMaxSource,
+        (event, source) => {
+          assertTrustedSender(event)
+          return coreManager.setMiniMaxModelSource(assertMiniMaxModelSource(source))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountBeginCredentialEdit,
+        (event, target) => {
+          assertTrustedSender(event)
+          return credentialManager.beginCredentialEdit(assertCredentialEditTarget(target))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountSetMiniMaxApiKey,
+        (event, rawInput) => {
+          assertTrustedSender(event)
+          if (!rawInput || typeof rawInput !== 'object') {
+            throw new Error('Invalid setMiniMaxApiKey input.')
+          }
+          const candidate = rawInput as Record<string, unknown>
+          const credentialEditId = assertNonEmptyString(
+            candidate.credentialEditId,
+            'credentialEditId',
+          )
+          if (typeof candidate.saveAndUse !== 'boolean') {
+            throw new Error('Invalid saveAndUse: expected boolean.')
+          }
+          const apiKey = credentialManager.consumeCredentialEdit(credentialEditId, {
+            kind: 'minimax',
+          })
+          return coreManager.setMiniMaxApiKey({
+            apiKey,
+            saveAndUse: candidate.saveAndUse,
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountRemoveMiniMaxApiKey,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.removeMiniMaxApiKey()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountStartOAuth,
+        async (event, rawInput): Promise<CliOAuthState> => {
+          assertTrustedSender(event)
+          const input = assertCliOAuthStartInput(rawInput)
+          const started = await coreManager.startCliOAuth(input)
+          if (started.state.state !== 'authorizing') {
+            return started.state
+          }
+          const providerLabel = input.provider === 'minimax' ? 'MiniMax' : 'Codex'
+          const completeUrl = started.launch?.verificationUrlComplete
+          const baseUrl = started.launch?.verificationUrl
+          const authUrl = completeUrl || baseUrl
+          const userCode = started.launch?.userCode?.trim() || undefined
+
+          if (!authUrl) {
+            await coreManager
+              .cancelCliOAuth({ provider: input.provider, attemptId: started.state.attemptId })
+              .catch(() => undefined)
+            return { state: 'failed', reason: '获取授权链接超时，请稍后重试。' }
+          }
+
+          if (started.state.interaction === 'browser') {
+            try {
+              await credentialManager.openExternalAuthorizationUrl(authUrl)
+            } catch (err) {
+              await coreManager
+                .cancelCliOAuth({ provider: input.provider, attemptId: started.state.attemptId })
+                .catch(() => undefined)
+              return {
+                state: 'failed',
+                reason: err instanceof Error ? err.message : '无法打开浏览器授权页面',
+              }
+            }
+            // If only a plain verificationUrl + separate userCode was provided, show the trusted
+            // device confirmation window so the user can view/copy the userCode and confirm.
+            if (!completeUrl && userCode) {
+              let confirmed = false
+              try {
+                confirmed = await credentialManager.promptDeviceAuthorizationConfirmation({
+                  providerLabel,
+                  authorizationUrl: authUrl,
+                  userCode,
+                  autoOpenedBrowser: true,
+                })
+              } catch (err) {
+                await coreManager
+                  .cancelCliOAuth({ provider: input.provider, attemptId: started.state.attemptId })
+                  .catch(() => undefined)
+                return {
+                  state: 'failed',
+                  reason: err instanceof Error ? err.message : '打开授权确认窗口失败',
+                }
+              }
+              if (!confirmed) {
+                return coreManager.cancelCliOAuth({
+                  provider: input.provider,
+                  attemptId: started.state.attemptId,
+                })
+              }
+              return coreManager.completeCliOAuth({
+                provider: input.provider,
+                attemptId: started.state.attemptId,
+              })
+            }
+            return started.state
+          }
+
+          // Manual interaction: display safe URL + device userCode for user confirmation (no bogus code input).
+          let confirmed = false
+          try {
+            confirmed = await credentialManager.promptDeviceAuthorizationConfirmation({
+              providerLabel,
+              authorizationUrl: authUrl,
+              userCode,
+              autoOpenedBrowser: false,
+            })
+          } catch (err) {
+            await coreManager
+              .cancelCliOAuth({ provider: input.provider, attemptId: started.state.attemptId })
+              .catch(() => undefined)
+            return {
+              state: 'failed',
+              reason: err instanceof Error ? err.message : '打开授权确认窗口失败',
+            }
+          }
+          if (!confirmed) {
+            return coreManager.cancelCliOAuth({
+              provider: input.provider,
+              attemptId: started.state.attemptId,
+            })
+          }
+          return coreManager.completeCliOAuth({
+            provider: input.provider,
+            attemptId: started.state.attemptId,
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountCancelOAuth,
+        (event, provider, attemptId) => {
+          assertTrustedSender(event)
+          return coreManager.cancelCliOAuth({
+            provider: assertCliOAuthProvider(provider),
+            attemptId: assertNonEmptyString(attemptId, 'attemptId'),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountLogout,
+        async (event, provider): Promise<CliOAuthState> => {
+          assertTrustedSender(event)
+          const res = await coreManager.logoutCliOAuth({
+            provider: assertCliOAuthProvider(provider),
+          })
+          // Never forward Core's private logoutUrl to the Shell UI Renderer.
+          return res.state
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountListProviderPresets,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.listCliProviderPresets()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountListProviders,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.listCliProviders()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountCreateProvider,
+        (event, rawDraft) => {
+          assertTrustedSender(event)
+          const draft = assertCliProviderDraft(rawDraft)
+          return coreManager.createCliProvider(redeemCustomProviderDraft(draft))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountUpdateProvider,
+        (event, id, rawUpdate) => {
+          assertTrustedSender(event)
+          const providerId = assertNonEmptyString(id, 'providerId')
+          const update = assertCliProviderUpdate(rawUpdate)
+          return coreManager.updateCliProvider(providerId, {
+            expectedRevision: update.expectedRevision,
+            provider: redeemCustomProviderDraft(update.provider, providerId),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountDeleteProvider,
+        (event, id, expectedRevision) => {
+          assertTrustedSender(event)
+          return coreManager.deleteCliProvider(assertNonEmptyString(id, 'providerId'), {
+            expectedRevision: assertNonEmptyString(expectedRevision, 'expectedRevision'),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountDiscoverProviderModels,
+        (event, rawTarget, rawDraft) => {
+          assertTrustedSender(event)
+          const target = assertCliProviderCandidateTarget(rawTarget)
+          const draft = assertCliProviderDraft(rawDraft)
+          const providerId = target.kind === 'existing' ? target.providerId : undefined
+          return coreManager.discoverCliProviderModels({
+            target,
+            provider: redeemCustomProviderDraft(draft, providerId),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountSaveProviderCandidate,
+        (event, candidateId, rawTarget, rawModelIds) => {
+          assertTrustedSender(event)
+          const validCandidateId = assertNonEmptyString(candidateId, 'candidateId')
+          const target = assertCliProviderCandidateTarget(rawTarget)
+          const modelIds = assertStringArray(rawModelIds, 'modelIds', MAX_PROVIDER_MODELS).map(
+            (entry) => assertNonEmptyString(entry, 'modelIds[]'),
+          )
+          return coreManager.saveCliProviderCandidate(validCandidateId, { target, modelIds })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountTestProvider,
+        (event, id, modelId) => {
+          assertTrustedSender(event)
+          const providerId = assertNonEmptyString(id, 'providerId')
+          const validModelId =
+            modelId !== undefined ? assertNonEmptyString(modelId, 'modelId') : undefined
+          return coreManager.testCliProvider(
+            providerId,
+            validModelId ? { modelId: validModelId } : {},
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountListModels,
+        (event, conversationId) => {
+          assertTrustedSender(event)
+          const validConversationId =
+            conversationId !== undefined
+              ? assertNonEmptyString(conversationId, 'conversationId')
+              : undefined
+          return coreManager.listCliModels(validConversationId)
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountSelectModel,
+        (event, rawSelection, conversationId) => {
+          assertTrustedSender(event)
+          const selection = assertCliModelSelection(rawSelection)
+          const validConversationId =
+            conversationId !== undefined
+              ? assertNonEmptyString(conversationId, 'conversationId')
+              : undefined
+          return coreManager.selectCliModel({
+            selection,
+            ...(validConversationId ? { conversationId: validConversationId } : {}),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountGetAdvisor,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.getCliAdvisor()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountSetAdvisorEnabled,
+        (event, enabled) => {
+          assertTrustedSender(event)
+          if (typeof enabled !== 'boolean') {
+            throw new Error('Invalid enabled: expected boolean.')
+          }
+          return coreManager.setCliAdvisorEnabled(enabled)
+        },
+      ],
+      [
+        IPC_CHANNELS.cliAccountSelectAdvisor,
+        (event, rawModel) => {
+          assertTrustedSender(event)
+          return coreManager.selectCliAdvisor({
+            model: assertCliModelSelection(rawModel, 'model'),
+          })
+        },
+      ],
     ]
 
   for (const [channel, handler] of invokeHandlers) {
@@ -883,5 +1414,6 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     }
     lifecycleCleanupsByContents.clear()
     resolvedFolders.clear()
+    credentialManager.dispose()
   }
 }

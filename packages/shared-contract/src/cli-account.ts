@@ -24,6 +24,13 @@ export interface CliModelOption extends ModelRef {
   readonly contextLimit?: number
   readonly inputKinds?: readonly ('text' | 'image' | 'video')[]
   readonly favorite?: boolean
+  readonly selected?: boolean
+  readonly selectedDetails?: {
+    /** Empty string is an explicit variant off, distinct from omission. */
+    readonly variant?: string
+    readonly thinking?: { readonly effort: string }
+    readonly contextLimit?: number
+  }
 }
 export interface CliModelSelection extends ModelRef {
   /** Empty string is an explicit variant off, distinct from omission. */
@@ -90,7 +97,7 @@ export interface CliAccountBridge {
   discoverProviderModels(target: CliProviderCandidateTarget, input: CliProviderDraft): Promise<CliProviderCandidate>
   saveProviderCandidate(candidateId: string, target: CliProviderCandidateTarget, modelIds: readonly string[]): Promise<CliProviderView>
   testProvider(id: string, modelId?: string): Promise<CliProviderTestResult>
-  listModels(): Promise<readonly CliModelOption[]>
+  listModels(conversationId?: string): Promise<readonly CliModelOption[]>
   selectModel(selection: CliModelSelection, conversationId?: string): Promise<CliModelSelection>
   getAdvisor(): Promise<CliAdvisorState>
   setAdvisorEnabled(enabled: boolean): Promise<CliAdvisorState>

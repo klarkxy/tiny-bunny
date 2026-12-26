@@ -4,6 +4,22 @@ import type {
   AttachmentRef,
   BunnyBridge,
   ChatMessage,
+  CliAccountBridge,
+  CliAccountStatus,
+  CliAdvisorState,
+  CliModelOption,
+  CliModelSelection,
+  CliOAuthProvider,
+  CliOAuthStartInput,
+  CliOAuthState,
+  CliProviderCandidate,
+  CliProviderCandidateTarget,
+  CliProviderDraft,
+  CliProviderPreset,
+  CliProviderProtocol,
+  CliProviderTestResult,
+  CliProviderUpdate,
+  CliProviderView,
   CompactionResult,
   ConfirmTurnOverInput,
   ConversationId,
@@ -18,6 +34,7 @@ import type {
   HistoryEntry,
   LibraryItem,
   MiniApp,
+  MiniMaxModelSource,
   PermissionResponse,
   QuestionResponse,
   RealtimeChatBridge,
@@ -210,8 +227,122 @@ const realtime: RealtimeChatBridge = Object.freeze({
   },
 })
 
+const cliAccount: CliAccountBridge = Object.freeze({
+  getStatus(): Promise<CliAccountStatus> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountGetStatus)
+  },
+
+  setMiniMaxModelSource(source: MiniMaxModelSource): Promise<CliAccountStatus> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountSetMiniMaxSource, source)
+  },
+
+  beginCredentialEdit(
+    target:
+      | { readonly kind: 'minimax' }
+      | {
+          readonly kind: 'custom'
+          readonly providerId?: string
+          readonly protocol: CliProviderProtocol
+          readonly baseUrl: string
+        },
+  ): Promise<{ readonly credentialEditId: string } | undefined> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountBeginCredentialEdit, target)
+  },
+
+  setMiniMaxApiKey(input: {
+    readonly credentialEditId: string
+    readonly saveAndUse: boolean
+  }): Promise<CliAccountStatus> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountSetMiniMaxApiKey, input)
+  },
+
+  removeMiniMaxApiKey(): Promise<CliAccountStatus> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountRemoveMiniMaxApiKey)
+  },
+
+  startOAuth(input: CliOAuthStartInput): Promise<CliOAuthState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountStartOAuth, input)
+  },
+
+  cancelOAuth(provider: CliOAuthProvider, attemptId: string): Promise<CliOAuthState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountCancelOAuth, provider, attemptId)
+  },
+
+  logout(provider: CliOAuthProvider): Promise<CliOAuthState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountLogout, provider)
+  },
+
+  listProviderPresets(): Promise<readonly CliProviderPreset[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountListProviderPresets)
+  },
+
+  listProviders(): Promise<readonly CliProviderView[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountListProviders)
+  },
+
+  createProvider(input: CliProviderDraft): Promise<CliProviderView> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountCreateProvider, input)
+  },
+
+  updateProvider(id: string, input: CliProviderUpdate): Promise<CliProviderView> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountUpdateProvider, id, input)
+  },
+
+  deleteProvider(id: string, expectedRevision: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountDeleteProvider, id, expectedRevision)
+  },
+
+  discoverProviderModels(
+    target: CliProviderCandidateTarget,
+    input: CliProviderDraft,
+  ): Promise<CliProviderCandidate> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountDiscoverProviderModels, target, input)
+  },
+
+  saveProviderCandidate(
+    candidateId: string,
+    target: CliProviderCandidateTarget,
+    modelIds: readonly string[],
+  ): Promise<CliProviderView> {
+    return ipcRenderer.invoke(
+      IPC_CHANNELS.cliAccountSaveProviderCandidate,
+      candidateId,
+      target,
+      modelIds,
+    )
+  },
+
+  testProvider(id: string, modelId?: string): Promise<CliProviderTestResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountTestProvider, id, modelId)
+  },
+
+  listModels(conversationId?: string): Promise<readonly CliModelOption[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountListModels, conversationId)
+  },
+
+  selectModel(
+    selection: CliModelSelection,
+    conversationId?: string,
+  ): Promise<CliModelSelection> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountSelectModel, selection, conversationId)
+  },
+
+  getAdvisor(): Promise<CliAdvisorState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountGetAdvisor)
+  },
+
+  setAdvisorEnabled(enabled: boolean): Promise<CliAdvisorState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountSetAdvisorEnabled, enabled)
+  },
+
+  selectAdvisor(model: CliModelSelection): Promise<CliAdvisorState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountSelectAdvisor, model)
+  },
+})
+
 const bridge: BunnyBridge = {
   realtime,
+  cliAccount,
   subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void {
     const subscriptionId = `${docSubscriptionPrefix}-sub-${++nextSubscriptionSeq}`
     let active = true

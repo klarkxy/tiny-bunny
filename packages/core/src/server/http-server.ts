@@ -22,6 +22,7 @@ import {
   TinyBunnyCoreEngine,
   type TinyBunnyCoreEngineOptions,
 } from './core-state.js';
+import { handleCliAccountHttpRoute } from './cli-account-routes.js';
 import {
   HttpError,
   parseMiniAppAgentContextQuery,
@@ -236,6 +237,11 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     // Host-reserved /__mavis prefix always returns 404 on Core HTTP API.
     if (isHostReservedMavisPath(pathname)) {
       throw new HttpError(404, 'NOT_FOUND', `Host-reserved route not found: ${method} ${pathname}`);
+    }
+
+    // P1-A CLI Account, OAuth, 4-protocol Providers, Models & Advisor routes
+    if (await handleCliAccountHttpRoute(req, res, method, pathname, parsedUrl, engine.cliAccount)) {
+      return;
     }
 
     // Static /v1/* routes
@@ -748,6 +754,12 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
     offlineTurnDelayMs: options.offlineTurnDelayMs,
     turnOverConfirmationTtlMs: options.turnOverConfirmationTtlMs,
     allowOfflineMiniAppAgentExecutor: options.allowOfflineMiniAppAgentExecutor,
+    ...(options.miniMaxOAuthClientFactory
+      ? { miniMaxOAuthClientFactory: options.miniMaxOAuthClientFactory }
+      : {}),
+    ...(options.miniMaxOAuthEndpointEnvironment
+      ? { miniMaxOAuthEndpointEnvironment: options.miniMaxOAuthEndpointEnvironment }
+      : {}),
   });
   await engine.init();
 
