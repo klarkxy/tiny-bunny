@@ -131,6 +131,10 @@ import {
   CliSecurityService,
   type CliSandboxEnforcementAdapter,
 } from './cli-security-service.js';
+import {
+  CliChatService,
+  type SendConversationRuntimeExtras,
+} from './cli-chat-service.js';
 import { ConversationQueueEventHub, CoreEventLog } from './event-log.js';
 import { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
@@ -720,6 +724,7 @@ export class TinyBunnyCoreEngine {
   readonly attachments: AttachmentRegistry;
   readonly cliAccount: CliAccountService;
   readonly cliSecurity: CliSecurityService;
+  readonly cliChat: CliChatService;
   readonly events: CoreEventLog;
   readonly queueEvents: ConversationQueueEventHub;
   readonly miniAppGateway: MiniAppGateway;
@@ -873,6 +878,62 @@ export class TinyBunnyCoreEngine {
       },
       ...(options.platform ? { platform: options.platform } : {}),
       ...(options.sandboxAdapter ? { sandboxAdapter: options.sandboxAdapter } : {}),
+    });
+    this.cliChat = new CliChatService({
+      dataDir: this.dataDir,
+      getLiveRuntimeHost: () => this.runtimeHost,
+      ensureLiveRuntime: () => this.ensureLiveRuntime(),
+      getBunnyMainSessionId: () => this.bunnyMainSessionId,
+      getBunnyAgentName: () => this.bunnyAgentName ?? 'bunny',
+      isHiddenRuntimeSessionId: (runtimeSessionId) => {
+        if (this.bunnyMainSessionId && runtimeSessionId === this.bunnyMainSessionId) return true;
+        if (this.retiredMiniAppRuntimeSessions.has(runtimeSessionId)) return true;
+        for (const binding of this.miniAppRuntimeSessions.values()) {
+          if (binding.runtimeSessionId === runtimeSessionId) return true;
+        }
+        return false;
+      },
+      resolveConversationRuntimeSessionId: async (conversationId) => {
+        const resolved = this.resolvePublicConversation(conversationId);
+        if (resolved.source.kind === 'bunny') {
+          if (!this.runtimeHost && this.runtimeMode !== 'offline') {
+            await this.ensureLiveRuntime();
+          }
+          if (!this.bunnyMainSessionId) return undefined;
+          return {
+            sessionId: this.bunnyMainSessionId,
+            agentName: this.bunnyAgentName ?? 'bunny',
+          };
+        }
+        const hidden = await this.ensureMiniAppHiddenRuntimeSession(resolved.source.appId);
+        if (!hidden) return undefined;
+        return {
+          sessionId: hidden.runtimeSessionId,
+          agentName: hidden.agentName,
+        };
+      },
+      isConversationBusy: (conversationId) => {
+        if (conversationId.startsWith('session:')) return false;
+        const { turnKey } = this.resolvePublicConversation(conversationId);
+        return this.isConversationBusy(turnKey);
+      },
+      getConversationQueueCount: (conversationId) => {
+        if (conversationId.startsWith('session:')) return 0;
+        const { conversationId: normalized } = this.resolvePublicConversation(conversationId);
+        return this.getQueueRecordSnapshot(normalized).messages.length;
+      },
+      isMiniMaxSignedIn: () => Boolean(this.cliAccount.getRuntimeAuthContext()?.accessToken),
+      sendConversationMessage: (conversationId, input, extras) =>
+        this.sendConversationMessage(conversationId, input, extras),
+      compactConversation: (conversationId, input) =>
+        this.compactConversation(conversationId, input),
+      getConversationMessages: (conversationId) => {
+        if (conversationId.startsWith('session:')) return [];
+        const { source } = this.resolvePublicConversation(conversationId);
+        return source.kind === 'bunny'
+          ? [...this.state.bunny.messages]
+          : [...this.ensureMiniAppDetail(source.appId).messages];
+      },
     });
     this.events = new CoreEventLog(this.dataDir, {
       ...(options.maxRetainedEvents !== undefined
@@ -1478,10 +1539,28 @@ export class TinyBunnyCoreEngine {
     const explicitYamlMode = this.cliSecurity.readExplicitConfigYamlPermissionMode();
     const permissionMode =
       explicitYamlMode === 'acceptEdits' ? 'acceptEdits' : config.permissionMode;
+    const explicitPtc = this.cliChat.getPersistedPtcEnabled();
+    const explicitPromptSuggestion = this.cliChat.getPersistedPromptSuggestionEnabled();
 
     return {
       ...config,
       ...(permissionMode ? { permissionMode } : {}),
+      ...(explicitPtc !== undefined && config.beta
+        ? {
+            beta: {
+              ...config.beta,
+              ptc: explicitPtc,
+            },
+          }
+        : {}),
+      ...(explicitPromptSuggestion !== undefined
+        ? {
+            promptSuggestion: {
+              ...((config as { promptSuggestion?: Record<string, unknown> }).promptSuggestion ?? {}),
+              enabled: explicitPromptSuggestion,
+            },
+          }
+        : {}),
       ...(defaultModel ? { defaultModel } : {}),
       custom_provider: {
         // Real config.yaml 4-protocol user providers take precedence over legacy settings projection.
@@ -1612,6 +1691,7 @@ export class TinyBunnyCoreEngine {
 
         this.startRuntimeEventPump(host);
         await this.cliSecurity.syncPersistedModeToLiveHost(host);
+        await this.cliChat.syncPersistedFlagsToLiveHost(host);
         await this.syncFromLiveRuntime(host);
         return host;
       } catch (error) {
@@ -3251,6 +3331,7 @@ export class TinyBunnyCoreEngine {
     readonly resolvedAttachments: readonly ResolvedAttachment[];
     readonly folders: readonly FolderRef[];
     readonly clearMiniAppDraft?: boolean;
+    readonly runtimeExtras?: SendConversationRuntimeExtras;
   }): void {
     const {
       conversationId,
@@ -3262,6 +3343,7 @@ export class TinyBunnyCoreEngine {
       resolvedAttachments,
       folders,
       clearMiniAppDraft = true,
+      runtimeExtras,
     } = input;
 
     let expectedSegmentId: string;
@@ -3307,6 +3389,7 @@ export class TinyBunnyCoreEngine {
       folders,
       expectedSegmentId,
       signal: controller.signal,
+      ...(runtimeExtras ? { runtimeExtras } : {}),
     })
       .then((finishedOk) => {
         completedNaturally = finishedOk;
@@ -3480,6 +3563,7 @@ export class TinyBunnyCoreEngine {
   async sendConversationMessage(
     rawConversationId: string,
     input: SendConversationInput,
+    runtimeExtras?: SendConversationRuntimeExtras,
   ): Promise<SendConversationResult> {
     const { conversationId, source, turnKey } = this.resolvePublicConversation(rawConversationId);
     const deliveryMode = input.deliveryMode ?? 'send';
@@ -3488,6 +3572,9 @@ export class TinyBunnyCoreEngine {
       text: input.text,
       attachments: input.attachments.map((a) => a.id),
       folders: input.folders.map((f) => ({ id: f.id, name: f.name, kind: f.kind })),
+      ...(runtimeExtras?.clientIntent ? { clientIntent: runtimeExtras.clientIntent } : {}),
+      ...(runtimeExtras?.reviewRequest ? { reviewRequest: runtimeExtras.reviewRequest } : {}),
+      ...(runtimeExtras?.promptPrefix ? { promptPrefix: runtimeExtras.promptPrefix } : {}),
     });
 
     const cachedBeforeLock = this.lookupRequestDedupe(conversationId, input.requestId, fingerprint);
@@ -3522,6 +3609,7 @@ export class TinyBunnyCoreEngine {
           resolvedAttachments,
           folders: input.folders,
           clearMiniAppDraft: true,
+          ...(runtimeExtras ? { runtimeExtras } : {}),
         });
         const result: SendConversationResult = {
           deliveryMode: 'send',
@@ -3548,6 +3636,7 @@ export class TinyBunnyCoreEngine {
             resolvedAttachments,
             folders: input.folders,
             clearMiniAppDraft: true,
+            ...(runtimeExtras ? { runtimeExtras } : {}),
           });
           const result: SendConversationResult = {
             deliveryMode: 'send',
@@ -3930,6 +4019,7 @@ export class TinyBunnyCoreEngine {
     readonly folders: readonly FolderRef[];
     readonly expectedSegmentId: string;
     readonly signal: AbortSignal;
+    readonly runtimeExtras?: SendConversationRuntimeExtras;
   }): Promise<boolean> {
     const {
       source,
@@ -3941,6 +4031,7 @@ export class TinyBunnyCoreEngine {
       folders,
       expectedSegmentId,
       signal,
+      runtimeExtras,
     } = input;
 
     const isStillCurrent = (): boolean =>
@@ -3976,12 +4067,17 @@ export class TinyBunnyCoreEngine {
       }
 
       if (host && targetSessionId && isStillCurrent()) {
-        const basePromptContent = formatWishPrompt(
+        const rawBasePrompt = formatWishPrompt(
           text,
           folders,
           (id) => this.resolveAuthorizedFolderPath(id),
           unresolvedLegacy,
         );
+        const basePromptContent = runtimeExtras?.promptPrefix
+          ? rawBasePrompt
+            ? `${runtimeExtras.promptPrefix}\n\n${rawBasePrompt}`
+            : runtimeExtras.promptPrefix
+          : rawBasePrompt;
         const replayPrefix =
           source.kind === 'miniapp' && miniAppBinding?.needsContextReplay
             ? buildSegmentContextReplayPrefix(
@@ -3996,6 +4092,8 @@ export class TinyBunnyCoreEngine {
           id: targetSessionId,
           content: promptContent,
           ...(upstreamAttachments.length > 0 ? { attachments: upstreamAttachments } : {}),
+          ...(runtimeExtras?.clientIntent ? { clientIntent: runtimeExtras.clientIntent } : {}),
+          ...(runtimeExtras?.reviewRequest ? { reviewRequest: runtimeExtras.reviewRequest } : {}),
           turnId: `${source.kind === 'bunny' ? 'wish' : 'miniapp'}-${randomUUID().slice(0, 8)}`,
         });
         if (!opened.ok) {

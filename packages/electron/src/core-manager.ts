@@ -6,6 +6,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import type {
+  CoreCliGoalState,
+  CoreEditMessageInput,
+  CoreExecuteCommandInput,
   CoreIpcDescriptor,
   CoreOAuthCancelInput,
   CoreOAuthCompleteInput,
@@ -19,13 +22,16 @@ import type {
   CoreProviderTestInput,
   CoreProviderUpdateInput,
   CoreReplyCliPermissionInput,
+  CoreRewindApplyInput,
   CoreSelectAdvisorInput,
   CoreSelectModelInput,
+  CoreSetChatFlagInput,
   CoreSetMiniMaxApiKeyInput,
   CoreSetMiniMaxBaseUrlInput,
   CoreSetModelFavoriteInput,
   CoreSetPermissionModeInput,
   CoreSnapshot,
+  CoreUpdateSessionInput,
   FolderGrantInput,
   MiniAppAgentAgents,
   MiniAppAgentAnswerGatewayRequest,
@@ -54,6 +60,15 @@ import type {
   ChatMessage,
   CliAccountStatus,
   CliAdvisorState,
+  CliBtwInput,
+  CliBtwResult,
+  CliChatFlag,
+  CliChatFlagState,
+  CliChatSendInput,
+  CliCommandResult,
+  CliGoal,
+  CliGoalInput,
+  CliGoalPatch,
   CliModelOption,
   CliModelSelection,
   CliOAuthStartInput,
@@ -62,12 +77,23 @@ import type {
   CliPermissionOptions,
   CliPermissionRuleChange,
   CliPermissionRules,
+  CliPlanState,
   CliProviderCandidate,
   CliProviderPreset,
   CliProviderTestResult,
   CliProviderView,
+  CliRewindPreview,
+  CliRewindResult,
   CliSandboxConfig,
   CliSandboxStatus,
+  CliSession,
+  CliSessionForkInput,
+  CliSessionList,
+  CliSessionListQuery,
+  CliSessionRewindInput,
+  CliSessionTree,
+  CliSlashCommand,
+  CliUsageSummary,
   CompactionInput,
   CompactionResult,
   ConfirmTurnOverInput,
@@ -977,6 +1003,200 @@ export class CoreManager {
 
   configureCliSandbox(config: CliSandboxConfig): Promise<CliSandboxStatus> {
     return this.request<CliSandboxStatus>('PUT', '/v1/cli/security/sandbox', config)
+  }
+
+  // ---- P1-C: Plan/Goal/Review, /usage, sessions/fork/rewind/edit, /btw, flags & slash commands ----
+
+  sendCliChat(
+    conversationId: ConversationId,
+    input: CliChatSendInput,
+  ): Promise<SendConversationResult> {
+    return this.request<SendConversationResult>(
+      'POST',
+      `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/send`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  getCliPlan(conversationId: ConversationId): Promise<CliPlanState> {
+    return this.request<CliPlanState>(
+      'GET',
+      `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/plan`,
+    )
+  }
+
+  getCliGoal(conversationId: ConversationId): Promise<CoreCliGoalState> {
+    return this.request<CoreCliGoalState>(
+      'GET',
+      `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/goal`,
+    )
+  }
+
+  createCliGoal(conversationId: ConversationId, input: CliGoalInput): Promise<CliGoal> {
+    return this.request<CliGoal>(
+      'POST',
+      `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/goal`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  updateCliGoal(
+    conversationId: ConversationId,
+    goalId: string,
+    input: CliGoalPatch,
+  ): Promise<CliGoal> {
+    return this.request<CliGoal>(
+      'PATCH',
+      `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/goal/${encodeURIComponent(goalId)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  deleteCliGoal(conversationId: ConversationId, goalId: string): Promise<void> {
+    return this.request<void>(
+      'DELETE',
+      `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/goal/${encodeURIComponent(goalId)}`,
+      undefined,
+      { retryOnTransportError: false },
+    )
+  }
+
+  getCliUsage(conversationId: ConversationId): Promise<CliUsageSummary> {
+    return this.request<CliUsageSummary>(
+      'GET',
+      `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/usage`,
+    )
+  }
+
+  listCliSessions(query?: CliSessionListQuery): Promise<CliSessionList> {
+    const params = new URLSearchParams()
+    if (query?.q !== undefined) params.set('q', query.q)
+    if (query?.includeArchived !== undefined) {
+      params.set('includeArchived', query.includeArchived ? 'true' : 'false')
+    }
+    if (query?.cursor !== undefined) params.set('cursor', query.cursor)
+    const qs = params.toString()
+    return this.request<CliSessionList>('GET', `/v1/cli/chat/sessions${qs ? `?${qs}` : ''}`)
+  }
+
+  getCliSessionTree(id: ConversationId): Promise<CliSessionTree> {
+    return this.request<CliSessionTree>(
+      'GET',
+      `/v1/cli/chat/sessions/${encodeURIComponent(id)}/tree`,
+    )
+  }
+
+  readCliSession(id: ConversationId): Promise<readonly ChatMessage[]> {
+    return this.request<readonly ChatMessage[]>(
+      'GET',
+      `/v1/cli/chat/sessions/${encodeURIComponent(id)}/messages`,
+    )
+  }
+
+  updateCliSession(id: ConversationId, patch: CoreUpdateSessionInput): Promise<CliSession> {
+    return this.request<CliSession>(
+      'PATCH',
+      `/v1/cli/chat/sessions/${encodeURIComponent(id)}`,
+      patch,
+      { retryOnTransportError: false },
+    )
+  }
+
+  forkCliSession(id: ConversationId, input: CliSessionForkInput): Promise<CliSession> {
+    return this.request<CliSession>(
+      'POST',
+      `/v1/cli/chat/sessions/${encodeURIComponent(id)}/fork`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  previewCliRewind(
+    id: ConversationId,
+    input: CliSessionRewindInput,
+  ): Promise<CliRewindPreview> {
+    return this.request<CliRewindPreview>(
+      'POST',
+      `/v1/cli/chat/sessions/${encodeURIComponent(id)}/rewind/preview`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  rewindCliSession(id: ConversationId, input: CoreRewindApplyInput): Promise<CliRewindResult> {
+    return this.request<CliRewindResult>(
+      'POST',
+      `/v1/cli/chat/sessions/${encodeURIComponent(id)}/rewind`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  editCliMessage(
+    id: ConversationId,
+    messageId: string,
+    input: CoreEditMessageInput,
+  ): Promise<void> {
+    return this.request<void>(
+      'PATCH',
+      `/v1/cli/chat/sessions/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  askCliBtw(id: ConversationId, input: CliBtwInput): Promise<CliBtwResult> {
+    return this.request<CliBtwResult>(
+      'POST',
+      `/v1/cli/chat/conversations/${encodeURIComponent(id)}/btw`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  getCliBtw(id: ConversationId, btwId: string): Promise<CliBtwResult> {
+    return this.request<CliBtwResult>(
+      'GET',
+      `/v1/cli/chat/conversations/${encodeURIComponent(id)}/btw/${encodeURIComponent(btwId)}`,
+    )
+  }
+
+  getCliChatFlag(flag: CliChatFlag): Promise<CliChatFlagState> {
+    return this.request<CliChatFlagState>(
+      'GET',
+      `/v1/cli/chat/flags/${encodeURIComponent(flag)}`,
+    )
+  }
+
+  setCliChatFlag(flag: CliChatFlag, input: CoreSetChatFlagInput): Promise<CliChatFlagState> {
+    return this.request<CliChatFlagState>(
+      'PUT',
+      `/v1/cli/chat/flags/${encodeURIComponent(flag)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  listCliCommands(conversationId: ConversationId): Promise<readonly CliSlashCommand[]> {
+    return this.request<readonly CliSlashCommand[]>(
+      'GET',
+      `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/commands`,
+    )
+  }
+
+  executeCliCommand(
+    conversationId: ConversationId,
+    input: CoreExecuteCommandInput,
+  ): Promise<CliCommandResult> {
+    return this.request<CliCommandResult>(
+      'POST',
+      `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/commands/execute`,
+      input,
+      { retryOnTransportError: false },
+    )
   }
 
   replyPermission(id: string, input: PermissionResponse): Promise<void> {

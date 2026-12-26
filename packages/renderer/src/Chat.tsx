@@ -26,6 +26,7 @@ import type {
   Board,
   ChatMessage,
   CliPermissionDecision,
+  CliSlashCommand,
   CompactionResult,
   DeliveryMode,
   FolderRef,
@@ -38,6 +39,13 @@ import type {
   TurnOverResult,
 } from '@tiny-bunny/shared-contract'
 import { mockBoard, mockCards } from '@tiny-bunny/shared-contract/mock-data'
+import {
+  SlashMenu,
+  filterSlashCommands,
+  findSlashCommandByToken,
+  normalizeCommandName,
+  parseSlashDraft,
+} from './SlashMenu'
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return ''
@@ -261,6 +269,13 @@ export interface ComposerProps {
   onCancelTurnOver?: () => void
   turnOverError?: string
   onDismissTurnOverError?: () => void
+  slashCommands?: readonly CliSlashCommand[]
+  slashCommandsLoading?: boolean
+  onSlashMenuOpen?: () => void
+  onExecuteSlashCommand?: (
+    command: CliSlashCommand,
+    args: string,
+  ) => Promise<void> | void
 }
 
 export function Composer({
@@ -295,6 +310,10 @@ export function Composer({
   onCancelTurnOver,
   turnOverError,
   onDismissTurnOverError,
+  slashCommands = [],
+  slashCommandsLoading = false,
+  onSlashMenuOpen,
+  onExecuteSlashCommand,
 }: ComposerProps) {
   const [drag, highlight] = useState(false)
   const [queueOpen, setQueueOpen] = useState(false)
@@ -302,6 +321,8 @@ export function Composer({
   const [editingQueueText, setEditingQueueText] = useState('')
   const [busyQueueId, setBusyQueueId] = useState<string>()
   const [stopMenuOpen, setStopMenuOpen] = useState(false)
+  const [slashDismissed, setSlashDismissed] = useState(false)
+  const [slashIndex, setSlashIndex] = useState(0)
   const [inlinePanel, setInlinePanel] = useState<'compact' | 'turnover' | null>(null)
   const [compactNote, setCompactNote] = useState('')
   const [compacting, setCompacting] = useState(false)
@@ -315,6 +336,33 @@ export function Composer({
   editingQueueIdRef.current = editingQueueId
   const onCancelTurnOverRef = useRef(onCancelTurnOver)
   onCancelTurnOverRef.current = onCancelTurnOver
+
+  const parsedSlash = onExecuteSlashCommand ? parseSlashDraft(value) : null
+  const slashMenuOpen = Boolean(parsedSlash && parsedSlash.mode === 'menu' && !slashDismissed)
+  const filteredSlashCommands = slashMenuOpen
+    ? filterSlashCommands(slashCommands, parsedSlash!.commandToken)
+    : []
+  const activeSlashIndex =
+    filteredSlashCommands.length > 0
+      ? Math.min(slashIndex, filteredSlashCommands.length - 1)
+      : 0
+  const slashOpenWasRef = useRef(false)
+
+  useEffect(() => {
+    if (!parsedSlash) {
+      setSlashDismissed(false)
+      setSlashIndex(0)
+    } else {
+      setSlashIndex(0)
+    }
+  }, [parsedSlash?.commandToken, parsedSlash?.mode])
+
+  useEffect(() => {
+    if (slashMenuOpen && !slashOpenWasRef.current) {
+      onSlashMenuOpen?.()
+    }
+    slashOpenWasRef.current = slashMenuOpen
+  }, [slashMenuOpen, onSlashMenuOpen])
 
   const canSend = value.trim().length > 0 || (allowAttachmentOnlySend && attachments.length > 0)
   const canStop =
@@ -386,7 +434,26 @@ export function Composer({
 
   const triggerSend = () => {
     if (!canSend) return
+    if (onExecuteSlashCommand && parsedSlash) {
+      const exact = findSlashCommandByToken(slashCommands, parsedSlash.commandToken)
+      if (exact) {
+        setSlashDismissed(false)
+        void onExecuteSlashCommand(exact, parsedSlash.args)
+        return
+      }
+    }
     send(busy ? deliveryMode : 'send')
+  }
+
+  const handleSelectSlashCommand = (cmd: CliSlashCommand) => {
+    setSlashDismissed(false)
+    if (!onExecuteSlashCommand) return
+    const normalized = normalizeCommandName(cmd.name)
+    if (cmd.availability === 'available' && normalized === 'btw') {
+      change(`/${normalized} `)
+      return
+    }
+    void onExecuteSlashCommand(cmd, '')
   }
 
   function closeInlinePanel() {
@@ -690,6 +757,15 @@ export function Composer({
       )}
 
       <div className={`composer ${drag ? 'drag' : ''}`}>
+        {slashMenuOpen && (
+          <SlashMenu
+            commands={filteredSlashCommands}
+            activeIndex={activeSlashIndex}
+            loading={slashCommandsLoading}
+            onActiveIndexChange={setSlashIndex}
+            onSelect={handleSelectSlashCommand}
+          />
+        )}
         {(attachments.length > 0 || folders.length > 0) && (
           <div className="chip-row">
             {attachments.map(att => (
@@ -813,8 +889,46 @@ export function Composer({
                 : '说说你的愿望，或拖入文件和文件夹…'
           }
           value={value}
-          onChange={e => change(e.target.value)}
+          onChange={e => {
+            setSlashDismissed(false)
+            change(e.target.value)
+          }}
           onKeyDown={e => {
+            if (slashMenuOpen && !e.nativeEvent.isComposing) {
+              if (e.key === 'ArrowDown' && filteredSlashCommands.length > 0) {
+                e.preventDefault()
+                setSlashIndex(idx => (idx + 1) % filteredSlashCommands.length)
+                return
+              }
+              if (e.key === 'ArrowUp' && filteredSlashCommands.length > 0) {
+                e.preventDefault()
+                setSlashIndex(
+                  idx => (idx - 1 + filteredSlashCommands.length) % filteredSlashCommands.length,
+                )
+                return
+              }
+              if (e.key === 'Tab' && filteredSlashCommands.length > 0) {
+                const chosen = filteredSlashCommands[activeSlashIndex]
+                if (chosen) {
+                  e.preventDefault()
+                  change(`/${normalizeCommandName(chosen.name)} `)
+                }
+                return
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                setSlashDismissed(true)
+                return
+              }
+              if (e.key === 'Enter' && !e.shiftKey && filteredSlashCommands.length > 0) {
+                const chosen = filteredSlashCommands[activeSlashIndex]
+                if (chosen) {
+                  e.preventDefault()
+                  handleSelectSlashCommand(chosen)
+                  return
+                }
+              }
+            }
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault()
               triggerSend()

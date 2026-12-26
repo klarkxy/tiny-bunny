@@ -7,6 +7,16 @@ import type {
   CliAccountBridge,
   CliAccountStatus,
   CliAdvisorState,
+  CliBtwInput,
+  CliBtwResult,
+  CliChatBridge,
+  CliChatFlag,
+  CliChatFlagState,
+  CliChatSendInput,
+  CliCommandResult,
+  CliGoal,
+  CliGoalInput,
+  CliGoalPatch,
   CliModelOption,
   CliModelSelection,
   CliOAuthProvider,
@@ -18,6 +28,7 @@ import type {
   CliPermissionOptions,
   CliPermissionRuleChange,
   CliPermissionRules,
+  CliPlanState,
   CliProviderCandidate,
   CliProviderCandidateTarget,
   CliProviderDraft,
@@ -26,9 +37,19 @@ import type {
   CliProviderTestResult,
   CliProviderUpdate,
   CliProviderView,
+  CliRewindPreview,
+  CliRewindResult,
   CliSandboxConfig,
   CliSandboxStatus,
   CliSecurityBridge,
+  CliSession,
+  CliSessionForkInput,
+  CliSessionList,
+  CliSessionListQuery,
+  CliSessionRewindInput,
+  CliSessionTree,
+  CliSlashCommand,
+  CliUsageSummary,
   CompactionResult,
   ConfirmTurnOverInput,
   ConversationId,
@@ -395,10 +416,109 @@ const cliSecurity: CliSecurityBridge = Object.freeze({
   },
 })
 
+const cliChat: CliChatBridge = Object.freeze({
+  send(conversationId: ConversationId, input: CliChatSendInput): Promise<SendConversationResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatSend, conversationId, input)
+  },
+
+  getPlan(conversationId: ConversationId): Promise<CliPlanState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatGetPlan, conversationId)
+  },
+
+  getGoal(
+    conversationId: ConversationId,
+  ): Promise<{ readonly enabled: boolean; readonly goal?: CliGoal }> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatGetGoal, conversationId)
+  },
+
+  createGoal(conversationId: ConversationId, input: CliGoalInput): Promise<CliGoal> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatCreateGoal, conversationId, input)
+  },
+
+  updateGoal(
+    conversationId: ConversationId,
+    goalId: string,
+    input: CliGoalPatch,
+  ): Promise<CliGoal> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatUpdateGoal, conversationId, goalId, input)
+  },
+
+  deleteGoal(conversationId: ConversationId, goalId: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatDeleteGoal, conversationId, goalId)
+  },
+
+  getUsage(conversationId: ConversationId): Promise<CliUsageSummary> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatGetUsage, conversationId)
+  },
+
+  listSessions(query?: CliSessionListQuery): Promise<CliSessionList> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatListSessions, query)
+  },
+
+  getSessionTree(id: ConversationId): Promise<CliSessionTree> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatGetSessionTree, id)
+  },
+
+  readSession(id: ConversationId): Promise<readonly ChatMessage[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatReadSession, id)
+  },
+
+  updateSession(
+    id: ConversationId,
+    patch: { readonly title?: string; readonly archived?: boolean },
+  ): Promise<CliSession> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatUpdateSession, id, patch)
+  },
+
+  forkSession(id: ConversationId, input: CliSessionForkInput): Promise<CliSession> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatForkSession, id, input)
+  },
+
+  previewRewind(id: ConversationId, input: CliSessionRewindInput): Promise<CliRewindPreview> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatPreviewRewind, id, input)
+  },
+
+  rewindSession(id: ConversationId, previewId: string): Promise<CliRewindResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatRewindSession, id, previewId)
+  },
+
+  editMessage(id: ConversationId, messageId: string, text: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatEditMessage, id, messageId, text)
+  },
+
+  askBtw(id: ConversationId, input: CliBtwInput): Promise<CliBtwResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatAskBtw, id, input)
+  },
+
+  getBtw(id: ConversationId, btwId: string): Promise<CliBtwResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatGetBtw, id, btwId)
+  },
+
+  getFlag(flag: CliChatFlag): Promise<CliChatFlagState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatGetFlag, flag)
+  },
+
+  setFlag(flag: CliChatFlag, enabled: boolean): Promise<CliChatFlagState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatSetFlag, flag, enabled)
+  },
+
+  listCommands(conversationId: ConversationId): Promise<readonly CliSlashCommand[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatListCommands, conversationId)
+  },
+
+  executeCommand(
+    conversationId: ConversationId,
+    input: { readonly commandId: string; readonly args: string },
+  ): Promise<CliCommandResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliChatExecuteCommand, conversationId, input)
+  },
+})
+
 const bridge: BunnyBridge = {
   realtime,
   cliAccount,
   cliSecurity,
+  cliChat,
   subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void {
     const subscriptionId = `${docSubscriptionPrefix}-sub-${++nextSubscriptionSeq}`
     let active = true

@@ -23,6 +23,13 @@ import type {
   CliPermissionOptions, CliPermissionRuleChange, CliPermissionRules,
   CliSandboxConfig, CliSandboxStatus,
 } from '../../shared-contract/src/cli-security.js'
+import type {
+  CliBtwInput, CliBtwResult, CliChatFlag, CliChatFlagState, CliChatSendInput,
+  CliCommandResult, CliGoal, CliGoalInput, CliGoalPatch, CliPlanState,
+  CliRewindPreview, CliRewindResult, CliSession, CliSessionForkInput,
+  CliSessionList, CliSessionListQuery, CliSessionRewindInput, CliSessionTree,
+  CliSlashCommand, CliUsageSummary,
+} from '../../shared-contract/src/cli-chat.js'
 import type { Timestamp } from '../../shared-contract/src/conversation.js'
 
 /** Only Electron Main may supply paths verified from a native picker or a trusted OS drop. */
@@ -538,6 +545,33 @@ export interface CoreReplyCliPermissionInput {
   readonly decision: CliPermissionDecision
 }
 
+export interface CoreCliGoalState {
+  readonly enabled: boolean
+  readonly goal?: CliGoal
+}
+
+export interface CoreUpdateSessionInput {
+  readonly title?: string
+  readonly archived?: boolean
+}
+
+export interface CoreRewindApplyInput {
+  readonly previewId: string
+}
+
+export interface CoreEditMessageInput {
+  readonly text: string
+}
+
+export interface CoreSetChatFlagInput {
+  readonly enabled: boolean
+}
+
+export interface CoreExecuteCommandInput {
+  readonly commandId: string
+  readonly args: string
+}
+
 export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknown> {
   'GET /v1/events': { query: EventSubscription; event: CoreEvent }
   'GET /v1/snapshot': Get<CoreSnapshot>
@@ -627,6 +661,28 @@ export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknow
   'POST /v1/cli/security/rules/change': Command<CliPermissionRuleChange, CliPermissionRules>
   'GET /v1/cli/security/sandbox': Get<CliSandboxStatus>
   'PUT /v1/cli/security/sandbox': Command<CliSandboxConfig, CliSandboxStatus>
+  // P1-C: Plan/Goal/Review, /usage, visible sessions/fork/rewind/edit, /btw, flags & slash commands
+  'POST /v1/cli/chat/conversations/:id/send': ById<Command<CliChatSendInput, SendConversationResult>>
+  'GET /v1/cli/chat/conversations/:id/plan': ById<Get<CliPlanState>>
+  'GET /v1/cli/chat/conversations/:id/goal': ById<Get<CoreCliGoalState>>
+  'POST /v1/cli/chat/conversations/:id/goal': ById<Command<CliGoalInput, CliGoal>>
+  'PATCH /v1/cli/chat/conversations/:id/goal/:goalId': Command<CliGoalPatch, CliGoal> & { params: { id: string; goalId: string } }
+  'DELETE /v1/cli/chat/conversations/:id/goal/:goalId': Command & { params: { id: string; goalId: string } }
+  'GET /v1/cli/chat/conversations/:id/usage': ById<Get<CliUsageSummary>>
+  'GET /v1/cli/chat/sessions': Get<CliSessionList, CliSessionListQuery>
+  'GET /v1/cli/chat/sessions/:id/tree': ById<Get<CliSessionTree>>
+  'GET /v1/cli/chat/sessions/:id/messages': ById<Get<readonly ChatMessage[]>>
+  'PATCH /v1/cli/chat/sessions/:id': ById<Command<CoreUpdateSessionInput, CliSession>>
+  'POST /v1/cli/chat/sessions/:id/fork': ById<Command<CliSessionForkInput, CliSession>>
+  'POST /v1/cli/chat/sessions/:id/rewind/preview': ById<Command<CliSessionRewindInput, CliRewindPreview>>
+  'POST /v1/cli/chat/sessions/:id/rewind': ById<Command<CoreRewindApplyInput, CliRewindResult>>
+  'PATCH /v1/cli/chat/sessions/:id/messages/:messageId': Command<CoreEditMessageInput> & { params: { id: string; messageId: string } }
+  'POST /v1/cli/chat/conversations/:id/btw': ById<Command<CliBtwInput, CliBtwResult>>
+  'GET /v1/cli/chat/conversations/:id/btw/:btwId': Get<CliBtwResult> & { params: { id: string; btwId: string } }
+  'GET /v1/cli/chat/flags/:flag': Get<CliChatFlagState> & { params: { flag: CliChatFlag } }
+  'PUT /v1/cli/chat/flags/:flag': Command<CoreSetChatFlagInput, CliChatFlagState> & { params: { flag: CliChatFlag } }
+  'GET /v1/cli/chat/conversations/:id/commands': ById<Get<readonly CliSlashCommand[]>>
+  'POST /v1/cli/chat/conversations/:id/commands/execute': ById<Command<CoreExecuteCommandInput, CliCommandResult>>
 }
 
 export interface CoreSnapshot {

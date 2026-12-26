@@ -24,6 +24,7 @@ import {
 } from './core-state.js';
 import { handleCliAccountHttpRoute } from './cli-account-routes.js';
 import { handleCliSecurityHttpRoute } from './cli-security-routes.js';
+import { handleCliChatHttpRoute } from './cli-chat-routes.js';
 import {
   HttpError,
   parseMiniAppAgentContextQuery,
@@ -254,6 +255,23 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
         pathname,
         url: parsedUrl,
         cliSecurity: engine.cliSecurity,
+        decodeSegment,
+        sendJson,
+        sendNoContent,
+      })
+    ) {
+      return;
+    }
+
+    // P1-C CLI Chat: Plan/Goal/Review, /usage, visible sessions/fork/rewind/edit, /btw, flags & slash commands
+    if (
+      await handleCliChatHttpRoute({
+        req,
+        res,
+        method,
+        pathname,
+        url: parsedUrl,
+        cliChat: engine.cliChat,
         decodeSegment,
         sendJson,
         sendNoContent,

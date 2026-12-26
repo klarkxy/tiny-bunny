@@ -1,0 +1,978 @@
+import assert from 'node:assert/strict';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import http from 'node:http';
+import { homedir } from 'node:os';
+import path from 'node:path';
+
+import type {
+  ChatMessage,
+  CliBtwResult,
+  CliChatFlagState,
+  CliCommandResult,
+  CliGoal,
+  CliPlanState,
+  CliRewindPreview,
+  CliRewindResult,
+  CliSession,
+  CliSessionList,
+  CliSessionTree,
+  CliSlashCommand,
+  CliUsageSummary,
+  SendConversationResult,
+} from '@tiny-bunny/shared-contract';
+import type { CoreCliGoalState } from '@tiny-bunny/core-contract';
+import { assertSafeIsolatedDataDir, resolveIsolatedDataDir } from './data-dir.js';
+import { startCoreServer } from './server/http-server.js';
+
+interface RawHttpResponse {
+  readonly status: number;
+  readonly headers: http.IncomingHttpHeaders;
+  readonly body: string;
+  json<T>(): T;
+}
+
+function rawHttpRequest(options: {
+  readonly port: number;
+  readonly method: string;
+  readonly path: string;
+  readonly headers?: Record<string, string>;
+  readonly body?: string;
+}): Promise<RawHttpResponse> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: options.port,
+        method: options.method,
+        path: options.path,
+        headers: {
+          Host: `127.0.0.1:${options.port}`,
+          ...(options.body !== undefined
+            ? {
+                'Content-Type': 'application/json',
+                'Content-Length': String(Buffer.byteLength(options.body, 'utf8')),
+              }
+            : {}),
+          ...options.headers,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body,
+            json<T>() {
+              return JSON.parse(body) as T;
+            },
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (options.body !== undefined) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+function authHeaders(token: string, port: number): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    Origin: `http://127.0.0.1:${port}`,
+  };
+}
+
+function parseVerifyArgs(argv: readonly string[]): {
+  readonly dataDir?: string;
+  readonly keepDataDir: boolean;
+} {
+  let dataDir: string | undefined;
+  let keepDataDir = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--data-dir') {
+      dataDir = argv[++i];
+    } else if (arg?.startsWith('--data-dir=')) {
+      dataDir = arg.slice('--data-dir='.length);
+    } else if (arg === '--keep-data-dir') {
+      keepDataDir = true;
+    }
+  }
+  return { dataDir, keepDataDir };
+}
+
+/**
+ * Resolves a 100% exclusive per-run workspace under a safe parent directory:
+ * - Treats externally supplied `--data-dir`, `TINY_BUNNY_DATA_DIR`, or `MINIMAX_DATA_DIR` strictly
+ *   as a parent directory and creates a unique `p1-chat-run-*` child via `mkdtempSync`.
+ * - Never writes into, overwrites, or deletes pre-existing files in the caller's external directory.
+ */
+function resolveVerifyWorkspace(options: {
+  readonly explicitDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}): { readonly parentDir: string; readonly runRoot: string } {
+  const env = options.env ?? process.env;
+  const externalDir =
+    options.explicitDir?.trim() ||
+    env.TINY_BUNNY_DATA_DIR?.trim() ||
+    env.MINIMAX_DATA_DIR?.trim();
+  const parentDir = externalDir
+    ? assertSafeIsolatedDataDir(externalDir)
+    : path.dirname(resolveIsolatedDataDir(undefined, 'p1-chat-base'));
+  mkdirSync(parentDir, { recursive: true });
+  const runRoot = assertSafeIsolatedDataDir(
+    mkdtempSync(path.join(parentDir, 'p1-chat-run-')),
+  );
+  return { parentDir, runRoot };
+}
+
+export async function runP1ChatVerify(
+  cliOptions: { readonly dataDir?: string; readonly keepDataDir?: boolean } = {},
+): Promise<void> {
+  const { runRoot } = resolveVerifyWorkspace({
+    explicitDir: cliOptions.dataDir,
+  });
+
+  let server1: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+  let server2: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+
+  try {
+    const checks: string[] = [];
+    const pass = (label: string) => {
+      checks.push(label);
+      console.log(`[PASS] ${label}`);
+    };
+
+    // 0. Exclusive workspace & external directory zero-touch guard
+    const simExternalParent = mkdtempSync(path.join(runRoot, 'external-parent-guard-'));
+    const sentinelFile = path.join(simExternalParent, 'notes.txt');
+    writeFileSync(sentinelFile, 'pre-existing-chat-notes-intact\n', 'utf8');
+    const probeWorkspace = resolveVerifyWorkspace({
+      env: { MINIMAX_DATA_DIR: simExternalParent },
+    });
+    assert.notEqual(
+      path.resolve(probeWorkspace.runRoot),
+      path.resolve(simExternalParent),
+      'Exclusive verification workspace must be nested inside MINIMAX_DATA_DIR, never the parent itself',
+    );
+    rmSync(probeWorkspace.runRoot, { recursive: true, force: true });
+    assert.equal(
+      readFileSync(sentinelFile, 'utf8'),
+      'pre-existing-chat-notes-intact\n',
+      'Pre-existing notes.txt in external directory must remain untouched after cleanup',
+    );
+
+    const homeMinimaxDir = path.join(homedir(), '.minimax');
+    const homeMinimaxBefore = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+
+    const dataDir = path.join(runRoot, 'main-run');
+    mkdirSync(dataDir, { recursive: true });
+
+    // Seed a dummy custom provider in config.yaml so live runtime runs deterministically without external network.
+    writeFileSync(
+      path.join(dataDir, 'config.yaml'),
+      [
+        'custom_provider:',
+        '  local-p1c:',
+        '    enabled: true',
+        '    name: Local P1C Stub',
+        '    api: openai-completions',
+        '    options:',
+        '      baseURL: http://127.0.0.1:1/v1',
+        '      apiKey: local-p1c-key',
+        '    models:',
+        '      p1c-model:',
+        '        name: P1C Model',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    server1 = await startCoreServer({
+      dataDir,
+      runtimeMode: 'live',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    assert.equal(server1.engine.isLiveRuntimeActive, true, 'Live runtime must start for P1-C verify');
+
+    const liveHost = server1.engine.getLiveRuntimeHost();
+    assert.ok(liveHost, 'Live host must be active');
+
+    // Capture live sendMessage calls deterministically without external LLM calls
+    const sentPayloads: Array<{
+      id: string;
+      content?: string;
+      clientIntent?: string;
+      reviewRequest?: { scope: string };
+    }> = [];
+    liveHost.cliService.sendMessage = (async (req: {
+      id: string;
+      content?: string;
+      clientIntent?: string;
+      reviewRequest?: { scope: string };
+    }) => {
+      sentPayloads.push({
+        id: req.id,
+        content: req.content,
+        clientIntent: req.clientIntent,
+        reviewRequest: req.reviewRequest,
+      });
+      return {
+        ok: true as const,
+        source: (async function* () {
+          yield {
+            dataJson: JSON.stringify({
+              type: 'agent_message',
+              agent_message: {
+                role: 'assistant',
+                content: req.clientIntent
+                  ? `Intent ${req.clientIntent} acknowledged.`
+                  : req.reviewRequest
+                    ? 'Review completed.'
+                    : `Side reply for: ${req.content ?? ''}`,
+              },
+            }),
+          };
+          yield { dataJson: '[DONE]' };
+        })(),
+      };
+    }) as typeof liveHost.cliService.sendMessage;
+
+    // 1. Typed Plan & Review send + Plan state
+    const badBothRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/chat/conversations/bunny/send',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        requestId: 'req-p1c-bad-both',
+        text: 'both',
+        attachments: [],
+        folders: [],
+        clientIntent: { kind: 'plan-entry' },
+        reviewRequest: { kind: 'uncommitted', includeUntracked: true },
+      }),
+    });
+    assert.equal(badBothRes.status, 400, 'clientIntent and reviewRequest must be mutually exclusive');
+
+    const planEntryRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/chat/conversations/bunny/send',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        requestId: 'req-p1c-plan-entry',
+        text: 'Plan the migration carefully',
+        attachments: [],
+        folders: [],
+        clientIntent: { kind: 'plan-entry' },
+      }),
+    });
+    assert.equal(planEntryRes.status, 200);
+    assert.equal(planEntryRes.json<SendConversationResult>().deliveryMode, 'send');
+    await server1.engine.waitForIdle();
+    assert.equal(sentPayloads.at(-1)?.clientIntent, 'plan-entry');
+
+    const planStateAfterEntry = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/chat/conversations/bunny/plan',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliPlanState>();
+    assert.equal(typeof planStateAfterEntry.available, 'boolean');
+    assert.equal(planStateAfterEntry.active, true);
+
+    const planExitRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/chat/conversations/bunny/send',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        requestId: 'req-p1c-plan-exit',
+        text: 'Exit plan mode',
+        attachments: [],
+        folders: [],
+        clientIntent: { kind: 'plan-exit' },
+      }),
+    });
+    assert.equal(planExitRes.status, 200);
+    await server1.engine.waitForIdle();
+    assert.equal(sentPayloads.at(-1)?.clientIntent, 'plan-exit');
+
+    const reviewSendRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/chat/conversations/bunny/send',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        requestId: 'req-p1c-review',
+        text: 'Check edge cases',
+        attachments: [],
+        folders: [],
+        reviewRequest: { kind: 'uncommitted', includeUntracked: true },
+      }),
+    });
+    assert.equal(reviewSendRes.status, 200);
+    await server1.engine.waitForIdle();
+    assert.deepEqual(sentPayloads.at(-1)?.reviewRequest, { scope: 'local_changes' });
+    assert.ok(sentPayloads.at(-1)?.content?.includes('Code Review Request'));
+    pass('Typed Plan (plan-entry/plan-exit) & Review send path + plan state verified');
+
+    // 2. Goal lifecycle: create, get, pause, budget clear, resume, wrong goalId 404, delete
+    const goalState0 = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/chat/conversations/bunny/goal',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CoreCliGoalState>();
+    assert.equal(typeof goalState0.enabled, 'boolean');
+
+    if (goalState0.enabled) {
+      const createdGoalRes = await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/goal',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ objective: 'Ship P1-C cleanly', tokenBudget: 50_000 }),
+      });
+      assert.equal(createdGoalRes.status, 200);
+      const goal = createdGoalRes.json<CliGoal>();
+      assert.equal(goal.objective, 'Ship P1-C cleanly');
+      assert.equal(goal.tokenBudget, 50_000);
+      assert.equal(goal.state, 'active');
+
+      const pausedGoalRes = await rawHttpRequest({
+        port: server1.port,
+        method: 'PATCH',
+        path: `/v1/cli/chat/conversations/bunny/goal/${encodeURIComponent(goal.id)}`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ state: 'paused', tokenBudget: null }),
+      });
+      assert.equal(pausedGoalRes.status, 200);
+      const pausedGoal = pausedGoalRes.json<CliGoal>();
+      assert.equal(pausedGoal.state, 'paused');
+      assert.equal(pausedGoal.tokenBudget, undefined, 'Explicit tokenBudget: null must clear budget');
+
+      const resumedGoalRes = await rawHttpRequest({
+        port: server1.port,
+        method: 'PATCH',
+        path: `/v1/cli/chat/conversations/bunny/goal/${encodeURIComponent(goal.id)}`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ state: 'active', objective: 'Ship P1-C with zero defects' }),
+      });
+      assert.equal(resumedGoalRes.status, 200);
+      assert.equal(resumedGoalRes.json<CliGoal>().state, 'active');
+
+      const wrongGoalIdRes = await rawHttpRequest({
+        port: server1.port,
+        method: 'DELETE',
+        path: '/v1/cli/chat/conversations/bunny/goal/nonexistent-goal-id',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      });
+      assert.equal(wrongGoalIdRes.status, 404);
+
+      const deleteGoalRes = await rawHttpRequest({
+        port: server1.port,
+        method: 'DELETE',
+        path: `/v1/cli/chat/conversations/bunny/goal/${encodeURIComponent(goal.id)}`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+      });
+      assert.equal(deleteGoalRes.status, 204);
+
+      const goalAfterDelete = (
+        await rawHttpRequest({
+          port: server1.port,
+          method: 'GET',
+          path: '/v1/cli/chat/conversations/bunny/goal',
+          headers: authHeaders(server1.ownerToken, server1.port),
+        })
+      ).json<CoreCliGoalState>();
+      assert.equal(goalAfterDelete.goal, undefined);
+    }
+    pass('Goal lifecycle (create, budget set/clear, pause/resume, goalId check & delete) verified');
+
+    // 3. /usage real usage summary — strictly omit unknown costUsd (NEVER fabricate 0!)
+    const origGetUsage = liveHost.cliService.getSessionUsage.bind(liveHost.cliService);
+    const origGetUsageSummary = liveHost.cliService.getSessionUsageSummary.bind(liveHost.cliService);
+
+    liveHost.cliService.getSessionUsage = (async () => ({
+      summary: {
+        inputTokens: 1200,
+        outputTokens: 400,
+        cacheReadTokens: 300,
+        costUsd: 0,
+      },
+      rows: [
+        {
+          model: 'custom_provider:local-p1c/p1c-model',
+          inputTokens: 1200,
+          outputTokens: 400,
+          cacheReadTokens: 300,
+          rawJson: JSON.stringify({ durationMs: 4000 }),
+        },
+      ],
+    })) as typeof liveHost.cliService.getSessionUsage;
+    liveHost.cliService.getSessionUsageSummary = (async () => ({
+      inputTokens: 1200,
+      outputTokens: 400,
+      cacheReadTokens: 300,
+    })) as typeof liveHost.cliService.getSessionUsageSummary;
+
+    const unpricedUsageRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/chat/conversations/bunny/usage',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(unpricedUsageRes.status, 200);
+    const unpricedUsage = unpricedUsageRes.json<CliUsageSummary>();
+    assert.equal(unpricedUsage.totals.inputTokens, 1200);
+    assert.equal(unpricedUsage.totals.outputTokens, 400);
+    assert.equal(unpricedUsage.totals.cacheReadTokens, 300);
+    assert.equal(
+      unpricedUsage.totals.costUsd,
+      undefined,
+      'Unpriced usage MUST omit costUsd instead of fabricating 0',
+    );
+    assert.equal(unpricedUsage.byModel.length, 1);
+    assert.equal(unpricedUsage.byModel[0]?.costUsd, undefined);
+    assert.equal(unpricedUsage.outputTokensPerSecond, 100);
+
+    // Priced rows must report exact costUsd
+    liveHost.cliService.getSessionUsage = (async () => ({
+      summary: { inputTokens: 2000, outputTokens: 500, costUsd: 0.042 },
+      rows: [
+        {
+          model: 'minimax/MiniMax-M2.5',
+          inputTokens: 2000,
+          outputTokens: 500,
+          costUsd: 0.042,
+        },
+      ],
+    })) as typeof liveHost.cliService.getSessionUsage;
+    liveHost.cliService.getSessionUsageSummary = (async () => ({
+      inputTokens: 2000,
+      outputTokens: 500,
+      costUsd: 0.042,
+    })) as typeof liveHost.cliService.getSessionUsageSummary;
+
+    const pricedUsage = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/chat/conversations/bunny/usage',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliUsageSummary>();
+    assert.equal(pricedUsage.totals.costUsd, 0.042);
+    assert.equal(pricedUsage.byModel[0]?.costUsd, 0.042);
+
+    liveHost.cliService.getSessionUsage = origGetUsage;
+    liveHost.cliService.getSessionUsageSummary = origGetUsageSummary;
+    pass('/usage summary (token aggregation, speed, strict omission of unpriced costUsd) verified');
+
+    // 4. Visible sessions, hidden-session filtering, tree, rename/archive, fork, two-step rewind & edit
+    const createdVisible = await liveHost.cliService.createSession({
+      name: 'bunny',
+      title: 'Visible Research Thread',
+    });
+    const rawVisibleId = createdVisible.sessionId ?? createdVisible.session?.sessionId;
+    assert.ok(rawVisibleId, 'Upstream createSession must return a sessionId');
+
+    const bunnyRootId = (await liveHost.cliService.getBunnyRoot()).mainSessionId;
+
+    const listRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/chat/sessions',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(listRes.status, 200);
+    assert.ok(
+      !listRes.body.includes(rawVisibleId) && !listRes.body.includes(bunnyRootId),
+      'Session list must NEVER leak raw runtime session IDs or hidden Bunny root session ID',
+    );
+    const listed = listRes.json<CliSessionList>();
+    const visibleSession = listed.sessions.find((s) => s.title === 'Visible Research Thread');
+    assert.ok(visibleSession, 'User-visible session must appear in GET /v1/cli/chat/sessions');
+    assert.ok(visibleSession.id.startsWith('session:'), 'Visible session ID must be an opaque session: handle');
+
+    // Direct raw runtime session ID must be rejected with 404
+    const rawIdAttemptRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: `/v1/cli/chat/sessions/${encodeURIComponent(rawVisibleId)}/messages`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(rawIdAttemptRes.status, 404, 'Raw runtime sessionId must be rejected on public sessions route');
+
+    // Rename & archive/unarchive
+    const renameRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PATCH',
+      path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ title: 'Renamed P1C Session', archived: true }),
+    });
+    assert.equal(renameRes.status, 200);
+    const renamed = renameRes.json<CliSession>();
+    assert.equal(renamed.title, 'Renamed P1C Session');
+    assert.equal(renamed.archived, true);
+
+    // Archived session excluded by default, included with includeArchived=true
+    const listActiveOnly = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/chat/sessions',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliSessionList>();
+    assert.ok(!listActiveOnly.sessions.some((s) => s.id === visibleSession.id));
+
+    const listWithArchived = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/chat/sessions?includeArchived=true&q=Renamed',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliSessionList>();
+    assert.ok(listWithArchived.sessions.some((s) => s.id === visibleSession.id));
+
+    await rawHttpRequest({
+      port: server1.port,
+      method: 'PATCH',
+      path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ archived: false }),
+    });
+
+    // Deterministic fork, two-step rewind preview/apply (conflict, stale, applied) & editMessage
+    const mockMessages: Array<{ msgId: string; role: string; msgContent: string; timestamp: number }> = [
+      { msgId: 'u-msg-1', role: 'user', msgContent: 'First question', timestamp: Date.now() - 2000 },
+      { msgId: 'a-msg-1', role: 'assistant', msgContent: 'First answer', timestamp: Date.now() - 1000 },
+      { msgId: 'u-msg-2', role: 'user', msgContent: 'Second question', timestamp: Date.now() },
+    ];
+    let mockConflict = true;
+    let editedText = '';
+    const forkedChildSession = await liveHost.cliService.createSession({
+      name: 'bunny',
+      parentSessionId: rawVisibleId,
+      title: 'Forked Branch',
+    });
+    const rawForkChildId = forkedChildSession.sessionId ?? forkedChildSession.session?.sessionId!;
+
+    liveHost.cliService.getMessages = (async (req: { id: string }) => {
+      if (req.id === rawVisibleId) {
+        return {
+          messages: [...mockMessages],
+          lastMsgId: mockMessages.at(-1)?.msgId,
+        };
+      }
+      return { messages: [] };
+    }) as typeof liveHost.cliService.getMessages;
+
+    liveHost.cliService.getSessionForkOptions = (async () => ({
+      canFork: true,
+      suggestedTitle: 'Forked Branch',
+      worktreeVisible: false,
+      worktreeEligible: false,
+    })) as typeof liveHost.cliService.getSessionForkOptions;
+
+    liveHost.cliService.forkSession = (async () => ({
+      session: {
+        sessionId: rawForkChildId,
+        agentName: 'bunny',
+        title: 'Forked Branch',
+        parentSessionId: rawVisibleId,
+        archived: false,
+        updatedAt: Date.now(),
+      },
+    })) as typeof liveHost.cliService.forkSession;
+
+    liveHost.cliService.getSessionRewindPreview = (async () => ({
+      turns: [
+        {
+          turnId: 'turn-1',
+          files: [
+            {
+              filePath: 'C:\\Users\\secret-user\\repo\\src\\app.ts',
+              action: 'modify',
+              skipped: mockConflict,
+            },
+          ],
+        },
+      ],
+    })) as typeof liveHost.cliService.getSessionRewindPreview;
+
+    liveHost.cliService.rewindSession = (async () => ({
+      rewound: true,
+      deletedMessageIds: ['u-msg-2'],
+    })) as typeof liveHost.cliService.rewindSession;
+
+    liveHost.cliService.editSessionMessage = (async (req: { content: string }) => {
+      editedText = req.content;
+      return { rewound: true, userMessageId: 'u-msg-1' };
+    }) as typeof liveHost.cliService.editSessionMessage;
+
+    // Read messages & tree + fork
+    const readMsgs = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/messages`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<ChatMessage[]>();
+    assert.equal(readMsgs.length, 3);
+
+    const forkRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/fork`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ messageId: 'a-msg-1', isolateWorktree: false }),
+    });
+    assert.equal(forkRes.status, 200);
+    assert.ok(!forkRes.body.includes(rawForkChildId), 'Fork response must use opaque session handle');
+    const forkedView = forkRes.json<CliSession>();
+    assert.ok(forkedView.id.startsWith('session:'));
+
+    const treeRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/tree`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(treeRes.status, 200);
+    const tree = treeRes.json<CliSessionTree>();
+    assert.equal(tree.session.id, visibleSession.id);
+    assert.ok(tree.children.some((c) => c.session.id === forkedView.id), 'Session tree must include forked child');
+
+    // Rewind preview with conflict -> sanitize path label & reject apply with `conflict`
+    const conflictPreviewRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
+    });
+    assert.equal(conflictPreviewRes.status, 200);
+    assert.ok(
+      !conflictPreviewRes.body.includes('secret-user') && !conflictPreviewRes.body.includes('C:\\'),
+      'Rewind preview must NEVER leak raw host paths',
+    );
+    const conflictPreview = conflictPreviewRes.json<CliRewindPreview>();
+    assert.equal(conflictPreview.files[0]?.state, 'conflict');
+    assert.equal(conflictPreview.files[0]?.label, 'src/app.ts');
+
+    const applyConflictRes = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ previewId: conflictPreview.previewId }),
+      })
+    ).json<CliRewindResult>();
+    assert.deepEqual(applyConflictRes, { status: 'rejected', reason: 'conflict' });
+
+    // Stale preview rejection when session messages mutate between preview and apply
+    mockConflict = false;
+    const stalePreview = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
+      })
+    ).json<CliRewindPreview>();
+    mockMessages.push({
+      msgId: 'a-msg-2',
+      role: 'assistant',
+      msgContent: 'New reply invalidating preview',
+      timestamp: Date.now() + 500,
+    });
+    const applyStaleRes = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ previewId: stalePreview.previewId }),
+      })
+    ).json<CliRewindResult>();
+    assert.deepEqual(applyStaleRes, { status: 'rejected', reason: 'stale' });
+
+    // Clean preview & apply -> `applied`
+    const freshPreview = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
+      })
+    ).json<CliRewindPreview>();
+    assert.equal(freshPreview.files[0]?.state, 'ready');
+    const applyOkRes = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ previewId: freshPreview.previewId }),
+      })
+    ).json<CliRewindResult>();
+    assert.deepEqual(applyOkRes, { status: 'applied' });
+
+    // Edit user message
+    const editRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PATCH',
+      path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/messages/u-msg-1`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ text: 'Edited first question' }),
+    });
+    assert.equal(editRes.status, 204);
+    assert.equal(editedText, 'Edited first question');
+    pass('Visible sessions (hidden filtering, opaque handles, rename/archive, tree, fork, two-step rewind & edit) verified');
+
+    // 5. /btw side question idempotency & zero parent pollution
+    const parentMsgCountBefore = server1.engine.getSnapshot().state.bunny.messages.length;
+    const btwRes1 = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/chat/conversations/bunny/btw',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ requestId: 'btw-req-1', text: 'Quick clarification on schema?' }),
+    });
+    assert.equal(btwRes1.status, 200);
+    const btw1 = btwRes1.json<CliBtwResult>();
+    assert.ok(btw1.id.startsWith('btw-'));
+    assert.equal(
+      server1.engine.getSnapshot().state.bunny.messages.length,
+      parentMsgCountBefore,
+      '/btw must NEVER pollute parent conversation messages',
+    );
+
+    // Same requestId + same text -> idempotent return of same ID
+    const btwResDup = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/chat/conversations/bunny/btw',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ requestId: 'btw-req-1', text: 'Quick clarification on schema?' }),
+    });
+    assert.equal(btwResDup.status, 200);
+    assert.equal(btwResDup.json<CliBtwResult>().id, btw1.id);
+
+    // Same requestId + different text -> 409 conflict
+    const btwResConflict = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/chat/conversations/bunny/btw',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ requestId: 'btw-req-1', text: 'Different text' }),
+    });
+    assert.equal(btwResConflict.status, 409);
+
+    const btwGetRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: `/v1/cli/chat/conversations/bunny/btw/${encodeURIComponent(btw1.id)}`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(btwGetRes.status, 200);
+    assert.equal(btwGetRes.json<CliBtwResult>().id, btw1.id);
+    pass('/btw side question (idempotency, conflict guard, readback & zero parent pollution) verified');
+
+    // 6. Slash command catalog (/cost alias, Bunny commands, dynamic skill, internal guard & execution)
+    liveHost.cliService.listRuntimeSkills = (async () => ({
+      skills: [{ name: 'deploy-preview', description: 'Deploy preview environment', enabled: true }],
+    })) as unknown as typeof liveHost.cliService.listRuntimeSkills;
+
+    const cmdsRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/chat/conversations/bunny/commands',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(cmdsRes.status, 200);
+    const commands = cmdsRes.json<CliSlashCommand[]>();
+    const usageCmd = commands.find((c) => c.name === 'usage');
+    assert.ok(usageCmd && usageCmd.aliases.includes('cost'), '/usage must declare /cost as alias');
+    assert.ok(commands.some((c) => c.name === 'new-bunny' && c.source === 'bunny'));
+    assert.ok(commands.some((c) => c.name === 'space' && c.source === 'bunny'));
+    assert.ok(commands.some((c) => c.name === 'library' && c.source === 'bunny'));
+    assert.ok(commands.some((c) => c.name === 'deploy-preview' && c.source === 'skill'));
+    for (const internalName of ['archive', 'config', 'decision', 'allow', 'always', 'deny', 'permissions', 'stop']) {
+      assert.ok(
+        !commands.some((c) => c.name === internalName),
+        `Internal command /${internalName} must NOT appear in default slash catalog`,
+      );
+    }
+
+    // Execute /cost alias -> opens usage panel
+    const costExec = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: 'cost', args: '' }),
+      })
+    ).json<CliCommandResult>();
+    assert.deepEqual(costExec, { status: 'open-panel', panel: 'usage' });
+
+    // Destructive & internal commands must require confirmation (never silently bypass)
+    for (const guarded of ['new', 'new-bunny', 'archive', 'stop', 'allow']) {
+      const guardedResp = await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: guarded, args: '' }),
+      });
+      const guardedExec = guardedResp.json<CliCommandResult>();
+      assert.deepEqual(
+        guardedExec,
+        { status: 'rejected', reason: 'confirmation-required' },
+        `Command /${guarded} must reject with confirmation-required`,
+      );
+    }
+
+    // /suggestions on flips promptSuggestion flag
+    const suggExec = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: 'builtin:suggestions', args: 'on' }),
+      })
+    ).json<CliCommandResult>();
+    assert.deepEqual(suggExec, { status: 'handled' });
+    pass('Slash command catalog (/cost alias, Bunny commands, dynamic skill, internal guard & execution) verified');
+
+    // 7. Feature flags (ptc / promptSuggestion) persistence across Core restart & ~/.minimax zero-touch
+    const setPtcRes = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'PUT',
+        path: '/v1/cli/chat/flags/ptc',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ enabled: false }),
+      })
+    ).json<CliChatFlagState>();
+    assert.equal(setPtcRes.configured, false);
+    assert.equal(setPtcRes.applies, 'next-context');
+
+    const getSuggRes = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/chat/flags/promptSuggestion',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliChatFlagState>();
+    assert.equal(getSuggRes.configured, true);
+    assert.equal(getSuggRes.effective, true);
+    assert.equal(getSuggRes.applies, 'now');
+
+    await server1.close();
+    server1 = undefined;
+
+    server2 = await startCoreServer({
+      dataDir,
+      runtimeMode: 'live',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+
+    const restartedPtc = (
+      await rawHttpRequest({
+        port: server2.port,
+        method: 'GET',
+        path: '/v1/cli/chat/flags/ptc',
+        headers: authHeaders(server2.ownerToken, server2.port),
+      })
+    ).json<CliChatFlagState>();
+    assert.equal(restartedPtc.configured, false, 'ptc=false must persist across restart');
+    assert.equal(restartedPtc.effective, false, 'ptc effective must match persisted value after restart');
+    assert.equal(restartedPtc.applies, 'next-context');
+
+    const restartedSugg = (
+      await rawHttpRequest({
+        port: server2.port,
+        method: 'GET',
+        path: '/v1/cli/chat/flags/promptSuggestion',
+        headers: authHeaders(server2.ownerToken, server2.port),
+      })
+    ).json<CliChatFlagState>();
+    assert.equal(restartedSugg.configured, true, 'promptSuggestion=true must persist across restart');
+    assert.equal(restartedSugg.effective, true);
+    assert.equal(restartedSugg.applies, 'now');
+
+    const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+    assert.equal(
+      homeMinimaxAfter,
+      homeMinimaxBefore,
+      '~/.minimax must remain completely untouched by P1-C verification',
+    );
+    pass('Feature flags (ptc & promptSuggestion) restart persistence & ~/.minimax zero-touch isolation verified');
+
+    console.log(`\n[tiny-bunny] P1-C chat & commands verification PASSED (${checks.length} check groups).`);
+  } finally {
+    await server1?.close().catch(() => undefined);
+    await server2?.close().catch(() => undefined);
+    if (!cliOptions.keepDataDir) {
+      try {
+        rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+  }
+}
+
+const parsedArgs = parseVerifyArgs(process.argv.slice(2));
+const strippedArgv: string[] = process.argv.slice(0, 2);
+for (let i = 2; i < process.argv.length; i += 1) {
+  const arg = process.argv[i]!;
+  if (arg === '--data-dir') {
+    i += 1;
+    continue;
+  }
+  if (arg.startsWith('--data-dir=')) {
+    continue;
+  }
+  strippedArgv.push(arg);
+}
+process.argv.splice(0, process.argv.length, ...strippedArgv);
+runP1ChatVerify(parsedArgs)
+  .then(() => process.exit(0))
+  .catch((error) => {
+    console.error('\n[tiny-bunny] P1-C chat verification FAILED:', error);
+    process.exit(1);
+  });

@@ -6,6 +6,8 @@ import type {
   BoardTab,
   BunnyBridge,
   ChatMessage,
+  CliBtwResult,
+  CliSlashCommand,
   CompactionResult,
   ConversationId,
   ConversationQueue,
@@ -25,7 +27,9 @@ import type {
 } from '@tiny-bunny/shared-contract'
 import { mockShell, mockHistory, mockStatuses } from '@tiny-bunny/shared-contract/mock-data'
 import { Composer, Feed, Request, type RequestResolution } from './Chat'
+import { BtwCard, CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels'
 import { Board, Paper, Settings } from './Panels'
+import { PREVIEW_SLASH_COMMANDS, normalizeCommandName } from './SlashMenu'
 import './style.css'
 
 type LayoutMode = 'narrow' | 'expanded' | 'desk'
@@ -367,7 +371,28 @@ function App() {
   const isElectron = Boolean(bridge)
   const [liveShell, setLiveShell] = useState<ShellState>(emptyLiveShell)
   const [appId, setAppId] = useState<string>()
-  const [panel, show] = useState<BoardTab | 'settings'>()
+  const [panel, setPanel] = useState<BoardTab | 'settings'>()
+  const [chatDrawer, setChatDrawer] = useState<CliChatDrawerTab | null>(null)
+  const [slashCommands, setSlashCommands] = useState<readonly CliSlashCommand[]>(
+    isElectron ? [] : PREVIEW_SLASH_COMMANDS,
+  )
+  const [slashCommandsLoading, setSlashCommandsLoading] = useState(false)
+  const [activeBtw, setActiveBtw] = useState<{
+    readonly conversationId: ConversationId
+    readonly question: string
+    readonly result: CliBtwResult
+  } | null>(null)
+  const slashLoadSeqRef = useRef(0)
+
+  const show = useCallback((next?: BoardTab | 'settings') => {
+    setPanel(next)
+    if (next) setChatDrawer(null)
+  }, [])
+
+  const openChatDrawer = useCallback((next: CliChatDrawerTab | null) => {
+    setChatDrawer(next)
+    if (next) setPanel(undefined)
+  }, [])
   const [theme, setTheme] = useState<string>(
     isElectron ? emptyLiveShell.settings.preferences.theme : mockShell.settings.preferences.theme,
   )
@@ -633,9 +658,240 @@ function App() {
 
   // Inform Electron Main when switching narrow rail / expanded board / MiniApp desk layout.
   useEffect(() => {
-    const mode: LayoutMode = app ? 'desk' : panel ? 'expanded' : 'narrow'
+    const mode: LayoutMode = app ? 'desk' : panel || chatDrawer ? 'expanded' : 'narrow'
     shellHost?.setLayoutMode(mode)
-  }, [app, panel])
+  }, [app, panel, chatDrawer])
+
+  const refreshSnapshotFromCore = useCallback(() => {
+    if (!bridge) return
+    void bridge
+      .getSnapshot()
+      .then(snap => {
+        shellRef.current = snap.state
+        setLiveShell(snap.state)
+      })
+      .catch(() => undefined)
+  }, [])
+
+  const loadSlashCommands = useCallback(() => {
+    const cliChat = bridge?.cliChat
+    if (!cliChat) {
+      setSlashCommands(PREVIEW_SLASH_COMMANDS)
+      return
+    }
+    const seq = ++slashLoadSeqRef.current
+    setSlashCommandsLoading(true)
+    void cliChat
+      .listCommands(conversationId)
+      .then(list => {
+        if (seq !== slashLoadSeqRef.current) return
+        setSlashCommands(list)
+      })
+      .catch(() => {
+        if (seq !== slashLoadSeqRef.current) return
+      })
+      .finally(() => {
+        if (seq === slashLoadSeqRef.current) setSlashCommandsLoading(false)
+      })
+  }, [conversationId])
+
+  useEffect(() => {
+    loadSlashCommands()
+  }, [loadSlashCommands])
+
+  // Poll live /btw side question until terminal state without interrupting main thread.
+  useEffect(() => {
+    if (!activeBtw) return
+    const cliChat = bridge?.cliChat
+    if (!cliChat) return
+    if (activeBtw.result.state !== 'accepted' && activeBtw.result.state !== 'running') return
+    let cancelled = false
+    let polls = 0
+    const targetConvId = activeBtw.conversationId
+    const targetBtwId = activeBtw.result.id
+
+    const tick = () => {
+      if (cancelled || polls >= 60) return
+      polls += 1
+      void cliChat
+        .getBtw(targetConvId, targetBtwId)
+        .then(next => {
+          if (cancelled) return
+          setActiveBtw(prev =>
+            prev && prev.result.id === targetBtwId ? { ...prev, result: next } : prev,
+          )
+          if (next.state === 'accepted' || next.state === 'running') {
+            timer = window.setTimeout(tick, 900)
+          }
+        })
+        .catch(() => {
+          if (!cancelled && polls < 60) {
+            timer = window.setTimeout(tick, 1500)
+          }
+        })
+    }
+
+    let timer = window.setTimeout(tick, 700)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [activeBtw?.conversationId, activeBtw?.result.id, activeBtw?.result.state])
+
+  // Dismiss stale /btw card when switching conversations.
+  useEffect(() => {
+    setActiveBtw(prev => (prev && prev.conversationId !== conversationId ? null : prev))
+  }, [conversationId])
+
+  const handleAskBtw = useCallback(
+    async (rawQuestion: string) => {
+      const question = rawQuestion.trim()
+      if (!question) return
+      const targetConvId = conversationId
+      const cliChat = bridge?.cliChat
+      if (!cliChat) {
+        setActiveBtw({
+          conversationId: targetConvId,
+          question,
+          result: {
+            id: `preview-btw-${Date.now()}`,
+            state: 'finished',
+            text: '这是浏览器预览模式的独立旁问结果，不会写入主对话记录，也不会中断当前任务。',
+          },
+        })
+        return
+      }
+      try {
+        const res = await cliChat.askBtw(targetConvId, {
+          text: question,
+          requestId: nextRequestId(),
+        })
+        setActiveBtw({ conversationId: targetConvId, question, result: res })
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '发起旁问失败，主对话未受影响')
+      }
+    },
+    [conversationId],
+  )
+
+  async function handleExecuteSlashCommand(command: CliSlashCommand, args: string) {
+    const targetKey = conversationKey
+    const targetConvId = conversationId
+    const name = normalizeCommandName(command.name)
+
+    if (command.availability !== 'available') {
+      notify(command.unavailableReason ? `暂不可用：${command.unavailableReason}` : '该命令当前暂不可用')
+      return
+    }
+
+    // Clear composer input once accepted; restore if arguments are rejected.
+    setDrafts(prev => ({ ...prev, [targetKey]: '' }))
+
+    if (name === 'btw') {
+      if (!args.trim()) {
+        setDrafts(prev => ({ ...prev, [targetKey]: '/btw ' }))
+        return
+      }
+      await handleAskBtw(args)
+      return
+    }
+
+    if (name === 'compact') {
+      await handleCompact(args || undefined)
+      return
+    }
+
+    if (name === 'plan') {
+      const cliChat = bridge?.cliChat
+      if (!cliChat || !args.trim()) {
+        openChatDrawer('workflow')
+        return
+      }
+      const lower = args.trim().toLowerCase()
+      const kind = lower === 'exit' || lower === 'off' ? 'plan-exit' : 'plan-entry'
+      try {
+        await cliChat.send(targetConvId, {
+          text:
+            kind === 'plan-exit'
+              ? '请退出计划模式并开始按确认方案执行。'
+              : args.trim(),
+          attachments: [],
+          folders: [],
+          requestId: nextRequestId(),
+          clientIntent: { kind },
+        })
+        notify(kind === 'plan-exit' ? '已请求退出计划模式' : '已发起计划模式')
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '发起计划模式失败')
+      }
+      return
+    }
+
+    if (name === 'review') {
+      const cliChat = bridge?.cliChat
+      if (!cliChat || !args.trim()) {
+        openChatDrawer('workflow')
+        return
+      }
+      try {
+        await cliChat.send(targetConvId, {
+          text: args.trim(),
+          attachments: [],
+          folders: [],
+          requestId: nextRequestId(),
+          reviewRequest: { kind: 'custom', instructions: args.trim() },
+        })
+        notify('已发起自定义代码评审')
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '发起代码评审失败')
+      }
+      return
+    }
+
+    const cliChat = bridge?.cliChat
+    if (!cliChat) {
+      if (name === 'usage' || name === 'cost') openChatDrawer('usage')
+      else if (name === 'sessions' || name === 'resume') openChatDrawer('sessions')
+      else if (name === 'goal') openChatDrawer('workflow')
+      else if (name === 'tasks') show('tasks')
+      else if (name === 'library') show('library')
+      else if (name === 'account' || name === 'security') show('settings')
+      else notify(`已触发 /${name}（预览模式）`)
+      return
+    }
+
+    if (name === 'goal' && !args.trim()) {
+      openChatDrawer('workflow')
+      return
+    }
+
+    try {
+      const result = await cliChat.executeCommand(targetConvId, {
+        commandId: command.id,
+        args,
+      })
+      if (result.status === 'open-panel') {
+        if (result.panel === 'usage') openChatDrawer('usage')
+        else if (result.panel === 'sessions') openChatDrawer('sessions')
+        else if (result.panel === 'tasks') show('tasks')
+        else show('settings')
+      } else if (result.status === 'handled') {
+        if (name === 'library') show('library')
+        else if (name === 'space') show('miniapps')
+        refreshSnapshotFromCore()
+        notify(`已执行 /${name}`)
+      } else if (result.reason === 'invalid-arguments') {
+        setDrafts(prev => ({ ...prev, [targetKey]: `/${name} ${args}`.trimEnd() + ' ' }))
+        notify('命令参数不完整或格式无效，请补充后重试')
+      } else if (result.reason === 'confirmation-required') {
+        notify('该操作需要二次确认，请使用对应确认按钮操作')
+      } else {
+        notify(command.unavailableReason ? `暂不可用：${command.unavailableReason}` : '该命令当前暂不可用')
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : `执行 /${name} 失败`)
+    }
+  }
 
   useEffect(() => {
     if (!toast) return
@@ -1540,7 +1796,7 @@ function App() {
   return (
     <main
       data-theme={activeTheme}
-      className={`${app ? 'desk' : panel ? 'expanded' : ''} ${preview ? 'peek' : ''}`}
+      className={`${app ? 'desk' : panel || chatDrawer ? 'expanded' : ''} ${preview ? 'peek' : ''}`}
     >
       <section className="chat">
         <header>
@@ -1651,6 +1907,13 @@ function App() {
             />
           )}
         </div>
+        {activeBtw && (
+          <BtwCard
+            question={activeBtw.question}
+            result={activeBtw.result}
+            onClose={() => setActiveBtw(null)}
+          />
+        )}
         <Composer
           key={`composer-${conversationKey}`}
           value={draft}
@@ -1693,9 +1956,24 @@ function App() {
               return next
             })
           }
+          slashCommands={slashCommands}
+          slashCommandsLoading={slashCommandsLoading}
+          onSlashMenuOpen={loadSlashCommands}
+          onExecuteSlashCommand={handleExecuteSlashCommand}
         />
       </section>
-      {app ? (
+      {chatDrawer ? (
+        <CliChatDrawer
+          tab={chatDrawer}
+          onTabChange={setChatDrawer}
+          onClose={() => openChatDrawer(null)}
+          conversationId={conversationId}
+          cliChat={bridge?.cliChat}
+          onNotify={notify}
+          onAskBtw={handleAskBtw}
+          onConversationMutated={refreshSnapshotFromCore}
+        />
+      ) : app ? (
         <Paper
           app={app}
           edits={appEdits}
@@ -1714,6 +1992,7 @@ function App() {
               decision={answers.replace}
               board={activeShell.board}
               onSearch={isElectron ? q => void refreshHistory(q) : undefined}
+              onOpenCliPanel={openChatDrawer}
             />
           )}
         </>
@@ -1728,6 +2007,7 @@ function App() {
         live={isElectron}
         cliAccount={bridge?.cliAccount}
         cliSecurity={bridge?.cliSecurity}
+        cliChat={bridge?.cliChat}
         activeConversationId={conversationId}
         onChooseAndGrantFolder={isElectron ? handleChooseAndGrantFolder : undefined}
         onRevokeFolder={isElectron ? handleRevokeAuthorizedFolder : undefined}

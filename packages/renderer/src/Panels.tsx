@@ -1,9 +1,10 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
-import { Calendar, ChevronRight, FileText, Flower2, History, Images, Paintbrush, Sheet, X } from 'lucide-react'
+import { BarChart3, Calendar, ChevronRight, Compass, FileText, Flower2, History, Images, Paintbrush, Sheet, X } from 'lucide-react'
 import type {
   Board as BoardData,
   BoardTab,
   CliAccountBridge,
+  CliChatBridge,
   CliSecurityBridge,
   MiniApp,
   ModelRef,
@@ -13,14 +14,16 @@ import type {
 import { mockBoard, mockSettings } from '@tiny-bunny/shared-contract/mock-data'
 import { Progress } from './Chat'
 import { CliAccountPanel } from './CliAccountPanel'
+import { CliChatFlagsSection, type CliChatDrawerTab } from './CliChatPanels'
 import { CliSecurityPanel } from './CliSecurityPanel'
 
 const tabs = { tasks: '正在做', library: '抽屉', miniapps: '小程序' }
 const icons = [FileText, Sheet, Paintbrush, Calendar, Images]
-export function Board({ tab, show, enter, history, decision, board = mockBoard, onSearch }: {
+export function Board({ tab, show, enter, history, decision, board = mockBoard, onSearch, onOpenCliPanel }: {
   tab: BoardTab; show: (tab?: BoardTab) => void; enter: (app: MiniApp) => void
   history: { who: string; text: string }[]; decision?: string
   board?: BoardData; onSearch?: (query: string) => void
+  onOpenCliPanel?: (drawer: CliChatDrawerTab) => void
 }) {
   const [query, search] = useState('')
   const term = query.trim().toLowerCase()
@@ -48,6 +51,19 @@ export function Board({ tab, show, enter, history, decision, board = mockBoard, 
         <input type="search" placeholder="搜索原话和最终答复" value={query} onChange={e => { search(e.target.value); onSearch?.(e.target.value) }}/>
         {results.length ? results.map((item, i) => <p key={i}><b>{item.who}</b>　{item.text}</p>) : <p>没找到，换个词试试。</p>}
       </details>
+      {onOpenCliPanel && (
+        <div className="board-cli-shortcuts">
+          <button type="button" className="mini-btn" onClick={() => onOpenCliPanel('usage')}>
+            <BarChart3 size={13} /> 用量统计
+          </button>
+          <button type="button" className="mini-btn" onClick={() => onOpenCliPanel('sessions')}>
+            <History size={13} /> 会话管理
+          </button>
+          <button type="button" className="mini-btn" onClick={() => onOpenCliPanel('workflow')}>
+            <Compass size={13} /> 目标与计划
+          </button>
+        </div>
+      )}
     </div>
   </aside>
 }
@@ -81,6 +97,7 @@ export function Settings({
   live = false,
   cliAccount,
   cliSecurity,
+  cliChat,
   activeConversationId,
   onChooseAndGrantFolder,
   onRevokeFolder,
@@ -96,6 +113,7 @@ export function Settings({
   live?: boolean
   cliAccount?: CliAccountBridge
   cliSecurity?: CliSecurityBridge
+  cliChat?: CliChatBridge
   activeConversationId?: string
   onChooseAndGrantFolder?: () => Promise<void> | void
   onRevokeFolder?: (folderId: string) => Promise<void> | void
@@ -412,6 +430,11 @@ export function Settings({
       ) : (
         <section><h3>访问中的文件夹</h3>{folders.length ? folders.map(f => <div className="setting-action" key={f.folder.id}>{f.folder.name}<small>{f.grantedAt.slice(0,10)} 授权</small>
           <button className="link ml-auto" onClick={() => { if (live && onChange) void onChange({ kind: 'revoke-folder', folderId: f.folder.id }); else grant(false) }}>撤销</button></div>) : <p>没有已授权的文件夹。</p>}</section>
+      )}
+      {live && cliChat && (
+        <section>
+          <CliChatFlagsSection cliChat={cliChat} visible={visible} onNotify={onNotify} />
+        </section>
       )}
       <section><h3>外观、运行与数据</h3><label>外观<select value={theme} onChange={e => {
         const nextTheme = e.target.value as SettingsData['preferences']['theme']
