@@ -654,19 +654,21 @@ export class CoreManager {
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     routePath: string,
     body?: unknown,
+    options?: { readonly retryOnTransportError?: boolean },
   ): Promise<T> {
     let descriptor = await this.ensureDescriptor()
     try {
       return await this.rawJsonRequest<T>(descriptor, method, routePath, body)
     } catch (error) {
-      const shouldRetry =
-        (error instanceof CoreHttpError && error.statusCode === 401) ||
-        (error instanceof Error &&
-          'code' in error &&
-          ['ECONNREFUSED', 'ECONNRESET', 'EPIPE'].includes(
-            String((error as NodeJS.ErrnoException).code),
-          ))
-      if (!shouldRetry || this.stopping) {
+      const isAuthRetry = error instanceof CoreHttpError && error.statusCode === 401
+      const isTransportRetry =
+        options?.retryOnTransportError !== false &&
+        error instanceof Error &&
+        'code' in error &&
+        ['ECONNREFUSED', 'ECONNRESET', 'EPIPE'].includes(
+          String((error as NodeJS.ErrnoException).code),
+        )
+      if ((!isAuthRetry && !isTransportRetry) || this.stopping) {
         throw error
       }
       this.descriptor = undefined
@@ -872,6 +874,7 @@ export class CoreManager {
       'POST',
       `/v1/cli/account/providers/candidates/${encodeURIComponent(candidateId)}/save`,
       input,
+      { retryOnTransportError: false },
     )
   }
 

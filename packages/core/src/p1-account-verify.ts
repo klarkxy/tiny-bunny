@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { homedir } from 'node:os';
@@ -28,7 +28,7 @@ import type {
   CliProviderView,
 } from '@tiny-bunny/shared-contract';
 
-import { resolveIsolatedDataDir } from './data-dir.js';
+import { assertSafeIsolatedDataDir, resolveIsolatedDataDir } from './data-dir.js';
 import { startCoreServer } from './server/index.js';
 
 interface RawHttpResult {
@@ -376,16 +376,77 @@ function createMockMiniMaxOAuthHarness(): {
   return harness;
 }
 
-export async function runP1AccountVerify(): Promise<void> {
-  const dataDir = resolveIsolatedDataDir(process.env.TINY_BUNNY_DATA_DIR, 'p1-account-verify');
-  const autoTemp = !process.env.TINY_BUNNY_DATA_DIR;
-  mkdirSync(dataDir, { recursive: true });
+function parseVerifyArgs(argv: readonly string[]): {
+  readonly dataDir?: string;
+  readonly keepDataDir: boolean;
+} {
+  let dataDir: string | undefined;
+  let keepDataDir = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--data-dir') {
+      dataDir = argv[++i];
+    } else if (arg?.startsWith('--data-dir=')) {
+      dataDir = arg.slice('--data-dir='.length);
+    } else if (arg === '--keep-data-dir') {
+      keepDataDir = true;
+    }
+  }
+  return { dataDir, keepDataDir };
+}
+
+/**
+ * Resolves a safe isolated data directory for verification:
+ * - Never marks externally provided `--data-dir`, `TINY_BUNNY_DATA_DIR`, or `MINIMAX_DATA_DIR` for deletion.
+ * - When no external directory is supplied, creates a brand-new unique directory via `mkdtempSync`
+ *   and ONLY cleans up that freshly created directory on exit.
+ */
+function resolveVerifyDataDir(options: {
+  readonly explicitDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}): { readonly dataDir: string; readonly ownedTempDir?: string } {
+  const env = options.env ?? process.env;
+  const externalDir =
+    options.explicitDir?.trim() ||
+    env.TINY_BUNNY_DATA_DIR?.trim() ||
+    env.MINIMAX_DATA_DIR?.trim();
+  if (externalDir) {
+    const resolved = assertSafeIsolatedDataDir(externalDir);
+    mkdirSync(resolved, { recursive: true });
+    return { dataDir: resolved };
+  }
+  const baseParent = path.dirname(resolveIsolatedDataDir(undefined, 'p1-account-base'));
+  mkdirSync(baseParent, { recursive: true });
+  const created = assertSafeIsolatedDataDir(
+    mkdtempSync(path.join(baseParent, 'p1-account-verify-')),
+  );
+  return { dataDir: created, ownedTempDir: created };
+}
+
+export async function runP1AccountVerify(
+  cliOptions: { readonly dataDir?: string; readonly keepDataDir?: boolean } = {},
+): Promise<void> {
+  const { dataDir, ownedTempDir } = resolveVerifyDataDir({
+    explicitDir: cliOptions.dataDir,
+  });
 
   const checks: string[] = [];
   const pass = (label: string) => {
     checks.push(label);
     console.log(`[PASS] ${label}`);
   };
+
+  // #1 CRITICAL self-check: external MINIMAX_DATA_DIR must NEVER be marked as ownedTempDir for deletion.
+  const externalProbeDir = path.join(dataDir, 'external-dir-guard-probe');
+  const externalProbe = resolveVerifyDataDir({
+    env: { MINIMAX_DATA_DIR: externalProbeDir },
+  });
+  assert.equal(
+    externalProbe.ownedTempDir,
+    undefined,
+    'Externally supplied MINIMAX_DATA_DIR must never be scheduled for recursive cleanup',
+  );
+  rmSync(externalProbeDir, { recursive: true, force: true });
 
   // Snapshot ~/.minimax state before test to prove zero-touch isolation.
   const homeMinimaxDir = path.join(homedir(), '.minimax');
@@ -546,6 +607,22 @@ export async function runP1AccountVerify(): Promise<void> {
       assert.equal(savedView.keyConfigured, true);
       assert.ok(savedView.revision.length > 0, `Provider revision must be non-empty for ${fixture.protocol}`);
       createdProviders.set(fixture.protocol, savedView);
+
+      // #23: Idempotent retry on identical candidateId + target + modelIds returns cached view instead of 404.
+      if (fixture.protocol === 'openai-completions') {
+        const retrySaveRes = await rawHttpRequest({
+          port: server1.port,
+          method: 'POST',
+          path: `/v1/cli/account/providers/candidates/${encodeURIComponent(candidate.candidateId)}/save`,
+          headers: authHeaders(server1.ownerToken, server1.port),
+          body: JSON.stringify({
+            target: { kind: 'new' },
+            modelIds: candidate.models.map((m) => m.id),
+          }),
+        });
+        assert.equal(retrySaveRes.status, 200, 'Retrying identical candidate save must succeed idempotently');
+        assert.equal(retrySaveRes.json<CliProviderView>().id, savedView.id);
+      }
 
       // Connectivity test: valid model -> ok: true
       const testOkRes = await rawHttpRequest({
@@ -719,7 +796,7 @@ export async function runP1AccountVerify(): Promise<void> {
     assert.equal(selectedOff.modelId, 'comp-fast');
     assert.strictEqual(selectedOff.variant, '', 'Explicit empty-string variant must be preserved');
 
-    // Session-scoped selection on bunny conversation
+    // Session-scoped selection on bunny conversation (#8: distinct from global default)
     const selectBunnyRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
@@ -734,6 +811,77 @@ export async function runP1AccountVerify(): Promise<void> {
       }),
     });
     assert.equal(selectBunnyRes.status, 200);
+
+    // #8: listModels(global) vs listModels(conversationId=bunny) must report distinct selected models
+    const globalModelsAfter = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/account/models',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliModelOption[]>();
+    const bunnyModelsAfter = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/account/models?conversationId=bunny',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliModelOption[]>();
+    const selectedGlobal = globalModelsAfter.find((m) => m.selected);
+    const selectedBunny = bunnyModelsAfter.find((m) => m.selected);
+    assert.equal(selectedGlobal?.providerId, compProvider.id);
+    assert.equal(selectedGlobal?.modelId, 'comp-fast');
+    assert.equal(selectedBunny?.providerId, anthProvider.id);
+    assert.equal(selectedBunny?.modelId, 'claude-stub-sonnet');
+
+    // #19: Editing Planner/Worker roles via legacy PUT /v1/settings must NOT clobber Bunny's per-session model
+    const currentSettings = server1.engine.getSettings();
+    const updatePlannerOnlyRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/settings',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        kind: 'models',
+        roles: {
+          ...currentSettings.models.roles,
+          planner: { providerId: compProvider.id, modelId: 'comp-reason' },
+        },
+      }),
+    });
+    assert.equal(updatePlannerOnlyRes.status, 200);
+    const bunnyModelsAfterPlannerEdit = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/account/models?conversationId=bunny',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliModelOption[]>();
+    const bunnyStillAnth = bunnyModelsAfterPlannerEdit.find((m) => m.selected);
+    assert.equal(
+      bunnyStillAnth?.modelId,
+      'claude-stub-sonnet',
+      'Updating Planner role must not overwrite Bunny session-scoped CLI model selection',
+    );
+
+    // #20: Advisor selection must explicitly reject unsupported `variant` rather than silently dropping it
+    const badAdvisorVariantRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/account/advisor/model',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        model: {
+          providerId: anthProvider.id,
+          modelId: 'claude-stub-sonnet',
+          variant: '',
+        },
+      }),
+    });
+    assert.equal(badAdvisorVariantRes.status, 400);
 
     // Model favorite toggle
     const favRes = await rawHttpRequest({
@@ -1101,6 +1249,55 @@ export async function runP1AccountVerify(): Promise<void> {
       'Bunny and MiniApp must run on isolated live sessions',
     );
 
+    // #3 & #35: Settings providers merge CLI custom providers & capabilityTiers worker falls back to runnable CLI model
+    const mergedSettings = server2.engine.getSettings();
+    assert.ok(
+      mergedSettings.models.providers.some(
+        (p) => p.id === compProvider.id && p.models.includes('comp-fast'),
+      ),
+      'getSettings().models.providers must include enabled CLI custom providers for role selectors',
+    );
+    assert.ok(
+      server2.engine.capabilityTiers?.roles.workerLite.model?.includes(compProvider.id),
+      `Worker role must fall back to runnable CLI custom provider when MiniMax has no credentials; got ${server2.engine.capabilityTiers?.roles.workerLite.model}`,
+    );
+
+    // #2 & #4: MiniApp Agent Gateway models & live execution must work with CLI-only custom provider (zero legacy keys)
+    const customAppPluginDir = path.join(dataDir, 'plugins', 'customapp');
+    mkdirSync(path.join(customAppPluginDir, '.minimax-plugin'), { recursive: true });
+    mkdirSync(path.join(customAppPluginDir, 'miniapp'), { recursive: true });
+    writeFileSync(
+      path.join(customAppPluginDir, '.minimax-plugin', 'plugin.json'),
+      JSON.stringify({ name: 'customapp', displayName: 'Custom App' }),
+      'utf8',
+    );
+    writeFileSync(
+      path.join(customAppPluginDir, 'miniapp', 'miniapp.json'),
+      JSON.stringify({ agentAccess: ['session.run', 'session.read'] }),
+      'utf8',
+    );
+    const miniAppAgentModels = server2.engine.handleMiniAppAgentModels('customapp', {
+      inChat: true,
+    });
+    assert.ok(
+      miniAppAgentModels.models.some((m) => m.providerId === compProvider.id && m.modelId === 'comp-fast'),
+      'MiniApp Agent models catalog must include CLI custom provider models',
+    );
+    assert.equal(
+      miniAppAgentModels.default.providerId,
+      compProvider.id,
+      'MiniApp Agent default model must fall back to runnable CLI custom provider',
+    );
+    const liveMiniAppAgentRun = await server2.engine.handleMiniAppAgentRun('customapp', {
+      text: 'Run via MiniApp agent gateway on CLI custom provider',
+      inChat: true,
+    });
+    assert.equal(
+      liveMiniAppAgentRun.status,
+      'finished',
+      'MiniApp Agent Gateway must execute live with CLI-only custom provider (never AGENT_UNAVAILABLE)',
+    );
+
     // Verify ~/.minimax was completely untouched
     const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
     assert.equal(
@@ -1108,7 +1305,139 @@ export async function runP1AccountVerify(): Promise<void> {
       homeMinimaxBefore,
       '~/.minimax must remain completely untouched by isolated P1-A verification',
     );
-    pass('Restart persistence, zero-MiniMax-Key Bunny/MiniApp live execution & ~/.minimax isolation verified');
+    pass('Restart persistence, zero-MiniMax-Key Bunny/MiniApp/AgentGateway live execution, role fallback & ~/.minimax isolation verified');
+
+    // 7. Margo R1 dedicated lifecycle regressions:
+    // (#5) OAuth-only user cold restart auto-recovers online without opening Settings
+    // (#6) Legacy saved MiniMax key first-time migration preserves BYOK source vs explicit token_plan
+    const oauthOnlyDir = path.join(dataDir, 'r1-oauth-only-restart');
+    const oauthOnlyHarness = createMockMiniMaxOAuthHarness();
+    oauthOnlyHarness.allowGrant = true;
+    const oauthOnlyServer1 = await startCoreServer({
+      dataDir: oauthOnlyDir,
+      runtimeMode: 'live',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+      miniMaxOAuthClientFactory: oauthOnlyHarness.factory,
+    });
+    let oauthOnlyServer2: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    try {
+      const startRes = (
+        await rawHttpRequest({
+          port: oauthOnlyServer1.port,
+          method: 'POST',
+          path: '/v1/cli/account/oauth/start',
+          headers: authHeaders(oauthOnlyServer1.ownerToken, oauthOnlyServer1.port),
+          body: JSON.stringify({ provider: 'minimax', region: 'global', interaction: 'browser' }),
+        })
+      ).json<CoreOAuthStartResponse>();
+      if (startRes.state.state === 'authorizing') {
+        await rawHttpRequest({
+          port: oauthOnlyServer1.port,
+          method: 'POST',
+          path: '/v1/cli/account/oauth/complete',
+          headers: authHeaders(oauthOnlyServer1.ownerToken, oauthOnlyServer1.port),
+          body: JSON.stringify({ provider: 'minimax', attemptId: startRes.state.attemptId }),
+        });
+      }
+      await oauthOnlyServer1.close();
+
+      // Cold restart in `auto` mode WITHOUT calling GET /v1/cli/account/status first!
+      oauthOnlyServer2 = await startCoreServer({
+        dataDir: oauthOnlyDir,
+        runtimeMode: 'auto',
+        enableLiveMcp: false,
+        writeIpcFile: false,
+        miniMaxOAuthClientFactory: oauthOnlyHarness.factory,
+      });
+      assert.equal(
+        oauthOnlyServer2.engine.isLiveRuntimeActive,
+        true,
+        'OAuth-only user must auto-recover live runtime on cold restart without opening Settings',
+      );
+      assert.equal(
+        oauthOnlyServer2.engine.cliAccount.getRuntimeAuthContext()?.accessToken,
+        oauthOnlyHarness.accessTokenSecret,
+        'Restored MiniMax Global OAuth lease must be active immediately after restart',
+      );
+    } finally {
+      await oauthOnlyServer1.close().catch(() => undefined);
+      await oauthOnlyServer2?.close().catch(() => undefined);
+    }
+
+    // #6: First-time migration of legacy saved MiniMax key activates minimax_api_key;
+    // explicit token_plan in config.yaml stays token_plan.
+    const legacyMigrateDir = path.join(dataDir, 'r1-legacy-minimax-migrate');
+    mkdirSync(legacyMigrateDir, { recursive: true });
+    writeFileSync(
+      path.join(legacyMigrateDir, 'private-secrets.json'),
+      `${JSON.stringify({ apiKeys: { minimax: 'sk-legacy-minimax-migrate-111' }, removedEnvProviders: [], folderPaths: {} }, null, 2)}\n`,
+      'utf8',
+    );
+    const legacyServer = await startCoreServer({
+      dataDir: legacyMigrateDir,
+      runtimeMode: 'auto',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    try {
+      assert.equal(legacyServer.engine.isLiveRuntimeActive, true);
+      const migratedStatus = (
+        await rawHttpRequest({
+          port: legacyServer.port,
+          method: 'GET',
+          path: '/v1/cli/account/status',
+          headers: authHeaders(legacyServer.ownerToken, legacyServer.port),
+        })
+      ).json<CliAccountStatus>();
+      assert.equal(
+        migratedStatus.minimax.source,
+        'minimax_api_key',
+        'First-time legacy MiniMax key migration must preserve minimax_api_key instead of falling back to unsigned-in token_plan',
+      );
+      assert.equal(migratedStatus.minimax.apiKeySource, 'saved');
+    } finally {
+      await legacyServer.close().catch(() => undefined);
+    }
+
+    // #6 negative case: when config.yaml ALREADY explicitly selected token_plan, keep token_plan.
+    const explicitTokenPlanDir = path.join(dataDir, 'r1-legacy-explicit-token-plan');
+    mkdirSync(explicitTokenPlanDir, { recursive: true });
+    writeFileSync(
+      path.join(explicitTokenPlanDir, 'config.yaml'),
+      'minimaxModelSource: token_plan\n',
+      'utf8',
+    );
+    writeFileSync(
+      path.join(explicitTokenPlanDir, 'private-secrets.json'),
+      `${JSON.stringify({ apiKeys: { minimax: 'sk-legacy-minimax-explicit-tp-222' }, removedEnvProviders: [], folderPaths: {} }, null, 2)}\n`,
+      'utf8',
+    );
+    const explicitTokenPlanServer = await startCoreServer({
+      dataDir: explicitTokenPlanDir,
+      runtimeMode: 'auto',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    try {
+      const explicitTpStatus = (
+        await rawHttpRequest({
+          port: explicitTokenPlanServer.port,
+          method: 'GET',
+          path: '/v1/cli/account/status',
+          headers: authHeaders(explicitTokenPlanServer.ownerToken, explicitTokenPlanServer.port),
+        })
+      ).json<CliAccountStatus>();
+      assert.equal(
+        explicitTpStatus.minimax.source,
+        'token_plan',
+        'Explicit minimaxModelSource: token_plan in config.yaml must NOT be overwritten during legacy key migration',
+      );
+      assert.equal(explicitTpStatus.minimax.apiKeySource, 'saved');
+    } finally {
+      await explicitTokenPlanServer.close().catch(() => undefined);
+    }
+    pass('Margo R1 lifecycle regressions (OAuth-only auto restart recovery, legacy MiniMax key migration & external dataDir safety) verified');
 
     console.log(`\n[tiny-bunny] P1-A account & 4-protocol verification PASSED (${checks.length} check groups).`);
   } finally {
@@ -1119,9 +1448,9 @@ export async function runP1AccountVerify(): Promise<void> {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    if (autoTemp) {
+    if (ownedTempDir && !cliOptions.keepDataDir) {
       try {
-        rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        rmSync(ownedTempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       } catch {
         // best-effort cleanup
       }
@@ -1129,7 +1458,23 @@ export async function runP1AccountVerify(): Promise<void> {
   }
 }
 
-runP1AccountVerify()
+const parsedArgs = parseVerifyArgs(process.argv.slice(2));
+// Strip `--data-dir` from `process.argv` after parsing so `@mavis/config`'s `cliArgValue('data-dir')`
+// does not override per-server isolated `MINIMAX_DATA_DIR` values in multi-server lifecycle checks.
+const strippedArgv: string[] = process.argv.slice(0, 2);
+for (let i = 2; i < process.argv.length; i += 1) {
+  const arg = process.argv[i]!;
+  if (arg === '--data-dir') {
+    i += 1;
+    continue;
+  }
+  if (arg.startsWith('--data-dir=')) {
+    continue;
+  }
+  strippedArgv.push(arg);
+}
+process.argv.splice(0, process.argv.length, ...strippedArgv);
+runP1AccountVerify(parsedArgs)
   .then(() => process.exit(0))
   .catch((error) => {
     console.error('\n[tiny-bunny] P1-A account verification FAILED:', error);

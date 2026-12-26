@@ -1017,46 +1017,70 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           if (started.state.state !== 'authorizing') {
             return started.state
           }
-          const authUrl = started.launch?.verificationUrlComplete || started.launch?.verificationUrl
-          if (started.state.interaction === 'browser') {
-            if (authUrl) {
-              try {
-                await credentialManager.openExternalAuthorizationUrl(authUrl)
-              } catch (err) {
-                await coreManager
-                  .cancelCliOAuth({ provider: input.provider, attemptId: started.state.attemptId })
-                  .catch(() => undefined)
-                return {
-                  state: 'failed',
-                  reason: err instanceof Error ? err.message : '无法打开浏览器授权页面',
-                }
-              }
-            }
-            return started.state
-          }
-          // Manual interaction: Main collects the authorization code / callback URL in an isolated prompt.
+          const providerLabel = input.provider === 'minimax' ? 'MiniMax' : 'Codex'
+          const completeUrl = started.launch?.verificationUrlComplete
+          const baseUrl = started.launch?.verificationUrl
+          const authUrl = completeUrl || baseUrl
+          const userCode = started.launch?.userCode?.trim() || undefined
+
           if (!authUrl) {
             await coreManager
               .cancelCliOAuth({ provider: input.provider, attemptId: started.state.attemptId })
               .catch(() => undefined)
-            return { state: 'failed', reason: '核心未返回有效的授权链接。' }
+            return { state: 'failed', reason: '获取授权链接超时，请稍后重试。' }
           }
-          const pasted = await credentialManager.promptManualOAuthCode({
-            providerLabel: input.provider === 'minimax' ? 'MiniMax' : 'Codex',
+
+          if (started.state.interaction === 'browser') {
+            try {
+              await credentialManager.openExternalAuthorizationUrl(authUrl)
+            } catch (err) {
+              await coreManager
+                .cancelCliOAuth({ provider: input.provider, attemptId: started.state.attemptId })
+                .catch(() => undefined)
+              return {
+                state: 'failed',
+                reason: err instanceof Error ? err.message : '无法打开浏览器授权页面',
+              }
+            }
+            // If only a plain verificationUrl + separate userCode was provided, show the trusted
+            // device confirmation window so the user can view/copy the userCode and confirm.
+            if (!completeUrl && userCode) {
+              const confirmed = await credentialManager.promptDeviceAuthorizationConfirmation({
+                providerLabel,
+                authorizationUrl: authUrl,
+                userCode,
+                autoOpenedBrowser: true,
+              })
+              if (!confirmed) {
+                return coreManager.cancelCliOAuth({
+                  provider: input.provider,
+                  attemptId: started.state.attemptId,
+                })
+              }
+              return coreManager.completeCliOAuth({
+                provider: input.provider,
+                attemptId: started.state.attemptId,
+              })
+            }
+            return started.state
+          }
+
+          // Manual interaction: display safe URL + device userCode for user confirmation (no bogus code input).
+          const confirmed = await credentialManager.promptDeviceAuthorizationConfirmation({
+            providerLabel,
             authorizationUrl: authUrl,
-            userCode: started.launch?.userCode,
+            userCode,
+            autoOpenedBrowser: false,
           })
-          if (!pasted) {
+          if (!confirmed) {
             return coreManager.cancelCliOAuth({
               provider: input.provider,
               attemptId: started.state.attemptId,
             })
           }
-          const isCallbackUrl = /^https?:\/\//iu.test(pasted)
           return coreManager.completeCliOAuth({
             provider: input.provider,
             attemptId: started.state.attemptId,
-            ...(isCallbackUrl ? { callbackUrl: pasted } : { authorizationCode: pasted }),
           })
         },
       ],
@@ -1164,9 +1188,13 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       ],
       [
         IPC_CHANNELS.cliAccountListModels,
-        (event) => {
+        (event, conversationId) => {
           assertTrustedSender(event)
-          return coreManager.listCliModels()
+          const validConversationId =
+            conversationId !== undefined
+              ? assertNonEmptyString(conversationId, 'conversationId')
+              : undefined
+          return coreManager.listCliModels(validConversationId)
         },
       ],
       [

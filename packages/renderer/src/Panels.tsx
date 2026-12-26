@@ -355,11 +355,32 @@ export function Settings({
                 }}>
                 {k === 'detail' && <option value="inherit">跟随 Worker（{workerModel}）</option>}
                 {hasUnknownCurrent && currentRef && <option value={currentValue}>{currentRef.modelId}（{currentRef.providerId}）</option>}
-                {providers.length > 1
-                  ? providers.map(p => <optgroup key={p.id} label={p.name}>
-                      {p.models.map(modelId => <option key={encodeModelRef({ providerId: p.id, modelId })} value={encodeModelRef({ providerId: p.id, modelId })}>{modelId}</option>)}
-                    </optgroup>)
-                  : activeProvider.models.map(modelId => <option key={encodeModelRef({ providerId: activeProvider.id, modelId })} value={encodeModelRef({ providerId: activeProvider.id, modelId })}>{modelId}</option>)}
+                {(() => {
+                  const nonEmptyProviders = providers.filter(p => p.models.length > 0)
+                  if (nonEmptyProviders.length > 1) {
+                    return nonEmptyProviders.map(p => (
+                      <optgroup key={p.id} label={p.name}>
+                        {p.models.map(modelId => (
+                          <option
+                            key={encodeModelRef({ providerId: p.id, modelId })}
+                            value={encodeModelRef({ providerId: p.id, modelId })}
+                          >
+                            {modelId}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))
+                  }
+                  const singleProvider = nonEmptyProviders[0] ?? activeProvider
+                  return singleProvider.models.map(modelId => (
+                    <option
+                      key={encodeModelRef({ providerId: singleProvider.id, modelId })}
+                      value={encodeModelRef({ providerId: singleProvider.id, modelId })}
+                    >
+                      {modelId}
+                    </option>
+                  ))
+                })()}
               </select></label>
           })}
         </> : <p>尚未配置服务</p>}

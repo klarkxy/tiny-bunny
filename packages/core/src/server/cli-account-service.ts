@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import {
   getConfig,
   probeProviderCredential,
+  resetConfig,
   updateLocalByokConfig,
 } from '@mavis/config';
 import {
   AuthLoginCancelledError,
+  AuthRequiredError,
   AuthSessionChangedError,
   MCODE_OAUTH_SCOPES,
   MCodeOAuthCore,
@@ -22,7 +24,7 @@ import {
   type MCodeOAuthEndpointEnvironment,
   type OAuthClient,
 } from '@mavis/oauth-core';
-import type { LocalRuntimeAuthContext } from '@mavis/local-runtime-v2/process-local';
+import type { LocalRuntimeAuthContext, LocalRuntimeConfig } from '@mavis/local-runtime-v2/process-local';
 import type {
   CoreOAuthCancelInput,
   CoreOAuthCompleteInput,
@@ -56,8 +58,11 @@ import type {
   CliProviderTestResult,
   CliProviderView,
   MiniMaxModelSource,
+  ModelRef,
+  ProviderStatus,
 } from '@tiny-bunny/shared-contract';
 
+import { markSelfAppliedDataDir } from '../data-dir.js';
 import type { TinyBunnyRuntimeHost } from '../runtime-host.js';
 import type { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
@@ -72,14 +77,44 @@ export const SUPPORTED_CLI_PROVIDER_PROTOCOLS: ReadonlySet<CliProviderProtocol> 
 const MINIMAX_API_PROVIDER_ID = 'minimax_api';
 const OPENAI_CODEX_PROVIDER_ID = 'custom_provider:openai-codex';
 const CANDIDATE_TTL_MS = 10 * 60_000;
+const SAVED_CANDIDATE_IDEMPOTENCY_TTL_MS = 2 * 60_000;
 const MAX_STORED_CANDIDATES = 50;
 const OAUTH_START_PROMPT_TIMEOUT_MS = 15_000;
+const CUSTOM_PROVIDER_PREFIX = 'custom_provider:';
 const FORBIDDEN_HEADER_NAMES = new Set(['__proto__', 'prototype', 'constructor']);
 const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 const MINIMAX_LOGOUT_URLS: Readonly<Record<'cn' | 'en', string>> = {
   cn: 'https://account.minimax.cn/logout',
   en: 'https://account.minimax.io/logout',
 };
+
+export interface RunnableCliModelCatalog {
+  readonly minimaxReady: boolean;
+  readonly defaultModel?: ModelRef;
+  readonly providers: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly baseUrl: string;
+    readonly keyConfigured: boolean;
+    readonly models: readonly string[];
+  }[];
+}
+
+interface SavedCandidateResultEntry {
+  readonly targetKey: string;
+  readonly modelIdsKey: string;
+  readonly view: CliProviderView;
+  readonly expiresAtMs: number;
+}
+
+interface ActiveAuthLeaseRecord {
+  readonly region: 'cn' | 'en';
+  readonly lease: AccessTokenLease;
+}
+
+type LeaseRefreshResult =
+  | { readonly ok: true; readonly lease: AccessTokenLease }
+  | { readonly ok: false; readonly expired: boolean; readonly reason: string };
 
 export interface CliAccountServiceDeps {
   readonly dataDir: string;
@@ -327,6 +362,34 @@ function mapModelOption(raw: unknown): CliModelOption | undefined {
   }
   const inputKinds = inputKindSet.size > 0 ? [...inputKindSet] : undefined;
 
+  const isSelected = rec.selected === true;
+  let selectedDetails: CliModelOption['selectedDetails'];
+  if (isSelected) {
+    const selectedVariant =
+      typeof rec.selectedVariant === 'string' ? rec.selectedVariant : undefined;
+    const selectedEffort =
+      typeof rec.selectedEffort === 'string' && rec.selectedEffort.trim()
+        ? rec.selectedEffort.trim()
+        : undefined;
+    const selectedContext =
+      typeof rec.contextWindow === 'number' &&
+      Number.isSafeInteger(rec.contextWindow) &&
+      rec.contextWindow > 0
+        ? rec.contextWindow
+        : undefined;
+    if (
+      selectedVariant !== undefined ||
+      selectedEffort !== undefined ||
+      selectedContext !== undefined
+    ) {
+      selectedDetails = {
+        ...(selectedVariant !== undefined ? { variant: selectedVariant } : {}),
+        ...(selectedEffort ? { thinking: { effort: selectedEffort } } : {}),
+        ...(selectedContext !== undefined ? { contextLimit: selectedContext } : {}),
+      };
+    }
+  }
+
   return {
     providerId,
     modelId,
@@ -336,6 +399,8 @@ function mapModelOption(raw: unknown): CliModelOption | undefined {
     ...(contextLimit !== undefined ? { contextLimit } : {}),
     ...(inputKinds ? { inputKinds } : {}),
     ...(rec.favorite === true ? { favorite: true } : {}),
+    ...(isSelected ? { selected: true } : {}),
+    ...(selectedDetails ? { selectedDetails } : {}),
   };
 }
 
@@ -438,18 +503,22 @@ function mapCodexStatus(raw: {
 export class CliAccountService {
   private readonly deps: CliAccountServiceDeps;
   private readonly candidates = new Map<string, StoredProviderCandidate>();
+  private readonly savedCandidateResults = new Map<string, SavedCandidateResultEntry>();
   private providerMutationChain: Promise<void> = Promise.resolve();
 
-  private miniMaxRegion: 'cn' | 'en' = 'cn';
+  /** Currently committed/authenticated MiniMax region (never mutated by an in-flight/failed attempt). */
+  private activeMiniMaxRegion: 'cn' | 'en' = 'cn';
   private readonly miniMaxAuthCores = new Map<'cn' | 'en', MCodeOAuthCore>();
   private activeMiniMaxAttempt?: ActiveMiniMaxOAuthAttempt;
   private lastMiniMaxOAuthFailure?: CliOAuthState;
-  private sharedAuthLease?: AccessTokenLease;
+  private sharedAuthLease?: ActiveAuthLeaseRecord;
   private sharedAuthRecovery?: Promise<void>;
+  private authRestorePromise?: Promise<void>;
+  private authRestored = false;
 
   constructor(deps: CliAccountServiceDeps) {
     this.deps = deps;
-    this.miniMaxRegion = this.loadPersistedRegion();
+    this.activeMiniMaxRegion = this.loadPersistedRegion();
   }
 
   private loadPersistedRegion(): 'cn' | 'en' {
@@ -465,6 +534,80 @@ export class CliAccountService {
       }
     }
     return process.env.MAVIS_REGION === 'en' ? 'en' : 'cn';
+  }
+
+  private persistRegionPreference(region: 'cn' | 'en'): void {
+    try {
+      const authDir = path.join(this.deps.dataDir, 'auth');
+      mkdirSync(authDir, { recursive: true });
+      writeFileSync(
+        path.join(authDir, 'region-preference.json'),
+        `${JSON.stringify({ region, buildEnv: 'prod' }, null, 2)}\n`,
+        'utf8',
+      );
+    } catch {
+      // Region preference persistence is best-effort and must not fail login.
+    }
+  }
+
+  /**
+   * Reads the raw persisted runtime config (`<dataDir>/config.yaml`) bound to `this.deps.dataDir`,
+   * without invoking `apiHost.configGetter()` (preventing re-entrant `configTransform` recursion
+   * and ensuring cold-start processes like `core-daemon --data-dir` always bind the right profile).
+   */
+  readIsolatedRuntimeConfig(): LocalRuntimeConfig | undefined {
+    try {
+      const currentEnvDir = process.env.MINIMAX_DATA_DIR?.trim();
+      const targetDir = this.deps.dataDir;
+      if (currentEnvDir !== targetDir || process.env.MAVIS_DATA_DIR?.trim() !== targetDir) {
+        markSelfAppliedDataDir(targetDir);
+        process.env.MINIMAX_DATA_DIR = targetDir;
+        process.env.MAVIS_DATA_DIR = targetDir;
+        resetConfig();
+      }
+      return getConfig() as LocalRuntimeConfig;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Restores any persisted MiniMax OAuth session & lease on cold start / restart so
+   * OAuth-only users can chat online immediately without opening Settings first.
+   * Singleflight-guarded and fail-open (never blocks offline fallback when signed out).
+   */
+  async ensureRestoredAuthState(): Promise<void> {
+    if (this.authRestored) return;
+    if (this.authRestorePromise) {
+      await this.authRestorePromise;
+      return;
+    }
+    const run = (async () => {
+      const regionOrder: ReadonlyArray<'cn' | 'en'> =
+        this.activeMiniMaxRegion === 'en' ? ['en', 'cn'] : ['cn', 'en'];
+      for (const region of regionOrder) {
+        const core = this.getOrCreateMiniMaxOAuthCore(region);
+        try {
+          const snap = await core.getStatus();
+          if (snap.status === 'authenticated') {
+            const refreshed = await this.refreshSharedAuthLease(core, region);
+            if (refreshed.ok) {
+              this.activeMiniMaxRegion = region;
+              break;
+            }
+          }
+        } catch {
+          // Try next region or remain signed-out cleanly.
+        }
+      }
+      this.authRestored = true;
+    })().finally(() => {
+      if (this.authRestorePromise === run) {
+        this.authRestorePromise = undefined;
+      }
+    });
+    this.authRestorePromise = run;
+    await run;
   }
 
   private getOrCreateMiniMaxOAuthCore(region: 'cn' | 'en'): MCodeOAuthCore {
@@ -500,11 +643,12 @@ export class CliAccountService {
 
   /** Projected auth context passed into `createTinyBunnyRuntimeHost({ authContextGetter })`. */
   getRuntimeAuthContext(): LocalRuntimeAuthContext | undefined {
-    const lease = this.sharedAuthLease;
-    if (!lease?.accessToken?.trim()) return undefined;
+    const record = this.sharedAuthLease;
+    if (!record || record.region !== this.activeMiniMaxRegion) return undefined;
+    if (!record.lease.accessToken?.trim()) return undefined;
     return {
-      accessToken: lease.accessToken,
-      ...(lease.loginEpoch ? { loginEpoch: lease.loginEpoch } : {}),
+      accessToken: record.lease.accessToken,
+      ...(record.lease.loginEpoch ? { loginEpoch: record.lease.loginEpoch } : {}),
     };
   }
 
@@ -514,32 +658,32 @@ export class CliAccountService {
     loginEpoch?: string,
   ): Promise<void> {
     const rejected = rejectedAccessToken?.trim();
-    const current = this.sharedAuthLease?.accessToken?.trim();
+    const current = this.sharedAuthLease?.lease.accessToken?.trim();
     if (rejected && current && current !== rejected) return;
     if (this.sharedAuthRecovery) {
       await this.sharedAuthRecovery;
       return;
     }
-    const lease = this.sharedAuthLease;
-    if (!lease) return;
-    if (loginEpoch && lease.loginEpoch && loginEpoch !== lease.loginEpoch) return;
+    const record = this.sharedAuthLease;
+    if (!record) return;
+    if (loginEpoch && record.lease.loginEpoch && loginEpoch !== record.lease.loginEpoch) return;
 
-    const core = this.getOrCreateMiniMaxOAuthCore(this.miniMaxRegion);
+    const core = this.getOrCreateMiniMaxOAuthCore(record.region);
     const run = (async () => {
       try {
         const action = await core.handleUnauthorized({
-          generation: lease.generation,
-          ...(lease.loginEpoch ? { loginEpoch: lease.loginEpoch } : {}),
+          generation: record.lease.generation,
+          ...(record.lease.loginEpoch ? { loginEpoch: record.lease.loginEpoch } : {}),
         });
         if (action === 'retry') {
-          await this.refreshSharedAuthLease(core);
-        } else {
+          await this.refreshSharedAuthLease(core, record.region);
+        } else if (this.sharedAuthLease === record) {
           this.sharedAuthLease = undefined;
         }
       } catch (error) {
         if (error instanceof AuthSessionChangedError) {
-          await this.refreshSharedAuthLease(core).catch(() => undefined);
-        } else {
+          await this.refreshSharedAuthLease(core, record.region).catch(() => undefined);
+        } else if (this.sharedAuthLease === record) {
           this.sharedAuthLease = undefined;
         }
       }
@@ -552,15 +696,43 @@ export class CliAccountService {
     await run;
   }
 
-  private async refreshSharedAuthLease(core: MCodeOAuthCore): Promise<void> {
+  private async refreshSharedAuthLease(
+    core: MCodeOAuthCore,
+    region: 'cn' | 'en',
+  ): Promise<LeaseRefreshResult> {
     try {
       const lease = await core.getAccessToken({
         requiredScopes: [...MCODE_OAUTH_SCOPES],
         minValidityMs: 60_000,
       });
-      this.sharedAuthLease = lease;
-    } catch {
-      this.sharedAuthLease = undefined;
+      this.sharedAuthLease = { region, lease };
+      return { ok: true, lease };
+    } catch (error) {
+      const isAuthExpired = error instanceof AuthRequiredError;
+      const isSessionChanged = error instanceof AuthSessionChangedError;
+      const existing = this.sharedAuthLease;
+      // Preserve an existing still-valid lease for the same region on transient refresh failures.
+      if (
+        !isAuthExpired &&
+        !isSessionChanged &&
+        existing &&
+        existing.region === region &&
+        existing.lease.accessToken.trim() &&
+        existing.lease.expiresAtMs > Date.now() + 5_000
+      ) {
+        return { ok: true, lease: existing.lease };
+      }
+      if (existing && existing.region === region) {
+        this.sharedAuthLease = undefined;
+      }
+      return {
+        ok: false,
+        expired: isAuthExpired,
+        reason:
+          error instanceof Error && error.message.trim()
+            ? error.message.trim()
+            : 'Failed to refresh MiniMax OAuth access token.',
+      };
     }
   }
 
@@ -585,26 +757,129 @@ export class CliAccountService {
   }
 
   /**
+   * Projects runnable CLI model sources (enabled 4-protocol custom providers, MiniMax API key,
+   * active OAuth lease, and persisted `defaultModel`) for unified role resolution, MiniApp Agent
+   * Gateway readiness, and Settings provider merging.
+   */
+  getRunnableCliModelCatalog(): RunnableCliModelCatalog {
+    const cfg = this.readIsolatedRuntimeConfig();
+    const envMinimaxKey =
+      !this.deps.settings.isEnvApiKeySuppressed('minimax') &&
+      Boolean(process.env.MINIMAX_API_KEY?.trim() || process.env.MINIMAX_CODING_API_KEY?.trim());
+    const configMinimaxKey = Boolean(
+      cfg?.minimax_api?.apiKey?.trim() &&
+        probeProviderCredential({
+          field: 'minimax_api.apiKey',
+          provider: MINIMAX_API_PROVIDER_ID,
+          value: cfg.minimax_api.apiKey,
+        }).secret,
+    );
+    const oauthReady = Boolean(this.sharedAuthLease?.lease.accessToken?.trim());
+    const minimaxReady = oauthReady || configMinimaxKey || envMinimaxKey;
+
+    const providers: Array<{
+      readonly id: string;
+      readonly name: string;
+      readonly baseUrl: string;
+      readonly keyConfigured: boolean;
+      readonly models: readonly string[];
+    }> = [];
+    const enabledProviderModels = new Map<string, ReadonlySet<string>>();
+
+    for (const [providerKey, provider] of Object.entries(cfg?.custom_provider ?? {})) {
+      if (!provider || provider.enabled === false) continue;
+      if (provider.kind === 'oauth' || provider.options?.authMode === 'oauth') continue;
+      const modelIds = Object.keys(provider.models ?? {}).filter((m) => m.trim().length > 0);
+      if (modelIds.length === 0) continue;
+      const fullId = `${CUSTOM_PROVIDER_PREFIX}${providerKey}`;
+      const baseUrl = provider.options?.baseURL?.trim() ?? '';
+      const keyProbe = probeProviderCredential({
+        field: 'options.apiKey',
+        provider: fullId,
+        value: provider.options?.apiKey,
+      });
+      providers.push({
+        id: fullId,
+        name: provider.name?.trim() || providerKey,
+        baseUrl,
+        keyConfigured: keyProbe.configured,
+        models: modelIds,
+      });
+      enabledProviderModels.set(fullId, new Set(modelIds));
+    }
+
+    let defaultModel: ModelRef | undefined;
+    const rawDefault = cfg?.defaultModel?.trim();
+    if (rawDefault) {
+      const slash = rawDefault.indexOf('/');
+      if (slash > 0 && slash < rawDefault.length - 1) {
+        const providerId = rawDefault.slice(0, slash).trim();
+        const modelId = rawDefault.slice(slash + 1).trim();
+        if (enabledProviderModels.get(providerId)?.has(modelId)) {
+          defaultModel = { providerId, modelId };
+        } else if (
+          (providerId === 'minimax' || providerId === MINIMAX_API_PROVIDER_ID) &&
+          minimaxReady
+        ) {
+          defaultModel = { providerId, modelId };
+        }
+      }
+    }
+    if (!defaultModel && providers.length > 0) {
+      defaultModel = {
+        providerId: providers[0]!.id,
+        modelId: providers[0]!.models[0]!,
+      };
+    }
+    if (!defaultModel && minimaxReady) {
+      defaultModel = { providerId: 'minimax', modelId: 'MiniMax-M2.5' };
+    }
+
+    return {
+      minimaxReady,
+      ...(defaultModel ? { defaultModel } : {}),
+      providers,
+    };
+  }
+
+  /**
+   * Builds sanitized `ProviderStatus` entries for enabled CLI 4-protocol custom providers so
+   * `getSettings().models.providers` and role pickers include CLI-managed sources.
+   */
+  getMergedSettingsProviders(legacyProviderIds: ReadonlySet<string>): {
+    readonly minimaxReady: boolean;
+    readonly extraProviders: readonly ProviderStatus[];
+  } {
+    const catalog = this.getRunnableCliModelCatalog();
+    const extraProviders: ProviderStatus[] = [];
+    for (const provider of catalog.providers) {
+      const bareKey = provider.id.startsWith(CUSTOM_PROVIDER_PREFIX)
+        ? provider.id.slice(CUSTOM_PROVIDER_PREFIX.length)
+        : provider.id;
+      if (legacyProviderIds.has(bareKey) || legacyProviderIds.has(provider.id)) continue;
+      extraProviders.push({
+        id: provider.id,
+        name: provider.name,
+        keyConfigured: provider.keyConfigured,
+        models: [...provider.models],
+        supportsCustomEndpoint: true,
+        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+      });
+    }
+    return {
+      minimaxReady: catalog.minimaxReady,
+      extraProviders,
+    };
+  }
+
+  /**
    * Returns true if the isolated `config.yaml` or live runtime already holds any enabled
    * 4-protocol custom provider, MiniMax API key, or active OAuth lease so Core can run live
    * turns even with zero MiniMax API key configured in legacy `settings.json`.
    */
   hasRunnableRuntimeSource(): boolean {
-    if (this.sharedAuthLease?.accessToken) return true;
-    try {
-      const host = this.deps.getLiveRuntimeHost();
-      const cfg = host ? host.host.apiHost.configGetter() : getConfig();
-      if (cfg.minimax_api?.apiKey?.trim()) return true;
-      for (const provider of Object.values(cfg.custom_provider ?? {})) {
-        if (provider && provider.enabled !== false) {
-          const hasModels = Object.keys(provider.models ?? {}).length > 0;
-          if (hasModels) return true;
-        }
-      }
-    } catch {
-      // ignore if config hasn't initialized yet
-    }
-    return false;
+    const catalog = this.getRunnableCliModelCatalog();
+    return catalog.minimaxReady || catalog.providers.length > 0;
   }
 
   private async withProviderMutationLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -634,8 +909,8 @@ export class CliAccountService {
     return host;
   }
 
-  private detectMiniMaxApiKeySource(host?: TinyBunnyRuntimeHost): 'none' | 'saved' | 'environment' {
-    const cfg = host ? host.host.apiHost.configGetter() : undefined;
+  private detectMiniMaxApiKeySource(): 'none' | 'saved' | 'environment' {
+    const cfg = this.readIsolatedRuntimeConfig();
     const rawKey = cfg?.minimax_api?.apiKey;
     if (typeof rawKey === 'string' && rawKey.trim().length > 0) {
       const probe = probeProviderCredential({
@@ -651,6 +926,9 @@ export class CliAccountService {
     if (this.deps.settings.getSavedApiKey('minimax')) {
       return 'saved';
     }
+    if (this.deps.settings.isEnvApiKeySuppressed('minimax')) {
+      return 'none';
+    }
     const envVal =
       process.env.MINIMAX_API_KEY?.trim() || process.env.MINIMAX_CODING_API_KEY?.trim();
     if (envVal) {
@@ -663,12 +941,19 @@ export class CliAccountService {
     if (this.activeMiniMaxAttempt && this.activeMiniMaxAttempt.state.state === 'authorizing') {
       return this.activeMiniMaxAttempt.state;
     }
-    const core = this.getOrCreateMiniMaxOAuthCore(this.miniMaxRegion);
+    const core = this.getOrCreateMiniMaxOAuthCore(this.activeMiniMaxRegion);
     try {
       const snap = await core.getStatus();
       if (snap.status === 'authenticated') {
-        await this.refreshSharedAuthLease(core);
-        const regionLabel = (snap.region ?? this.miniMaxRegion) === 'en' ? 'MiniMax Global' : 'MiniMax China';
+        const refreshed = await this.refreshSharedAuthLease(core, this.activeMiniMaxRegion);
+        if (!refreshed.ok) {
+          return {
+            state: refreshed.expired ? 'expired' : 'failed',
+            reason: refreshed.reason,
+          };
+        }
+        const regionLabel =
+          (snap.region ?? this.activeMiniMaxRegion) === 'en' ? 'MiniMax Global' : 'MiniMax China';
         return {
           state: 'signed-in',
           displayName: regionLabel,
@@ -676,7 +961,9 @@ export class CliAccountService {
         };
       }
       if (snap.status === 'expired') {
-        this.sharedAuthLease = undefined;
+        if (this.sharedAuthLease?.region === this.activeMiniMaxRegion) {
+          this.sharedAuthLease = undefined;
+        }
         return { state: 'expired', reason: 'MiniMax OAuth session expired; sign in again.' };
       }
       if (snap.status === 'authorizing' && this.activeMiniMaxAttempt) {
@@ -722,7 +1009,7 @@ export class CliAccountService {
       minimax: {
         source,
         oauth: miniMaxOAuth,
-        apiKeySource: this.detectMiniMaxApiKeySource(host),
+        apiKeySource: this.detectMiniMaxApiKeySource(),
       },
       codex,
     };
@@ -730,13 +1017,15 @@ export class CliAccountService {
 
   async setMiniMaxModelSource(source: MiniMaxModelSource): Promise<CliAccountStatus> {
     const host = await this.requireLiveHost();
-    try {
-      await host.cliService.setMiniMaxModelSource({ source });
-    } catch (error) {
-      throw mapRuntimeError(error, 'Failed to switch MiniMax model source.');
-    }
-    await this.deps.onModelsOrProvidersChanged?.();
-    return this.getStatus();
+    return this.withProviderMutationLock(async () => {
+      try {
+        await host.cliService.setMiniMaxModelSource({ source });
+      } catch (error) {
+        throw mapRuntimeError(error, 'Failed to switch MiniMax model source.');
+      }
+      await this.deps.onModelsOrProvidersChanged?.();
+      return this.getStatus();
+    });
   }
 
   async setMiniMaxApiKey(input: CoreSetMiniMaxApiKeyInput): Promise<CliAccountStatus> {
@@ -750,28 +1039,36 @@ export class CliAccountService {
       normalizedBaseUrl = validateSafeEndpointUrl(input.baseUrl, 'minimax_api.baseURL');
     }
 
-    try {
-      // Strictly forward `saveAndUse` without forcibly overwriting Token Plan.
-      await host.cliService.upsertMiniMaxApiKey({
-        apiKey,
-        saveAndUse: input.saveAndUse,
-      });
-      if (normalizedBaseUrl !== undefined) {
-        await updateLocalByokConfig((draft) => {
-          draft.minimax_api = {
-            ...(draft.minimax_api ?? {}),
-            baseURL: normalizedBaseUrl,
-          };
-        });
+    return this.withProviderMutationLock(async () => {
+      try {
+        if (normalizedBaseUrl !== undefined) {
+          // Commit key, baseURL, and optional source switch in a single atomic config transaction.
+          await updateLocalByokConfig((draft) => {
+            draft.minimax_api = {
+              ...(draft.minimax_api ?? {}),
+              apiKey,
+              baseURL: normalizedBaseUrl,
+            };
+            if (input.saveAndUse) {
+              draft.minimaxModelSource = 'minimax_api_key';
+            }
+          });
+        } else {
+          // Strictly forward `saveAndUse` without forcibly overwriting Token Plan.
+          await host.cliService.upsertMiniMaxApiKey({
+            apiKey,
+            saveAndUse: input.saveAndUse,
+          });
+        }
+      } catch (error) {
+        throw mapRuntimeError(error, 'Failed to save MiniMax API key.');
       }
-    } catch (error) {
-      throw mapRuntimeError(error, 'Failed to save MiniMax API key.');
-    }
-    // Keep legacy settings key cleared so runtime `config.yaml` remains the single source of truth
-    // and deleting the key later never resurrects a stale copy on restart.
-    this.deps.settings.clearSavedApiKey('minimax');
-    await this.deps.onModelsOrProvidersChanged?.();
-    return this.getStatus();
+      // Keep legacy settings key cleared so runtime `config.yaml` remains the single source of truth
+      // and deleting the key later never resurrects a stale copy on restart.
+      this.deps.settings.clearSavedApiKey('minimax');
+      await this.deps.onModelsOrProvidersChanged?.();
+      return this.getStatus();
+    });
   }
 
   async setMiniMaxBaseUrl(input: CoreSetMiniMaxBaseUrlInput): Promise<CliAccountStatus> {
@@ -781,34 +1078,38 @@ export class CliAccountService {
         ? undefined
         : validateSafeEndpointUrl(input.baseUrl, 'minimax_api.baseURL');
 
-    try {
-      await updateLocalByokConfig((draft) => {
-        if (normalized) {
-          draft.minimax_api = {
-            ...(draft.minimax_api ?? {}),
-            baseURL: normalized,
-          };
-        } else if (draft.minimax_api) {
-          delete draft.minimax_api.baseURL;
-        }
-      });
-    } catch (error) {
-      throw mapRuntimeError(error, 'Failed to update MiniMax API baseURL.');
-    }
-    await this.deps.onModelsOrProvidersChanged?.();
-    return this.getStatus();
+    return this.withProviderMutationLock(async () => {
+      try {
+        await updateLocalByokConfig((draft) => {
+          if (normalized) {
+            draft.minimax_api = {
+              ...(draft.minimax_api ?? {}),
+              baseURL: normalized,
+            };
+          } else if (draft.minimax_api) {
+            delete draft.minimax_api.baseURL;
+          }
+        });
+      } catch (error) {
+        throw mapRuntimeError(error, 'Failed to update MiniMax API baseURL.');
+      }
+      await this.deps.onModelsOrProvidersChanged?.();
+      return this.getStatus();
+    });
   }
 
   async removeMiniMaxApiKey(): Promise<CliAccountStatus> {
     const host = await this.requireLiveHost();
-    try {
-      await host.cliService.deleteUserModelProvider({ providerId: MINIMAX_API_PROVIDER_ID });
-    } catch (error) {
-      throw mapRuntimeError(error, 'Failed to remove MiniMax API key.');
-    }
-    this.deps.settings.clearSavedApiKey('minimax');
-    await this.deps.onModelsOrProvidersChanged?.();
-    return this.getStatus();
+    return this.withProviderMutationLock(async () => {
+      try {
+        await host.cliService.deleteUserModelProvider({ providerId: MINIMAX_API_PROVIDER_ID });
+      } catch (error) {
+        throw mapRuntimeError(error, 'Failed to remove MiniMax API key.');
+      }
+      this.deps.settings.clearSavedApiKey('minimax');
+      await this.deps.onModelsOrProvidersChanged?.();
+      return this.getStatus();
+    });
   }
 
   async startOAuth(input: CliOAuthStartInput): Promise<CoreOAuthStartResponse> {
@@ -823,14 +1124,15 @@ export class CliAccountService {
     }
 
     // MiniMax OAuth uses the shared MCodeOAuthCore (NEVER Codex OAuth).
-    const region: 'cn' | 'en' = input.region === 'global' ? 'en' : 'cn';
-    const core = this.getOrCreateMiniMaxOAuthCore(region);
+    // Keep `activeMiniMaxRegion` and any existing active lease intact until the new login succeeds.
+    const pendingRegion: 'cn' | 'en' = input.region === 'global' ? 'en' : 'cn';
+    const core = this.getOrCreateMiniMaxOAuthCore(pendingRegion);
     this.lastMiniMaxOAuthFailure = undefined;
 
     if (this.activeMiniMaxAttempt) {
       if (
         this.activeMiniMaxAttempt.state.state === 'authorizing' &&
-        this.activeMiniMaxAttempt.region === region
+        this.activeMiniMaxAttempt.region === pendingRegion
       ) {
         return {
           state: this.activeMiniMaxAttempt.state,
@@ -841,7 +1143,6 @@ export class CliAccountService {
       this.activeMiniMaxAttempt = undefined;
     }
 
-    this.miniMaxRegion = region;
     const attemptId = `oauth-mm-${randomUUID().slice(0, 12)}`;
 
     let resolvePrompt!: (result: CoreOAuthStartResponse) => void;
@@ -856,7 +1157,7 @@ export class CliAccountService {
 
     const attempt: ActiveMiniMaxOAuthAttempt = {
       attemptId,
-      region,
+      region: pendingRegion,
       interaction: input.interaction,
       core,
       promise: Promise.resolve(),
@@ -892,12 +1193,27 @@ export class CliAccountService {
         },
       })
       .then(async () => {
-        await this.refreshSharedAuthLease(core);
+        const refreshed = await this.refreshSharedAuthLease(core, pendingRegion);
+        if (!refreshed.ok) {
+          const failedState: CliOAuthState = {
+            state: refreshed.expired ? 'expired' : 'failed',
+            reason: refreshed.reason,
+          };
+          attempt.state = failedState;
+          attempt.launch = undefined;
+          this.lastMiniMaxOAuthFailure = failedState;
+          resolvePrompt({ state: failedState });
+          return;
+        }
+        // Atomically commit region switch & lease only after token lease succeeds.
+        this.activeMiniMaxRegion = pendingRegion;
+        this.persistRegionPreference(pendingRegion);
+        this.authRestored = true;
         await this.notifyRuntimeAuthChanged();
         const snap = await core.getStatus().catch(() => undefined);
         const signedIn: CliOAuthState = {
           state: 'signed-in',
-          displayName: region === 'en' ? 'MiniMax Global' : 'MiniMax China',
+          displayName: pendingRegion === 'en' ? 'MiniMax Global' : 'MiniMax China',
           ...(snap?.expiresAtMs ? { expiresAt: new Date(snap.expiresAtMs).toISOString() } : {}),
         };
         attempt.state = signedIn;
@@ -922,16 +1238,31 @@ export class CliAccountService {
     (attempt as { promise: Promise<void> }).promise = loginPromise;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
     try {
-      return await Promise.race([
+      const outcome = await Promise.race([
         promptReady,
         new Promise<CoreOAuthStartResponse>((resolve) => {
           timer = setTimeout(() => {
-            resolve({ state: attempt.state });
+            timedOut = true;
+            resolve({
+              state: {
+                state: 'failed',
+                reason: 'Timed out waiting for authorization link; please retry.',
+              },
+            });
           }, OAUTH_START_PROMPT_TIMEOUT_MS);
           timer.unref?.();
         }),
       ]);
+      if (timedOut) {
+        await core.cancelLogin().catch(() => undefined);
+        if (this.activeMiniMaxAttempt === attempt) {
+          this.activeMiniMaxAttempt = undefined;
+        }
+        this.lastMiniMaxOAuthFailure = outcome.state;
+      }
+      return outcome;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -952,16 +1283,28 @@ export class CliAccountService {
     if (!active || active.attemptId !== input.attemptId) {
       return this.readMiniMaxOAuthState();
     }
+    if (active.state.state !== 'authorizing') {
+      const terminal = active.state;
+      if (this.activeMiniMaxAttempt === active) {
+        this.activeMiniMaxAttempt = undefined;
+      }
+      return terminal;
+    }
     await active.core.cancelLogin().catch(() => undefined);
     await active.promise.catch(() => undefined);
+    if (this.activeMiniMaxAttempt === active) {
+      this.activeMiniMaxAttempt = undefined;
+    }
+    // Report the real terminal state: if login completed before cancellation landed, return `signed-in`.
+    const finalState = active.state as CliOAuthState;
+    if (finalState.state === 'signed-in') {
+      return finalState;
+    }
     const cancelledState: CliOAuthState = {
       state: 'cancelled',
       reason: 'Authorization was cancelled.',
     };
     this.lastMiniMaxOAuthFailure = cancelledState;
-    if (this.activeMiniMaxAttempt === active) {
-      this.activeMiniMaxAttempt = undefined;
-    }
     return cancelledState;
   }
 
@@ -1003,13 +1346,26 @@ export class CliAccountService {
       try {
         const status = await host.cliService.getCodexOAuthStatus();
         if (status.state === 'pending' && status.loginId) {
-          await host.cliService.cancelCodexOAuthLogin(status.loginId).catch(() => undefined);
+          await host.cliService.cancelCodexOAuthLogin(status.loginId);
         }
-        await host.cliService
-          .deleteUserModelProvider({ providerId: OPENAI_CODEX_PROVIDER_ID })
-          .catch(() => undefined);
+        try {
+          await host.cliService.deleteUserModelProvider({ providerId: OPENAI_CODEX_PROVIDER_ID });
+        } catch (deleteError) {
+          const mapped = mapRuntimeError(deleteError, 'Failed to remove Codex OAuth provider.');
+          if (mapped.status !== 404) {
+            throw mapped;
+          }
+        }
         const after = await host.cliService.getCodexOAuthStatus();
-        return { state: mapCodexStatus(after).state };
+        const mappedAfter = mapCodexStatus(after).state;
+        if (mappedAfter.state === 'signed-in' || mappedAfter.state === 'authorizing') {
+          throw new HttpError(
+            502,
+            'LOGOUT_FAILED',
+            'Codex OAuth remained connected after logout.',
+          );
+        }
+        return { state: mappedAfter };
       } catch (error) {
         throw mapRuntimeError(error, 'Failed to sign out of Codex OAuth.');
       }
@@ -1020,14 +1376,15 @@ export class CliAccountService {
       await this.activeMiniMaxAttempt.promise.catch(() => undefined);
       this.activeMiniMaxAttempt = undefined;
     }
-    const core = this.getOrCreateMiniMaxOAuthCore(this.miniMaxRegion);
+    const logoutRegion = this.sharedAuthLease?.region ?? this.activeMiniMaxRegion;
+    const core = this.getOrCreateMiniMaxOAuthCore(logoutRegion);
     await core.logout({ revoke: true });
     this.sharedAuthLease = undefined;
     this.lastMiniMaxOAuthFailure = undefined;
     await this.notifyRuntimeAuthChanged();
     return {
       state: { state: 'signed-out' },
-      logoutUrl: MINIMAX_LOGOUT_URLS[this.miniMaxRegion],
+      logoutUrl: MINIMAX_LOGOUT_URLS[logoutRegion],
     };
   }
 
@@ -1216,12 +1573,31 @@ export class CliAccountService {
       if (oldest === undefined) break;
       this.candidates.delete(oldest);
     }
+    for (const [id, entry] of this.savedCandidateResults.entries()) {
+      if (entry.expiresAtMs <= now) {
+        this.savedCandidateResults.delete(id);
+      }
+    }
+    while (this.savedCandidateResults.size > MAX_STORED_CANDIDATES) {
+      const oldest = this.savedCandidateResults.keys().next().value;
+      if (oldest === undefined) break;
+      this.savedCandidateResults.delete(oldest);
+    }
+  }
+
+  private toCandidateTargetKey(target: CliProviderCandidateTarget): string {
+    return target.kind === 'existing'
+      ? `existing:${target.providerId}@${target.expectedRevision}`
+      : 'new';
   }
 
   async discoverProviderModels(input: CoreProviderDiscoverInput): Promise<CliProviderCandidate> {
     const host = await this.requireLiveHost();
     const baseUrl = validateSafeEndpointUrl(input.provider.baseUrl, 'provider.baseUrl');
     const headers = sanitizeCustomHeaders(input.provider.headers);
+    const removeHeaders = input.provider.removeHeaders
+      ?.map((h) => h.trim())
+      .filter((h) => h.length > 0);
 
     let resolvedApiKey: string | undefined;
     let discoverPayload: Record<string, unknown>;
@@ -1236,6 +1612,7 @@ export class CliAccountService {
         apiFormat: input.provider.protocol,
         ...(resolvedApiKey ? { apiKey: resolvedApiKey } : {}),
         ...(headers ? { headers } : {}),
+        ...(removeHeaders?.length ? { removeHeaders } : {}),
       };
     } else {
       resolvedApiKey = this.resolveCreateApiKey(baseUrl, input.provider.apiKey);
@@ -1285,6 +1662,7 @@ export class CliAccountService {
           ...input.provider,
           baseUrl,
           ...(headers ? { headers } : {}),
+          ...(removeHeaders?.length ? { removeHeaders } : {}),
         },
         ...(resolvedApiKey ? { resolvedApiKey } : {}),
         discoveredModels: discoveredMap,
@@ -1307,32 +1685,6 @@ export class CliAccountService {
     const host = await this.requireLiveHost();
     return this.withProviderMutationLock(async () => {
       this.pruneExpiredCandidates();
-      const stored = this.candidates.get(candidateId);
-      if (!stored) {
-        throw new HttpError(
-          404,
-          'CANDIDATE_EXPIRED',
-          'Model discovery candidate expired or was already saved; please discover again.',
-        );
-      }
-      if (
-        stored.target.kind !== input.target.kind ||
-        (stored.target.kind === 'existing' &&
-          input.target.kind === 'existing' &&
-          (stored.target.providerId !== input.target.providerId ||
-            stored.target.expectedRevision !== input.target.expectedRevision))
-      ) {
-        throw new HttpError(
-          409,
-          'CANDIDATE_TARGET_MISMATCH',
-          'Candidate target does not match the discovered provider target.',
-        );
-      }
-
-      if (input.target.kind === 'existing') {
-        const existing = await this.findRawProviderOrThrow(host, input.target.providerId);
-        this.assertRevisionMatches(existing, input.target.expectedRevision);
-      }
 
       const uniqueIds: string[] = [];
       const seen = new Set<string>();
@@ -1344,6 +1696,38 @@ export class CliAccountService {
       }
       if (uniqueIds.length === 0) {
         throw new HttpError(400, 'VALIDATION_ERROR', 'At least one modelId must be selected.');
+      }
+
+      const targetKey = this.toCandidateTargetKey(input.target);
+      const modelIdsKey = JSON.stringify(uniqueIds);
+      const idempotentHit = this.savedCandidateResults.get(candidateId);
+      if (
+        idempotentHit &&
+        idempotentHit.targetKey === targetKey &&
+        idempotentHit.modelIdsKey === modelIdsKey
+      ) {
+        return idempotentHit.view;
+      }
+
+      const stored = this.candidates.get(candidateId);
+      if (!stored) {
+        throw new HttpError(
+          404,
+          'CANDIDATE_EXPIRED',
+          'Model discovery candidate expired or was already saved; please discover again.',
+        );
+      }
+      if (this.toCandidateTargetKey(stored.target) !== targetKey) {
+        throw new HttpError(
+          409,
+          'CANDIDATE_TARGET_MISMATCH',
+          'Candidate target does not match the discovered provider target.',
+        );
+      }
+
+      if (input.target.kind === 'existing') {
+        const existing = await this.findRawProviderOrThrow(host, input.target.providerId);
+        this.assertRevisionMatches(existing, input.target.expectedRevision);
       }
 
       const models = uniqueIds.map((modelId) => {
@@ -1376,6 +1760,9 @@ export class CliAccountService {
         apiFormat: stored.provider.protocol,
         ...(stored.resolvedApiKey ? { apiKey: stored.resolvedApiKey } : {}),
         ...(stored.provider.headers ? { headers: stored.provider.headers } : {}),
+        ...(stored.provider.removeHeaders?.length
+          ? { removeHeaders: [...stored.provider.removeHeaders] }
+          : {}),
         models,
       };
 
@@ -1413,6 +1800,12 @@ export class CliAccountService {
         if (!view) {
           throw new HttpError(500, 'INTERNAL_ERROR', 'Runtime returned an invalid provider view.');
         }
+        this.savedCandidateResults.set(candidateId, {
+          targetKey,
+          modelIdsKey,
+          view,
+          expiresAtMs: Date.now() + SAVED_CANDIDATE_IDEMPOTENCY_TTL_MS,
+        });
         await this.deps.onModelsOrProvidersChanged?.();
         return view;
       } catch (error) {
@@ -1499,32 +1892,43 @@ export class CliAccountService {
       throw mapRuntimeError(error, 'Failed to select model.');
     }
 
-    // Read back effective model selection from runtime catalog so callers observe authoritative values.
-    const catalog = await host.cliService
-      .listModels(sessionId ? { sessionId } : undefined)
-      .catch(() => []);
+    // Read back effective model selection from runtime catalog (never swallow readback errors).
+    let catalog: readonly unknown[];
+    try {
+      catalog = await host.cliService.listModels(sessionId ? { sessionId } : undefined);
+    } catch (error) {
+      throw mapRuntimeError(
+        error,
+        'Model selection was written, but confirming the effective selection failed.',
+      );
+    }
     const selectedRaw = catalog.find((entry) => {
       if (!entry || typeof entry !== 'object') return false;
       const rec = entry as Record<string, unknown>;
       return rec.selected === true;
     }) as Record<string, unknown> | undefined;
+    if (!selectedRaw) {
+      throw new HttpError(
+        502,
+        'MODEL_SELECT_UNCONFIRMED',
+        'Runtime did not report an active selected model after selection.',
+      );
+    }
 
     const effectiveProviderId =
-      typeof selectedRaw?.providerId === 'string' ? selectedRaw.providerId : requestPayload.providerId;
+      typeof selectedRaw.providerId === 'string' ? selectedRaw.providerId : requestPayload.providerId;
     const effectiveModelId =
-      typeof selectedRaw?.modelId === 'string' ? selectedRaw.modelId : requestPayload.modelId;
-    const effectiveVariant =
-      variant !== undefined
-        ? variant
-        : typeof selectedRaw?.selectedVariant === 'string'
-          ? selectedRaw.selectedVariant
-          : undefined;
+      typeof selectedRaw.modelId === 'string' ? selectedRaw.modelId : requestPayload.modelId;
+    // Prefer authoritative readback variant (preserving explicit empty string `''` when reported).
+    const readbackVariant =
+      typeof selectedRaw.selectedVariant === 'string' ? selectedRaw.selectedVariant : undefined;
+    const effectiveVariant = readbackVariant !== undefined ? readbackVariant : variant;
     const effectiveEffort =
-      typeof selectedRaw?.selectedEffort === 'string' && selectedRaw.selectedEffort.trim()
+      typeof selectedRaw.selectedEffort === 'string' && selectedRaw.selectedEffort.trim()
         ? selectedRaw.selectedEffort.trim()
         : effort;
     const effectiveContext =
-      typeof selectedRaw?.contextWindow === 'number' &&
+      typeof selectedRaw.contextWindow === 'number' &&
       Number.isSafeInteger(selectedRaw.contextWindow) &&
       selectedRaw.contextWindow > 0
         ? selectedRaw.contextWindow
@@ -1603,6 +2007,13 @@ export class CliAccountService {
   }
 
   async selectAdvisor(input: CoreSelectAdvisorInput): Promise<CliAdvisorState> {
+    if (input.model.variant !== undefined) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'Advisor selection does not support variant; configure thinking.effort instead.',
+      );
+    }
     const host = await this.requireLiveHost();
     const sessionId = input.conversationId
       ? await this.deps.resolveConversationRuntimeSessionId(input.conversationId)
@@ -1635,12 +2046,15 @@ export class CliAccountService {
 
   async close(): Promise<void> {
     this.candidates.clear();
+    this.savedCandidateResults.clear();
     if (this.activeMiniMaxAttempt) {
       await this.activeMiniMaxAttempt.core.cancelLogin().catch(() => undefined);
       await this.activeMiniMaxAttempt.promise.catch(() => undefined);
       this.activeMiniMaxAttempt = undefined;
     }
     this.sharedAuthLease = undefined;
+    this.authRestored = false;
+    this.authRestorePromise = undefined;
     this.miniMaxAuthCores.clear();
   }
 }

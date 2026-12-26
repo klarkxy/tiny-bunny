@@ -58,6 +58,7 @@ import type {
   InlineCard,
   LibraryItem,
   MiniApp,
+  ModelRef,
   PermissionCard,
   PermissionResponse,
   PluginSelection,
@@ -135,6 +136,30 @@ export type CoreRuntimeMode = 'auto' | 'offline' | 'live';
 export interface RuntimeReplyBridge {
   replyPermission(input: ReplyPermissionInput): Promise<ReplyPermissionResult>;
   replyQuestionnaire(input: ReplyQuestionnaireInput): Promise<ReplyQuestionnaireResult>;
+}
+
+function readExplicitConfigYamlFlags(dataDir: string): {
+  readonly hasDefaultModel: boolean;
+  readonly hasMiniMaxModelSource: boolean;
+} {
+  const configPath = path.join(dataDir, 'config.yaml');
+  if (!existsSync(configPath)) {
+    return { hasDefaultModel: false, hasMiniMaxModelSource: false };
+  }
+  try {
+    const raw = readFileSync(configPath, 'utf8');
+    const defaultModelMatch = /^defaultModel[ \t]*:[ \t]*([^\r\n#]*)/mu.exec(raw);
+    const defaultModelVal = defaultModelMatch?.[1]?.trim().replace(/^['"]|['"]$/gu, '') ?? '';
+    const hasDefaultModel =
+      defaultModelVal.length > 0 && defaultModelVal !== 'null' && defaultModelVal !== '~';
+    const hasMiniMaxModelSource =
+      /^minimaxModelSource[ \t]*:[ \t]*['"]?(?:token_plan|minimax_api_key)['"]?(?:[ \t]*(?:#.*)?)$/mu.test(
+        raw,
+      );
+    return { hasDefaultModel, hasMiniMaxModelSource };
+  } catch {
+    return { hasDefaultModel: false, hasMiniMaxModelSource: false };
+  }
 }
 
 /** Optional test/override hook for runtime compaction, reset, queue clearing, and hidden session creation. */
@@ -1318,6 +1343,60 @@ export class TinyBunnyCoreEngine {
     );
   }
 
+  /**
+   * Unified runnable model resolution combining legacy `SettingsStore` providers and
+   * CLI-managed 4-protocol providers / MiniMax API key / MiniMax OAuth.
+   * Keeps `preferred` when directly runnable; otherwise falls back cleanly to a runnable
+   * CLI model (preferring `config.defaultModel`) or legacy provider.
+   */
+  private resolveEffectiveRunnableModelRef(preferred: ModelRef): ModelRef {
+    const providerId = preferred.providerId.trim();
+    const modelId = preferred.modelId.trim();
+    const cliCatalog = this.cliAccount.getRunnableCliModelCatalog();
+
+    // 1. Check if `preferred` is directly runnable in CLI catalog or MiniMax runtime credentials.
+    if (providerId && modelId) {
+      if ((providerId === 'minimax' || providerId === 'minimax_api') && cliCatalog.minimaxReady) {
+        return preferred;
+      }
+      const cliMatch = cliCatalog.providers.find(
+        (p) => p.id === providerId && p.models.includes(modelId),
+      );
+      if (cliMatch) {
+        return preferred;
+      }
+      // 2. Check if `preferred` is directly runnable in legacy SettingsStore.
+      const legacyCustom = this.settings.getCustomProvidersForRuntime();
+      if (providerId === 'minimax' && Boolean(this.settings.getApiKey('minimax'))) {
+        return preferred;
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(legacyCustom, providerId) &&
+        legacyCustom[providerId]?.models &&
+        Object.prototype.hasOwnProperty.call(legacyCustom[providerId]!.models, modelId)
+      ) {
+        return preferred;
+      }
+      if (
+        providerId !== 'minimax' &&
+        !providerId.startsWith('custom_provider:') &&
+        !this.settings.isCustomEndpointProvider(providerId) &&
+        Boolean(this.settings.getApiKey(providerId))
+      ) {
+        return preferred;
+      }
+    }
+
+    // 3. Fall back to the active runnable CLI defaultModel / enabled CLI provider first, then legacy.
+    if (cliCatalog.defaultModel) {
+      return cliCatalog.defaultModel;
+    }
+    if (this.settings.hasConfiguredLiveProvider()) {
+      return this.settings.resolveRunnableModelRef(preferred);
+    }
+    return preferred;
+  }
+
   private shouldRunLiveRuntime(): boolean {
     if (this.closed || this.runtimeMode === 'offline') return false;
     const hasLiveProvider = this.hasAnyRunnableLiveModelSource();
@@ -1330,7 +1409,7 @@ export class TinyBunnyCoreEngine {
   private applyRuntimeProviderConfig(config: TinyBunnyRuntimeConfig): TinyBunnyRuntimeConfig {
     const customProviders = this.settings.getCustomProvidersForRuntime();
     const roles = this.settings.getSettings().models.roles;
-    const effectiveBunny = this.settings.resolveRunnableModelRef(roles.bunny);
+    const effectiveBunny = this.resolveEffectiveRunnableModelRef(roles.bunny);
     const runtimeProviderId = this.settings.toRuntimeProviderId(effectiveBunny.providerId);
     const fallbackDefaultModel =
       runtimeProviderId && effectiveBunny.modelId
@@ -1352,25 +1431,29 @@ export class TinyBunnyCoreEngine {
 
   /**
    * Initializes live runtime host if requested (`live` mode, `auto` mode with any configured
-   * live provider, or `auto` mode when local MiniApps are already staged under `<dataDir>/plugins`).
-   * In offline mode, starts immediately with zero external dependencies.
+   * live provider or persisted MiniMax OAuth session, or `auto` mode when local MiniApps are
+   * already staged under `<dataDir>/plugins`). In offline mode, starts immediately.
    */
   async init(): Promise<void> {
+    if (this.closed || this.runtimeMode === 'offline') return;
+    await this.cliAccount.ensureRestoredAuthState();
     if (!this.shouldRunLiveRuntime()) return;
     await this.ensureLiveRuntime();
   }
 
   private buildFourTierModelConfig(): FourTierModelConfig {
     const roles = this.settings.getSettings().models.roles;
-    const bunny = this.formatRuntimeRoleModelSpec(this.settings.resolveRunnableModelRef(roles.bunny));
+    const bunny = this.formatRuntimeRoleModelSpec(
+      this.resolveEffectiveRunnableModelRef(roles.bunny),
+    );
     const planner = this.formatRuntimeRoleModelSpec(
-      this.settings.resolveRunnableModelRef(roles.planner),
+      this.resolveEffectiveRunnableModelRef(roles.planner),
     );
     const worker = this.formatRuntimeRoleModelSpec(
-      this.settings.resolveRunnableModelRef(roles.worker),
+      this.resolveEffectiveRunnableModelRef(roles.worker),
     );
     const detailOverride = !roles.detail.inheritWorker
-      ? this.formatRuntimeRoleModelSpec(this.settings.resolveRunnableModelRef(roles.detail.model))
+      ? this.formatRuntimeRoleModelSpec(this.resolveEffectiveRunnableModelRef(roles.detail.model))
       : undefined;
 
     const appDetailOverrides: Record<string, AgentModelSpec> = {};
@@ -1401,6 +1484,13 @@ export class TinyBunnyCoreEngine {
 
     this.runtimeInitPromise = (async () => {
       try {
+        await this.cliAccount.ensureRestoredAuthState();
+        // Inspect the raw persisted `<dataDir>/config.yaml` file directly BEFORE configTransform
+        // synthesizes fallback values (and independent of @mavis/config defaults or process.argv).
+        const explicitConfigFlags = readExplicitConfigYamlFlags(this.dataDir);
+        const rawHadExplicitDefaultModel = explicitConfigFlags.hasDefaultModel;
+        const rawHadExplicitMiniMaxSource = explicitConfigFlags.hasMiniMaxModelSource;
+
         const { createTinyBunnyRuntimeHost } = await import('../runtime-host.js');
         const host = await createTinyBunnyRuntimeHost({
           dataDir: this.dataDir,
@@ -1421,14 +1511,16 @@ export class TinyBunnyCoreEngine {
           await host.close().catch(() => undefined);
           return undefined;
         }
-        // Only migrate legacy Tiny saved MiniMax key when config.yaml has none, and NEVER
-        // force `saveAndUse: true` so an active Token Plan source is never overwritten.
+        // First-time migration of legacy Tiny saved MiniMax key:
+        // - If config.yaml has NO explicit minimaxModelSource yet, activate `minimax_api_key` so
+        //   upgrading legacy BYOK users do not silently drop back to an unsigned-in Token Plan.
+        // - If config.yaml ALREADY explicitly selected `token_plan`, keep `saveAndUse: false`.
         const legacySavedMiniMaxKey = this.settings.getSavedApiKey('minimax');
         const runtimeCfg = host.host.apiHost.configGetter();
         if (legacySavedMiniMaxKey && !runtimeCfg.minimax_api?.apiKey?.trim()) {
           await host.cliService.upsertMiniMaxApiKey({
             apiKey: legacySavedMiniMaxKey,
-            saveAndUse: false,
+            saveAndUse: !rawHadExplicitMiniMaxSource,
           });
         }
         const root = await host.cliService.getBunnyRoot();
@@ -1440,9 +1532,9 @@ export class TinyBunnyCoreEngine {
         this.bunnyMainSessionId = root.mainSessionId;
         this.bunnyAgentName = root.agentName;
 
-        // Only push legacy Bunny role model when config.yaml has no explicit defaultModel yet.
-        if (!runtimeCfg.defaultModel?.trim()) {
-          const persistedBunnyModel = this.settings.resolveRunnableModelRef(
+        // Only push legacy Bunny role model when raw config.yaml has no explicit defaultModel yet.
+        if (!rawHadExplicitDefaultModel) {
+          const persistedBunnyModel = this.resolveEffectiveRunnableModelRef(
             this.settings.getSettings().models.roles.bunny,
           );
           if (persistedBunnyModel.providerId && persistedBunnyModel.modelId) {
@@ -2021,11 +2113,11 @@ export class TinyBunnyCoreEngine {
   ): Promise<void> {
     const roles = this.settings.getSettings().models.roles;
     const workerModel = this.formatRuntimeRoleModelSpec(
-      this.settings.resolveRunnableModelRef(roles.worker),
+      this.resolveEffectiveRunnableModelRef(roles.worker),
     );
     const detailOverrideModel = !roles.detail.inheritWorker
       ? this.formatRuntimeRoleModelSpec(
-          this.settings.resolveRunnableModelRef(roles.detail.model),
+          this.resolveEffectiveRunnableModelRef(roles.detail.model),
         )
       : undefined;
 
@@ -2235,7 +2327,7 @@ export class TinyBunnyCoreEngine {
 
     const roles = this.settings.getSettings().models.roles;
     const detailRoleRef = roles.detail.inheritWorker ? roles.worker : roles.detail.model;
-    const effectiveDetailModel = this.settings.resolveRunnableModelRef(detailRoleRef);
+    const effectiveDetailModel = this.resolveEffectiveRunnableModelRef(detailRoleRef);
     if (effectiveDetailModel.providerId && effectiveDetailModel.modelId) {
       await host.cliService
         .selectModel({
@@ -2462,7 +2554,7 @@ export class TinyBunnyCoreEngine {
       ),
       cards: [...this.state.cards],
       notices: [...this.state.notices],
-      settings: this.settings.getSettings(),
+      settings: this.getSettings(),
     };
     return {
       state,
@@ -2558,10 +2650,28 @@ export class TinyBunnyCoreEngine {
   }
 
   getSettings(): Settings {
-    return this.settings.getSettings();
+    const base = this.settings.getSettings();
+    const legacyIds = new Set(base.models.providers.map((p) => p.id));
+    const { minimaxReady, extraProviders } = this.cliAccount.getMergedSettingsProviders(legacyIds);
+    const mergedProviders = base.models.providers.map((provider) =>
+      provider.id === 'minimax' && minimaxReady && !provider.keyConfigured
+        ? { ...provider, keyConfigured: true }
+        : provider,
+    );
+    if (extraProviders.length === 0 && !minimaxReady) {
+      return base;
+    }
+    return {
+      ...base,
+      models: {
+        ...base.models,
+        providers: [...mergedProviders, ...extraProviders],
+      },
+    };
   }
 
   async updateSettings(change: SettingsChange): Promise<Settings> {
+    const prevBunnyRole = this.settings.getSettings().models.roles.bunny;
     const wasCustomRuntimeProvider =
       change.kind === 'remove-key'
         ? Object.prototype.hasOwnProperty.call(
@@ -2569,17 +2679,17 @@ export class TinyBunnyCoreEngine {
             change.providerId,
           )
         : false;
-    const updated = this.settings.applyChange(change);
+    this.settings.applyChange(change);
 
     if (change.kind === 'configure-provider') {
       if (this.runtimeMode !== 'offline') {
         if (this.runtimeHost || this.runtimeInitPromise) {
           await this.reloadLiveRuntime();
-        } else if (this.settings.hasConfiguredLiveProvider()) {
+        } else if (this.hasAnyRunnableLiveModelSource()) {
           await this.ensureLiveRuntime();
         }
       }
-      return updated;
+      return this.getSettings();
     }
 
     if (change.kind === 'set-key') {
@@ -2589,8 +2699,8 @@ export class TinyBunnyCoreEngine {
             .upsertMiniMaxApiKey({ apiKey: change.value, saveAndUse: true })
             .catch(() => undefined);
           if (this.bunnyMainSessionId) {
-            const effectiveBunny = this.settings.resolveRunnableModelRef(
-              updated.models.roles.bunny,
+            const effectiveBunny = this.resolveEffectiveRunnableModelRef(
+              this.settings.getSettings().models.roles.bunny,
             );
             if (effectiveBunny.providerId && effectiveBunny.modelId) {
               await this.runtimeHost.cliService
@@ -2618,11 +2728,11 @@ export class TinyBunnyCoreEngine {
       ) {
         if (this.runtimeHost || this.runtimeInitPromise) {
           await this.reloadLiveRuntime();
-        } else if (this.settings.hasConfiguredLiveProvider()) {
+        } else if (this.hasAnyRunnableLiveModelSource()) {
           await this.ensureLiveRuntime();
         }
       }
-      return updated;
+      return this.getSettings();
     }
 
     if (change.kind === 'remove-key') {
@@ -2633,13 +2743,14 @@ export class TinyBunnyCoreEngine {
           if (this.runtimeInitPromise) {
             await this.runtimeInitPromise.catch(() => undefined);
           }
+          const latestRoles = this.settings.getSettings().models.roles;
           if (
             this.runtimeHost &&
             this.bunnyMainSessionId &&
-            updated.models.roles.bunny.providerId === 'minimax' &&
-            this.settings.hasConfiguredLiveProvider()
+            latestRoles.bunny.providerId === 'minimax' &&
+            this.hasAnyRunnableLiveModelSource()
           ) {
-            const effectiveBunny = this.settings.resolveRunnableModelRef(updated.models.roles.bunny);
+            const effectiveBunny = this.resolveEffectiveRunnableModelRef(latestRoles.bunny);
             if (
               effectiveBunny.providerId &&
               effectiveBunny.providerId !== 'minimax' &&
@@ -2662,13 +2773,18 @@ export class TinyBunnyCoreEngine {
           }
         }
       }
-      return updated;
+      return this.getSettings();
     }
 
     if (change.kind === 'models') {
+      const bunnyRoleChanged =
+        prevBunnyRole.providerId !== change.roles.bunny.providerId ||
+        prevBunnyRole.modelId !== change.roles.bunny.modelId;
       if (this.runtimeHost) {
-        if (this.bunnyMainSessionId) {
-          const effectiveBunny = this.settings.resolveRunnableModelRef(change.roles.bunny);
+        // Only overwrite the Bunny root session model when the Bunny role itself actually changed,
+        // preserving any per-session CLI model override when editing Planner/Worker/Detail roles.
+        if (bunnyRoleChanged && this.bunnyMainSessionId) {
+          const effectiveBunny = this.resolveEffectiveRunnableModelRef(change.roles.bunny);
           await this.runtimeHost.cliService
             .selectModel({
               providerId: this.settings.toRuntimeProviderId(effectiveBunny.providerId),
@@ -2681,12 +2797,12 @@ export class TinyBunnyCoreEngine {
           .syncCapabilityRoles(this.buildFourTierModelConfig())
           .catch(() => undefined);
         await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
-      } else if (this.runtimeMode !== 'offline' && this.settings.hasConfiguredLiveProvider()) {
+      } else if (this.runtimeMode !== 'offline' && this.hasAnyRunnableLiveModelSource()) {
         await this.ensureLiveRuntime();
       }
     }
 
-    return updated;
+    return this.getSettings();
   }
 
   grantFolder(input: FolderGrantInput): Settings {
@@ -3737,6 +3853,9 @@ export class TinyBunnyCoreEngine {
     const upstreamAttachments: AttachmentInput[] = resolvedAttachments.map((r) => r.upstream);
 
     // Live runtime path for BOTH Bunny main conversation AND MiniApp dedicated hidden sessions.
+    if (this.runtimeMode !== 'offline') {
+      await this.cliAccount.ensureRestoredAuthState();
+    }
     if (this.runtimeMode !== 'offline' && this.hasAnyRunnableLiveModelSource()) {
       const host = await this.ensureLiveRuntime();
       let targetSessionId: string | undefined;
@@ -5036,7 +5155,7 @@ export class TinyBunnyCoreEngine {
     readonly inChat?: boolean;
     readonly hostSessionId?: string;
   }): MiniAppAgentModels {
-    const settings = this.settings.getSettings();
+    const settings = this.getSettings();
     const models: MiniAppAgentModelOption[] = [];
     for (const provider of settings.models.providers) {
       for (const modelId of provider.models) {
@@ -5051,7 +5170,9 @@ export class TinyBunnyCoreEngine {
     }
 
     const roles = settings.models.roles;
-    const defaultRoleRef = roles.detail.inheritWorker ? roles.worker : roles.detail.model;
+    const defaultRoleRef = this.resolveEffectiveRunnableModelRef(
+      roles.detail.inheritWorker ? roles.worker : roles.detail.model,
+    );
     const ensureInCatalog = (ref: { providerId: string; modelId: string }): MiniAppAgentModelSelection => {
       if (!models.some((m) => m.providerId === ref.providerId && m.modelId === ref.modelId)) {
         models.push({
@@ -5066,11 +5187,12 @@ export class TinyBunnyCoreEngine {
     };
 
     const defaultSelection = ensureInCatalog(defaultRoleRef);
-    const hostRoleRef =
+    const hostRoleRef = this.resolveEffectiveRunnableModelRef(
       input.hostSessionId &&
-      (input.hostSessionId === 'bunny' || input.hostSessionId === this.bunnyMainSessionId)
+        (input.hostSessionId === 'bunny' || input.hostSessionId === this.bunnyMainSessionId)
         ? roles.bunny
-        : defaultRoleRef;
+        : defaultRoleRef,
+    );
     const hostSelection =
       input.isPage && input.inChat ? ensureInCatalog(hostRoleRef) : undefined;
 
@@ -5269,7 +5391,7 @@ export class TinyBunnyCoreEngine {
     if (
       !this.runtimeHost ||
       this.runtimeMode === 'offline' ||
-      !this.settings.hasConfiguredLiveProvider() ||
+      !this.hasAnyRunnableLiveModelSource() ||
       process.env.TINY_BUNNY_OFFLINE_TEST_EXECUTOR === '1' ||
       process.env.TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR === '1'
     ) {
@@ -5300,7 +5422,7 @@ export class TinyBunnyCoreEngine {
         }
         const runtimeSessionId: string = activeRuntimeSessionId;
 
-        const effectiveModel = this.settings.resolveRunnableModelRef(input.model);
+        const effectiveModel = this.resolveEffectiveRunnableModelRef(input.model);
         await host.cliService
           .selectModel({
             providerId: this.settings.toRuntimeProviderId(effectiveModel.providerId),

@@ -316,8 +316,8 @@ const cliAccount: CliAccountBridge = Object.freeze({
     return ipcRenderer.invoke(IPC_CHANNELS.cliAccountTestProvider, id, modelId)
   },
 
-  listModels(): Promise<readonly CliModelOption[]> {
-    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountListModels)
+  listModels(conversationId?: string): Promise<readonly CliModelOption[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliAccountListModels, conversationId)
   },
 
   selectModel(

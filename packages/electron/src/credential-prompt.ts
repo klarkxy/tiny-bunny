@@ -14,14 +14,17 @@ export type CredentialEditTarget =
     }
 
 export interface CredentialPromptWindowOptions {
+  readonly mode?: 'secret' | 'device-confirm'
   readonly title: string
   readonly heading: string
   readonly description: string
-  readonly placeholder: string
+  readonly placeholder?: string
   readonly confirmLabel: string
   readonly secretInput?: boolean
+  readonly maxLength?: number
   readonly externalUrl?: string
   readonly externalUrlLabel?: string
+  readonly userCode?: string
 }
 
 export interface CredentialManagerOptions {
@@ -41,7 +44,7 @@ interface StoredCredentialEntry {
 
 const DEFAULT_CREDENTIAL_TTL_MS = 5 * 60 * 1000
 const MAX_STORED_CREDENTIALS = 32
-const MAX_SECRET_LENGTH = 8_192
+const MAX_API_KEY_LENGTH = 4_096
 const VALID_PROTOCOLS = new Set<CliProviderProtocol>([
   'openai-completions',
   'openai-responses',
@@ -119,10 +122,13 @@ function buildPromptHtml(
   options: CredentialPromptWindowOptions,
   nonce: string,
 ): string {
+  const isDeviceConfirm = options.mode === 'device-confirm'
   const secretInput = options.secretInput !== false
+  const maxLength = options.maxLength ?? MAX_API_KEY_LENGTH
   const hasExternalUrl = Boolean(options.externalUrl)
   const safeExternalUrl = options.externalUrl ? escapeHtml(options.externalUrl) : ''
   const safeExternalLabel = escapeHtml(options.externalUrlLabel ?? '在浏览器中打开授权页')
+  const safeUserCode = options.userCode?.trim() ? escapeHtml(options.userCode.trim()) : ''
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -154,7 +160,7 @@ function buildPromptHtml(
     }
     h1 { font-size: 16px; font-weight: 600; }
     p { font-size: 12.5px; color: var(--muted); line-height: 1.55; }
-    .url-box {
+    .url-box, .code-box {
       display: flex;
       align-items: center;
       gap: 8px;
@@ -171,6 +177,13 @@ function buildPromptHtml(
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      user-select: text;
+    }
+    .code-value {
+      flex: 1;
+      font: 600 18px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      letter-spacing: 0.14em;
+      color: var(--rose);
       user-select: text;
     }
     form { display: flex; flex-direction: column; gap: 12px; }
@@ -214,32 +227,50 @@ function buildPromptHtml(
   ${
     hasExternalUrl
       ? `<div class="url-box">
-          <span class="url-text" title="${safeExternalUrl}">${safeExternalUrl}</span>
+          <span class="url-text" id="url-text" title="${safeExternalUrl}">${safeExternalUrl}</span>
+          <button type="button" id="copy-url">复制链接</button>
           <button type="button" id="open-url">${safeExternalLabel}</button>
         </div>`
       : ''
   }
+  ${
+    safeUserCode
+      ? `<div class="code-box">
+          <span class="code-value" id="user-code">${safeUserCode}</span>
+          <button type="button" id="copy-code">复制核对码</button>
+        </div>`
+      : ''
+  }
   <form id="prompt-form" autocomplete="off">
-    <div class="field">
-      <input
-        id="secret-input"
-        type="${secretInput ? 'password' : 'text'}"
-        autocomplete="off"
-        spellcheck="false"
-        placeholder="${escapeHtml(options.placeholder)}"
-        autofocus
-      />
-      ${secretInput ? '<button type="button" id="toggle-vis">显示</button>' : ''}
-    </div>
+    ${
+      isDeviceConfirm
+        ? ''
+        : `<div class="field">
+            <input
+              id="secret-input"
+              type="${secretInput ? 'password' : 'text'}"
+              maxlength="${maxLength}"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="${escapeHtml(options.placeholder ?? '')}"
+              autofocus
+            />
+            ${secretInput ? '<button type="button" id="toggle-vis">显示</button>' : ''}
+          </div>`
+    }
     <div class="err" id="err-box" role="alert"></div>
     <div class="actions">
       <button type="button" id="cancel-btn">取消</button>
-      <button type="submit" class="primary" id="submit-btn" disabled>${escapeHtml(options.confirmLabel)}</button>
+      <button type="submit" class="primary" id="submit-btn"${isDeviceConfirm ? '' : ' disabled'}>${escapeHtml(options.confirmLabel)}</button>
     </div>
   </form>
   <script>
     (() => {
       const nonce = ${JSON.stringify(nonce)};
+      const isDeviceConfirm = ${JSON.stringify(isDeviceConfirm)};
+      const maxLength = ${JSON.stringify(maxLength)};
+      const externalUrl = ${JSON.stringify(options.externalUrl ?? '')};
+      const userCode = ${JSON.stringify(options.userCode?.trim() ?? '')};
       const input = document.getElementById('secret-input');
       const submitBtn = document.getElementById('submit-btn');
       const cancelBtn = document.getElementById('cancel-btn');
@@ -247,22 +278,50 @@ function buildPromptHtml(
       const errBox = document.getElementById('err-box');
       const toggleBtn = document.getElementById('toggle-vis');
       const openUrlBtn = document.getElementById('open-url');
+      const copyUrlBtn = document.getElementById('copy-url');
+      const copyCodeBtn = document.getElementById('copy-code');
       let busy = false;
 
       const syncState = () => {
-        submitBtn.disabled = busy || !input.value.trim();
+        if (isDeviceConfirm) {
+          submitBtn.disabled = busy;
+          cancelBtn.disabled = busy;
+          return;
+        }
+        submitBtn.disabled = busy || !input || !input.value.trim();
+        cancelBtn.disabled = busy;
       };
-      input.addEventListener('input', () => {
-        errBox.textContent = '';
-        syncState();
-      });
-      if (toggleBtn) {
+      if (input) {
+        input.addEventListener('input', () => {
+          errBox.textContent = '';
+          if (input.value.trim().length > maxLength) {
+            errBox.textContent = '输入长度不能超过 ' + maxLength + ' 个字符。';
+          }
+          syncState();
+        });
+      }
+      if (toggleBtn && input) {
         toggleBtn.addEventListener('click', () => {
           const showing = input.type === 'text';
           input.type = showing ? 'password' : 'text';
           toggleBtn.textContent = showing ? '显示' : '隐藏';
           input.focus();
         });
+      }
+      const copyText = async (text, btn, idleLabel) => {
+        try {
+          await navigator.clipboard.writeText(text);
+          btn.textContent = '已复制';
+          setTimeout(() => { btn.textContent = idleLabel; }, 1400);
+        } catch {
+          errBox.textContent = '复制失败，请手动选中复制。';
+        }
+      };
+      if (copyUrlBtn && externalUrl) {
+        copyUrlBtn.addEventListener('click', () => void copyText(externalUrl, copyUrlBtn, '复制链接'));
+      }
+      if (copyCodeBtn && userCode) {
+        copyCodeBtn.addEventListener('click', () => void copyText(userCode, copyCodeBtn, '复制核对码'));
       }
       if (openUrlBtn) {
         openUrlBtn.addEventListener('click', () => {
@@ -272,26 +331,49 @@ function buildPromptHtml(
           }).catch(() => undefined);
         });
       }
-      const cancel = () => {
+      const cancel = async () => {
         if (busy) return;
         busy = true;
-        void fetch(${JSON.stringify(PROMPT_CANCEL_URL)}, {
-          method: 'POST',
-          headers: { 'X-Prompt-Nonce': nonce },
-        }).catch(() => undefined);
+        syncState();
+        try {
+          const res = await fetch(${JSON.stringify(PROMPT_CANCEL_URL)}, {
+            method: 'POST',
+            headers: { 'X-Prompt-Nonce': nonce },
+          });
+          if (!res.ok) {
+            window.close();
+            busy = false;
+            syncState();
+            errBox.textContent = '取消请求未完成，请重试或直接关闭窗口。';
+          }
+        } catch {
+          window.close();
+          busy = false;
+          syncState();
+          errBox.textContent = '取消请求未完成，请重试或直接关闭窗口。';
+        }
       };
-      cancelBtn.addEventListener('click', cancel);
+      cancelBtn.addEventListener('click', () => void cancel());
       window.addEventListener('keydown', (event) => {
         if (event.key === 'Escape') {
           event.preventDefault();
-          cancel();
+          void cancel();
         }
       });
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
-        const value = input.value.trim();
-        if (!value || busy) return;
+        if (busy) return;
+        let value = 'confirmed';
+        if (!isDeviceConfirm) {
+          value = input ? input.value.trim() : '';
+          if (!value) return;
+          if (value.length > maxLength) {
+            errBox.textContent = '输入长度不能超过 ' + maxLength + ' 个字符。';
+            return;
+          }
+        }
         busy = true;
+        errBox.textContent = '';
         syncState();
         try {
           const res = await fetch(${JSON.stringify(PROMPT_SUBMIT_URL)}, {
@@ -303,7 +385,8 @@ function buildPromptHtml(
             body: JSON.stringify({ value }),
           });
           if (!res.ok) {
-            errBox.textContent = '提交失败，请重试。';
+            const detail = (await res.text().catch(() => '')).trim();
+            errBox.textContent = detail || '提交失败，请重试。';
             busy = false;
             syncState();
           }
@@ -313,7 +396,8 @@ function buildPromptHtml(
           syncState();
         }
       });
-      input.focus();
+      if (input) input.focus();
+      else submitBtn.focus();
     })();
   </script>
 </body>
@@ -328,6 +412,8 @@ async function openIsolatedPromptWindow(
   const safeExternalUrl = options.externalUrl
     ? assertSafeExternalHttpsUrl(options.externalUrl)
     : undefined
+  const isDeviceConfirm = options.mode === 'device-confirm'
+  const maxLength = options.maxLength ?? MAX_API_KEY_LENGTH
   const nonce = randomBytes(24).toString('hex')
   const partition = `temp:tiny-bunny-cred-${randomUUID()}`
   const promptSession = session.fromPartition(partition, { cache: false })
@@ -393,23 +479,37 @@ async function openIsolatedPromptWindow(
       if (request.method === 'POST' && url === PROMPT_SUBMIT_URL) {
         try {
           const parsed = (await request.json()) as { value?: unknown }
+          if (isDeviceConfirm) {
+            queueMicrotask(() => cleanupAndResolve('confirmed'))
+            return new Response('ok', { status: 200 })
+          }
           const raw = typeof parsed?.value === 'string' ? parsed.value.trim() : ''
-          if (!raw || raw.length > MAX_SECRET_LENGTH) {
-            return new Response('Invalid value', { status: 400 })
+          if (!raw) {
+            return new Response('请输入有效内容。', { status: 400 })
+          }
+          if (raw.length > maxLength) {
+            return new Response(`输入长度不能超过 ${maxLength} 个字符。`, { status: 400 })
           }
           queueMicrotask(() => cleanupAndResolve(raw))
           return new Response('ok', { status: 200 })
         } catch {
-          return new Response('Bad Request', { status: 400 })
+          return new Response('请求格式无效，请重试。', { status: 400 })
         }
       }
 
       return new Response('Not Found', { status: 404 })
     })
 
+    const hasUserCode = Boolean(options.userCode?.trim())
     win = new BrowserWindow({
-      width: 440,
-      height: safeExternalUrl ? 310 : 250,
+      width: 460,
+      height: isDeviceConfirm
+        ? hasUserCode
+          ? 310
+          : 260
+        : safeExternalUrl
+          ? 310
+          : 255,
       resizable: false,
       minimizable: false,
       maximizable: false,
@@ -517,21 +617,25 @@ export class MainCredentialManager {
       const promptOptions: CredentialPromptWindowOptions =
         target.kind === 'minimax'
           ? {
+              mode: 'secret',
               title: '安全录入 MiniMax API 密钥',
               heading: '录入 MiniMax API 密钥',
               description:
-                '密钥仅在本机安全窗口内采集并直接写入核心存储，不会经过页面或被回显。',
+                '密钥仅在本机安全窗口内采集并直接写入核心存储，不会经过页面或被回显（最多 4096 字符）。',
               placeholder: '粘贴你的 MiniMax API 密钥',
               confirmLabel: '确认使用',
               secretInput: true,
+              maxLength: MAX_API_KEY_LENGTH,
             }
           : {
+              mode: 'secret',
               title: '安全录入服务商 API 密钥',
               heading: '录入模型来源 API 密钥',
-              description: `此密钥将绑定到接口地址 ${normalizeProviderBaseUrl(target.baseUrl)}（${target.protocol}），更改地址或协议后需重新确认。`,
+              description: `此密钥将绑定到接口地址 ${normalizeProviderBaseUrl(target.baseUrl)}（${target.protocol}），更改地址或协议后需重新确认（最多 4096 字符）。`,
               placeholder: '粘贴该服务商的 API 密钥',
               confirmLabel: '确认使用',
               secretInput: true,
+              maxLength: MAX_API_KEY_LENGTH,
             }
 
       const secret = await this.promptSecretImpl(promptOptions)
@@ -573,30 +677,36 @@ export class MainCredentialManager {
     return entry.secret
   }
 
-  async promptManualOAuthCode(params: {
+  async promptDeviceAuthorizationConfirmation(params: {
     readonly providerLabel: string
     readonly authorizationUrl: string
     readonly userCode?: string
-  }): Promise<string | undefined> {
+    readonly autoOpenedBrowser?: boolean
+  }): Promise<boolean> {
     const safeUrl = assertSafeExternalHttpsUrl(params.authorizationUrl)
     if (this.promptInFlight) {
       throw new Error('已有一个授权窗口正在打开，请先完成或关闭。')
     }
     this.promptInFlight = true
     try {
-      const codeHint = params.userCode?.trim()
-        ? `（核对码：${params.userCode.trim()}）`
-        : ''
-      return await this.promptSecretImpl({
-        title: `${params.providerLabel} 手动授权`,
-        heading: `完成 ${params.providerLabel} 手动授权`,
-        description: `请先点击下方按钮在浏览器完成登录${codeHint}，再将页面返回的授权码或回调链接粘贴到输入框中。`,
-        placeholder: '粘贴授权码或完整回调链接',
-        confirmLabel: '提交授权',
-        secretInput: false,
+      const desc = params.autoOpenedBrowser
+        ? params.userCode?.trim()
+          ? '已为你打开浏览器授权页。请在网页核对或输入下方核对码完成登录，再点击「我已完成网页授权」。'
+          : '已为你打开浏览器授权页。在网页完成登录后，点击「我已完成网页授权」即可。'
+        : params.userCode?.trim()
+          ? '请复制或打开下方授权链接，并在网页输入核对码完成登录，完成后点击「我已完成网页授权」。'
+          : '请复制或打开下方授权链接在浏览器完成登录，完成后点击「我已完成网页授权」。'
+      const result = await this.promptSecretImpl({
+        mode: 'device-confirm',
+        title: `${params.providerLabel} 账号授权`,
+        heading: `完成 ${params.providerLabel} 网页授权`,
+        description: desc,
+        confirmLabel: '我已完成网页授权',
         externalUrl: safeUrl,
         externalUrlLabel: '打开授权页',
+        ...(params.userCode?.trim() ? { userCode: params.userCode.trim() } : {}),
       })
+      return result === 'confirmed'
     } finally {
       this.promptInFlight = false
     }

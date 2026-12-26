@@ -44,6 +44,9 @@ const ALL_PROTOCOLS: readonly CliProviderProtocol[] = [
   'google-generative-ai',
 ]
 
+const MIN_CONTEXT_LIMIT = 1024
+const CONTEXT_LIMIT_STEP = 1024
+
 function encodeModelKey(providerId: string, modelId: string): string {
   return `${encodeURIComponent(providerId)}:${encodeURIComponent(modelId)}`
 }
@@ -68,7 +71,10 @@ function formatContextLimit(limit?: number): string {
   return String(limit)
 }
 
-function formatOAuthSummary(oauth: CliOAuthState): { text: string; tone: 'ok' | 'busy' | 'warn' | 'muted' } {
+function formatOAuthSummary(oauth: CliOAuthState): {
+  text: string
+  tone: 'ok' | 'busy' | 'warn' | 'muted'
+} {
   switch (oauth.state) {
     case 'signed-in':
       return {
@@ -77,7 +83,10 @@ function formatOAuthSummary(oauth: CliOAuthState): { text: string; tone: 'ok' | 
       }
     case 'authorizing':
       return {
-        text: oauth.interaction === 'manual' ? '等待手动粘贴授权码…' : '等待浏览器完成授权…',
+        text:
+          oauth.interaction === 'manual'
+            ? '请在安全窗口完成网页授权并确认…'
+            : '等待浏览器完成授权…',
         tone: 'busy',
       }
     case 'expired':
@@ -112,7 +121,10 @@ function isRevisionConflictError(err: unknown): boolean {
   return /409|conflict|revision|过期|冲突/iu.test(msg)
 }
 
-function parseModelsText(raw: string): { id: string }[] {
+function parseModelsText(
+  raw: string,
+  preservedById?: Readonly<Record<string, { readonly id: string; readonly displayName?: string }>>,
+): { id: string; displayName?: string }[] {
   return Array.from(
     new Set(
       raw
@@ -120,18 +132,51 @@ function parseModelsText(raw: string): { id: string }[] {
         .map(s => s.trim())
         .filter(Boolean),
     ),
-  ).map(id => ({ id }))
+  ).map(id => {
+    const existing = preservedById?.[id]
+    return existing?.displayName ? { id, displayName: existing.displayName } : { id }
+  })
+}
+
+function providerFeedbackKey(providerId: string, revision: string): string {
+  return `${providerId}@${revision}`
+}
+
+function deriveDraftFromModelOption(model?: CliModelOption): {
+  variant: 'default' | 'off' | string
+  effort: string
+  contextLimit: string
+} {
+  if (!model) {
+    return { variant: 'default', effort: '', contextLimit: '' }
+  }
+  const details = model.selectedDetails
+  let variant: 'default' | 'off' | string = 'default'
+  if (details && details.variant !== undefined) {
+    variant = details.variant === '' ? 'off' : details.variant
+  }
+  const effort = details?.thinking?.effort ?? model.thinking?.default ?? ''
+  const limitValue = details?.contextLimit ?? model.contextLimit
+  const contextLimit =
+    typeof limitValue === 'number' && Number.isFinite(limitValue) && limitValue > 0
+      ? String(limitValue)
+      : ''
+  return { variant, effort, contextLimit }
 }
 
 interface ProviderEditorState {
   readonly mode: 'new' | 'edit'
   readonly providerId?: string
   readonly expectedRevision?: string
+  readonly staleConflict?: boolean
   readonly name: string
   readonly protocol: CliProviderProtocol
   readonly baseUrl: string
   readonly enabled: boolean
   readonly modelsText: string
+  readonly originalModelsById: Readonly<
+    Record<string, { readonly id: string; readonly displayName?: string }>
+  >
   readonly keyConfigured: boolean
   readonly credentialEditId?: string
 }
@@ -170,13 +215,13 @@ export function CliAccountPanel({
   const [editorBusy, setEditorBusy] = useState(false)
   const [candidate, setCandidate] = useState<CliProviderCandidate | null>(null)
   const [selectedCandidateIds, setSelectedCandidateIds] = useState<readonly string[]>([])
-  const [testingProviderId, setTestingProviderId] = useState<string>()
+  const [testingProviderKey, setTestingProviderKey] = useState<string>()
   const [testFeedback, setTestFeedback] = useState<Record<string, { ok: boolean; text: string }>>(
     {},
   )
   const [confirmDeleteId, setConfirmDeleteId] = useState<string>()
 
-  // Model detail selection
+  // Model detail selection (scoped to global or activeConversationId)
   const [modelScope, setModelScope] = useState<'global' | 'conversation'>('global')
   const [selectedModelKey, setSelectedModelKey] = useState('')
   const [variantChoice, setVariantChoice] = useState<'default' | 'off' | string>('default')
@@ -186,6 +231,17 @@ export function CliAccountPanel({
   const [advisorBusy, setAdvisorBusy] = useState(false)
 
   const refreshSeqRef = useRef(0)
+  const modelsLoadSeqRef = useRef(0)
+  const advisorMutationSeqRef = useRef(0)
+  const modelDraftDirtyRef = useRef(false)
+  const selectedModelKeyRef = useRef(selectedModelKey)
+  selectedModelKeyRef.current = selectedModelKey
+  const providersRef = useRef<readonly CliProviderView[]>(providers)
+  providersRef.current = providers
+  const modelScopeRef = useRef<'global' | 'conversation'>(modelScope)
+  modelScopeRef.current = modelScope
+  const activeConversationIdRef = useRef(activeConversationId)
+  activeConversationIdRef.current = activeConversationId
 
   const report = useCallback(
     (ok: boolean, text: string) => {
@@ -195,47 +251,116 @@ export function CliAccountPanel({
     [onNotify],
   )
 
-  const refreshAll = useCallback(async () => {
-    const seq = ++refreshSeqRef.current
-    setLoading(true)
-    try {
-      const [nextStatus, nextPresets, nextProviders, nextModels, nextAdvisor] = await Promise.all([
-        cliAccount.getStatus(),
-        cliAccount.listProviderPresets(),
-        cliAccount.listProviders(),
-        cliAccount.listModels(),
-        cliAccount.getAdvisor(),
-      ])
-      if (seq !== refreshSeqRef.current) return
-      setStatus(nextStatus)
-      setPresets(nextPresets)
-      setProviders(nextProviders)
+  const applyModelsCatalog = useCallback(
+    (nextModels: readonly CliModelOption[], options?: { readonly preserveDraft?: boolean }) => {
       setModels(nextModels)
-      setAdvisor(nextAdvisor)
-      setSelectedModelKey(prev => {
-        if (prev && nextModels.some(m => encodeModelKey(m.providerId, m.modelId) === prev)) {
-          return prev
-        }
-        const first = nextModels[0]
-        return first ? encodeModelKey(first.providerId, first.modelId) : ''
-      })
-    } catch (err) {
-      if (seq !== refreshSeqRef.current) return
-      setBanner({
-        ok: false,
-        text: err instanceof Error ? err.message : '读取账号与模型信息失败，请稍后重试',
-      })
-    } finally {
-      if (seq === refreshSeqRef.current) setLoading(false)
-    }
-  }, [cliAccount])
+      const preserveDraft = Boolean(options?.preserveDraft) && modelDraftDirtyRef.current
+      const currentKey = selectedModelKeyRef.current
+      const existingMatch = currentKey
+        ? nextModels.find(m => encodeModelKey(m.providerId, m.modelId) === currentKey)
+        : undefined
+      if (preserveDraft && existingMatch) {
+        return
+      }
+      const effectiveSelected = nextModels.find(m => m.selected) ?? existingMatch ?? nextModels[0]
+      const nextKey = effectiveSelected
+        ? encodeModelKey(effectiveSelected.providerId, effectiveSelected.modelId)
+        : ''
+      setSelectedModelKey(nextKey)
+      const nextDraft = deriveDraftFromModelOption(effectiveSelected)
+      setVariantChoice(nextDraft.variant)
+      setEffortChoice(nextDraft.effort)
+      setContextLimitDraft(nextDraft.contextLimit)
+      modelDraftDirtyRef.current = false
+    },
+    [],
+  )
 
+  const loadModelsForScope = useCallback(
+    async (
+      scope: 'global' | 'conversation',
+      options?: { readonly preserveDraft?: boolean },
+    ) => {
+      const seq = ++modelsLoadSeqRef.current
+      const targetConvId = scope === 'conversation' ? activeConversationIdRef.current : undefined
+      try {
+        const nextModels = await cliAccount.listModels(targetConvId)
+        if (seq !== modelsLoadSeqRef.current) return
+        applyModelsCatalog(nextModels, options)
+      } catch (err) {
+        if (seq !== modelsLoadSeqRef.current) return
+        setBanner({
+          ok: false,
+          text: err instanceof Error ? err.message : '读取模型列表失败，请稍后重试',
+        })
+      }
+    },
+    [cliAccount, applyModelsCatalog],
+  )
+
+  const refreshAll = useCallback(
+    async (options?: { readonly preserveModelDraft?: boolean }) => {
+      const seq = ++refreshSeqRef.current
+      const modelsSeq = ++modelsLoadSeqRef.current
+      const startAdvisorSeq = advisorMutationSeqRef.current
+      const targetConvId =
+        modelScopeRef.current === 'conversation' ? activeConversationIdRef.current : undefined
+      setLoading(true)
+      try {
+        const [nextStatus, nextPresets, nextProviders, nextModels, nextAdvisor] = await Promise.all([
+          cliAccount.getStatus(),
+          cliAccount.listProviderPresets(),
+          cliAccount.listProviders(),
+          cliAccount.listModels(targetConvId),
+          cliAccount.getAdvisor(),
+        ])
+        if (seq !== refreshSeqRef.current) return
+        setStatus(nextStatus)
+        setPresets(nextPresets)
+        setProviders(nextProviders)
+        if (modelsSeq === modelsLoadSeqRef.current) {
+          applyModelsCatalog(nextModels, {
+            preserveDraft: options?.preserveModelDraft ?? false,
+          })
+        }
+        if (advisorMutationSeqRef.current === startAdvisorSeq) {
+          setAdvisor(nextAdvisor)
+        }
+      } catch (err) {
+        if (seq !== refreshSeqRef.current) return
+        setBanner({
+          ok: false,
+          text: err instanceof Error ? err.message : '读取账号与模型信息失败，请稍后重试',
+        })
+      } finally {
+        if (seq === refreshSeqRef.current) setLoading(false)
+      }
+    },
+    [cliAccount, applyModelsCatalog],
+  )
+
+  // Reset scope to global if no conversation is active.
+  useEffect(() => {
+    if (!activeConversationId && modelScope === 'conversation') {
+      setModelScope('global')
+    }
+  }, [activeConversationId, modelScope])
+
+  // Load fresh state whenever settings opens (never preserve stale model draft across opens).
   useEffect(() => {
     if (!visible) return
-    void refreshAll()
+    modelDraftDirtyRef.current = false
+    void refreshAll({ preserveModelDraft: false })
   }, [visible, refreshAll])
 
-  // Poll gently while either OAuth flow is actively authorizing.
+  // When switching active conversation while in conversation scope, reload that conversation's model.
+  useEffect(() => {
+    if (!visible || modelScope !== 'conversation') return
+    modelDraftDirtyRef.current = false
+    void loadModelsForScope('conversation', { preserveDraft: false })
+  }, [visible, modelScope, activeConversationId, loadModelsForScope])
+
+  // Poll gently while either authorization flow is actively waiting.
   const isAuthorizing =
     status?.minimax.oauth.state === 'authorizing' || status?.codex.state === 'authorizing'
 
@@ -250,7 +375,7 @@ export function CliAccountPanel({
             next.minimax.oauth.state !== 'authorizing' &&
             next.codex.state !== 'authorizing'
           ) {
-            void refreshAll()
+            void refreshAll({ preserveModelDraft: true })
             onAccountUpdated?.()
           }
         })
@@ -264,15 +389,6 @@ export function CliAccountPanel({
     [models, selectedModelKey],
   )
 
-  useEffect(() => {
-    if (!selectedModel) return
-    setVariantChoice('default')
-    setEffortChoice(selectedModel.thinking?.default ?? '')
-    setContextLimitDraft(
-      typeof selectedModel.contextLimit === 'number' ? String(selectedModel.contextLimit) : '',
-    )
-  }, [selectedModelKey, selectedModel])
-
   const groupedModels = useMemo(() => {
     const groups = new Map<string, CliModelOption[]>()
     for (const model of models) {
@@ -283,13 +399,30 @@ export function CliAccountPanel({
     return [...groups.entries()]
   }, [models])
 
+  function handleSelectModelKey(nextKey: string) {
+    setSelectedModelKey(nextKey)
+    const nextOption = models.find(m => encodeModelKey(m.providerId, m.modelId) === nextKey)
+    const nextDraft = deriveDraftFromModelOption(nextOption)
+    setVariantChoice(nextDraft.variant)
+    setEffortChoice(nextDraft.effort)
+    setContextLimitDraft(nextDraft.contextLimit)
+    modelDraftDirtyRef.current = true
+  }
+
+  function handleSwitchModelScope(nextScope: 'global' | 'conversation') {
+    if (nextScope === modelScope) return
+    setModelScope(nextScope)
+    modelDraftDirtyRef.current = false
+    void loadModelsForScope(nextScope, { preserveDraft: false })
+  }
+
   async function handleSwitchMiniMaxSource(source: MiniMaxModelSource) {
     if (accountBusy) return
     setAccountBusy(true)
     try {
       const next = await cliAccount.setMiniMaxModelSource(source)
       setStatus(next)
-      await refreshAll()
+      await refreshAll({ preserveModelDraft: true })
       onAccountUpdated?.()
       report(true, source === 'token_plan' ? '已切换为 MiniMax 订阅来源' : '已切换为 MiniMax 自备密钥')
     } catch (err) {
@@ -310,7 +443,7 @@ export function CliAccountPanel({
         saveAndUse: mmSaveAndUse,
       })
       setStatus(next)
-      await refreshAll()
+      await refreshAll({ preserveModelDraft: true })
       onAccountUpdated?.()
       report(
         true,
@@ -331,7 +464,7 @@ export function CliAccountPanel({
     try {
       const next = await cliAccount.removeMiniMaxApiKey()
       setStatus(next)
-      await refreshAll()
+      await refreshAll({ preserveModelDraft: true })
       onAccountUpdated?.()
       report(
         true,
@@ -366,14 +499,14 @@ export function CliAccountPanel({
           : prev,
       )
       if (nextState.state === 'signed-in') {
-        await refreshAll()
+        await refreshAll({ preserveModelDraft: true })
         onAccountUpdated?.()
         report(true, `${provider === 'minimax' ? 'MiniMax' : 'Codex'} 登录成功`)
       } else if (nextState.state === 'authorizing') {
         report(
           true,
           nextState.interaction === 'manual'
-            ? '请在弹出的安全窗口粘贴授权码'
+            ? '请在安全窗口查看授权链接和核对码，完成网页授权后确认'
             : '已打开浏览器授权页，请在浏览器完成登录',
         )
       } else if (nextState.state === 'cancelled') {
@@ -400,7 +533,17 @@ export function CliAccountPanel({
             : { ...prev, codex: nextState }
           : prev,
       )
-      report(true, '已取消正在进行的授权')
+      if (nextState.state === 'signed-in') {
+        await refreshAll({ preserveModelDraft: true })
+        onAccountUpdated?.()
+        report(true, '网页授权刚刚已完成，当前已保持登录状态')
+      } else if (nextState.state === 'cancelled' || nextState.state === 'signed-out') {
+        report(true, '已取消正在进行的授权')
+      } else if (nextState.state === 'authorizing') {
+        report(false, '取消请求未立即生效，授权仍在进行中，请稍后重试')
+      } else {
+        report(false, nextState.reason || '本次授权状态已结束')
+      }
     } catch (err) {
       report(false, err instanceof Error ? err.message : '取消授权失败')
     } finally {
@@ -420,9 +563,16 @@ export function CliAccountPanel({
             : { ...prev, codex: nextState }
           : prev,
       )
-      await refreshAll()
+      await refreshAll({ preserveModelDraft: true })
       onAccountUpdated?.()
-      report(true, `已退出 ${provider === 'minimax' ? 'MiniMax' : 'Codex'} 登录`)
+      const label = provider === 'minimax' ? 'MiniMax' : 'Codex'
+      if (nextState.state === 'signed-in') {
+        report(false, `${label} 退出登录未生效，当前仍处于已登录状态，请稍后重试`)
+      } else if (nextState.state === 'failed') {
+        report(false, nextState.reason || `退出 ${label} 登录失败`)
+      } else {
+        report(true, `已退出 ${label} 登录`)
+      }
     } catch (err) {
       report(false, err instanceof Error ? err.message : '退出登录失败')
     } finally {
@@ -430,9 +580,13 @@ export function CliAccountPanel({
     }
   }
 
-  function openNewProviderEditor() {
+  function clearCandidateState() {
     setCandidate(null)
     setSelectedCandidateIds([])
+  }
+
+  function openNewProviderEditor() {
+    clearCandidateState()
     setEditor({
       mode: 'new',
       name: '',
@@ -440,22 +594,29 @@ export function CliAccountPanel({
       baseUrl: '',
       enabled: true,
       modelsText: '',
+      originalModelsById: {},
       keyConfigured: false,
     })
   }
 
   function openEditProviderEditor(provider: CliProviderView) {
-    setCandidate(null)
-    setSelectedCandidateIds([])
+    clearCandidateState()
+    const originalModelsById: Record<string, { readonly id: string; readonly displayName?: string }> =
+      {}
+    for (const model of provider.models) {
+      originalModelsById[model.id] = model
+    }
     setEditor({
       mode: 'edit',
       providerId: provider.id,
       expectedRevision: provider.revision,
+      staleConflict: false,
       name: provider.name,
       protocol: provider.protocol,
       baseUrl: provider.baseUrl,
       enabled: provider.enabled,
       modelsText: provider.models.map(m => m.id).join(', '),
+      originalModelsById,
       keyConfigured: provider.keyConfigured,
     })
   }
@@ -463,8 +624,7 @@ export function CliAccountPanel({
   function applyPreset(presetId: string) {
     const preset = presets.find(p => p.id === presetId)
     if (!preset) return
-    setCandidate(null)
-    setSelectedCandidateIds([])
+    clearCandidateState()
     setEditor(prev =>
       prev
         ? {
@@ -472,7 +632,6 @@ export function CliAccountPanel({
             name: prev.name || preset.name,
             protocol: preset.protocol,
             baseUrl: preset.baseUrl ?? prev.baseUrl,
-            // Changing protocol or endpoint invalidates any prior credential edit handle.
             credentialEditId: undefined,
           }
         : prev,
@@ -480,7 +639,7 @@ export function CliAccountPanel({
   }
 
   async function handleEditorCredential() {
-    if (!editor || editorBusy) return
+    if (!editor || editorBusy || editor.staleConflict) return
     const trimmedUrl = editor.baseUrl.trim()
     if (!trimmedUrl) {
       report(false, '请先填写接口地址，再安全录入密钥')
@@ -495,6 +654,8 @@ export function CliAccountPanel({
         baseUrl: trimmedUrl,
       })
       if (!handle) return
+      // Any new credential invalidates previously discovered candidates bound to old credentials.
+      clearCandidateState()
       setEditor(prev => (prev ? { ...prev, credentialEditId: handle.credentialEditId } : prev))
       report(true, '已安全录入密钥，点击保存或拉取模型即可生效')
     } catch (err) {
@@ -510,7 +671,7 @@ export function CliAccountPanel({
       protocol: current.protocol,
       baseUrl: current.baseUrl.trim(),
       enabled: current.enabled,
-      models: parseModelsText(current.modelsText),
+      models: parseModelsText(current.modelsText, current.originalModelsById),
       ...(current.credentialEditId ? { credentialEditId: current.credentialEditId } : {}),
     }
   }
@@ -526,8 +687,15 @@ export function CliAccountPanel({
     return { kind: 'new' }
   }
 
+  async function handleRevisionConflictInEditor(message: string) {
+    clearCandidateState()
+    setEditor(prev => (prev ? { ...prev, staleConflict: true, credentialEditId: undefined } : prev))
+    await refreshAll({ preserveModelDraft: true })
+    report(false, message)
+  }
+
   async function handleDiscoverModels() {
-    if (!editor || editorBusy) return
+    if (!editor || editorBusy || editor.staleConflict) return
     const draft = buildEditorDraft(editor)
     if (!draft.name || !draft.baseUrl) {
       report(false, '请先填写来源名称和接口地址')
@@ -546,12 +714,13 @@ export function CliAccountPanel({
         true,
         discovered.models.length > 0
           ? `已发现 ${discovered.models.length} 个可用模型，请勾选后保存`
-          : '接口连接成功，但未返回候选模型，可手动填写模型名后保存',
+          : '接口连接成功但未返回候选列表，请在下方填写模型名后点击「用已验证凭据保存」',
       )
     } catch (err) {
       if (isRevisionConflictError(err)) {
-        await refreshAll()
-        report(false, '配置已被更新，已刷新最新列表，请重新打开编辑后再拉取')
+        await handleRevisionConflictInEditor(
+          '配置版本已过期，已刷新最新列表，请重新加载该来源后再拉取',
+        )
       } else {
         report(false, err instanceof Error ? err.message : '拉取模型列表失败')
       }
@@ -567,10 +736,11 @@ export function CliAccountPanel({
     }
   }
 
-  async function handleSaveCandidate() {
-    if (!editor || !candidate || editorBusy) return
-    if (selectedCandidateIds.length === 0) {
-      report(false, '请至少勾选一个模型')
+  async function handleSaveCandidate(overrideModelIds?: readonly string[]) {
+    if (!editor || !candidate || editorBusy || editor.staleConflict) return
+    const modelIds = overrideModelIds ?? selectedCandidateIds
+    if (modelIds.length === 0) {
+      report(false, '请至少选择一个或填写一个模型名称')
       return
     }
     setEditorBusy(true)
@@ -578,18 +748,18 @@ export function CliAccountPanel({
       const saved = await cliAccount.saveProviderCandidate(
         candidate.candidateId,
         buildCandidateTarget(editor),
-        selectedCandidateIds,
+        modelIds,
       )
-      setCandidate(null)
-      setSelectedCandidateIds([])
+      clearCandidateState()
       setEditor(null)
-      await refreshAll()
+      await refreshAll({ preserveModelDraft: true })
       onAccountUpdated?.()
       report(true, `已保存模型来源「${saved.name}」（共 ${saved.models.length} 个模型）`)
     } catch (err) {
       if (isRevisionConflictError(err)) {
-        await refreshAll()
-        report(false, '配置版本已变化，已刷新最新列表，请重新核对后再保存')
+        await handleRevisionConflictInEditor(
+          '配置版本已变化，原候选已失效，请重新加载最新配置后再保存',
+        )
       } else {
         report(false, err instanceof Error ? err.message : '保存候选模型失败')
       }
@@ -599,7 +769,7 @@ export function CliAccountPanel({
   }
 
   async function handleSaveProvider() {
-    if (!editor || editorBusy) return
+    if (!editor || editorBusy || editor.staleConflict) return
     const draft = buildEditorDraft(editor)
     if (!draft.name || !draft.baseUrl) {
       report(false, '请填写来源名称和接口地址')
@@ -615,10 +785,9 @@ export function CliAccountPanel({
               provider: draft,
             })
           : await cliAccount.createProvider(draft)
-      setCandidate(null)
-      setSelectedCandidateIds([])
+      clearCandidateState()
       setEditor(null)
-      await refreshAll()
+      await refreshAll({ preserveModelDraft: true })
       onAccountUpdated?.()
       report(true, `已保存模型来源「${saved.name}」`)
     } catch (err) {
@@ -630,8 +799,9 @@ export function CliAccountPanel({
         )
       }
       if (isRevisionConflictError(err)) {
-        await refreshAll()
-        report(false, '该来源刚刚在其他地方更新过，已刷新最新列表，请核对后再保存')
+        await handleRevisionConflictInEditor(
+          '该来源已在别处更新，当前表单版本已过期，请点击「加载最新配置」后重试',
+        )
       } else {
         report(false, err instanceof Error ? err.message : '保存模型来源失败')
       }
@@ -654,12 +824,12 @@ export function CliAccountPanel({
           models: provider.models,
         },
       })
-      await refreshAll()
+      await refreshAll({ preserveModelDraft: true })
       onAccountUpdated?.()
       report(true, `${provider.name} 已${provider.enabled ? '停用' : '启用'}`)
     } catch (err) {
       if (isRevisionConflictError(err)) {
-        await refreshAll()
+        await refreshAll({ preserveModelDraft: true })
         report(false, '来源版本已更新，已为你刷新列表')
       } else {
         report(false, err instanceof Error ? err.message : '切换启用状态失败')
@@ -670,19 +840,30 @@ export function CliAccountPanel({
   }
 
   async function handleTestProvider(provider: CliProviderView) {
-    if (testingProviderId) return
-    setTestingProviderId(provider.id)
+    if (testingProviderKey) return
+    const key = providerFeedbackKey(provider.id, provider.revision)
+    const targetId = provider.id
+    const targetRev = provider.revision
+    setTestingProviderKey(key)
     try {
       const result = await cliAccount.testProvider(provider.id, provider.models[0]?.id)
+      const latest = providersRef.current.find(p => p.id === targetId)
+      if (!latest || latest.revision !== targetRev) {
+        return
+      }
       const feedback = formatProviderTestResult(result)
-      setTestFeedback(prev => ({ ...prev, [provider.id]: feedback }))
+      setTestFeedback(prev => ({ ...prev, [key]: feedback }))
       report(feedback.ok, `${provider.name}：${feedback.text}`)
     } catch (err) {
+      const latest = providersRef.current.find(p => p.id === targetId)
+      if (!latest || latest.revision !== targetRev) {
+        return
+      }
       const text = err instanceof Error ? err.message : '连通测试失败'
-      setTestFeedback(prev => ({ ...prev, [provider.id]: { ok: false, text } }))
+      setTestFeedback(prev => ({ ...prev, [key]: { ok: false, text } }))
       report(false, `${provider.name}：${text}`)
     } finally {
-      setTestingProviderId(undefined)
+      setTestingProviderKey(undefined)
     }
   }
 
@@ -694,14 +875,14 @@ export function CliAccountPanel({
       setConfirmDeleteId(undefined)
       if (editor?.providerId === provider.id) {
         setEditor(null)
-        setCandidate(null)
+        clearCandidateState()
       }
-      await refreshAll()
+      await refreshAll({ preserveModelDraft: true })
       onAccountUpdated?.()
       report(true, `已删除模型来源「${provider.name}」`)
     } catch (err) {
       if (isRevisionConflictError(err)) {
-        await refreshAll()
+        await refreshAll({ preserveModelDraft: true })
         report(false, '该来源版本已变化，已刷新列表，请再次确认删除')
       } else {
         report(false, err instanceof Error ? err.message : '删除模型来源失败')
@@ -713,9 +894,28 @@ export function CliAccountPanel({
 
   async function handleApplyModel() {
     if (!selectedModel || applyingModel) return
+    const rawLimit = contextLimitDraft.trim()
+    let validatedContextLimit: number | undefined
+    if (rawLimit.length > 0) {
+      const parsed = Number(rawLimit)
+      const maxLimit = selectedModel.contextLimit
+      if (!Number.isInteger(parsed) || parsed < MIN_CONTEXT_LIMIT) {
+        report(false, `上下文上限需为不小于 ${MIN_CONTEXT_LIMIT} 的整数`)
+        return
+      }
+      if (typeof maxLimit === 'number' && parsed > maxLimit) {
+        report(false, `上下文上限不能超过该模型支持的最大值 ${maxLimit}`)
+        return
+      }
+      if (parsed % CONTEXT_LIMIT_STEP !== 0 && parsed !== maxLimit) {
+        report(false, `上下文上限请填写 ${CONTEXT_LIMIT_STEP} 的整数倍（或模型最大值 ${maxLimit ?? ''}）`)
+        return
+      }
+      validatedContextLimit = parsed
+    }
+
     setApplyingModel(true)
     try {
-      const parsedContext = Number(contextLimitDraft.trim())
       const selection: CliModelSelection = {
         providerId: selectedModel.providerId,
         modelId: selectedModel.modelId,
@@ -726,12 +926,12 @@ export function CliAccountPanel({
             ? { variant: variantChoice }
             : {}),
         ...(effortChoice ? { thinking: { effort: effortChoice } } : {}),
-        ...(Number.isFinite(parsedContext) && parsedContext > 0
-          ? { contextLimit: Math.round(parsedContext) }
-          : {}),
+        ...(validatedContextLimit !== undefined ? { contextLimit: validatedContextLimit } : {}),
       }
       const targetConv = modelScope === 'conversation' ? activeConversationId : undefined
       const applied = await cliAccount.selectModel(selection, targetConv)
+      modelDraftDirtyRef.current = false
+      await loadModelsForScope(modelScope, { preserveDraft: false })
       onAccountUpdated?.()
       report(
         true,
@@ -748,9 +948,11 @@ export function CliAccountPanel({
 
   async function handleToggleAdvisor(enabled: boolean) {
     if (advisorBusy) return
+    advisorMutationSeqRef.current += 1
     setAdvisorBusy(true)
     try {
       const next = await cliAccount.setAdvisorEnabled(enabled)
+      advisorMutationSeqRef.current += 1
       setAdvisor(next)
       report(true, enabled ? '已开启独立顾问模型' : '已关闭独立顾问模型')
     } catch (err) {
@@ -763,9 +965,11 @@ export function CliAccountPanel({
   async function handleSelectAdvisorModel(encoded: string) {
     const decoded = decodeModelKey(encoded)
     if (!decoded || advisorBusy) return
+    advisorMutationSeqRef.current += 1
     setAdvisorBusy(true)
     try {
       const next = await cliAccount.selectAdvisor(decoded)
+      advisorMutationSeqRef.current += 1
       setAdvisor(next)
       report(true, `顾问模型已设为 ${decoded.modelId}`)
     } catch (err) {
@@ -780,6 +984,9 @@ export function CliAccountPanel({
   const currentAdvisorKey = advisor.model
     ? encodeModelKey(advisor.model.providerId, advisor.model.modelId)
     : ''
+  const manualEditorModelIds = editor
+    ? parseModelsText(editor.modelsText, editor.originalModelsById).map(m => m.id)
+    : []
 
   return (
     <div className="account-center">
@@ -789,7 +996,7 @@ export function CliAccountPanel({
           type="button"
           className="mini-btn ml-auto"
           disabled={loading}
-          onClick={() => void refreshAll()}
+          onClick={() => void refreshAll({ preserveModelDraft: true })}
         >
           <RefreshCw size={13} />
           {loading ? '刷新中…' : '刷新'}
@@ -797,11 +1004,7 @@ export function CliAccountPanel({
       </div>
 
       {banner && (
-        <div
-          className="account-banner"
-          role="status"
-          data-tone={banner.ok ? 'ok' : 'error'}
-        >
+        <div className="account-banner" role="status" data-tone={banner.ok ? 'ok' : 'error'}>
           <span>{banner.text}</span>
           <button
             type="button"
@@ -865,7 +1068,12 @@ export function CliAccountPanel({
               className="mini-btn"
               disabled={accountBusy}
               onClick={() =>
-                void handleCancelOAuth('minimax', status.minimax.oauth.state === 'authorizing' ? status.minimax.oauth.attemptId : '')
+                void handleCancelOAuth(
+                  'minimax',
+                  status.minimax.oauth.state === 'authorizing'
+                    ? status.minimax.oauth.attemptId
+                    : '',
+                )
               }
             >
               取消本次授权
@@ -889,7 +1097,7 @@ export function CliAccountPanel({
               onChange={e => setMmInteraction(e.target.value as 'browser' | 'manual')}
             >
               <option value="browser">浏览器登录</option>
-              <option value="manual">手动授权码</option>
+              <option value="manual">手动网页授权</option>
             </select>
             <button
               type="button"
@@ -961,7 +1169,7 @@ export function CliAccountPanel({
             {codexOAuth?.text ?? '读取中…'}
           </small>
         </div>
-        <p className="account-hint">独立 OAuth 授权，与自定义 OpenAI Responses 密钥互不影响。</p>
+        <p className="account-hint">独立账号授权，与自定义 OpenAI Responses 密钥互不影响。</p>
         <div className="account-actions">
           {status?.codex.state === 'signed-in' ? (
             <button
@@ -978,7 +1186,10 @@ export function CliAccountPanel({
               className="mini-btn"
               disabled={accountBusy}
               onClick={() =>
-                void handleCancelOAuth('codex', status.codex.state === 'authorizing' ? status.codex.attemptId : '')
+                void handleCancelOAuth(
+                  'codex',
+                  status.codex.state === 'authorizing' ? status.codex.attemptId : '',
+                )
               }
             >
               取消授权
@@ -1018,7 +1229,8 @@ export function CliAccountPanel({
         ) : (
           <div className="provider-list">
             {providers.map(provider => {
-              const fb = testFeedback[provider.id]
+              const fbKey = providerFeedbackKey(provider.id, provider.revision)
+              const fb = testFeedback[fbKey]
               const confirmingDelete = confirmDeleteId === provider.id
               return (
                 <div key={provider.id} className="provider-item">
@@ -1027,9 +1239,7 @@ export function CliAccountPanel({
                     <small className="provider-badge">
                       {PROTOCOL_LABELS[provider.protocol]}
                     </small>
-                    <small className="ml-auto">
-                      {provider.enabled ? '启用中' : '已停用'}
-                    </small>
+                    <small className="ml-auto">{provider.enabled ? '启用中' : '已停用'}</small>
                   </div>
                   <small className="truncate" title={provider.baseUrl}>
                     {provider.baseUrl} · {provider.keyConfigured ? '已配密钥' : '未配密钥'} ·{' '}
@@ -1052,11 +1262,11 @@ export function CliAccountPanel({
                     <button
                       type="button"
                       className="mini-btn"
-                      disabled={Boolean(testingProviderId)}
+                      disabled={Boolean(testingProviderKey)}
                       onClick={() => void handleTestProvider(provider)}
                     >
                       <ShieldCheck size={13} />
-                      {testingProviderId === provider.id ? '测试中…' : '测通'}
+                      {testingProviderKey === fbKey ? '测试中…' : '测通'}
                     </button>
                     <button
                       type="button"
@@ -1112,19 +1322,42 @@ export function CliAccountPanel({
                 aria-label="关闭编辑表单"
                 onClick={() => {
                   setEditor(null)
-                  setCandidate(null)
+                  clearCandidateState()
                 }}
               >
                 <X size={13} />
               </button>
             </div>
 
+            {editor.staleConflict && (
+              <div className="account-banner" role="alert" data-tone="error">
+                <span>该来源已在别处更新，当前表单版本已过期，请加载最新配置后再修改保存。</span>
+                {editor.providerId && (
+                  <button
+                    type="button"
+                    className="mini-btn primary-soft"
+                    onClick={() => {
+                      const latest = providers.find(p => p.id === editor.providerId)
+                      if (latest) {
+                        openEditProviderEditor(latest)
+                      } else {
+                        setEditor(null)
+                        clearCandidateState()
+                      }
+                    }}
+                  >
+                    加载最新配置
+                  </button>
+                )}
+              </div>
+            )}
+
             {editor.mode === 'new' && presets.length > 0 && (
               <label>
                 快速预设
                 <select
                   defaultValue=""
-                  disabled={editorBusy}
+                  disabled={editorBusy || editor.staleConflict}
                   onChange={e => {
                     if (e.target.value) applyPreset(e.target.value)
                   }}
@@ -1146,8 +1379,12 @@ export function CliAccountPanel({
                 className="composer-input"
                 placeholder="例如 公司中转 / Claude 代理"
                 value={editor.name}
-                disabled={editorBusy}
-                onChange={e => setEditor(prev => (prev ? { ...prev, name: e.target.value } : prev))}
+                disabled={editorBusy || editor.staleConflict}
+                onChange={e => {
+                  const name = e.target.value
+                  clearCandidateState()
+                  setEditor(prev => (prev ? { ...prev, name } : prev))
+                }}
               />
             </label>
 
@@ -1155,10 +1392,10 @@ export function CliAccountPanel({
               接口协议
               <select
                 value={editor.protocol}
-                disabled={editorBusy}
+                disabled={editorBusy || editor.staleConflict}
                 onChange={e => {
                   const protocol = e.target.value as CliProviderProtocol
-                  setCandidate(null)
+                  clearCandidateState()
                   setEditor(prev =>
                     prev ? { ...prev, protocol, credentialEditId: undefined } : prev,
                   )
@@ -1179,10 +1416,10 @@ export function CliAccountPanel({
                 className="composer-input"
                 placeholder="https://api.example.com/v1"
                 value={editor.baseUrl}
-                disabled={editorBusy}
+                disabled={editorBusy || editor.staleConflict}
                 onChange={e => {
                   const baseUrl = e.target.value
-                  setCandidate(null)
+                  clearCandidateState()
                   setEditor(prev =>
                     prev ? { ...prev, baseUrl, credentialEditId: undefined } : prev,
                   )
@@ -1194,7 +1431,7 @@ export function CliAccountPanel({
               <button
                 type="button"
                 className="mini-btn"
-                disabled={editorBusy}
+                disabled={editorBusy || editor.staleConflict}
                 onClick={() => void handleEditorCredential()}
               >
                 <KeyRound size={13} />
@@ -1207,7 +1444,7 @@ export function CliAccountPanel({
               <button
                 type="button"
                 className="mini-btn"
-                disabled={editorBusy || !editor.baseUrl.trim()}
+                disabled={editorBusy || editor.staleConflict || !editor.baseUrl.trim()}
                 onClick={() => void handleDiscoverModels()}
               >
                 拉取可用模型
@@ -1255,10 +1492,30 @@ export function CliAccountPanel({
                   <button
                     type="button"
                     className="mini-btn primary-soft"
-                    disabled={editorBusy || selectedCandidateIds.length === 0}
+                    disabled={editorBusy || editor.staleConflict || selectedCandidateIds.length === 0}
                     onClick={() => void handleSaveCandidate()}
                   >
                     <Check size={13} /> 保存所选模型
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {candidate && candidate.models.length === 0 && (
+              <div className="candidate-box">
+                <p className="account-hint">
+                  接口已连通，但未返回候选列表。请在下方填写模型名称后，点击「用已验证凭据保存」直接复用刚才录入的密钥。
+                </p>
+                <div className="account-actions">
+                  <button
+                    type="button"
+                    className="mini-btn primary-soft"
+                    disabled={
+                      editorBusy || editor.staleConflict || manualEditorModelIds.length === 0
+                    }
+                    onClick={() => void handleSaveCandidate(manualEditorModelIds)}
+                  >
+                    <Check size={13} /> 用已验证凭据保存
                   </button>
                 </div>
               </div>
@@ -1271,7 +1528,7 @@ export function CliAccountPanel({
                 className="composer-input"
                 placeholder="逗号分隔，例如 gpt-4.1, o4-mini"
                 value={editor.modelsText}
-                disabled={editorBusy}
+                disabled={editorBusy || editor.staleConflict}
                 onChange={e =>
                   setEditor(prev => (prev ? { ...prev, modelsText: e.target.value } : prev))
                 }
@@ -1282,10 +1539,12 @@ export function CliAccountPanel({
               <input
                 type="checkbox"
                 checked={editor.enabled}
-                disabled={editorBusy}
-                onChange={e =>
-                  setEditor(prev => (prev ? { ...prev, enabled: e.target.checked } : prev))
-                }
+                disabled={editorBusy || editor.staleConflict}
+                onChange={e => {
+                  const enabled = e.target.checked
+                  clearCandidateState()
+                  setEditor(prev => (prev ? { ...prev, enabled } : prev))
+                }}
               />
               <span>保存后立即启用此来源</span>
             </label>
@@ -1297,7 +1556,7 @@ export function CliAccountPanel({
                 disabled={editorBusy}
                 onClick={() => {
                   setEditor(null)
-                  setCandidate(null)
+                  clearCandidateState()
                 }}
               >
                 取消
@@ -1305,7 +1564,7 @@ export function CliAccountPanel({
               <button
                 type="button"
                 className="mini-btn primary-soft"
-                disabled={editorBusy}
+                disabled={editorBusy || editor.staleConflict}
                 onClick={() => void handleSaveProvider()}
               >
                 {editorBusy ? '保存中…' : '保存来源'}
@@ -1324,14 +1583,14 @@ export function CliAccountPanel({
               <button
                 type="button"
                 aria-pressed={modelScope === 'global'}
-                onClick={() => setModelScope('global')}
+                onClick={() => handleSwitchModelScope('global')}
               >
                 全局默认
               </button>
               <button
                 type="button"
                 aria-pressed={modelScope === 'conversation'}
-                onClick={() => setModelScope('conversation')}
+                onClick={() => handleSwitchModelScope('conversation')}
               >
                 仅本页
               </button>
@@ -1348,12 +1607,13 @@ export function CliAccountPanel({
               <select
                 value={selectedModelKey}
                 disabled={applyingModel}
-                onChange={e => setSelectedModelKey(e.target.value)}
+                onChange={e => handleSelectModelKey(e.target.value)}
               >
                 {groupedModels.map(([providerId, list]) => (
                   <optgroup key={providerId} label={providerId}>
                     {list.map(m => {
                       const tags: string[] = []
+                      if (m.selected) tags.push('当前')
                       if (m.favorite) tags.push('★')
                       if (m.inputKinds?.includes('image')) tags.push('图')
                       if (m.inputKinds?.includes('video')) tags.push('视')
@@ -1398,7 +1658,10 @@ export function CliAccountPanel({
                 <select
                   value={variantChoice}
                   disabled={applyingModel}
-                  onChange={e => setVariantChoice(e.target.value)}
+                  onChange={e => {
+                    setVariantChoice(e.target.value)
+                    modelDraftDirtyRef.current = true
+                  }}
                 >
                   <option value="default">跟随默认</option>
                   <option value="off">显式关闭思考</option>
@@ -1417,7 +1680,10 @@ export function CliAccountPanel({
                 <select
                   value={effortChoice}
                   disabled={applyingModel}
-                  onChange={e => setEffortChoice(e.target.value)}
+                  onChange={e => {
+                    setEffortChoice(e.target.value)
+                    modelDraftDirtyRef.current = true
+                  }}
                 >
                   <option value="">默认</option>
                   {selectedModel.thinking.efforts.map(effort => (
@@ -1434,14 +1700,18 @@ export function CliAccountPanel({
                 上下文上限
                 <input
                   type="number"
-                  min={1024}
+                  min={MIN_CONTEXT_LIMIT}
                   max={selectedModel.contextLimit}
-                  step={1024}
+                  step={CONTEXT_LIMIT_STEP}
                   className="composer-input"
                   style={{ maxWidth: 132, marginLeft: 'auto' }}
+                  placeholder={`留空默认（≤ ${selectedModel.contextLimit}）`}
                   value={contextLimitDraft}
                   disabled={applyingModel}
-                  onChange={e => setContextLimitDraft(e.target.value)}
+                  onChange={e => {
+                    setContextLimitDraft(e.target.value)
+                    modelDraftDirtyRef.current = true
+                  }}
                 />
               </label>
             )}
