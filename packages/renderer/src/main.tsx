@@ -392,6 +392,7 @@ function App() {
   const [preview, toggle] = useState(false)
   const [handled, markHandled] = useState<string[]>([])
   const [submittingCardId, setSubmittingCardId] = useState<string>()
+  const [allowAlwaysByCardId, setAllowAlwaysByCardId] = useState<Record<string, boolean>>({})
   const feed = useRef<HTMLDivElement>(null)
   const shellRef = useRef<ShellState>(liveShell)
   const queuesRef = useRef<Record<string, ConversationQueue>>(queues)
@@ -1272,6 +1273,33 @@ function App() {
     }
   }
 
+  // Query whether the currently visible pending permission card supports "allowAlways".
+  useEffect(() => {
+    const cliSecurity = bridge?.cliSecurity
+    if (!cliSecurity || !card || card.kind !== 'permission') return
+    const targetCardId = card.id
+    let cancelled = false
+    void cliSecurity
+      .getPermissionOptions(targetCardId)
+      .then(opts => {
+        if (cancelled) return
+        setAllowAlwaysByCardId(prev =>
+          prev[targetCardId] === opts.allowAlwaysSupported
+            ? prev
+            : { ...prev, [targetCardId]: opts.allowAlwaysSupported },
+        )
+      })
+      .catch(() => {
+        if (cancelled) return
+        setAllowAlwaysByCardId(prev =>
+          prev[targetCardId] === false ? prev : { ...prev, [targetCardId]: false },
+        )
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [card?.id, card?.kind])
+
   function handleResolveCard(result: string, name?: string, payload?: RequestResolution) {
     if (!card) return
     if (bridge) {
@@ -1280,7 +1308,12 @@ function App() {
       setSubmittingCardId(targetCardId)
       const action =
         payload.kind === 'permission'
-          ? bridge.replyPermission(targetCardId, { reply: payload.reply })
+          ? bridge.cliSecurity
+            ? bridge.cliSecurity.replyPermission(
+                targetCardId,
+                payload.decision ?? (payload.reply === 'deny' ? 'deny' : 'allowOnce'),
+              )
+            : bridge.replyPermission(targetCardId, { reply: payload.reply })
           : bridge.answerQuestions(targetCardId, { answers: payload.answers })
       void action
         .then(() => {
@@ -1288,7 +1321,12 @@ function App() {
           setAnswers(prev => ({ ...prev, [targetCardId]: result }))
           notify(result)
         })
-        .catch(err => notify(err instanceof Error ? err.message : '提交回复失败'))
+        .catch(err => {
+          if (payload.kind === 'permission' && payload.decision === 'allowAlways') {
+            setAllowAlwaysByCardId(prev => ({ ...prev, [targetCardId]: false }))
+          }
+          notify(err instanceof Error ? err.message : '提交回复失败')
+        })
         .finally(() => {
           setSubmittingCardId(prev => (prev === targetCardId ? undefined : prev))
         })
@@ -1298,6 +1336,70 @@ function App() {
     if (card.id === 'signature' && name) setSignature(name)
     setAnswers(prev => ({ ...prev, [card.id]: result }))
     notify(result)
+  }
+
+  async function handleChooseAndGrantFolder(): Promise<void> {
+    if (!bridge) return
+    try {
+      const folder = await bridge.chooseFolder()
+      if (!folder) return
+      if (bridge.cliSecurity) {
+        const grants = await bridge.cliSecurity.grantFolder(folder, 'read')
+        setLiveShell(prev => {
+          const updatedSettings = {
+            ...prev.settings,
+            files: { ...prev.settings.files, folders: grants },
+          }
+          shellRef.current = { ...prev, settings: updatedSettings }
+          return { ...prev, settings: updatedSettings }
+        })
+      } else {
+        const updated = await bridge.updateSettings({
+          kind: 'grant-folder',
+          folder,
+          access: 'read',
+        })
+        shellRef.current = { ...shellRef.current, settings: updated }
+        setLiveShell(prev => ({ ...prev, settings: updated }))
+      }
+      notify(`已授权文件夹：@${folder.name}`)
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '授权文件夹失败')
+    }
+  }
+
+  async function handleRevokeAuthorizedFolder(folderId: string): Promise<void> {
+    if (!bridge) return
+    try {
+      if (bridge.cliSecurity) {
+        const grants = await bridge.cliSecurity.revokeFolder(folderId)
+        setLiveShell(prev => {
+          const updatedSettings = {
+            ...prev.settings,
+            files: { ...prev.settings.files, folders: grants },
+          }
+          shellRef.current = { ...prev, settings: updatedSettings }
+          return { ...prev, settings: updatedSettings }
+        })
+      } else {
+        const updated = await bridge.updateSettings({ kind: 'revoke-folder', folderId })
+        shellRef.current = { ...shellRef.current, settings: updated }
+        setLiveShell(prev => ({ ...prev, settings: updated }))
+      }
+      setPendingFolders(prev => {
+        let changed = false
+        const next: Record<string, readonly FolderRef[]> = {}
+        for (const [key, list] of Object.entries(prev)) {
+          const filtered = list.filter(f => f.id !== folderId)
+          if (filtered.length !== list.length) changed = true
+          next[key] = filtered
+        }
+        return changed ? next : prev
+      })
+      notify('已撤销文件夹授权')
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '撤销文件夹授权失败')
+    }
   }
 
   async function handleSettingsChange(change: SettingsChange): Promise<boolean> {
@@ -1537,7 +1639,17 @@ function App() {
             board={activeShell.board}
             cards={activeShell.cards}
           />
-          {card && <Request key={card.id} card={card} resolve={handleResolveCard} />}
+          {card && (
+            <Request
+              key={card.id}
+              card={card}
+              resolve={handleResolveCard}
+              allowAlwaysSupported={
+                card.kind === 'permission' ? Boolean(allowAlwaysByCardId[card.id]) : false
+              }
+              submitting={submittingCardId === card.id}
+            />
+          )}
         </div>
         <Composer
           key={`composer-${conversationKey}`}
@@ -1615,7 +1727,10 @@ function App() {
         onChange={isElectron ? handleSettingsChange : undefined}
         live={isElectron}
         cliAccount={bridge?.cliAccount}
+        cliSecurity={bridge?.cliSecurity}
         activeConversationId={conversationId}
+        onChooseAndGrantFolder={isElectron ? handleChooseAndGrantFolder : undefined}
+        onRevokeFolder={isElectron ? handleRevokeAuthorizedFolder : undefined}
         onNotify={notify}
         onAccountUpdated={refreshSettingsFromCore}
       />

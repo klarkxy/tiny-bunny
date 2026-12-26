@@ -23,6 +23,7 @@ import {
   type TinyBunnyCoreEngineOptions,
 } from './core-state.js';
 import { handleCliAccountHttpRoute } from './cli-account-routes.js';
+import { handleCliSecurityHttpRoute } from './cli-security-routes.js';
 import {
   HttpError,
   parseMiniAppAgentContextQuery,
@@ -241,6 +242,23 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
 
     // P1-A CLI Account, OAuth, 4-protocol Providers, Models & Advisor routes
     if (await handleCliAccountHttpRoute(req, res, method, pathname, parsedUrl, engine.cliAccount)) {
+      return;
+    }
+
+    // P1-B CLI Security: permission mode, allowAlways options/reply, persistent rules & honest sandbox
+    if (
+      await handleCliSecurityHttpRoute({
+        req,
+        res,
+        method,
+        pathname,
+        url: parsedUrl,
+        cliSecurity: engine.cliSecurity,
+        decodeSegment,
+        sendJson,
+        sendNoContent,
+      })
+    ) {
       return;
     }
 
@@ -760,6 +778,8 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
     ...(options.miniMaxOAuthEndpointEnvironment
       ? { miniMaxOAuthEndpointEnvironment: options.miniMaxOAuthEndpointEnvironment }
       : {}),
+    ...(options.platform ? { platform: options.platform } : {}),
+    ...(options.sandboxAdapter ? { sandboxAdapter: options.sandboxAdapter } : {}),
   });
   await engine.init();
 
