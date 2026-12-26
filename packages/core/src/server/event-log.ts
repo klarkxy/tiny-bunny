@@ -3,7 +3,13 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
 
-import type { CoreEvent, Cursor } from '@tiny-bunny/shared-contract';
+import type {
+  ConversationId,
+  ConversationQueue,
+  ConversationQueueEvent,
+  CoreEvent,
+  Cursor,
+} from '@tiny-bunny/shared-contract';
 
 import { HttpError } from './validation.js';
 
@@ -311,4 +317,195 @@ export class CoreEventLog {
 
 export function ensureEventLogDirSync(dataDir: string): void {
   mkdirSync(dataDir, { recursive: true });
+}
+
+interface StoredQueueEventRecord {
+  readonly seq: number;
+  readonly event: ConversationQueueEvent;
+}
+
+interface QueueSseClient {
+  readonly res: ServerResponse;
+  lastSentSeq: number;
+  readonly heartbeat: ReturnType<typeof setInterval>;
+}
+
+const QUEUE_CURSOR_REGEX = /^qev-(\d+)$/u;
+
+function parseQueueCursorSequence(cursor: string): number {
+  const match = QUEUE_CURSOR_REGEX.exec(cursor.trim());
+  if (!match) {
+    throw new HttpError(400, 'INVALID_CURSOR', `Invalid queue cursor format: "${cursor}".`);
+  }
+  const seq = Number(match[1]);
+  if (!Number.isSafeInteger(seq) || seq < 0) {
+    throw new HttpError(400, 'INVALID_CURSOR', `Invalid queue cursor sequence: "${cursor}".`);
+  }
+  return seq;
+}
+
+function formatQueueCursor(seq: number): Cursor {
+  return `qev-${seq}`;
+}
+
+function formatQueueSseFrame(event: ConversationQueueEvent): string {
+  return `id: ${event.cursor}\ndata: ${JSON.stringify(event)}\n\n`;
+}
+
+/**
+ * Per-conversation SSE event stream for `ConversationQueueEvent` (`queue.changed`)
+ * with monotonic cursors, lossless `afterCursor` replay, and heartbeat keep-alive.
+ */
+export class ConversationQueueEventHub {
+  private readonly maxRetainedPerConversation: number;
+  private readonly streams = new Map<
+    ConversationId,
+    {
+      seq: number;
+      retained: StoredQueueEventRecord[];
+      clients: Set<QueueSseClient>;
+    }
+  >();
+
+  constructor(maxRetainedPerConversation = 500) {
+    this.maxRetainedPerConversation = maxRetainedPerConversation;
+  }
+
+  private getOrCreate(conversationId: ConversationId) {
+    let entry = this.streams.get(conversationId);
+    if (!entry) {
+      entry = { seq: 0, retained: [], clients: new Set() };
+      this.streams.set(conversationId, entry);
+    }
+    return entry;
+  }
+
+  currentCursor(conversationId: ConversationId): Cursor {
+    const entry = this.streams.get(conversationId);
+    return formatQueueCursor(entry?.seq ?? 0);
+  }
+
+  emit(queue: ConversationQueue, at = new Date().toISOString()): ConversationQueueEvent {
+    const entry = this.getOrCreate(queue.conversationId);
+    const nextSeq = ++entry.seq;
+    const event: ConversationQueueEvent = {
+      type: 'queue.changed',
+      cursor: formatQueueCursor(nextSeq),
+      at,
+      queue,
+    };
+
+    entry.retained.push({ seq: nextSeq, event });
+    if (entry.retained.length > this.maxRetainedPerConversation) {
+      entry.retained.shift();
+    }
+
+    const frame = formatQueueSseFrame(event);
+    for (const client of [...entry.clients]) {
+      if (client.res.writableEnded || client.res.destroyed) {
+        this.detachClient(entry.clients, client);
+        continue;
+      }
+      if (nextSeq <= client.lastSentSeq) continue;
+      try {
+        client.res.write(frame);
+        client.lastSentSeq = nextSeq;
+      } catch {
+        this.detachClient(entry.clients, client);
+      }
+    }
+
+    return event;
+  }
+
+  attachSseClient(
+    conversationId: ConversationId,
+    res: ServerResponse,
+    afterCursor?: Cursor,
+  ): () => void {
+    const entry = this.getOrCreate(conversationId);
+    let replayAfterSeq: number | undefined;
+    if (afterCursor !== undefined) {
+      const parsed = parseQueueCursorSequence(afterCursor);
+      if (parsed > entry.seq) {
+        throw new HttpError(
+          409,
+          'CURSOR_RESYNC_REQUIRED',
+          `Queue cursor "${afterCursor}" is ahead of server cursor "${formatQueueCursor(entry.seq)}".`,
+        );
+      }
+      if (entry.retained.length > 0) {
+        const earliest = entry.retained[0].seq;
+        if (parsed < earliest - 1) {
+          throw new HttpError(
+            410,
+            'CURSOR_EXPIRED',
+            `Queue cursor "${afterCursor}" fell outside retained window.`,
+          );
+        }
+      }
+      replayAfterSeq = parsed;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders?.();
+    res.write(`: connected cursor=${formatQueueCursor(entry.seq)}\n\n`);
+
+    let lastSentSeq = replayAfterSeq ?? entry.seq;
+    if (replayAfterSeq !== undefined) {
+      for (const record of entry.retained) {
+        if (record.seq <= replayAfterSeq) continue;
+        res.write(formatQueueSseFrame(record.event));
+        lastSentSeq = record.seq;
+      }
+    }
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        this.detachClient(entry.clients, client);
+        return;
+      }
+      try {
+        res.write(`: heartbeat ${Date.now()}\n\n`);
+      } catch {
+        this.detachClient(entry.clients, client);
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    heartbeat.unref?.();
+
+    const client: QueueSseClient = { res, lastSentSeq, heartbeat };
+    entry.clients.add(client);
+
+    const cleanup = (): void => {
+      this.detachClient(entry.clients, client);
+    };
+    res.once('close', cleanup);
+    res.once('error', cleanup);
+    return cleanup;
+  }
+
+  private detachClient(clients: Set<QueueSseClient>, client: QueueSseClient): void {
+    clearInterval(client.heartbeat);
+    clients.delete(client);
+  }
+
+  closeAll(): void {
+    for (const entry of this.streams.values()) {
+      for (const client of [...entry.clients]) {
+        this.detachClient(entry.clients, client);
+        try {
+          if (!client.res.writableEnded && !client.res.destroyed) {
+            client.res.end();
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
 }

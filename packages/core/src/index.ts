@@ -112,6 +112,8 @@ export {
 } from './miniapp/index.js';
 
 export {
+  AttachmentRegistry,
+  ConversationQueueEventHub,
   CoreEventLog,
   HttpError,
   SettingsStore,
@@ -133,9 +135,12 @@ export {
   type CoreIpcFile,
   type CoreRuntimeMode,
   type CreateCoreHttpServerOptions,
+  type ResolvedAttachment,
   type RunningCoreServer,
+  type RuntimeLifecycleBridge,
   type RuntimeReplyBridge,
   type StartCoreServerOptions,
+  type StoredAttachmentRecord,
   type TinyBunnyCoreEngineOptions,
 } from './server/index.js';
 

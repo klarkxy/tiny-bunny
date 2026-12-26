@@ -620,9 +620,18 @@ export class SettingsStore {
   }
 
   /**
+   * Returns true only when the folder is currently granted in persisted settings.
+   */
+  isFolderGranted(folderId: string): boolean {
+    return this.stored.files.folders.some((item) => item.folder.id === folderId);
+  }
+
+  /**
    * Core-internal lookup for canonical host-resolved folder paths. Never expose to Renderer.
+   * Returns undefined if the folder grant was revoked or never granted.
    */
   getFolderPath(folderId: string): string | undefined {
+    if (!this.isFolderGranted(folderId)) return undefined;
     return getOwnNonEmptyString(this.secrets.folderPaths, folderId);
   }
 

@@ -1,9 +1,16 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
 
 import type {
+  AttachmentRef,
   BunnyBridge,
   ChatMessage,
+  CompactionResult,
+  ConfirmTurnOverInput,
+  ConversationId,
+  ConversationQueue,
+  ConversationQueueEvent,
   CoreEvent,
+  DeleteQueuedMessageInput,
   DetailState,
   DetailTurnOver,
   EventSubscription,
@@ -13,10 +20,17 @@ import type {
   MiniApp,
   PermissionResponse,
   QuestionResponse,
+  RealtimeChatBridge,
+  ReorderQueuedMessagesInput,
+  SendConversationInput,
+  SendConversationResult,
   Settings,
   SettingsChange,
   ShellState,
   Task,
+  TurnOverConfirmation,
+  TurnOverResult,
+  UpdateQueuedMessageInput,
   Wish,
 } from '@tiny-bunny/shared-contract'
 
@@ -29,12 +43,13 @@ let nextSubscriptionSeq = 0
  * Prevents a compromised Renderer from passing arbitrary path strings or synthetic File objects.
  */
 const TRUSTED_DROP_TTL_MS = 5_000
-const trustedDropPaths = new Map<string, number>()
+const trustedFolderDropPaths = new Map<string, number>()
+const trustedAttachmentDropPaths = new Map<string, number>()
 
-function pruneExpiredTrustedDrops(now: number): void {
-  for (const [droppedPath, expiresAt] of trustedDropPaths) {
+function pruneExpiredTrustedDrops(map: Map<string, number>, now: number): void {
+  for (const [droppedPath, expiresAt] of map) {
     if (expiresAt <= now) {
-      trustedDropPaths.delete(droppedPath)
+      map.delete(droppedPath)
     }
   }
 }
@@ -46,14 +61,18 @@ window.addEventListener(
     const files = event.dataTransfer?.files
     if (!files || files.length === 0) return
     const now = Date.now()
-    pruneExpiredTrustedDrops(now)
+    pruneExpiredTrustedDrops(trustedFolderDropPaths, now)
+    // Keep only the latest trusted OS drop batch for attachment consumption.
+    trustedAttachmentDropPaths.clear()
     for (let i = 0; i < files.length; i += 1) {
       const file = files.item(i)
       if (!file) continue
       try {
         const resolved = webUtils.getPathForFile(file)
         if (resolved) {
-          trustedDropPaths.set(resolved, now + TRUSTED_DROP_TTL_MS)
+          const expiresAt = now + TRUSTED_DROP_TTL_MS
+          trustedFolderDropPaths.set(resolved, expiresAt)
+          trustedAttachmentDropPaths.set(resolved, expiresAt)
         }
       } catch {
         // Ignore files without a native OS path.
@@ -63,7 +82,128 @@ window.addEventListener(
   true,
 )
 
+const realtime: RealtimeChatBridge = Object.freeze({
+  pickAttachments(): Promise<readonly AttachmentRef[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.realtimePickAttachments)
+  },
+
+  takeDroppedAttachments(): Promise<readonly AttachmentRef[]> {
+    const now = Date.now()
+    pruneExpiredTrustedDrops(trustedAttachmentDropPaths, now)
+    const paths = [...trustedAttachmentDropPaths.keys()]
+    trustedAttachmentDropPaths.clear()
+    if (paths.length === 0) return Promise.resolve([])
+    return ipcRenderer.invoke(IPC_CHANNELS.realtimeRegisterDroppedAttachments, paths)
+  },
+
+  send(conversationId: ConversationId, input: SendConversationInput): Promise<SendConversationResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.realtimeSend, conversationId, input)
+  },
+
+  listQueue(conversationId: ConversationId): Promise<ConversationQueue> {
+    return ipcRenderer.invoke(IPC_CHANNELS.realtimeListQueue, conversationId)
+  },
+
+  subscribeQueue(
+    conversationId: ConversationId,
+    options: EventSubscription,
+    onEvent: (event: ConversationQueueEvent) => void,
+  ): () => void {
+    const subscriptionId = `qsub-${++nextSubscriptionSeq}`
+    let active = true
+
+    const listener = (
+      _event: IpcRendererEvent,
+      message: { subscriptionId?: string; event?: ConversationQueueEvent },
+    ) => {
+      if (!active) return
+      if (message?.subscriptionId === subscriptionId && message.event) {
+        onEvent(message.event)
+      }
+    }
+
+    ipcRenderer.on(IPC_CHANNELS.realtimeQueueData, listener)
+    ipcRenderer.send(IPC_CHANNELS.realtimeQueueSubscribe, {
+      subscriptionId,
+      conversationId,
+      afterCursor: options?.afterCursor,
+    })
+
+    return () => {
+      if (!active) return
+      active = false
+      ipcRenderer.removeListener(IPC_CHANNELS.realtimeQueueData, listener)
+      ipcRenderer.send(IPC_CHANNELS.realtimeQueueUnsubscribe, subscriptionId)
+    }
+  },
+
+  updateQueuedMessage(
+    conversationId: ConversationId,
+    messageId: string,
+    input: UpdateQueuedMessageInput,
+  ): Promise<ConversationQueue> {
+    return ipcRenderer.invoke(
+      IPC_CHANNELS.realtimeUpdateQueuedMessage,
+      conversationId,
+      messageId,
+      input,
+    )
+  },
+
+  reorderQueuedMessages(
+    conversationId: ConversationId,
+    input: ReorderQueuedMessagesInput,
+  ): Promise<ConversationQueue> {
+    return ipcRenderer.invoke(IPC_CHANNELS.realtimeReorderQueuedMessages, conversationId, input)
+  },
+
+  deleteQueuedMessage(
+    conversationId: ConversationId,
+    messageId: string,
+    input: DeleteQueuedMessageInput,
+  ): Promise<ConversationQueue> {
+    return ipcRenderer.invoke(
+      IPC_CHANNELS.realtimeDeleteQueuedMessage,
+      conversationId,
+      messageId,
+      input,
+    )
+  },
+
+  stopCurrent(conversationId: ConversationId): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.realtimeStopCurrent, conversationId)
+  },
+
+  stopTask(taskId: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.realtimeStopTask, taskId)
+  },
+
+  stopAll(): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.stopAll)
+  },
+
+  compactConversation(
+    conversationId: ConversationId,
+    customInstructions?: string,
+  ): Promise<CompactionResult> {
+    return ipcRenderer.invoke(
+      IPC_CHANNELS.realtimeCompactConversation,
+      conversationId,
+      customInstructions,
+    )
+  },
+
+  prepareTurnOver(conversationId: ConversationId): Promise<TurnOverConfirmation> {
+    return ipcRenderer.invoke(IPC_CHANNELS.realtimePrepareTurnOver, conversationId)
+  },
+
+  turnOver(conversationId: ConversationId, input: ConfirmTurnOverInput): Promise<TurnOverResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.realtimeTurnOver, conversationId, input)
+  },
+})
+
 const bridge: BunnyBridge = {
+  realtime,
   subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void {
     const subscriptionId = `sub-${++nextSubscriptionSeq}`
     let active = true
@@ -184,14 +324,14 @@ const shellBridge: BunnyShellBridge = {
 
   resolveDroppedFiles(files: readonly File[]): Promise<readonly FolderRef[]> {
     const now = Date.now()
-    pruneExpiredTrustedDrops(now)
+    pruneExpiredTrustedDrops(trustedFolderDropPaths, now)
     const paths: string[] = []
     for (const file of files) {
       if (!(file instanceof File)) continue
       try {
         const resolved = webUtils.getPathForFile(file)
-        if (resolved && trustedDropPaths.has(resolved)) {
-          trustedDropPaths.delete(resolved)
+        if (resolved && trustedFolderDropPaths.has(resolved)) {
+          trustedFolderDropPaths.delete(resolved)
           paths.push(resolved)
         }
       } catch {

@@ -1,4 +1,14 @@
 export {
+  AttachmentRegistry,
+  MAX_ATTACHMENT_COUNT,
+  MAX_STANDARD_ATTACHMENT_BYTES,
+  MAX_VIDEO_ATTACHMENT_BYTES,
+  type ResolvedAttachment,
+  type StoredAttachmentRecord,
+} from './attachment-registry.js';
+
+export {
+  ConversationQueueEventHub,
   CoreEventLog,
   formatCursor,
   parseCursorSequence,
@@ -9,6 +19,7 @@ export {
 export {
   TinyBunnyCoreEngine,
   type CoreRuntimeMode,
+  type RuntimeLifecycleBridge,
   type RuntimeReplyBridge,
   type TinyBunnyCoreEngineOptions,
 } from './core-state.js';
@@ -43,6 +54,10 @@ export {
   parseMiniAppAgentContextQuery,
   parseMiniAppAgentSessionQuery,
   readJsonBody,
+  validateCompactionInput,
+  validateComposerInput,
+  validateConfirmTurnOverInput,
+  validateDeleteQueuedMessageInput,
   validateDetailTurnOver,
   validateFolderGrantInput,
   validateFolderRef,
@@ -61,7 +76,11 @@ export {
   validateProviderBaseUrl,
   validateProviderModels,
   validateQuestionResponse,
+  validateRegisterAttachmentsInput,
+  validateReorderQueuedMessagesInput,
+  validateSendConversationInput,
   validateSettingsChange,
+  validateUpdateQueuedMessageInput,
   validateWish,
   verifyBearerToken,
 } from './validation.js';

@@ -29,10 +29,19 @@ import type {
   MiniAppLaunchCoordinates,
   MiniAppOpenResponse,
   MiniAppPresenterSignal,
+  RegisterAttachmentsInput,
 } from '@tiny-bunny/core-contract'
 import type {
+  AttachmentRef,
   ChatMessage,
+  CompactionInput,
+  CompactionResult,
+  ConfirmTurnOverInput,
+  ConversationId,
+  ConversationQueue,
+  ConversationQueueEvent,
   CoreEvent,
+  DeleteQueuedMessageInput,
   DetailState,
   DetailTurnOver,
   EventSubscription,
@@ -41,9 +50,15 @@ import type {
   MiniApp,
   PermissionResponse,
   QuestionResponse,
+  ReorderQueuedMessagesInput,
+  SendConversationInput,
+  SendConversationResult,
   Settings,
   SettingsChange,
   Task,
+  TurnOverConfirmation,
+  TurnOverResult,
+  UpdateQueuedMessageInput,
   Wish,
 } from '@tiny-bunny/shared-contract'
 
@@ -532,7 +547,7 @@ export class CoreManager {
 
   private rawJsonRequest<T>(
     descriptor: CoreIpcDescriptor,
-    method: 'GET' | 'POST' | 'PUT',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     routePath: string,
     body?: unknown,
     timeoutMs = 30_000,
@@ -609,7 +624,7 @@ export class CoreManager {
   }
 
   private async request<T>(
-    method: 'GET' | 'POST' | 'PUT',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     routePath: string,
     body?: unknown,
   ): Promise<T> {
@@ -649,6 +664,107 @@ export class CoreManager {
 
   stopAll(): Promise<void> {
     return this.request<void>('POST', '/v1/stop', {})
+  }
+
+  registerAttachments(input: RegisterAttachmentsInput): Promise<readonly AttachmentRef[]> {
+    return this.request<readonly AttachmentRef[]>('POST', '/v1/attachments/register', input)
+  }
+
+  sendConversationMessage(
+    conversationId: ConversationId,
+    input: SendConversationInput,
+  ): Promise<SendConversationResult> {
+    return this.request<SendConversationResult>(
+      'POST',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
+      input,
+    )
+  }
+
+  listQueue(conversationId: ConversationId): Promise<ConversationQueue> {
+    return this.request<ConversationQueue>(
+      'GET',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/queue`,
+    )
+  }
+
+  updateQueuedMessage(
+    conversationId: ConversationId,
+    messageId: string,
+    input: UpdateQueuedMessageInput,
+  ): Promise<ConversationQueue> {
+    return this.request<ConversationQueue>(
+      'PATCH',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/queue/${encodeURIComponent(messageId)}`,
+      input,
+    )
+  }
+
+  reorderQueuedMessages(
+    conversationId: ConversationId,
+    input: ReorderQueuedMessagesInput,
+  ): Promise<ConversationQueue> {
+    return this.request<ConversationQueue>(
+      'PUT',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/queue/order`,
+      input,
+    )
+  }
+
+  deleteQueuedMessage(
+    conversationId: ConversationId,
+    messageId: string,
+    input: DeleteQueuedMessageInput,
+  ): Promise<ConversationQueue> {
+    return this.request<ConversationQueue>(
+      'DELETE',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/queue/${encodeURIComponent(messageId)}`,
+      input,
+    )
+  }
+
+  stopCurrent(conversationId: ConversationId): Promise<void> {
+    return this.request<void>(
+      'POST',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/stop`,
+      {},
+    )
+  }
+
+  stopTask(taskId: string): Promise<void> {
+    return this.request<void>('POST', `/v1/tasks/${encodeURIComponent(taskId)}/stop`, {})
+  }
+
+  compactConversation(
+    conversationId: ConversationId,
+    customInstructions?: string,
+  ): Promise<CompactionResult> {
+    const body: CompactionInput =
+      customInstructions !== undefined ? { customInstructions } : {}
+    return this.request<CompactionResult>(
+      'POST',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/compact`,
+      body,
+    )
+  }
+
+  prepareTurnOver(conversationId: ConversationId): Promise<TurnOverConfirmation> {
+    return this.request<TurnOverConfirmation>(
+      'POST',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/turn-over/prepare`,
+      {},
+    )
+  }
+
+  confirmTurnOver(
+    conversationId: ConversationId,
+    input: ConfirmTurnOverInput,
+  ): Promise<TurnOverResult> {
+    return this.request<TurnOverResult>(
+      'POST',
+      `/v1/conversations/${encodeURIComponent(conversationId)}/turn-over`,
+      input,
+    )
   }
 
   replyPermission(id: string, input: PermissionResponse): Promise<void> {
@@ -1140,6 +1256,171 @@ export class CoreManager {
             try {
               const parsed = JSON.parse(rawData) as CoreEvent
               if (parsed && typeof parsed === 'object' && typeof parsed.cursor === 'string') {
+                lastCursor = parsed.cursor
+                onEvent(parsed)
+              }
+            } catch {
+              // Ignore malformed frames or heartbeats.
+            }
+          }
+
+          res.setEncoding('utf8')
+          res.on('data', (chunk: string) => {
+            if (closed) return
+            buffer += chunk.replace(/\r\n/g, '\n')
+            let newlineIdx = buffer.indexOf('\n')
+            while (newlineIdx !== -1) {
+              const line = buffer.slice(0, newlineIdx)
+              buffer = buffer.slice(newlineIdx + 1)
+              if (line === '') {
+                flushFrame()
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart())
+              }
+              newlineIdx = buffer.indexOf('\n')
+            }
+          })
+
+          res.on('end', () => {
+            flushFrame()
+            if (!closed && !this.stopping) {
+              scheduleReconnect()
+            }
+          })
+          res.on('error', (error) => {
+            if (!closed && !this.stopping) {
+              onError?.(error)
+              scheduleReconnect()
+            }
+          })
+        },
+      )
+
+      currentReq = req
+      req.on('error', (error) => {
+        if (!closed && !this.stopping) {
+          onError?.(error)
+          scheduleReconnect()
+        }
+      })
+      req.end()
+    }
+
+    const handle: ActiveSubscription = {
+      close: () => {
+        if (closed) return
+        closed = true
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = undefined
+        }
+        if (currentReq) {
+          try {
+            currentReq.destroy()
+          } catch {
+            // Ignore stream abort errors.
+          }
+          currentReq = undefined
+        }
+        this.activeSubscriptions.delete(handle)
+      },
+    }
+
+    this.activeSubscriptions.add(handle)
+    void connect()
+    return () => handle.close()
+  }
+
+  /**
+   * Opens an authenticated SSE stream (`GET /v1/conversations/:id/queue/events`) in Electron Main
+   * and forwards parsed `ConversationQueueEvent` records to the caller.
+   */
+  subscribeQueue(
+    conversationId: ConversationId,
+    options: EventSubscription,
+    onEvent: (event: ConversationQueueEvent) => void,
+    onError?: (error: Error) => void,
+  ): () => void {
+    let closed = false
+    let currentReq: http.ClientRequest | undefined
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+    let lastCursor = options.afterCursor
+    let backoffMs = 400
+    const encodedConversationId = encodeURIComponent(conversationId)
+
+    const scheduleReconnect = () => {
+      if (closed || this.stopping || reconnectTimer) return
+      const wait = backoffMs
+      backoffMs = Math.min(backoffMs * 2, 5_000)
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined
+        void connect()
+      }, wait)
+    }
+
+    const connect = async () => {
+      if (closed || this.stopping) return
+      let descriptor: CoreIpcDescriptor
+      try {
+        descriptor = await this.ensureDescriptor()
+      } catch (error) {
+        onError?.(error instanceof Error ? error : new Error(String(error)))
+        scheduleReconnect()
+        return
+      }
+      if (closed || this.stopping) return
+
+      const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: descriptor.port,
+          path: `/v1/conversations/${encodedConversationId}/queue/events${query}`,
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${descriptor.ownerToken}`,
+            Accept: 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Host: `127.0.0.1:${descriptor.port}`,
+          },
+        },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume()
+            if (res.statusCode === 401) {
+              this.descriptor = undefined
+            } else if (res.statusCode === 409 || res.statusCode === 410) {
+              lastCursor = undefined
+            }
+            onError?.(
+              new CoreHttpError(
+                res.statusCode ?? 0,
+                `Queue SSE returned HTTP ${res.statusCode}`,
+              ),
+            )
+            scheduleReconnect()
+            return
+          }
+
+          backoffMs = 400
+          let buffer = ''
+          let dataLines: string[] = []
+
+          const flushFrame = () => {
+            if (dataLines.length === 0) return
+            const rawData = dataLines.join('\n').trim()
+            dataLines = []
+            if (!rawData) return
+            try {
+              const parsed = JSON.parse(rawData) as ConversationQueueEvent
+              if (
+                parsed &&
+                typeof parsed === 'object' &&
+                parsed.type === 'queue.changed' &&
+                typeof parsed.cursor === 'string' &&
+                parsed.queue &&
+                typeof parsed.queue === 'object'
+              ) {
                 lastCursor = parsed.cursor
                 onEvent(parsed)
               }

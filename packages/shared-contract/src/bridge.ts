@@ -10,6 +10,12 @@ export interface DetailTurnOver { pluginIds?: readonly string[] }
 
 /** Narrow preload API for the shell. No generic invoke/fetch, arbitrary channels or view handles. */
 export interface BunnyBridge {
+  /** Capability-gated additions; existing preload implementations remain valid. */
+  realtime?: import('./realtime-chat.js').RealtimeChatBridge
+  cliAccount?: import('./cli-account.js').CliAccountBridge
+  cliSecurity?: import('./cli-security.js').CliSecurityBridge
+  cliChat?: import('./cli-chat.js').CliChatBridge
+  cliExtensions?: import('./cli-extensions.js').CliExtensionsBridge
   /** Subscribe from the last applied SSE cursor; omitted cursor starts at the live edge. */
   subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void
   getSnapshot(): Promise<{ state: ShellState; cursor: string }>

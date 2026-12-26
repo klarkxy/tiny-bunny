@@ -6,6 +6,20 @@ import type { Settings, SettingsChange } from '../../shared-contract/src/setting
 import type { DetailState, LibraryItem, MiniApp, Task } from '../../shared-contract/src/workspace.js'
 import type { FolderRef } from '../../shared-contract/src/conversation.js'
 import type { DetailTurnOver } from '../../shared-contract/src/bridge.js'
+import type {
+  AttachmentRef, CompactionInput, CompactionResult, ConfirmTurnOverInput,
+  ConversationQueue, ConversationQueueEvent, DeleteQueuedMessageInput,
+  ReorderQueuedMessagesInput, SendConversationInput, SendConversationResult,
+  TurnOverConfirmation, TurnOverResult, UpdateQueuedMessageInput,
+} from '../../shared-contract/src/realtime-chat.js'
+
+/** Only Electron Main may supply paths verified from a native picker or a trusted OS drop. */
+export interface RegisterAttachmentsInput {
+  readonly source: 'picker' | 'drop'
+  readonly paths: readonly string[]
+}
+
+type ByQueueMessage<T> = T & { params: { id: string; messageId: string } }
 
 type Get<T, Q = never> = { response: T } & ([Q] extends [never] ? {} : { query: Q })
 type Command<B = never, R = void> = { response: R } & ([B] extends [never] ? {} : { body: B })
@@ -412,6 +426,18 @@ export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknow
   'POST /v1/wish': Command<Wish>
   'POST /v1/turn-over': Command
   'POST /v1/stop': Command
+  'POST /v1/attachments/register': Command<RegisterAttachmentsInput, readonly AttachmentRef[]>
+  'POST /v1/conversations/:id/messages': ById<Command<SendConversationInput, SendConversationResult>>
+  'GET /v1/conversations/:id/queue': ById<Get<ConversationQueue>>
+  'GET /v1/conversations/:id/queue/events': ById<{ query: EventSubscription; event: ConversationQueueEvent }>
+  'PATCH /v1/conversations/:id/queue/:messageId': ByQueueMessage<Command<UpdateQueuedMessageInput, ConversationQueue>>
+  'PUT /v1/conversations/:id/queue/order': ById<Command<ReorderQueuedMessagesInput, ConversationQueue>>
+  'DELETE /v1/conversations/:id/queue/:messageId': ByQueueMessage<Command<DeleteQueuedMessageInput, ConversationQueue>>
+  'POST /v1/conversations/:id/stop': ById<Command>
+  'POST /v1/tasks/:id/stop': ById<Command>
+  'POST /v1/conversations/:id/compact': ById<Command<CompactionInput, CompactionResult>>
+  'POST /v1/conversations/:id/turn-over/prepare': ById<Command<never, TurnOverConfirmation>>
+  'POST /v1/conversations/:id/turn-over': ById<Command<ConfirmTurnOverInput, TurnOverResult>>
   'POST /v1/permissions/:id': ById<Command<PermissionResponse>>
   'POST /v1/questions/:id': ById<Command<QuestionResponse>>
   'GET /v1/tasks': Get<readonly Task[]>

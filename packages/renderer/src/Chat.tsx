@@ -1,7 +1,65 @@
-import { useRef, useState } from 'react'
-import { ArrowUp, BookOpen, Check, ChevronRight, FileText, Folder, Paperclip, ShieldCheck } from 'lucide-react'
-import type { Answer, Board, ChatMessage, InlineCard, MiniApp, PermissionReply, Task } from '@tiny-bunny/shared-contract'
+import { useEffect, useRef, useState } from 'react'
+import {
+  ArrowDown,
+  ArrowUp,
+  BookOpen,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  FileText,
+  Film,
+  Folder,
+  Image,
+  ListOrdered,
+  Minimize2,
+  Paperclip,
+  Pencil,
+  ShieldCheck,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react'
+import type {
+  Answer,
+  AttachmentRef,
+  Board,
+  ChatMessage,
+  CompactionResult,
+  DeliveryMode,
+  FolderRef,
+  InlineCard,
+  MiniApp,
+  PermissionReply,
+  QueuedMessage,
+  Task,
+  TurnOverResult,
+} from '@tiny-bunny/shared-contract'
 import { mockBoard, mockCards } from '@tiny-bunny/shared-contract/mock-data'
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes >= 10 * 1024 ? 0 : 1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function attachmentKindLabel(kind: AttachmentRef['kind']): string {
+  switch (kind) {
+    case 'image':
+      return '图片'
+    case 'video':
+      return '视频'
+    case 'file':
+      return '文件'
+  }
+}
+
+function AttachmentIcon({ kind }: { kind: AttachmentRef['kind'] }) {
+  if (kind === 'image') return <Image size={14} />
+  if (kind === 'video') return <Film size={14} />
+  return <FileText size={14} />
+}
 
 export function Progress({ task }: { task: Task }) {
   const p = task.progress
@@ -20,10 +78,22 @@ export function Feed({ messages, enter, answers, detail, board = mockBoard, card
   if (!messages.length) return <p className="empty">新的一页，想从哪里开始？</p>
   return messages.map(m => {
     switch (m.kind) {
-      case 'user': return <div key={m.id} className="bubble">{m.text}
-        {(m.attachments.length + m.folders.length > 0) && <div className="mt-2 flex flex-wrap gap-3">
-          {m.attachments.map(f => <small key={f.id}><FileText/>{f.name}</small>)}
-          {m.folders.map(f => <small key={f.id}><Folder/>{f.name}</small>)}</div>}</div>
+      case 'user': {
+        const displayAttachments: readonly (AttachmentRef | { id: string; name: string; kind: 'file' | 'image'; sizeBytes?: number })[] =
+          m.attachmentRefs && m.attachmentRefs.length > 0 ? m.attachmentRefs : m.attachments
+        return <div key={m.id} className="bubble">{m.text}
+          {(displayAttachments.length + m.folders.length > 0) && <div className="mt-2 flex flex-wrap gap-2">
+            {displayAttachments.map(f => <small key={f.id} className="bubble-chip">
+              <AttachmentIcon kind={f.kind}/>
+              <span className="truncate">{f.name}</span>
+              {typeof f.sizeBytes === 'number' && <span className="chip-meta">{formatBytes(f.sizeBytes)}</span>}
+            </small>)}
+            {m.folders.map(f => <small key={f.id} className="bubble-chip bubble-chip-folder">
+              <Folder size={14}/>@{f.name}
+            </small>)}
+          </div>}
+        </div>
+      }
       case 'assistant': return <div key={m.id} className="reply">{m.text}
         {!detail && m.artifacts.map(a => {
           const item = board.library.find(i => i.id === a.id)
@@ -97,26 +167,676 @@ export function Request({ card, resolve }: {
   </article>
 }
 
-export function Composer({ value, change, send, flip, detail, onDropFiles }: {
-  value: string; change: (value: string) => void; send: () => void; flip: () => void; detail: boolean
+export interface ComposerProps {
+  value: string
+  change: (value: string) => void
+  send: (mode?: DeliveryMode) => void
+  flip: () => void
+  detail: boolean
   onDropFiles?: (files: readonly File[]) => void
-}) {
+  busy?: boolean
+  deliveryMode?: 'steer' | 'enqueue'
+  onDeliveryModeChange?: (mode: 'steer' | 'enqueue') => void
+  queue?: readonly QueuedMessage[]
+  onEditQueued?: (messageId: string, text: string) => Promise<void> | void
+  onReorderQueued?: (messageIds: readonly string[]) => Promise<void> | void
+  onDeleteQueued?: (messageId: string) => Promise<void> | void
+  attachments?: readonly AttachmentRef[]
+  folders?: readonly FolderRef[]
+  onPickAttachments?: () => void
+  onRemoveAttachment?: (attachmentId: string) => void
+  onRemoveFolder?: (folderId: string) => void
+  runningTasks?: readonly Task[]
+  onStopCurrent?: () => void
+  onStopTask?: (taskId: string) => void
+  onStopAll?: () => void
+  onCompact?: (customInstructions?: string) => Promise<CompactionResult | void> | void
+  onPrepareTurnOver?: () => Promise<boolean>
+  onConfirmTurnOver?: () => Promise<TurnOverResult | void> | void
+  turnOverError?: string
+  onDismissTurnOverError?: () => void
+}
+
+export function Composer({
+  value,
+  change,
+  send,
+  flip,
+  detail,
+  onDropFiles,
+  busy = false,
+  deliveryMode = 'enqueue',
+  onDeliveryModeChange,
+  queue = [],
+  onEditQueued,
+  onReorderQueued,
+  onDeleteQueued,
+  attachments = [],
+  folders = [],
+  onPickAttachments,
+  onRemoveAttachment,
+  onRemoveFolder,
+  runningTasks = [],
+  onStopCurrent,
+  onStopTask,
+  onStopAll,
+  onCompact,
+  onPrepareTurnOver,
+  onConfirmTurnOver,
+  turnOverError,
+  onDismissTurnOverError,
+}: ComposerProps) {
   const [drag, highlight] = useState(false)
+  const [queueOpen, setQueueOpen] = useState(false)
+  const [editingQueueId, setEditingQueueId] = useState<string>()
+  const [editingQueueText, setEditingQueueText] = useState('')
+  const [busyQueueId, setBusyQueueId] = useState<string>()
+  const [stopMenuOpen, setStopMenuOpen] = useState(false)
+  const [inlinePanel, setInlinePanel] = useState<'compact' | 'turnover' | null>(null)
+  const [compactNote, setCompactNote] = useState('')
+  const [compacting, setCompacting] = useState(false)
+  const [preparingTurnOver, setPreparingTurnOver] = useState(false)
+  const [turningOver, setTurningOver] = useState(false)
+
   const files = useRef<HTMLInputElement>(null)
-  const add = (list: FileList) => change([value, ...Array.from(list, f => f.webkitRelativePath || f.name)].filter(Boolean).join(' '))
-  return <footer onDragOver={e => { e.preventDefault(); highlight(true) }}
-    onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) highlight(false) }}
-    onDrop={e => { e.preventDefault(); highlight(false); if (onDropFiles) onDropFiles(Array.from(e.dataTransfer.files)); else add(e.dataTransfer.files) }}>
-    <div className={`composer ${drag ? 'drag' : ''}`}>
-      <textarea rows={2} aria-label="输入消息" placeholder={detail ? '想改哪里？' : '说说你的愿望，或拖入文件和文件夹…'} value={value}
-        onChange={e => change(e.target.value)} onKeyDown={e => {
-          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() }
-        }}/>
-      <div className="flex items-center"><input type="file" multiple hidden ref={files} onChange={e => {
-        if (e.target.files) add(e.target.files); e.target.value = ''
-      }}/><button title="添加文件" onClick={() => files.current?.click()}><Paperclip/></button>
-      <button onClick={flip}><BookOpen/>翻篇</button>
-      <button className="primary ml-auto" title="发送" disabled={!value.trim()} onClick={send}><ArrowUp/></button></div>
-    </div>
-  </footer>
+  const stopMenuRef = useRef<HTMLDivElement>(null)
+
+  const canSend = value.trim().length > 0 || attachments.length > 0 || folders.length > 0
+  const canStop =
+    (busy || runningTasks.length > 0) && Boolean(onStopCurrent || onStopTask || onStopAll)
+
+  useEffect(() => {
+    if (!stopMenuOpen) return
+    const onPointerDown = (event: MouseEvent) => {
+      if (stopMenuRef.current && !stopMenuRef.current.contains(event.target as Node)) {
+        setStopMenuOpen(false)
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setStopMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [stopMenuOpen])
+
+  useEffect(() => {
+    if (!canStop && stopMenuOpen) setStopMenuOpen(false)
+  }, [canStop, stopMenuOpen])
+
+  useEffect(() => {
+    if (queue.length === 0) {
+      setQueueOpen(false)
+      setEditingQueueId(undefined)
+    }
+  }, [queue.length])
+
+  const add = (list: FileList) =>
+    change([value, ...Array.from(list, f => f.webkitRelativePath || f.name)].filter(Boolean).join(' '))
+
+  const triggerSend = () => {
+    if (!canSend) return
+    send(busy ? deliveryMode : 'send')
+  }
+
+  async function submitCompact() {
+    if (!onCompact || compacting) return
+    setCompacting(true)
+    try {
+      await onCompact(compactNote.trim() || undefined)
+      setCompactNote('')
+      setInlinePanel(null)
+    } finally {
+      setCompacting(false)
+    }
+  }
+
+  async function openTurnOverConfirm() {
+    if (!onConfirmTurnOver) {
+      flip()
+      return
+    }
+    if (inlinePanel === 'turnover') {
+      setInlinePanel(null)
+      return
+    }
+    if (onPrepareTurnOver) {
+      if (preparingTurnOver) return
+      setPreparingTurnOver(true)
+      try {
+        const ready = await onPrepareTurnOver()
+        if (ready) setInlinePanel('turnover')
+      } finally {
+        setPreparingTurnOver(false)
+      }
+      return
+    }
+    setInlinePanel('turnover')
+  }
+
+  async function submitTurnOver() {
+    if (!onConfirmTurnOver || turningOver) return
+    setTurningOver(true)
+    try {
+      await onConfirmTurnOver()
+      setInlinePanel(null)
+    } finally {
+      setTurningOver(false)
+    }
+  }
+
+  async function moveQueueItem(index: number, delta: -1 | 1) {
+    if (!onReorderQueued) return
+    const nextIndex = index + delta
+    if (nextIndex < 0 || nextIndex >= queue.length) return
+    const item = queue[index]
+    if (!item || busyQueueId) return
+    const ids = queue.map(entry => entry.id)
+    const [moved] = ids.splice(index, 1)
+    if (!moved) return
+    ids.splice(nextIndex, 0, moved)
+    setBusyQueueId(item.id)
+    try {
+      await onReorderQueued(ids)
+    } finally {
+      setBusyQueueId(undefined)
+    }
+  }
+
+  async function saveQueueEdit(messageId: string) {
+    if (!onEditQueued) return
+    const trimmed = editingQueueText.trim()
+    if (!trimmed || busyQueueId) return
+    setBusyQueueId(messageId)
+    try {
+      await onEditQueued(messageId, trimmed)
+      setEditingQueueId(undefined)
+      setEditingQueueText('')
+    } finally {
+      setBusyQueueId(undefined)
+    }
+  }
+
+  async function removeQueueItem(messageId: string) {
+    if (!onDeleteQueued || busyQueueId) return
+    setBusyQueueId(messageId)
+    try {
+      await onDeleteQueued(messageId)
+      if (editingQueueId === messageId) {
+        setEditingQueueId(undefined)
+        setEditingQueueText('')
+      }
+    } finally {
+      setBusyQueueId(undefined)
+    }
+  }
+
+  const headQueued = queue[0]
+
+  return (
+    <footer
+      onDragOver={e => {
+        e.preventDefault()
+        highlight(true)
+      }}
+      onDragLeave={e => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) highlight(false)
+      }}
+      onDrop={e => {
+        e.preventDefault()
+        highlight(false)
+        if (onDropFiles) onDropFiles(Array.from(e.dataTransfer.files))
+        else add(e.dataTransfer.files)
+      }}
+    >
+      {turnOverError && (
+        <div className="composer-alert" role="alert">
+          <span>{turnOverError}</span>
+          {onDismissTurnOverError && (
+            <button
+              type="button"
+              className="icon-xs"
+              aria-label="关闭提示"
+              onClick={onDismissTurnOverError}
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {queue.length > 0 && (
+        <div className="queue-strip">
+          <button
+            type="button"
+            className="queue-strip-toggle"
+            aria-expanded={queueOpen}
+            onClick={() => setQueueOpen(open => !open)}
+          >
+            <ListOrdered size={14} />
+            <strong>排队中（{queue.length}）</strong>
+            {!queueOpen && headQueued && (
+              <span className="queue-preview truncate">
+                {headQueued.text ||
+                  (headQueued.attachments.length > 0
+                    ? `${headQueued.attachments.length} 个附件`
+                    : `${headQueued.folders.length} 个文件夹`)}
+              </span>
+            )}
+            <span className="ml-auto flex items-center">
+              {queueOpen ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+            </span>
+          </button>
+          {queueOpen && (
+            <ul className="queue-list">
+              {queue.map((item, idx) => {
+                const isEditing = editingQueueId === item.id
+                const isBusy = busyQueueId === item.id
+                const metaParts: string[] = []
+                if (item.attachments.length > 0) metaParts.push(`${item.attachments.length} 附件`)
+                if (item.folders.length > 0) metaParts.push(`${item.folders.length} 文件夹`)
+                return (
+                  <li key={item.id} className="queue-item">
+                    <span className="queue-index">{idx + 1}</span>
+                    {isEditing ? (
+                      <div className="queue-edit-row">
+                        <input
+                          type="text"
+                          className="composer-input"
+                          aria-label="编辑排队消息"
+                          value={editingQueueText}
+                          disabled={isBusy}
+                          autoFocus
+                          onChange={e => setEditingQueueText(e.target.value)}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                              e.preventDefault()
+                              void saveQueueEdit(item.id)
+                            } else if (e.key === 'Escape') {
+                              setEditingQueueId(undefined)
+                              setEditingQueueText('')
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="mini-btn primary-soft"
+                          disabled={isBusy || !editingQueueText.trim()}
+                          onClick={() => void saveQueueEdit(item.id)}
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setEditingQueueId(undefined)
+                            setEditingQueueText('')
+                          }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <span className="queue-text truncate" title={item.text}>
+                          {item.text || '（仅附件或文件夹）'}
+                          {metaParts.length > 0 && (
+                            <small className="queue-meta"> · {metaParts.join(' / ')}</small>
+                          )}
+                        </span>
+                        <span className="queue-actions">
+                          {onReorderQueued && (
+                            <>
+                              <button
+                                type="button"
+                                className="icon-xs"
+                                title="上移"
+                                aria-label="上移排队消息"
+                                disabled={isBusy || idx === 0}
+                                onClick={() => void moveQueueItem(idx, -1)}
+                              >
+                                <ArrowUp size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-xs"
+                                title="下移"
+                                aria-label="下移排队消息"
+                                disabled={isBusy || idx === queue.length - 1}
+                                onClick={() => void moveQueueItem(idx, 1)}
+                              >
+                                <ArrowDown size={13} />
+                              </button>
+                            </>
+                          )}
+                          {onEditQueued && (
+                            <button
+                              type="button"
+                              className="icon-xs"
+                              title="编辑"
+                              aria-label="编辑排队消息"
+                              disabled={isBusy}
+                              onClick={() => {
+                                setEditingQueueId(item.id)
+                                setEditingQueueText(item.text)
+                              }}
+                            >
+                              <Pencil size={13} />
+                            </button>
+                          )}
+                          {onDeleteQueued && (
+                            <button
+                              type="button"
+                              className="icon-xs"
+                              title="删除"
+                              aria-label="删除排队消息"
+                              disabled={isBusy}
+                              onClick={() => void removeQueueItem(item.id)}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </span>
+                      </>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+
+      <div className={`composer ${drag ? 'drag' : ''}`}>
+        {(attachments.length > 0 || folders.length > 0) && (
+          <div className="chip-row">
+            {attachments.map(att => (
+              <span
+                key={att.id}
+                className="chip chip-attachment"
+                title={`${att.name} · ${attachmentKindLabel(att.kind)} ${formatBytes(att.sizeBytes)}`}
+              >
+                <AttachmentIcon kind={att.kind} />
+                <span className="chip-name truncate">{att.name}</span>
+                <span className="chip-meta">
+                  {attachmentKindLabel(att.kind)} · {formatBytes(att.sizeBytes)}
+                </span>
+                {onRemoveAttachment && (
+                  <button
+                    type="button"
+                    className="chip-remove"
+                    aria-label={`移除附件 ${att.name}`}
+                    onClick={() => onRemoveAttachment(att.id)}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </span>
+            ))}
+            {folders.map(folder => (
+              <span key={folder.id} className="chip chip-folder" title={`授权文件夹：${folder.name}`}>
+                <Folder size={13} />
+                <span className="chip-name truncate">@{folder.name}</span>
+                {onRemoveFolder && (
+                  <button
+                    type="button"
+                    className="chip-remove"
+                    aria-label={`移除文件夹 ${folder.name}`}
+                    onClick={() => onRemoveFolder(folder.id)}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {inlinePanel === 'compact' && (
+          <div className="inline-panel">
+            <p>压缩上下文会整理较早记录，并保留工具执行脉络。</p>
+            <div className="inline-panel-row">
+              <input
+                type="text"
+                className="composer-input"
+                aria-label="压缩保留说明"
+                placeholder="可选：留一句希望保留的重点…"
+                value={compactNote}
+                disabled={compacting}
+                autoFocus
+                onChange={e => setCompactNote(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    void submitCompact()
+                  } else if (e.key === 'Escape') {
+                    setInlinePanel(null)
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="mini-btn"
+                disabled={compacting}
+                onClick={() => setInlinePanel(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="mini-btn primary-soft"
+                disabled={compacting}
+                onClick={() => void submitCompact()}
+              >
+                {compacting ? '压缩中…' : '开始压缩'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {inlinePanel === 'turnover' && (
+          <div className="inline-panel">
+            <p>翻篇归档只保留你的原话和最终答复，并开启新的一页。</p>
+            <div className="inline-panel-row justify-end">
+              <button
+                type="button"
+                className="mini-btn"
+                disabled={turningOver}
+                onClick={() => setInlinePanel(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="mini-btn primary-soft"
+                disabled={turningOver}
+                onClick={() => void submitTurnOver()}
+              >
+                {turningOver ? '翻篇中…' : '确认翻篇'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <textarea
+          rows={2}
+          aria-label="输入消息"
+          placeholder={
+            busy
+              ? deliveryMode === 'steer'
+                ? '补充一句插话，调整当前回复…'
+                : '输入下一条消息，排在当前回复之后…'
+              : detail
+                ? '想改哪里？'
+                : '说说你的愿望，或拖入文件和文件夹…'
+          }
+          value={value}
+          onChange={e => change(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              triggerSend()
+            }
+          }}
+        />
+
+        <div className="composer-bar">
+          {!onPickAttachments && (
+            <input
+              type="file"
+              multiple
+              hidden
+              ref={files}
+              onChange={e => {
+                if (e.target.files) add(e.target.files)
+                e.target.value = ''
+              }}
+            />
+          )}
+          <button
+            type="button"
+            className="bar-btn"
+            title="添加附件"
+            aria-label="添加附件"
+            onClick={() => (onPickAttachments ? onPickAttachments() : files.current?.click())}
+          >
+            <Paperclip size={15} />
+            <span className="bar-label">附件</span>
+          </button>
+
+          {onCompact && (
+            <button
+              type="button"
+              className="bar-btn"
+              title="压缩上下文（保留工具脉络）"
+              aria-expanded={inlinePanel === 'compact'}
+              aria-pressed={inlinePanel === 'compact'}
+              onClick={() => setInlinePanel(prev => (prev === 'compact' ? null : 'compact'))}
+            >
+              <Minimize2 size={15} />
+              <span className="bar-label">压缩</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="bar-btn"
+            title="翻篇归档（仅保留原话和最终答复）"
+            aria-expanded={inlinePanel === 'turnover'}
+            aria-pressed={inlinePanel === 'turnover'}
+            disabled={preparingTurnOver}
+            onClick={() => void openTurnOverConfirm()}
+          >
+            <BookOpen size={15} />
+            <span className="bar-label">翻篇</span>
+          </button>
+
+          <div className="composer-bar-right">
+            {canStop && (
+              <div className="stop-wrap" ref={stopMenuRef}>
+                <button
+                  type="button"
+                  className="stop-trigger"
+                  title="停止运行中的回复或后台任务"
+                  aria-haspopup="menu"
+                  aria-expanded={stopMenuOpen}
+                  onClick={() => setStopMenuOpen(open => !open)}
+                >
+                  <Square size={12} />
+                  <span>停止</span>
+                </button>
+                {stopMenuOpen && (
+                  <div className="stop-menu popover" role="menu">
+                    {busy && onStopCurrent && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="stop-menu-item"
+                        onClick={() => {
+                          setStopMenuOpen(false)
+                          onStopCurrent()
+                        }}
+                      >
+                        <strong>停当前</strong>
+                        <small>仅停止这一轮，保留排队消息</small>
+                      </button>
+                    )}
+                    {runningTasks.length > 0 && onStopTask && (
+                      <div className="stop-menu-group">
+                        <small className="stop-menu-heading">停后台任务</small>
+                        {runningTasks.map(task => (
+                          <button
+                            key={task.id}
+                            type="button"
+                            role="menuitem"
+                            className="stop-menu-item"
+                            onClick={() => {
+                              setStopMenuOpen(false)
+                              onStopTask(task.id)
+                            }}
+                          >
+                            <span className="truncate">{task.title}</span>
+                            <small className="truncate">{task.label}</small>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {onStopAll && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="stop-menu-item stop-menu-danger"
+                        onClick={() => {
+                          setStopMenuOpen(false)
+                          onStopAll()
+                        }}
+                      >
+                        <strong>全部停</strong>
+                        <small>停当前回复和全部后台任务</small>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {busy && (
+              <div className="delivery-switch" role="group" aria-label="运行中发送方式">
+                <button
+                  type="button"
+                  aria-pressed={deliveryMode === 'steer'}
+                  onClick={() => onDeliveryModeChange?.('steer')}
+                >
+                  插话
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={deliveryMode === 'enqueue'}
+                  onClick={() => onDeliveryModeChange?.('enqueue')}
+                >
+                  排队
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              className="primary"
+              title={busy ? (deliveryMode === 'steer' ? '插话发送' : '加入排队') : '发送'}
+              aria-label={busy ? (deliveryMode === 'steer' ? '插话发送' : '加入排队') : '发送'}
+              disabled={!canSend}
+              onClick={triggerSend}
+            >
+              <ArrowUp size={16} />
+            </button>
+          </div>
+        </div>
+      </div>
+    </footer>
+  )
 }
