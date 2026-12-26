@@ -1749,11 +1749,13 @@ export function CliAccountPanel({
                 >
                   <option value="default">跟随默认</option>
                   <option value="off">显式关闭思考</option>
-                  {selectedModel.variants.map(v => (
-                    <option key={v} value={v}>
-                      {v}
-                    </option>
-                  ))}
+                  {selectedModel.variants
+                    .filter(v => v.trim().length > 0)
+                    .map(v => (
+                      <option key={v} value={v}>
+                        {v}
+                      </option>
+                    ))}
                 </select>
               </label>
             )}

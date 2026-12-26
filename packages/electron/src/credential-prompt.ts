@@ -105,7 +105,16 @@ export function normalizeProviderBaseUrl(rawUrl: string): string {
     throw new Error('接口地址格式无效，请填写完整的 http:// 或 https:// 地址。')
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('接口地址仅支持 http:// 或 https:// 协议。')
+    throw new Error('接口地址仅支持 https:// 或本机 http:// 协议。')
+  }
+  const hostname = parsed.hostname.toLowerCase()
+  const isLoopback =
+    hostname === '127.0.0.1' ||
+    hostname === 'localhost' ||
+    hostname === '[::1]' ||
+    hostname === '::1'
+  if (parsed.protocol === 'http:' && !isLoopback) {
+    throw new Error('非本机接口地址仅支持 https:// 协议，请改用 HTTPS 后再录入密钥。')
   }
   if (parsed.username || parsed.password) {
     throw new Error('接口地址中不能内嵌账号或密码。')
@@ -141,7 +150,7 @@ function buildPromptHtml(
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src ${PROMPT_SCHEME}://${PROMPT_HOST};" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src ${PROMPT_SCHEME}://${PROMPT_HOST};" />
   <title>${escapeHtml(options.title)}</title>
   <style>
     :root {
@@ -271,7 +280,7 @@ function buildPromptHtml(
       <button type="submit" class="primary" id="submit-btn"${isDeviceConfirm ? '' : ' disabled'}>${escapeHtml(options.confirmLabel)}</button>
     </div>
   </form>
-  <script>
+  <script nonce="${nonce}">
     (() => {
       const nonce = ${safeInlineJson(nonce)};
       const isDeviceConfirm = ${safeInlineJson(isDeviceConfirm)};
