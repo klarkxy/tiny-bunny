@@ -471,6 +471,7 @@ export class SettingsStore {
 
       const storedKey = this.getApiKey(provider.id);
       const apiKey = storedKey || (isLoopbackUrl(baseUrl) ? 'local-byok' : '');
+      if (!apiKey) continue;
       customProviders[provider.id] = {
         enabled: true,
         name: provider.name,
@@ -552,6 +553,13 @@ export class SettingsStore {
           baseUrl &&
           models.includes(modelId) &&
           (isLoopbackUrl(baseUrl) || Boolean(this.getApiKey(matched.id)))
+        ) {
+          return preferred;
+        }
+        if (
+          !baseUrl &&
+          providerId !== CUSTOM_OPENAI_PROVIDER_ID &&
+          Boolean(this.getApiKey(matched.id))
         ) {
           return preferred;
         }

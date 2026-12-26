@@ -774,10 +774,18 @@ export class TinyBunnyCoreEngine {
 
       this.runtimeEventAbort?.abort();
       if (this.runtimeEventPump) {
-        await Promise.race([
-          this.runtimeEventPump.catch(() => undefined),
-          new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
-        ]);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            this.runtimeEventPump.catch(() => undefined),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 1_500);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
         this.runtimeEventPump = undefined;
       }
 
@@ -1572,6 +1580,13 @@ export class TinyBunnyCoreEngine {
   }
 
   async updateSettings(change: SettingsChange): Promise<Settings> {
+    const wasCustomRuntimeProvider =
+      change.kind === 'remove-key'
+        ? Object.prototype.hasOwnProperty.call(
+            this.settings.getCustomProvidersForRuntime(),
+            change.providerId,
+          )
+        : false;
     const updated = this.settings.applyChange(change);
 
     if (change.kind === 'configure-provider') {
@@ -1608,7 +1623,13 @@ export class TinyBunnyCoreEngine {
         } else if (this.runtimeMode !== 'offline') {
           await this.ensureLiveRuntime();
         }
-      } else if (this.runtimeMode !== 'offline') {
+      } else if (
+        this.runtimeMode !== 'offline' &&
+        Object.prototype.hasOwnProperty.call(
+          this.settings.getCustomProvidersForRuntime(),
+          change.providerId,
+        )
+      ) {
         if (this.runtimeHost || this.runtimeInitPromise) {
           await this.reloadLiveRuntime();
         } else if (this.settings.hasConfiguredLiveProvider()) {
@@ -1622,8 +1643,7 @@ export class TinyBunnyCoreEngine {
       if (
         this.runtimeMode !== 'offline' &&
         (this.runtimeHost || this.runtimeInitPromise) &&
-        (this.settings.isCustomEndpointProvider(change.providerId) ||
-          change.providerId !== 'minimax')
+        wasCustomRuntimeProvider
       ) {
         await this.reloadLiveRuntime();
       }
