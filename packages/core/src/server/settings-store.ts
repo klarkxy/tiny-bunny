@@ -24,6 +24,7 @@ import {
 
 const CUSTOM_PROVIDER_PREFIX = 'custom_provider:';
 const CUSTOM_OPENAI_PROVIDER_ID = 'custom-openai';
+const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const IPV4_LOOPBACK_RE =
   /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/u;
@@ -486,9 +487,17 @@ export class SettingsStore {
     return undefined;
   }
 
+  private resolveRuntimeEndpointBaseUrl(provider: StoredProviderEntry): string {
+    const explicitBaseUrl = this.resolveProviderBaseUrl(provider);
+    if (explicitBaseUrl) return explicitBaseUrl;
+    if (provider.id === 'openai') return DEFAULT_OPENAI_BASE_URL;
+    return '';
+  }
+
   /**
    * Builds the upstream `local-runtime-v2` `custom_provider` map for all `supportsCustomEndpoint`
-   * providers that have both a valid `baseUrl` and at least one configured model.
+   * providers that have a runnable endpoint (`baseUrl`, or `https://api.openai.com/v1` for built-in
+   * `openai`), at least one configured model, and credentials (stored/env API key or loopback default).
    *
    * Note: In `local-runtime-v2`, these providers are addressed with the `custom_provider:<id>` prefix.
    */
@@ -496,9 +505,11 @@ export class SettingsStore {
     const customProviders: RuntimeCustomProvidersMap = {};
     for (const provider of this.stored.models.providers) {
       if (!provider.supportsCustomEndpoint) continue;
-      const baseUrl = this.resolveProviderBaseUrl(provider);
       const models = this.resolveProviderModels(provider);
-      if (!baseUrl || models.length === 0) continue;
+      if (models.length === 0) continue;
+
+      const baseUrl = this.resolveRuntimeEndpointBaseUrl(provider);
+      if (!baseUrl) continue;
 
       const storedKey = this.getApiKey(provider.id);
       const apiKey = storedKey || (isLoopbackUrl(baseUrl) ? 'local-byok' : '');
@@ -538,29 +549,12 @@ export class SettingsStore {
   /**
    * Returns true if at least one live provider is ready:
    * - MiniMax has an API key configured, OR
-   * - A built-in `supportsCustomEndpoint` provider (e.g. official OpenAI) has no custom `baseUrl`
-   *   and has an API key configured, OR
-   * - Any `supportsCustomEndpoint` provider has a `baseUrl`, >= 1 model, and either targets loopback
-   *   or has an API key configured.
+   * - `getCustomProvidersForRuntime()` has at least one ready OpenAI-compatible provider
+   *   (including built-in official `openai` with a key, or any custom endpoint with models + key/loopback).
    */
   hasConfiguredLiveProvider(): boolean {
     if (Boolean(this.getApiKey('minimax'))) return true;
-    for (const provider of this.stored.models.providers) {
-      if (!provider.supportsCustomEndpoint) continue;
-      const baseUrl = this.resolveProviderBaseUrl(provider);
-      if (!baseUrl) {
-        if (provider.id !== CUSTOM_OPENAI_PROVIDER_ID && Boolean(this.getApiKey(provider.id))) {
-          return true;
-        }
-        continue;
-      }
-      const models = this.resolveProviderModels(provider);
-      if (models.length === 0) continue;
-      if (isLoopbackUrl(baseUrl) || Boolean(this.getApiKey(provider.id))) {
-        return true;
-      }
-    }
-    return false;
+    return Object.keys(this.getCustomProvidersForRuntime()).length > 0;
   }
 
   /**
@@ -575,50 +569,51 @@ export class SettingsStore {
   /**
    * Resolves a runnable model reference for the live runtime.
    * Keeps `preferred` when its provider is configured; otherwise falls back to the first
-   * configured custom OpenAI-compatible provider so custom BYOK works immediately without a MiniMax key.
+   * ready live provider (preferring `custom-openai`, then other ready custom_provider entries
+   * such as official `openai`, then `minimax`).
    */
   resolveRunnableModelRef(preferred: ModelRef): ModelRef {
+    const customProviders = this.getCustomProvidersForRuntime();
     const providerId = preferred.providerId.trim();
     const modelId = preferred.modelId.trim();
     if (providerId && modelId) {
       if (providerId === 'minimax' && Boolean(this.getApiKey('minimax'))) {
         return preferred;
       }
-      const matched = this.stored.models.providers.find((p) => p.id === providerId);
-      if (matched?.supportsCustomEndpoint) {
-        const baseUrl = this.resolveProviderBaseUrl(matched);
-        const models = this.resolveProviderModels(matched);
-        if (
-          baseUrl &&
-          models.includes(modelId) &&
-          (isLoopbackUrl(baseUrl) || Boolean(this.getApiKey(matched.id)))
-        ) {
+      if (Object.prototype.hasOwnProperty.call(customProviders, providerId)) {
+        const runtimeModels = customProviders[providerId]?.models;
+        if (runtimeModels && Object.prototype.hasOwnProperty.call(runtimeModels, modelId)) {
           return preferred;
         }
-        if (
-          !baseUrl &&
-          providerId !== CUSTOM_OPENAI_PROVIDER_ID &&
-          Boolean(this.getApiKey(matched.id))
-        ) {
-          return preferred;
-        }
-      } else if (providerId !== 'minimax' && Boolean(this.getApiKey(providerId))) {
+      } else if (
+        providerId !== 'minimax' &&
+        !this.isCustomEndpointProvider(providerId) &&
+        Boolean(this.getApiKey(providerId))
+      ) {
         return preferred;
       }
     }
 
-    // Fall back to the first ready custom OpenAI-compatible provider (preferring custom-openai).
+    // Fall back to the first truly ready live provider (custom-openai -> other custom_provider -> minimax).
     const ordered = [
       ...this.stored.models.providers.filter((p) => p.id === CUSTOM_OPENAI_PROVIDER_ID),
-      ...this.stored.models.providers.filter((p) => p.id !== CUSTOM_OPENAI_PROVIDER_ID),
+      ...this.stored.models.providers.filter(
+        (p) => p.id !== CUSTOM_OPENAI_PROVIDER_ID && p.id !== 'minimax',
+      ),
+      ...this.stored.models.providers.filter((p) => p.id === 'minimax'),
     ];
     for (const provider of ordered) {
-      if (!provider.supportsCustomEndpoint) continue;
-      const baseUrl = this.resolveProviderBaseUrl(provider);
-      const models = this.resolveProviderModels(provider);
-      if (!baseUrl || models.length === 0) continue;
-      if (isLoopbackUrl(baseUrl) || Boolean(this.getApiKey(provider.id))) {
-        return { providerId: provider.id, modelId: models[0]! };
+      if (Object.prototype.hasOwnProperty.call(customProviders, provider.id)) {
+        const models = this.resolveProviderModels(provider);
+        if (models.length > 0) {
+          return { providerId: provider.id, modelId: models[0]! };
+        }
+      }
+      if (provider.id === 'minimax' && Boolean(this.getApiKey('minimax'))) {
+        const models = this.resolveProviderModels(provider);
+        if (models.length > 0) {
+          return { providerId: provider.id, modelId: models[0]! };
+        }
       }
     }
     return preferred;
@@ -716,27 +711,25 @@ export class SettingsStore {
         return this.getSettings();
       }
       case 'set-key': {
-        if (FORBIDDEN_RECORD_KEYS.has(change.providerId)) {
-          throw new HttpError(400, 'VALIDATION_ERROR', `Invalid providerId "${change.providerId}".`);
+        if (
+          FORBIDDEN_RECORD_KEYS.has(change.providerId) ||
+          !DEFAULT_PROVIDERS_BY_ID.has(change.providerId)
+        ) {
+          throw new HttpError(400, 'VALIDATION_ERROR', `Unknown providerId "${change.providerId}".`);
         }
         this.secrets.apiKeys[change.providerId] = change.value;
         this.secrets.removedEnvProviders = this.secrets.removedEnvProviders.filter(
           (id) => id !== change.providerId,
         );
-        if (!this.stored.models.providers.some((p) => p.id === change.providerId)) {
-          this.stored.models.providers.push({
-            id: change.providerId,
-            name: change.providerId,
-            models: [],
-          });
-          this.persistSettings();
-        }
         this.persistSecrets();
         return this.getSettings();
       }
       case 'remove-key': {
-        if (FORBIDDEN_RECORD_KEYS.has(change.providerId)) {
-          throw new HttpError(400, 'VALIDATION_ERROR', `Invalid providerId "${change.providerId}".`);
+        if (
+          FORBIDDEN_RECORD_KEYS.has(change.providerId) ||
+          !DEFAULT_PROVIDERS_BY_ID.has(change.providerId)
+        ) {
+          throw new HttpError(400, 'VALIDATION_ERROR', `Unknown providerId "${change.providerId}".`);
         }
         if (Object.prototype.hasOwnProperty.call(this.secrets.apiKeys, change.providerId)) {
           delete this.secrets.apiKeys[change.providerId];

@@ -82,11 +82,12 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
   const [savingKey, setSavingKey] = useState(false)
   const [baseUrlDraft, setBaseUrlDraft] = useState(activeProviderBaseUrl)
   const [modelsDraft, setModelsDraft] = useState(activeProviderModelsText)
-  const [savingEndpointProviderId, setSavingEndpointProviderId] = useState<string | null>(null)
+  const [savingProviderCounts, setSavingProviderCounts] = useState<Record<string, number>>({})
   const [endpointFeedback, setEndpointFeedback] = useState<{ ok: boolean; text: string } | null>(null)
   const activeProviderIdRef = useRef(activeProviderId)
   activeProviderIdRef.current = activeProviderId
-  const savingEndpoint = savingEndpointProviderId === activeProviderId
+  const latestSaveSeqByProviderRef = useRef<Record<string, number>>({})
+  const savingEndpoint = (savingProviderCounts[activeProviderId] ?? 0) > 0
   const baseUrlInputId = useId()
   const modelsInputId = useId()
   const [configured, configure] = useState(activeProvider?.keyConfigured ?? false)
@@ -159,7 +160,12 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
       setEndpointFeedback({ ok: true, text: '接口配置未变更' })
       return
     }
-    setSavingEndpointProviderId(targetProviderId)
+    const saveSeq = (latestSaveSeqByProviderRef.current[targetProviderId] ?? 0) + 1
+    latestSaveSeqByProviderRef.current[targetProviderId] = saveSeq
+    setSavingProviderCounts(prev => ({
+      ...prev,
+      [targetProviderId]: (prev[targetProviderId] ?? 0) + 1,
+    }))
     setEndpointFeedback(null)
     try {
       const ok = await onChange({
@@ -168,7 +174,12 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
         ...(baseUrlChanged ? { baseUrl: trimmedUrl } : {}),
         ...(modelsChanged ? { models: parsedModels } : {}),
       })
-      if (activeProviderIdRef.current !== targetProviderId) return
+      if (
+        activeProviderIdRef.current !== targetProviderId ||
+        latestSaveSeqByProviderRef.current[targetProviderId] !== saveSeq
+      ) {
+        return
+      }
       if (ok !== false) {
         if (baseUrlChanged) setBaseUrlDraft(trimmedUrl)
         if (modelsChanged) setModelsDraft(parsedModels.join(', '))
@@ -177,10 +188,22 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
         setEndpointFeedback({ ok: false, text: '保存失败，请检查地址和模型名称' })
       }
     } catch {
-      if (activeProviderIdRef.current !== targetProviderId) return
+      if (
+        activeProviderIdRef.current !== targetProviderId ||
+        latestSaveSeqByProviderRef.current[targetProviderId] !== saveSeq
+      ) {
+        return
+      }
       setEndpointFeedback({ ok: false, text: '保存失败，请检查地址和模型名称' })
     } finally {
-      setSavingEndpointProviderId(prev => (prev === targetProviderId ? null : prev))
+      setSavingProviderCounts(prev => {
+        const nextCount = (prev[targetProviderId] ?? 1) - 1
+        if (nextCount <= 0) {
+          const { [targetProviderId]: _, ...rest } = prev
+          return rest
+        }
+        return { ...prev, [targetProviderId]: nextCount }
+      })
     }
   }
 

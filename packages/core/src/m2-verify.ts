@@ -1294,20 +1294,46 @@ function normalizeCustomBenchModelRef(raw: string | undefined, fallbackModelId: 
     };
   }
   if (trimmed.startsWith(`${BENCH_CUSTOM_PROVIDER_ID}/`)) {
-    const modelId = trimmed.slice(BENCH_CUSTOM_PROVIDER_ID.length + 1);
-    return { qualified: trimmed, modelId: modelId || fallbackModelId };
+    const modelId = trimmed.slice(BENCH_CUSTOM_PROVIDER_ID.length + 1).trim();
+    if (!modelId) {
+      throw new Error(
+        `Invalid custom_provider model reference "${trimmed}": missing modelId after "/".`,
+      );
+    }
+    return { qualified: `${BENCH_CUSTOM_PROVIDER_ID}/${modelId}`, modelId };
   }
   if (trimmed.startsWith(`${BENCH_CUSTOM_PROVIDER_KEY}/`)) {
-    const modelId = trimmed.slice(BENCH_CUSTOM_PROVIDER_KEY.length + 1);
+    const modelId = trimmed.slice(BENCH_CUSTOM_PROVIDER_KEY.length + 1).trim();
+    if (!modelId) {
+      throw new Error(
+        `Invalid model reference "${trimmed}": missing modelId after "${BENCH_CUSTOM_PROVIDER_KEY}/".`,
+      );
+    }
     return {
-      qualified: `${BENCH_CUSTOM_PROVIDER_ID}/${modelId || fallbackModelId}`,
-      modelId: modelId || fallbackModelId,
+      qualified: `${BENCH_CUSTOM_PROVIDER_ID}/${modelId}`,
+      modelId,
     };
   }
   if (trimmed.startsWith('custom_provider:')) {
     const slash = trimmed.indexOf('/');
-    const modelId = slash > 0 ? trimmed.slice(slash + 1) : fallbackModelId;
-    return { qualified: trimmed, modelId: modelId || fallbackModelId };
+    if (slash <= 'custom_provider:'.length || slash === trimmed.length - 1) {
+      throw new Error(
+        `Invalid custom_provider model reference "${trimmed}": expected "${BENCH_CUSTOM_PROVIDER_ID}/<modelId>".`,
+      );
+    }
+    const providerKey = trimmed.slice('custom_provider:'.length, slash);
+    const modelId = trimmed.slice(slash + 1).trim();
+    if (!modelId) {
+      throw new Error(
+        `Invalid custom_provider model reference "${trimmed}": missing modelId.`,
+      );
+    }
+    if (providerKey !== BENCH_CUSTOM_PROVIDER_KEY) {
+      throw new Error(
+        `Unregistered custom_provider key "${providerKey}" in "${trimmed}": benchmark registers "${BENCH_CUSTOM_PROVIDER_KEY}".`,
+      );
+    }
+    return { qualified: `${BENCH_CUSTOM_PROVIDER_ID}/${modelId}`, modelId };
   }
   return {
     qualified: `${BENCH_CUSTOM_PROVIDER_ID}/${trimmed}`,
@@ -1323,9 +1349,15 @@ function resolveBenchBackendFromEnv(): {
   const explicitTinyBunnyBaseUrl = process.env.TINY_BUNNY_OPENAI_BASE_URL?.trim() || '';
   const rawCustomBaseUrl = explicitTinyBunnyBaseUrl || process.env.OPENAI_BASE_URL?.trim() || '';
   const rawEnvModels = parseBenchEnvModels(process.env.TINY_BUNNY_OPENAI_MODEL);
-  const normalizedEnvModels = rawEnvModels
-    .map((m) => normalizeCustomBenchModelRef(m, m).modelId)
-    .filter(Boolean);
+  const normalizedEnvModels: string[] = [];
+  for (const rawModel of rawEnvModels) {
+    try {
+      const normalized = normalizeCustomBenchModelRef(rawModel, rawModel).modelId;
+      if (normalized) normalizedEnvModels.push(normalized);
+    } catch {
+      // Skip malformed custom_provider:* entries in TINY_BUNNY_OPENAI_MODEL.
+    }
+  }
   const configuredModelIds = [...new Set(normalizedEnvModels)];
   const customModel = configuredModelIds[0] ?? '';
 
@@ -1409,63 +1441,67 @@ async function runSingleBenchWish(input: {
   let resolvedWorkerModel = input.workerModel;
   let configTransform: ((config: TinyBunnyRuntimeConfig) => TinyBunnyRuntimeConfig) | undefined;
 
-  if (input.backend.kind === 'custom-openai') {
-    const bunnyRef = normalizeCustomBenchModelRef(input.bunnyModel, input.backend.defaultModelId);
-    const plannerRef = normalizeCustomBenchModelRef(
-      input.plannerModel,
-      input.backend.defaultModelId,
-    );
-    const workerRef = normalizeCustomBenchModelRef(input.workerModel, input.backend.defaultModelId);
-    resolvedBunnyModel = bunnyRef.qualified;
-    resolvedPlannerModel = plannerRef.qualified;
-    resolvedWorkerModel = workerRef.qualified;
-
-    const modelIds = [
-      ...new Set([
-        ...input.backend.configuredModelIds,
-        input.backend.defaultModelId,
-        bunnyRef.modelId,
-        plannerRef.modelId,
-        workerRef.modelId,
-      ]),
-    ];
-    const customBackend = input.backend;
-    configTransform = (config) => ({
-      ...config,
-      defaultModel: bunnyRef.qualified,
-      custom_provider: {
-        ...(config.custom_provider ?? {}),
-        [BENCH_CUSTOM_PROVIDER_KEY]: {
-          enabled: true,
-          name: 'OpenAI Compatible Benchmark',
-          api: 'openai-completions',
-          options: {
-            baseURL: customBackend.baseUrl,
-            apiKey: customBackend.apiKey,
-            authMode: 'api-key',
-          },
-          models: Object.fromEntries(modelIds.map((m) => [m, { name: m, reasoning: true }])),
-        },
-      },
-    });
-  }
-
-  const runtime = await createTinyBunnyRuntimeHost({
-    dataDir: caseDataDir,
-    profile: 'desktop',
-    defaultWorkspaceDir: workspaceDir,
-    enableCapabilityTiers: true,
-    defaultTaskAgent,
-    enablePtc: true,
-    models: {
-      ...(resolvedPlannerModel ? { planner: { model: resolvedPlannerModel } } : {}),
-      ...(resolvedWorkerModel ? { worker: { model: resolvedWorkerModel } } : {}),
-    },
-    ...(configTransform ? { configTransform } : {}),
-  });
-
+  let runtime: TinyBunnyRuntimeHost | undefined;
   let mainSessionId = '';
   try {
+    if (input.backend.kind === 'custom-openai') {
+      const bunnyRef = normalizeCustomBenchModelRef(input.bunnyModel, input.backend.defaultModelId);
+      const plannerRef = normalizeCustomBenchModelRef(
+        input.plannerModel,
+        input.backend.defaultModelId,
+      );
+      const workerRef = normalizeCustomBenchModelRef(
+        input.workerModel,
+        input.backend.defaultModelId,
+      );
+      resolvedBunnyModel = bunnyRef.qualified;
+      resolvedPlannerModel = plannerRef.qualified;
+      resolvedWorkerModel = workerRef.qualified;
+
+      const modelIds = [
+        ...new Set([
+          ...input.backend.configuredModelIds,
+          input.backend.defaultModelId,
+          bunnyRef.modelId,
+          plannerRef.modelId,
+          workerRef.modelId,
+        ]),
+      ];
+      const customBackend = input.backend;
+      configTransform = (config) => ({
+        ...config,
+        defaultModel: bunnyRef.qualified,
+        custom_provider: {
+          ...(config.custom_provider ?? {}),
+          [BENCH_CUSTOM_PROVIDER_KEY]: {
+            enabled: true,
+            name: 'OpenAI Compatible Benchmark',
+            api: 'openai-completions',
+            options: {
+              baseURL: customBackend.baseUrl,
+              apiKey: customBackend.apiKey,
+              authMode: 'api-key',
+            },
+            models: Object.fromEntries(modelIds.map((m) => [m, { name: m, reasoning: true }])),
+          },
+        },
+      });
+    }
+
+    runtime = await createTinyBunnyRuntimeHost({
+      dataDir: caseDataDir,
+      profile: 'desktop',
+      defaultWorkspaceDir: workspaceDir,
+      enableCapabilityTiers: true,
+      defaultTaskAgent,
+      enablePtc: true,
+      models: {
+        ...(resolvedPlannerModel ? { planner: { model: resolvedPlannerModel } } : {}),
+        ...(resolvedWorkerModel ? { worker: { model: resolvedWorkerModel } } : {}),
+      },
+      ...(configTransform ? { configTransform } : {}),
+    });
+
     if (input.backend.kind === 'minimax') {
       await runtime.cliService.upsertMiniMaxApiKey({
         apiKey: input.backend.apiKey,
@@ -1496,8 +1532,9 @@ async function runSingleBenchWish(input: {
     if (!opened.ok) {
       throw new Error(`sendMessage failed (${opened.status}): ${opened.body.message}`);
     }
+    const activeRuntime = runtime;
     await consumeStreamWithDeadline(opened.source, deadline, async () => {
-      await runtime.cliService.abortSession({ id: mainSessionId }).catch(() => undefined);
+      await activeRuntime.cliService.abortSession({ id: mainSessionId }).catch(() => undefined);
     });
 
     let openAssignments = await runtime.cliService.listBunnyOpenAssignments(agentName, 20);
@@ -1542,7 +1579,7 @@ async function runSingleBenchWish(input: {
       callCount: 0,
       totalTokens: 0,
     };
-    if (mainSessionId) {
+    if (runtime && mainSessionId) {
       const dispatched = await runtime.cliService
         .listDispatchedTaskSessions([mainSessionId], 20)
         .catch(() => []);
@@ -1570,7 +1607,7 @@ async function runSingleBenchWish(input: {
       error: formatError(error),
     };
   } finally {
-    await runtime.close().catch(() => undefined);
+    await runtime?.close().catch(() => undefined);
   }
 }
 

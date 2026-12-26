@@ -1192,6 +1192,42 @@ export async function runM1ServerVerify(options: {
         );
       }
 
+      // Unknown providers and prototype keys must also be rejected for set-key / remove-key.
+      for (const badKeyProviderId of ['unknown-provider', 'constructor', '__proto__', 'prototype']) {
+        const badSetKeyRes = await rawHttpRequest({
+          port: byokServer1.port,
+          method: 'PUT',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+          body: JSON.stringify({
+            kind: 'set-key',
+            providerId: badKeyProviderId,
+            value: 'sk-should-be-rejected',
+          }),
+        });
+        assert.equal(
+          badSetKeyRes.status,
+          400,
+          `set-key must reject unknown/forbidden providerId "${badKeyProviderId}" with 400`,
+        );
+
+        const badRemoveKeyRes = await rawHttpRequest({
+          port: byokServer1.port,
+          method: 'PUT',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+          body: JSON.stringify({
+            kind: 'remove-key',
+            providerId: badKeyProviderId,
+          }),
+        });
+        assert.equal(
+          badRemoveKeyRes.status,
+          400,
+          `remove-key must reject unknown/forbidden providerId "${badKeyProviderId}" with 400`,
+        );
+      }
+
       // Non-loopback custom endpoint without an API key must NOT be emitted into custom_provider or mapped,
       // and custom-openai must NEVER borrow OPENAI_API_KEY from the environment.
       process.env.OPENAI_API_KEY = 'sk-env-openai-must-not-leak-to-custom';
@@ -1213,8 +1249,9 @@ export async function runM1ServerVerify(options: {
         undefined,
         'custom-openai must never borrow OPENAI_API_KEY from environment',
       );
+      const envOpenAiRuntimeMap = byokServer1.engine.settings.getCustomProvidersForRuntime();
       assert.equal(
-        byokServer1.engine.settings.getCustomProvidersForRuntime()['custom-openai'],
+        envOpenAiRuntimeMap['custom-openai'],
         undefined,
         'Non-loopback provider without API key must not produce a custom_provider runtime entry',
       );
@@ -1223,13 +1260,44 @@ export async function runM1ServerVerify(options: {
         'custom-openai',
         'Non-loopback provider without API key must not prematurely map to custom_provider:*',
       );
-      // Official openai with env OPENAI_API_KEY and empty baseUrl must count as a configured live provider.
+      // Official openai with API key and empty baseUrl must enter custom_provider with default official baseURL
+      // and serve as fallback when minimax has no key.
+      assert.equal(
+        envOpenAiRuntimeMap.openai?.api,
+        'openai-completions',
+        'Official openai with API key must enter custom_provider runtime map',
+      );
+      assert.equal(
+        envOpenAiRuntimeMap.openai?.options?.baseURL,
+        'https://api.openai.com/v1',
+        'Official openai without custom baseUrl must default to https://api.openai.com/v1',
+      );
+      assert.equal(
+        envOpenAiRuntimeMap.openai?.options?.apiKey,
+        'sk-env-openai-must-not-leak-to-custom',
+      );
+      assert.equal(
+        byokServer1.engine.settings.toRuntimeProviderId('openai'),
+        'custom_provider:openai',
+      );
       assert.equal(
         byokServer1.engine.settings.hasConfiguredLiveProvider(),
         true,
         'Official openai with API key and empty baseUrl must count as a configured live provider',
       );
+      assert.deepEqual(
+        byokServer1.engine.settings.resolveRunnableModelRef({
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.7',
+        }),
+        { providerId: 'openai', modelId: 'gpt-5' },
+        'When only official openai key is configured, unconfigured minimax must fall back to openai',
+      );
       delete process.env.OPENAI_API_KEY;
+      assert.equal(
+        byokServer1.engine.settings.getCustomProvidersForRuntime().openai,
+        undefined,
+      );
       assert.equal(
         byokServer1.engine.settings.hasConfiguredLiveProvider(),
         false,
@@ -1265,7 +1333,8 @@ export async function runM1ServerVerify(options: {
       assert.equal(runtimeMap['custom-openai']?.options?.baseURL, 'http://127.0.0.1:18080/v1');
       assert.equal(runtimeMap['custom-openai']?.options?.apiKey, 'local-byok');
 
-      // Official OpenAI with API key and empty baseUrl must keep its own model instead of falling back to custom-openai.
+      // Official OpenAI with API key and empty baseUrl enters custom_provider with official default URL
+      // and keeps its own model instead of falling back to custom-openai.
       const setOpenAiKey = await rawHttpRequest({
         port: byokServer1.port,
         method: 'PUT',
@@ -1278,6 +1347,16 @@ export async function runM1ServerVerify(options: {
         }),
       });
       assert.equal(setOpenAiKey.status, 200);
+      const unifiedOpenAiMap = byokServer1.engine.settings.getCustomProvidersForRuntime();
+      assert.equal(
+        unifiedOpenAiMap.openai?.options?.baseURL,
+        'https://api.openai.com/v1',
+        'Official openai saved key with empty baseUrl must inject default official endpoint',
+      );
+      assert.equal(
+        unifiedOpenAiMap.openai?.options?.apiKey,
+        'sk-openai-official-key-check',
+      );
       assert.deepEqual(
         byokServer1.engine.settings.resolveRunnableModelRef({
           providerId: 'openai',
@@ -1288,8 +1367,8 @@ export async function runM1ServerVerify(options: {
       );
       assert.equal(
         byokServer1.engine.settings.toRuntimeProviderId('openai'),
-        'openai',
-        'Official openai without baseUrl must keep bare openai providerId',
+        'custom_provider:openai',
+        'Official openai with API key must map through unified custom_provider:openai route',
       );
 
       // Storing an API key stays in private-secrets.json and never enters settings.json.
