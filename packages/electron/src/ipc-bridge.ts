@@ -12,6 +12,11 @@ import {
 
 import type {
   AttachmentRef,
+  CliBtwInput,
+  CliChatFlag,
+  CliChatSendInput,
+  CliGoalInput,
+  CliGoalPatch,
   CliModelSelection,
   CliOAuthProvider,
   CliOAuthStartInput,
@@ -22,13 +27,18 @@ import type {
   CliPermissionRuleEffect,
   CliPermissionRuleInput,
   CliPermissionRuleTarget,
+  CliPlanIntent,
   CliProviderCandidateTarget,
   CliProviderDraft,
   CliProviderProtocol,
   CliProviderUpdate,
+  CliReviewRequest,
   CliSandboxConfig,
   CliSandboxFilesystemMode,
   CliSandboxNetworkMode,
+  CliSessionForkInput,
+  CliSessionListQuery,
+  CliSessionRewindInput,
   ComposerInput,
   ConfirmTurnOverInput,
   ConversationQueueEvent,
@@ -109,6 +119,11 @@ const VALID_CLI_SANDBOX_NETWORK_MODES = new Set<CliSandboxNetworkMode>(['deny', 
 const VALID_CLI_SANDBOX_LOCAL_ACCESS = new Set<CliSandboxConfig['localAccess']>([
   'open',
   'restricted',
+])
+const VALID_CLI_CHAT_FLAGS = new Set<CliChatFlag>(['ptc', 'promptSuggestion'])
+const VALID_CLI_GOAL_PATCH_STATES = new Set<NonNullable<CliGoalPatch['state']>>([
+  'active',
+  'paused',
 ])
 const MAX_DROPPED_PATHS = 64
 const CORE_ATTACHMENT_REGISTER_BATCH_SIZE = 20
@@ -314,6 +329,242 @@ function assertCliSandboxConfig(value: unknown): CliSandboxConfig {
     },
     localAccess: candidate.localAccess,
   }
+}
+
+function assertCliPlanIntent(value: unknown): CliPlanIntent {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid clientIntent.')
+  }
+  const kind = (value as { kind?: unknown }).kind
+  if (kind === 'plan-entry' || kind === 'plan-exit') {
+    return { kind }
+  }
+  throw new Error('Invalid clientIntent.kind.')
+}
+
+function assertCliReviewRequest(value: unknown): CliReviewRequest {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid reviewRequest.')
+  }
+  const candidate = value as {
+    kind?: unknown
+    includeUntracked?: unknown
+    ref?: unknown
+    instructions?: unknown
+  }
+  if (candidate.kind === 'uncommitted') {
+    if (typeof candidate.includeUntracked !== 'boolean') {
+      throw new Error('Invalid reviewRequest.includeUntracked: expected boolean.')
+    }
+    return { kind: 'uncommitted', includeUntracked: candidate.includeUntracked }
+  }
+  if (candidate.kind === 'base') {
+    return { kind: 'base', ref: assertNonEmptyString(candidate.ref, 'reviewRequest.ref') }
+  }
+  if (candidate.kind === 'commit') {
+    return { kind: 'commit', ref: assertNonEmptyString(candidate.ref, 'reviewRequest.ref') }
+  }
+  if (candidate.kind === 'custom') {
+    return {
+      kind: 'custom',
+      instructions: assertNonEmptyString(candidate.instructions, 'reviewRequest.instructions'),
+    }
+  }
+  throw new Error('Invalid reviewRequest.kind.')
+}
+
+function assertCliChatSendInput(value: unknown): CliChatSendInput {
+  const base = assertSendConversationInput(value)
+  const candidate = value as { clientIntent?: unknown; reviewRequest?: unknown }
+  const hasIntent = candidate.clientIntent !== undefined
+  const hasReview = candidate.reviewRequest !== undefined
+  if (hasIntent && hasReview) {
+    throw new Error('Invalid sendInput: clientIntent and reviewRequest are mutually exclusive.')
+  }
+  if (hasIntent) {
+    return { ...base, clientIntent: assertCliPlanIntent(candidate.clientIntent) }
+  }
+  if (hasReview) {
+    return { ...base, reviewRequest: assertCliReviewRequest(candidate.reviewRequest) }
+  }
+  return base
+}
+
+function assertCliGoalInput(value: unknown): CliGoalInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid goal input.')
+  }
+  const candidate = value as { objective?: unknown; tokenBudget?: unknown }
+  const objective = assertNonEmptyString(candidate.objective, 'goal.objective')
+  if (candidate.tokenBudget !== undefined) {
+    if (
+      typeof candidate.tokenBudget !== 'number' ||
+      !Number.isInteger(candidate.tokenBudget) ||
+      candidate.tokenBudget <= 0
+    ) {
+      throw new Error('Invalid goal.tokenBudget: expected positive integer.')
+    }
+    return { objective, tokenBudget: candidate.tokenBudget }
+  }
+  return { objective }
+}
+
+function assertCliGoalPatch(value: unknown): CliGoalPatch {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid goal patch.')
+  }
+  const candidate = value as { objective?: unknown; tokenBudget?: unknown; state?: unknown }
+  const patch: {
+    objective?: string
+    tokenBudget?: number | null
+    state?: 'active' | 'paused'
+  } = {}
+  if (candidate.objective !== undefined) {
+    patch.objective = assertNonEmptyString(candidate.objective, 'goal.objective')
+  }
+  if (candidate.tokenBudget !== undefined) {
+    if (candidate.tokenBudget === null) {
+      patch.tokenBudget = null
+    } else if (
+      typeof candidate.tokenBudget === 'number' &&
+      Number.isInteger(candidate.tokenBudget) &&
+      candidate.tokenBudget > 0
+    ) {
+      patch.tokenBudget = candidate.tokenBudget
+    } else {
+      throw new Error('Invalid goal.tokenBudget: expected positive integer or null.')
+    }
+  }
+  if (candidate.state !== undefined) {
+    if (
+      typeof candidate.state !== 'string' ||
+      !VALID_CLI_GOAL_PATCH_STATES.has(candidate.state as NonNullable<CliGoalPatch['state']>)
+    ) {
+      throw new Error('Invalid goal.state.')
+    }
+    patch.state = candidate.state as 'active' | 'paused'
+  }
+  if (
+    patch.objective === undefined &&
+    patch.tokenBudget === undefined &&
+    patch.state === undefined
+  ) {
+    throw new Error('Invalid goal patch: expected at least one field.')
+  }
+  return patch
+}
+
+function assertCliSessionListQuery(value: unknown): CliSessionListQuery {
+  if (value === undefined) return {}
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid session list query.')
+  }
+  const candidate = value as { q?: unknown; includeArchived?: unknown; cursor?: unknown }
+  const out: { q?: string; includeArchived?: boolean; cursor?: string } = {}
+  if (candidate.q !== undefined) {
+    if (typeof candidate.q !== 'string') {
+      throw new Error('Invalid query.q: expected string.')
+    }
+    out.q = candidate.q
+  }
+  if (candidate.includeArchived !== undefined) {
+    if (typeof candidate.includeArchived !== 'boolean') {
+      throw new Error('Invalid query.includeArchived: expected boolean.')
+    }
+    out.includeArchived = candidate.includeArchived
+  }
+  if (candidate.cursor !== undefined) {
+    out.cursor = assertNonEmptyString(candidate.cursor, 'query.cursor')
+  }
+  return out
+}
+
+function assertCliSessionUpdatePatch(value: unknown): {
+  readonly title?: string
+  readonly archived?: boolean
+} {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid session update patch.')
+  }
+  const candidate = value as { title?: unknown; archived?: unknown }
+  const patch: { title?: string; archived?: boolean } = {}
+  if (candidate.title !== undefined) {
+    patch.title = assertNonEmptyString(candidate.title, 'session.title')
+  }
+  if (candidate.archived !== undefined) {
+    if (typeof candidate.archived !== 'boolean') {
+      throw new Error('Invalid session.archived: expected boolean.')
+    }
+    patch.archived = candidate.archived
+  }
+  if (patch.title === undefined && patch.archived === undefined) {
+    throw new Error('Invalid session update patch: expected title or archived.')
+  }
+  return patch
+}
+
+function assertCliSessionForkInput(value: unknown): CliSessionForkInput {
+  if (value === undefined) return {}
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid session fork input.')
+  }
+  const candidate = value as { messageId?: unknown; isolateWorktree?: unknown }
+  const out: { messageId?: string; isolateWorktree?: boolean } = {}
+  if (candidate.messageId !== undefined) {
+    out.messageId = assertNonEmptyString(candidate.messageId, 'fork.messageId')
+  }
+  if (candidate.isolateWorktree !== undefined) {
+    if (typeof candidate.isolateWorktree !== 'boolean') {
+      throw new Error('Invalid fork.isolateWorktree: expected boolean.')
+    }
+    out.isolateWorktree = candidate.isolateWorktree
+  }
+  return out
+}
+
+function assertCliSessionRewindInput(value: unknown): CliSessionRewindInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid rewind preview input.')
+  }
+  const candidate = value as { messageId?: unknown; includeFileChanges?: unknown }
+  const messageId = assertNonEmptyString(candidate.messageId, 'rewind.messageId')
+  if (typeof candidate.includeFileChanges !== 'boolean') {
+    throw new Error('Invalid rewind.includeFileChanges: expected boolean.')
+  }
+  return { messageId, includeFileChanges: candidate.includeFileChanges }
+}
+
+function assertCliBtwInput(value: unknown): CliBtwInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid btw input.')
+  }
+  const candidate = value as { text?: unknown; requestId?: unknown }
+  return {
+    text: assertNonEmptyString(candidate.text, 'btw.text'),
+    requestId: assertNonEmptyString(candidate.requestId, 'btw.requestId'),
+  }
+}
+
+function assertCliChatFlag(value: unknown): CliChatFlag {
+  if (typeof value !== 'string' || !VALID_CLI_CHAT_FLAGS.has(value as CliChatFlag)) {
+    throw new Error('Invalid chat flag: expected "ptc" or "promptSuggestion".')
+  }
+  return value as CliChatFlag
+}
+
+function assertCliExecuteCommandInput(value: unknown): {
+  readonly commandId: string
+  readonly args: string
+} {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid command execution input.')
+  }
+  const candidate = value as { commandId?: unknown; args?: unknown }
+  const commandId = assertNonEmptyString(candidate.commandId, 'commandId')
+  if (typeof candidate.args !== 'string') {
+    throw new Error('Invalid args: expected string.')
+  }
+  return { commandId, args: candidate.args }
 }
 
 function assertWish(value: unknown): Wish {
@@ -1582,6 +1833,195 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
         (event, rawConfig) => {
           assertTrustedSender(event)
           return coreManager.configureCliSandbox(assertCliSandboxConfig(rawConfig))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatSend,
+        (event, conversationId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.sendCliChat(
+            assertNonEmptyString(conversationId, 'conversationId'),
+            assertCliChatSendInput(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatGetPlan,
+        (event, conversationId) => {
+          assertTrustedSender(event)
+          return coreManager.getCliPlan(assertNonEmptyString(conversationId, 'conversationId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatGetGoal,
+        (event, conversationId) => {
+          assertTrustedSender(event)
+          return coreManager.getCliGoal(assertNonEmptyString(conversationId, 'conversationId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatCreateGoal,
+        (event, conversationId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.createCliGoal(
+            assertNonEmptyString(conversationId, 'conversationId'),
+            assertCliGoalInput(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatUpdateGoal,
+        (event, conversationId, goalId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.updateCliGoal(
+            assertNonEmptyString(conversationId, 'conversationId'),
+            assertNonEmptyString(goalId, 'goalId'),
+            assertCliGoalPatch(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatDeleteGoal,
+        (event, conversationId, goalId) => {
+          assertTrustedSender(event)
+          return coreManager.deleteCliGoal(
+            assertNonEmptyString(conversationId, 'conversationId'),
+            assertNonEmptyString(goalId, 'goalId'),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatGetUsage,
+        (event, conversationId) => {
+          assertTrustedSender(event)
+          return coreManager.getCliUsage(assertNonEmptyString(conversationId, 'conversationId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatListSessions,
+        (event, rawQuery) => {
+          assertTrustedSender(event)
+          return coreManager.listCliSessions(assertCliSessionListQuery(rawQuery))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatGetSessionTree,
+        (event, sessionId) => {
+          assertTrustedSender(event)
+          return coreManager.getCliSessionTree(assertNonEmptyString(sessionId, 'sessionId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatReadSession,
+        (event, sessionId) => {
+          assertTrustedSender(event)
+          return coreManager.readCliSession(assertNonEmptyString(sessionId, 'sessionId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatUpdateSession,
+        (event, sessionId, rawPatch) => {
+          assertTrustedSender(event)
+          return coreManager.updateCliSession(
+            assertNonEmptyString(sessionId, 'sessionId'),
+            assertCliSessionUpdatePatch(rawPatch),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatForkSession,
+        (event, sessionId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.forkCliSession(
+            assertNonEmptyString(sessionId, 'sessionId'),
+            assertCliSessionForkInput(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatPreviewRewind,
+        (event, sessionId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.previewCliRewind(
+            assertNonEmptyString(sessionId, 'sessionId'),
+            assertCliSessionRewindInput(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatRewindSession,
+        (event, sessionId, previewId) => {
+          assertTrustedSender(event)
+          return coreManager.rewindCliSession(assertNonEmptyString(sessionId, 'sessionId'), {
+            previewId: assertNonEmptyString(previewId, 'previewId'),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatEditMessage,
+        (event, sessionId, messageId, text) => {
+          assertTrustedSender(event)
+          return coreManager.editCliMessage(
+            assertNonEmptyString(sessionId, 'sessionId'),
+            assertNonEmptyString(messageId, 'messageId'),
+            { text: assertNonEmptyString(text, 'text') },
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatAskBtw,
+        (event, conversationId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.askCliBtw(
+            assertNonEmptyString(conversationId, 'conversationId'),
+            assertCliBtwInput(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatGetBtw,
+        (event, conversationId, btwId) => {
+          assertTrustedSender(event)
+          return coreManager.getCliBtw(
+            assertNonEmptyString(conversationId, 'conversationId'),
+            assertNonEmptyString(btwId, 'btwId'),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatGetFlag,
+        (event, flag) => {
+          assertTrustedSender(event)
+          return coreManager.getCliChatFlag(assertCliChatFlag(flag))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatSetFlag,
+        (event, flag, enabled) => {
+          assertTrustedSender(event)
+          if (typeof enabled !== 'boolean') {
+            throw new Error('Invalid enabled: expected boolean.')
+          }
+          return coreManager.setCliChatFlag(assertCliChatFlag(flag), { enabled })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatListCommands,
+        (event, conversationId) => {
+          assertTrustedSender(event)
+          return coreManager.listCliCommands(
+            assertNonEmptyString(conversationId, 'conversationId'),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliChatExecuteCommand,
+        (event, conversationId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.executeCliCommand(
+            assertNonEmptyString(conversationId, 'conversationId'),
+            assertCliExecuteCommandInput(rawInput),
+          )
         },
       ],
     ]
