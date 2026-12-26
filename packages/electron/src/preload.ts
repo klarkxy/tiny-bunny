@@ -12,6 +12,12 @@ import type {
   CliOAuthProvider,
   CliOAuthStartInput,
   CliOAuthState,
+  CliPermissionDecision,
+  CliPermissionMode,
+  CliPermissionModeState,
+  CliPermissionOptions,
+  CliPermissionRuleChange,
+  CliPermissionRules,
   CliProviderCandidate,
   CliProviderCandidateTarget,
   CliProviderDraft,
@@ -20,6 +26,9 @@ import type {
   CliProviderTestResult,
   CliProviderUpdate,
   CliProviderView,
+  CliSandboxConfig,
+  CliSandboxStatus,
+  CliSecurityBridge,
   CompactionResult,
   ConfirmTurnOverInput,
   ConversationId,
@@ -30,6 +39,7 @@ import type {
   DetailState,
   DetailTurnOver,
   EventSubscription,
+  FolderGrant,
   FolderRef,
   HistoryEntry,
   LibraryItem,
@@ -340,9 +350,55 @@ const cliAccount: CliAccountBridge = Object.freeze({
   },
 })
 
+const cliSecurity: CliSecurityBridge = Object.freeze({
+  getPermissionMode(conversationId?: ConversationId): Promise<CliPermissionModeState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliSecurityGetPermissionMode, conversationId)
+  },
+
+  setPermissionMode(
+    mode: CliPermissionMode,
+    conversationId?: ConversationId,
+  ): Promise<CliPermissionModeState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliSecuritySetPermissionMode, mode, conversationId)
+  },
+
+  getPermissionOptions(requestId: string): Promise<CliPermissionOptions> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliSecurityGetPermissionOptions, requestId)
+  },
+
+  replyPermission(requestId: string, decision: CliPermissionDecision): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliSecurityReplyPermission, requestId, decision)
+  },
+
+  listRules(): Promise<CliPermissionRules> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliSecurityListRules)
+  },
+
+  changeRule(input: CliPermissionRuleChange): Promise<CliPermissionRules> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliSecurityChangeRule, input)
+  },
+
+  grantFolder(folder: FolderRef, access: FolderGrant['access']): Promise<readonly FolderGrant[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliSecurityGrantFolder, folder, access)
+  },
+
+  revokeFolder(folderId: string): Promise<readonly FolderGrant[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliSecurityRevokeFolder, folderId)
+  },
+
+  getSandbox(): Promise<CliSandboxStatus> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliSecurityGetSandbox)
+  },
+
+  configureSandbox(config: CliSandboxConfig): Promise<CliSandboxStatus> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliSecurityConfigureSandbox, config)
+  },
+})
+
 const bridge: BunnyBridge = {
   realtime,
   cliAccount,
+  cliSecurity,
   subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void {
     const subscriptionId = `${docSubscriptionPrefix}-sub-${++nextSubscriptionSeq}`
     let active = true

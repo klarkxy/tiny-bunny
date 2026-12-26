@@ -18,6 +18,11 @@ import type {
   CliProviderCandidateTarget, CliProviderPreset, CliProviderSpec,
   CliProviderTestResult, CliProviderView, MiniMaxModelSource,
 } from '../../shared-contract/src/cli-account.js'
+import type {
+  CliPermissionDecision, CliPermissionMode, CliPermissionModeState,
+  CliPermissionOptions, CliPermissionRuleChange, CliPermissionRules,
+  CliSandboxConfig, CliSandboxStatus,
+} from '../../shared-contract/src/cli-security.js'
 import type { Timestamp } from '../../shared-contract/src/conversation.js'
 
 /** Only Electron Main may supply paths verified from a native picker or a trusted OS drop. */
@@ -522,6 +527,17 @@ export interface CoreSelectAdvisorInput {
   readonly conversationId?: string
 }
 
+/** Private Main ↔ Core input for switching global or per-conversation permission mode. */
+export interface CoreSetPermissionModeInput {
+  readonly mode: CliPermissionMode
+  readonly conversationId?: string
+}
+
+/** Private Main ↔ Core input for replying to a pending permission request (including allowAlways). */
+export interface CoreReplyCliPermissionInput {
+  readonly decision: CliPermissionDecision
+}
+
 export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknown> {
   'GET /v1/events': { query: EventSubscription; event: CoreEvent }
   'GET /v1/snapshot': Get<CoreSnapshot>
@@ -602,6 +618,15 @@ export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknow
   'GET /v1/cli/account/advisor': Get<CliAdvisorState, { readonly conversationId?: string }>
   'PUT /v1/cli/account/advisor/enabled': Command<{ readonly enabled: boolean }, CliAdvisorState>
   'PUT /v1/cli/account/advisor/model': Command<CoreSelectAdvisorInput, CliAdvisorState>
+  // P1-B: Permission mode, allowAlways options/reply, persistent permission rules & honest sandbox
+  'GET /v1/cli/security/permission-mode': Get<CliPermissionModeState, { readonly conversationId?: string }>
+  'PUT /v1/cli/security/permission-mode': Command<CoreSetPermissionModeInput, CliPermissionModeState>
+  'GET /v1/cli/security/permissions/:id/options': ById<Get<CliPermissionOptions>>
+  'POST /v1/cli/security/permissions/:id/reply': ById<Command<CoreReplyCliPermissionInput>>
+  'GET /v1/cli/security/rules': Get<CliPermissionRules>
+  'POST /v1/cli/security/rules/change': Command<CliPermissionRuleChange, CliPermissionRules>
+  'GET /v1/cli/security/sandbox': Get<CliSandboxStatus>
+  'PUT /v1/cli/security/sandbox': Command<CliSandboxConfig, CliSandboxStatus>
 }
 
 export interface CoreSnapshot {

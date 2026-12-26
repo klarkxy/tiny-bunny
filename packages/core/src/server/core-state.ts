@@ -127,6 +127,10 @@ import type {
 import type { MCodeOAuthEndpointEnvironment, OAuthClient } from '@mavis/oauth-core';
 import { AttachmentRegistry, type ResolvedAttachment } from './attachment-registry.js';
 import { CliAccountService } from './cli-account-service.js';
+import {
+  CliSecurityService,
+  type CliSandboxEnforcementAdapter,
+} from './cli-security-service.js';
 import { ConversationQueueEventHub, CoreEventLog } from './event-log.js';
 import { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
@@ -195,12 +199,16 @@ export interface TinyBunnyCoreEngineOptions {
   /** Optional test hook for deterministic offline MiniMax OAuth verification. */
   readonly miniMaxOAuthClientFactory?: (region: 'cn' | 'en') => OAuthClient;
   readonly miniMaxOAuthEndpointEnvironment?: MCodeOAuthEndpointEnvironment;
+  /** Optional platform/sandbox adapter override for cross-platform sandbox verification. */
+  readonly platform?: NodeJS.Platform;
+  readonly sandboxAdapter?: CliSandboxEnforcementAdapter;
 }
 
 interface RuntimeCardMeta {
   readonly kind: 'permission' | 'question';
   readonly agentName: string;
   readonly sessionId: string;
+  readonly allowAlwaysSupported?: boolean;
 }
 
 interface LocalMiniAppManifestMeta {
@@ -711,6 +719,7 @@ export class TinyBunnyCoreEngine {
   readonly settings: SettingsStore;
   readonly attachments: AttachmentRegistry;
   readonly cliAccount: CliAccountService;
+  readonly cliSecurity: CliSecurityService;
   readonly events: CoreEventLog;
   readonly queueEvents: ConversationQueueEventHub;
   readonly miniAppGateway: MiniAppGateway;
@@ -826,6 +835,44 @@ export class TinyBunnyCoreEngine {
       ...(options.miniMaxOAuthEndpointEnvironment
         ? { miniMaxOAuthEndpointEnvironment: options.miniMaxOAuthEndpointEnvironment }
         : {}),
+    });
+    this.cliSecurity = new CliSecurityService({
+      dataDir: this.dataDir,
+      settings: this.settings,
+      getLiveRuntimeHost: () => this.runtimeHost,
+      getActiveReplyBridge: () => this.getActiveReplyBridge(),
+      resolveAuthorizedFolderPath: (folderId) => this.resolveAuthorizedFolderPath(folderId),
+      getPendingPermissionCard: (requestId) => {
+        const card = this.state.cards.find((c) => c.id === requestId && c.kind === 'permission');
+        if (!card || card.kind !== 'permission') return undefined;
+        const meta = this.runtimeCardMeta.get(requestId);
+        return {
+          requestId,
+          state: card.state,
+          ...(meta?.agentName ? { agentName: meta.agentName } : {}),
+          allowAlwaysSupported: meta?.allowAlwaysSupported === true,
+        };
+      },
+      markPermissionCardAnswered: (requestId, reply) => {
+        const currentIdx = this.state.cards.findIndex(
+          (c) => c.id === requestId && c.kind === 'permission',
+        );
+        if (currentIdx < 0) return;
+        const currentCard = this.state.cards[currentIdx];
+        if (!currentCard || currentCard.kind !== 'permission') return;
+        const resolved: InlineCard = {
+          ...currentCard,
+          state: 'answered',
+          reply,
+        };
+        this.state.cards[currentIdx] = resolved;
+        this.runtimeCardMeta.delete(requestId);
+        this.persistState();
+        this.events.emit({ type: 'card.changed', card: resolved });
+        this.refreshStatusAfterCardChange(currentCard.source);
+      },
+      ...(options.platform ? { platform: options.platform } : {}),
+      ...(options.sandboxAdapter ? { sandboxAdapter: options.sandboxAdapter } : {}),
     });
     this.events = new CoreEventLog(this.dataDir, {
       ...(options.maxRetainedEvents !== undefined
@@ -1425,9 +1472,16 @@ export class TinyBunnyCoreEngine {
         : undefined;
     // Preserve any defaultModel persisted in config.yaml via `cliAccount.selectModel`.
     const defaultModel = config.defaultModel?.trim() || fallbackDefaultModel;
+    // Preserve explicit `permissionMode: acceptEdits` written to config.yaml (which @mavis/config's
+    // legacy parser otherwise falls back to 'auto'), so runtime permission evaluation and
+    // `syncAcceptEditsSeed()` observe the real persisted mode with zero upstream patches.
+    const explicitYamlMode = this.cliSecurity.readExplicitConfigYamlPermissionMode();
+    const permissionMode =
+      explicitYamlMode === 'acceptEdits' ? 'acceptEdits' : config.permissionMode;
 
     return {
       ...config,
+      ...(permissionMode ? { permissionMode } : {}),
       ...(defaultModel ? { defaultModel } : {}),
       custom_provider: {
         // Real config.yaml 4-protocol user providers take precedence over legacy settings projection.
@@ -1557,6 +1611,7 @@ export class TinyBunnyCoreEngine {
         }
 
         this.startRuntimeEventPump(host);
+        await this.cliSecurity.syncPersistedModeToLiveHost(host);
         await this.syncFromLiveRuntime(host);
         return host;
       } catch (error) {
@@ -1772,7 +1827,13 @@ export class TinyBunnyCoreEngine {
         ...(ruleContents.length > 1 ? { items: ruleContents } : {}),
         state: 'pending',
       };
-      this.runtimeCardMeta.set(requestId, { kind: 'permission', agentName, sessionId });
+      const allowAlwaysSupported = payload.allowAlwaysSupported === true;
+      this.runtimeCardMeta.set(requestId, {
+        kind: 'permission',
+        agentName,
+        sessionId,
+        allowAlwaysSupported,
+      });
       this.publishCard(card);
       this.publishNotice({
         id: `notice-perm-${requestId}`,
@@ -2680,6 +2741,8 @@ export class TinyBunnyCoreEngine {
 
   async updateSettings(change: SettingsChange): Promise<Settings> {
     const prevBunnyRole = this.settings.getSettings().models.roles.bunny;
+    const revokedFolderPath =
+      change.kind === 'revoke-folder' ? this.settings.getFolderPath(change.folderId) : undefined;
     const wasCustomRuntimeProvider =
       change.kind === 'remove-key'
         ? Object.prototype.hasOwnProperty.call(
@@ -2688,6 +2751,11 @@ export class TinyBunnyCoreEngine {
           )
         : false;
     this.settings.applyChange(change);
+
+    if (change.kind === 'revoke-folder') {
+      await this.cliSecurity.onFolderRevoked(change.folderId, revokedFolderPath);
+      return this.getSettings();
+    }
 
     if (change.kind === 'configure-provider') {
       if (this.runtimeMode !== 'offline') {

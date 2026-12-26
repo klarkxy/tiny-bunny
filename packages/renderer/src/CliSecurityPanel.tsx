@@ -1,0 +1,1231 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  FolderPlus,
+  Plus,
+  RefreshCw,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldOff,
+  Trash2,
+  X,
+} from 'lucide-react'
+import type {
+  CliPermissionMode,
+  CliPermissionModeState,
+  CliPermissionRule,
+  CliPermissionRuleEffect,
+  CliPermissionRuleInput,
+  CliPermissionRules,
+  CliSandboxConfig,
+  CliSandboxFilesystemMode,
+  CliSandboxNetworkMode,
+  CliSandboxStatus,
+  CliSecurityBridge,
+  FolderGrant,
+} from '@tiny-bunny/shared-contract'
+
+const COMMON_MODES: readonly {
+  readonly id: CliPermissionMode
+  readonly label: string
+  readonly desc: string
+}[] = [
+  { id: 'default', label: '每次询问', desc: '读写或执行敏感操作前先问你确认' },
+  { id: 'auto', label: '智能判断', desc: '低风险操作自动放行，高风险仍请你确认' },
+  { id: 'bypassPermissions', label: '自动放行', desc: '跳过逐次弹窗，仅建议在信任环境中开启' },
+]
+
+const ADVANCED_MODES: readonly {
+  readonly id: CliPermissionMode
+  readonly label: string
+  readonly desc: string
+}[] = [
+  { id: 'acceptEdits', label: '自动接受编辑', desc: '自动允许文件修改，其余操作仍按规则确认' },
+  {
+    id: 'off',
+    label: '关闭自动拦截',
+    desc: '关闭权限审批拦截（注意：不等于禁用工具，工具仍可被调用）',
+  },
+]
+
+const MODE_LABELS: Record<CliPermissionMode, string> = {
+  default: '每次询问',
+  auto: '智能判断',
+  bypassPermissions: '自动放行',
+  acceptEdits: '自动接受编辑',
+  off: '关闭自动拦截',
+}
+
+const EFFECT_LABELS: Record<CliPermissionRuleEffect, string> = {
+  allow: '允许',
+  ask: '询问',
+  deny: '拒绝',
+}
+
+const SOURCE_LABELS: Record<CliPermissionRule['source'], string> = {
+  user: '用户规则',
+  workspace: '工作区规则',
+  managed: '系统受管',
+}
+
+const FS_MODE_OPTIONS: readonly {
+  readonly id: CliSandboxFilesystemMode
+  readonly label: string
+}[] = [
+  { id: 'read_only', label: '只读（禁止写入文件）' },
+  { id: 'workspace_write', label: '仅工作区可写' },
+  { id: 'delete_guard', label: '删除保护（允许修改，拦截删除）' },
+  { id: 'full_access', label: '完全访问' },
+]
+
+const DOMAIN_PATTERN =
+  /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/iu
+
+function toModeScopeKey(scope: 'global' | 'conversation', conversationId?: string): string {
+  return scope === 'conversation' && conversationId ? `conv:${conversationId}` : 'global'
+}
+
+function isRevisionConflictError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err)
+  return /409|REVISION_CONFLICT|expectedRevision|\brevision\b|版本冲突|版本已变化|版本已过期/iu.test(
+    msg,
+  )
+}
+
+function parseDeniedDomains(raw: string): {
+  readonly domains: readonly string[]
+  readonly invalid?: string
+} {
+  const items = Array.from(
+    new Set(
+      raw
+        .split(/[,，\n\s]+/u)
+        .map(s => s.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  )
+  for (const domain of items) {
+    if (
+      domain.includes('://') ||
+      domain.includes('/') ||
+      domain.includes(':') ||
+      !DOMAIN_PATTERN.test(domain)
+    ) {
+      return { domains: [], invalid: domain }
+    }
+  }
+  return { domains: items }
+}
+
+interface RuleEditorState {
+  readonly mode: 'create' | 'edit'
+  readonly ruleId?: string
+  readonly expectedRevision: string
+  readonly staleConflict?: boolean
+  readonly effect: CliPermissionRuleEffect
+  readonly targetKind: 'tool' | 'folder'
+  readonly toolName: string
+  readonly folderId: string
+}
+
+interface SandboxDraft {
+  readonly enabled: boolean
+  readonly fsMode: CliSandboxFilesystemMode
+  readonly denyReadFolderIds: readonly string[]
+  readonly denyWriteFolderIds: readonly string[]
+  readonly networkMode: CliSandboxNetworkMode
+  readonly deniedDomainsText: string
+  readonly localAccess: 'open' | 'restricted'
+}
+
+function sandboxConfigToDraft(config: CliSandboxConfig): SandboxDraft {
+  return {
+    enabled: config.enabled,
+    fsMode: config.filesystem.mode,
+    denyReadFolderIds: [...config.filesystem.denyReadFolderIds],
+    denyWriteFolderIds: [...config.filesystem.denyWriteFolderIds],
+    networkMode: config.network.mode,
+    deniedDomainsText: config.network.deniedDomains.join(', '),
+    localAccess: config.localAccess,
+  }
+}
+
+export interface CliSecurityPanelProps {
+  readonly cliSecurity: CliSecurityBridge
+  readonly visible: boolean
+  readonly activeConversationId?: string
+  readonly authorizedFolders: readonly FolderGrant[]
+  readonly onChooseAndGrantFolder?: () => Promise<void> | void
+  readonly onRevokeFolder?: (folderId: string) => Promise<void> | void
+  readonly onNotify?: (message: string) => void
+  readonly onSecurityUpdated?: () => void
+}
+
+export function CliSecurityPanel({
+  cliSecurity,
+  visible,
+  activeConversationId,
+  authorizedFolders,
+  onChooseAndGrantFolder,
+  onRevokeFolder,
+  onNotify,
+  onSecurityUpdated,
+}: CliSecurityPanelProps) {
+  const [loading, setLoading] = useState(false)
+  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
+
+  // 1. Permission mode (strict scoped state machine)
+  const [modeScope, setModeScope] = useState<'global' | 'conversation'>('global')
+  const [loadedModeScopeKey, setLoadedModeScopeKey] = useState<string | null>(null)
+  const [modeLoadError, setModeLoadError] = useState<string | null>(null)
+  const [modeState, setModeState] = useState<CliPermissionModeState | null>(null)
+  const [savingMode, setSavingMode] = useState(false)
+
+  // 2. Persistent permission rules
+  const [rulesData, setRulesData] = useState<CliPermissionRules>({ revision: '', rules: [] })
+  const [ruleEditor, setRuleEditor] = useState<RuleEditorState | null>(null)
+  const [ruleBusy, setRuleBusy] = useState(false)
+  const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string>()
+
+  // 3. Cross-platform honest sandbox
+  const [sandboxStatus, setSandboxStatus] = useState<CliSandboxStatus | null>(null)
+  const [sandboxDraft, setSandboxDraft] = useState<SandboxDraft | null>(null)
+  const [savingSandbox, setSavingSandbox] = useState(false)
+
+  // 4. Folder grant action state
+  const [folderBusy, setFolderBusy] = useState(false)
+
+  const currentModeScopeKey = toModeScopeKey(modeScope, activeConversationId)
+  const refreshSeqRef = useRef(0)
+  const modeLoadSeqRef = useRef(0)
+  const rulesMutationSeqRef = useRef(0)
+  const sandboxMutationSeqRef = useRef(0)
+  const sandboxDirtyRef = useRef(false)
+  const prevFoldersFingerprintRef = useRef<string | null>(null)
+  const modeScopeRef = useRef<'global' | 'conversation'>(modeScope)
+  modeScopeRef.current = modeScope
+  const activeConversationIdRef = useRef(activeConversationId)
+  activeConversationIdRef.current = activeConversationId
+  const activeModeScopeKeyRef = useRef(currentModeScopeKey)
+  activeModeScopeKeyRef.current = currentModeScopeKey
+
+  const folderNameById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const grant of authorizedFolders) {
+      map.set(grant.folder.id, grant.folder.name)
+    }
+    return map
+  }, [authorizedFolders])
+
+  const authorizedFolderIdSet = useMemo(
+    () => new Set(authorizedFolders.map(g => g.folder.id)),
+    [authorizedFolders],
+  )
+
+  const report = useCallback(
+    (ok: boolean, text: string) => {
+      setBanner({ ok, text })
+      onNotify?.(text)
+    },
+    [onNotify],
+  )
+
+  const loadPermissionModeForScope = useCallback(
+    async (
+      scope: 'global' | 'conversation',
+      options?: { readonly conversationIdOverride?: string },
+    ) => {
+      const targetConvId =
+        scope === 'conversation'
+          ? (options?.conversationIdOverride ?? activeConversationIdRef.current)
+          : undefined
+      const targetScopeKey = toModeScopeKey(scope, targetConvId)
+      const seq = ++modeLoadSeqRef.current
+      setLoadedModeScopeKey(null)
+      setModeLoadError(null)
+      setModeState(null)
+      try {
+        const nextMode = await cliSecurity.getPermissionMode(targetConvId)
+        if (seq !== modeLoadSeqRef.current || activeModeScopeKeyRef.current !== targetScopeKey) {
+          return
+        }
+        setModeState(nextMode)
+        setLoadedModeScopeKey(targetScopeKey)
+        setModeLoadError(null)
+      } catch (err) {
+        if (seq !== modeLoadSeqRef.current || activeModeScopeKeyRef.current !== targetScopeKey) {
+          return
+        }
+        const msg = err instanceof Error ? err.message : '读取当前范围的权限模式失败，请重试'
+        setLoadedModeScopeKey(null)
+        setModeLoadError(msg)
+        setBanner({ ok: false, text: msg })
+      }
+    },
+    [cliSecurity],
+  )
+
+  const refreshAll = useCallback(
+    async (options?: { readonly preserveSandboxDraft?: boolean }) => {
+      const seq = ++refreshSeqRef.current
+      const modeSeq = ++modeLoadSeqRef.current
+      const startRulesSeq = rulesMutationSeqRef.current
+      const startSandboxSeq = sandboxMutationSeqRef.current
+      const scope = modeScopeRef.current
+      const targetConvId = scope === 'conversation' ? activeConversationIdRef.current : undefined
+      const targetScopeKey = toModeScopeKey(scope, targetConvId)
+      if (!options?.preserveSandboxDraft) {
+        sandboxDirtyRef.current = false
+      }
+      setLoading(true)
+      try {
+        const [nextMode, nextRules, nextSandbox] = await Promise.all([
+          cliSecurity.getPermissionMode(targetConvId),
+          cliSecurity.listRules(),
+          cliSecurity.getSandbox(),
+        ])
+        if (seq !== refreshSeqRef.current) return
+        if (modeSeq === modeLoadSeqRef.current && activeModeScopeKeyRef.current === targetScopeKey) {
+          setModeState(nextMode)
+          setLoadedModeScopeKey(targetScopeKey)
+          setModeLoadError(null)
+        }
+        if (rulesMutationSeqRef.current === startRulesSeq) {
+          setRulesData(nextRules)
+        }
+        if (sandboxMutationSeqRef.current === startSandboxSeq) {
+          setSandboxStatus(nextSandbox)
+          if (!options?.preserveSandboxDraft || !sandboxDirtyRef.current) {
+            setSandboxDraft(sandboxConfigToDraft(nextSandbox.configured))
+            sandboxDirtyRef.current = false
+          }
+        }
+      } catch (err) {
+        if (seq !== refreshSeqRef.current) return
+        const msg = err instanceof Error ? err.message : '读取权限与沙箱配置失败，请稍后重试'
+        if (modeSeq === modeLoadSeqRef.current && activeModeScopeKeyRef.current === targetScopeKey) {
+          setLoadedModeScopeKey(null)
+          setModeLoadError(msg)
+        }
+        setBanner({ ok: false, text: msg })
+      } finally {
+        if (seq === refreshSeqRef.current) setLoading(false)
+      }
+    },
+    [cliSecurity],
+  )
+
+  // Reset scope to global if active conversation disappears.
+  useEffect(() => {
+    if (!activeConversationId && modeScope === 'conversation') {
+      setModeScope('global')
+      activeModeScopeKeyRef.current = 'global'
+      setLoadedModeScopeKey(null)
+      setModeState(null)
+    }
+  }, [activeConversationId, modeScope])
+
+  useEffect(() => {
+    if (!visible) return
+    sandboxDirtyRef.current = false
+    void refreshAll({ preserveSandboxDraft: false })
+  }, [visible, refreshAll])
+
+  // Reload conversation-scoped mode when switching conversations.
+  useEffect(() => {
+    if (!visible || modeScope !== 'conversation') return
+    void loadPermissionModeForScope('conversation', {
+      conversationIdOverride: activeConversationId,
+    })
+  }, [visible, modeScope, activeConversationId, loadPermissionModeForScope])
+
+  // Sync rules and prune revoked folders from sandbox draft whenever authorized folders change.
+  const authorizedFoldersFingerprint = useMemo(
+    () => authorizedFolders.map(f => f.folder.id).join(','),
+    [authorizedFolders],
+  )
+
+  useEffect(() => {
+    if (!visible) {
+      prevFoldersFingerprintRef.current = null
+      return
+    }
+    if (prevFoldersFingerprintRef.current === null) {
+      prevFoldersFingerprintRef.current = authorizedFoldersFingerprint
+      return
+    }
+    if (prevFoldersFingerprintRef.current === authorizedFoldersFingerprint) {
+      return
+    }
+    prevFoldersFingerprintRef.current = authorizedFoldersFingerprint
+
+    setSandboxDraft(prev => {
+      if (!prev) return prev
+      const nextDenyRead = prev.denyReadFolderIds.filter(id => authorizedFolderIdSet.has(id))
+      const nextDenyWrite = prev.denyWriteFolderIds.filter(id => authorizedFolderIdSet.has(id))
+      if (
+        nextDenyRead.length === prev.denyReadFolderIds.length &&
+        nextDenyWrite.length === prev.denyWriteFolderIds.length
+      ) {
+        return prev
+      }
+      return {
+        ...prev,
+        denyReadFolderIds: nextDenyRead,
+        denyWriteFolderIds: nextDenyWrite,
+      }
+    })
+
+    let cancelled = false
+    const startRulesSeq = rulesMutationSeqRef.current
+    const startSandboxSeq = sandboxMutationSeqRef.current
+    void Promise.all([cliSecurity.listRules(), cliSecurity.getSandbox()])
+      .then(([nextRules, nextSandbox]) => {
+        if (cancelled) return
+        if (rulesMutationSeqRef.current === startRulesSeq) {
+          setRulesData(nextRules)
+        }
+        if (sandboxMutationSeqRef.current === startSandboxSeq) {
+          setSandboxStatus(nextSandbox)
+          if (!sandboxDirtyRef.current) {
+            setSandboxDraft(sandboxConfigToDraft(nextSandbox.configured))
+          }
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [visible, authorizedFoldersFingerprint, authorizedFolderIdSet, cliSecurity])
+
+  function handleSwitchModeScope(nextScope: 'global' | 'conversation') {
+    if (nextScope === modeScope || savingMode) return
+    const nextConvId = nextScope === 'conversation' ? activeConversationId : undefined
+    modeScopeRef.current = nextScope
+    activeModeScopeKeyRef.current = toModeScopeKey(nextScope, nextConvId)
+    setModeScope(nextScope)
+    void loadPermissionModeForScope(nextScope, { conversationIdOverride: nextConvId })
+  }
+
+  async function handleSelectMode(nextMode: CliPermissionMode) {
+    if (savingMode) return
+    if (loadedModeScopeKey !== currentModeScopeKey || modeLoadError) {
+      report(false, '当前范围的权限模式尚未加载完成，请稍后重试')
+      return
+    }
+    const capturedScope = modeScope
+    const capturedConvId = capturedScope === 'conversation' ? activeConversationId : undefined
+    const capturedScopeKey = toModeScopeKey(capturedScope, capturedConvId)
+    const seq = ++modeLoadSeqRef.current
+
+    setSavingMode(true)
+    try {
+      const updated = await cliSecurity.setPermissionMode(nextMode, capturedConvId)
+      if (seq === modeLoadSeqRef.current && activeModeScopeKeyRef.current === capturedScopeKey) {
+        setModeState(updated)
+        setLoadedModeScopeKey(capturedScopeKey)
+        setModeLoadError(null)
+      }
+      onSecurityUpdated?.()
+      report(
+        true,
+        capturedConvId
+          ? `当前对话权限模式已设为「${MODE_LABELS[updated.effective]}」`
+          : `默认权限模式已设为「${MODE_LABELS[updated.effective]}」`,
+      )
+    } catch (err) {
+      report(false, err instanceof Error ? err.message : '保存权限模式失败')
+    } finally {
+      setSavingMode(false)
+    }
+  }
+
+  function openCreateRuleEditor() {
+    setRuleEditor({
+      mode: 'create',
+      expectedRevision: rulesData.revision,
+      effect: 'allow',
+      targetKind: 'tool',
+      toolName: '',
+      folderId: authorizedFolders[0]?.folder.id ?? '',
+    })
+  }
+
+  function openEditRuleEditor(rule: CliPermissionRule) {
+    if (!rule.editable) return
+    setRuleEditor({
+      mode: 'edit',
+      ruleId: rule.id,
+      expectedRevision: rulesData.revision,
+      staleConflict: false,
+      effect: rule.effect,
+      targetKind: rule.target.kind,
+      toolName: rule.target.toolName,
+      folderId:
+        rule.target.kind === 'folder'
+          ? rule.target.folderId
+          : (authorizedFolders[0]?.folder.id ?? ''),
+    })
+  }
+
+  async function handleSaveRule() {
+    if (!ruleEditor || ruleBusy || ruleEditor.staleConflict) return
+    const trimmedTool = ruleEditor.toolName.trim()
+    if (!trimmedTool) {
+      report(false, '请填写要匹配的工具名称')
+      return
+    }
+    if (ruleEditor.targetKind === 'folder') {
+      if (!ruleEditor.folderId || !authorizedFolderIdSet.has(ruleEditor.folderId)) {
+        report(false, '请先选择一个已授权的文件夹')
+        return
+      }
+    }
+    const ruleInput: CliPermissionRuleInput = {
+      effect: ruleEditor.effect,
+      target:
+        ruleEditor.targetKind === 'folder'
+          ? { kind: 'folder', toolName: trimmedTool, folderId: ruleEditor.folderId }
+          : { kind: 'tool', toolName: trimmedTool },
+    }
+    setRuleBusy(true)
+    rulesMutationSeqRef.current += 1
+    try {
+      const updated = await cliSecurity.changeRule(
+        ruleEditor.mode === 'edit' && ruleEditor.ruleId
+          ? {
+              expectedRevision: ruleEditor.expectedRevision,
+              kind: 'update',
+              id: ruleEditor.ruleId,
+              rule: ruleInput,
+            }
+          : {
+              expectedRevision: ruleEditor.expectedRevision,
+              kind: 'create',
+              rule: ruleInput,
+            },
+      )
+      rulesMutationSeqRef.current += 1
+      setRulesData(updated)
+      setRuleEditor(null)
+      onSecurityUpdated?.()
+      report(true, ruleEditor.mode === 'edit' ? '权限规则已更新' : '已添加新的权限规则')
+    } catch (err) {
+      if (isRevisionConflictError(err)) {
+        const fresh = await cliSecurity.listRules().catch(() => undefined)
+        if (fresh) setRulesData(fresh)
+        setRuleEditor(prev =>
+          prev
+            ? prev.mode === 'edit'
+              ? { ...prev, staleConflict: true }
+              : { ...prev, expectedRevision: fresh?.revision ?? prev.expectedRevision }
+            : prev,
+        )
+        report(false, '规则列表已在别处更新，已为你刷新最新规则，请核对后再保存')
+      } else {
+        report(false, err instanceof Error ? err.message : '保存权限规则失败')
+      }
+    } finally {
+      setRuleBusy(false)
+    }
+  }
+
+  async function handleDeleteRule(rule: CliPermissionRule) {
+    if (!rule.editable || ruleBusy) return
+    setRuleBusy(true)
+    rulesMutationSeqRef.current += 1
+    try {
+      const updated = await cliSecurity.changeRule({
+        expectedRevision: rulesData.revision,
+        kind: 'delete',
+        id: rule.id,
+      })
+      rulesMutationSeqRef.current += 1
+      setRulesData(updated)
+      setConfirmDeleteRuleId(undefined)
+      if (ruleEditor?.ruleId === rule.id) setRuleEditor(null)
+      onSecurityUpdated?.()
+      report(true, '已删除该权限规则')
+    } catch (err) {
+      if (isRevisionConflictError(err)) {
+        const fresh = await cliSecurity.listRules().catch(() => undefined)
+        if (fresh) setRulesData(fresh)
+        report(false, '规则版本已变化，已刷新最新列表，请再次确认删除')
+      } else {
+        report(false, err instanceof Error ? err.message : '删除权限规则失败')
+      }
+    } finally {
+      setRuleBusy(false)
+    }
+  }
+
+  function toggleSandboxFolderList(
+    field: 'denyReadFolderIds' | 'denyWriteFolderIds',
+    folderId: string,
+  ) {
+    sandboxDirtyRef.current = true
+    setSandboxDraft(prev => {
+      if (!prev) return prev
+      const current = prev[field]
+      const exists = current.includes(folderId)
+      return {
+        ...prev,
+        [field]: exists ? current.filter(id => id !== folderId) : [...current, folderId],
+      }
+    })
+  }
+
+  async function handleSaveSandbox() {
+    if (!sandboxDraft || savingSandbox) return
+    const parsedDomains = parseDeniedDomains(sandboxDraft.deniedDomainsText)
+    if (parsedDomains.invalid) {
+      report(
+        false,
+        `域名「${parsedDomains.invalid}」格式无效，请填写纯域名（如 example.com 或 *.example.com）`,
+      )
+      return
+    }
+    const validDenyRead = sandboxDraft.denyReadFolderIds.filter(id => authorizedFolderIdSet.has(id))
+    const validDenyWrite = sandboxDraft.denyWriteFolderIds.filter(id =>
+      authorizedFolderIdSet.has(id),
+    )
+    const config: CliSandboxConfig = {
+      enabled: sandboxDraft.enabled,
+      filesystem: {
+        mode: sandboxDraft.fsMode,
+        denyReadFolderIds: validDenyRead,
+        denyWriteFolderIds: validDenyWrite,
+      },
+      network: {
+        mode: sandboxDraft.networkMode,
+        deniedDomains: parsedDomains.domains,
+      },
+      localAccess: sandboxDraft.localAccess,
+    }
+    setSavingSandbox(true)
+    const mutationSeq = ++sandboxMutationSeqRef.current
+    try {
+      const updated = await cliSecurity.configureSandbox(config)
+      if (mutationSeq === sandboxMutationSeqRef.current) {
+        sandboxDirtyRef.current = false
+        setSandboxStatus(updated)
+        setSandboxDraft(sandboxConfigToDraft(updated.configured))
+      }
+      onSecurityUpdated?.()
+      if (updated.state === 'enforced') {
+        report(true, `沙箱配置已保存并生效（${updated.backend}）`)
+      } else if (updated.state === 'disabled') {
+        report(true, '沙箱配置已保存（当前未开启）')
+      } else {
+        report(true, `沙箱配置已保存，但当前系统未强制隔离：${updated.reason}`)
+      }
+    } catch (err) {
+      report(false, err instanceof Error ? err.message : '保存沙箱配置失败')
+    } finally {
+      setSavingSandbox(false)
+    }
+  }
+
+  async function handleAddFolder() {
+    if (!onChooseAndGrantFolder || folderBusy) return
+    setFolderBusy(true)
+    try {
+      await onChooseAndGrantFolder()
+    } finally {
+      setFolderBusy(false)
+    }
+  }
+
+  async function handleRemoveFolder(folderId: string) {
+    if (!onRevokeFolder || folderBusy) return
+    setFolderBusy(true)
+    try {
+      await onRevokeFolder(folderId)
+    } finally {
+      setFolderBusy(false)
+    }
+  }
+
+  const modeReady = loadedModeScopeKey === currentModeScopeKey && !modeLoadError && Boolean(modeState)
+  const isAdvancedModeSelected =
+    modeState?.configured === 'acceptEdits' || modeState?.configured === 'off'
+
+  return (
+    <div className="account-center">
+      <div className="setting-action" style={{ marginTop: 0 }}>
+        <h3>权限、规则与沙箱</h3>
+        <button
+          type="button"
+          className="mini-btn ml-auto"
+          disabled={loading}
+          onClick={() => void refreshAll({ preserveSandboxDraft: true })}
+        >
+          <RefreshCw size={13} />
+          {loading ? '刷新中…' : '刷新'}
+        </button>
+      </div>
+
+      {banner && (
+        <div className="account-banner" role="status" data-tone={banner.ok ? 'ok' : 'error'}>
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            className="icon-xs"
+            aria-label="关闭提示"
+            onClick={() => setBanner(null)}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
+      {/* 1. 权限模式 */}
+      <div className="account-card">
+        <div className="account-card-head">
+          <strong>
+            <Shield size={14} /> 权限模式
+          </strong>
+          {activeConversationId && (
+            <div className="delivery-switch ml-auto" role="group" aria-label="权限模式作用范围">
+              <button
+                type="button"
+                aria-pressed={modeScope === 'global'}
+                disabled={savingMode}
+                onClick={() => handleSwitchModeScope('global')}
+              >
+                全局默认
+              </button>
+              <button
+                type="button"
+                aria-pressed={modeScope === 'conversation'}
+                disabled={savingMode}
+                onClick={() => handleSwitchModeScope('conversation')}
+              >
+                仅本页
+              </button>
+            </div>
+          )}
+        </div>
+
+        <p className="account-hint">控制执行文件改动、命令或工具前是否先询问你确认。</p>
+
+        {modeLoadError ? (
+          <div className="account-banner" role="alert" data-tone="error">
+            <span>{modeLoadError}</span>
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() => void loadPermissionModeForScope(modeScope)}
+            >
+              重试
+            </button>
+          </div>
+        ) : !modeReady || !modeState ? (
+          <p className="account-hint">正在读取当前范围的权限模式…</p>
+        ) : (
+          <>
+            {modeState.configured !== modeState.effective && (
+              <p className="account-hint">
+                已配置「{MODE_LABELS[modeState.configured]}」，当前实际生效「
+                {MODE_LABELS[modeState.effective]}」。
+              </p>
+            )}
+            <div className="security-mode-grid" role="radiogroup" aria-label="常用权限模式">
+              {COMMON_MODES.map(item => {
+                const active = modeState.configured === item.id
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="security-mode-item"
+                    aria-pressed={active}
+                    disabled={savingMode}
+                    onClick={() => void handleSelectMode(item.id)}
+                  >
+                    <strong>{item.label}</strong>
+                    <small>{item.desc}</small>
+                  </button>
+                )
+              })}
+            </div>
+
+            <details className="security-advanced" open={isAdvancedModeSelected}>
+              <summary>高级模式（自动接受编辑 / 关闭自动拦截）</summary>
+              <div className="security-mode-grid">
+                {ADVANCED_MODES.map(item => {
+                  const active = modeState.configured === item.id
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="security-mode-item"
+                      aria-pressed={active}
+                      disabled={savingMode}
+                      onClick={() => void handleSelectMode(item.id)}
+                    >
+                      <strong>{item.label}</strong>
+                      <small>{item.desc}</small>
+                    </button>
+                  )
+                })}
+              </div>
+            </details>
+          </>
+        )}
+      </div>
+
+      {/* 2. 持久权限规则 */}
+      <div className="account-card">
+        <div className="account-card-head">
+          <strong>持久化权限规则</strong>
+          <button
+            type="button"
+            className="mini-btn primary-soft ml-auto"
+            disabled={ruleBusy}
+            onClick={openCreateRuleEditor}
+          >
+            <Plus size={13} /> 新增规则
+          </button>
+        </div>
+        <p className="account-hint">
+          审批卡片点击「始终允许」会自动记在这里；受管规则为只读，无法修改或删除。
+        </p>
+
+        {rulesData.rules.length === 0 ? (
+          <p className="account-hint">还没有持久化规则。</p>
+        ) : (
+          <div className="provider-list">
+            {rulesData.rules.map(rule => {
+              const confirmingDelete = confirmDeleteRuleId === rule.id
+              const folderLabel =
+                rule.target.kind === 'folder'
+                  ? folderNameById.get(rule.target.folderId) ?? rule.target.folderId
+                  : undefined
+              return (
+                <div key={rule.id} className="provider-item">
+                  <div className="provider-item-head">
+                    <span className="rule-effect" data-effect={rule.effect}>
+                      {EFFECT_LABELS[rule.effect]}
+                    </span>
+                    <strong className="truncate">{rule.target.toolName}</strong>
+                    <small className="ml-auto">{SOURCE_LABELS[rule.source]}</small>
+                  </div>
+                  <small className="truncate">
+                    {folderLabel ? `限定文件夹：@${folderLabel}` : '适用范围：全部位置'}
+                    {!rule.editable ? ' · 只读' : ''}
+                  </small>
+                  {rule.editable && (
+                    <div className="account-actions">
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={ruleBusy}
+                        onClick={() => openEditRuleEditor(rule)}
+                      >
+                        编辑
+                      </button>
+                      {confirmingDelete ? (
+                        <>
+                          <button
+                            type="button"
+                            className="mini-btn primary-soft"
+                            disabled={ruleBusy}
+                            onClick={() => void handleDeleteRule(rule)}
+                          >
+                            确认删除
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            disabled={ruleBusy}
+                            onClick={() => setConfirmDeleteRuleId(undefined)}
+                          >
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          disabled={ruleBusy}
+                          onClick={() => setConfirmDeleteRuleId(rule.id)}
+                        >
+                          <Trash2 size={12} /> 删除
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {ruleEditor && (
+          <div className="provider-editor">
+            <div className="account-card-head">
+              <strong>{ruleEditor.mode === 'create' ? '新增权限规则' : '编辑权限规则'}</strong>
+              <button
+                type="button"
+                className="icon-xs ml-auto"
+                aria-label="关闭规则表单"
+                onClick={() => setRuleEditor(null)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+
+            {ruleEditor.staleConflict && (
+              <div className="account-banner" role="alert" data-tone="error">
+                <span>规则列表已在别处变更，请加载最新规则后再编辑。</span>
+                {ruleEditor.ruleId && (
+                  <button
+                    type="button"
+                    className="mini-btn primary-soft"
+                    onClick={() => {
+                      const latest = rulesData.rules.find(r => r.id === ruleEditor.ruleId)
+                      if (latest && latest.editable) openEditRuleEditor(latest)
+                      else setRuleEditor(null)
+                    }}
+                  >
+                    加载最新规则
+                  </button>
+                )}
+              </div>
+            )}
+
+            <label>
+              规则动作
+              <select
+                value={ruleEditor.effect}
+                disabled={ruleBusy || ruleEditor.staleConflict}
+                onChange={e =>
+                  setRuleEditor(prev =>
+                    prev ? { ...prev, effect: e.target.value as CliPermissionRuleEffect } : prev,
+                  )
+                }
+              >
+                <option value="allow">允许（直接放行）</option>
+                <option value="ask">询问（每次弹窗确认）</option>
+                <option value="deny">拒绝（禁止执行）</option>
+              </select>
+            </label>
+
+            <label>
+              工具名称
+              <input
+                type="text"
+                className="composer-input"
+                placeholder="例如 bash、write_file、edit_file"
+                value={ruleEditor.toolName}
+                disabled={ruleBusy || ruleEditor.staleConflict}
+                onChange={e =>
+                  setRuleEditor(prev => (prev ? { ...prev, toolName: e.target.value } : prev))
+                }
+              />
+            </label>
+
+            <label>
+              限定范围
+              <select
+                value={ruleEditor.targetKind}
+                disabled={ruleBusy || ruleEditor.staleConflict}
+                onChange={e =>
+                  setRuleEditor(prev =>
+                    prev
+                      ? {
+                          ...prev,
+                          targetKind: e.target.value as 'tool' | 'folder',
+                          folderId: prev.folderId || authorizedFolders[0]?.folder.id || '',
+                        }
+                      : prev,
+                  )
+                }
+              >
+                <option value="tool">全部位置</option>
+                <option value="folder">指定已授权文件夹</option>
+              </select>
+            </label>
+
+            {ruleEditor.targetKind === 'folder' && (
+              authorizedFolders.length > 0 ? (
+                <label>
+                  已授权文件夹
+                  <select
+                    value={ruleEditor.folderId}
+                    disabled={ruleBusy || ruleEditor.staleConflict}
+                    onChange={e =>
+                      setRuleEditor(prev => (prev ? { ...prev, folderId: e.target.value } : prev))
+                    }
+                  >
+                    {authorizedFolders.map(grant => (
+                      <option key={grant.folder.id} value={grant.folder.id}>
+                        @{grant.folder.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <p className="account-hint">
+                  还没有已授权的文件夹，请先在下方授权文件夹后再按目录创建规则。
+                </p>
+              )
+            )}
+
+            <div className="account-actions justify-end">
+              <button
+                type="button"
+                className="mini-btn"
+                disabled={ruleBusy}
+                onClick={() => setRuleEditor(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="mini-btn primary-soft"
+                disabled={
+                  ruleBusy ||
+                  ruleEditor.staleConflict ||
+                  !ruleEditor.toolName.trim() ||
+                  (ruleEditor.targetKind === 'folder' && !ruleEditor.folderId)
+                }
+                onClick={() => void handleSaveRule()}
+              >
+                {ruleBusy ? '保存中…' : '保存规则'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 3. 已授权文件夹（与规则、沙箱联动） */}
+      <div className="account-card">
+        <div className="account-card-head">
+          <strong>已授权文件夹</strong>
+          {onChooseAndGrantFolder && (
+            <button
+              type="button"
+              className="mini-btn primary-soft ml-auto"
+              disabled={folderBusy}
+              onClick={() => void handleAddFolder()}
+            >
+              <FolderPlus size={13} /> 授权文件夹
+            </button>
+          )}
+        </div>
+        {authorizedFolders.length === 0 ? (
+          <p className="account-hint">还没有已授权的文件夹，可通过上方按钮或直接拖入目录授权。</p>
+        ) : (
+          <div className="provider-list">
+            {authorizedFolders.map(grant => (
+              <div className="setting-action" key={grant.folder.id} style={{ marginTop: 0 }}>
+                <span className="truncate">@{grant.folder.name}</span>
+                <small>{grant.grantedAt.slice(0, 10)} 授权</small>
+                {onRevokeFolder && (
+                  <button
+                    type="button"
+                    className="link ml-auto"
+                    disabled={folderBusy}
+                    onClick={() => void handleRemoveFolder(grant.folder.id)}
+                  >
+                    撤销
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 4. 跨平台诚实系统级沙箱 */}
+      <div className="account-card">
+        <div className="account-card-head">
+          <strong>系统级沙箱</strong>
+          {sandboxStatus && (
+            <small
+              className="ml-auto sandbox-pill"
+              data-state={sandboxStatus.state}
+            >
+              {sandboxStatus.state === 'enforced' ? (
+                <>
+                  <ShieldCheck size={12} /> 已生效（{sandboxStatus.backend}）
+                </>
+              ) : sandboxStatus.state === 'disabled' ? (
+                <>
+                  <ShieldOff size={12} /> 未开启
+                </>
+              ) : (
+                <>
+                  <ShieldAlert size={12} />{' '}
+                  {sandboxStatus.state === 'unsupported'
+                    ? '当前系统不支持'
+                    : sandboxStatus.state === 'unavailable'
+                      ? '当前不可用'
+                      : '准备中'}
+                </>
+              )}
+            </small>
+          )}
+        </div>
+        <p className="account-hint">
+          沙箱由操作系统限制文件读写与网络访问，与上方权限模式相互独立。
+        </p>
+
+        {sandboxStatus &&
+          (sandboxStatus.state === 'unsupported' ||
+            sandboxStatus.state === 'unavailable' ||
+            sandboxStatus.state === 'pending') && (
+            <div className="account-banner" role="status" data-tone="error">
+              <span>
+                {sandboxStatus.reason}
+                {sandboxStatus.configured.enabled
+                  ? '（你的偏好配置已保存，但当前系统不会执行操作系统级强制隔离。）'
+                  : ''}
+              </span>
+            </div>
+          )}
+
+        {sandboxDraft && (
+          <>
+            <label className="account-check">
+              <input
+                type="checkbox"
+                checked={sandboxDraft.enabled}
+                disabled={savingSandbox}
+                onChange={e => {
+                  sandboxDirtyRef.current = true
+                  const enabled = e.target.checked
+                  setSandboxDraft(prev => (prev ? { ...prev, enabled } : prev))
+                }}
+              />
+              <span>
+                启用系统级沙箱
+                {sandboxStatus?.state === 'unsupported' ? '（当前系统不支持强制隔离）' : ''}
+              </span>
+            </label>
+
+            <label>
+              文件访问范围
+              <select
+                value={sandboxDraft.fsMode}
+                disabled={savingSandbox}
+                onChange={e => {
+                  sandboxDirtyRef.current = true
+                  const fsMode = e.target.value as CliSandboxFilesystemMode
+                  setSandboxDraft(prev => (prev ? { ...prev, fsMode } : prev))
+                }}
+              >
+                {FS_MODE_OPTIONS.map(opt => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {authorizedFolders.length > 0 && (
+              <>
+                <div className="sandbox-folder-group">
+                  <small>禁止读取的已授权文件夹</small>
+                  <div className="sandbox-folder-checks">
+                    {authorizedFolders.map(grant => (
+                      <label key={`deny-read-${grant.folder.id}`} className="account-check">
+                        <input
+                          type="checkbox"
+                          checked={sandboxDraft.denyReadFolderIds.includes(grant.folder.id)}
+                          disabled={savingSandbox}
+                          onChange={() =>
+                            toggleSandboxFolderList('denyReadFolderIds', grant.folder.id)
+                          }
+                        />
+                        <span>@{grant.folder.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+                <div className="sandbox-folder-group">
+                  <small>禁止写入的已授权文件夹</small>
+                  <div className="sandbox-folder-checks">
+                    {authorizedFolders.map(grant => (
+                      <label key={`deny-write-${grant.folder.id}`} className="account-check">
+                        <input
+                          type="checkbox"
+                          checked={sandboxDraft.denyWriteFolderIds.includes(grant.folder.id)}
+                          disabled={savingSandbox}
+                          onChange={() =>
+                            toggleSandboxFolderList('denyWriteFolderIds', grant.folder.id)
+                          }
+                        />
+                        <span>@{grant.folder.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+
+            <label>
+              网络策略
+              <select
+                value={sandboxDraft.networkMode}
+                disabled={savingSandbox}
+                onChange={e => {
+                  sandboxDirtyRef.current = true
+                  const networkMode = e.target.value as CliSandboxNetworkMode
+                  setSandboxDraft(prev => (prev ? { ...prev, networkMode } : prev))
+                }}
+              >
+                <option value="deny">拒绝外网访问</option>
+                <option value="allow_all">允许外网访问</option>
+              </select>
+            </label>
+
+            <label>
+              禁止访问域名
+              <input
+                type="text"
+                className="composer-input"
+                placeholder="逗号分隔，例如 example.com, *.corp.local"
+                value={sandboxDraft.deniedDomainsText}
+                disabled={savingSandbox}
+                onChange={e => {
+                  sandboxDirtyRef.current = true
+                  const deniedDomainsText = e.target.value
+                  setSandboxDraft(prev => (prev ? { ...prev, deniedDomainsText } : prev))
+                }}
+              />
+            </label>
+
+            <label>
+              本机服务访问
+              <select
+                value={sandboxDraft.localAccess}
+                disabled={savingSandbox}
+                onChange={e => {
+                  sandboxDirtyRef.current = true
+                  const localAccess = e.target.value as 'open' | 'restricted'
+                  setSandboxDraft(prev => (prev ? { ...prev, localAccess } : prev))
+                }}
+              >
+                <option value="restricted">受限（仅限必要本机服务）</option>
+                <option value="open">允许访问本机其他服务</option>
+              </select>
+            </label>
+
+            <div className="account-actions justify-end">
+              <button
+                type="button"
+                className="mini-btn primary-soft"
+                disabled={savingSandbox}
+                onClick={() => void handleSaveSandbox()}
+              >
+                {savingSandbox ? '保存中…' : '保存沙箱配置'}
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}

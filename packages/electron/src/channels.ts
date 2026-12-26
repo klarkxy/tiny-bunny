@@ -70,6 +70,16 @@ export const IPC_CHANNELS = {
   cliAccountGetAdvisor: 'tiny-bunny:cli-account:get-advisor',
   cliAccountSetAdvisorEnabled: 'tiny-bunny:cli-account:set-advisor-enabled',
   cliAccountSelectAdvisor: 'tiny-bunny:cli-account:select-advisor',
+  cliSecurityGetPermissionMode: 'tiny-bunny:cli-security:get-permission-mode',
+  cliSecuritySetPermissionMode: 'tiny-bunny:cli-security:set-permission-mode',
+  cliSecurityGetPermissionOptions: 'tiny-bunny:cli-security:get-permission-options',
+  cliSecurityReplyPermission: 'tiny-bunny:cli-security:reply-permission',
+  cliSecurityListRules: 'tiny-bunny:cli-security:list-rules',
+  cliSecurityChangeRule: 'tiny-bunny:cli-security:change-rule',
+  cliSecurityGrantFolder: 'tiny-bunny:cli-security:grant-folder',
+  cliSecurityRevokeFolder: 'tiny-bunny:cli-security:revoke-folder',
+  cliSecurityGetSandbox: 'tiny-bunny:cli-security:get-sandbox',
+  cliSecurityConfigureSandbox: 'tiny-bunny:cli-security:configure-sandbox',
 } as const
 
 /**

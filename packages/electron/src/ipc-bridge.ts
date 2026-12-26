@@ -16,10 +16,19 @@ import type {
   CliOAuthProvider,
   CliOAuthStartInput,
   CliOAuthState,
+  CliPermissionDecision,
+  CliPermissionMode,
+  CliPermissionRuleChange,
+  CliPermissionRuleEffect,
+  CliPermissionRuleInput,
+  CliPermissionRuleTarget,
   CliProviderCandidateTarget,
   CliProviderDraft,
   CliProviderProtocol,
   CliProviderUpdate,
+  CliSandboxConfig,
+  CliSandboxFilesystemMode,
+  CliSandboxNetworkMode,
   ComposerInput,
   ConfirmTurnOverInput,
   ConversationQueueEvent,
@@ -28,6 +37,7 @@ import type {
   DeliveryMode,
   DetailState,
   DetailTurnOver,
+  FolderGrant,
   FolderRef,
   MiniMaxModelSource,
   PermissionResponse,
@@ -63,6 +73,7 @@ const VALID_LAYOUT_MODES = new Set<ShellLayoutMode>(['narrow', 'expanded', 'desk
 const VALID_DELIVERY_MODES = new Set<DeliveryMode>(['send', 'steer', 'enqueue'])
 const VALID_ATTACHMENT_KINDS = new Set<AttachmentRef['kind']>(['image', 'video', 'file'])
 const VALID_FOLDER_KINDS = new Set<FolderRef['kind']>(['folder', 'repository'])
+const VALID_FOLDER_ACCESS = new Set<FolderGrant['access']>(['read', 'read-write'])
 const VALID_MINIMAX_SOURCES = new Set<MiniMaxModelSource>(['token_plan', 'minimax_api_key'])
 const VALID_OAUTH_PROVIDERS = new Set<CliOAuthProvider>(['minimax', 'codex'])
 const VALID_CLI_PROTOCOLS = new Set<CliProviderProtocol>([
@@ -71,11 +82,40 @@ const VALID_CLI_PROTOCOLS = new Set<CliProviderProtocol>([
   'anthropic-messages',
   'google-generative-ai',
 ])
+const VALID_CLI_PERMISSION_MODES = new Set<CliPermissionMode>([
+  'default',
+  'auto',
+  'bypassPermissions',
+  'acceptEdits',
+  'off',
+])
+const VALID_CLI_PERMISSION_DECISIONS = new Set<CliPermissionDecision>([
+  'allowOnce',
+  'allowAlways',
+  'deny',
+])
+const VALID_CLI_PERMISSION_RULE_EFFECTS = new Set<CliPermissionRuleEffect>([
+  'allow',
+  'ask',
+  'deny',
+])
+const VALID_CLI_SANDBOX_FS_MODES = new Set<CliSandboxFilesystemMode>([
+  'read_only',
+  'workspace_write',
+  'delete_guard',
+  'full_access',
+])
+const VALID_CLI_SANDBOX_NETWORK_MODES = new Set<CliSandboxNetworkMode>(['deny', 'allow_all'])
+const VALID_CLI_SANDBOX_LOCAL_ACCESS = new Set<CliSandboxConfig['localAccess']>([
+  'open',
+  'restricted',
+])
 const MAX_DROPPED_PATHS = 64
 const CORE_ATTACHMENT_REGISTER_BATCH_SIZE = 20
 const MAX_ATTACHMENTS_PER_MESSAGE = 64
 const MAX_FOLDERS_PER_MESSAGE = 64
 const MAX_PROVIDER_MODELS = 256
+const MAX_SANDBOX_LIST_ITEMS = 256
 
 function assertNonEmptyString(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
@@ -96,6 +136,184 @@ function assertStringArray(value: unknown, field: string, maxLength = 256): stri
     out.push(item)
   }
   return out
+}
+
+function assertFolderRef(value: unknown, field = 'folder'): FolderRef {
+  if (!value || typeof value !== 'object') {
+    throw new Error(`Invalid ${field}: expected folder reference object.`)
+  }
+  const candidate = value as Partial<FolderRef>
+  const id = assertNonEmptyString(candidate.id, `${field}.id`)
+  const name = assertNonEmptyString(candidate.name, `${field}.name`)
+  if (typeof candidate.kind !== 'string' || !VALID_FOLDER_KINDS.has(candidate.kind)) {
+    throw new Error(`Invalid ${field}.kind.`)
+  }
+  return { id, name, kind: candidate.kind }
+}
+
+function assertFolderAccess(value: unknown, field = 'access'): FolderGrant['access'] {
+  if (typeof value !== 'string' || !VALID_FOLDER_ACCESS.has(value as FolderGrant['access'])) {
+    throw new Error(`Invalid ${field}: expected "read" or "read-write".`)
+  }
+  return value as FolderGrant['access']
+}
+
+function assertCliPermissionMode(value: unknown): CliPermissionMode {
+  if (
+    typeof value !== 'string' ||
+    !VALID_CLI_PERMISSION_MODES.has(value as CliPermissionMode)
+  ) {
+    throw new Error('Invalid permission mode.')
+  }
+  return value as CliPermissionMode
+}
+
+function assertCliPermissionDecision(value: unknown): CliPermissionDecision {
+  if (
+    typeof value !== 'string' ||
+    !VALID_CLI_PERMISSION_DECISIONS.has(value as CliPermissionDecision)
+  ) {
+    throw new Error('Invalid permission decision.')
+  }
+  return value as CliPermissionDecision
+}
+
+function assertCliPermissionRuleTarget(value: unknown): CliPermissionRuleTarget {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid rule.target.')
+  }
+  const candidate = value as { kind?: unknown; toolName?: unknown; folderId?: unknown }
+  if (candidate.kind === 'tool') {
+    return {
+      kind: 'tool',
+      toolName: assertNonEmptyString(candidate.toolName, 'rule.target.toolName'),
+    }
+  }
+  if (candidate.kind === 'folder') {
+    return {
+      kind: 'folder',
+      toolName: assertNonEmptyString(candidate.toolName, 'rule.target.toolName'),
+      folderId: assertNonEmptyString(candidate.folderId, 'rule.target.folderId'),
+    }
+  }
+  throw new Error('Invalid rule.target.kind: expected "tool" or "folder".')
+}
+
+function assertCliPermissionRuleInput(value: unknown): CliPermissionRuleInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid rule input.')
+  }
+  const candidate = value as Partial<CliPermissionRuleInput>
+  if (
+    typeof candidate.effect !== 'string' ||
+    !VALID_CLI_PERMISSION_RULE_EFFECTS.has(candidate.effect)
+  ) {
+    throw new Error('Invalid rule.effect.')
+  }
+  return {
+    effect: candidate.effect,
+    target: assertCliPermissionRuleTarget(candidate.target),
+  }
+}
+
+function assertCliPermissionRuleChange(value: unknown): CliPermissionRuleChange {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid permission rule change payload.')
+  }
+  const candidate = value as {
+    expectedRevision?: unknown
+    kind?: unknown
+    id?: unknown
+    rule?: unknown
+  }
+  const expectedRevision = assertNonEmptyString(
+    candidate.expectedRevision,
+    'expectedRevision',
+  )
+  if (candidate.kind === 'create') {
+    return {
+      expectedRevision,
+      kind: 'create',
+      rule: assertCliPermissionRuleInput(candidate.rule),
+    }
+  }
+  if (candidate.kind === 'update') {
+    return {
+      expectedRevision,
+      kind: 'update',
+      id: assertNonEmptyString(candidate.id, 'id'),
+      rule: assertCliPermissionRuleInput(candidate.rule),
+    }
+  }
+  if (candidate.kind === 'delete') {
+    return {
+      expectedRevision,
+      kind: 'delete',
+      id: assertNonEmptyString(candidate.id, 'id'),
+    }
+  }
+  throw new Error('Invalid permission rule change kind.')
+}
+
+function assertCliSandboxConfig(value: unknown): CliSandboxConfig {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid sandbox config payload.')
+  }
+  const candidate = value as Partial<CliSandboxConfig>
+  if (typeof candidate.enabled !== 'boolean') {
+    throw new Error('Invalid sandbox.enabled: expected boolean.')
+  }
+  if (!candidate.filesystem || typeof candidate.filesystem !== 'object') {
+    throw new Error('Invalid sandbox.filesystem.')
+  }
+  const fsMode = candidate.filesystem.mode
+  if (typeof fsMode !== 'string' || !VALID_CLI_SANDBOX_FS_MODES.has(fsMode)) {
+    throw new Error('Invalid sandbox.filesystem.mode.')
+  }
+  const denyReadFolderIds = assertStringArray(
+    candidate.filesystem.denyReadFolderIds,
+    'sandbox.filesystem.denyReadFolderIds',
+    MAX_SANDBOX_LIST_ITEMS,
+  ).map((id) => assertNonEmptyString(id, 'sandbox.filesystem.denyReadFolderIds[]'))
+  const denyWriteFolderIds = assertStringArray(
+    candidate.filesystem.denyWriteFolderIds,
+    'sandbox.filesystem.denyWriteFolderIds',
+    MAX_SANDBOX_LIST_ITEMS,
+  ).map((id) => assertNonEmptyString(id, 'sandbox.filesystem.denyWriteFolderIds[]'))
+
+  if (!candidate.network || typeof candidate.network !== 'object') {
+    throw new Error('Invalid sandbox.network.')
+  }
+  const netMode = candidate.network.mode
+  if (typeof netMode !== 'string' || !VALID_CLI_SANDBOX_NETWORK_MODES.has(netMode)) {
+    throw new Error('Invalid sandbox.network.mode.')
+  }
+  const deniedDomains = assertStringArray(
+    candidate.network.deniedDomains,
+    'sandbox.network.deniedDomains',
+    MAX_SANDBOX_LIST_ITEMS,
+  ).map((domain) => assertNonEmptyString(domain, 'sandbox.network.deniedDomains[]'))
+
+  if (
+    typeof candidate.localAccess !== 'string' ||
+    !VALID_CLI_SANDBOX_LOCAL_ACCESS.has(candidate.localAccess)
+  ) {
+    throw new Error('Invalid sandbox.localAccess.')
+  }
+
+  return {
+    enabled: candidate.enabled,
+    filesystem: {
+      mode: fsMode,
+      denyReadFolderIds,
+      denyWriteFolderIds,
+    },
+    network: {
+      mode: netMode,
+      deniedDomains,
+    },
+    localAccess: candidate.localAccess,
+  }
 }
 
 function assertWish(value: unknown): Wish {
@@ -1258,6 +1476,112 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           return coreManager.selectCliAdvisor({
             model: assertCliModelSelection(rawModel, 'model'),
           })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliSecurityGetPermissionMode,
+        (event, conversationId) => {
+          assertTrustedSender(event)
+          const validConversationId =
+            conversationId !== undefined
+              ? assertNonEmptyString(conversationId, 'conversationId')
+              : undefined
+          return coreManager.getCliPermissionMode(validConversationId)
+        },
+      ],
+      [
+        IPC_CHANNELS.cliSecuritySetPermissionMode,
+        (event, mode, conversationId) => {
+          assertTrustedSender(event)
+          const validMode = assertCliPermissionMode(mode)
+          const validConversationId =
+            conversationId !== undefined
+              ? assertNonEmptyString(conversationId, 'conversationId')
+              : undefined
+          return coreManager.setCliPermissionMode({
+            mode: validMode,
+            ...(validConversationId ? { conversationId: validConversationId } : {}),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliSecurityGetPermissionOptions,
+        (event, requestId) => {
+          assertTrustedSender(event)
+          return coreManager.getCliPermissionOptions(
+            assertNonEmptyString(requestId, 'requestId'),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliSecurityReplyPermission,
+        (event, requestId, decision) => {
+          assertTrustedSender(event)
+          return coreManager.replyCliPermission(
+            assertNonEmptyString(requestId, 'requestId'),
+            { decision: assertCliPermissionDecision(decision) },
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliSecurityListRules,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.listCliPermissionRules()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliSecurityChangeRule,
+        (event, rawChange) => {
+          assertTrustedSender(event)
+          return coreManager.changeCliPermissionRule(assertCliPermissionRuleChange(rawChange))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliSecurityGrantFolder,
+        async (event, rawFolder, rawAccess): Promise<readonly FolderGrant[]> => {
+          assertTrustedSender(event)
+          const folder = assertFolderRef(rawFolder, 'folder')
+          const access = assertFolderAccess(rawAccess, 'access')
+          const canonicalPath = resolvedFolders.get(folder.id)
+          if (!canonicalPath) {
+            throw new Error(
+              'Folder must be selected via chooseFolder or a native file drop before granting access.',
+            )
+          }
+          const updated = await coreManager.grantFolder({
+            folder,
+            path: canonicalPath,
+            access,
+          })
+          return updated.files.folders
+        },
+      ],
+      [
+        IPC_CHANNELS.cliSecurityRevokeFolder,
+        async (event, rawFolderId): Promise<readonly FolderGrant[]> => {
+          assertTrustedSender(event)
+          const folderId = assertNonEmptyString(rawFolderId, 'folderId')
+          const updated = await coreManager.updateSettings({
+            kind: 'revoke-folder',
+            folderId,
+          })
+          resolvedFolders.delete(folderId)
+          return updated.files.folders
+        },
+      ],
+      [
+        IPC_CHANNELS.cliSecurityGetSandbox,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.getCliSandbox()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliSecurityConfigureSandbox,
+        (event, rawConfig) => {
+          assertTrustedSender(event)
+          return coreManager.configureCliSandbox(assertCliSandboxConfig(rawConfig))
         },
       ],
     ]
