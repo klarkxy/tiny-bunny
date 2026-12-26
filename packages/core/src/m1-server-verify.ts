@@ -1462,11 +1462,30 @@ export async function runM1ServerVerify(options: {
 
     // 15. P0: Production capability tiers + dual MiniApp hidden runtime session isolation & rotation
     const p0LiveDir = path.join(dataDir, 'p0-live-tiers-check');
+    let failLiveHiddenSessionRotation = false;
+    let liveHiddenSessionSeq = 0;
     const p0LiveServer = await startCoreServer({
       dataDir: p0LiveDir,
       runtimeMode: 'live',
       enableLiveMcp: false,
       writeIpcFile: false,
+      runtimeLifecycleBridge: {
+        async createHiddenSession({ appId, agentName, workspaceDir }) {
+          if (failLiveHiddenSessionRotation) {
+            throw new Error(`simulated hidden session rotation failure for ${appId}`);
+          }
+          const host = p0LiveServer.engine.getLiveRuntimeHost();
+          assert.ok(host, 'Live host must exist during createHiddenSession');
+          const created = await host.cliService.createSession({
+            name: agentName,
+            workspaceDir,
+            visibility: 'hidden',
+            title: `${appId}-live-${++liveHiddenSessionSeq}`,
+          });
+          assert.ok(created.sessionId, 'Runtime must return hidden sessionId');
+          return { sessionId: created.sessionId };
+        },
+      },
     });
     try {
       assert.equal(p0LiveServer.engine.isLiveRuntimeActive, true, 'Live runtime must start for P0 tiers check');
@@ -1525,6 +1544,52 @@ export async function runM1ServerVerify(options: {
         'Hidden runtime sessionId must not be accepted as a public conversation handle',
       );
 
+      // Stage an extra plugin on alpha-app, force hidden session creation failure, and verify rollback
+      // restores both Core detail plugins and runtime sync fingerprint without drift.
+      const stageExtraRes = await rawHttpRequest({
+        port: p0LiveServer.port,
+        method: 'PUT',
+        path: '/v1/miniapps/alpha-app/plugins',
+        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        body: JSON.stringify({ pluginIds: ['extra-rollback-mcp'] }),
+      });
+      assert.equal(stageExtraRes.status, 204);
+
+      failLiveHiddenSessionRotation = true;
+      const prepAlphaFail = (
+        await rawHttpRequest({
+          port: p0LiveServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aalpha-app/turn-over/prepare',
+          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        })
+      ).json<TurnOverConfirmation>();
+      const alphaFailTurnOver = (
+        await rawHttpRequest({
+          port: p0LiveServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aalpha-app/turn-over',
+          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+          body: JSON.stringify({ confirmationId: prepAlphaFail.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      assert.deepEqual(alphaFailTurnOver, {
+        status: 'failed',
+        code: 'reset-failed',
+        preservedSegmentId: 'miniapp-alpha-app-seg-1',
+      });
+      assert.equal(
+        p0LiveServer.engine.getMiniAppHiddenRuntimeSessionId('alpha-app'),
+        alphaBinding.runtimeSessionId,
+        'Failed MiniApp turn-over must preserve previous hidden runtime session',
+      );
+      const rolledBackFingerprint = p0LiveServer.engine.getLastAppDetailsSyncFingerprint();
+      assert.ok(
+        rolledBackFingerprint && !rolledBackFingerprint.includes('extra-rollback-mcp'),
+        'MiniApp turn-over failure must roll back runtime app details and clear staged plugin fingerprint drift',
+      );
+      failLiveHiddenSessionRotation = false;
+
       // Turn-over on alpha-app must rotate its hidden runtime session without disturbing beta-app.
       const prepAlpha = (
         await rawHttpRequest({
@@ -1551,19 +1616,24 @@ export async function runM1ServerVerify(options: {
         alphaBinding.runtimeSessionId,
         'alpha-app hidden runtime session must rotate on turn-over',
       );
+      assert.ok(
+        p0LiveServer.engine.getLastAppDetailsSyncFingerprint()?.includes('extra-rollback-mcp'),
+        'Subsequent successful MiniApp turn-over must activate staged plugin cleanly after rollback',
+      );
       assert.equal(
         p0LiveServer.engine.getMiniAppHiddenRuntimeSessionId('beta-app'),
         betaBinding.runtimeSessionId,
         'Rotating alpha-app must not disturb beta-app hidden session',
       );
-      pass('P0 production capability tiers & dual MiniApp hidden session isolation/rotation verified');
+      pass('P0 production capability tiers & dual MiniApp hidden session isolation/rotation/rollback verified');
     } finally {
       await p0LiveServer.close().catch(() => undefined);
     }
 
     // 16. P0: Native attachment registration (image/video/file) & folder grant revocation real rejection
-    const p0AttDir = path.join(dataDir, 'p0-attachments-folder-check');
-    const p0FixturesDir = path.join(p0AttDir, 'fixtures');
+    const p0AttDir = path.join(dataDir, 'p0-attachments-data');
+    // Sibling directory sharing the `p0-attachments-data` prefix verifies prefix-sibling paths are NOT falsely blocked.
+    const p0FixturesDir = path.join(dataDir, 'p0-attachments-data-fixtures');
     const p0SubFolder = path.join(p0FixturesDir, 'granted-workspace');
     mkdirSync(p0SubFolder, { recursive: true });
     const pngPath = path.join(p0FixturesDir, 'sample.png');
@@ -1582,6 +1652,34 @@ export async function runM1ServerVerify(options: {
       writeIpcFile: false,
     });
     try {
+      // Any file inside Core dataDir (including non-private-* files like settings.json and `..` prefixed files)
+      // must be blocked from attachment registration.
+      const dotDotInsideDataDir = path.join(p0AttDir, '..inside-datadir.txt');
+      writeFileSync(dotDotInsideDataDir, 'must stay blocked', 'utf8');
+      const settingsJsonPath = p0AttServer.engine.settings.settingsPath;
+      const forbiddenDataDirPaths = [
+        settingsJsonPath,
+        dotDotInsideDataDir,
+        ...(process.platform === 'win32' ? [settingsJsonPath.toUpperCase()] : []),
+      ];
+      for (const forbiddenPath of forbiddenDataDirPaths) {
+        const blockedRes = await rawHttpRequest({
+          port: p0AttServer.port,
+          method: 'POST',
+          path: '/v1/attachments/register',
+          headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+          body: JSON.stringify({ source: 'picker', paths: [forbiddenPath] }),
+        });
+        assert.equal(
+          blockedRes.status,
+          400,
+          `Attachment registration must reject Core dataDir file "${forbiddenPath}" with 400`,
+        );
+        assert.equal(
+          blockedRes.json<{ error?: { code?: string } }>().error?.code,
+          'FORBIDDEN_PATH',
+        );
+      }
       const regRes = await rawHttpRequest({
         port: p0AttServer.port,
         method: 'POST',
@@ -2248,6 +2346,7 @@ export async function runM1ServerVerify(options: {
     let failReset = true;
     let failHiddenSession = true;
     const recordedCompactions: Array<{ reason?: string; customInstructions?: string }> = [];
+    const clearedUpstreamQueueSessions: string[] = [];
     const lifecycleBridge: RuntimeLifecycleBridge = {
       async requestCompaction(req) {
         recordedCompactions.push({
@@ -2270,6 +2369,9 @@ export async function runM1ServerVerify(options: {
           tokensBefore: 1200,
           tokensAfter: 420,
         };
+      },
+      async clearSessionQueue(sessionId) {
+        clearedUpstreamQueueSessions.push(sessionId);
       },
       async createHiddenSession({ appId }) {
         if (failHiddenSession) {
@@ -2378,6 +2480,11 @@ export async function runM1ServerVerify(options: {
         })
       ).json<ConversationQueue>();
       assert.equal(preservedQueue.messages.length, 1, 'Pending queue must remain preserved when reset fails');
+      assert.equal(
+        clearedUpstreamQueueSessions.length,
+        0,
+        'Upstream session queue must NOT be cleared when bunny_user_reset fails',
+      );
       assert.equal(
         lifecycleSse.events.filter((e) => e.type === 'segment.changed').length,
         0,
@@ -2508,6 +2615,24 @@ export async function runM1ServerVerify(options: {
         previousSegmentId: 'bunny-seg-1',
         segmentId: 'bunny-seg-2',
       });
+      assert.deepEqual(
+        clearedUpstreamQueueSessions,
+        ['bunny'],
+        'Confirmed Bunny turn-over must clear upstream session queue before committing the new segment',
+      );
+      const queueAfterBunnyTurnOver = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'GET',
+          path: '/v1/conversations/bunny/queue',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        })
+      ).json<ConversationQueue>();
+      assert.equal(
+        queueAfterBunnyTurnOver.messages.length,
+        0,
+        'Local Bunny queue must be empty after confirmed turn-over',
+      );
       await lifecycleSse.waitFor(
         (evts) => evts.some((e) => e.type === 'segment.changed' && e.segmentId === 'bunny-seg-2'),
       );

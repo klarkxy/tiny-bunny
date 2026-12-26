@@ -83,10 +83,25 @@ function formatTurnOverFailure(code: Extract<TurnOverResult, { status: 'failed' 
 
 function formatCompactionResult(result: CompactionResult): string {
   if (result.status === 'compacted') {
-    if (typeof result.beforeTokens === 'number' && typeof result.afterTokens === 'number') {
-      return `已压缩上下文（约 ${result.beforeTokens} → ${result.afterTokens} tokens），工具脉络已保留`
+    if (
+      typeof result.beforeTokens === 'number' &&
+      typeof result.afterTokens === 'number' &&
+      Number.isFinite(result.beforeTokens) &&
+      Number.isFinite(result.afterTokens) &&
+      result.beforeTokens > 0 &&
+      result.afterTokens >= 0 &&
+      result.beforeTokens > result.afterTokens
+    ) {
+      const pct = Math.max(
+        1,
+        Math.min(
+          99,
+          Math.round(((result.beforeTokens - result.afterTokens) / result.beforeTokens) * 100),
+        ),
+      )
+      return `上下文压缩完成，节省约 ${pct}% 空间`
     }
-    return '已压缩上下文，工具脉络已保留'
+    return '上下文压缩完成'
   }
   if (result.status === 'not-needed') {
     return '当前上下文还很精简，暂不需要压缩'

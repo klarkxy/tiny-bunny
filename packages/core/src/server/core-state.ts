@@ -135,9 +135,10 @@ export interface RuntimeReplyBridge {
   replyQuestionnaire(input: ReplyQuestionnaireInput): Promise<ReplyQuestionnaireResult>;
 }
 
-/** Optional test/override hook for runtime compaction, reset, and hidden session creation. */
+/** Optional test/override hook for runtime compaction, reset, queue clearing, and hidden session creation. */
 export interface RuntimeLifecycleBridge {
   requestCompaction?(input: RequestCompactionInput): Promise<RequestCompactionResult>;
+  clearSessionQueue?(sessionId: string): Promise<void>;
   createHiddenSession?(input: {
     readonly appId: string;
     readonly agentName: string;
@@ -718,6 +719,11 @@ export class TinyBunnyCoreEngine {
   /** Core-internal accessor for the active live runtime host (for verification tests only). */
   getLiveRuntimeHost(): TinyBunnyRuntimeHost | undefined {
     return this.runtimeHost;
+  }
+
+  /** Core-internal accessor for the latest app-details sync fingerprint (for verification tests only). */
+  getLastAppDetailsSyncFingerprint(): string | undefined {
+    return this.lastAppDetailsSyncFingerprint;
   }
 
   private loadState(): PersistedCoreState {
@@ -3152,6 +3158,57 @@ export class TinyBunnyCoreEngine {
     return !hasPendingCards;
   }
 
+  private async clearUpstreamSessionQueue(sessionId: string): Promise<void> {
+    if (this.runtimeLifecycleBridgeOverride?.clearSessionQueue) {
+      await this.runtimeLifecycleBridgeOverride.clearSessionQueue(sessionId);
+      return;
+    }
+    if (!this.runtimeHost) return;
+
+    // Upstream `bunny_user_reset` leaves the session queue unpaused & intact (context-reset spec 3.3),
+    // so explicitly clear any pending upstream items before committing a turned-over segment.
+    for (let pass = 0; pass < 3; pass += 1) {
+      const listed = await this.runtimeHost.cliService.listQueueMessages({ id: sessionId });
+      const items = (listed.items ?? []).filter(
+        (item): item is typeof item & { itemId: string } =>
+          typeof item.itemId === 'string' && item.itemId.length > 0,
+      );
+      if (items.length === 0) return;
+
+      for (const item of items) {
+        try {
+          await this.runtimeHost.cliService.deleteQueueItem({
+            id: sessionId,
+            itemId: item.itemId,
+          });
+        } catch (error) {
+          const code = extractErrorCode(error).toLowerCase();
+          if (
+            code === 'not_found' ||
+            code === 'queue_item_not_found' ||
+            code === 'not_editable' ||
+            code === 'queue_item_not_editable'
+          ) {
+            continue;
+          }
+          throw error;
+        }
+      }
+    }
+  }
+
+  private async rollbackAppDetailsSync(host: TinyBunnyRuntimeHost, appId: string): Promise<void> {
+    this.lastAppDetailsSyncFingerprint = undefined;
+    try {
+      await this.syncAppDetailsWithSettings(host);
+    } catch (rollbackError) {
+      const message = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+      console.warn(
+        `[tiny-bunny-core] Failed to roll back runtime app details for "${appId}": ${message}`,
+      );
+    }
+  }
+
   private async runRuntimeCompactionOrReset(input: {
     readonly sessionId: string;
     readonly agentName: string;
@@ -3383,6 +3440,16 @@ export class TinyBunnyCoreEngine {
               };
             }
           }
+
+          try {
+            await this.clearUpstreamSessionQueue(targetSessionId);
+          } catch (queueClearError) {
+            const message =
+              queueClearError instanceof Error ? queueClearError.message : String(queueClearError);
+            console.warn(
+              `[tiny-bunny-core] Failed to clear upstream Bunny queue after context reset: ${message}`,
+            );
+          }
         }
 
         // Confirmed: archive pure history and commit next segment atomically.
@@ -3464,11 +3531,15 @@ export class TinyBunnyCoreEngine {
       let rotatedHiddenSession: MiniAppHiddenRuntimeSession | undefined;
       if (this.runtimeHost) {
         const prevDetail = this.state.details[appId];
+        let syncedStagedPlugins = false;
         try {
           // Temporarily compute staged plugins and rotate to a fresh hidden runtime session BEFORE committing.
           this.state.details[appId] = { ...detail, plugins: nextPlugins };
           await this.syncAppDetailsWithSettings(this.runtimeHost);
+          syncedStagedPlugins = true;
         } catch {
+          this.state.details[appId] = prevDetail;
+          await this.rollbackAppDetailsSync(this.runtimeHost, appId);
           return {
             status: 'failed',
             code: 'reset-failed',
@@ -3484,6 +3555,9 @@ export class TinyBunnyCoreEngine {
             nextSegmentId,
           );
         } catch {
+          if (syncedStagedPlugins) {
+            await this.rollbackAppDetailsSync(this.runtimeHost, appId);
+          }
           return {
             status: 'failed',
             code: 'reset-failed',
@@ -3617,6 +3691,16 @@ export class TinyBunnyCoreEngine {
             );
           }
         }
+
+        try {
+          await this.clearUpstreamSessionQueue(targetSessionId);
+        } catch (queueClearError) {
+          const message =
+            queueClearError instanceof Error ? queueClearError.message : String(queueClearError);
+          console.warn(
+            `[tiny-bunny-core] Failed to clear upstream Bunny queue after legacy turn-over: ${message}`,
+          );
+        }
       }
 
       const previousSegmentId = this.state.bunny.segmentId;
@@ -3629,9 +3713,19 @@ export class TinyBunnyCoreEngine {
 
       const nextSeq = this.state.bunnySegmentSeq + 1;
       const nextSegmentId = `bunny-seg-${nextSeq}`;
+      const hadQueued = (this.state.queues[BUNNY_CONVERSATION_ID]?.messages.length ?? 0) > 0;
+      const nextQueues = { ...this.state.queues };
+      if (hadQueued) {
+        const prevQueue = nextQueues[BUNNY_CONVERSATION_ID]!;
+        nextQueues[BUNNY_CONVERSATION_ID] = {
+          revisionSeq: prevQueue.revisionSeq + 1,
+          messages: [],
+        };
+      }
       const nextState: PersistedCoreState = {
         ...this.state,
         bunnySegmentSeq: nextSeq,
+        queues: nextQueues,
         bunny: {
           conversationId: BUNNY_CONVERSATION_ID,
           source: { kind: 'bunny' },
@@ -3644,6 +3738,9 @@ export class TinyBunnyCoreEngine {
       // Persist durably BEFORE switching in-memory state and emitting segment.changed.
       writeJsonAtomic(this.statePath, nextState);
       this.state = nextState;
+      if (hadQueued) {
+        this.emitQueueChanged(BUNNY_CONVERSATION_ID);
+      }
 
       this.events.emit({
         type: 'segment.changed',
@@ -3704,18 +3801,34 @@ export class TinyBunnyCoreEngine {
       let rotatedHiddenSession: MiniAppHiddenRuntimeSession | undefined;
       if (this.runtimeHost) {
         const prevDetail = this.state.details[appId];
+        let syncedStagedPlugins = false;
         try {
           this.state.details[appId] = { ...detail, plugins: nextPlugins };
-          await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
+          await this.syncAppDetailsWithSettings(this.runtimeHost);
+          syncedStagedPlugins = true;
+        } catch (syncError) {
+          this.state.details[appId] = prevDetail;
+          await this.rollbackAppDetailsSync(this.runtimeHost, appId);
+          console.warn(
+            `[tiny-bunny-core] Failed to sync staged app details for "${appId}" on legacy turn-over:`,
+            syncError,
+          );
         } finally {
           this.state.details[appId] = prevDetail;
         }
         if (this.miniAppRuntimeSessions.has(appId)) {
-          rotatedHiddenSession = await this.createFreshMiniAppHiddenSession(
-            this.runtimeHost,
-            appId,
-            nextSegmentId,
-          );
+          try {
+            rotatedHiddenSession = await this.createFreshMiniAppHiddenSession(
+              this.runtimeHost,
+              appId,
+              nextSegmentId,
+            );
+          } catch (sessionError) {
+            if (syncedStagedPlugins) {
+              await this.rollbackAppDetailsSync(this.runtimeHost, appId);
+            }
+            throw sessionError;
+          }
         }
       }
 

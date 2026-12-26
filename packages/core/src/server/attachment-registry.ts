@@ -266,17 +266,11 @@ function toUpstreamAttachment(ref: AttachmentRef, filePath: string): AttachmentI
 export class AttachmentRegistry {
   readonly filePath: string;
   private readonly dataDir: string;
-  private readonly forbiddenFiles: readonly string[];
   private readonly records = new Map<string, StoredAttachmentRecord>();
 
   constructor(dataDir: string) {
     this.dataDir = canonicalizePathWithExistingAncestor(dataDir);
     this.filePath = path.join(this.dataDir, 'private-attachments.json');
-    this.forbiddenFiles = [
-      path.join(this.dataDir, 'private-secrets.json'),
-      path.join(this.dataDir, 'private-attachments.json'),
-      path.join(this.dataDir, 'ipc.json'),
-    ].map((p) => canonicalizePathWithExistingAncestor(p));
     this.load();
   }
 
@@ -342,6 +336,9 @@ export class AttachmentRegistry {
     if (isSameOrSubpath(canonicalInput, minimaxHome)) {
       throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside ~/.minimax is not permitted.');
     }
+    if (isSameOrSubpath(canonicalInput, this.dataDir)) {
+      throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside Core dataDir is not permitted.');
+    }
 
     let realPath: string;
     try {
@@ -357,10 +354,8 @@ export class AttachmentRegistry {
     if (isSameOrSubpath(realPath, minimaxHome)) {
       throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside ~/.minimax is not permitted.');
     }
-    for (const forbidden of this.forbiddenFiles) {
-      if (isSameOrSubpath(realPath, forbidden)) {
-        throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering Core private host files as attachments is not permitted.');
-      }
+    if (isSameOrSubpath(realPath, this.dataDir)) {
+      throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside Core dataDir is not permitted.');
     }
 
     let stat;
