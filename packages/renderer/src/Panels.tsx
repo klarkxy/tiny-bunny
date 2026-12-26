@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useId, useState, type FormEvent } from 'react'
 import { Calendar, ChevronRight, FileText, Flower2, History, Images, Paintbrush, Sheet, X } from 'lucide-react'
 import type {
   Board as BoardData,
@@ -75,13 +75,31 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
   const providers = settings.models.providers
   const [selectedProviderId, setSelectedProviderId] = useState(providers[0]?.id ?? '')
   const activeProvider = providers.find(p => p.id === selectedProviderId) ?? providers[0]
+  const activeProviderId = activeProvider?.id ?? ''
+  const activeProviderBaseUrl = activeProvider?.baseUrl ?? ''
+  const activeProviderModelsText = activeProvider ? activeProvider.models.join(', ') : ''
   const [keyDraft, setKeyDraft] = useState('')
   const [savingKey, setSavingKey] = useState(false)
+  const [baseUrlDraft, setBaseUrlDraft] = useState(activeProviderBaseUrl)
+  const [modelsDraft, setModelsDraft] = useState(activeProviderModelsText)
+  const [savingEndpoint, setSavingEndpoint] = useState(false)
+  const [endpointFeedback, setEndpointFeedback] = useState<{ ok: boolean; text: string } | null>(null)
+  const baseUrlInputId = useId()
+  const modelsInputId = useId()
   const [configured, configure] = useState(activeProvider?.keyConfigured ?? false)
   const [worker, select] = useState(settings.models.roles.worker.modelId)
   const keyConfigured = live ? (activeProvider?.keyConfigured ?? false) : configured
   const workerModel = live ? settings.models.roles.worker.modelId : worker
   const folders = live ? settings.files.folders : (access ? settings.files.folders : [])
+
+  useEffect(() => {
+    setBaseUrlDraft(activeProviderBaseUrl)
+    setModelsDraft(activeProviderModelsText)
+  }, [activeProviderId, activeProviderBaseUrl, activeProviderModelsText])
+
+  useEffect(() => {
+    setEndpointFeedback(null)
+  }, [activeProviderId])
 
   const knownModelKeys = new Set<string>()
   for (const p of providers) {
@@ -116,13 +134,55 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
     }
   }
 
+  async function saveProviderConfig() {
+    if (!live || !onChange || !activeProvider) return
+    const trimmedUrl = baseUrlDraft.trim()
+    const parsedModels = Array.from(
+      new Set(
+        modelsDraft
+          .split(/[,，\n]/u)
+          .map(item => item.trim())
+          .filter(Boolean),
+      ),
+    )
+    setSavingEndpoint(true)
+    setEndpointFeedback(null)
+    try {
+      const ok = await onChange({
+        kind: 'configure-provider',
+        providerId: activeProvider.id,
+        baseUrl: trimmedUrl,
+        models: parsedModels,
+      })
+      if (ok !== false) {
+        setBaseUrlDraft(trimmedUrl)
+        setModelsDraft(parsedModels.join(', '))
+        setEndpointFeedback({ ok: true, text: '接口配置已保存' })
+      } else {
+        setEndpointFeedback({ ok: false, text: '保存失败，请检查地址和模型名称' })
+      }
+    } catch {
+      setEndpointFeedback({ ok: false, text: '保存失败，请检查地址和模型名称' })
+    } finally {
+      setSavingEndpoint(false)
+    }
+  }
+
   return <aside hidden={!visible}>
     <header><strong>设置</strong><small>{live ? '本地生效 · 无遥测' : '仅本次预览有效'}</small><button className="ml-auto" title="关闭设置" onClick={close}><X/></button></header>
     <div className="pages settings">
       <section><h3>模型与密钥</h3>
         {activeProvider ? <>
           {live && providers.length > 1 && <label>密钥服务商
-            <select value={activeProvider.id} onChange={e => { setSelectedProviderId(e.target.value); setKeyDraft('') }}>
+            <select value={activeProvider.id} onChange={e => {
+              const nextId = e.target.value
+              const nextProvider = providers.find(p => p.id === nextId)
+              setSelectedProviderId(nextId)
+              setKeyDraft('')
+              setBaseUrlDraft(nextProvider?.baseUrl ?? '')
+              setModelsDraft(nextProvider ? nextProvider.models.join(', ') : '')
+              setEndpointFeedback(null)
+            }}>
               {providers.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
           </label>}
@@ -147,6 +207,51 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
             />
             <button type="submit" className="primary shrink-0" disabled={savingKey || !keyDraft.trim()}>保存密钥</button>
           </form>}
+          {live && activeProvider.supportsCustomEndpoint === true && <div className="mt-2 space-y-2 rounded-lg border border-[var(--line)] bg-[var(--alt)]/40 p-2.5">
+            <div>
+              <label htmlFor={baseUrlInputId} style={{ minHeight: 'auto', marginTop: 0 }}>接口地址</label>
+              <input
+                id={baseUrlInputId}
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
+                placeholder="例如 https://api.example.com/v1"
+                value={baseUrlDraft}
+                disabled={savingEndpoint}
+                onChange={e => {
+                  setBaseUrlDraft(e.target.value)
+                  if (endpointFeedback) setEndpointFeedback(null)
+                }}
+              />
+            </div>
+            <div>
+              <label htmlFor={modelsInputId} style={{ minHeight: 'auto', marginTop: 0 }}>可用模型</label>
+              <input
+                id={modelsInputId}
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
+                placeholder="逗号分隔，例如 model-a, model-b"
+                value={modelsDraft}
+                disabled={savingEndpoint}
+                onChange={e => {
+                  setModelsDraft(e.target.value)
+                  if (endpointFeedback) setEndpointFeedback(null)
+                }}
+              />
+            </div>
+            <div className="setting-action" style={{ marginTop: 0 }}>
+              {endpointFeedback && <small role="status" style={{ color: endpointFeedback.ok ? 'var(--green)' : 'var(--rose)' }}>{endpointFeedback.text}</small>}
+              <button
+                type="button"
+                className="primary ml-auto shrink-0"
+                disabled={savingEndpoint}
+                onClick={() => void saveProviderConfig()}
+              >{savingEndpoint ? '保存中…' : '保存接口配置'}</button>
+            </div>
+          </div>}
           {(Object.keys(roles) as (keyof typeof roles)[]).map(k => {
             const currentRef = k === 'detail'
               ? (settings.models.roles.detail.inheritWorker ? undefined : settings.models.roles.detail.model)

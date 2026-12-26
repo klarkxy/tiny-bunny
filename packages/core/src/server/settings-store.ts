@@ -6,13 +6,78 @@ import type { FolderGrantInput } from '@tiny-bunny/core-contract';
 import type {
   Connection,
   FolderGrant,
+  ModelRef,
   ModelSettings,
   ProviderStatus,
   Settings,
   SettingsChange,
 } from '@tiny-bunny/shared-contract';
+import type { TinyBunnyRuntimeConfig } from '../runtime-host.js';
 
-import { HttpError } from './validation.js';
+export type RuntimeCustomProvidersMap = NonNullable<TinyBunnyRuntimeConfig['custom_provider']>;
+
+import {
+  HttpError,
+  validateProviderBaseUrl,
+  validateProviderModels,
+} from './validation.js';
+
+const CUSTOM_PROVIDER_PREFIX = 'custom_provider:';
+const CUSTOM_OPENAI_PROVIDER_ID = 'custom-openai';
+const IPV4_LOOPBACK_RE =
+  /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/u;
+
+/**
+ * Returns true if `rawUrl` is a valid `http://` or `https://` URL pointing to a loopback host
+ * (`localhost`, `127.0.0.0/8`, or `::1`).
+ */
+export function isLoopbackUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, '');
+  return (
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '0:0:0:0:0:0:0:1' ||
+    IPV4_LOOPBACK_RE.test(host)
+  );
+}
+
+function readEnvOpenAiBaseUrl(): string {
+  const candidate =
+    process.env.TINY_BUNNY_OPENAI_BASE_URL?.trim() ||
+    process.env.OPENAI_BASE_URL?.trim() ||
+    '';
+  if (!candidate) return '';
+  try {
+    return validateProviderBaseUrl(candidate, 'baseUrl');
+  } catch {
+    return '';
+  }
+}
+
+function readEnvOpenAiModels(): string[] {
+  const raw = process.env.TINY_BUNNY_OPENAI_MODEL?.trim() || '';
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    models.push(trimmed);
+  }
+  return models;
+}
 
 interface PrivateSecretsFile {
   apiKeys: Record<string, string>;
@@ -20,10 +85,22 @@ interface PrivateSecretsFile {
   folderPaths: Record<string, string>;
 }
 
+interface StoredProviderEntry {
+  id: string;
+  name: string;
+  models: string[];
+  baseUrl?: string;
+  supportsCustomEndpoint?: boolean;
+  /** True when the user explicitly cleared baseUrl, suppressing env fallback. */
+  baseUrlCleared?: boolean;
+  /** True when the user explicitly updated models, suppressing env model fallback. */
+  modelsConfigured?: boolean;
+}
+
 interface StoredSettingsFile {
   models: {
     roles: ModelSettings;
-    providers: Array<{ id: string; name: string; models: string[] }>;
+    providers: StoredProviderEntry[];
   };
   connections: Connection[];
   files: {
@@ -35,7 +112,13 @@ interface StoredSettingsFile {
   };
 }
 
-const DEFAULT_PROVIDERS: ReadonlyArray<{ id: string; name: string; models: readonly string[] }> = [
+const DEFAULT_PROVIDERS: ReadonlyArray<{
+  readonly id: string;
+  readonly name: string;
+  readonly models: readonly string[];
+  readonly baseUrl?: string;
+  readonly supportsCustomEndpoint?: boolean;
+}> = [
   {
     id: 'minimax',
     name: 'MiniMax',
@@ -44,6 +127,8 @@ const DEFAULT_PROVIDERS: ReadonlyArray<{ id: string; name: string; models: reado
   {
     id: 'openai',
     name: 'OpenAI',
+    supportsCustomEndpoint: true,
+    baseUrl: '',
     models: ['gpt-5', 'gpt-5-mini'],
   },
   {
@@ -51,21 +136,52 @@ const DEFAULT_PROVIDERS: ReadonlyArray<{ id: string; name: string; models: reado
     name: 'Anthropic',
     models: ['claude-sonnet-4-6', 'claude-opus-4-6'],
   },
+  {
+    id: CUSTOM_OPENAI_PROVIDER_ID,
+    name: '自定义接口（OpenAI 兼容）',
+    supportsCustomEndpoint: true,
+    baseUrl: '',
+    models: [],
+  },
 ];
 
+const DEFAULT_PROVIDERS_BY_ID = new Map(DEFAULT_PROVIDERS.map((p) => [p.id, p]));
+
 function createDefaultStoredSettings(): StoredSettingsFile {
-  return {
-    models: {
-      roles: {
+  const hasMiniMaxEnv = Boolean(process.env.MINIMAX_API_KEY?.trim());
+  const envBaseUrl = readEnvOpenAiBaseUrl();
+  const envModels = readEnvOpenAiModels();
+  const hasEnvOpenAiKey = Boolean(
+    process.env.TINY_BUNNY_OPENAI_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim(),
+  );
+  const useEnvCustomDefault =
+    !hasMiniMaxEnv &&
+    envBaseUrl.length > 0 &&
+    envModels.length > 0 &&
+    (isLoopbackUrl(envBaseUrl) || hasEnvOpenAiKey);
+
+  const defaultRoles: ModelSettings = useEnvCustomDefault
+    ? {
+        bunny: { providerId: CUSTOM_OPENAI_PROVIDER_ID, modelId: envModels[0]! },
+        planner: { providerId: CUSTOM_OPENAI_PROVIDER_ID, modelId: envModels[0]! },
+        worker: { providerId: CUSTOM_OPENAI_PROVIDER_ID, modelId: envModels[0]! },
+        detail: { inheritWorker: true },
+      }
+    : {
         bunny: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
         planner: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
         worker: { providerId: 'minimax', modelId: 'MiniMax-M2.5' },
         detail: { inheritWorker: true },
-      },
+      };
+
+  return {
+    models: {
+      roles: defaultRoles,
       providers: DEFAULT_PROVIDERS.map((p) => ({
         id: p.id,
         name: p.name,
         models: [...p.models],
+        ...(p.supportsCustomEndpoint ? { supportsCustomEndpoint: true, baseUrl: p.baseUrl ?? '' } : {}),
       })),
     },
     connections: [],
@@ -135,13 +251,52 @@ export class SettingsStore {
     try {
       const parsed = JSON.parse(readFileSync(this.settingsPath, 'utf8')) as Partial<StoredSettingsFile>;
       const roles = parsed.models?.roles ?? fallback.models.roles;
-      const providers = Array.isArray(parsed.models?.providers) && parsed.models.providers.length > 0
-        ? parsed.models.providers.map((p) => ({
-            id: String(p.id),
-            name: String(p.name),
-            models: Array.isArray(p.models) ? p.models.map(String) : [],
-          }))
-        : fallback.models.providers;
+      const providers: StoredProviderEntry[] =
+        Array.isArray(parsed.models?.providers) && parsed.models.providers.length > 0
+          ? parsed.models.providers
+              .filter((p) => p && typeof p === 'object' && typeof p.id === 'string' && p.id.trim())
+              .map((p) => {
+                const id = String(p.id).trim();
+                const defaultDef = DEFAULT_PROVIDERS_BY_ID.get(id);
+                const supportsCustomEndpoint =
+                  typeof p.supportsCustomEndpoint === 'boolean'
+                    ? p.supportsCustomEndpoint || Boolean(defaultDef?.supportsCustomEndpoint)
+                    : Boolean(defaultDef?.supportsCustomEndpoint);
+                let sanitizedBaseUrl = '';
+                if (typeof p.baseUrl === 'string' && p.baseUrl.trim()) {
+                  try {
+                    sanitizedBaseUrl = validateProviderBaseUrl(p.baseUrl, 'baseUrl');
+                  } catch {
+                    sanitizedBaseUrl = '';
+                  }
+                }
+                const models = Array.isArray(p.models)
+                  ? [...new Set(p.models.map((m) => String(m).trim()).filter(Boolean))]
+                  : [];
+                return {
+                  id,
+                  name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : defaultDef?.name ?? id,
+                  models,
+                  ...(supportsCustomEndpoint ? { supportsCustomEndpoint: true, baseUrl: sanitizedBaseUrl } : {}),
+                  ...(p.baseUrlCleared === true ? { baseUrlCleared: true } : {}),
+                  ...(p.modelsConfigured === true ? { modelsConfigured: true } : {}),
+                };
+              })
+          : fallback.models.providers;
+
+      // Ensure newly introduced default providers (e.g. custom-openai) appear when upgrading old settings.json.
+      for (const defaultProvider of DEFAULT_PROVIDERS) {
+        if (!providers.some((p) => p.id === defaultProvider.id)) {
+          providers.push({
+            id: defaultProvider.id,
+            name: defaultProvider.name,
+            models: [...defaultProvider.models],
+            ...(defaultProvider.supportsCustomEndpoint
+              ? { supportsCustomEndpoint: true, baseUrl: defaultProvider.baseUrl ?? '' }
+              : {}),
+          });
+        }
+      }
       const connections: Connection[] = Array.isArray(parsed.connections)
         ? parsed.connections.map((c) => ({
             id: String(c.id),
@@ -224,11 +379,47 @@ export class SettingsStore {
   }
 
   private persistSettings(): void {
-    writeJsonAtomic(this.settingsPath, this.stored);
+    // Strip any accidental secret fields defensively; API keys stay exclusively in private-secrets.json.
+    const sanitized: StoredSettingsFile = {
+      models: {
+        roles: this.stored.models.roles,
+        providers: this.stored.models.providers.map((p) => ({
+          id: p.id,
+          name: p.name,
+          models: [...p.models],
+          ...(p.supportsCustomEndpoint ? { supportsCustomEndpoint: true, baseUrl: p.baseUrl ?? '' } : {}),
+          ...(p.baseUrlCleared ? { baseUrlCleared: true } : {}),
+          ...(p.modelsConfigured ? { modelsConfigured: true } : {}),
+        })),
+      },
+      connections: this.stored.connections,
+      files: this.stored.files,
+      preferences: this.stored.preferences,
+    };
+    writeJsonAtomic(this.settingsPath, sanitized);
   }
 
   private persistSecrets(): void {
     writeJsonAtomic(this.secretsPath, this.secrets, 0o600);
+  }
+
+  private resolveProviderBaseUrl(provider: StoredProviderEntry): string {
+    const stored = provider.baseUrl?.trim() ?? '';
+    if (stored) return stored;
+    if (provider.id === CUSTOM_OPENAI_PROVIDER_ID && !provider.baseUrlCleared) {
+      return readEnvOpenAiBaseUrl();
+    }
+    return '';
+  }
+
+  private resolveProviderModels(provider: StoredProviderEntry): string[] {
+    if (provider.models.length > 0 || provider.modelsConfigured) {
+      return [...provider.models];
+    }
+    if (provider.id === CUSTOM_OPENAI_PROVIDER_ID) {
+      return readEnvOpenAiModels();
+    }
+    return [];
   }
 
   private hasEnvApiKey(providerId: string): boolean {
@@ -236,6 +427,11 @@ export class SettingsStore {
     if (providerId === 'minimax') return Boolean(process.env.MINIMAX_API_KEY?.trim());
     if (providerId === 'openai') return Boolean(process.env.OPENAI_API_KEY?.trim());
     if (providerId === 'anthropic') return Boolean(process.env.ANTHROPIC_API_KEY?.trim());
+    if (providerId === CUSTOM_OPENAI_PROVIDER_ID) {
+      return Boolean(
+        process.env.TINY_BUNNY_OPENAI_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim(),
+      );
+    }
     return false;
   }
 
@@ -249,7 +445,136 @@ export class SettingsStore {
     if (providerId === 'minimax') return process.env.MINIMAX_API_KEY?.trim() || undefined;
     if (providerId === 'openai') return process.env.OPENAI_API_KEY?.trim() || undefined;
     if (providerId === 'anthropic') return process.env.ANTHROPIC_API_KEY?.trim() || undefined;
+    if (providerId === CUSTOM_OPENAI_PROVIDER_ID) {
+      return (
+        process.env.TINY_BUNNY_OPENAI_API_KEY?.trim() ||
+        process.env.OPENAI_API_KEY?.trim() ||
+        undefined
+      );
+    }
     return undefined;
+  }
+
+  /**
+   * Builds the upstream `local-runtime-v2` `custom_provider` map for all `supportsCustomEndpoint`
+   * providers that have both a valid `baseUrl` and at least one configured model.
+   *
+   * Note: In `local-runtime-v2`, these providers are addressed with the `custom_provider:<id>` prefix.
+   */
+  getCustomProvidersForRuntime(): RuntimeCustomProvidersMap {
+    const customProviders: RuntimeCustomProvidersMap = {};
+    for (const provider of this.stored.models.providers) {
+      if (!provider.supportsCustomEndpoint) continue;
+      const baseUrl = this.resolveProviderBaseUrl(provider);
+      const models = this.resolveProviderModels(provider);
+      if (!baseUrl || models.length === 0) continue;
+
+      const storedKey = this.getApiKey(provider.id);
+      const apiKey = storedKey || (isLoopbackUrl(baseUrl) ? 'local-byok' : '');
+      customProviders[provider.id] = {
+        enabled: true,
+        name: provider.name,
+        api: 'openai-completions',
+        options: {
+          baseURL: baseUrl,
+          apiKey,
+          authMode: 'api-key',
+        },
+        models: Object.fromEntries(
+          models.map((m) => [m, { name: m, reasoning: true }]),
+        ),
+      };
+    }
+    return customProviders;
+  }
+
+  /**
+   * Maps a public settings `providerId` into the provider identifier expected by `local-runtime-v2`.
+   * Providers exported via `getCustomProvidersForRuntime()` use `custom_provider:<providerId>`.
+   */
+  toRuntimeProviderId(providerId: string): string {
+    const trimmed = providerId.trim();
+    if (!trimmed) return trimmed;
+    if (trimmed.startsWith(CUSTOM_PROVIDER_PREFIX)) return trimmed;
+    const customProviders = this.getCustomProvidersForRuntime();
+    if (Object.prototype.hasOwnProperty.call(customProviders, trimmed)) {
+      return `${CUSTOM_PROVIDER_PREFIX}${trimmed}`;
+    }
+    return trimmed;
+  }
+
+  /**
+   * Returns true if at least one live provider is ready:
+   * - MiniMax has an API key configured, OR
+   * - Any `supportsCustomEndpoint` provider has a `baseUrl`, >= 1 model, and either targets loopback
+   *   or has an API key configured.
+   */
+  hasConfiguredLiveProvider(): boolean {
+    if (Boolean(this.getApiKey('minimax'))) return true;
+    for (const provider of this.stored.models.providers) {
+      if (!provider.supportsCustomEndpoint) continue;
+      const baseUrl = this.resolveProviderBaseUrl(provider);
+      const models = this.resolveProviderModels(provider);
+      if (!baseUrl || models.length === 0) continue;
+      if (isLoopbackUrl(baseUrl) || Boolean(this.getApiKey(provider.id))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns true if `providerId` represents a custom-endpoint-capable provider.
+   */
+  isCustomEndpointProvider(providerId: string): boolean {
+    return Boolean(
+      this.stored.models.providers.find((p) => p.id === providerId)?.supportsCustomEndpoint,
+    );
+  }
+
+  /**
+   * Resolves a runnable model reference for the live runtime.
+   * Keeps `preferred` when its provider is configured; otherwise falls back to the first
+   * configured custom OpenAI-compatible provider so custom BYOK works immediately without a MiniMax key.
+   */
+  resolveRunnableModelRef(preferred: ModelRef): ModelRef {
+    const providerId = preferred.providerId.trim();
+    const modelId = preferred.modelId.trim();
+    if (providerId && modelId) {
+      if (providerId === 'minimax' && Boolean(this.getApiKey('minimax'))) {
+        return preferred;
+      }
+      const matched = this.stored.models.providers.find((p) => p.id === providerId);
+      if (matched?.supportsCustomEndpoint) {
+        const baseUrl = this.resolveProviderBaseUrl(matched);
+        const models = this.resolveProviderModels(matched);
+        if (
+          baseUrl &&
+          models.includes(modelId) &&
+          (isLoopbackUrl(baseUrl) || Boolean(this.getApiKey(matched.id)))
+        ) {
+          return preferred;
+        }
+      } else if (providerId !== 'minimax' && Boolean(this.getApiKey(providerId))) {
+        return preferred;
+      }
+    }
+
+    // Fall back to the first ready custom OpenAI-compatible provider (preferring custom-openai).
+    const ordered = [
+      ...this.stored.models.providers.filter((p) => p.id === CUSTOM_OPENAI_PROVIDER_ID),
+      ...this.stored.models.providers.filter((p) => p.id !== CUSTOM_OPENAI_PROVIDER_ID),
+    ];
+    for (const provider of ordered) {
+      if (!provider.supportsCustomEndpoint) continue;
+      const baseUrl = this.resolveProviderBaseUrl(provider);
+      const models = this.resolveProviderModels(provider);
+      if (!baseUrl || models.length === 0) continue;
+      if (isLoopbackUrl(baseUrl) || Boolean(this.getApiKey(provider.id))) {
+        return { providerId: provider.id, modelId: models[0]! };
+      }
+    }
+    return preferred;
   }
 
   /**
@@ -263,12 +588,20 @@ export class SettingsStore {
    * Returns Renderer-safe Settings snapshot with all hard invariants enforced.
    */
   getSettings(): Settings {
-    const providers: ProviderStatus[] = this.stored.models.providers.map((provider) => ({
-      id: provider.id,
-      name: provider.name,
-      keyConfigured: Boolean(this.secrets.apiKeys[provider.id]) || this.hasEnvApiKey(provider.id),
-      models: [...provider.models],
-    }));
+    const providers: ProviderStatus[] = this.stored.models.providers.map((provider) => {
+      const effectiveBaseUrl = this.resolveProviderBaseUrl(provider);
+      const effectiveModels = this.resolveProviderModels(provider);
+      return {
+        id: provider.id,
+        name: provider.name,
+        keyConfigured: Boolean(this.secrets.apiKeys[provider.id]) || this.hasEnvApiKey(provider.id),
+        models: [...effectiveModels],
+        ...(provider.supportsCustomEndpoint ? { supportsCustomEndpoint: true } : {}),
+        ...(provider.supportsCustomEndpoint || effectiveBaseUrl
+          ? { baseUrl: effectiveBaseUrl }
+          : {}),
+      };
+    });
 
     return {
       models: {
@@ -355,6 +688,47 @@ export class SettingsStore {
           this.secrets.removedEnvProviders.push(change.providerId);
         }
         this.persistSecrets();
+        return this.getSettings();
+      }
+      case 'configure-provider': {
+        const providerId = change.providerId.trim();
+        const validatedBaseUrl =
+          change.baseUrl !== undefined
+            ? validateProviderBaseUrl(change.baseUrl, 'baseUrl')
+            : undefined;
+        const cleanedModels =
+          change.models !== undefined
+            ? [...validateProviderModels(change.models, 'models')]
+            : undefined;
+
+        let provider = this.stored.models.providers.find((p) => p.id === providerId);
+        if (!provider) {
+          provider = {
+            id: providerId,
+            name: providerId,
+            supportsCustomEndpoint: true,
+            baseUrl: '',
+            models: [],
+          };
+          this.stored.models.providers.push(provider);
+        } else if (validatedBaseUrl && !provider.supportsCustomEndpoint) {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            `Provider "${providerId}" does not support custom endpoint configuration.`,
+          );
+        }
+
+        if (validatedBaseUrl !== undefined && provider.supportsCustomEndpoint) {
+          provider.baseUrl = validatedBaseUrl;
+          provider.baseUrlCleared = validatedBaseUrl.length === 0;
+        }
+        if (cleanedModels !== undefined) {
+          provider.models = cleanedModels;
+          provider.modelsConfigured = true;
+        }
+
+        this.persistSettings();
         return this.getSettings();
       }
       case 'connection': {

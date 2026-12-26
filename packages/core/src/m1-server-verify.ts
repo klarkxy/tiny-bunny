@@ -1091,6 +1091,176 @@ export async function runM1ServerVerify(options: {
       await winServer.close();
     }
 
+    // 14. Custom BYOK provider endpoint/models configuration, strict URL validation & persistence
+    const byokDir = path.join(dataDir, 'custom-provider-check');
+    const prevEnvBaseUrl = process.env.TINY_BUNNY_OPENAI_BASE_URL;
+    const prevEnvModel = process.env.TINY_BUNNY_OPENAI_MODEL;
+    delete process.env.TINY_BUNNY_OPENAI_BASE_URL;
+    delete process.env.TINY_BUNNY_OPENAI_MODEL;
+
+    const byokServer1 = await startCoreServer({
+      dataDir: byokDir,
+      runtimeMode: 'offline',
+      writeIpcFile: false,
+    });
+    let byokServer2: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    try {
+      const initialSettings = (
+        await rawHttpRequest({
+          port: byokServer1.port,
+          method: 'GET',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        })
+      ).json<Settings>();
+      const customDefault = initialSettings.models.providers.find((p) => p.id === 'custom-openai');
+      const openaiDefault = initialSettings.models.providers.find((p) => p.id === 'openai');
+      assert.ok(customDefault, 'Default providers must include custom-openai');
+      assert.equal(customDefault.supportsCustomEndpoint, true);
+      assert.equal(openaiDefault?.supportsCustomEndpoint, true);
+
+      // Invalid URLs and unexpected secret fields must be rejected with 400.
+      for (const badUrl of [
+        'ftp://127.0.0.1:8080/v1',
+        'javascript:alert(1)',
+        'not-a-valid-url',
+        'http://user:pass@127.0.0.1:8080/v1',
+      ]) {
+        const badRes = await rawHttpRequest({
+          port: byokServer1.port,
+          method: 'PUT',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+          body: JSON.stringify({
+            kind: 'configure-provider',
+            providerId: 'custom-openai',
+            baseUrl: badUrl,
+          }),
+        });
+        assert.equal(badRes.status, 400, `Invalid baseUrl "${badUrl}" must return 400`);
+      }
+
+      const badExtraSecretField = await rawHttpRequest({
+        port: byokServer1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        body: JSON.stringify({
+          kind: 'configure-provider',
+          providerId: 'custom-openai',
+          baseUrl: 'http://127.0.0.1:18080/v1',
+          apiKey: 'sk-must-be-rejected',
+        }),
+      });
+      assert.equal(
+        badExtraSecretField.status,
+        400,
+        'configure-provider must reject unexpected apiKey field',
+      );
+
+      // Valid configure-provider persists baseUrl + deduplicated trimmed models.
+      const okConfigure = await rawHttpRequest({
+        port: byokServer1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        body: JSON.stringify({
+          kind: 'configure-provider',
+          providerId: 'custom-openai',
+          baseUrl: 'http://127.0.0.1:18080/v1',
+          models: ['  gateway/flash  ', 'gateway/pro', 'gateway/flash', '   '],
+        }),
+      });
+      assert.equal(okConfigure.status, 200);
+      const configured = okConfigure
+        .json<Settings>()
+        .models.providers.find((p) => p.id === 'custom-openai');
+      assert.equal(configured?.baseUrl, 'http://127.0.0.1:18080/v1');
+      assert.deepEqual(configured?.models, ['gateway/flash', 'gateway/pro']);
+      assert.equal(
+        byokServer1.engine.settings.toRuntimeProviderId('custom-openai'),
+        'custom_provider:custom-openai',
+      );
+      assert.equal(byokServer1.engine.settings.hasConfiguredLiveProvider(), true);
+      const runtimeMap = byokServer1.engine.settings.getCustomProvidersForRuntime();
+      assert.equal(runtimeMap['custom-openai']?.api, 'openai-completions');
+      assert.equal(runtimeMap['custom-openai']?.options?.baseURL, 'http://127.0.0.1:18080/v1');
+      assert.equal(runtimeMap['custom-openai']?.options?.apiKey, 'local-byok');
+
+      // Storing an API key stays in private-secrets.json and never enters settings.json.
+      const customSecret = 'sk-custom-byok-never-in-settings-json';
+      const setCustomKey = await rawHttpRequest({
+        port: byokServer1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        body: JSON.stringify({
+          kind: 'set-key',
+          providerId: 'custom-openai',
+          value: customSecret,
+        }),
+      });
+      assert.equal(setCustomKey.status, 200);
+      const settingsJsonText = readFileSync(byokServer1.engine.settings.settingsPath, 'utf8');
+      assert.ok(
+        !settingsJsonText.includes(customSecret),
+        'API key must never be persisted into settings.json',
+      );
+
+      await byokServer1.close();
+
+      // Restart and verify persisted baseUrl + models survive, and explicit empty baseUrl suppresses env fallback.
+      process.env.TINY_BUNNY_OPENAI_BASE_URL = 'http://127.0.0.1:19999/v1';
+      process.env.TINY_BUNNY_OPENAI_MODEL = 'env/fallback-model';
+      byokServer2 = await startCoreServer({
+        dataDir: byokDir,
+        runtimeMode: 'offline',
+        writeIpcFile: false,
+      });
+      const persistedSettings = (
+        await rawHttpRequest({
+          port: byokServer2.port,
+          method: 'GET',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer2.ownerToken, byokServer2.port),
+        })
+      ).json<Settings>();
+      const persistedCustom = persistedSettings.models.providers.find(
+        (p) => p.id === 'custom-openai',
+      );
+      assert.equal(persistedCustom?.baseUrl, 'http://127.0.0.1:18080/v1');
+      assert.deepEqual(persistedCustom?.models, ['gateway/flash', 'gateway/pro']);
+
+      const clearedRes = await rawHttpRequest({
+        port: byokServer2.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(byokServer2.ownerToken, byokServer2.port),
+        body: JSON.stringify({
+          kind: 'configure-provider',
+          providerId: 'custom-openai',
+          baseUrl: '',
+        }),
+      });
+      assert.equal(clearedRes.status, 200);
+      const clearedCustom = clearedRes
+        .json<Settings>()
+        .models.providers.find((p) => p.id === 'custom-openai');
+      assert.equal(
+        clearedCustom?.baseUrl,
+        '',
+        'Explicitly clearing baseUrl must suppress environment variable fallback',
+      );
+      pass('Custom provider configure-provider persistence, URL validation, secret separation & env fallback suppression verified');
+    } finally {
+      await byokServer1.close().catch(() => undefined);
+      await byokServer2?.close().catch(() => undefined);
+      if (prevEnvBaseUrl === undefined) delete process.env.TINY_BUNNY_OPENAI_BASE_URL;
+      else process.env.TINY_BUNNY_OPENAI_BASE_URL = prevEnvBaseUrl;
+      if (prevEnvModel === undefined) delete process.env.TINY_BUNNY_OPENAI_MODEL;
+      else process.env.TINY_BUNNY_OPENAI_MODEL = prevEnvModel;
+    }
+
     return {
       passed: true,
       dataDir,

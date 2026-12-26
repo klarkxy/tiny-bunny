@@ -400,6 +400,88 @@ function validateModelSettings(raw: unknown): ModelSettings {
   throw new HttpError(400, 'VALIDATION_ERROR', 'roles.detail.inheritWorker must be a boolean.');
 }
 
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/u;
+
+/**
+ * Validates an optional custom provider endpoint base URL.
+ * Empty string is allowed (explicitly clears the endpoint); non-empty values must be valid
+ * `http://` or `https://` URLs without embedded credentials.
+ */
+export function validateProviderBaseUrl(raw: unknown, field = 'baseUrl'): string {
+  if (typeof raw !== 'string') {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${field} must be a string.`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > 2048) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${field} exceeds maximum length (2048).`);
+  }
+  if (CONTROL_CHARS_RE.test(trimmed)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${field} must not contain control characters.`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${field} must be a valid http:// or https:// URL.`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${field} must use http:// or https:// protocol.`);
+  }
+  if (!parsed.hostname) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${field} must include a valid host.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${field} must not embed credentials; configure the API key separately.`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Validates, trims, and deduplicates a provider model ID list.
+ */
+export function validateProviderModels(raw: unknown, field = 'models'): readonly string[] {
+  if (!Array.isArray(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${field} must be an array of strings.`);
+  }
+  if (raw.length > 200) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${field} exceeds maximum count (200).`);
+  }
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (let idx = 0; idx < raw.length; idx += 1) {
+    const item = raw[idx];
+    if (typeof item !== 'string') {
+      throw new HttpError(400, 'VALIDATION_ERROR', `${field}[${idx}] must be a string.`);
+    }
+    if (CONTROL_CHARS_RE.test(item)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${field}[${idx}] must not contain control characters.`,
+      );
+    }
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (trimmed.length > 256) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${field}[${idx}] exceeds maximum length (256).`,
+      );
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      cleaned.push(trimmed);
+    }
+  }
+  return cleaned;
+}
+
 /**
  * Runtime schema validation for `PUT /v1/settings`.
  * Enforces zero-telemetry invariant (`telemetry: false` cannot be overridden) and rejects unknown/sensitive overrides.
@@ -431,6 +513,27 @@ export function validateSettingsChange(raw: unknown): SettingsChange {
       assertOnlyKeys(raw, ['kind', 'providerId'], 'settings(remove-key)');
       const providerId = requireNonEmptyString(raw.providerId, 'providerId', 128);
       return { kind: 'remove-key', providerId };
+    }
+    case 'configure-provider': {
+      assertOnlyKeys(raw, ['kind', 'providerId', 'baseUrl', 'models'], 'settings(configure-provider)');
+      const providerId = requireNonEmptyString(raw.providerId, 'providerId', 128);
+      if (/[\s/]/u.test(providerId)) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          'providerId must not contain whitespace or "/".',
+        );
+      }
+      const baseUrl =
+        raw.baseUrl !== undefined ? validateProviderBaseUrl(raw.baseUrl, 'baseUrl') : undefined;
+      const models =
+        raw.models !== undefined ? validateProviderModels(raw.models, 'models') : undefined;
+      return {
+        kind: 'configure-provider',
+        providerId,
+        ...(baseUrl !== undefined ? { baseUrl } : {}),
+        ...(models !== undefined ? { models } : {}),
+      };
     }
     case 'connection': {
       assertOnlyKeys(raw, ['kind', 'id', 'enabled'], 'settings(connection)');

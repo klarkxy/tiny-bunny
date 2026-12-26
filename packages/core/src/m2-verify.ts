@@ -24,6 +24,8 @@ import {
   type TinyBunnyRuntimeConfig,
   type TinyBunnyRuntimeHost,
 } from './runtime-host.js';
+import { isLoopbackUrl } from './server/settings-store.js';
+import { validateProviderBaseUrl } from './server/validation.js';
 
 export interface M2VerifyCheckResult {
   readonly id: string;
@@ -67,8 +69,11 @@ export interface M2BenchCaseResult {
   readonly dispatchedAgents: readonly string[];
   readonly totalInputTokens: number;
   readonly totalOutputTokens: number;
+  readonly totalReasoningTokens?: number;
   readonly totalCacheReadTokens: number;
+  readonly totalCacheWriteTokens?: number;
   readonly totalTokens: number;
+  readonly llmCalls?: number;
   readonly succeeded: boolean;
   readonly assistantPreview: string;
   readonly error?: string;
@@ -166,66 +171,160 @@ function readFrozenSessionAgentDefinition(
   }
 }
 
+interface SessionTokenTotals {
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  callCount: number;
+  totalTokens: number;
+}
+
 function readSessionTokenTotalsFromDb(
   dataDir: string,
   sessionIds: readonly string[],
-): {
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  totalTokens: number;
-} {
+): SessionTokenTotals {
+  const empty: SessionTokenTotals = {
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    callCount: 0,
+    totalTokens: 0,
+  };
   if (sessionIds.length === 0) {
-    return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 };
+    return empty;
   }
   const dbPath = path.join(dataDir, 'v2', 'sqlite', 'runtime-state.sqlite');
   if (!existsSync(dbPath)) {
-    return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 };
+    return empty;
   }
   const req = createRequire(import.meta.url);
   const Database = req('better-sqlite3') as BetterSqlite3Ctor;
-  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  let db: BetterSqlite3ReadonlyDb | undefined;
   try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true });
     const placeholders = sessionIds.map(() => '?').join(', ');
-    const rows = db
-      .prepare(
-        `SELECT payload_json FROM local_runtime_messages WHERE session_id IN (${placeholders})`,
-      )
-      .all(...sessionIds) as Array<{ payload_json?: string }>;
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadTokens = 0;
-    for (const row of rows) {
-      if (!row.payload_json) continue;
-      try {
-        const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
-        const usage = (parsed.usage ??
-          (parsed.message as Record<string, unknown> | undefined)?.usage) as
-          | Record<string, unknown>
-          | undefined;
-        if (!usage || typeof usage !== 'object') continue;
-        const input = Number(usage.input ?? usage.inputTokens ?? usage.input_tokens ?? 0);
-        const output = Number(usage.output ?? usage.outputTokens ?? usage.output_tokens ?? 0);
-        const cacheRead = Number(
-          usage.cacheRead ?? usage.cacheReadTokens ?? usage.cache_read_input_tokens ?? 0,
-        );
-        if (Number.isFinite(input)) inputTokens += input;
-        if (Number.isFinite(output)) outputTokens += output;
-        if (Number.isFinite(cacheRead)) cacheReadTokens += cacheRead;
-      } catch {
-        // Ignore non-usage rows.
+
+    // Primary source: upstream local-runtime-v2 `local_runtime_token_usage` table.
+    try {
+      const row = db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(input_tokens), 0) AS input_tokens,
+             COALESCE(SUM(output_tokens), 0) AS output_tokens,
+             COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+             COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+             COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+             COUNT(*) AS call_count
+           FROM local_runtime_token_usage
+           WHERE session_id IN (${placeholders})`,
+        )
+        .get(...sessionIds) as
+        | {
+            input_tokens?: number;
+            output_tokens?: number;
+            reasoning_tokens?: number;
+            cache_read_tokens?: number;
+            cache_write_tokens?: number;
+            call_count?: number;
+          }
+        | undefined;
+      const callCount = Number(row?.call_count ?? 0);
+      if (Number.isFinite(callCount) && callCount > 0) {
+        const inputTokens = Number(row?.input_tokens ?? 0);
+        const outputTokens = Number(row?.output_tokens ?? 0);
+        const reasoningTokens = Number(row?.reasoning_tokens ?? 0);
+        const cacheReadTokens = Number(row?.cache_read_tokens ?? 0);
+        const cacheWriteTokens = Number(row?.cache_write_tokens ?? 0);
+        const safeIn = Number.isFinite(inputTokens) ? inputTokens : 0;
+        const safeOut = Number.isFinite(outputTokens) ? outputTokens : 0;
+        const safeReason = Number.isFinite(reasoningTokens) ? reasoningTokens : 0;
+        const safeCacheRead = Number.isFinite(cacheReadTokens) ? cacheReadTokens : 0;
+        const safeCacheWrite = Number.isFinite(cacheWriteTokens) ? cacheWriteTokens : 0;
+        return {
+          inputTokens: safeIn,
+          outputTokens: safeOut,
+          reasoningTokens: safeReason,
+          cacheReadTokens: safeCacheRead,
+          cacheWriteTokens: safeCacheWrite,
+          callCount,
+          totalTokens: safeIn + safeOut + safeReason + safeCacheRead + safeCacheWrite,
+        };
       }
+    } catch {
+      // Fall through to legacy message payload fallback when table is absent.
     }
-    return {
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      totalTokens: inputTokens + outputTokens + cacheReadTokens,
-    };
+
+    // Fallback: scan legacy `local_runtime_messages` payloads if token_usage had no rows.
+    try {
+      const rows = db
+        .prepare(
+          `SELECT payload_json FROM local_runtime_messages WHERE session_id IN (${placeholders})`,
+        )
+        .all(...sessionIds) as Array<{ payload_json?: string }>;
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let reasoningTokens = 0;
+      let cacheReadTokens = 0;
+      let cacheWriteTokens = 0;
+      let callCount = 0;
+      for (const row of rows) {
+        if (!row.payload_json) continue;
+        try {
+          const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+          const usage = (parsed.usage ??
+            (parsed.message as Record<string, unknown> | undefined)?.usage) as
+            | Record<string, unknown>
+            | undefined;
+          if (!usage || typeof usage !== 'object') continue;
+          const input = Number(usage.input ?? usage.inputTokens ?? usage.input_tokens ?? 0);
+          const output = Number(usage.output ?? usage.outputTokens ?? usage.output_tokens ?? 0);
+          const reasoning = Number(
+            usage.reasoning ?? usage.reasoningTokens ?? usage.reasoning_tokens ?? 0,
+          );
+          const cacheRead = Number(
+            usage.cacheRead ??
+              usage.cacheReadTokens ??
+              usage.cache_read_tokens ??
+              usage.cache_read_input_tokens ??
+              0,
+          );
+          const cacheWrite = Number(
+            usage.cacheWrite ??
+              usage.cacheWriteTokens ??
+              usage.cache_write_tokens ??
+              usage.cache_creation_input_tokens ??
+              0,
+          );
+          if (Number.isFinite(input)) inputTokens += input;
+          if (Number.isFinite(output)) outputTokens += output;
+          if (Number.isFinite(reasoning)) reasoningTokens += reasoning;
+          if (Number.isFinite(cacheRead)) cacheReadTokens += cacheRead;
+          if (Number.isFinite(cacheWrite)) cacheWriteTokens += cacheWrite;
+          callCount += 1;
+        } catch {
+          // Ignore non-usage rows.
+        }
+      }
+      return {
+        inputTokens,
+        outputTokens,
+        reasoningTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        callCount,
+        totalTokens: inputTokens + outputTokens + reasoningTokens + cacheReadTokens + cacheWriteTokens,
+      };
+    } catch {
+      return empty;
+    }
   } catch {
-    return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 };
+    return empty;
   } finally {
-    db.close();
+    db?.close();
   }
 }
 
@@ -1154,12 +1253,120 @@ async function consumeStreamWithDeadline<T extends { readonly dataJson?: string 
   }
 }
 
+const BENCH_CUSTOM_PROVIDER_KEY = 'custom-openai';
+const BENCH_CUSTOM_PROVIDER_ID = `custom_provider:${BENCH_CUSTOM_PROVIDER_KEY}`;
+
+type BenchBackendConfig =
+  | {
+      readonly kind: 'minimax';
+      readonly apiKey: string;
+    }
+  | {
+      readonly kind: 'custom-openai';
+      readonly baseUrl: string;
+      readonly apiKey: string;
+      readonly defaultModelId: string;
+    };
+
+function normalizeCustomBenchModelRef(raw: string | undefined, fallbackModelId: string): {
+  readonly qualified: string;
+  readonly modelId: string;
+} {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return {
+      qualified: `${BENCH_CUSTOM_PROVIDER_ID}/${fallbackModelId}`,
+      modelId: fallbackModelId,
+    };
+  }
+  if (trimmed.startsWith(`${BENCH_CUSTOM_PROVIDER_ID}/`)) {
+    const modelId = trimmed.slice(BENCH_CUSTOM_PROVIDER_ID.length + 1);
+    return { qualified: trimmed, modelId: modelId || fallbackModelId };
+  }
+  if (trimmed.startsWith(`${BENCH_CUSTOM_PROVIDER_KEY}/`)) {
+    const modelId = trimmed.slice(BENCH_CUSTOM_PROVIDER_KEY.length + 1);
+    return {
+      qualified: `${BENCH_CUSTOM_PROVIDER_ID}/${modelId || fallbackModelId}`,
+      modelId: modelId || fallbackModelId,
+    };
+  }
+  if (trimmed.startsWith('custom_provider:')) {
+    const slash = trimmed.indexOf('/');
+    const modelId = slash > 0 ? trimmed.slice(slash + 1) : fallbackModelId;
+    return { qualified: trimmed, modelId: modelId || fallbackModelId };
+  }
+  return {
+    qualified: `${BENCH_CUSTOM_PROVIDER_ID}/${trimmed}`,
+    modelId: trimmed,
+  };
+}
+
+function resolveBenchBackendFromEnv(): {
+  readonly backend?: BenchBackendConfig;
+  readonly skipReason?: string;
+} {
+  const minimaxKey = process.env.MINIMAX_API_KEY?.trim() || '';
+  const explicitTinyBunnyBaseUrl = process.env.TINY_BUNNY_OPENAI_BASE_URL?.trim() || '';
+  const rawCustomBaseUrl = explicitTinyBunnyBaseUrl || process.env.OPENAI_BASE_URL?.trim() || '';
+  const customModel = process.env.TINY_BUNNY_OPENAI_MODEL?.trim() || '';
+
+  let validatedCustomBaseUrl = '';
+  if (rawCustomBaseUrl) {
+    try {
+      validatedCustomBaseUrl = validateProviderBaseUrl(rawCustomBaseUrl, 'TINY_BUNNY_OPENAI_BASE_URL');
+    } catch {
+      validatedCustomBaseUrl = '';
+    }
+  }
+  const customApiKey =
+    process.env.TINY_BUNNY_OPENAI_API_KEY?.trim() ||
+    process.env.OPENAI_API_KEY?.trim() ||
+    (validatedCustomBaseUrl && isLoopbackUrl(validatedCustomBaseUrl) ? 'local-byok' : '');
+
+  const customReady = Boolean(validatedCustomBaseUrl && customModel && customApiKey);
+
+  // Prefer explicit TINY_BUNNY_OPENAI_BASE_URL + TINY_BUNNY_OPENAI_MODEL when set.
+  if (explicitTinyBunnyBaseUrl && customReady) {
+    return {
+      backend: {
+        kind: 'custom-openai',
+        baseUrl: validatedCustomBaseUrl,
+        apiKey: customApiKey,
+        defaultModelId: customModel,
+      },
+    };
+  }
+  if (minimaxKey) {
+    return {
+      backend: {
+        kind: 'minimax',
+        apiKey: minimaxKey,
+      },
+    };
+  }
+  if (customReady) {
+    return {
+      backend: {
+        kind: 'custom-openai',
+        baseUrl: validatedCustomBaseUrl,
+        apiKey: customApiKey,
+        defaultModelId: customModel,
+      },
+    };
+  }
+
+  return {
+    skipReason:
+      'Neither MINIMAX_API_KEY nor TINY_BUNNY_OPENAI_BASE_URL + TINY_BUNNY_OPENAI_MODEL (with OPENAI_API_KEY or loopback URL) is configured. Online H2/H3 token benchmark was skipped (run offline runM2Verify without a key).',
+  };
+}
+
 async function runSingleBenchWish(input: {
   readonly id: string;
   readonly label: string;
   readonly mode: 'tiered-on-demand' | 'worker-full-baseline';
   readonly wish: string;
-  readonly apiKey: string;
+  readonly backend: BenchBackendConfig;
   readonly baseDataDir: string;
   readonly plannerModel?: string;
   readonly workerModel?: string;
@@ -1176,6 +1383,44 @@ async function runSingleBenchWish(input: {
       ? TINY_BUNNY_ROLE_AGENT_NAMES.workerLite
       : TINY_BUNNY_ROLE_AGENT_NAMES.workerFull;
 
+  let resolvedBunnyModel = input.bunnyModel;
+  let resolvedPlannerModel = input.plannerModel;
+  let resolvedWorkerModel = input.workerModel;
+  let configTransform: ((config: TinyBunnyRuntimeConfig) => TinyBunnyRuntimeConfig) | undefined;
+
+  if (input.backend.kind === 'custom-openai') {
+    const bunnyRef = normalizeCustomBenchModelRef(input.bunnyModel, input.backend.defaultModelId);
+    const plannerRef = normalizeCustomBenchModelRef(
+      input.plannerModel,
+      input.backend.defaultModelId,
+    );
+    const workerRef = normalizeCustomBenchModelRef(input.workerModel, input.backend.defaultModelId);
+    resolvedBunnyModel = bunnyRef.qualified;
+    resolvedPlannerModel = plannerRef.qualified;
+    resolvedWorkerModel = workerRef.qualified;
+
+    const modelIds = [...new Set([input.backend.defaultModelId, bunnyRef.modelId, plannerRef.modelId, workerRef.modelId])];
+    const customBackend = input.backend;
+    configTransform = (config) => ({
+      ...config,
+      defaultModel: bunnyRef.qualified,
+      custom_provider: {
+        ...(config.custom_provider ?? {}),
+        [BENCH_CUSTOM_PROVIDER_KEY]: {
+          enabled: true,
+          name: 'OpenAI Compatible Benchmark',
+          api: 'openai-completions',
+          options: {
+            baseURL: customBackend.baseUrl,
+            apiKey: customBackend.apiKey,
+            authMode: 'api-key',
+          },
+          models: Object.fromEntries(modelIds.map((m) => [m, { name: m, reasoning: true }])),
+        },
+      },
+    });
+  }
+
   const runtime = await createTinyBunnyRuntimeHost({
     dataDir: caseDataDir,
     profile: 'desktop',
@@ -1184,21 +1429,30 @@ async function runSingleBenchWish(input: {
     defaultTaskAgent,
     enablePtc: true,
     models: {
-      ...(input.plannerModel ? { planner: { model: input.plannerModel } } : {}),
-      ...(input.workerModel ? { worker: { model: input.workerModel } } : {}),
+      ...(resolvedPlannerModel ? { planner: { model: resolvedPlannerModel } } : {}),
+      ...(resolvedWorkerModel ? { worker: { model: resolvedWorkerModel } } : {}),
     },
+    ...(configTransform ? { configTransform } : {}),
   });
 
+  let mainSessionId = '';
   try {
-    await runtime.cliService.upsertMiniMaxApiKey({ apiKey: input.apiKey, saveAndUse: true });
-    const { agentName, mainSessionId } = await runtime.cliService.getBunnyRoot();
+    if (input.backend.kind === 'minimax') {
+      await runtime.cliService.upsertMiniMaxApiKey({
+        apiKey: input.backend.apiKey,
+        saveAndUse: true,
+      });
+    }
+    const root = await runtime.cliService.getBunnyRoot();
+    const agentName = root.agentName;
+    mainSessionId = root.mainSessionId;
 
-    if (input.bunnyModel) {
-      const slash = input.bunnyModel.indexOf('/');
-      if (slash > 0 && slash < input.bunnyModel.length - 1) {
+    if (resolvedBunnyModel) {
+      const slash = resolvedBunnyModel.indexOf('/');
+      if (slash > 0 && slash < resolvedBunnyModel.length - 1) {
         await runtime.cliService.selectModel({
-          providerId: input.bunnyModel.slice(0, slash),
-          modelId: input.bunnyModel.slice(slash + 1),
+          providerId: resolvedBunnyModel.slice(0, slash),
+          modelId: resolvedBunnyModel.slice(slash + 1),
           sessionId: mainSessionId,
         });
       }
@@ -1240,22 +1494,48 @@ async function runSingleBenchWish(input: {
       dispatchedAgents: dispatched.map((task) => task.agentName),
       totalInputTokens: tokens.inputTokens,
       totalOutputTokens: tokens.outputTokens,
+      totalReasoningTokens: tokens.reasoningTokens,
       totalCacheReadTokens: tokens.cacheReadTokens,
+      totalCacheWriteTokens: tokens.cacheWriteTokens,
       totalTokens: tokens.totalTokens,
+      llmCalls: tokens.callCount,
       succeeded: openAssignments.length === 0 && Boolean(latestAssistant?.msgContent?.trim()),
       assistantPreview: (latestAssistant?.msgContent ?? '').trim().slice(0, 200),
     };
   } catch (error) {
+    let dispatchedAgents: string[] = [];
+    let tokens: SessionTokenTotals = {
+      inputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      callCount: 0,
+      totalTokens: 0,
+    };
+    if (mainSessionId) {
+      const dispatched = await runtime.cliService
+        .listDispatchedTaskSessions([mainSessionId], 20)
+        .catch(() => []);
+      dispatchedAgents = dispatched.map((task) => task.agentName);
+      tokens = readSessionTokenTotalsFromDb(caseDataDir, [
+        mainSessionId,
+        ...dispatched.map((task) => task.sessionId),
+      ]);
+    }
     return {
       id: input.id,
       label: input.label,
       mode: input.mode,
       durationMs: Date.now() - startedAt,
-      dispatchedAgents: [],
-      totalInputTokens: 0,
-      totalOutputTokens: 0,
-      totalCacheReadTokens: 0,
-      totalTokens: 0,
+      dispatchedAgents,
+      totalInputTokens: tokens.inputTokens,
+      totalOutputTokens: tokens.outputTokens,
+      totalReasoningTokens: tokens.reasoningTokens,
+      totalCacheReadTokens: tokens.cacheReadTokens,
+      totalCacheWriteTokens: tokens.cacheWriteTokens,
+      totalTokens: tokens.totalTokens,
+      llmCalls: tokens.callCount,
       succeeded: false,
       assistantPreview: '',
       error: formatError(error),
@@ -1267,20 +1547,21 @@ async function runSingleBenchWish(input: {
 
 /**
  * Optional online H2/H3 benchmark comparing tiered (`worker-lite` + `planner`) vs
- * `worker-full` baseline when `MINIMAX_API_KEY` is provided. Never prints the API key.
+ * `worker-full` baseline when either `MINIMAX_API_KEY` or `TINY_BUNNY_OPENAI_BASE_URL` +
+ * `TINY_BUNNY_OPENAI_MODEL` (optional `OPENAI_API_KEY`, loopback defaults to `'local-byok'`)
+ * is provided. Never prints API keys.
  */
 export async function runM2OnlineBenchmark(
   options: M2OnlineBenchOptions = {},
 ): Promise<M2OnlineBenchReport> {
   const dataDir = resolveIsolatedDataDir(options.dataDir, `m2-bench-${randomUUID().slice(0, 8)}`);
-  const apiKey = process.env.MINIMAX_API_KEY?.trim();
-  if (!apiKey) {
+  const resolved = resolveBenchBackendFromEnv();
+  if (!resolved.backend) {
     const skippedReport: M2OnlineBenchReport = {
       generatedAt: new Date().toISOString(),
       dataDir,
       skipped: true,
-      reason:
-        'MINIMAX_API_KEY is not set. Online H2/H3 token benchmark was skipped (run offline runM2Verify without a key).',
+      reason: resolved.skipReason,
       cases: [],
     };
     if (options.jsonOut) {
@@ -1323,7 +1604,7 @@ export async function runM2OnlineBenchmark(
     cases.push(
       await runSingleBenchWish({
         ...item,
-        apiKey,
+        backend: resolved.backend,
         baseDataDir: dataDir,
         ...(options.bunnyModel ? { bunnyModel: options.bunnyModel } : {}),
         ...(options.plannerModel ? { plannerModel: options.plannerModel } : {}),
