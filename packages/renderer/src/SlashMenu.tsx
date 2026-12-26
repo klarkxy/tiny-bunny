@@ -102,7 +102,8 @@ export const PREVIEW_SLASH_COMMANDS: readonly CliSlashCommand[] = [
     aliases: [],
     source: 'builtin',
     description: '打开扩展中心管理外部工具连接与授权',
-    availability: 'available',
+    availability: 'unavailable',
+    unavailableReason: '仅桌面端支持扩展中心管理',
   },
   {
     id: 'plugins',
@@ -110,7 +111,8 @@ export const PREVIEW_SLASH_COMMANDS: readonly CliSlashCommand[] = [
     aliases: ['plugin'],
     source: 'builtin',
     description: '打开扩展中心安装、启停或管理插件与小程序',
-    availability: 'available',
+    availability: 'unavailable',
+    unavailableReason: '仅桌面端支持扩展中心管理',
   },
   {
     id: 'skills',
@@ -118,7 +120,8 @@ export const PREVIEW_SLASH_COMMANDS: readonly CliSlashCommand[] = [
     aliases: ['skill'],
     source: 'builtin',
     description: '打开扩展中心管理已加载技能与技能库',
-    availability: 'available',
+    availability: 'unavailable',
+    unavailableReason: '仅桌面端支持扩展中心管理',
   },
 ]
 

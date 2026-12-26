@@ -91,6 +91,9 @@ export interface CliChatServiceDeps {
     input: CompactionInput,
   ) => Promise<CompactionResult>;
   readonly getConversationMessages: (conversationId: string) => readonly ChatMessage[];
+  readonly resolveConversationSkillScope?: (
+    conversationId: string,
+  ) => Promise<{ readonly agentName?: string; readonly workspaceDir?: string } | undefined>;
 }
 
 interface PersistedSessionHandlesFile {
@@ -485,6 +488,10 @@ export class CliChatService {
       );
     }
     return { handle: trimmed, runtimeSessionId };
+  }
+
+  isVisibleSessionRecord(raw: Record<string, unknown>): boolean {
+    return this.isSessionVisible(raw);
   }
 
   private isSessionVisible(raw: Record<string, unknown>): boolean {
@@ -2122,7 +2129,13 @@ export class CliChatService {
         for (const alias of cmd.aliases) takenNames.add(alias.toLowerCase());
       }
       try {
-        const skillsResp = await host.cliService.listRuntimeSkills({});
+        const skillScope = await this.deps
+          .resolveConversationSkillScope?.(conversationId)
+          .catch(() => undefined);
+        const skillsResp = await host.cliService.listRuntimeSkills({
+          ...(skillScope?.agentName ? { agentName: skillScope.agentName } : {}),
+          ...(skillScope?.workspaceDir ? { workspaceDir: skillScope.workspaceDir } : {}),
+        });
         const skillItems = Array.isArray(skillsResp)
           ? skillsResp
           : Array.isArray((skillsResp as { skills?: unknown })?.skills)

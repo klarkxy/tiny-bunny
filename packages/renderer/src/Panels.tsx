@@ -151,6 +151,7 @@ export function Settings({
   activeProviderIdRef.current = activeProviderId
   const latestSaveSeqByProviderRef = useRef<Record<string, number>>({})
   const extensionsSectionRef = useRef<HTMLElement>(null)
+  const lastHandledExtensionsFocusSeqRef = useRef(0)
   const savingEndpoint = (savingProviderCounts[activeProviderId] ?? 0) > 0
   const baseUrlInputId = useId()
   const modelsInputId = useId()
@@ -170,7 +171,8 @@ export function Settings({
   }, [activeProviderId])
 
   useEffect(() => {
-    if (!visible || extensionsFocusSeq <= 0) return
+    if (!visible || extensionsFocusSeq <= lastHandledExtensionsFocusSeqRef.current) return
+    lastHandledExtensionsFocusSeqRef.current = extensionsFocusSeq
     extensionsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }, [visible, extensionsFocusSeq])
 
@@ -440,6 +442,7 @@ export function Settings({
             cliExtensions={cliExtensions}
             visible={visible}
             initialTab={extensionsTab}
+            focusSeq={extensionsFocusSeq}
             activeConversationId={activeConversationId}
             connectionsFingerprint={settings.connections.map(c => `${c.id}:${c.enabled}`).join(',')}
             onNotify={onNotify}

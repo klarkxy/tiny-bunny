@@ -691,35 +691,52 @@ function App() {
       .catch(() => undefined)
   }, [])
 
+  const previewCommands = useCallback((): readonly CliSlashCommand[] => {
+    if (!bridge?.cliExtensions) return PREVIEW_SLASH_COMMANDS
+    return PREVIEW_SLASH_COMMANDS.map(cmd =>
+      cmd.id === 'mcp' || cmd.id === 'plugins' || cmd.id === 'skills'
+        ? { ...cmd, availability: 'available', unavailableReason: undefined }
+        : cmd,
+    )
+  }, [])
+
   const loadSlashCommands = useCallback(() => {
     const cliChat = bridge?.cliChat
     if (!cliChat) {
-      setSlashCommands(PREVIEW_SLASH_COMMANDS)
+      setSlashCommands(previewCommands())
       setSlashCommandsStatus('ready')
       return
     }
+    const targetConvId = conversationIdRef.current
     const seq = ++slashLoadSeqRef.current
     setSlashCommandsLoading(true)
     setSlashCommandsStatus(prev => (prev === 'ready' ? 'ready' : 'loading'))
     void cliChat
-      .listCommands(conversationId)
+      .listCommands(targetConvId)
       .then(list => {
-        if (seq !== slashLoadSeqRef.current) return
+        if (seq !== slashLoadSeqRef.current || conversationIdRef.current !== targetConvId) return
         setSlashCommands(list)
         setSlashCommandsStatus('ready')
       })
       .catch(() => {
-        if (seq !== slashLoadSeqRef.current) return
+        if (seq !== slashLoadSeqRef.current || conversationIdRef.current !== targetConvId) return
         setSlashCommandsStatus(prev => (prev === 'ready' ? 'ready' : 'error'))
       })
       .finally(() => {
-        if (seq === slashLoadSeqRef.current) setSlashCommandsLoading(false)
+        if (seq === slashLoadSeqRef.current && conversationIdRef.current === targetConvId) {
+          setSlashCommandsLoading(false)
+        }
       })
-  }, [conversationId])
+  }, [previewCommands])
+
+  const handleExtensionsUpdated = useCallback(() => {
+    refreshSettingsFromCore()
+    refreshSnapshotFromCore()
+  }, [refreshSettingsFromCore, refreshSnapshotFromCore])
 
   useEffect(() => {
     loadSlashCommands()
-  }, [loadSlashCommands])
+  }, [conversationId, loadSlashCommands])
 
   // Poll live /btw side question until terminal state without interrupting main thread.
   useEffect(() => {
@@ -2114,10 +2131,7 @@ function App() {
         onRevokeFolder={isElectron ? handleRevokeAuthorizedFolder : undefined}
         onNotify={notify}
         onAccountUpdated={refreshSettingsFromCore}
-        onExtensionsUpdated={() => {
-          refreshSettingsFromCore()
-          refreshSnapshotFromCore()
-        }}
+        onExtensionsUpdated={handleExtensionsUpdated}
         onSkillsChanged={loadSlashCommands}
         onOpenMiniApp={pluginId => {
           const matched = activeShell.board.miniapps.find(a => a.id === pluginId)

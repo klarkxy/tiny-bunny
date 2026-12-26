@@ -9,12 +9,13 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import {
   InstalledPluginSource,
@@ -47,6 +48,7 @@ interface LocalMcpPublicServerCapability {
   readonly managed: boolean;
   readonly tools: readonly { readonly name: string; readonly description?: string }[];
 }
+
 import type {
   CoreMcpAuthStartResponse,
   CoreMcpServerCreateInput,
@@ -59,7 +61,6 @@ import type {
   CliInstalledPlugin,
   CliMcpAuthAttempt,
   CliMcpAuthState,
-  CliMcpOrigin,
   CliMcpProbeResult,
   CliMcpServer,
   CliMcpSessionOverride,
@@ -77,6 +78,7 @@ import type { TinyBunnyRuntimeHost } from '../runtime-host.js';
 import { HttpError } from './validation.js';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const RESERVED_ORIGIN_PREFIXES = ['project:', 'plugin:', 'builtin:', 'user:'] as const;
 const SAFE_SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/u;
 const SAFE_PLUGIN_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
@@ -90,6 +92,8 @@ const MAX_LOCAL_PLUGIN_FILES = 2_000;
 const MAX_LOCAL_PLUGIN_BYTES = 50 * 1024 * 1024;
 const SKILL_PREVIEW_TTL_MS = 5 * 60_000;
 const MAX_SKILL_PREVIEWS = 50;
+const MCP_ATTEMPT_TTL_MS = 15 * 60_000;
+const MAX_MCP_ATTEMPTS = 100;
 
 const VALID_TRANSPORTS: ReadonlySet<CliMcpTransport> = new Set([
   'stdio',
@@ -98,24 +102,25 @@ const VALID_TRANSPORTS: ReadonlySet<CliMcpTransport> = new Set([
   'sse',
 ]);
 
+export interface VisibleConversationSessionContext {
+  readonly conversationId: ConversationId;
+  readonly sessionId: string;
+  readonly workspaceDir?: string;
+  readonly agentName?: string;
+}
+
 export interface CliExtensionsServiceDeps {
   readonly dataDir: string;
+  readonly isOfflineMode: () => boolean;
   readonly getLiveRuntimeHost: () => TinyBunnyRuntimeHost | undefined;
   readonly ensureLiveRuntime: () => Promise<TinyBunnyRuntimeHost | undefined>;
   readonly getBunnyMainSessionId: () => string | undefined;
   readonly getBunnyAgentName: () => string;
   readonly resolveVisibleConversationSession: (
     conversationId: string,
-  ) => Promise<
-    | {
-        readonly conversationId: ConversationId;
-        readonly sessionId: string;
-        readonly workspaceDir?: string;
-        readonly agentName?: string;
-      }
-    | undefined
-  >;
+  ) => Promise<VisibleConversationSessionContext | undefined>;
   readonly stopMiniAppIfRunning: (appId: string) => Promise<void>;
+  readonly removeMiniAppFromBoard: (appId: string) => void;
   readonly refreshRuntimeCapabilities: () => Promise<void>;
   readonly syncAuthoritativeConnection: (connection: Connection) => void;
   readonly removeAuthoritativeConnection: (id: string) => void;
@@ -125,6 +130,7 @@ export interface CliExtensionsServiceDeps {
 interface PersistedExtensionsState {
   readonly version: 1;
   readonly sessionMcpOverrides: Record<string, readonly string[]>;
+  readonly managedPluginConnectionIds: readonly string[];
 }
 
 interface InternalMcpEntry {
@@ -145,6 +151,7 @@ interface InternalSkillRecord {
 
 interface CachedSkillHubItem {
   readonly id: string;
+  readonly rawName: string;
   readonly name: string;
   readonly description: string;
   readonly sourceUrl: string;
@@ -156,6 +163,12 @@ interface StoredSkillPreview {
   readonly previewId: string;
   readonly sourceType: 'catalog' | 'url';
   readonly url: string;
+  readonly rawSkillName?: string;
+  readonly catalogId?: string;
+  readonly subPath?: string;
+  readonly repoUrl?: string;
+  readonly branch?: string;
+  readonly sha?: string;
   readonly name: string;
   readonly description: string;
   readonly sourceLabel: string;
@@ -164,6 +177,11 @@ interface StoredSkillPreview {
   readonly creatorInfo?: unknown;
   readonly expiresAtMs: number;
   consumed: boolean;
+}
+
+interface TrackedMcpAttempt {
+  readonly serverId: string;
+  readonly createdAtMs: number;
 }
 
 function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
@@ -271,6 +289,11 @@ function mapMcpAuthState(
   }
 }
 
+function hasReservedOriginPrefix(name: string): boolean {
+  const lower = name.toLowerCase();
+  return RESERVED_ORIGIN_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
 function validateServerName(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed || FORBIDDEN_KEYS.has(trimmed) || !SAFE_SERVER_NAME_RE.test(trimmed)) {
@@ -282,6 +305,13 @@ function validateServerName(raw: string): string {
   }
   if (trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\')) {
     throw new HttpError(400, 'VALIDATION_ERROR', 'MCP 服务器名称不允许包含路径字符。');
+  }
+  if (hasReservedOriginPrefix(trimmed)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'MCP 服务器名称不能以保留来源前缀（project: / plugin: / builtin: / user:）开头。',
+    );
   }
   return trimmed;
 }
@@ -408,30 +438,54 @@ function validateCallbackUrl(rawUrl: string): string {
 
 function isLoopbackHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/gu, '');
-  return (
-    lower === 'localhost' ||
-    lower === '127.0.0.1' ||
-    lower === '::1' ||
-    lower.startsWith('127.')
-  );
+  if (lower === 'localhost' || lower === '::1') return true;
+  if (isIP(lower) === 4 && lower.startsWith('127.')) return true;
+  return false;
+}
+
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
 }
 
 function isPrivateOrDisallowedHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/gu, '');
-  if (isLoopbackHost(lower)) return true;
-  if (lower === '0.0.0.0' || lower === '::') return true;
-  if (lower.endsWith('.local') || lower.endsWith('.internal')) return true;
-  // Basic IPv4 RFC1918 / link-local rejection for remote Skill URLs.
-  if (/^10\./u.test(lower) || /^192\.168\./u.test(lower) || /^169\.254\./u.test(lower)) {
+  if (!lower) return true;
+  const ipVersion = isIP(lower);
+  if (ipVersion === 0) {
+    // Domain name rules only: never reject public domains such as `fcode.example.org`.
+    if (lower === 'localhost' || lower.endsWith('.localhost')) return true;
+    if (lower.endsWith('.local') || lower.endsWith('.internal')) return true;
+    return false;
+  }
+  if (ipVersion === 4) {
+    return isPrivateIpv4(lower);
+  }
+  // IPv6 literal checks
+  const zoneStripped = lower.split('%')[0] ?? lower;
+  if (zoneStripped === '::1' || zoneStripped === '::' || zoneStripped === '0:0:0:0:0:0:0:1') {
     return true;
   }
-  const m172 = /^172\.(\d+)\./u.exec(lower);
-  if (m172) {
-    const second = Number(m172[1]);
-    if (second >= 16 && second <= 31) return true;
+  const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/u.exec(zoneStripped);
+  if (mappedV4) {
+    return isPrivateIpv4(mappedV4[1]!);
   }
-  if (lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:')) {
-    return true;
+  const firstHextet = zoneStripped.split(':')[0] ?? '';
+  if (firstHextet.length > 0 && /^[0-9a-f]+$/u.test(firstHextet)) {
+    const val = Number.parseInt(firstHextet, 16);
+    // fc00::/7 (ULA: fc00..fdff) and fe80::/10 (link-local: fe80..febf)
+    if ((val & 0xfe00) === 0xfc00 || (val & 0xffc0) === 0xfe80) {
+      return true;
+    }
   }
   return false;
 }
@@ -441,7 +495,6 @@ function validateRemoteSkillUrl(rawUrl: string): { readonly url: string; readonl
   if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || /\s/u.test(trimmed)) {
     throw new HttpError(400, 'INVALID_SKILL_URL', '技能链接无效，不能包含空白或控制字符。');
   }
-  // Explicitly reject local filesystem paths & file:// scheme.
   if (
     /^[a-zA-Z]:[\\/]/u.test(trimmed) ||
     trimmed.startsWith('/') ||
@@ -659,7 +712,7 @@ export class CliExtensionsService {
   private mcpMutationChain: Promise<void> = Promise.resolve();
   private pluginMutationChain: Promise<void> = Promise.resolve();
   private skillMutationChain: Promise<void> = Promise.resolve();
-  private readonly activeMcpAttempts = new Map<string, string>();
+  private readonly activeMcpAttempts = new Map<string, TrackedMcpAttempt>();
   private readonly skillRecordsById = new Map<string, InternalSkillRecord>();
   private readonly skillHubCacheById = new Map<string, CachedSkillHubItem>();
   private readonly skillPreviews = new Map<string, StoredSkillPreview>();
@@ -671,7 +724,11 @@ export class CliExtensionsService {
   }
 
   private loadPersistedState(): PersistedExtensionsState {
-    const fallback: PersistedExtensionsState = { version: 1, sessionMcpOverrides: {} };
+    const fallback: PersistedExtensionsState = {
+      version: 1,
+      sessionMcpOverrides: {},
+      managedPluginConnectionIds: [],
+    };
     if (!existsSync(this.stateFilePath)) return fallback;
     try {
       const parsed = JSON.parse(readFileSync(this.stateFilePath, 'utf8')) as Partial<PersistedExtensionsState>;
@@ -686,14 +743,22 @@ export class CliExtensionsService {
           overrides[convId] = cleaned;
         }
       }
-      return { version: 1, sessionMcpOverrides: { ...overrides } };
+      const managedIds = Array.isArray(parsed.managedPluginConnectionIds)
+        ? [...new Set(parsed.managedPluginConnectionIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0))]
+        : [];
+      return {
+        version: 1,
+        sessionMcpOverrides: { ...overrides },
+        managedPluginConnectionIds: managedIds,
+      };
     } catch {
       return fallback;
     }
   }
 
-  private persistState(): void {
-    writeJsonAtomic(this.stateFilePath, this.state, 0o600);
+  private commitState(next: PersistedExtensionsState): void {
+    writeJsonAtomic(this.stateFilePath, next, 0o600);
+    this.state = next;
   }
 
   private async enqueueMcpMutation<T>(fn: () => Promise<T>): Promise<T> {
@@ -759,21 +824,63 @@ export class CliExtensionsService {
     });
   }
 
+  /** Clears tracked OAuth attempts when the live runtime host is reloaded or closed. */
+  clearActiveMcpAttempts(): void {
+    this.activeMcpAttempts.clear();
+  }
+
+  private pruneActiveMcpAttempts(): void {
+    const now = Date.now();
+    for (const [attemptId, tracked] of this.activeMcpAttempts.entries()) {
+      if (now - tracked.createdAtMs > MCP_ATTEMPT_TTL_MS) {
+        this.activeMcpAttempts.delete(attemptId);
+      }
+    }
+    while (this.activeMcpAttempts.size > MAX_MCP_ATTEMPTS) {
+      const oldest = this.activeMcpAttempts.keys().next().value;
+      if (!oldest) break;
+      this.activeMcpAttempts.delete(oldest);
+    }
+  }
+
+  private removeAttemptsForServer(serverId: string, keepAttemptId?: string): void {
+    for (const [attemptId, tracked] of this.activeMcpAttempts.entries()) {
+      if (tracked.serverId === serverId && attemptId !== keepAttemptId) {
+        this.activeMcpAttempts.delete(attemptId);
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // 1. MCP Server Discovery, CRUD, Session Override, OAuth & Honest Probe
   // ---------------------------------------------------------------------------
 
-  private async collectMcpInventory(host: TinyBunnyRuntimeHost): Promise<readonly InternalMcpEntry[]> {
+  private async collectMcpInventory(
+    host: TinyBunnyRuntimeHost,
+    options: {
+      readonly sessionId?: string;
+      readonly workspaceDir?: string;
+      readonly strictUserList?: boolean;
+    } = {},
+  ): Promise<readonly InternalMcpEntry[]> {
+    this.pruneActiveMcpAttempts();
     const adapter = this.getMcpAdapter(host);
-    const bunnySessionId = this.deps.getBunnyMainSessionId();
+    const targetSessionId = options.sessionId ?? this.deps.getBunnyMainSessionId();
+
+    const userListPromise = options.strictUserList
+      ? adapter.listServers({})
+      : adapter.listServers({}).catch(() => ({ servers: [] as unknown[] }));
 
     const [userListResp, capsResp, authStatesResp, installedPluginsResp] = await Promise.all([
-      adapter.listServers({}).catch(() => ({ servers: [] as unknown[] })),
+      userListPromise,
       host.cliService
-        .listMcpServers({ ...(bunnySessionId ? { sessionId: bunnySessionId } : {}) })
+        .listMcpServers({ ...(targetSessionId ? { sessionId: targetSessionId } : {}) })
         .catch(() => ({ servers: [] as LocalMcpPublicServerCapability[] })),
       host.cliService
-        .listMcpAuthStates({ ...(bunnySessionId ? { sessionId: bunnySessionId } : {}) })
+        .listMcpAuthStates({
+          ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+          ...(options.workspaceDir ? { workspaceRoot: options.workspaceDir } : {}),
+        })
         .catch(() => ({ states: [] as McpAuthStateView[] })),
       host.cliService
         .listInstalledPlugins({ limit: 200 })
@@ -813,6 +920,8 @@ export class CliExtensionsService {
     const seenIds = new Set<string>();
 
     // 1. User configured MCP servers (origin: 'user', editable: true)
+    // If a pre-existing user entry uses a reserved origin prefix, namespace it under `user:<name>`
+    // so it NEVER shadows read-only project/plugin/builtin IDs.
     const userServers = (userListResp.servers ?? []) as Array<{
       readonly name?: string;
       readonly enabled?: boolean;
@@ -821,8 +930,10 @@ export class CliExtensionsService {
     }>;
     for (const summary of userServers) {
       const name = typeof summary.name === 'string' ? summary.name.trim() : '';
-      if (!name || seenIds.has(name)) continue;
-      seenIds.add(name);
+      if (!name) continue;
+      const viewId = hasReservedOriginPrefix(name) ? `user:${name}` : name;
+      if (seenIds.has(viewId)) continue;
+      seenIds.add(viewId);
       const detailResp = await adapter.getServer({ name }).catch(() => ({ server: undefined }));
       const safeDetail = detailResp.server as
         | {
@@ -834,12 +945,16 @@ export class CliExtensionsService {
           }
         | undefined;
       const transport = normalizeTransport(safeDetail?.config?.transport ?? summary.transport);
+      const enabled = safeDetail?.enabled ?? summary.enabled ?? true;
       const timeoutMs =
         typeof safeDetail?.config?.timeoutMs === 'number'
           ? safeDetail.config.timeoutMs
           : undefined;
       const authView = authByUser.get(name);
       const auth = mapMcpAuthState(authView?.authState ?? summary.authState, transport, false);
+      if (auth !== 'authorizing') {
+        this.removeAttemptsForServer(viewId);
+      }
       const cap = capByName.get(`configured:user:${name}`);
       const runtimeTools = (cap?.tools ?? [])
         .map((t) => t.name)
@@ -848,11 +963,11 @@ export class CliExtensionsService {
 
       entries.push({
         view: {
-          id: name,
+          id: viewId,
           name,
           transport,
           origin: 'user',
-          enabled: safeDetail?.enabled ?? summary.enabled ?? true,
+          enabled,
           editable: true,
           auth,
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -860,15 +975,15 @@ export class CliExtensionsService {
         serverName: name,
         ...(transport !== 'stdio' ? { authTarget: { kind: 'user', serverName: name } } : {}),
         ...(runtimeTools.length > 0 ? { runtimeTools } : {}),
-        ...(rawCfg ? { sessionConfig: this.toSessionServerConfig(transport, rawCfg) } : {}),
+        ...(rawCfg ? { sessionConfig: this.toSessionServerConfig(transport, rawCfg, enabled) } : {}),
       });
     }
 
     // 2. Project MCP servers (origin: 'project', editable: false)
-    let projectWorkspaceRoot: string | undefined;
-    if (bunnySessionId) {
+    let projectWorkspaceRoot = options.workspaceDir;
+    if (!projectWorkspaceRoot && targetSessionId) {
       const sessionInfo = await host.cliService
-        .getSession({ id: bunnySessionId })
+        .getSession({ id: targetSessionId })
         .catch(() => undefined);
       projectWorkspaceRoot = sessionInfo?.session?.workspaceDir;
     }
@@ -880,6 +995,9 @@ export class CliExtensionsService {
       const transport = normalizeTransport(cap.transport);
       const authView = authByProject.get(cap.name);
       const auth = mapMcpAuthState(authView?.authState, transport, false);
+      if (auth !== 'authorizing') {
+        this.removeAttemptsForServer(id);
+      }
       const runtimeTools = (cap.tools ?? [])
         .map((t) => t.name)
         .filter((n): n is string => typeof n === 'string' && n.trim().length > 0);
@@ -894,12 +1012,12 @@ export class CliExtensionsService {
           auth,
         },
         serverName: cap.name,
-        ...(transport !== 'stdio' && bunnySessionId && projectWorkspaceRoot
+        ...(transport !== 'stdio' && targetSessionId && projectWorkspaceRoot
           ? {
               authTarget: {
                 kind: 'project',
                 serverName: cap.name,
-                sessionId: bunnySessionId,
+                sessionId: targetSessionId,
                 workspaceRoot: projectWorkspaceRoot,
               },
             }
@@ -918,6 +1036,9 @@ export class CliExtensionsService {
         authView.target.pluginSource === 'official' ||
         officialPluginNames.has(authView.target.pluginName.toLowerCase());
       const auth = mapMcpAuthState(authView.authState, 'http', isOfficial);
+      if (auth !== 'authorizing') {
+        this.removeAttemptsForServer(id);
+      }
       entries.push({
         view: {
           id,
@@ -934,8 +1055,6 @@ export class CliExtensionsService {
       });
     }
 
-    // Also include installed official/local plugins declaring MCP servers so official plugins are
-    // visible with `origin: 'plugin'` and `auth: 'not-required'`.
     for (const plugin of installedPluginsResp.plugins ?? []) {
       const mcpNames = ((plugin as { mcpServerNames?: readonly string[] }).mcpServerNames ??
         []) as readonly string[];
@@ -993,6 +1112,7 @@ export class CliExtensionsService {
   private toSessionServerConfig(
     transport: CliMcpTransport,
     raw: Record<string, unknown>,
+    enabled: boolean,
   ): LocalMcpServerConfig {
     const timeout =
       typeof raw.timeoutMs === 'number'
@@ -1011,7 +1131,7 @@ export class CliExtensionsService {
         ...(args ? { args } : {}),
         ...(Object.keys(env).length > 0 ? { env } : {}),
         ...(timeout !== undefined ? { timeout } : {}),
-        enabled: true,
+        enabled,
       };
     }
     const headers = readRawStringRecord(raw.headers);
@@ -1020,10 +1140,11 @@ export class CliExtensionsService {
       ...(typeof raw.url === 'string' ? { url: raw.url } : {}),
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
       ...(timeout !== undefined ? { timeout } : {}),
-      enabled: true,
+      enabled,
     };
   }
 
+  /** Strict exact `view.id` match only — never falls back across origins by bare server name. */
   private async resolveMcpEntry(
     host: TinyBunnyRuntimeHost,
     rawId: string,
@@ -1032,18 +1153,15 @@ export class CliExtensionsService {
     if (!trimmed) {
       throw new HttpError(404, 'MCP_SERVER_NOT_FOUND', '未找到指定的 MCP 服务器。');
     }
-    const inventory = await this.collectMcpInventory(host);
+    const inventory = await this.collectMcpInventory(host, { strictUserList: true });
     const exact = inventory.find((item) => item.view.id === trimmed);
     if (exact) return exact;
-    const byName = inventory.find((item) => item.serverName === trimmed);
-    if (byName) return byName;
     throw new HttpError(404, 'MCP_SERVER_NOT_FOUND', `未找到 MCP 服务器 "${trimmed}"。`);
   }
 
   async listMcpServers(): Promise<readonly CliMcpServer[]> {
-    const host = this.deps.getLiveRuntimeHost();
-    if (!host) return [];
-    const inventory = await this.collectMcpInventory(host);
+    const host = await this.requireLiveHost();
+    const inventory = await this.collectMcpInventory(host, { strictUserList: true });
     return inventory.map((entry) => entry.view);
   }
 
@@ -1210,6 +1328,11 @@ export class CliExtensionsService {
         throw new HttpError(400, 'VALIDATION_ERROR', `不支持的传输方式 "${String(nextTransport)}"。`);
       }
       const isSwitchingTransport = nextTransport !== entry.view.transport;
+      const isSwitchingFromStdio = entry.view.transport === 'stdio' && nextTransport !== 'stdio';
+      const isSwitchingBetweenRemote =
+        entry.view.transport !== 'stdio' &&
+        nextTransport !== 'stdio' &&
+        nextTransport !== entry.view.transport;
       const hasTimeoutField = Object.prototype.hasOwnProperty.call(input, 'timeoutMs');
       const validatedTimeout =
         input.timeoutMs === null ? null : validateTimeoutMs(input.timeoutMs);
@@ -1242,6 +1365,12 @@ export class CliExtensionsService {
           mergedEnv = { ...existingEnv, ...(envPatch ?? {}) };
         }
 
+        const effectiveTimeout = hasTimeoutField
+          ? validatedTimeout
+          : isSwitchingTransport
+            ? entry.view.timeoutMs
+            : undefined;
+
         try {
           await adapter.updateServer({
             name: entry.serverName,
@@ -1249,7 +1378,9 @@ export class CliExtensionsService {
             ...(command !== undefined ? { command } : {}),
             ...(args !== undefined ? { args } : {}),
             ...(mergedEnv !== undefined ? { env: mergedEnv } : {}),
-            ...(hasTimeoutField ? { timeoutMs: validatedTimeout } : {}),
+            ...(hasTimeoutField || (isSwitchingTransport && effectiveTimeout !== undefined)
+              ? { timeoutMs: effectiveTimeout }
+              : {}),
             ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
           });
         } catch (error) {
@@ -1259,19 +1390,32 @@ export class CliExtensionsService {
         if (input.command !== undefined || input.args !== undefined || input.env !== undefined || input.removeEnvKeys?.length || input.clearEnv) {
           throw new HttpError(400, 'VALIDATION_ERROR', '远程外部工具不能设置 stdio 命令、参数或环境变量。');
         }
+        const existingUrl =
+          typeof rawExisting.url === 'string' && rawExisting.url.trim()
+            ? rawExisting.url.trim()
+            : '';
         const url =
           input.url !== undefined
             ? validateRemoteMcpUrl(input.url)
-            : isSwitchingTransport
+            : isSwitchingFromStdio
               ? validateRemoteMcpUrl('')
-              : undefined;
+              : isSwitchingBetweenRemote
+                ? validateRemoteMcpUrl(existingUrl)
+                : undefined;
         const headersPatch = validateHeadersRecord(input.headers);
         const removeHeaderKeys = (input.removeHeaderKeys ?? []).map((k) => k.trim()).filter(Boolean);
 
         let mergedHeaders: Record<string, string> | undefined;
-        if (input.clearHeaders || isSwitchingTransport) {
+        if (input.clearHeaders || isSwitchingFromStdio) {
           mergedHeaders = { ...(headersPatch ?? {}) };
-        } else if (headersPatch !== undefined || removeHeaderKeys.length > 0) {
+        } else if (
+          headersPatch !== undefined ||
+          removeHeaderKeys.length > 0 ||
+          isSwitchingBetweenRemote
+        ) {
+          // Switching between remote transports (http / streamable-http / sse) MUST carry forward
+          // preserved headers explicitly because upstream `createInputForTransportSwitch` drops
+          // headers when omitted.
           const existingHeaders = readRawStringRecord(rawExisting.headers);
           const removeLower = new Set(removeHeaderKeys.map((k) => k.toLowerCase()));
           for (const key of Object.keys(existingHeaders)) {
@@ -1292,13 +1436,21 @@ export class CliExtensionsService {
           mergedHeaders = existingHeaders;
         }
 
+        const effectiveTimeout = hasTimeoutField
+          ? validatedTimeout
+          : isSwitchingBetweenRemote
+            ? entry.view.timeoutMs
+            : undefined;
+
         try {
           await adapter.updateServer({
             name: entry.serverName,
             ...(isSwitchingTransport ? { transport: nextTransport } : {}),
             ...(url !== undefined ? { url } : {}),
             ...(mergedHeaders !== undefined ? { headers: mergedHeaders } : {}),
-            ...(hasTimeoutField ? { timeoutMs: validatedTimeout } : {}),
+            ...(hasTimeoutField || (isSwitchingBetweenRemote && effectiveTimeout !== undefined)
+              ? { timeoutMs: effectiveTimeout }
+              : {}),
             ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
           });
         } catch (error) {
@@ -1313,6 +1465,47 @@ export class CliExtensionsService {
 
   async setMcpServerEnabled(id: string, enabled: boolean): Promise<CliMcpServer> {
     return this.updateMcpServer(id, { enabled });
+  }
+
+  private buildSessionServerEntries(
+    serverIds: readonly string[],
+    inventory: readonly InternalMcpEntry[],
+  ): { readonly dedupedIds: readonly string[]; readonly servers: readonly LocalMcpSessionServer[] } {
+    const byId = new Map<string, InternalMcpEntry>();
+    for (const item of inventory) {
+      byId.set(item.view.id, item);
+    }
+
+    const dedupedIds: string[] = [];
+    const seen = new Set<string>();
+    const servers: LocalMcpSessionServer[] = [];
+
+    for (const rawServerId of serverIds) {
+      const trimmed = typeof rawServerId === 'string' ? rawServerId.trim() : '';
+      if (!trimmed) {
+        throw new HttpError(400, 'INVALID_MCP_SERVER_ID', 'MCP 服务器 ID 不能为空。');
+      }
+      const matched = byId.get(trimmed);
+      if (!matched) {
+        throw new HttpError(
+          400,
+          'INVALID_MCP_SERVER_ID',
+          `无效或不存在的 MCP 服务器 "${trimmed}"。`,
+        );
+      }
+      if (seen.has(matched.view.id)) continue;
+      seen.add(matched.view.id);
+      dedupedIds.push(matched.view.id);
+      servers.push({
+        name: matched.serverName,
+        config: matched.sessionConfig ?? {
+          type: matched.view.transport,
+          enabled: matched.view.enabled,
+        },
+      });
+    }
+
+    return { dedupedIds, servers };
   }
 
   async deleteMcpServer(id: string): Promise<void> {
@@ -1335,6 +1528,45 @@ export class CliExtensionsService {
       } catch (error) {
         throw mapRuntimeError(error, '删除 MCP 服务器失败。');
       }
+
+      this.removeAttemptsForServer(entry.view.id);
+
+      // Prune deleted server ID from any persisted `replace` session overrides (preserving
+      // empty `replace: []` distinct from `inherit`) and re-sync live runtime sessions.
+      const nextOverrides: Record<string, readonly string[]> = { ...this.state.sessionMcpOverrides };
+      const affectedConversations: Array<{ readonly conversationId: string; readonly nextIds: readonly string[] }> = [];
+      for (const [convId, serverIds] of Object.entries(nextOverrides)) {
+        if (!serverIds.includes(entry.view.id)) continue;
+        const filtered = serverIds.filter((sid) => sid !== entry.view.id);
+        nextOverrides[convId] = filtered;
+        affectedConversations.push({ conversationId: convId, nextIds: filtered });
+      }
+      if (affectedConversations.length > 0) {
+        for (const item of affectedConversations) {
+          const resolved = await this.deps
+            .resolveVisibleConversationSession(item.conversationId)
+            .catch(() => undefined);
+          if (!resolved) continue;
+          const inv = await this.collectMcpInventory(host, {
+            sessionId: resolved.sessionId,
+            workspaceDir: resolved.workspaceDir,
+          });
+          const validIds = item.nextIds.filter((sid) => inv.some((e) => e.view.id === sid));
+          nextOverrides[item.conversationId] = validIds;
+          const { servers } = this.buildSessionServerEntries(validIds, inv);
+          await host.cliService
+            .configureSessionMcpServers({
+              sessionId: resolved.sessionId,
+              servers: [...servers],
+            })
+            .catch(() => undefined);
+        }
+        this.commitState({
+          ...this.state,
+          sessionMcpOverrides: nextOverrides,
+        });
+      }
+
       await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
     });
   }
@@ -1410,19 +1642,40 @@ export class CliExtensionsService {
   }
 
   async getSessionMcp(rawConversationId: string): Promise<CliMcpSessionOverride> {
+    const host = await this.requireLiveHost();
     const resolved = await this.deps.resolveVisibleConversationSession(rawConversationId);
     if (!resolved) {
       throw new HttpError(
         403,
         'SESSION_NOT_ALLOWED',
-        '仅支持对可见用户对话配置 MCP 范围，不允许操作隐藏或插件私有会话。',
+        '仅支持对可见用户对话配置 MCP 范围，不允许操作隐藏、已失效或插件私有会话。',
       );
     }
     const stored = this.state.sessionMcpOverrides[resolved.conversationId];
     if (!stored) {
       return { kind: 'inherit' };
     }
-    return { kind: 'replace', serverIds: [...stored] };
+    // Filter out any externally deleted server IDs while preserving empty `replace: []` vs `inherit`.
+    const inventory = await this.collectMcpInventory(host, {
+      sessionId: resolved.sessionId,
+      workspaceDir: resolved.workspaceDir,
+    });
+    const validSet = new Set(inventory.map((item) => item.view.id));
+    const filtered = stored.filter((sid) => validSet.has(sid));
+    if (filtered.length !== stored.length) {
+      try {
+        this.commitState({
+          ...this.state,
+          sessionMcpOverrides: {
+            ...this.state.sessionMcpOverrides,
+            [resolved.conversationId]: filtered,
+          },
+        });
+      } catch {
+        // Best-effort cleanup on read.
+      }
+    }
+    return { kind: 'replace', serverIds: filtered };
   }
 
   async setSessionMcp(
@@ -1436,75 +1689,82 @@ export class CliExtensionsService {
         throw new HttpError(
           403,
           'SESSION_NOT_ALLOWED',
-          '仅支持对可见用户对话配置 MCP 范围，不允许操作隐藏或插件私有会话。',
+          '仅支持对可见用户对话配置 MCP 范围，不允许操作隐藏、已失效或插件私有会话。',
         );
       }
 
+      const inventory = await this.collectMcpInventory(host, {
+        sessionId: resolved.sessionId,
+        workspaceDir: resolved.workspaceDir,
+        strictUserList: true,
+      });
+      const previousOverride = this.state.sessionMcpOverrides[resolved.conversationId];
+
+      const restorePreviousRuntime = async (): Promise<void> => {
+        try {
+          if (!previousOverride) {
+            await host.cliService.clearSessionMcpServers(resolved.sessionId);
+          } else {
+            const prevValid = previousOverride.filter((sid) =>
+              inventory.some((item) => item.view.id === sid),
+            );
+            const { servers } = this.buildSessionServerEntries(prevValid, inventory);
+            await host.cliService.configureSessionMcpServers({
+              sessionId: resolved.sessionId,
+              servers: [...servers],
+            });
+          }
+        } catch {
+          // Best-effort runtime rollback.
+        }
+      };
+
       if (input.kind === 'inherit') {
-        await host.cliService.clearSessionMcpServers(resolved.sessionId);
         const nextOverrides = { ...this.state.sessionMcpOverrides };
         delete nextOverrides[resolved.conversationId];
-        this.state = { version: 1, sessionMcpOverrides: nextOverrides };
-        this.persistState();
+        const nextState: PersistedExtensionsState = {
+          ...this.state,
+          sessionMcpOverrides: nextOverrides,
+        };
+        await host.cliService.clearSessionMcpServers(resolved.sessionId);
+        try {
+          this.commitState(nextState);
+        } catch (error) {
+          await restorePreviousRuntime();
+          throw mapRuntimeError(error, '持久化会话 MCP 范围失败，已恢复原状态。');
+        }
         return { kind: 'inherit' };
       }
 
-      const inventory = await this.collectMcpInventory(host);
-      const byId = new Map<string, InternalMcpEntry>();
-      for (const item of inventory) {
-        byId.set(item.view.id, item);
-      }
-
-      const dedupedIds: string[] = [];
-      const seen = new Set<string>();
-      const sessionServers: LocalMcpSessionServer[] = [];
-
-      for (const rawServerId of input.serverIds) {
-        const trimmed = typeof rawServerId === 'string' ? rawServerId.trim() : '';
-        if (!trimmed) {
-          throw new HttpError(400, 'INVALID_MCP_SERVER_ID', 'MCP 服务器 ID 不能为空。');
-        }
-        const matched = byId.get(trimmed);
-        if (!matched) {
-          throw new HttpError(
-            400,
-            'INVALID_MCP_SERVER_ID',
-            `无效或不存在的 MCP 服务器 "${trimmed}"。`,
-          );
-        }
-        if (seen.has(matched.view.id)) continue;
-        seen.add(matched.view.id);
-        dedupedIds.push(matched.view.id);
-        sessionServers.push({
-          name: matched.serverName,
-          config: matched.sessionConfig ?? {
-            type: matched.view.transport,
-            enabled: matched.view.enabled,
-          },
-        });
-      }
-
-      await host.cliService.configureSessionMcpServers({
-        sessionId: resolved.sessionId,
-        servers: sessionServers,
-      });
-
-      this.state = {
-        version: 1,
+      const { dedupedIds, servers } = this.buildSessionServerEntries(input.serverIds, inventory);
+      const nextState: PersistedExtensionsState = {
+        ...this.state,
         sessionMcpOverrides: {
           ...this.state.sessionMcpOverrides,
           [resolved.conversationId]: dedupedIds,
         },
       };
-      this.persistState();
-      return { kind: 'replace', serverIds: dedupedIds };
+
+      await host.cliService.configureSessionMcpServers({
+        sessionId: resolved.sessionId,
+        servers: [...servers],
+      });
+      try {
+        this.commitState(nextState);
+      } catch (error) {
+        await restorePreviousRuntime();
+        throw mapRuntimeError(error, '持久化会话 MCP 范围失败，已恢复原状态。');
+      }
+      return { kind: 'replace', serverIds: [...dedupedIds] };
     });
   }
 
   async getMcpAuth(id: string): Promise<CliMcpAuthAttempt> {
+    this.pruneActiveMcpAttempts();
     const host = await this.requireLiveHost();
     const entry = await this.resolveMcpEntry(host, id);
     if (entry.isOfficialPlugin || entry.view.origin === 'builtin' || entry.view.transport === 'stdio') {
+      this.removeAttemptsForServer(entry.view.id);
       return { state: 'not-required' };
     }
     const bunnySessionId = this.deps.getBunnyMainSessionId();
@@ -1512,13 +1772,24 @@ export class CliExtensionsService {
       .listMcpAuthStates({ ...(bunnySessionId ? { sessionId: bunnySessionId } : {}) })
       .catch(() => ({ states: [] as McpAuthStateView[] }));
     const matched = states.find((s) => this.matchesAuthTarget(s.target, entry.authTarget));
+    const state = mapMcpAuthState(matched?.authState, entry.view.transport, false);
+    if (state !== 'authorizing') {
+      this.removeAttemptsForServer(entry.view.id);
+    } else if (matched?.attemptId) {
+      this.removeAttemptsForServer(entry.view.id, matched.attemptId);
+      this.activeMcpAttempts.set(matched.attemptId, {
+        serverId: entry.view.id,
+        createdAtMs: Date.now(),
+      });
+    }
     return {
-      state: mapMcpAuthState(matched?.authState, entry.view.transport, false),
+      state,
       ...(matched?.attemptId ? { attemptId: matched.attemptId } : {}),
     };
   }
 
   async startMcpAuth(id: string, force = false): Promise<CoreMcpAuthStartResponse> {
+    this.pruneActiveMcpAttempts();
     const host = await this.requireLiveHost();
     const entry = await this.resolveMcpEntry(host, id);
     if (entry.isOfficialPlugin) {
@@ -1544,7 +1815,12 @@ export class CliExtensionsService {
     }
 
     if (result.status === 'pending') {
-      this.activeMcpAttempts.set(result.attemptId, entry.view.id);
+      this.removeAttemptsForServer(entry.view.id, result.attemptId);
+      this.activeMcpAttempts.set(result.attemptId, {
+        serverId: entry.view.id,
+        createdAtMs: Date.now(),
+      });
+      this.pruneActiveMcpAttempts();
       return {
         attempt: { state: 'authorizing', attemptId: result.attemptId },
         launch: {
@@ -1559,6 +1835,7 @@ export class CliExtensionsService {
         },
       };
     }
+    this.removeAttemptsForServer(entry.view.id);
     if (result.status === 'already_authorized') {
       return { attempt: { state: 'connected' } };
     }
@@ -1573,14 +1850,15 @@ export class CliExtensionsService {
     attemptId: string,
     callbackUrl: string,
   ): Promise<CliMcpAuthAttempt> {
+    this.pruneActiveMcpAttempts();
     const host = await this.requireLiveHost();
     const entry = await this.resolveMcpEntry(host, id);
     const trimmedAttempt = attemptId.trim();
     if (!trimmedAttempt) {
       throw new HttpError(400, 'VALIDATION_ERROR', 'attemptId 不能为空。');
     }
-    const ownedServerId = this.activeMcpAttempts.get(trimmedAttempt);
-    if (ownedServerId && ownedServerId !== entry.view.id) {
+    const tracked = this.activeMcpAttempts.get(trimmedAttempt);
+    if (tracked && tracked.serverId !== entry.view.id) {
       throw new HttpError(409, 'ATTEMPT_MISMATCH', '授权尝试与目标外部工具不匹配。');
     }
     const validCallback = validateCallbackUrl(callbackUrl);
@@ -1596,14 +1874,15 @@ export class CliExtensionsService {
   }
 
   async cancelMcpAuth(id: string, attemptId: string): Promise<CliMcpAuthAttempt> {
+    this.pruneActiveMcpAttempts();
     const host = await this.requireLiveHost();
     const entry = await this.resolveMcpEntry(host, id);
     const trimmedAttempt = attemptId.trim();
     if (!trimmedAttempt) {
       throw new HttpError(400, 'VALIDATION_ERROR', 'attemptId 不能为空。');
     }
-    const ownedServerId = this.activeMcpAttempts.get(trimmedAttempt);
-    if (ownedServerId && ownedServerId !== entry.view.id) {
+    const tracked = this.activeMcpAttempts.get(trimmedAttempt);
+    if (tracked && tracked.serverId !== entry.view.id) {
       throw new HttpError(409, 'ATTEMPT_MISMATCH', '授权尝试与目标外部工具不匹配。');
     }
     try {
@@ -1634,6 +1913,7 @@ export class CliExtensionsService {
     }
     try {
       const cleared = await host.cliService.clearMcpAuth(entry.authTarget);
+      this.removeAttemptsForServer(entry.view.id);
       return {
         state: mapMcpAuthState(cleared.state.authState, entry.view.transport, false),
       };
@@ -1709,7 +1989,6 @@ export class CliExtensionsService {
     for (const app of listedMiniApps?.miniApps ?? []) {
       if (app.pluginId?.trim()) miniAppIds.add(app.pluginId.trim());
     }
-    // Also detect MiniApps on disabled local plugins under `<dataDir>/plugins`
     const pluginsRoot = path.join(this.deps.dataDir, 'plugins');
     if (existsSync(pluginsRoot)) {
       try {
@@ -1750,9 +2029,20 @@ export class CliExtensionsService {
     });
   }
 
+  /**
+   * Reconciles plugin-managed Settings connections against a COMPLETE authoritative plugin list
+   * (including when `plugins` is empty), removing connections whose plugins disappeared externally
+   * while leaving non-plugin connections untouched.
+   */
   private syncInstalledPluginsToSettingsConnections(
     plugins: readonly CliInstalledPlugin[],
   ): void {
+    const currentIds = new Set(plugins.map((p) => p.id));
+    for (const prevManagedId of this.state.managedPluginConnectionIds) {
+      if (!currentIds.has(prevManagedId)) {
+        this.deps.removeAuthoritativeConnection(prevManagedId);
+      }
+    }
     for (const plugin of plugins) {
       this.deps.syncAuthoritativeConnection({
         id: plugin.id,
@@ -1766,6 +2056,21 @@ export class CliExtensionsService {
               ? 'connected'
               : 'disconnected',
       });
+    }
+    const nextManagedIds = [...currentIds].sort();
+    const prevSorted = [...this.state.managedPluginConnectionIds].sort();
+    const changed =
+      nextManagedIds.length !== prevSorted.length ||
+      nextManagedIds.some((id, idx) => id !== prevSorted[idx]);
+    if (changed) {
+      try {
+        this.commitState({
+          ...this.state,
+          managedPluginConnectionIds: nextManagedIds,
+        });
+      } catch {
+        // Best-effort tracking write.
+      }
     }
   }
 
@@ -1798,8 +2103,7 @@ export class CliExtensionsService {
   }
 
   async listInstalledPlugins(): Promise<readonly CliInstalledPlugin[]> {
-    const host = this.deps.getLiveRuntimeHost();
-    if (!host) return [];
+    const host = await this.requireLiveHost();
     try {
       const resp = await host.cliService.listInstalledPlugins({ limit: 200 });
       return await this.mapInstalledPlugins(host, resp.plugins ?? []);
@@ -1828,7 +2132,7 @@ export class CliExtensionsService {
         await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
         const installed = await this.listInstalledPlugins();
         this.syncInstalledPluginsToSettingsConnections(installed);
-        const found = installed.find((p) => p.id === listingId);
+        const found = installed.find((p) => p.id === listingId && p.source === 'marketplace');
         if (!found) {
           throw new HttpError(502, 'PLUGIN_INSTALL_FAILED', `插件 "${listingId}" 安装后未出现在列表中。`);
         }
@@ -1852,7 +2156,7 @@ export class CliExtensionsService {
         await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
         const installed = await this.listInstalledPlugins();
         this.syncInstalledPluginsToSettingsConnections(installed);
-        const found = installed.find((p) => p.id === listingId);
+        const found = installed.find((p) => p.id === listingId && p.source === 'local');
         if (!found) {
           throw new HttpError(404, 'PLUGIN_NOT_FOUND', `未找到本地插件 "${listingId}"。`);
         }
@@ -1860,9 +2164,9 @@ export class CliExtensionsService {
         return found;
       }
 
-      // Controlled local directory import (Main verified via native picker).
-      const rawDir = input.localDirectoryPath.trim();
-      if (!rawDir || CONTROL_CHAR_RE.test(rawDir)) {
+      // Controlled local directory import — preserve verbatim OS path without calling `.trim()`.
+      const rawDir = input.localDirectoryPath;
+      if (!rawDir || !rawDir.trim() || CONTROL_CHAR_RE.test(rawDir)) {
         throw new HttpError(400, 'INVALID_PLUGIN_DIR', '本地插件目录路径无效。');
       }
       if (!existsSync(rawDir)) {
@@ -1904,7 +2208,20 @@ export class CliExtensionsService {
         throw new HttpError(
           400,
           'INVALID_PLUGIN_MANIFEST',
-          '所选目录缺少合法的插件清单（.minimax-plugin/plugin.json 或 plugin.json）。',
+          '所选目录缺少合法的插件清单（.minimax-plugin/plugin.json、plugin.json、.codex-plugin/plugin.json 或 .claude-plugin/plugin.json）。',
+        );
+      }
+
+      // Check existing installed plugins (marketplace or local) for same-name conflict BEFORE copying.
+      const existingInstalled = await this.listInstalledPlugins();
+      const conflictPlugin = existingInstalled.find((p) => p.id === manifest.name);
+      if (conflictPlugin) {
+        throw new HttpError(
+          409,
+          'PLUGIN_ALREADY_INSTALLED',
+          conflictPlugin.source === 'marketplace'
+            ? `已存在同名市场插件 "${manifest.name}"，请先卸载后再导入本地版本。`
+            : `本地插件 "${manifest.name}" 已存在，请先卸载后再重新导入。`,
         );
       }
 
@@ -1915,14 +2232,16 @@ export class CliExtensionsService {
         throw new HttpError(
           409,
           'PLUGIN_ALREADY_INSTALLED',
-          `本地插件 "${manifest.name}" 已存在，请先卸载后再重新导入。`,
+          `本地插件 "${manifest.name}" 目录已存在，请先卸载后再重新导入。`,
         );
       }
 
       const stagingDir = path.join(pluginsRoot, `.staging-${randomUUID().slice(0, 12)}`);
+      let createdTargetDir: string | undefined;
       try {
         copyDirectorySafelyNoSymlinks(canonicalSource, stagingDir);
         renameSync(stagingDir, targetDir);
+        createdTargetDir = targetDir;
       } catch (error) {
         try {
           rmSync(stagingDir, { recursive: true, force: true });
@@ -1932,45 +2251,56 @@ export class CliExtensionsService {
         throw mapRuntimeError(error, '复制本地插件目录失败。');
       }
 
+      const rollbackTargetDir = async (): Promise<void> => {
+        if (!createdTargetDir) return;
+        const dirToRemove = createdTargetDir;
+        createdTargetDir = undefined;
+        try {
+          rmSync(dirToRemove, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+        await host.cliService.refreshPlugins().catch(() => undefined);
+      };
+
       try {
         await host.cliService.refreshPlugins();
         const afterRefresh = await this.listInstalledPlugins();
-        const existing = afterRefresh.find((p) => p.id === manifest.name);
-        if (!existing) {
-          try {
-            rmSync(targetDir, { recursive: true, force: true });
-            await host.cliService.refreshPlugins().catch(() => undefined);
-          } catch {
-            // ignore cleanup error
-          }
+        const discoveredLocal = afterRefresh.find(
+          (p) => p.id === manifest.name && p.source === 'local',
+        );
+        if (!discoveredLocal) {
+          await rollbackTargetDir();
           throw new HttpError(
             400,
             'INVALID_PLUGIN_MANIFEST',
             `本地插件 "${manifest.name}" 未通过运行时清单校验，请确认 plugin.json、图标与资源完整。`,
           );
         }
-        if (existing.state !== 'enabled') {
-          await host.cliService
-            .enablePlugin({
-              pluginName: manifest.name,
-              source: InstalledPluginSource.LOCAL,
-            })
-            .catch(() => undefined);
+        if (discoveredLocal.state !== 'enabled') {
+          await host.cliService.enablePlugin({
+            pluginName: manifest.name,
+            source: InstalledPluginSource.LOCAL,
+          });
         }
-        await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
         const installed = await this.listInstalledPlugins();
-        this.syncInstalledPluginsToSettingsConnections(installed);
-        this.deps.onSkillsChanged?.();
-        const found = installed.find((p) => p.id === manifest.name);
+        const found = installed.find((p) => p.id === manifest.name && p.source === 'local');
         if (!found) {
+          await rollbackTargetDir();
           throw new HttpError(
             502,
             'PLUGIN_INSTALL_FAILED',
             `本地插件 "${manifest.name}" 启用后未在已安装列表中回读到。`,
           );
         }
+        // Installation is now committed in runtime; clear rollback guard before best-effort sync.
+        createdTargetDir = undefined;
+        await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
+        this.syncInstalledPluginsToSettingsConnections(installed);
+        this.deps.onSkillsChanged?.();
         return found;
       } catch (error) {
+        await rollbackTargetDir();
         throw mapRuntimeError(error, `导入本地插件 "${manifest.name}" 后刷新失败。`);
       }
     });
@@ -1987,7 +2317,8 @@ export class CliExtensionsService {
       }
 
       if (!enabled) {
-        await this.deps.stopMiniAppIfRunning(trimmedId).catch(() => undefined);
+        // Propagate real stop errors so we never disable a plugin while its MiniApp failed to stop.
+        await this.deps.stopMiniAppIfRunning(trimmedId);
       }
 
       try {
@@ -2006,6 +2337,9 @@ export class CliExtensionsService {
         throw mapRuntimeError(error, `${enabled ? '启用' : '停用'}插件 "${trimmedId}" 失败。`);
       }
 
+      if (!enabled) {
+        this.deps.removeMiniAppFromBoard(trimmedId);
+      }
       await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
       const installed = await this.listInstalledPlugins();
       this.syncInstalledPluginsToSettingsConnections(installed);
@@ -2020,19 +2354,45 @@ export class CliExtensionsService {
 
   /**
    * Called by `TinyBunnyCoreEngine.updateSettings({ kind: 'connection', id, enabled })` so toggling a
-   * plugin connection in Settings genuinely enables/disables the runtime plugin instead of mutating
-   * only local settings metadata. Returns `true` if handled as a runtime plugin.
+   * plugin connection genuinely enables/disables the runtime plugin instead of falling back to local
+   * settings metadata when runtime is unavailable or fails to query.
    */
   async trySyncPluginConnectionToggle(id: string, enabled: boolean): Promise<boolean> {
-    const host = this.deps.getLiveRuntimeHost();
-    if (!host) return false;
-    const rawInstalled = await host.cliService
-      .listInstalledPlugins({ limit: 200 })
-      .catch(() => ({ plugins: [] as InstalledPluginSummary[] }));
-    const exists = (rawInstalled.plugins ?? []).some((p) => p.name === id.trim());
-    if (!exists) return false;
-    await this.setPluginEnabled(id, enabled);
-    return true;
+    const trimmedId = id.trim();
+    const isKnownManagedPlugin = this.state.managedPluginConnectionIds.includes(trimmedId);
+
+    if (this.deps.isOfflineMode()) {
+      if (isKnownManagedPlugin) {
+        throw new HttpError(
+          503,
+          'RUNTIME_UNAVAILABLE',
+          '离线模式下无法启停运行时插件，请先启动运行时。',
+        );
+      }
+      return false;
+    }
+
+    const host = await this.requireLiveHost();
+    let rawInstalled: { readonly plugins?: readonly InstalledPluginSummary[] };
+    try {
+      rawInstalled = await host.cliService.listInstalledPlugins({ limit: 200 });
+    } catch (error) {
+      throw mapRuntimeError(error, `读取已安装插件列表失败，无法确认连接 "${trimmedId}" 归属。`);
+    }
+
+    const exists = (rawInstalled.plugins ?? []).some((p) => p.name === trimmedId);
+    if (exists) {
+      await this.setPluginEnabled(trimmedId, enabled);
+      return true;
+    }
+    if (isKnownManagedPlugin) {
+      throw new HttpError(
+        404,
+        'PLUGIN_NOT_FOUND',
+        `插件 "${trimmedId}" 已不在已安装列表中，请刷新插件列表后重试。`,
+      );
+    }
+    return false;
   }
 
   async uninstallPlugin(id: string): Promise<void> {
@@ -2045,8 +2405,8 @@ export class CliExtensionsService {
         throw new HttpError(404, 'PLUGIN_NOT_FOUND', `未找到已安装插件 "${trimmedId}"。`);
       }
 
-      // Gracefully stop any running MiniApp before uninstalling its plugin.
-      await this.deps.stopMiniAppIfRunning(trimmedId).catch(() => undefined);
+      // Gracefully stop any running MiniApp first; propagate real stop failures to abort uninstall.
+      await this.deps.stopMiniAppIfRunning(trimmedId);
 
       try {
         await host.cliService.uninstallPlugin({
@@ -2057,7 +2417,19 @@ export class CliExtensionsService {
         throw mapRuntimeError(error, `卸载插件 "${trimmedId}" 失败。`);
       }
 
+      this.deps.removeMiniAppFromBoard(trimmedId);
       this.deps.removeAuthoritativeConnection(trimmedId);
+      const nextManaged = this.state.managedPluginConnectionIds.filter((item) => item !== trimmedId);
+      if (nextManaged.length !== this.state.managedPluginConnectionIds.length) {
+        try {
+          this.commitState({
+            ...this.state,
+            managedPluginConnectionIds: nextManaged,
+          });
+        } catch {
+          // Best-effort tracking update.
+        }
+      }
       await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
       this.deps.onSkillsChanged?.();
     });
@@ -2080,10 +2452,11 @@ export class CliExtensionsService {
   }
 
   async syncConnectionsFromInstalledPlugins(): Promise<void> {
-    const installed = await this.listInstalledPlugins();
-    if (installed.length > 0) {
-      this.syncInstalledPluginsToSettingsConnections(installed);
-    }
+    const host = this.deps.getLiveRuntimeHost();
+    if (!host) return;
+    const resp = await host.cliService.listInstalledPlugins({ limit: 200 });
+    const installed = await this.mapInstalledPlugins(host, resp.plugins ?? []);
+    this.syncInstalledPluginsToSettingsConnections(installed);
   }
 
   // ---------------------------------------------------------------------------
@@ -2105,8 +2478,7 @@ export class CliExtensionsService {
   }
 
   async listSkills(conversationId?: string): Promise<readonly CliSkill[]> {
-    const host = this.deps.getLiveRuntimeHost();
-    if (!host) return [];
+    const host = await this.requireLiveHost();
 
     let agentName = this.deps.getBunnyAgentName();
     let workspaceDir: string | undefined;
@@ -2118,13 +2490,18 @@ export class CliExtensionsService {
       }
     }
 
-    const [listedResp, runtimeResp] = await Promise.all([
-      host.cliService
-        .listSkills({
-          agentName,
-          limit: 500,
-        })
-        .catch(() => ({ skills: [] as SkillInfo[] })),
+    const [globalListedResp, agentListedResp, runtimeResp] = await Promise.all([
+      host.cliService.listSkills({
+        limit: 500,
+      }),
+      agentName !== 'mavis'
+        ? host.cliService
+            .listSkills({
+              agentName,
+              limit: 500,
+            })
+            .catch(() => ({ skills: [] as SkillInfo[] }))
+        : Promise.resolve({ skills: [] as SkillInfo[] }),
       host.cliService
         .listRuntimeSkills({
           agentName,
@@ -2167,14 +2544,16 @@ export class CliExtensionsService {
       out.push(view);
     };
 
-    for (const skill of listedResp.skills ?? []) {
+    for (const skill of globalListedResp.skills ?? []) {
+      ingest(skill);
+    }
+    for (const skill of agentListedResp.skills ?? []) {
       ingest(skill);
     }
     for (const skill of runtimeResp.skills ?? []) {
       const origin = mapSkillOrigin(skill);
       const name = typeof skill.name === 'string' ? skill.name.trim() : '';
       if (!name) continue;
-      // Only add runtime skills not already present by (origin, name)
       const alreadyPresent = out.some(
         (existing) => existing.origin === origin && this.skillRecordsById.get(existing.id)?.name === name,
       );
@@ -2238,7 +2617,9 @@ export class CliExtensionsService {
   }
 
   async listSkillHub(query?: string): Promise<CliSkillHubCatalog> {
-    const host = this.deps.getLiveRuntimeHost();
+    const host =
+      this.deps.getLiveRuntimeHost() ??
+      (await this.deps.ensureLiveRuntime().catch(() => undefined));
     if (!host) {
       return {
         state: 'unavailable',
@@ -2270,12 +2651,11 @@ export class CliExtensionsService {
             : typeof rec.name === 'string'
               ? rec.name
               : '';
+        const rawName = typeof rec.name === 'string' ? rec.name.trim() : '';
         const name =
           typeof rec.display_name === 'string' && rec.display_name.trim()
             ? rec.display_name.trim()
-            : typeof rec.name === 'string'
-              ? rec.name.trim()
-              : '';
+            : rawName;
         if (!id || !name) continue;
         const description =
           typeof rec.description === 'string' ? rec.description.trim() : '';
@@ -2284,12 +2664,11 @@ export class CliExtensionsService {
             ? rec.source_url.trim()
             : typeof rec.url === 'string' && rec.url.trim()
               ? rec.url.trim()
-              : `local-skill-hub://${encodeURIComponent(
-                  typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : name,
-                )}`;
+              : `local-skill-hub://${encodeURIComponent(rawName || name)}`;
 
         this.skillHubCacheById.set(id, {
           id,
+          rawName: rawName || name,
           name,
           description,
           sourceUrl,
@@ -2340,6 +2719,8 @@ export class CliExtensionsService {
       const stored: StoredSkillPreview = {
         previewId,
         sourceType: 'catalog',
+        catalogId: item.id,
+        rawSkillName: item.rawName,
         url: item.sourceUrl,
         name: item.name,
         description: item.description,
@@ -2364,17 +2745,31 @@ export class CliExtensionsService {
     const { url, sourceLabel } = validateRemoteSkillUrl(source.url);
     try {
       const previewResp = await host.host.apiHost.skillService.previewSkill({ url });
-      const firstCandidate = previewResp.candidates?.[0];
-      if (!firstCandidate) {
+      const candidates = previewResp.candidates ?? [];
+      if (candidates.length === 0) {
         throw new HttpError(404, 'SKILL_PREVIEW_EMPTY', '该链接中未发现可安装的技能定义。');
       }
-      const name = firstCandidate.name?.trim() || path.basename(firstCandidate.sub_path || url) || '未命名技能';
-      const description = firstCandidate.description?.trim() || '';
+      if (candidates.length > 1) {
+        throw new HttpError(
+          400,
+          'AMBIGUOUS_SKILL_SOURCE',
+          `该链接包含 ${candidates.length} 个技能候选，请提供指向单个技能目录的具体链接后再预览安装。`,
+        );
+      }
+      const candidate = candidates[0]!;
+      const rawSkillName = candidate.name?.trim() || path.basename(candidate.sub_path || url) || undefined;
+      const name = rawSkillName || '未命名技能';
+      const description = candidate.description?.trim() || '';
       const previewId = `skprv-${randomUUID().slice(0, 16)}`;
       const stored: StoredSkillPreview = {
         previewId,
         sourceType: 'url',
         url,
+        ...(rawSkillName ? { rawSkillName } : {}),
+        ...(candidate.sub_path ? { subPath: candidate.sub_path } : {}),
+        ...(previewResp.repo_info?.repo_url ? { repoUrl: previewResp.repo_info.repo_url } : {}),
+        ...(previewResp.repo_info?.branch ? { branch: previewResp.repo_info.branch } : {}),
+        ...(previewResp.repo_info?.sha ? { sha: previewResp.repo_info.sha } : {}),
         name,
         description,
         sourceLabel,
@@ -2415,44 +2810,144 @@ export class CliExtensionsService {
         );
       }
 
+      const preInstallIds = new Set<string>(
+        [...this.skillRecordsById.values()]
+          .filter((r) => r.view.origin === 'user')
+          .map((r) => r.view.id),
+      );
+
       // Strictly single-use: consume before executing so concurrent or repeated calls are rejected.
       entry.consumed = true;
       this.skillPreviews.delete(trimmed);
 
+      let installedRec: Record<string, unknown>;
       try {
-        const res = await host.host.apiHost.skillService.installSkill({
+        const installPayload: Record<string, unknown> = {
           url: entry.url,
           displayName: entry.name,
           isFromGit: entry.isFromGit,
+          ...(entry.rawSkillName ? { name: entry.rawSkillName } : {}),
+          ...(entry.subPath ? { subPath: entry.subPath } : {}),
           ...(entry.publisherSourceType !== undefined
             ? { publisherSourceType: entry.publisherSourceType }
             : {}),
           ...(entry.creatorInfo !== undefined ? { creatorInfo: entry.creatorInfo } : {}),
-        });
-        const installedRec = (res.skill ?? {}) as Record<string, unknown>;
-        const installedName =
-          typeof installedRec.name === 'string' && installedRec.name.trim()
-            ? installedRec.name.trim()
-            : entry.name;
-
-        const refreshed = await this.listSkills();
-        this.deps.onSkillsChanged?.();
-        const found = refreshed.find((s) => {
-          const rec = this.skillRecordsById.get(s.id);
-          return rec?.name === installedName || s.name === entry.name;
-        });
-        if (found) return found;
-        return {
-          id: buildSkillId('user', installedName),
-          name: entry.name,
-          description: entry.description,
-          origin: 'user',
-          enabled: true,
-          editable: true,
         };
+        const res = await host.host.apiHost.skillService.installSkill(
+          installPayload as Parameters<typeof host.host.apiHost.skillService.installSkill>[0],
+        );
+        installedRec = (res.skill ?? {}) as Record<string, unknown>;
       } catch (error) {
         throw mapRuntimeError(error, '安装技能失败。');
       }
+
+      const installedName =
+        typeof installedRec.name === 'string' && installedRec.name.trim()
+          ? installedRec.name.trim()
+          : entry.rawSkillName;
+      const rawLocationPath =
+        typeof installedRec.location === 'string' && installedRec.location.trim()
+          ? installedRec.location.trim()
+          : undefined;
+      const installedLocationUri =
+        typeof installedRec.locationUri === 'string' && installedRec.locationUri.trim()
+          ? installedRec.locationUri.trim()
+          : typeof installedRec.location_uri === 'string' && installedRec.location_uri.trim()
+            ? installedRec.location_uri.trim()
+            : rawLocationPath
+              ? pathToFileURL(
+                  existsSync(rawLocationPath)
+                    ? realpathSync(rawLocationPath)
+                    : rawLocationPath,
+                ).href.replace(/^file:/u, 'files:')
+              : undefined;
+
+      // Read back from authoritative skill registry (bounded retry on transient failure);
+      // NEVER fabricate an unregistered synthetic CliSkill on miss/error.
+      let refreshed: readonly CliSkill[] | undefined;
+      let lastReadError: unknown;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          refreshed = await this.listSkills();
+          break;
+        } catch (err) {
+          lastReadError = err;
+        }
+      }
+      if (!refreshed) {
+        throw mapRuntimeError(
+          lastReadError,
+          '技能安装已完成，但回读技能列表失败，请刷新后确认安装状态。',
+        );
+      }
+
+      this.deps.onSkillsChanged?.();
+
+      const userSkills = refreshed.filter((s) => s.origin === 'user');
+      // 1. Exact locationUri match (strongest identity)
+      if (installedLocationUri) {
+        const byLoc = userSkills.find(
+          (s) => this.skillRecordsById.get(s.id)?.locationUri === installedLocationUri,
+        );
+        if (byLoc) return byLoc;
+      }
+
+      // 2. Exact raw skill name match among `origin === 'user'` skills
+      if (installedName) {
+        const nameMatches = userSkills.filter(
+          (s) => this.skillRecordsById.get(s.id)?.name === installedName,
+        );
+        if (nameMatches.length === 1) {
+          return nameMatches[0]!;
+        }
+        if (nameMatches.length > 1) {
+          const newlyAdded = nameMatches.filter((s) => !preInstallIds.has(s.id));
+          if (newlyAdded.length === 1) return newlyAdded[0]!;
+        }
+      }
+
+      // 3. Authoritative direct lookup via `skillService.getSkill` (reads the freshly refreshed
+      // default global handle when a previously cached agent handle hasn't observed the write yet).
+      if (installedName && installedLocationUri) {
+        const direct = await host.host.apiHost.skillService
+          .getSkill({
+            skillName: installedName,
+            locationUri: installedLocationUri,
+          })
+          .catch(() => undefined);
+        if (direct?.skill) {
+          const origin = mapSkillOrigin(direct.skill);
+          if (origin === 'user') {
+            const locUri =
+              typeof direct.skill.locationUri === 'string' && direct.skill.locationUri.trim()
+                ? direct.skill.locationUri.trim()
+                : installedLocationUri;
+            const id = buildSkillId(origin, direct.skill.name.trim(), locUri);
+            const view: CliSkill = {
+              id,
+              name: direct.skill.displayName?.trim() || direct.skill.name.trim(),
+              description:
+                direct.skill.displayDescription?.trim() || direct.skill.description?.trim() || '',
+              origin,
+              enabled: direct.skill.enabled !== false,
+              editable: true,
+            };
+            this.skillRecordsById.set(id, {
+              view,
+              name: direct.skill.name.trim(),
+              locationUri: locUri,
+              ...(direct.skill.agentName ? { agentName: direct.skill.agentName } : {}),
+            });
+            return view;
+          }
+        }
+      }
+
+      throw new HttpError(
+        502,
+        'SKILL_INSTALL_UNVERIFIED',
+        '技能安装后未能唯一定位已注册记录，请刷新技能列表确认。',
+      );
     });
   }
 }

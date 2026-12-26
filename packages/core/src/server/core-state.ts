@@ -937,62 +937,55 @@ export class TinyBunnyCoreEngine {
           ? [...this.state.bunny.messages]
           : [...this.ensureMiniAppDetail(source.appId).messages];
       },
+      resolveConversationSkillScope: async (rawConversationId) => {
+        const resolved = await this.resolveVisibleConversationSessionContext(rawConversationId).catch(
+          () => undefined,
+        );
+        if (resolved) {
+          return {
+            ...(resolved.agentName ? { agentName: resolved.agentName } : {}),
+            ...(resolved.workspaceDir ? { workspaceDir: resolved.workspaceDir } : {}),
+          };
+        }
+        return {
+          agentName: this.bunnyAgentName ?? 'bunny',
+          ...(this.defaultWorkspaceDir ? { workspaceDir: this.defaultWorkspaceDir } : {}),
+        };
+      },
     });
     this.cliExtensions = new CliExtensionsService({
       dataDir: this.dataDir,
+      isOfflineMode: () => this.runtimeMode === 'offline',
       getLiveRuntimeHost: () => this.runtimeHost,
       ensureLiveRuntime: () => this.ensureLiveRuntime(),
       getBunnyMainSessionId: () => this.bunnyMainSessionId,
       getBunnyAgentName: () => this.bunnyAgentName ?? 'bunny',
-      resolveVisibleConversationSession: async (rawConversationId) => {
-        const trimmed = rawConversationId.trim();
-        if (!trimmed || trimmed.startsWith('miniapp:')) return undefined;
-        if (trimmed === 'bunny') {
-          if (!this.runtimeHost && this.runtimeMode !== 'offline') {
-            await this.ensureLiveRuntime();
-          }
-          if (!this.bunnyMainSessionId) return undefined;
-          let workspaceDir = this.defaultWorkspaceDir;
-          if (this.runtimeHost) {
-            const info = await this.runtimeHost.cliService
-              .getSession({ id: this.bunnyMainSessionId })
-              .catch(() => undefined);
-            if (info?.session?.workspaceDir) workspaceDir = info.session.workspaceDir;
-          }
-          return {
-            conversationId: 'bunny',
-            sessionId: this.bunnyMainSessionId,
-            agentName: this.bunnyAgentName ?? 'bunny',
-            ...(workspaceDir ? { workspaceDir } : {}),
-          };
-        }
-        const visible = this.cliChat.resolveVisibleSessionForExtensions(trimmed);
-        if (!visible) return undefined;
-        let workspaceDir = this.defaultWorkspaceDir;
-        let agentName = this.bunnyAgentName ?? 'bunny';
-        if (this.runtimeHost) {
-          const info = await this.runtimeHost.cliService
-            .getSession({ id: visible.runtimeSessionId })
-            .catch(() => undefined);
-          if (info?.session?.workspaceDir) workspaceDir = info.session.workspaceDir;
-          if (info?.session?.agentName) agentName = info.session.agentName;
-        }
-        return {
-          conversationId: visible.handle,
-          sessionId: visible.runtimeSessionId,
-          agentName,
-          ...(workspaceDir ? { workspaceDir } : {}),
-        };
-      },
+      resolveVisibleConversationSession: (rawConversationId) =>
+        this.resolveVisibleConversationSessionContext(rawConversationId),
       stopMiniAppIfRunning: async (appId) => {
         const active = this.state.board.miniapps.find((a) => a.id === appId);
+        const detailBusy = this.state.details[appId]?.status.state === 'working';
+        const turnActive = this.activeTurnControllers.has(`miniapp:${appId}`);
         if (
           active?.state === 'running' ||
           active?.state === 'starting' ||
-          this.activeMiniAppGenerations.has(appId)
+          this.activeMiniAppGenerations.has(appId) ||
+          detailBusy ||
+          turnActive
         ) {
-          await this.stopMiniApp(appId);
+          try {
+            await this.stopMiniApp(appId);
+          } catch (error) {
+            // Only ignore idempotent NOT_FOUND (already absent/stopped); propagate real stop errors!
+            if (error instanceof HttpError && error.status === 404) {
+              return;
+            }
+            throw error;
+          }
         }
+      },
+      removeMiniAppFromBoard: (appId) => {
+        this.removeMiniAppFromBoard(appId);
       },
       refreshRuntimeCapabilities: async () => {
         if (!this.runtimeHost) return;
@@ -1819,6 +1812,7 @@ export class TinyBunnyCoreEngine {
       this.verifiedLiveSessionIds.clear();
       this.pendingMiniAppSessionCreates.clear();
       this.lastAppDetailsSyncFingerprint = undefined;
+      this.cliExtensions.clearActiveMcpAttempts();
 
       if (previousHost) {
         await previousHost.close().catch(() => undefined);
@@ -2294,6 +2288,7 @@ export class TinyBunnyCoreEngine {
     for (const cachedId of [...this.miniAppAgentConcurrency.keys()]) {
       if (!seenIds.has(cachedId)) this.miniAppAgentConcurrency.delete(cachedId);
     }
+    let boardRemoved = false;
     for (const app of [...this.state.board.miniapps]) {
       if (seenIds.has(app.id)) continue;
       if (
@@ -2304,10 +2299,15 @@ export class TinyBunnyCoreEngine {
         this.activeMiniAppGenerations.delete(app.id);
         this.miniAppGateway.revokeApp(app.id);
         this.miniAppAgentGateway.cancelProcessRuns(app.id);
-        const stopped = this.upsertMiniAppRecord({ ...app, state: 'stopped' });
-        this.events.emit({ type: 'miniapp.changed', app: stopped });
         this.miniAppPresenter.notifyClose(app.id);
       }
+      // Remove uninstalled/disabled MiniApps from the launchable board while preserving
+      // `this.state.details[app.id]`, `this.state.miniAppDrafts[app.id]`, and PureHistory archives.
+      this.state.board.miniapps = this.state.board.miniapps.filter((item) => item.id !== app.id);
+      boardRemoved = true;
+    }
+    if (boardRemoved) {
+      this.persistState();
     }
 
     if (seenIds.size > 0) {
@@ -2480,6 +2480,86 @@ export class TinyBunnyCoreEngine {
     }
     this.persistState();
     this.events.emit({ type: 'task.changed', task });
+  }
+
+  private async resolveVisibleConversationSessionContext(rawConversationId: string): Promise<
+    | {
+        readonly conversationId: ConversationId;
+        readonly sessionId: string;
+        readonly workspaceDir?: string;
+        readonly agentName?: string;
+      }
+    | undefined
+  > {
+    const trimmed = rawConversationId.trim();
+    if (!trimmed || trimmed.startsWith('miniapp:')) return undefined;
+    if (trimmed === 'bunny') {
+      if (!this.runtimeHost && this.runtimeMode !== 'offline') {
+        await this.ensureLiveRuntime();
+      }
+      if (!this.bunnyMainSessionId) return undefined;
+      let workspaceDir = this.defaultWorkspaceDir;
+      if (this.runtimeHost) {
+        const info = await this.runtimeHost.cliService
+          .getSession({ id: this.bunnyMainSessionId })
+          .catch(() => undefined);
+        if (info?.session?.workspaceDir) workspaceDir = info.session.workspaceDir;
+      }
+      return {
+        conversationId: 'bunny',
+        sessionId: this.bunnyMainSessionId,
+        agentName: this.bunnyAgentName ?? 'bunny',
+        ...(workspaceDir ? { workspaceDir } : {}),
+      };
+    }
+
+    const visible = this.cliChat.resolveVisibleSessionForExtensions(trimmed);
+    if (!visible) return undefined;
+    const host = this.runtimeHost ?? (await this.ensureLiveRuntime());
+    if (!host) {
+      throw new HttpError(503, 'RUNTIME_UNAVAILABLE', 'Live runtime is unavailable.');
+    }
+    let info: Awaited<ReturnType<typeof host.cliService.getSession>>;
+    try {
+      info = await host.cliService.getSession({ id: visible.runtimeSessionId });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/not found/iu.test(msg)) {
+        return undefined;
+      }
+      throw new HttpError(502, 'SESSION_LOOKUP_FAILED', `Failed to verify session visibility: ${msg}`);
+    }
+    if (
+      !info?.session ||
+      !this.cliChat.isVisibleSessionRecord(info.session as unknown as Record<string, unknown>)
+    ) {
+      return undefined;
+    }
+    const workspaceDir = info.session.workspaceDir || this.defaultWorkspaceDir;
+    const agentName = info.session.agentName || this.bunnyAgentName || 'bunny';
+    return {
+      conversationId: visible.handle,
+      sessionId: visible.runtimeSessionId,
+      agentName,
+      ...(workspaceDir ? { workspaceDir } : {}),
+    };
+  }
+
+  private removeMiniAppFromBoard(appId: string): void {
+    const trimmedId = appId.trim();
+    if (!trimmedId) return;
+    this.miniAppGateway.revokeApp(trimmedId);
+    this.miniAppAgentGateway.cancelProcessRuns(trimmedId);
+    this.activeMiniAppGenerations.delete(trimmedId);
+    this.miniAppSurfaceWindows.delete(trimmedId);
+    this.miniAppAgentAccess.delete(trimmedId);
+    this.miniAppAgentConcurrency.delete(trimmedId);
+    const before = this.state.board.miniapps.length;
+    this.state.board.miniapps = this.state.board.miniapps.filter((item) => item.id !== trimmedId);
+    if (this.state.board.miniapps.length !== before) {
+      this.persistState();
+    }
+    this.miniAppPresenter.notifyClose(trimmedId);
   }
 
   private upsertMiniAppRecord(app: MiniApp): MiniApp {
@@ -5331,13 +5411,22 @@ export class TinyBunnyCoreEngine {
 
   async stopMiniApp(appId: string): Promise<void> {
     const trimmedId = appId.trim();
+    const convId = toMiniAppConversationId(trimmedId);
+    // Stop any active MiniApp detail turn via the serialized conversation stop path first
+    // so detail status cleanly transitions back to idle/stopped while preserving pending queue.
+    if (
+      this.activeTurnControllers.has(convId) ||
+      this.state.details[trimmedId]?.status.state === 'working'
+    ) {
+      await this.stopCurrent(convId);
+    }
+
     this.miniAppGateway.revokeApp(trimmedId);
     this.miniAppAgentGateway.cancelProcessRuns(trimmedId);
     this.activeMiniAppGenerations.delete(trimmedId);
     this.miniAppSurfaceWindows.delete(trimmedId);
     this.miniAppAgentAccess.delete(trimmedId);
     this.miniAppAgentConcurrency.delete(trimmedId);
-    this.activeTurnControllers.get(`miniapp:${trimmedId}`)?.abort();
 
     let stoppedInRuntime = false;
     if (this.runtimeHost?.host.application?.miniApps) {

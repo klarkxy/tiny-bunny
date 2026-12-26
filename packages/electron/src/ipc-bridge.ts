@@ -1430,6 +1430,8 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           const updated = await coreManager.updateSettings(change)
           if (change.kind === 'revoke-folder') {
             resolvedFolders.delete(change.folderId)
+          } else if (change.kind === 'connection' && change.enabled === false) {
+            await miniAppViewManager?.closeMiniApp(change.id).catch(() => undefined)
           } else if (change.kind === 'preferences') {
             onPreferencesChange?.(updated.preferences)
           }
@@ -2275,13 +2277,23 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             throw err
           }
           if (started.launch.requiresConfirmation) {
-            const outcome = await mcpConfigManager.promptOAuthLaunch({
-              serverName: started.launch.sourceLabel || serverId,
-              authUrl: safeUrl,
-              sourceLabel: started.launch.sourceLabel,
-              authorizationHost: started.launch.authorizationHost,
-              requiresConfirmation: true,
-            })
+            let outcome
+            try {
+              outcome = await mcpConfigManager.promptOAuthLaunch({
+                serverName: started.launch.sourceLabel || serverId,
+                authUrl: safeUrl,
+                sourceLabel: started.launch.sourceLabel,
+                authorizationHost: started.launch.authorizationHost,
+                requiresConfirmation: true,
+              })
+            } catch (err) {
+              if (started.attempt.attemptId) {
+                await coreManager
+                  .cancelCliMcpAuth(serverId, { attemptId: started.attempt.attemptId })
+                  .catch(() => undefined)
+              }
+              throw err
+            }
             if (outcome.action === 'cancel') {
               if (started.attempt.attemptId) {
                 return coreManager.cancelCliMcpAuth(serverId, {
@@ -2387,12 +2399,17 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       ],
       [
         IPC_CHANNELS.cliExtensionsSetPluginEnabled,
-        (event, id, enabled) => {
+        async (event, id, enabled) => {
           assertTrustedSender(event)
           if (typeof enabled !== 'boolean') {
             throw new Error('Invalid enabled: expected boolean.')
           }
-          return coreManager.setCliPluginEnabled(assertNonEmptyString(id, 'pluginId'), { enabled })
+          const pluginId = assertNonEmptyString(id, 'pluginId')
+          const updated = await coreManager.setCliPluginEnabled(pluginId, { enabled })
+          if (!enabled) {
+            await miniAppViewManager?.closeMiniApp(pluginId).catch(() => undefined)
+          }
+          return updated
         },
       ],
       [

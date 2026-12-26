@@ -83,14 +83,15 @@ const MIN_TIMEOUT_MS = 1_000
 
 const VALID_TRANSPORTS = new Set<CliMcpTransport>(['stdio', 'http', 'streamable-http', 'sse'])
 const VALID_SECRET_MODES = new Set<McpConfigSecretMode>(['keep', 'merge', 'replace', 'clear'])
+const SAFE_MCP_SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/u
+const RESERVED_MCP_ORIGIN_PREFIXES = ['project:', 'plugin:', 'builtin:'] as const
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/u
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u
 const PLUGIN_MANIFEST_CANDIDATES = [
-  '.claude-plugin/plugin.json',
   '.minimax-plugin/plugin.json',
   'plugin.json',
-  'minimax-plugin.json',
-  'manifest.json',
-  'miniapp.json',
-  'package.json',
+  '.codex-plugin/plugin.json',
+  '.claude-plugin/plugin.json',
 ] as const
 
 const MCP_PROMPT_SCHEME = 'tiny-bunny-mcp'
@@ -207,6 +208,12 @@ function parseKeyValueLines(
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
       throw new Error(`${label}包含保留键名「${key}」。`)
     }
+    if (separator === '=' && !ENV_KEY_RE.test(key)) {
+      throw new Error(`环境变量名「${key}」不合法，仅允许字母、数字、下划线、点或连字符。`)
+    }
+    if (separator === ':' && !HEADER_NAME_RE.test(key)) {
+      throw new Error(`请求头名称「${key}」包含非法字符。`)
+    }
     if (value.length > MAX_KV_VALUE_LENGTH) {
       throw new Error(`${label}「${key}」的值超过长度限制。`)
     }
@@ -218,7 +225,7 @@ function parseKeyValueLines(
 function validateSubmittedPayload(
   raw: unknown,
   mode: 'create' | 'update',
-  previousTransport?: CliMcpTransport,
+  previousMeta?: CoreMcpServerEditMeta,
 ): ValidatedMcpConfigDraft {
   if (!raw || typeof raw !== 'object') {
     throw new Error('提交的数据格式无效。')
@@ -226,8 +233,20 @@ function validateSubmittedPayload(
   const body = raw as Record<string, unknown>
 
   const name = typeof body.name === 'string' ? body.name.trim() : ''
-  if (!name || name.length > MAX_NAME_LENGTH || hasControlChars(name)) {
-    throw new Error(`请填写有效的工具名称（1–${MAX_NAME_LENGTH} 个字符）。`)
+  if (mode === 'update' && previousMeta) {
+    if (name !== previousMeta.name) {
+      throw new Error('不支持修改已有外部工具的名称，请保持原名称不变。')
+    }
+  } else {
+    if (!name || name.length > MAX_NAME_LENGTH || !SAFE_MCP_SERVER_NAME_RE.test(name)) {
+      throw new Error(
+        '工具名称须以英文字母或数字开头，仅可包含字母、数字和 . _ : @ -（最多 128 字符，如 my-knowledge-base）。',
+      )
+    }
+    const lowerName = name.toLowerCase()
+    if (RESERVED_MCP_ORIGIN_PREFIXES.some((prefix) => lowerName.startsWith(prefix))) {
+      throw new Error('工具名称不能使用保留前缀 project:、plugin: 或 builtin:。')
+    }
   }
 
   const transport = body.transport
@@ -255,7 +274,9 @@ function validateSubmittedPayload(
     timeoutMs = null
   }
 
-  const transportChanged = mode === 'update' && previousTransport !== undefined && previousTransport !== validTransport
+  const previousTransport = previousMeta?.transport
+  const transportChanged =
+    mode === 'update' && previousTransport !== undefined && previousTransport !== validTransport
 
   if (validTransport === 'stdio') {
     const command = typeof body.command === 'string' ? body.command.trim() : ''
@@ -266,17 +287,18 @@ function validateSubmittedPayload(
       throw new Error('启动命令长度超限或包含非法字符。')
     }
 
-    const argsText = typeof body.argsText === 'string' ? body.argsText : ''
-    const args = argsText
-      .split(/\r?\n/u)
-      .map((line) => line.trim())
-      .filter(Boolean)
-    if (args.length > MAX_ARGS_COUNT) {
-      throw new Error(`启动参数不能超过 ${MAX_ARGS_COUNT} 项。`)
-    }
-    for (const arg of args) {
-      if (arg.length > MAX_ARG_LENGTH || hasControlChars(arg)) {
-        throw new Error('启动参数长度超限或包含非法字符。')
+    const argsModified = mode === 'create' || transportChanged || body.argsModified === true
+    let args: string[] | undefined
+    if (argsModified) {
+      const argsText = typeof body.argsText === 'string' ? body.argsText : ''
+      args = argsText === '' ? [] : argsText.split(/\r?\n/u)
+      if (args.length > MAX_ARGS_COUNT) {
+        throw new Error(`启动参数不能超过 ${MAX_ARGS_COUNT} 项。`)
+      }
+      for (const arg of args) {
+        if (arg.length > MAX_ARG_LENGTH || arg.includes('\u0000')) {
+          throw new Error('启动参数长度超限或包含非法空字符。')
+        }
       }
     }
 
@@ -298,7 +320,7 @@ function validateSubmittedPayload(
       enabled,
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       ...(command ? { command } : {}),
-      ...(command || mode === 'create' ? { args } : {}),
+      ...(args !== undefined ? { args } : {}),
       ...(env !== undefined ? { env } : {}),
       envMode: rawEnvMode,
       headersMode: 'keep',
@@ -477,8 +499,9 @@ function buildMcpEditorHtml(initial: McpConfigPromptInitial, nonce: string): str
   <form id="mcp-form" autocomplete="off">
     <div class="row">
       <label class="field">
-        工具名称
-        <input id="name-input" type="text" maxlength="128" placeholder="例如 内部知识库" value="${escapeHtml(initialName)}" required />
+        工具名称${isUpdate ? '（不可修改）' : ''}
+        <input id="name-input" type="text" maxlength="128" placeholder="例如 my-knowledge-base" value="${escapeHtml(initialName)}"${isUpdate ? ' readonly' : ''} required />
+        ${isUpdate ? '' : '<small>英文或数字开头，支持字母、数字及 . _ @ -</small>'}
       </label>
       <label class="field">
         连接方式
@@ -494,7 +517,7 @@ function buildMcpEditorHtml(initial: McpConfigPromptInitial, nonce: string): str
     <div class="row">
       <label class="field">
         超时时间（毫秒，可选）
-        <input id="timeout-input" type="number" min="1000" max="600000" step="1000" placeholder="留空使用默认" value="${escapeHtml(initialTimeout)}" />
+        <input id="timeout-input" type="number" min="1000" max="600000" step="1" placeholder="留空使用默认" value="${escapeHtml(initialTimeout)}" />
       </label>
       <label class="check" style="margin-top: 18px;">
         <input id="enabled-input" type="checkbox"${initialEnabled ? ' checked' : ''} />
@@ -587,6 +610,11 @@ function buildMcpEditorHtml(initial: McpConfigPromptInitial, nonce: string): str
       const cancelBtn = document.getElementById('cancel-btn');
       const submitBtn = document.getElementById('submit-btn');
       let busy = false;
+      let argsModified = false;
+
+      argsInput.addEventListener('input', () => {
+        argsModified = true;
+      });
 
       const syncVisibility = () => {
         const isStdio = transportSelect.value === 'stdio';
@@ -645,6 +673,7 @@ function buildMcpEditorHtml(initial: McpConfigPromptInitial, nonce: string): str
             timeoutMs: timeoutInput.value,
             command: commandInput.value,
             argsText: argsInput.value,
+            argsModified,
             envMode: envModeSelect ? envModeSelect.value : (isUpdate ? 'keep' : 'replace'),
             envText: envInput.value,
             url: urlInput.value,
@@ -722,6 +751,7 @@ function buildMcpAuthPromptHtml(params: McpOAuthPromptParams, safeUrl: string, n
   <p>请核对下方授权地址后在浏览器中完成登录。若网页未自动跳回，可将回调地址粘贴到下方输入框提交。${hostNote ? `（${escapeHtml(hostNote)}）` : ''}</p>
   <div class="url-box">
     <span class="url-text" title="${escapeHtml(safeUrl)}">${escapeHtml(safeUrl)}</span>
+    <button type="button" id="copy-btn">复制链接</button>
     <button type="button" id="open-btn">打开授权页</button>
   </div>
   <form id="auth-form" autocomplete="off">
@@ -735,6 +765,8 @@ function buildMcpAuthPromptHtml(params: McpOAuthPromptParams, safeUrl: string, n
   <script nonce="${nonce}">
     (() => {
       const nonce = ${safeInlineJson(nonce)};
+      const safeUrl = ${safeInlineJson(safeUrl)};
+      const copyBtn = document.getElementById('copy-btn');
       const openBtn = document.getElementById('open-btn');
       const cancelBtn = document.getElementById('cancel-btn');
       const form = document.getElementById('auth-form');
@@ -742,11 +774,33 @@ function buildMcpAuthPromptHtml(params: McpOAuthPromptParams, safeUrl: string, n
       const errBox = document.getElementById('err-box');
       let busy = false;
 
-      openBtn.addEventListener('click', () => {
-        void fetch(${JSON.stringify(MCP_OPEN_URL)}, {
-          method: 'POST',
-          headers: { 'X-Prompt-Nonce': nonce },
-        }).catch(() => undefined);
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(safeUrl);
+          copyBtn.textContent = '已复制';
+          setTimeout(() => { copyBtn.textContent = '复制链接'; }, 1400);
+        } catch {
+          errBox.textContent = '复制失败，请手动选中上方链接复制。';
+        }
+      });
+
+      openBtn.addEventListener('click', async () => {
+        errBox.textContent = '';
+        openBtn.disabled = true;
+        try {
+          const res = await fetch(${JSON.stringify(MCP_OPEN_URL)}, {
+            method: 'POST',
+            headers: { 'X-Prompt-Nonce': nonce },
+          });
+          if (!res.ok) {
+            const detail = (await res.text().catch(() => '')).trim();
+            errBox.textContent = detail || '无法自动打开浏览器，请点击「复制链接」后手动在浏览器中完成授权。';
+          }
+        } catch {
+          errBox.textContent = '无法自动打开浏览器，请点击「复制链接」后手动在浏览器中完成授权。';
+        } finally {
+          openBtn.disabled = false;
+        }
       });
       cancelBtn.addEventListener('click', async () => {
         if (busy) return;
@@ -838,7 +892,7 @@ async function openIsolatedMcpEditorWindow(
       if (request.method === 'POST' && url === MCP_SUBMIT_URL) {
         try {
           const parsed = (await request.json()) as unknown
-          const validated = validateSubmittedPayload(parsed, initial.mode, initial.meta?.transport)
+          const validated = validateSubmittedPayload(parsed, initial.mode, initial.meta)
           queueMicrotask(() => cleanupAndResolve(validated))
           return new Response('ok', { status: 200 })
         } catch (err) {
@@ -940,8 +994,17 @@ async function openIsolatedMcpAuthWindow(
         return new Response('Forbidden', { status: 403 })
       }
       if (request.method === 'POST' && url === MCP_OPEN_URL) {
-        void openExternalFn(safeUrl).catch(() => undefined)
-        return new Response('ok', { status: 200 })
+        try {
+          await openExternalFn(safeUrl)
+          return new Response('ok', { status: 200 })
+        } catch (err) {
+          return new Response(
+            err instanceof Error
+              ? `无法打开浏览器：${err.message}`
+              : '无法自动打开浏览器，请复制链接手动打开。',
+            { status: 500 },
+          )
+        }
       }
       if (request.method === 'POST' && url === MCP_CANCEL_URL) {
         queueMicrotask(() => cleanupAndResolve({ action: 'cancel' }))
@@ -1150,11 +1213,15 @@ export class MainLocalPluginSelectionStore {
     rawPath: string,
     coreDataDir: string,
   ): { readonly packageSelectionId: string; readonly name: string } {
-    const trimmed = rawPath.trim()
-    if (!trimmed || !existsSync(trimmed)) {
+    // Preserve exact native OS path characters (including trailing spaces on POSIX).
+    if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.includes('\0') || !existsSync(rawPath)) {
       throw new Error('所选本地插件目录不存在。')
     }
-    const canonical = realpathSync(trimmed)
+    const sourceLstat = lstatSync(rawPath)
+    if (sourceLstat.isSymbolicLink()) {
+      throw new Error('不支持直接导入符号链接目录作为本地插件。')
+    }
+    const canonical = realpathSync(rawPath)
     if (!statSync(canonical).isDirectory()) {
       throw new Error('请选择有效的插件目录。')
     }
@@ -1169,12 +1236,9 @@ export class MainLocalPluginSelectionStore {
       if (!existsSync(candidate)) continue
       try {
         const lstat = lstatSync(candidate)
+        if (lstat.isSymbolicLink() || lstat.isDirectory()) continue
         const realFile = realpathSync(candidate)
-        if (
-          !lstat.isDirectory() &&
-          statSync(realFile).isFile() &&
-          isSameOrSubpath(realFile, canonical)
-        ) {
+        if (statSync(realFile).isFile() && isSameOrSubpath(realFile, canonical)) {
           hasManifest = true
           break
         }
@@ -1183,7 +1247,9 @@ export class MainLocalPluginSelectionStore {
       }
     }
     if (!hasManifest) {
-      throw new Error('所选目录缺少有效的插件清单文件（如 plugin.json 或 manifest.json）。')
+      throw new Error(
+        '所选目录缺少有效的插件清单文件（.minimax-plugin/plugin.json、plugin.json、.codex-plugin/plugin.json 或 .claude-plugin/plugin.json）。',
+      )
     }
 
     this.pruneExpired()

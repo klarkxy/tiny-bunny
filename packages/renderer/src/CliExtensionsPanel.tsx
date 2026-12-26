@@ -83,6 +83,7 @@ export interface CliExtensionsPanelProps {
   readonly cliExtensions: CliExtensionsBridge
   readonly visible: boolean
   readonly initialTab?: ExtensionsTab
+  readonly focusSeq?: number
   readonly activeConversationId?: ConversationId
   readonly connectionsFingerprint?: string
   readonly onNotify?: (message: string) => void
@@ -95,6 +96,7 @@ export function CliExtensionsPanel({
   cliExtensions,
   visible,
   initialTab = 'mcp',
+  focusSeq = 0,
   activeConversationId,
   connectionsFingerprint,
   onNotify,
@@ -143,12 +145,25 @@ export function CliExtensionsPanel({
   const [skillInstalling, setSkillInstalling] = useState(false)
   const skillsSeqRef = useRef(0)
   const hubSeqRef = useRef(0)
+  const mcpMutationSeqRef = useRef(0)
+  const pluginsMutationSeqRef = useRef(0)
+  const skillsMutationSeqRef = useRef(0)
+  const lastFocusSeqRef = useRef(focusSeq)
+  const mcpServersRef = useRef<readonly CliMcpServer[]>(mcpServers)
+  mcpServersRef.current = mcpServers
   const hubQueryRef = useRef(hubQuery)
   hubQueryRef.current = hubQuery
+  const onExtensionsUpdatedRef = useRef(onExtensionsUpdated)
+  onExtensionsUpdatedRef.current = onExtensionsUpdated
+  const onSkillsChangedRef = useRef(onSkillsChanged)
+  onSkillsChangedRef.current = onSkillsChanged
 
   useEffect(() => {
-    setTab(initialTab)
-  }, [initialTab])
+    if (focusSeq > lastFocusSeqRef.current) {
+      lastFocusSeqRef.current = focusSeq
+      setTab(initialTab)
+    }
+  }, [focusSeq, initialTab])
 
   const report = useCallback(
     (ok: boolean, text: string) => {
@@ -158,8 +173,18 @@ export function CliExtensionsPanel({
     [onNotify],
   )
 
+  const clearProbeForServer = useCallback((serverId: string) => {
+    setProbeById(prev => {
+      if (!prev[serverId]) return prev
+      const next = { ...prev }
+      delete next[serverId]
+      return next
+    })
+  }, [])
+
   const loadMcp = useCallback(async () => {
     const seq = ++mcpSeqRef.current
+    const startMutationSeq = mcpMutationSeqRef.current
     const convId = activeConversationIdRef.current
     const sessionSeq = ++sessionMcpSeqRef.current
     setMcpLoading(true)
@@ -168,9 +193,80 @@ export function CliExtensionsPanel({
         cliExtensions.listMcpServers(),
         convId ? cliExtensions.getSessionMcp(convId).catch(() => null) : Promise.resolve(null),
       ])
-      if (seq !== mcpSeqRef.current) return
-      setMcpServers(servers)
-      if (override && sessionSeq === sessionMcpSeqRef.current && activeConversationIdRef.current === convId) {
+      if (seq !== mcpSeqRef.current || mcpMutationSeqRef.current !== startMutationSeq) return
+
+      const prevById = new Map(mcpServersRef.current.map(s => [s.id, s]))
+      const nextIds = new Set(servers.map(s => s.id))
+      setProbeById(prev => {
+        let changed = false
+        const next: Record<string, CliMcpProbeResult> = {}
+        for (const [id, result] of Object.entries(prev)) {
+          if (!nextIds.has(id)) {
+            changed = true
+            continue
+          }
+          const oldSrv = prevById.get(id)
+          const newSrv = servers.find(s => s.id === id)
+          if (
+            oldSrv &&
+            newSrv &&
+            (oldSrv.auth !== newSrv.auth ||
+              oldSrv.enabled !== newSrv.enabled ||
+              oldSrv.transport !== newSrv.transport)
+          ) {
+            changed = true
+            continue
+          }
+          next[id] = result
+        }
+        return changed ? next : prev
+      })
+
+      const authorizingServers = servers.filter(s => s.auth === 'authorizing')
+      const recoveredAttempts =
+        authorizingServers.length > 0
+          ? await Promise.all(
+              authorizingServers.map(async s => {
+                const attempt = await cliExtensions.getMcpAuth(s.id).catch(() => null)
+                return [s.id, attempt] as const
+              }),
+            )
+          : []
+      if (seq !== mcpSeqRef.current || mcpMutationSeqRef.current !== startMutationSeq) return
+
+      const recoveredMap = new Map<string, CliMcpAuthAttempt>()
+      for (const [id, attempt] of recoveredAttempts) {
+        if (attempt) recoveredMap.set(id, attempt)
+      }
+
+      const reconciledServers = servers.map(server => {
+        const recovered = recoveredMap.get(server.id)
+        if (recovered && recovered.state !== server.auth) {
+          return { ...server, auth: recovered.state }
+        }
+        return server
+      })
+
+      setMcpServers(reconciledServers)
+      setAuthAttemptById(prev => {
+        const next: Record<string, CliMcpAuthAttempt> = {}
+        for (const srv of reconciledServers) {
+          if (srv.auth !== 'authorizing') continue
+          const recovered = recoveredMap.get(srv.id)
+          if (recovered && recovered.state === 'authorizing') {
+            next[srv.id] = recovered
+          } else if (prev[srv.id]?.state === 'authorizing') {
+            next[srv.id] = prev[srv.id]!
+          }
+        }
+        return next
+      })
+
+      if (
+        override &&
+        sessionSeq === sessionMcpSeqRef.current &&
+        activeConversationIdRef.current === convId
+      ) {
         setSessionOverride(override)
         setSessionDraftMode(override.kind)
         setSessionDraftIds(override.kind === 'replace' ? [...override.serverIds] : [])
@@ -186,6 +282,7 @@ export function CliExtensionsPanel({
   const loadPlugins = useCallback(
     async (forceRefresh = false) => {
       const seq = ++pluginsSeqRef.current
+      const startMutationSeq = pluginsMutationSeqRef.current
       setPluginsLoading(true)
       try {
         const installedPromise = forceRefresh
@@ -196,10 +293,16 @@ export function CliExtensionsPanel({
           cliExtensions.listMarketplacePlugins().catch(() => [] as readonly CliPluginListing[]),
           cliExtensions.listLocalPlugins().catch(() => [] as readonly CliPluginListing[]),
         ])
-        if (seq !== pluginsSeqRef.current) return
+        if (seq !== pluginsSeqRef.current || pluginsMutationSeqRef.current !== startMutationSeq) {
+          return
+        }
         setInstalledPlugins(installed)
         setMarketplacePlugins(market)
         setLocalPlugins(local)
+        if (forceRefresh) {
+          onExtensionsUpdatedRef.current?.()
+          onSkillsChangedRef.current?.()
+        }
       } catch (err) {
         if (seq !== pluginsSeqRef.current) return
         setBanner({ ok: false, text: err instanceof Error ? err.message : '读取插件列表失败' })
@@ -212,10 +315,11 @@ export function CliExtensionsPanel({
 
   const loadSkills = useCallback(async () => {
     const seq = ++skillsSeqRef.current
+    const startMutationSeq = skillsMutationSeqRef.current
     setSkillsLoading(true)
     try {
       const list = await cliExtensions.listSkills(activeConversationIdRef.current)
-      if (seq !== skillsSeqRef.current) return
+      if (seq !== skillsSeqRef.current || skillsMutationSeqRef.current !== startMutationSeq) return
       setSkills(list)
     } catch (err) {
       if (seq !== skillsSeqRef.current) return
@@ -262,19 +366,86 @@ export function CliExtensionsPanel({
   useEffect(() => {
     if (prevConnectionsRef.current === connectionsFingerprint) return
     prevConnectionsRef.current = connectionsFingerprint
-    if (visible && tab === 'plugins') {
+    onSkillsChangedRef.current?.()
+    if (!visible) return
+    if (tab === 'plugins') {
       void loadPlugins(false)
+    } else if (tab === 'skills') {
+      void loadSkills()
     }
-  }, [visible, tab, connectionsFingerprint, loadPlugins])
+  }, [visible, tab, connectionsFingerprint, loadPlugins, loadSkills])
+
+  // Poll in-flight MCP OAuth attempts while MCP tab is visible so completion/expiry reflects live.
+  const authorizingMcpIdsKey = useMemo(() => {
+    const ids = new Set<string>()
+    for (const s of mcpServers) {
+      if (s.auth === 'authorizing') ids.add(s.id)
+    }
+    for (const [id, attempt] of Object.entries(authAttemptById)) {
+      if (attempt.state === 'authorizing') ids.add(id)
+    }
+    return [...ids].sort().join(',')
+  }, [mcpServers, authAttemptById])
+
+  useEffect(() => {
+    if (!visible || tab !== 'mcp' || !authorizingMcpIdsKey) return
+    const targetIds = authorizingMcpIdsKey.split(',').filter(Boolean)
+    let cancelled = false
+    let polls = 0
+
+    const pollOnce = () => {
+      if (cancelled || polls >= 40) return
+      polls += 1
+      const startMutationSeq = mcpMutationSeqRef.current
+      void Promise.all(
+        targetIds.map(async id => {
+          const next = await cliExtensions.getMcpAuth(id).catch(() => null)
+          return [id, next] as const
+        }),
+      ).then(results => {
+        if (cancelled || mcpMutationSeqRef.current !== startMutationSeq) return
+        let anyTerminal = false
+        for (const [id, attempt] of results) {
+          if (!attempt) continue
+          if (attempt.state !== 'authorizing') {
+            anyTerminal = true
+            clearProbeForServer(id)
+          }
+        }
+        setAuthAttemptById(prev => {
+          const next = { ...prev }
+          for (const [id, attempt] of results) {
+            if (!attempt) continue
+            if (attempt.state === 'authorizing') next[id] = attempt
+            else delete next[id]
+          }
+          return next
+        })
+        if (anyTerminal) {
+          void loadMcp()
+        } else if (!cancelled && polls < 40) {
+          timer = window.setTimeout(pollOnce, 1500)
+        }
+      })
+    }
+
+    let timer = window.setTimeout(pollOnce, 1500)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [visible, tab, authorizingMcpIdsKey, cliExtensions, clearProbeForServer, loadMcp])
 
   // --- MCP handlers ---
   async function handleCreateMcp() {
     if (mcpBusyId) return
     setMcpBusyId('__create__')
+    mcpMutationSeqRef.current += 1
     try {
       const edit = await cliExtensions.beginMcpServerEdit()
       if (!edit) return
       const created = await cliExtensions.createMcpServer(edit)
+      mcpMutationSeqRef.current += 1
       await loadMcp()
       onExtensionsUpdated?.()
       report(true, `已添加外部工具「${created.name}」`)
@@ -288,16 +459,13 @@ export function CliExtensionsPanel({
   async function handleEditMcp(server: CliMcpServer) {
     if (!server.editable || mcpBusyId) return
     setMcpBusyId(server.id)
+    mcpMutationSeqRef.current += 1
     try {
       const edit = await cliExtensions.beginMcpServerEdit(server.id)
       if (!edit) return
       const updated = await cliExtensions.updateMcpServer(server.id, edit)
-      setProbeById(prev => {
-        if (!prev[server.id]) return prev
-        const next = { ...prev }
-        delete next[server.id]
-        return next
-      })
+      mcpMutationSeqRef.current += 1
+      clearProbeForServer(server.id)
       await loadMcp()
       onExtensionsUpdated?.()
       report(true, `已更新外部工具「${updated.name}」`)
@@ -311,15 +479,12 @@ export function CliExtensionsPanel({
   async function handleToggleMcp(server: CliMcpServer, enabled: boolean) {
     if (!server.editable || mcpBusyId) return
     setMcpBusyId(server.id)
+    mcpMutationSeqRef.current += 1
     try {
       const updated = await cliExtensions.setMcpServerEnabled(server.id, enabled)
+      mcpMutationSeqRef.current += 1
       setMcpServers(prev => prev.map(item => (item.id === updated.id ? updated : item)))
-      setProbeById(prev => {
-        if (!prev[server.id]) return prev
-        const next = { ...prev }
-        delete next[server.id]
-        return next
-      })
+      clearProbeForServer(server.id)
       onExtensionsUpdated?.()
       report(true, enabled ? `已启用「${updated.name}」` : `已停用「${updated.name}」`)
     } catch (err) {
@@ -332,10 +497,14 @@ export function CliExtensionsPanel({
   async function handleDeleteMcp(server: CliMcpServer) {
     if (!server.editable || mcpBusyId) return
     setMcpBusyId(server.id)
+    mcpMutationSeqRef.current += 1
     try {
       await cliExtensions.deleteMcpServer(server.id)
+      mcpMutationSeqRef.current += 1
       setConfirmDeleteMcpId(null)
-      setProbeById(prev => {
+      clearProbeForServer(server.id)
+      setAuthAttemptById(prev => {
+        if (!prev[server.id]) return prev
         const next = { ...prev }
         delete next[server.id]
         return next
@@ -373,14 +542,22 @@ export function CliExtensionsPanel({
   async function handleStartMcpAuth(server: CliMcpServer) {
     if (mcpBusyId) return
     setMcpBusyId(server.id)
+    mcpMutationSeqRef.current += 1
     try {
       const attempt = await cliExtensions.startMcpAuth(server.id)
-      setAuthAttemptById(prev => ({ ...prev, [server.id]: attempt }))
+      mcpMutationSeqRef.current += 1
+      clearProbeForServer(server.id)
+      setAuthAttemptById(prev => {
+        const next = { ...prev }
+        if (attempt.state === 'authorizing') next[server.id] = attempt
+        else delete next[server.id]
+        return next
+      })
       await loadMcp()
       if (attempt.state === 'connected') {
         report(true, `「${server.name}」授权已完成`)
       } else if (attempt.state === 'authorizing') {
-        report(true, `已发起「${server.name}」网页授权，请在浏览器完成后刷新状态`)
+        report(true, `已发起「${server.name}」网页授权，请在浏览器完成后等待状态自动刷新`)
       } else {
         report(false, `「${server.name}」授权状态：${MCP_AUTH_LABELS[attempt.state]}`)
       }
@@ -395,9 +572,17 @@ export function CliExtensionsPanel({
     const attemptId = authAttemptById[server.id]?.attemptId
     if (!attemptId || mcpBusyId) return
     setMcpBusyId(server.id)
+    mcpMutationSeqRef.current += 1
     try {
       const next = await cliExtensions.cancelMcpAuth(server.id, attemptId)
-      setAuthAttemptById(prev => ({ ...prev, [server.id]: next }))
+      mcpMutationSeqRef.current += 1
+      clearProbeForServer(server.id)
+      setAuthAttemptById(prev => {
+        const copy = { ...prev }
+        if (next.state === 'authorizing') copy[server.id] = next
+        else delete copy[server.id]
+        return copy
+      })
       await loadMcp()
       report(true, `已取消「${server.name}」授权`)
     } catch (err) {
@@ -410,9 +595,17 @@ export function CliExtensionsPanel({
   async function handleClearMcpAuth(server: CliMcpServer) {
     if (mcpBusyId) return
     setMcpBusyId(server.id)
+    mcpMutationSeqRef.current += 1
     try {
       const next = await cliExtensions.clearMcpAuth(server.id)
-      setAuthAttemptById(prev => ({ ...prev, [server.id]: next }))
+      mcpMutationSeqRef.current += 1
+      clearProbeForServer(server.id)
+      setAuthAttemptById(prev => {
+        const copy = { ...prev }
+        if (next.state === 'authorizing') copy[server.id] = next
+        else delete copy[server.id]
+        return copy
+      })
       await loadMcp()
       report(true, `已清除「${server.name}」授权凭据`)
     } catch (err) {
@@ -458,20 +651,29 @@ export function CliExtensionsPanel({
   }
 
   // --- Plugins handlers ---
-  const installedPluginIds = useMemo(
-    () => new Set(installedPlugins.map(p => p.id)),
+  const installedPluginKeySet = useMemo(
+    () => new Set(installedPlugins.map(p => `${p.source}:${p.id}`)),
     [installedPlugins],
   )
+  const installedPluginSourceById = useMemo(() => {
+    const map = new Map<string, CliInstalledPlugin['source']>()
+    for (const p of installedPlugins) {
+      map.set(p.id, p.source)
+    }
+    return map
+  }, [installedPlugins])
 
   async function handleInstallListing(listing: CliPluginListing) {
     if (pluginBusyId) return
     setPluginBusyId(listing.id)
+    pluginsMutationSeqRef.current += 1
     try {
       const installed = await cliExtensions.installPlugin(
         listing.source === 'marketplace'
           ? { source: 'marketplace', listingId: listing.id }
           : { source: 'local', listingId: listing.id },
       )
+      pluginsMutationSeqRef.current += 1
       await loadPlugins(false)
       onExtensionsUpdated?.()
       onSkillsChanged?.()
@@ -486,6 +688,7 @@ export function CliExtensionsPanel({
   async function handleImportLocalPlugin() {
     if (pluginBusyId) return
     setPluginBusyId('__pick_local__')
+    pluginsMutationSeqRef.current += 1
     try {
       const picked = await cliExtensions.pickLocalPlugin()
       if (!picked) return
@@ -493,6 +696,7 @@ export function CliExtensionsPanel({
         source: 'local',
         packageSelectionId: picked.packageSelectionId,
       })
+      pluginsMutationSeqRef.current += 1
       await loadPlugins(false)
       onExtensionsUpdated?.()
       onSkillsChanged?.()
@@ -508,8 +712,10 @@ export function CliExtensionsPanel({
   async function handleTogglePlugin(plugin: CliInstalledPlugin, enabled: boolean) {
     if (pluginBusyId) return
     setPluginBusyId(plugin.id)
+    pluginsMutationSeqRef.current += 1
     try {
       const updated = await cliExtensions.setPluginEnabled(plugin.id, enabled)
+      pluginsMutationSeqRef.current += 1
       setInstalledPlugins(prev => prev.map(item => (item.id === updated.id ? updated : item)))
       onExtensionsUpdated?.()
       onSkillsChanged?.()
@@ -524,8 +730,10 @@ export function CliExtensionsPanel({
   async function handleUninstallPlugin(plugin: CliInstalledPlugin) {
     if (pluginBusyId) return
     setPluginBusyId(plugin.id)
+    pluginsMutationSeqRef.current += 1
     try {
       await cliExtensions.uninstallPlugin(plugin.id)
+      pluginsMutationSeqRef.current += 1
       setConfirmUninstallId(null)
       await loadPlugins(false)
       onExtensionsUpdated?.()
@@ -542,8 +750,10 @@ export function CliExtensionsPanel({
   async function handleToggleSkill(skill: CliSkill, enabled: boolean) {
     if (!skill.editable || skillBusyId) return
     setSkillBusyId(skill.id)
+    skillsMutationSeqRef.current += 1
     try {
       const updated = await cliExtensions.setSkillEnabled(skill.id, enabled)
+      skillsMutationSeqRef.current += 1
       setSkills(prev => prev.map(item => (item.id === updated.id ? updated : item)))
       onSkillsChanged?.()
       report(true, enabled ? `已启用技能「${updated.name}」` : `已停用技能「${updated.name}」`)
@@ -590,8 +800,10 @@ export function CliExtensionsPanel({
   async function handleConfirmInstallSkill() {
     if (!skillPreview || skillInstalling) return
     setSkillInstalling(true)
+    skillsMutationSeqRef.current += 1
     try {
       const installed = await cliExtensions.installSkill(skillPreview.previewId)
+      skillsMutationSeqRef.current += 1
       setSkillPreview(null)
       setRemoteSkillUrl('')
       await loadSkills()
@@ -690,10 +902,13 @@ export function CliExtensionsPanel({
             ) : (
               <div className="provider-list">
                 {mcpServers.map(server => {
-                  const busy = mcpBusyId === server.id
+                  const anyMcpBusy = Boolean(mcpBusyId)
                   const probe = probeById[server.id]
                   const attempt = authAttemptById[server.id]
-                  const effectiveAuth = attempt?.state ?? server.auth
+                  const effectiveAuth =
+                    server.auth === 'authorizing' && attempt?.state === 'authorizing'
+                      ? attempt.state
+                      : server.auth
                   const confirmingDelete = confirmDeleteMcpId === server.id
                   return (
                     <div key={server.id} className="provider-item">
@@ -708,7 +923,7 @@ export function CliExtensionsPanel({
                           <input
                             type="checkbox"
                             checked={server.enabled}
-                            disabled={!server.editable || busy}
+                            disabled={!server.editable || anyMcpBusy}
                             onChange={e => void handleToggleMcp(server, e.target.checked)}
                           />
                           <span>{server.enabled ? '已启用' : '已停用'}</span>
@@ -734,18 +949,18 @@ export function CliExtensionsPanel({
                         <button
                           type="button"
                           className="mini-btn"
-                          disabled={Boolean(mcpBusyId)}
+                          disabled={anyMcpBusy}
                           onClick={() => void handleProbeMcp(server)}
                         >
                           <Plug size={12} /> 检查连接
                         </button>
 
-                        {effectiveAuth !== 'not-required' && server.origin !== 'plugin' && (
+                        {effectiveAuth !== 'not-required' && effectiveAuth !== 'unavailable' && (
                           effectiveAuth === 'authorizing' && attempt?.attemptId ? (
                             <button
                               type="button"
                               className="mini-btn"
-                              disabled={Boolean(mcpBusyId)}
+                              disabled={anyMcpBusy}
                               onClick={() => void handleCancelMcpAuth(server)}
                             >
                               取消授权
@@ -754,7 +969,7 @@ export function CliExtensionsPanel({
                             <button
                               type="button"
                               className="mini-btn"
-                              disabled={Boolean(mcpBusyId)}
+                              disabled={anyMcpBusy}
                               onClick={() => void handleClearMcpAuth(server)}
                             >
                               清除授权
@@ -763,7 +978,7 @@ export function CliExtensionsPanel({
                             <button
                               type="button"
                               className="mini-btn primary-soft"
-                              disabled={Boolean(mcpBusyId)}
+                              disabled={anyMcpBusy}
                               onClick={() => void handleStartMcpAuth(server)}
                             >
                               <KeyRound size={12} /> 前往授权
@@ -939,11 +1154,11 @@ export function CliExtensionsPanel({
             ) : (
               <div className="provider-list">
                 {installedPlugins.map(plugin => {
-                  const busy = pluginBusyId === plugin.id
+                  const anyPluginBusy = Boolean(pluginBusyId)
                   const enabled = plugin.state === 'enabled'
                   const confirming = confirmUninstallId === plugin.id
                   return (
-                    <div key={plugin.id} className="provider-item">
+                    <div key={`${plugin.source}:${plugin.id}`} className="provider-item">
                       <div className="provider-item-head">
                         <strong className="truncate">{plugin.name}</strong>
                         {plugin.version && <small>v{plugin.version}</small>}
@@ -958,7 +1173,7 @@ export function CliExtensionsPanel({
                           <input
                             type="checkbox"
                             checked={enabled}
-                            disabled={busy}
+                            disabled={anyPluginBusy}
                             onChange={e => void handleTogglePlugin(plugin, e.target.checked)}
                           />
                           <span>
@@ -973,7 +1188,7 @@ export function CliExtensionsPanel({
                           <button
                             type="button"
                             className="mini-btn"
-                            disabled={busy}
+                            disabled={anyPluginBusy}
                             onClick={() => onOpenMiniApp(plugin.id)}
                           >
                             打开小程序
@@ -985,7 +1200,7 @@ export function CliExtensionsPanel({
                               <button
                                 type="button"
                                 className="mini-btn primary-soft"
-                                disabled={busy}
+                                disabled={anyPluginBusy}
                                 onClick={() => void handleUninstallPlugin(plugin)}
                               >
                                 确认卸载
@@ -993,7 +1208,7 @@ export function CliExtensionsPanel({
                               <button
                                 type="button"
                                 className="mini-btn"
-                                disabled={busy}
+                                disabled={anyPluginBusy}
                                 onClick={() => setConfirmUninstallId(null)}
                               >
                                 取消
@@ -1003,7 +1218,7 @@ export function CliExtensionsPanel({
                             <button
                               type="button"
                               className="mini-btn"
-                              disabled={busy}
+                              disabled={anyPluginBusy}
                               onClick={() => setConfirmUninstallId(plugin.id)}
                             >
                               <Trash2 size={12} /> 卸载
@@ -1024,22 +1239,34 @@ export function CliExtensionsPanel({
             ) : (
               <div className="provider-list">
                 {marketplacePlugins.map(item => {
-                  const alreadyInstalled = installedPluginIds.has(item.id)
+                  const sameSourceInstalled = installedPluginKeySet.has(`${item.source}:${item.id}`)
+                  const conflictSource = !sameSourceInstalled
+                    ? installedPluginSourceById.get(item.id)
+                    : undefined
                   return (
-                    <div key={item.id} className="provider-item">
+                    <div key={`${item.source}:${item.id}`} className="provider-item">
                       <div className="provider-item-head">
                         <strong className="truncate">{item.name}</strong>
                         {item.version && <small>v{item.version}</small>}
                         <button
                           type="button"
                           className="mini-btn primary-soft ml-auto"
-                          disabled={alreadyInstalled || Boolean(pluginBusyId)}
+                          disabled={
+                            sameSourceInstalled || Boolean(conflictSource) || Boolean(pluginBusyId)
+                          }
+                          title={
+                            conflictSource
+                              ? '已安装同名的本地插件，请先卸载后再安装市场版本'
+                              : undefined
+                          }
                           onClick={() => void handleInstallListing(item)}
                         >
-                          {alreadyInstalled ? (
+                          {sameSourceInstalled ? (
                             <>
                               <CheckCircle2 size={12} /> 已安装
                             </>
+                          ) : conflictSource ? (
+                            '同名冲突（已装本地版）'
                           ) : (
                             <>
                               <Download size={12} /> 安装
@@ -1061,19 +1288,33 @@ export function CliExtensionsPanel({
             ) : (
               <div className="provider-list">
                 {localPlugins.map(item => {
-                  const alreadyInstalled = installedPluginIds.has(item.id)
+                  const sameSourceInstalled = installedPluginKeySet.has(`${item.source}:${item.id}`)
+                  const conflictSource = !sameSourceInstalled
+                    ? installedPluginSourceById.get(item.id)
+                    : undefined
                   return (
-                    <div key={item.id} className="provider-item">
+                    <div key={`${item.source}:${item.id}`} className="provider-item">
                       <div className="provider-item-head">
                         <strong className="truncate">{item.name}</strong>
                         {item.version && <small>v{item.version}</small>}
                         <button
                           type="button"
                           className="mini-btn primary-soft ml-auto"
-                          disabled={alreadyInstalled || Boolean(pluginBusyId)}
+                          disabled={
+                            sameSourceInstalled || Boolean(conflictSource) || Boolean(pluginBusyId)
+                          }
+                          title={
+                            conflictSource
+                              ? '已安装同名的市场插件，请先卸载后再安装本地版本'
+                              : undefined
+                          }
                           onClick={() => void handleInstallListing(item)}
                         >
-                          {alreadyInstalled ? '已安装' : '安装'}
+                          {sameSourceInstalled
+                            ? '已安装'
+                            : conflictSource
+                              ? '同名冲突（已装市场版）'
+                              : '安装'}
                         </button>
                       </div>
                       {item.description && <small>{item.description}</small>}
@@ -1119,7 +1360,7 @@ export function CliExtensionsPanel({
                         <input
                           type="checkbox"
                           checked={skill.enabled}
-                          disabled={!skill.editable || skillBusyId === skill.id}
+                          disabled={!skill.editable || Boolean(skillBusyId)}
                           onChange={e => void handleToggleSkill(skill, e.target.checked)}
                         />
                         <span>

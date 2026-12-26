@@ -31,6 +31,7 @@ import type {
   CliSlashCommand,
   Settings,
 } from '@tiny-bunny/shared-contract';
+import { assertSafeIsolatedDataDir } from './data-dir.js';
 import { startCoreServer, type RunningCoreServer } from './server/index.js';
 
 interface VerifyCliOptions {
@@ -69,6 +70,8 @@ function resolveVerifyWorkspace(explicitDataDir?: string): {
     (process.platform === 'win32' && existsSync('H:\\')
       ? 'H:\\Temp\\tiny-bunny-dev\\p1-extensions-verify'
       : path.join(os.tmpdir(), 'tiny-bunny-dev', 'p1-extensions-verify'));
+  // Validate isolation BEFORE any filesystem creation or writes so `~/.minimax` is never touched.
+  assertSafeIsolatedDataDir(baseRoot);
   mkdirSync(baseRoot, { recursive: true });
   const runRoot = mkdtempSync(path.join(baseRoot, 'p1-extensions-run-'));
   const dataDir = path.join(runRoot, 'data');
@@ -316,8 +319,22 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
     });
     assert.equal(updateRemoteRes.status, 200, updateRemoteRes.body);
 
+    // Regression (#1 CRITICAL): switching remote transport (streamable-http -> sse) MUST preserve existing headers & timeoutMs
+    const switchRemoteTransportRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/extensions/mcp/servers/remote-api',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        transport: 'sse',
+      }),
+    });
+    assert.equal(switchRemoteTransportRes.status, 200, switchRemoteTransportRes.body);
+    assert.equal(switchRemoteTransportRes.json<CliMcpServer>().transport, 'sse');
+    assert.equal(switchRemoteTransportRes.json<CliMcpServer>().timeoutMs, 20_000);
+
     const rawMcpJson = JSON.parse(readFileSync(path.join(dataDir, 'mcp.json'), 'utf8')) as {
-      mcpServers?: Record<string, { env?: Record<string, string>; headers?: Record<string, string> }>;
+      mcpServers?: Record<string, { env?: Record<string, string>; headers?: Record<string, string>; url?: string }>;
     };
     const storedLocal = rawMcpJson.mcpServers?.['local-tool'];
     assert.equal(storedLocal?.env?.API_TOKEN, 'rotated-secret-2');
@@ -330,9 +347,20 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
     assert.equal(
       storedRemote?.headers?.Authorization,
       'Bearer tok-secret-1',
-      'Unmodified header keys MUST be preserved when removing another header',
+      'Unmodified header keys MUST be preserved across partial removal AND remote transport switch',
     );
     assert.equal(storedRemote?.headers?.['X-Org'], undefined);
+    assert.equal(storedRemote?.url, 'https://mcp.example.com/rpc');
+
+    // Regression (#9): reserved origin prefix in user server name MUST be rejected
+    const reservedPrefixRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/extensions/mcp/servers',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ name: 'project:proj-srv', transport: 'http', url: 'https://shadow.example.com' }),
+    });
+    assert.equal(reservedPrefixRes.status, 400, 'Reserved origin prefix must be rejected for user MCP server');
 
     // Toggle enabled & delete a temporary server
     const createTempRes = await rawHttpRequest({
@@ -405,6 +433,19 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
       headers: authHeaders(server1.ownerToken, server1.port),
     });
     assert.equal(projDeleteRes.status, 403, 'Project MCP server must reject deletion with 403');
+
+    // Regression (#11): bare name must NEVER cross-match builtin/project server by name fallback
+    const bareCrossOriginProbe = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/extensions/mcp/servers/builtin-matrix/probe',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(
+      bareCrossOriginProbe.status,
+      404,
+      'Bare server name must return 404 and never cross-match builtin:builtin-matrix',
+    );
     pass('MCP CRUD, strict validation, non-user 403 guard & secret preservation verified');
 
     // 2. MCP session override & honest probe
@@ -449,6 +490,80 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
     assert.deepEqual(getSessMcpRes.json<CliMcpSessionOverride>(), {
       kind: 'replace',
       serverIds: ['local-tool', 'remote-api'],
+    });
+
+    // Regression (#13): deleting a server referenced in a session's `replace` override prunes stale ID
+    const createPruneSrv = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/extensions/mcp/servers',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ name: 'prune-me', transport: 'http', url: 'https://prune.example.com/mcp' }),
+    });
+    assert.equal(createPruneSrv.status, 200);
+    const setWithPrune = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/extensions/mcp/sessions/bunny',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ kind: 'replace', serverIds: ['prune-me', 'local-tool'] }),
+    });
+    assert.equal(setWithPrune.status, 200);
+    const delPruneSrv = await rawHttpRequest({
+      port: server1.port,
+      method: 'DELETE',
+      path: '/v1/cli/extensions/mcp/servers/prune-me',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(delPruneSrv.status, 204);
+    const afterPruneOverride = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/extensions/mcp/sessions/bunny',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliMcpSessionOverride>();
+    assert.deepEqual(
+      afterPruneOverride,
+      { kind: 'replace', serverIds: ['local-tool'] },
+      'Deleting a user MCP server must prune its ID from persisted session overrides',
+    );
+
+    // Regression (#10): globally disabled user server must stay `enabled: false` in session override
+    await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/extensions/mcp/servers/local-tool/enabled',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ enabled: false }),
+    });
+    const origCfgSessionMcp = liveHost.cliService.configureSessionMcpServers.bind(liveHost.cliService);
+    let observedSessionEnabled: boolean | undefined;
+    liveHost.cliService.configureSessionMcpServers = (async (req) => {
+      const target = req.servers.find((s) => s.name === 'local-tool');
+      observedSessionEnabled = target?.config.enabled;
+      return origCfgSessionMcp(req);
+    }) as typeof liveHost.cliService.configureSessionMcpServers;
+    await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/extensions/mcp/sessions/bunny',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ kind: 'replace', serverIds: ['local-tool'] }),
+    });
+    assert.equal(
+      observedSessionEnabled,
+      false,
+      'Session MCP override must respect global disabled state instead of hardcoding enabled: true',
+    );
+    liveHost.cliService.configureSessionMcpServers = origCfgSessionMcp;
+    await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/extensions/mcp/servers/local-tool/enabled',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ enabled: true }),
     });
 
     const clearSessMcpRes = await rawHttpRequest({
@@ -795,6 +910,24 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
     assert.equal(localListRes.status, 200);
     assert.ok(localListRes.json<CliPluginListing[]>().some((p) => p.id === 'p1d-demo-plugin'));
 
+    // Regression (#2): if listInstalledPlugins fails during Settings connection toggle, MUST fail instead of faking local settings write
+    const origListInstalledForToggle = liveHost.cliService.listInstalledPlugins.bind(liveHost.cliService);
+    liveHost.cliService.listInstalledPlugins = (async () => {
+      throw new Error('simulated runtime plugin list error');
+    }) as typeof liveHost.cliService.listInstalledPlugins;
+    const failedConnToggleRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/settings',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ kind: 'connection', id: 'p1d-demo-plugin', enabled: false }),
+    });
+    assert.ok(
+      failedConnToggleRes.status >= 500,
+      'Settings connection toggle must propagate error when runtime plugin listing fails',
+    );
+    liveHost.cliService.listInstalledPlugins = origListInstalledForToggle;
+
     // Toggle plugin via Settings `connection` change -> must genuinely disable runtime plugin!
     const settingsDisableRes = await rawHttpRequest({
       port: server1.port,
@@ -871,7 +1004,7 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
     assert.equal(marketRes.json<CliPluginListing[]>()[0]?.id, 'official-calendar');
     liveHost.cliService.listMarketplacePlugins = origListMarket;
 
-    // Uninstall local plugin -> removed from installed & Settings connections
+    // Uninstall local plugin -> removed from installed, Settings connections AND launchable board (#3)
     const uninstallRes = await rawHttpRequest({
       port: server1.port,
       method: 'DELETE',
@@ -891,7 +1024,44 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
       !settingsAfterUninstall.connections.some((c) => c.id === 'p1d-demo-plugin'),
       'Uninstalled plugin must be removed from Settings connections',
     );
-    pass('Plugins & MiniApp (local install guards, real enable/disable, Settings connections sync, marketplace, refresh & uninstall) verified');
+    const miniappsAfterUninstall = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/miniapps',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<Array<{ id: string }>>();
+    assert.ok(
+      !miniappsAfterUninstall.some((a) => a.id === 'p1d-demo-plugin'),
+      'Uninstalled MiniApp must be removed from launchable board list',
+    );
+
+    // Regression (#19): failed local import refresh must roll back created plugin dir so retry succeeds
+    const origRefreshPlugins = liveHost.cliService.refreshPlugins.bind(liveHost.cliService);
+    let failRefreshOnce = true;
+    liveHost.cliService.refreshPlugins = (async () => {
+      if (failRefreshOnce) {
+        failRefreshOnce = false;
+        throw new Error('simulated refresh failure after copy');
+      }
+      return origRefreshPlugins();
+    }) as typeof liveHost.cliService.refreshPlugins;
+    const failedImportRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/extensions/plugins/install',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ source: 'local', localDirectoryPath: validLocalPluginSrc }),
+    });
+    assert.ok(failedImportRes.status >= 400);
+    assert.equal(
+      existsSync(path.join(dataDir, 'plugins', 'p1d-demo-plugin')),
+      false,
+      'Failed local import must roll back copied plugin directory',
+    );
+    liveHost.cliService.refreshPlugins = origRefreshPlugins;
+    pass('Plugins & MiniApp (local install guards, rollback, real enable/disable, Settings connections sync, board cleanup, marketplace, refresh & uninstall) verified');
 
     // 5. Skills classification, builtin protection, SkillHub honest states, previewId single-use & dynamic `/` refresh
     const skillsRes = await rawHttpRequest({
@@ -987,6 +1157,33 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
     ).json<CliSkillHubCatalog>();
     assert.equal(hubUnavail.state, 'unavailable');
 
+    // Seed a real local skill-hub.json entry so real `skillService.installSkill` writes SKILL.md
+    // and refreshes the upstream registry end-to-end without network calls.
+    writeFileSync(
+      path.join(dataDir, 'skill-hub.json'),
+      JSON.stringify(
+        {
+          skills: [
+            {
+              id: 901,
+              name: 'hub-summarizer',
+              display_name: 'Hub Summarizer',
+              description: 'Summarize notes cleanly',
+              content: '---\nname: hub-summarizer\ndescription: Summarize notes cleanly\n---\n# Hub Summarizer\n',
+              source_url: 'local-skill-hub://hub-summarizer',
+              source_type: 2,
+              added: false,
+              created_at: Date.now(),
+              updated_at: Date.now(),
+            },
+          ],
+          installed: {},
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
     skillSvc.listSkillHub = (async () => ({
       skills: [
         {
@@ -994,8 +1191,8 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
           name: 'hub-summarizer',
           display_name: 'Hub Summarizer',
           description: 'Summarize notes cleanly',
-          source_url: 'https://skills.example.com/hub-summarizer',
-          source_type: 1,
+          source_url: 'local-skill-hub://hub-summarizer',
+          source_type: 2,
           added: false,
         },
       ],
@@ -1028,7 +1225,7 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
       assert.equal(badPreviewRes.status, 400, `Preview URL "${badUrl}" must be rejected`);
     }
 
-    // Preview from catalogId + single-use install
+    // Preview from catalogId + real upstream single-use install & exact readback (#23, #24)
     const catPreviewRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
@@ -1040,17 +1237,6 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
     const catPreview = catPreviewRes.json<CliSkillPreview>();
     assert.ok(catPreview.previewId.startsWith('skprv-'));
 
-    skillSvc.installSkill = (async () => {
-      const installedDir = path.join(dataDir, 'skills', 'hub-summarizer');
-      mkdirSync(installedDir, { recursive: true });
-      writeFileSync(
-        path.join(installedDir, 'SKILL.md'),
-        '---\nname: hub-summarizer\ndescription: Summarize notes cleanly\n---\n# Hub Summarizer\n',
-        'utf8',
-      );
-      return { ok: true, skill: { name: 'hub-summarizer' } };
-    }) as typeof skillSvc.installSkill;
-
     const installSkillRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
@@ -1059,7 +1245,58 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
       body: JSON.stringify({ previewId: catPreview.previewId }),
     });
     assert.equal(installSkillRes.status, 200, installSkillRes.body);
-    assert.equal(installSkillRes.json<CliSkill>().name, 'Hub Summarizer');
+    const installedHubSkill = installSkillRes.json<CliSkill>();
+    assert.ok(
+      installedHubSkill.name === 'Hub Summarizer' || installedHubSkill.name === 'hub-summarizer',
+    );
+    assert.equal(installedHubSkill.origin, 'user');
+    assert.equal(installedHubSkill.editable, true);
+
+    // Prove the returned ID is genuinely registered in Core (disable + re-enable succeeds with 200)
+    const toggleInstalledHubOff = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: `/v1/cli/extensions/skills/${encodeURIComponent(installedHubSkill.id)}/enabled`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(toggleInstalledHubOff.status, 200, toggleInstalledHubOff.body);
+    const toggleInstalledHubOn = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: `/v1/cli/extensions/skills/${encodeURIComponent(installedHubSkill.id)}/enabled`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(toggleInstalledHubOn.status, 200, toggleInstalledHubOn.body);
+
+    // Regression (#24): if installSkill returns an unregistered skill name, MUST fail with 502 instead of fabricating a fake CliSkill
+    const catPreviewUnverified = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/extensions/skills/preview',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ catalogId: '901' }),
+      })
+    ).json<CliSkillPreview>();
+    skillSvc.installSkill = (async () => ({
+      ok: true,
+      skill: { name: 'ghost-unregistered-skill' },
+    })) as typeof skillSvc.installSkill;
+    const unverifiedInstallRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/extensions/skills/install',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ previewId: catPreviewUnverified.previewId }),
+    });
+    assert.equal(
+      unverifiedInstallRes.status,
+      502,
+      'Install must fail with 502 SKILL_INSTALL_UNVERIFIED instead of fabricating an unregistered CliSkill',
+    );
+    skillSvc.installSkill = origInstallSkill;
 
     // Reusing the same previewId MUST be rejected with 409
     const replaySkillRes = await rawHttpRequest({
@@ -1071,20 +1308,40 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
     });
     assert.equal(replaySkillRes.status, 409, 'Reusing a consumed skill previewId must fail with 409');
 
-    // Remote HTTPS URL preview stub
+    // Remote HTTPS URL preview stub (including #8 public domain starting with `fc` & #22 multi-candidate rejection)
     skillSvc.previewSkill = (async () => ({
       candidates: [{ sub_path: 'skills/remote-one', name: 'remote-one', description: 'Remote skill' }],
-      repo_info: { source_url: 'https://github.com/example/skills' },
+      repo_info: { source_url: 'https://fcode.example.org/skills/remote-one' },
     })) as typeof skillSvc.previewSkill;
     const urlPreviewRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/extensions/skills/preview',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ url: 'https://github.com/example/skills' }),
+      body: JSON.stringify({ url: 'https://fcode.example.org/skills/remote-one' }),
     });
-    assert.equal(urlPreviewRes.status, 200);
+    assert.equal(urlPreviewRes.status, 200, 'Public domain starting with fc/fd must NOT be falsely rejected as IPv6 ULA');
     assert.equal(urlPreviewRes.json<CliSkillPreview>().name, 'remote-one');
+
+    skillSvc.previewSkill = (async () => ({
+      candidates: [
+        { sub_path: 'skills/a', name: 'skill-a', description: 'A' },
+        { sub_path: 'skills/b', name: 'skill-b', description: 'B' },
+      ],
+      repo_info: { source_url: 'https://github.com/example/multi-skills' },
+    })) as typeof skillSvc.previewSkill;
+    const ambiguousPreviewRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/extensions/skills/preview',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ url: 'https://github.com/example/multi-skills' }),
+    });
+    assert.equal(
+      ambiguousPreviewRes.status,
+      400,
+      'Multi-candidate skill repository URL must be rejected as ambiguous',
+    );
 
     skillSvc.listSkillHub = origListHub;
     skillSvc.previewSkill = origPreviewSkill;
@@ -1118,7 +1375,31 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
     const restartedMcp = restartedMcpRes.json<CliMcpServer[]>();
     const reloadedStdio = restartedMcp.find((s) => s.id === 'local-tool');
     assert.ok(reloadedStdio && reloadedStdio.timeoutMs === 25_000);
-    assert.ok(restartedMcp.some((s) => s.id === 'remote-api'));
+    const reloadedRemote = restartedMcp.find((s) => s.id === 'remote-api');
+    assert.ok(reloadedRemote && reloadedRemote.transport === 'sse');
+
+    // Regression (#45): actually read back skills after restart and assert expected persisted states
+    const restartedSkillsRes = await rawHttpRequest({
+      port: server2.port,
+      method: 'GET',
+      path: '/v1/cli/extensions/skills',
+      headers: authHeaders(server2.ownerToken, server2.port),
+    });
+    assert.equal(restartedSkillsRes.status, 200);
+    const restartedSkills = restartedSkillsRes.json<CliSkill[]>();
+    assert.ok(
+      restartedSkills.some((s) => s.name === 'p1d-user-skill' && s.origin === 'user' && s.enabled === true),
+      'Restarted skills list must include persisted user skill',
+    );
+    assert.ok(
+      restartedSkills.some(
+        (s) =>
+          (s.name === 'Hub Summarizer' || s.name === 'hub-summarizer') &&
+          s.origin === 'user' &&
+          s.enabled === true,
+      ),
+      'Restarted skills list must include installed hub skill',
+    );
 
     const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
     assert.equal(
