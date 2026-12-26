@@ -24,6 +24,7 @@
     "smoke:probe": "node scripts/run-electron-node.mjs dist/core/headless-smoke.js --probe",
     "smoke:wish": "node scripts/run-electron-node.mjs dist/core/headless-smoke.js --wish",
     "verify:m1-core": "node scripts/run-electron-node.mjs dist/core/m1-server-verify.js",
+    "verify:p1-account": "node scripts/run-electron-node.mjs dist/core/p1-account-verify.js",
     "verify:electron-h5": "electron dist/electron/main.js --verify-h5",
     "verify:m2": "node scripts/run-electron-node.mjs dist/core/headless-smoke.js --m2-verify",
     "verify:m3-core": "node scripts/run-electron-node.mjs dist/core/m3-verify.js",

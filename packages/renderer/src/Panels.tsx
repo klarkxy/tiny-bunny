@@ -3,6 +3,7 @@ import { Calendar, ChevronRight, FileText, Flower2, History, Images, Paintbrush,
 import type {
   Board as BoardData,
   BoardTab,
+  CliAccountBridge,
   MiniApp,
   ModelRef,
   Settings as SettingsData,
@@ -10,6 +11,7 @@ import type {
 } from '@tiny-bunny/shared-contract'
 import { mockBoard, mockSettings } from '@tiny-bunny/shared-contract/mock-data'
 import { Progress } from './Chat'
+import { CliAccountPanel } from './CliAccountPanel'
 
 const tabs = { tasks: '正在做', library: '抽屉', miniapps: '小程序' }
 const icons = [FileText, Sheet, Paintbrush, Calendar, Images]
@@ -67,9 +69,30 @@ function decodeModelRef(raw: string): ModelRef | undefined {
   }
 }
 
-export function Settings({ visible, close, theme, setTheme, settings = mockSettings, onChange, live = false }: {
-  visible: boolean; close: () => void; theme: string; setTheme: (theme: string) => void
-  settings?: SettingsData; onChange?: (change: SettingsChange) => Promise<boolean> | void; live?: boolean
+export function Settings({
+  visible,
+  close,
+  theme,
+  setTheme,
+  settings = mockSettings,
+  onChange,
+  live = false,
+  cliAccount,
+  activeConversationId,
+  onNotify,
+  onAccountUpdated,
+}: {
+  visible: boolean
+  close: () => void
+  theme: string
+  setTheme: (theme: string) => void
+  settings?: SettingsData
+  onChange?: (change: SettingsChange) => Promise<boolean> | void
+  live?: boolean
+  cliAccount?: CliAccountBridge
+  activeConversationId?: string
+  onNotify?: (message: string) => void
+  onAccountUpdated?: () => void
 }) {
   const [access, grant] = useState(true)
   const providers = settings.models.providers
@@ -210,8 +233,20 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
   return <aside hidden={!visible}>
     <header><strong>设置</strong><small>{live ? '本地生效 · 无遥测' : '仅本次预览有效'}</small><button className="ml-auto" title="关闭设置" onClick={close}><X/></button></header>
     <div className="pages settings">
-      <section><h3>模型与密钥</h3>
+      {live && cliAccount && (
+        <section>
+          <CliAccountPanel
+            cliAccount={cliAccount}
+            visible={visible}
+            activeConversationId={activeConversationId}
+            onNotify={onNotify}
+            onAccountUpdated={onAccountUpdated}
+          />
+        </section>
+      )}
+      <section><h3>{live && cliAccount ? '角色分工模型' : '模型与密钥'}</h3>
         {activeProvider ? <>
+          {!(live && cliAccount) && <>
           {live && providers.length > 1 && <label>密钥服务商
             <select value={activeProvider.id} onChange={e => {
               const nextId = e.target.value
@@ -291,6 +326,7 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
               >{savingEndpoint ? '保存中…' : '保存接口配置'}</button>
             </div>
           </div>}
+          </>}
           {(Object.keys(roles) as (keyof typeof roles)[]).map(k => {
             const currentRef = k === 'detail'
               ? (settings.models.roles.detail.inheritWorker ? undefined : settings.models.roles.detail.model)

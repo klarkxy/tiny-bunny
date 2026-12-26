@@ -471,6 +471,18 @@ export class SettingsStore {
     return false;
   }
 
+  /** Returns only an explicitly saved local key (never environment variables). */
+  getSavedApiKey(providerId: string): string | undefined {
+    return getOwnNonEmptyString(this.secrets.apiKeys, providerId);
+  }
+
+  /** Clears a saved local key without suppressing environment variable detection. */
+  clearSavedApiKey(providerId: string): void {
+    if (getOwnNonEmptyString(this.secrets.apiKeys, providerId) === undefined) return;
+    delete this.secrets.apiKeys[providerId];
+    this.persistSecrets();
+  }
+
   /**
    * Core-internal lookup for BYOK / environment API keys. Never expose to Renderer or events.
    */

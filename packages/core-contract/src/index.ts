@@ -12,6 +12,13 @@ import type {
   ReorderQueuedMessagesInput, SendConversationInput, SendConversationResult,
   TurnOverConfirmation, TurnOverResult, UpdateQueuedMessageInput,
 } from '../../shared-contract/src/realtime-chat.js'
+import type {
+  CliAccountStatus, CliAdvisorState, CliModelOption, CliModelSelection,
+  CliOAuthProvider, CliOAuthStartInput, CliOAuthState, CliProviderCandidate,
+  CliProviderCandidateTarget, CliProviderPreset, CliProviderSpec,
+  CliProviderTestResult, CliProviderView, MiniMaxModelSource,
+} from '../../shared-contract/src/cli-account.js'
+import type { Timestamp } from '../../shared-contract/src/conversation.js'
 
 /** Only Electron Main may supply paths verified from a native picker or a trusted OS drop. */
 export interface RegisterAttachmentsInput {
@@ -420,6 +427,101 @@ export interface MiniAppPresenterSignal {
   readonly at: string
 }
 
+/** Private Main ↔ Core input for writing MiniMax API key (Main redeems `credentialEditId`). */
+export interface CoreSetMiniMaxApiKeyInput {
+  readonly apiKey: string
+  readonly saveAndUse: boolean
+  /** Optional restricted endpoint override written to `minimax_api.baseURL`. */
+  readonly baseUrl?: string
+}
+
+/** Private Main ↔ Core input for setting or clearing restricted `minimax_api.baseURL`. */
+export interface CoreSetMiniMaxBaseUrlInput {
+  /** Pass null or empty string to clear the override and restore official default URL. */
+  readonly baseUrl: string | null
+}
+
+/** Private Main ↔ Core OAuth start response; `launch` stays in Electron Main, only `state` goes to Renderer. */
+export interface CoreOAuthStartResponse {
+  readonly state: CliOAuthState
+  readonly launch?: {
+    readonly verificationUrl?: string
+    readonly verificationUrlComplete?: string
+    readonly userCode?: string
+    readonly expiresAt?: Timestamp
+  }
+}
+
+export interface CoreOAuthCancelInput {
+  readonly provider: CliOAuthProvider
+  readonly attemptId: string
+}
+
+export interface CoreOAuthCompleteInput {
+  readonly provider: CliOAuthProvider
+  readonly attemptId: string
+  /** Optional manual authorization code or callback URL entered in Main's trusted prompt. */
+  readonly authorizationCode?: string
+  readonly callbackUrl?: string
+}
+
+export interface CoreOAuthLogoutInput {
+  readonly provider: CliOAuthProvider
+}
+
+export interface CoreOAuthLogoutResponse {
+  readonly state: CliOAuthState
+  /** Main-process-only optional web logout URL; never forwarded to Renderer. */
+  readonly logoutUrl?: string
+}
+
+/** Private Main ↔ Core provider draft carrying redeemed credentials (never echoed back in responses). */
+export interface CoreProviderSecretDraft extends CliProviderSpec {
+  readonly apiKey?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly removeHeaders?: readonly string[]
+}
+
+export interface CoreProviderUpdateInput {
+  readonly expectedRevision: string
+  readonly provider: CoreProviderSecretDraft
+}
+
+export interface CoreProviderDeleteInput {
+  readonly expectedRevision: string
+}
+
+export interface CoreProviderDiscoverInput {
+  readonly target: CliProviderCandidateTarget
+  readonly provider: CoreProviderSecretDraft
+}
+
+export interface CoreProviderSaveCandidateInput {
+  readonly target: CliProviderCandidateTarget
+  readonly modelIds: readonly string[]
+  readonly skipConnectionTest?: boolean
+}
+
+export interface CoreProviderTestInput {
+  readonly modelId?: string
+}
+
+export interface CoreSelectModelInput {
+  readonly selection: CliModelSelection
+  readonly conversationId?: string
+}
+
+export interface CoreSetModelFavoriteInput {
+  readonly providerId: string
+  readonly modelId: string
+  readonly favorite: boolean
+}
+
+export interface CoreSelectAdvisorInput {
+  readonly model: CliModelSelection
+  readonly conversationId?: string
+}
+
 export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknown> {
   'GET /v1/events': { query: EventSubscription; event: CoreEvent }
   'GET /v1/snapshot': Get<CoreSnapshot>
@@ -476,6 +578,30 @@ export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknow
   'PUT /v1/settings': Command<SettingsChange, Settings>
   'POST /v1/folders/grants': Command<FolderGrantInput, Settings>
   'POST /v1/notices/:id/read': ById<Command>
+  // P1-A: Account, OAuth, 4-protocol providers, model capabilities & advisor (zero secrets in responses)
+  'GET /v1/cli/account/status': Get<CliAccountStatus>
+  'PUT /v1/cli/account/minimax/source': Command<{ readonly source: MiniMaxModelSource }, CliAccountStatus>
+  'PUT /v1/cli/account/minimax/api-key': Command<CoreSetMiniMaxApiKeyInput, CliAccountStatus>
+  'DELETE /v1/cli/account/minimax/api-key': Command<never, CliAccountStatus>
+  'PUT /v1/cli/account/minimax/base-url': Command<CoreSetMiniMaxBaseUrlInput, CliAccountStatus>
+  'POST /v1/cli/account/oauth/start': Command<CliOAuthStartInput, CoreOAuthStartResponse>
+  'POST /v1/cli/account/oauth/cancel': Command<CoreOAuthCancelInput, CliOAuthState>
+  'POST /v1/cli/account/oauth/complete': Command<CoreOAuthCompleteInput, CliOAuthState>
+  'POST /v1/cli/account/oauth/logout': Command<CoreOAuthLogoutInput, CoreOAuthLogoutResponse>
+  'GET /v1/cli/account/provider-presets': Get<readonly CliProviderPreset[]>
+  'GET /v1/cli/account/providers': Get<readonly CliProviderView[]>
+  'POST /v1/cli/account/providers': Command<CoreProviderSecretDraft, CliProviderView>
+  'PUT /v1/cli/account/providers/:id': ById<Command<CoreProviderUpdateInput, CliProviderView>>
+  'DELETE /v1/cli/account/providers/:id': ById<Command<CoreProviderDeleteInput>>
+  'POST /v1/cli/account/providers/discover': Command<CoreProviderDiscoverInput, CliProviderCandidate>
+  'POST /v1/cli/account/providers/candidates/:id/save': ById<Command<CoreProviderSaveCandidateInput, CliProviderView>>
+  'POST /v1/cli/account/providers/:id/test': ById<Command<CoreProviderTestInput, CliProviderTestResult>>
+  'GET /v1/cli/account/models': Get<readonly CliModelOption[], { readonly conversationId?: string }>
+  'POST /v1/cli/account/models/select': Command<CoreSelectModelInput, CliModelSelection>
+  'POST /v1/cli/account/models/favorite': Command<CoreSetModelFavoriteInput, { readonly favorite: boolean }>
+  'GET /v1/cli/account/advisor': Get<CliAdvisorState, { readonly conversationId?: string }>
+  'PUT /v1/cli/account/advisor/enabled': Command<{ readonly enabled: boolean }, CliAdvisorState>
+  'PUT /v1/cli/account/advisor/model': Command<CoreSelectAdvisorInput, CliAdvisorState>
 }
 
 export interface CoreSnapshot {

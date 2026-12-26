@@ -133,6 +133,7 @@ const sharedCoreEntries = {
   "headless-smoke": "packages/core/src/headless-smoke.ts",
   "core-daemon": "packages/core/src/core-daemon.ts",
   "m1-server-verify": "packages/core/src/m1-server-verify.ts",
+  "p1-account-verify": "packages/core/src/p1-account-verify.ts",
   "m3-verify": "packages/core/src/m3-verify.ts",
   "m4-verify": "packages/core/src/m4-verify.ts",
 };
