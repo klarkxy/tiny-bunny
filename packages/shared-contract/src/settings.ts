@@ -15,6 +15,8 @@ export interface ProviderStatus {
   name: string
   keyConfigured: boolean
   models: readonly string[]
+  baseUrl?: string
+  supportsCustomEndpoint?: boolean
 }
 export interface Connection {
   id: string
@@ -50,6 +52,12 @@ export type SettingsChange =
   | { kind: 'models'; roles: ModelSettings }
   | { kind: 'set-key'; providerId: string; value: string }
   | { kind: 'remove-key'; providerId: string }
+  | {
+      kind: 'configure-provider'
+      providerId: string
+      baseUrl?: string
+      models?: readonly string[]
+    }
   | { kind: 'connection'; id: string; enabled: boolean }
   | { kind: 'grant-folder'; folder: FolderRef; access: FolderGrant['access'] }
   | { kind: 'revoke-folder'; folderId: string }

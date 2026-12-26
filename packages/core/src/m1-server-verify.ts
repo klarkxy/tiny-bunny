@@ -1091,6 +1091,360 @@ export async function runM1ServerVerify(options: {
       await winServer.close();
     }
 
+    // 14. Custom BYOK provider endpoint/models configuration, strict URL validation & persistence
+    const byokDir = path.join(dataDir, 'custom-provider-check');
+    const savedEnv: Record<string, string | undefined> = {
+      MINIMAX_API_KEY: process.env.MINIMAX_API_KEY,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
+      TINY_BUNNY_OPENAI_API_KEY: process.env.TINY_BUNNY_OPENAI_API_KEY,
+      TINY_BUNNY_OPENAI_BASE_URL: process.env.TINY_BUNNY_OPENAI_BASE_URL,
+      TINY_BUNNY_OPENAI_MODEL: process.env.TINY_BUNNY_OPENAI_MODEL,
+    };
+    for (const key of Object.keys(savedEnv)) {
+      delete process.env[key];
+    }
+
+    const byokServer1 = await startCoreServer({
+      dataDir: byokDir,
+      runtimeMode: 'offline',
+      writeIpcFile: false,
+    });
+    let byokServer2: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    try {
+      const initialSettings = (
+        await rawHttpRequest({
+          port: byokServer1.port,
+          method: 'GET',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        })
+      ).json<Settings>();
+      const customDefault = initialSettings.models.providers.find((p) => p.id === 'custom-openai');
+      const openaiDefault = initialSettings.models.providers.find((p) => p.id === 'openai');
+      assert.ok(customDefault, 'Default providers must include custom-openai');
+      assert.equal(customDefault.supportsCustomEndpoint, true);
+      assert.equal(openaiDefault?.supportsCustomEndpoint, true);
+
+      // Invalid URLs and unexpected secret fields must be rejected with 400.
+      for (const badUrl of [
+        'ftp://127.0.0.1:8080/v1',
+        'javascript:alert(1)',
+        'not-a-valid-url',
+        'http://user:pass@127.0.0.1:8080/v1',
+      ]) {
+        const badRes = await rawHttpRequest({
+          port: byokServer1.port,
+          method: 'PUT',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+          body: JSON.stringify({
+            kind: 'configure-provider',
+            providerId: 'custom-openai',
+            baseUrl: badUrl,
+          }),
+        });
+        assert.equal(badRes.status, 400, `Invalid baseUrl "${badUrl}" must return 400`);
+      }
+
+      const badExtraSecretField = await rawHttpRequest({
+        port: byokServer1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        body: JSON.stringify({
+          kind: 'configure-provider',
+          providerId: 'custom-openai',
+          baseUrl: 'http://127.0.0.1:18080/v1',
+          apiKey: 'sk-must-be-rejected',
+        }),
+      });
+      assert.equal(
+        badExtraSecretField.status,
+        400,
+        'configure-provider must reject unexpected apiKey field',
+      );
+
+      // Prototype-pollution keys, unknown providers, and non-custom-endpoint providers must be rejected with 400.
+      for (const badProviderId of [
+        'constructor',
+        '__proto__',
+        'prototype',
+        'unknown-provider',
+        'minimax',
+        'anthropic',
+      ]) {
+        const badProviderRes = await rawHttpRequest({
+          port: byokServer1.port,
+          method: 'PUT',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+          body: JSON.stringify({
+            kind: 'configure-provider',
+            providerId: badProviderId,
+            models: ['bad/model'],
+          }),
+        });
+        assert.equal(
+          badProviderRes.status,
+          400,
+          `configure-provider must reject providerId "${badProviderId}" with 400`,
+        );
+      }
+
+      // Unknown providers and prototype keys must also be rejected for set-key / remove-key.
+      for (const badKeyProviderId of ['unknown-provider', 'constructor', '__proto__', 'prototype']) {
+        const badSetKeyRes = await rawHttpRequest({
+          port: byokServer1.port,
+          method: 'PUT',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+          body: JSON.stringify({
+            kind: 'set-key',
+            providerId: badKeyProviderId,
+            value: 'sk-should-be-rejected',
+          }),
+        });
+        assert.equal(
+          badSetKeyRes.status,
+          400,
+          `set-key must reject unknown/forbidden providerId "${badKeyProviderId}" with 400`,
+        );
+
+        const badRemoveKeyRes = await rawHttpRequest({
+          port: byokServer1.port,
+          method: 'PUT',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+          body: JSON.stringify({
+            kind: 'remove-key',
+            providerId: badKeyProviderId,
+          }),
+        });
+        assert.equal(
+          badRemoveKeyRes.status,
+          400,
+          `remove-key must reject unknown/forbidden providerId "${badKeyProviderId}" with 400`,
+        );
+      }
+
+      // Non-loopback custom endpoint without an API key must NOT be emitted into custom_provider or mapped,
+      // and custom-openai must NEVER borrow OPENAI_API_KEY from the environment.
+      process.env.OPENAI_API_KEY = 'sk-env-openai-must-not-leak-to-custom';
+      const remoteNoKeyRes = await rawHttpRequest({
+        port: byokServer1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        body: JSON.stringify({
+          kind: 'configure-provider',
+          providerId: 'custom-openai',
+          baseUrl: 'https://api.example.com/v1',
+          models: ['remote/flash'],
+        }),
+      });
+      assert.equal(remoteNoKeyRes.status, 200);
+      assert.equal(
+        byokServer1.engine.settings.getApiKey('custom-openai'),
+        undefined,
+        'custom-openai must never borrow OPENAI_API_KEY from environment',
+      );
+      const envOpenAiRuntimeMap = byokServer1.engine.settings.getCustomProvidersForRuntime();
+      assert.equal(
+        envOpenAiRuntimeMap['custom-openai'],
+        undefined,
+        'Non-loopback provider without API key must not produce a custom_provider runtime entry',
+      );
+      assert.equal(
+        byokServer1.engine.settings.toRuntimeProviderId('custom-openai'),
+        'custom-openai',
+        'Non-loopback provider without API key must not prematurely map to custom_provider:*',
+      );
+      // Official openai with API key and empty baseUrl must enter custom_provider with default official baseURL
+      // and serve as fallback when minimax has no key.
+      assert.equal(
+        envOpenAiRuntimeMap.openai?.api,
+        'openai-completions',
+        'Official openai with API key must enter custom_provider runtime map',
+      );
+      assert.equal(
+        envOpenAiRuntimeMap.openai?.options?.baseURL,
+        'https://api.openai.com/v1',
+        'Official openai without custom baseUrl must default to https://api.openai.com/v1',
+      );
+      assert.equal(
+        envOpenAiRuntimeMap.openai?.options?.apiKey,
+        'sk-env-openai-must-not-leak-to-custom',
+      );
+      assert.equal(
+        byokServer1.engine.settings.toRuntimeProviderId('openai'),
+        'custom_provider:openai',
+      );
+      assert.equal(
+        byokServer1.engine.settings.hasConfiguredLiveProvider(),
+        true,
+        'Official openai with API key and empty baseUrl must count as a configured live provider',
+      );
+      assert.deepEqual(
+        byokServer1.engine.settings.resolveRunnableModelRef({
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.7',
+        }),
+        { providerId: 'openai', modelId: 'gpt-5' },
+        'When only official openai key is configured, unconfigured minimax must fall back to openai',
+      );
+      delete process.env.OPENAI_API_KEY;
+      assert.equal(
+        byokServer1.engine.settings.getCustomProvidersForRuntime().openai,
+        undefined,
+      );
+      assert.equal(
+        byokServer1.engine.settings.hasConfiguredLiveProvider(),
+        false,
+        'Non-loopback provider without API key must not count as a configured live provider',
+      );
+
+      // Valid configure-provider persists baseUrl + deduplicated trimmed models.
+      const okConfigure = await rawHttpRequest({
+        port: byokServer1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        body: JSON.stringify({
+          kind: 'configure-provider',
+          providerId: 'custom-openai',
+          baseUrl: 'http://127.0.0.1:18080/v1',
+          models: ['  gateway/flash  ', 'gateway/pro', 'gateway/flash', '   '],
+        }),
+      });
+      assert.equal(okConfigure.status, 200);
+      const configured = okConfigure
+        .json<Settings>()
+        .models.providers.find((p) => p.id === 'custom-openai');
+      assert.equal(configured?.baseUrl, 'http://127.0.0.1:18080/v1');
+      assert.deepEqual(configured?.models, ['gateway/flash', 'gateway/pro']);
+      assert.equal(
+        byokServer1.engine.settings.toRuntimeProviderId('custom-openai'),
+        'custom_provider:custom-openai',
+      );
+      assert.equal(byokServer1.engine.settings.hasConfiguredLiveProvider(), true);
+      const runtimeMap = byokServer1.engine.settings.getCustomProvidersForRuntime();
+      assert.equal(runtimeMap['custom-openai']?.api, 'openai-completions');
+      assert.equal(runtimeMap['custom-openai']?.options?.baseURL, 'http://127.0.0.1:18080/v1');
+      assert.equal(runtimeMap['custom-openai']?.options?.apiKey, 'local-byok');
+
+      // Official OpenAI with API key and empty baseUrl enters custom_provider with official default URL
+      // and keeps its own model instead of falling back to custom-openai.
+      const setOpenAiKey = await rawHttpRequest({
+        port: byokServer1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        body: JSON.stringify({
+          kind: 'set-key',
+          providerId: 'openai',
+          value: 'sk-openai-official-key-check',
+        }),
+      });
+      assert.equal(setOpenAiKey.status, 200);
+      const unifiedOpenAiMap = byokServer1.engine.settings.getCustomProvidersForRuntime();
+      assert.equal(
+        unifiedOpenAiMap.openai?.options?.baseURL,
+        'https://api.openai.com/v1',
+        'Official openai saved key with empty baseUrl must inject default official endpoint',
+      );
+      assert.equal(
+        unifiedOpenAiMap.openai?.options?.apiKey,
+        'sk-openai-official-key-check',
+      );
+      assert.deepEqual(
+        byokServer1.engine.settings.resolveRunnableModelRef({
+          providerId: 'openai',
+          modelId: 'gpt-5',
+        }),
+        { providerId: 'openai', modelId: 'gpt-5' },
+        'Official openai with API key and no baseUrl must not fall back to custom-openai',
+      );
+      assert.equal(
+        byokServer1.engine.settings.toRuntimeProviderId('openai'),
+        'custom_provider:openai',
+        'Official openai with API key must map through unified custom_provider:openai route',
+      );
+
+      // Storing an API key stays in private-secrets.json and never enters settings.json.
+      const customSecret = 'sk-custom-byok-never-in-settings-json';
+      const setCustomKey = await rawHttpRequest({
+        port: byokServer1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+        body: JSON.stringify({
+          kind: 'set-key',
+          providerId: 'custom-openai',
+          value: customSecret,
+        }),
+      });
+      assert.equal(setCustomKey.status, 200);
+      const settingsJsonText = readFileSync(byokServer1.engine.settings.settingsPath, 'utf8');
+      assert.ok(
+        !settingsJsonText.includes(customSecret),
+        'API key must never be persisted into settings.json',
+      );
+
+      await byokServer1.close();
+
+      // Restart and verify persisted baseUrl + models survive, and explicit empty baseUrl suppresses env fallback.
+      process.env.TINY_BUNNY_OPENAI_BASE_URL = 'http://127.0.0.1:19999/v1';
+      process.env.TINY_BUNNY_OPENAI_MODEL = 'env/fallback-model';
+      byokServer2 = await startCoreServer({
+        dataDir: byokDir,
+        runtimeMode: 'offline',
+        writeIpcFile: false,
+      });
+      const persistedSettings = (
+        await rawHttpRequest({
+          port: byokServer2.port,
+          method: 'GET',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer2.ownerToken, byokServer2.port),
+        })
+      ).json<Settings>();
+      const persistedCustom = persistedSettings.models.providers.find(
+        (p) => p.id === 'custom-openai',
+      );
+      assert.equal(persistedCustom?.baseUrl, 'http://127.0.0.1:18080/v1');
+      assert.deepEqual(persistedCustom?.models, ['gateway/flash', 'gateway/pro']);
+
+      const clearedRes = await rawHttpRequest({
+        port: byokServer2.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(byokServer2.ownerToken, byokServer2.port),
+        body: JSON.stringify({
+          kind: 'configure-provider',
+          providerId: 'custom-openai',
+          baseUrl: '',
+        }),
+      });
+      assert.equal(clearedRes.status, 200);
+      const clearedCustom = clearedRes
+        .json<Settings>()
+        .models.providers.find((p) => p.id === 'custom-openai');
+      assert.equal(
+        clearedCustom?.baseUrl,
+        '',
+        'Explicitly clearing baseUrl must suppress environment variable fallback',
+      );
+      pass('Custom provider configure-provider persistence, URL validation, secret separation & env fallback suppression verified');
+    } finally {
+      await byokServer1.close().catch(() => undefined);
+      await byokServer2?.close().catch(() => undefined);
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+
     return {
       passed: true,
       dataDir,

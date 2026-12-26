@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -29,20 +29,31 @@ if (checkOnly && resetSubmodule) {
 }
 
 function runGit(gitArgs, cwd = root, options = {}) {
+  const hasInput = options.input !== undefined;
+  const stdio = options.inherit
+    ? hasInput
+      ? ["pipe", "inherit", "inherit"]
+      : "inherit"
+    : [hasInput ? "pipe" : "ignore", "pipe", "pipe"];
   return execFileSync("git", gitArgs, {
     cwd,
     encoding: "utf8",
-    stdio: options.inherit ? "inherit" : ["ignore", "pipe", "pipe"],
+    input: options.input,
+    stdio,
   });
 }
 
-function tryGit(gitArgs, cwd = root) {
+function tryGit(gitArgs, cwd = root, options = {}) {
   try {
-    runGit(gitArgs, cwd);
+    runGit(gitArgs, cwd, options);
     return true;
   } catch {
     return false;
   }
+}
+
+function readNormalizedPatch(patchPath) {
+  return readFileSync(patchPath, "utf8").replace(/\r\n/gu, "\n");
 }
 
 function resolvePinnedGitlinkSha() {
@@ -159,15 +170,16 @@ console.log(
 
 for (const patchName of patchFiles) {
   const patchPath = path.join(patchesDir, patchName);
+  const patchContent = readNormalizedPatch(patchPath);
 
   // Already applied cleanly?
-  if (tryGit(["apply", "--reverse", "--check", patchPath], submoduleDir)) {
+  if (tryGit(["apply", "--reverse", "--check", "-"], submoduleDir, { input: patchContent })) {
     console.log(`  [ok]    ${patchName} (already applied)`);
     continue;
   }
 
   // Can apply cleanly?
-  if (!tryGit(["apply", "--check", patchPath], submoduleDir)) {
+  if (!tryGit(["apply", "--check", "-"], submoduleDir, { input: patchContent })) {
     throw new Error(
       `Patch conflict: ${patchName} does not apply cleanly to ${submoduleRelPath} @ ${headSha}.`,
     );
@@ -178,7 +190,7 @@ for (const patchName of patchFiles) {
     continue;
   }
 
-  runGit(["apply", "--3way", patchPath], submoduleDir, { inherit: true });
+  runGit(["apply", "--3way", "-"], submoduleDir, { inherit: true, input: patchContent });
   console.log(`  [apply] ${patchName}`);
 }
 
