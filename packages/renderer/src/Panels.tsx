@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { Calendar, ChevronRight, FileText, Flower2, History, Images, Paintbrush, Sheet, X } from 'lucide-react'
 import type {
   Board as BoardData,
@@ -82,8 +82,11 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
   const [savingKey, setSavingKey] = useState(false)
   const [baseUrlDraft, setBaseUrlDraft] = useState(activeProviderBaseUrl)
   const [modelsDraft, setModelsDraft] = useState(activeProviderModelsText)
-  const [savingEndpoint, setSavingEndpoint] = useState(false)
+  const [savingEndpointProviderId, setSavingEndpointProviderId] = useState<string | null>(null)
   const [endpointFeedback, setEndpointFeedback] = useState<{ ok: boolean; text: string } | null>(null)
+  const activeProviderIdRef = useRef(activeProviderId)
+  activeProviderIdRef.current = activeProviderId
+  const savingEndpoint = savingEndpointProviderId === activeProviderId
   const baseUrlInputId = useId()
   const modelsInputId = useId()
   const [configured, configure] = useState(activeProvider?.keyConfigured ?? false)
@@ -136,6 +139,9 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
 
   async function saveProviderConfig() {
     if (!live || !onChange || !activeProvider) return
+    const targetProviderId = activeProvider.id
+    const initialBaseUrl = activeProviderBaseUrl
+    const initialModels = activeProvider.models
     const trimmedUrl = baseUrlDraft.trim()
     const parsedModels = Array.from(
       new Set(
@@ -145,26 +151,36 @@ export function Settings({ visible, close, theme, setTheme, settings = mockSetti
           .filter(Boolean),
       ),
     )
-    setSavingEndpoint(true)
+    const baseUrlChanged = trimmedUrl !== initialBaseUrl
+    const modelsChanged =
+      parsedModels.length !== initialModels.length ||
+      parsedModels.some((item, idx) => item !== initialModels[idx])
+    if (!baseUrlChanged && !modelsChanged) {
+      setEndpointFeedback({ ok: true, text: '接口配置未变更' })
+      return
+    }
+    setSavingEndpointProviderId(targetProviderId)
     setEndpointFeedback(null)
     try {
       const ok = await onChange({
         kind: 'configure-provider',
-        providerId: activeProvider.id,
-        baseUrl: trimmedUrl,
-        models: parsedModels,
+        providerId: targetProviderId,
+        ...(baseUrlChanged ? { baseUrl: trimmedUrl } : {}),
+        ...(modelsChanged ? { models: parsedModels } : {}),
       })
+      if (activeProviderIdRef.current !== targetProviderId) return
       if (ok !== false) {
-        setBaseUrlDraft(trimmedUrl)
-        setModelsDraft(parsedModels.join(', '))
+        if (baseUrlChanged) setBaseUrlDraft(trimmedUrl)
+        if (modelsChanged) setModelsDraft(parsedModels.join(', '))
         setEndpointFeedback({ ok: true, text: '接口配置已保存' })
       } else {
         setEndpointFeedback({ ok: false, text: '保存失败，请检查地址和模型名称' })
       }
     } catch {
+      if (activeProviderIdRef.current !== targetProviderId) return
       setEndpointFeedback({ ok: false, text: '保存失败，请检查地址和模型名称' })
     } finally {
-      setSavingEndpoint(false)
+      setSavingEndpointProviderId(prev => (prev === targetProviderId ? null : prev))
     }
   }
 

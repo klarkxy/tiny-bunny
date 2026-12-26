@@ -1623,16 +1623,22 @@ export class TinyBunnyCoreEngine {
         } else if (this.runtimeMode !== 'offline') {
           await this.ensureLiveRuntime();
         }
-      } else if (
-        this.runtimeMode !== 'offline' &&
-        Object.prototype.hasOwnProperty.call(
+      } else if (this.runtimeMode !== 'offline') {
+        const isCustomRuntimeProvider = Object.prototype.hasOwnProperty.call(
           this.settings.getCustomProvidersForRuntime(),
           change.providerId,
-        )
-      ) {
-        if (this.runtimeHost || this.runtimeInitPromise) {
-          await this.reloadLiveRuntime();
-        } else if (this.settings.hasConfiguredLiveProvider()) {
+        );
+        if (isCustomRuntimeProvider) {
+          if (this.runtimeHost || this.runtimeInitPromise) {
+            await this.reloadLiveRuntime();
+          } else if (this.settings.hasConfiguredLiveProvider()) {
+            await this.ensureLiveRuntime();
+          }
+        } else if (
+          !this.runtimeHost &&
+          !this.runtimeInitPromise &&
+          this.settings.hasConfiguredLiveProvider()
+        ) {
           await this.ensureLiveRuntime();
         }
       }
@@ -1640,12 +1646,28 @@ export class TinyBunnyCoreEngine {
     }
 
     if (change.kind === 'remove-key') {
-      if (
-        this.runtimeMode !== 'offline' &&
-        (this.runtimeHost || this.runtimeInitPromise) &&
-        wasCustomRuntimeProvider
-      ) {
-        await this.reloadLiveRuntime();
+      if (this.runtimeMode !== 'offline' && (this.runtimeHost || this.runtimeInitPromise)) {
+        if (wasCustomRuntimeProvider) {
+          await this.reloadLiveRuntime();
+        } else if (
+          change.providerId === 'minimax' &&
+          this.runtimeHost &&
+          this.bunnyMainSessionId &&
+          updated.models.roles.bunny.providerId === 'minimax' &&
+          this.settings.hasConfiguredLiveProvider()
+        ) {
+          const effectiveBunny = this.settings.resolveRunnableModelRef(updated.models.roles.bunny);
+          if (effectiveBunny.providerId && effectiveBunny.modelId) {
+            await this.runtimeHost.cliService
+              .selectModel({
+                providerId: this.settings.toRuntimeProviderId(effectiveBunny.providerId),
+                modelId: effectiveBunny.modelId,
+                sessionId: this.bunnyMainSessionId,
+              })
+              .catch(() => undefined);
+          }
+          await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
+        }
       }
       return updated;
     }
@@ -3276,12 +3298,28 @@ export class TinyBunnyCoreEngine {
     this.activeTurnControllers.clear();
     await Promise.allSettled([...this.activeTurnPromises]);
 
+    // Wait for any in-flight runtime reload/init to settle before tearing down the event pump
+    // and gateways so a finishing reload cannot restart the pump after shutdown.
+    await Promise.allSettled([
+      this.runtimeReloadChain,
+      ...(this.runtimeInitPromise ? [this.runtimeInitPromise] : []),
+    ]);
+
     this.runtimeEventAbort?.abort();
     if (this.runtimeEventPump) {
-      await Promise.race([
-        this.runtimeEventPump.catch(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
-      ]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          this.runtimeEventPump.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 1_500);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      this.runtimeEventPump = undefined;
     }
 
     this.events.closeAll();
@@ -3298,11 +3336,6 @@ export class TinyBunnyCoreEngine {
     this.lastAppDetailsSyncFingerprint = undefined;
     await Promise.allSettled([this.history.flush(), this.events.flush()]);
     this.persistState();
-
-    await Promise.allSettled([
-      this.runtimeReloadChain,
-      ...(this.runtimeInitPromise ? [this.runtimeInitPromise] : []),
-    ]);
 
     if (this.runtimeHost) {
       await this.runtimeHost.close().catch(() => undefined);

@@ -1266,7 +1266,21 @@ type BenchBackendConfig =
       readonly baseUrl: string;
       readonly apiKey: string;
       readonly defaultModelId: string;
+      readonly configuredModelIds: readonly string[];
     };
+
+function parseBenchEnvModels(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    models.push(trimmed);
+  }
+  return models;
+}
 
 function normalizeCustomBenchModelRef(raw: string | undefined, fallbackModelId: string): {
   readonly qualified: string;
@@ -1308,7 +1322,12 @@ function resolveBenchBackendFromEnv(): {
   const minimaxKey = process.env.MINIMAX_API_KEY?.trim() || '';
   const explicitTinyBunnyBaseUrl = process.env.TINY_BUNNY_OPENAI_BASE_URL?.trim() || '';
   const rawCustomBaseUrl = explicitTinyBunnyBaseUrl || process.env.OPENAI_BASE_URL?.trim() || '';
-  const customModel = process.env.TINY_BUNNY_OPENAI_MODEL?.trim() || '';
+  const rawEnvModels = parseBenchEnvModels(process.env.TINY_BUNNY_OPENAI_MODEL);
+  const normalizedEnvModels = rawEnvModels
+    .map((m) => normalizeCustomBenchModelRef(m, m).modelId)
+    .filter(Boolean);
+  const configuredModelIds = [...new Set(normalizedEnvModels)];
+  const customModel = configuredModelIds[0] ?? '';
 
   let validatedCustomBaseUrl = '';
   if (rawCustomBaseUrl) {
@@ -1333,6 +1352,7 @@ function resolveBenchBackendFromEnv(): {
         baseUrl: validatedCustomBaseUrl,
         apiKey: customApiKey,
         defaultModelId: customModel,
+        configuredModelIds,
       },
     };
   }
@@ -1351,6 +1371,7 @@ function resolveBenchBackendFromEnv(): {
         baseUrl: validatedCustomBaseUrl,
         apiKey: customApiKey,
         defaultModelId: customModel,
+        configuredModelIds,
       },
     };
   }
@@ -1399,7 +1420,15 @@ async function runSingleBenchWish(input: {
     resolvedPlannerModel = plannerRef.qualified;
     resolvedWorkerModel = workerRef.qualified;
 
-    const modelIds = [...new Set([input.backend.defaultModelId, bunnyRef.modelId, plannerRef.modelId, workerRef.modelId])];
+    const modelIds = [
+      ...new Set([
+        ...input.backend.configuredModelIds,
+        input.backend.defaultModelId,
+        bunnyRef.modelId,
+        plannerRef.modelId,
+        workerRef.modelId,
+      ]),
+    ];
     const customBackend = input.backend;
     configTransform = (config) => ({
       ...config,

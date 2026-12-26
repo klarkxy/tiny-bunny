@@ -24,8 +24,40 @@ import {
 
 const CUSTOM_PROVIDER_PREFIX = 'custom_provider:';
 const CUSTOM_OPENAI_PROVIDER_ID = 'custom-openai';
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const IPV4_LOOPBACK_RE =
   /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/u;
+
+function getOwnNonEmptyString(
+  record: Readonly<Record<string, string>>,
+  key: string,
+): string | undefined {
+  if (FORBIDDEN_RECORD_KEYS.has(key) || !Object.prototype.hasOwnProperty.call(record, key)) {
+    return undefined;
+  }
+  const value = record[key];
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function sanitizeStoredModels(rawModels: unknown): string[] {
+  if (!Array.isArray(rawModels)) return [];
+  try {
+    return [...validateProviderModels(rawModels, 'models')];
+  } catch {
+    const validStrings: string[] = [];
+    for (const item of rawModels) {
+      if (typeof item !== 'string') continue;
+      try {
+        validStrings.push(...validateProviderModels([item], 'models'));
+      } catch {
+        // Skip corrupt persisted entry without discarding the entire settings file.
+      }
+    }
+    return [...new Set(validStrings)].slice(0, 200);
+  }
+}
 
 /**
  * Returns true if `rawUrl` is a valid `http://` or `https://` URL pointing to a loopback host
@@ -151,14 +183,12 @@ function createDefaultStoredSettings(): StoredSettingsFile {
   const hasMiniMaxEnv = Boolean(process.env.MINIMAX_API_KEY?.trim());
   const envBaseUrl = readEnvOpenAiBaseUrl();
   const envModels = readEnvOpenAiModels();
-  const hasEnvOpenAiKey = Boolean(
-    process.env.TINY_BUNNY_OPENAI_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim(),
-  );
+  const hasEnvCustomOpenAiKey = Boolean(process.env.TINY_BUNNY_OPENAI_API_KEY?.trim());
   const useEnvCustomDefault =
     !hasMiniMaxEnv &&
     envBaseUrl.length > 0 &&
     envModels.length > 0 &&
-    (isLoopbackUrl(envBaseUrl) || hasEnvOpenAiKey);
+    (isLoopbackUrl(envBaseUrl) || hasEnvCustomOpenAiKey);
 
   const defaultRoles: ModelSettings = useEnvCustomDefault
     ? {
@@ -254,7 +284,14 @@ export class SettingsStore {
       const providers: StoredProviderEntry[] =
         Array.isArray(parsed.models?.providers) && parsed.models.providers.length > 0
           ? parsed.models.providers
-              .filter((p) => p && typeof p === 'object' && typeof p.id === 'string' && p.id.trim())
+              .filter(
+                (p) =>
+                  p &&
+                  typeof p === 'object' &&
+                  typeof p.id === 'string' &&
+                  p.id.trim().length > 0 &&
+                  !FORBIDDEN_RECORD_KEYS.has(p.id.trim()),
+              )
               .map((p) => {
                 const id = String(p.id).trim();
                 const defaultDef = DEFAULT_PROVIDERS_BY_ID.get(id);
@@ -270,9 +307,7 @@ export class SettingsStore {
                     sanitizedBaseUrl = '';
                   }
                 }
-                const models = Array.isArray(p.models)
-                  ? [...new Set(p.models.map((m) => String(m).trim()).filter(Boolean))]
-                  : [];
+                const models = sanitizeStoredModels(p.models);
                 return {
                   id,
                   name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : defaultDef?.name ?? id,
@@ -355,7 +390,8 @@ export class SettingsStore {
           parsed.apiKeys && typeof parsed.apiKeys === 'object' && !Array.isArray(parsed.apiKeys)
             ? Object.fromEntries(
                 Object.entries(parsed.apiKeys).filter(
-                  ([, v]) => typeof v === 'string' && v.trim().length > 0,
+                  ([k, v]) =>
+                    !FORBIDDEN_RECORD_KEYS.has(k) && typeof v === 'string' && v.trim().length > 0,
                 ),
               )
             : {},
@@ -368,7 +404,8 @@ export class SettingsStore {
           !Array.isArray(parsed.folderPaths)
             ? Object.fromEntries(
                 Object.entries(parsed.folderPaths).filter(
-                  ([, v]) => typeof v === 'string' && v.trim().length > 0,
+                  ([k, v]) =>
+                    !FORBIDDEN_RECORD_KEYS.has(k) && typeof v === 'string' && v.trim().length > 0,
                 ),
               )
             : {},
@@ -428,9 +465,7 @@ export class SettingsStore {
     if (providerId === 'openai') return Boolean(process.env.OPENAI_API_KEY?.trim());
     if (providerId === 'anthropic') return Boolean(process.env.ANTHROPIC_API_KEY?.trim());
     if (providerId === CUSTOM_OPENAI_PROVIDER_ID) {
-      return Boolean(
-        process.env.TINY_BUNNY_OPENAI_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim(),
-      );
+      return Boolean(process.env.TINY_BUNNY_OPENAI_API_KEY?.trim());
     }
     return false;
   }
@@ -439,18 +474,14 @@ export class SettingsStore {
    * Core-internal lookup for BYOK / environment API keys. Never expose to Renderer or events.
    */
   getApiKey(providerId: string): string | undefined {
-    const storedKey = this.secrets.apiKeys[providerId]?.trim();
+    const storedKey = getOwnNonEmptyString(this.secrets.apiKeys, providerId);
     if (storedKey) return storedKey;
     if (this.secrets.removedEnvProviders.includes(providerId)) return undefined;
     if (providerId === 'minimax') return process.env.MINIMAX_API_KEY?.trim() || undefined;
     if (providerId === 'openai') return process.env.OPENAI_API_KEY?.trim() || undefined;
     if (providerId === 'anthropic') return process.env.ANTHROPIC_API_KEY?.trim() || undefined;
     if (providerId === CUSTOM_OPENAI_PROVIDER_ID) {
-      return (
-        process.env.TINY_BUNNY_OPENAI_API_KEY?.trim() ||
-        process.env.OPENAI_API_KEY?.trim() ||
-        undefined
-      );
+      return process.env.TINY_BUNNY_OPENAI_API_KEY?.trim() || undefined;
     }
     return undefined;
   }
@@ -507,6 +538,8 @@ export class SettingsStore {
   /**
    * Returns true if at least one live provider is ready:
    * - MiniMax has an API key configured, OR
+   * - A built-in `supportsCustomEndpoint` provider (e.g. official OpenAI) has no custom `baseUrl`
+   *   and has an API key configured, OR
    * - Any `supportsCustomEndpoint` provider has a `baseUrl`, >= 1 model, and either targets loopback
    *   or has an API key configured.
    */
@@ -515,8 +548,14 @@ export class SettingsStore {
     for (const provider of this.stored.models.providers) {
       if (!provider.supportsCustomEndpoint) continue;
       const baseUrl = this.resolveProviderBaseUrl(provider);
+      if (!baseUrl) {
+        if (provider.id !== CUSTOM_OPENAI_PROVIDER_ID && Boolean(this.getApiKey(provider.id))) {
+          return true;
+        }
+        continue;
+      }
       const models = this.resolveProviderModels(provider);
-      if (!baseUrl || models.length === 0) continue;
+      if (models.length === 0) continue;
       if (isLoopbackUrl(baseUrl) || Boolean(this.getApiKey(provider.id))) {
         return true;
       }
@@ -589,7 +628,7 @@ export class SettingsStore {
    * Core-internal lookup for canonical host-resolved folder paths. Never expose to Renderer.
    */
   getFolderPath(folderId: string): string | undefined {
-    return this.secrets.folderPaths[folderId];
+    return getOwnNonEmptyString(this.secrets.folderPaths, folderId);
   }
 
   /**
@@ -602,7 +641,9 @@ export class SettingsStore {
       return {
         id: provider.id,
         name: provider.name,
-        keyConfigured: Boolean(this.secrets.apiKeys[provider.id]) || this.hasEnvApiKey(provider.id),
+        keyConfigured:
+          Boolean(getOwnNonEmptyString(this.secrets.apiKeys, provider.id)) ||
+          this.hasEnvApiKey(provider.id),
         models: [...effectiveModels],
         ...(provider.supportsCustomEndpoint ? { supportsCustomEndpoint: true } : {}),
         ...(provider.supportsCustomEndpoint || effectiveBaseUrl
@@ -675,6 +716,9 @@ export class SettingsStore {
         return this.getSettings();
       }
       case 'set-key': {
+        if (FORBIDDEN_RECORD_KEYS.has(change.providerId)) {
+          throw new HttpError(400, 'VALIDATION_ERROR', `Invalid providerId "${change.providerId}".`);
+        }
         this.secrets.apiKeys[change.providerId] = change.value;
         this.secrets.removedEnvProviders = this.secrets.removedEnvProviders.filter(
           (id) => id !== change.providerId,
@@ -691,7 +735,12 @@ export class SettingsStore {
         return this.getSettings();
       }
       case 'remove-key': {
-        delete this.secrets.apiKeys[change.providerId];
+        if (FORBIDDEN_RECORD_KEYS.has(change.providerId)) {
+          throw new HttpError(400, 'VALIDATION_ERROR', `Invalid providerId "${change.providerId}".`);
+        }
+        if (Object.prototype.hasOwnProperty.call(this.secrets.apiKeys, change.providerId)) {
+          delete this.secrets.apiKeys[change.providerId];
+        }
         if (!this.secrets.removedEnvProviders.includes(change.providerId)) {
           this.secrets.removedEnvProviders.push(change.providerId);
         }
@@ -700,6 +749,20 @@ export class SettingsStore {
       }
       case 'configure-provider': {
         const providerId = change.providerId.trim();
+        const defaultDef = DEFAULT_PROVIDERS_BY_ID.get(providerId);
+        const provider = this.stored.models.providers.find((p) => p.id === providerId);
+        if (
+          FORBIDDEN_RECORD_KEYS.has(providerId) ||
+          !defaultDef?.supportsCustomEndpoint ||
+          !provider?.supportsCustomEndpoint
+        ) {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            `Provider "${providerId}" is not a supported custom-endpoint provider.`,
+          );
+        }
+
         const validatedBaseUrl =
           change.baseUrl !== undefined
             ? validateProviderBaseUrl(change.baseUrl, 'baseUrl')
@@ -709,25 +772,7 @@ export class SettingsStore {
             ? [...validateProviderModels(change.models, 'models')]
             : undefined;
 
-        let provider = this.stored.models.providers.find((p) => p.id === providerId);
-        if (!provider) {
-          provider = {
-            id: providerId,
-            name: providerId,
-            supportsCustomEndpoint: true,
-            baseUrl: '',
-            models: [],
-          };
-          this.stored.models.providers.push(provider);
-        } else if (validatedBaseUrl && !provider.supportsCustomEndpoint) {
-          throw new HttpError(
-            400,
-            'VALIDATION_ERROR',
-            `Provider "${providerId}" does not support custom endpoint configuration.`,
-          );
-        }
-
-        if (validatedBaseUrl !== undefined && provider.supportsCustomEndpoint) {
+        if (validatedBaseUrl !== undefined) {
           provider.baseUrl = validatedBaseUrl;
           provider.baseUrlCleared = validatedBaseUrl.length === 0;
         }

@@ -1165,7 +1165,36 @@ export async function runM1ServerVerify(options: {
         'configure-provider must reject unexpected apiKey field',
       );
 
-      // Non-loopback custom endpoint without an API key must NOT be emitted into custom_provider or mapped.
+      // Prototype-pollution keys, unknown providers, and non-custom-endpoint providers must be rejected with 400.
+      for (const badProviderId of [
+        'constructor',
+        '__proto__',
+        'prototype',
+        'unknown-provider',
+        'minimax',
+        'anthropic',
+      ]) {
+        const badProviderRes = await rawHttpRequest({
+          port: byokServer1.port,
+          method: 'PUT',
+          path: '/v1/settings',
+          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+          body: JSON.stringify({
+            kind: 'configure-provider',
+            providerId: badProviderId,
+            models: ['bad/model'],
+          }),
+        });
+        assert.equal(
+          badProviderRes.status,
+          400,
+          `configure-provider must reject providerId "${badProviderId}" with 400`,
+        );
+      }
+
+      // Non-loopback custom endpoint without an API key must NOT be emitted into custom_provider or mapped,
+      // and custom-openai must NEVER borrow OPENAI_API_KEY from the environment.
+      process.env.OPENAI_API_KEY = 'sk-env-openai-must-not-leak-to-custom';
       const remoteNoKeyRes = await rawHttpRequest({
         port: byokServer1.port,
         method: 'PUT',
@@ -1180,6 +1209,11 @@ export async function runM1ServerVerify(options: {
       });
       assert.equal(remoteNoKeyRes.status, 200);
       assert.equal(
+        byokServer1.engine.settings.getApiKey('custom-openai'),
+        undefined,
+        'custom-openai must never borrow OPENAI_API_KEY from environment',
+      );
+      assert.equal(
         byokServer1.engine.settings.getCustomProvidersForRuntime()['custom-openai'],
         undefined,
         'Non-loopback provider without API key must not produce a custom_provider runtime entry',
@@ -1189,6 +1223,13 @@ export async function runM1ServerVerify(options: {
         'custom-openai',
         'Non-loopback provider without API key must not prematurely map to custom_provider:*',
       );
+      // Official openai with env OPENAI_API_KEY and empty baseUrl must count as a configured live provider.
+      assert.equal(
+        byokServer1.engine.settings.hasConfiguredLiveProvider(),
+        true,
+        'Official openai with API key and empty baseUrl must count as a configured live provider',
+      );
+      delete process.env.OPENAI_API_KEY;
       assert.equal(
         byokServer1.engine.settings.hasConfiguredLiveProvider(),
         false,

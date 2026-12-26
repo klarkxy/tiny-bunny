@@ -401,6 +401,8 @@ function validateModelSettings(raw: unknown): ModelSettings {
 }
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/u;
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const CONFIGURABLE_ENDPOINT_PROVIDER_IDS = new Set(['openai', 'custom-openai']);
 
 /**
  * Validates an optional custom provider endpoint base URL.
@@ -506,22 +508,28 @@ export function validateSettingsChange(raw: unknown): SettingsChange {
     case 'set-key': {
       assertOnlyKeys(raw, ['kind', 'providerId', 'value'], 'settings(set-key)');
       const providerId = requireNonEmptyString(raw.providerId, 'providerId', 128);
+      if (FORBIDDEN_OBJECT_KEYS.has(providerId)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', `Invalid providerId "${providerId}".`);
+      }
       const value = requireNonEmptyString(raw.value, 'value', 4096);
       return { kind: 'set-key', providerId, value };
     }
     case 'remove-key': {
       assertOnlyKeys(raw, ['kind', 'providerId'], 'settings(remove-key)');
       const providerId = requireNonEmptyString(raw.providerId, 'providerId', 128);
+      if (FORBIDDEN_OBJECT_KEYS.has(providerId)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', `Invalid providerId "${providerId}".`);
+      }
       return { kind: 'remove-key', providerId };
     }
     case 'configure-provider': {
       assertOnlyKeys(raw, ['kind', 'providerId', 'baseUrl', 'models'], 'settings(configure-provider)');
       const providerId = requireNonEmptyString(raw.providerId, 'providerId', 128);
-      if (/[\s/]/u.test(providerId)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(providerId) || !CONFIGURABLE_ENDPOINT_PROVIDER_IDS.has(providerId)) {
         throw new HttpError(
           400,
           'VALIDATION_ERROR',
-          'providerId must not contain whitespace or "/".',
+          `Provider "${providerId}" is not a supported custom-endpoint provider.`,
         );
       }
       const baseUrl =
