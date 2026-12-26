@@ -34,6 +34,21 @@ export const IPC_CHANNELS = {
   eventsUnsubscribe: 'tiny-bunny:events:unsubscribe',
   eventsData: 'tiny-bunny:events:data',
   shellLayoutMode: 'tiny-bunny:shell:layout-mode',
+  realtimePickAttachments: 'tiny-bunny:realtime:pick-attachments',
+  realtimeRegisterDroppedAttachments: 'tiny-bunny:realtime:register-dropped-attachments',
+  realtimeSend: 'tiny-bunny:realtime:send',
+  realtimeListQueue: 'tiny-bunny:realtime:list-queue',
+  realtimeQueueSubscribe: 'tiny-bunny:realtime:queue:subscribe',
+  realtimeQueueUnsubscribe: 'tiny-bunny:realtime:queue:unsubscribe',
+  realtimeQueueData: 'tiny-bunny:realtime:queue:data',
+  realtimeUpdateQueuedMessage: 'tiny-bunny:realtime:update-queued-message',
+  realtimeReorderQueuedMessages: 'tiny-bunny:realtime:reorder-queued-messages',
+  realtimeDeleteQueuedMessage: 'tiny-bunny:realtime:delete-queued-message',
+  realtimeStopCurrent: 'tiny-bunny:realtime:stop-current',
+  realtimeStopTask: 'tiny-bunny:realtime:stop-task',
+  realtimeCompactConversation: 'tiny-bunny:realtime:compact-conversation',
+  realtimePrepareTurnOver: 'tiny-bunny:realtime:prepare-turn-over',
+  realtimeTurnOver: 'tiny-bunny:realtime:turn-over',
 } as const
 
 /**

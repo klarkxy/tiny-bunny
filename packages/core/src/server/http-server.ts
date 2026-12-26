@@ -27,6 +27,9 @@ import {
   parseMiniAppAgentContextQuery,
   parseMiniAppAgentSessionQuery,
   readJsonBody,
+  validateCompactionInput,
+  validateConfirmTurnOverInput,
+  validateDeleteQueuedMessageInput,
   validateDetailTurnOver,
   validateFolderGrantInput,
   validateHostHeader,
@@ -42,7 +45,11 @@ import {
   validateOriginHeader,
   validatePermissionResponse,
   validateQuestionResponse,
+  validateRegisterAttachmentsInput,
+  validateReorderQueuedMessagesInput,
+  validateSendConversationInput,
   validateSettingsChange,
+  validateUpdateQueuedMessageInput,
   validateWish,
   verifyBearerToken,
 } from './validation.js';
@@ -288,6 +295,13 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       return;
     }
 
+    if (method === 'POST' && pathname === '/v1/attachments/register') {
+      const body = validateRegisterAttachmentsInput(await readJsonBody(req));
+      const refs = engine.registerAttachments(body);
+      sendJson(res, 200, refs);
+      return;
+    }
+
     if (method === 'GET' && pathname === '/v1/tasks') {
       sendJson(res, 200, engine.listTasks());
       return;
@@ -335,6 +349,110 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
 
     // Parameterized /v1/* routes
     let match: RegExpExecArray | null;
+
+    match = /^\/v1\/conversations\/([^/]+)\/messages$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      const body = validateSendConversationInput(await readJsonBody(req));
+      const result = await engine.sendConversationMessage(id, body);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    match = /^\/v1\/conversations\/([^/]+)\/queue$/u.exec(pathname);
+    if (match && method === 'GET') {
+      const id = decodeSegment(match[1]);
+      sendJson(res, 200, await engine.listConversationQueue(id));
+      return;
+    }
+
+    match = /^\/v1\/conversations\/([^/]+)\/queue\/events$/u.exec(pathname);
+    if (match && method === 'GET') {
+      const id = decodeSegment(match[1]);
+      const lastEventIdHeader =
+        typeof req.headers['last-event-id'] === 'string'
+          ? req.headers['last-event-id'].trim() || undefined
+          : undefined;
+      const afterCursor =
+        parsedUrl.searchParams.get('afterCursor')?.trim() ||
+        parsedUrl.searchParams.get('after')?.trim() ||
+        lastEventIdHeader;
+      engine.attachQueueSseClient(id, res, afterCursor);
+      return;
+    }
+
+    match = /^\/v1\/conversations\/([^/]+)\/queue\/order$/u.exec(pathname);
+    if (match && method === 'PUT') {
+      const id = decodeSegment(match[1]);
+      const body = validateReorderQueuedMessagesInput(await readJsonBody(req));
+      sendJson(res, 200, await engine.reorderQueuedMessages(id, body));
+      return;
+    }
+
+    match = /^\/v1\/conversations\/([^/]+)\/queue\/([^/]+)$/u.exec(pathname);
+    if (match && method === 'PATCH') {
+      const id = decodeSegment(match[1]);
+      const messageId = decodeSegment(match[2]);
+      const body = validateUpdateQueuedMessageInput(await readJsonBody(req));
+      sendJson(res, 200, await engine.updateQueuedMessage(id, messageId, body));
+      return;
+    }
+
+    match = /^\/v1\/conversations\/([^/]+)\/queue\/([^/]+)$/u.exec(pathname);
+    if (match && method === 'DELETE') {
+      const id = decodeSegment(match[1]);
+      const messageId = decodeSegment(match[2]);
+      const rawBody = await readJsonBody(req, { optional: true });
+      const fallbackExpectedRevision = parsedUrl.searchParams.get('expectedRevision')?.trim();
+      const body = validateDeleteQueuedMessageInput(
+        rawBody !== undefined
+          ? rawBody
+          : fallbackExpectedRevision
+            ? { expectedRevision: fallbackExpectedRevision }
+            : undefined,
+      );
+      sendJson(res, 200, await engine.deleteQueuedMessage(id, messageId, body));
+      return;
+    }
+
+    match = /^\/v1\/conversations\/([^/]+)\/stop$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      await engine.stopCurrent(id);
+      sendNoContent(res);
+      return;
+    }
+
+    match = /^\/v1\/conversations\/([^/]+)\/compact$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      const body = validateCompactionInput(await readJsonBody(req, { optional: true }));
+      sendJson(res, 200, await engine.compactConversation(id, body));
+      return;
+    }
+
+    match = /^\/v1\/conversations\/([^/]+)\/turn-over\/prepare$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      sendJson(res, 200, engine.prepareTurnOver(id));
+      return;
+    }
+
+    match = /^\/v1\/conversations\/([^/]+)\/turn-over$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      const body = validateConfirmTurnOverInput(await readJsonBody(req));
+      sendJson(res, 200, await engine.confirmTurnOver(id, body));
+      return;
+    }
+
+    match = /^\/v1\/tasks\/([^/]+)\/stop$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      await engine.stopTask(id);
+      sendNoContent(res);
+      return;
+    }
 
     match = /^\/v1\/permissions\/([^/]+)$/u.exec(pathname);
     if (match && method === 'POST') {
@@ -422,7 +540,7 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     if (match && method === 'PUT') {
       const id = decodeSegment(match[1]);
       const body = validateMiniAppPluginsInput(await readJsonBody(req));
-      engine.updateMiniAppPlugins(id, body.pluginIds);
+      await engine.updateMiniAppPlugins(id, body.pluginIds);
       sendNoContent(res);
       return;
     }
@@ -626,6 +744,9 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
     defaultWorkspaceDir: options.defaultWorkspaceDir,
     maxRetainedEvents: options.maxRetainedEvents,
     runtimeReplyBridge: options.runtimeReplyBridge,
+    runtimeLifecycleBridge: options.runtimeLifecycleBridge,
+    offlineTurnDelayMs: options.offlineTurnDelayMs,
+    turnOverConfirmationTtlMs: options.turnOverConfirmationTtlMs,
     allowOfflineMiniAppAgentExecutor: options.allowOfflineMiniAppAgentExecutor,
   });
   await engine.init();

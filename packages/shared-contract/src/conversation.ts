@@ -46,7 +46,7 @@ export type HistoryEntry = TimedItem & {
 )
 
 export type ChatMessage = TimedItem & (
-  | ({ kind: 'user' } & Wish)
+  | ({ kind: 'user'; attachmentRefs?: readonly import('./realtime-chat.js').AttachmentRef[] } & Wish)
   | { kind: 'assistant'; phase: 'streaming' | 'final'; text: string; artifacts: readonly ArtifactRef[] }
   | { kind: 'turn-over'; reason: TurnOverReason; previousSegmentId: string }
   | { kind: 'progress'; taskId: string }
@@ -55,6 +55,8 @@ export type ChatMessage = TimedItem & (
 )
 
 export interface ChatState {
+  /** Public handle for the current Shell conversation; missing on M1–M4 snapshots. */
+  conversationId?: import('./realtime-chat.js').ConversationId
   segmentId: string
   status: AgentStatus
   messages: readonly ChatMessage[]

@@ -142,6 +142,8 @@ export interface TinyBunnyRuntimeHost {
     entries?: readonly CapabilityCatalogPluginEntry[],
     catalogOptions?: RenderCapabilityCatalogOptions,
   ): Promise<string>;
+  /** Re-syncs capability role agents (`planner` / `worker-lite` / `worker-full`) and refreshes `capabilityTiers.roles`. */
+  syncCapabilityRoles(models?: FourTierModelConfig): Promise<EnsureCapabilityRoleAgentsResult>;
   /** Re-syncs `app-<pluginId>` detail agents (changes apply on next turn-over / new session). */
   syncAppDetails(options?: SyncAppDetailAgentsOptions): Promise<SyncAppDetailAgentsResult>;
   close(): Promise<void>;
@@ -444,16 +446,28 @@ export async function createTinyBunnyRuntimeHost(
         }
         return text;
       },
+      syncCapabilityRoles: async (models) => {
+        const nextRoles = await ensureCapabilityRoleAgents(registryHandle, {
+          models: models ?? options.models,
+          defaultWorkspaceDir: options.defaultWorkspaceDir,
+        });
+        currentRoles = nextRoles;
+        return nextRoles;
+      },
       syncAppDetails: async (syncOptions = {}) => {
+        const effectiveModelOverrides =
+          syncOptions.modelOverrides !== undefined
+            ? syncOptions.modelOverrides
+            : options.models?.appDetailOverrides;
         const nextAppDetails = await syncAppDetailAgents(registryHandle, {
           ...(options.models?.worker ? { workerModel: options.models.worker } : {}),
-          ...(options.models?.appDetailOverrides
-            ? { modelOverrides: options.models.appDetailOverrides }
-            : {}),
           ...(options.defaultWorkspaceDir
             ? { defaultWorkspaceDir: options.defaultWorkspaceDir }
             : {}),
           ...syncOptions,
+          ...(effectiveModelOverrides !== undefined
+            ? { modelOverrides: effectiveModelOverrides }
+            : {}),
         });
         currentAppDetails = nextAppDetails;
         currentCatalogEntries = alignCatalogEntriesWithSyncedAppDetails(

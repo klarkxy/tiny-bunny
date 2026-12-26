@@ -13,11 +13,18 @@ import type {
   MiniAppAgentRunGatewayRequest,
   MiniAppCall,
   MiniAppLaunchRedeemInput,
+  RegisterAttachmentsInput,
 } from '@tiny-bunny/core-contract';
 import { MiniAppAgentGatewayError } from '../miniapp/agent-gateway.js';
 import type {
   Answer,
   Attachment,
+  AttachmentRef,
+  CompactionInput,
+  ComposerInput,
+  ConfirmTurnOverInput,
+  DeleteQueuedMessageInput,
+  DeliveryMode,
   DetailTurnOver,
   FolderGrant,
   FolderRef,
@@ -25,7 +32,10 @@ import type {
   ModelSettings,
   PermissionResponse,
   QuestionResponse,
+  ReorderQueuedMessagesInput,
+  SendConversationInput,
   SettingsChange,
+  UpdateQueuedMessageInput,
   Wish,
 } from '@tiny-bunny/shared-contract';
 
@@ -917,4 +927,242 @@ export function parseMiniAppAgentSessionQuery(searchParams: URLSearchParams): {
     ...ctx,
     ...(sessionId !== undefined ? { sessionId } : {}),
   };
+}
+
+export function validateRegisterAttachmentsInput(raw: unknown): RegisterAttachmentsInput {
+  if (!isPlainObject(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'RegisterAttachmentsInput body must be an object.');
+  }
+  assertOnlyKeys(raw, ['source', 'paths'], 'attachments.register');
+  if (raw.source !== 'picker' && raw.source !== 'drop') {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'attachments.register.source must be "picker" or "drop".',
+    );
+  }
+  if (!Array.isArray(raw.paths)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'attachments.register.paths must be an array.');
+  }
+  if (raw.paths.length > 20) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'attachments.register.paths exceeds maximum count (20).');
+  }
+  const paths: string[] = [];
+  for (let idx = 0; idx < raw.paths.length; idx += 1) {
+    const entry = raw.paths[idx];
+    if (typeof entry !== 'string') {
+      throw new HttpError(400, 'VALIDATION_ERROR', `paths[${idx}] must be a string.`);
+    }
+    if (!entry.trim()) {
+      throw new HttpError(400, 'VALIDATION_ERROR', `paths[${idx}] must not be empty.`);
+    }
+    if (entry.length > 4096) {
+      throw new HttpError(400, 'VALIDATION_ERROR', `paths[${idx}] exceeds maximum length (4096).`);
+    }
+    // Preserve exact native filename whitespace (do not .trim() file paths).
+    const rawPath = entry;
+    if (rawPath.includes('\0')) {
+      throw new HttpError(400, 'VALIDATION_ERROR', `paths[${idx}] must not contain NUL bytes.`);
+    }
+    const strippedPath =
+      process.platform === 'win32' && rawPath.startsWith('\\\\?\\')
+        ? rawPath.startsWith('\\\\?\\UNC\\')
+          ? `\\\\${rawPath.slice('\\\\?\\UNC\\'.length)}`
+          : rawPath.slice('\\\\?\\'.length)
+        : rawPath;
+    if (!path.isAbsolute(strippedPath)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `paths[${idx}] must be an absolute host-resolved path.`,
+      );
+    }
+    paths.push(rawPath);
+  }
+  return { source: raw.source, paths };
+}
+
+export function validateAttachmentRef(raw: unknown, label = 'attachment'): AttachmentRef {
+  if (!isPlainObject(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${label} must be an object.`);
+  }
+  assertOnlyKeys(raw, ['id', 'name', 'mimeType', 'sizeBytes', 'kind'], label);
+  const id = requireNonEmptyString(raw.id, `${label}.id`, 256);
+  const name = requireNonEmptyString(raw.name, `${label}.name`, 512);
+  const mimeType = requireNonEmptyString(raw.mimeType, `${label}.mimeType`, 256);
+  if (
+    typeof raw.sizeBytes !== 'number' ||
+    !Number.isSafeInteger(raw.sizeBytes) ||
+    raw.sizeBytes < 0
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.sizeBytes must be a non-negative safe integer.`,
+    );
+  }
+  if (raw.kind !== 'image' && raw.kind !== 'video' && raw.kind !== 'file') {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.kind must be "image", "video", or "file".`,
+    );
+  }
+  return { id, name, mimeType, sizeBytes: raw.sizeBytes, kind: raw.kind };
+}
+
+export function validateComposerInput(raw: unknown, label = 'composer'): ComposerInput {
+  if (!isPlainObject(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${label} must be an object.`);
+  }
+  assertOnlyKeys(raw, ['text', 'attachments', 'folders'], label);
+  if (typeof raw.text !== 'string') {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${label}.text must be a string.`);
+  }
+  if (raw.text.length > 100_000) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${label}.text exceeds maximum length (100000).`);
+  }
+  if (!Array.isArray(raw.attachments)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${label}.attachments must be an array.`);
+  }
+  if (!Array.isArray(raw.folders)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${label}.folders must be an array.`);
+  }
+  const attachments = raw.attachments.map((item, idx) =>
+    validateAttachmentRef(item, `${label}.attachments[${idx}]`),
+  );
+  const folders = raw.folders.map((item, idx) =>
+    validateFolderRef(item, `${label}.folders[${idx}]`),
+  );
+  if (!raw.text.trim() && attachments.length === 0) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} must provide non-empty text or at least one attachment.`,
+    );
+  }
+  return { text: raw.text, attachments, folders };
+}
+
+export function validateSendConversationInput(raw: unknown): SendConversationInput {
+  if (!isPlainObject(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'SendConversationInput body must be an object.');
+  }
+  assertOnlyKeys(raw, ['text', 'attachments', 'folders', 'requestId', 'deliveryMode'], 'send');
+  const requestId = requireNonEmptyString(raw.requestId, 'send.requestId', 256);
+  let deliveryMode: DeliveryMode | undefined;
+  if (raw.deliveryMode !== undefined) {
+    if (raw.deliveryMode !== 'send' && raw.deliveryMode !== 'steer' && raw.deliveryMode !== 'enqueue') {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'send.deliveryMode must be "send", "steer", or "enqueue".',
+      );
+    }
+    deliveryMode = raw.deliveryMode;
+  }
+  const content = validateComposerInput(
+    { text: raw.text, attachments: raw.attachments, folders: raw.folders },
+    'send',
+  );
+  return {
+    ...content,
+    requestId,
+    ...(deliveryMode !== undefined ? { deliveryMode } : {}),
+  };
+}
+
+export function validateUpdateQueuedMessageInput(raw: unknown): UpdateQueuedMessageInput {
+  if (!isPlainObject(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'UpdateQueuedMessageInput body must be an object.');
+  }
+  assertOnlyKeys(raw, ['expectedRevision', 'content'], 'queue.update');
+  const expectedRevision = requireNonEmptyString(
+    raw.expectedRevision,
+    'queue.update.expectedRevision',
+    128,
+  );
+  const content = validateComposerInput(raw.content, 'queue.update.content');
+  return { expectedRevision, content };
+}
+
+export function validateReorderQueuedMessagesInput(raw: unknown): ReorderQueuedMessagesInput {
+  if (!isPlainObject(raw)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'ReorderQueuedMessagesInput body must be an object.',
+    );
+  }
+  assertOnlyKeys(raw, ['expectedRevision', 'messageIds'], 'queue.reorder');
+  const expectedRevision = requireNonEmptyString(
+    raw.expectedRevision,
+    'queue.reorder.expectedRevision',
+    128,
+  );
+  if (!Array.isArray(raw.messageIds)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'queue.reorder.messageIds must be an array.');
+  }
+  const seen = new Set<string>();
+  const messageIds: string[] = [];
+  for (let idx = 0; idx < raw.messageIds.length; idx += 1) {
+    const id = requireNonEmptyString(raw.messageIds[idx], `queue.reorder.messageIds[${idx}]`, 256);
+    if (seen.has(id)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Duplicate messageId "${id}" in queue.reorder.messageIds.`,
+      );
+    }
+    seen.add(id);
+    messageIds.push(id);
+  }
+  return { expectedRevision, messageIds };
+}
+
+export function validateDeleteQueuedMessageInput(raw: unknown): DeleteQueuedMessageInput {
+  if (!isPlainObject(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'DeleteQueuedMessageInput body must be an object.');
+  }
+  assertOnlyKeys(raw, ['expectedRevision'], 'queue.delete');
+  const expectedRevision = requireNonEmptyString(
+    raw.expectedRevision,
+    'queue.delete.expectedRevision',
+    128,
+  );
+  return { expectedRevision };
+}
+
+export function validateCompactionInput(raw: unknown): CompactionInput {
+  if (raw === undefined) return {};
+  if (!isPlainObject(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'CompactionInput body must be an object.');
+  }
+  assertOnlyKeys(raw, ['customInstructions'], 'compact');
+  if (raw.customInstructions === undefined) return {};
+  if (typeof raw.customInstructions !== 'string') {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'compact.customInstructions must be a string.');
+  }
+  const trimmed = raw.customInstructions.trim();
+  if (trimmed.length > 8192) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'compact.customInstructions exceeds maximum length (8192).',
+    );
+  }
+  return trimmed ? { customInstructions: trimmed } : {};
+}
+
+export function validateConfirmTurnOverInput(raw: unknown): ConfirmTurnOverInput {
+  if (!isPlainObject(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', 'ConfirmTurnOverInput body must be an object.');
+  }
+  assertOnlyKeys(raw, ['confirmationId'], 'turnOver');
+  const confirmationId = requireNonEmptyString(
+    raw.confirmationId,
+    'turnOver.confirmationId',
+    256,
+  );
+  return { confirmationId };
 }

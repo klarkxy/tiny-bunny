@@ -1,15 +1,31 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
 import type { CoreSnapshot } from '@tiny-bunny/core-contract';
 import type {
+  AttachmentRef,
+  CompactionResult,
+  ConversationQueue,
+  ConversationQueueEvent,
   CoreEvent,
   DetailState,
   HistoryEntry,
+  SendConversationResult,
   Settings,
+  TurnOverConfirmation,
+  TurnOverResult,
 } from '@tiny-bunny/shared-contract';
 import { PermissionReply as RuntimePermissionReply } from '@mavis/protocol/local';
 
@@ -20,6 +36,7 @@ import {
   parseCursorSequence,
   readIpcDescriptor,
   startCoreServer,
+  type RuntimeLifecycleBridge,
   type RuntimeReplyBridge,
 } from './server/index.js';
 
@@ -38,13 +55,20 @@ function rawHttpRequest(options: {
   readonly body?: string;
 }): Promise<RawHttpResult> {
   return new Promise((resolve, reject) => {
+    const headers: Record<string, string> = { ...(options.headers ?? {}) };
+    if (
+      options.body !== undefined &&
+      !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
+    ) {
+      headers['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
+    }
     const req = http.request(
       {
         hostname: '127.0.0.1',
         port: options.port,
         method: options.method,
         path: options.path,
-        headers: options.headers,
+        headers,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -1445,6 +1469,2159 @@ export async function runM1ServerVerify(options: {
       }
     }
 
+    // 15. P0: Production capability tiers + dual MiniApp hidden runtime session isolation & rotation
+    const p0LiveDir = path.join(dataDir, 'p0-live-tiers-check');
+    let failLiveHiddenSessionRotation = false;
+    let liveHiddenSessionSeq = 0;
+    const p0LiveServer = await startCoreServer({
+      dataDir: p0LiveDir,
+      runtimeMode: 'live',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+      runtimeLifecycleBridge: {
+        async createHiddenSession({ appId, agentName, workspaceDir }) {
+          if (failLiveHiddenSessionRotation) {
+            throw new Error(`simulated hidden session rotation failure for ${appId}`);
+          }
+          const host = p0LiveServer.engine.getLiveRuntimeHost();
+          assert.ok(host, 'Live host must exist during createHiddenSession');
+          const created = await host.cliService.createSession({
+            name: agentName,
+            workspaceDir,
+            visibility: 'hidden',
+            title: `${appId}-live-${++liveHiddenSessionSeq}`,
+          });
+          assert.ok(created.sessionId, 'Runtime must return hidden sessionId');
+          return { sessionId: created.sessionId };
+        },
+      },
+    });
+    try {
+      assert.equal(p0LiveServer.engine.isLiveRuntimeActive, true, 'Live runtime must start for P0 tiers check');
+      const tiers = p0LiveServer.engine.capabilityTiers;
+      assert.ok(tiers, 'Production ensureLiveRuntime must enable capabilityTiers');
+      assert.equal(tiers.defaultTaskAgent, 'worker-lite', 'defaultTaskAgent must be worker-lite');
+      assert.equal(tiers.roles.planner.name, 'planner', 'planner capability role must be provisioned');
+      assert.equal(tiers.roles.workerLite.name, 'worker-lite', 'worker-lite capability role must be provisioned');
+      assert.equal(tiers.roles.workerFull.name, 'worker-full', 'worker-full capability role must be provisioned');
+
+      const liveHost = p0LiveServer.engine.getLiveRuntimeHost();
+      assert.ok(liveHost, 'Live runtime host must be accessible for verification');
+      const bunnySessionId = p0LiveServer.engine.getBunnyRuntimeSessionId();
+      assert.ok(bunnySessionId, 'Bunny main sessionId must exist in live runtime');
+
+      const alphaBinding = await p0LiveServer.engine.ensureMiniAppHiddenRuntimeSession('alpha-app');
+      const betaBinding = await p0LiveServer.engine.ensureMiniAppHiddenRuntimeSession('beta-app');
+      assert.ok(alphaBinding && betaBinding, 'Both MiniApps must bind dedicated hidden runtime sessions');
+      assert.equal(alphaBinding.agentName, 'app-alpha-app');
+      assert.equal(betaBinding.agentName, 'app-beta-app');
+      assert.notEqual(
+        alphaBinding.runtimeSessionId,
+        betaBinding.runtimeSessionId,
+        'Dual MiniApp detail sessions must be strictly isolated',
+      );
+      assert.notEqual(
+        alphaBinding.runtimeSessionId,
+        bunnySessionId,
+        'MiniApp detail session must never reuse Bunny main session',
+      );
+      assert.notEqual(
+        betaBinding.runtimeSessionId,
+        bunnySessionId,
+        'MiniApp detail session must never reuse Bunny main session',
+      );
+
+      const alphaRuntimeSession = await liveHost.cliService.getSession({
+        id: alphaBinding.runtimeSessionId,
+      });
+      const betaRuntimeSession = await liveHost.cliService.getSession({
+        id: betaBinding.runtimeSessionId,
+      });
+      assert.equal(alphaRuntimeSession.session?.visibility, 'hidden');
+      assert.equal(betaRuntimeSession.session?.visibility, 'hidden');
+
+      // Upstream/hidden session IDs must never be addressable via public conversation routes.
+      const rejectHiddenRoute = await rawHttpRequest({
+        port: p0LiveServer.port,
+        method: 'GET',
+        path: `/v1/conversations/${encodeURIComponent(alphaBinding.runtimeSessionId)}/queue`,
+        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+      });
+      assert.equal(
+        rejectHiddenRoute.status,
+        404,
+        'Hidden runtime sessionId must not be accepted as a public conversation handle',
+      );
+
+      // Stage an extra plugin on alpha-app, force hidden session creation failure, and verify rollback
+      // restores both Core detail plugins and runtime sync fingerprint without drift.
+      const stageExtraRes = await rawHttpRequest({
+        port: p0LiveServer.port,
+        method: 'PUT',
+        path: '/v1/miniapps/alpha-app/plugins',
+        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        body: JSON.stringify({ pluginIds: ['extra-rollback-mcp'] }),
+      });
+      assert.equal(stageExtraRes.status, 204);
+
+      failLiveHiddenSessionRotation = true;
+      const prepAlphaFail = (
+        await rawHttpRequest({
+          port: p0LiveServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aalpha-app/turn-over/prepare',
+          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        })
+      ).json<TurnOverConfirmation>();
+      const alphaFailTurnOver = (
+        await rawHttpRequest({
+          port: p0LiveServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aalpha-app/turn-over',
+          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+          body: JSON.stringify({ confirmationId: prepAlphaFail.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      assert.deepEqual(alphaFailTurnOver, {
+        status: 'failed',
+        code: 'reset-failed',
+        preservedSegmentId: 'miniapp-alpha-app-seg-1',
+      });
+      assert.equal(
+        p0LiveServer.engine.getMiniAppHiddenRuntimeSessionId('alpha-app'),
+        alphaBinding.runtimeSessionId,
+        'Failed MiniApp turn-over must preserve previous hidden runtime session',
+      );
+      const rolledBackFingerprint = p0LiveServer.engine.getLastAppDetailsSyncFingerprint();
+      assert.ok(
+        rolledBackFingerprint && !rolledBackFingerprint.includes('extra-rollback-mcp'),
+        'MiniApp turn-over failure must roll back runtime app details and clear staged plugin fingerprint drift',
+      );
+      failLiveHiddenSessionRotation = false;
+
+      // Turn-over on alpha-app must rotate its hidden runtime session without disturbing beta-app.
+      const prepAlpha = (
+        await rawHttpRequest({
+          port: p0LiveServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aalpha-app/turn-over/prepare',
+          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        })
+      ).json<TurnOverConfirmation>();
+      const alphaTurnOver = (
+        await rawHttpRequest({
+          port: p0LiveServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aalpha-app/turn-over',
+          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+          body: JSON.stringify({ confirmationId: prepAlpha.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      assert.equal(alphaTurnOver.status, 'turned-over');
+      const rotatedAlphaId = p0LiveServer.engine.getMiniAppHiddenRuntimeSessionId('alpha-app');
+      assert.ok(rotatedAlphaId, 'alpha-app must receive a new hidden runtime session after turn-over');
+      assert.notEqual(
+        rotatedAlphaId,
+        alphaBinding.runtimeSessionId,
+        'alpha-app hidden runtime session must rotate on turn-over',
+      );
+      assert.ok(
+        p0LiveServer.engine.getLastAppDetailsSyncFingerprint()?.includes('extra-rollback-mcp'),
+        'Subsequent successful MiniApp turn-over must activate staged plugin cleanly after rollback',
+      );
+      assert.equal(
+        p0LiveServer.engine.getMiniAppHiddenRuntimeSessionId('beta-app'),
+        betaBinding.runtimeSessionId,
+        'Rotating alpha-app must not disturb beta-app hidden session',
+      );
+
+      // #12: Late permission prompt from a retired MiniApp hidden session must NOT become a worker card.
+      const cardCountBeforeLate = p0LiveServer.engine.getSnapshot().state.cards.length;
+      await p0LiveServer.engine.handleRuntimeGlobalEvent({
+        type: 'permission.ask',
+        payload: {
+          requestId: 'perm-retired-alpha',
+          sessionId: alphaBinding.runtimeSessionId,
+          agentName: 'app-alpha-app',
+          toolName: 'bash',
+          toolDescription: 'echo stale',
+        },
+      });
+      assert.equal(
+        p0LiveServer.engine.getSnapshot().state.cards.length,
+        cardCountBeforeLate,
+        'Late permission prompt from a retired MiniApp hidden session must be ignored',
+      );
+
+      // #16: Prototype-polluting appId like `constructor` must be rejected with 400.
+      const protoRes = await rawHttpRequest({
+        port: p0LiveServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Aconstructor/turn-over/prepare',
+        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+      });
+      assert.equal(protoRes.status, 400);
+
+      // #2 singleflight: Concurrent hidden session creation for same app must return identical binding.
+      const [gamma1, gamma2] = await Promise.all([
+        p0LiveServer.engine.ensureMiniAppHiddenRuntimeSession('gamma-app'),
+        p0LiveServer.engine.ensureMiniAppHiddenRuntimeSession('gamma-app'),
+      ]);
+      assert.ok(gamma1 && gamma2 && gamma1.runtimeSessionId === gamma2.runtimeSessionId);
+
+      // #17 & #11: Model changes refresh capabilityTiers.roles and clearing detail override resets fingerprint.
+      const currentModels = p0LiveServer.engine.getSettings().models.roles;
+      const updateModelsRes = await rawHttpRequest({
+        port: p0LiveServer.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        body: JSON.stringify({
+          kind: 'models',
+          roles: {
+            ...currentModels,
+            planner: { providerId: 'openai', modelId: 'gpt-5-planner-override' },
+            detail: { inheritWorker: false, model: { providerId: 'openai', modelId: 'gpt-5-detail-override' } },
+          },
+        }),
+      });
+      assert.equal(updateModelsRes.status, 200);
+      assert.ok(
+        p0LiveServer.engine.capabilityTiers?.roles.planner.model?.includes('gpt-5-planner-override'),
+        'capabilityTiers.roles must refresh immediately when role models change',
+      );
+      assert.ok(
+        p0LiveServer.engine.getLastAppDetailsSyncFingerprint()?.includes('gpt-5-detail-override'),
+      );
+      await rawHttpRequest({
+        port: p0LiveServer.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        body: JSON.stringify({
+          kind: 'models',
+          roles: {
+            ...currentModels,
+            detail: { inheritWorker: true },
+          },
+        }),
+      });
+      assert.ok(
+        !p0LiveServer.engine.getLastAppDetailsSyncFingerprint()?.includes('gpt-5-detail-override'),
+        'Switching detail back to inheritWorker must clear detail override from runtime sync',
+      );
+
+      // #1: Enqueue a message in Core queue while live runtime is active and verify GET /queue never wipes it.
+      const liveEnqRes = await rawHttpRequest({
+        port: p0LiveServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        body: JSON.stringify({
+          requestId: 'req-live-queue-survive',
+          deliveryMode: 'enqueue',
+          text: 'MustNotBeWipedByUpstreamSync',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(liveEnqRes.status, 200);
+      const liveQueueRead = (
+        await rawHttpRequest({
+          port: p0LiveServer.port,
+          method: 'GET',
+          path: '/v1/conversations/bunny/queue',
+          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        })
+      ).json<ConversationQueue>();
+      assert.equal(
+        liveQueueRead.messages.length,
+        1,
+        'Core persisted queue must remain the single source of truth and never be wiped by empty upstream queue',
+      );
+
+      await p0LiveServer.close();
+
+      // #2: Restart Core on the same dataDir and verify beta-app reuses its persisted hidden runtime session.
+      const p0LiveRestarted = await startCoreServer({
+        dataDir: p0LiveDir,
+        runtimeMode: 'live',
+        enableLiveMcp: false,
+        writeIpcFile: false,
+      });
+      try {
+        const restoredBeta = await p0LiveRestarted.engine.ensureMiniAppHiddenRuntimeSession('beta-app');
+        assert.equal(
+          restoredBeta?.runtimeSessionId,
+          betaBinding.runtimeSessionId,
+          'MiniApp hidden runtime session must persist and be verified/reused across Core restarts',
+        );
+        const queueAfterLiveRestart = (
+          await rawHttpRequest({
+            port: p0LiveRestarted.port,
+            method: 'GET',
+            path: '/v1/conversations/bunny/queue',
+            headers: authHeaders(p0LiveRestarted.ownerToken, p0LiveRestarted.port),
+          })
+        ).json<ConversationQueue>();
+        assert.equal(queueAfterLiveRestart.messages.length, 1);
+      } finally {
+        await p0LiveRestarted.close().catch(() => undefined);
+      }
+      pass('P0 capability tiers, role/override sync, dual MiniApp hidden session persistence/isolation/rotation/rollback verified');
+    } finally {
+      await p0LiveServer.close().catch(() => undefined);
+    }
+
+    // 16. P0: Native attachment registration (image/video/file) & folder grant revocation real rejection
+    const p0AttDir = path.join(dataDir, 'p0-attachments-data');
+    // Sibling directory sharing the `p0-attachments-data` prefix verifies prefix-sibling paths are NOT falsely blocked.
+    const p0FixturesDir = path.join(dataDir, 'p0-attachments-data-fixtures');
+    const p0SubFolder = path.join(p0FixturesDir, 'granted-workspace');
+    mkdirSync(p0SubFolder, { recursive: true });
+    const pngPath = path.join(p0FixturesDir, 'sample.png');
+    const mp4Path = path.join(p0FixturesDir, 'clip.mp4');
+    const txtPath = path.join(p0FixturesDir, 'notes.txt');
+    writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]));
+    writeFileSync(
+      mp4Path,
+      Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00]),
+    );
+    writeFileSync(txtPath, 'tiny bunny p0 attachment test', 'utf8');
+
+    const p0AttServer = await startCoreServer({
+      dataDir: p0AttDir,
+      runtimeMode: 'offline',
+      writeIpcFile: false,
+    });
+    try {
+      // Any file inside Core dataDir (including non-private-* files like settings.json and `..` prefixed files)
+      // must be blocked from attachment registration.
+      const dotDotInsideDataDir = path.join(p0AttDir, '..inside-datadir.txt');
+      writeFileSync(dotDotInsideDataDir, 'must stay blocked', 'utf8');
+      const settingsJsonPath = p0AttServer.engine.settings.settingsPath;
+      const forbiddenDataDirPaths = [
+        settingsJsonPath,
+        dotDotInsideDataDir,
+        ...(process.platform === 'win32' ? [settingsJsonPath.toUpperCase()] : []),
+      ];
+      for (const forbiddenPath of forbiddenDataDirPaths) {
+        const blockedRes = await rawHttpRequest({
+          port: p0AttServer.port,
+          method: 'POST',
+          path: '/v1/attachments/register',
+          headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+          body: JSON.stringify({ source: 'picker', paths: [forbiddenPath] }),
+        });
+        assert.equal(
+          blockedRes.status,
+          400,
+          `Attachment registration must reject Core dataDir file "${forbiddenPath}" with 400`,
+        );
+        assert.equal(
+          blockedRes.json<{ error?: { code?: string } }>().error?.code,
+          'FORBIDDEN_PATH',
+        );
+      }
+      const regRes = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/attachments/register',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          source: 'picker',
+          paths: [pngPath, mp4Path, txtPath],
+        }),
+      });
+      assert.equal(regRes.status, 200);
+      assert.ok(
+        !regRes.body.includes(p0FixturesDir) && !regRes.body.includes('filePath'),
+        'Registered AttachmentRef response must never leak local host paths',
+      );
+      const refs = regRes.json<AttachmentRef[]>();
+      assert.equal(refs.length, 3);
+      assert.equal(refs[0].kind, 'image');
+      assert.equal(refs[0].mimeType, 'image/png');
+      assert.equal(refs[1].kind, 'video');
+      assert.equal(refs[1].mimeType, 'video/mp4');
+      assert.equal(refs[2].kind, 'file');
+      assert.equal(refs[2].mimeType, 'text/plain');
+
+      // #8 & #9: Matroska EBML DocType stays video/x-matroska, and magic bytes override misleading .mp4 extension.
+      const mkvPath = path.join(p0FixturesDir, 'movie.mkv');
+      const disguisedPdfPath = path.join(p0FixturesDir, 'disguised.mp4');
+      writeFileSync(
+        mkvPath,
+        Buffer.concat([
+          Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x88]),
+          Buffer.from('matroska', 'ascii'),
+        ]),
+      );
+      writeFileSync(disguisedPdfPath, Buffer.from('%PDF-1.7\n1 0 obj\n', 'ascii'));
+      const mimeEdgeRes = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/attachments/register',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({ source: 'picker', paths: [mkvPath, disguisedPdfPath] }),
+      });
+      assert.equal(mimeEdgeRes.status, 200);
+      const mimeEdgeRefs = mimeEdgeRes.json<AttachmentRef[]>();
+      assert.equal(mimeEdgeRefs[0].mimeType, 'video/x-matroska');
+      assert.equal(mimeEdgeRefs[0].kind, 'video');
+      assert.equal(
+        mimeEdgeRefs[1].mimeType,
+        'application/pdf',
+        'Magic-byte PDF classification must take priority over misleading .mp4 extension',
+      );
+      assert.equal(mimeEdgeRefs[1].kind, 'file');
+
+      // Directory must be rejected by attachment registration (must use folder grants instead).
+      const dirAsAttRes = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/attachments/register',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({ source: 'drop', paths: [p0SubFolder] }),
+      });
+      assert.equal(dirAsAttRes.status, 400);
+
+      // Missing & relative paths must be rejected.
+      const missingAttRes = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/attachments/register',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({ source: 'picker', paths: [path.join(p0FixturesDir, 'does-not-exist.png')] }),
+      });
+      assert.equal(missingAttRes.status, 400);
+
+      // Unregistered attachment ID or smuggled path field must be rejected on send.
+      const spoofedAttRes = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          requestId: 'req-spoof-att',
+          text: 'Check spoof',
+          attachments: [
+            { id: 'att-forged-id', name: 'x.png', mimeType: 'image/png', sizeBytes: 10, kind: 'image' },
+          ],
+          folders: [],
+        }),
+      });
+      assert.equal(spoofedAttRes.status, 400);
+
+      const smugglePathRes = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          requestId: 'req-smuggle-path',
+          text: 'Check path smuggling',
+          attachments: [{ ...refs[0], filePath: pngPath }],
+          folders: [],
+        }),
+      });
+      assert.equal(smugglePathRes.status, 400);
+
+      // Grant folder -> message with registered attachments + authorized folder succeeds.
+      const grantP0 = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/folders/grants',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          folder: { id: 'f-p0', name: 'GrantedWorkspace', kind: 'folder' },
+          path: p0SubFolder,
+          access: 'read',
+        }),
+      });
+      assert.equal(grantP0.status, 200);
+      assert.ok(p0AttServer.engine.resolveAuthorizedFolderPath('f-p0'));
+
+      const sendWithAttAndFolder = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          requestId: 'req-valid-att-folder',
+          text: 'Inspect attached files',
+          attachments: [
+            { ...refs[0], mimeType: 'text/plain', sizeBytes: 999_999, kind: 'file' },
+            refs[1],
+          ],
+          folders: [{ id: 'f-p0', name: 'GrantedWorkspace', kind: 'folder' }],
+        }),
+      });
+      assert.equal(sendWithAttAndFolder.status, 200);
+      await p0AttServer.engine.waitForIdle();
+      const snapWithAtt = p0AttServer.engine.getSnapshot();
+      const sentUserMsg = snapWithAtt.state.bunny.messages.find((m) => m.kind === 'user');
+      assert.ok(sentUserMsg && sentUserMsg.kind === 'user');
+      assert.equal(
+        sentUserMsg.attachmentRefs?.[0]?.kind,
+        'image',
+        'Core must overwrite client-tampered attachment metadata with authoritative disk-revalidated values',
+      );
+      assert.equal(sentUserMsg.attachmentRefs?.[0]?.mimeType, 'image/png');
+
+      // Revoke folder -> subsequent folder resolution & messages referencing f-p0 must be rejected (403).
+      const revokeP0 = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({ kind: 'revoke-folder', folderId: 'f-p0' }),
+      });
+      assert.equal(revokeP0.status, 200);
+      assert.equal(p0AttServer.engine.settings.getFolderPath('f-p0'), undefined);
+      assert.throws(() => p0AttServer.engine.resolveAuthorizedFolderPath('f-p0'));
+
+      const sendAfterRevoke = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          requestId: 'req-revoked-folder',
+          text: 'Should be rejected',
+          attachments: [],
+          folders: [{ id: 'f-p0', name: 'GrantedWorkspace', kind: 'folder' }],
+        }),
+      });
+      assert.equal(
+        sendAfterRevoke.status,
+        403,
+        'Messages referencing a revoked folder must be genuinely rejected with 403',
+      );
+
+      const legacyWishAfterRevoke = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/wish',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          text: 'Legacy wish with revoked folder',
+          attachments: [],
+          folders: [{ id: 'f-p0', name: 'GrantedWorkspace', kind: 'folder' }],
+        }),
+      });
+      assert.equal(legacyWishAfterRevoke.status, 403);
+      pass('P0 attachment registration (image/video/file), path isolation & revoke-folder real rejection verified');
+    } finally {
+      await p0AttServer.close().catch(() => undefined);
+    }
+
+    // 17. P0: Non-destructive send/steer/enqueue + queue CRUD + revision conflicts + SSE + auto-drain
+    const p0QueueDir = path.join(dataDir, 'p0-queue-check');
+    const p0QueueServer = await startCoreServer({
+      dataDir: p0QueueDir,
+      runtimeMode: 'offline',
+      offlineTurnDelayMs: 300,
+      writeIpcFile: false,
+    });
+    const queueSseEvents: ConversationQueueEvent[] = [];
+    let queueSseReq: http.ClientRequest | undefined;
+    let queueSseRes: http.IncomingMessage | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: p0QueueServer.port,
+            method: 'GET',
+            path: '/v1/conversations/bunny/queue/events',
+            headers: {
+              Host: `127.0.0.1:${p0QueueServer.port}`,
+              Authorization: `Bearer ${p0QueueServer.ownerToken}`,
+              Accept: 'text/event-stream',
+            },
+          },
+          (res) => {
+            queueSseRes = res;
+            if (res.statusCode !== 200) {
+              reject(new Error(`Queue SSE returned ${res.statusCode}`));
+              return;
+            }
+            let buf = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk: string) => {
+              buf += chunk;
+              let sep = buf.indexOf('\n\n');
+              while (sep >= 0) {
+                const raw = buf.slice(0, sep);
+                buf = buf.slice(sep + 2);
+                const dataLines = raw
+                  .split(/\r?\n/u)
+                  .filter((l) => l.startsWith('data:'))
+                  .map((l) => l.slice(5).trim());
+                if (dataLines.length > 0) {
+                  queueSseEvents.push(JSON.parse(dataLines.join('\n')) as ConversationQueueEvent);
+                }
+                sep = buf.indexOf('\n\n');
+              }
+            });
+            resolve();
+          },
+        );
+        req.on('error', reject);
+        req.end();
+        queueSseReq = req;
+      });
+
+      // Start Turn 1 (slow offline turn so subsequent inputs arrive while busy).
+      const turn1Send = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-turn-1',
+          deliveryMode: 'send',
+          text: 'TurnOneActive',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(turn1Send.status, 200);
+      assert.equal(turn1Send.json<SendConversationResult>().deliveryMode, 'send');
+
+      // Idempotent replay with same requestId succeeds; conflicting payload gets 409.
+      const turn1Replay = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-turn-1',
+          deliveryMode: 'send',
+          text: 'TurnOneActive',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(turn1Replay.status, 200);
+      const turn1Conflict = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-turn-1',
+          deliveryMode: 'send',
+          text: 'DifferentPayloadConflict',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(turn1Conflict.status, 409);
+
+      // Plain send while busy MUST fail with 409 without aborting Turn 1.
+      const busyPlainSend = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-plain-busy',
+          deliveryMode: 'send',
+          text: 'MustNotKillTurn1',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(busyPlainSend.status, 409);
+
+      // Non-destructive steer while busy injects into active turn without killing it.
+      const steerRes = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-steer-1',
+          deliveryMode: 'steer',
+          text: 'SteerHintMidTurn',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(steerRes.status, 200);
+      assert.equal(steerRes.json<SendConversationResult>().deliveryMode, 'steer');
+
+      // Enqueue 3 messages while Turn 1 is still running.
+      const enq1 = (
+        await rawHttpRequest({
+          port: p0QueueServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+          body: JSON.stringify({
+            requestId: 'req-q-1',
+            deliveryMode: 'enqueue',
+            text: 'QueuedFirst',
+            attachments: [],
+            folders: [],
+          }),
+        })
+      ).json<SendConversationResult>();
+      const enq2 = (
+        await rawHttpRequest({
+          port: p0QueueServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+          body: JSON.stringify({
+            requestId: 'req-q-2',
+            deliveryMode: 'enqueue',
+            text: 'QueuedSecond',
+            attachments: [],
+            folders: [],
+          }),
+        })
+      ).json<SendConversationResult>();
+      const enq3 = (
+        await rawHttpRequest({
+          port: p0QueueServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+          body: JSON.stringify({
+            requestId: 'req-q-3',
+            deliveryMode: 'enqueue',
+            text: 'QueuedThird',
+            attachments: [],
+            folders: [],
+          }),
+        })
+      ).json<SendConversationResult>();
+      assert.equal(enq1.deliveryMode, 'enqueue');
+      assert.equal(enq2.deliveryMode, 'enqueue');
+      assert.equal(enq3.deliveryMode, 'enqueue');
+      const q1Id = enq1.message.id;
+      const q2Id = enq2.message.id;
+      const q3Id = enq3.message.id;
+
+      const listedQueue = (
+        await rawHttpRequest({
+          port: p0QueueServer.port,
+          method: 'GET',
+          path: '/v1/conversations/bunny/queue',
+          headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        })
+      ).json<ConversationQueue>();
+      assert.deepEqual(
+        listedQueue.messages.map((m) => m.id),
+        [q1Id, q2Id, q3Id],
+      );
+
+      // Stale expectedRevision rejected with 409; incomplete reorder rejected with 409.
+      const stalePatch = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'PATCH',
+        path: `/v1/conversations/bunny/queue/${encodeURIComponent(q2Id)}`,
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          expectedRevision: 'qrev-0',
+          content: { text: 'StaleEdit', attachments: [], folders: [] },
+        }),
+      });
+      assert.equal(stalePatch.status, 409);
+
+      const incompleteReorder = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'PUT',
+        path: '/v1/conversations/bunny/queue/order',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          expectedRevision: listedQueue.revision,
+          messageIds: [q2Id, q1Id],
+        }),
+      });
+      assert.equal(incompleteReorder.status, 409);
+
+      // Valid edit -> reorder -> delete chain.
+      const editedQueueRes = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'PATCH',
+        path: `/v1/conversations/bunny/queue/${encodeURIComponent(q2Id)}`,
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          expectedRevision: listedQueue.revision,
+          content: { text: 'QueuedSecondEdited', attachments: [], folders: [] },
+        }),
+      });
+      assert.equal(
+        editedQueueRes.status,
+        200,
+        `PATCH queue expected 200, got ${editedQueueRes.status}: ${editedQueueRes.body}`,
+      );
+      const editedQueue = editedQueueRes.json<ConversationQueue>();
+      assert.equal(editedQueue.messages[1]?.text, 'QueuedSecondEdited');
+
+      const reorderedQueueRes = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'PUT',
+        path: '/v1/conversations/bunny/queue/order',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          expectedRevision: editedQueue.revision,
+          messageIds: [q2Id, q1Id, q3Id],
+        }),
+      });
+      assert.equal(
+        reorderedQueueRes.status,
+        200,
+        `PUT queue/order expected 200, got ${reorderedQueueRes.status}: ${reorderedQueueRes.body}`,
+      );
+      const reorderedQueue = reorderedQueueRes.json<ConversationQueue>();
+      assert.deepEqual(
+        reorderedQueue.messages.map((m) => m.id),
+        [q2Id, q1Id, q3Id],
+      );
+
+      const deletedQueueRes = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'DELETE',
+        path: `/v1/conversations/bunny/queue/${encodeURIComponent(q3Id)}`,
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({ expectedRevision: reorderedQueue.revision }),
+      });
+      assert.equal(
+        deletedQueueRes.status,
+        200,
+        `DELETE queue expected 200, got ${deletedQueueRes.status}: ${deletedQueueRes.body}`,
+      );
+      const deletedQueue = deletedQueueRes.json<ConversationQueue>();
+      assert.deepEqual(
+        deletedQueue.messages.map((m) => m.id),
+        [q2Id, q1Id],
+      );
+
+      // Wait for Turn 1 + all auto-drained queued turns to settle completely.
+      await p0QueueServer.engine.waitForIdle();
+
+      const finalQueue = (
+        await rawHttpRequest({
+          port: p0QueueServer.port,
+          method: 'GET',
+          path: '/v1/conversations/bunny/queue',
+          headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        })
+      ).json<ConversationQueue>();
+      assert.equal(finalQueue.messages.length, 0, 'Queued messages must auto-drain after active turn finishes');
+
+      const assistantReplies = p0QueueServer.engine
+        .getSnapshot()
+        .state.bunny.messages.filter((m) => m.kind === 'assistant')
+        .map((m) => (m.kind === 'assistant' ? m.text : ''));
+      assert.equal(assistantReplies.length, 3, 'Turn 1 + 2 remaining queued messages must all complete');
+      assert.ok(
+        assistantReplies[0].includes('TurnOneActive') && assistantReplies[0].includes('SteerHintMidTurn'),
+        'Active Turn 1 must finish non-destructively and reflect steered input',
+      );
+      assert.ok(
+        assistantReplies[1].includes('QueuedSecondEdited'),
+        'Reordered & edited q2 must auto-drain before q1',
+      );
+      assert.ok(assistantReplies[2].includes('QueuedFirst'), 'q1 must auto-drain after q2');
+      assert.ok(
+        queueSseEvents.length >= 5,
+        'Queue SSE stream must deliver queue.changed snapshots for mutations and auto-drain',
+      );
+      pass('P0 non-destructive send/steer/enqueue, queue CRUD, revision guards, SSE & auto-drain verified');
+    } finally {
+      queueSseRes?.destroy();
+      queueSseReq?.destroy();
+      await p0QueueServer.close().catch(() => undefined);
+    }
+
+    // 18. P0: Three explicit stop scopes (stopCurrent / stopTask / stopAll) leave queues & other scopes intact
+    const p0StopDir = path.join(dataDir, 'p0-stop-scopes-check');
+    const p0StopServer = await startCoreServer({
+      dataDir: p0StopDir,
+      runtimeMode: 'offline',
+      offlineTurnDelayMs: 300,
+      writeIpcFile: false,
+    });
+    try {
+      const nowIso = new Date().toISOString();
+      p0StopServer.engine.publishTask({
+        id: 'task-stop-a',
+        title: 'Task A',
+        label: '正在处理中',
+        state: 'running',
+        updatedAt: nowIso,
+        sessionId: 'sess-task-a',
+        artifacts: [],
+      });
+      p0StopServer.engine.publishTask({
+        id: 'task-stop-b',
+        title: 'Task B',
+        label: '正在处理中',
+        state: 'running',
+        updatedAt: nowIso,
+        sessionId: 'sess-task-b',
+        artifacts: [],
+      });
+
+      // Launch concurrent turns in bunny and miniapp:notes, plus enqueue one pending bunny message.
+      await rawHttpRequest({
+        port: p0StopServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        body: JSON.stringify({
+          requestId: 'req-stop-bunny-1',
+          deliveryMode: 'send',
+          text: 'StopTargetBunny',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await rawHttpRequest({
+        port: p0StopServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        body: JSON.stringify({
+          requestId: 'req-stop-bunny-q1',
+          deliveryMode: 'enqueue',
+          text: 'MustSurviveStop',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await rawHttpRequest({
+        port: p0StopServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        body: JSON.stringify({
+          requestId: 'req-stop-notes-1',
+          deliveryMode: 'send',
+          text: 'NotesMustKeepRunning',
+          attachments: [],
+          folders: [],
+        }),
+      });
+
+      // 1) stopCurrent(bunny) stops ONLY bunny; notes finishes, tasks stay running, queue stays intact.
+      const stopBunnyRes = await rawHttpRequest({
+        port: p0StopServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/stop',
+        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+      });
+      assert.equal(stopBunnyRes.status, 204);
+      await p0StopServer.engine.waitForIdle();
+
+      const snapAfterStopCurrent = p0StopServer.engine.getSnapshot();
+      assert.equal(snapAfterStopCurrent.state.bunny.status.state, 'stopped');
+      assert.ok(
+        snapAfterStopCurrent.state.details.notes?.messages.some(
+          (m) => m.kind === 'assistant' && m.text.includes('NotesMustKeepRunning'),
+        ),
+        'stopCurrent(bunny) must not abort miniapp:notes active turn',
+      );
+      assert.equal(
+        snapAfterStopCurrent.state.board.tasks.find((t) => t.id === 'task-stop-a')?.state,
+        'running',
+      );
+      assert.equal(
+        snapAfterStopCurrent.state.board.tasks.find((t) => t.id === 'task-stop-b')?.state,
+        'running',
+      );
+      const queueAfterStopCurrent = (
+        await rawHttpRequest({
+          port: p0StopServer.port,
+          method: 'GET',
+          path: '/v1/conversations/bunny/queue',
+          headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        })
+      ).json<ConversationQueue>();
+      assert.equal(
+        queueAfterStopCurrent.messages.length,
+        1,
+        'stopCurrent must preserve pending queue entries',
+      );
+
+      // 2) stopTask(task-stop-a) stops ONLY task-stop-a; task-stop-b stays running; unknown task -> 404.
+      const stopUnknownTask = await rawHttpRequest({
+        port: p0StopServer.port,
+        method: 'POST',
+        path: '/v1/tasks/no-such-task/stop',
+        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+      });
+      assert.equal(stopUnknownTask.status, 404);
+
+      const stopTaskARes = await rawHttpRequest({
+        port: p0StopServer.port,
+        method: 'POST',
+        path: '/v1/tasks/task-stop-a/stop',
+        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+      });
+      assert.equal(stopTaskARes.status, 204);
+      const tasksAfterStopA = p0StopServer.engine.listTasks();
+      assert.equal(tasksAfterStopA.find((t) => t.id === 'task-stop-a')?.state, 'stopped');
+      assert.equal(tasksAfterStopA.find((t) => t.id === 'task-stop-b')?.state, 'running');
+
+      // 3) stopAll() stops remaining running turns & task-stop-b while STILL preserving pending queues.
+      await rawHttpRequest({
+        port: p0StopServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        body: JSON.stringify({
+          requestId: 'req-stop-all-bunny',
+          deliveryMode: 'send',
+          text: 'StopAllTarget',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      const stopAllRes = await rawHttpRequest({
+        port: p0StopServer.port,
+        method: 'POST',
+        path: '/v1/stop',
+        headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+      });
+      assert.equal(stopAllRes.status, 204);
+      assert.equal(
+        p0StopServer.engine.listTasks().find((t) => t.id === 'task-stop-b')?.state,
+        'stopped',
+      );
+      const queueAfterStopAll = (
+        await rawHttpRequest({
+          port: p0StopServer.port,
+          method: 'GET',
+          path: '/v1/conversations/bunny/queue',
+          headers: authHeaders(p0StopServer.ownerToken, p0StopServer.port),
+        })
+      ).json<ConversationQueue>();
+      assert.equal(
+        queueAfterStopAll.messages.length,
+        1,
+        'stopAll must not delete pending queue entries',
+      );
+      pass('P0 three explicit stop scopes (stopCurrent / stopTask / stopAll) verified');
+    } finally {
+      await p0StopServer.close().catch(() => undefined);
+    }
+
+    // 19. P0: Compaction vs confirmed turn-over (bunny_user_reset, receipt expiry, failure rollback preserving context/draft/queue)
+    const p0LifecycleDir = path.join(dataDir, 'p0-compact-turnover-check');
+    let failReset = true;
+    let failHiddenSession = true;
+    const recordedCompactions: Array<{ reason?: string; customInstructions?: string }> = [];
+    const clearedUpstreamQueueSessions: string[] = [];
+    const lifecycleBridge: RuntimeLifecycleBridge = {
+      async requestCompaction(req) {
+        recordedCompactions.push({
+          ...(req.reason ? { reason: req.reason } : {}),
+          ...(req.customInstructions ? { customInstructions: req.customInstructions } : {}),
+        });
+        if (req.reason === 'bunny_user_reset') {
+          if (failReset) {
+            return {
+              success: false,
+              code: 'local_bunny_reset_write_failed',
+              error: 'simulated disk write failure',
+            };
+          }
+          return { success: true, sessionId: req.id };
+        }
+        return {
+          success: true,
+          sessionId: req.id,
+          tokensBefore: 1200,
+          tokensAfter: 420,
+        };
+      },
+      async clearSessionQueue(sessionId) {
+        clearedUpstreamQueueSessions.push(sessionId);
+      },
+      async createHiddenSession({ appId }) {
+        if (failHiddenSession) {
+          throw new Error(`simulated hidden session failure for ${appId}`);
+        }
+        return { sessionId: `hidden-${appId}-rotated` };
+      },
+    };
+    const p0LifecycleServer = await startCoreServer({
+      dataDir: p0LifecycleDir,
+      runtimeMode: 'offline',
+      turnOverConfirmationTtlMs: 250,
+      runtimeLifecycleBridge: lifecycleBridge,
+      writeIpcFile: false,
+    });
+    const lifecycleSse = await openSseStream({
+      port: p0LifecycleServer.port,
+      token: p0LifecycleServer.ownerToken,
+    });
+    try {
+      // Seed Bunny conversation + pending queue entry.
+      await rawHttpRequest({
+        port: p0LifecycleServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        body: JSON.stringify({
+          requestId: 'req-lc-1',
+          deliveryMode: 'send',
+          text: 'KeepThisContextOnFailure',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0LifecycleServer.engine.waitForIdle();
+      await rawHttpRequest({
+        port: p0LifecycleServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        body: JSON.stringify({
+          requestId: 'req-lc-q1',
+          deliveryMode: 'enqueue',
+          text: 'PreserveQueuedItemOnResetFailure',
+          attachments: [],
+          folders: [],
+        }),
+      });
+
+      // Compaction preserves segmentId & messages while forwarding customInstructions.
+      const compactRes = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/compact',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          body: JSON.stringify({ customInstructions: 'Preserve architectural decisions' }),
+        })
+      ).json<CompactionResult>();
+      assert.deepEqual(compactRes, {
+        status: 'compacted',
+        beforeTokens: 1200,
+        afterTokens: 420,
+      });
+      assert.equal(recordedCompactions[0]?.customInstructions, 'Preserve architectural decisions');
+      assert.equal(recordedCompactions[0]?.reason, undefined);
+      assert.equal(p0LifecycleServer.engine.getSnapshot().state.bunny.segmentId, 'bunny-seg-1');
+
+      // Confirmed turn-over when runtime bunny_user_reset FAILS: must NOT switch segment, must preserve context & queue, ZERO segment.changed.
+      const prepFail = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/turn-over/prepare',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        })
+      ).json<TurnOverConfirmation>();
+      const failedTurnOver = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/turn-over',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          body: JSON.stringify({ confirmationId: prepFail.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      assert.deepEqual(failedTurnOver, {
+        status: 'failed',
+        code: 'reset-failed',
+        preservedSegmentId: 'bunny-seg-1',
+      });
+      assert.equal(recordedCompactions[1]?.reason, 'bunny_user_reset');
+      assert.equal(p0LifecycleServer.engine.getSnapshot().state.bunny.segmentId, 'bunny-seg-1');
+      assert.ok(
+        p0LifecycleServer.engine
+          .getSnapshot()
+          .state.bunny.messages.some((m) => m.kind === 'user' && m.text === 'KeepThisContextOnFailure'),
+        'Context messages must remain preserved when runtime reset fails',
+      );
+      const preservedQueue = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'GET',
+          path: '/v1/conversations/bunny/queue',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        })
+      ).json<ConversationQueue>();
+      assert.equal(preservedQueue.messages.length, 1, 'Pending queue must remain preserved when reset fails');
+      assert.equal(
+        clearedUpstreamQueueSessions.length,
+        0,
+        'Upstream session queue must NOT be cleared when bunny_user_reset fails',
+      );
+      assert.equal(
+        lifecycleSse.events.filter((e) => e.type === 'segment.changed').length,
+        0,
+        'No segment.changed event may be emitted on turn-over failure',
+      );
+
+      // Confirmation receipt is single-use and expires after TTL.
+      const replayReceipt = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/turn-over',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          body: JSON.stringify({ confirmationId: prepFail.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      assert.equal(replayReceipt.status, 'failed');
+      assert.equal(replayReceipt.code, 'confirmation-expired');
+
+      const expiringPrep = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/turn-over/prepare',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        })
+      ).json<TurnOverConfirmation>();
+      await new Promise((r) => setTimeout(r, 300));
+      const expiredRes = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/turn-over',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          body: JSON.stringify({ confirmationId: expiringPrep.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      assert.equal(expiredRes.status, 'failed');
+      assert.equal(expiredRes.code, 'confirmation-expired');
+
+      // MiniApp turn-over failure preserves draft, context & queue.
+      await rawHttpRequest({
+        port: p0LifecycleServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Adraftapp/messages',
+        headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        body: JSON.stringify({
+          requestId: 'req-lc-app-1',
+          deliveryMode: 'send',
+          text: 'KeepMiniAppContext',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0LifecycleServer.engine.waitForIdle();
+      await rawHttpRequest({
+        port: p0LifecycleServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Adraftapp/messages',
+        headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        body: JSON.stringify({
+          requestId: 'req-lc-app-q1',
+          deliveryMode: 'enqueue',
+          text: 'PreserveMiniAppQueue',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await rawHttpRequest({
+        port: p0LifecycleServer.port,
+        method: 'POST',
+        path: '/v1/miniapps/draftapp/bridge',
+        headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        body: JSON.stringify({
+          method: 'message.append',
+          args: { text: 'PreserveDraftOnFail', confirmed: true },
+        }),
+      });
+      const prepAppFail = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Adraftapp/turn-over/prepare',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        })
+      ).json<TurnOverConfirmation>();
+      const appTurnOverFail = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Adraftapp/turn-over',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          body: JSON.stringify({ confirmationId: prepAppFail.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      assert.equal(appTurnOverFail.status, 'failed');
+      assert.equal(appTurnOverFail.code, 'reset-failed');
+      const appDetailAfterFail = p0LifecycleServer.engine.getMiniAppDetail('draftapp');
+      assert.equal(appDetailAfterFail.draft, 'PreserveDraftOnFail');
+      assert.equal(appDetailAfterFail.segmentId, 'miniapp-draftapp-seg-1');
+      assert.equal(
+        (await p0LifecycleServer.engine.listConversationQueue('miniapp:draftapp')).messages.length,
+        1,
+      );
+
+      // Once runtime reset succeeds, confirmed turn-over commits bunny-seg-2 cleanly.
+      failReset = false;
+      failHiddenSession = false;
+      const prepSuccess = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/turn-over/prepare',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        })
+      ).json<TurnOverConfirmation>();
+      const okTurnOver = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/turn-over',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          body: JSON.stringify({ confirmationId: prepSuccess.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      assert.deepEqual(okTurnOver, {
+        status: 'turned-over',
+        previousSegmentId: 'bunny-seg-1',
+        segmentId: 'bunny-seg-2',
+      });
+      assert.deepEqual(
+        clearedUpstreamQueueSessions,
+        ['bunny'],
+        'Confirmed Bunny turn-over must clear upstream session queue before committing the new segment',
+      );
+      const queueAfterBunnyTurnOver = (
+        await rawHttpRequest({
+          port: p0LifecycleServer.port,
+          method: 'GET',
+          path: '/v1/conversations/bunny/queue',
+          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        })
+      ).json<ConversationQueue>();
+      assert.equal(
+        queueAfterBunnyTurnOver.messages.length,
+        0,
+        'Local Bunny queue must be empty after confirmed turn-over',
+      );
+      await lifecycleSse.waitFor(
+        (evts) => evts.some((e) => e.type === 'segment.changed' && e.segmentId === 'bunny-seg-2'),
+      );
+      pass('P0 compaction vs confirmed turn-over (bunny_user_reset, receipt TTL & failure rollback preserving draft/queue) verified');
+    } finally {
+      await lifecycleSse.close();
+      await p0LifecycleServer.close().catch(() => undefined);
+    }
+
+    // 20. P0 Margo R1 regression suite: honest offline compaction (#4), idle steer -> send (#25),
+    // persisted dedupe & full folder fingerprint (#21/#24), draft-preserving auto-dequeue & broken-item skip (#22/#23),
+    // per-conversation card isolation & working status preservation (#28/#47).
+    const p0R1Dir = path.join(dataDir, 'p0-r1-regressions');
+    const p0R1FolderA = path.join(dataDir, 'p0-r1-folder-a');
+    mkdirSync(p0R1FolderA, { recursive: true });
+    let p0R1Server = await startCoreServer({
+      dataDir: p0R1Dir,
+      runtimeMode: 'offline',
+      offlineTurnDelayMs: 180,
+      writeIpcFile: false,
+    });
+    let p0R1Restarted: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    try {
+      // #4: Empty offline compaction returns not-needed; non-empty offline compaction returns runtime-unavailable (never fake compacted).
+      const emptyCompact = (
+        await rawHttpRequest({
+          port: p0R1Server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/compact',
+          headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+          body: JSON.stringify({}),
+        })
+      ).json<CompactionResult>();
+      assert.deepEqual(emptyCompact, { status: 'not-needed' });
+
+      // #25: Idle steer must report deliveryMode: 'send'.
+      const idleSteer = (
+        await rawHttpRequest({
+          port: p0R1Server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+          body: JSON.stringify({
+            requestId: 'req-idle-steer',
+            deliveryMode: 'steer',
+            text: 'IdleSteerTurn',
+            attachments: [],
+            folders: [],
+          }),
+        })
+      ).json<SendConversationResult>();
+      assert.equal(idleSteer.deliveryMode, 'send');
+      await p0R1Server.engine.waitForIdle();
+
+      const nonEmptyOfflineCompact = (
+        await rawHttpRequest({
+          port: p0R1Server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/compact',
+          headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+          body: JSON.stringify({}),
+        })
+      ).json<CompactionResult>();
+      assert.deepEqual(
+        nonEmptyOfflineCompact,
+        { status: 'failed', code: 'runtime-unavailable' },
+        'Offline Core without live runtime must never fabricate fake compaction savings',
+      );
+
+      // #24: Full folder metadata (name/kind) participates in requestId conflict detection.
+      await rawHttpRequest({
+        port: p0R1Server.port,
+        method: 'POST',
+        path: '/v1/folders/grants',
+        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        body: JSON.stringify({
+          folder: { id: 'f-r1', name: 'FolderA', kind: 'folder' },
+          path: p0R1FolderA,
+          access: 'read',
+        }),
+      });
+      const firstFolderEnq = await rawHttpRequest({
+        port: p0R1Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        body: JSON.stringify({
+          requestId: 'req-folder-fp',
+          deliveryMode: 'enqueue',
+          text: 'Check folder fingerprint',
+          attachments: [],
+          folders: [{ id: 'f-r1', name: 'FolderA', kind: 'folder' }],
+        }),
+      });
+      assert.equal(firstFolderEnq.status, 200);
+      const changedFolderNameConflict = await rawHttpRequest({
+        port: p0R1Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        body: JSON.stringify({
+          requestId: 'req-folder-fp',
+          deliveryMode: 'enqueue',
+          text: 'Check folder fingerprint',
+          attachments: [],
+          folders: [{ id: 'f-r1', name: 'RenamedFolderA', kind: 'folder' }],
+        }),
+      });
+      assert.equal(changedFolderNameConflict.status, 409);
+
+      // #22 & #23: Auto-dequeue preserves later-appended MiniApp draft & skips broken queued item to run next valid item.
+      await rawHttpRequest({
+        port: p0R1Server.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Adraftkeep/messages',
+        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        body: JSON.stringify({
+          requestId: 'req-dk-1',
+          deliveryMode: 'send',
+          text: 'DraftKeepTurn1',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await rawHttpRequest({
+        port: p0R1Server.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Adraftkeep/messages',
+        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        body: JSON.stringify({
+          requestId: 'req-dk-broken',
+          deliveryMode: 'enqueue',
+          text: 'BrokenRevokedFolderItem',
+          attachments: [],
+          folders: [{ id: 'f-r1', name: 'FolderA', kind: 'folder' }],
+        }),
+      });
+      await rawHttpRequest({
+        port: p0R1Server.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Adraftkeep/messages',
+        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        body: JSON.stringify({
+          requestId: 'req-dk-valid',
+          deliveryMode: 'enqueue',
+          text: 'ValidAfterBrokenItem',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      // Append fresh draft AFTER enqueueing, and revoke f-r1 before Turn 1 finishes.
+      await rawHttpRequest({
+        port: p0R1Server.port,
+        method: 'POST',
+        path: '/v1/miniapps/draftkeep/bridge',
+        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        body: JSON.stringify({
+          method: 'message.append',
+          args: { text: 'FreshLaterDraftMustSurvive', confirmed: true },
+        }),
+      });
+      await rawHttpRequest({
+        port: p0R1Server.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        body: JSON.stringify({ kind: 'revoke-folder', folderId: 'f-r1' }),
+      });
+      await p0R1Server.engine.waitForIdle();
+
+      const draftKeepDetail = p0R1Server.engine.getMiniAppDetail('draftkeep');
+      assert.equal(
+        draftKeepDetail.draft,
+        'FreshLaterDraftMustSurvive',
+        'Auto-dequeue must never wipe a MiniApp draft appended after the message was queued',
+      );
+      assert.ok(
+        draftKeepDetail.messages.some(
+          (m) => m.kind === 'assistant' && m.text.includes('ValidAfterBrokenItem'),
+        ),
+        'A queued item failing revalidation must not stall subsequent valid queued items',
+      );
+
+      // #47: Resolving a permission card while Bunny's turn is still active keeps Bunny status as `working`.
+      await rawHttpRequest({
+        port: p0R1Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        body: JSON.stringify({
+          requestId: 'req-card-working',
+          deliveryMode: 'send',
+          text: 'RunningWhileCardResolves',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      p0R1Server.engine.publishCard({
+        id: 'card-mid-turn',
+        at: new Date().toISOString(),
+        kind: 'permission',
+        source: { kind: 'bunny' },
+        requester: 'Bunny',
+        target: 'read README.md',
+        action: 'read',
+        state: 'pending',
+      });
+      assert.equal(p0R1Server.engine.getSnapshot().state.bunny.status.state, 'waiting');
+      await rawHttpRequest({
+        port: p0R1Server.port,
+        method: 'POST',
+        path: '/v1/permissions/card-mid-turn',
+        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        body: JSON.stringify({ reply: 'allow-once' }),
+      });
+      assert.equal(
+        p0R1Server.engine.getSnapshot().state.bunny.status.state,
+        'working',
+        'Resolving a card while a turn is still active must restore working status instead of idle',
+      );
+      await p0R1Server.engine.waitForIdle();
+
+      // #21: Request dedupe & pending queue survive Core restart.
+      await rawHttpRequest({
+        port: p0R1Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0R1Server.ownerToken, p0R1Server.port),
+        body: JSON.stringify({
+          requestId: 'req-restart-dedupe',
+          deliveryMode: 'enqueue',
+          text: 'SurviveRestartDedupe',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0R1Server.close();
+
+      p0R1Restarted = await startCoreServer({
+        dataDir: p0R1Dir,
+        runtimeMode: 'offline',
+        writeIpcFile: false,
+      });
+      const replayAfterRestart = await rawHttpRequest({
+        port: p0R1Restarted.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0R1Restarted.ownerToken, p0R1Restarted.port),
+        body: JSON.stringify({
+          requestId: 'req-restart-dedupe',
+          deliveryMode: 'enqueue',
+          text: 'SurviveRestartDedupe',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(replayAfterRestart.status, 200);
+      const conflictAfterRestart = await rawHttpRequest({
+        port: p0R1Restarted.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0R1Restarted.ownerToken, p0R1Restarted.port),
+        body: JSON.stringify({
+          requestId: 'req-restart-dedupe',
+          deliveryMode: 'enqueue',
+          text: 'MutatedPayloadAfterRestart',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(conflictAfterRestart.status, 409);
+      const restartedQueue = (
+        await rawHttpRequest({
+          port: p0R1Restarted.port,
+          method: 'GET',
+          path: '/v1/conversations/bunny/queue',
+          headers: authHeaders(p0R1Restarted.ownerToken, p0R1Restarted.port),
+        })
+      ).json<ConversationQueue>();
+      assert.equal(
+        restartedQueue.messages.filter((m) => m.text === 'SurviveRestartDedupe').length,
+        1,
+        'Persisted requestId dedupe must prevent duplicate enqueue after Core restart',
+      );
+      pass('P0 Margo R1 regressions (honest offline compact, idle steer, persisted dedupe, draft-safe auto-dequeue & working status after card) verified');
+    } finally {
+      await p0R1Server.close().catch(() => undefined);
+      await p0R1Restarted?.close().catch(() => undefined);
+    }
+
+    // 21. P0 Margo R2 blockers & P2 regressions:
+    // (1) Cross-file atomic MiniApp turn-over when `private-runtime-sessions.json` write fails + strict startup segment matching
+    // (2) Lost hidden session after restart: transient getSession error preserves binding; confirmed missing rebuilds & replays segment context once
+    // (3) Symlink swap of registered attachment rejected with ATTACHMENT_CHANGED
+    // (4) ISO BMFF `ftyp` msf1 HEIF classified as image/heif; unknown brand falls back to extension
+    const p0R2AtomicDir = path.join(dataDir, 'p0-r2-atomic-turnover');
+    let failRuntimeSessionPersist = false;
+    let hiddenSeq = 0;
+    const p0R2AtomicServer = await startCoreServer({
+      dataDir: p0R2AtomicDir,
+      runtimeMode: 'offline',
+      writeIpcFile: false,
+      runtimeLifecycleBridge: {
+        async createHiddenSession({ appId }) {
+          hiddenSeq += 1;
+          return { sessionId: `hidden-${appId}-${hiddenSeq}` };
+        },
+        beforePersistRuntimeSessions() {
+          if (failRuntimeSessionPersist) {
+            throw new Error('EIO: simulated private-runtime-sessions.json write failure');
+          }
+        },
+      },
+    });
+    const p0R2AtomicSse = await openSseStream({
+      port: p0R2AtomicServer.port,
+      token: p0R2AtomicServer.ownerToken,
+    });
+    let p0R2AtomicRestarted: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    try {
+      // Seed atomicapp seg-1 and cleanly turn over once so seg-2 has an active persisted hidden binding.
+      await rawHttpRequest({
+        port: p0R2AtomicServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Aatomicapp/messages',
+        headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-atomic-seed',
+          deliveryMode: 'send',
+          text: 'InitialSeg1',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0R2AtomicServer.engine.waitForIdle();
+      const prepSeed = (
+        await rawHttpRequest({
+          port: p0R2AtomicServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aatomicapp/turn-over/prepare',
+          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        })
+      ).json<TurnOverConfirmation>();
+      const okSeed = (
+        await rawHttpRequest({
+          port: p0R2AtomicServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aatomicapp/turn-over',
+          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+          body: JSON.stringify({ confirmationId: prepSeed.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      assert.equal(okSeed.status, 'turned-over');
+      assert.equal(p0R2AtomicServer.engine.getMiniAppDetail('atomicapp').segmentId, 'miniapp-atomicapp-seg-2');
+      const seg2BindingId = p0R2AtomicServer.engine.getMiniAppHiddenRuntimeSessionId('atomicapp');
+      assert.equal(seg2BindingId, 'hidden-atomicapp-1');
+
+      // Add a message + queued item in seg-2, then fail `private-runtime-sessions.json` write during turn-over.
+      await rawHttpRequest({
+        port: p0R2AtomicServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Aatomicapp/messages',
+        headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-atomic-s2',
+          deliveryMode: 'send',
+          text: 'MustSurvivePrivateWriteFail',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0R2AtomicServer.engine.waitForIdle();
+      await rawHttpRequest({
+        port: p0R2AtomicServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Aatomicapp/messages',
+        headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-atomic-q2',
+          deliveryMode: 'enqueue',
+          text: 'QueuedMustSurvivePrivateWriteFail',
+          attachments: [],
+          folders: [],
+        }),
+      });
+
+      const segEventsBeforeFail = p0R2AtomicSse.events.filter((e) => e.type === 'segment.changed').length;
+      const prepFailWrite = (
+        await rawHttpRequest({
+          port: p0R2AtomicServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aatomicapp/turn-over/prepare',
+          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        })
+      ).json<TurnOverConfirmation>();
+      failRuntimeSessionPersist = true;
+      const failedWriteRes = (
+        await rawHttpRequest({
+          port: p0R2AtomicServer.port,
+          method: 'POST',
+          path: '/v1/conversations/miniapp%3Aatomicapp/turn-over',
+          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+          body: JSON.stringify({ confirmationId: prepFailWrite.confirmationId }),
+        })
+      ).json<TurnOverResult>();
+      failRuntimeSessionPersist = false;
+
+      assert.deepEqual(
+        failedWriteRes,
+        {
+          status: 'failed',
+          code: 'reset-failed',
+          preservedSegmentId: 'miniapp-atomicapp-seg-2',
+        },
+        'MiniApp turn-over must fail cleanly when private-runtime-sessions.json write fails',
+      );
+      const detailAfterWriteFail = p0R2AtomicServer.engine.getMiniAppDetail('atomicapp');
+      assert.equal(detailAfterWriteFail.segmentId, 'miniapp-atomicapp-seg-2');
+      assert.ok(
+        detailAfterWriteFail.messages.some(
+          (m) => m.kind === 'user' && m.text === 'MustSurvivePrivateWriteFail',
+        ),
+        'Original MiniApp messages must remain intact when private-runtime-sessions.json write fails',
+      );
+      const queueAfterWriteFail = await p0R2AtomicServer.engine.listConversationQueue('miniapp:atomicapp');
+      assert.equal(
+        queueAfterWriteFail.messages.length,
+        1,
+        'Original MiniApp queue must remain intact when private-runtime-sessions.json write fails',
+      );
+      assert.equal(
+        p0R2AtomicServer.engine.getMiniAppHiddenRuntimeSessionId('atomicapp'),
+        seg2BindingId,
+        'Original hidden session binding must remain active when private-runtime-sessions.json write fails',
+      );
+      assert.equal(
+        p0R2AtomicSse.events.filter((e) => e.type === 'segment.changed').length,
+        segEventsBeforeFail,
+        'Zero segment.changed events may be emitted when private-runtime-sessions.json write fails',
+      );
+
+      // Verify strict startup segment matching & crash recovery between Phase 2 and Phase 3:
+      // Simulate state.json already on seg-3 while private-runtime-sessions.json still has active=seg-2
+      // and bySegment contains seg-3, PLUS a mismatched stale app entry with no matching segment.
+      await p0R2AtomicServer.close();
+      const stateFilePath = path.join(p0R2AtomicDir, 'state.json');
+      const rawState = JSON.parse(readFileSync(stateFilePath, 'utf8')) as {
+        details: Record<string, DetailState>;
+        miniAppSegmentSeq: Record<string, number>;
+      };
+      rawState.details.atomicapp = {
+        ...rawState.details.atomicapp!,
+        segmentId: 'miniapp-atomicapp-seg-3',
+      };
+      rawState.miniAppSegmentSeq.atomicapp = 3;
+      rawState.details.staleapp = {
+        conversationId: 'miniapp:staleapp',
+        source: { kind: 'miniapp', appId: 'staleapp' },
+        sessionId: 'miniapp-staleapp-session',
+        segmentId: 'miniapp-staleapp-seg-2',
+        status: { state: 'idle', label: '我在' },
+        plugins: [],
+        messages: [],
+      };
+      writeFileSync(stateFilePath, `${JSON.stringify(rawState, null, 2)}\n`, 'utf8');
+      writeFileSync(
+        path.join(p0R2AtomicDir, 'private-runtime-sessions.json'),
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            active: {
+              atomicapp: {
+                runtimeSessionId: 'hidden-atomicapp-1',
+                segmentId: 'miniapp-atomicapp-seg-2',
+                agentName: 'app-atomicapp',
+              },
+              staleapp: {
+                runtimeSessionId: 'hidden-staleapp-old',
+                segmentId: 'miniapp-staleapp-seg-1',
+                agentName: 'app-staleapp',
+              },
+            },
+            bySegment: {
+              'atomicapp::miniapp-atomicapp-seg-2': {
+                runtimeSessionId: 'hidden-atomicapp-1',
+                segmentId: 'miniapp-atomicapp-seg-2',
+                agentName: 'app-atomicapp',
+              },
+              'atomicapp::miniapp-atomicapp-seg-3': {
+                runtimeSessionId: 'hidden-atomicapp-3',
+                segmentId: 'miniapp-atomicapp-seg-3',
+                agentName: 'app-atomicapp',
+              },
+            },
+            retired: {},
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+      p0R2AtomicRestarted = await startCoreServer({
+        dataDir: p0R2AtomicDir,
+        runtimeMode: 'offline',
+        writeIpcFile: false,
+      });
+      assert.equal(
+        p0R2AtomicRestarted.engine.getMiniAppHiddenRuntimeSessionId('atomicapp'),
+        'hidden-atomicapp-3',
+        'Startup recovery must activate the bySegment binding matching committed state.json segmentId',
+      );
+      assert.equal(
+        p0R2AtomicRestarted.engine.getMiniAppHiddenRuntimeSessionId('staleapp'),
+        undefined,
+        'Startup loader must quarantine mismatched segment bindings instead of activating them',
+      );
+    } finally {
+      await p0R2AtomicSse.close();
+      await p0R2AtomicServer.close().catch(() => undefined);
+      await p0R2AtomicRestarted?.close().catch(() => undefined);
+    }
+
+    // (2) Lost hidden session after restart: transient getSession error preserves binding,
+    // confirmed missing session rebuilds with needsContextReplay & replays prior segment dialogue once.
+    const p0R2ReplayDir = path.join(dataDir, 'p0-r2-context-replay');
+    const p0R2Live1 = await startCoreServer({
+      dataDir: p0R2ReplayDir,
+      runtimeMode: 'live',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    let p0R2Live2: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    try {
+      const configureReplayProvider = await rawHttpRequest({
+        port: p0R2Live1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(p0R2Live1.ownerToken, p0R2Live1.port),
+        body: JSON.stringify({
+          kind: 'configure-provider',
+          providerId: 'custom-openai',
+          baseUrl: 'http://127.0.0.1:18080/v1',
+          models: ['r2-test-model'],
+        }),
+      });
+      assert.equal(
+        configureReplayProvider.status,
+        200,
+        `Expected 200 configuring custom-openai, got ${configureReplayProvider.status}: ${configureReplayProvider.body}`,
+      );
+      assert.equal(p0R2Live1.engine.settings.hasConfiguredLiveProvider(), true);
+      const seededBinding = await p0R2Live1.engine.ensureMiniAppHiddenRuntimeSession('replayapp');
+      assert.ok(seededBinding?.runtimeSessionId, 'Initial live hidden session must be created');
+      const liveHost1 = p0R2Live1.engine.getLiveRuntimeHost();
+      assert.ok(liveHost1, 'Live runtime host must be active');
+
+      // Spy live sendMessage on run 1 to record Turn 1 (project codename ORION-7749) into segment history without network.
+      const origSend1 = liveHost1.cliService.sendMessage.bind(liveHost1.cliService);
+      liveHost1.cliService.sendMessage = (async () => ({
+        ok: true as const,
+        source: (async function* () {
+          yield {
+            dataJson: JSON.stringify({
+              type: 'agent_message',
+              agent_message: {
+                role: 'assistant',
+                content: 'Recorded project codename ORION-7749.',
+              },
+            }),
+          };
+          yield { dataJson: '[DONE]' };
+        })(),
+      })) as typeof liveHost1.cliService.sendMessage;
+
+      await rawHttpRequest({
+        port: p0R2Live1.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Areplayapp/messages',
+        headers: authHeaders(p0R2Live1.ownerToken, p0R2Live1.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-replay-t1',
+          deliveryMode: 'send',
+          text: 'Remember project codename ORION-7749 for this segment.',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0R2Live1.engine.waitForIdle();
+      liveHost1.cliService.sendMessage = origSend1;
+      await p0R2Live1.close();
+
+      // Restart Core on same dataDir with live runtime.
+      p0R2Live2 = await startCoreServer({
+        dataDir: p0R2ReplayDir,
+        runtimeMode: 'live',
+        enableLiveMcp: false,
+        writeIpcFile: false,
+      });
+      // Boot live host cleanly by ensuring another session first so `getLiveRuntimeHost()` is populated.
+      await p0R2Live2.engine.ensureMiniAppHiddenRuntimeSession('bootstrap-app');
+      const liveHost2 = p0R2Live2.engine.getLiveRuntimeHost();
+      assert.ok(liveHost2, 'Restarted live runtime host must be active');
+      assert.equal(
+        p0R2Live2.engine.getMiniAppHiddenRuntimeSessionId('replayapp'),
+        seededBinding.runtimeSessionId,
+      );
+
+      // Transient getSession failure must NOT overwrite or discard the persisted binding.
+      const origGetSession2 = liveHost2.cliService.getSession.bind(liveHost2.cliService);
+      liveHost2.cliService.getSession = (async () => {
+        throw new Error('SQLITE_BUSY: transient database lock');
+      }) as typeof liveHost2.cliService.getSession;
+      await assert.rejects(
+        () => p0R2Live2!.engine.ensureMiniAppHiddenRuntimeSession('replayapp'),
+        /SQLITE_BUSY/,
+      );
+      assert.equal(
+        p0R2Live2.engine.getMiniAppHiddenRuntimeSessionId('replayapp'),
+        seededBinding.runtimeSessionId,
+        'Transient getSession error must preserve original persisted hidden session binding',
+      );
+      liveHost2.cliService.getSession = origGetSession2;
+
+      // Delete the persisted upstream hidden session so real `getSession` throws 404 SESSION_NOT_FOUND.
+      await liveHost2.cliService.deleteSession({ id: seededBinding.runtimeSessionId });
+
+      const capturedSends: Array<{ readonly id: string; readonly content: string }> = [];
+      liveHost2.cliService.sendMessage = (async (req: { id: string; content: string }) => {
+        capturedSends.push({ id: req.id, content: req.content });
+        return {
+          ok: true as const,
+          source: (async function* () {
+            yield {
+              dataJson: JSON.stringify({
+                type: 'agent_message',
+                agent_message: {
+                  role: 'assistant',
+                  content: 'Acknowledged with recovered context.',
+                },
+              }),
+            };
+            yield { dataJson: '[DONE]' };
+          })(),
+        };
+      }) as typeof liveHost2.cliService.sendMessage;
+
+      await rawHttpRequest({
+        port: p0R2Live2.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Areplayapp/messages',
+        headers: authHeaders(p0R2Live2.ownerToken, p0R2Live2.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-replay-t2',
+          deliveryMode: 'send',
+          text: 'What is our project codename?',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0R2Live2.engine.waitForIdle();
+
+      const rebuiltBinding = p0R2Live2.engine.getMiniAppHiddenRuntimeSessionBinding('replayapp');
+      assert.ok(rebuiltBinding, 'Rebuilt hidden session binding must exist');
+      assert.notEqual(
+        rebuiltBinding.runtimeSessionId,
+        seededBinding.runtimeSessionId,
+        'Lost hidden session must be replaced with a fresh hidden session ID',
+      );
+      assert.equal(
+        rebuiltBinding.needsContextReplay,
+        undefined,
+        'needsContextReplay flag must be cleared once the first recovered turn succeeds',
+      );
+      assert.equal(capturedSends.length, 1);
+      assert.equal(capturedSends[0]?.id, rebuiltBinding.runtimeSessionId);
+      assert.ok(
+        capturedSends[0]?.content.includes('[上下文恢复：本段此前对话记录]'),
+        'First turn on a rebuilt hidden session must prepend segment context recovery header',
+      );
+      assert.ok(
+        capturedSends[0]?.content.includes('ORION-7749'),
+        'Segment context recovery must replay prior segment dialogue (codename ORION-7749)',
+      );
+      assert.ok(
+        capturedSends[0]?.content.includes('Recorded project codename ORION-7749.'),
+        'Segment context recovery must include prior assistant reply',
+      );
+      assert.ok(
+        capturedSends[0]?.content.endsWith('What is our project codename?'),
+        'Current turn prompt must appear after the recovered context header without duplication',
+      );
+
+      // Subsequent Turn 3 must NOT re-inject the context recovery prefix.
+      await rawHttpRequest({
+        port: p0R2Live2.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Areplayapp/messages',
+        headers: authHeaders(p0R2Live2.ownerToken, p0R2Live2.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-replay-t3',
+          deliveryMode: 'send',
+          text: 'Continue with step two.',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await p0R2Live2.engine.waitForIdle();
+      assert.equal(capturedSends.length, 2);
+      assert.ok(
+        !capturedSends[1]?.content.includes('[上下文恢复：本段此前对话记录]'),
+        'Subsequent turns after context replay must not re-inject recovery prefix',
+      );
+    } finally {
+      await p0R2Live1.close().catch(() => undefined);
+      await p0R2Live2?.close().catch(() => undefined);
+    }
+
+    // (3) Symlink replacement rejected on revalidation & (4) HEIF msf1 + unknown ISO BMFF brand classification.
+    const p0R2AttDir = path.join(dataDir, 'p0-r2-att-regressions');
+    const p0R2FixtureDir = path.join(dataDir, 'p0-r2-att-fixtures');
+    mkdirSync(p0R2FixtureDir, { recursive: true });
+    const heifMsf1Path = path.join(p0R2FixtureDir, 'burst.heif');
+    writeFileSync(
+      heifMsf1Path,
+      Buffer.from([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, // size + 'ftyp'
+        0x6d, 0x73, 0x66, 0x31, 0x00, 0x00, 0x00, 0x00, // 'msf1' + minor
+        0x6d, 0x73, 0x66, 0x31, 0x68, 0x65, 0x76, 0x63, // compatible brands
+      ]),
+    );
+    const m4aUnknownBrandPath = path.join(p0R2FixtureDir, 'voice.m4a');
+    writeFileSync(
+      m4aUnknownBrandPath,
+      Buffer.from([
+        0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, // size + 'ftyp'
+        0x4d, 0x34, 0x41, 0x20, 0x00, 0x00, 0x00, 0x00, // 'M4A '
+        0x4d, 0x34, 0x41, 0x20,
+      ]),
+    );
+    const origSwapDir = path.join(p0R2FixtureDir, 'orig-dir');
+    const swappedOtherDir = path.join(p0R2FixtureDir, 'other-dir');
+    mkdirSync(origSwapDir, { recursive: true });
+    mkdirSync(swappedOtherDir, { recursive: true });
+    const origSwapPath = path.join(origSwapDir, 'orig-target.txt');
+    const swappedSecretPath = path.join(swappedOtherDir, 'orig-target.txt');
+    writeFileSync(origSwapPath, 'original benign text', 'utf8');
+    writeFileSync(swappedSecretPath, 'swapped target content', 'utf8');
+
+    const p0R2AttServer = await startCoreServer({
+      dataDir: p0R2AttDir,
+      runtimeMode: 'offline',
+      writeIpcFile: false,
+    });
+    try {
+      const regHeifRes = await rawHttpRequest({
+        port: p0R2AttServer.port,
+        method: 'POST',
+        path: '/v1/attachments/register',
+        headers: authHeaders(p0R2AttServer.ownerToken, p0R2AttServer.port),
+        body: JSON.stringify({
+          source: 'picker',
+          paths: [heifMsf1Path, m4aUnknownBrandPath, origSwapPath],
+        }),
+      });
+      assert.equal(regHeifRes.status, 200, `Expected 200 registering R2 fixtures, got ${regHeifRes.body}`);
+      const r2Refs = regHeifRes.json<AttachmentRef[]>();
+      assert.equal(r2Refs.length, 3);
+      assert.equal(r2Refs[0]?.kind, 'image', 'HEIF file with msf1 ftyp brand must classify as image');
+      assert.equal(r2Refs[0]?.mimeType, 'image/heif');
+      assert.equal(
+        r2Refs[1]?.kind,
+        'file',
+        'Unknown ISO BMFF brand (M4A) must fall back to extension instead of video/mp4',
+      );
+
+      // Replace registered file (or its parent directory via unprivileged Windows NTFS junction)
+      // with a link pointing to another target -> must reject with ATTACHMENT_CHANGED.
+      const registeredRef = r2Refs[2]!;
+      unlinkSync(origSwapPath);
+      try {
+        symlinkSync(swappedSecretPath, origSwapPath, 'file');
+      } catch (symlinkErr) {
+        const code = (symlinkErr as NodeJS.ErrnoException | undefined)?.code;
+        if (process.platform === 'win32' && code === 'EPERM') {
+          rmSync(origSwapDir, { recursive: true, force: true });
+          symlinkSync(swappedOtherDir, origSwapDir, 'junction');
+        } else {
+          throw symlinkErr;
+        }
+      }
+      const sendSwappedRes = await rawHttpRequest({
+        port: p0R2AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0R2AttServer.ownerToken, p0R2AttServer.port),
+        body: JSON.stringify({
+          requestId: 'req-r2-symlink-swap',
+          deliveryMode: 'send',
+          text: 'Try sending symlink-swapped file',
+          attachments: [registeredRef],
+          folders: [],
+        }),
+      });
+      assert.equal(
+        sendSwappedRes.status,
+        400,
+        `Symlink-swapped attachment must be rejected with 400, got ${sendSwappedRes.status}: ${sendSwappedRes.body}`,
+      );
+      assert.equal(
+        sendSwappedRes.json<{ error?: { code?: string } }>().error?.code,
+        'ATTACHMENT_CHANGED',
+      );
+      pass('P0 Margo R2 regressions (atomic MiniApp turn-over, lost hidden session context replay, symlink swap & msf1 HEIF) verified');
+    } finally {
+      await p0R2AttServer.close().catch(() => undefined);
+    }
+
     return {
       passed: true,
       dataDir,
@@ -1454,7 +3631,11 @@ export async function runM1ServerVerify(options: {
     await server1.close().catch(() => undefined);
     await server2?.close().catch(() => undefined);
     if (autoTemp && !options.keepDataDir) {
-      rmSync(dataDir, { recursive: true, force: true });
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // Best-effort cleanup on Windows when SQLite/logger handles settle asynchronously.
+      }
     }
   }
 }
@@ -1484,8 +3665,9 @@ runM1ServerVerify(parsed)
     console.log(
       `\n[tiny-bunny] M1 Core server verification PASSED (${report.checks.length} check groups).`,
     );
+    process.exit(0);
   })
   .catch((error) => {
     console.error('\n[tiny-bunny] M1 Core server verification FAILED:', error);
-    process.exitCode = 1;
+    process.exit(1);
   });
