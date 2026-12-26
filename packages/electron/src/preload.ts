@@ -36,6 +36,10 @@ import type {
 
 import { IPC_CHANNELS, type BunnyShellBridge, type ShellLayoutMode } from './channels.js'
 
+const docSubscriptionPrefix =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 let nextSubscriptionSeq = 0
 
 /**
@@ -109,7 +113,7 @@ const realtime: RealtimeChatBridge = Object.freeze({
     options: EventSubscription,
     onEvent: (event: ConversationQueueEvent) => void,
   ): () => void {
-    const subscriptionId = `qsub-${++nextSubscriptionSeq}`
+    const subscriptionId = `${docSubscriptionPrefix}-qsub-${++nextSubscriptionSeq}`
     let active = true
 
     const listener = (
@@ -117,7 +121,11 @@ const realtime: RealtimeChatBridge = Object.freeze({
       message: { subscriptionId?: string; event?: ConversationQueueEvent },
     ) => {
       if (!active) return
-      if (message?.subscriptionId === subscriptionId && message.event) {
+      if (
+        message?.subscriptionId === subscriptionId &&
+        message.event &&
+        message.event.queue?.conversationId === conversationId
+      ) {
         onEvent(message.event)
       }
     }
@@ -205,7 +213,7 @@ const realtime: RealtimeChatBridge = Object.freeze({
 const bridge: BunnyBridge = {
   realtime,
   subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void {
-    const subscriptionId = `sub-${++nextSubscriptionSeq}`
+    const subscriptionId = `${docSubscriptionPrefix}-sub-${++nextSubscriptionSeq}`
     let active = true
 
     const listener = (

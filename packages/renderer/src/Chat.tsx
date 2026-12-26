@@ -33,6 +33,7 @@ import type {
   PermissionReply,
   QueuedMessage,
   Task,
+  TurnOverConfirmation,
   TurnOverResult,
 } from '@tiny-bunny/shared-contract'
 import { mockBoard, mockCards } from '@tiny-bunny/shared-contract/mock-data'
@@ -79,11 +80,28 @@ export function Feed({ messages, enter, answers, detail, board = mockBoard, card
   return messages.map(m => {
     switch (m.kind) {
       case 'user': {
-        const displayAttachments: readonly (AttachmentRef | { id: string; name: string; kind: 'file' | 'image'; sizeBytes?: number })[] =
-          m.attachmentRefs && m.attachmentRefs.length > 0 ? m.attachmentRefs : m.attachments
+        type DisplayAttachment =
+          | AttachmentRef
+          | { id: string; name: string; kind: 'file' | 'image'; sizeBytes?: number }
+        const refById = new Map<string, AttachmentRef>()
+        for (const ref of m.attachmentRefs ?? []) {
+          refById.set(ref.id, ref)
+        }
+        const merged: DisplayAttachment[] = []
+        const seenIds = new Set<string>()
+        for (const legacy of m.attachments) {
+          seenIds.add(legacy.id)
+          merged.push(refById.get(legacy.id) ?? legacy)
+        }
+        for (const ref of m.attachmentRefs ?? []) {
+          if (!seenIds.has(ref.id)) {
+            seenIds.add(ref.id)
+            merged.push(ref)
+          }
+        }
         return <div key={m.id} className="bubble">{m.text}
-          {(displayAttachments.length + m.folders.length > 0) && <div className="mt-2 flex flex-wrap gap-2">
-            {displayAttachments.map(f => <small key={f.id} className="bubble-chip">
+          {(merged.length + m.folders.length > 0) && <div className="mt-2 flex flex-wrap gap-2">
+            {merged.map(f => <small key={f.id} className="bubble-chip">
               <AttachmentIcon kind={f.kind}/>
               <span className="truncate">{f.name}</span>
               {typeof f.sizeBytes === 'number' && <span className="chip-meta">{formatBytes(f.sizeBytes)}</span>}
@@ -174,11 +192,12 @@ export interface ComposerProps {
   flip: () => void
   detail: boolean
   onDropFiles?: (files: readonly File[]) => void
+  allowAttachmentOnlySend?: boolean
   busy?: boolean
   deliveryMode?: 'steer' | 'enqueue'
   onDeliveryModeChange?: (mode: 'steer' | 'enqueue') => void
   queue?: readonly QueuedMessage[]
-  onEditQueued?: (messageId: string, text: string) => Promise<void> | void
+  onEditQueued?: (messageId: string, text: string) => Promise<boolean> | boolean
   onReorderQueued?: (messageIds: readonly string[]) => Promise<void> | void
   onDeleteQueued?: (messageId: string) => Promise<void> | void
   attachments?: readonly AttachmentRef[]
@@ -191,8 +210,13 @@ export interface ComposerProps {
   onStopTask?: (taskId: string) => void
   onStopAll?: () => void
   onCompact?: (customInstructions?: string) => Promise<CompactionResult | void> | void
-  onPrepareTurnOver?: () => Promise<boolean>
-  onConfirmTurnOver?: () => Promise<TurnOverResult | void> | void
+  activeSegmentId?: string
+  turnOverConfirmation?: TurnOverConfirmation
+  onPrepareTurnOver?: () => Promise<TurnOverConfirmation | undefined>
+  onConfirmTurnOver?: (
+    confirmation: TurnOverConfirmation,
+  ) => Promise<TurnOverResult | void> | void
+  onCancelTurnOver?: () => void
   turnOverError?: string
   onDismissTurnOverError?: () => void
 }
@@ -204,6 +228,7 @@ export function Composer({
   flip,
   detail,
   onDropFiles,
+  allowAttachmentOnlySend = true,
   busy = false,
   deliveryMode = 'enqueue',
   onDeliveryModeChange,
@@ -221,8 +246,11 @@ export function Composer({
   onStopTask,
   onStopAll,
   onCompact,
+  activeSegmentId,
+  turnOverConfirmation,
   onPrepareTurnOver,
   onConfirmTurnOver,
+  onCancelTurnOver,
   turnOverError,
   onDismissTurnOverError,
 }: ComposerProps) {
@@ -240,10 +268,23 @@ export function Composer({
 
   const files = useRef<HTMLInputElement>(null)
   const stopMenuRef = useRef<HTMLDivElement>(null)
+  const panelOpSeqRef = useRef(0)
+  const editingQueueIdRef = useRef<string | undefined>(editingQueueId)
+  editingQueueIdRef.current = editingQueueId
+  const onCancelTurnOverRef = useRef(onCancelTurnOver)
+  onCancelTurnOverRef.current = onCancelTurnOver
 
-  const canSend = value.trim().length > 0 || attachments.length > 0 || folders.length > 0
+  const canSend = value.trim().length > 0 || (allowAttachmentOnlySend && attachments.length > 0)
   const canStop =
     (busy || runningTasks.length > 0) && Boolean(onStopCurrent || onStopTask || onStopAll)
+  const lifecycleBusy = compacting || preparingTurnOver || turningOver
+  const anyQueueBusy = Boolean(busyQueueId)
+
+  const validTurnOverConfirmation =
+    turnOverConfirmation &&
+    (!activeSegmentId || turnOverConfirmation.segmentId === activeSegmentId)
+      ? turnOverConfirmation
+      : undefined
 
   useEffect(() => {
     if (!stopMenuOpen) return
@@ -268,11 +309,35 @@ export function Composer({
   }, [canStop, stopMenuOpen])
 
   useEffect(() => {
+    if (inlinePanel !== 'turnover') return
+    if (!validTurnOverConfirmation) {
+      setInlinePanel(null)
+      return
+    }
+    const expiresMs = Date.parse(validTurnOverConfirmation.expiresAt)
+    if (!Number.isFinite(expiresMs)) return
+    const remaining = expiresMs - Date.now()
+    if (remaining <= 0) {
+      setInlinePanel(null)
+      onCancelTurnOverRef.current?.()
+      return
+    }
+    const timer = window.setTimeout(() => {
+      setInlinePanel(prev => (prev === 'turnover' ? null : prev))
+      onCancelTurnOverRef.current?.()
+    }, remaining)
+    return () => window.clearTimeout(timer)
+  }, [inlinePanel, validTurnOverConfirmation])
+
+  useEffect(() => {
     if (queue.length === 0) {
       setQueueOpen(false)
-      setEditingQueueId(undefined)
+      if (!busyQueueId) {
+        setEditingQueueId(undefined)
+        setEditingQueueText('')
+      }
     }
-  }, [queue.length])
+  }, [queue.length, busyQueueId])
 
   const add = (list: FileList) =>
     change([value, ...Array.from(list, f => f.webkitRelativePath || f.name)].filter(Boolean).join(' '))
@@ -282,58 +347,87 @@ export function Composer({
     send(busy ? deliveryMode : 'send')
   }
 
+  function closeInlinePanel() {
+    if (lifecycleBusy) return
+    panelOpSeqRef.current += 1
+    if (inlinePanel === 'turnover') {
+      onCancelTurnOver?.()
+    }
+    setInlinePanel(null)
+  }
+
+  function toggleCompactPanel() {
+    if (lifecycleBusy) return
+    panelOpSeqRef.current += 1
+    if (inlinePanel === 'turnover') {
+      onCancelTurnOver?.()
+    }
+    setInlinePanel(prev => (prev === 'compact' ? null : 'compact'))
+  }
+
   async function submitCompact() {
-    if (!onCompact || compacting) return
+    if (!onCompact || lifecycleBusy) return
+    const opSeq = ++panelOpSeqRef.current
     setCompacting(true)
     try {
       await onCompact(compactNote.trim() || undefined)
-      setCompactNote('')
-      setInlinePanel(null)
+      if (opSeq === panelOpSeqRef.current) {
+        setCompactNote('')
+        setInlinePanel(null)
+      }
     } finally {
       setCompacting(false)
     }
   }
 
   async function openTurnOverConfirm() {
-    if (!onConfirmTurnOver) {
+    if (!onConfirmTurnOver || !onPrepareTurnOver) {
       flip()
       return
     }
+    if (lifecycleBusy) return
     if (inlinePanel === 'turnover') {
-      setInlinePanel(null)
+      closeInlinePanel()
       return
     }
-    if (onPrepareTurnOver) {
-      if (preparingTurnOver) return
-      setPreparingTurnOver(true)
-      try {
-        const ready = await onPrepareTurnOver()
-        if (ready) setInlinePanel('turnover')
-      } finally {
-        setPreparingTurnOver(false)
+    const opSeq = ++panelOpSeqRef.current
+    setPreparingTurnOver(true)
+    try {
+      const confirmation = await onPrepareTurnOver()
+      if (opSeq === panelOpSeqRef.current && confirmation) {
+        setInlinePanel('turnover')
       }
-      return
+    } finally {
+      setPreparingTurnOver(false)
     }
-    setInlinePanel('turnover')
   }
 
   async function submitTurnOver() {
-    if (!onConfirmTurnOver || turningOver) return
+    if (!onConfirmTurnOver || lifecycleBusy) return
+    const bound = validTurnOverConfirmation
+    if (!bound) {
+      setInlinePanel(null)
+      onCancelTurnOver?.()
+      return
+    }
+    const opSeq = ++panelOpSeqRef.current
     setTurningOver(true)
     try {
-      await onConfirmTurnOver()
-      setInlinePanel(null)
+      await onConfirmTurnOver(bound)
+      if (opSeq === panelOpSeqRef.current) {
+        setInlinePanel(null)
+      }
     } finally {
       setTurningOver(false)
     }
   }
 
   async function moveQueueItem(index: number, delta: -1 | 1) {
-    if (!onReorderQueued) return
+    if (!onReorderQueued || anyQueueBusy) return
     const nextIndex = index + delta
     if (nextIndex < 0 || nextIndex >= queue.length) return
     const item = queue[index]
-    if (!item || busyQueueId) return
+    if (!item) return
     const ids = queue.map(entry => entry.id)
     const [moved] = ids.splice(index, 1)
     if (!moved) return
@@ -347,25 +441,27 @@ export function Composer({
   }
 
   async function saveQueueEdit(messageId: string) {
-    if (!onEditQueued) return
+    if (!onEditQueued || anyQueueBusy) return
     const trimmed = editingQueueText.trim()
-    if (!trimmed || busyQueueId) return
+    if (!trimmed) return
     setBusyQueueId(messageId)
     try {
-      await onEditQueued(messageId, trimmed)
-      setEditingQueueId(undefined)
-      setEditingQueueText('')
+      const saved = await onEditQueued(messageId, trimmed)
+      if (saved && editingQueueIdRef.current === messageId) {
+        setEditingQueueId(undefined)
+        setEditingQueueText('')
+      }
     } finally {
       setBusyQueueId(undefined)
     }
   }
 
   async function removeQueueItem(messageId: string) {
-    if (!onDeleteQueued || busyQueueId) return
+    if (!onDeleteQueued || anyQueueBusy) return
     setBusyQueueId(messageId)
     try {
       await onDeleteQueued(messageId)
-      if (editingQueueId === messageId) {
+      if (editingQueueIdRef.current === messageId) {
         setEditingQueueId(undefined)
         setEditingQueueText('')
       }
@@ -434,7 +530,6 @@ export function Composer({
             <ul className="queue-list">
               {queue.map((item, idx) => {
                 const isEditing = editingQueueId === item.id
-                const isBusy = busyQueueId === item.id
                 const metaParts: string[] = []
                 if (item.attachments.length > 0) metaParts.push(`${item.attachments.length} 附件`)
                 if (item.folders.length > 0) metaParts.push(`${item.folders.length} 文件夹`)
@@ -443,19 +538,19 @@ export function Composer({
                     <span className="queue-index">{idx + 1}</span>
                     {isEditing ? (
                       <div className="queue-edit-row">
-                        <input
-                          type="text"
-                          className="composer-input"
+                        <textarea
+                          rows={2}
+                          className="composer-input resize-none leading-snug"
                           aria-label="编辑排队消息"
                           value={editingQueueText}
-                          disabled={isBusy}
+                          disabled={anyQueueBusy}
                           autoFocus
                           onChange={e => setEditingQueueText(e.target.value)}
                           onKeyDown={e => {
-                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                               e.preventDefault()
                               void saveQueueEdit(item.id)
-                            } else if (e.key === 'Escape') {
+                            } else if (e.key === 'Escape' && !anyQueueBusy) {
                               setEditingQueueId(undefined)
                               setEditingQueueText('')
                             }
@@ -464,7 +559,7 @@ export function Composer({
                         <button
                           type="button"
                           className="mini-btn primary-soft"
-                          disabled={isBusy || !editingQueueText.trim()}
+                          disabled={anyQueueBusy || !editingQueueText.trim()}
                           onClick={() => void saveQueueEdit(item.id)}
                         >
                           保存
@@ -472,7 +567,7 @@ export function Composer({
                         <button
                           type="button"
                           className="mini-btn"
-                          disabled={isBusy}
+                          disabled={anyQueueBusy}
                           onClick={() => {
                             setEditingQueueId(undefined)
                             setEditingQueueText('')
@@ -497,7 +592,7 @@ export function Composer({
                                 className="icon-xs"
                                 title="上移"
                                 aria-label="上移排队消息"
-                                disabled={isBusy || idx === 0}
+                                disabled={anyQueueBusy || idx === 0}
                                 onClick={() => void moveQueueItem(idx, -1)}
                               >
                                 <ArrowUp size={13} />
@@ -507,7 +602,7 @@ export function Composer({
                                 className="icon-xs"
                                 title="下移"
                                 aria-label="下移排队消息"
-                                disabled={isBusy || idx === queue.length - 1}
+                                disabled={anyQueueBusy || idx === queue.length - 1}
                                 onClick={() => void moveQueueItem(idx, 1)}
                               >
                                 <ArrowDown size={13} />
@@ -520,7 +615,7 @@ export function Composer({
                               className="icon-xs"
                               title="编辑"
                               aria-label="编辑排队消息"
-                              disabled={isBusy}
+                              disabled={anyQueueBusy}
                               onClick={() => {
                                 setEditingQueueId(item.id)
                                 setEditingQueueText(item.text)
@@ -535,7 +630,7 @@ export function Composer({
                               className="icon-xs"
                               title="删除"
                               aria-label="删除排队消息"
-                              disabled={isBusy}
+                              disabled={anyQueueBusy}
                               onClick={() => void removeQueueItem(item.id)}
                             >
                               <Trash2 size={13} />
@@ -607,30 +702,30 @@ export function Composer({
                 aria-label="压缩保留说明"
                 placeholder="可选：留一句希望保留的重点…"
                 value={compactNote}
-                disabled={compacting}
+                disabled={lifecycleBusy}
                 autoFocus
                 onChange={e => setCompactNote(e.target.value)}
                 onKeyDown={e => {
                   if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                     e.preventDefault()
                     void submitCompact()
-                  } else if (e.key === 'Escape') {
-                    setInlinePanel(null)
+                  } else if (e.key === 'Escape' && !lifecycleBusy) {
+                    closeInlinePanel()
                   }
                 }}
               />
               <button
                 type="button"
                 className="mini-btn"
-                disabled={compacting}
-                onClick={() => setInlinePanel(null)}
+                disabled={lifecycleBusy}
+                onClick={closeInlinePanel}
               >
                 取消
               </button>
               <button
                 type="button"
                 className="mini-btn primary-soft"
-                disabled={compacting}
+                disabled={lifecycleBusy}
                 onClick={() => void submitCompact()}
               >
                 {compacting ? '压缩中…' : '开始压缩'}
@@ -639,22 +734,22 @@ export function Composer({
           </div>
         )}
 
-        {inlinePanel === 'turnover' && (
+        {inlinePanel === 'turnover' && validTurnOverConfirmation && (
           <div className="inline-panel">
             <p>翻篇归档只保留你的原话和最终答复，并开启新的一页。</p>
             <div className="inline-panel-row justify-end">
               <button
                 type="button"
                 className="mini-btn"
-                disabled={turningOver}
-                onClick={() => setInlinePanel(null)}
+                disabled={lifecycleBusy}
+                onClick={closeInlinePanel}
               >
                 取消
               </button>
               <button
                 type="button"
                 className="mini-btn primary-soft"
-                disabled={turningOver}
+                disabled={lifecycleBusy}
                 onClick={() => void submitTurnOver()}
               >
                 {turningOver ? '翻篇中…' : '确认翻篇'}
@@ -716,7 +811,8 @@ export function Composer({
               title="压缩上下文（保留工具脉络）"
               aria-expanded={inlinePanel === 'compact'}
               aria-pressed={inlinePanel === 'compact'}
-              onClick={() => setInlinePanel(prev => (prev === 'compact' ? null : 'compact'))}
+              disabled={lifecycleBusy}
+              onClick={toggleCompactPanel}
             >
               <Minimize2 size={15} />
               <span className="bar-label">压缩</span>
@@ -727,9 +823,9 @@ export function Composer({
             type="button"
             className="bar-btn"
             title="翻篇归档（仅保留原话和最终答复）"
-            aria-expanded={inlinePanel === 'turnover'}
-            aria-pressed={inlinePanel === 'turnover'}
-            disabled={preparingTurnOver}
+            aria-expanded={inlinePanel === 'turnover' && Boolean(validTurnOverConfirmation)}
+            aria-pressed={inlinePanel === 'turnover' && Boolean(validTurnOverConfirmation)}
+            disabled={lifecycleBusy}
             onClick={() => void openTurnOverConfirm()}
           >
             <BookOpen size={15} />

@@ -1345,8 +1345,47 @@ export class CoreManager {
     let currentReq: http.ClientRequest | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
     let lastCursor = options.afterCursor
+    let connectedInstanceKey: string | undefined
+    let needsAuthoritativeSync = true
+    let syncSeq = 0
+    let connectionLiveEventSeq = 0
     let backoffMs = 400
     const encodedConversationId = encodeURIComponent(conversationId)
+
+    const syncAuthoritativeQueue = async (
+      descriptor: CoreIpcDescriptor,
+      seq: number,
+      startLiveEventSeq: number,
+    ) => {
+      try {
+        const queue = await this.rawJsonRequest<ConversationQueue>(
+          descriptor,
+          'GET',
+          `/v1/conversations/${encodedConversationId}/queue`,
+        )
+        if (
+          closed ||
+          this.stopping ||
+          seq !== syncSeq ||
+          connectionLiveEventSeq !== startLiveEventSeq
+        ) {
+          return
+        }
+        if (queue && typeof queue === 'object') {
+          onEvent({
+            type: 'queue.changed',
+            cursor: '',
+            at: new Date().toISOString(),
+            queue,
+          })
+        }
+      } catch (error) {
+        if (!closed && !this.stopping && seq === syncSeq) {
+          needsAuthoritativeSync = true
+          onError?.(error instanceof Error ? error : new Error(String(error)))
+        }
+      }
+    }
 
     const scheduleReconnect = () => {
       if (closed || this.stopping || reconnectTimer) return
@@ -1364,11 +1403,20 @@ export class CoreManager {
       try {
         descriptor = await this.ensureDescriptor()
       } catch (error) {
+        needsAuthoritativeSync = true
         onError?.(error instanceof Error ? error : new Error(String(error)))
         scheduleReconnect()
         return
       }
       if (closed || this.stopping) return
+
+      const instanceKey = `${descriptor.pid}:${descriptor.port}:${descriptor.ownerToken}`
+      if (connectedInstanceKey && connectedInstanceKey !== instanceKey) {
+        // Core restarted or switched instances; discard stale cursor and force full snapshot resync.
+        lastCursor = undefined
+        needsAuthoritativeSync = true
+      }
+      connectedInstanceKey = instanceKey
 
       const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
       const req = http.request(
@@ -1389,8 +1437,10 @@ export class CoreManager {
             res.resume()
             if (res.statusCode === 401) {
               this.descriptor = undefined
+              needsAuthoritativeSync = true
             } else if (res.statusCode === 409 || res.statusCode === 410) {
               lastCursor = undefined
+              needsAuthoritativeSync = true
             }
             onError?.(
               new CoreHttpError(
@@ -1403,6 +1453,11 @@ export class CoreManager {
           }
 
           backoffMs = 400
+          if (needsAuthoritativeSync || !lastCursor) {
+            needsAuthoritativeSync = false
+            const seq = ++syncSeq
+            void syncAuthoritativeQueue(descriptor, seq, connectionLiveEventSeq)
+          }
           let buffer = ''
           let dataLines: string[] = []
 
@@ -1421,6 +1476,7 @@ export class CoreManager {
                 parsed.queue &&
                 typeof parsed.queue === 'object'
               ) {
+                connectionLiveEventSeq += 1
                 lastCursor = parsed.cursor
                 onEvent(parsed)
               }
@@ -1449,11 +1505,13 @@ export class CoreManager {
           res.on('end', () => {
             flushFrame()
             if (!closed && !this.stopping) {
+              if (!lastCursor) needsAuthoritativeSync = true
               scheduleReconnect()
             }
           })
           res.on('error', (error) => {
             if (!closed && !this.stopping) {
+              if (!lastCursor) needsAuthoritativeSync = true
               onError?.(error)
               scheduleReconnect()
             }
@@ -1464,6 +1522,7 @@ export class CoreManager {
       currentReq = req
       req.on('error', (error) => {
         if (!closed && !this.stopping) {
+          if (!lastCursor) needsAuthoritativeSync = true
           onError?.(error)
           scheduleReconnect()
         }

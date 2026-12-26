@@ -540,7 +540,7 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     if (match && method === 'PUT') {
       const id = decodeSegment(match[1]);
       const body = validateMiniAppPluginsInput(await readJsonBody(req));
-      engine.updateMiniAppPlugins(id, body.pluginIds);
+      await engine.updateMiniAppPlugins(id, body.pluginIds);
       sendNoContent(res);
       return;
     }

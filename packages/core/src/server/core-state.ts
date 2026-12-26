@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -100,7 +101,6 @@ import type { ServerResponse } from 'node:http';
 
 import {
   TINY_BUNNY_ROLE_AGENT_NAMES,
-  ensureCapabilityRoleAgents,
   normalizeAppDetailAgentName,
   type AgentModelSpec,
   type FourTierModelConfig,
@@ -294,6 +294,13 @@ const BUNNY_CONTEXT_RESET_REASON = 'bunny_user_reset';
 const DEFAULT_OFFLINE_TURN_DELAY_MS = 10;
 const DEFAULT_TURN_OVER_CONFIRMATION_TTL_MS = 60_000;
 const MAX_REQUEST_DEDUPE_PER_CONVERSATION = 200;
+const MAX_RETIRED_RUNTIME_SESSIONS = 200;
+const FORBIDDEN_APP_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
+function getOwn<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  if (!record || FORBIDDEN_APP_KEYS.has(key)) return undefined;
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
 
 interface PersistedConversationQueue {
   revisionSeq: number;
@@ -309,14 +316,29 @@ interface PendingTurnOverConfirmation {
 }
 
 interface RequestDedupeEntry {
+  readonly requestId: string;
   readonly fingerprint: string;
   readonly result: SendConversationResult;
+  readonly queuedMessageId?: string;
 }
 
 interface MiniAppHiddenRuntimeSession {
   readonly runtimeSessionId: string;
   readonly segmentId: string;
   readonly agentName: string;
+}
+
+interface PrivateRuntimeSessionsFile {
+  schemaVersion: 1;
+  active: Record<string, MiniAppHiddenRuntimeSession>;
+  retired: Record<string, { readonly appId: string; readonly segmentId: string }>;
+}
+
+interface PendingStartupSteer {
+  readonly requestId: string;
+  readonly text: string;
+  readonly attachments: readonly ResolvedAttachment[];
+  readonly folders: readonly FolderRef[];
 }
 
 function toMiniAppConversationId(appId: string): ConversationId {
@@ -360,6 +382,7 @@ interface PersistedCoreState {
   miniAppDrafts: Record<string, string>;
   miniAppSessionTimestamps: Record<string, { createdAtMs: number; updatedAtMs: number }>;
   queues: Record<string, PersistedConversationQueue>;
+  requestDedupe: Record<string, RequestDedupeEntry[]>;
   cards: InlineCard[];
   notices: BackgroundNotice[];
   sessionMessages: Record<string, ChatMessage[]>;
@@ -397,6 +420,7 @@ function createInitialPersistedState(): PersistedCoreState {
     miniAppDrafts: {},
     miniAppSessionTimestamps: {},
     queues: {},
+    requestDedupe: {},
     cards: [],
     notices: [],
     sessionMessages: {},
@@ -573,6 +597,19 @@ export class TinyBunnyCoreEngine {
   private readonly miniAppAgentConcurrency = new Map<string, number>();
   /** Dedicated hidden runtime sessions bound to each MiniApp detail conversation segment. */
   private readonly miniAppRuntimeSessions = new Map<string, MiniAppHiddenRuntimeSession>();
+  /** Retired MiniApp hidden runtime session IDs so late upstream prompts never become worker cards. */
+  private readonly retiredMiniAppRuntimeSessions = new Map<
+    string,
+    { readonly appId: string; readonly segmentId: string }
+  >();
+  /** Singleflight map preventing concurrent hidden session creation for the same MiniApp. */
+  private readonly pendingMiniAppSessionCreates = new Map<
+    string,
+    Promise<MiniAppHiddenRuntimeSession>
+  >();
+  /** Tracks which persisted hidden session IDs have been verified against the active runtime host. */
+  private readonly verifiedLiveSessionIds = new Set<string>();
+  private readonly runtimeSessionsFilePath: string;
   private readonly registeredAgentHostBridge: MiniAppAgentHostBridge;
   /** Dedupes redundant `syncAppDetails` writes when MiniApp metadata/models/plugins are unchanged. */
   private lastAppDetailsSyncFingerprint?: string;
@@ -580,9 +617,12 @@ export class TinyBunnyCoreEngine {
   private readonly conversationLocks = new Map<string, Promise<void>>();
   private readonly activeTurnControllers = new Map<string, AbortController>();
   private readonly activeTurnPromisesByKey = new Map<string, Promise<void>>();
+  private readonly activeTurnExecutionKind = new Map<string, 'live' | 'offline'>();
   private readonly activeTurnPromises = new Set<Promise<void>>();
   private readonly pendingDrainPromises = new Set<Promise<void>>();
   private readonly activeTurnSteers = new Map<string, string[]>();
+  private readonly pendingStartupSteers = new Map<string, PendingStartupSteer[]>();
+  private readonly pausedQueueConversations = new Set<ConversationId>();
   private readonly requestDedupe = new Map<ConversationId, Map<string, RequestDedupeEntry>>();
   private readonly pendingTurnOverConfirmations = new Map<string, PendingTurnOverConfirmation>();
 
@@ -615,6 +655,7 @@ export class TinyBunnyCoreEngine {
         : DEFAULT_TURN_OVER_CONFIRMATION_TTL_MS;
 
     this.statePath = path.join(this.dataDir, 'state.json');
+    this.runtimeSessionsFilePath = path.join(this.dataDir, 'private-runtime-sessions.json');
     this.history = new PureHistoryStore({ dataDir: this.dataDir });
     this.settings = new SettingsStore(this.dataDir);
     this.attachments = new AttachmentRegistry(this.dataDir);
@@ -690,9 +731,114 @@ export class TinyBunnyCoreEngine {
     setMiniAppAgentHostBridge(this.registeredAgentHostBridge);
 
     this.state = this.loadState();
+    this.hydrateRequestDedupeFromState();
+    this.loadRuntimeSessionBindings();
     for (const [appId, draft] of Object.entries(this.state.miniAppDrafts)) {
       if (draft) {
         this.miniAppGateway.restoreDraft(appId, draft);
+      }
+    }
+  }
+
+  private loadRuntimeSessionBindings(): void {
+    if (!existsSync(this.runtimeSessionsFilePath)) return;
+    try {
+      const parsed = JSON.parse(
+        readFileSync(this.runtimeSessionsFilePath, 'utf8'),
+      ) as Partial<PrivateRuntimeSessionsFile>;
+      if (parsed.active && typeof parsed.active === 'object' && !Array.isArray(parsed.active)) {
+        for (const [appId, rec] of Object.entries(parsed.active)) {
+          if (
+            !FORBIDDEN_APP_KEYS.has(appId) &&
+            rec &&
+            typeof rec === 'object' &&
+            typeof rec.runtimeSessionId === 'string' &&
+            rec.runtimeSessionId.trim() &&
+            typeof rec.segmentId === 'string' &&
+            rec.segmentId.trim() &&
+            typeof rec.agentName === 'string' &&
+            rec.agentName.trim()
+          ) {
+            this.miniAppRuntimeSessions.set(appId, {
+              runtimeSessionId: rec.runtimeSessionId.trim(),
+              segmentId: rec.segmentId.trim(),
+              agentName: rec.agentName.trim(),
+            });
+          }
+        }
+      }
+      if (parsed.retired && typeof parsed.retired === 'object' && !Array.isArray(parsed.retired)) {
+        for (const [sessionId, meta] of Object.entries(parsed.retired)) {
+          if (
+            sessionId.trim() &&
+            meta &&
+            typeof meta === 'object' &&
+            typeof meta.appId === 'string' &&
+            typeof meta.segmentId === 'string'
+          ) {
+            this.retiredMiniAppRuntimeSessions.set(sessionId.trim(), {
+              appId: meta.appId,
+              segmentId: meta.segmentId,
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt private runtime session cache.
+    }
+  }
+
+  private persistRuntimeSessionBindings(): void {
+    const file: PrivateRuntimeSessionsFile = {
+      schemaVersion: 1,
+      active: Object.fromEntries(this.miniAppRuntimeSessions.entries()),
+      retired: Object.fromEntries(this.retiredMiniAppRuntimeSessions.entries()),
+    };
+    writeJsonAtomic(this.runtimeSessionsFilePath, file);
+    try {
+      chmodSync(this.runtimeSessionsFilePath, 0o600);
+    } catch {
+      // Best-effort on Windows.
+    }
+  }
+
+  private commitMiniAppHiddenSession(appId: string, binding: MiniAppHiddenRuntimeSession): void {
+    const previous = this.miniAppRuntimeSessions.get(appId);
+    if (previous && previous.runtimeSessionId !== binding.runtimeSessionId) {
+      this.retiredMiniAppRuntimeSessions.set(previous.runtimeSessionId, {
+        appId,
+        segmentId: previous.segmentId,
+      });
+      while (this.retiredMiniAppRuntimeSessions.size > MAX_RETIRED_RUNTIME_SESSIONS) {
+        const oldest = this.retiredMiniAppRuntimeSessions.keys().next().value;
+        if (oldest === undefined) break;
+        this.retiredMiniAppRuntimeSessions.delete(oldest);
+      }
+    }
+    this.miniAppRuntimeSessions.set(appId, binding);
+    this.verifiedLiveSessionIds.add(binding.runtimeSessionId);
+    this.persistRuntimeSessionBindings();
+  }
+
+  private hydrateRequestDedupeFromState(): void {
+    this.requestDedupe.clear();
+    for (const [convId, entries] of Object.entries(this.state.requestDedupe)) {
+      if (!Array.isArray(entries)) continue;
+      const map = new Map<string, RequestDedupeEntry>();
+      for (const entry of entries) {
+        if (
+          entry &&
+          typeof entry.requestId === 'string' &&
+          entry.requestId &&
+          typeof entry.fingerprint === 'string' &&
+          entry.result &&
+          typeof entry.result === 'object'
+        ) {
+          map.set(entry.requestId, entry);
+        }
+      }
+      if (map.size > 0) {
+        this.requestDedupe.set(convId, map);
       }
     }
   }
@@ -749,6 +895,46 @@ export class TinyBunnyCoreEngine {
           }
         }
       }
+      const loadedRequestDedupe: Record<string, RequestDedupeEntry[]> = {};
+      if (
+        parsed.requestDedupe &&
+        typeof parsed.requestDedupe === 'object' &&
+        !Array.isArray(parsed.requestDedupe)
+      ) {
+        for (const [convId, rawEntries] of Object.entries(parsed.requestDedupe)) {
+          if (Array.isArray(rawEntries)) {
+            loadedRequestDedupe[convId] = rawEntries.filter(
+              (e): e is RequestDedupeEntry =>
+                Boolean(
+                  e &&
+                    typeof e === 'object' &&
+                    typeof e.requestId === 'string' &&
+                    typeof e.fingerprint === 'string' &&
+                    e.result &&
+                    typeof e.result === 'object',
+                ),
+            );
+          }
+        }
+      }
+      const loadedDetails: Record<string, DetailState> = {};
+      if (parsed.details && typeof parsed.details === 'object' && !Array.isArray(parsed.details)) {
+        for (const [appId, detail] of Object.entries(parsed.details)) {
+          if (
+            FORBIDDEN_APP_KEYS.has(appId) ||
+            !detail ||
+            typeof detail !== 'object' ||
+            !Array.isArray(detail.plugins) ||
+            !Array.isArray(detail.messages)
+          ) {
+            continue;
+          }
+          loadedDetails[appId] = {
+            ...detail,
+            conversationId: toMiniAppConversationId(appId),
+          };
+        }
+      }
       return {
         schemaVersion: 1,
         mode: parsed.mode ?? initial.mode,
@@ -781,23 +967,14 @@ export class TinyBunnyCoreEngine {
           library: Array.isArray(parsed.board?.library) ? [...parsed.board.library] : [],
           miniapps: Array.isArray(parsed.board?.miniapps) ? [...parsed.board.miniapps] : [],
         },
-        details:
-          parsed.details && typeof parsed.details === 'object' && !Array.isArray(parsed.details)
-            ? Object.fromEntries(
-                Object.entries(parsed.details).map(([appId, detail]) => [
-                  appId,
-                  {
-                    ...detail,
-                    conversationId: toMiniAppConversationId(appId),
-                  },
-                ]),
-              )
-            : {},
+        details: loadedDetails,
         miniAppSegmentSeq:
           parsed.miniAppSegmentSeq &&
           typeof parsed.miniAppSegmentSeq === 'object' &&
           !Array.isArray(parsed.miniAppSegmentSeq)
-            ? { ...parsed.miniAppSegmentSeq }
+            ? Object.fromEntries(
+                Object.entries(parsed.miniAppSegmentSeq).filter(([k]) => !FORBIDDEN_APP_KEYS.has(k)),
+              )
             : {},
         miniAppDrafts:
           parsed.miniAppDrafts &&
@@ -805,7 +982,7 @@ export class TinyBunnyCoreEngine {
           !Array.isArray(parsed.miniAppDrafts)
             ? Object.fromEntries(
                 Object.entries(parsed.miniAppDrafts).filter(
-                  ([, value]) => typeof value === 'string' && value.length > 0,
+                  ([k, value]) => !FORBIDDEN_APP_KEYS.has(k) && typeof value === 'string' && value.length > 0,
                 ),
               )
             : {},
@@ -813,9 +990,14 @@ export class TinyBunnyCoreEngine {
           parsed.miniAppSessionTimestamps &&
           typeof parsed.miniAppSessionTimestamps === 'object' &&
           !Array.isArray(parsed.miniAppSessionTimestamps)
-            ? { ...parsed.miniAppSessionTimestamps }
+            ? Object.fromEntries(
+                Object.entries(parsed.miniAppSessionTimestamps).filter(
+                  ([k]) => !FORBIDDEN_APP_KEYS.has(k),
+                ),
+              )
             : {},
         queues: loadedQueues,
+        requestDedupe: loadedRequestDedupe,
         cards: Array.isArray(parsed.cards) ? [...parsed.cards] : [],
         notices: Array.isArray(parsed.notices) ? [...parsed.notices] : [],
         sessionMessages:
@@ -1015,7 +1197,9 @@ export class TinyBunnyCoreEngine {
       this.runtimeHost = undefined;
       this.bunnyMainSessionId = undefined;
       this.bunnyAgentName = undefined;
-      this.miniAppRuntimeSessions.clear();
+      // Preserve persisted miniAppRuntimeSessions across runtime reloads; re-verify against the new host on demand.
+      this.verifiedLiveSessionIds.clear();
+      this.pendingMiniAppSessionCreates.clear();
       this.lastAppDetailsSyncFingerprint = undefined;
 
       if (previousHost) {
@@ -1059,22 +1243,50 @@ export class TinyBunnyCoreEngine {
         return { kind: 'miniapp', appId };
       }
     }
+    const retired = this.retiredMiniAppRuntimeSessions.get(sessionId);
+    if (retired) {
+      return { kind: 'miniapp', appId: retired.appId };
+    }
     return { kind: 'worker', taskId: sessionId };
   }
 
-  private refreshBunnyStatusAfterCardChange(): void {
-    const hasPendingCards = this.state.cards.some((c) => c.state === 'pending');
-    if (hasPendingCards) {
-      this.setConversationStatus({ kind: 'bunny' }, WAITING_STATUS);
+  private hasPendingCardsForConversation(source: Conversation): boolean {
+    return this.state.cards.some((c) => {
+      if (c.state !== 'pending') return false;
+      if (source.kind === 'bunny') {
+        return c.source.kind === 'bunny' || c.source.kind === 'worker';
+      }
+      return c.source.kind === 'miniapp' && c.source.appId === source.appId;
+    });
+  }
+
+  private refreshStatusAfterCardChange(affectedSource?: Source): void {
+    const target: Conversation =
+      affectedSource?.kind === 'miniapp' ? affectedSource : { kind: 'bunny' };
+    const turnKey = target.kind === 'bunny' ? BUNNY_CONVERSATION_ID : `miniapp:${target.appId}`;
+    const conversationId = toPublicConversationId(target);
+
+    if (this.hasPendingCardsForConversation(target)) {
+      this.setConversationStatus(target, WAITING_STATUS);
       return;
     }
-    const hasOpenTasks = this.state.board.tasks.some(
-      (t) => t.state === 'running' || t.state === 'queued',
-    );
-    this.setConversationStatus(
-      { kind: 'bunny' },
-      hasOpenTasks ? BACKGROUND_STATUS : IDLE_STATUS,
-    );
+    if (this.isConversationBusy(turnKey)) {
+      this.setConversationStatus(target, WORKING_STATUS);
+      return;
+    }
+    const hasOpenTasks =
+      target.kind === 'bunny' &&
+      this.state.board.tasks.some((t) => t.state === 'running' || t.state === 'queued');
+    this.setConversationStatus(target, hasOpenTasks ? BACKGROUND_STATUS : IDLE_STATUS);
+
+    if (this.pausedQueueConversations.delete(conversationId)) {
+      const drainPromise = this.drainNextQueuedMessage(conversationId, target, turnKey).finally(
+        () => {
+          this.pendingDrainPromises.delete(drainPromise);
+        },
+      );
+      this.pendingDrainPromises.add(drainPromise);
+    }
   }
 
   /**
@@ -1104,19 +1316,7 @@ export class TinyBunnyCoreEngine {
     }
 
     if (event.type === 'session.queue.updated') {
-      const payload =
-        event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload)
-          ? (event.payload as Record<string, unknown>)
-          : undefined;
-      const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : '';
-      if (sessionId && this.runtimeHost) {
-        const source = this.resolveRuntimeSource(sessionId);
-        if (source.kind === 'bunny' || source.kind === 'miniapp') {
-          await this.syncQueueFromLiveRuntime(toPublicConversationId(source), sessionId).catch(
-            () => undefined,
-          );
-        }
-      }
+      // Core's persisted queue is the single source of truth; ignore upstream queue overwrite events.
       return;
     }
 
@@ -1130,6 +1330,10 @@ export class TinyBunnyCoreEngine {
       const requestId = typeof payload.requestId === 'string' ? payload.requestId.trim() : '';
       if (!requestId) return;
       const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+      if (sessionId && this.retiredMiniAppRuntimeSessions.has(sessionId)) {
+        // Drop late permission prompt from a retired MiniApp hidden session so it never becomes a worker card.
+        return;
+      }
       const agentName =
         typeof payload.agentName === 'string' && payload.agentName.trim()
           ? payload.agentName.trim()
@@ -1174,9 +1378,11 @@ export class TinyBunnyCoreEngine {
       const requestId = typeof payload.requestId === 'string' ? payload.requestId.trim() : '';
       if (!requestId) return;
       const idx = this.state.cards.findIndex((c) => c.id === requestId && c.kind === 'permission');
+      let affectedSource: Source | undefined;
       if (idx >= 0 && this.state.cards[idx].state === 'pending') {
         const card = this.state.cards[idx];
         if (card.kind === 'permission') {
+          affectedSource = card.source;
           const decision = typeof payload.decision === 'string' ? payload.decision : 'deny';
           const resolved: PermissionCard = {
             ...card,
@@ -1189,7 +1395,7 @@ export class TinyBunnyCoreEngine {
         }
       }
       this.runtimeCardMeta.delete(requestId);
-      this.refreshBunnyStatusAfterCardChange();
+      this.refreshStatusAfterCardChange(affectedSource);
       return;
     }
 
@@ -1202,6 +1408,10 @@ export class TinyBunnyCoreEngine {
       if (!requestId || !requestObj) return;
 
       const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+      if (sessionId && this.retiredMiniAppRuntimeSessions.has(sessionId)) {
+        // Drop late questionnaire prompt from a retired MiniApp hidden session.
+        return;
+      }
       const requesterObj =
         requestObj.requester && typeof requestObj.requester === 'object'
           ? (requestObj.requester as Record<string, unknown>)
@@ -1306,10 +1516,12 @@ export class TinyBunnyCoreEngine {
               : '';
 
       if (statusStr === 'dismissed' || statusStr === 'expired' || statusStr === 'superseded') {
+        let affectedSource: Source | undefined;
         const idx = this.state.cards.findIndex((c) => c.id === requestId && c.kind === 'question');
         if (idx >= 0 && this.state.cards[idx].state === 'pending') {
           const card = this.state.cards[idx];
           if (card.kind === 'question') {
+            affectedSource = card.source;
             const expired: QuestionCard = { ...card, state: 'expired' };
             this.state.cards[idx] = expired;
             this.persistState();
@@ -1317,7 +1529,7 @@ export class TinyBunnyCoreEngine {
           }
         }
         this.runtimeCardMeta.delete(requestId);
-        this.refreshBunnyStatusAfterCardChange();
+        this.refreshStatusAfterCardChange(affectedSource);
       }
     }
   }
@@ -1489,7 +1701,15 @@ export class TinyBunnyCoreEngine {
     return formatRoleModelSpec({ providerId: provider, modelId: model });
   }
 
-  private async syncAppDetailsWithSettings(host: TinyBunnyRuntimeHost): Promise<void> {
+  private async syncAppDetailsWithSettings(
+    host: TinyBunnyRuntimeHost,
+    options: {
+      readonly candidateAppId?: string;
+      readonly candidatePlugins?: readonly PluginSelection[];
+      readonly ensureAppId?: string;
+      readonly force?: boolean;
+    } = {},
+  ): Promise<void> {
     const roles = this.settings.getSettings().models.roles;
     const workerModel = this.formatRuntimeRoleModelSpec(
       this.settings.resolveRunnableModelRef(roles.worker),
@@ -1500,15 +1720,33 @@ export class TinyBunnyCoreEngine {
         )
       : undefined;
 
+    const effectivePluginsByApp = new Map<string, readonly PluginSelection[]>();
+    for (const [appId, detail] of Object.entries(this.state.details)) {
+      if (FORBIDDEN_APP_KEYS.has(appId)) continue;
+      effectivePluginsByApp.set(appId, detail.plugins);
+    }
+    if (options.candidateAppId && options.candidatePlugins) {
+      effectivePluginsByApp.set(options.candidateAppId, options.candidatePlugins);
+    }
+
     const extraMcpByPluginId: Record<string, readonly string[]> = {};
     const modelOverrides: Record<string, AgentModelSpec> = {};
-    for (const [appId, detail] of Object.entries(this.state.details)) {
-      const extras = detail.plugins
-        .filter((plugin) => !plugin.own && plugin.active)
-        .map((plugin) => plugin.id)
-        .sort();
-      if (extras.length > 0) {
-        extraMcpByPluginId[appId] = extras;
+    const allAppIds = new Set<string>([
+      ...effectivePluginsByApp.keys(),
+      ...this.state.board.miniapps.map((a) => a.id),
+      ...(options.ensureAppId ? [options.ensureAppId] : []),
+    ]);
+
+    for (const appId of allAppIds) {
+      const plugins = effectivePluginsByApp.get(appId);
+      if (plugins) {
+        const extras = plugins
+          .filter((plugin) => !plugin.own && plugin.active)
+          .map((plugin) => plugin.id)
+          .sort();
+        if (extras.length > 0) {
+          extraMcpByPluginId[appId] = extras;
+        }
       }
       if (detailOverrideModel) {
         modelOverrides[appId] = detailOverrideModel;
@@ -1519,7 +1757,7 @@ export class TinyBunnyCoreEngine {
       workerModel: workerModel ?? null,
       detailOverrideModel: detailOverrideModel ?? null,
       defaultWorkspaceDir: this.defaultWorkspaceDir ?? null,
-      detailIds: Object.keys(this.state.details).sort(),
+      detailIds: [...allAppIds].sort(),
       modelOverrides: Object.entries(modelOverrides).sort(([a], [b]) => a.localeCompare(b)),
       miniapps: [...this.state.board.miniapps]
         .map((app) => ({
@@ -1531,16 +1769,50 @@ export class TinyBunnyCoreEngine {
         .sort((a, b) => a.id.localeCompare(b.id)),
       extraMcpByPluginId: Object.entries(extraMcpByPluginId).sort(([a], [b]) => a.localeCompare(b)),
     });
-    if (fingerprint === this.lastAppDetailsSyncFingerprint) {
+    if (!options.force && fingerprint === this.lastAppDetailsSyncFingerprint) {
       return;
     }
 
+    // Build unified MiniApp descriptor list merging runtime-installed MiniApps and Core-known apps
+    // so syncing/ensuring one app never strips another app's extras or model override.
+    let explicitMiniApps: MiniAppDetailDescriptor[] | undefined;
+    if (options.ensureAppId || Object.keys(this.state.details).length > 0) {
+      const descriptorsById = new Map<string, MiniAppDetailDescriptor>();
+      const listed = await host.host.application?.miniApps?.list().catch(() => undefined);
+      const localMetaMap = readLocalMiniAppManifestMetadata(this.dataDir);
+      for (const item of listed?.miniApps ?? []) {
+        if (!item.pluginId?.trim()) continue;
+        descriptorsById.set(item.pluginId, {
+          pluginId: item.pluginId,
+          ...(item.displayName ? { displayName: item.displayName } : {}),
+          ...(item.description ? { description: item.description } : {}),
+        });
+      }
+      for (const appId of allAppIds) {
+        if (descriptorsById.has(appId)) continue;
+        const appRecord = this.state.board.miniapps.find((a) => a.id === appId);
+        const localMeta = localMetaMap.get(appId);
+        descriptorsById.set(appId, {
+          pluginId: appId,
+          displayName: appRecord?.name || localMeta?.displayName || appId,
+          ...(appRecord?.purpose || localMeta?.description
+            ? { description: appRecord?.purpose || localMeta?.description }
+            : {}),
+          mcpServers: [],
+        });
+      }
+      explicitMiniApps = [...descriptorsById.values()];
+    }
+
+    // Always pass explicit `modelOverrides` (empty `{}` when inheriting worker) so startup overrides are cleared.
     await host.syncAppDetails({
+      ...(explicitMiniApps !== undefined ? { miniApps: explicitMiniApps } : {}),
       ...(workerModel ? { workerModel } : {}),
-      ...(Object.keys(modelOverrides).length > 0 ? { modelOverrides } : {}),
-      ...(Object.keys(extraMcpByPluginId).length > 0 ? { extraMcpByPluginId } : {}),
+      modelOverrides,
+      extraMcpByPluginId,
       ...(this.defaultWorkspaceDir ? { defaultWorkspaceDir: this.defaultWorkspaceDir } : {}),
     });
+    await host.syncCapabilityCatalog().catch(() => undefined);
     this.lastAppDetailsSyncFingerprint = fingerprint;
   }
 
@@ -1613,69 +1885,15 @@ export class TinyBunnyCoreEngine {
     if (existsSync(agentFile)) {
       return agentName;
     }
-
-    const roles = this.settings.getSettings().models.roles;
-    const workerModel = this.formatRuntimeRoleModelSpec(
-      this.settings.resolveRunnableModelRef(roles.worker),
-    );
-    const detailOverrideModel = !roles.detail.inheritWorker
-      ? this.formatRuntimeRoleModelSpec(
-          this.settings.resolveRunnableModelRef(roles.detail.model),
-        )
-      : undefined;
-    const appRecord = this.state.board.miniapps.find((a) => a.id === appId);
-    const localMeta = readLocalMiniAppManifestMetadata(this.dataDir).get(appId);
-    const detail = this.state.details[appId];
-    const extraMcpServers = detail
-      ? detail.plugins.filter((p) => !p.own && p.active).map((p) => p.id)
-      : [];
-
-    const descriptorsById = new Map<string, MiniAppDetailDescriptor>();
-    const listed = await host.host.application?.miniApps?.list().catch(() => undefined);
-    for (const item of listed?.miniApps ?? []) {
-      if (!item.pluginId?.trim()) continue;
-      descriptorsById.set(item.pluginId, {
-        pluginId: item.pluginId,
-        ...(item.displayName ? { displayName: item.displayName } : {}),
-        ...(item.description ? { description: item.description } : {}),
-      });
-    }
-    for (const [knownAppId, knownDetail] of Object.entries(this.state.details)) {
-      if (!descriptorsById.has(knownAppId)) {
-        const knownApp = this.state.board.miniapps.find((a) => a.id === knownAppId);
-        descriptorsById.set(knownAppId, {
-          pluginId: knownAppId,
-          displayName: knownApp?.name || knownAppId,
-          ...(knownApp?.purpose ? { description: knownApp.purpose } : {}),
-          mcpServers: [],
-          extraMcpServers: knownDetail.plugins
-            .filter((p) => !p.own && p.active)
-            .map((p) => p.id),
-        });
-      }
-    }
-    if (!descriptorsById.has(appId)) {
-      descriptorsById.set(appId, {
-        pluginId: appId,
-        displayName: appRecord?.name || localMeta?.displayName || appId,
-        ...(appRecord?.purpose || localMeta?.description
-          ? { description: appRecord?.purpose || localMeta?.description }
-          : {}),
-        mcpServers: [],
-        ...(extraMcpServers.length > 0 ? { extraMcpServers } : {}),
-      });
-    }
-
-    await host.syncAppDetails({
-      miniApps: [...descriptorsById.values()],
-      ...(workerModel ? { workerModel } : {}),
-      ...(detailOverrideModel ? { modelOverrides: { [appId]: detailOverrideModel } } : {}),
-      ...(this.defaultWorkspaceDir ? { defaultWorkspaceDir: this.defaultWorkspaceDir } : {}),
-    });
+    await this.syncAppDetailsWithSettings(host, { ensureAppId: appId, force: true });
     return agentName;
   }
 
-  private async createFreshMiniAppHiddenSession(
+  /**
+   * Creates a candidate hidden runtime session WITHOUT publishing it to `miniAppRuntimeSessions`.
+   * Call `commitMiniAppHiddenSession(appId, binding)` once durable state/archive commit succeeds.
+   */
+  private async createCandidateMiniAppHiddenSession(
     host: TinyBunnyRuntimeHost,
     appId: string,
     segmentId: string,
@@ -1719,18 +1937,17 @@ export class TinyBunnyCoreEngine {
         .catch(() => undefined);
     }
 
-    const binding: MiniAppHiddenRuntimeSession = {
+    return {
       runtimeSessionId,
       segmentId,
       agentName,
     };
-    this.miniAppRuntimeSessions.set(appId, binding);
-    return binding;
   }
 
   /**
    * Ensures a dedicated hidden runtime session (`agent: app-<id>`, `visibility: 'hidden'`)
-   * exists for the given MiniApp detail conversation segment. Never shares Bunny's main session.
+   * exists for the given MiniApp detail conversation segment. Persisted across restarts and
+   * runtime reloads, singleflight-guarded per appId, and never shares Bunny's main session.
    */
   async ensureMiniAppHiddenRuntimeSession(
     appId: string,
@@ -1740,15 +1957,53 @@ export class TinyBunnyCoreEngine {
     if (!host) return undefined;
     const detail = this.ensureMiniAppDetail(appId);
     const targetSegmentId = expectedSegmentId ?? detail.segmentId;
+
     const existing = this.miniAppRuntimeSessions.get(appId);
     if (existing && existing.segmentId === targetSegmentId) {
-      return existing;
+      if (this.verifiedLiveSessionIds.has(existing.runtimeSessionId)) {
+        return existing;
+      }
+      // Verify persisted binding still exists in the active runtime host after restart/reload.
+      try {
+        const inspected = await host.cliService.getSession({ id: existing.runtimeSessionId });
+        if (inspected?.session?.sessionId === existing.runtimeSessionId) {
+          this.verifiedLiveSessionIds.add(existing.runtimeSessionId);
+          return existing;
+        }
+      } catch {
+        // Upstream session no longer exists; fall through to create & commit a fresh hidden session.
+      }
     }
-    return this.createFreshMiniAppHiddenSession(host, appId, targetSegmentId);
+
+    const inflightKey = `${appId}::${targetSegmentId}`;
+    const inflight = this.pendingMiniAppSessionCreates.get(inflightKey);
+    if (inflight) return inflight;
+
+    const createPromise = (async () => {
+      const candidate = await this.createCandidateMiniAppHiddenSession(
+        host,
+        appId,
+        targetSegmentId,
+      );
+      if (this.currentSegmentId({ kind: 'miniapp', appId }) === targetSegmentId) {
+        this.commitMiniAppHiddenSession(appId, candidate);
+      }
+      return candidate;
+    })().finally(() => {
+      if (this.pendingMiniAppSessionCreates.get(inflightKey) === createPromise) {
+        this.pendingMiniAppSessionCreates.delete(inflightKey);
+      }
+    });
+
+    this.pendingMiniAppSessionCreates.set(inflightKey, createPromise);
+    return createPromise;
   }
 
   private ensureMiniAppDetail(appId: string): DetailState {
-    const existing = this.state.details[appId];
+    if (FORBIDDEN_APP_KEYS.has(appId)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', `Invalid MiniApp appId "${appId}".`);
+    }
+    const existing = getOwn(this.state.details, appId);
     if (existing) {
       if (!existing.conversationId) {
         const patched: DetailState = {
@@ -1763,7 +2018,7 @@ export class TinyBunnyCoreEngine {
 
     const app = this.state.board.miniapps.find((item) => item.id === appId);
     const displayName = app?.name ?? appId;
-    const segSeq = (this.state.miniAppSegmentSeq[appId] ?? 0) + 1;
+    const segSeq = (getOwn(this.state.miniAppSegmentSeq, appId) ?? 0) + 1;
     this.state.miniAppSegmentSeq[appId] = segSeq;
 
     const detail: DetailState = {
@@ -1785,7 +2040,7 @@ export class TinyBunnyCoreEngine {
     };
     const nowMs = Date.now();
     this.state.details[appId] = detail;
-    if (!this.state.miniAppSessionTimestamps[appId]) {
+    if (!getOwn(this.state.miniAppSessionTimestamps, appId)) {
       this.state.miniAppSessionTimestamps[appId] = { createdAtMs: nowMs, updatedAtMs: nowMs };
     }
     this.persistState();
@@ -2026,6 +2281,9 @@ export class TinyBunnyCoreEngine {
                 .catch(() => undefined);
             }
           }
+          await this.runtimeHost
+            .syncCapabilityRoles(this.buildFourTierModelConfig())
+            .catch(() => undefined);
           await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
         } else if (this.runtimeMode !== 'offline') {
           await this.ensureLiveRuntime();
@@ -2074,6 +2332,11 @@ export class TinyBunnyCoreEngine {
                 })
                 .catch(() => undefined);
             }
+          }
+          if (this.runtimeHost) {
+            await this.runtimeHost
+              .syncCapabilityRoles(this.buildFourTierModelConfig())
+              .catch(() => undefined);
             await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
           }
         }
@@ -2093,13 +2356,9 @@ export class TinyBunnyCoreEngine {
             })
             .catch(() => undefined);
         }
-        await ensureCapabilityRoleAgents(
-          { dataDir: this.dataDir, host: this.runtimeHost.host },
-          {
-            models: this.buildFourTierModelConfig(),
-            defaultWorkspaceDir: this.defaultWorkspaceDir,
-          },
-        ).catch(() => undefined);
+        await this.runtimeHost
+          .syncCapabilityRoles(this.buildFourTierModelConfig())
+          .catch(() => undefined);
         await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
       } else if (this.runtimeMode !== 'offline' && this.settings.hasConfiguredLiveProvider()) {
         await this.ensureLiveRuntime();
@@ -2141,19 +2400,14 @@ export class TinyBunnyCoreEngine {
 
   private assertFoldersAuthorized(folders: readonly FolderRef[]): void {
     for (const folder of folders) {
-      if (!this.settings.isFolderGranted(folder.id)) {
-        throw new HttpError(
-          403,
-          'FOLDER_NOT_AUTHORIZED',
-          `Folder "${folder.id}" is not authorized or access was revoked.`,
-        );
-      }
+      // Uniformly verify both grant metadata and canonical host path across send/steer/enqueue/edit.
+      this.resolveAuthorizedFolderPath(folder.id);
     }
   }
 
   /**
    * Resolves a public Shell conversation handle (`"bunny"` or `"miniapp:<appId>"`).
-   * Strictly rejects upstream/hidden runtime session IDs so Renderer can never address them directly.
+   * Strictly rejects upstream/hidden/retired runtime session IDs and prototype-polluting keys.
    */
   private resolvePublicConversation(rawId: string): {
     readonly conversationId: ConversationId;
@@ -2168,6 +2422,9 @@ export class TinyBunnyCoreEngine {
       throw new HttpError(404, 'NOT_FOUND', `Conversation "${id}" was not found.`);
     }
     if (this.miniAppAgentGateway.isHiddenSession(id)) {
+      throw new HttpError(404, 'NOT_FOUND', `Conversation "${id}" was not found.`);
+    }
+    if (this.retiredMiniAppRuntimeSessions.has(id)) {
       throw new HttpError(404, 'NOT_FOUND', `Conversation "${id}" was not found.`);
     }
     for (const binding of this.miniAppRuntimeSessions.values()) {
@@ -2191,7 +2448,13 @@ export class TinyBunnyCoreEngine {
 
     if (id.startsWith('miniapp:')) {
       const appId = id.slice('miniapp:'.length).trim();
-      if (!appId || appId.includes('/') || appId.includes('\\') || appId.startsWith('miniapp:')) {
+      if (
+        !appId ||
+        FORBIDDEN_APP_KEYS.has(appId) ||
+        appId.includes('/') ||
+        appId.includes('\\') ||
+        appId.startsWith('miniapp:')
+      ) {
         throw new HttpError(400, 'VALIDATION_ERROR', `Invalid MiniApp conversationId "${id}".`);
       }
       return {
@@ -2202,8 +2465,9 @@ export class TinyBunnyCoreEngine {
     }
 
     if (
-      Object.prototype.hasOwnProperty.call(this.state.details, id) ||
-      this.state.board.miniapps.some((app) => app.id === id)
+      !FORBIDDEN_APP_KEYS.has(id) &&
+      (Object.prototype.hasOwnProperty.call(this.state.details, id) ||
+        this.state.board.miniapps.some((app) => app.id === id))
     ) {
       return {
         conversationId: toMiniAppConversationId(id),
@@ -2215,25 +2479,27 @@ export class TinyBunnyCoreEngine {
     throw new HttpError(404, 'NOT_FOUND', `Conversation "${id}" was not found.`);
   }
 
-  private getOrCreateQueueRecord(conversationId: ConversationId): PersistedConversationQueue {
-    let record = this.state.queues[conversationId];
-    if (!record) {
-      record = { revisionSeq: 0, messages: [] };
-      this.state.queues[conversationId] = record;
+  private getQueueRecordSnapshot(conversationId: ConversationId): PersistedConversationQueue {
+    const existing = getOwn(this.state.queues, conversationId);
+    if (!existing) {
+      return { revisionSeq: 0, messages: [] };
     }
-    return record;
-  }
-
-  private toConversationQueue(conversationId: ConversationId): ConversationQueue {
-    const record = this.getOrCreateQueueRecord(conversationId);
     return {
-      conversationId,
-      revision: `qrev-${record.revisionSeq}`,
-      messages: record.messages.map((msg) => ({
+      revisionSeq: existing.revisionSeq,
+      messages: existing.messages.map((msg) => ({
         ...msg,
         attachments: msg.attachments.map((a) => ({ ...a })),
         folders: msg.folders.map((f) => ({ ...f })),
       })),
+    };
+  }
+
+  private toConversationQueue(conversationId: ConversationId): ConversationQueue {
+    const record = this.getQueueRecordSnapshot(conversationId);
+    return {
+      conversationId,
+      revision: `qrev-${record.revisionSeq}`,
+      messages: record.messages,
     };
   }
 
@@ -2263,67 +2529,71 @@ export class TinyBunnyCoreEngine {
     };
   }
 
-  private async syncQueueFromLiveRuntime(
+  private buildNextRequestDedupeEntries(
     conversationId: ConversationId,
-    runtimeSessionId: string,
-  ): Promise<ConversationQueue> {
-    if (!this.runtimeHost) {
-      return this.toConversationQueue(conversationId);
+    newEntry: RequestDedupeEntry,
+    pendingQueueIds: ReadonlySet<string>,
+  ): RequestDedupeEntry[] {
+    const existing = getOwn(this.state.requestDedupe, conversationId) ?? [];
+    const filtered = existing.filter((e) => e.requestId !== newEntry.requestId);
+    filtered.push(newEntry);
+
+    // Protect all entries tied to currently pending queued messages from LRU eviction.
+    const pinned: RequestDedupeEntry[] = [];
+    const nonPinned: RequestDedupeEntry[] = [];
+    for (const entry of filtered) {
+      if (entry.queuedMessageId && pendingQueueIds.has(entry.queuedMessageId)) {
+        pinned.push(entry);
+      } else {
+        nonPinned.push(entry);
+      }
     }
-    const live = await this.runtimeHost.cliService.listQueueMessages({ id: runtimeSessionId });
-    const liveItems = live.items ?? [];
-    const record = this.getOrCreateQueueRecord(conversationId);
-    const existingById = new Map(record.messages.map((m) => [m.id, m]));
-
-    const nextMessages: QueuedMessage[] = liveItems
-      .filter((item): item is typeof item & { itemId: string } => typeof item.itemId === 'string' && item.itemId.length > 0)
-      .map((item) => {
-        const preserved = existingById.get(item.itemId);
-        if (preserved) {
-          return preserved;
-        }
-        const enqueuedAt =
-          typeof item.createdAt === 'number' && item.createdAt > 0
-            ? new Date(item.createdAt).toISOString()
-            : new Date().toISOString();
-        return {
-          id: item.itemId,
-          enqueuedAt,
-          text: item.content ?? '',
-          attachments: [],
-          folders: [],
-        };
-      });
-
-    const changed =
-      nextMessages.length !== record.messages.length ||
-      nextMessages.some((msg, idx) => msg.id !== record.messages[idx]?.id || msg.text !== record.messages[idx]?.text);
-
-    if (changed) {
-      record.messages = nextMessages;
-      record.revisionSeq += 1;
-      this.persistState();
-      return this.emitQueueChanged(conversationId);
-    }
-    return this.toConversationQueue(conversationId);
+    const keptNonPinned =
+      nonPinned.length > MAX_REQUEST_DEDUPE_PER_CONVERSATION
+        ? nonPinned.slice(nonPinned.length - MAX_REQUEST_DEDUPE_PER_CONVERSATION)
+        : nonPinned;
+    return [...pinned, ...keptNonPinned];
   }
 
-  private recordRequestDedupe(
+  private recordRequestDedupeInMemory(
     conversationId: ConversationId,
-    requestId: string,
-    fingerprint: string,
-    result: SendConversationResult,
+    entry: RequestDedupeEntry,
+    entriesForPersist?: readonly RequestDedupeEntry[],
   ): void {
+    if (entriesForPersist) {
+      const nextMap = new Map<string, RequestDedupeEntry>();
+      for (const item of entriesForPersist) {
+        nextMap.set(item.requestId, item);
+      }
+      this.requestDedupe.set(conversationId, nextMap);
+      return;
+    }
     let map = this.requestDedupe.get(conversationId);
     if (!map) {
       map = new Map();
       this.requestDedupe.set(conversationId, map);
     }
-    map.set(requestId, { fingerprint, result });
-    if (map.size > MAX_REQUEST_DEDUPE_PER_CONVERSATION) {
-      const oldestKey = map.keys().next().value;
-      if (oldestKey !== undefined) map.delete(oldestKey);
-    }
+    map.set(entry.requestId, entry);
+  }
+
+  private persistRequestDedupeEntry(
+    conversationId: ConversationId,
+    entry: RequestDedupeEntry,
+  ): void {
+    const pendingIds = new Set(
+      (getOwn(this.state.queues, conversationId)?.messages ?? []).map((m) => m.id),
+    );
+    const nextEntries = this.buildNextRequestDedupeEntries(conversationId, entry, pendingIds);
+    const nextState: PersistedCoreState = {
+      ...this.state,
+      requestDedupe: {
+        ...this.state.requestDedupe,
+        [conversationId]: nextEntries,
+      },
+    };
+    writeJsonAtomic(this.statePath, nextState);
+    this.state = nextState;
+    this.recordRequestDedupeInMemory(conversationId, entry, nextEntries);
   }
 
   private lookupRequestDedupe(
@@ -2372,23 +2642,44 @@ export class TinyBunnyCoreEngine {
     }
   }
 
-  private async abortAndAwaitActiveTurn(turnKey: string, sessionIdToAbort?: string): Promise<void> {
+  private async abortAndAwaitActiveTurn(
+    turnKey: string,
+    sessionIdToAbort?: string,
+    options: { readonly propagateRuntimeAbortError?: boolean } = {},
+  ): Promise<{ readonly targetController?: AbortController }> {
     const controller = this.activeTurnControllers.get(turnKey);
+    const activePromise = this.activeTurnPromisesByKey.get(turnKey);
     if (controller) {
       controller.abort();
     }
     if (sessionIdToAbort && this.runtimeHost) {
-      await this.runtimeHost.cliService
-        .abortSession({ id: sessionIdToAbort })
-        .catch(() => undefined);
+      try {
+        const abortRes = await this.runtimeHost.cliService.abortSession({ id: sessionIdToAbort });
+        if (options.propagateRuntimeAbortError && abortRes && abortRes.success === false) {
+          throw new HttpError(
+            502,
+            'STOP_FAILED',
+            `Runtime did not confirm stop for session "${sessionIdToAbort}".`,
+          );
+        }
+      } catch (error) {
+        if (options.propagateRuntimeAbortError) {
+          if (error instanceof HttpError) throw error;
+          const message = error instanceof Error ? error.message : String(error);
+          throw new HttpError(502, 'STOP_FAILED', `Failed to stop runtime turn: ${message}`);
+        }
+      }
     }
-    const activePromise = this.activeTurnPromisesByKey.get(turnKey);
     if (activePromise) {
       await activePromise.catch(() => undefined);
     }
+    return { targetController: controller };
   }
 
-  private ensureMiniAppPresentForChat(appId: string): DetailState {
+  private ensureMiniAppPresentForChat(
+    appId: string,
+    options: { readonly clearDraft?: boolean } = {},
+  ): DetailState {
     const existingApp = this.state.board.miniapps.find((a) => a.id === appId);
     if (!existingApp) {
       const created = this.upsertMiniAppRecord({
@@ -2402,9 +2693,11 @@ export class TinyBunnyCoreEngine {
       this.events.emit({ type: 'miniapp.changed', app: created });
     }
     const detail = this.ensureMiniAppDetail(appId);
-    this.miniAppGateway.clearDraft(appId);
-    if (this.state.miniAppDrafts[appId] !== undefined) {
-      delete this.state.miniAppDrafts[appId];
+    if (options.clearDraft !== false) {
+      this.miniAppGateway.clearDraft(appId);
+      if (getOwn(this.state.miniAppDrafts, appId) !== undefined) {
+        delete this.state.miniAppDrafts[appId];
+      }
     }
     return detail;
   }
@@ -2418,6 +2711,7 @@ export class TinyBunnyCoreEngine {
     readonly legacyAttachments: readonly Attachment[];
     readonly resolvedAttachments: readonly ResolvedAttachment[];
     readonly folders: readonly FolderRef[];
+    readonly clearMiniAppDraft?: boolean;
   }): void {
     const {
       conversationId,
@@ -2428,13 +2722,16 @@ export class TinyBunnyCoreEngine {
       legacyAttachments,
       resolvedAttachments,
       folders,
+      clearMiniAppDraft = true,
     } = input;
 
     let expectedSegmentId: string;
     if (source.kind === 'bunny') {
       expectedSegmentId = this.state.bunny.segmentId;
     } else {
-      expectedSegmentId = this.ensureMiniAppPresentForChat(source.appId).segmentId;
+      expectedSegmentId = this.ensureMiniAppPresentForChat(source.appId, {
+        clearDraft: clearMiniAppDraft,
+      }).segmentId;
     }
 
     const userMsg: ChatMessage = {
@@ -2451,8 +2748,14 @@ export class TinyBunnyCoreEngine {
     this.appendConversationMessage(source, userMsg);
 
     const controller = new AbortController();
+    const executionKind: 'live' | 'offline' =
+      this.runtimeMode !== 'offline' && this.settings.hasConfiguredLiveProvider()
+        ? 'live'
+        : 'offline';
     this.activeTurnControllers.set(turnKey, controller);
+    this.activeTurnExecutionKind.set(turnKey, executionKind);
     this.activeTurnSteers.set(turnKey, []);
+    this.pendingStartupSteers.set(turnKey, []);
 
     let completedNaturally = false;
     const runPromise = this.executeConversationTurn({
@@ -2485,11 +2788,13 @@ export class TinyBunnyCoreEngine {
       .finally(() => {
         if (this.activeTurnControllers.get(turnKey) === controller) {
           this.activeTurnControllers.delete(turnKey);
+          this.activeTurnExecutionKind.delete(turnKey);
         }
         if (this.activeTurnPromisesByKey.get(turnKey) === runPromise) {
           this.activeTurnPromisesByKey.delete(turnKey);
         }
         this.activeTurnSteers.delete(turnKey);
+        this.pendingStartupSteers.delete(turnKey);
 
         if (
           completedNaturally &&
@@ -2520,47 +2825,59 @@ export class TinyBunnyCoreEngine {
     if (this.closed) return;
     await this.withConversationLock(turnKey, async () => {
       if (this.closed || this.isConversationBusy(turnKey)) return;
-      if (this.state.cards.some((c) => c.state === 'pending')) return;
-
-      const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
-      if (runtimeSession && this.settings.hasConfiguredLiveProvider()) {
-        // Live runtime owns automatic queue dispatch; sync our projected snapshot.
-        await this.syncQueueFromLiveRuntime(conversationId, runtimeSession.sessionId).catch(
-          () => undefined,
-        );
+      if (this.hasPendingCardsForConversation(source)) {
+        this.pausedQueueConversations.add(conversationId);
         return;
       }
 
-      const queue = this.getOrCreateQueueRecord(conversationId);
-      if (queue.messages.length === 0) return;
+      // Core's persisted queue is the sole dispatcher for BOTH online and offline turns so every
+      // dequeued message becomes a visible user turn, streamed reply, and pure-history entry.
+      while (!this.closed && !this.isConversationBusy(turnKey)) {
+        const currentQueue = this.getQueueRecordSnapshot(conversationId);
+        if (currentQueue.messages.length === 0) return;
 
-      const next = queue.messages.shift()!;
-      queue.revisionSeq += 1;
-      this.persistState();
-      this.emitQueueChanged(conversationId);
+        const [next, ...remaining] = currentQueue.messages;
+        const nextQueues: Record<string, PersistedConversationQueue> = {
+          ...this.state.queues,
+          [conversationId]: {
+            revisionSeq: currentQueue.revisionSeq + 1,
+            messages: remaining,
+          },
+        };
+        const nextState: PersistedCoreState = {
+          ...this.state,
+          queues: nextQueues,
+        };
+        writeJsonAtomic(this.statePath, nextState);
+        this.state = nextState;
+        this.emitQueueChanged(conversationId);
 
-      try {
-        this.assertFoldersAuthorized(next.folders);
-        const resolved = this.attachments.resolveOwned(next.attachments);
-        this.startConversationTurnLocked({
-          conversationId,
-          source,
-          turnKey,
-          text: next.text,
-          attachmentRefs: resolved.map((r) => r.ref),
-          legacyAttachments: toLegacyAttachments(resolved.map((r) => r.ref)),
-          resolvedAttachments: resolved,
-          folders: next.folders,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.appendConversationMessage(source, {
-          id: `msg-n-${randomUUID().slice(0, 8)}`,
-          at: new Date().toISOString(),
-          kind: 'notice',
-          tone: 'error',
-          text: `排队消息无法发送：${message}`,
-        });
+        try {
+          this.assertFoldersAuthorized(next.folders);
+          const resolved = this.attachments.resolveOwned(next.attachments);
+          this.startConversationTurnLocked({
+            conversationId,
+            source,
+            turnKey,
+            text: next.text,
+            attachmentRefs: resolved.map((r) => r.ref),
+            legacyAttachments: toLegacyAttachments(resolved.map((r) => r.ref)),
+            resolvedAttachments: resolved,
+            folders: next.folders,
+            clearMiniAppDraft: false,
+          });
+          return;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.appendConversationMessage(source, {
+            id: `msg-n-${randomUUID().slice(0, 8)}`,
+            at: new Date().toISOString(),
+            kind: 'notice',
+            tone: 'error',
+            text: `排队消息无法发送：${message}`,
+          });
+          // Continue to dispatch any subsequent valid queued items instead of stalling the queue.
+        }
       }
     });
   }
@@ -2630,7 +2947,7 @@ export class TinyBunnyCoreEngine {
       deliveryMode,
       text: input.text,
       attachments: input.attachments.map((a) => a.id),
-      folders: input.folders.map((f) => f.id),
+      folders: input.folders.map((f) => ({ id: f.id, name: f.name, kind: f.kind })),
     });
 
     const cachedBeforeLock = this.lookupRequestDedupe(conversationId, input.requestId, fingerprint);
@@ -2640,7 +2957,6 @@ export class TinyBunnyCoreEngine {
     const resolvedAttachments = this.attachments.resolveOwned(input.attachments);
     const authoritativeRefs = resolvedAttachments.map((r) => r.ref);
     const legacyAttachments = toLegacyAttachments(authoritativeRefs);
-    const upstreamAttachments: AttachmentInput[] = resolvedAttachments.map((r) => r.upstream);
 
     return this.withConversationLock(turnKey, async () => {
       const cached = this.lookupRequestDedupe(conversationId, input.requestId, fingerprint);
@@ -2665,17 +2981,23 @@ export class TinyBunnyCoreEngine {
           legacyAttachments,
           resolvedAttachments,
           folders: input.folders,
+          clearMiniAppDraft: true,
         });
         const result: SendConversationResult = {
           deliveryMode: 'send',
           requestId: input.requestId,
         };
-        this.recordRequestDedupe(conversationId, input.requestId, fingerprint, result);
+        this.persistRequestDedupeEntry(conversationId, {
+          requestId: input.requestId,
+          fingerprint,
+          result,
+        });
         return result;
       }
 
       if (deliveryMode === 'steer') {
         if (!busy) {
+          // Idle steer starts a fresh turn; honestly report deliveryMode: 'send'.
           this.startConversationTurnLocked({
             conversationId,
             source,
@@ -2685,65 +3007,126 @@ export class TinyBunnyCoreEngine {
             legacyAttachments,
             resolvedAttachments,
             folders: input.folders,
+            clearMiniAppDraft: true,
           });
           const result: SendConversationResult = {
-            deliveryMode: 'steer',
+            deliveryMode: 'send',
             requestId: input.requestId,
           };
-          this.recordRequestDedupe(conversationId, input.requestId, fingerprint, result);
+          this.persistRequestDedupeEntry(conversationId, {
+            requestId: input.requestId,
+            fingerprint,
+            result,
+          });
           return result;
         }
 
-        const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
-        if (runtimeSession && this.runtimeHost && this.settings.hasConfiguredLiveProvider()) {
-          const promptContent = formatWishPrompt(
-            input.text,
-            input.folders,
-            (id) => this.resolveAuthorizedFolderPath(id),
-          );
-          const steerAttachments = resolvedAttachments.map((item) => ({
-            type: item.ref.kind === 'image' ? 'image' : 'file',
-            filePath: item.filePath,
-            fileName: item.ref.name,
-            mimeType: item.ref.mimeType,
-            sizeBytes: item.ref.sizeBytes,
-          }));
-          const steerReceipt = await this.runtimeHost.cliService.steer({
-            sessionId: runtimeSession.sessionId,
-            source: 'api',
-            message: {
-              content: promptContent,
-              ...(steerAttachments.length > 0 ? { attachments: steerAttachments } : {}),
-            },
-            producerId: 'tiny-bunny',
-            idempotencyKey: input.requestId,
-            raceFallback: 'queue',
-          });
+        const isLiveTurn = this.activeTurnExecutionKind.get(turnKey) === 'live';
+        if (isLiveTurn) {
+          const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
+          if (runtimeSession && this.runtimeHost) {
+            const promptContent = formatWishPrompt(
+              input.text,
+              input.folders,
+              (id) => this.resolveAuthorizedFolderPath(id),
+            );
+            const steerAttachments = resolvedAttachments.map((item) => ({
+              type: item.ref.kind === 'image' ? 'image' : 'file',
+              filePath: item.filePath,
+              fileName: item.ref.name,
+              mimeType: item.ref.mimeType,
+              sizeBytes: item.ref.sizeBytes,
+            }));
+            const steerReceipt = await this.runtimeHost.cliService.steer({
+              sessionId: runtimeSession.sessionId,
+              source: 'api',
+              message: {
+                content: promptContent,
+                ...(steerAttachments.length > 0 ? { attachments: steerAttachments } : {}),
+              },
+              producerId: 'tiny-bunny',
+              idempotencyKey: input.requestId,
+              raceFallback: 'queue',
+            });
 
-          if (steerReceipt.mode === 'queued') {
-            const queuedMsg: QueuedMessage = {
-              id: steerReceipt.queue.itemId,
-              enqueuedAt: new Date().toISOString(),
-              text: input.text,
-              attachments: authoritativeRefs,
-              folders: input.folders.map((f) => ({ ...f })),
-            };
-            const queue = this.getOrCreateQueueRecord(conversationId);
-            if (!queue.messages.some((m) => m.id === queuedMsg.id)) {
-              queue.messages.push(queuedMsg);
-              queue.revisionSeq += 1;
-              this.persistState();
+            if (steerReceipt.mode === 'queued') {
+              // Remove any race-fallback copy from upstream queue and store authoritatively in Core's queue.
+              await this.runtimeHost.cliService
+                .deleteQueueItem({
+                  id: runtimeSession.sessionId,
+                  itemId: steerReceipt.queue.itemId,
+                })
+                .catch(() => undefined);
+              const queuedMsg: QueuedMessage = {
+                id: `q-${randomUUID().slice(0, 8)}`,
+                enqueuedAt: new Date().toISOString(),
+                text: input.text,
+                attachments: authoritativeRefs,
+                folders: input.folders.map((f) => ({ ...f })),
+              };
+              const currentQueue = this.getQueueRecordSnapshot(conversationId);
+              const nextMessages = [...currentQueue.messages, queuedMsg];
+              const result: SendConversationResult = {
+                deliveryMode: 'enqueue',
+                requestId: input.requestId,
+                message: queuedMsg,
+              };
+              const pendingIds = new Set(nextMessages.map((m) => m.id));
+              const nextDedupe = this.buildNextRequestDedupeEntries(
+                conversationId,
+                {
+                  requestId: input.requestId,
+                  fingerprint,
+                  result,
+                  queuedMessageId: queuedMsg.id,
+                },
+                pendingIds,
+              );
+              const nextState: PersistedCoreState = {
+                ...this.state,
+                queues: {
+                  ...this.state.queues,
+                  [conversationId]: {
+                    revisionSeq: currentQueue.revisionSeq + 1,
+                    messages: nextMessages,
+                  },
+                },
+                requestDedupe: {
+                  ...this.state.requestDedupe,
+                  [conversationId]: nextDedupe,
+                },
+              };
+              writeJsonAtomic(this.statePath, nextState);
+              this.state = nextState;
+              this.recordRequestDedupeInMemory(
+                conversationId,
+                {
+                  requestId: input.requestId,
+                  fingerprint,
+                  result,
+                  queuedMessageId: queuedMsg.id,
+                },
+                nextDedupe,
+              );
               this.emitQueueChanged(conversationId);
+              return result;
             }
-            const result: SendConversationResult = {
-              deliveryMode: 'enqueue',
-              requestId: input.requestId,
-              message: queuedMsg,
-            };
-            this.recordRequestDedupe(conversationId, input.requestId, fingerprint, result);
-            return result;
+          } else {
+            // Live turn is still initializing its hidden session: buffer startup steer for delivery once ready.
+            const pendingList = this.pendingStartupSteers.get(turnKey);
+            if (pendingList) {
+              pendingList.push({
+                requestId: input.requestId,
+                text: input.text,
+                attachments: resolvedAttachments,
+                folders: input.folders.map((f) => ({ ...f })),
+              });
+            }
           }
 
+          if (source.kind === 'miniapp') {
+            this.ensureMiniAppPresentForChat(source.appId, { clearDraft: true });
+          }
           this.appendConversationMessage(source, {
             id: `msg-u-${randomUUID().slice(0, 8)}`,
             at: new Date().toISOString(),
@@ -2757,13 +3140,17 @@ export class TinyBunnyCoreEngine {
             deliveryMode: 'steer',
             requestId: input.requestId,
           };
-          this.recordRequestDedupe(conversationId, input.requestId, fingerprint, result);
+          this.persistRequestDedupeEntry(conversationId, {
+            requestId: input.requestId,
+            fingerprint,
+            result,
+          });
           return result;
         }
 
         // Offline non-destructive steer: inject into running turn without aborting it.
         if (source.kind === 'miniapp') {
-          this.ensureMiniAppPresentForChat(source.appId);
+          this.ensureMiniAppPresentForChat(source.appId, { clearDraft: true });
         }
         this.appendConversationMessage(source, {
           id: `msg-u-${randomUUID().slice(0, 8)}`,
@@ -2782,61 +3169,74 @@ export class TinyBunnyCoreEngine {
           deliveryMode: 'steer',
           requestId: input.requestId,
         };
-        this.recordRequestDedupe(conversationId, input.requestId, fingerprint, result);
+        this.persistRequestDedupeEntry(conversationId, {
+          requestId: input.requestId,
+          fingerprint,
+          result,
+        });
         return result;
       }
 
-      // deliveryMode === 'enqueue'
-      let itemId = `q-${randomUUID().slice(0, 8)}`;
-      const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
-      if (runtimeSession && this.runtimeHost && this.settings.hasConfiguredLiveProvider()) {
-        const promptContent = formatWishPrompt(
-          input.text,
-          input.folders,
-          (id) => this.resolveAuthorizedFolderPath(id),
-        );
-        const enq = await this.runtimeHost.cliService.enqueueMessage({
-          id: runtimeSession.sessionId,
-          content: promptContent,
-          ...(upstreamAttachments.length > 0 ? { attachments: upstreamAttachments } : {}),
-          clientRequestId: input.requestId,
-        });
-        if (enq.itemId) {
-          itemId = enq.itemId;
-        }
-      }
-
+      // deliveryMode === 'enqueue': Core's persisted queue is the single source of truth.
+      // Write candidate state atomically to disk BEFORE updating memory or emitting SSE.
       const queuedMsg: QueuedMessage = {
-        id: itemId,
+        id: `q-${randomUUID().slice(0, 8)}`,
         enqueuedAt: new Date().toISOString(),
         text: input.text,
         attachments: authoritativeRefs,
         folders: input.folders.map((f) => ({ ...f })),
       };
-      const queue = this.getOrCreateQueueRecord(conversationId);
-      queue.messages.push(queuedMsg);
-      queue.revisionSeq += 1;
-      this.persistState();
-      this.emitQueueChanged(conversationId);
-
+      const currentQueue = this.getQueueRecordSnapshot(conversationId);
+      const nextMessages = [...currentQueue.messages, queuedMsg];
       const result: SendConversationResult = {
         deliveryMode: 'enqueue',
         requestId: input.requestId,
         message: queuedMsg,
       };
-      this.recordRequestDedupe(conversationId, input.requestId, fingerprint, result);
+      const pendingIds = new Set(nextMessages.map((m) => m.id));
+      const dedupeEntry: RequestDedupeEntry = {
+        requestId: input.requestId,
+        fingerprint,
+        result,
+        queuedMessageId: queuedMsg.id,
+      };
+      const nextDedupe = this.buildNextRequestDedupeEntries(
+        conversationId,
+        dedupeEntry,
+        pendingIds,
+      );
+      const nextDrafts = { ...this.state.miniAppDrafts };
+      if (source.kind === 'miniapp') {
+        delete nextDrafts[source.appId];
+      }
+      const nextState: PersistedCoreState = {
+        ...this.state,
+        miniAppDrafts: nextDrafts,
+        queues: {
+          ...this.state.queues,
+          [conversationId]: {
+            revisionSeq: currentQueue.revisionSeq + 1,
+            messages: nextMessages,
+          },
+        },
+        requestDedupe: {
+          ...this.state.requestDedupe,
+          [conversationId]: nextDedupe,
+        },
+      };
+      writeJsonAtomic(this.statePath, nextState);
+      this.state = nextState;
+      if (source.kind === 'miniapp') {
+        this.miniAppGateway.clearDraft(source.appId);
+      }
+      this.recordRequestDedupeInMemory(conversationId, dedupeEntry, nextDedupe);
+      this.emitQueueChanged(conversationId);
       return result;
     });
   }
 
   async listConversationQueue(rawConversationId: string): Promise<ConversationQueue> {
-    const { conversationId, source } = this.resolvePublicConversation(rawConversationId);
-    const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
-    if (runtimeSession && this.runtimeHost && this.settings.hasConfiguredLiveProvider()) {
-      return this.syncQueueFromLiveRuntime(conversationId, runtimeSession.sessionId).catch(() =>
-        this.toConversationQueue(conversationId),
-      );
-    }
+    const { conversationId } = this.resolvePublicConversation(rawConversationId);
     return this.toConversationQueue(conversationId);
   }
 
@@ -2854,15 +3254,14 @@ export class TinyBunnyCoreEngine {
     messageId: string,
     input: UpdateQueuedMessageInput,
   ): Promise<ConversationQueue> {
-    const { conversationId, source, turnKey } = this.resolvePublicConversation(rawConversationId);
+    const { conversationId, turnKey } = this.resolvePublicConversation(rawConversationId);
     this.assertFoldersAuthorized(input.content.folders);
     const resolvedAttachments = this.attachments.resolveOwned(input.content.attachments);
     const authoritativeRefs = resolvedAttachments.map((r) => r.ref);
-    const upstreamAttachments: AttachmentInput[] = resolvedAttachments.map((r) => r.upstream);
 
     return this.withConversationLock(turnKey, async () => {
-      const queue = this.getOrCreateQueueRecord(conversationId);
-      const currentRevision = `qrev-${queue.revisionSeq}`;
+      const currentQueue = this.getQueueRecordSnapshot(conversationId);
+      const currentRevision = `qrev-${currentQueue.revisionSeq}`;
       if (input.expectedRevision !== currentRevision) {
         throw new HttpError(
           409,
@@ -2870,34 +3269,30 @@ export class TinyBunnyCoreEngine {
           `Queue revision mismatch: expected "${input.expectedRevision}", current is "${currentRevision}".`,
         );
       }
-      const idx = queue.messages.findIndex((m) => m.id === messageId);
+      const idx = currentQueue.messages.findIndex((m) => m.id === messageId);
       if (idx < 0) {
         throw new HttpError(404, 'NOT_FOUND', `Queued message "${messageId}" was not found.`);
       }
 
-      const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
-      if (runtimeSession && this.runtimeHost && this.settings.hasConfiguredLiveProvider()) {
-        const promptContent = formatWishPrompt(
-          input.content.text,
-          input.content.folders,
-          (id) => this.resolveAuthorizedFolderPath(id),
-        );
-        await this.runtimeHost.cliService.updateQueueItem({
-          id: runtimeSession.sessionId,
-          itemId: messageId,
-          content: promptContent,
-          attachments: upstreamAttachments,
-        });
-      }
-
-      queue.messages[idx] = {
-        ...queue.messages[idx],
+      const nextMessages = [...currentQueue.messages];
+      nextMessages[idx] = {
+        ...nextMessages[idx],
         text: input.content.text,
         attachments: authoritativeRefs,
         folders: input.content.folders.map((f) => ({ ...f })),
       };
-      queue.revisionSeq += 1;
-      this.persistState();
+      const nextState: PersistedCoreState = {
+        ...this.state,
+        queues: {
+          ...this.state.queues,
+          [conversationId]: {
+            revisionSeq: currentQueue.revisionSeq + 1,
+            messages: nextMessages,
+          },
+        },
+      };
+      writeJsonAtomic(this.statePath, nextState);
+      this.state = nextState;
       return this.emitQueueChanged(conversationId);
     });
   }
@@ -2906,11 +3301,11 @@ export class TinyBunnyCoreEngine {
     rawConversationId: string,
     input: ReorderQueuedMessagesInput,
   ): Promise<ConversationQueue> {
-    const { conversationId, source, turnKey } = this.resolvePublicConversation(rawConversationId);
+    const { conversationId, turnKey } = this.resolvePublicConversation(rawConversationId);
 
     return this.withConversationLock(turnKey, async () => {
-      const queue = this.getOrCreateQueueRecord(conversationId);
-      const currentRevision = `qrev-${queue.revisionSeq}`;
+      const currentQueue = this.getQueueRecordSnapshot(conversationId);
+      const currentRevision = `qrev-${currentQueue.revisionSeq}`;
       if (input.expectedRevision !== currentRevision) {
         throw new HttpError(
           409,
@@ -2918,9 +3313,9 @@ export class TinyBunnyCoreEngine {
           `Queue revision mismatch: expected "${input.expectedRevision}", current is "${currentRevision}".`,
         );
       }
-      const byId = new Map(queue.messages.map((m) => [m.id, m]));
+      const byId = new Map(currentQueue.messages.map((m) => [m.id, m]));
       if (
-        input.messageIds.length !== queue.messages.length ||
+        input.messageIds.length !== currentQueue.messages.length ||
         input.messageIds.some((id) => !byId.has(id))
       ) {
         throw new HttpError(
@@ -2930,17 +3325,18 @@ export class TinyBunnyCoreEngine {
         );
       }
 
-      const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
-      if (runtimeSession && this.runtimeHost && this.settings.hasConfiguredLiveProvider()) {
-        await this.runtimeHost.cliService.reorderQueue({
-          id: runtimeSession.sessionId,
-          itemIds: [...input.messageIds],
-        });
-      }
-
-      queue.messages = input.messageIds.map((id) => byId.get(id)!);
-      queue.revisionSeq += 1;
-      this.persistState();
+      const nextState: PersistedCoreState = {
+        ...this.state,
+        queues: {
+          ...this.state.queues,
+          [conversationId]: {
+            revisionSeq: currentQueue.revisionSeq + 1,
+            messages: input.messageIds.map((id) => byId.get(id)!),
+          },
+        },
+      };
+      writeJsonAtomic(this.statePath, nextState);
+      this.state = nextState;
       return this.emitQueueChanged(conversationId);
     });
   }
@@ -2950,11 +3346,11 @@ export class TinyBunnyCoreEngine {
     messageId: string,
     input: DeleteQueuedMessageInput,
   ): Promise<ConversationQueue> {
-    const { conversationId, source, turnKey } = this.resolvePublicConversation(rawConversationId);
+    const { conversationId, turnKey } = this.resolvePublicConversation(rawConversationId);
 
     return this.withConversationLock(turnKey, async () => {
-      const queue = this.getOrCreateQueueRecord(conversationId);
-      const currentRevision = `qrev-${queue.revisionSeq}`;
+      const currentQueue = this.getQueueRecordSnapshot(conversationId);
+      const currentRevision = `qrev-${currentQueue.revisionSeq}`;
       if (input.expectedRevision !== currentRevision) {
         throw new HttpError(
           409,
@@ -2962,22 +3358,24 @@ export class TinyBunnyCoreEngine {
           `Queue revision mismatch: expected "${input.expectedRevision}", current is "${currentRevision}".`,
         );
       }
-      const idx = queue.messages.findIndex((m) => m.id === messageId);
+      const idx = currentQueue.messages.findIndex((m) => m.id === messageId);
       if (idx < 0) {
         throw new HttpError(404, 'NOT_FOUND', `Queued message "${messageId}" was not found.`);
       }
 
-      const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
-      if (runtimeSession && this.runtimeHost && this.settings.hasConfiguredLiveProvider()) {
-        await this.runtimeHost.cliService.deleteQueueItem({
-          id: runtimeSession.sessionId,
-          itemId: messageId,
-        });
-      }
-
-      queue.messages.splice(idx, 1);
-      queue.revisionSeq += 1;
-      this.persistState();
+      const nextMessages = currentQueue.messages.filter((m) => m.id !== messageId);
+      const nextState: PersistedCoreState = {
+        ...this.state,
+        queues: {
+          ...this.state.queues,
+          [conversationId]: {
+            revisionSeq: currentQueue.revisionSeq + 1,
+            messages: nextMessages,
+          },
+        },
+      };
+      writeJsonAtomic(this.statePath, nextState);
+      this.state = nextState;
       return this.emitQueueChanged(conversationId);
     });
   }
@@ -3031,7 +3429,7 @@ export class TinyBunnyCoreEngine {
         const promptContent = formatWishPrompt(
           text,
           folders,
-          (id) => this.settings.getFolderPath(id),
+          (id) => this.resolveAuthorizedFolderPath(id),
           unresolvedLegacy,
         );
         const opened = await host.cliService.sendMessage({
@@ -3043,6 +3441,39 @@ export class TinyBunnyCoreEngine {
         if (!opened.ok) {
           throw new Error(`${opened.body.key}: ${opened.body.message}`);
         }
+
+        // Flush any steer messages that arrived while the live hidden session was initializing.
+        const startupSteers = this.pendingStartupSteers.get(turnKey);
+        if (startupSteers && startupSteers.length > 0) {
+          const drained = startupSteers.splice(0, startupSteers.length);
+          for (const pending of drained) {
+            const steerPrompt = formatWishPrompt(
+              pending.text,
+              pending.folders,
+              (id) => this.resolveAuthorizedFolderPath(id),
+            );
+            const steerAtts = pending.attachments.map((item) => ({
+              type: item.ref.kind === 'image' ? 'image' : 'file',
+              filePath: item.filePath,
+              fileName: item.ref.name,
+              mimeType: item.ref.mimeType,
+              sizeBytes: item.ref.sizeBytes,
+            }));
+            await host.cliService
+              .steer({
+                sessionId: targetSessionId,
+                source: 'api',
+                message: {
+                  content: steerPrompt,
+                  ...(steerAtts.length > 0 ? { attachments: steerAtts } : {}),
+                },
+                producerId: 'tiny-bunny',
+                idempotencyKey: pending.requestId,
+              })
+              .catch(() => undefined);
+          }
+        }
+
         const assistantId = `msg-a-${randomUUID().slice(0, 8)}`;
         let streamedText = '';
         let finalText = '';
@@ -3088,7 +3519,10 @@ export class TinyBunnyCoreEngine {
         const hasOpenTasks =
           source.kind === 'bunny' &&
           this.state.board.tasks.some((t) => t.state === 'running' || t.state === 'queued');
-        const hasPendingCards = this.state.cards.some((c) => c.state === 'pending');
+        const hasPendingCards = this.hasPendingCardsForConversation(source);
+        if (hasPendingCards) {
+          this.pausedQueueConversations.add(toPublicConversationId(source));
+        }
         this.setConversationStatus(
           source,
           hasPendingCards ? WAITING_STATUS : hasOpenTasks ? BACKGROUND_STATUS : IDLE_STATUS,
@@ -3153,7 +3587,10 @@ export class TinyBunnyCoreEngine {
       artifacts: [],
     });
 
-    const hasPendingCards = this.state.cards.some((c) => c.state === 'pending');
+    const hasPendingCards = this.hasPendingCardsForConversation(source);
+    if (hasPendingCards) {
+      this.pausedQueueConversations.add(toPublicConversationId(source));
+    }
     this.setConversationStatus(source, hasPendingCards ? WAITING_STATUS : IDLE_STATUS);
     return !hasPendingCards;
   }
@@ -3296,11 +3733,7 @@ export class TinyBunnyCoreEngine {
         }
       }
 
-      if (this.runtimeMode === 'live') {
-        return { status: 'failed', code: 'runtime-unavailable' };
-      }
-
-      // Offline mode: compact in place without rotating segmentId or losing messages/tool evidence.
+      // Never fabricate synthetic compaction savings when no live runtime host is attached.
       const messages =
         source.kind === 'bunny'
           ? this.state.bunny.messages
@@ -3308,13 +3741,7 @@ export class TinyBunnyCoreEngine {
       if (messages.length === 0) {
         return { status: 'not-needed' };
       }
-      const totalChars = messages.reduce((sum, msg) => {
-        if ('text' in msg && typeof msg.text === 'string') return sum + msg.text.length;
-        return sum + 32;
-      }, 0);
-      const beforeTokens = Math.max(64, Math.ceil(totalChars / 3));
-      const afterTokens = Math.max(32, Math.floor(beforeTokens * 0.55));
-      return { status: 'compacted', beforeTokens, afterTokens };
+      return { status: 'failed', code: 'runtime-unavailable' };
     });
   }
 
@@ -3528,28 +3955,26 @@ export class TinyBunnyCoreEngine {
         };
       }
 
-      let rotatedHiddenSession: MiniAppHiddenRuntimeSession | undefined;
+      let candidateHiddenSession: MiniAppHiddenRuntimeSession | undefined;
+      let syncedStagedPlugins = false;
       if (this.runtimeHost) {
-        const prevDetail = this.state.details[appId];
-        let syncedStagedPlugins = false;
         try {
-          // Temporarily compute staged plugins and rotate to a fresh hidden runtime session BEFORE committing.
-          this.state.details[appId] = { ...detail, plugins: nextPlugins };
-          await this.syncAppDetailsWithSettings(this.runtimeHost);
+          // Sync staged plugins using candidate override WITHOUT mutating shared `this.state.details`.
+          await this.syncAppDetailsWithSettings(this.runtimeHost, {
+            candidateAppId: appId,
+            candidatePlugins: nextPlugins,
+          });
           syncedStagedPlugins = true;
         } catch {
-          this.state.details[appId] = prevDetail;
           await this.rollbackAppDetailsSync(this.runtimeHost, appId);
           return {
             status: 'failed',
             code: 'reset-failed',
             preservedSegmentId,
           };
-        } finally {
-          this.state.details[appId] = prevDetail;
         }
         try {
-          rotatedHiddenSession = await this.createFreshMiniAppHiddenSession(
+          candidateHiddenSession = await this.createCandidateMiniAppHiddenSession(
             this.runtimeHost,
             appId,
             nextSegmentId,
@@ -3576,7 +4001,7 @@ export class TinyBunnyCoreEngine {
           if (!created.sessionId?.trim()) {
             return { status: 'failed', code: 'reset-failed', preservedSegmentId };
           }
-          rotatedHiddenSession = {
+          candidateHiddenSession = {
             runtimeSessionId: created.sessionId.trim(),
             segmentId: nextSegmentId,
             agentName,
@@ -3590,50 +4015,65 @@ export class TinyBunnyCoreEngine {
         }
       }
 
-      await this.history.archiveSegment(
-        { kind: 'miniapp', appId },
-        preservedSegmentId,
-        detail.messages,
-      );
+      try {
+        await this.history.archiveSegment(
+          { kind: 'miniapp', appId },
+          preservedSegmentId,
+          detail.messages,
+        );
 
-      const hadQueued = (this.state.queues[conversationId]?.messages.length ?? 0) > 0;
-      const nextQueues = { ...this.state.queues };
-      if (hadQueued) {
-        const prevQueue = nextQueues[conversationId]!;
-        nextQueues[conversationId] = {
-          revisionSeq: prevQueue.revisionSeq + 1,
-          messages: [],
-        };
-      }
-      const nextState: PersistedCoreState = {
-        ...this.state,
-        queues: nextQueues,
-        miniAppSegmentSeq: {
-          ...this.state.miniAppSegmentSeq,
-          [appId]: nextSeq,
-        },
-        details: {
-          ...this.state.details,
-          [appId]: {
-            ...detail,
-            conversationId: toMiniAppConversationId(appId),
-            segmentId: nextSegmentId,
-            status: { ...IDLE_STATUS },
-            plugins: nextPlugins,
+        const hadQueued = (getOwn(this.state.queues, conversationId)?.messages.length ?? 0) > 0;
+        const nextQueues = { ...this.state.queues };
+        if (hadQueued) {
+          const prevQueue = nextQueues[conversationId]!;
+          nextQueues[conversationId] = {
+            revisionSeq: prevQueue.revisionSeq + 1,
             messages: [],
+          };
+        }
+        const nextState: PersistedCoreState = {
+          ...this.state,
+          queues: nextQueues,
+          miniAppSegmentSeq: {
+            ...this.state.miniAppSegmentSeq,
+            [appId]: nextSeq,
           },
-        },
-      };
+          details: {
+            ...this.state.details,
+            [appId]: {
+              ...detail,
+              conversationId: toMiniAppConversationId(appId),
+              segmentId: nextSegmentId,
+              status: { ...IDLE_STATUS },
+              plugins: nextPlugins,
+              messages: [],
+            },
+          },
+        };
 
-      writeJsonAtomic(this.statePath, nextState);
-      this.state = nextState;
-      if (hadQueued) {
-        this.emitQueueChanged(conversationId);
-      }
-      if (rotatedHiddenSession) {
-        this.miniAppRuntimeSessions.set(appId, rotatedHiddenSession);
-      } else {
-        this.miniAppRuntimeSessions.delete(appId);
+        writeJsonAtomic(this.statePath, nextState);
+        this.state = nextState;
+        if (hadQueued) {
+          this.emitQueueChanged(conversationId);
+        }
+        if (candidateHiddenSession) {
+          this.commitMiniAppHiddenSession(appId, candidateHiddenSession);
+        } else {
+          const prevBinding = this.miniAppRuntimeSessions.get(appId);
+          if (prevBinding) {
+            this.retiredMiniAppRuntimeSessions.set(prevBinding.runtimeSessionId, {
+              appId,
+              segmentId: prevBinding.segmentId,
+            });
+            this.miniAppRuntimeSessions.delete(appId);
+            this.persistRuntimeSessionBindings();
+          }
+        }
+      } catch (commitError) {
+        if (syncedStagedPlugins && this.runtimeHost) {
+          await this.rollbackAppDetailsSync(this.runtimeHost, appId);
+        }
+        throw commitError;
       }
 
       this.events.emit({
@@ -3798,27 +4238,28 @@ export class TinyBunnyCoreEngine {
         active: plugin.own ? true : plugin.selected,
       }));
 
-      let rotatedHiddenSession: MiniAppHiddenRuntimeSession | undefined;
+      const conversationId = toMiniAppConversationId(appId);
+      let candidateHiddenSession: MiniAppHiddenRuntimeSession | undefined;
+      let syncedStagedPlugins = false;
       if (this.runtimeHost) {
-        const prevDetail = this.state.details[appId];
-        let syncedStagedPlugins = false;
         try {
-          this.state.details[appId] = { ...detail, plugins: nextPlugins };
-          await this.syncAppDetailsWithSettings(this.runtimeHost);
+          await this.syncAppDetailsWithSettings(this.runtimeHost, {
+            candidateAppId: appId,
+            candidatePlugins: nextPlugins,
+          });
           syncedStagedPlugins = true;
         } catch (syncError) {
-          this.state.details[appId] = prevDetail;
           await this.rollbackAppDetailsSync(this.runtimeHost, appId);
-          console.warn(
-            `[tiny-bunny-core] Failed to sync staged app details for "${appId}" on legacy turn-over:`,
-            syncError,
+          const message = syncError instanceof Error ? syncError.message : String(syncError);
+          throw new HttpError(
+            502,
+            'PLUGIN_SYNC_FAILED',
+            `Failed to sync staged plugins for "${appId}": ${message}`,
           );
-        } finally {
-          this.state.details[appId] = prevDetail;
         }
         if (this.miniAppRuntimeSessions.has(appId)) {
           try {
-            rotatedHiddenSession = await this.createFreshMiniAppHiddenSession(
+            candidateHiddenSession = await this.createCandidateMiniAppHiddenSession(
               this.runtimeHost,
               appId,
               nextSegmentId,
@@ -3832,37 +4273,66 @@ export class TinyBunnyCoreEngine {
         }
       }
 
-      const archived = await this.history.archiveSegment(
-        { kind: 'miniapp', appId },
-        previousSegmentId,
-        detail.messages,
-      );
+      let archived: readonly HistoryEntry[];
+      try {
+        archived = await this.history.archiveSegment(
+          { kind: 'miniapp', appId },
+          previousSegmentId,
+          detail.messages,
+        );
 
-      const nextState: PersistedCoreState = {
-        ...this.state,
-        miniAppSegmentSeq: {
-          ...this.state.miniAppSegmentSeq,
-          [appId]: nextSeq,
-        },
-        details: {
-          ...this.state.details,
-          [appId]: {
-            ...detail,
-            conversationId: toMiniAppConversationId(appId),
-            segmentId: nextSegmentId,
-            status: { ...IDLE_STATUS },
-            plugins: nextPlugins,
+        const hadQueued = (getOwn(this.state.queues, conversationId)?.messages.length ?? 0) > 0;
+        const nextQueues = { ...this.state.queues };
+        if (hadQueued) {
+          const prevQueue = nextQueues[conversationId]!;
+          nextQueues[conversationId] = {
+            revisionSeq: prevQueue.revisionSeq + 1,
             messages: [],
+          };
+        }
+        const nextState: PersistedCoreState = {
+          ...this.state,
+          queues: nextQueues,
+          miniAppSegmentSeq: {
+            ...this.state.miniAppSegmentSeq,
+            [appId]: nextSeq,
           },
-        },
-      };
+          details: {
+            ...this.state.details,
+            [appId]: {
+              ...detail,
+              conversationId,
+              segmentId: nextSegmentId,
+              status: { ...IDLE_STATUS },
+              plugins: nextPlugins,
+              messages: [],
+            },
+          },
+        };
 
-      writeJsonAtomic(this.statePath, nextState);
-      this.state = nextState;
-      if (rotatedHiddenSession) {
-        this.miniAppRuntimeSessions.set(appId, rotatedHiddenSession);
-      } else {
-        this.miniAppRuntimeSessions.delete(appId);
+        writeJsonAtomic(this.statePath, nextState);
+        this.state = nextState;
+        if (hadQueued) {
+          this.emitQueueChanged(conversationId);
+        }
+        if (candidateHiddenSession) {
+          this.commitMiniAppHiddenSession(appId, candidateHiddenSession);
+        } else {
+          const prevBinding = this.miniAppRuntimeSessions.get(appId);
+          if (prevBinding) {
+            this.retiredMiniAppRuntimeSessions.set(prevBinding.runtimeSessionId, {
+              appId,
+              segmentId: prevBinding.segmentId,
+            });
+            this.miniAppRuntimeSessions.delete(appId);
+            this.persistRuntimeSessionBindings();
+          }
+        }
+      } catch (commitError) {
+        if (syncedStagedPlugins && this.runtimeHost) {
+          await this.rollbackAppDetailsSync(this.runtimeHost, appId);
+        }
+        throw commitError;
       }
 
       this.events.emit({
@@ -3882,29 +4352,38 @@ export class TinyBunnyCoreEngine {
     });
   }
 
-  updateMiniAppPlugins(appId: string, pluginIds: readonly string[]): void {
-    const detail = this.ensureMiniAppDetail(appId);
-    const selectedSet = new Set(pluginIds);
-    const updated: PluginSelection[] = detail.plugins.map((plugin) => ({
-      ...plugin,
-      selected: plugin.own ? true : selectedSet.has(plugin.id),
-    }));
-    for (const id of selectedSet) {
-      if (!updated.some((plugin) => plugin.id === id)) {
-        updated.push({
-          id,
-          name: id,
-          own: false,
-          active: false,
-          selected: true,
-        });
+  async updateMiniAppPlugins(appId: string, pluginIds: readonly string[]): Promise<void> {
+    await this.withConversationLock(`miniapp:${appId}`, async () => {
+      const detail = this.ensureMiniAppDetail(appId);
+      const selectedSet = new Set(pluginIds);
+      const updated: PluginSelection[] = detail.plugins.map((plugin) => ({
+        ...plugin,
+        selected: plugin.own ? true : selectedSet.has(plugin.id),
+      }));
+      for (const id of selectedSet) {
+        if (!updated.some((plugin) => plugin.id === id)) {
+          updated.push({
+            id,
+            name: id,
+            own: false,
+            active: false,
+            selected: true,
+          });
+        }
       }
-    }
-    this.state.details[appId] = {
-      ...detail,
-      plugins: updated,
-    };
-    this.persistState();
+      const nextState: PersistedCoreState = {
+        ...this.state,
+        details: {
+          ...this.state.details,
+          [appId]: {
+            ...detail,
+            plugins: updated,
+          },
+        },
+      };
+      writeJsonAtomic(this.statePath, nextState);
+      this.state = nextState;
+    });
   }
 
   async openMiniApp(
@@ -4748,38 +5227,80 @@ export class TinyBunnyCoreEngine {
 
   /**
    * Stops ONLY the active turn in the target conversation.
+   * Serialized under `withConversationLock` so stop never races with a newly submitted turn.
    * Leaves other conversations, background tasks, and pending queues untouched.
    */
   async stopCurrent(rawConversationId: string): Promise<void> {
     const { source, turnKey } = this.resolvePublicConversation(rawConversationId);
-    const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
-    await this.abortAndAwaitActiveTurn(turnKey, runtimeSession?.sessionId);
-    this.setConversationStatus(source, STOPPED_STATUS);
+    await this.withConversationLock(turnKey, async () => {
+      const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
+      const { targetController } = await this.abortAndAwaitActiveTurn(
+        turnKey,
+        runtimeSession?.sessionId,
+        { propagateRuntimeAbortError: true },
+      );
+      const currentController = this.activeTurnControllers.get(turnKey);
+      if (!currentController || currentController === targetController) {
+        this.setConversationStatus(source, STOPPED_STATUS);
+      }
+    });
   }
 
   /**
    * Stops ONLY the specified background task.
-   * Leaves other tasks, active conversation turns, and pending queues untouched.
+   * Propagates live runtime abort failures and re-locates the task by ID after awaiting.
    */
   async stopTask(taskId: string): Promise<void> {
-    const idx = this.state.board.tasks.findIndex((t) => t.id === taskId);
-    if (idx < 0) {
+    const initialTask = this.state.board.tasks.find((t) => t.id === taskId);
+    if (!initialTask) {
       throw new HttpError(404, 'NOT_FOUND', `Task "${taskId}" was not found.`);
     }
-    const task = this.state.board.tasks[idx];
-    if (task.state === 'running' || task.state === 'queued' || task.state === 'waiting') {
-      if (this.runtimeHost && task.sessionId) {
-        await this.runtimeHost.cliService
-          .abortSession({ id: task.sessionId })
-          .catch(() => undefined);
+    if (
+      initialTask.state === 'running' ||
+      initialTask.state === 'queued' ||
+      initialTask.state === 'waiting'
+    ) {
+      if (this.runtimeHost && initialTask.sessionId) {
+        let abortRes;
+        try {
+          abortRes = await this.runtimeHost.cliService.abortSession({ id: initialTask.sessionId });
+        } catch (error) {
+          await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(() => undefined);
+          const message = error instanceof Error ? error.message : String(error);
+          throw new HttpError(
+            502,
+            'TASK_STOP_FAILED',
+            `Failed to stop task "${taskId}" in runtime: ${message}`,
+          );
+        }
+        if (abortRes && abortRes.success === false) {
+          await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(() => undefined);
+          throw new HttpError(
+            502,
+            'TASK_STOP_FAILED',
+            `Runtime did not confirm stopping task "${taskId}".`,
+          );
+        }
+      }
+
+      // Re-locate by task ID after await in case concurrent task sync shifted array indices.
+      const currentIdx = this.state.board.tasks.findIndex((t) => t.id === taskId);
+      if (currentIdx < 0) return;
+      const currentTask = this.state.board.tasks[currentIdx];
+      if (
+        currentTask.state !== 'running' &&
+        currentTask.state !== 'queued' &&
+        currentTask.state !== 'waiting'
+      ) {
+        return;
       }
       const stopped: Task = {
-        ...task,
+        ...currentTask,
         state: 'stopped',
         label: '已按你的要求停下',
         updatedAt: new Date().toISOString(),
       };
-      this.state.board.tasks[idx] = stopped;
+      this.state.board.tasks[currentIdx] = stopped;
       this.persistState();
       this.events.emit({ type: 'task.changed', task: stopped });
 
@@ -4788,64 +5309,137 @@ export class TinyBunnyCoreEngine {
           (t) => t.state === 'running' || t.state === 'queued',
         );
         if (!hasOtherOpenTasks) {
-          this.refreshBunnyStatusAfterCardChange();
+          this.refreshStatusAfterCardChange({ kind: 'bunny' });
         }
       }
     }
   }
 
   /**
-   * Stops all running conversation turns and background tasks.
-   * Never deletes pending conversation queue entries.
+   * Stops all running conversation turns and background tasks captured at invocation time.
+   * Never deletes pending conversation queue entries and never clears controllers started later.
    */
   async stopAll(): Promise<void> {
-    const controllers = [...this.activeTurnControllers.values()];
-    for (const controller of controllers) {
-      controller.abort();
+    const capturedTurns = [...this.activeTurnControllers.entries()].map(([key, controller]) => ({
+      key,
+      controller,
+      promise: this.activeTurnPromisesByKey.get(key),
+    }));
+    for (const entry of capturedTurns) {
+      entry.controller.abort();
     }
 
+    const abortFailures: string[] = [];
     if (this.runtimeHost) {
       if (this.bunnyMainSessionId) {
-        await this.runtimeHost.cliService
-          .abortSession({ id: this.bunnyMainSessionId })
-          .catch(() => undefined);
+        try {
+          const res = await this.runtimeHost.cliService.abortSession({
+            id: this.bunnyMainSessionId,
+          });
+          if (res && res.success === false) {
+            abortFailures.push('bunny');
+          }
+        } catch (error) {
+          abortFailures.push(
+            `bunny (${error instanceof Error ? error.message : String(error)})`,
+          );
+        }
       }
-      for (const binding of this.miniAppRuntimeSessions.values()) {
-        await this.runtimeHost.cliService
-          .abortSession({ id: binding.runtimeSessionId })
-          .catch(() => undefined);
+      for (const [appId, binding] of [...this.miniAppRuntimeSessions.entries()]) {
+        try {
+          const res = await this.runtimeHost.cliService.abortSession({
+            id: binding.runtimeSessionId,
+          });
+          if (res && res.success === false) {
+            abortFailures.push(`miniapp:${appId}`);
+          }
+        } catch (error) {
+          abortFailures.push(
+            `miniapp:${appId} (${error instanceof Error ? error.message : String(error)})`,
+          );
+        }
       }
     }
 
-    await Promise.allSettled([...this.activeTurnPromises]);
-    this.activeTurnControllers.clear();
+    await Promise.allSettled(
+      capturedTurns.map((entry) => entry.promise).filter((p): p is Promise<void> => Boolean(p)),
+    );
+    for (const entry of capturedTurns) {
+      if (this.activeTurnControllers.get(entry.key) === entry.controller) {
+        this.activeTurnControllers.delete(entry.key);
+        this.activeTurnExecutionKind.delete(entry.key);
+      }
+    }
+
+    const activeTaskIds = this.state.board.tasks
+      .filter((t) => t.state === 'running' || t.state === 'queued' || t.state === 'waiting')
+      .map((t) => t.id);
 
     const now = new Date().toISOString();
-    for (let i = 0; i < this.state.board.tasks.length; i += 1) {
-      const task = this.state.board.tasks[i];
-      if (task.state === 'running' || task.state === 'queued' || task.state === 'waiting') {
-        if (this.runtimeHost && task.sessionId) {
-          await this.runtimeHost.cliService
-            .abortSession({ id: task.sessionId })
-            .catch(() => undefined);
-        }
-        const stopped: Task = {
-          ...task,
-          state: 'stopped',
-          label: '已按你的要求停下',
-          updatedAt: now,
-        };
-        this.state.board.tasks[i] = stopped;
-        this.events.emit({ type: 'task.changed', task: stopped });
+    for (const taskId of activeTaskIds) {
+      const taskBefore = this.state.board.tasks.find((t) => t.id === taskId);
+      if (
+        !taskBefore ||
+        (taskBefore.state !== 'running' &&
+          taskBefore.state !== 'queued' &&
+          taskBefore.state !== 'waiting')
+      ) {
+        continue;
       }
+      if (this.runtimeHost && taskBefore.sessionId) {
+        try {
+          const res = await this.runtimeHost.cliService.abortSession({
+            id: taskBefore.sessionId,
+          });
+          if (res && res.success === false) {
+            abortFailures.push(`task:${taskId}`);
+            continue;
+          }
+        } catch (error) {
+          abortFailures.push(
+            `task:${taskId} (${error instanceof Error ? error.message : String(error)})`,
+          );
+          continue;
+        }
+      }
+      const currentIdx = this.state.board.tasks.findIndex((t) => t.id === taskId);
+      if (currentIdx < 0) continue;
+      const currentTask = this.state.board.tasks[currentIdx];
+      if (
+        currentTask.state !== 'running' &&
+        currentTask.state !== 'queued' &&
+        currentTask.state !== 'waiting'
+      ) {
+        continue;
+      }
+      const stopped: Task = {
+        ...currentTask,
+        state: 'stopped',
+        label: '已按你的要求停下',
+        updatedAt: now,
+      };
+      this.state.board.tasks[currentIdx] = stopped;
+      this.persistState();
+      this.events.emit({ type: 'task.changed', task: stopped });
     }
 
-    this.setConversationStatus({ kind: 'bunny' }, STOPPED_STATUS);
+    if (!this.isConversationBusy(BUNNY_CONVERSATION_ID)) {
+      this.setConversationStatus({ kind: 'bunny' }, STOPPED_STATUS);
+    }
     for (const appId of Object.keys(this.state.details)) {
+      if (this.isConversationBusy(`miniapp:${appId}`)) continue;
       const detail = this.state.details[appId];
       if (detail.status.state === 'working' || detail.status.state === 'waiting') {
         this.setConversationStatus({ kind: 'miniapp', appId }, STOPPED_STATUS);
       }
+    }
+
+    if (abortFailures.length > 0) {
+      throw new HttpError(
+        502,
+        'STOP_ALL_PARTIAL_FAILURE',
+        `Some targets could not be confirmed stopped: ${abortFailures.join(', ')}.`,
+      );
     }
   }
 
@@ -4919,7 +5513,7 @@ export class TinyBunnyCoreEngine {
     this.runtimeCardMeta.delete(cardId);
     this.persistState();
     this.events.emit({ type: 'card.changed', card: resolved });
-    this.refreshBunnyStatusAfterCardChange();
+    this.refreshStatusAfterCardChange(currentCard.source);
   }
 
   async answerQuestions(cardId: string, response: QuestionResponse): Promise<void> {
@@ -5038,7 +5632,7 @@ export class TinyBunnyCoreEngine {
     this.runtimeCardMeta.delete(cardId);
     this.persistState();
     this.events.emit({ type: 'card.changed', card: resolved });
-    this.refreshBunnyStatusAfterCardChange();
+    this.refreshStatusAfterCardChange(currentCard.source);
   }
 
   markNoticeRead(noticeId: string): void {
@@ -5063,7 +5657,9 @@ export class TinyBunnyCoreEngine {
     this.persistState();
     this.events.emit({ type: 'card.changed', card });
     if (card.state === 'pending') {
-      this.setConversationStatus({ kind: 'bunny' }, WAITING_STATUS);
+      const target: Conversation =
+        card.source.kind === 'miniapp' ? card.source : { kind: 'bunny' };
+      this.setConversationStatus(target, WAITING_STATUS);
     }
   }
 
@@ -5156,6 +5752,12 @@ export class TinyBunnyCoreEngine {
     this.miniAppAgentAccess.clear();
     this.miniAppAgentConcurrency.clear();
     this.miniAppRuntimeSessions.clear();
+    this.retiredMiniAppRuntimeSessions.clear();
+    this.pendingMiniAppSessionCreates.clear();
+    this.verifiedLiveSessionIds.clear();
+    this.activeTurnExecutionKind.clear();
+    this.pendingStartupSteers.clear();
+    this.pausedQueueConversations.clear();
     this.pendingTurnOverConfirmations.clear();
     this.requestDedupe.clear();
     this.lastAppDetailsSyncFingerprint = undefined;

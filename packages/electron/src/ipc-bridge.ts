@@ -50,6 +50,7 @@ const VALID_DELIVERY_MODES = new Set<DeliveryMode>(['send', 'steer', 'enqueue'])
 const VALID_ATTACHMENT_KINDS = new Set<AttachmentRef['kind']>(['image', 'video', 'file'])
 const VALID_FOLDER_KINDS = new Set<FolderRef['kind']>(['folder', 'repository'])
 const MAX_DROPPED_PATHS = 64
+const CORE_ATTACHMENT_REGISTER_BATCH_SIZE = 20
 const MAX_ATTACHMENTS_PER_MESSAGE = 64
 const MAX_FOLDERS_PER_MESSAGE = 64
 
@@ -219,9 +220,11 @@ function assertConfirmTurnOverInput(value: unknown): ConfirmTurnOverInput {
 }
 
 function canonicalizeFilePath(rawPath: string): string | undefined {
-  const trimmed = rawPath.trim()
-  if (!trimmed) return undefined
-  const resolved = path.resolve(trimmed)
+  // Preserve exact native characters (including trailing spaces on POSIX filesystems).
+  if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.includes('\0')) {
+    return undefined
+  }
+  const resolved = path.resolve(rawPath)
   try {
     const stat = statSync(resolved)
     if (!stat.isFile()) return undefined
@@ -241,13 +244,14 @@ function isSameOrSubpath(candidatePath: string, rootPath: string): boolean {
   const root = normalize(rootPath)
   if (candidate === root) return true
   const rel = path.relative(root, candidate)
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
 }
 
 function canonicalizeDirectoryPath(rawPath: string): string | undefined {
-  const trimmed = rawPath.trim()
-  if (!trimmed) return undefined
-  const resolved = path.resolve(trimmed)
+  if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.includes('\0')) {
+    return undefined
+  }
+  const resolved = path.resolve(rawPath)
   try {
     const stat = statSync(resolved)
     if (!stat.isDirectory()) return undefined
@@ -285,6 +289,8 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
 
   /** Active SSE unsubscribers grouped by webContents.id -> subscriptionId -> close(). */
   const subscriptionsByContents = new Map<number, Map<string, () => void>>()
+  /** Per-webContents lifecycle cleanup disposers (navigation / crash / destroy). */
+  const lifecycleCleanupsByContents = new Map<number, () => void>()
 
   const assertTrustedSender = (event: IpcMainInvokeEvent | IpcMainEvent): void => {
     const win = getMainWindow()
@@ -333,6 +339,21 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     return out
   }
 
+  const registerAttachmentsInBatches = async (
+    source: 'picker' | 'drop',
+    validPaths: readonly string[],
+  ): Promise<readonly AttachmentRef[]> => {
+    const deduped = new Map<string, AttachmentRef>()
+    for (let i = 0; i < validPaths.length; i += CORE_ATTACHMENT_REGISTER_BATCH_SIZE) {
+      const batch = validPaths.slice(i, i + CORE_ATTACHMENT_REGISTER_BATCH_SIZE)
+      const registered = await coreManager.registerAttachments({ source, paths: batch })
+      for (const ref of registered) {
+        deduped.set(ref.id, ref)
+      }
+    }
+    return [...deduped.values()]
+  }
+
   const cleanupSubscriptionsForContents = (contentsId: number): void => {
     const map = subscriptionsByContents.get(contentsId)
     if (!map) return
@@ -340,6 +361,44 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     for (const unsubscribe of map.values()) {
       unsubscribe()
     }
+  }
+
+  const ensureSubscriptionMapForContents = (
+    sender: Electron.WebContents,
+  ): Map<string, () => void> => {
+    const contentsId = sender.id
+    let contentsMap = subscriptionsByContents.get(contentsId)
+    if (!contentsMap) {
+      contentsMap = new Map<string, () => void>()
+      subscriptionsByContents.set(contentsId, contentsMap)
+    }
+    if (!lifecycleCleanupsByContents.has(contentsId)) {
+      const onDidStartNavigation = (
+        navEvent: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>,
+      ) => {
+        if (navEvent.isMainFrame && !navEvent.isSameDocument) {
+          cleanupSubscriptionsForContents(contentsId)
+        }
+      }
+      const onRenderProcessGone = () => {
+        cleanupSubscriptionsForContents(contentsId)
+      }
+      const onDestroyed = () => {
+        cleanupSubscriptionsForContents(contentsId)
+        lifecycleCleanupsByContents.delete(contentsId)
+      }
+      sender.on('did-start-navigation', onDidStartNavigation)
+      sender.on('render-process-gone', onRenderProcessGone)
+      sender.once('destroyed', onDestroyed)
+      lifecycleCleanupsByContents.set(contentsId, () => {
+        if (!sender.isDestroyed()) {
+          sender.removeListener('did-start-navigation', onDidStartNavigation)
+          sender.removeListener('render-process-gone', onRenderProcessGone)
+          sender.removeListener('destroyed', onDestroyed)
+        }
+      })
+    }
+    return contentsMap
   }
 
   const invokeHandlers: Array<[string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown]> =
@@ -563,7 +622,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           if (result.canceled || result.filePaths.length === 0) return []
           const validPaths = collectRegisterableFilePaths(result.filePaths)
           if (validPaths.length === 0) return []
-          return coreManager.registerAttachments({ source: 'picker', paths: validPaths })
+          return registerAttachmentsInBatches('picker', validPaths)
         },
       ],
       [
@@ -574,7 +633,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           const rawPaths = assertStringArray(paths, 'paths', MAX_DROPPED_PATHS)
           const validPaths = collectRegisterableFilePaths(rawPaths)
           if (validPaths.length === 0) return []
-          return coreManager.registerAttachments({ source: 'drop', paths: validPaths })
+          return registerAttachmentsInBatches('drop', validPaths)
         },
       ],
       [
@@ -697,15 +756,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
         : undefined
 
     const sender = event.sender
-    const contentsId = sender.id
-    let contentsMap = subscriptionsByContents.get(contentsId)
-    if (!contentsMap) {
-      contentsMap = new Map<string, () => void>()
-      subscriptionsByContents.set(contentsId, contentsMap)
-      sender.once('destroyed', () => {
-        cleanupSubscriptionsForContents(contentsId)
-      })
-    }
+    const contentsMap = ensureSubscriptionMapForContents(sender)
 
     // Replace existing subscription with the same ID if re-registered.
     contentsMap.get(subscriptionId)?.()
@@ -763,15 +814,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
         : undefined
 
     const sender = event.sender
-    const contentsId = sender.id
-    let contentsMap = subscriptionsByContents.get(contentsId)
-    if (!contentsMap) {
-      contentsMap = new Map<string, () => void>()
-      subscriptionsByContents.set(contentsId, contentsMap)
-      sender.once('destroyed', () => {
-        cleanupSubscriptionsForContents(contentsId)
-      })
-    }
+    const contentsMap = ensureSubscriptionMapForContents(sender)
 
     const key = `queue:${subscriptionId}`
     contentsMap.get(key)?.()
@@ -835,6 +878,10 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     for (const contentsId of [...subscriptionsByContents.keys()]) {
       cleanupSubscriptionsForContents(contentsId)
     }
+    for (const disposeLifecycle of lifecycleCleanupsByContents.values()) {
+      disposeLifecycle()
+    }
+    lifecycleCleanupsByContents.clear()
     resolvedFolders.clear()
   }
 }

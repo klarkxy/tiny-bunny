@@ -115,7 +115,7 @@ const FILE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 
-function readHeaderBytes(filePath: string, length = 16): Buffer {
+function readHeaderBytes(filePath: string, length = 64): Buffer {
   let fd: number | undefined;
   try {
     fd = openSync(filePath, 'r');
@@ -123,7 +123,7 @@ function readHeaderBytes(filePath: string, length = 16): Buffer {
     const bytesRead = readSync(fd, buf, 0, length, 0);
     return buf.subarray(0, bytesRead);
   } catch {
-    return Buffer.alloc(0);
+    throw new HttpError(400, 'ATTACHMENT_UNREADABLE', 'Attachment file cannot be read.');
   } finally {
     if (fd !== undefined) {
       try {
@@ -135,7 +135,13 @@ function readHeaderBytes(filePath: string, length = 16): Buffer {
   }
 }
 
-function sniffMimeFromMagic(header: Buffer): { mimeType: string; kind: AttachmentRef['kind'] } | undefined {
+interface SniffedAttachmentType {
+  readonly mimeType: string;
+  readonly kind: AttachmentRef['kind'];
+  readonly ebmlFallback?: boolean;
+}
+
+function sniffMimeFromMagic(header: Buffer): SniffedAttachmentType | undefined {
   if (header.length >= 8 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47) {
     return { mimeType: 'image/png', kind: 'image' };
   }
@@ -143,8 +149,7 @@ function sniffMimeFromMagic(header: Buffer): { mimeType: string; kind: Attachmen
     return { mimeType: 'image/jpeg', kind: 'image' };
   }
   if (
-    header.length >= 6 &&
-    header.subarray(0, 6).toString('ascii') === 'GIF89a' ||
+    (header.length >= 6 && header.subarray(0, 6).toString('ascii') === 'GIF89a') ||
     (header.length >= 6 && header.subarray(0, 6).toString('ascii') === 'GIF87a')
   ) {
     return { mimeType: 'image/gif', kind: 'image' };
@@ -157,7 +162,14 @@ function sniffMimeFromMagic(header: Buffer): { mimeType: string; kind: Attachmen
     return { mimeType: 'image/webp', kind: 'image' };
   }
   if (header.length >= 4 && header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3) {
-    return { mimeType: 'video/webm', kind: 'video' };
+    const ascii = header.toString('latin1').toLowerCase();
+    if (ascii.includes('matroska')) {
+      return { mimeType: 'video/x-matroska', kind: 'video' };
+    }
+    if (ascii.includes('webm')) {
+      return { mimeType: 'video/webm', kind: 'video' };
+    }
+    return { mimeType: 'video/x-matroska', kind: 'video', ebmlFallback: true };
   }
   if (header.length >= 12 && header.subarray(4, 8).toString('ascii') === 'ftyp') {
     const brand = header.subarray(8, 12).toString('ascii').toLowerCase();
@@ -180,27 +192,37 @@ function sniffMimeFromMagic(header: Buffer): { mimeType: string; kind: Attachmen
 
 function classifyAttachment(filePath: string): { mimeType: string; kind: AttachmentRef['kind'] } {
   const ext = path.extname(filePath).toLowerCase();
-  const sniffed = sniffMimeFromMagic(readHeaderBytes(filePath, 16));
+  const sniffed = sniffMimeFromMagic(readHeaderBytes(filePath, 64));
+
+  // Authoritative magic-byte detection takes priority over misleading file extensions.
+  if (sniffed) {
+    if (sniffed.ebmlFallback) {
+      return {
+        mimeType: ext === '.webm' ? 'video/webm' : 'video/x-matroska',
+        kind: 'video',
+      };
+    }
+    return { mimeType: sniffed.mimeType, kind: sniffed.kind };
+  }
 
   if (Object.prototype.hasOwnProperty.call(IMAGE_MIME_BY_EXT, ext)) {
-    return {
-      mimeType: sniffed?.kind === 'image' ? sniffed.mimeType : IMAGE_MIME_BY_EXT[ext]!,
-      kind: 'image',
-    };
+    return { mimeType: IMAGE_MIME_BY_EXT[ext]!, kind: 'image' };
   }
   if (Object.prototype.hasOwnProperty.call(VIDEO_MIME_BY_EXT, ext)) {
-    return {
-      mimeType: sniffed?.kind === 'video' ? sniffed.mimeType : VIDEO_MIME_BY_EXT[ext]!,
-      kind: 'video',
-    };
-  }
-  if (sniffed) {
-    return sniffed;
+    return { mimeType: VIDEO_MIME_BY_EXT[ext]!, kind: 'video' };
   }
   if (Object.prototype.hasOwnProperty.call(FILE_MIME_BY_EXT, ext)) {
     return { mimeType: FILE_MIME_BY_EXT[ext]!, kind: 'file' };
   }
   return { mimeType: 'application/octet-stream', kind: 'file' };
+}
+
+function sameResolvedPath(a: string, b: string): boolean {
+  const normA = canonicalizePathWithExistingAncestor(a);
+  const normB = canonicalizePathWithExistingAncestor(b);
+  return process.platform === 'win32'
+    ? normA.toLowerCase() === normB.toLowerCase()
+    : normA === normB;
 }
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
@@ -440,6 +462,29 @@ export class AttachmentRegistry {
     return refs;
   }
 
+  private revalidateRegisteredRecord(record: StoredAttachmentRecord): ResolvedAttachment {
+    const inspected = this.validateAndInspectFile(record.filePath);
+    if (!sameResolvedPath(inspected.realPath, record.filePath)) {
+      throw new HttpError(
+        400,
+        'ATTACHMENT_CHANGED',
+        'Attachment target changed on disk since registration; please re-select the file.',
+      );
+    }
+    const authoritativeRef: AttachmentRef = {
+      id: record.ref.id,
+      name: inspected.name,
+      mimeType: inspected.mimeType,
+      sizeBytes: inspected.sizeBytes,
+      kind: inspected.kind,
+    };
+    return {
+      ref: authoritativeRef,
+      filePath: inspected.realPath,
+      upstream: toUpstreamAttachment(authoritativeRef, inspected.realPath),
+    };
+  }
+
   /**
    * Resolves owned attachment IDs strictly from Core's private registry and revalidates them on disk.
    * Client-supplied metadata (name/mimeType/sizeBytes/kind) is ignored in favor of authoritative Core values.
@@ -455,19 +500,7 @@ export class AttachmentRegistry {
           `Attachment "${clientRef.id}" is not registered by Core.`,
         );
       }
-      const inspected = this.validateAndInspectFile(record.filePath);
-      const authoritativeRef: AttachmentRef = {
-        id: record.ref.id,
-        name: inspected.name,
-        mimeType: inspected.mimeType,
-        sizeBytes: inspected.sizeBytes,
-        kind: inspected.kind,
-      };
-      resolved.push({
-        ref: authoritativeRef,
-        filePath: inspected.realPath,
-        upstream: toUpstreamAttachment(authoritativeRef, inspected.realPath),
-      });
+      resolved.push(this.revalidateRegisteredRecord(record));
     }
     return resolved;
   }
@@ -481,19 +514,7 @@ export class AttachmentRegistry {
     for (const item of attachments) {
       const record = this.records.get(item.id);
       if (!record) continue;
-      const inspected = this.validateAndInspectFile(record.filePath);
-      const authoritativeRef: AttachmentRef = {
-        id: record.ref.id,
-        name: inspected.name,
-        mimeType: inspected.mimeType,
-        sizeBytes: inspected.sizeBytes,
-        kind: inspected.kind,
-      };
-      resolved.push({
-        ref: authoritativeRef,
-        filePath: inspected.realPath,
-        upstream: toUpstreamAttachment(authoritativeRef, inspected.realPath),
-      });
+      resolved.push(this.revalidateRegisteredRecord(record));
     }
     return resolved;
   }

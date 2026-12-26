@@ -949,7 +949,18 @@ export function validateRegisterAttachmentsInput(raw: unknown): RegisterAttachme
   }
   const paths: string[] = [];
   for (let idx = 0; idx < raw.paths.length; idx += 1) {
-    const rawPath = requireNonEmptyString(raw.paths[idx], `paths[${idx}]`, 4096);
+    const entry = raw.paths[idx];
+    if (typeof entry !== 'string') {
+      throw new HttpError(400, 'VALIDATION_ERROR', `paths[${idx}] must be a string.`);
+    }
+    if (!entry.trim()) {
+      throw new HttpError(400, 'VALIDATION_ERROR', `paths[${idx}] must not be empty.`);
+    }
+    if (entry.length > 4096) {
+      throw new HttpError(400, 'VALIDATION_ERROR', `paths[${idx}] exceeds maximum length (4096).`);
+    }
+    // Preserve exact native filename whitespace (do not .trim() file paths).
+    const rawPath = entry;
     if (rawPath.includes('\0')) {
       throw new HttpError(400, 'VALIDATION_ERROR', `paths[${idx}] must not contain NUL bytes.`);
     }
