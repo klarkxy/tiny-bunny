@@ -171,6 +171,22 @@ select { margin-left: auto; font-size: 13px; max-width: 60%; }
 .provider-editor label { margin-top: 2px; gap: 8px; }
 .candidate-box { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 9px; background: var(--paper); border: 1px solid var(--line); }
 .candidate-list { display: flex; flex-direction: column; gap: 3px; max-height: 148px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.security-mode-grid { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; }
+.security-mode-item { width: 100%; min-height: 40px; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; }
+.security-mode-item[aria-pressed=true] { border-color: var(--rose); background: var(--bubble); color: var(--ink); }
+.security-mode-item[aria-pressed=true] strong { color: var(--rose); }
+.security-advanced { margin-top: 2px; }
+.security-advanced summary { min-height: 28px; padding: 3px 4px; justify-content: flex-start; font-size: 12px; color: var(--muted); }
+.security-advanced .security-mode-grid { margin-top: 6px; }
+.rule-effect { padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; flex: none; background: var(--alt); color: var(--ink); }
+.rule-effect[data-effect=allow] { color: var(--green); }
+.rule-effect[data-effect=ask] { color: var(--amber); }
+.rule-effect[data-effect=deny] { color: var(--rose); background: var(--bubble); }
+.sandbox-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; background: var(--alt); color: var(--muted); font-size: 11px; }
+.sandbox-pill[data-state=enforced] { color: var(--green); }
+.sandbox-pill[data-state=unsupported], .sandbox-pill[data-state=unavailable] { color: var(--amber); }
+.sandbox-folder-group { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-radius: 9px; background: var(--surface); border: 1px solid var(--line); }
+.sandbox-folder-checks { display: flex; flex-wrap: wrap; gap: 8px; }
 .plugins { position: relative; margin-left: auto; }
 .plugins summary { padding: 0 9px; }
 .popover { position: absolute; top: 40px; right: 0; width: 225px; box-shadow: 0 10px 38px #3013221c; z-index: 1; }

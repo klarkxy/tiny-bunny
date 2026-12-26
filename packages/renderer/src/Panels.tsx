@@ -4,6 +4,7 @@ import type {
   Board as BoardData,
   BoardTab,
   CliAccountBridge,
+  CliSecurityBridge,
   MiniApp,
   ModelRef,
   Settings as SettingsData,
@@ -12,6 +13,7 @@ import type {
 import { mockBoard, mockSettings } from '@tiny-bunny/shared-contract/mock-data'
 import { Progress } from './Chat'
 import { CliAccountPanel } from './CliAccountPanel'
+import { CliSecurityPanel } from './CliSecurityPanel'
 
 const tabs = { tasks: '正在做', library: '抽屉', miniapps: '小程序' }
 const icons = [FileText, Sheet, Paintbrush, Calendar, Images]
@@ -78,7 +80,10 @@ export function Settings({
   onChange,
   live = false,
   cliAccount,
+  cliSecurity,
   activeConversationId,
+  onChooseAndGrantFolder,
+  onRevokeFolder,
   onNotify,
   onAccountUpdated,
 }: {
@@ -90,7 +95,10 @@ export function Settings({
   onChange?: (change: SettingsChange) => Promise<boolean> | void
   live?: boolean
   cliAccount?: CliAccountBridge
+  cliSecurity?: CliSecurityBridge
   activeConversationId?: string
+  onChooseAndGrantFolder?: () => Promise<void> | void
+  onRevokeFolder?: (folderId: string) => Promise<void> | void
   onNotify?: (message: string) => void
   onAccountUpdated?: () => void
 }) {
@@ -388,8 +396,23 @@ export function Settings({
       <section><h3>小程序与插件连接</h3>{settings.connections.map(c => <label key={c.id}>{c.name}<input className="ml-auto" type="checkbox"
         checked={live ? c.enabled : undefined} defaultChecked={live ? undefined : c.enabled}
         onChange={e => void onChange?.({ kind: 'connection', id: c.id, enabled: e.target.checked })}/></label>)}</section>
-      <section><h3>访问中的文件夹</h3>{folders.length ? folders.map(f => <div className="setting-action" key={f.folder.id}>{f.folder.name}<small>{f.grantedAt.slice(0,10)} 授权</small>
-        <button className="link ml-auto" onClick={() => { if (live && onChange) void onChange({ kind: 'revoke-folder', folderId: f.folder.id }); else grant(false) }}>撤销</button></div>) : <p>没有已授权的文件夹。</p>}</section>
+      {live && cliSecurity ? (
+        <section>
+          <CliSecurityPanel
+            cliSecurity={cliSecurity}
+            visible={visible}
+            activeConversationId={activeConversationId}
+            authorizedFolders={folders}
+            onChooseAndGrantFolder={onChooseAndGrantFolder}
+            onRevokeFolder={onRevokeFolder}
+            onNotify={onNotify}
+            onSecurityUpdated={onAccountUpdated}
+          />
+        </section>
+      ) : (
+        <section><h3>访问中的文件夹</h3>{folders.length ? folders.map(f => <div className="setting-action" key={f.folder.id}>{f.folder.name}<small>{f.grantedAt.slice(0,10)} 授权</small>
+          <button className="link ml-auto" onClick={() => { if (live && onChange) void onChange({ kind: 'revoke-folder', folderId: f.folder.id }); else grant(false) }}>撤销</button></div>) : <p>没有已授权的文件夹。</p>}</section>
+      )}
       <section><h3>外观、运行与数据</h3><label>外观<select value={theme} onChange={e => {
         const nextTheme = e.target.value as SettingsData['preferences']['theme']
         if (live && onChange) {

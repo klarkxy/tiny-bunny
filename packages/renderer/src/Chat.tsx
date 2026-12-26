@@ -25,6 +25,7 @@ import type {
   AttachmentRef,
   Board,
   ChatMessage,
+  CliPermissionDecision,
   CompactionResult,
   DeliveryMode,
   FolderRef,
@@ -134,19 +135,60 @@ export function Feed({ messages, enter, answers, detail, board = mockBoard, card
 }
 
 export type RequestResolution =
-  | { kind: 'permission'; reply: PermissionReply }
+  | { kind: 'permission'; reply: PermissionReply; decision?: CliPermissionDecision }
   | { kind: 'question'; answers: readonly Answer[] }
 
-export function Request({ card, resolve }: {
-  card: InlineCard; resolve: (value: string, name?: string, payload?: RequestResolution) => void
+export function Request({
+  card,
+  resolve,
+  allowAlwaysSupported = false,
+  submitting = false,
+}: {
+  card: InlineCard
+  resolve: (value: string, name?: string, payload?: RequestResolution) => void
+  allowAlwaysSupported?: boolean
+  submitting?: boolean
 }) {
   const [error, setError] = useState('')
+  const denyLabel = card.id === 'replace' ? '保留原表' : '拒绝'
+  const denyResult = card.id === 'replace' ? '已保留原表' : '已拒绝本次请求'
+  const allowOnceResult = card.id === 'replace' ? '已同意本次替换' : '已仅允许这次'
   return <article className="request">
     <small><ShieldCheck/>{card.requester} · {card.target}</small><h3>{card.action}</h3>
     {card.reason && <p>{card.reason}</p>}
     {card.kind === 'permission' ? <div className="actions">
-      <button onClick={() => resolve('已保留原表', undefined, { kind: 'permission', reply: 'deny' })}>保留原表</button>
-      <button className="primary" onClick={() => resolve('已同意本次替换', undefined, { kind: 'permission', reply: 'allow-once' })}>仅允许这次</button>
+      <button
+        type="button"
+        disabled={submitting}
+        onClick={() =>
+          resolve(denyResult, undefined, { kind: 'permission', reply: 'deny', decision: 'deny' })
+        }
+      >{denyLabel}</button>
+      {allowAlwaysSupported && (
+        <button
+          type="button"
+          disabled={submitting}
+          onClick={() =>
+            resolve('已设为始终允许', undefined, {
+              kind: 'permission',
+              reply: 'allow-once',
+              decision: 'allowAlways',
+            })
+          }
+        >始终允许</button>
+      )}
+      <button
+        type="button"
+        className="primary"
+        disabled={submitting}
+        onClick={() =>
+          resolve(allowOnceResult, undefined, {
+            kind: 'permission',
+            reply: 'allow-once',
+            decision: 'allowOnce',
+          })
+        }
+      >仅允许这次</button>
     </div> : <form onChange={() => setError('')} onSubmit={event => {
       event.preventDefault()
       const data = new FormData(event.currentTarget)

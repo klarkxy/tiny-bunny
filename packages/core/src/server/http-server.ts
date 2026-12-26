@@ -23,6 +23,7 @@ import {
   type TinyBunnyCoreEngineOptions,
 } from './core-state.js';
 import { handleCliAccountHttpRoute } from './cli-account-routes.js';
+import { handleCliSecurityHttpRoute } from './cli-security-routes.js';
 import {
   HttpError,
   parseMiniAppAgentContextQuery,
@@ -244,6 +245,23 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       return;
     }
 
+    // P1-B CLI Security: permission mode, allowAlways options/reply, persistent rules & honest sandbox
+    if (
+      await handleCliSecurityHttpRoute({
+        req,
+        res,
+        method,
+        pathname,
+        url: parsedUrl,
+        cliSecurity: engine.cliSecurity,
+        decodeSegment,
+        sendJson,
+        sendNoContent,
+      })
+    ) {
+      return;
+    }
+
     // Static /v1/* routes
     if (method === 'GET' && pathname === '/v1/health') {
       sendJson(res, 200, {
@@ -348,7 +366,7 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
 
     if (method === 'POST' && pathname === '/v1/folders/grants') {
       const body = validateFolderGrantInput(await readJsonBody(req));
-      const updated = engine.grantFolder(body);
+      const updated = await engine.grantFolderAsync(body);
       sendJson(res, 200, updated);
       return;
     }
@@ -760,6 +778,8 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
     ...(options.miniMaxOAuthEndpointEnvironment
       ? { miniMaxOAuthEndpointEnvironment: options.miniMaxOAuthEndpointEnvironment }
       : {}),
+    ...(options.platform ? { platform: options.platform } : {}),
+    ...(options.sandboxAdapter ? { sandboxAdapter: options.sandboxAdapter } : {}),
   });
   await engine.init();
 

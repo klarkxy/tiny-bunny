@@ -18,11 +18,13 @@ import type {
   CoreProviderSecretDraft,
   CoreProviderTestInput,
   CoreProviderUpdateInput,
+  CoreReplyCliPermissionInput,
   CoreSelectAdvisorInput,
   CoreSelectModelInput,
   CoreSetMiniMaxApiKeyInput,
   CoreSetMiniMaxBaseUrlInput,
   CoreSetModelFavoriteInput,
+  CoreSetPermissionModeInput,
   CoreSnapshot,
   FolderGrantInput,
   MiniAppAgentAgents,
@@ -56,10 +58,16 @@ import type {
   CliModelSelection,
   CliOAuthStartInput,
   CliOAuthState,
+  CliPermissionModeState,
+  CliPermissionOptions,
+  CliPermissionRuleChange,
+  CliPermissionRules,
   CliProviderCandidate,
   CliProviderPreset,
   CliProviderTestResult,
   CliProviderView,
+  CliSandboxConfig,
+  CliSandboxStatus,
   CompactionInput,
   CompactionResult,
   ConfirmTurnOverInput,
@@ -918,6 +926,57 @@ export class CoreManager {
 
   selectCliAdvisor(input: CoreSelectAdvisorInput): Promise<CliAdvisorState> {
     return this.request<CliAdvisorState>('PUT', '/v1/cli/account/advisor/model', input)
+  }
+
+  // ---- P1-B: Permission mode, allowAlways, persistent rules & honest sandbox ----
+
+  getCliPermissionMode(conversationId?: ConversationId): Promise<CliPermissionModeState> {
+    const query = conversationId
+      ? `?conversationId=${encodeURIComponent(conversationId)}`
+      : ''
+    return this.request<CliPermissionModeState>(
+      'GET',
+      `/v1/cli/security/permission-mode${query}`,
+    )
+  }
+
+  setCliPermissionMode(input: CoreSetPermissionModeInput): Promise<CliPermissionModeState> {
+    return this.request<CliPermissionModeState>(
+      'PUT',
+      '/v1/cli/security/permission-mode',
+      input,
+    )
+  }
+
+  getCliPermissionOptions(requestId: string): Promise<CliPermissionOptions> {
+    return this.request<CliPermissionOptions>(
+      'GET',
+      `/v1/cli/security/permissions/${encodeURIComponent(requestId)}/options`,
+    )
+  }
+
+  replyCliPermission(requestId: string, input: CoreReplyCliPermissionInput): Promise<void> {
+    return this.request<void>(
+      'POST',
+      `/v1/cli/security/permissions/${encodeURIComponent(requestId)}/reply`,
+      input,
+    )
+  }
+
+  listCliPermissionRules(): Promise<CliPermissionRules> {
+    return this.request<CliPermissionRules>('GET', '/v1/cli/security/rules')
+  }
+
+  changeCliPermissionRule(input: CliPermissionRuleChange): Promise<CliPermissionRules> {
+    return this.request<CliPermissionRules>('POST', '/v1/cli/security/rules/change', input)
+  }
+
+  getCliSandbox(): Promise<CliSandboxStatus> {
+    return this.request<CliSandboxStatus>('GET', '/v1/cli/security/sandbox')
+  }
+
+  configureCliSandbox(config: CliSandboxConfig): Promise<CliSandboxStatus> {
+    return this.request<CliSandboxStatus>('PUT', '/v1/cli/security/sandbox', config)
   }
 
   replyPermission(id: string, input: PermissionResponse): Promise<void> {
