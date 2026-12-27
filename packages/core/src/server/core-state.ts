@@ -136,6 +136,7 @@ import {
   CliChatService,
   type SendConversationRuntimeExtras,
 } from './cli-chat-service.js';
+import { CliExtensionsService } from './cli-extensions-service.js';
 import { ConversationQueueEventHub, CoreEventLog } from './event-log.js';
 import { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
@@ -726,6 +727,7 @@ export class TinyBunnyCoreEngine {
   readonly cliAccount: CliAccountService;
   readonly cliSecurity: CliSecurityService;
   readonly cliChat: CliChatService;
+  readonly cliExtensions: CliExtensionsService;
   readonly events: CoreEventLog;
   readonly queueEvents: ConversationQueueEventHub;
   readonly miniAppGateway: MiniAppGateway;
@@ -935,6 +937,89 @@ export class TinyBunnyCoreEngine {
           ? [...this.state.bunny.messages]
           : [...this.ensureMiniAppDetail(source.appId).messages];
       },
+      resolveConversationSkillScope: async (rawConversationId) => {
+        const trimmed = rawConversationId.trim();
+        if (trimmed.startsWith('miniapp:')) {
+          const appId = trimmed.slice('miniapp:'.length).trim();
+          if (appId && !FORBIDDEN_APP_KEYS.has(appId)) {
+            const hidden = this.miniAppRuntimeSessions.get(appId);
+            let agentName = hidden?.agentName || normalizeAppDetailAgentName(appId);
+            let workspaceDir = this.defaultWorkspaceDir;
+            if (hidden?.runtimeSessionId && this.runtimeHost) {
+              const info = await this.runtimeHost.cliService
+                .getSession({ id: hidden.runtimeSessionId })
+                .catch(() => undefined);
+              if (info?.session?.agentName) agentName = info.session.agentName;
+              if (info?.session?.workspaceDir) workspaceDir = info.session.workspaceDir;
+            }
+            return {
+              agentName,
+              ...(workspaceDir ? { workspaceDir } : {}),
+            };
+          }
+        }
+        const resolved = await this.resolveVisibleConversationSessionContext(trimmed).catch(
+          () => undefined,
+        );
+        if (resolved) {
+          return {
+            ...(resolved.agentName ? { agentName: resolved.agentName } : {}),
+            ...(resolved.workspaceDir ? { workspaceDir: resolved.workspaceDir } : {}),
+          };
+        }
+        return {
+          agentName: this.bunnyAgentName ?? 'bunny',
+          ...(this.defaultWorkspaceDir ? { workspaceDir: this.defaultWorkspaceDir } : {}),
+        };
+      },
+    });
+    this.cliExtensions = new CliExtensionsService({
+      dataDir: this.dataDir,
+      isOfflineMode: () => this.runtimeMode === 'offline',
+      getLiveRuntimeHost: () => this.runtimeHost,
+      ensureLiveRuntime: () => this.ensureLiveRuntime(),
+      getBunnyMainSessionId: () => this.bunnyMainSessionId,
+      getBunnyAgentName: () => this.bunnyAgentName ?? 'bunny',
+      resolveVisibleConversationSession: (rawConversationId) =>
+        this.resolveVisibleConversationSessionContext(rawConversationId),
+      stopMiniAppIfRunning: async (appId) => {
+        const active = this.state.board.miniapps.find((a) => a.id === appId);
+        const detailBusy = getOwn(this.state.details, appId)?.status.state === 'working';
+        const turnActive = this.activeTurnControllers.has(`miniapp:${appId}`);
+        if (
+          active?.state === 'running' ||
+          active?.state === 'starting' ||
+          this.activeMiniAppGenerations.has(appId) ||
+          detailBusy ||
+          turnActive
+        ) {
+          try {
+            await this.stopMiniApp(appId);
+          } catch (error) {
+            // Only ignore idempotent NOT_FOUND (already absent/stopped); propagate real stop errors!
+            if (error instanceof HttpError && error.status === 404) {
+              return;
+            }
+            throw error;
+          }
+        }
+      },
+      removeMiniAppFromBoard: (appId) => {
+        this.removeMiniAppFromBoard(appId);
+      },
+      refreshRuntimeCapabilities: async () => {
+        if (!this.runtimeHost) return;
+        await this.syncMiniAppsFromLiveRuntime(this.runtimeHost).catch(() => undefined);
+        await this.syncAppDetailsWithSettings(this.runtimeHost, { force: true }).catch(() => undefined);
+      },
+      syncAuthoritativeConnection: (connection) => {
+        this.settings.upsertAuthoritativeConnection(connection);
+      },
+      removeAuthoritativeConnection: (id) => {
+        this.settings.removeConnection(id);
+      },
+      listConnections: () => this.settings.getSettings().connections,
+      hasBoardMiniApp: (appId) => this.state.board.miniapps.some((a) => a.id === appId),
     });
     this.events = new CoreEventLog(this.dataDir, {
       ...(options.maxRetainedEvents !== undefined
@@ -1696,6 +1781,7 @@ export class TinyBunnyCoreEngine {
         await this.cliSecurity.syncPersistedModeToLiveHost(host);
         await this.cliChat.syncPersistedFlagsToLiveHost(host);
         await this.syncFromLiveRuntime(host);
+        await this.cliExtensions.syncConnectionsFromInstalledPlugins().catch(() => undefined);
         return host;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1748,6 +1834,7 @@ export class TinyBunnyCoreEngine {
       this.verifiedLiveSessionIds.clear();
       this.pendingMiniAppSessionCreates.clear();
       this.lastAppDetailsSyncFingerprint = undefined;
+      this.cliExtensions.clearActiveMcpAttempts();
 
       if (previousHost) {
         await previousHost.close().catch(() => undefined);
@@ -2225,18 +2312,9 @@ export class TinyBunnyCoreEngine {
     }
     for (const app of [...this.state.board.miniapps]) {
       if (seenIds.has(app.id)) continue;
-      if (
-        app.state === 'running' ||
-        app.state === 'starting' ||
-        this.activeMiniAppGenerations.has(app.id)
-      ) {
-        this.activeMiniAppGenerations.delete(app.id);
-        this.miniAppGateway.revokeApp(app.id);
-        this.miniAppAgentGateway.cancelProcessRuns(app.id);
-        const stopped = this.upsertMiniAppRecord({ ...app, state: 'stopped' });
-        this.events.emit({ type: 'miniapp.changed', app: stopped });
-        this.miniAppPresenter.notifyClose(app.id);
-      }
+      // Remove uninstalled/disabled MiniApps from the launchable board (and emit SSE state event)
+      // while preserving `this.state.details[app.id]`, `this.state.miniAppDrafts[app.id]`, and archives.
+      this.removeMiniAppFromBoard(app.id);
     }
 
     if (seenIds.size > 0) {
@@ -2409,6 +2487,90 @@ export class TinyBunnyCoreEngine {
     }
     this.persistState();
     this.events.emit({ type: 'task.changed', task });
+  }
+
+  private async resolveVisibleConversationSessionContext(rawConversationId: string): Promise<
+    | {
+        readonly conversationId: ConversationId;
+        readonly sessionId: string;
+        readonly workspaceDir?: string;
+        readonly agentName?: string;
+      }
+    | undefined
+  > {
+    const trimmed = rawConversationId.trim();
+    if (!trimmed || trimmed.startsWith('miniapp:')) return undefined;
+    if (trimmed === 'bunny') {
+      if (!this.runtimeHost && this.runtimeMode !== 'offline') {
+        await this.ensureLiveRuntime();
+      }
+      if (!this.bunnyMainSessionId) return undefined;
+      let workspaceDir = this.defaultWorkspaceDir;
+      if (this.runtimeHost) {
+        const info = await this.runtimeHost.cliService
+          .getSession({ id: this.bunnyMainSessionId })
+          .catch(() => undefined);
+        if (info?.session?.workspaceDir) workspaceDir = info.session.workspaceDir;
+      }
+      return {
+        conversationId: 'bunny',
+        sessionId: this.bunnyMainSessionId,
+        agentName: this.bunnyAgentName ?? 'bunny',
+        ...(workspaceDir ? { workspaceDir } : {}),
+      };
+    }
+
+    const visible = this.cliChat.resolveVisibleSessionForExtensions(trimmed);
+    if (!visible) return undefined;
+    const host = this.runtimeHost ?? (await this.ensureLiveRuntime());
+    if (!host) {
+      throw new HttpError(503, 'RUNTIME_UNAVAILABLE', 'Live runtime is unavailable.');
+    }
+    let info: Awaited<ReturnType<typeof host.cliService.getSession>>;
+    try {
+      info = await host.cliService.getSession({ id: visible.runtimeSessionId });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/not found/iu.test(msg)) {
+        return undefined;
+      }
+      throw new HttpError(502, 'SESSION_LOOKUP_FAILED', `Failed to verify session visibility: ${msg}`);
+    }
+    if (
+      !info?.session ||
+      !this.cliChat.isVisibleSessionRecord(info.session as unknown as Record<string, unknown>)
+    ) {
+      return undefined;
+    }
+    const workspaceDir = info.session.workspaceDir || this.defaultWorkspaceDir;
+    const agentName = info.session.agentName || this.bunnyAgentName || 'bunny';
+    return {
+      conversationId: visible.handle,
+      sessionId: visible.runtimeSessionId,
+      agentName,
+      ...(workspaceDir ? { workspaceDir } : {}),
+    };
+  }
+
+  private removeMiniAppFromBoard(appId: string): void {
+    const trimmedId = appId.trim();
+    if (!trimmedId) return;
+    this.miniAppGateway.revokeApp(trimmedId);
+    this.miniAppAgentGateway.cancelProcessRuns(trimmedId);
+    this.activeMiniAppGenerations.delete(trimmedId);
+    this.miniAppSurfaceWindows.delete(trimmedId);
+    this.miniAppAgentAccess.delete(trimmedId);
+    this.miniAppAgentConcurrency.delete(trimmedId);
+    const removed = this.state.board.miniapps.find((item) => item.id === trimmedId);
+    if (removed) {
+      this.state.board.miniapps = this.state.board.miniapps.filter((item) => item.id !== trimmedId);
+      this.persistState();
+      this.events.emit({
+        type: 'miniapp.changed',
+        app: { ...removed, state: 'stopped' },
+      });
+    }
+    this.miniAppPresenter.notifyClose(trimmedId);
   }
 
   private upsertMiniAppRecord(app: MiniApp): MiniApp {
@@ -2823,6 +2985,16 @@ export class TinyBunnyCoreEngine {
   }
 
   async updateSettings(change: SettingsChange): Promise<Settings> {
+    if (change.kind === 'connection') {
+      const handledByPlugin = await this.cliExtensions.trySyncPluginConnectionToggle(
+        change.id,
+        change.enabled,
+      );
+      if (handledByPlugin) {
+        return this.getSettings();
+      }
+    }
+
     const prevBunnyRole = this.settings.getSettings().models.roles.bunny;
     const revokedFolderPath =
       change.kind === 'revoke-folder' ? this.settings.getFolderPath(change.folderId) : undefined;
@@ -5250,13 +5422,22 @@ export class TinyBunnyCoreEngine {
 
   async stopMiniApp(appId: string): Promise<void> {
     const trimmedId = appId.trim();
+    const convId = toMiniAppConversationId(trimmedId);
+    // Stop any active MiniApp detail turn via the serialized conversation stop path first
+    // so detail status cleanly transitions back to idle/stopped while preserving pending queue.
+    if (
+      this.activeTurnControllers.has(convId) ||
+      getOwn(this.state.details, trimmedId)?.status.state === 'working'
+    ) {
+      await this.stopCurrent(convId);
+    }
+
     this.miniAppGateway.revokeApp(trimmedId);
     this.miniAppAgentGateway.cancelProcessRuns(trimmedId);
     this.activeMiniAppGenerations.delete(trimmedId);
     this.miniAppSurfaceWindows.delete(trimmedId);
     this.miniAppAgentAccess.delete(trimmedId);
     this.miniAppAgentConcurrency.delete(trimmedId);
-    this.activeTurnControllers.get(`miniapp:${trimmedId}`)?.abort();
 
     let stoppedInRuntime = false;
     if (this.runtimeHost?.host.application?.miniApps) {
@@ -5297,7 +5478,7 @@ export class TinyBunnyCoreEngine {
     const trimmedId = appId.trim();
     return this.miniAppGateway.handleBridgeCall(trimmedId, call, {
       hasTargetConversation: (id) => {
-        if (this.state.details[id]) return true;
+        if (getOwn(this.state.details, id)) return true;
         if (this.state.board.miniapps.some((app) => app.id === id)) {
           this.ensureMiniAppDetail(id);
           return true;
@@ -5582,7 +5763,7 @@ export class TinyBunnyCoreEngine {
       const exact = all.find((s) => s.sessionId === input.hostSessionId!.trim());
       if (exact) return exact;
     }
-    const detail = this.state.details[input.appId];
+    const detail = getOwn(this.state.details, input.appId);
     if (detail) {
       const detailMatch = all.find((s) => s.sessionId === detail.sessionId);
       if (detailMatch) return detailMatch;

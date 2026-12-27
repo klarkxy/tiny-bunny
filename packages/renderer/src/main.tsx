@@ -28,6 +28,7 @@ import type {
 import { mockShell, mockHistory, mockStatuses } from '@tiny-bunny/shared-contract/mock-data'
 import { Composer, Feed, Request, type RequestResolution } from './Chat'
 import { BtwCard, CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels'
+import type { ExtensionsTab } from './CliExtensionsPanel'
 import { Board, Paper, Settings } from './Panels'
 import { PREVIEW_SLASH_COMMANDS, normalizeCommandName } from './SlashMenu'
 import './style.css'
@@ -373,6 +374,8 @@ function App() {
   const [appId, setAppId] = useState<string>()
   const [panel, setPanel] = useState<BoardTab | 'settings'>()
   const [chatDrawer, setChatDrawer] = useState<CliChatDrawerTab | null>(null)
+  const [extensionsTab, setExtensionsTab] = useState<ExtensionsTab>('mcp')
+  const [extensionsFocusSeq, setExtensionsFocusSeq] = useState(0)
   const [slashCommands, setSlashCommands] = useState<readonly CliSlashCommand[]>(
     isElectron ? [] : PREVIEW_SLASH_COMMANDS,
   )
@@ -398,6 +401,13 @@ function App() {
   const openChatDrawer = useCallback((next: CliChatDrawerTab | null) => {
     setChatDrawer(next)
     if (next) setPanel(undefined)
+  }, [])
+
+  const openExtensionsTab = useCallback((nextTab: ExtensionsTab) => {
+    setExtensionsTab(nextTab)
+    setExtensionsFocusSeq(seq => seq + 1)
+    setChatDrawer(null)
+    setPanel('settings')
   }, [])
   const [theme, setTheme] = useState<string>(
     isElectron ? emptyLiveShell.settings.preferences.theme : mockShell.settings.preferences.theme,
@@ -681,35 +691,52 @@ function App() {
       .catch(() => undefined)
   }, [])
 
+  const previewCommands = useCallback((): readonly CliSlashCommand[] => {
+    if (!bridge?.cliExtensions) return PREVIEW_SLASH_COMMANDS
+    return PREVIEW_SLASH_COMMANDS.map(cmd =>
+      cmd.id === 'mcp' || cmd.id === 'plugins' || cmd.id === 'skills'
+        ? { ...cmd, availability: 'available', unavailableReason: undefined }
+        : cmd,
+    )
+  }, [])
+
   const loadSlashCommands = useCallback(() => {
     const cliChat = bridge?.cliChat
     if (!cliChat) {
-      setSlashCommands(PREVIEW_SLASH_COMMANDS)
+      setSlashCommands(previewCommands())
       setSlashCommandsStatus('ready')
       return
     }
+    const targetConvId = conversationIdRef.current
     const seq = ++slashLoadSeqRef.current
     setSlashCommandsLoading(true)
     setSlashCommandsStatus(prev => (prev === 'ready' ? 'ready' : 'loading'))
     void cliChat
-      .listCommands(conversationId)
+      .listCommands(targetConvId)
       .then(list => {
-        if (seq !== slashLoadSeqRef.current) return
+        if (seq !== slashLoadSeqRef.current || conversationIdRef.current !== targetConvId) return
         setSlashCommands(list)
         setSlashCommandsStatus('ready')
       })
       .catch(() => {
-        if (seq !== slashLoadSeqRef.current) return
+        if (seq !== slashLoadSeqRef.current || conversationIdRef.current !== targetConvId) return
         setSlashCommandsStatus(prev => (prev === 'ready' ? 'ready' : 'error'))
       })
       .finally(() => {
-        if (seq === slashLoadSeqRef.current) setSlashCommandsLoading(false)
+        if (seq === slashLoadSeqRef.current && conversationIdRef.current === targetConvId) {
+          setSlashCommandsLoading(false)
+        }
       })
-  }, [conversationId])
+  }, [previewCommands])
+
+  const handleExtensionsUpdated = useCallback(() => {
+    refreshSettingsFromCore()
+    refreshSnapshotFromCore()
+  }, [refreshSettingsFromCore, refreshSnapshotFromCore])
 
   useEffect(() => {
     loadSlashCommands()
-  }, [loadSlashCommands])
+  }, [conversationId, loadSlashCommands])
 
   // Poll live /btw side question until terminal state without interrupting main thread.
   useEffect(() => {
@@ -931,6 +958,9 @@ function App() {
       else if (name === 'goal') openChatDrawer('workflow')
       else if (name === 'tasks' || name === 'space') show('tasks')
       else if (name === 'library') show('library')
+      else if (name === 'mcp') openExtensionsTab('mcp')
+      else if (name === 'plugins' || name === 'plugin') openExtensionsTab('plugins')
+      else if (name === 'skills' || name === 'skill') openExtensionsTab('skills')
       else if (name === 'account' || name === 'security') show('settings')
       else notify(`已触发 /${name}（预览模式）`)
       return
@@ -950,7 +980,11 @@ function App() {
         if (result.panel === 'usage') openChatDrawer('usage')
         else if (result.panel === 'sessions') openChatDrawer('sessions')
         else if (result.panel === 'tasks') show(name === 'library' ? 'library' : 'tasks')
-        else show('settings')
+        else if (result.panel === 'extensions') {
+          if (name === 'plugins' || name === 'plugin') openExtensionsTab('plugins')
+          else if (name === 'skills' || name === 'skill') openExtensionsTab('skills')
+          else openExtensionsTab('mcp')
+        } else show('settings')
       } else if (result.status === 'handled') {
         if (name === 'library') show('library')
         else if (name === 'space') show('tasks')
@@ -2089,11 +2123,34 @@ function App() {
         cliAccount={bridge?.cliAccount}
         cliSecurity={bridge?.cliSecurity}
         cliChat={bridge?.cliChat}
+        cliExtensions={bridge?.cliExtensions}
+        extensionsTab={extensionsTab}
+        extensionsFocusSeq={extensionsFocusSeq}
         activeConversationId={conversationId}
         onChooseAndGrantFolder={isElectron ? handleChooseAndGrantFolder : undefined}
         onRevokeFolder={isElectron ? handleRevokeAuthorizedFolder : undefined}
         onNotify={notify}
         onAccountUpdated={refreshSettingsFromCore}
+        onExtensionsUpdated={handleExtensionsUpdated}
+        onSkillsChanged={loadSlashCommands}
+        onOpenMiniApp={pluginId => {
+          const matched = activeShell.board.miniapps.find(a => a.id === pluginId)
+          if (matched) {
+            enter(matched)
+            return
+          }
+          if (bridge) {
+            void bridge
+              .listMiniApps()
+              .then(list => {
+                setLiveShell(prev => ({ ...prev, board: { ...prev.board, miniapps: list } }))
+                const fresh = list.find(a => a.id === pluginId)
+                if (fresh) enter(fresh)
+                else notify('该插件对应的小程序尚未就绪，请稍后刷新重试')
+              })
+              .catch(() => notify('打开小程序失败，请稍后重试'))
+          }
+        }}
       />
       {toast && <output role="status">{toast}</output>}
     </main>

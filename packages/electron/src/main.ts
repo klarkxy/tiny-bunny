@@ -2,7 +2,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { app, BrowserWindow, Menu, screen, Tray, type WebContents } from 'electron'
+import { app, BrowserWindow, Menu, protocol, screen, Tray, type WebContents } from 'electron'
 
 import type { ShellLayoutMode } from './channels.js'
 import { CoreManager, type CoreStatus } from './core-manager.js'
@@ -16,6 +16,18 @@ import { createTrayIcon } from './tray-icon.js'
 
 process.env.MCODE_DISABLE_TELEMETRY = '1'
 process.env.DO_NOT_TRACK = '1'
+
+// Register isolated Main-process prompt schemes before app.whenReady() so Fetch API works inside trusted prompt windows.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'tiny-bunny-prompt',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: false },
+  },
+  {
+    scheme: 'tiny-bunny-mcp',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: false },
+  },
+])
 
 const LAYOUT_WIDTHS: Record<ShellLayoutMode, number> = {
   narrow: 460,

@@ -96,6 +96,33 @@ export const PREVIEW_SLASH_COMMANDS: readonly CliSlashCommand[] = [
     description: '打开权限模式、规则与系统级沙箱设置',
     availability: 'available',
   },
+  {
+    id: 'mcp',
+    name: 'mcp',
+    aliases: [],
+    source: 'builtin',
+    description: '打开扩展中心管理外部工具连接与授权',
+    availability: 'unavailable',
+    unavailableReason: '仅桌面端支持扩展中心管理',
+  },
+  {
+    id: 'plugins',
+    name: 'plugins',
+    aliases: ['plugin'],
+    source: 'builtin',
+    description: '打开扩展中心安装、启停或管理插件与小程序',
+    availability: 'unavailable',
+    unavailableReason: '仅桌面端支持扩展中心管理',
+  },
+  {
+    id: 'skills',
+    name: 'skills',
+    aliases: ['skill'],
+    source: 'builtin',
+    description: '打开扩展中心管理已加载技能与技能库',
+    availability: 'unavailable',
+    unavailableReason: '仅桌面端支持扩展中心管理',
+  },
 ]
 
 const SOURCE_LABELS: Record<CliSlashCommand['source'], string> = {
