@@ -677,6 +677,7 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     const hugeDiffChunk = `+${'x'.repeat(40_000)}\n`;
     const over128KeyName = `${'LONG_NS_'.repeat(20)}API_KEY`;
     const crossWindowQuotedSecret = `+const apiKey = "cross-window-secret-prefix-${'Z'.repeat(80_000)}";`;
+    const doubleStringifiedSecret = `+const nestedEscaped = ${JSON.stringify(JSON.stringify({ apiKey: 'left"right-private' }))};`;
     (diffBridge as { getSessionDiff: typeof diffBridge.getSessionDiff }).getSessionDiff = async () => ({
       diffs: [
         {
@@ -691,6 +692,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
             `+const config = '{"apiKey":"nested-json-secret-value"}';`,
             `+const endpoint = "https://api.example.com/v1?access_token=nested-url-secret&ok=1";`,
             `+const ${over128KeyName} = "over-128-key-secret-value";`,
+            // R4 CRITICAL regressions: unquoted punctuation, double-serialized escaped quotes,
+            // unclosed escaped quote before newline, and trailing backslash before next line secret
+            `+apiKey=alpha&bravo-unquoted`,
+            `+apiKey=)leading-paren-secret`,
+            doubleStringifiedSecret,
+            `+apiKey=\\"unclosed-escaped-secret`,
+            `+enabled=true`,
+            `+// token = "example\\`,
+            `+const apiKey = "next-line-private-value";`,
             `+  "root": "${jsonEscapedWorkspaceDir}",`,
             `+const rawRoot = "${bunnyWorkspaceDir}";`,
             hugeDiffChunk,
@@ -763,12 +773,70 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         !sessionDiffRes.body.includes('nested-url-secret') &&
         !sessionDiffRes.body.includes('over-128-key-secret-value') &&
         !sessionDiffRes.body.includes('cross-window-secret-prefix') &&
+        !sessionDiffRes.body.includes('bravo-unquoted') &&
+        !sessionDiffRes.body.includes('leading-paren-secret') &&
+        !sessionDiffRes.body.includes('right-private') &&
+        !sessionDiffRes.body.includes('unclosed-escaped-secret') &&
+        !sessionDiffRes.body.includes('next-line-private-value') &&
         !sessionDiffRes.body.includes('structured-secret-val') &&
         !sessionDiffRes.body.includes(bunnyWorkspaceDir) &&
         !sessionDiffRes.body.includes(jsonEscapedWorkspaceDir) &&
         !sessionDiffRes.body.includes('outside-escape.txt'),
-      'Diff response must redact nested/long-key/cross-window secrets, JSON-escaped host paths, and drop external files',
+      'Diff response must redact nested/long-key/cross-window/escaped/multiline/unquoted-punct secrets, JSON-escaped host paths, and drop external files',
     );
+    assert.ok(
+      sessionDiff.files[0]?.patch?.includes('&ok=1') &&
+        sessionDiff.files[0]?.patch?.includes('+enabled=true'),
+      'URL sibling query param & subsequent line after unclosed escaped quote must remain intact',
+    );
+
+    // Regression (R4 900f0a65bf5e): forward-slash UNC with repeated separator `//nas//share/project/...`
+    // must still match standard UNC workspace `\\nas\share\project` without dropping the file.
+    const origGetSession = liveHost.cliService.getSession.bind(liveHost.cliService);
+    const origSessionDiffMock = diffBridge.getSessionDiff;
+    try {
+      (liveHost.cliService as { getSession: typeof liveHost.cliService.getSession }).getSession =
+        async (params) => {
+          const res = await origGetSession(params);
+          if (params.id === bunnyRoot.mainSessionId && res.session) {
+            return {
+              ...res,
+              session: {
+                ...res.session,
+                workspaceDir: '\\\\nas\\share\\project',
+              },
+            };
+          }
+          return res;
+        };
+      (diffBridge as { getSessionDiff: typeof diffBridge.getSessionDiff }).getSessionDiff =
+        async () => ({
+          diffs: [
+            {
+              file: '//nas//share/project/src/app.ts',
+              additions: 1,
+              deletions: 0,
+              status: 'modified',
+              diff: '+export const uncOk = true;',
+            },
+          ],
+        });
+      const uncDiffRes = await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/bridges/diff/conversations/bunny',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      });
+      assert.equal(uncDiffRes.status, 200, uncDiffRes.body);
+      const uncDiff = uncDiffRes.json<CliSessionDiff>();
+      assert.equal(uncDiff.files.length, 1, 'UNC file with repeated separator must be preserved (900f0a65bf5e)');
+      assert.equal(uncDiff.files[0]?.relativePath, 'src/app.ts');
+    } finally {
+      (liveHost.cliService as { getSession: typeof liveHost.cliService.getSession }).getSession =
+        origGetSession;
+      (diffBridge as { getSessionDiff: typeof diffBridge.getSessionDiff }).getSessionDiff =
+        origSessionDiffMock;
+    }
     assert.ok(
       Buffer.byteLength(sessionDiff.files[0]?.patch ?? '', 'utf8') <= 32 * 1024,
       'Per-file patch must respect 32KB cap',

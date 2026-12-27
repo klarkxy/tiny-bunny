@@ -276,7 +276,7 @@ function isWindowsAbsolutePath(rawPath: string): boolean {
   return (
     /^[A-Za-z]:[\\/]/u.test(rawPath) ||
     rawPath.startsWith('\\\\') ||
-    /^\/\/[^\\/]+[\\/][^\\/]+/u.test(rawPath)
+    /^\/\/[^\\/]+[\\/]+[^\\/]+/u.test(rawPath)
   );
 }
 
@@ -375,72 +375,99 @@ function isKeyIdentifierCode(code: number): boolean {
   );
 }
 
-function isBareValueDelimiter(ch: string): boolean {
+function isUrlQueryContext(line: string, fullKeyStart: number, eqIdx: number, valStart: number): boolean {
+  if (line[eqIdx] !== '=' || valStart !== eqIdx + 1 || fullKeyStart <= 0) return false;
+  // Require no whitespace between key and `=`.
+  if (fullKeyStart > eqIdx) return false;
+  const prev = line[fullKeyStart - 1];
+  if (prev === '?') return true;
+  if (prev !== '&') return false;
+  // Verify `?` appears earlier in the same whitespace-free URL token.
+  for (let k = fullKeyStart - 2; k >= 0; k -= 1) {
+    const ch = line[k]!;
+    if (ch === ' ' || ch === '\t' || ch === '"' || ch === "'") return false;
+    if (ch === '?') return true;
+  }
+  return false;
+}
+
+function isUrlQueryDelimiter(ch: string): boolean {
   return (
     ch === ' ' ||
     ch === '\t' ||
-    ch === '\r' ||
-    ch === '\n' ||
     ch === '"' ||
     ch === "'" ||
-    ch === ',' ||
-    ch === ';' ||
-    ch === '}' ||
-    ch === ']' ||
-    ch === '{' ||
-    ch === '[' ||
     ch === '&' ||
     ch === '#' ||
+    ch === ')' ||
+    ch === '>'
+  );
+}
+
+function isEscapedQuoteAfterBoundary(ch: string | undefined): boolean {
+  return (
+    ch === undefined ||
+    ch === ',' ||
+    ch === '}' ||
+    ch === ']' ||
+    ch === ';' ||
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '"' ||
+    ch === "'" ||
     ch === ')'
   );
 }
 
 /**
- * Strictly O(N) separator-anchored scanner for sensitive config assignments.
- * - Non-sensitive keys never consume their values, so nested JSON/URLs inside normal string
- *   assignments (e.g. `const config = '{"apiKey":"..."}'`) are still scanned and redacted.
- * - Arbitrary key lengths (>128 chars) are supported by inspecting the trailing suffix window.
- * - Unclosed quoted values (including those crossing a pre-scan truncation boundary) are
- *   conservatively masked to end-of-line/window so secret prefixes never leak.
+ * Single-line strictly O(N) separator-anchored scanner for sensitive config assignments.
+ * Because `redactSensitiveAssignmentsLinear` isolates every line independently, trailing
+ * backslashes can never cross line boundaries and unclosed quotes are unconditionally masked
+ * to the end of the current line.
  */
-function redactSensitiveAssignmentsLinear(input: string, preTruncated: boolean): string {
-  const len = input.length;
+function redactSensitiveAssignmentsLine(line: string): string {
+  const len = line.length;
   let out = '';
   let lastEmit = 0;
   let i = 0;
+  let seenStructuralOpen = false;
 
   while (i < len) {
-    const ch = input[i];
+    const ch = line[i]!;
+    if (ch === '{' || ch === '[') {
+      seenStructuralOpen = true;
+      i += 1;
+      continue;
+    }
     if (ch !== ':' && ch !== '=') {
       i += 1;
       continue;
     }
 
-    // Walk left past optional horizontal whitespace and optional closing key quote (`"`, `'`, `\"`, `\'`).
+    // Walk left past optional horizontal whitespace and optional closing key quote (at any escape depth).
     let left = i - 1;
-    while (left >= 0 && (input[left] === ' ' || input[left] === '\t')) {
+    while (left >= 0 && (line[left] === ' ' || line[left] === '\t')) {
       left -= 1;
     }
-    if (left >= 0 && (input[left] === '"' || input[left] === "'")) {
+    const hadSpaceBeforeSep = left !== i - 1;
+    let keyHadQuote = false;
+    if (left >= 0 && (line[left] === '"' || line[left] === "'")) {
+      keyHadQuote = true;
       left -= 1;
-      if (left >= 0 && input[left] === '\\') {
+      while (left >= 0 && line[left] === '\\') {
         left -= 1;
       }
     }
 
-    // Collect only the trailing identifier suffix (up to MAX_SENSITIVE_KEY_TAIL_LEN chars) in O(1).
+    // Walk back across the identifier to find full start (each ident char visited at most once)
+    // and test only the trailing suffix window (<= MAX_SENSITIVE_KEY_TAIL_LEN chars).
     const keyEnd = left + 1;
-    let keyStart = keyEnd;
-    let collected = 0;
-    while (
-      keyStart > 0 &&
-      collected < MAX_SENSITIVE_KEY_TAIL_LEN &&
-      isKeyIdentifierCode(input.charCodeAt(keyStart - 1))
-    ) {
-      keyStart -= 1;
-      collected += 1;
+    let fullKeyStart = keyEnd;
+    while (fullKeyStart > 0 && isKeyIdentifierCode(line.charCodeAt(fullKeyStart - 1))) {
+      fullKeyStart -= 1;
     }
-    if (collected === 0 || !SENSITIVE_KEY_SUFFIX_RE.test(input.slice(keyStart, keyEnd))) {
+    const tailStart = Math.max(fullKeyStart, keyEnd - MAX_SENSITIVE_KEY_TAIL_LEN);
+    if (keyEnd === fullKeyStart || !SENSITIVE_KEY_SUFFIX_RE.test(line.slice(tailStart, keyEnd))) {
       // Non-sensitive key: NEVER consume its value so nested secrets inside strings/JSON are scanned.
       i += 1;
       continue;
@@ -448,7 +475,7 @@ function redactSensitiveAssignmentsLinear(input: string, preTruncated: boolean):
 
     // Sensitive key confirmed: advance past `:`/`=` and optional horizontal whitespace.
     let v = i + 1;
-    while (v < len && (input[v] === ' ' || input[v] === '\t')) {
+    while (v < len && (line[v] === ' ' || line[v] === '\t')) {
       v += 1;
     }
     if (v >= len) {
@@ -456,38 +483,53 @@ function redactSensitiveAssignmentsLinear(input: string, preTruncated: boolean):
       continue;
     }
 
-    const valCh = input[v];
-    // Case A: Escaped quote inside a serialized JSON string literal (e.g. `\"apiKey\":\"secret\"`).
-    if (valCh === '\\' && v + 1 < len && (input[v + 1] === '"' || input[v + 1] === "'")) {
-      const q = input[v + 1];
-      let j = v + 2;
-      let closed = false;
-      while (j < len && input[j] !== '\r' && input[j] !== '\n') {
-        if (input[j] === '\\' && j + 1 < len) {
-          if (input[j + 1] === q) {
-            j += 2;
-            closed = true;
-            break;
+    const valCh = line[v]!;
+
+    // Case A: Backslash-escaped quoted value (e.g. `\"secret\"` or multi-level `\\\"secret\\\"`).
+    if (valCh === '\\') {
+      let openBs = 0;
+      while (v + openBs < len && line[v + openBs] === '\\') {
+        openBs += 1;
+      }
+      if (v + openBs < len && (line[v + openBs] === '"' || line[v + openBs] === "'")) {
+        const q = line[v + openBs]!;
+        const prefix = line.slice(v, v + openBs + 1);
+        let j = v + openBs + 1;
+        let closed = false;
+        while (j < len) {
+          if (line[j] === '\\') {
+            let bsEnd = j;
+            while (bsEnd < len && line[bsEnd] === '\\') {
+              bsEnd += 1;
+            }
+            const bsCount = bsEnd - j;
+            if (bsEnd < len && line[bsEnd] === q) {
+              // Only close when backslash run matches opening escape depth AND is followed by a valid boundary.
+              if (bsCount === openBs && isEscapedQuoteAfterBoundary(line[bsEnd + 1])) {
+                j = bsEnd + 1;
+                closed = true;
+                break;
+              }
+              j = bsEnd + 1;
+              continue;
+            }
+            j = bsEnd;
+            continue;
           }
-          j += 2;
+          j += 1;
+        }
+        if (closed) {
+          out += line.slice(lastEmit, v) + `${prefix}[REDACTED]${prefix}`;
+          lastEmit = j;
+          i = j;
           continue;
         }
-        j += 1;
-      }
-      if (closed) {
-        out += input.slice(lastEmit, v) + `\\${q}[REDACTED]\\${q}`;
-        lastEmit = j;
-        i = j;
+        // Unclosed escaped quote: unconditionally mask to end of current line.
+        out += line.slice(lastEmit, v) + `${prefix}[REDACTED]`;
+        lastEmit = len;
+        i = len;
         continue;
       }
-      if (preTruncated || j === len) {
-        out += input.slice(lastEmit, v) + `\\${q}[REDACTED]`;
-        lastEmit = j;
-        i = j;
-        continue;
-      }
-      i += 1;
-      continue;
     }
 
     // Case B: Regular quoted value (`"..."` or `'...'`).
@@ -495,12 +537,12 @@ function redactSensitiveAssignmentsLinear(input: string, preTruncated: boolean):
       const q = valCh;
       let j = v + 1;
       let closed = false;
-      while (j < len && input[j] !== '\r' && input[j] !== '\n') {
-        if (input[j] === '\\' && j + 1 < len) {
-          j += 2;
+      while (j < len) {
+        if (line[j] === '\\') {
+          j = Math.min(len, j + 2);
           continue;
         }
-        if (input[j] === q) {
+        if (line[j] === q) {
           j += 1;
           closed = true;
           break;
@@ -508,27 +550,45 @@ function redactSensitiveAssignmentsLinear(input: string, preTruncated: boolean):
         j += 1;
       }
       if (closed) {
-        out += input.slice(lastEmit, v) + `${q}[REDACTED]${q}`;
+        out += line.slice(lastEmit, v) + `${q}[REDACTED]${q}`;
         lastEmit = j;
         i = j;
         continue;
       }
-      // Unclosed quote (including cross-window truncation): mask conservatively to EOL/EOF.
-      out += input.slice(lastEmit, v) + `${q}[REDACTED]`;
-      lastEmit = j;
-      i = j;
+      // Unclosed quote (including trailing `\` or cross-window truncation): mask to end of line.
+      out += line.slice(lastEmit, v) + `${q}[REDACTED]`;
+      lastEmit = len;
+      i = len;
       continue;
     }
 
-    // Case C: Bare unquoted value (stops at whitespace/delimiters/URL `&`/`#`).
+    // Case C: Bare unquoted value. Distinguish URL query parameters from general config assignments
+    // so punctuation like `&`, `)`, `[`, `#` in unquoted secrets never terminates redaction early.
+    const urlQuery =
+      !hadSpaceBeforeSep && !keyHadQuote && isUrlQueryContext(line, fullKeyStart, i, v);
     let j = v;
-    while (j < len && !isBareValueDelimiter(input[j]!)) {
-      j += 1;
+    if (urlQuery) {
+      while (j < len && !isUrlQueryDelimiter(line[j]!)) {
+        j += 1;
+      }
+    } else {
+      while (j < len) {
+        const cur = line[j]!;
+        if (cur === ' ' || cur === '\t' || cur === '"' || cur === "'") {
+          break;
+        }
+        // Never stop at zero length on punctuation; only allow structural endings after >=1 char.
+        if (j > v) {
+          if (cur === ';') break;
+          if (seenStructuralOpen && (cur === ',' || cur === '}' || cur === ']')) break;
+        }
+        j += 1;
+      }
     }
     if (j > v) {
-      const bareVal = input.slice(v, j);
+      const bareVal = line.slice(v, j);
       if (!HARMLESS_SECRET_LITERAL_RE.test(bareVal)) {
-        out += input.slice(lastEmit, v) + '[REDACTED]';
+        out += line.slice(lastEmit, v) + '[REDACTED]';
         lastEmit = j;
       }
       i = j;
@@ -538,8 +598,44 @@ function redactSensitiveAssignmentsLinear(input: string, preTruncated: boolean):
     i += 1;
   }
 
-  if (lastEmit === 0) return input;
-  return out + input.slice(lastEmit);
+  if (lastEmit === 0) return line;
+  return out + line.slice(lastEmit);
+}
+
+/**
+ * Strictly O(N) line-isolated scanner for sensitive config assignments.
+ * Preserves exact line separators (`\r\n`, `\n`, `\r`) and guarantees no line can interfere
+ * with scanning of subsequent lines.
+ */
+function redactSensitiveAssignmentsLinear(input: string): string {
+  const len = input.length;
+  let out = '';
+  let lineStart = 0;
+  let changed = false;
+
+  while (lineStart < len) {
+    let lineEnd = lineStart;
+    while (lineEnd < len && input[lineEnd] !== '\n' && input[lineEnd] !== '\r') {
+      lineEnd += 1;
+    }
+    const line = input.slice(lineStart, lineEnd);
+    const redactedLine = redactSensitiveAssignmentsLine(line);
+    if (redactedLine !== line) changed = true;
+    out += redactedLine;
+    if (lineEnd < len) {
+      if (input[lineEnd] === '\r' && lineEnd + 1 < len && input[lineEnd + 1] === '\n') {
+        out += '\r\n';
+        lineStart = lineEnd + 2;
+      } else {
+        out += input[lineEnd]!;
+        lineStart = lineEnd + 1;
+      }
+    } else {
+      lineStart = len;
+    }
+  }
+
+  return changed ? out : input;
 }
 
 function collectHostRootVariants(hostRoots: {
@@ -594,24 +690,29 @@ function redactPatchText(
     }
   }
 
-  // If input was pre-truncated at the scan window boundary, strip any partial host root prefix at the tail.
+  // If input was pre-truncated at the scan window boundary, strip any partial host root prefix at the tail
+  // using original-string Unicode regex match length so case-expanding chars never damage prior code units.
   if (options?.preTruncated && text.length >= 3) {
-    const compareText = caseInsensitiveRoots ? text.toLowerCase() : text;
-    let stripLen = 0;
+    let bestStripLen = 0;
     for (const group of rootGroups) {
       for (const variant of group.variants) {
-        const cmpVar = caseInsensitiveRoots ? variant.toLowerCase() : variant;
-        const maxPrefix = Math.min(cmpVar.length - 1, compareText.length);
-        for (let k = maxPrefix; k >= 3; k -= 1) {
-          if (compareText.endsWith(cmpVar.slice(0, k))) {
-            if (k > stripLen) stripLen = k;
+        const chars = Array.from(variant);
+        const maxChars = Math.min(chars.length - 1, text.length);
+        for (let count = maxChars; count >= 3; count -= 1) {
+          const prefix = chars.slice(0, count).join('');
+          const re = new RegExp(`${escapeRegExp(prefix)}$`, caseInsensitiveRoots ? 'iu' : 'u');
+          const match = re.exec(text);
+          if (match) {
+            if (match[0].length > bestStripLen) {
+              bestStripLen = match[0].length;
+            }
             break;
           }
         }
       }
     }
-    if (stripLen > 0) {
-      text = text.slice(0, text.length - stripLen);
+    if (bestStripLen > 0) {
+      text = text.slice(0, text.length - bestStripLen);
     }
   }
 
@@ -623,7 +724,7 @@ function redactPatchText(
       '[REDACTED]',
     );
 
-  return redactSensitiveAssignmentsLinear(text, options?.preTruncated === true);
+  return redactSensitiveAssignmentsLinear(text);
 }
 
 function truncateUtf8(input: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
@@ -1726,6 +1827,11 @@ export class CliBridgesService {
         const resp = await diff.getTurnDiff({} as never, req as never);
         const mapped = this.mapTurnDiffView(resp, resolved.workspaceDir);
         const mutatedMidFlight = Boolean(mapped.changeSetId && mutatedIds.has(mapped.changeSetId));
+        // Perform eligibility registration synchronously before releasing the reader guard in `finally`
+        // so no queued mutation microtask can interleave and get overwritten by a stale preview.
+        if (!mutatedMidFlight) {
+          this.recordInspectedTurnDiff(resolved.sessionId, mapped);
+        }
         return { mapped, mutatedMidFlight };
       } finally {
         readers.delete(mutatedIds);
@@ -1742,7 +1848,6 @@ export class CliBridgesService {
         attempt = await readOnce();
       }
       if (!attempt.mutatedMidFlight) {
-        this.recordInspectedTurnDiff(resolved.sessionId, attempt.mapped);
         return attempt.mapped;
       }
       // Still racing on the same changeSet: never return actionable buttons for an unregistered preview.
