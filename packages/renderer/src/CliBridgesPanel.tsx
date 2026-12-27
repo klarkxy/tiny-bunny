@@ -65,6 +65,36 @@ const CRON_RUN_STATUS_LABELS: Record<CliCronRun['status'], string> = {
   failed: '投递失败',
 }
 
+interface RoleProfileState {
+  readonly content: string
+  readonly ready: boolean
+  readonly loading: boolean
+  readonly error: string | null
+}
+
+interface RoleTopicsState {
+  readonly items: readonly CliMemoryTopic[]
+  readonly ready: boolean
+  readonly loading: boolean
+  readonly error: string | null
+}
+
+function createInitialRoleProfiles(): Record<CliMemoryRole, RoleProfileState> {
+  return {
+    bunny: { content: '', ready: false, loading: false, error: null },
+    planner: { content: '', ready: false, loading: false, error: null },
+    worker: { content: '', ready: false, loading: false, error: null },
+  }
+}
+
+function createInitialRoleTopics(): Record<CliMemoryRole, RoleTopicsState> {
+  return {
+    bunny: { items: [], ready: false, loading: false, error: null },
+    planner: { items: [], ready: false, loading: false, error: null },
+    worker: { items: [], ready: false, loading: false, error: null },
+  }
+}
+
 function formatDateTime(ms?: number): string {
   if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—'
   const d = new Date(ms)
@@ -119,6 +149,31 @@ function decodeModelRef(raw: string): ModelRef | undefined {
   }
 }
 
+function formatFolderOptionLabel(grant: FolderGrant): string {
+  const tag = grant.folder.id.replace(/^folder-/u, '').slice(0, 6)
+  const accessLabel = grant.access === 'read-write' ? '读写' : '只读'
+  return `@${grant.folder.name} · ${tag}（${accessLabel}）`
+}
+
+function formatShortConversationLabel(id: ConversationId): string {
+  if (id === 'bunny') return '主对话'
+  const stripped = id.replace(/^session:/u, '')
+  return stripped.length > 8 ? `会话 ${stripped.slice(0, 8)}` : `会话 ${stripped}`
+}
+
+function isHookListMatchingScope(
+  list: CliHookList | null,
+  ref: CliHookScopeRef | null,
+): list is CliHookList {
+  if (!list || !ref || list.scope !== ref.scope) return false
+  if (list.scope === 'project' && ref.scope === 'project') {
+    return list.folderId === ref.folderId
+  }
+  return true
+}
+
+type CronSessionChoice = 'new' | 'current' | 'existing'
+
 interface CronEditorState {
   readonly mode: 'create' | 'edit'
   readonly cronId?: string
@@ -129,10 +184,16 @@ interface CronEditorState {
   readonly expression: string
   readonly timezone: string
   readonly maxRunsText: string
-  readonly sessionMode: 'new' | 'sessionId'
-  readonly sessionId: string
+  readonly sessionChoice: CronSessionChoice
+  readonly existingSessionId?: ConversationId
   readonly modelValue: string
   readonly enabled: boolean
+  readonly nameTouched: boolean
+  readonly promptTouched: boolean
+  readonly scheduleTouched: boolean
+  readonly sessionTargetTouched: boolean
+  readonly modelTouched: boolean
+  readonly enabledTouched: boolean
 }
 
 export interface CliBridgesPanelProps {
@@ -171,14 +232,19 @@ export function CliBridgesPanel({
   const cronSeqRef = useRef(0)
   const cronMutationSeqRef = useRef(0)
   const cronRunsSeqRef = useRef(0)
-  // Reuse the same requestId when retrying a failed manual trigger for the same cron.
-  const pendingTriggerReqIdRef = useRef<Record<string, string>>({})
+  const runsCronIdRef = useRef<string | null>(null)
+  runsCronIdRef.current = runsCronId
+  // Reuse the same requestId only when retrying the same unmodified cron definition.
+  const pendingTriggerReqIdRef = useRef<
+    Record<string, { readonly requestId: string; readonly updatedAtMs: number }>
+  >({})
 
   // --- Hooks state ---
   const [hookScope, setHookScope] = useState<CliHookScope>('user')
   const [hookFolderId, setHookFolderId] = useState<string>(authorizedFolders[0]?.folder.id ?? '')
   const [hookList, setHookList] = useState<CliHookList | null>(null)
   const [hooksLoading, setHooksLoading] = useState(false)
+  const [hooksError, setHooksError] = useState<string | null>(null)
   const [hooksBusy, setHooksBusy] = useState(false)
   const [confirmDeleteHookId, setConfirmDeleteHookId] = useState<string | null>(null)
   const hooksSeqRef = useRef(0)
@@ -191,20 +257,40 @@ export function CliBridgesPanel({
   // --- Memory & Profiles state ---
   const [memoryState, setMemoryState] = useState<CliMemoryState | null>(null)
   const [userProfileText, setUserProfileText] = useState('')
+  const [userProfileReady, setUserProfileReady] = useState(false)
+  const [userProfileError, setUserProfileError] = useState<string | null>(null)
   const [memoryRole, setMemoryRole] = useState<CliMemoryRole>('bunny')
-  const [agentProfileText, setAgentProfileText] = useState('')
-  const [topics, setTopics] = useState<readonly CliMemoryTopic[]>([])
-  const [selectedTopic, setSelectedTopic] = useState<CliMemoryTopicDetail | null>(null)
+  const [agentProfilesByRole, setAgentProfilesByRole] = useState<
+    Record<CliMemoryRole, RoleProfileState>
+  >(createInitialRoleProfiles)
+  const [topicsByRole, setTopicsByRole] = useState<Record<CliMemoryRole, RoleTopicsState>>(
+    createInitialRoleTopics,
+  )
+  const [selectedTopic, setSelectedTopic] = useState<{
+    readonly role: CliMemoryRole
+    readonly detail: CliMemoryTopicDetail
+  } | null>(null)
   const [confirmDeleteTopicId, setConfirmDeleteTopicId] = useState<string | null>(null)
   const [memoryLoading, setMemoryLoading] = useState(false)
   const [memoryBusy, setMemoryBusy] = useState(false)
   const memorySeqRef = useRef(0)
   const memoryConfigMutationSeqRef = useRef(0)
-  const roleLoadSeqRef = useRef(0)
+  const roleSwitchGenRef = useRef(0)
+  const roleLoadSeqRef = useRef<Record<CliMemoryRole, number>>({ bunny: 0, planner: 0, worker: 0 })
   const userProfileDirtyRef = useRef(false)
-  const agentProfileDirtyRef = useRef(false)
+  const userProfileEditVerRef = useRef(0)
+  const userProfileSaveVerRef = useRef(0)
+  const agentDirtyRef = useRef<Record<CliMemoryRole, boolean>>({
+    bunny: false,
+    planner: false,
+    worker: false,
+  })
+  const agentEditVerRef = useRef<Record<CliMemoryRole, number>>({ bunny: 0, planner: 0, worker: 0 })
+  const agentSaveVerRef = useRef<Record<CliMemoryRole, number>>({ bunny: 0, planner: 0, worker: 0 })
   const memoryRoleRef = useRef(memoryRole)
   memoryRoleRef.current = memoryRole
+  const agentProfilesByRoleRef = useRef(agentProfilesByRole)
+  agentProfilesByRoleRef.current = agentProfilesByRole
 
   const report = useCallback(
     (ok: boolean, text: string) => {
@@ -214,12 +300,32 @@ export function CliBridgesPanel({
     [onNotify],
   )
 
-  // Keep selected project folder aligned with currently authorized folders.
+  const currentHookScopeRef = (): CliHookScopeRef | null => {
+    if (hookScopeRef.current === 'user') return { scope: 'user' }
+    const fid = hookFolderIdRef.current
+    return fid ? { scope: 'project', folderId: fid } : null
+  }
+
+  const isSameHookScope = (a: CliHookScopeRef | null, b: CliHookScopeRef): boolean => {
+    if (!a || a.scope !== b.scope) return false
+    if (a.scope === 'project' && b.scope === 'project') {
+      return a.folderId === b.folderId
+    }
+    return true
+  }
+
+  // Keep selected project folder aligned with currently authorized folders;
+  // immediately clear stale hook list & delete confirmation if grant disappears.
   useEffect(() => {
     if (hookScope === 'project') {
       const stillValid = authorizedFolders.some(g => g.folder.id === hookFolderId)
       if (!stillValid) {
-        setHookFolderId(authorizedFolders[0]?.folder.id ?? '')
+        const nextId = authorizedFolders[0]?.folder.id ?? ''
+        hookFolderIdRef.current = nextId
+        setHookFolderId(nextId)
+        setHookList(null)
+        setHooksError(null)
+        setConfirmDeleteHookId(null)
       }
     } else if (!hookFolderId && authorizedFolders[0]) {
       setHookFolderId(authorizedFolders[0].folder.id)
@@ -251,11 +357,20 @@ export function CliBridgesPanel({
   )
 
   const loadCronRuns = useCallback(
-    async (cronId: string, appendCursor?: string) => {
+    async (
+      cronId: string,
+      options?: { readonly appendCursor?: string; readonly backgroundRefresh?: boolean },
+    ) => {
+      const appendCursor = options?.appendCursor
+      const backgroundRefresh = options?.backgroundRefresh === true
+      if (backgroundRefresh && runsCronIdRef.current !== cronId) return
       const seq = ++cronRunsSeqRef.current
-      setRunsCronId(cronId)
+      if (!backgroundRefresh) {
+        runsCronIdRef.current = cronId
+        setRunsCronId(cronId)
+      }
       setCronRunsLoading(true)
-      if (!appendCursor) {
+      if (!appendCursor && !backgroundRefresh) {
         setCronRuns([])
         setCronRunsCursor(undefined)
         setCronRunsHasMore(false)
@@ -265,13 +380,15 @@ export function CliBridgesPanel({
           limit: 15,
           ...(appendCursor ? { cursor: appendCursor } : {}),
         })
-        if (seq !== cronRunsSeqRef.current) return
+        if (seq !== cronRunsSeqRef.current || runsCronIdRef.current !== cronId) return
         setCronRuns(prev => (appendCursor ? [...prev, ...page.items] : page.items))
         setCronRunsHasMore(page.hasMore)
         setCronRunsCursor(page.nextCursor)
       } catch (err) {
-        if (seq !== cronRunsSeqRef.current) return
-        setBanner({ ok: false, text: err instanceof Error ? err.message : '读取运行记录失败' })
+        if (seq !== cronRunsSeqRef.current || runsCronIdRef.current !== cronId) return
+        if (!backgroundRefresh) {
+          setBanner({ ok: false, text: err instanceof Error ? err.message : '读取运行记录失败' })
+        }
       } finally {
         if (seq === cronRunsSeqRef.current) setCronRunsLoading(false)
       }
@@ -279,48 +396,44 @@ export function CliBridgesPanel({
     [cliBridges],
   )
 
-  const currentHookScopeRef = (): CliHookScopeRef | null => {
-    if (hookScopeRef.current === 'user') return { scope: 'user' }
-    const fid = hookFolderIdRef.current
-    return fid ? { scope: 'project', folderId: fid } : null
-  }
-
-  const isSameHookScope = (a: CliHookScopeRef | null, b: CliHookScopeRef): boolean => {
-    if (!a || a.scope !== b.scope) return false
-    if (a.scope === 'project' && b.scope === 'project') {
-      return a.folderId === b.folderId
-    }
-    return true
-  }
-
   const loadHooks = useCallback(
-    async (overrideRef?: CliHookScopeRef) => {
+    async (overrideRef?: CliHookScopeRef): Promise<boolean> => {
       const target = overrideRef ?? currentHookScopeRef()
       if (!target) {
         setHookList(null)
-        return
+        setHooksError(null)
+        setHooksLoading(false)
+        return false
       }
       const seq = ++hooksSeqRef.current
       const startMutation = hooksMutationSeqRef.current
       setHooksLoading(true)
+      setHooksError(null)
       try {
         const list = await cliBridges.listHooks(target)
-        if (seq !== hooksSeqRef.current || hooksMutationSeqRef.current !== startMutation) return
-        const current = currentHookScopeRef()
         if (
-          !current ||
-          current.scope !== target.scope ||
-          (current.scope === 'project' &&
-            target.scope === 'project' &&
-            current.folderId !== target.folderId)
+          seq !== hooksSeqRef.current ||
+          hooksMutationSeqRef.current !== startMutation ||
+          !isSameHookScope(currentHookScopeRef(), target)
         ) {
-          return
+          return false
         }
         setHookList(list)
+        setHooksError(null)
+        return true
       } catch (err) {
-        if (seq !== hooksSeqRef.current) return
+        if (
+          seq !== hooksSeqRef.current ||
+          hooksMutationSeqRef.current !== startMutation ||
+          !isSameHookScope(currentHookScopeRef(), target)
+        ) {
+          return false
+        }
+        const msg = err instanceof Error ? err.message : '读取自动化钩子失败'
         setHookList(null)
-        setBanner({ ok: false, text: err instanceof Error ? err.message : '读取自动化钩子失败' })
+        setHooksError(msg)
+        setBanner({ ok: false, text: msg })
+        return false
       } finally {
         if (seq === hooksSeqRef.current) setHooksLoading(false)
       }
@@ -329,52 +442,155 @@ export function CliBridgesPanel({
   )
 
   const loadRoleMemory = useCallback(
-    async (role: CliMemoryRole, preserveDraft = false) => {
-      const seq = ++roleLoadSeqRef.current
-      setSelectedTopic(null)
+    async (role: CliMemoryRole, preserveDraft = true) => {
+      const seq = ++roleLoadSeqRef.current[role]
+      const startEditVer = agentEditVerRef.current[role]
+      const startSaveVer = agentSaveVerRef.current[role]
+
       setConfirmDeleteTopicId(null)
-      try {
-        const [profile, topicList] = await Promise.all([
-          cliBridges.getAgentMemory(role),
-          cliBridges.listMemoryTopics(role),
-        ])
-        if (seq !== roleLoadSeqRef.current || memoryRoleRef.current !== role) return
-        if (!preserveDraft || !agentProfileDirtyRef.current) {
-          setAgentProfileText(profile.content)
-          agentProfileDirtyRef.current = false
+      setSelectedTopic(prev => (prev && prev.role === role ? prev : null))
+      setAgentProfilesByRole(prev => ({
+        ...prev,
+        [role]: { ...prev[role], loading: true, error: null },
+      }))
+      setTopicsByRole(prev => ({
+        ...prev,
+        [role]: { ...prev[role], loading: true, error: null },
+      }))
+
+      const [profileOutcome, topicsOutcome] = await Promise.allSettled([
+        cliBridges.getAgentMemory(role),
+        cliBridges.listMemoryTopics(role),
+      ])
+
+      if (seq !== roleLoadSeqRef.current[role]) return
+
+      if (profileOutcome.status === 'fulfilled') {
+        const serverContent = profileOutcome.value.content
+        const canApplyContent =
+          agentEditVerRef.current[role] === startEditVer &&
+          agentSaveVerRef.current[role] === startSaveVer &&
+          (!preserveDraft || !agentDirtyRef.current[role])
+
+        setAgentProfilesByRole(prev => ({
+          ...prev,
+          [role]: {
+            content: canApplyContent ? serverContent : prev[role].content,
+            ready: true,
+            loading: false,
+            error: null,
+          },
+        }))
+        if (canApplyContent) {
+          agentDirtyRef.current[role] = false
         }
-        setTopics(topicList)
-      } catch (err) {
-        if (seq !== roleLoadSeqRef.current || memoryRoleRef.current !== role) return
-        setBanner({ ok: false, text: err instanceof Error ? err.message : '读取角色资料与话题失败' })
+      } else {
+        const msg =
+          profileOutcome.reason instanceof Error
+            ? profileOutcome.reason.message
+            : '读取角色资料失败'
+        setAgentProfilesByRole(prev => ({
+          ...prev,
+          [role]: {
+            ...prev[role],
+            loading: false,
+            error: msg,
+          },
+        }))
+        if (memoryRoleRef.current === role) {
+          setBanner({ ok: false, text: msg })
+        }
+      }
+
+      if (topicsOutcome.status === 'fulfilled') {
+        setTopicsByRole(prev => ({
+          ...prev,
+          [role]: {
+            items: topicsOutcome.value,
+            ready: true,
+            loading: false,
+            error: null,
+          },
+        }))
+      } else {
+        const msg =
+          topicsOutcome.reason instanceof Error
+            ? topicsOutcome.reason.message
+            : '读取记忆话题失败'
+        setTopicsByRole(prev => ({
+          ...prev,
+          [role]: {
+            ...prev[role],
+            loading: false,
+            error: msg,
+          },
+        }))
+        if (memoryRoleRef.current === role && profileOutcome.status === 'fulfilled') {
+          setBanner({ ok: false, text: msg })
+        }
       }
     },
     [cliBridges],
   )
 
   const loadMemoryAll = useCallback(
-    async (preserveDrafts = false) => {
+    async (preserveDrafts = true) => {
       const seq = ++memorySeqRef.current
       const startConfigMutation = memoryConfigMutationSeqRef.current
+      const startUserEditVer = userProfileEditVerRef.current
+      const startUserSaveVer = userProfileSaveVerRef.current
       const activeRole = memoryRoleRef.current
+      const startRoleSwitchGen = roleSwitchGenRef.current
+      const startRoleLoadSeq = roleLoadSeqRef.current[activeRole]
+
       setMemoryLoading(true)
+      setUserProfileError(null)
       try {
-        const [cfg, userMem] = await Promise.all([
+        const [cfgOutcome, userOutcome] = await Promise.allSettled([
           cliBridges.getMemoryConfig(),
           cliBridges.getUserMemory(),
         ])
         if (seq !== memorySeqRef.current) return
-        if (memoryConfigMutationSeqRef.current === startConfigMutation) {
-          setMemoryState(cfg)
+
+        if (cfgOutcome.status === 'fulfilled') {
+          if (memoryConfigMutationSeqRef.current === startConfigMutation) {
+            setMemoryState(cfgOutcome.value)
+          }
+        } else {
+          setBanner({
+            ok: false,
+            text:
+              cfgOutcome.reason instanceof Error ? cfgOutcome.reason.message : '读取记忆配置失败',
+          })
         }
-        if (!preserveDrafts || !userProfileDirtyRef.current) {
-          setUserProfileText(userMem.content)
-          userProfileDirtyRef.current = false
+
+        if (userOutcome.status === 'fulfilled') {
+          const canApplyUser =
+            userProfileEditVerRef.current === startUserEditVer &&
+            userProfileSaveVerRef.current === startUserSaveVer &&
+            (!preserveDrafts || !userProfileDirtyRef.current)
+          if (canApplyUser) {
+            setUserProfileText(userOutcome.value.content)
+            userProfileDirtyRef.current = false
+          }
+          setUserProfileReady(true)
+          setUserProfileError(null)
+        } else {
+          const msg =
+            userOutcome.reason instanceof Error ? userOutcome.reason.message : '读取个人资料失败'
+          setUserProfileError(msg)
+          setBanner({ ok: false, text: msg })
         }
-        await loadRoleMemory(activeRole, preserveDrafts)
-      } catch (err) {
-        if (seq !== memorySeqRef.current) return
-        setBanner({ ok: false, text: err instanceof Error ? err.message : '读取记忆与资料失败' })
+
+        // Only continue to role stage if the user has not switched roles or started a newer role load.
+        if (
+          seq === memorySeqRef.current &&
+          memoryRoleRef.current === activeRole &&
+          roleSwitchGenRef.current === startRoleSwitchGen &&
+          roleLoadSeqRef.current[activeRole] === startRoleLoadSeq
+        ) {
+          await loadRoleMemory(activeRole, preserveDrafts)
+        }
       } finally {
         if (seq === memorySeqRef.current) setMemoryLoading(false)
       }
@@ -385,7 +601,7 @@ export function CliBridgesPanel({
   useEffect(() => {
     if (!visible) return
     if (tab === 'cron') void loadCrons()
-    else if (tab === 'memory') void loadMemoryAll(false)
+    else if (tab === 'memory') void loadMemoryAll(true)
   }, [visible, tab, loadCrons, loadMemoryAll])
 
   useEffect(() => {
@@ -404,14 +620,28 @@ export function CliBridgesPanel({
       expression: '0 9 * * *',
       timezone: defaultTimezone(),
       maxRunsText: '',
-      sessionMode: 'new',
-      sessionId: activeConversationId ?? 'bunny',
+      sessionChoice: 'new',
       modelValue: '',
       enabled: true,
+      nameTouched: false,
+      promptTouched: false,
+      scheduleTouched: false,
+      sessionTargetTouched: false,
+      modelTouched: false,
+      enabledTouched: false,
     })
   }
 
   function openEditCronEditor(item: CliCronDefinition) {
+    const currentConv = activeConversationId ?? 'bunny'
+    const existingSessionId =
+      item.sessionTarget.mode === 'sessionId' ? item.sessionTarget.sessionId : undefined
+    const sessionChoice: CronSessionChoice =
+      item.sessionTarget.mode === 'new'
+        ? 'new'
+        : existingSessionId === currentConv
+          ? 'current'
+          : 'existing'
     setCronEditor({
       mode: 'edit',
       cronId: item.cronId,
@@ -428,14 +658,57 @@ export function CliBridgesPanel({
         item.schedule.kind === 'recurring' && item.schedule.maxRuns !== undefined
           ? String(item.schedule.maxRuns)
           : '',
-      sessionMode: item.sessionTarget.mode,
-      sessionId:
-        item.sessionTarget.mode === 'sessionId'
-          ? item.sessionTarget.sessionId
-          : (activeConversationId ?? 'bunny'),
+      sessionChoice,
+      ...(existingSessionId ? { existingSessionId } : {}),
       modelValue: item.model ? encodeModelRef(item.model) : '',
       enabled: item.enabled,
+      nameTouched: false,
+      promptTouched: false,
+      scheduleTouched: false,
+      sessionTargetTouched: false,
+      modelTouched: false,
+      enabledTouched: false,
     })
+  }
+
+  function buildValidatedSchedule(editor: CronEditorState): CliCronInput['schedule'] | null {
+    if (editor.scheduleKind === 'once') {
+      const runAtMs = Date.parse(editor.runAtLocal)
+      if (!Number.isFinite(runAtMs)) {
+        report(false, '请选择有效的执行时间')
+        return null
+      }
+      return { kind: 'once', runAtMs }
+    }
+    const expression = editor.expression.trim()
+    const timezone = editor.timezone.trim() || defaultTimezone()
+    if (!expression) {
+      report(false, '请填写周期计划表达式（如 0 9 * * *）')
+      return null
+    }
+    let maxRuns: number | undefined
+    if (editor.maxRunsText.trim() !== '') {
+      const parsed = Number(editor.maxRunsText.trim())
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        report(false, '最大执行次数请填写正整数，或留空表示不限')
+        return null
+      }
+      maxRuns = parsed
+    }
+    return {
+      kind: 'recurring',
+      expression,
+      timezone,
+      ...(maxRuns !== undefined ? { maxRuns } : {}),
+    }
+  }
+
+  function resolveSessionTarget(editor: CronEditorState): CliCronInput['sessionTarget'] {
+    if (editor.sessionChoice === 'new') return { mode: 'new' }
+    if (editor.sessionChoice === 'existing' && editor.existingSessionId) {
+      return { mode: 'sessionId', sessionId: editor.existingSessionId }
+    }
+    return { mode: 'sessionId', sessionId: activeConversationId ?? 'bunny' }
   }
 
   async function handleSaveCron() {
@@ -443,50 +716,77 @@ export function CliBridgesPanel({
     const name = cronEditor.name.trim()
     const prompt = cronEditor.prompt.trim()
     if (!name || !prompt) {
-      report(false, '请填写任务名称与执行提示内容')
+      report(false, '请填写任务名称与执行指令')
       return
     }
-    let schedule: CliCronInput['schedule']
-    if (cronEditor.scheduleKind === 'once') {
-      const runAtMs = Date.parse(cronEditor.runAtLocal)
-      if (!Number.isFinite(runAtMs)) {
-        report(false, '请选择有效的执行时间')
+
+    if (cronEditor.mode === 'edit' && cronEditor.cronId) {
+      const patch: {
+        name?: string
+        prompt?: string
+        schedule?: CliCronInput['schedule']
+        sessionTarget?: CliCronInput['sessionTarget']
+        model?: ModelRef | null
+        enabled?: boolean
+      } = {}
+      let hasChange = false
+
+      if (cronEditor.nameTouched) {
+        patch.name = name
+        hasChange = true
+      }
+      if (cronEditor.promptTouched) {
+        patch.prompt = prompt
+        hasChange = true
+      }
+      if (cronEditor.scheduleTouched) {
+        const schedule = buildValidatedSchedule(cronEditor)
+        if (!schedule) return
+        patch.schedule = schedule
+        hasChange = true
+      }
+      if (cronEditor.sessionTargetTouched) {
+        patch.sessionTarget = resolveSessionTarget(cronEditor)
+        hasChange = true
+      }
+      if (cronEditor.sessionChoice === 'new' && cronEditor.modelTouched) {
+        patch.model = cronEditor.modelValue ? decodeModelRef(cronEditor.modelValue) ?? null : null
+        hasChange = true
+      }
+      if (cronEditor.enabledTouched) {
+        patch.enabled = cronEditor.enabled
+        hasChange = true
+      }
+
+      if (!hasChange) {
+        setCronEditor(null)
+        report(true, '未检测到修改')
         return
       }
-      schedule = { kind: 'once', runAtMs }
-    } else {
-      const expression = cronEditor.expression.trim()
-      const timezone = cronEditor.timezone.trim() || defaultTimezone()
-      if (!expression) {
-        report(false, '请填写周期计划表达式（如 0 9 * * *）')
-        return
+
+      setCronBusy(true)
+      cronMutationSeqRef.current += 1
+      try {
+        await cliBridges.updateCronDefinition(cronEditor.cronId, patch)
+        cronMutationSeqRef.current += 1
+        delete pendingTriggerReqIdRef.current[cronEditor.cronId]
+        report(true, `已更新定时任务「${name}」`)
+        setCronEditor(null)
+        await loadCrons()
+      } catch (err) {
+        report(false, err instanceof Error ? err.message : '保存定时任务失败')
+      } finally {
+        setCronBusy(false)
       }
-      let maxRuns: number | undefined
-      if (cronEditor.maxRunsText.trim() !== '') {
-        const parsed = Number(cronEditor.maxRunsText.trim())
-        if (!Number.isInteger(parsed) || parsed <= 0) {
-          report(false, '最大执行次数请填写正整数，或留空表示不限')
-          return
-        }
-        maxRuns = parsed
-      }
-      schedule = {
-        kind: 'recurring',
-        expression,
-        timezone,
-        ...(maxRuns !== undefined ? { maxRuns } : {}),
-      }
+      return
     }
 
-    const sessionTarget: CliCronInput['sessionTarget'] =
-      cronEditor.sessionMode === 'sessionId'
-        ? { mode: 'sessionId', sessionId: cronEditor.sessionId.trim() || 'bunny' }
-        : { mode: 'new' }
-
-    const model = cronEditor.modelValue
-      ? decodeModelRef(cronEditor.modelValue)
-      : cronEditor.mode === 'edit'
-        ? null
+    const schedule = buildValidatedSchedule(cronEditor)
+    if (!schedule) return
+    const sessionTarget = resolveSessionTarget(cronEditor)
+    const model =
+      cronEditor.sessionChoice === 'new' && cronEditor.modelValue
+        ? decodeModelRef(cronEditor.modelValue)
         : undefined
 
     const payload: CliCronInput = {
@@ -501,19 +801,13 @@ export function CliBridgesPanel({
     setCronBusy(true)
     cronMutationSeqRef.current += 1
     try {
-      if (cronEditor.mode === 'edit' && cronEditor.cronId) {
-        await cliBridges.updateCronDefinition(cronEditor.cronId, payload)
-        cronMutationSeqRef.current += 1
-        report(true, `已更新定时任务「${name}」`)
-      } else {
-        await cliBridges.createCronDefinition(payload)
-        cronMutationSeqRef.current += 1
-        report(true, `已创建定时任务「${name}」`)
-      }
+      await cliBridges.createCronDefinition(payload)
+      cronMutationSeqRef.current += 1
+      report(true, `已创建定时任务「${name}」`)
       setCronEditor(null)
       await loadCrons()
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '保存定时任务失败')
+      report(false, err instanceof Error ? err.message : '创建定时任务失败')
     } finally {
       setCronBusy(false)
     }
@@ -527,6 +821,11 @@ export function CliBridgesPanel({
       const updated = await cliBridges.setCronEnabled(item.cronId, enabled)
       cronMutationSeqRef.current += 1
       setCrons(prev => prev.map(entry => (entry.cronId === updated.cronId ? updated : entry)))
+      setCronEditor(prev =>
+        prev && prev.mode === 'edit' && prev.cronId === updated.cronId && !prev.enabledTouched
+          ? { ...prev, enabled: updated.enabled }
+          : prev,
+      )
       report(true, enabled ? `已启用定时任务「${updated.name}」` : `已暂停定时任务「${updated.name}」`)
     } catch (err) {
       report(false, err instanceof Error ? err.message : '切换定时任务状态失败')
@@ -537,15 +836,21 @@ export function CliBridgesPanel({
 
   async function handleTriggerCron(item: CliCronDefinition) {
     if (cronBusy) return
+    const existing = pendingTriggerReqIdRef.current[item.cronId]
     const requestId =
-      pendingTriggerReqIdRef.current[item.cronId] ?? nextClientRequestId('cron-run')
-    pendingTriggerReqIdRef.current[item.cronId] = requestId
+      existing && existing.updatedAtMs === item.updatedAtMs
+        ? existing.requestId
+        : nextClientRequestId('cron-run')
+    pendingTriggerReqIdRef.current[item.cronId] = {
+      requestId,
+      updatedAtMs: item.updatedAtMs,
+    }
     setCronBusy(true)
     try {
       const run = await cliBridges.triggerCronRun(item.cronId, requestId)
       delete pendingTriggerReqIdRef.current[item.cronId]
-      if (runsCronId === item.cronId) {
-        await loadCronRuns(item.cronId)
+      if (runsCronIdRef.current === item.cronId) {
+        await loadCronRuns(item.cronId, { backgroundRefresh: true })
       }
       report(
         run.status !== 'failed',
@@ -556,7 +861,7 @@ export function CliBridgesPanel({
             : `手动触发「${item.name}」投递失败${run.errorCode ? `（${run.errorCode}）` : ''}`,
       )
     } catch (err) {
-      // Keep requestId so clicking retry reuses the same idempotency key.
+      // Keep requestId tied to this updatedAtMs so retrying the unchanged task reuses idempotency key.
       report(false, err instanceof Error ? err.message : '触发定时任务失败，重试将沿用原请求防重')
     } finally {
       setCronBusy(false)
@@ -570,8 +875,16 @@ export function CliBridgesPanel({
     try {
       await cliBridges.deleteCronDefinition(item.cronId)
       cronMutationSeqRef.current += 1
+      delete pendingTriggerReqIdRef.current[item.cronId]
       setConfirmDeleteCronId(null)
-      if (runsCronId === item.cronId) setRunsCronId(null)
+      if (runsCronIdRef.current === item.cronId) {
+        runsCronIdRef.current = null
+        cronRunsSeqRef.current += 1
+        setRunsCronId(null)
+      }
+      setCronEditor(prev =>
+        prev && prev.mode === 'edit' && prev.cronId === item.cronId ? null : prev,
+      )
       await loadCrons()
       report(true, `已删除定时任务「${item.name}」`)
     } catch (err) {
@@ -582,8 +895,52 @@ export function CliBridgesPanel({
   }
 
   // --- Hooks handlers ---
+  const activeHookScopeRef: CliHookScopeRef | null =
+    hookScope === 'user'
+      ? { scope: 'user' }
+      : hookFolderId
+        ? { scope: 'project', folderId: hookFolderId }
+        : null
+  const matchedHookList = isHookListMatchingScope(hookList, activeHookScopeRef) ? hookList : null
+  const selectedProjectGrant =
+    hookScope === 'project'
+      ? authorizedFolders.find(g => g.folder.id === hookFolderId)
+      : undefined
+  const projectReadOnly =
+    hookScope === 'project' &&
+    selectedProjectGrant !== undefined &&
+    selectedProjectGrant.access !== 'read-write'
+
+  function handleSelectHookScope(nextScope: CliHookScope) {
+    if (nextScope === hookScope) return
+    hookScopeRef.current = nextScope
+    hooksSeqRef.current += 1
+    setHookScope(nextScope)
+    setHookList(null)
+    setHooksError(null)
+    setConfirmDeleteHookId(null)
+  }
+
+  function handleSelectHookFolder(nextFolderId: string) {
+    if (nextFolderId === hookFolderId) return
+    hookFolderIdRef.current = nextFolderId
+    hooksSeqRef.current += 1
+    setHookFolderId(nextFolderId)
+    setHookList(null)
+    setHooksError(null)
+    setConfirmDeleteHookId(null)
+  }
+
+  async function handleHookRevisionConflict(scopeRef: CliHookScopeRef, message: string) {
+    const refreshed = await loadHooks(scopeRef)
+    if (refreshed) {
+      report(false, message)
+    }
+  }
+
   async function handleToggleHookScope(enabled: boolean) {
-    if (!hookList || hooksBusy) return
+    const currentRef = currentHookScopeRef()
+    if (!isHookListMatchingScope(hookList, currentRef) || hooksBusy || projectReadOnly) return
     const scopeRef: CliHookScopeRef =
       hookList.scope === 'project'
         ? { scope: 'project', folderId: hookList.folderId }
@@ -599,12 +956,15 @@ export function CliBridgesPanel({
       hooksMutationSeqRef.current += 1
       if (isSameHookScope(currentHookScopeRef(), scopeRef)) {
         setHookList(updated)
+        setHooksError(null)
       }
       report(true, enabled ? '已开启当前范围的自动化钩子' : '已关闭当前范围的自动化钩子')
     } catch (err) {
       if (isRevisionConflictError(err)) {
-        await loadHooks(scopeRef)
-        report(false, '钩子配置已在别处变更，已为你刷新最新列表，请重新确认')
+        await handleHookRevisionConflict(
+          scopeRef,
+          '钩子配置已在别处变更，已为你刷新最新列表，请重新确认',
+        )
       } else {
         report(false, err instanceof Error ? err.message : '切换钩子总开关失败')
       }
@@ -614,13 +974,21 @@ export function CliBridgesPanel({
   }
 
   async function handleCreateHook() {
-    if (!hookList || hooksBusy) return
+    const currentRef = currentHookScopeRef()
+    if (
+      !isHookListMatchingScope(hookList, currentRef) ||
+      hooksBusy ||
+      hooksLoading ||
+      projectReadOnly
+    ) {
+      return
+    }
     const scopeRef: CliHookScopeRef =
       hookList.scope === 'project'
         ? { scope: 'project', folderId: hookList.folderId }
         : { scope: 'user' }
+    const expectedRevision = hookList.revision
     setHooksBusy(true)
-    hooksMutationSeqRef.current += 1
     try {
       const edit = await cliBridges.beginHookEdit(
         scopeRef.scope,
@@ -628,20 +996,25 @@ export function CliBridgesPanel({
         scopeRef.scope === 'project' ? scopeRef.folderId : undefined,
       )
       if (!edit) return
+      if (!isSameHookScope(currentHookScopeRef(), scopeRef)) return
+      hooksMutationSeqRef.current += 1
       const updated = await cliBridges.createHook({
         ...scopeRef,
-        expectedRevision: hookList.revision,
+        expectedRevision,
         edit,
       })
       hooksMutationSeqRef.current += 1
       if (isSameHookScope(currentHookScopeRef(), scopeRef)) {
         setHookList(updated)
+        setHooksError(null)
       }
       report(true, '已添加自动化钩子')
     } catch (err) {
       if (isRevisionConflictError(err)) {
-        await loadHooks(scopeRef)
-        report(false, '钩子配置版本已变化，已为你刷新最新列表，请重新编辑保存')
+        await handleHookRevisionConflict(
+          scopeRef,
+          '钩子配置版本已变化，已为你刷新最新列表，请重新编辑保存',
+        )
       } else {
         report(false, err instanceof Error ? err.message : '创建自动化钩子失败')
       }
@@ -651,13 +1024,21 @@ export function CliBridgesPanel({
   }
 
   async function handleEditHook(entry: CliHookEntry) {
-    if (!hookList || hooksBusy) return
+    const currentRef = currentHookScopeRef()
+    if (
+      !isHookListMatchingScope(hookList, currentRef) ||
+      hooksBusy ||
+      hooksLoading ||
+      projectReadOnly
+    ) {
+      return
+    }
     const scopeRef: CliHookScopeRef =
       hookList.scope === 'project'
         ? { scope: 'project', folderId: hookList.folderId }
         : { scope: 'user' }
+    const expectedRevision = hookList.revision
     setHooksBusy(true)
-    hooksMutationSeqRef.current += 1
     try {
       const edit = await cliBridges.beginHookEdit(
         scopeRef.scope,
@@ -665,21 +1046,26 @@ export function CliBridgesPanel({
         scopeRef.scope === 'project' ? scopeRef.folderId : undefined,
       )
       if (!edit) return
+      if (!isSameHookScope(currentHookScopeRef(), scopeRef)) return
+      hooksMutationSeqRef.current += 1
       const updated = await cliBridges.updateHook({
         ...scopeRef,
-        expectedRevision: hookList.revision,
+        expectedRevision,
         hookId: entry.hookId,
         edit,
       })
       hooksMutationSeqRef.current += 1
       if (isSameHookScope(currentHookScopeRef(), scopeRef)) {
         setHookList(updated)
+        setHooksError(null)
       }
       report(true, '自动化钩子已更新')
     } catch (err) {
       if (isRevisionConflictError(err)) {
-        await loadHooks(scopeRef)
-        report(false, '钩子配置版本已变化，已为你刷新最新列表，请重新编辑保存')
+        await handleHookRevisionConflict(
+          scopeRef,
+          '钩子配置版本已变化，已为你刷新最新列表，请重新编辑保存',
+        )
       } else {
         report(false, err instanceof Error ? err.message : '更新自动化钩子失败')
       }
@@ -689,7 +1075,8 @@ export function CliBridgesPanel({
   }
 
   async function handleToggleHook(entry: CliHookEntry, enabled: boolean) {
-    if (!hookList || hooksBusy) return
+    const currentRef = currentHookScopeRef()
+    if (!isHookListMatchingScope(hookList, currentRef) || hooksBusy || projectReadOnly) return
     const scopeRef: CliHookScopeRef =
       hookList.scope === 'project'
         ? { scope: 'project', folderId: hookList.folderId }
@@ -706,12 +1093,12 @@ export function CliBridgesPanel({
       hooksMutationSeqRef.current += 1
       if (isSameHookScope(currentHookScopeRef(), scopeRef)) {
         setHookList(updated)
+        setHooksError(null)
       }
       report(true, enabled ? '已启用该钩子' : '已停用该钩子')
     } catch (err) {
       if (isRevisionConflictError(err)) {
-        await loadHooks(scopeRef)
-        report(false, '钩子配置版本已变化，已刷新最新列表，请重试')
+        await handleHookRevisionConflict(scopeRef, '钩子配置版本已变化，已为你刷新最新列表，请重试')
       } else {
         report(false, err instanceof Error ? err.message : '切换钩子状态失败')
       }
@@ -721,7 +1108,8 @@ export function CliBridgesPanel({
   }
 
   async function handleDeleteHook(entry: CliHookEntry) {
-    if (!hookList || hooksBusy) return
+    const currentRef = currentHookScopeRef()
+    if (!isHookListMatchingScope(hookList, currentRef) || hooksBusy || projectReadOnly) return
     const scopeRef: CliHookScopeRef =
       hookList.scope === 'project'
         ? { scope: 'project', folderId: hookList.folderId }
@@ -738,12 +1126,15 @@ export function CliBridgesPanel({
       setConfirmDeleteHookId(null)
       if (isSameHookScope(currentHookScopeRef(), scopeRef)) {
         setHookList(updated)
+        setHooksError(null)
       }
       report(true, '已删除该自动化钩子')
     } catch (err) {
       if (isRevisionConflictError(err)) {
-        await loadHooks(scopeRef)
-        report(false, '钩子配置版本已变化，已刷新最新列表，请再次确认删除')
+        await handleHookRevisionConflict(
+          scopeRef,
+          '钩子配置版本已变化，已为你刷新最新列表，请再次确认删除',
+        )
       } else {
         report(false, err instanceof Error ? err.message : '删除钩子失败')
       }
@@ -753,6 +1144,9 @@ export function CliBridgesPanel({
   }
 
   // --- Memory handlers ---
+  const currentRoleProfile = agentProfilesByRole[memoryRole]
+  const currentRoleTopics = topicsByRole[memoryRole]
+
   async function handlePatchMemoryConfig(change: CliMemoryChange) {
     if (memoryBusy) return
     const mutationSeq = ++memoryConfigMutationSeqRef.current
@@ -771,12 +1165,18 @@ export function CliBridgesPanel({
   }
 
   async function handleSaveUserProfile() {
-    if (memoryBusy) return
+    if (memoryBusy || !userProfileReady) return
+    const saveEditVer = userProfileEditVerRef.current
+    const contentToSave = userProfileText
+    userProfileSaveVerRef.current += 1
     setMemoryBusy(true)
     try {
-      const saved = await cliBridges.writeUserMemory(userProfileText)
-      setUserProfileText(saved.content)
-      userProfileDirtyRef.current = false
+      const saved = await cliBridges.writeUserMemory(contentToSave)
+      userProfileSaveVerRef.current += 1
+      if (userProfileEditVerRef.current === saveEditVer) {
+        setUserProfileText(saved.content)
+        userProfileDirtyRef.current = false
+      }
       report(true, '个人资料已保存')
     } catch (err) {
       report(false, err instanceof Error ? err.message : '保存个人资料失败')
@@ -788,12 +1188,27 @@ export function CliBridgesPanel({
   async function handleSaveAgentProfile() {
     if (memoryBusy) return
     const targetRole = memoryRoleRef.current
+    const roleState = agentProfilesByRoleRef.current[targetRole]
+    if (!roleState.ready || roleState.loading) return
+
+    const saveEditVer = agentEditVerRef.current[targetRole]
+    const contentToSave = roleState.content
+    agentSaveVerRef.current[targetRole] += 1
     setMemoryBusy(true)
     try {
-      const saved = await cliBridges.writeAgentMemory(targetRole, agentProfileText)
-      if (memoryRoleRef.current === targetRole) {
-        setAgentProfileText(saved.content)
-        agentProfileDirtyRef.current = false
+      const saved = await cliBridges.writeAgentMemory(targetRole, contentToSave)
+      agentSaveVerRef.current[targetRole] += 1
+      if (agentEditVerRef.current[targetRole] === saveEditVer) {
+        setAgentProfilesByRole(prev => ({
+          ...prev,
+          [targetRole]: {
+            ...prev[targetRole],
+            content: saved.content,
+            ready: true,
+            error: null,
+          },
+        }))
+        agentDirtyRef.current[targetRole] = false
       }
       report(true, `已保存「${MEMORY_ROLE_LABELS[targetRole]}」资料`)
     } catch (err) {
@@ -805,23 +1220,28 @@ export function CliBridgesPanel({
 
   async function handleSwitchMemoryRole(nextRole: CliMemoryRole) {
     if (nextRole === memoryRole) return
+    roleSwitchGenRef.current += 1
     memoryRoleRef.current = nextRole
-    agentProfileDirtyRef.current = false
     setMemoryRole(nextRole)
-    await loadRoleMemory(nextRole, false)
+    setConfirmDeleteTopicId(null)
+    setSelectedTopic(prev => (prev && prev.role === nextRole ? prev : null))
+    await loadRoleMemory(nextRole, true)
   }
 
   async function handleInspectTopic(topic: CliMemoryTopic) {
     if (memoryBusy) return
     const targetRole = memoryRoleRef.current
+    const switchGen = roleSwitchGenRef.current
     setMemoryBusy(true)
     try {
       const detail = await cliBridges.getMemoryTopic(targetRole, topic.topicId)
-      if (memoryRoleRef.current === targetRole) {
-        setSelectedTopic(detail)
+      if (memoryRoleRef.current === targetRole && roleSwitchGenRef.current === switchGen) {
+        setSelectedTopic({ role: targetRole, detail })
       }
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '读取记忆话题失败')
+      if (memoryRoleRef.current === targetRole) {
+        report(false, err instanceof Error ? err.message : '读取记忆话题失败')
+      }
     } finally {
       setMemoryBusy(false)
     }
@@ -834,7 +1254,9 @@ export function CliBridgesPanel({
     try {
       await cliBridges.deleteMemoryTopic(targetRole, topic.topicId)
       setConfirmDeleteTopicId(null)
-      if (selectedTopic?.topicId === topic.topicId) setSelectedTopic(null)
+      setSelectedTopic(prev =>
+        prev && prev.role === targetRole && prev.detail.topicId === topic.topicId ? null : prev,
+      )
       await loadRoleMemory(targetRole, true)
       report(true, `已删除话题「${topic.name}」`)
     } catch (err) {
@@ -933,6 +1355,10 @@ export function CliBridgesPanel({
                   item.schedule.kind === 'once'
                     ? `一次性 · ${formatDateTime(item.schedule.runAtMs)}`
                     : `周期 · ${item.schedule.expression}（${item.schedule.timezone}${item.schedule.maxRuns ? `，最多 ${item.schedule.maxRuns} 次` : ''}）`
+                const targetText =
+                  item.sessionTarget.mode === 'new'
+                    ? '每次新开会话'
+                    : `指定会话（${formatShortConversationLabel(item.sessionTarget.sessionId)}）`
                 return (
                   <div key={item.cronId} className="provider-item">
                     <div className="provider-item-head">
@@ -949,8 +1375,10 @@ export function CliBridgesPanel({
                     </div>
                     <small>{scheduleText}</small>
                     <small>
-                      目标：{item.sessionTarget.mode === 'new' ? '每次新开会话' : `指定会话`}
-                      {item.model ? ` · 模型：${item.model.modelId}` : ''}
+                      目标：{targetText}
+                      {item.sessionTarget.mode === 'new' && item.model
+                        ? ` · 新会话模型：${item.model.modelId}`
+                        : ''}
                       {item.nextRunAtMs ? ` · 下次：${formatDateTime(item.nextRunAtMs)}` : ''}
                     </small>
                     <div className="account-actions">
@@ -966,11 +1394,16 @@ export function CliBridgesPanel({
                         type="button"
                         className="mini-btn"
                         disabled={cronRunsLoading && runsCronId === item.cronId}
-                        onClick={() =>
-                          runsCronId === item.cronId
-                            ? setRunsCronId(null)
-                            : void loadCronRuns(item.cronId)
-                        }
+                        onClick={() => {
+                          if (runsCronId === item.cronId) {
+                            runsCronIdRef.current = null
+                            cronRunsSeqRef.current += 1
+                            setRunsCronId(null)
+                            setCronRunsLoading(false)
+                          } else {
+                            void loadCronRuns(item.cronId)
+                          }
+                        }}
                       >
                         <History size={12} /> 运行记录
                       </button>
@@ -1043,7 +1476,9 @@ export function CliBridgesPanel({
                             type="button"
                             className="mini-btn"
                             disabled={cronRunsLoading}
-                            onClick={() => void loadCronRuns(item.cronId, cronRunsCursor)}
+                            onClick={() =>
+                              void loadCronRuns(item.cronId, { appendCursor: cronRunsCursor })
+                            }
                           >
                             加载更多记录
                           </button>
@@ -1089,7 +1524,9 @@ export function CliBridgesPanel({
                   value={cronEditor.name}
                   disabled={cronBusy}
                   onChange={e =>
-                    setCronEditor(prev => (prev ? { ...prev, name: e.target.value } : prev))
+                    setCronEditor(prev =>
+                      prev ? { ...prev, name: e.target.value, nameTouched: true } : prev,
+                    )
                   }
                 />
               </label>
@@ -1102,7 +1539,9 @@ export function CliBridgesPanel({
                   value={cronEditor.prompt}
                   disabled={cronBusy}
                   onChange={e =>
-                    setCronEditor(prev => (prev ? { ...prev, prompt: e.target.value } : prev))
+                    setCronEditor(prev =>
+                      prev ? { ...prev, prompt: e.target.value, promptTouched: true } : prev,
+                    )
                   }
                 />
               </label>
@@ -1114,7 +1553,11 @@ export function CliBridgesPanel({
                   onChange={e =>
                     setCronEditor(prev =>
                       prev
-                        ? { ...prev, scheduleKind: e.target.value as 'once' | 'recurring' }
+                        ? {
+                            ...prev,
+                            scheduleKind: e.target.value as 'once' | 'recurring',
+                            scheduleTouched: true,
+                          }
                         : prev,
                     )
                   }
@@ -1133,7 +1576,9 @@ export function CliBridgesPanel({
                     disabled={cronBusy}
                     onChange={e =>
                       setCronEditor(prev =>
-                        prev ? { ...prev, runAtLocal: e.target.value } : prev,
+                        prev
+                          ? { ...prev, runAtLocal: e.target.value, scheduleTouched: true }
+                          : prev,
                       )
                     }
                   />
@@ -1150,7 +1595,9 @@ export function CliBridgesPanel({
                       disabled={cronBusy}
                       onChange={e =>
                         setCronEditor(prev =>
-                          prev ? { ...prev, expression: e.target.value } : prev,
+                          prev
+                            ? { ...prev, expression: e.target.value, scheduleTouched: true }
+                            : prev,
                         )
                       }
                     />
@@ -1165,7 +1612,9 @@ export function CliBridgesPanel({
                       disabled={cronBusy}
                       onChange={e =>
                         setCronEditor(prev =>
-                          prev ? { ...prev, timezone: e.target.value } : prev,
+                          prev
+                            ? { ...prev, timezone: e.target.value, scheduleTouched: true }
+                            : prev,
                         )
                       }
                     />
@@ -1180,7 +1629,9 @@ export function CliBridgesPanel({
                       disabled={cronBusy}
                       onChange={e =>
                         setCronEditor(prev =>
-                          prev ? { ...prev, maxRunsText: e.target.value } : prev,
+                          prev
+                            ? { ...prev, maxRunsText: e.target.value, scheduleTouched: true }
+                            : prev,
                         )
                       }
                     />
@@ -1190,59 +1641,82 @@ export function CliBridgesPanel({
               <label>
                 执行会话
                 <select
-                  value={cronEditor.sessionMode}
+                  value={cronEditor.sessionChoice}
                   disabled={cronBusy}
                   onChange={e =>
                     setCronEditor(prev =>
                       prev
-                        ? { ...prev, sessionMode: e.target.value as 'new' | 'sessionId' }
+                        ? {
+                            ...prev,
+                            sessionChoice: e.target.value as CronSessionChoice,
+                            sessionTargetTouched: true,
+                          }
                         : prev,
                     )
                   }
                 >
                   <option value="new">每次新开会话</option>
-                  <option value="sessionId">复用当前对话</option>
+                  <option value="current">
+                    复用当前对话（{formatShortConversationLabel(activeConversationId ?? 'bunny')}）
+                  </option>
+                  {cronEditor.existingSessionId &&
+                    cronEditor.existingSessionId !== (activeConversationId ?? 'bunny') && (
+                      <option value="existing">
+                        保留原绑定会话（{formatShortConversationLabel(cronEditor.existingSessionId)}）
+                      </option>
+                    )}
                 </select>
               </label>
-              {(providers.length > 0 || cronEditor.modelValue !== '') && (
-                <label>
-                  指定模型（可选）
-                  <select
-                    value={cronEditor.modelValue}
-                    disabled={cronBusy}
-                    onChange={e =>
-                      setCronEditor(prev =>
-                        prev ? { ...prev, modelValue: e.target.value } : prev,
-                      )
-                    }
-                  >
-                    <option value="">跟随默认模型</option>
-                    {cronEditor.modelValue !== '' &&
-                      !providers.some(p =>
-                        p.models.some(
-                          m => encodeModelRef({ providerId: p.id, modelId: m }) === cronEditor.modelValue,
-                        ),
-                      ) && (
-                        <option value={cronEditor.modelValue}>
-                          {decodeModelRef(cronEditor.modelValue)?.modelId ?? '已选模型'}（当前配置）
-                        </option>
-                      )}
-                    {providers
-                      .filter(p => p.models.length > 0)
-                      .map(p => (
-                        <optgroup key={p.id} label={p.name}>
-                          {p.models.map(modelId => (
-                            <option
-                              key={encodeModelRef({ providerId: p.id, modelId })}
-                              value={encodeModelRef({ providerId: p.id, modelId })}
-                            >
-                              {modelId}
-                            </option>
-                          ))}
-                        </optgroup>
-                      ))}
-                  </select>
-                </label>
+              {cronEditor.sessionChoice === 'new' ? (
+                (providers.length > 0 || cronEditor.modelValue !== '') && (
+                  <label>
+                    新会话指定模型（可选，仅新开会话生效）
+                    <select
+                      value={cronEditor.modelValue}
+                      disabled={cronBusy}
+                      onChange={e =>
+                        setCronEditor(prev =>
+                          prev
+                            ? { ...prev, modelValue: e.target.value, modelTouched: true }
+                            : prev,
+                        )
+                      }
+                    >
+                      <option value="">跟随默认模型</option>
+                      {cronEditor.modelValue !== '' &&
+                        !providers.some(p =>
+                          p.models.some(
+                            m =>
+                              encodeModelRef({ providerId: p.id, modelId: m }) ===
+                              cronEditor.modelValue,
+                          ),
+                        ) && (
+                          <option value={cronEditor.modelValue}>
+                            {decodeModelRef(cronEditor.modelValue)?.modelId ?? '已选模型'}
+                            （当前配置）
+                          </option>
+                        )}
+                      {providers
+                        .filter(p => p.models.length > 0)
+                        .map(p => (
+                          <optgroup key={p.id} label={p.name}>
+                            {p.models.map(modelId => (
+                              <option
+                                key={encodeModelRef({ providerId: p.id, modelId })}
+                                value={encodeModelRef({ providerId: p.id, modelId })}
+                              >
+                                {modelId}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                    </select>
+                  </label>
+                )
+              ) : (
+                <p className="account-hint">
+                  复用已有会话时将沿用该会话当前模型；仅「每次新开会话」支持单独指定模型。
+                </p>
               )}
               <label className="account-check">
                 <input
@@ -1250,7 +1724,9 @@ export function CliBridgesPanel({
                   checked={cronEditor.enabled}
                   disabled={cronBusy}
                   onChange={e =>
-                    setCronEditor(prev => (prev ? { ...prev, enabled: e.target.checked } : prev))
+                    setCronEditor(prev =>
+                      prev ? { ...prev, enabled: e.target.checked, enabledTouched: true } : prev,
+                    )
                   }
                 />
                 <span>保存后立即启用</span>
@@ -1296,7 +1772,7 @@ export function CliBridgesPanel({
             <button
               type="button"
               className="mini-btn primary-soft"
-              disabled={hooksBusy || !hookList}
+              disabled={hooksBusy || hooksLoading || !matchedHookList || projectReadOnly}
               onClick={() => void handleCreateHook()}
             >
               <Plus size={12} /> 新建钩子
@@ -1312,7 +1788,7 @@ export function CliBridgesPanel({
                 type="button"
                 aria-pressed={hookScope === 'user'}
                 disabled={hooksBusy}
-                onClick={() => setHookScope('user')}
+                onClick={() => handleSelectHookScope('user')}
               >
                 个人配置
               </button>
@@ -1320,7 +1796,7 @@ export function CliBridgesPanel({
                 type="button"
                 aria-pressed={hookScope === 'project'}
                 disabled={hooksBusy}
-                onClick={() => setHookScope('project')}
+                onClick={() => handleSelectHookScope('project')}
               >
                 已授权项目
               </button>
@@ -1330,24 +1806,46 @@ export function CliBridgesPanel({
                 aria-label="选择已授权项目文件夹"
                 value={hookFolderId}
                 disabled={hooksBusy}
-                onChange={e => setHookFolderId(e.target.value)}
+                onChange={e => handleSelectHookFolder(e.target.value)}
               >
                 {authorizedFolders.map(grant => (
                   <option key={grant.folder.id} value={grant.folder.id}>
-                    @{grant.folder.name}
+                    {formatFolderOptionLabel(grant)}
                   </option>
                 ))}
               </select>
             )}
           </div>
 
+          {projectReadOnly && (
+            <div className="account-banner" role="status" data-tone="error">
+              <span>
+                当前项目文件夹仅授只读权限，可查看钩子列表；如需新建、修改或启停钩子，请先在「权限、规则与沙箱」中将该文件夹升级为读写授权。
+              </span>
+            </div>
+          )}
+
           {hookScope === 'project' && authorizedFolders.length === 0 ? (
             <p className="account-hint">
               尚未授权项目文件夹，请先在「权限、规则与沙箱」中授权文件夹后再管理项目钩子。
             </p>
-          ) : hookList ? (
+          ) : hooksError && !matchedHookList ? (
+            <div className="candidate-box">
+              <small>{hooksError}</small>
+              <div className="account-actions">
+                <button
+                  type="button"
+                  className="mini-btn"
+                  disabled={hooksLoading}
+                  onClick={() => void loadHooks()}
+                >
+                  <RefreshCw size={12} /> 重新加载
+                </button>
+              </div>
+            </div>
+          ) : matchedHookList ? (
             <>
-              {hookList.errorCode === 'LOCAL_HOOK_CONFIG_INVALID' && (
+              {matchedHookList.errorCode === 'LOCAL_HOOK_CONFIG_INVALID' && (
                 <div className="account-banner" role="alert" data-tone="error">
                   <span>当前范围的本地钩子配置文件格式无效，请检查修复后刷新。</span>
                 </div>
@@ -1358,17 +1856,17 @@ export function CliBridgesPanel({
                 <input
                   type="checkbox"
                   className="ml-auto"
-                  checked={hookList.enabled}
-                  disabled={hooksBusy}
+                  checked={matchedHookList.enabled}
+                  disabled={hooksBusy || projectReadOnly}
                   onChange={e => void handleToggleHookScope(e.target.checked)}
                 />
               </label>
 
-              {hookList.hooks.length === 0 ? (
+              {matchedHookList.hooks.length === 0 ? (
                 <p className="account-hint">当前范围还没有配置自动化钩子。</p>
               ) : (
                 <div className="provider-list">
-                  {hookList.hooks.map(entry => {
+                  {matchedHookList.hooks.map(entry => {
                     const confirming = confirmDeleteHookId === entry.hookId
                     return (
                       <div key={entry.hookId} className="provider-item">
@@ -1381,7 +1879,7 @@ export function CliBridgesPanel({
                             <input
                               type="checkbox"
                               checked={entry.enabled}
-                              disabled={hooksBusy}
+                              disabled={hooksBusy || projectReadOnly}
                               onChange={e => void handleToggleHook(entry, e.target.checked)}
                             />
                             <span>{entry.enabled ? '已启用' : '已停用'}</span>
@@ -1398,7 +1896,7 @@ export function CliBridgesPanel({
                           <button
                             type="button"
                             className="mini-btn"
-                            disabled={hooksBusy}
+                            disabled={hooksBusy || hooksLoading || projectReadOnly}
                             onClick={() => void handleEditHook(entry)}
                           >
                             <Pencil size={12} /> 编辑
@@ -1408,7 +1906,7 @@ export function CliBridgesPanel({
                               <button
                                 type="button"
                                 className="mini-btn primary-soft"
-                                disabled={hooksBusy}
+                                disabled={hooksBusy || projectReadOnly}
                                 onClick={() => void handleDeleteHook(entry)}
                               >
                                 确认删除
@@ -1426,7 +1924,7 @@ export function CliBridgesPanel({
                             <button
                               type="button"
                               className="mini-btn"
-                              disabled={hooksBusy}
+                              disabled={hooksBusy || projectReadOnly}
                               onClick={() => setConfirmDeleteHookId(entry.hookId)}
                             >
                               <Trash2 size={12} /> 删除
@@ -1568,28 +2066,49 @@ export function CliBridgesPanel({
             <div className="account-card-head">
               <strong>个人资料</strong>
             </div>
-            <textarea
-              rows={3}
-              className="composer-input"
-              aria-label="个人资料内容"
-              placeholder="记录你的常用偏好、习惯或工作背景…"
-              value={userProfileText}
-              disabled={memoryBusy}
-              onChange={e => {
-                userProfileDirtyRef.current = true
-                setUserProfileText(e.target.value)
-              }}
-            />
-            <div className="account-actions justify-end">
-              <button
-                type="button"
-                className="mini-btn primary-soft"
-                disabled={memoryBusy}
-                onClick={() => void handleSaveUserProfile()}
-              >
-                保存个人资料
-              </button>
-            </div>
+            {!userProfileReady && userProfileError ? (
+              <div className="candidate-box">
+                <small>{userProfileError}</small>
+                <div className="account-actions">
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    disabled={memoryLoading}
+                    onClick={() => void loadMemoryAll(true)}
+                  >
+                    <RefreshCw size={12} /> 重新加载
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <textarea
+                  rows={3}
+                  className="composer-input"
+                  aria-label="个人资料内容"
+                  placeholder={
+                    userProfileReady ? '记录你的常用偏好、习惯或工作背景…' : '正在读取个人资料…'
+                  }
+                  value={userProfileText}
+                  disabled={memoryBusy || !userProfileReady}
+                  onChange={e => {
+                    userProfileDirtyRef.current = true
+                    userProfileEditVerRef.current += 1
+                    setUserProfileText(e.target.value)
+                  }}
+                />
+                <div className="account-actions justify-end">
+                  <button
+                    type="button"
+                    className="mini-btn primary-soft"
+                    disabled={memoryBusy || !userProfileReady}
+                    onClick={() => void handleSaveUserProfile()}
+                  >
+                    保存个人资料
+                  </button>
+                </div>
+              </>
+            )}
           </div>
 
           <div className="account-card">
@@ -1606,37 +2125,81 @@ export function CliBridgesPanel({
                 <option value="worker">执行角色</option>
               </select>
             </div>
-            <textarea
-              rows={3}
-              className="composer-input"
-              aria-label="角色资料内容"
-              placeholder="为当前角色记录长期协作约定…"
-              value={agentProfileText}
-              disabled={memoryBusy}
-              onChange={e => {
-                agentProfileDirtyRef.current = true
-                setAgentProfileText(e.target.value)
-              }}
-            />
-            <div className="account-actions justify-end">
-              <button
-                type="button"
-                className="mini-btn primary-soft"
-                disabled={memoryBusy}
-                onClick={() => void handleSaveAgentProfile()}
-              >
-                保存角色资料
-              </button>
-            </div>
+            {!currentRoleProfile.ready && currentRoleProfile.error ? (
+              <div className="candidate-box">
+                <small>{currentRoleProfile.error}</small>
+                <div className="account-actions">
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    disabled={currentRoleProfile.loading}
+                    onClick={() => void loadRoleMemory(memoryRole, true)}
+                  >
+                    <RefreshCw size={12} /> 重新加载角色资料
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <textarea
+                  rows={3}
+                  className="composer-input"
+                  aria-label="角色资料内容"
+                  placeholder={
+                    currentRoleProfile.ready
+                      ? '为当前角色记录长期协作约定…'
+                      : `正在读取「${MEMORY_ROLE_LABELS[memoryRole]}」资料…`
+                  }
+                  value={currentRoleProfile.content}
+                  disabled={memoryBusy || !currentRoleProfile.ready || currentRoleProfile.loading}
+                  onChange={e => {
+                    const role = memoryRole
+                    const nextText = e.target.value
+                    agentDirtyRef.current[role] = true
+                    agentEditVerRef.current[role] += 1
+                    setAgentProfilesByRole(prev => ({
+                      ...prev,
+                      [role]: { ...prev[role], content: nextText },
+                    }))
+                  }}
+                />
+                <div className="account-actions justify-end">
+                  <button
+                    type="button"
+                    className="mini-btn primary-soft"
+                    disabled={memoryBusy || !currentRoleProfile.ready || currentRoleProfile.loading}
+                    onClick={() => void handleSaveAgentProfile()}
+                  >
+                    保存角色资料
+                  </button>
+                </div>
+              </>
+            )}
 
             <div className="account-divider" />
 
-            <small>已沉淀话题（{topics.length}）</small>
-            {topics.length === 0 ? (
+            <small>已沉淀话题（{currentRoleTopics.items.length}）</small>
+            {currentRoleTopics.error && !currentRoleTopics.ready ? (
+              <div className="candidate-box">
+                <small>{currentRoleTopics.error}</small>
+                <div className="account-actions">
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    disabled={currentRoleTopics.loading}
+                    onClick={() => void loadRoleMemory(memoryRole, true)}
+                  >
+                    <RefreshCw size={12} /> 重新加载话题
+                  </button>
+                </div>
+              </div>
+            ) : currentRoleTopics.loading && !currentRoleTopics.ready ? (
+              <p className="account-hint">正在读取记忆话题…</p>
+            ) : currentRoleTopics.items.length === 0 ? (
               <p className="account-hint">该角色暂无独立记忆话题。</p>
             ) : (
               <div className="provider-list">
-                {topics.map(topic => {
+                {currentRoleTopics.items.map(topic => {
                   const confirming = confirmDeleteTopicId === topic.topicId
                   return (
                     <div key={topic.topicId} className="provider-item">
@@ -1689,10 +2252,10 @@ export function CliBridgesPanel({
               </div>
             )}
 
-            {selectedTopic && (
+            {selectedTopic && selectedTopic.role === memoryRole && (
               <div className="candidate-box">
                 <div className="account-card-head">
-                  <strong className="truncate">{selectedTopic.name}</strong>
+                  <strong className="truncate">{selectedTopic.detail.name}</strong>
                   <button
                     type="button"
                     className="icon-xs ml-auto"
@@ -1702,7 +2265,9 @@ export function CliBridgesPanel({
                     <X size={12} />
                   </button>
                 </div>
-                <p className="session-msg-body">{selectedTopic.content || '（暂无内容）'}</p>
+                <p className="session-msg-body">
+                  {selectedTopic.detail.content || '（暂无内容）'}
+                </p>
               </div>
             )}
           </div>

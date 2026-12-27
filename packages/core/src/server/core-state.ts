@@ -1032,9 +1032,32 @@ export class TinyBunnyCoreEngine {
       getBunnyMainSessionId: () => this.bunnyMainSessionId,
       resolveVisibleConversationSession: (rawConversationId) =>
         this.resolveVisibleConversationSessionContext(rawConversationId),
-      toPublicSessionHandle: (runtimeSessionId) =>
-        this.cliChat.toPublicSessionHandle(runtimeSessionId),
+      toVisiblePublicSessionHandle: async (runtimeSessionId) => {
+        const trimmed = runtimeSessionId.trim();
+        if (!trimmed) return undefined;
+        if (this.bunnyMainSessionId && trimmed === this.bunnyMainSessionId) return 'bunny';
+        if (this.retiredMiniAppRuntimeSessions.has(trimmed)) return undefined;
+        for (const binding of this.miniAppRuntimeSessions.values()) {
+          if (binding.runtimeSessionId === trimmed) return undefined;
+        }
+        const host = this.runtimeHost;
+        if (!host) return undefined;
+        try {
+          const info = await host.cliService.getSession({ id: trimmed });
+          if (
+            !info?.session ||
+            !this.cliChat.isVisibleSessionRecord(info.session as unknown as Record<string, unknown>)
+          ) {
+            return undefined;
+          }
+          return this.cliChat.toPublicSessionHandle(trimmed);
+        } catch {
+          return undefined;
+        }
+      },
       resolveAuthorizedFolderPath: (folderId) => this.resolveAuthorizedFolderPath(folderId),
+      getFolderGrantAccess: (folderId) =>
+        this.settings.getSettings().files.folders.find((g) => g.folder.id === folderId)?.access,
       toRuntimeProviderId: (providerId) => this.settings.toRuntimeProviderId(providerId),
     });
     this.events = new CoreEventLog(this.dataDir, {
@@ -1795,6 +1818,7 @@ export class TinyBunnyCoreEngine {
 
         this.startRuntimeEventPump(host);
         await this.cliSecurity.syncPersistedModeToLiveHost(host);
+        await this.cliSecurity.syncPersistedSandboxToLiveHost(host);
         await this.cliChat.syncPersistedFlagsToLiveHost(host);
         await this.syncFromLiveRuntime(host);
         await this.cliExtensions.syncConnectionsFromInstalledPlugins().catch(() => undefined);
@@ -1851,6 +1875,7 @@ export class TinyBunnyCoreEngine {
       this.pendingMiniAppSessionCreates.clear();
       this.lastAppDetailsSyncFingerprint = undefined;
       this.cliExtensions.clearActiveMcpAttempts();
+      this.cliSecurity.clearConfirmedSandboxSnapshot();
 
       if (previousHost) {
         await previousHost.close().catch(() => undefined);

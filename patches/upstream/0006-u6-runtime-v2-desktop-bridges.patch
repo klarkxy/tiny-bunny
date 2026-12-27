@@ -162,7 +162,7 @@ index 3174fc5f..f5c6e760 100644
        mcp,
        agentApplication: sessionApplications.agentApplication,
 diff --git a/packages/local-runtime/src/config/update.ts b/packages/local-runtime/src/config/update.ts
-index 9220eb20..2e233e72 100644
+index 9220eb20..c4e58063 100644
 --- a/packages/local-runtime/src/config/update.ts
 +++ b/packages/local-runtime/src/config/update.ts
 @@ -1,7 +1,13 @@
@@ -180,15 +180,7 @@ index 9220eb20..2e233e72 100644
  import yaml from 'js-yaml';
  import lockfile from 'proper-lockfile';
  
-@@ -25,6 +31,7 @@ const LOCAL_CONFIG_MUTABLE_FIELDS = new Set([
-   'thinking',
-   'memory',
-   'review',
-+  'sandbox',
-   'worktreeRefreshBeforeCreate',
-   'agents',
- ]);
-@@ -334,7 +341,9 @@ function applyLocalConfigUpdate(raw: Record<string, unknown>, body: Record<strin
+@@ -334,7 +340,9 @@ function applyLocalConfigUpdate(raw: Record<string, unknown>, body: Record<strin
          field === 'review.mode' ||
          field === 'permission.nativeDelete' ||
          field === 'worktreeRefreshBeforeCreate' ||
@@ -199,7 +191,7 @@ index 9220eb20..2e233e72 100644
        ) {
          throw new LocalConfigValidationError(`Unsupported config update operation for ${field}`);
        }
-@@ -373,7 +382,13 @@ function applyLocalConfigSet(raw: Record<string, unknown>, field: string, value:
+@@ -373,7 +381,14 @@ function applyLocalConfigSet(raw: Record<string, unknown>, field: string, value:
  }
  
  function assertMutableConfigField(field: string): void {
@@ -207,6 +199,7 @@ index 9220eb20..2e233e72 100644
 +  if (
 +    field === 'permission.policyOwner' ||
 +    field === 'permission.storageWriteVersion' ||
++    field === 'sandbox' ||
 +    field === 'bunny.memory.enabled'
 +  ) {
 +    return;

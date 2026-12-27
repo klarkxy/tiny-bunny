@@ -10,6 +10,7 @@ export interface HookEditMetaInitial {
   readonly scope: CliHookScope
   readonly folderId?: string
   readonly folderName?: string
+  readonly grantGeneration?: number
   readonly hookId?: string
   readonly expectedRevision: string
   readonly name?: string
@@ -52,6 +53,7 @@ interface StoredHookEditEntry {
   readonly senderId: number
   readonly scope: CliHookScope
   readonly folderId?: string
+  readonly grantGeneration?: number
   readonly mode: 'create' | 'update'
   readonly hookId?: string
   readonly expectedRevision: string
@@ -171,12 +173,18 @@ function validateHookPayload(raw: unknown): ValidatedHookConfigDraft {
   }
 }
 
+function formatFolderShortTag(folderId: string): string {
+  const compact = folderId.replace(/^folder-/u, '')
+  return compact.slice(0, 6) || folderId.slice(0, 6)
+}
+
 function buildHookEditorHtml(initial: HookEditMetaInitial, nonce: string): string {
   const isUpdate = initial.mode === 'update'
   const title = isUpdate ? '编辑自动化钩子' : '新建自动化钩子'
+  const folderTag = initial.folderId ? formatFolderShortTag(initial.folderId) : ''
   const scopeLabel =
     initial.scope === 'project'
-      ? `项目文件夹${initial.folderName ? `（@${initial.folderName}）` : ''}`
+      ? `项目文件夹（@${initial.folderName || '已授权项目'}${folderTag ? ` · ${folderTag}` : ''}）`
       : '个人全局配置'
   const initialEvent = initial.event?.trim() || 'PreToolUse'
   const hasStandardEvent = VALID_HOOK_EVENTS.has(initialEvent)
@@ -514,6 +522,7 @@ export class MainHookConfigManager {
     initial: HookEditMetaInitial,
   ) => Promise<ValidatedHookConfigDraft | undefined>
   private readonly store = new Map<string, StoredHookEditEntry>()
+  private readonly folderGrantGenerations = new Map<string, number>()
   private promptInFlight = false
 
   constructor(options: HookConfigManagerOptions) {
@@ -522,6 +531,21 @@ export class MainHookConfigManager {
     this.promptConfigImpl =
       options.promptConfig ??
       ((initial) => openIsolatedHookEditorWindow(this.getParentWindow(), initial))
+  }
+
+  getFolderGrantGeneration(folderId: string): number {
+    return this.folderGrantGenerations.get(folderId) ?? 0
+  }
+
+  invalidateFolderGrant(folderId: string): number {
+    const nextGen = this.getFolderGrantGeneration(folderId) + 1
+    this.folderGrantGenerations.set(folderId, nextGen)
+    for (const [id, entry] of this.store) {
+      if (entry.scope === 'project' && entry.folderId === folderId) {
+        this.store.delete(id)
+      }
+    }
+    return nextGen
   }
 
   private pruneExpired(now = Date.now()): void {
@@ -542,10 +566,22 @@ export class MainHookConfigManager {
     if (this.promptInFlight) {
       throw new Error('已有一个钩子编辑窗口正在打开，请先完成或关闭。')
     }
+    const startGrantGeneration =
+      initial.scope === 'project' && initial.folderId
+        ? (initial.grantGeneration ?? this.getFolderGrantGeneration(initial.folderId))
+        : undefined
     this.promptInFlight = true
     try {
       const draft = await this.promptConfigImpl(initial)
       if (!draft) return undefined
+
+      if (
+        initial.scope === 'project' &&
+        initial.folderId &&
+        this.getFolderGrantGeneration(initial.folderId) !== startGrantGeneration
+      ) {
+        throw new Error('目标项目文件夹授权已变更，请重新确认授权后再编辑钩子。')
+      }
 
       this.pruneExpired()
       const editId = `hook-${randomUUID()}`
@@ -554,6 +590,7 @@ export class MainHookConfigManager {
         senderId,
         scope: initial.scope,
         ...(initial.folderId ? { folderId: initial.folderId } : {}),
+        ...(startGrantGeneration !== undefined ? { grantGeneration: startGrantGeneration } : {}),
         mode: initial.mode,
         ...(initial.hookId ? { hookId: initial.hookId } : {}),
         expectedRevision: initial.expectedRevision,
@@ -572,6 +609,7 @@ export class MainHookConfigManager {
       readonly senderId: number
       readonly scope: CliHookScope
       readonly folderId?: string
+      readonly grantGeneration?: number
       readonly mode: 'create' | 'update'
       readonly hookId?: string
       readonly expectedRevision: string
@@ -597,6 +635,13 @@ export class MainHookConfigManager {
     if ((entry.folderId ?? '') !== (expected.folderId ?? '')) {
       throw new Error('目标项目文件夹已变更，原编辑凭据已作废，请重新编辑。')
     }
+    if (expected.scope === 'project' && expected.folderId) {
+      const currentGrantGeneration =
+        expected.grantGeneration ?? this.getFolderGrantGeneration(expected.folderId)
+      if (entry.grantGeneration !== currentGrantGeneration) {
+        throw new Error('目标项目文件夹授权已变更，原编辑凭据已作废，请重新编辑确认。')
+      }
+    }
     if (entry.mode !== expected.mode) {
       throw new Error('钩子操作类型不匹配，原编辑凭据已作废。')
     }
@@ -611,5 +656,6 @@ export class MainHookConfigManager {
 
   dispose(): void {
     this.store.clear()
+    this.folderGrantGenerations.clear()
   }
 }

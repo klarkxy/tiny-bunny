@@ -95,15 +95,39 @@ export interface CliBridgesServiceDeps {
   readonly resolveVisibleConversationSession: (
     conversationId: string,
   ) => Promise<VisibleConversationSessionContext | undefined>;
-  readonly toPublicSessionHandle: (runtimeSessionId: string) => ConversationId | undefined;
+  /** Verifies live session visibility before issuing an opaque public handle; returns undefined for deleted/hidden sessions. */
+  readonly toVisiblePublicSessionHandle: (
+    runtimeSessionId: string,
+  ) => Promise<ConversationId | undefined>;
   readonly resolveAuthorizedFolderPath: (folderId: string) => string;
+  readonly getFolderGrantAccess: (folderId: string) => 'read' | 'read-write' | undefined;
   readonly toRuntimeProviderId?: (providerId: string) => string;
 }
 
-interface CachedCronTrigger {
+interface CompletedCronTrigger {
   readonly createdAtMs: number;
-  readonly promise: Promise<CliCronRun>;
+  readonly run: CliCronRun;
 }
+
+interface InspectedTurnDiffRecord {
+  readonly canUndo: boolean;
+  readonly canReapply: boolean;
+  readonly expiresAtMs: number;
+}
+
+const MAX_CRON_TRIGGER_INFLIGHT = 64;
+const MAX_INSPECTED_TURN_DIFFS = 200;
+const INSPECTED_TURN_DIFF_TTL_MS = 30 * 60_000;
+const SENSITIVE_KEY_PATTERN =
+  '(?:[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|owner[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|password|passwd|secret|token|authorization|cookie|x-api-key))';
+const QUOTED_SECRET_ASSIGN_RE = new RegExp(
+  `(["']?${SENSITIVE_KEY_PATTERN}["']?\\s*[:=]\\s*)(["'])((?:\\\\.|(?!\\2)[^\\r\\n])+)\\2`,
+  'giu',
+);
+const UNQUOTED_SECRET_ASSIGN_RE = new RegExp(
+  `(["']?${SENSITIVE_KEY_PATTERN}["']?\\s*[:=]\\s*)([^"'\\s,;\\r\\n}{\\]]+)`,
+  'giu',
+);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -247,23 +271,18 @@ function mapDiffKind(status?: string): CliDiffFile['kind'] {
   return 'unknown';
 }
 
-function isPathInsideWorkspace(candidateAbs: string, workspaceAbs: string): boolean {
-  const normCandidate =
-    process.platform === 'win32'
-      ? path.resolve(candidateAbs).toLowerCase()
-      : path.resolve(candidateAbs);
-  const normWorkspace =
-    process.platform === 'win32'
-      ? path.resolve(workspaceAbs).toLowerCase()
-      : path.resolve(workspaceAbs);
-  if (normCandidate === normWorkspace) return false;
-  const rel = path.relative(normWorkspace, normCandidate);
-  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
+function isRelativeInsideRoot(rel: string, sep: string): boolean {
+  if (!rel || rel === '.' || rel === '..') return false;
+  if (rel.startsWith(`..${sep}`)) return false;
+  const parts = rel.split(/[\\/]/u);
+  return !parts.some((seg) => seg === '..');
 }
 
 /**
  * Normalizes and confines a diff file path to a workspace-relative POSIX path.
- * Returns `undefined` if the path is external, absolute outside the workspace, or traverses `..`.
+ * Distinguishes Windows vs POSIX absolute path syntax BEFORE resolving so foreign paths
+ * (e.g. `D:\external\a.txt` on POSIX) are never joined into cwd, and checks full path
+ * segments so legitimate workspace files like `..notes.txt` are preserved.
  */
 function normalizeSafeRelativePath(rawFile: string, workspaceDir?: string): string | undefined {
   const trimmed = rawFile.trim();
@@ -272,16 +291,31 @@ function normalizeSafeRelativePath(rawFile: string, workspaceDir?: string): stri
   let relCandidate: string;
   const isWinDrive = /^[A-Za-z]:[\\/]/u.test(trimmed);
   const isUnc = trimmed.startsWith('\\\\') || trimmed.startsWith('//');
-  const isPosixAbs = trimmed.startsWith('/');
+  const isPosixAbs = trimmed.startsWith('/') && !isUnc;
 
-  if (isWinDrive || isUnc || isPosixAbs || path.isAbsolute(trimmed)) {
+  if (isWinDrive || isUnc) {
     if (!workspaceDir) return undefined;
-    const absWorkspace = path.resolve(workspaceDir);
-    const absCandidate = path.resolve(trimmed);
-    if (!isPathInsideWorkspace(absCandidate, absWorkspace)) {
+    const wsWinAbs = /^[A-Za-z]:[\\/]/u.test(workspaceDir) || workspaceDir.startsWith('\\\\');
+    if (!wsWinAbs) return undefined;
+    const absWorkspace = path.win32.resolve(workspaceDir);
+    const absCandidate = path.win32.resolve(trimmed);
+    const rel = path.win32.relative(absWorkspace.toLowerCase(), absCandidate.toLowerCase());
+    if (!isRelativeInsideRoot(rel, path.win32.sep) || path.win32.isAbsolute(rel)) {
       return undefined;
     }
-    relCandidate = path.relative(absWorkspace, absCandidate);
+    // Preserve original casing by computing relative on the resolved non-lowercased paths.
+    relCandidate = path.win32.relative(absWorkspace, absCandidate);
+  } else if (isPosixAbs) {
+    if (!workspaceDir) return undefined;
+    const wsPosixAbs = workspaceDir.startsWith('/') && !workspaceDir.startsWith('//');
+    if (!wsPosixAbs) return undefined;
+    const absWorkspace = path.posix.resolve(workspaceDir);
+    const absCandidate = path.posix.resolve(trimmed);
+    const rel = path.posix.relative(absWorkspace, absCandidate);
+    if (!isRelativeInsideRoot(rel, path.posix.sep) || path.posix.isAbsolute(rel)) {
+      return undefined;
+    }
+    relCandidate = rel;
   } else {
     relCandidate = trimmed;
   }
@@ -333,7 +367,8 @@ function redactPatchText(
 ): string {
   let text = rawPatch;
 
-  // Replace known host root paths (both native separators and forward-slash variants).
+  // Replace known host root paths across native, forward-slash, and JSON-escaped double-backslash forms.
+  // Replace longer variants first so `C:\\Users\\...` is matched before `C:\Users\...`.
   const rootReplacements: Array<[string | undefined, string]> = [
     [hostRoots.workspaceDir, '<workspace>'],
     [hostRoots.dataDir, '<data>'],
@@ -341,21 +376,33 @@ function redactPatchText(
   ];
   for (const [root, placeholder] of rootReplacements) {
     if (!root || root.length < 3) continue;
-    const variants = new Set([root, root.replaceAll('\\', '/')]);
+    const variants = [
+      ...new Set([
+        root.replaceAll('\\', '\\\\'),
+        root,
+        root.replaceAll('\\', '/'),
+      ]),
+    ].sort((a, b) => b.length - a.length);
     for (const variant of variants) {
       const re = new RegExp(escapeRegExp(variant), process.platform === 'win32' ? 'giu' : 'gu');
       text = text.replace(re, placeholder);
     }
   }
 
-  // Redact common credentials / API keys / tokens inside diff lines.
+  // Redact bearer tokens, known provider key prefixes, and quoted/unquoted sensitive config assignments.
   text = text
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/giu, 'Bearer [REDACTED]')
-    .replace(/\b(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b/gu, '[REDACTED]')
     .replace(
-      /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret|authorization)\b\s*[:=]\s*["']?)([^"'\r\n\s]{6,})(["']?)/giu,
-      '$1[REDACTED]$3',
-    );
+      /\b(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/gu,
+      '[REDACTED]',
+    )
+    .replace(QUOTED_SECRET_ASSIGN_RE, '$1$2[REDACTED]$2')
+    .replace(UNQUOTED_SECRET_ASSIGN_RE, (full, prefix: string, value: string) => {
+      if (/^(?:true|false|null|undefined|\[REDACTED\])$/iu.test(value)) {
+        return full;
+      }
+      return `${prefix}[REDACTED]`;
+    });
 
   return text;
 }
@@ -387,7 +434,9 @@ function computeTopicHandle(role: CliMemoryRole, agentName: string, rawTopicName
 
 export class CliBridgesService {
   private readonly deps: CliBridgesServiceDeps;
-  private readonly cronTriggerCache = new Map<string, CachedCronTrigger>();
+  private readonly cronTriggerInFlight = new Map<string, Promise<CliCronRun>>();
+  private readonly cronTriggerCompleted = new Map<string, CompletedCronTrigger>();
+  private readonly inspectedTurnDiffs = new Map<string, InspectedTurnDiffRecord>();
   private memoryConfigChain: Promise<void> = Promise.resolve();
 
   constructor(deps: CliBridgesServiceDeps) {
@@ -456,16 +505,23 @@ export class CliBridgesService {
   // 1. Cron V2
   // ---------------------------------------------------------------------------
 
-  private mapCronTargetToPublic(
+  private async resolveCronTargetToPublic(
     target: { readonly mode: 'new' } | { readonly mode: 'sessionId'; readonly sessionId?: string },
-  ): CliCronSessionTarget {
-    if (target.mode === 'sessionId' && target.sessionId) {
-      const publicHandle = this.deps.toPublicSessionHandle(target.sessionId);
-      if (publicHandle) {
-        return { mode: 'sessionId', sessionId: publicHandle };
-      }
+  ): Promise<{ readonly accessible: true; readonly target: CliCronSessionTarget } | { readonly accessible: false }> {
+    if (target.mode === 'new') {
+      return { accessible: true, target: { mode: 'new' } };
     }
-    return { mode: 'new' };
+    if (!target.sessionId) {
+      return { accessible: false };
+    }
+    const publicHandle = await this.deps.toVisiblePublicSessionHandle(target.sessionId);
+    if (!publicHandle) {
+      return { accessible: false };
+    }
+    return {
+      accessible: true,
+      target: { mode: 'sessionId', sessionId: publicHandle },
+    };
   }
 
   private async resolveCronSessionTargetForRuntime(
@@ -489,28 +545,28 @@ export class CliBridgesService {
     return { mode: 'sessionId', sessionId: resolved.sessionId };
   }
 
-  private mapCronDefinitionView(view: {
-    readonly cronId: string;
-    readonly name: string;
-    readonly prompt: string;
-    readonly schedule:
-      | { readonly kind: 'once'; readonly runAtMs: number }
-      | {
-          readonly kind: 'recurring';
-          readonly expression: string;
-          readonly timezone?: string;
-          readonly maxRuns?: number;
-        };
-    readonly enabled: boolean;
-    readonly sessionTarget:
-      | { readonly mode: 'new' }
-      | { readonly mode: 'sessionId'; readonly sessionId?: string };
-    readonly model?: string | null;
-    readonly nextRunAtMs?: number;
-    readonly createdAtMs: number;
-    readonly updatedAtMs: number;
-    readonly consumedAtMs?: number;
-  }): CliCronDefinition {
+  private mapCronDefinitionViewWithTarget(
+    view: {
+      readonly cronId: string;
+      readonly name: string;
+      readonly prompt: string;
+      readonly schedule:
+        | { readonly kind: 'once'; readonly runAtMs: number }
+        | {
+            readonly kind: 'recurring';
+            readonly expression: string;
+            readonly timezone?: string;
+            readonly maxRuns?: number;
+          };
+      readonly enabled: boolean;
+      readonly model?: string | null;
+      readonly nextRunAtMs?: number;
+      readonly createdAtMs: number;
+      readonly updatedAtMs: number;
+      readonly consumedAtMs?: number;
+    },
+    sessionTarget: CliCronSessionTarget,
+  ): CliCronDefinition {
     const schedule: CliCronSchedule =
       view.schedule.kind === 'once'
         ? { kind: 'once', runAtMs: view.schedule.runAtMs }
@@ -526,7 +582,7 @@ export class CliBridgesService {
       name: view.name,
       prompt: view.prompt,
       schedule,
-      sessionTarget: this.mapCronTargetToPublic(view.sessionTarget),
+      sessionTarget,
       ...(model !== undefined ? { model } : {}),
       enabled: view.enabled,
       ...(view.nextRunAtMs !== undefined ? { nextRunAtMs: view.nextRunAtMs } : {}),
@@ -536,7 +592,7 @@ export class CliBridgesService {
     };
   }
 
-  private mapCronRunView(view: {
+  private async mapCronRunView(view: {
     readonly runId: string;
     readonly cronId: string;
     readonly triggerSource: 'manual' | 'scheduled';
@@ -546,9 +602,9 @@ export class CliBridgesService {
     readonly deliveredAtMs?: number;
     readonly failedAtMs?: number;
     readonly errorCode?: string;
-  }): CliCronRun {
+  }): Promise<CliCronRun> {
     const publicSessionId = view.sessionId
-      ? this.deps.toPublicSessionHandle(view.sessionId)
+      ? await this.deps.toVisiblePublicSessionHandle(view.sessionId)
       : undefined;
     const base = {
       runId: view.runId,
@@ -578,17 +634,18 @@ export class CliBridgesService {
     };
   }
 
-  private pruneCronTriggerCache(): void {
+  /** Evicts only completed trigger results; never evicts an in-flight manual trigger promise. */
+  private pruneCompletedCronTriggers(): void {
     const now = Date.now();
-    for (const [key, entry] of this.cronTriggerCache.entries()) {
+    for (const [key, entry] of this.cronTriggerCompleted.entries()) {
       if (now - entry.createdAtMs > CRON_TRIGGER_CACHE_TTL_MS) {
-        this.cronTriggerCache.delete(key);
+        this.cronTriggerCompleted.delete(key);
       }
     }
-    while (this.cronTriggerCache.size > MAX_CRON_TRIGGER_CACHE) {
-      const oldest = this.cronTriggerCache.keys().next().value;
+    while (this.cronTriggerCompleted.size > MAX_CRON_TRIGGER_CACHE) {
+      const oldest = this.cronTriggerCompleted.keys().next().value;
       if (!oldest) break;
-      this.cronTriggerCache.delete(oldest);
+      this.cronTriggerCompleted.delete(oldest);
     }
   }
 
@@ -602,8 +659,15 @@ export class CliBridgesService {
         ...(query.cursor?.trim() ? { cursor: query.cursor.trim() } : {}),
         ...(limit !== undefined ? { limit } : {}),
       });
+      const items: CliCronDefinition[] = [];
+      for (const item of page.items) {
+        const resolved = await this.resolveCronTargetToPublic(item.sessionTarget);
+        // Never silently disguise an inaccessible/hidden session target as `{ mode: 'new' }`.
+        if (!resolved.accessible) continue;
+        items.push(this.mapCronDefinitionViewWithTarget(item, resolved.target));
+      }
       return {
-        items: page.items.map((item) => this.mapCronDefinitionView(item)),
+        items,
         hasMore: Boolean(page.hasMore),
         ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
       };
@@ -627,7 +691,15 @@ export class CliBridgesService {
     if (!found || found.deletedAtMs !== undefined) {
       throw new HttpError(404, 'CRON_NOT_FOUND', `未找到定时任务 "${trimmedId}"。`);
     }
-    return this.mapCronDefinitionView(found);
+    const resolved = await this.resolveCronTargetToPublic(found.sessionTarget);
+    if (!resolved.accessible) {
+      throw new HttpError(
+        403,
+        'SESSION_NOT_ALLOWED',
+        '该定时任务绑定的目标会话已失效或不可访问，仅允许停用、删除或改绑有效会话。',
+      );
+    }
+    return this.mapCronDefinitionViewWithTarget(found, resolved.target);
   }
 
   async createCronDefinition(input: CliCronInput): Promise<CliCronDefinition> {
@@ -657,7 +729,11 @@ export class CliBridgesService {
         },
         { mutationSource: 'ui' },
       );
-      return this.mapCronDefinitionView(created);
+      const resolved = await this.resolveCronTargetToPublic(created.sessionTarget);
+      if (!resolved.accessible) {
+        throw new HttpError(403, 'SESSION_NOT_ALLOWED', '定时任务目标会话不可访问。');
+      }
+      return this.mapCronDefinitionViewWithTarget(created, resolved.target);
     } catch (error) {
       throw mapBridgeError(error, '创建定时任务失败。');
     }
@@ -675,6 +751,23 @@ export class CliBridgesService {
     const existing = cron.getDefinition(trimmedId);
     if (!existing || existing.deletedAtMs !== undefined) {
       throw new HttpError(404, 'CRON_NOT_FOUND', `未找到定时任务 "${trimmedId}"。`);
+    }
+
+    const existingTargetCheck = await this.resolveCronTargetToPublic(existing.sessionTarget);
+    const isSafeDisableOnly =
+      patch.enabled === false &&
+      patch.name === undefined &&
+      patch.prompt === undefined &&
+      patch.schedule === undefined &&
+      patch.sessionTarget === undefined &&
+      !Object.prototype.hasOwnProperty.call(patch, 'model');
+
+    if (!existingTargetCheck.accessible && !isSafeDisableOnly && patch.sessionTarget === undefined) {
+      throw new HttpError(
+        403,
+        'SESSION_NOT_ALLOWED',
+        '该定时任务绑定的目标会话已失效或不可访问，请先停用、删除或显式改绑有效会话。',
+      );
     }
 
     const nextName = patch.name !== undefined ? patch.name.trim() : undefined;
@@ -708,7 +801,13 @@ export class CliBridgesService {
         },
         { mutationSource: 'ui' },
       );
-      return this.mapCronDefinitionView(updated);
+      const finalTarget = await this.resolveCronTargetToPublic(updated.sessionTarget);
+      return this.mapCronDefinitionViewWithTarget(
+        updated,
+        finalTarget.accessible
+          ? finalTarget.target
+          : { mode: 'sessionId', sessionId: 'session:unavailable' },
+      );
     } catch (error) {
       throw mapBridgeError(error, '更新定时任务失败。');
     }
@@ -746,11 +845,18 @@ export class CliBridgesService {
       throw new HttpError(400, 'VALIDATION_ERROR', '手动触发定时任务必须提供有效的 requestId。');
     }
 
-    this.pruneCronTriggerCache();
+    this.pruneCompletedCronTriggers();
     const cacheKey = `${trimmedId}\0${trimmedReqId}`;
-    const existingCached = this.cronTriggerCache.get(cacheKey);
-    if (existingCached) {
-      return existingCached.promise;
+    const existingInFlight = this.cronTriggerInFlight.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+    const existingCompleted = this.cronTriggerCompleted.get(cacheKey);
+    if (existingCompleted) {
+      return existingCompleted.run;
+    }
+    if (this.cronTriggerInFlight.size >= MAX_CRON_TRIGGER_INFLIGHT) {
+      throw new HttpError(429, 'TOO_MANY_REQUESTS', '同时执行中的手动定时任务过多，请稍后重试。');
     }
 
     const promise = (async () => {
@@ -758,23 +864,38 @@ export class CliBridgesService {
       if (!def || def.deletedAtMs !== undefined) {
         throw new HttpError(404, 'CRON_NOT_FOUND', `未找到定时任务 "${trimmedId}"。`);
       }
+      const targetCheck = await this.resolveCronTargetToPublic(def.sessionTarget);
+      if (!targetCheck.accessible) {
+        throw new HttpError(
+          403,
+          'SESSION_NOT_ALLOWED',
+          '该定时任务绑定的目标会话已失效或不可访问，无法触发运行。',
+        );
+      }
       try {
         const run = await cron.triggerManualRun(trimmedId, {
           triggerSource: 'ui',
           requestId: trimmedReqId,
         });
-        return this.mapCronRunView(run);
+        return await this.mapCronRunView(run);
       } catch (error) {
         throw mapBridgeError(error, '手动触发定时任务失败。');
       }
     })();
 
-    this.cronTriggerCache.set(cacheKey, { createdAtMs: Date.now(), promise });
+    this.cronTriggerInFlight.set(cacheKey, promise);
     try {
-      return await promise;
+      const run = await promise;
+      if (this.cronTriggerInFlight.get(cacheKey) === promise) {
+        this.cronTriggerInFlight.delete(cacheKey);
+        this.cronTriggerCompleted.set(cacheKey, { createdAtMs: Date.now(), run });
+        this.pruneCompletedCronTriggers();
+      }
+      return run;
     } catch (error) {
-      // Do not cache transient errors under this requestId so caller can safely retry.
-      this.cronTriggerCache.delete(cacheKey);
+      if (this.cronTriggerInFlight.get(cacheKey) === promise) {
+        this.cronTriggerInFlight.delete(cacheKey);
+      }
       throw error;
     }
   }
@@ -789,6 +910,14 @@ export class CliBridgesService {
     if (!existing || existing.deletedAtMs !== undefined) {
       throw new HttpError(404, 'CRON_NOT_FOUND', `未找到定时任务 "${trimmedId}"。`);
     }
+    const targetCheck = await this.resolveCronTargetToPublic(existing.sessionTarget);
+    if (!targetCheck.accessible) {
+      throw new HttpError(
+        403,
+        'SESSION_NOT_ALLOWED',
+        '该定时任务绑定的目标会话已失效或不可访问。',
+      );
+    }
     const limit =
       query.limit !== undefined ? Math.min(100, Math.max(1, Math.trunc(query.limit))) : undefined;
     try {
@@ -797,8 +926,12 @@ export class CliBridgesService {
         ...(query.cursor?.trim() ? { cursor: query.cursor.trim() } : {}),
         ...(limit !== undefined ? { limit } : {}),
       });
+      const items: CliCronRun[] = [];
+      for (const item of page.items) {
+        items.push(await this.mapCronRunView(item));
+      }
       return {
-        items: page.items.map((item) => this.mapCronRunView(item)),
+        items,
         hasMore: Boolean(page.hasMore),
         ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
       };
@@ -813,7 +946,8 @@ export class CliBridgesService {
 
   private resolveHookScope(
     scope: CliHookScope,
-    folderId?: string,
+    folderId: string | undefined,
+    accessMode: 'read' | 'write',
   ): {
     readonly runtimeRef: { readonly scope: 'user' } | { readonly scope: 'project'; readonly projectDir: string };
     readonly publicRef: CliHookScopeRef;
@@ -833,6 +967,16 @@ export class CliBridgesService {
         throw new HttpError(400, 'VALIDATION_ERROR', '项目级钩子必须指定已授权的项目文件夹。');
       }
       const projectDir = this.deps.resolveAuthorizedFolderPath(trimmedFolder);
+      if (accessMode === 'write') {
+        const grantAccess = this.deps.getFolderGrantAccess(trimmedFolder);
+        if (grantAccess !== 'read-write') {
+          throw new HttpError(
+            403,
+            'FOLDER_READ_ONLY',
+            '当前项目文件夹仅为只读授权，修改自动化钩子需要先升级为读写授权。',
+          );
+        }
+      }
       return {
         runtimeRef: { scope: 'project', projectDir },
         publicRef: { scope: 'project', folderId: trimmedFolder },
@@ -938,7 +1082,7 @@ export class CliBridgesService {
 
   async listHooks(scope: CliHookScope, folderId?: string): Promise<CliHookList> {
     const { hookConfig } = await this.requireHookConfig();
-    const { runtimeRef, publicRef } = this.resolveHookScope(scope, folderId);
+    const { runtimeRef, publicRef } = this.resolveHookScope(scope, folderId, 'read');
     try {
       const view = await hookConfig.list(runtimeRef);
       return this.mapHookListToPublic(view, publicRef);
@@ -954,7 +1098,7 @@ export class CliBridgesService {
     hookId?: string,
   ): Promise<CoreHookEditMeta> {
     const { hookConfig } = await this.requireHookConfig();
-    const { runtimeRef, publicRef } = this.resolveHookScope(scope, folderId);
+    const { runtimeRef, publicRef } = this.resolveHookScope(scope, folderId, 'write');
     let view;
     try {
       view = await hookConfig.list(runtimeRef);
@@ -999,6 +1143,7 @@ export class CliBridgesService {
     const { runtimeRef, publicRef } = this.resolveHookScope(
       input.scope,
       input.scope === 'project' ? input.folderId : undefined,
+      'write',
     );
     const definition = this.validateHookDefinitionInput(input.definition);
     try {
@@ -1024,6 +1169,7 @@ export class CliBridgesService {
     const { runtimeRef, publicRef } = this.resolveHookScope(
       input.scope,
       input.scope === 'project' ? input.folderId : undefined,
+      'write',
     );
     const definition = this.validateHookDefinitionInput(input.definition);
     try {
@@ -1051,6 +1197,7 @@ export class CliBridgesService {
     const { runtimeRef, publicRef } = this.resolveHookScope(
       input.scope,
       input.scope === 'project' ? input.folderId : undefined,
+      'write',
     );
     try {
       const result = await hookConfig.delete(runtimeRef, trimmedId, input.expectedRevision);
@@ -1069,6 +1216,7 @@ export class CliBridgesService {
     const { runtimeRef, publicRef } = this.resolveHookScope(
       input.scope,
       input.scope === 'project' ? input.folderId : undefined,
+      'write',
     );
     try {
       const result = await hookConfig.setHookEnabled(
@@ -1088,6 +1236,7 @@ export class CliBridgesService {
     const { runtimeRef, publicRef } = this.resolveHookScope(
       input.scope,
       input.scope === 'project' ? input.folderId : undefined,
+      'write',
     );
     try {
       const result = await hookConfig.setScopeEnabled(
@@ -1206,6 +1355,64 @@ export class CliBridgesService {
     }
   }
 
+  private pruneInspectedTurnDiffs(): void {
+    const now = Date.now();
+    for (const [key, rec] of this.inspectedTurnDiffs.entries()) {
+      if (rec.expiresAtMs <= now) {
+        this.inspectedTurnDiffs.delete(key);
+      }
+    }
+    while (this.inspectedTurnDiffs.size > MAX_INSPECTED_TURN_DIFFS) {
+      const oldest = this.inspectedTurnDiffs.keys().next().value;
+      if (!oldest) break;
+      this.inspectedTurnDiffs.delete(oldest);
+    }
+  }
+
+  private recordInspectedTurnDiff(
+    runtimeSessionId: string,
+    turnDiff: CliTurnDiff,
+    options: { readonly allowEmptyFiles?: boolean } = {},
+  ): void {
+    this.pruneInspectedTurnDiffs();
+    if (!turnDiff.changeSetId) return;
+    const key = `${runtimeSessionId}\0${turnDiff.changeSetId}`;
+    // Do not register previews whose files were all filtered out as external/out-of-workspace.
+    if (!options.allowEmptyFiles && turnDiff.files.length === 0 && turnDiff.truncated) {
+      this.inspectedTurnDiffs.delete(key);
+      return;
+    }
+    if (!turnDiff.canUndo && !turnDiff.canReapply) {
+      this.inspectedTurnDiffs.delete(key);
+      return;
+    }
+    this.inspectedTurnDiffs.set(key, {
+      canUndo: turnDiff.canUndo,
+      canReapply: turnDiff.canReapply,
+      expiresAtMs: Date.now() + INSPECTED_TURN_DIFF_TTL_MS,
+    });
+  }
+
+  private requireInspectedTurnDiff(
+    runtimeSessionId: string,
+    changeSetId: string,
+    action: 'revert' | 'reapply',
+  ): CliTurnDiffMutationResult | undefined {
+    this.pruneInspectedTurnDiffs();
+    const key = `${runtimeSessionId}\0${changeSetId}`;
+    const record = this.inspectedTurnDiffs.get(key);
+    if (!record) {
+      return { success: false, code: 'not-found' };
+    }
+    if (action === 'revert' && !record.canUndo) {
+      return { success: false, code: 'conflict' };
+    }
+    if (action === 'reapply' && !record.canReapply) {
+      return { success: false, code: 'conflict' };
+    }
+    return undefined;
+  }
+
   async getTurnDiff(conversationId: string, selector: CliTurnDiffSelector): Promise<CliTurnDiff> {
     const { diff } = await this.requireDiffBridge();
     const resolved = await this.deps.resolveVisibleConversationSession(conversationId);
@@ -1237,7 +1444,9 @@ export class CliBridgesService {
 
     try {
       const resp = await diff.getTurnDiff({} as never, req as never);
-      return this.mapTurnDiffView(resp, resolved.workspaceDir);
+      const mapped = this.mapTurnDiffView(resp, resolved.workspaceDir);
+      this.recordInspectedTurnDiff(resolved.sessionId, mapped);
+      return mapped;
     } catch (error) {
       throw mapBridgeError(error, '读取单轮文件变更失败。');
     }
@@ -1276,6 +1485,15 @@ export class CliBridgesService {
     if (!SAFE_CHANGESET_ID_RE.test(safeChangeSetId)) {
       throw new HttpError(400, 'VALIDATION_ERROR', '无效的 changeSetId。');
     }
+    const precheckError = this.requireInspectedTurnDiff(
+      resolved.sessionId,
+      safeChangeSetId,
+      'revert',
+    );
+    if (precheckError) {
+      return precheckError;
+    }
+    const key = `${resolved.sessionId}\0${safeChangeSetId}`;
     try {
       const resp = await diff.revertTurnDiff({} as never, {
         id: resolved.sessionId,
@@ -1284,14 +1502,24 @@ export class CliBridgesService {
       if (!resp.success) {
         return { success: false, code: 'failed' };
       }
+      const nextTurnDiff = resp.turnDiff
+        ? this.mapTurnDiffView(resp.turnDiff, resolved.workspaceDir)
+        : undefined;
+      if (nextTurnDiff) {
+        this.recordInspectedTurnDiff(resolved.sessionId, nextTurnDiff, { allowEmptyFiles: true });
+      } else {
+        this.inspectedTurnDiffs.delete(key);
+      }
       return {
         success: true,
-        ...(resp.turnDiff
-          ? { turnDiff: this.mapTurnDiffView(resp.turnDiff, resolved.workspaceDir) }
-          : {}),
+        ...(nextTurnDiff ? { turnDiff: nextTurnDiff } : {}),
       };
     } catch (error) {
-      return this.mapTurnDiffMutationError(error);
+      const mappedErr = this.mapTurnDiffMutationError(error);
+      if (!mappedErr.success && (mappedErr.code === 'not-found' || mappedErr.code === 'conflict')) {
+        this.inspectedTurnDiffs.delete(key);
+      }
+      return mappedErr;
     }
   }
 
@@ -1312,6 +1540,15 @@ export class CliBridgesService {
     if (!SAFE_CHANGESET_ID_RE.test(safeChangeSetId)) {
       throw new HttpError(400, 'VALIDATION_ERROR', '无效的 changeSetId。');
     }
+    const precheckError = this.requireInspectedTurnDiff(
+      resolved.sessionId,
+      safeChangeSetId,
+      'reapply',
+    );
+    if (precheckError) {
+      return precheckError;
+    }
+    const key = `${resolved.sessionId}\0${safeChangeSetId}`;
     try {
       const resp = await diff.reapplyTurnDiff({} as never, {
         id: resolved.sessionId,
@@ -1320,12 +1557,18 @@ export class CliBridgesService {
       if (!resp.success) {
         return { success: false, code: 'failed' };
       }
+      const nextTurnDiff = this.mapTurnDiffView(resp, resolved.workspaceDir);
+      this.recordInspectedTurnDiff(resolved.sessionId, nextTurnDiff, { allowEmptyFiles: true });
       return {
         success: true,
-        turnDiff: this.mapTurnDiffView(resp, resolved.workspaceDir),
+        turnDiff: nextTurnDiff,
       };
     } catch (error) {
-      return this.mapTurnDiffMutationError(error);
+      const mappedErr = this.mapTurnDiffMutationError(error);
+      if (!mappedErr.success && (mappedErr.code === 'not-found' || mappedErr.code === 'conflict')) {
+        this.inspectedTurnDiffs.delete(key);
+      }
+      return mappedErr;
     }
   }
 
@@ -1478,12 +1721,17 @@ export class CliBridgesService {
         }
       }
 
-      // Apply only explicitly requested dotted fields so legacy / v2 / bunny never clobber each other.
-      for (const item of updates) {
+      // Commit all requested dotted memory fields in ONE atomic config lock & file write
+      // so a write failure never leaves half-applied memory settings on disk.
+      if (updates.length > 0) {
+        const batchPayload: Record<string, boolean> = {};
+        for (const item of updates) {
+          batchPayload[item.field] = item.set;
+        }
         try {
-          await host.host.apiHost.updateConfig({ field: item.field, set: item.set });
+          await host.host.apiHost.updateConfig(batchPayload);
         } catch (error) {
-          throw mapBridgeError(error, `更新记忆配置项 "${item.field}" 失败。`);
+          throw mapBridgeError(error, '原子更新记忆配置失败，已保留原配置。');
         }
       }
 

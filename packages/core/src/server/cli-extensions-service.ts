@@ -1620,6 +1620,7 @@ export class CliExtensionsService {
     // Live bridge path for user-configured servers (stdio or remote):
     // Always verify live connection via `testConfiguredServer` BEFORE calling `listToolsLive`,
     // because upstream `listToolsLive` falls back to static mcp.json config when no pool exists.
+    let userLivePoolUnavailable = false;
     const mcpLive = host.host.desktopBridges?.mcpLive;
     if (entry.view.origin === 'user' && mcpLive) {
       let testResult: Awaited<ReturnType<typeof mcpLive.testConfiguredServer>>;
@@ -1634,23 +1635,28 @@ export class CliExtensionsService {
       }
 
       if (testResult.success) {
-        let toolNames: string[] = [];
         try {
           const liveTools = await mcpLive.listToolsLive(entry.serverName);
-          toolNames = [
+          const toolNames = [
             ...new Set(
               liveTools
                 .map((tool) => (typeof tool?.name === 'string' ? tool.name.trim() : ''))
                 .filter(Boolean),
             ),
           ];
-        } catch {
-          toolNames = [];
+          return {
+            state: 'connected',
+            toolNames,
+          };
+        } catch (error) {
+          const msg = error instanceof Error && error.message.trim() ? error.message.trim() : '';
+          return {
+            state: 'failed',
+            reason: msg
+              ? `已连通外部工具，但获取实时工具列表失败：${msg}`
+              : '已连通外部工具，但实时获取工具列表失败，请稍后重试。',
+          };
         }
-        return {
-          state: 'connected',
-          toolNames,
-        };
       }
 
       if (testResult.errorCode === 'MCP_SERVER_DISABLED') {
@@ -1674,7 +1680,9 @@ export class CliExtensionsService {
         };
       }
       // When the runtime connection pool is disabled (`MCP_CONNECTION_UNAVAILABLE`),
-      // allow remote auth-target check below to surface auth failures, but NEVER fake `connected`.
+      // bypass static `runtimeTools` and allow remote auth-target check below to surface auth failures,
+      // but NEVER fake `connected`.
+      userLivePoolUnavailable = true;
       if (entry.view.transport === 'stdio') {
         return {
           state: 'unavailable',
@@ -1683,7 +1691,7 @@ export class CliExtensionsService {
       }
     }
 
-    if (entry.runtimeTools && entry.runtimeTools.length > 0) {
+    if (!userLivePoolUnavailable && entry.runtimeTools && entry.runtimeTools.length > 0) {
       return {
         state: 'connected',
         toolNames: [...entry.runtimeTools],

@@ -454,6 +454,12 @@ export function CliChatDrawer({
   const detailSeqRef = useRef(0)
   const selectedSessionIdRef = useRef<string | undefined>(selectedSession?.id)
   selectedSessionIdRef.current = selectedSession?.id
+  const turnDiffMsgIdRef = useRef<string | null>(turnDiffMsgId)
+  turnDiffMsgIdRef.current = turnDiffMsgId
+  const sessionDiffOpenRef = useRef(false)
+  sessionDiffOpenRef.current = sessionDiff !== null
+  const diffLoadingRef = useRef(false)
+  diffLoadingRef.current = diffLoading
   const sessionQueryRef = useRef(sessionQuery)
   sessionQueryRef.current = sessionQuery
   const includeArchivedRef = useRef(includeArchived)
@@ -921,18 +927,23 @@ export function CliChatDrawer({
   }
 
   async function handleInspectSessionDiff() {
-    if (!cliBridges || !selectedSession || !detailReady || diffLoading) return
+    if (!cliBridges || !selectedSession || !detailReady || diffLoading || turnDiffBusy) return
+    const targetDetailSeq = detailSeqRef.current
     const targetSessionId = selectedSession.id
     const seq = ++sessionDiffSeqRef.current
     setDiffLoading(true)
     try {
       const diff = await cliBridges.getSessionDiff(targetSessionId)
-      if (seq !== sessionDiffSeqRef.current || selectedSessionIdRef.current !== targetSessionId) {
+      if (
+        seq !== sessionDiffSeqRef.current ||
+        detailSeqRef.current !== targetDetailSeq ||
+        selectedSessionIdRef.current !== targetSessionId
+      ) {
         return
       }
       setSessionDiff(diff)
     } catch (err) {
-      if (seq !== sessionDiffSeqRef.current) return
+      if (seq !== sessionDiffSeqRef.current || detailSeqRef.current !== targetDetailSeq) return
       report(false, err instanceof Error ? err.message : '读取会话变更对比失败')
     } finally {
       if (seq === sessionDiffSeqRef.current) setDiffLoading(false)
@@ -942,10 +953,13 @@ export function CliChatDrawer({
   async function handleInspectTurnDiff(assistantMessageId: string) {
     if (!cliBridges || !selectedSession || !detailReady || turnDiffBusy) return
     if (turnDiffMsgId === assistantMessageId && turnDiff) {
+      turnDiffSeqRef.current += 1
       setTurnDiffMsgId(null)
       setTurnDiff(null)
+      setTurnDiffBusy(false)
       return
     }
+    const targetDetailSeq = detailSeqRef.current
     const targetSessionId = selectedSession.id
     const seq = ++turnDiffSeqRef.current
     setTurnDiffMsgId(assistantMessageId)
@@ -953,10 +967,23 @@ export function CliChatDrawer({
     setTurnDiffBusy(true)
     try {
       const diff = await cliBridges.getTurnDiff(targetSessionId, { assistantMessageId })
-      if (seq !== turnDiffSeqRef.current || selectedSessionIdRef.current !== targetSessionId) return
+      if (
+        seq !== turnDiffSeqRef.current ||
+        detailSeqRef.current !== targetDetailSeq ||
+        selectedSessionIdRef.current !== targetSessionId ||
+        turnDiffMsgIdRef.current !== assistantMessageId
+      ) {
+        return
+      }
       setTurnDiff(diff)
     } catch (err) {
-      if (seq !== turnDiffSeqRef.current) return
+      if (
+        seq !== turnDiffSeqRef.current ||
+        detailSeqRef.current !== targetDetailSeq ||
+        selectedSessionIdRef.current !== targetSessionId
+      ) {
+        return
+      }
       setTurnDiffMsgId(null)
       report(false, err instanceof Error ? err.message : '读取本轮文件变更失败')
     } finally {
@@ -966,40 +993,69 @@ export function CliChatDrawer({
 
   async function handleMutateTurnDiff(action: 'revert' | 'reapply') {
     if (!cliBridges || !selectedSession || !turnDiff?.changeSetId || turnDiffBusy) return
+    if (turnDiff.files.length === 0 && turnDiff.truncated) {
+      report(false, '本轮改动位于受保护或工作区外路径，无法确认完整范围，已禁止直接操作')
+      return
+    }
+    const targetDetailSeq = detailSeqRef.current
+    const targetTurnSeq = ++turnDiffSeqRef.current
     const targetSessionId = selectedSession.id
-    const changeSetId = turnDiff.changeSetId
     const activeMsgId = turnDiffMsgId
+    const changeSetId = turnDiff.changeSetId
+    const isStillSelected = () =>
+      detailSeqRef.current === targetDetailSeq &&
+      turnDiffSeqRef.current === targetTurnSeq &&
+      selectedSessionIdRef.current === targetSessionId &&
+      turnDiffMsgIdRef.current === activeMsgId
+
     setTurnDiffBusy(true)
     try {
       const res =
         action === 'revert'
           ? await cliBridges.revertTurnDiff(targetSessionId, changeSetId)
           : await cliBridges.reapplyTurnDiff(targetSessionId, changeSetId)
-      if (selectedSessionIdRef.current !== targetSessionId) return
+      if (!isStillSelected()) return
       if (res.success) {
-        if (res.turnDiff) setTurnDiff(res.turnDiff)
-        else if (activeMsgId) {
+        if (res.turnDiff) {
+          setTurnDiff(res.turnDiff)
+        } else if (activeMsgId) {
           const refreshed = await cliBridges
             .getTurnDiff(targetSessionId, { assistantMessageId: activeMsgId })
             .catch(() => null)
-          if (refreshed && selectedSessionIdRef.current === targetSessionId) setTurnDiff(refreshed)
+          if (!isStillSelected()) return
+          if (refreshed) setTurnDiff(refreshed)
         }
-        if (sessionDiff !== null) {
+        // Invalidate any earlier cumulative session diff fetch and refresh if open or loading.
+        const nextSessionDiffSeq = ++sessionDiffSeqRef.current
+        if (sessionDiffOpenRef.current || diffLoadingRef.current) {
+          setDiffLoading(true)
           const nextSessionDiff = await cliBridges
             .getSessionDiff(targetSessionId)
             .catch(() => null)
-          if (selectedSessionIdRef.current === targetSessionId) {
-            setSessionDiff(nextSessionDiff)
+          if (
+            sessionDiffSeqRef.current === nextSessionDiffSeq &&
+            detailSeqRef.current === targetDetailSeq &&
+            selectedSessionIdRef.current === targetSessionId
+          ) {
+            if (nextSessionDiff) {
+              setSessionDiff(nextSessionDiff)
+            }
+            setDiffLoading(false)
           }
         }
-        report(true, action === 'revert' ? '已撤销本轮文件变更' : '已重新应用本轮文件变更')
+        if (isStillSelected()) {
+          report(true, action === 'revert' ? '已撤销本轮文件变更' : '已重新应用本轮文件变更')
+        }
       } else {
         report(false, TURN_DIFF_ERROR_LABELS[res.code])
       }
     } catch (err) {
+      if (!isStillSelected()) return
       report(false, err instanceof Error ? err.message : '执行文件变更操作失败')
     } finally {
-      setTurnDiffBusy(false)
+      if (turnDiffSeqRef.current === targetTurnSeq) {
+        setTurnDiffBusy(false)
+      }
     }
   }
 
@@ -1324,7 +1380,7 @@ export function CliChatDrawer({
                       <button
                         type="button"
                         className="mini-btn"
-                        disabled={!detailReady || diffLoading}
+                        disabled={!detailReady || diffLoading || turnDiffBusy}
                         onClick={() => void handleInspectSessionDiff()}
                       >
                         <FileDiff size={12} /> {diffLoading ? '读取中…' : '变更'}
@@ -1360,13 +1416,21 @@ export function CliChatDrawer({
                         type="button"
                         className="icon-xs ml-auto"
                         aria-label="关闭会话变更对比"
-                        onClick={() => setSessionDiff(null)}
+                        onClick={() => {
+                          sessionDiffSeqRef.current += 1
+                          setSessionDiff(null)
+                          setDiffLoading(false)
+                        }}
                       >
                         <X size={12} />
                       </button>
                     </div>
                     {sessionDiff.files.length === 0 ? (
-                      <small>该会话暂无可展示的文件变更。</small>
+                      <small>
+                        {sessionDiff.truncated
+                          ? '该会话的变更文件位于受保护或工作区外路径，已按安全策略隐藏。'
+                          : '该会话暂无可展示的文件变更。'}
+                      </small>
                     ) : (
                       <div className="provider-list">
                         {sessionDiff.files.map(file => (
@@ -1545,15 +1609,21 @@ export function CliChatDrawer({
                                       className="icon-xs ml-auto"
                                       aria-label="关闭本轮变更"
                                       onClick={() => {
+                                        turnDiffSeqRef.current += 1
                                         setTurnDiffMsgId(null)
                                         setTurnDiff(null)
+                                        setTurnDiffBusy(false)
                                       }}
                                     >
                                       <X size={12} />
                                     </button>
                                   </div>
                                   {turnDiff.files.length === 0 ? (
-                                    <small>本轮未产生文件改动。</small>
+                                    <small>
+                                      {turnDiff.truncated
+                                        ? '本轮改动位于受保护或工作区外路径，无法展示完整范围，暂不支持直接撤销或重做。'
+                                        : '本轮未产生文件改动。'}
+                                    </small>
                                   ) : (
                                     <div className="provider-list">
                                       {turnDiff.files.map(file => (
@@ -1583,7 +1653,9 @@ export function CliChatDrawer({
                                       ))}
                                     </div>
                                   )}
-                                  {turnDiff.changeSetId && (turnDiff.canUndo || turnDiff.canReapply) && (
+                                  {turnDiff.changeSetId &&
+                                    !(turnDiff.files.length === 0 && turnDiff.truncated) &&
+                                    (turnDiff.canUndo || turnDiff.canReapply) && (
                                     <div className="account-actions justify-end">
                                       {turnDiff.canUndo && (
                                         <button

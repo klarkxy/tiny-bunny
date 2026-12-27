@@ -1831,15 +1831,18 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
                 'Folder must be selected via chooseFolder or a native file drop before granting access.',
               )
             }
-            return coreManager.grantFolder({
+            const granted = await coreManager.grantFolder({
               folder: change.folder,
               path: canonicalPath,
               access: change.access,
             })
+            hookConfigManager.invalidateFolderGrant(change.folder.id)
+            return granted
           }
           const updated = await coreManager.updateSettings(change)
           if (change.kind === 'revoke-folder') {
             resolvedFolders.delete(change.folderId)
+            hookConfigManager.invalidateFolderGrant(change.folderId)
           } else if (change.kind === 'connection' && change.enabled === false) {
             await miniAppViewManager?.closeMiniApp(change.id).catch(() => undefined)
           } else if (change.kind === 'preferences') {
@@ -2346,6 +2349,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             path: canonicalPath,
             access,
           })
+          hookConfigManager.invalidateFolderGrant(folder.id)
           return updated.files.folders
         },
       ],
@@ -2359,6 +2363,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             folderId,
           })
           resolvedFolders.delete(folderId)
+          hookConfigManager.invalidateFolderGrant(folderId)
           return updated.files.folders
         },
       ],
@@ -2976,13 +2981,18 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             rawHookId !== undefined ? assertNonEmptyString(rawHookId, 'hookId') : undefined
 
           let folderName: string | undefined
+          let grantGeneration: number | undefined
           if (scope === 'project' && folderId) {
             const settings = await coreManager.getSettings()
             const grant = settings.files.folders.find((item) => item.folder.id === folderId)
             if (!grant) {
               throw new Error('所选项目文件夹未授权或已撤销，请先重新授权后再配置钩子。')
             }
+            if (grant.access !== 'read-write') {
+              throw new Error('所选项目文件夹当前为只读授权，请先升级为读写授权后再配置钩子。')
+            }
             folderName = grant.folder.name
+            grantGeneration = hookConfigManager.getFolderGrantGeneration(folderId)
           }
 
           const meta = await coreManager.getCliHookEditMeta({
@@ -2999,6 +3009,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             scope,
             ...(folderId ? { folderId } : {}),
             ...(folderName ? { folderName } : {}),
+            ...(grantGeneration !== undefined ? { grantGeneration } : {}),
             ...(hookId ? { hookId } : {}),
             expectedRevision: meta.revision,
             ...(meta.definition
@@ -3026,16 +3037,23 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           assertTrustedSender(event)
           const parsed = assertCliHookCreate(rawInput)
           const folderId = parsed.scope === 'project' ? parsed.folderId : undefined
+          let grantGeneration: number | undefined
           if (parsed.scope === 'project' && folderId) {
             const settings = await coreManager.getSettings()
-            if (!settings.files.folders.some((item) => item.folder.id === folderId)) {
+            const grant = settings.files.folders.find((item) => item.folder.id === folderId)
+            if (!grant) {
               throw new Error('所选项目文件夹未授权或已撤销，无法保存钩子。')
             }
+            if (grant.access !== 'read-write') {
+              throw new Error('所选项目文件夹当前为只读授权，请先升级为读写授权后再保存钩子。')
+            }
+            grantGeneration = hookConfigManager.getFolderGrantGeneration(folderId)
           }
           const draft = hookConfigManager.consumeEdit(parsed.edit.editId, {
             senderId: event.sender.id,
             scope: parsed.scope,
             ...(folderId ? { folderId } : {}),
+            ...(grantGeneration !== undefined ? { grantGeneration } : {}),
             mode: 'create',
             expectedRevision: parsed.expectedRevision,
           })
@@ -3054,16 +3072,23 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           assertTrustedSender(event)
           const parsed = assertCliHookUpdate(rawInput)
           const folderId = parsed.scope === 'project' ? parsed.folderId : undefined
+          let grantGeneration: number | undefined
           if (parsed.scope === 'project' && folderId) {
             const settings = await coreManager.getSettings()
-            if (!settings.files.folders.some((item) => item.folder.id === folderId)) {
+            const grant = settings.files.folders.find((item) => item.folder.id === folderId)
+            if (!grant) {
               throw new Error('所选项目文件夹未授权或已撤销，无法更新钩子。')
             }
+            if (grant.access !== 'read-write') {
+              throw new Error('所选项目文件夹当前为只读授权，请先升级为读写授权后再更新钩子。')
+            }
+            grantGeneration = hookConfigManager.getFolderGrantGeneration(folderId)
           }
           const draft = hookConfigManager.consumeEdit(parsed.edit.editId, {
             senderId: event.sender.id,
             scope: parsed.scope,
             ...(folderId ? { folderId } : {}),
+            ...(grantGeneration !== undefined ? { grantGeneration } : {}),
             mode: 'update',
             hookId: parsed.hookId,
             expectedRevision: parsed.expectedRevision,

@@ -341,7 +341,69 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       'Project scope hooks must reject unauthorized folderId',
     );
 
-    // Grant project folder
+    // Regression (#3): Read-only project folder allows listHooks (200) but MUST reject writes with 403 FOLDER_READ_ONLY
+    const grantReadOnlyRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/folders/grants',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        folder: { id: 'proj-hooks', name: 'authorized-project', kind: 'folder' },
+        path: projectDir,
+        access: 'read',
+      }),
+    });
+    assert.equal(grantReadOnlyRes.status, 200, grantReadOnlyRes.body);
+
+    const readOnlyListHooksRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/hooks?scope=project&folderId=proj-hooks',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(readOnlyListHooksRes.status, 200, 'Read-only project folder may still list hooks');
+    const readOnlyList = readOnlyListHooksRes.json<CliHookList>();
+
+    const readOnlyCreateRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/hooks',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: readOnlyList.revision,
+        definition: {
+          name: 'Blocked On ReadOnly',
+          event: 'PostToolUse',
+          command: 'echo blocked',
+          timeoutSeconds: 5,
+        },
+      }),
+    });
+    assert.equal(readOnlyCreateRes.status, 403, 'Creating hook in read-only folder must fail with 403');
+    assert.ok(readOnlyCreateRes.body.includes('FOLDER_READ_ONLY'));
+
+    const readOnlyScopeToggleRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/bridges/hooks/scope/enabled',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: readOnlyList.revision,
+        enabled: false,
+      }),
+    });
+    assert.equal(
+      readOnlyScopeToggleRes.status,
+      403,
+      'Toggling hook scope in read-only folder must fail with 403',
+    );
+    assert.ok(readOnlyScopeToggleRes.body.includes('FOLDER_READ_ONLY'));
+
+    // Upgrade project folder to read-write
     const grantRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
@@ -547,9 +609,27 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     ).json<CliMcpProbeResult>();
     assert.equal(probeFailed.state, 'failed');
 
-    // 3c. Real connection test succeeds -> enumerates live tools and returns connected
+    // 3c. Regression (#18): connection test succeeds but listToolsLive throws -> MUST return failed, NOT connected+[]
     (mcpLive as { testConfiguredServer: typeof mcpLive.testConfiguredServer }).testConfiguredServer =
       async () => ({ success: true, toolCount: 2 });
+    (mcpLive as { listToolsLive: typeof mcpLive.listToolsLive }).listToolsLive = async () => {
+      throw new Error('tool enumeration timeout');
+    };
+    const probeListFailed = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/extensions/mcp/servers/probe-live-demo/probe',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliMcpProbeResult>();
+    assert.equal(
+      probeListFailed.state,
+      'failed',
+      'listToolsLive exception must fail probe instead of returning connected with empty toolNames',
+    );
+
+    // 3d. Real connection test succeeds -> enumerates live tools and returns connected
     (mcpLive as { listToolsLive: typeof mcpLive.listToolsLive }).listToolsLive = async () =>
       [
         { name: 'search_docs', description: 'Search' },
@@ -592,15 +672,43 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
 
     const bunnySessionInfo = await liveHost.cliService.getSession({ id: bunnyRoot.mainSessionId });
     const bunnyWorkspaceDir = bunnySessionInfo.session?.workspaceDir || workspaceDir;
+    const jsonEscapedWorkspaceDir = bunnyWorkspaceDir.replaceAll('\\', '\\\\');
     const hugeDiffChunk = `+${'x'.repeat(40_000)}\n`;
     (diffBridge as { getSessionDiff: typeof diffBridge.getSessionDiff }).getSessionDiff = async () => ({
       diffs: [
         {
           file: path.join(bunnyWorkspaceDir, 'src', 'app.ts'),
-          additions: 3,
+          additions: 5,
           deletions: 1,
           status: 'modified',
-          diff: `+const token = "Bearer super-secret-token-123456";\n+const root = "${bunnyWorkspaceDir}";\n${hugeDiffChunk}`,
+          diff: [
+            '+const token = "Bearer super-secret-token-123456";',
+            `+  "accessToken": "example-token-value",`,
+            `+  "API_TOKEN": "example-config-value",`,
+            `+  "root": "${jsonEscapedWorkspaceDir}",`,
+            `+const rawRoot = "${bunnyWorkspaceDir}";`,
+            hugeDiffChunk,
+          ].join('\n'),
+        },
+        {
+          // Regression (#9): legitimate file starting with `..` inside workspace MUST be preserved!
+          file: path.join(bunnyWorkspaceDir, '..notes.txt'),
+          additions: 1,
+          deletions: 0,
+          status: 'added',
+          patch: {
+            oldFileName: '..notes.txt',
+            newFileName: '..notes.txt',
+            hunks: [
+              {
+                oldStart: 0,
+                oldLines: 0,
+                newStart: 1,
+                newLines: 1,
+                lines: ['+  "refreshToken": "structured-secret-val"'],
+              },
+            ],
+          },
         },
         {
           file: '../../outside-escape.txt',
@@ -628,32 +736,44 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.equal(sessionDiffRes.status, 200, sessionDiffRes.body);
     const sessionDiff = sessionDiffRes.json<CliSessionDiff>();
     assert.equal(sessionDiff.truncated, true, 'Filtered unsafe paths + oversized patch must set truncated=true');
-    assert.equal(sessionDiff.files.length, 1, 'Traversal & out-of-workspace files must be dropped');
+    assert.equal(sessionDiff.files.length, 2, 'Traversal & out-of-workspace files must be dropped while preserving ..notes.txt');
     assert.equal(sessionDiff.files[0]?.relativePath, 'src/app.ts');
     assert.equal(sessionDiff.files[0]?.truncated, true);
+    assert.equal(sessionDiff.files[1]?.relativePath, '..notes.txt');
     assert.ok(
       !sessionDiffRes.body.includes('super-secret-token-123456') &&
+        !sessionDiffRes.body.includes('example-token-value') &&
+        !sessionDiffRes.body.includes('example-config-value') &&
+        !sessionDiffRes.body.includes('structured-secret-val') &&
         !sessionDiffRes.body.includes(bunnyWorkspaceDir) &&
+        !sessionDiffRes.body.includes(jsonEscapedWorkspaceDir) &&
         !sessionDiffRes.body.includes('outside-escape.txt'),
-      'Diff response must redact secrets, host paths, and drop external files',
+      'Diff response must redact quoted/prefixed secrets, JSON-escaped host paths, and drop external files',
     );
     assert.ok(
       Buffer.byteLength(sessionDiff.files[0]?.patch ?? '', 'utf8') <= 32 * 1024,
       'Per-file patch must respect 32KB cap',
     );
 
-    (diffBridge as { getTurnDiff: typeof diffBridge.getTurnDiff }).getTurnDiff = async () => ({
-      changeSetId: 'cs-turn-1',
+    (diffBridge as { getTurnDiff: typeof diffBridge.getTurnDiff }).getTurnDiff = async (
+      _ctx,
+      req,
+    ) => ({
+      changeSetId: (req as { changeSetId?: string }).changeSetId ?? 'cs-turn-1',
       canUndo: true,
       canReapply: false,
       fileChanges: [
         { file: 'src/index.ts', additions: 2, deletions: 0, status: 'added', diff: '+export const ok = 1;' },
       ],
     });
+    let revertCalledForUninspected = false;
     (diffBridge as { revertTurnDiff: typeof diffBridge.revertTurnDiff }).revertTurnDiff = async (
       _ctx,
       req,
     ) => {
+      if (req.changeSetId === 'cs-never-inspected') {
+        revertCalledForUninspected = true;
+      }
       if (req.changeSetId === 'cs-conflict') {
         const err = new Error('Modified on disk') as Error & { status: number; code: string };
         err.status = 409;
@@ -681,6 +801,25 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         ],
       });
 
+    // Regression (#15): uninspected changeSetId MUST be rejected before touching runtime!
+    const uninspectedRevertRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/diff/conversations/bunny/revert',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ changeSetId: 'cs-never-inspected' }),
+    });
+    assert.equal(uninspectedRevertRes.status, 200);
+    assert.deepEqual(uninspectedRevertRes.json<CliTurnDiffMutationResult>(), {
+      success: false,
+      code: 'not-found',
+    });
+    assert.equal(
+      revertCalledForUninspected,
+      false,
+      'Runtime revertTurnDiff must NOT be called for an uninspected changeSetId',
+    );
+
     const turnDiffRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
@@ -691,6 +830,14 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.equal(turnDiffRes.status, 200);
     assert.equal(turnDiffRes.json<CliTurnDiff>().canUndo, true);
 
+    // Inspect cs-conflict first so conflict test exercises runtime 409 mapping
+    await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/diff/conversations/bunny/turn',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ changeSetId: 'cs-conflict' }),
+    });
     const conflictRevertRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
@@ -752,6 +899,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     await assert.rejects(
       () => liveHost.host.apiHost.updateConfig({ field: 'bunny.enabled', set: false }),
       'U6 must NOT open arbitrary bunny.* fields',
+    );
+    // Regression (#37): U6 must strictly reject unvalidated `sandbox.*` sub-paths
+    await assert.rejects(
+      () => liveHost.host.apiHost.updateConfig({ field: 'sandbox.enabled', set: true }),
+      'U6 must reject sandbox.enabled sub-path',
+    );
+    await assert.rejects(
+      () => liveHost.host.apiHost.updateConfig({ field: 'sandbox.extra', set: 123 }),
+      'U6 must reject unknown sandbox.extra sub-path',
     );
 
     const putSandboxRes = await rawHttpRequest({
@@ -818,38 +974,38 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       },
     ]);
     (sandboxBridge as { violations: typeof sandboxBridge.violations }).violations = origViolations;
-    pass('Sandbox bridge config persistence, U6 whitelist guards, honest platform state & sanitized violations verified');
+    pass('Sandbox bridge config persistence, U6 whitelist guards (#37), honest platform state & sanitized violations verified');
 
     // -------------------------------------------------------------------------
-    // 6. Layered Memory, Honest v2.runtimeStatus, Profiles, Role-Bound Topics & Restart Readback
+    // 6. Layered Memory, Atomic Multi-Field Commit (#16), Honest v2.runtimeStatus, Profiles, Role-Bound Topics & Restart Readback
     // -------------------------------------------------------------------------
-    const memLegacyRes = await rawHttpRequest({
-      port: server1.port,
-      method: 'PUT',
-      path: '/v1/cli/bridges/memory/config',
-      headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ legacy: { enabled: true, proactive: true } }),
-    });
-    assert.equal(memLegacyRes.status, 200, memLegacyRes.body);
+    // Regression (#16): Updating multiple memory fields in one PUT must execute a SINGLE atomic updateConfig call
+    const origMemUpdateCfg = liveHost.host.apiHost.updateConfig.bind(liveHost.host.apiHost);
+    let atomicCallCount = 0;
+    liveHost.host.apiHost.updateConfig = (async (body: Record<string, unknown>) => {
+      atomicCallCount += 1;
+      return origMemUpdateCfg(body);
+    }) as typeof liveHost.host.apiHost.updateConfig;
 
-    const memV2Res = await rawHttpRequest({
+    const memAtomicRes = await rawHttpRequest({
       port: server1.port,
       method: 'PUT',
       path: '/v1/cli/bridges/memory/config',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ v2: { enabled: true, writeEnabled: true, recallEnabled: false } }),
+      body: JSON.stringify({
+        legacy: { enabled: true, proactive: true },
+        v2: { enabled: true, writeEnabled: true, recallEnabled: false },
+        bunny: { enabled: true },
+      }),
     });
-    assert.equal(memV2Res.status, 200, memV2Res.body);
-
-    const memBunnyRes = await rawHttpRequest({
-      port: server1.port,
-      method: 'PUT',
-      path: '/v1/cli/bridges/memory/config',
-      headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ bunny: { enabled: true } }),
-    });
-    assert.equal(memBunnyRes.status, 200, memBunnyRes.body);
-    const memState = memBunnyRes.json<CliMemoryState>();
+    assert.equal(memAtomicRes.status, 200, memAtomicRes.body);
+    assert.equal(
+      atomicCallCount,
+      1,
+      'Multi-field memory update MUST commit via a single atomic updateConfig call (#16)',
+    );
+    liveHost.host.apiHost.updateConfig = origMemUpdateCfg;
+    const memState = memAtomicRes.json<CliMemoryState>();
     assert.deepEqual(memState.legacy, { enabled: true, proactive: true });
     assert.deepEqual(memState.v2, {
       enabled: true,
@@ -1015,13 +1171,170 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     ).json<CliMemoryProfile>();
     assert.equal(reloadedUserMem.content, '# User Profile\nPrefer concise replies.');
 
+    await server2.close();
+    server2 = undefined;
+
+    // Regression (#4 + #5): pre-boot sandbox save auto-syncs on live runtime start, AND concurrent
+    // GET /sandbox while updateConfig is in flight returns `pending` (never reports unapplied deny list as effective).
+    const preBootDir = path.join(runRoot, 'sandbox-presync-data');
+    mkdirSync(preBootDir, { recursive: true });
+    const offlineSandboxServer = await startCoreServer({
+      dataDir: preBootDir,
+      runtimeMode: 'offline',
+      platform: 'darwin',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    try {
+      const preSaveRes = await rawHttpRequest({
+        port: offlineSandboxServer.port,
+        method: 'PUT',
+        path: '/v1/cli/security/sandbox',
+        headers: authHeaders(offlineSandboxServer.ownerToken, offlineSandboxServer.port),
+        body: JSON.stringify({
+          enabled: true,
+          filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+          network: { mode: 'allow_all', deniedDomains: [] },
+          localAccess: 'restricted',
+        }),
+      });
+      assert.equal(preSaveRes.status, 200, preSaveRes.body);
+      assert.equal(
+        preSaveRes.json<CliSandboxStatus>().state,
+        'pending',
+        'Pre-boot sandbox save on supported platform must report pending until runtime syncs',
+      );
+    } finally {
+      await offlineSandboxServer.close();
+    }
+
+    const syncedLiveServer = await startCoreServer({
+      dataDir: preBootDir,
+      runtimeMode: 'live',
+      platform: 'darwin',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    try {
+      const syncedHost = await (
+        syncedLiveServer.engine as unknown as {
+          ensureLiveRuntime(): Promise<TinyBunnyRuntimeHost | undefined>;
+        }
+      ).ensureLiveRuntime();
+      assert.equal(
+        syncedHost?.host.apiHost.configGetter().sandbox?.localAccess,
+        'restricted',
+        'Sandbox saved before live runtime boot must automatically sync to config.yaml on startup (#4)',
+      );
+
+      // Regression (#5): simulate ready backend + paused updateConfig -> concurrent GET must NOT report unapplied deny list as effective
+      const mockSb = syncedHost!.host.desktopBridges!.sandbox!;
+      const origSbStatus = mockSb.status;
+      const origSbApply = mockSb.applyConfig;
+      let sbGen = 1;
+      (mockSb as { status: typeof mockSb.status }).status = () => ({
+        surface: 'bash-only',
+        state: 'ready',
+        desiredBackend: 'srt-macos',
+        effectiveBackend: 'srt-macos',
+        effectiveGeneration: sbGen,
+        activeInvocations: 0,
+        retiringInvocations: 0,
+        filesystemMode: 'delete_guard',
+        networkMode: 'allow_all',
+        localAccess: 'restricted',
+      });
+      (mockSb as { applyConfig: typeof mockSb.applyConfig }).applyConfig = async () => {
+        sbGen += 1;
+        return { changedFields: ['network'], activation: 'immediate' } as never;
+      };
+
+      const initialEnforcedRes = await rawHttpRequest({
+        port: syncedLiveServer.port,
+        method: 'PUT',
+        path: '/v1/cli/security/sandbox',
+        headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+        body: JSON.stringify({
+          enabled: true,
+          filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+          network: { mode: 'allow_all', deniedDomains: [] },
+          localAccess: 'restricted',
+        }),
+      });
+      assert.equal(initialEnforcedRes.status, 200);
+      assert.equal(initialEnforcedRes.json<CliSandboxStatus>().state, 'enforced');
+
+      const origUpdateCfg = syncedHost!.host.apiHost.updateConfig.bind(syncedHost!.host.apiHost);
+      let releaseUpdateCfg!: () => void;
+      const updatePaused = new Promise<void>((resolve) => {
+        releaseUpdateCfg = resolve;
+      });
+      let enteredUpdateCfg!: () => void;
+      const enteredUpdateCfgPromise = new Promise<void>((resolve) => {
+        enteredUpdateCfg = resolve;
+      });
+      syncedHost!.host.apiHost.updateConfig = (async (body: Record<string, unknown>) => {
+        enteredUpdateCfg();
+        await updatePaused;
+        return origUpdateCfg(body);
+      }) as typeof syncedHost.host.apiHost.updateConfig;
+
+      const inFlightPut = rawHttpRequest({
+        port: syncedLiveServer.port,
+        method: 'PUT',
+        path: '/v1/cli/security/sandbox',
+        headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+        body: JSON.stringify({
+          enabled: true,
+          filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+          network: { mode: 'deny', deniedDomains: ['blocked.example'] },
+          localAccess: 'restricted',
+        }),
+      });
+      await enteredUpdateCfgPromise;
+
+      const concurrentGetRes = await rawHttpRequest({
+        port: syncedLiveServer.port,
+        method: 'GET',
+        path: '/v1/cli/security/sandbox',
+        headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+      });
+      assert.equal(concurrentGetRes.status, 200);
+      const concurrentStatus = concurrentGetRes.json<CliSandboxStatus>();
+      assert.equal(
+        concurrentStatus.state,
+        'pending',
+        'Concurrent GET /sandbox during in-flight update must return pending, never report unapplied deny list as enforced (#5)',
+      );
+      assert.equal(
+        'effective' in concurrentStatus,
+        false,
+        'Pending status must not claim unapplied deny list as effective',
+      );
+
+      releaseUpdateCfg();
+      const finishedPutRes = await inFlightPut;
+      assert.equal(finishedPutRes.status, 200);
+      const finishedStatus = finishedPutRes.json<CliSandboxStatus>();
+      assert.equal(finishedStatus.state, 'enforced');
+      if (finishedStatus.state === 'enforced') {
+        assert.deepEqual(finishedStatus.effective.network.deniedDomains, ['blocked.example']);
+      }
+
+      syncedHost!.host.apiHost.updateConfig = origUpdateCfg;
+      (mockSb as { status: typeof mockSb.status }).status = origSbStatus;
+      (mockSb as { applyConfig: typeof mockSb.applyConfig }).applyConfig = origSbApply;
+    } finally {
+      await syncedLiveServer.close();
+    }
+
     const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
     assert.equal(
       homeMinimaxAfter,
       homeMinimaxBefore,
       '~/.minimax must remain completely untouched by P2-E verification',
     );
-    pass('Layered Memory (3 non-overlapping tiers, honest v2 status, profiles, opaque role-bound topics), restart readback & ~/.minimax zero-touch verified');
+    pass('Layered Memory (atomic commit #16, honest v2 status, profiles, opaque role-bound topics), restart readback, sandbox pre-boot sync (#4) & in-flight guard (#5) verified');
 
     console.log(`\n[tiny-bunny] P2-E bridges verification PASSED (${checks.length} check groups).`);
   } finally {
