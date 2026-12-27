@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
 } from 'node:fs';
@@ -1227,103 +1228,305 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         'Sandbox saved before live runtime boot must automatically sync to config.yaml on startup (#4)',
       );
 
-      // Regression (#5): simulate ready backend + paused updateConfig -> concurrent GET must NOT report unapplied deny list as effective
+      // Regression (#5 + R2 sandbox hardening): simulate realistic backend policy tracking
       const mockSb = syncedHost!.host.desktopBridges!.sandbox!;
       const origSbStatus = mockSb.status;
       const origSbApply = mockSb.applyConfig;
-      let sbGen = 1;
-      (mockSb as { status: typeof mockSb.status }).status = () => ({
-        surface: 'bash-only',
-        state: 'ready',
-        desiredBackend: 'srt-macos',
-        effectiveBackend: 'srt-macos',
-        effectiveGeneration: sbGen,
-        activeInvocations: 0,
-        retiringInvocations: 0,
-        filesystemMode: 'delete_guard',
-        networkMode: 'allow_all',
-        localAccess: 'restricted',
-      });
-      (mockSb as { applyConfig: typeof mockSb.applyConfig }).applyConfig = async () => {
-        sbGen += 1;
-        return { changedFields: ['network'], activation: 'immediate' } as never;
-      };
-
-      const initialEnforcedRes = await rawHttpRequest({
-        port: syncedLiveServer.port,
-        method: 'PUT',
-        path: '/v1/cli/security/sandbox',
-        headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
-        body: JSON.stringify({
-          enabled: true,
-          filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
-          network: { mode: 'allow_all', deniedDomains: [] },
-          localAccess: 'restricted',
-        }),
-      });
-      assert.equal(initialEnforcedRes.status, 200);
-      assert.equal(initialEnforcedRes.json<CliSandboxStatus>().state, 'enforced');
-
       const origUpdateCfg = syncedHost!.host.apiHost.updateConfig.bind(syncedHost!.host.apiHost);
-      let releaseUpdateCfg!: () => void;
-      const updatePaused = new Promise<void>((resolve) => {
-        releaseUpdateCfg = resolve;
-      });
-      let enteredUpdateCfg!: () => void;
-      const enteredUpdateCfgPromise = new Promise<void>((resolve) => {
-        enteredUpdateCfg = resolve;
-      });
-      syncedHost!.host.apiHost.updateConfig = (async (body: Record<string, unknown>) => {
-        enteredUpdateCfg();
-        await updatePaused;
-        return origUpdateCfg(body);
-      }) as typeof syncedHost.host.apiHost.updateConfig;
+      let sbGen = 1;
+      let sbState: 'ready' | 'initializing' | 'failed' = 'ready';
+      let sbFsMode: 'full_access' | 'delete_guard' | 'workspace_write' = 'delete_guard';
+      let sbNetMode: 'allow_all' | 'deny' = 'allow_all';
+      let sbLocalAccess: 'open' | 'restricted' = 'restricted';
+      let sbDeniedDomainCount = 0;
+      let sbDenyReadCount = 0;
+      let applyCalls = 0;
+      let mockApplyMode: 'normal' | 'throw-plain-error' | 'stale-policy' | 'initializing' =
+        'normal';
+      let releaseUpdateCfg: (() => void) | undefined;
 
-      const inFlightPut = rawHttpRequest({
-        port: syncedLiveServer.port,
-        method: 'PUT',
-        path: '/v1/cli/security/sandbox',
-        headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
-        body: JSON.stringify({
-          enabled: true,
-          filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
-          network: { mode: 'deny', deniedDomains: ['blocked.example'] },
-          localAccess: 'restricted',
-        }),
-      });
-      await enteredUpdateCfgPromise;
+      try {
+        (mockSb as { status: typeof mockSb.status }).status = () => ({
+          surface: 'bash-only',
+          state: sbState,
+          desiredBackend: 'srt-macos',
+          effectiveBackend: sbState === 'ready' ? 'srt-macos' : undefined,
+          effectiveGeneration: sbGen,
+          activeInvocations: 0,
+          retiringInvocations: 0,
+          filesystemMode: sbFsMode,
+          networkMode: sbNetMode,
+          localAccess: sbLocalAccess,
+          deniedDomainRuleCount: sbDeniedDomainCount,
+          denyReadRuleCount: sbDenyReadCount,
+        });
+        (mockSb as { applyConfig: typeof mockSb.applyConfig }).applyConfig = async (
+          candidate: unknown,
+        ) => {
+          applyCalls += 1;
+          if (mockApplyMode === 'throw-plain-error') {
+            throw new Error('simulated sandbox apply crash without code');
+          }
+          sbGen += 1;
+          if (mockApplyMode === 'stale-policy') {
+            // Intentionally resolve without updating reported policy fields.
+            return { changedFields: [], activation: 'immediate' } as never;
+          }
+          const rec = (candidate ?? {}) as {
+            filesystem?: { policy?: { mode?: 'full_access' | 'delete_guard' | 'workspace_write' }; denyRead?: unknown[] };
+            network?: { policy?: { mode?: 'allow_all' | 'deny' }; deniedDomains?: unknown[] };
+            localAccess?: 'open' | 'restricted';
+          };
+          sbFsMode = rec.filesystem?.policy?.mode ?? sbFsMode;
+          sbNetMode = rec.network?.policy?.mode ?? sbNetMode;
+          sbLocalAccess = rec.localAccess ?? sbLocalAccess;
+          sbDeniedDomainCount = Array.isArray(rec.network?.deniedDomains)
+            ? rec.network.deniedDomains.length
+            : 0;
+          sbDenyReadCount = Array.isArray(rec.filesystem?.denyRead)
+            ? rec.filesystem.denyRead.length
+            : 0;
+          sbState = mockApplyMode === 'initializing' ? 'initializing' : 'ready';
+          return { changedFields: ['network'], activation: 'immediate' } as never;
+        };
 
-      const concurrentGetRes = await rawHttpRequest({
-        port: syncedLiveServer.port,
-        method: 'GET',
-        path: '/v1/cli/security/sandbox',
-        headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
-      });
-      assert.equal(concurrentGetRes.status, 200);
-      const concurrentStatus = concurrentGetRes.json<CliSandboxStatus>();
-      assert.equal(
-        concurrentStatus.state,
-        'pending',
-        'Concurrent GET /sandbox during in-flight update must return pending, never report unapplied deny list as enforced (#5)',
-      );
-      assert.equal(
-        'effective' in concurrentStatus,
-        false,
-        'Pending status must not claim unapplied deny list as effective',
-      );
+        const initialEnforcedRes = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'PUT',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+          body: JSON.stringify({
+            enabled: true,
+            filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+            network: { mode: 'allow_all', deniedDomains: [] },
+            localAccess: 'restricted',
+          }),
+        });
+        assert.equal(initialEnforcedRes.status, 200);
+        assert.equal(initialEnforcedRes.json<CliSandboxStatus>().state, 'enforced');
 
-      releaseUpdateCfg();
-      const finishedPutRes = await inFlightPut;
-      assert.equal(finishedPutRes.status, 200);
-      const finishedStatus = finishedPutRes.json<CliSandboxStatus>();
-      assert.equal(finishedStatus.state, 'enforced');
-      if (finishedStatus.state === 'enforced') {
-        assert.deepEqual(finishedStatus.effective.network.deniedDomains, ['blocked.example']);
+        // Paused updateConfig with bounded timeout + race guard (R2 4a0304738667)
+        const updatePaused = new Promise<void>((resolve) => {
+          releaseUpdateCfg = resolve;
+        });
+        let enteredUpdateCfg!: () => void;
+        const enteredUpdateCfgPromise = new Promise<void>((resolve) => {
+          enteredUpdateCfg = resolve;
+        });
+        syncedHost!.host.apiHost.updateConfig = (async (body: Record<string, unknown>) => {
+          enteredUpdateCfg();
+          await updatePaused;
+          return origUpdateCfg(body);
+        }) as typeof syncedHost.host.apiHost.updateConfig;
+
+        const inFlightPut = rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'PUT',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+          body: JSON.stringify({
+            enabled: true,
+            filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+            network: { mode: 'deny', deniedDomains: ['blocked.example'] },
+            localAccess: 'restricted',
+          }),
+        });
+        let raceTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            enteredUpdateCfgPromise,
+            inFlightPut.then((res) => {
+              throw new Error(
+                `PUT /v1/cli/security/sandbox settled before entering updateConfig: ${res.status} ${res.body}`,
+              );
+            }),
+            new Promise<never>((_, reject) => {
+              raceTimer = setTimeout(
+                () => reject(new Error('Timed out waiting for paused sandbox updateConfig')),
+                5_000,
+              );
+            }),
+          ]);
+        } finally {
+          if (raceTimer) clearTimeout(raceTimer);
+        }
+
+        const concurrentGetRes = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'GET',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+        });
+        assert.equal(concurrentGetRes.status, 200);
+        const concurrentStatus = concurrentGetRes.json<CliSandboxStatus>();
+        assert.equal(
+          concurrentStatus.state,
+          'pending',
+          'Concurrent GET /sandbox during in-flight update must return pending, never report unapplied deny list as enforced (#5)',
+        );
+        assert.equal(
+          'effective' in concurrentStatus,
+          false,
+          'Pending status must not claim unapplied deny list as effective',
+        );
+
+        releaseUpdateCfg?.();
+        releaseUpdateCfg = undefined;
+        syncedHost!.host.apiHost.updateConfig = origUpdateCfg;
+        const finishedPutRes = await inFlightPut;
+        assert.equal(finishedPutRes.status, 200);
+        const finishedStatus = finishedPutRes.json<CliSandboxStatus>();
+        assert.equal(finishedStatus.state, 'enforced');
+        if (finishedStatus.state === 'enforced') {
+          assert.deepEqual(finishedStatus.effective.network.deniedDomains, ['blocked.example']);
+        }
+
+        // Regression (R2 c71b2611cc32 #a): plain Error without .code must NEVER mark enforced
+        mockApplyMode = 'throw-plain-error';
+        const plainErrPutRes = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'PUT',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+          body: JSON.stringify({
+            enabled: true,
+            filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+            network: { mode: 'deny', deniedDomains: ['crash.example'] },
+            localAccess: 'restricted',
+          }),
+        });
+        assert.equal(plainErrPutRes.status, 200);
+        const plainErrStatus = plainErrPutRes.json<CliSandboxStatus>();
+        assert.equal(
+          plainErrStatus.state,
+          'unavailable',
+          'Plain Error from applyConfig must report unavailable, never enforced (c71b2611cc32)',
+        );
+        assert.equal('effective' in plainErrStatus, false);
+
+        // Regression (R2 c71b2611cc32 #b): ready backend with mismatched/stale policy must NOT mark enforced
+        mockApplyMode = 'stale-policy';
+        const stalePolicyPutRes = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'PUT',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+          body: JSON.stringify({
+            enabled: true,
+            filesystem: { mode: 'workspace_write', denyReadFolderIds: [], denyWriteFolderIds: [] },
+            network: { mode: 'deny', deniedDomains: ['a.example', 'b.example'] },
+            localAccess: 'open',
+          }),
+        });
+        assert.equal(stalePolicyPutRes.status, 200);
+        const stalePolicyStatus = stalePolicyPutRes.json<CliSandboxStatus>();
+        assert.equal(
+          stalePolicyStatus.state,
+          'unavailable',
+          'Backend reporting stale/mismatched policy must not be promoted to enforced (c71b2611cc32)',
+        );
+        assert.equal('effective' in stalePolicyStatus, false);
+
+        // Regression (R2 91a745534680): initializing -> ready auto-promotes on subsequent GET /sandbox
+        mockApplyMode = 'initializing';
+        const initPutRes = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'PUT',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+          body: JSON.stringify({
+            enabled: true,
+            filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+            network: { mode: 'deny', deniedDomains: ['init.example'] },
+            localAccess: 'restricted',
+          }),
+        });
+        assert.equal(initPutRes.status, 200);
+        assert.equal(
+          initPutRes.json<CliSandboxStatus>().state,
+          'pending',
+          'Sandbox initializing after applyConfig must report pending (91a745534680)',
+        );
+        sbState = 'ready';
+        const promotedGetRes = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'GET',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+        });
+        assert.equal(promotedGetRes.status, 200);
+        const promotedStatus = promotedGetRes.json<CliSandboxStatus>();
+        assert.equal(
+          promotedStatus.state,
+          'enforced',
+          'GET /sandbox must promote pending initializing activation to enforced once backend is ready (91a745534680)',
+        );
+        if (promotedStatus.state === 'enforced') {
+          assert.deepEqual(promotedStatus.effective.network.deniedDomains, ['init.example']);
+        }
+
+        // Regression (R2 be20aea00714): restart/new host with sandboxPendingSync === false must still re-apply & recover enforced
+        mockApplyMode = 'normal';
+        const securityFileOnDisk = JSON.parse(
+          readFileSync(path.join(preBootDir, 'private-security.json'), 'utf8'),
+        ) as { sandbox?: { enabled?: boolean }; sandboxPendingSync?: boolean };
+        assert.equal(securityFileOnDisk.sandbox?.enabled, true);
+        assert.equal(
+          securityFileOnDisk.sandboxPendingSync,
+          false,
+          'Confirmed enforced sandbox should persist sandboxPendingSync: false before restart simulation',
+        );
+
+        const cliSecurityInternal = (
+          syncedLiveServer.engine as unknown as {
+            cliSecurity: {
+              clearConfirmedSandboxSnapshot(): void;
+              syncPersistedSandboxToLiveHost(host: TinyBunnyRuntimeHost): Promise<void>;
+            };
+          }
+        ).cliSecurity;
+        cliSecurityInternal.clearConfirmedSandboxSnapshot();
+        const beforeResyncGet = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'GET',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+        });
+        assert.equal(beforeResyncGet.status, 200);
+        assert.notEqual(
+          beforeResyncGet.json<CliSandboxStatus>().state,
+          'enforced',
+          'Unconfirmed host must not claim enforced before syncPersistedSandboxToLiveHost completes',
+        );
+
+        const applyCallsBeforeResync = applyCalls;
+        await cliSecurityInternal.syncPersistedSandboxToLiveHost(syncedHost!);
+        assert.ok(
+          applyCalls > applyCallsBeforeResync,
+          'syncPersistedSandboxToLiveHost must re-apply enabled sandbox on fresh host even when sandboxPendingSync === false (be20aea00714)',
+        );
+        const afterResyncGet = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'GET',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+        });
+        assert.equal(afterResyncGet.status, 200);
+        const afterResyncStatus = afterResyncGet.json<CliSandboxStatus>();
+        assert.equal(
+          afterResyncStatus.state,
+          'enforced',
+          'GET /sandbox must recover enforced state after restart/new-host sync (be20aea00714)',
+        );
+        if (afterResyncStatus.state === 'enforced') {
+          assert.deepEqual(afterResyncStatus.effective.network.deniedDomains, ['init.example']);
+        }
+      } finally {
+        releaseUpdateCfg?.();
+        syncedHost!.host.apiHost.updateConfig = origUpdateCfg;
+        (mockSb as { status: typeof mockSb.status }).status = origSbStatus;
+        (mockSb as { applyConfig: typeof mockSb.applyConfig }).applyConfig = origSbApply;
       }
-
-      syncedHost!.host.apiHost.updateConfig = origUpdateCfg;
-      (mockSb as { status: typeof mockSb.status }).status = origSbStatus;
-      (mockSb as { applyConfig: typeof mockSb.applyConfig }).applyConfig = origSbApply;
     } finally {
       await syncedLiveServer.close();
     }

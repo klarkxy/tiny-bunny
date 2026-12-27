@@ -570,6 +570,14 @@ export class MainHookConfigManager {
       initial.scope === 'project' && initial.folderId
         ? (initial.grantGeneration ?? this.getFolderGrantGeneration(initial.folderId))
         : undefined
+    if (
+      initial.scope === 'project' &&
+      initial.folderId &&
+      initial.grantGeneration !== undefined &&
+      this.getFolderGrantGeneration(initial.folderId) !== initial.grantGeneration
+    ) {
+      throw new Error('目标项目文件夹授权已变更，请重新确认授权后再编辑钩子。')
+    }
     this.promptInFlight = true
     try {
       const draft = await this.promptConfigImpl(initial)

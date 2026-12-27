@@ -1051,8 +1051,16 @@ export class TinyBunnyCoreEngine {
             return undefined;
           }
           return this.cliChat.toPublicSessionHandle(trimmed);
-        } catch {
-          return undefined;
+        } catch (error) {
+          if (isConfirmedSessionNotFoundError(error)) {
+            return undefined;
+          }
+          const msg = error instanceof Error ? error.message : String(error);
+          throw new HttpError(
+            502,
+            'SESSION_LOOKUP_FAILED',
+            `Failed to verify session visibility: ${msg}`,
+          );
         }
       },
       resolveAuthorizedFolderPath: (folderId) => this.resolveAuthorizedFolderPath(folderId),

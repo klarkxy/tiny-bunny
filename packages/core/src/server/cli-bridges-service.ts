@@ -118,16 +118,11 @@ interface InspectedTurnDiffRecord {
 const MAX_CRON_TRIGGER_INFLIGHT = 64;
 const MAX_INSPECTED_TURN_DIFFS = 200;
 const INSPECTED_TURN_DIFF_TTL_MS = 30 * 60_000;
-const SENSITIVE_KEY_PATTERN =
-  '(?:[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|owner[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|password|passwd|secret|token|authorization|cookie|x-api-key))';
-const QUOTED_SECRET_ASSIGN_RE = new RegExp(
-  `(["']?${SENSITIVE_KEY_PATTERN}["']?\\s*[:=]\\s*)(["'])((?:\\\\.|(?!\\2)[^\\r\\n])+)\\2`,
-  'giu',
-);
-const UNQUOTED_SECRET_ASSIGN_RE = new RegExp(
-  `(["']?${SENSITIVE_KEY_PATTERN}["']?\\s*[:=]\\s*)([^"'\\s,;\\r\\n}{\\]]+)`,
-  'giu',
-);
+const SENSITIVE_KEY_SUFFIX_RE =
+  /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|owner[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|password|passwd|secret|token|authorization|cookie|x-api-key)$/iu;
+// Anchored to line/non-identifier boundary with bounded key length (1..128) for strict O(N) scanning.
+const LINEAR_ASSIGNMENT_RE =
+  /(^|[^A-Za-z0-9_.-])(["']?)([A-Za-z0-9_.-]{1,128})\2([ \t]*[:=][ \t]*)(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|([^"'\s,;\r\n}{\]]+))/gmu;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -278,27 +273,33 @@ function isRelativeInsideRoot(rel: string, sep: string): boolean {
   return !parts.some((seg) => seg === '..');
 }
 
+function isWindowsAbsolutePath(rawPath: string): boolean {
+  return /^[A-Za-z]:[\\/]/u.test(rawPath) || rawPath.startsWith('\\\\') || rawPath.startsWith('//');
+}
+
+function toWin32Path(rawPath: string): string {
+  return rawPath.startsWith('//') ? `\\\\${rawPath.slice(2).replaceAll('/', '\\')}` : rawPath;
+}
+
 /**
  * Normalizes and confines a diff file path to a workspace-relative POSIX path.
  * Distinguishes Windows vs POSIX absolute path syntax BEFORE resolving so foreign paths
- * (e.g. `D:\external\a.txt` on POSIX) are never joined into cwd, and checks full path
- * segments so legitimate workspace files like `..notes.txt` are preserved.
+ * (e.g. `D:\external\a.txt` on POSIX) are never joined into cwd, handles both `\\` and `//`
+ * UNC forms uniformly for workspace & candidate paths, and checks full path segments so
+ * legitimate workspace files like `..notes.txt` are preserved.
  */
 function normalizeSafeRelativePath(rawFile: string, workspaceDir?: string): string | undefined {
   const trimmed = rawFile.trim();
   if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return undefined;
 
   let relCandidate: string;
-  const isWinDrive = /^[A-Za-z]:[\\/]/u.test(trimmed);
-  const isUnc = trimmed.startsWith('\\\\') || trimmed.startsWith('//');
-  const isPosixAbs = trimmed.startsWith('/') && !isUnc;
+  const isWinAbs = isWindowsAbsolutePath(trimmed);
+  const isPosixAbs = trimmed.startsWith('/') && !trimmed.startsWith('//');
 
-  if (isWinDrive || isUnc) {
-    if (!workspaceDir) return undefined;
-    const wsWinAbs = /^[A-Za-z]:[\\/]/u.test(workspaceDir) || workspaceDir.startsWith('\\\\');
-    if (!wsWinAbs) return undefined;
-    const absWorkspace = path.win32.resolve(workspaceDir);
-    const absCandidate = path.win32.resolve(trimmed);
+  if (isWinAbs) {
+    if (!workspaceDir || !isWindowsAbsolutePath(workspaceDir)) return undefined;
+    const absWorkspace = path.win32.resolve(toWin32Path(workspaceDir));
+    const absCandidate = path.win32.resolve(toWin32Path(trimmed));
     const rel = path.win32.relative(absWorkspace.toLowerCase(), absCandidate.toLowerCase());
     if (!isRelativeInsideRoot(rel, path.win32.sep) || path.win32.isAbsolute(rel)) {
       return undefined;
@@ -389,20 +390,42 @@ function redactPatchText(
     }
   }
 
-  // Redact bearer tokens, known provider key prefixes, and quoted/unquoted sensitive config assignments.
+  // Redact bearer tokens, known provider key prefixes, and quoted/unquoted sensitive config assignments
+  // using a strictly linear O(N) identifier-boundary pass (immune to quadratic backtracking on long lines).
   text = text
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/giu, 'Bearer [REDACTED]')
     .replace(
       /\b(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/gu,
       '[REDACTED]',
     )
-    .replace(QUOTED_SECRET_ASSIGN_RE, '$1$2[REDACTED]$2')
-    .replace(UNQUOTED_SECRET_ASSIGN_RE, (full, prefix: string, value: string) => {
-      if (/^(?:true|false|null|undefined|\[REDACTED\])$/iu.test(value)) {
+    .replace(
+      LINEAR_ASSIGNMENT_RE,
+      (
+        full: string,
+        lead: string,
+        keyQuote: string,
+        key: string,
+        sep: string,
+        dqVal: string | undefined,
+        sqVal: string | undefined,
+        bareVal: string | undefined,
+      ) => {
+        if (!SENSITIVE_KEY_SUFFIX_RE.test(key)) return full;
+        if (dqVal !== undefined) {
+          return `${lead}${keyQuote}${key}${keyQuote}${sep}"[REDACTED]"`;
+        }
+        if (sqVal !== undefined) {
+          return `${lead}${keyQuote}${key}${keyQuote}${sep}'[REDACTED]'`;
+        }
+        if (bareVal !== undefined) {
+          if (/^(?:true|false|null|undefined|\[REDACTED\])$/iu.test(bareVal)) {
+            return full;
+          }
+          return `${lead}${keyQuote}${key}${keyQuote}${sep}[REDACTED]`;
+        }
         return full;
-      }
-      return `${prefix}[REDACTED]`;
-    });
+      },
+    );
 
   return text;
 }
@@ -437,6 +460,7 @@ export class CliBridgesService {
   private readonly cronTriggerInFlight = new Map<string, Promise<CliCronRun>>();
   private readonly cronTriggerCompleted = new Map<string, CompletedCronTrigger>();
   private readonly inspectedTurnDiffs = new Map<string, InspectedTurnDiffRecord>();
+  private readonly turnDiffSessionGen = new Map<string, number>();
   private memoryConfigChain: Promise<void> = Promise.resolve();
 
   constructor(deps: CliBridgesServiceDeps) {
@@ -729,6 +753,16 @@ export class CliBridgesService {
         },
         { mutationSource: 'ui' },
       );
+      // Reuse the already-verified submitted target when the runtime echoes the same binding
+      // so a transient post-create lookup glitch never fails an already-committed creation.
+      const targetMatchesSubmitted =
+        (created.sessionTarget.mode === 'new' && input.sessionTarget.mode === 'new') ||
+        (created.sessionTarget.mode === 'sessionId' &&
+          sessionTarget.mode === 'sessionId' &&
+          created.sessionTarget.sessionId === sessionTarget.sessionId);
+      if (targetMatchesSubmitted) {
+        return this.mapCronDefinitionViewWithTarget(created, input.sessionTarget);
+      }
       const resolved = await this.resolveCronTargetToPublic(created.sessionTarget);
       if (!resolved.accessible) {
         throw new HttpError(403, 'SESSION_NOT_ALLOWED', '定时任务目标会话不可访问。');
@@ -1287,13 +1321,21 @@ export class CliBridgesService {
       let patch: string | undefined;
       let fileTruncated = item.previewState === 'truncated';
       if (rawPatch !== undefined) {
-        const redacted = redactPatchText(rawPatch, hostRoots);
         const cap = Math.min(MAX_PATCH_BYTES_PER_FILE, remainingTotalBytes);
-        const capped = truncateUtf8(redacted, cap);
-        patch = capped.text;
-        remainingTotalBytes = Math.max(0, remainingTotalBytes - Buffer.byteLength(capped.text, 'utf8'));
-        if (capped.truncated) {
-          fileTruncated = true;
+        if (cap <= 0) {
+          patch = '';
+          fileTruncated = rawPatch.length > 0;
+        } else {
+          // Bound input BEFORE running redaction so giant/minified files cannot stall Core.
+          const scanWindowBytes = cap * 2 + 4096;
+          const preCapped = truncateUtf8(rawPatch, scanWindowBytes);
+          const redacted = redactPatchText(preCapped.text, hostRoots);
+          const capped = truncateUtf8(redacted, cap);
+          patch = capped.text;
+          remainingTotalBytes = Math.max(0, remainingTotalBytes - Buffer.byteLength(capped.text, 'utf8'));
+          if (preCapped.truncated || capped.truncated) {
+            fileTruncated = true;
+          }
         }
       }
       if (fileTruncated) {
@@ -1413,6 +1455,16 @@ export class CliBridgesService {
     return undefined;
   }
 
+  private currentTurnDiffGen(runtimeSessionId: string): number {
+    return this.turnDiffSessionGen.get(runtimeSessionId) ?? 0;
+  }
+
+  private bumpTurnDiffGen(runtimeSessionId: string): number {
+    const next = this.currentTurnDiffGen(runtimeSessionId) + 1;
+    this.turnDiffSessionGen.set(runtimeSessionId, next);
+    return next;
+  }
+
   async getTurnDiff(conversationId: string, selector: CliTurnDiffSelector): Promise<CliTurnDiff> {
     const { diff } = await this.requireDiffBridge();
     const resolved = await this.deps.resolveVisibleConversationSession(conversationId);
@@ -1442,10 +1494,14 @@ export class CliBridgesService {
       throw new HttpError(400, 'VALIDATION_ERROR', '缺少有效的单轮变更选择器。');
     }
 
+    const startGen = this.currentTurnDiffGen(resolved.sessionId);
     try {
       const resp = await diff.getTurnDiff({} as never, req as never);
       const mapped = this.mapTurnDiffView(resp, resolved.workspaceDir);
-      this.recordInspectedTurnDiff(resolved.sessionId, mapped);
+      // Only update capability registry if no newer revert/reapply mutation happened mid-flight.
+      if (this.currentTurnDiffGen(resolved.sessionId) === startGen) {
+        this.recordInspectedTurnDiff(resolved.sessionId, mapped);
+      }
       return mapped;
     } catch (error) {
       throw mapBridgeError(error, '读取单轮文件变更失败。');
@@ -1502,13 +1558,14 @@ export class CliBridgesService {
       if (!resp.success) {
         return { success: false, code: 'failed' };
       }
+      // Invalidate original changeSet record & bump session generation BEFORE recording follow-up preview.
+      this.bumpTurnDiffGen(resolved.sessionId);
+      this.inspectedTurnDiffs.delete(key);
       const nextTurnDiff = resp.turnDiff
         ? this.mapTurnDiffView(resp.turnDiff, resolved.workspaceDir)
         : undefined;
-      if (nextTurnDiff) {
+      if (nextTurnDiff && nextTurnDiff.changeSetId) {
         this.recordInspectedTurnDiff(resolved.sessionId, nextTurnDiff, { allowEmptyFiles: true });
-      } else {
-        this.inspectedTurnDiffs.delete(key);
       }
       return {
         success: true,
@@ -1517,6 +1574,7 @@ export class CliBridgesService {
     } catch (error) {
       const mappedErr = this.mapTurnDiffMutationError(error);
       if (!mappedErr.success && (mappedErr.code === 'not-found' || mappedErr.code === 'conflict')) {
+        this.bumpTurnDiffGen(resolved.sessionId);
         this.inspectedTurnDiffs.delete(key);
       }
       return mappedErr;
@@ -1557,8 +1615,13 @@ export class CliBridgesService {
       if (!resp.success) {
         return { success: false, code: 'failed' };
       }
+      // Invalidate original changeSet record & bump session generation BEFORE recording follow-up preview.
+      this.bumpTurnDiffGen(resolved.sessionId);
+      this.inspectedTurnDiffs.delete(key);
       const nextTurnDiff = this.mapTurnDiffView(resp, resolved.workspaceDir);
-      this.recordInspectedTurnDiff(resolved.sessionId, nextTurnDiff, { allowEmptyFiles: true });
+      if (nextTurnDiff.changeSetId) {
+        this.recordInspectedTurnDiff(resolved.sessionId, nextTurnDiff, { allowEmptyFiles: true });
+      }
       return {
         success: true,
         turnDiff: nextTurnDiff,
@@ -1566,6 +1629,7 @@ export class CliBridgesService {
     } catch (error) {
       const mappedErr = this.mapTurnDiffMutationError(error);
       if (!mappedErr.success && (mappedErr.code === 'not-found' || mappedErr.code === 'conflict')) {
+        this.bumpTurnDiffGen(resolved.sessionId);
         this.inspectedTurnDiffs.delete(key);
       }
       return mappedErr;

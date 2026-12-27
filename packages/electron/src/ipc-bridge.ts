@@ -1825,18 +1825,34 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           }
           const change = rawChange as SettingsChange
           if (change.kind === 'grant-folder') {
-            const canonicalPath = resolvedFolders.get(change.folder?.id)
-            if (!canonicalPath) {
-              throw new Error(
-                'Folder must be selected via chooseFolder or a native file drop before granting access.',
+            const folderId = change.folder?.id
+            const canonicalPath = folderId ? resolvedFolders.get(folderId) : undefined
+            let granted: Settings
+            if (canonicalPath) {
+              granted = await coreManager.grantFolder({
+                folder: change.folder,
+                path: canonicalPath,
+                access: change.access,
+              })
+            } else {
+              const currentSettings = await coreManager.getSettings()
+              const existingGrant = currentSettings.files.folders.find(
+                (item) => item.folder.id === folderId,
               )
+              if (!existingGrant) {
+                throw new Error(
+                  'Folder must be selected via chooseFolder or a native file drop before granting access.',
+                )
+              }
+              granted = await coreManager.updateSettings({
+                kind: 'grant-folder',
+                folder: existingGrant.folder,
+                access: change.access,
+              })
             }
-            const granted = await coreManager.grantFolder({
-              folder: change.folder,
-              path: canonicalPath,
-              access: change.access,
-            })
-            hookConfigManager.invalidateFolderGrant(change.folder.id)
+            if (folderId) {
+              hookConfigManager.invalidateFolderGrant(folderId)
+            }
             return granted
           }
           const updated = await coreManager.updateSettings(change)
@@ -2339,16 +2355,29 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           const folder = assertFolderRef(rawFolder, 'folder')
           const access = assertFolderAccess(rawAccess, 'access')
           const canonicalPath = resolvedFolders.get(folder.id)
-          if (!canonicalPath) {
-            throw new Error(
-              'Folder must be selected via chooseFolder or a native file drop before granting access.',
+          let updated: Settings
+          if (canonicalPath) {
+            updated = await coreManager.grantFolder({
+              folder,
+              path: canonicalPath,
+              access,
+            })
+          } else {
+            const currentSettings = await coreManager.getSettings()
+            const existingGrant = currentSettings.files.folders.find(
+              (item) => item.folder.id === folder.id,
             )
+            if (!existingGrant) {
+              throw new Error(
+                'Folder must be selected via chooseFolder or a native file drop before granting access.',
+              )
+            }
+            updated = await coreManager.updateSettings({
+              kind: 'grant-folder',
+              folder: existingGrant.folder,
+              access,
+            })
           }
-          const updated = await coreManager.grantFolder({
-            folder,
-            path: canonicalPath,
-            access,
-          })
           hookConfigManager.invalidateFolderGrant(folder.id)
           return updated.files.folders
         },

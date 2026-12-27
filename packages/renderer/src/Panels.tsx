@@ -8,6 +8,8 @@ import type {
   CliChatBridge,
   CliExtensionsBridge,
   CliSecurityBridge,
+  FolderGrant,
+  FolderRef,
   MiniApp,
   ModelRef,
   Settings as SettingsData,
@@ -108,6 +110,7 @@ export function Settings({
   extensionsFocusSeq = 0,
   activeConversationId,
   onChooseAndGrantFolder,
+  onUpdateFolderAccess,
   onRevokeFolder,
   onNotify,
   onAccountUpdated,
@@ -131,6 +134,7 @@ export function Settings({
   extensionsFocusSeq?: number
   activeConversationId?: string
   onChooseAndGrantFolder?: () => Promise<void> | void
+  onUpdateFolderAccess?: (folder: FolderRef, access: FolderGrant['access']) => Promise<boolean> | void
   onRevokeFolder?: (folderId: string) => Promise<void> | void
   onNotify?: (message: string) => void
   onAccountUpdated?: () => void
@@ -465,6 +469,7 @@ export function Settings({
             activeConversationId={activeConversationId}
             authorizedFolders={folders}
             onChooseAndGrantFolder={onChooseAndGrantFolder}
+            onUpdateFolderAccess={onUpdateFolderAccess}
             onRevokeFolder={onRevokeFolder}
             onNotify={onNotify}
             onSecurityUpdated={onAccountUpdated}
@@ -482,6 +487,7 @@ export function Settings({
             activeConversationId={activeConversationId}
             authorizedFolders={folders}
             providers={providers}
+            onUpdateFolderAccess={onUpdateFolderAccess}
             onNotify={onNotify}
           />
         </section>

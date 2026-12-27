@@ -219,6 +219,10 @@ export interface CliSecurityPanelProps {
   readonly activeConversationId?: string
   readonly authorizedFolders: readonly FolderGrant[]
   readonly onChooseAndGrantFolder?: () => Promise<void> | void
+  readonly onUpdateFolderAccess?: (
+    folder: FolderGrant['folder'],
+    access: FolderGrant['access'],
+  ) => Promise<boolean> | void
   readonly onRevokeFolder?: (folderId: string) => Promise<void> | void
   readonly onNotify?: (message: string) => void
   readonly onSecurityUpdated?: () => void
@@ -230,6 +234,7 @@ export function CliSecurityPanel({
   visible,
   authorizedFolders,
   onChooseAndGrantFolder,
+  onUpdateFolderAccess,
   onRevokeFolder,
   onNotify,
   onSecurityUpdated,
@@ -259,6 +264,7 @@ export function CliSecurityPanel({
 
   // 4. Folder grant action state
   const [folderBusy, setFolderBusy] = useState(false)
+  const [confirmUpgradeFolderId, setConfirmUpgradeFolderId] = useState<string | null>(null)
 
   const refreshSeqRef = useRef(0)
   const modeLoadSeqRef = useRef(0)
@@ -375,7 +381,7 @@ export function CliSecurityPanel({
 
   // Sync rules and prune revoked folders from sandbox draft whenever authorized folders change.
   const authorizedFoldersFingerprint = useMemo(
-    () => authorizedFolders.map(f => f.folder.id).join(','),
+    () => authorizedFolders.map(f => `${f.folder.id}:${f.access}`).join(','),
     [authorizedFolders],
   )
 
@@ -662,6 +668,24 @@ export function CliSecurityPanel({
     setFolderBusy(true)
     try {
       await onRevokeFolder(folderId)
+      setConfirmUpgradeFolderId(prev => (prev === folderId ? null : prev))
+    } finally {
+      setFolderBusy(false)
+    }
+  }
+
+  async function handleChangeFolderAccess(
+    grant: FolderGrant,
+    nextAccess: FolderGrant['access'],
+  ) {
+    if (!onUpdateFolderAccess || folderBusy) return
+    setFolderBusy(true)
+    try {
+      const ok = await onUpdateFolderAccess(grant.folder, nextAccess)
+      if (ok !== false) {
+        setConfirmUpgradeFolderId(null)
+        onSecurityUpdated?.()
+      }
     } finally {
       setFolderBusy(false)
     }
@@ -1022,22 +1046,76 @@ export function CliSecurityPanel({
           <p className="account-hint">还没有已授权的文件夹，可通过上方按钮或直接拖入目录授权。</p>
         ) : (
           <div className="provider-list">
-            {authorizedFolders.map(grant => (
-              <div className="setting-action" key={grant.folder.id} style={{ marginTop: 0 }}>
-                <span className="truncate">@{grant.folder.name}</span>
-                <small>{grant.grantedAt.slice(0, 10)} 授权</small>
-                {onRevokeFolder && (
-                  <button
-                    type="button"
-                    className="link ml-auto"
-                    disabled={folderBusy}
-                    onClick={() => void handleRemoveFolder(grant.folder.id)}
-                  >
-                    撤销
-                  </button>
-                )}
-              </div>
-            ))}
+            {authorizedFolders.map(grant => {
+              const shortTag = grant.folder.id.replace(/^folder-/u, '').slice(0, 6)
+              const confirmingUpgrade = confirmUpgradeFolderId === grant.folder.id
+              return (
+                <div className="provider-item" key={grant.folder.id}>
+                  <div className="provider-item-head">
+                    <strong className="truncate">
+                      @{grant.folder.name} · {shortTag}
+                    </strong>
+                    <span className="provider-badge">
+                      {grant.access === 'read-write' ? '读写' : '只读'}
+                    </span>
+                    <small className="ml-auto">{grant.grantedAt.slice(0, 10)}</small>
+                  </div>
+                  <div className="account-actions">
+                    {onUpdateFolderAccess &&
+                      (grant.access === 'read' ? (
+                        confirmingUpgrade ? (
+                          <>
+                            <button
+                              type="button"
+                              className="mini-btn primary-soft"
+                              disabled={folderBusy}
+                              onClick={() => void handleChangeFolderAccess(grant, 'read-write')}
+                            >
+                              确认升级读写
+                            </button>
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              disabled={folderBusy}
+                              onClick={() => setConfirmUpgradeFolderId(null)}
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            disabled={folderBusy}
+                            onClick={() => setConfirmUpgradeFolderId(grant.folder.id)}
+                          >
+                            升级为读写
+                          </button>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          disabled={folderBusy}
+                          onClick={() => void handleChangeFolderAccess(grant, 'read')}
+                        >
+                          改为只读
+                        </button>
+                      ))}
+                    {onRevokeFolder && (
+                      <button
+                        type="button"
+                        className="mini-btn ml-auto"
+                        disabled={folderBusy}
+                        onClick={() => void handleRemoveFolder(grant.folder.id)}
+                      >
+                        撤销
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
           </div>
         )}
       </div>

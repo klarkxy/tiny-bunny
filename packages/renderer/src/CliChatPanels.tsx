@@ -444,9 +444,11 @@ export function CliChatDrawer({
   const [rewindIncludeFiles, setRewindIncludeFiles] = useState(false)
   const [rewindPreview, setRewindPreview] = useState<CliRewindPreview | null>(null)
   const [sessionDiff, setSessionDiff] = useState<CliSessionDiff | null>(null)
+  const [sessionDiffStaleError, setSessionDiffStaleError] = useState<string | null>(null)
   const [diffLoading, setDiffLoading] = useState(false)
   const [turnDiffMsgId, setTurnDiffMsgId] = useState<string | null>(null)
   const [turnDiff, setTurnDiff] = useState<CliTurnDiff | null>(null)
+  const [turnDiffStaleMessage, setTurnDiffStaleMessage] = useState<string | null>(null)
   const [turnDiffBusy, setTurnDiffBusy] = useState(false)
   const sessionDiffSeqRef = useRef(0)
   const turnDiffSeqRef = useRef(0)
@@ -457,7 +459,7 @@ export function CliChatDrawer({
   const turnDiffMsgIdRef = useRef<string | null>(turnDiffMsgId)
   turnDiffMsgIdRef.current = turnDiffMsgId
   const sessionDiffOpenRef = useRef(false)
-  sessionDiffOpenRef.current = sessionDiff !== null
+  sessionDiffOpenRef.current = sessionDiff !== null || sessionDiffStaleError !== null
   const diffLoadingRef = useRef(false)
   diffLoadingRef.current = diffLoading
   const sessionQueryRef = useRef(sessionQuery)
@@ -562,9 +564,11 @@ export function CliChatDrawer({
       setRewindTargetMsgId(null)
       setRewindPreview(null)
       setSessionDiff(null)
+      setSessionDiffStaleError(null)
       setDiffLoading(false)
       setTurnDiffMsgId(null)
       setTurnDiff(null)
+      setTurnDiffStaleMessage(null)
       setTurnDiffBusy(false)
       sessionDiffSeqRef.current += 1
       turnDiffSeqRef.current += 1
@@ -932,6 +936,7 @@ export function CliChatDrawer({
     const targetSessionId = selectedSession.id
     const seq = ++sessionDiffSeqRef.current
     setDiffLoading(true)
+    setSessionDiffStaleError(null)
     try {
       const diff = await cliBridges.getSessionDiff(targetSessionId)
       if (
@@ -942,20 +947,25 @@ export function CliChatDrawer({
         return
       }
       setSessionDiff(diff)
+      setSessionDiffStaleError(null)
     } catch (err) {
       if (seq !== sessionDiffSeqRef.current || detailSeqRef.current !== targetDetailSeq) return
-      report(false, err instanceof Error ? err.message : '读取会话变更对比失败')
+      const msg = err instanceof Error ? err.message : '读取会话变更对比失败'
+      setSessionDiff(null)
+      setSessionDiffStaleError(msg)
+      report(false, msg)
     } finally {
       if (seq === sessionDiffSeqRef.current) setDiffLoading(false)
     }
   }
 
-  async function handleInspectTurnDiff(assistantMessageId: string) {
+  async function handleInspectTurnDiff(assistantMessageId: string, forceReload = false) {
     if (!cliBridges || !selectedSession || !detailReady || turnDiffBusy) return
-    if (turnDiffMsgId === assistantMessageId && turnDiff) {
+    if (!forceReload && turnDiffMsgId === assistantMessageId && (turnDiff || turnDiffStaleMessage)) {
       turnDiffSeqRef.current += 1
       setTurnDiffMsgId(null)
       setTurnDiff(null)
+      setTurnDiffStaleMessage(null)
       setTurnDiffBusy(false)
       return
     }
@@ -964,6 +974,7 @@ export function CliChatDrawer({
     const seq = ++turnDiffSeqRef.current
     setTurnDiffMsgId(assistantMessageId)
     setTurnDiff(null)
+    setTurnDiffStaleMessage(null)
     setTurnDiffBusy(true)
     try {
       const diff = await cliBridges.getTurnDiff(targetSessionId, { assistantMessageId })
@@ -976,6 +987,7 @@ export function CliChatDrawer({
         return
       }
       setTurnDiff(diff)
+      setTurnDiffStaleMessage(null)
     } catch (err) {
       if (
         seq !== turnDiffSeqRef.current ||
@@ -985,6 +997,7 @@ export function CliChatDrawer({
         return
       }
       setTurnDiffMsgId(null)
+      setTurnDiffStaleMessage(null)
       report(false, err instanceof Error ? err.message : '读取本轮文件变更失败')
     } finally {
       if (seq === turnDiffSeqRef.current) setTurnDiffBusy(false)
@@ -1002,10 +1015,12 @@ export function CliChatDrawer({
     const targetSessionId = selectedSession.id
     const activeMsgId = turnDiffMsgId
     const changeSetId = turnDiff.changeSetId
-    const isStillSelected = () =>
+    const isSameSession = () =>
       detailSeqRef.current === targetDetailSeq &&
+      selectedSessionIdRef.current === targetSessionId
+    const isStillSelectedTurn = () =>
+      isSameSession() &&
       turnDiffSeqRef.current === targetTurnSeq &&
-      selectedSessionIdRef.current === targetSessionId &&
       turnDiffMsgIdRef.current === activeMsgId
 
     setTurnDiffBusy(true)
@@ -1014,44 +1029,91 @@ export function CliChatDrawer({
         action === 'revert'
           ? await cliBridges.revertTurnDiff(targetSessionId, changeSetId)
           : await cliBridges.reapplyTurnDiff(targetSessionId, changeSetId)
-      if (!isStillSelected()) return
+
       if (res.success) {
-        if (res.turnDiff) {
-          setTurnDiff(res.turnDiff)
-        } else if (activeMsgId) {
-          const refreshed = await cliBridges
-            .getTurnDiff(targetSessionId, { assistantMessageId: activeMsgId })
-            .catch(() => null)
-          if (!isStillSelected()) return
-          if (refreshed) setTurnDiff(refreshed)
-        }
-        // Invalidate any earlier cumulative session diff fetch and refresh if open or loading.
-        const nextSessionDiffSeq = ++sessionDiffSeqRef.current
-        if (sessionDiffOpenRef.current || diffLoadingRef.current) {
-          setDiffLoading(true)
-          const nextSessionDiff = await cliBridges
-            .getSessionDiff(targetSessionId)
-            .catch(() => null)
-          if (
-            sessionDiffSeqRef.current === nextSessionDiffSeq &&
-            detailSeqRef.current === targetDetailSeq &&
-            selectedSessionIdRef.current === targetSessionId
-          ) {
-            if (nextSessionDiff) {
-              setSessionDiff(nextSessionDiff)
+        const actionSuccessText =
+          action === 'revert' ? '已撤销本轮文件变更' : '已重新应用本轮文件变更'
+
+        // Decouple session-level cumulative diff invalidation/refresh from the turn preview toggle:
+        // even if the user closed the turn diff card while waiting, refresh any open/loading cumulative diff.
+        let cumulativeRefreshFailed = false
+        if (isSameSession()) {
+          const nextSessionDiffSeq = ++sessionDiffSeqRef.current
+          if (sessionDiffOpenRef.current || diffLoadingRef.current) {
+            setDiffLoading(true)
+            setSessionDiffStaleError(null)
+            try {
+              const nextSessionDiff = await cliBridges.getSessionDiff(targetSessionId)
+              if (sessionDiffSeqRef.current === nextSessionDiffSeq && isSameSession()) {
+                setSessionDiff(nextSessionDiff)
+                setSessionDiffStaleError(null)
+              }
+            } catch (refreshErr) {
+              if (sessionDiffSeqRef.current === nextSessionDiffSeq && isSameSession()) {
+                cumulativeRefreshFailed = true
+                setSessionDiff(null)
+                setSessionDiffStaleError(
+                  refreshErr instanceof Error
+                    ? `${actionSuccessText}，但累计变更刷新失败：${refreshErr.message}`
+                    : `${actionSuccessText}，但累计变更刷新失败，请点击重新加载。`,
+                )
+              }
+            } finally {
+              if (sessionDiffSeqRef.current === nextSessionDiffSeq) {
+                setDiffLoading(false)
+              }
             }
-            setDiffLoading(false)
           }
         }
-        if (isStillSelected()) {
-          report(true, action === 'revert' ? '已撤销本轮文件变更' : '已重新应用本轮文件变更')
+
+        if (isStillSelectedTurn()) {
+          if (res.turnDiff) {
+            setTurnDiff(res.turnDiff)
+            setTurnDiffStaleMessage(null)
+          } else if (activeMsgId) {
+            const refreshed = await cliBridges
+              .getTurnDiff(targetSessionId, { assistantMessageId: activeMsgId })
+              .catch(() => null)
+            if (isStillSelectedTurn()) {
+              if (refreshed) {
+                setTurnDiff(refreshed)
+                setTurnDiffStaleMessage(null)
+              } else {
+                setTurnDiff(null)
+                setTurnDiffStaleMessage(`${actionSuccessText}，请重新加载本轮变更查看最新状态。`)
+              }
+            }
+          }
+          report(
+            true,
+            cumulativeRefreshFailed
+              ? `${actionSuccessText}（累计变更刷新失败，请点击重新加载）`
+              : actionSuccessText,
+          )
+        } else if (isSameSession()) {
+          report(
+            true,
+            cumulativeRefreshFailed
+              ? `${actionSuccessText}（累计变更刷新失败，请点击重新加载）`
+              : actionSuccessText,
+          )
         }
-      } else {
-        report(false, TURN_DIFF_ERROR_LABELS[res.code])
+      } else if (isStillSelectedTurn()) {
+        const reason = TURN_DIFF_ERROR_LABELS[res.code]
+        if (res.code === 'conflict' || res.code === 'not-found') {
+          setTurnDiff(null)
+          setTurnDiffStaleMessage(`${reason}，原预览已失效，请重新加载本轮变更后再操作。`)
+        }
+        report(false, reason)
       }
     } catch (err) {
-      if (!isStillSelected()) return
-      report(false, err instanceof Error ? err.message : '执行文件变更操作失败')
+      if (!isStillSelectedTurn()) return
+      const msg = err instanceof Error ? err.message : '执行文件变更操作失败'
+      if (/404|409|conflict|not-found|变更集|预览/iu.test(msg)) {
+        setTurnDiff(null)
+        setTurnDiffStaleMessage(`${msg}，请重新加载本轮变更后再试。`)
+      }
+      report(false, msg)
     } finally {
       if (turnDiffSeqRef.current === targetTurnSeq) {
         setTurnDiffBusy(false)
@@ -1405,12 +1467,13 @@ export function CliChatDrawer({
                   </div>
                 </div>
 
-                {sessionDiff && (
+                {(sessionDiff || sessionDiffStaleError) && (
                   <div className="candidate-box">
                     <div className="account-card-head">
                       <small>
-                        会话累计文件变更（{sessionDiff.files.length} 个文件
-                        {sessionDiff.truncated ? '，部分已截断' : ''}）
+                        {sessionDiff
+                          ? `会话累计文件变更（${sessionDiff.files.length} 个文件${sessionDiff.truncated ? '，部分已截断' : ''}）`
+                          : '会话累计文件变更'}
                       </small>
                       <button
                         type="button"
@@ -1419,19 +1482,34 @@ export function CliChatDrawer({
                         onClick={() => {
                           sessionDiffSeqRef.current += 1
                           setSessionDiff(null)
+                          setSessionDiffStaleError(null)
                           setDiffLoading(false)
                         }}
                       >
                         <X size={12} />
                       </button>
                     </div>
-                    {sessionDiff.files.length === 0 ? (
+                    {sessionDiffStaleError ? (
+                      <>
+                        <small>{sessionDiffStaleError}</small>
+                        <div className="account-actions">
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            disabled={diffLoading || turnDiffBusy}
+                            onClick={() => void handleInspectSessionDiff()}
+                          >
+                            重新加载累计变更
+                          </button>
+                        </div>
+                      </>
+                    ) : sessionDiff && sessionDiff.files.length === 0 ? (
                       <small>
                         {sessionDiff.truncated
                           ? '该会话的变更文件位于受保护或工作区外路径，已按安全策略隐藏。'
                           : '该会话暂无可展示的文件变更。'}
                       </small>
-                    ) : (
+                    ) : sessionDiff ? (
                       <div className="provider-list">
                         {sessionDiff.files.map(file => (
                           <div key={`sdiff-${file.relativePath}`} className="diff-file-card">
@@ -1449,7 +1527,7 @@ export function CliChatDrawer({
                           </div>
                         ))}
                       </div>
-                    )}
+                    ) : null}
                   </div>
                 )}
 
@@ -1595,8 +1673,39 @@ export function CliChatDrawer({
 
                           {msg.kind === 'assistant' && turnDiffMsgId === msg.id && (
                             <div className="candidate-box">
-                              {turnDiffBusy && !turnDiff ? (
+                              {turnDiffBusy && !turnDiff && !turnDiffStaleMessage ? (
                                 <small>正在读取本轮文件变更…</small>
+                              ) : turnDiffStaleMessage ? (
+                                <>
+                                  <div className="account-card-head">
+                                    <small>本轮变更需要刷新</small>
+                                    <button
+                                      type="button"
+                                      className="icon-xs ml-auto"
+                                      aria-label="关闭本轮变更"
+                                      onClick={() => {
+                                        turnDiffSeqRef.current += 1
+                                        setTurnDiffMsgId(null)
+                                        setTurnDiff(null)
+                                        setTurnDiffStaleMessage(null)
+                                        setTurnDiffBusy(false)
+                                      }}
+                                    >
+                                      <X size={12} />
+                                    </button>
+                                  </div>
+                                  <small>{turnDiffStaleMessage}</small>
+                                  <div className="account-actions">
+                                    <button
+                                      type="button"
+                                      className="mini-btn"
+                                      disabled={turnDiffBusy}
+                                      onClick={() => void handleInspectTurnDiff(msg.id, true)}
+                                    >
+                                      重新加载本轮变更
+                                    </button>
+                                  </div>
+                                </>
                               ) : turnDiff ? (
                                 <>
                                   <div className="account-card-head">
@@ -1612,6 +1721,7 @@ export function CliChatDrawer({
                                         turnDiffSeqRef.current += 1
                                         setTurnDiffMsgId(null)
                                         setTurnDiff(null)
+                                        setTurnDiffStaleMessage(null)
                                         setTurnDiffBusy(false)
                                       }}
                                     >
