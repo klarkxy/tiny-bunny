@@ -5,6 +5,7 @@ import {
   Compass,
   Copy,
   Download,
+  FileDiff,
   GitBranch,
   History,
   MessageCircleQuestion,
@@ -13,6 +14,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  RotateCw,
   Search,
   Send,
   Sparkles,
@@ -22,19 +24,38 @@ import {
 } from 'lucide-react'
 import type {
   ChatMessage,
+  CliBridgesBridge,
   CliBtwResult,
   CliChatBridge,
   CliChatFlag,
   CliChatFlagState,
+  CliDiffFile,
   CliGoal,
   CliPlanState,
   CliReviewRequest,
   CliRewindPreview,
   CliSession,
+  CliSessionDiff,
   CliSessionTree,
+  CliTurnDiff,
   CliUsageSummary,
   ConversationId,
 } from '@tiny-bunny/shared-contract'
+
+const DIFF_KIND_LABELS: Record<CliDiffFile['kind'], string> = {
+  added: '新增',
+  modified: '修改',
+  deleted: '删除',
+  renamed: '重命名',
+  unknown: '变更',
+}
+
+const TURN_DIFF_ERROR_LABELS: Record<'conflict' | 'not-found' | 'unavailable' | 'failed', string> = {
+  conflict: '工作区文件已发生冲突改动，无法直接应用该变更操作。',
+  'not-found': '未找到对应的变更记录，请刷新后重试。',
+  unavailable: '当前会话暂不支持变更撤销或重做。',
+  failed: '执行变更操作失败，原文件状态已保留。',
+}
 
 export type CliChatDrawerTab = 'usage' | 'sessions' | 'workflow'
 
@@ -360,6 +381,7 @@ export interface CliChatDrawerProps {
   readonly onClose: () => void
   readonly conversationId: ConversationId
   readonly cliChat?: CliChatBridge
+  readonly cliBridges?: CliBridgesBridge
   readonly onNotify?: (message: string) => void
   readonly onAskBtw?: (text: string) => Promise<void> | void
   readonly onConversationMutated?: () => void
@@ -371,6 +393,7 @@ export function CliChatDrawer({
   onClose,
   conversationId,
   cliChat,
+  cliBridges,
   onNotify,
   onAskBtw,
   onConversationMutated,
@@ -420,6 +443,13 @@ export function CliChatDrawer({
   const [rewindTargetMsgId, setRewindTargetMsgId] = useState<string | null>(null)
   const [rewindIncludeFiles, setRewindIncludeFiles] = useState(false)
   const [rewindPreview, setRewindPreview] = useState<CliRewindPreview | null>(null)
+  const [sessionDiff, setSessionDiff] = useState<CliSessionDiff | null>(null)
+  const [diffLoading, setDiffLoading] = useState(false)
+  const [turnDiffMsgId, setTurnDiffMsgId] = useState<string | null>(null)
+  const [turnDiff, setTurnDiff] = useState<CliTurnDiff | null>(null)
+  const [turnDiffBusy, setTurnDiffBusy] = useState(false)
+  const sessionDiffSeqRef = useRef(0)
+  const turnDiffSeqRef = useRef(0)
   const sessionsSeqRef = useRef(0)
   const detailSeqRef = useRef(0)
   const selectedSessionIdRef = useRef<string | undefined>(selectedSession?.id)
@@ -525,6 +555,13 @@ export function CliChatDrawer({
       setEditingMsgText('')
       setRewindTargetMsgId(null)
       setRewindPreview(null)
+      setSessionDiff(null)
+      setDiffLoading(false)
+      setTurnDiffMsgId(null)
+      setTurnDiff(null)
+      setTurnDiffBusy(false)
+      sessionDiffSeqRef.current += 1
+      turnDiffSeqRef.current += 1
       if (!cliChat) {
         setSessionTree({ session, children: [] })
         setSessionMessages([])
@@ -883,6 +920,89 @@ export function CliChatDrawer({
     report(true, '已导出 Markdown 文件')
   }
 
+  async function handleInspectSessionDiff() {
+    if (!cliBridges || !selectedSession || !detailReady || diffLoading) return
+    const targetSessionId = selectedSession.id
+    const seq = ++sessionDiffSeqRef.current
+    setDiffLoading(true)
+    try {
+      const diff = await cliBridges.getSessionDiff(targetSessionId)
+      if (seq !== sessionDiffSeqRef.current || selectedSessionIdRef.current !== targetSessionId) {
+        return
+      }
+      setSessionDiff(diff)
+    } catch (err) {
+      if (seq !== sessionDiffSeqRef.current) return
+      report(false, err instanceof Error ? err.message : '读取会话变更对比失败')
+    } finally {
+      if (seq === sessionDiffSeqRef.current) setDiffLoading(false)
+    }
+  }
+
+  async function handleInspectTurnDiff(assistantMessageId: string) {
+    if (!cliBridges || !selectedSession || !detailReady || turnDiffBusy) return
+    if (turnDiffMsgId === assistantMessageId && turnDiff) {
+      setTurnDiffMsgId(null)
+      setTurnDiff(null)
+      return
+    }
+    const targetSessionId = selectedSession.id
+    const seq = ++turnDiffSeqRef.current
+    setTurnDiffMsgId(assistantMessageId)
+    setTurnDiff(null)
+    setTurnDiffBusy(true)
+    try {
+      const diff = await cliBridges.getTurnDiff(targetSessionId, { assistantMessageId })
+      if (seq !== turnDiffSeqRef.current || selectedSessionIdRef.current !== targetSessionId) return
+      setTurnDiff(diff)
+    } catch (err) {
+      if (seq !== turnDiffSeqRef.current) return
+      setTurnDiffMsgId(null)
+      report(false, err instanceof Error ? err.message : '读取本轮文件变更失败')
+    } finally {
+      if (seq === turnDiffSeqRef.current) setTurnDiffBusy(false)
+    }
+  }
+
+  async function handleMutateTurnDiff(action: 'revert' | 'reapply') {
+    if (!cliBridges || !selectedSession || !turnDiff?.changeSetId || turnDiffBusy) return
+    const targetSessionId = selectedSession.id
+    const changeSetId = turnDiff.changeSetId
+    const activeMsgId = turnDiffMsgId
+    setTurnDiffBusy(true)
+    try {
+      const res =
+        action === 'revert'
+          ? await cliBridges.revertTurnDiff(targetSessionId, changeSetId)
+          : await cliBridges.reapplyTurnDiff(targetSessionId, changeSetId)
+      if (selectedSessionIdRef.current !== targetSessionId) return
+      if (res.success) {
+        if (res.turnDiff) setTurnDiff(res.turnDiff)
+        else if (activeMsgId) {
+          const refreshed = await cliBridges
+            .getTurnDiff(targetSessionId, { assistantMessageId: activeMsgId })
+            .catch(() => null)
+          if (refreshed && selectedSessionIdRef.current === targetSessionId) setTurnDiff(refreshed)
+        }
+        if (sessionDiff !== null) {
+          const nextSessionDiff = await cliBridges
+            .getSessionDiff(targetSessionId)
+            .catch(() => null)
+          if (selectedSessionIdRef.current === targetSessionId) {
+            setSessionDiff(nextSessionDiff)
+          }
+        }
+        report(true, action === 'revert' ? '已撤销本轮文件变更' : '已重新应用本轮文件变更')
+      } else {
+        report(false, TURN_DIFF_ERROR_LABELS[res.code])
+      }
+    } catch (err) {
+      report(false, err instanceof Error ? err.message : '执行文件变更操作失败')
+    } finally {
+      setTurnDiffBusy(false)
+    }
+  }
+
   const rewindHasConflict = useMemo(
     () => Boolean(rewindPreview?.files.some(f => f.state === 'conflict')),
     [rewindPreview],
@@ -1200,6 +1320,16 @@ export function CliChatDrawer({
                 <div className="account-card-head">
                   <strong className="truncate">{selectedSession.title || '会话详情'}</strong>
                   <div className="account-actions ml-auto">
+                    {cliBridges && (
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={!detailReady || diffLoading}
+                        onClick={() => void handleInspectSessionDiff()}
+                      >
+                        <FileDiff size={12} /> {diffLoading ? '读取中…' : '变更'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="mini-btn"
@@ -1218,6 +1348,46 @@ export function CliChatDrawer({
                     </button>
                   </div>
                 </div>
+
+                {sessionDiff && (
+                  <div className="candidate-box">
+                    <div className="account-card-head">
+                      <small>
+                        会话累计文件变更（{sessionDiff.files.length} 个文件
+                        {sessionDiff.truncated ? '，部分已截断' : ''}）
+                      </small>
+                      <button
+                        type="button"
+                        className="icon-xs ml-auto"
+                        aria-label="关闭会话变更对比"
+                        onClick={() => setSessionDiff(null)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                    {sessionDiff.files.length === 0 ? (
+                      <small>该会话暂无可展示的文件变更。</small>
+                    ) : (
+                      <div className="provider-list">
+                        {sessionDiff.files.map(file => (
+                          <div key={`sdiff-${file.relativePath}`} className="diff-file-card">
+                            <div className="account-row">
+                              <span className="provider-badge">{DIFF_KIND_LABELS[file.kind]}</span>
+                              <small style={{ wordBreak: 'break-all' }}>{file.relativePath}</small>
+                              {(file.additions !== undefined || file.deletions !== undefined) && (
+                                <small className="ml-auto">
+                                  +{file.additions ?? 0} / -{file.deletions ?? 0}
+                                </small>
+                              )}
+                            </div>
+                            {file.patch && <pre className="diff-patch">{file.patch}</pre>}
+                            {file.truncated && <small>（该文件差异已截断展示）</small>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <label className="account-check">
                   <input
@@ -1346,6 +1516,99 @@ export function CliChatDrawer({
                               >
                                 <GitBranch size={12} /> 从此分叉
                               </button>
+                              {cliBridges && (
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  disabled={turnDiffBusy}
+                                  onClick={() => void handleInspectTurnDiff(msg.id)}
+                                >
+                                  <FileDiff size={12} /> 本轮变更
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {msg.kind === 'assistant' && turnDiffMsgId === msg.id && (
+                            <div className="candidate-box">
+                              {turnDiffBusy && !turnDiff ? (
+                                <small>正在读取本轮文件变更…</small>
+                              ) : turnDiff ? (
+                                <>
+                                  <div className="account-card-head">
+                                    <small>
+                                      本轮变更（{turnDiff.files.length} 个文件
+                                      {turnDiff.truncated ? '，部分已截断' : ''}）
+                                    </small>
+                                    <button
+                                      type="button"
+                                      className="icon-xs ml-auto"
+                                      aria-label="关闭本轮变更"
+                                      onClick={() => {
+                                        setTurnDiffMsgId(null)
+                                        setTurnDiff(null)
+                                      }}
+                                    >
+                                      <X size={12} />
+                                    </button>
+                                  </div>
+                                  {turnDiff.files.length === 0 ? (
+                                    <small>本轮未产生文件改动。</small>
+                                  ) : (
+                                    <div className="provider-list">
+                                      {turnDiff.files.map(file => (
+                                        <div
+                                          key={`tdiff-${msg.id}-${file.relativePath}`}
+                                          className="diff-file-card"
+                                        >
+                                          <div className="account-row">
+                                            <span className="provider-badge">
+                                              {DIFF_KIND_LABELS[file.kind]}
+                                            </span>
+                                            <small style={{ wordBreak: 'break-all' }}>
+                                              {file.relativePath}
+                                            </small>
+                                            {(file.additions !== undefined ||
+                                              file.deletions !== undefined) && (
+                                              <small className="ml-auto">
+                                                +{file.additions ?? 0} / -{file.deletions ?? 0}
+                                              </small>
+                                            )}
+                                          </div>
+                                          {file.patch && (
+                                            <pre className="diff-patch">{file.patch}</pre>
+                                          )}
+                                          {file.truncated && <small>（该文件差异已截断展示）</small>}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                  {turnDiff.changeSetId && (turnDiff.canUndo || turnDiff.canReapply) && (
+                                    <div className="account-actions justify-end">
+                                      {turnDiff.canUndo && (
+                                        <button
+                                          type="button"
+                                          className="mini-btn"
+                                          disabled={turnDiffBusy}
+                                          onClick={() => void handleMutateTurnDiff('revert')}
+                                        >
+                                          <RotateCcw size={12} /> 撤销本轮变更
+                                        </button>
+                                      )}
+                                      {turnDiff.canReapply && (
+                                        <button
+                                          type="button"
+                                          className="mini-btn primary-soft"
+                                          disabled={turnDiffBusy}
+                                          onClick={() => void handleMutateTurnDiff('reapply')}
+                                        >
+                                          <RotateCw size={12} /> 重新应用
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+                                </>
+                              ) : null}
                             </div>
                           )}
 

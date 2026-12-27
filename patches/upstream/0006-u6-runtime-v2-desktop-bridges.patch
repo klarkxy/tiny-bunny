@@ -1,0 +1,253 @@
+diff --git a/packages/local-runtime-v2/src/local/host-contract.ts b/packages/local-runtime-v2/src/local/host-contract.ts
+index 912758af..c2bd55b1 100644
+--- a/packages/local-runtime-v2/src/local/host-contract.ts
++++ b/packages/local-runtime-v2/src/local/host-contract.ts
+@@ -121,11 +121,63 @@ interface CreateLocalRuntimeHostOptions extends V1CreateLocalRuntimeHostOptions
+ interface CreatedLocalRuntimeHost extends V1CreatedLocalRuntimeHost {
+   application?: LocalRuntimeApplication;
+   cliService?: import('./cli-service.js').CliService;
++  desktopBridges?: DesktopRuntimeBridges;
++}
++
++/** Narrow desktop MCP live-probe bridge (only configured connection test + live tool listing). */
++interface DesktopRuntimeMcpLiveBridge {
++  readonly testConfiguredServer: (
++    name: string,
++  ) => ReturnType<
++    import('../service/mcp/index.js').InitializedMcpService['runtime']['testConfiguredServer']
++  >;
++  readonly listToolsLive: (
++    server: string,
++    context?: Parameters<
++      import('../service/mcp/index.js').InitializedMcpService['runtime']['listToolsLive']
++    >[1],
++  ) => ReturnType<
++    import('../service/mcp/index.js').InitializedMcpService['runtime']['listToolsLive']
++  >;
++}
++
++/** Narrow desktop Diff bridge (reuses SessionDiffApplication without exposing broader services). */
++interface DesktopRuntimeDiffBridge {
++  readonly getSessionDiff: import('../application/session/diff-application.js').SessionDiffApplication['getSessionDiff'];
++  readonly getTurnDiff: import('../application/session/diff-application.js').SessionDiffApplication['getTurnDiff'];
++  readonly revertTurnDiff: import('../application/session/diff-application.js').SessionDiffApplication['revertTurnDiff'];
++  readonly reapplyTurnDiff: import('../application/session/diff-application.js').SessionDiffApplication['reapplyTurnDiff'];
++}
++
++/** Narrow desktop Sandbox bridge (status, sanitized violations, and transactional config commit). */
++interface DesktopRuntimeSandboxBridge {
++  readonly status: () => ReturnType<
++    import('../service/sandbox/index.js').LocalSandboxService['status']
++  >;
++  readonly violations: () => ReturnType<
++    import('../service/sandbox/index.js').LocalSandboxService['violations']
++  >;
++  readonly applyConfig: (
++    candidate: unknown,
++  ) => ReturnType<import('../service/sandbox/index.js').LocalSandboxService['applyConfig']>;
++}
++
++/** Narrow desktop-only internal runtime bridges; omits full services, credentials, and private stores. */
++interface DesktopRuntimeBridges {
++  readonly cron?: import('../service/cron/index.js').CronService;
++  readonly hookConfig?: import('../service/hook-config/index.js').HookConfigManagement;
++  readonly mcpLive?: DesktopRuntimeMcpLiveBridge;
++  readonly diff?: DesktopRuntimeDiffBridge;
++  readonly sandbox?: DesktopRuntimeSandboxBridge;
+ }
+ 
+ export type {
+   CreateLocalRuntimeHostOptions,
+   CreatedLocalRuntimeHost,
++  DesktopRuntimeBridges,
++  DesktopRuntimeDiffBridge,
++  DesktopRuntimeMcpLiveBridge,
++  DesktopRuntimeSandboxBridge,
+   LocalRuntimeApplication,
+   LocalRuntimePendingPermission,
+   LocalRuntimeProductHostOptions,
+diff --git a/packages/local-runtime-v2/src/runtime.ts b/packages/local-runtime-v2/src/runtime.ts
+index f9bac829..8532c97b 100644
+--- a/packages/local-runtime-v2/src/runtime.ts
++++ b/packages/local-runtime-v2/src/runtime.ts
+@@ -33,6 +33,7 @@ import { createCliService } from "./local/app.js";
+ import type {
+   CreateLocalRuntimeHostOptions,
+   CreatedLocalRuntimeHost,
++  DesktopRuntimeBridges,
+   LocalRuntimeProductHostOptions,
+ } from "./local/host-contract.js";
+ import {
+@@ -440,10 +441,38 @@ function createStartedHost(
+   ready: Promise<void>,
+ ): CreatedLocalRuntimeHost {
+   const cliService = ownerRuntime ? createCliService(ownerRuntime.services) : undefined;
++  const desktopBridges: DesktopRuntimeBridges | undefined = ownerRuntime
++    ? {
++        ...(ownerRuntime.services.cron ? { cron: ownerRuntime.services.cron } : {}),
++        hookConfig: ownerRuntime.services.hookConfig,
++        mcpLive: {
++          testConfiguredServer: (name) =>
++            ownerRuntime.services.mcpRuntime.testConfiguredServer(name),
++          listToolsLive: (server, context) =>
++            ownerRuntime.services.mcpRuntime.listToolsLive(server, context),
++        },
++        diff: {
++          getSessionDiff: (ctx, req) =>
++            ownerRuntime.services.applications.session.diff.getSessionDiff(ctx, req),
++          getTurnDiff: (ctx, req) =>
++            ownerRuntime.services.applications.session.diff.getTurnDiff(ctx, req),
++          revertTurnDiff: (ctx, req) =>
++            ownerRuntime.services.applications.session.diff.revertTurnDiff(ctx, req),
++          reapplyTurnDiff: (ctx, req) =>
++            ownerRuntime.services.applications.session.diff.reapplyTurnDiff(ctx, req),
++        },
++        sandbox: {
++          status: () => ownerRuntime.services.sandbox.status(),
++          violations: () => ownerRuntime.services.sandbox.violations(),
++          applyConfig: (candidate) => ownerRuntime.services.sandbox.applyConfig(candidate),
++        },
++      }
++    : undefined;
+   return {
+     ...v1,
+     ...(ownerRuntime ? { application: ownerRuntime.services.application } : {}),
+     ...(cliService ? { cliService } : {}),
++    ...(desktopBridges ? { desktopBridges } : {}),
+     apiHost: v1.apiHost,
+     ready,
+     ...(ownerRuntime
+diff --git a/packages/local-runtime-v2/src/services.ts b/packages/local-runtime-v2/src/services.ts
+index 3174fc5f..f5c6e760 100644
+--- a/packages/local-runtime-v2/src/services.ts
++++ b/packages/local-runtime-v2/src/services.ts
+@@ -178,6 +178,7 @@ import {
+   type CronTurnDeliveryPort,
+   type InitializedCronService,
+ } from "./service/cron/index.js";
++import type { HookConfigManagement } from "./service/hook-config/index.js";
+ import {
+   createRuntimeInspector,
+   type ComposedInspector,
+@@ -318,6 +319,7 @@ export interface RuntimeServices extends RuntimeMiniAppServices {
+   readonly application: LocalRuntimeApplication;
+   readonly sessionActivity?: SessionActivityApplication;
+   readonly plugin: InitializedPluginService["plugin"];
++  readonly hookConfig: HookConfigManagement;
+   readonly mcp: McpSettingsService;
+   readonly mcpRuntime: InitializedMcpService["runtime"];
+   readonly mcpAuth?: McpAuthFacade;
+@@ -477,6 +479,7 @@ interface InitializedRuntimeServiceOwners {
+   /** Electron-only scheduled execution capability; absent on embedded CLI. */
+   readonly cron: InitializedCronService | undefined;
+   readonly plugin: ReturnType<typeof initializePluginService>;
++  readonly hookConfig: HookConfigManagement;
+   readonly miniAppComposition: RuntimeMiniAppComposition;
+   readonly mcp: InitializedMcpService;
+   readonly agentApplication: AgentApplication;
+@@ -773,6 +776,7 @@ export async function createRuntimeServices(
+       nowMs,
+     }),
+     plugin: owners.plugin.plugin,
++    hookConfig: owners.hookConfig,
+     mcp: owners.mcp.service,
+     mcpRuntime: owners.mcp.runtime,
+     ...(owners.mcp.auth ? { mcpAuth: owners.mcp.auth } : {}),
+@@ -999,6 +1003,7 @@ async function initializeRuntimeServiceOwners(
+       turnSystem,
+       cron,
+       plugin,
++      hookConfig: pluginHooks.hookConfig,
+       miniAppComposition,
+       mcp,
+       agentApplication: sessionApplications.agentApplication,
+diff --git a/packages/local-runtime/src/config/update.ts b/packages/local-runtime/src/config/update.ts
+index 9220eb20..2e233e72 100644
+--- a/packages/local-runtime/src/config/update.ts
++++ b/packages/local-runtime/src/config/update.ts
+@@ -1,7 +1,13 @@
+ import { randomBytes } from 'node:crypto';
+ import fs from 'node:fs';
+ import { dirname, join } from 'node:path';
+-import { getConfig, getConfigPath, minimaxApiModels, resetConfig } from '@mavis/config';
++import {
++  getConfig,
++  getConfigPath,
++  minimaxApiModels,
++  parseSandboxConfig,
++  resetConfig,
++} from '@mavis/config';
+ import yaml from 'js-yaml';
+ import lockfile from 'proper-lockfile';
+ 
+@@ -25,6 +31,7 @@ const LOCAL_CONFIG_MUTABLE_FIELDS = new Set([
+   'thinking',
+   'memory',
+   'review',
++  'sandbox',
+   'worktreeRefreshBeforeCreate',
+   'agents',
+ ]);
+@@ -334,7 +341,9 @@ function applyLocalConfigUpdate(raw: Record<string, unknown>, body: Record<strin
+         field === 'review.mode' ||
+         field === 'permission.nativeDelete' ||
+         field === 'worktreeRefreshBeforeCreate' ||
+-        field === 'promptSuggestion.enabled'
++        field === 'promptSuggestion.enabled' ||
++        field === 'sandbox' ||
++        field === 'bunny.memory.enabled'
+       ) {
+         throw new LocalConfigValidationError(`Unsupported config update operation for ${field}`);
+       }
+@@ -373,7 +382,13 @@ function applyLocalConfigSet(raw: Record<string, unknown>, field: string, value:
+ }
+ 
+ function assertMutableConfigField(field: string): void {
+-  if (field === 'permission.policyOwner' || field === 'permission.storageWriteVersion') return;
++  if (
++    field === 'permission.policyOwner' ||
++    field === 'permission.storageWriteVersion' ||
++    field === 'bunny.memory.enabled'
++  ) {
++    return;
++  }
+   const parts = field.split('.');
+   const [root, ...children] = parts;
+   if (
+@@ -417,6 +432,36 @@ function validateLocalConfigValue(field: string, value: unknown): unknown {
+     if (typeof value === 'boolean') return value;
+     throw new LocalConfigValidationError('Invalid worktreeRefreshBeforeCreate');
+   }
++  if (field === 'bunny.memory.enabled') {
++    if (typeof value === 'boolean') return value;
++    throw new LocalConfigValidationError('Invalid bunny.memory.enabled');
++  }
++  if (field === 'sandbox') {
++    if (!isPlainRecord(value)) {
++      throw new LocalConfigValidationError('Invalid sandbox config');
++    }
++    assertSafeConfigRecord(value);
++    try {
++      const parsed = parseSandboxConfig(value);
++      return {
++        enabled: parsed.enabled,
++        filesystem: {
++          policy: { mode: parsed.filesystem.policy.mode },
++          denyRead: [...parsed.filesystem.denyRead],
++          denyWrite: [...parsed.filesystem.denyWrite],
++        },
++        network: {
++          policy: { mode: parsed.network.policy.mode },
++          deniedDomains: [...parsed.network.deniedDomains],
++        },
++        localAccess: parsed.localAccess,
++      };
++    } catch (error) {
++      throw new LocalConfigValidationError(
++        error instanceof Error ? error.message : 'Invalid sandbox config',
++      );
++    }
++  }
+   if (field === 'review.mode') {
+     return validateReviewMode(value);
+   }

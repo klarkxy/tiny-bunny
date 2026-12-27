@@ -454,6 +454,15 @@ export class CliChatService {
     return handle;
   }
 
+  toPublicSessionHandle(runtimeSessionId: string): ConversationId | undefined {
+    const trimmed = runtimeSessionId.trim();
+    if (!trimmed) return undefined;
+    const bunnyId = this.deps.getBunnyMainSessionId();
+    if (bunnyId && trimmed === bunnyId) return 'bunny';
+    if (this.deps.isHiddenRuntimeSessionId(trimmed)) return undefined;
+    return this.issueHandleForRuntimeSession(trimmed);
+  }
+
   resolveVisibleSessionForExtensions(rawHandle: string): {
     readonly handle: ConversationId;
     readonly runtimeSessionId: string;

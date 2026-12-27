@@ -1,0 +1,1059 @@
+import assert from 'node:assert/strict';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+import type { CoreHookEditMeta } from '@tiny-bunny/core-contract';
+import type {
+  CliCronDefinition,
+  CliCronPage,
+  CliCronRun,
+  CliHookList,
+  CliMcpProbeResult,
+  CliMemoryProfile,
+  CliMemoryState,
+  CliMemoryTopic,
+  CliMemoryTopicDetail,
+  CliSandboxStatus,
+  CliSandboxViolation,
+  CliSessionDiff,
+  CliTurnDiff,
+  CliTurnDiffMutationResult,
+} from '@tiny-bunny/shared-contract';
+import { assertSafeIsolatedDataDir, resolveIsolatedDataDir } from './data-dir.js';
+import type { TinyBunnyRuntimeHost } from './runtime-host.js';
+import { startCoreServer, type RunningCoreServer } from './server/http-server.js';
+
+interface VerifyCliOptions {
+  readonly dataDir?: string;
+  readonly keepDataDir: boolean;
+}
+
+function parseVerifyArgs(argv: readonly string[]): VerifyCliOptions {
+  let dataDir: string | undefined;
+  let keepDataDir = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === '--data-dir') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('-')) throw new Error('--data-dir requires a path');
+      dataDir = next;
+      i += 1;
+    } else if (arg.startsWith('--data-dir=')) {
+      dataDir = arg.slice('--data-dir='.length);
+    } else if (arg === '--keep-data-dir') {
+      keepDataDir = true;
+    }
+  }
+  return { dataDir, keepDataDir };
+}
+
+interface HttpResult {
+  readonly status: number;
+  readonly body: string;
+  json<T>(): T;
+}
+
+function rawHttpRequest(options: {
+  readonly port: number;
+  readonly method: string;
+  readonly path: string;
+  readonly headers?: Record<string, string>;
+  readonly body?: string;
+}): Promise<HttpResult> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: options.port,
+        path: options.path,
+        method: options.method,
+        headers: {
+          Host: `127.0.0.1:${options.port}`,
+          ...(options.body !== undefined
+            ? {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Content-Length': String(Buffer.byteLength(options.body, 'utf8')),
+              }
+            : {}),
+          ...(options.headers ?? {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          resolve({
+            status: res.statusCode ?? 0,
+            body,
+            json<T>() {
+              return JSON.parse(body) as T;
+            },
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (options.body !== undefined) req.write(options.body);
+    req.end();
+  });
+}
+
+function authHeaders(token: string, port: number): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    Host: `127.0.0.1:${port}`,
+    Origin: `http://127.0.0.1:${port}`,
+  };
+}
+
+function resolveVerifyWorkspace(cliDataDir?: string): {
+  readonly runRoot: string;
+  readonly dataDir: string;
+  readonly workspaceDir: string;
+  readonly projectDir: string;
+} {
+  const baseRoot = cliDataDir
+    ? path.resolve(cliDataDir)
+    : resolveIsolatedDataDir(undefined, `p2-bridges-${Date.now()}`);
+  // Always assert safety BEFORE creating directories or writing files.
+  assertSafeIsolatedDataDir(baseRoot);
+  mkdirSync(baseRoot, { recursive: true });
+  const runRoot = mkdtempSync(path.join(baseRoot, 'p2-bridges-run-'));
+  const dataDir = path.join(runRoot, 'data');
+  const workspaceDir = path.join(runRoot, 'workspace');
+  const projectDir = path.join(runRoot, 'authorized-project');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workspaceDir, { recursive: true });
+  mkdirSync(projectDir, { recursive: true });
+  return { runRoot, dataDir, workspaceDir, projectDir };
+}
+
+async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
+  const { runRoot, dataDir, workspaceDir, projectDir } = resolveVerifyWorkspace(cliOptions.dataDir);
+  const homeMinimaxDir = path.join(os.homedir(), '.minimax');
+  const homeMinimaxBefore = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+
+  const checks: string[] = [];
+  const pass = (label: string) => {
+    checks.push(label);
+    console.log(`[PASS] ${label}`);
+  };
+
+  let server1: RunningCoreServer | undefined;
+  let server2: RunningCoreServer | undefined;
+
+  try {
+    server1 = await startCoreServer({
+      dataDir,
+      defaultWorkspaceDir: workspaceDir,
+      runtimeMode: 'live',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+
+    const liveHost = await (
+      server1.engine as unknown as { ensureLiveRuntime(): Promise<TinyBunnyRuntimeHost | undefined> }
+    ).ensureLiveRuntime();
+    assert.ok(liveHost, 'Live runtime host must boot for P2-E verification');
+    assert.ok(liveHost.host.desktopBridges, 'U6 desktopBridges must be exposed on live runtime host');
+    assert.ok(liveHost.host.desktopBridges.cron, 'U6 desktopBridges.cron must be present');
+    assert.ok(liveHost.host.desktopBridges.hookConfig, 'U6 desktopBridges.hookConfig must be present');
+    assert.ok(liveHost.host.desktopBridges.mcpLive, 'U6 desktopBridges.mcpLive must be present');
+    assert.ok(liveHost.host.desktopBridges.diff, 'U6 desktopBridges.diff must be present');
+    assert.ok(liveHost.host.desktopBridges.sandbox, 'U6 desktopBridges.sandbox must be present');
+
+    // -------------------------------------------------------------------------
+    // 1. Cron V2: CRUD, hidden session rejection, idempotent trigger, status honesty & restart readback
+    // -------------------------------------------------------------------------
+    const badTargetRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/cron/definitions',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        name: 'Forbidden MiniApp Target',
+        prompt: 'Should fail',
+        schedule: { kind: 'once', runAtMs: Date.now() + 3_600_000 },
+        sessionTarget: { mode: 'sessionId', sessionId: 'miniapp:secret-app' },
+      }),
+    });
+    assert.equal(badTargetRes.status, 403, 'Cron targeting miniapp hidden session must be rejected with 403');
+
+    const createCronRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/cron/definitions',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        name: 'Morning Digest',
+        prompt: 'Summarize today tasks',
+        schedule: { kind: 'recurring', expression: '0 9 * * *', timezone: 'Asia/Shanghai', maxRuns: 10 },
+        sessionTarget: { mode: 'new' },
+        enabled: true,
+      }),
+    });
+    assert.equal(createCronRes.status, 200, createCronRes.body);
+    const createdCron = createCronRes.json<CliCronDefinition>();
+    assert.equal(createdCron.name, 'Morning Digest');
+    assert.equal(createdCron.enabled, true);
+    assert.equal(createdCron.schedule.kind, 'recurring');
+
+    const listCronRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/cron/definitions?limit=10',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(listCronRes.status, 200);
+    const cronPage = listCronRes.json<CliCronPage<CliCronDefinition>>();
+    assert.ok(cronPage.items.some((c) => c.cronId === createdCron.cronId));
+
+    const patchCronRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PATCH',
+      path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        name: 'Morning Digest Updated',
+        sessionTarget: { mode: 'sessionId', sessionId: 'bunny' },
+      }),
+    });
+    assert.equal(patchCronRes.status, 200, patchCronRes.body);
+    const patchedCron = patchCronRes.json<CliCronDefinition>();
+    assert.equal(patchedCron.name, 'Morning Digest Updated');
+    assert.deepEqual(patchedCron.sessionTarget, { mode: 'sessionId', sessionId: 'bunny' });
+
+    const disableCronRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}/enabled`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(disableCronRes.status, 200);
+    assert.equal(disableCronRes.json<CliCronDefinition>().enabled, false);
+
+    // Trigger manual run with stable requestId twice -> must converge idempotently!
+    const origTrigger = liveHost.host.desktopBridges.cron.triggerManualRun.bind(
+      liveHost.host.desktopBridges.cron,
+    );
+    let triggerCallCount = 0;
+    const bunnyRoot = await liveHost.cliService.getBunnyRoot();
+    liveHost.host.desktopBridges.cron.triggerManualRun = (async (cid, ctx) => {
+      triggerCallCount += 1;
+      return {
+        runId: `run-idemp-${ctx?.requestId ?? 'none'}`,
+        cronId: cid,
+        triggerSource: 'manual',
+        sessionId: bunnyRoot.mainSessionId,
+        status: 'delivered',
+        createdAtMs: Date.now(),
+        deliveredAtMs: Date.now(),
+      };
+    }) as typeof liveHost.host.desktopBridges.cron.triggerManualRun;
+
+    const trig1 = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}/run`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ requestId: 'req-fixed-1' }),
+    });
+    const trig2 = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}/run`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ requestId: 'req-fixed-1' }),
+    });
+    assert.equal(trig1.status, 200, trig1.body);
+    assert.equal(trig2.status, 200, trig2.body);
+    const run1 = trig1.json<CliCronRun>();
+    const run2 = trig2.json<CliCronRun>();
+    assert.equal(run1.runId, run2.runId, 'Reusing requestId must converge to the same manual run');
+    assert.equal(triggerCallCount, 1, 'Duplicate requestId must be deduplicated');
+    assert.equal(run1.status, 'delivered', 'Delivered status must stay delivered (never completed)');
+    assert.equal(run1.sessionId, 'bunny', 'Cron run sessionId must be mapped to opaque public handle');
+    liveHost.host.desktopBridges.cron.triggerManualRun = origTrigger;
+
+    const runsRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}/runs?limit=5`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(runsRes.status, 200);
+    assert.ok(Array.isArray(runsRes.json<CliCronPage<CliCronRun>>().items));
+
+    // Create a second disposable cron and delete it
+    const tempCron = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/bridges/cron/definitions',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({
+          name: 'Disposable Once',
+          prompt: 'One shot',
+          schedule: { kind: 'once', runAtMs: Date.now() + 7_200_000 },
+          sessionTarget: { mode: 'new' },
+          enabled: false,
+        }),
+      })
+    ).json<CliCronDefinition>();
+    const delCronRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'DELETE',
+      path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(tempCron.cronId)}`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(delCronRes.status, 204);
+    pass('Cron V2 CRUD, hidden-session 403 guard, idempotent manual trigger & runs pagination verified');
+
+    // -------------------------------------------------------------------------
+    // 2. Hooks Management: user/project authorization, revision 409, zero command/path leak
+    // -------------------------------------------------------------------------
+    const badUserHookRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/hooks?scope=user&folderId=f-any',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(badUserHookRes.status, 400, 'User scope hooks must reject folderId');
+
+    const unauthProjHookRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/hooks?scope=project&folderId=not-granted',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.ok(
+      unauthProjHookRes.status === 403 || unauthProjHookRes.status === 404,
+      'Project scope hooks must reject unauthorized folderId',
+    );
+
+    // Grant project folder
+    const grantRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/folders/grants',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        folder: { id: 'proj-hooks', name: 'authorized-project', kind: 'folder' },
+        path: projectDir,
+        access: 'read-write',
+      }),
+    });
+    assert.equal(grantRes.status, 200, grantRes.body);
+
+    const editMetaCreateRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/hooks/edit-meta?scope=project&folderId=proj-hooks',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(editMetaCreateRes.status, 200, editMetaCreateRes.body);
+    assert.ok(!editMetaCreateRes.body.includes(projectDir), 'edit-meta must never leak configPath/projectDir');
+    const createMeta = editMetaCreateRes.json<CoreHookEditMeta>();
+
+    const createHookRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/hooks',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: createMeta.revision,
+        definition: {
+          name: 'Lint Check',
+          event: 'PostToolUse',
+          matcher: 'Edit',
+          command: 'echo secret-cmd-never-in-public-list',
+          timeoutSeconds: 5,
+        },
+      }),
+    });
+    assert.equal(createHookRes.status, 200, createHookRes.body);
+    assert.ok(
+      !createHookRes.body.includes('secret-cmd-never-in-public-list') &&
+        !createHookRes.body.includes(projectDir) &&
+        !createHookRes.body.includes('configPath'),
+      'Public CliHookList must NEVER leak command, commandWindows, or configPath',
+    );
+    const createdHookList = createHookRes.json<CliHookList & { hookId: string }>();
+    assert.equal(createdHookList.hooks.length, 1);
+    assert.equal(createdHookList.hooks[0]?.name, 'Lint Check');
+
+    // Main-only edit-meta for existing hook carries command for Main window (still no configPath)
+    const editMetaUpdateRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: `/v1/cli/bridges/hooks/edit-meta?scope=project&folderId=proj-hooks&hookId=${encodeURIComponent(createdHookList.hookId)}`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(editMetaUpdateRes.status, 200);
+    const editMetaUpdate = editMetaUpdateRes.json<CoreHookEditMeta>();
+    assert.equal(editMetaUpdate.definition?.command, 'echo secret-cmd-never-in-public-list');
+    assert.ok(!editMetaUpdateRes.body.includes(projectDir));
+
+    // Stale expectedRevision MUST return 409 CONFLICT
+    const staleHookRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}/enabled`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: 'stale-rev-000',
+        enabled: false,
+      }),
+    });
+    assert.equal(staleHookRes.status, 409, 'Stale hook expectedRevision must fail with 409');
+
+    // Toggle hook & scope with current revision
+    const toggleHookRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}/enabled`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: createdHookList.revision,
+        enabled: false,
+      }),
+    });
+    assert.equal(toggleHookRes.status, 200, toggleHookRes.body);
+    const afterToggle = toggleHookRes.json<CliHookList>();
+    assert.equal(afterToggle.hooks[0]?.enabled, false);
+
+    const toggleScopeRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/bridges/hooks/scope/enabled',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: afterToggle.revision,
+        enabled: false,
+      }),
+    });
+    assert.equal(toggleScopeRes.status, 200, toggleScopeRes.body);
+    const afterScopeToggle = toggleScopeRes.json<CliHookList>();
+    assert.equal(afterScopeToggle.enabled, false);
+
+    const delHookRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'DELETE',
+      path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: afterScopeToggle.revision,
+      }),
+    });
+    assert.equal(delHookRes.status, 200, delHookRes.body);
+    assert.equal(delHookRes.json<CliHookList>().hooks.length, 0);
+
+    // Revoke folder grant -> project hooks must immediately be rejected
+    await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/settings',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ kind: 'revoke-folder', folderId: 'proj-hooks' }),
+    });
+    const afterRevokeHookRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/hooks?scope=project&folderId=proj-hooks',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.ok(
+      afterRevokeHookRes.status === 403 || afterRevokeHookRes.status === 404,
+      'Revoked project folder must block Hooks access',
+    );
+    pass('Hooks Management (user/project grants, 409 revision conflict, revoke block & zero secret/path leak) verified');
+
+    // -------------------------------------------------------------------------
+    // 3. Real Live MCP Probe (testConfiguredServer gate; NEVER fake connected from listToolsLive fallback)
+    // -------------------------------------------------------------------------
+    const createMcpRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/extensions/mcp/servers',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        name: 'probe-live-demo',
+        transport: 'stdio',
+        command: 'node',
+        args: ['-e', 'process.exit(0)'],
+      }),
+    });
+    assert.equal(createMcpRes.status, 200, createMcpRes.body);
+
+    const mcpLive = liveHost.host.desktopBridges.mcpLive;
+    const origTestConfigured = mcpLive.testConfiguredServer;
+    const origListToolsLive = mcpLive.listToolsLive;
+
+    // 3a. Pool disabled (default enableLiveMcp: false) -> even if listToolsLive returns static tools, MUST report unavailable!
+    let listToolsLiveCalledOnUnavailable = false;
+    (mcpLive as { listToolsLive: typeof mcpLive.listToolsLive }).listToolsLive = async () => {
+      listToolsLiveCalledOnUnavailable = true;
+      return [{ name: 'stale_cached_tool', description: 'Should never be trusted when test fails' }] as never;
+    };
+    const probePoolOff = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/extensions/mcp/servers/probe-live-demo/probe',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliMcpProbeResult>();
+    assert.equal(probePoolOff.state, 'unavailable', 'Disabled live pool must never report connected');
+    assert.equal(
+      listToolsLiveCalledOnUnavailable,
+      false,
+      'listToolsLive must NOT be called when testConfiguredServer fails',
+    );
+
+    // 3b. Real connection test failure -> must return failed, never connected
+    (mcpLive as { testConfiguredServer: typeof mcpLive.testConfiguredServer }).testConfiguredServer =
+      async () => ({
+        success: false,
+        errorCode: 'MCP_CONNECTION_FAILED',
+        errorMessage: 'Connection refused',
+      });
+    const probeFailed = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/extensions/mcp/servers/probe-live-demo/probe',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliMcpProbeResult>();
+    assert.equal(probeFailed.state, 'failed');
+
+    // 3c. Real connection test succeeds -> enumerates live tools and returns connected
+    (mcpLive as { testConfiguredServer: typeof mcpLive.testConfiguredServer }).testConfiguredServer =
+      async () => ({ success: true, toolCount: 2 });
+    (mcpLive as { listToolsLive: typeof mcpLive.listToolsLive }).listToolsLive = async () =>
+      [
+        { name: 'search_docs', description: 'Search' },
+        { name: 'fetch_item', description: 'Fetch' },
+      ] as never;
+    const probeConnected = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/extensions/mcp/servers/probe-live-demo/probe',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliMcpProbeResult>();
+    assert.deepEqual(probeConnected, {
+      state: 'connected',
+      toolNames: ['search_docs', 'fetch_item'],
+    });
+
+    (mcpLive as { testConfiguredServer: typeof mcpLive.testConfiguredServer }).testConfiguredServer =
+      origTestConfigured;
+    (mcpLive as { listToolsLive: typeof mcpLive.listToolsLive }).listToolsLive = origListToolsLive;
+    pass('Real live MCP probe via desktopBridges.mcpLive (no static fallback spoofing) verified');
+
+    // -------------------------------------------------------------------------
+    // 4. Session & Turn Diff: ownership guard, path confinement, redaction, truncation, revert/reapply
+    // -------------------------------------------------------------------------
+    const hiddenDiffRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/diff/conversations/miniapp:private-app',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(hiddenDiffRes.status, 403, 'Hidden MiniApp diff access must be rejected with 403');
+
+    const diffBridge = liveHost.host.desktopBridges.diff;
+    const origGetSessionDiff = diffBridge.getSessionDiff;
+    const origGetTurnDiff = diffBridge.getTurnDiff;
+    const origRevertTurnDiff = diffBridge.revertTurnDiff;
+    const origReapplyTurnDiff = diffBridge.reapplyTurnDiff;
+
+    const bunnySessionInfo = await liveHost.cliService.getSession({ id: bunnyRoot.mainSessionId });
+    const bunnyWorkspaceDir = bunnySessionInfo.session?.workspaceDir || workspaceDir;
+    const hugeDiffChunk = `+${'x'.repeat(40_000)}\n`;
+    (diffBridge as { getSessionDiff: typeof diffBridge.getSessionDiff }).getSessionDiff = async () => ({
+      diffs: [
+        {
+          file: path.join(bunnyWorkspaceDir, 'src', 'app.ts'),
+          additions: 3,
+          deletions: 1,
+          status: 'modified',
+          diff: `+const token = "Bearer super-secret-token-123456";\n+const root = "${bunnyWorkspaceDir}";\n${hugeDiffChunk}`,
+        },
+        {
+          file: '../../outside-escape.txt',
+          additions: 1,
+          deletions: 0,
+          status: 'modified',
+          diff: '+should-be-dropped',
+        },
+        {
+          file: '/etc/passwd',
+          additions: 1,
+          deletions: 0,
+          status: 'modified',
+          diff: '+should-be-dropped',
+        },
+      ],
+    });
+
+    const sessionDiffRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/diff/conversations/bunny',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(sessionDiffRes.status, 200, sessionDiffRes.body);
+    const sessionDiff = sessionDiffRes.json<CliSessionDiff>();
+    assert.equal(sessionDiff.truncated, true, 'Filtered unsafe paths + oversized patch must set truncated=true');
+    assert.equal(sessionDiff.files.length, 1, 'Traversal & out-of-workspace files must be dropped');
+    assert.equal(sessionDiff.files[0]?.relativePath, 'src/app.ts');
+    assert.equal(sessionDiff.files[0]?.truncated, true);
+    assert.ok(
+      !sessionDiffRes.body.includes('super-secret-token-123456') &&
+        !sessionDiffRes.body.includes(bunnyWorkspaceDir) &&
+        !sessionDiffRes.body.includes('outside-escape.txt'),
+      'Diff response must redact secrets, host paths, and drop external files',
+    );
+    assert.ok(
+      Buffer.byteLength(sessionDiff.files[0]?.patch ?? '', 'utf8') <= 32 * 1024,
+      'Per-file patch must respect 32KB cap',
+    );
+
+    (diffBridge as { getTurnDiff: typeof diffBridge.getTurnDiff }).getTurnDiff = async () => ({
+      changeSetId: 'cs-turn-1',
+      canUndo: true,
+      canReapply: false,
+      fileChanges: [
+        { file: 'src/index.ts', additions: 2, deletions: 0, status: 'added', diff: '+export const ok = 1;' },
+      ],
+    });
+    (diffBridge as { revertTurnDiff: typeof diffBridge.revertTurnDiff }).revertTurnDiff = async (
+      _ctx,
+      req,
+    ) => {
+      if (req.changeSetId === 'cs-conflict') {
+        const err = new Error('Modified on disk') as Error & { status: number; code: string };
+        err.status = 409;
+        err.code = 'TURN_DIFF_CONFLICT';
+        throw err;
+      }
+      return {
+        success: true,
+        turnDiff: {
+          changeSetId: 'cs-turn-1',
+          canUndo: false,
+          canReapply: true,
+          fileChanges: [],
+        },
+      };
+    };
+    (diffBridge as { reapplyTurnDiff: typeof diffBridge.reapplyTurnDiff }).reapplyTurnDiff =
+      async () => ({
+        success: true,
+        changeSetId: 'cs-turn-1',
+        canUndo: true,
+        canReapply: false,
+        fileChanges: [
+          { file: 'src/index.ts', additions: 2, deletions: 0, status: 'added', diff: '+export const ok = 1;' },
+        ],
+      });
+
+    const turnDiffRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/diff/conversations/bunny/turn',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ changeSetId: 'cs-turn-1' }),
+    });
+    assert.equal(turnDiffRes.status, 200);
+    assert.equal(turnDiffRes.json<CliTurnDiff>().canUndo, true);
+
+    const conflictRevertRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/diff/conversations/bunny/revert',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ changeSetId: 'cs-conflict' }),
+    });
+    assert.equal(conflictRevertRes.status, 200);
+    assert.deepEqual(conflictRevertRes.json<CliTurnDiffMutationResult>(), {
+      success: false,
+      code: 'conflict',
+    });
+
+    const okRevertRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/diff/conversations/bunny/revert',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ changeSetId: 'cs-turn-1' }),
+    });
+    assert.equal(okRevertRes.status, 200);
+    const reverted = okRevertRes.json<CliTurnDiffMutationResult>();
+    assert.equal(reverted.success, true);
+    if (reverted.success) assert.equal(reverted.turnDiff?.canReapply, true);
+
+    const okReapplyRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/diff/conversations/bunny/reapply',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ changeSetId: 'cs-turn-1' }),
+    });
+    assert.equal(okReapplyRes.status, 200);
+    const reapplied = okReapplyRes.json<CliTurnDiffMutationResult>();
+    assert.equal(reapplied.success, true);
+    if (reapplied.success) assert.equal(reapplied.turnDiff?.canUndo, true);
+
+    (diffBridge as { getSessionDiff: typeof diffBridge.getSessionDiff }).getSessionDiff =
+      origGetSessionDiff;
+    (diffBridge as { getTurnDiff: typeof diffBridge.getTurnDiff }).getTurnDiff = origGetTurnDiff;
+    (diffBridge as { revertTurnDiff: typeof diffBridge.revertTurnDiff }).revertTurnDiff =
+      origRevertTurnDiff;
+    (diffBridge as { reapplyTurnDiff: typeof diffBridge.reapplyTurnDiff }).reapplyTurnDiff =
+      origReapplyTurnDiff;
+    pass('Session/Turn Diff (path confinement, redaction, truncation, revert conflict & reapply) verified');
+
+    // -------------------------------------------------------------------------
+    // 5. Sandbox Bridge Persistence, Config Whitelist Boundaries & Sanitized Violations
+    // -------------------------------------------------------------------------
+    // Confirm U6 config whitelist still strictly blocks BYOK trees & raw `bunny` root!
+    await assert.rejects(
+      () => liveHost.host.apiHost.updateConfig({ field: 'minimax_api', set: { apiKey: 'x' } }),
+      'U6 must keep minimax_api strictly sealed',
+    );
+    await assert.rejects(
+      () => liveHost.host.apiHost.updateConfig({ field: 'custom_provider', set: {} }),
+      'U6 must keep custom_provider strictly sealed',
+    );
+    await assert.rejects(
+      () => liveHost.host.apiHost.updateConfig({ field: 'bunny.enabled', set: false }),
+      'U6 must NOT open arbitrary bunny.* fields',
+    );
+
+    const putSandboxRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/security/sandbox',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        enabled: true,
+        filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+        network: { mode: 'allow_all', deniedDomains: [] },
+        localAccess: 'restricted',
+      }),
+    });
+    assert.equal(putSandboxRes.status, 200, putSandboxRes.body);
+    const sandboxStatus = putSandboxRes.json<CliSandboxStatus>();
+    if (process.platform === 'win32') {
+      assert.equal(
+        sandboxStatus.state,
+        'unsupported',
+        'Windows sandbox MUST honestly report unsupported, never enforced',
+      );
+    }
+    assert.equal(sandboxStatus.configured.localAccess, 'restricted');
+
+    // Sanitized violations check: verify private fields (sessionId/turnId/invocationId) are stripped
+    const sandboxBridge = liveHost.host.desktopBridges.sandbox;
+    const origViolations = sandboxBridge.violations;
+    (sandboxBridge as { violations: typeof sandboxBridge.violations }).violations = () => [
+      {
+        sequence: 7,
+        timestampMs: 1_760_000_000_000,
+        invocationId: 'inv-secret-must-not-leak',
+        sessionId: 'sess-secret-must-not-leak',
+        turnId: 'turn-secret-must-not-leak',
+        operation: 'delete_denied',
+        source: 'profile',
+        target: 'workspace',
+        withinInvocationRoots: true,
+      },
+    ];
+    const violationsRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/sandbox/violations',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(violationsRes.status, 200, violationsRes.body);
+    assert.ok(
+      !violationsRes.body.includes('inv-secret-must-not-leak') &&
+        !violationsRes.body.includes('sess-secret-must-not-leak') &&
+        !violationsRes.body.includes('turn-secret-must-not-leak'),
+      'Sandbox violations must strip all internal IDs and host data',
+    );
+    const violations = violationsRes.json<CliSandboxViolation[]>();
+    assert.deepEqual(violations, [
+      {
+        sequence: 7,
+        timestampMs: 1_760_000_000_000,
+        operation: 'delete_denied',
+        source: 'profile',
+        target: 'workspace',
+        withinInvocationRoots: true,
+      },
+    ]);
+    (sandboxBridge as { violations: typeof sandboxBridge.violations }).violations = origViolations;
+    pass('Sandbox bridge config persistence, U6 whitelist guards, honest platform state & sanitized violations verified');
+
+    // -------------------------------------------------------------------------
+    // 6. Layered Memory, Honest v2.runtimeStatus, Profiles, Role-Bound Topics & Restart Readback
+    // -------------------------------------------------------------------------
+    const memLegacyRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/bridges/memory/config',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ legacy: { enabled: true, proactive: true } }),
+    });
+    assert.equal(memLegacyRes.status, 200, memLegacyRes.body);
+
+    const memV2Res = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/bridges/memory/config',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ v2: { enabled: true, writeEnabled: true, recallEnabled: false } }),
+    });
+    assert.equal(memV2Res.status, 200, memV2Res.body);
+
+    const memBunnyRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/bridges/memory/config',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ bunny: { enabled: true } }),
+    });
+    assert.equal(memBunnyRes.status, 200, memBunnyRes.body);
+    const memState = memBunnyRes.json<CliMemoryState>();
+    assert.deepEqual(memState.legacy, { enabled: true, proactive: true });
+    assert.deepEqual(memState.v2, {
+      enabled: true,
+      writeEnabled: true,
+      recallEnabled: false,
+      runtimeStatus: 'configurable-only',
+    });
+    assert.deepEqual(memState.bunny, { enabled: true });
+
+    // User profile & role profiles
+    const writeUserRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/bridges/memory/user',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ content: '# User Profile\nPrefer concise replies.' }),
+    });
+    assert.equal(writeUserRes.status, 200);
+    assert.equal(
+      writeUserRes.json<CliMemoryProfile>().content,
+      '# User Profile\nPrefer concise replies.',
+    );
+
+    const badRoleRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/memory/agents/app-secret-miniapp',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(badRoleRes.status, 400, 'Non-public role / MiniApp agent must be rejected with 400');
+
+    const writePlannerRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/bridges/memory/agents/planner',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ content: '# Planner Notes\nBreak tasks into milestones.' }),
+    });
+    assert.equal(writePlannerRes.status, 200);
+
+    // Seed topics via memoryFacade on bunny and planner; verify opaque handle + role isolation + delete
+    const bunnyAgentName = liveHost.host.apiHost.configGetter() ? 'bunny' : 'bunny';
+    await liveHost.host.apiHost.memoryFacade.writeTopic(
+      bunnyAgentName,
+      'release-notes',
+      'Release checklist',
+      'Always verify patches.',
+    );
+    const bunnyTopics = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/bridges/memory/agents/bunny/topics',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliMemoryTopic[]>();
+    assert.equal(bunnyTopics.length, 1);
+    const topicHandle = bunnyTopics[0]!.topicId;
+    assert.match(topicHandle, /^topic_[0-9a-f]{16}$/u, 'topicId must be an opaque role-bound handle');
+
+    // Cross-role access using bunny's topicId against planner MUST return 404
+    const crossRoleTopicRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: `/v1/cli/bridges/memory/agents/planner/topics/${encodeURIComponent(topicHandle)}`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(crossRoleTopicRes.status, 404, 'Topic handles must be strictly role-bound');
+
+    // Path traversal raw filename attempt MUST return 400
+    const traversalTopicRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/memory/agents/bunny/topics/..%2Fuser.md',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(traversalTopicRes.status, 400);
+
+    const topicDetail = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: `/v1/cli/bridges/memory/agents/bunny/topics/${encodeURIComponent(topicHandle)}`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CliMemoryTopicDetail>();
+    assert.equal(topicDetail.content, 'Always verify patches.');
+
+    const delTopicRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'DELETE',
+      path: `/v1/cli/bridges/memory/agents/bunny/topics/${encodeURIComponent(topicHandle)}`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(delTopicRes.status, 204);
+
+    // Restart Core and verify Cron, Sandbox config, Layered Memory & Profiles all persist!
+    await server1.close();
+    server1 = undefined;
+
+    server2 = await startCoreServer({
+      dataDir,
+      defaultWorkspaceDir: workspaceDir,
+      runtimeMode: 'live',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+
+    const reloadedCron = (
+      await rawHttpRequest({
+        port: server2.port,
+        method: 'GET',
+        path: `/v1/cli/bridges/cron/definitions/${encodeURIComponent(createdCron.cronId)}`,
+        headers: authHeaders(server2.ownerToken, server2.port),
+      })
+    ).json<CliCronDefinition>();
+    assert.equal(reloadedCron.name, 'Morning Digest Updated');
+    assert.equal(reloadedCron.enabled, false);
+
+    const reloadedSandbox = (
+      await rawHttpRequest({
+        port: server2.port,
+        method: 'GET',
+        path: '/v1/cli/security/sandbox',
+        headers: authHeaders(server2.ownerToken, server2.port),
+      })
+    ).json<CliSandboxStatus>();
+    assert.equal(reloadedSandbox.configured.enabled, true);
+    assert.equal(reloadedSandbox.configured.localAccess, 'restricted');
+    const liveHost2 = await (
+      server2.engine as unknown as { ensureLiveRuntime(): Promise<TinyBunnyRuntimeHost | undefined> }
+    ).ensureLiveRuntime();
+    assert.equal(
+      liveHost2?.host.apiHost.configGetter().sandbox?.localAccess,
+      'restricted',
+      'Runtime config.yaml must persist sandbox across restarts via U6',
+    );
+
+    const reloadedMem = (
+      await rawHttpRequest({
+        port: server2.port,
+        method: 'GET',
+        path: '/v1/cli/bridges/memory/config',
+        headers: authHeaders(server2.ownerToken, server2.port),
+      })
+    ).json<CliMemoryState>();
+    assert.deepEqual(reloadedMem.legacy, { enabled: true, proactive: true });
+    assert.deepEqual(reloadedMem.v2, {
+      enabled: true,
+      writeEnabled: true,
+      recallEnabled: false,
+      runtimeStatus: 'configurable-only',
+    });
+    assert.deepEqual(reloadedMem.bunny, { enabled: true });
+
+    const reloadedUserMem = (
+      await rawHttpRequest({
+        port: server2.port,
+        method: 'GET',
+        path: '/v1/cli/bridges/memory/user',
+        headers: authHeaders(server2.ownerToken, server2.port),
+      })
+    ).json<CliMemoryProfile>();
+    assert.equal(reloadedUserMem.content, '# User Profile\nPrefer concise replies.');
+
+    const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+    assert.equal(
+      homeMinimaxAfter,
+      homeMinimaxBefore,
+      '~/.minimax must remain completely untouched by P2-E verification',
+    );
+    pass('Layered Memory (3 non-overlapping tiers, honest v2 status, profiles, opaque role-bound topics), restart readback & ~/.minimax zero-touch verified');
+
+    console.log(`\n[tiny-bunny] P2-E bridges verification PASSED (${checks.length} check groups).`);
+  } finally {
+    await server1?.close().catch(() => undefined);
+    await server2?.close().catch(() => undefined);
+    if (!cliOptions.keepDataDir) {
+      try {
+        rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+  }
+}
+
+const parsedArgs = parseVerifyArgs(process.argv.slice(2));
+const strippedArgv: string[] = process.argv.slice(0, 2);
+for (let i = 2; i < process.argv.length; i += 1) {
+  const arg = process.argv[i]!;
+  if (arg === '--data-dir') {
+    i += 1;
+    continue;
+  }
+  if (arg.startsWith('--data-dir=')) {
+    continue;
+  }
+  strippedArgv.push(arg);
+}
+process.argv.splice(0, process.argv.length, ...strippedArgv);
+runP2BridgesVerify(parsedArgs)
+  .then(() => process.exit(0))
+  .catch((error) => {
+    console.error('\n[tiny-bunny] P2-E bridges verification FAILED:', error);
+    process.exit(1);
+  });

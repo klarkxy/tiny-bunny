@@ -1595,9 +1595,10 @@ export class CliExtensionsService {
   }
 
   /**
-   * Honest probe: NEVER treats upstream `public-facade.ts`'s placeholder `tools: []` as a passing test.
-   * Only returns `connected` when real live-enumerated tool names exist; otherwise combines real
-   * `testMcpAuthTarget` or honestly reports `unavailable` / `failed` with a clear reason.
+   * Honest probe: NEVER treats upstream `public-facade.ts`'s placeholder `tools: []` or static
+   * `listToolsLive` fallback as a passing test. For user-configured servers, always runs
+   * `desktopBridges.mcpLive.testConfiguredServer` first and only enumerates `listToolsLive`
+   * when that real live connection test succeeds.
    */
   async probeMcpServer(id: string): Promise<CliMcpProbeResult> {
     const host = await this.requireLiveHost();
@@ -1609,17 +1610,83 @@ export class CliExtensionsService {
       };
     }
 
-    if (entry.runtimeTools && entry.runtimeTools.length > 0) {
-      return {
-        state: 'connected',
-        toolNames: [...entry.runtimeTools],
-      };
-    }
-
     if (entry.isOfficialPlugin) {
       return {
         state: 'unavailable',
         reason: '官方插件连接由官方账号托管，暂不支持独立实时工具枚举探测。',
+      };
+    }
+
+    // Live bridge path for user-configured servers (stdio or remote):
+    // Always verify live connection via `testConfiguredServer` BEFORE calling `listToolsLive`,
+    // because upstream `listToolsLive` falls back to static mcp.json config when no pool exists.
+    const mcpLive = host.host.desktopBridges?.mcpLive;
+    if (entry.view.origin === 'user' && mcpLive) {
+      let testResult: Awaited<ReturnType<typeof mcpLive.testConfiguredServer>>;
+      try {
+        testResult = await mcpLive.testConfiguredServer(entry.serverName);
+      } catch (error) {
+        const msg = error instanceof Error && error.message.trim() ? error.message.trim() : '';
+        return {
+          state: 'failed',
+          reason: msg || '连接检查失败，请确认配置、地址与网络状态。',
+        };
+      }
+
+      if (testResult.success) {
+        let toolNames: string[] = [];
+        try {
+          const liveTools = await mcpLive.listToolsLive(entry.serverName);
+          toolNames = [
+            ...new Set(
+              liveTools
+                .map((tool) => (typeof tool?.name === 'string' ? tool.name.trim() : ''))
+                .filter(Boolean),
+            ),
+          ];
+        } catch {
+          toolNames = [];
+        }
+        return {
+          state: 'connected',
+          toolNames,
+        };
+      }
+
+      if (testResult.errorCode === 'MCP_SERVER_DISABLED') {
+        return {
+          state: 'unavailable',
+          reason: '该外部工具已停用，请先启用后再检查连接。',
+        };
+      }
+      if (testResult.errorCode === 'MCP_AUTH_REQUIRED') {
+        return {
+          state: 'failed',
+          reason: '该外部工具需要先完成授权后才能连接。',
+        };
+      }
+      if (testResult.errorCode !== 'MCP_CONNECTION_UNAVAILABLE') {
+        return {
+          state: 'failed',
+          reason:
+            testResult.errorMessage?.trim() ||
+            '无法连接到该外部工具，请检查配置、地址、网络或凭据。',
+        };
+      }
+      // When the runtime connection pool is disabled (`MCP_CONNECTION_UNAVAILABLE`),
+      // allow remote auth-target check below to surface auth failures, but NEVER fake `connected`.
+      if (entry.view.transport === 'stdio') {
+        return {
+          state: 'unavailable',
+          reason: '当前运行时未开启实时 MCP 连接池，暂不支持独立探测本地命令型工具。',
+        };
+      }
+    }
+
+    if (entry.runtimeTools && entry.runtimeTools.length > 0) {
+      return {
+        state: 'connected',
+        toolNames: [...entry.runtimeTools],
       };
     }
 

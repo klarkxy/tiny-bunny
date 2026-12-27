@@ -137,6 +137,7 @@ import {
   type SendConversationRuntimeExtras,
 } from './cli-chat-service.js';
 import { CliExtensionsService } from './cli-extensions-service.js';
+import { CliBridgesService } from './cli-bridges-service.js';
 import { ConversationQueueEventHub, CoreEventLog } from './event-log.js';
 import { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
@@ -728,6 +729,7 @@ export class TinyBunnyCoreEngine {
   readonly cliSecurity: CliSecurityService;
   readonly cliChat: CliChatService;
   readonly cliExtensions: CliExtensionsService;
+  readonly cliBridges: CliBridgesService;
   readonly events: CoreEventLog;
   readonly queueEvents: ConversationQueueEventHub;
   readonly miniAppGateway: MiniAppGateway;
@@ -1020,6 +1022,20 @@ export class TinyBunnyCoreEngine {
       },
       listConnections: () => this.settings.getSettings().connections,
       hasBoardMiniApp: (appId) => this.state.board.miniapps.some((a) => a.id === appId),
+    });
+    this.cliBridges = new CliBridgesService({
+      dataDir: this.dataDir,
+      isOfflineMode: () => this.runtimeMode === 'offline',
+      getLiveRuntimeHost: () => this.runtimeHost,
+      ensureLiveRuntime: () => this.ensureLiveRuntime(),
+      getBunnyAgentName: () => this.bunnyAgentName ?? 'bunny',
+      getBunnyMainSessionId: () => this.bunnyMainSessionId,
+      resolveVisibleConversationSession: (rawConversationId) =>
+        this.resolveVisibleConversationSessionContext(rawConversationId),
+      toPublicSessionHandle: (runtimeSessionId) =>
+        this.cliChat.toPublicSessionHandle(runtimeSessionId),
+      resolveAuthorizedFolderPath: (folderId) => this.resolveAuthorizedFolderPath(folderId),
+      toRuntimeProviderId: (providerId) => this.settings.toRuntimeProviderId(providerId),
     });
     this.events = new CoreEventLog(this.dataDir, {
       ...(options.maxRetainedEvents !== undefined

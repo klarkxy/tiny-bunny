@@ -2084,6 +2084,7 @@ function App() {
           onClose={() => openChatDrawer(null)}
           conversationId={conversationId}
           cliChat={bridge?.cliChat}
+          cliBridges={bridge?.cliBridges}
           onNotify={notify}
           onAskBtw={handleAskBtw}
           onConversationMutated={refreshSnapshotFromCore}
@@ -2124,6 +2125,7 @@ function App() {
         cliSecurity={bridge?.cliSecurity}
         cliChat={bridge?.cliChat}
         cliExtensions={bridge?.cliExtensions}
+        cliBridges={bridge?.cliBridges}
         extensionsTab={extensionsTab}
         extensionsFocusSeq={extensionsFocusSeq}
         activeConversationId={conversationId}

@@ -1450,19 +1450,61 @@ export class CliSecurityService {
     };
   }
 
-  private async evaluateSandboxStatus(
+  private buildUpstreamSandboxCandidate(configured: CliSandboxConfig): Record<string, unknown> {
+    const denyRead: string[] = [];
+    for (const folderId of configured.filesystem.denyReadFolderIds) {
+      try {
+        denyRead.push(this.deps.resolveAuthorizedFolderPath(folderId));
+      } catch {
+        // Skip revoked folders if any slipped in from stale disk state.
+      }
+    }
+    const denyWrite: string[] = [];
+    for (const folderId of configured.filesystem.denyWriteFolderIds) {
+      try {
+        denyWrite.push(this.deps.resolveAuthorizedFolderPath(folderId));
+      } catch {
+        // Skip revoked folders if any slipped in from stale disk state.
+      }
+    }
+    return {
+      enabled: configured.enabled,
+      filesystem: {
+        policy: { mode: configured.filesystem.mode },
+        denyRead,
+        denyWrite,
+      },
+      network: {
+        policy: { mode: configured.network.mode },
+        deniedDomains: [...configured.network.deniedDomains],
+      },
+      localAccess: configured.localAccess,
+    };
+  }
+
+  private async evaluateLiveRuntimeSandboxBridge(
     configured: CliSandboxConfig,
-    applyToAdapter: boolean,
-  ): Promise<CliSandboxStatus> {
-    const platform = this.deps.platform ?? process.platform;
+    applyToBridge: boolean,
+    platform: NodeJS.Platform,
+  ): Promise<CliSandboxStatus | undefined> {
+    const host = this.deps.getLiveRuntimeHost();
+    const bridge = host?.host.desktopBridges?.sandbox;
+    if (!host || !bridge) return undefined;
+
     const safeConfigured = cloneSandboxConfig(configured);
+    const candidate = this.buildUpstreamSandboxCandidate(safeConfigured);
+
+    if (applyToBridge) {
+      // Persist validated sandbox settings to runtime config.yaml via U6 narrow config allowlist
+      // so runtime config stays durable across restarts even on platforms without enforcement.
+      await host.host.apiHost
+        .updateConfig({ field: 'sandbox', set: candidate })
+        .catch(() => undefined);
+    }
+
     if (!safeConfigured.enabled) {
-      if (applyToAdapter && this.deps.sandboxAdapter) {
-        try {
-          await this.deps.sandboxAdapter.applyConfig(safeConfigured);
-        } catch {
-          // Disabling sandbox must always report disabled honestly.
-        }
+      if (applyToBridge) {
+        await bridge.applyConfig(candidate).catch(() => undefined);
       }
       return {
         platform,
@@ -1471,7 +1513,95 @@ export class CliSecurityService {
       };
     }
 
+    let applyErrorCode: string | undefined;
+    let applyErrorMessage: string | undefined;
+    if (applyToBridge) {
+      try {
+        await bridge.applyConfig(candidate);
+      } catch (error) {
+        const rec = error as { code?: unknown; message?: unknown } | undefined;
+        applyErrorCode = typeof rec?.code === 'string' ? rec.code : undefined;
+        applyErrorMessage =
+          typeof rec?.message === 'string' && rec.message.trim() ? rec.message.trim() : undefined;
+      }
+    }
+
+    const st = bridge.status();
+    if (
+      !applyErrorCode &&
+      st.state === 'ready' &&
+      typeof st.effectiveBackend === 'string' &&
+      st.effectiveBackend.trim().length > 0
+    ) {
+      return {
+        platform,
+        configured: safeConfigured,
+        state: 'enforced',
+        backend: st.effectiveBackend.trim(),
+        effective: {
+          enabled: true,
+          filesystem: {
+            mode: st.filesystemMode ?? safeConfigured.filesystem.mode,
+            denyReadFolderIds: [...safeConfigured.filesystem.denyReadFolderIds],
+            denyWriteFolderIds: [...safeConfigured.filesystem.denyWriteFolderIds],
+          },
+          network: {
+            mode: st.networkMode ?? 'allow_all',
+            deniedDomains: [...safeConfigured.network.deniedDomains],
+          },
+          localAccess: st.localAccess ?? safeConfigured.localAccess,
+        },
+      };
+    }
+
+    if (!applyErrorCode && st.state === 'initializing') {
+      return {
+        platform,
+        configured: safeConfigured,
+        state: 'pending',
+        reason: '沙箱运行时正在初始化，尚未完成强制生效。',
+      };
+    }
+
+    const errCode = applyErrorCode ?? st.lastErrorCode;
+    const isUnsupported =
+      platform === 'win32' ||
+      errCode === 'SANDBOX_UNSUPPORTED_PLATFORM' ||
+      errCode === 'UNSUPPORTED_PLATFORM' ||
+      !st.desiredBackend;
+
+    return {
+      platform,
+      configured: safeConfigured,
+      state: isUnsupported ? 'unsupported' : 'unavailable',
+      reason: isUnsupported
+        ? unsupportedSandboxReason(platform)
+        : applyErrorMessage || unsupportedSandboxReason(platform),
+    };
+  }
+
+  private async evaluateSandboxStatus(
+    configured: CliSandboxConfig,
+    applyToAdapter: boolean,
+  ): Promise<CliSandboxStatus> {
+    const platform = this.deps.platform ?? process.platform;
+    const safeConfigured = cloneSandboxConfig(configured);
+
     if (this.deps.sandboxAdapter) {
+      if (!safeConfigured.enabled) {
+        if (applyToAdapter) {
+          try {
+            await this.deps.sandboxAdapter.applyConfig(safeConfigured);
+          } catch {
+            // Disabling sandbox must always report disabled honestly.
+          }
+        }
+        return {
+          platform,
+          configured: safeConfigured,
+          state: 'disabled',
+        };
+      }
       try {
         const adapterStatus = applyToAdapter
           ? await this.deps.sandboxAdapter.applyConfig(safeConfigured)
@@ -1512,6 +1642,23 @@ export class CliSecurityService {
               : unsupportedSandboxReason(platform),
         };
       }
+    }
+
+    const runtimeStatus = await this.evaluateLiveRuntimeSandboxBridge(
+      safeConfigured,
+      applyToAdapter,
+      platform,
+    );
+    if (runtimeStatus) {
+      return runtimeStatus;
+    }
+
+    if (!safeConfigured.enabled) {
+      return {
+        platform,
+        configured: safeConfigured,
+        state: 'disabled',
+      };
     }
 
     // Never fabricate `enforced` on Windows or any host without a verified active backend.
