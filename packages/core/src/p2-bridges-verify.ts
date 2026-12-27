@@ -675,6 +675,8 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     const bunnyWorkspaceDir = bunnySessionInfo.session?.workspaceDir || workspaceDir;
     const jsonEscapedWorkspaceDir = bunnyWorkspaceDir.replaceAll('\\', '\\\\');
     const hugeDiffChunk = `+${'x'.repeat(40_000)}\n`;
+    const over128KeyName = `${'LONG_NS_'.repeat(20)}API_KEY`;
+    const crossWindowQuotedSecret = `+const apiKey = "cross-window-secret-prefix-${'Z'.repeat(80_000)}";`;
     (diffBridge as { getSessionDiff: typeof diffBridge.getSessionDiff }).getSessionDiff = async () => ({
       diffs: [
         {
@@ -686,10 +688,21 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
             '+const token = "Bearer super-secret-token-123456";',
             `+  "accessToken": "example-token-value",`,
             `+  "API_TOKEN": "example-config-value",`,
+            `+const config = '{"apiKey":"nested-json-secret-value"}';`,
+            `+const endpoint = "https://api.example.com/v1?access_token=nested-url-secret&ok=1";`,
+            `+const ${over128KeyName} = "over-128-key-secret-value";`,
             `+  "root": "${jsonEscapedWorkspaceDir}",`,
             `+const rawRoot = "${bunnyWorkspaceDir}";`,
             hugeDiffChunk,
           ].join('\n'),
+        },
+        {
+          // Regression (R3 f6d8f1ad79b7): quoted secret crossing pre-scan truncation window must NOT leak prefix
+          file: path.join(bunnyWorkspaceDir, 'src', 'truncated-secret.ts'),
+          additions: 1,
+          deletions: 0,
+          status: 'added',
+          diff: crossWindowQuotedSecret,
         },
         {
           // Regression (#9): legitimate file starting with `..` inside workspace MUST be preserved!
@@ -737,19 +750,24 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.equal(sessionDiffRes.status, 200, sessionDiffRes.body);
     const sessionDiff = sessionDiffRes.json<CliSessionDiff>();
     assert.equal(sessionDiff.truncated, true, 'Filtered unsafe paths + oversized patch must set truncated=true');
-    assert.equal(sessionDiff.files.length, 2, 'Traversal & out-of-workspace files must be dropped while preserving ..notes.txt');
+    assert.equal(sessionDiff.files.length, 3, 'Traversal & out-of-workspace files must be dropped while preserving ..notes.txt');
     assert.equal(sessionDiff.files[0]?.relativePath, 'src/app.ts');
     assert.equal(sessionDiff.files[0]?.truncated, true);
-    assert.equal(sessionDiff.files[1]?.relativePath, '..notes.txt');
+    assert.equal(sessionDiff.files[1]?.relativePath, 'src/truncated-secret.ts');
+    assert.equal(sessionDiff.files[2]?.relativePath, '..notes.txt');
     assert.ok(
       !sessionDiffRes.body.includes('super-secret-token-123456') &&
         !sessionDiffRes.body.includes('example-token-value') &&
         !sessionDiffRes.body.includes('example-config-value') &&
+        !sessionDiffRes.body.includes('nested-json-secret-value') &&
+        !sessionDiffRes.body.includes('nested-url-secret') &&
+        !sessionDiffRes.body.includes('over-128-key-secret-value') &&
+        !sessionDiffRes.body.includes('cross-window-secret-prefix') &&
         !sessionDiffRes.body.includes('structured-secret-val') &&
         !sessionDiffRes.body.includes(bunnyWorkspaceDir) &&
         !sessionDiffRes.body.includes(jsonEscapedWorkspaceDir) &&
         !sessionDiffRes.body.includes('outside-escape.txt'),
-      'Diff response must redact quoted/prefixed secrets, JSON-escaped host paths, and drop external files',
+      'Diff response must redact nested/long-key/cross-window secrets, JSON-escaped host paths, and drop external files',
     );
     assert.ok(
       Buffer.byteLength(sessionDiff.files[0]?.patch ?? '', 'utf8') <= 32 * 1024,
@@ -1241,8 +1259,12 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       let sbDeniedDomainCount = 0;
       let sbDenyReadCount = 0;
       let applyCalls = 0;
-      let mockApplyMode: 'normal' | 'throw-plain-error' | 'stale-policy' | 'initializing' =
-        'normal';
+      let mockApplyMode:
+        | 'normal'
+        | 'throw-plain-error'
+        | 'stale-policy'
+        | 'same-count-no-gen'
+        | 'initializing' = 'normal';
       let releaseUpdateCfg: (() => void) | undefined;
 
       try {
@@ -1267,10 +1289,22 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
           if (mockApplyMode === 'throw-plain-error') {
             throw new Error('simulated sandbox apply crash without code');
           }
+          if (mockApplyMode === 'same-count-no-gen') {
+            // Simulate backend ignoring a same-count deniedDomains replacement without advancing generation.
+            return {
+              effectiveGeneration: sbGen,
+              activation: 'applied-live-global',
+              changedFields: [],
+            } as never;
+          }
           sbGen += 1;
           if (mockApplyMode === 'stale-policy') {
             // Intentionally resolve without updating reported policy fields.
-            return { changedFields: [], activation: 'immediate' } as never;
+            return {
+              effectiveGeneration: sbGen,
+              activation: 'applied-live-global',
+              changedFields: [],
+            } as never;
           }
           const rec = (candidate ?? {}) as {
             filesystem?: { policy?: { mode?: 'full_access' | 'delete_guard' | 'workspace_write' }; denyRead?: unknown[] };
@@ -1287,7 +1321,11 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
             ? rec.filesystem.denyRead.length
             : 0;
           sbState = mockApplyMode === 'initializing' ? 'initializing' : 'ready';
-          return { changedFields: ['network'], activation: 'immediate' } as never;
+          return {
+            effectiveGeneration: sbGen,
+            activation: mockApplyMode === 'initializing' ? 'initialized' : 'applied-live-global',
+            changedFields: ['network.deniedDomains'],
+          } as never;
         };
 
         const initialEnforcedRes = await rawHttpRequest({
@@ -1521,6 +1559,92 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         if (afterResyncStatus.state === 'enforced') {
           assert.deepEqual(afterResyncStatus.effective.network.deniedDomains, ['init.example']);
         }
+
+        // Regression (R3 OPEN-RECHECK #6 c71b2611cc32): same-count domain swap where backend fails
+        // to advance generation / report changedFields must NOT be marked enforced!
+        mockApplyMode = 'same-count-no-gen';
+        const sameCountSwapRes = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'PUT',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+          body: JSON.stringify({
+            enabled: true,
+            filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+            network: { mode: 'deny', deniedDomains: ['other-same-count.example'] },
+            localAccess: 'restricted',
+          }),
+        });
+        assert.equal(sameCountSwapRes.status, 200);
+        const sameCountSwapStatus = sameCountSwapRes.json<CliSandboxStatus>();
+        assert.equal(
+          sameCountSwapStatus.state,
+          'unavailable',
+          'Same-count deniedDomains swap without backend generation advance must report unavailable, never enforced (c71b2611cc32)',
+        );
+        assert.equal('effective' in sameCountSwapStatus, false);
+
+        // Regression (R3 #3 93215174407c): older initializing config A finishing after newer config B
+        // failed updateConfig must NOT promote A or clear config B's sandboxPendingSync!
+        mockApplyMode = 'initializing';
+        const configARes = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'PUT',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+          body: JSON.stringify({
+            enabled: true,
+            filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+            network: { mode: 'deny', deniedDomains: ['config-a.example'] },
+            localAccess: 'restricted',
+          }),
+        });
+        assert.equal(configARes.status, 200);
+        assert.equal(configARes.json<CliSandboxStatus>().state, 'pending');
+
+        syncedHost!.host.apiHost.updateConfig = (async () => {
+          throw new Error('simulated config.yaml write error for config B');
+        }) as typeof syncedHost.host.apiHost.updateConfig;
+        const configBRes = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'PUT',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+          body: JSON.stringify({
+            enabled: true,
+            filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+            network: { mode: 'deny', deniedDomains: ['config-b.example'] },
+            localAccess: 'restricted',
+          }),
+        });
+        syncedHost!.host.apiHost.updateConfig = origUpdateCfg;
+        assert.equal(configBRes.status, 502, 'Config B updateConfig failure should return 502');
+
+        // Now config A finishes initializing on the backend -> GET must NOT clear config B pendingSync
+        sbState = 'ready';
+        const afterStaleInitGet = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'GET',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+        });
+        assert.equal(afterStaleInitGet.status, 200);
+        const afterStaleInitStatus = afterStaleInitGet.json<CliSandboxStatus>();
+        assert.equal(
+          afterStaleInitStatus.state,
+          'pending',
+          'Older initializing config A finishing must NOT promote or mark newer unsynced config B as enforced (93215174407c)',
+        );
+        assert.equal('effective' in afterStaleInitStatus, false);
+        const securityAfterConfigB = JSON.parse(
+          readFileSync(path.join(preBootDir, 'private-security.json'), 'utf8'),
+        ) as { sandbox?: { network?: { deniedDomains?: string[] } }; sandboxPendingSync?: boolean };
+        assert.equal(
+          securityAfterConfigB.sandboxPendingSync,
+          true,
+          'Config B sandboxPendingSync must remain true after config A finishes initializing (93215174407c)',
+        );
+        assert.deepEqual(securityAfterConfigB.sandbox?.network?.deniedDomains, ['config-b.example']);
       } finally {
         releaseUpdateCfg?.();
         syncedHost!.host.apiHost.updateConfig = origUpdateCfg;

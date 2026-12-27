@@ -1055,11 +1055,11 @@ export class TinyBunnyCoreEngine {
           if (isConfirmedSessionNotFoundError(error)) {
             return undefined;
           }
-          const msg = error instanceof Error ? error.message : String(error);
+          // Never expose raw filesystem/DB exception messages (which may contain host paths) to Shell.
           throw new HttpError(
             502,
             'SESSION_LOOKUP_FAILED',
-            `Failed to verify session visibility: ${msg}`,
+            '暂时无法校验目标会话可见性，请稍后重试。',
           );
         }
       },

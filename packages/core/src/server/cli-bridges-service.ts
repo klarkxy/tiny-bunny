@@ -120,9 +120,8 @@ const MAX_INSPECTED_TURN_DIFFS = 200;
 const INSPECTED_TURN_DIFF_TTL_MS = 30 * 60_000;
 const SENSITIVE_KEY_SUFFIX_RE =
   /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|owner[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|password|passwd|secret|token|authorization|cookie|x-api-key)$/iu;
-// Anchored to line/non-identifier boundary with bounded key length (1..128) for strict O(N) scanning.
-const LINEAR_ASSIGNMENT_RE =
-  /(^|[^A-Za-z0-9_.-])(["']?)([A-Za-z0-9_.-]{1,128})\2([ \t]*[:=][ \t]*)(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|([^"'\s,;\r\n}{\]]+))/gmu;
+const HARMLESS_SECRET_LITERAL_RE = /^(?:true|false|null|undefined|\[REDACTED\])$/iu;
+const MAX_SENSITIVE_KEY_TAIL_LEN = 32;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -274,7 +273,11 @@ function isRelativeInsideRoot(rel: string, sep: string): boolean {
 }
 
 function isWindowsAbsolutePath(rawPath: string): boolean {
-  return /^[A-Za-z]:[\\/]/u.test(rawPath) || rawPath.startsWith('\\\\') || rawPath.startsWith('//');
+  return (
+    /^[A-Za-z]:[\\/]/u.test(rawPath) ||
+    rawPath.startsWith('\\\\') ||
+    /^\/\/[^\\/]+[\\/][^\\/]+/u.test(rawPath)
+  );
 }
 
 function toWin32Path(rawPath: string): string {
@@ -283,10 +286,9 @@ function toWin32Path(rawPath: string): string {
 
 /**
  * Normalizes and confines a diff file path to a workspace-relative POSIX path.
- * Distinguishes Windows vs POSIX absolute path syntax BEFORE resolving so foreign paths
- * (e.g. `D:\external\a.txt` on POSIX) are never joined into cwd, handles both `\\` and `//`
- * UNC forms uniformly for workspace & candidate paths, and checks full path segments so
- * legitimate workspace files like `..notes.txt` are preserved.
+ * Distinguishes Windows (drive / `\\server\share` / `//server/share`) vs POSIX absolute path
+ * syntax BEFORE resolving so `///posix/path` retains POSIX case-sensitive semantics and foreign
+ * paths (e.g. `D:\external\a.txt` on POSIX) are never joined into cwd.
  */
 function normalizeSafeRelativePath(rawFile: string, workspaceDir?: string): string | undefined {
   const trimmed = rawFile.trim();
@@ -294,7 +296,7 @@ function normalizeSafeRelativePath(rawFile: string, workspaceDir?: string): stri
 
   let relCandidate: string;
   const isWinAbs = isWindowsAbsolutePath(trimmed);
-  const isPosixAbs = trimmed.startsWith('/') && !trimmed.startsWith('//');
+  const isPosixAbs = trimmed.startsWith('/') && !isWinAbs;
 
   if (isWinAbs) {
     if (!workspaceDir || !isWindowsAbsolutePath(workspaceDir)) return undefined;
@@ -308,7 +310,7 @@ function normalizeSafeRelativePath(rawFile: string, workspaceDir?: string): stri
     relCandidate = path.win32.relative(absWorkspace, absCandidate);
   } else if (isPosixAbs) {
     if (!workspaceDir) return undefined;
-    const wsPosixAbs = workspaceDir.startsWith('/') && !workspaceDir.startsWith('//');
+    const wsPosixAbs = workspaceDir.startsWith('/') && !isWindowsAbsolutePath(workspaceDir);
     if (!wsPosixAbs) return undefined;
     const absWorkspace = path.posix.resolve(workspaceDir);
     const absCandidate = path.posix.resolve(trimmed);
@@ -362,72 +364,266 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
-function redactPatchText(
-  rawPatch: string,
-  hostRoots: { readonly workspaceDir?: string; readonly dataDir: string; readonly homeDir: string },
-): string {
-  let text = rawPatch;
+function isKeyIdentifierCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 || // _
+    code === 45 || // -
+    code === 46 // .
+  );
+}
 
-  // Replace known host root paths across native, forward-slash, and JSON-escaped double-backslash forms.
-  // Replace longer variants first so `C:\\Users\\...` is matched before `C:\Users\...`.
+function isBareValueDelimiter(ch: string): boolean {
+  return (
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\r' ||
+    ch === '\n' ||
+    ch === '"' ||
+    ch === "'" ||
+    ch === ',' ||
+    ch === ';' ||
+    ch === '}' ||
+    ch === ']' ||
+    ch === '{' ||
+    ch === '[' ||
+    ch === '&' ||
+    ch === '#' ||
+    ch === ')'
+  );
+}
+
+/**
+ * Strictly O(N) separator-anchored scanner for sensitive config assignments.
+ * - Non-sensitive keys never consume their values, so nested JSON/URLs inside normal string
+ *   assignments (e.g. `const config = '{"apiKey":"..."}'`) are still scanned and redacted.
+ * - Arbitrary key lengths (>128 chars) are supported by inspecting the trailing suffix window.
+ * - Unclosed quoted values (including those crossing a pre-scan truncation boundary) are
+ *   conservatively masked to end-of-line/window so secret prefixes never leak.
+ */
+function redactSensitiveAssignmentsLinear(input: string, preTruncated: boolean): string {
+  const len = input.length;
+  let out = '';
+  let lastEmit = 0;
+  let i = 0;
+
+  while (i < len) {
+    const ch = input[i];
+    if (ch !== ':' && ch !== '=') {
+      i += 1;
+      continue;
+    }
+
+    // Walk left past optional horizontal whitespace and optional closing key quote (`"`, `'`, `\"`, `\'`).
+    let left = i - 1;
+    while (left >= 0 && (input[left] === ' ' || input[left] === '\t')) {
+      left -= 1;
+    }
+    if (left >= 0 && (input[left] === '"' || input[left] === "'")) {
+      left -= 1;
+      if (left >= 0 && input[left] === '\\') {
+        left -= 1;
+      }
+    }
+
+    // Collect only the trailing identifier suffix (up to MAX_SENSITIVE_KEY_TAIL_LEN chars) in O(1).
+    const keyEnd = left + 1;
+    let keyStart = keyEnd;
+    let collected = 0;
+    while (
+      keyStart > 0 &&
+      collected < MAX_SENSITIVE_KEY_TAIL_LEN &&
+      isKeyIdentifierCode(input.charCodeAt(keyStart - 1))
+    ) {
+      keyStart -= 1;
+      collected += 1;
+    }
+    if (collected === 0 || !SENSITIVE_KEY_SUFFIX_RE.test(input.slice(keyStart, keyEnd))) {
+      // Non-sensitive key: NEVER consume its value so nested secrets inside strings/JSON are scanned.
+      i += 1;
+      continue;
+    }
+
+    // Sensitive key confirmed: advance past `:`/`=` and optional horizontal whitespace.
+    let v = i + 1;
+    while (v < len && (input[v] === ' ' || input[v] === '\t')) {
+      v += 1;
+    }
+    if (v >= len) {
+      i += 1;
+      continue;
+    }
+
+    const valCh = input[v];
+    // Case A: Escaped quote inside a serialized JSON string literal (e.g. `\"apiKey\":\"secret\"`).
+    if (valCh === '\\' && v + 1 < len && (input[v + 1] === '"' || input[v + 1] === "'")) {
+      const q = input[v + 1];
+      let j = v + 2;
+      let closed = false;
+      while (j < len && input[j] !== '\r' && input[j] !== '\n') {
+        if (input[j] === '\\' && j + 1 < len) {
+          if (input[j + 1] === q) {
+            j += 2;
+            closed = true;
+            break;
+          }
+          j += 2;
+          continue;
+        }
+        j += 1;
+      }
+      if (closed) {
+        out += input.slice(lastEmit, v) + `\\${q}[REDACTED]\\${q}`;
+        lastEmit = j;
+        i = j;
+        continue;
+      }
+      if (preTruncated || j === len) {
+        out += input.slice(lastEmit, v) + `\\${q}[REDACTED]`;
+        lastEmit = j;
+        i = j;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    // Case B: Regular quoted value (`"..."` or `'...'`).
+    if (valCh === '"' || valCh === "'") {
+      const q = valCh;
+      let j = v + 1;
+      let closed = false;
+      while (j < len && input[j] !== '\r' && input[j] !== '\n') {
+        if (input[j] === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (input[j] === q) {
+          j += 1;
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+      if (closed) {
+        out += input.slice(lastEmit, v) + `${q}[REDACTED]${q}`;
+        lastEmit = j;
+        i = j;
+        continue;
+      }
+      // Unclosed quote (including cross-window truncation): mask conservatively to EOL/EOF.
+      out += input.slice(lastEmit, v) + `${q}[REDACTED]`;
+      lastEmit = j;
+      i = j;
+      continue;
+    }
+
+    // Case C: Bare unquoted value (stops at whitespace/delimiters/URL `&`/`#`).
+    let j = v;
+    while (j < len && !isBareValueDelimiter(input[j]!)) {
+      j += 1;
+    }
+    if (j > v) {
+      const bareVal = input.slice(v, j);
+      if (!HARMLESS_SECRET_LITERAL_RE.test(bareVal)) {
+        out += input.slice(lastEmit, v) + '[REDACTED]';
+        lastEmit = j;
+      }
+      i = j;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  if (lastEmit === 0) return input;
+  return out + input.slice(lastEmit);
+}
+
+function collectHostRootVariants(hostRoots: {
+  readonly workspaceDir?: string;
+  readonly dataDir: string;
+  readonly homeDir: string;
+}): Array<{ readonly variants: readonly string[]; readonly placeholder: string }> {
   const rootReplacements: Array<[string | undefined, string]> = [
     [hostRoots.workspaceDir, '<workspace>'],
     [hostRoots.dataDir, '<data>'],
     [hostRoots.homeDir, '<home>'],
   ];
+  const groups: Array<{ readonly variants: readonly string[]; readonly placeholder: string }> = [];
   for (const [root, placeholder] of rootReplacements) {
     if (!root || root.length < 3) continue;
     const variants = [
-      ...new Set([
-        root.replaceAll('\\', '\\\\'),
-        root,
-        root.replaceAll('\\', '/'),
-      ]),
+      ...new Set([root.replaceAll('\\', '\\\\'), root, root.replaceAll('\\', '/')]),
     ].sort((a, b) => b.length - a.length);
-    for (const variant of variants) {
-      const re = new RegExp(escapeRegExp(variant), process.platform === 'win32' ? 'giu' : 'gu');
-      text = text.replace(re, placeholder);
+    groups.push({ variants, placeholder });
+  }
+  return groups;
+}
+
+function maxHostRootVariantLength(hostRoots: {
+  readonly workspaceDir?: string;
+  readonly dataDir: string;
+  readonly homeDir: string;
+}): number {
+  let maxLen = 0;
+  for (const group of collectHostRootVariants(hostRoots)) {
+    for (const variant of group.variants) {
+      if (variant.length > maxLen) maxLen = variant.length;
+    }
+  }
+  return maxLen;
+}
+
+function redactPatchText(
+  rawPatch: string,
+  hostRoots: { readonly workspaceDir?: string; readonly dataDir: string; readonly homeDir: string },
+  options?: { readonly preTruncated?: boolean },
+): string {
+  let text = rawPatch;
+  const rootGroups = collectHostRootVariants(hostRoots);
+  const caseInsensitiveRoots = process.platform === 'win32';
+
+  // Replace known host root paths across native, forward-slash, and JSON-escaped double-backslash forms.
+  for (const group of rootGroups) {
+    for (const variant of group.variants) {
+      const re = new RegExp(escapeRegExp(variant), caseInsensitiveRoots ? 'giu' : 'gu');
+      text = text.replace(re, group.placeholder);
     }
   }
 
-  // Redact bearer tokens, known provider key prefixes, and quoted/unquoted sensitive config assignments
-  // using a strictly linear O(N) identifier-boundary pass (immune to quadratic backtracking on long lines).
+  // If input was pre-truncated at the scan window boundary, strip any partial host root prefix at the tail.
+  if (options?.preTruncated && text.length >= 3) {
+    const compareText = caseInsensitiveRoots ? text.toLowerCase() : text;
+    let stripLen = 0;
+    for (const group of rootGroups) {
+      for (const variant of group.variants) {
+        const cmpVar = caseInsensitiveRoots ? variant.toLowerCase() : variant;
+        const maxPrefix = Math.min(cmpVar.length - 1, compareText.length);
+        for (let k = maxPrefix; k >= 3; k -= 1) {
+          if (compareText.endsWith(cmpVar.slice(0, k))) {
+            if (k > stripLen) stripLen = k;
+            break;
+          }
+        }
+      }
+    }
+    if (stripLen > 0) {
+      text = text.slice(0, text.length - stripLen);
+    }
+  }
+
+  // Redact bearer tokens, known provider key prefixes, and sensitive config assignments in O(N).
   text = text
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/giu, 'Bearer [REDACTED]')
     .replace(
       /\b(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/gu,
       '[REDACTED]',
-    )
-    .replace(
-      LINEAR_ASSIGNMENT_RE,
-      (
-        full: string,
-        lead: string,
-        keyQuote: string,
-        key: string,
-        sep: string,
-        dqVal: string | undefined,
-        sqVal: string | undefined,
-        bareVal: string | undefined,
-      ) => {
-        if (!SENSITIVE_KEY_SUFFIX_RE.test(key)) return full;
-        if (dqVal !== undefined) {
-          return `${lead}${keyQuote}${key}${keyQuote}${sep}"[REDACTED]"`;
-        }
-        if (sqVal !== undefined) {
-          return `${lead}${keyQuote}${key}${keyQuote}${sep}'[REDACTED]'`;
-        }
-        if (bareVal !== undefined) {
-          if (/^(?:true|false|null|undefined|\[REDACTED\])$/iu.test(bareVal)) {
-            return full;
-          }
-          return `${lead}${keyQuote}${key}${keyQuote}${sep}[REDACTED]`;
-        }
-        return full;
-      },
     );
 
-  return text;
+  return redactSensitiveAssignmentsLinear(text, options?.preTruncated === true);
 }
 
 function truncateUtf8(input: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
@@ -460,7 +656,7 @@ export class CliBridgesService {
   private readonly cronTriggerInFlight = new Map<string, Promise<CliCronRun>>();
   private readonly cronTriggerCompleted = new Map<string, CompletedCronTrigger>();
   private readonly inspectedTurnDiffs = new Map<string, InspectedTurnDiffRecord>();
-  private readonly turnDiffSessionGen = new Map<string, number>();
+  private readonly activeTurnDiffReads = new Map<string, Set<Set<string>>>();
   private memoryConfigChain: Promise<void> = Promise.resolve();
 
   constructor(deps: CliBridgesServiceDeps) {
@@ -616,20 +812,31 @@ export class CliBridgesService {
     };
   }
 
-  private async mapCronRunView(view: {
-    readonly runId: string;
-    readonly cronId: string;
-    readonly triggerSource: 'manual' | 'scheduled';
-    readonly sessionId?: string;
-    readonly status: 'pending' | 'delivered' | 'failed';
-    readonly createdAtMs: number;
-    readonly deliveredAtMs?: number;
-    readonly failedAtMs?: number;
-    readonly errorCode?: string;
-  }): Promise<CliCronRun> {
-    const publicSessionId = view.sessionId
-      ? await this.deps.toVisiblePublicSessionHandle(view.sessionId)
-      : undefined;
+  private async mapCronRunView(
+    view: {
+      readonly runId: string;
+      readonly cronId: string;
+      readonly triggerSource: 'manual' | 'scheduled';
+      readonly sessionId?: string;
+      readonly status: 'pending' | 'delivered' | 'failed';
+      readonly createdAtMs: number;
+      readonly deliveredAtMs?: number;
+      readonly failedAtMs?: number;
+      readonly errorCode?: string;
+    },
+    options?: { readonly tolerateSessionLookupFailure?: boolean },
+  ): Promise<CliCronRun> {
+    let publicSessionId: string | undefined;
+    if (view.sessionId) {
+      try {
+        publicSessionId = await this.deps.toVisiblePublicSessionHandle(view.sessionId);
+      } catch (error) {
+        if (!options?.tolerateSessionLookupFailure) {
+          throw error;
+        }
+        publicSessionId = undefined;
+      }
+    }
     const base = {
       runId: view.runId,
       cronId: view.cronId,
@@ -753,15 +960,19 @@ export class CliBridgesService {
         },
         { mutationSource: 'ui' },
       );
-      // Reuse the already-verified submitted target when the runtime echoes the same binding
+      // Reuse the already-verified canonical submitted target when the runtime echoes the same binding
       // so a transient post-create lookup glitch never fails an already-committed creation.
+      const canonicalSubmittedTarget: CliCronSessionTarget =
+        input.sessionTarget.mode === 'new'
+          ? { mode: 'new' }
+          : { mode: 'sessionId', sessionId: input.sessionTarget.sessionId.trim() };
       const targetMatchesSubmitted =
-        (created.sessionTarget.mode === 'new' && input.sessionTarget.mode === 'new') ||
+        (created.sessionTarget.mode === 'new' && canonicalSubmittedTarget.mode === 'new') ||
         (created.sessionTarget.mode === 'sessionId' &&
           sessionTarget.mode === 'sessionId' &&
           created.sessionTarget.sessionId === sessionTarget.sessionId);
       if (targetMatchesSubmitted) {
-        return this.mapCronDefinitionViewWithTarget(created, input.sessionTarget);
+        return this.mapCronDefinitionViewWithTarget(created, canonicalSubmittedTarget);
       }
       const resolved = await this.resolveCronTargetToPublic(created.sessionTarget);
       if (!resolved.accessible) {
@@ -911,7 +1122,9 @@ export class CliBridgesService {
           triggerSource: 'ui',
           requestId: trimmedReqId,
         });
-        return await this.mapCronRunView(run);
+        // Once the manual run has been dispatched, tolerate transient session-handle lookup errors
+        // by omitting optional `sessionId` so the committed result is still cached for idempotency.
+        return await this.mapCronRunView(run, { tolerateSessionLookupFailure: true });
       } catch (error) {
         throw mapBridgeError(error, '手动触发定时任务失败。');
       }
@@ -1326,10 +1539,14 @@ export class CliBridgesService {
           patch = '';
           fileTruncated = rawPatch.length > 0;
         } else {
-          // Bound input BEFORE running redaction so giant/minified files cannot stall Core.
-          const scanWindowBytes = cap * 2 + 4096;
+          // Bound input BEFORE running redaction so giant/minified files cannot stall Core,
+          // reserving extra bytes for host-root context and handling cross-window quotes safely.
+          const rootMarginBytes = maxHostRootVariantLength(hostRoots) * 4;
+          const scanWindowBytes = cap * 2 + 4096 + rootMarginBytes;
           const preCapped = truncateUtf8(rawPatch, scanWindowBytes);
-          const redacted = redactPatchText(preCapped.text, hostRoots);
+          const redacted = redactPatchText(preCapped.text, hostRoots, {
+            preTruncated: preCapped.truncated,
+          });
           const capped = truncateUtf8(redacted, cap);
           patch = capped.text;
           remainingTotalBytes = Math.max(0, remainingTotalBytes - Buffer.byteLength(capped.text, 'utf8'));
@@ -1455,14 +1672,17 @@ export class CliBridgesService {
     return undefined;
   }
 
-  private currentTurnDiffGen(runtimeSessionId: string): number {
-    return this.turnDiffSessionGen.get(runtimeSessionId) ?? 0;
-  }
-
-  private bumpTurnDiffGen(runtimeSessionId: string): number {
-    const next = this.currentTurnDiffGen(runtimeSessionId) + 1;
-    this.turnDiffSessionGen.set(runtimeSessionId, next);
-    return next;
+  private notifyTurnDiffMutated(
+    runtimeSessionId: string,
+    changeSetIds: readonly (string | undefined)[],
+  ): void {
+    const readers = this.activeTurnDiffReads.get(runtimeSessionId);
+    if (!readers || readers.size === 0) return;
+    for (const readerSet of readers) {
+      for (const id of changeSetIds) {
+        if (id) readerSet.add(id);
+      }
+    }
   }
 
   async getTurnDiff(conversationId: string, selector: CliTurnDiffSelector): Promise<CliTurnDiff> {
@@ -1494,15 +1714,43 @@ export class CliBridgesService {
       throw new HttpError(400, 'VALIDATION_ERROR', '缺少有效的单轮变更选择器。');
     }
 
-    const startGen = this.currentTurnDiffGen(resolved.sessionId);
-    try {
-      const resp = await diff.getTurnDiff({} as never, req as never);
-      const mapped = this.mapTurnDiffView(resp, resolved.workspaceDir);
-      // Only update capability registry if no newer revert/reapply mutation happened mid-flight.
-      if (this.currentTurnDiffGen(resolved.sessionId) === startGen) {
-        this.recordInspectedTurnDiff(resolved.sessionId, mapped);
+    const readOnce = async (): Promise<{ readonly mapped: CliTurnDiff; readonly mutatedMidFlight: boolean }> => {
+      const mutatedIds = new Set<string>();
+      let readers = this.activeTurnDiffReads.get(resolved.sessionId);
+      if (!readers) {
+        readers = new Set();
+        this.activeTurnDiffReads.set(resolved.sessionId, readers);
       }
-      return mapped;
+      readers.add(mutatedIds);
+      try {
+        const resp = await diff.getTurnDiff({} as never, req as never);
+        const mapped = this.mapTurnDiffView(resp, resolved.workspaceDir);
+        const mutatedMidFlight = Boolean(mapped.changeSetId && mutatedIds.has(mapped.changeSetId));
+        return { mapped, mutatedMidFlight };
+      } finally {
+        readers.delete(mutatedIds);
+        if (readers.size === 0) {
+          this.activeTurnDiffReads.delete(resolved.sessionId);
+        }
+      }
+    };
+
+    try {
+      let attempt = await readOnce();
+      if (attempt.mutatedMidFlight) {
+        // Re-fetch once if this exact changeSet mutated mid-flight so the caller gets fresh state.
+        attempt = await readOnce();
+      }
+      if (!attempt.mutatedMidFlight) {
+        this.recordInspectedTurnDiff(resolved.sessionId, attempt.mapped);
+        return attempt.mapped;
+      }
+      // Still racing on the same changeSet: never return actionable buttons for an unregistered preview.
+      return {
+        ...attempt.mapped,
+        canUndo: false,
+        canReapply: false,
+      };
     } catch (error) {
       throw mapBridgeError(error, '读取单轮文件变更失败。');
     }
@@ -1558,12 +1806,12 @@ export class CliBridgesService {
       if (!resp.success) {
         return { success: false, code: 'failed' };
       }
-      // Invalidate original changeSet record & bump session generation BEFORE recording follow-up preview.
-      this.bumpTurnDiffGen(resolved.sessionId);
+      // Invalidate original changeSet record & notify in-flight readers targeting this changeSet.
       this.inspectedTurnDiffs.delete(key);
       const nextTurnDiff = resp.turnDiff
         ? this.mapTurnDiffView(resp.turnDiff, resolved.workspaceDir)
         : undefined;
+      this.notifyTurnDiffMutated(resolved.sessionId, [safeChangeSetId, nextTurnDiff?.changeSetId]);
       if (nextTurnDiff && nextTurnDiff.changeSetId) {
         this.recordInspectedTurnDiff(resolved.sessionId, nextTurnDiff, { allowEmptyFiles: true });
       }
@@ -1574,7 +1822,7 @@ export class CliBridgesService {
     } catch (error) {
       const mappedErr = this.mapTurnDiffMutationError(error);
       if (!mappedErr.success && (mappedErr.code === 'not-found' || mappedErr.code === 'conflict')) {
-        this.bumpTurnDiffGen(resolved.sessionId);
+        this.notifyTurnDiffMutated(resolved.sessionId, [safeChangeSetId]);
         this.inspectedTurnDiffs.delete(key);
       }
       return mappedErr;
@@ -1615,10 +1863,10 @@ export class CliBridgesService {
       if (!resp.success) {
         return { success: false, code: 'failed' };
       }
-      // Invalidate original changeSet record & bump session generation BEFORE recording follow-up preview.
-      this.bumpTurnDiffGen(resolved.sessionId);
+      // Invalidate original changeSet record & notify in-flight readers targeting this changeSet.
       this.inspectedTurnDiffs.delete(key);
       const nextTurnDiff = this.mapTurnDiffView(resp, resolved.workspaceDir);
+      this.notifyTurnDiffMutated(resolved.sessionId, [safeChangeSetId, nextTurnDiff.changeSetId]);
       if (nextTurnDiff.changeSetId) {
         this.recordInspectedTurnDiff(resolved.sessionId, nextTurnDiff, { allowEmptyFiles: true });
       }
@@ -1629,7 +1877,7 @@ export class CliBridgesService {
     } catch (error) {
       const mappedErr = this.mapTurnDiffMutationError(error);
       if (!mappedErr.success && (mappedErr.code === 'not-found' || mappedErr.code === 'conflict')) {
-        this.bumpTurnDiffGen(resolved.sessionId);
+        this.notifyTurnDiffMutated(resolved.sessionId, [safeChangeSetId]);
         this.inspectedTurnDiffs.delete(key);
       }
       return mappedErr;
