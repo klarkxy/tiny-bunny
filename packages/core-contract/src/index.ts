@@ -36,6 +36,8 @@ import type {
   CliSkillHubCatalog, CliSkillPreview,
 } from '../../shared-contract/src/cli-extensions.js'
 import type { Timestamp } from '../../shared-contract/src/conversation.js'
+import type { SwarmCoreApi } from './swarm.js'
+export type * from './swarm.js'
 
 /** Only Electron Main may supply paths verified from a native picker or a trusted OS drop. */
 export interface RegisterAttachmentsInput {
@@ -677,7 +679,7 @@ export interface CoreSkillInstallInput {
   readonly previewId: string
 }
 
-export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknown> {
+export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknown> extends SwarmCoreApi {
   'GET /v1/events': { query: EventSubscription; event: CoreEvent }
   'GET /v1/snapshot': Get<CoreSnapshot>
   'POST /v1/wish': Command<Wish>

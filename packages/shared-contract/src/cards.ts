@@ -11,6 +11,10 @@ interface RequestBase {
   reason?: string
   /** Grouped by Core only; reply once to this card's id. */
   items?: readonly string[]
+  /** Present when this decision originated from a Swarm member session (aggregated Decision Inbox). */
+  swarmId?: string
+  memberId?: string
+  memberName?: string
 }
 export type PermissionReply = 'allow-once' | 'deny'
 export interface QuestionOption {

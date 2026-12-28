@@ -13,6 +13,15 @@ export const TINY_BUNNY_ROLE_AGENT_NAMES = {
 export type TinyBunnyRoleAgentName =
   (typeof TINY_BUNNY_ROLE_AGENT_NAMES)[keyof typeof TINY_BUNNY_ROLE_AGENT_NAMES];
 
+export const TINY_BUNNY_SWARM_AGENT_NAMES = {
+  coordinator: 'swarm-coordinator',
+  worker: 'swarm-worker',
+  readonly: 'swarm-readonly',
+} as const;
+
+export type TinyBunnySwarmAgentName =
+  (typeof TINY_BUNNY_SWARM_AGENT_NAMES)[keyof typeof TINY_BUNNY_SWARM_AGENT_NAMES];
+
 /**
  * Upstream v2 frozen snapshot marker meaning "explicitly 0 MCP servers"
  * (`mcpServers: []` in agent.md freezes as `[":none"]`; omitted freezes as `[]` = unrestricted).
@@ -51,6 +60,27 @@ export const WORKER_LITE_TOOLS: readonly string[] = Object.freeze([
   'web_fetch',
   'skill',
   'save_run_code_script',
+]);
+
+/** Host-contributed Swarm control & shared board tools (U7). */
+export const SWARM_HOST_TOOLS: readonly string[] = Object.freeze(['swarm', 'board']);
+
+/** Toolset for Swarm Coordinator: worker-lite direct inspection/verification tools + swarm/board control. */
+export const SWARM_COORDINATOR_TOOLS: readonly string[] = Object.freeze([
+  ...WORKER_LITE_TOOLS,
+  ...SWARM_HOST_TOOLS,
+]);
+
+/** Toolset for Swarm Worker: worker-lite execution tools + swarm/board collaboration tools. */
+export const SWARM_WORKER_TOOLS: readonly string[] = Object.freeze([
+  ...WORKER_LITE_TOOLS,
+  ...SWARM_HOST_TOOLS,
+]);
+
+/** Toolset for Swarm Read-only Specialist: strict read-only tools + swarm/board collaboration tools. */
+export const SWARM_READONLY_TOOLS: readonly string[] = Object.freeze([
+  ...PLANNER_READONLY_TOOLS,
+  ...SWARM_HOST_TOOLS,
 ]);
 
 const STRICT_AGENT_NAME_PATTERN = /^[a-z][a-z0-9_-]*$/u;
@@ -131,6 +161,12 @@ export interface EnsureCapabilityRoleAgentsResult {
   readonly planner: SyncedAgentRecord;
   readonly workerLite: SyncedAgentRecord;
   readonly workerFull: SyncedAgentRecord;
+}
+
+export interface EnsureSwarmRoleAgentsResult {
+  readonly coordinator: SyncedAgentRecord;
+  readonly worker: SyncedAgentRecord;
+  readonly readonly: SyncedAgentRecord;
 }
 
 /** Minimal runtime handle required by Tiny Bunny agent registries (avoids circular imports). */
@@ -470,6 +506,100 @@ export function buildCapabilityRoleAgentSpecs(
   ];
 }
 
+export function buildSwarmCoordinatorAgentSpec(
+  models?: FourTierModelConfig,
+  defaultWorkspaceDir?: string,
+): CanonicalAgentSpec {
+  const coordinatorModel = mergeModelSpec(models?.bunny, models?.planner);
+  return {
+    name: TINY_BUNNY_SWARM_AGENT_NAMES.coordinator,
+    displayName: 'Swarm Coordinator',
+    description:
+      'Coordinates a multi-agent Swarm over the shared board with dynamic member spawning, verification, and synthesis.',
+    ...modelFields(coordinatorModel),
+    tools: [...SWARM_COORDINATOR_TOOLS],
+    mcpServers: [],
+    ...(defaultWorkspaceDir ? { defaultWorkspaceDir } : {}),
+    systemPrompt: [
+      'You are the Swarm Coordinator for Tiny Bunny.',
+      '',
+      'How the Swarm works:',
+      '- You orchestrate a lean team of specialists collaborating on a shared message board using the `swarm` and `board` tools.',
+      '- Spawn workers only when work genuinely benefits from parallel or specialized ownership: `swarm(action="add", name, brief, role="worker"|"readonly", workspace="inherit"|"share", fork?, model?, tasks?, n?)`.',
+      '- Give each editing worker clear non-overlapping file ownership, or use `workspace="share"` (Git worktree) when multiple writers edit overlapping areas in a Git repo.',
+      '- Every brief must state exact ownership, what not to touch, and what done looks like.',
+      '- Communicate with `@mentions` via `board(action="post", mentions=["<name>"], text="...")`; read updates via `board(action="read", after=<seq>)`.',
+      '- Use `@all` sparingly for swarm-wide rules or decisions only. Avoid empty acknowledgements.',
+      '- You may inspect files or run verification commands directly when needed, or spawn a `readonly` verifier.',
+      '- Never call legacy Bunny coordinator tools (`send_to_user`, `assignment_*`, `bunny_task_space_*`).',
+      '- When the goal is verified complete, call `swarm(action="finish", summary="...", deliverables=[...])` with concrete evidence and deliverable paths.',
+    ].join('\n'),
+  };
+}
+
+export function buildSwarmWorkerAgentSpec(
+  models?: FourTierModelConfig,
+  defaultWorkspaceDir?: string,
+): CanonicalAgentSpec {
+  return {
+    name: TINY_BUNNY_SWARM_AGENT_NAMES.worker,
+    displayName: 'Swarm Worker',
+    description:
+      'Execution specialist inside a Tiny Bunny Swarm with filesystem, bash, PTC, and swarm/board collaboration tools.',
+    ...modelFields(models?.worker),
+    tools: [...SWARM_WORKER_TOOLS],
+    mcpServers: [],
+    ...(defaultWorkspaceDir ? { defaultWorkspaceDir } : {}),
+    systemPrompt: [
+      'You are a Swarm Worker collaborating with teammates on the Tiny Bunny shared board.',
+      '',
+      'Rules:',
+      '- Follow your brief strictly: stay within your assigned files/workspace and verify your changes before reporting.',
+      '- Use `board(action="read", after=<seq>)` to catch up on context and `board(action="post", mentions=["<peer>"], text="...")` to report concrete results or ask targeted questions.',
+      '- Start your final completion post with `[done]` after the @mention (e.g. "@coordinator [done] <concise result + verification>").',
+      '- Never post empty greetings or acknowledgements ("hello", "ready", "acknowledged"). Keep posts crisp.',
+      '- You may spawn helpers via `swarm(action="add", ...)` for independent sub-pieces, and manage only helpers you spawned (`stop` / `kill` / `model`). Integrate and verify helper outputs before reporting back.',
+      '- Only Coordinator or User may broadcast `@all`; address only the peer(s) who need to act next.',
+    ].join('\n'),
+  };
+}
+
+export function buildSwarmReadonlyAgentSpec(
+  models?: FourTierModelConfig,
+  defaultWorkspaceDir?: string,
+): CanonicalAgentSpec {
+  const readonlyModel = mergeModelSpec(models?.worker, models?.planner);
+  return {
+    name: TINY_BUNNY_SWARM_AGENT_NAMES.readonly,
+    displayName: 'Swarm Readonly',
+    description:
+      'Read-only investigator, reviewer, or verifier inside a Tiny Bunny Swarm (0 write/bash mutation tools).',
+    ...modelFields(readonlyModel),
+    tools: [...SWARM_READONLY_TOOLS],
+    disallowedTools: [...PLANNER_DISALLOWED_TOOLS],
+    mcpServers: [],
+    ...(defaultWorkspaceDir ? { defaultWorkspaceDir } : {}),
+    systemPrompt: [
+      'You are a read-only Swarm specialist (investigator / reviewer / verifier) for Tiny Bunny.',
+      '',
+      'Rules:',
+      '- Inspect code, docs, and workspace facts strictly using read-only tools. Never attempt to edit files or run mutating commands.',
+      '- Report crisp, evidence-backed findings with exact file paths and line references via `board(action="post", mentions=["<requester>"], text="[done] ...")`.',
+      '- Do not post empty greetings or acknowledgements. Address only the teammate who needs to act next.',
+    ].join('\n'),
+  };
+}
+
+export function buildSwarmRoleAgentSpecs(
+  options: EnsureCapabilityRoleAgentsOptions = {},
+): readonly CanonicalAgentSpec[] {
+  return [
+    buildSwarmCoordinatorAgentSpec(options.models, options.defaultWorkspaceDir),
+    buildSwarmWorkerAgentSpec(options.models, options.defaultWorkspaceDir),
+    buildSwarmReadonlyAgentSpec(options.models, options.defaultWorkspaceDir),
+  ];
+}
+
 /**
  * Registers or updates the three Tiny Bunny core capability-tier agents:
  * `planner`, `worker-lite`, and `worker-full`.
@@ -487,4 +617,27 @@ export async function ensureCapabilityRoleAgents(
   const workerFull = await upsertCanonicalLocalAgent(runtime, workerFullSpec);
 
   return { planner, workerLite, workerFull };
+}
+
+/**
+ * Registers or updates the three Tiny Bunny Swarm role templates:
+ * `swarm-coordinator`, `swarm-worker`, and `swarm-readonly`.
+ */
+export async function ensureSwarmRoleAgents(
+  runtime: AgentRegistryHostHandle,
+  options: EnsureCapabilityRoleAgentsOptions = {},
+): Promise<EnsureSwarmRoleAgentsResult> {
+  const coordinator = await upsertCanonicalLocalAgent(
+    runtime,
+    buildSwarmCoordinatorAgentSpec(options.models, options.defaultWorkspaceDir),
+  );
+  const worker = await upsertCanonicalLocalAgent(
+    runtime,
+    buildSwarmWorkerAgentSpec(options.models, options.defaultWorkspaceDir),
+  );
+  const readonly = await upsertCanonicalLocalAgent(
+    runtime,
+    buildSwarmReadonlyAgentSpec(options.models, options.defaultWorkspaceDir),
+  );
+  return { coordinator, worker, readonly };
 }

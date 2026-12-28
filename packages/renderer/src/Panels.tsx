@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { BarChart3, Calendar, ChevronRight, Compass, FileText, Flower2, History, Images, Paintbrush, Sheet, X } from 'lucide-react'
 import type {
   Board as BoardData,
@@ -19,20 +19,52 @@ import { CliChatFlagsSection, type CliChatDrawerTab } from './CliChatPanels'
 import { CliExtensionsPanel, type ExtensionsTab } from './CliExtensionsPanel'
 import { CliSecurityPanel } from './CliSecurityPanel'
 
-const tabs = { tasks: '正在做', library: '抽屉', miniapps: '小程序' }
+const tabs: Record<BoardTab, string> = {
+  tasks: '正在做',
+  swarm: '协作室',
+  library: '抽屉',
+  miniapps: '小程序',
+}
 const icons = [FileText, Sheet, Paintbrush, Calendar, Images]
-export function Board({ tab, show, enter, history, decision, board = mockBoard, onSearch, onOpenCliPanel }: {
-  tab: BoardTab; show: (tab?: BoardTab) => void; enter: (app: MiniApp) => void
-  history: { who: string; text: string }[]; decision?: string
-  board?: BoardData; onSearch?: (query: string) => void
+export function Board({
+  tab,
+  show,
+  enter,
+  history,
+  decision,
+  board = mockBoard,
+  onSearch,
+  onOpenCliPanel,
+  swarmBadgeCount = 0,
+  swarmSlot,
+}: {
+  tab: BoardTab
+  show: (tab?: BoardTab) => void
+  enter: (app: MiniApp) => void
+  history: { who: string; text: string }[]
+  decision?: string
+  board?: BoardData
+  onSearch?: (query: string) => void
   onOpenCliPanel?: (drawer: CliChatDrawerTab) => void
+  swarmBadgeCount?: number
+  swarmSlot?: ReactNode
 }) {
   const [query, search] = useState('')
   const term = query.trim().toLowerCase()
   const results = onSearch ? history : history.filter(item => item.text.toLowerCase().includes(term))
   return <aside>
-    <header>{(Object.keys(tabs) as BoardTab[]).map(t => <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>{tabs[t]}</button>)}
+    <header>{(Object.keys(tabs) as BoardTab[]).map(t => (
+      <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>
+        {tabs[t]}
+        {t === 'swarm' && swarmBadgeCount > 0 && (
+          <span className="swarm-tab-badge">{swarmBadgeCount}</span>
+        )}
+      </button>
+    ))}
       <button className="ml-auto" title="收起" onClick={() => show()}><X/></button></header>
+    {tab === 'swarm' && swarmSlot ? (
+      swarmSlot
+    ) : (
     <div className="pages">
       {tab === 'tasks' && board.tasks.map(task => task.progress ? <Progress key={task.id} task={task}/> :
         <div className="row" key={task.id}><i data-state={task.id === 'costs' && decision ? 'completed' : task.state}/>
@@ -67,6 +99,7 @@ export function Board({ tab, show, enter, history, decision, board = mockBoard, 
         </div>
       )}
     </div>
+    )}
   </aside>
 }
 

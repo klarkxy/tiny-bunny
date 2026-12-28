@@ -60,6 +60,16 @@ import type {
   SendConversationInput,
   Settings,
   SettingsChange,
+  SwarmAddMemberInput,
+  SwarmCoordinatorMode,
+  SwarmFinishInput,
+  SwarmMemberChatInput,
+  SwarmMemberModelInput,
+  SwarmPostMessageInput,
+  SwarmStartInput,
+  SwarmWorkspaceAccess,
+  SwarmWorkspaceCleanupInput,
+  SwarmWorkspaceKind,
   UpdateQueuedMessageInput,
   Wish,
 } from '@tiny-bunny/shared-contract'
@@ -140,6 +150,22 @@ const VALID_CLI_GOAL_PATCH_STATES = new Set<NonNullable<CliGoalPatch['state']>>(
   'active',
   'paused',
 ])
+const VALID_SWARM_COORDINATOR_MODES = new Set<SwarmCoordinatorMode>(['fork', 'attach'])
+const VALID_SWARM_MEMBER_ROLES = new Set<NonNullable<SwarmAddMemberInput['role']>>([
+  'worker',
+  'readonly',
+  'swarm-worker',
+  'swarm-readonly',
+])
+const VALID_SWARM_WORKSPACE_KINDS = new Set<SwarmWorkspaceKind>(['inherit', 'share', 'branch'])
+const VALID_SWARM_WORKSPACE_ACCESS = new Set<SwarmWorkspaceAccess>(['read', 'write'])
+const VALID_SWARM_POST_KINDS = new Set<NonNullable<SwarmPostMessageInput['kind']>>([
+  'post',
+  'decision',
+  'system',
+])
+const MAX_SWARM_SHARDS = 32
+const MAX_SWARM_LIST_ITEMS = 64
 const MAX_DROPPED_PATHS = 64
 const CORE_ATTACHMENT_REGISTER_BATCH_SIZE = 20
 const MAX_ATTACHMENTS_PER_MESSAGE = 64
@@ -688,6 +714,253 @@ function assertCliSkillPreviewSource(value: unknown): CoreSkillPreviewInput {
     throw new Error('技能链接仅支持远端 https:// 链接，不支持本地路径或明文 HTTP。')
   }
   return { url: parsed.toString() }
+}
+
+function assertSwarmStartInput(value: unknown): SwarmStartInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid swarm start input.')
+  }
+  const candidate = value as Record<string, unknown>
+  if (candidate.sourceSessionId !== undefined || candidate.workspacePath !== undefined) {
+    throw new Error(
+      'Invalid swarm start input: sourceSessionId and workspacePath are restricted to Core.',
+    )
+  }
+  const goal = assertNonEmptyString(candidate.goal, 'swarm.goal')
+  const title =
+    candidate.title !== undefined && candidate.title !== ''
+      ? assertNonEmptyString(candidate.title, 'swarm.title')
+      : undefined
+  const sourceConversationId =
+    candidate.sourceConversationId !== undefined
+      ? assertNonEmptyString(candidate.sourceConversationId, 'swarm.sourceConversationId')
+      : undefined
+  let coordinatorMode: SwarmCoordinatorMode | undefined
+  if (candidate.coordinatorMode !== undefined) {
+    if (
+      typeof candidate.coordinatorMode !== 'string' ||
+      !VALID_SWARM_COORDINATOR_MODES.has(candidate.coordinatorMode as SwarmCoordinatorMode)
+    ) {
+      throw new Error('Invalid swarm.coordinatorMode: expected "fork" or "attach".')
+    }
+    coordinatorMode = candidate.coordinatorMode as SwarmCoordinatorMode
+  }
+  const model =
+    candidate.model !== undefined && candidate.model !== ''
+      ? assertNonEmptyString(candidate.model, 'swarm.model')
+      : undefined
+  return {
+    goal,
+    ...(title ? { title } : {}),
+    ...(sourceConversationId ? { sourceConversationId } : {}),
+    ...(coordinatorMode ? { coordinatorMode } : {}),
+    ...(model ? { model } : {}),
+  }
+}
+
+function assertSwarmPostMessageInput(value: unknown): SwarmPostMessageInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid swarm message input.')
+  }
+  const candidate = value as Record<string, unknown>
+  const text = assertNonEmptyString(candidate.text, 'message.text')
+  const mentions =
+    candidate.mentions !== undefined
+      ? Array.from(
+          new Set(
+            assertStringArray(candidate.mentions, 'message.mentions', MAX_SWARM_LIST_ITEMS).map(
+              (m) => assertNonEmptyString(m, 'message.mentions[]'),
+            ),
+          ),
+        )
+      : undefined
+  let kind: SwarmPostMessageInput['kind']
+  if (candidate.kind !== undefined) {
+    if (
+      typeof candidate.kind !== 'string' ||
+      !VALID_SWARM_POST_KINDS.has(candidate.kind as NonNullable<SwarmPostMessageInput['kind']>)
+    ) {
+      throw new Error('Invalid message.kind.')
+    }
+    kind = candidate.kind as NonNullable<SwarmPostMessageInput['kind']>
+  }
+  if (candidate.urgent !== undefined && typeof candidate.urgent !== 'boolean') {
+    throw new Error('Invalid message.urgent: expected boolean.')
+  }
+  return {
+    text,
+    ...(mentions ? { mentions } : {}),
+    ...(kind ? { kind } : {}),
+    ...(typeof candidate.urgent === 'boolean' ? { urgent: candidate.urgent } : {}),
+  }
+}
+
+function assertSwarmAddMemberInput(value: unknown): SwarmAddMemberInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid swarm add member input.')
+  }
+  const candidate = value as Record<string, unknown>
+  const name = assertNonEmptyString(candidate.name, 'member.name')
+  const brief = assertNonEmptyString(candidate.brief, 'member.brief')
+  let role: SwarmAddMemberInput['role']
+  if (candidate.role !== undefined) {
+    if (
+      typeof candidate.role !== 'string' ||
+      !VALID_SWARM_MEMBER_ROLES.has(candidate.role as NonNullable<SwarmAddMemberInput['role']>)
+    ) {
+      throw new Error('Invalid member.role.')
+    }
+    role = candidate.role as NonNullable<SwarmAddMemberInput['role']>
+  }
+  const fork =
+    candidate.fork !== undefined && candidate.fork !== ''
+      ? assertNonEmptyString(candidate.fork, 'member.fork')
+      : undefined
+  let workspace: SwarmWorkspaceKind | undefined
+  if (candidate.workspace !== undefined) {
+    if (
+      typeof candidate.workspace !== 'string' ||
+      !VALID_SWARM_WORKSPACE_KINDS.has(candidate.workspace as SwarmWorkspaceKind)
+    ) {
+      throw new Error('Invalid member.workspace.')
+    }
+    workspace = candidate.workspace as SwarmWorkspaceKind
+  }
+  let access: SwarmWorkspaceAccess | undefined
+  if (candidate.access !== undefined) {
+    if (
+      typeof candidate.access !== 'string' ||
+      !VALID_SWARM_WORKSPACE_ACCESS.has(candidate.access as SwarmWorkspaceAccess)
+    ) {
+      throw new Error('Invalid member.access.')
+    }
+    access = candidate.access as SwarmWorkspaceAccess
+  }
+  const model =
+    candidate.model !== undefined && candidate.model !== ''
+      ? assertNonEmptyString(candidate.model, 'member.model')
+      : undefined
+  if (candidate.tasks !== undefined && candidate.n !== undefined) {
+    throw new Error('Invalid member input: tasks and n are mutually exclusive.')
+  }
+  const tasks =
+    candidate.tasks !== undefined
+      ? assertStringArray(candidate.tasks, 'member.tasks', MAX_SWARM_SHARDS).map((entry) =>
+          assertNonEmptyString(entry, 'member.tasks[]'),
+        )
+      : undefined
+  let n: number | undefined
+  if (candidate.n !== undefined) {
+    if (
+      typeof candidate.n !== 'number' ||
+      !Number.isInteger(candidate.n) ||
+      candidate.n < 1 ||
+      candidate.n > MAX_SWARM_SHARDS
+    ) {
+      throw new Error(`Invalid member.n: expected integer between 1 and ${MAX_SWARM_SHARDS}.`)
+    }
+    n = candidate.n
+  }
+  return {
+    name,
+    brief,
+    ...(role ? { role } : {}),
+    ...(fork ? { fork } : {}),
+    ...(workspace ? { workspace } : {}),
+    ...(access ? { access } : {}),
+    ...(model ? { model } : {}),
+    ...(tasks ? { tasks } : {}),
+    ...(n !== undefined ? { n } : {}),
+  }
+}
+
+function assertSwarmMemberChatInput(value: unknown): SwarmMemberChatInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid member chat input.')
+  }
+  const candidate = value as Record<string, unknown>
+  const text = assertNonEmptyString(candidate.text, 'chat.text')
+  if (candidate.urgent !== undefined && typeof candidate.urgent !== 'boolean') {
+    throw new Error('Invalid chat.urgent: expected boolean.')
+  }
+  return {
+    text,
+    ...(typeof candidate.urgent === 'boolean' ? { urgent: candidate.urgent } : {}),
+  }
+}
+
+function assertSwarmMemberModelInput(value: unknown): SwarmMemberModelInput {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Invalid member model switch input.')
+  }
+  const candidate = value as Record<string, unknown>
+  const model =
+    candidate.model !== undefined ? assertNonEmptyString(candidate.model, 'model') : undefined
+  const providerId =
+    candidate.providerId !== undefined
+      ? assertNonEmptyString(candidate.providerId, 'providerId')
+      : undefined
+  const modelId =
+    candidate.modelId !== undefined ? assertNonEmptyString(candidate.modelId, 'modelId') : undefined
+  if (!model && !(providerId && modelId)) {
+    throw new Error('Invalid model switch input: specify model or both providerId and modelId.')
+  }
+  let variant: string | undefined
+  if (candidate.variant !== undefined) {
+    if (typeof candidate.variant !== 'string') {
+      throw new Error('Invalid variant: expected string.')
+    }
+    variant = candidate.variant
+  }
+  const effort =
+    candidate.effort !== undefined ? assertNonEmptyString(candidate.effort, 'effort') : undefined
+  return {
+    ...(model ? { model } : {}),
+    ...(providerId ? { providerId } : {}),
+    ...(modelId ? { modelId } : {}),
+    ...(variant !== undefined ? { variant } : {}),
+    ...(effort ? { effort } : {}),
+  }
+}
+
+function assertSwarmFinishInput(value: unknown): SwarmFinishInput {
+  if (value === undefined || value === null) return {}
+  if (typeof value !== 'object') {
+    throw new Error('Invalid swarm finish input.')
+  }
+  const candidate = value as Record<string, unknown>
+  let summary: string | undefined
+  if (candidate.summary !== undefined) {
+    if (typeof candidate.summary !== 'string') {
+      throw new Error('Invalid finish.summary: expected string.')
+    }
+    const trimmed = candidate.summary.trim()
+    if (trimmed) summary = trimmed
+  }
+  const deliverables =
+    candidate.deliverables !== undefined
+      ? assertStringArray(candidate.deliverables, 'finish.deliverables', MAX_SWARM_LIST_ITEMS).map(
+          (entry) => assertNonEmptyString(entry, 'finish.deliverables[]'),
+        )
+      : undefined
+  return {
+    ...(summary ? { summary } : {}),
+    ...(deliverables ? { deliverables } : {}),
+  }
+}
+
+function assertSwarmWorkspaceCleanupInput(value: unknown): SwarmWorkspaceCleanupInput {
+  if (value === undefined || value === null) return {}
+  if (typeof value !== 'object') {
+    throw new Error('Invalid workspace cleanup input.')
+  }
+  const candidate = value as Record<string, unknown>
+  if (candidate.force !== undefined && typeof candidate.force !== 'boolean') {
+    throw new Error('Invalid cleanup.force: expected boolean.')
+  }
+  return {
+    ...(typeof candidate.force === 'boolean' ? { force: candidate.force } : {}),
+  }
 }
 
 function assertWish(value: unknown): Wish {
@@ -2473,6 +2746,121 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           return coreManager.installCliSkill({
             previewId: assertNonEmptyString(previewId, 'previewId'),
           })
+        },
+      ],
+      // ---- Swarm Control Plane Proxy (ownerToken stays strictly in Electron Main) ----
+      [
+        IPC_CHANNELS.swarmList,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.listSwarms()
+        },
+      ],
+      [
+        IPC_CHANNELS.swarmStart,
+        (event, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.startSwarm(assertSwarmStartInput(rawInput))
+        },
+      ],
+      [
+        IPC_CHANNELS.swarmGet,
+        (event, swarmId) => {
+          assertTrustedSender(event)
+          return coreManager.getSwarm(assertNonEmptyString(swarmId, 'swarmId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.swarmPostMessage,
+        (event, swarmId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.postSwarmMessage(
+            assertNonEmptyString(swarmId, 'swarmId'),
+            assertSwarmPostMessageInput(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.swarmAddMembers,
+        (event, swarmId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.addSwarmMembers(
+            assertNonEmptyString(swarmId, 'swarmId'),
+            assertSwarmAddMemberInput(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.swarmGetMemberMessages,
+        (event, swarmId, memberId) => {
+          assertTrustedSender(event)
+          return coreManager.getSwarmMemberMessages(
+            assertNonEmptyString(swarmId, 'swarmId'),
+            assertNonEmptyString(memberId, 'memberId'),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.swarmChatMember,
+        (event, swarmId, memberId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.chatSwarmMember(
+            assertNonEmptyString(swarmId, 'swarmId'),
+            assertNonEmptyString(memberId, 'memberId'),
+            assertSwarmMemberChatInput(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.swarmSwitchMemberModel,
+        (event, swarmId, memberId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.switchSwarmMemberModel(
+            assertNonEmptyString(swarmId, 'swarmId'),
+            assertNonEmptyString(memberId, 'memberId'),
+            assertSwarmMemberModelInput(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.swarmStopMember,
+        (event, swarmId, memberId) => {
+          assertTrustedSender(event)
+          return coreManager.stopSwarmMember(
+            assertNonEmptyString(swarmId, 'swarmId'),
+            assertNonEmptyString(memberId, 'memberId'),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.swarmKillMember,
+        (event, swarmId, memberId) => {
+          assertTrustedSender(event)
+          return coreManager.killSwarmMember(
+            assertNonEmptyString(swarmId, 'swarmId'),
+            assertNonEmptyString(memberId, 'memberId'),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.swarmFinish,
+        (event, swarmId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.finishSwarm(
+            assertNonEmptyString(swarmId, 'swarmId'),
+            assertSwarmFinishInput(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.swarmCleanupWorkspace,
+        (event, swarmId, workspaceId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.cleanupSwarmWorkspace(
+            assertNonEmptyString(swarmId, 'swarmId'),
+            assertNonEmptyString(workspaceId, 'workspaceId'),
+            assertSwarmWorkspaceCleanupInput(rawInput),
+          )
         },
       ],
     ]

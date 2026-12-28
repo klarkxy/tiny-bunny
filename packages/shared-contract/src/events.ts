@@ -19,4 +19,6 @@ export type CoreEvent = { cursor: Cursor; at: Timestamp } & (
   | { type: 'composer.draft.appended'; conversationId: string; text: string }
   | { type: 'notice.changed'; notice: import('./workspace.js').BackgroundNotice }
   | { type: 'notice.read'; noticeId: string }
+  | { type: 'swarm.updated'; swarm: import('./swarm.js').SwarmSummary }
+  | { type: 'swarm.message'; swarmId: string; message: import('./swarm.js').SwarmMessage }
 )

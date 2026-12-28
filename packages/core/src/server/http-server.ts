@@ -26,6 +26,7 @@ import { handleCliAccountHttpRoute } from './cli-account-routes.js';
 import { handleCliSecurityHttpRoute } from './cli-security-routes.js';
 import { handleCliChatHttpRoute } from './cli-chat-routes.js';
 import { handleCliExtensionsHttpRoute } from './cli-extensions-routes.js';
+import { handleSwarmHttpRoute } from '../swarm/routes.js';
 import {
   HttpError,
   parseMiniAppAgentContextQuery,
@@ -293,6 +294,21 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
         sendJson,
         sendNoContent,
       )
+    ) {
+      return;
+    }
+
+    // Swarm Control Plane routes: `/v1/swarms*`
+    if (
+      await handleSwarmHttpRoute({
+        req,
+        res,
+        method,
+        pathname,
+        swarm: engine.swarm,
+        decodeSegment,
+        sendJson,
+      })
     ) {
       return;
     }
@@ -815,6 +831,13 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
       : {}),
     ...(options.platform ? { platform: options.platform } : {}),
     ...(options.sandboxAdapter ? { sandboxAdapter: options.sandboxAdapter } : {}),
+    ...(options.swarmWorktreeBaseRoot
+      ? { swarmWorktreeBaseRoot: options.swarmWorktreeBaseRoot }
+      : {}),
+    ...(options.swarmMonitorOptions ? { swarmMonitorOptions: options.swarmMonitorOptions } : {}),
+    ...(options.swarmOfflineTurnExecutor
+      ? { swarmOfflineTurnExecutor: options.swarmOfflineTurnExecutor }
+      : {}),
   });
   await engine.init();
 

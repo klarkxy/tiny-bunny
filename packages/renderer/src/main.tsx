@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ArrowLeft, Blocks, LayoutGrid, PanelRight, Rabbit, Settings2 } from 'lucide-react'
+import { ArrowLeft, Blocks, LayoutGrid, PanelRight, Rabbit, Settings2, Users } from 'lucide-react'
 import type {
   AttachmentRef,
   BoardTab,
   BunnyBridge,
   ChatMessage,
   CliBtwResult,
+  CliModelOption,
   CliSlashCommand,
   CompactionResult,
   ConversationId,
@@ -16,12 +17,27 @@ import type {
   DetailState,
   FolderRef,
   HistoryEntry,
+  InlineCard,
   MiniApp,
   PluginSelection,
   QueuedMessage,
   Settings as SettingsData,
   SettingsChange,
   ShellState,
+  SwarmAddMemberInput,
+  SwarmDetail,
+  SwarmFinishInput,
+  SwarmMember,
+  SwarmMemberChatInput,
+  SwarmMemberMessage,
+  SwarmMemberModelInput,
+  SwarmMemberModelResult,
+  SwarmMessage,
+  SwarmPostMessageInput,
+  SwarmStartInput,
+  SwarmSummary,
+  SwarmWorkspaceCleanupInput,
+  SwarmWorkspaceCleanupResult,
   TurnOverConfirmation,
   TurnOverResult,
 } from '@tiny-bunny/shared-contract'
@@ -30,7 +46,10 @@ import { Composer, Feed, Request, type RequestResolution } from './Chat'
 import { BtwCard, CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels'
 import type { ExtensionsTab } from './CliExtensionsPanel'
 import { Board, Paper, Settings } from './Panels'
-import { PREVIEW_SLASH_COMMANDS, normalizeCommandName } from './SlashMenu'
+import { PREVIEW_SLASH_COMMANDS, SWARM_SLASH_COMMAND, normalizeCommandName } from './SlashMenu'
+import { SwarmStrip } from './SwarmCard'
+import { SwarmMemberView } from './SwarmMemberView'
+import { SwarmPanel } from './SwarmPanel'
 import './style.css'
 
 type LayoutMode = 'narrow' | 'expanded' | 'desk'
@@ -353,7 +372,32 @@ function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
       return { ...state, notices: upsertById(state.notices, event.notice, 'start') }
     case 'notice.read':
       return { ...state, notices: state.notices.filter(n => n.id !== event.noticeId) }
+    case 'swarm.updated':
+    case 'swarm.message':
+      return state
   }
+}
+
+function upsertSwarmSummary(
+  list: readonly SwarmSummary[],
+  incoming: SwarmSummary,
+): readonly SwarmSummary[] {
+  const next = list.some(item => item.id === incoming.id)
+    ? list.map(item => (item.id === incoming.id ? incoming : item))
+    : [incoming, ...list]
+  return [...next].sort((a, b) => {
+    const aActive = a.status === 'active' ? 0 : 1
+    const bActive = b.status === 'active' ? 0 : 1
+    if (aActive !== bActive) return aActive - bActive
+    return b.updatedAt.localeCompare(a.updatedAt)
+  })
+}
+
+function mergeSwarmSlashCommand(commands: readonly CliSlashCommand[]): readonly CliSlashCommand[] {
+  if (commands.some(cmd => normalizeCommandName(cmd.name) === 'swarm')) {
+    return commands
+  }
+  return [SWARM_SLASH_COMMAND, ...commands]
 }
 
 const initialMockThreads: Record<string, readonly ChatMessage[]> = {
@@ -434,11 +478,32 @@ function App() {
   const [handled, markHandled] = useState<string[]>([])
   const [submittingCardId, setSubmittingCardId] = useState<string>()
   const [allowAlwaysByCardId, setAllowAlwaysByCardId] = useState<Record<string, boolean>>({})
+  const [swarms, setSwarms] = useState<readonly SwarmSummary[]>([])
+  const [swarmDetails, setSwarmDetails] = useState<Readonly<Record<string, SwarmDetail>>>({})
+  const [swarmDetailLoading, setSwarmDetailLoading] = useState(false)
+  const [activeSwarmId, setActiveSwarmId] = useState<string>()
+  const [selectedSwarmMember, setSelectedSwarmMember] = useState<{
+    readonly swarmId: string
+    readonly memberId: string
+  } | null>(null)
+  const [swarmStartFormOpen, setSwarmStartFormOpen] = useState(false)
+  const [dismissedFinishedSwarmIds, setDismissedFinishedSwarmIds] = useState<readonly string[]>([])
+  const [latestSwarmSnippet, setLatestSwarmSnippet] = useState<Readonly<Record<string, string>>>({})
+  const [swarmModelOptions, setSwarmModelOptions] = useState<readonly CliModelOption[]>([])
+  const [memberStreamRefreshToken, setMemberStreamRefreshToken] = useState(0)
+  const [mockSwarmMemberMessages, setMockSwarmMemberMessages] = useState<
+    Readonly<Record<string, readonly SwarmMemberMessage[]>>
+  >({})
   const feed = useRef<HTMLDivElement>(null)
   const shellRef = useRef<ShellState>(liveShell)
   const queuesRef = useRef<Record<string, ConversationQueue>>(queues)
   const turnOverConfirmationsRef =
     useRef<Record<string, TurnOverConfirmation>>(turnOverConfirmations)
+  const selectedSwarmMemberRef = useRef(selectedSwarmMember)
+  selectedSwarmMemberRef.current = selectedSwarmMember
+  const activeSwarmIdRef = useRef(activeSwarmId)
+  activeSwarmIdRef.current = activeSwarmId
+  const swarmDetailLoadSeqRef = useRef(0)
   const historySearchSeq = useRef(0)
   shellRef.current = liveShell
   queuesRef.current = queues
@@ -494,9 +559,29 @@ function App() {
     : []
 
   const pending = activeShell.cards.filter(c => c.state === 'pending' && !answers[c.id])
-  const card = pending.find(c =>
-    c.source.kind !== 'miniapp' ? !app : !app || c.source.appId === app.id,
+  const swarmPendingCards = pending.filter(c => Boolean(c.swarmId))
+  const card = pending.find(
+    c => !c.swarmId && (c.source.kind !== 'miniapp' ? !app : !app || c.source.appId === app.id),
   )
+  const activeSwarmCount = swarms.filter(s => s.status === 'active').length
+  const effectiveActiveSwarmId =
+    activeSwarmId ?? swarms.find(s => s.status === 'active')?.id ?? swarms[0]?.id
+  const swarmHeaderBadge = activeSwarmCount + swarmPendingCards.length
+  const isSwarmMemberOpen = Boolean(!app && selectedSwarmMember)
+  const inspectedSwarmDetail = selectedSwarmMember
+    ? swarmDetails[selectedSwarmMember.swarmId]
+    : undefined
+  const inspectedSwarmSummary = selectedSwarmMember
+    ? swarms.find(s => s.id === selectedSwarmMember.swarmId)
+    : undefined
+  const inspectedMember = selectedSwarmMember
+    ? (inspectedSwarmDetail?.members.find(m => m.id === selectedSwarmMember.memberId) ??
+      inspectedSwarmSummary?.members.find(m => m.id === selectedSwarmMember.memberId))
+    : undefined
+  const inspectedWorkspace =
+    inspectedMember && inspectedSwarmDetail
+      ? inspectedSwarmDetail.workspaces.find(w => w.id === inspectedMember.workspaceId)
+      : undefined
   const status = isElectron
     ? app
       ? (liveShell.details[app.id]?.status ?? mockStatuses.idle)
@@ -539,6 +624,55 @@ function App() {
     [],
   )
 
+  const refreshSwarmDetail = useCallback(async (swarmId: string) => {
+    const swarmBridge = bridge?.swarm
+    if (!swarmBridge) return
+    const seq = ++swarmDetailLoadSeqRef.current
+    setSwarmDetailLoading(true)
+    try {
+      const detail = await swarmBridge.get(swarmId)
+      if (seq !== swarmDetailLoadSeqRef.current) return
+      setSwarmDetails(prev => ({ ...prev, [detail.id]: detail }))
+      setSwarms(prev => upsertSwarmSummary(prev, detail))
+      const lastMsg = detail.messages[detail.messages.length - 1]
+      if (lastMsg) {
+        setLatestSwarmSnippet(prev => ({
+          ...prev,
+          [detail.id]: `${lastMsg.authorName}: ${lastMsg.body}`,
+        }))
+      }
+    } catch {
+      // Keep cached detail if Core temporarily fails.
+    } finally {
+      if (seq === swarmDetailLoadSeqRef.current) {
+        setSwarmDetailLoading(false)
+      }
+    }
+  }, [])
+
+  const refreshSwarmsList = useCallback(async () => {
+    const swarmBridge = bridge?.swarm
+    if (!swarmBridge) return
+    try {
+      const list = await swarmBridge.list()
+      setSwarms(list)
+      if (list.length > 0 && !activeSwarmIdRef.current) {
+        setActiveSwarmId(list[0]!.id)
+      }
+    } catch {
+      // Keep previous list when offline.
+    }
+  }, [])
+
+  const loadSwarmModels = useCallback(() => {
+    const cliAccount = bridge?.cliAccount
+    if (!cliAccount) return
+    void cliAccount
+      .listModels()
+      .then(models => setSwarmModelOptions(models))
+      .catch(() => undefined)
+  }, [])
+
   const refreshSettingsFromCore = useCallback(() => {
     if (!bridge) return
     void bridge
@@ -548,7 +682,8 @@ function App() {
         setLiveShell(prev => ({ ...prev, settings: updated }))
       })
       .catch(() => undefined)
-  }, [])
+    loadSwarmModels()
+  }, [loadSwarmModels])
 
   const refreshHistory = useCallback(async (query = '') => {
     if (!bridge) return
@@ -594,10 +729,56 @@ function App() {
           })
         }
         void refreshHistory('')
+        void refreshSwarmsList()
+        loadSwarmModels()
 
         unsubscribe = bridge.subscribe({ afterCursor: snapshot.cursor }, event => {
           if (cancelled) return
           setLiveShell(prev => applyCoreEvent(prev, event))
+          if (event.type === 'swarm.updated') {
+            setSwarms(prev => upsertSwarmSummary(prev, event.swarm))
+            setSwarmDetails(prev => {
+              const existing = prev[event.swarm.id]
+              if (!existing) return prev
+              return {
+                ...prev,
+                [event.swarm.id]: {
+                  ...existing,
+                  ...event.swarm,
+                },
+              }
+            })
+            if (
+              activeSwarmIdRef.current === event.swarm.id ||
+              selectedSwarmMemberRef.current?.swarmId === event.swarm.id
+            ) {
+              void refreshSwarmDetail(event.swarm.id)
+              setMemberStreamRefreshToken(t => t + 1)
+            }
+          }
+          if (event.type === 'swarm.message') {
+            const msg: SwarmMessage = event.message
+            setLatestSwarmSnippet(prev => ({
+              ...prev,
+              [event.swarmId]: `${msg.authorName}: ${msg.body}`,
+            }))
+            setSwarmDetails(prev => {
+              const existing = prev[event.swarmId]
+              if (!existing) return prev
+              if (existing.messages.some(m => m.id === msg.id)) return prev
+              return {
+                ...prev,
+                [event.swarmId]: {
+                  ...existing,
+                  lastSeq: Math.max(existing.lastSeq, msg.seq),
+                  messages: [...existing.messages, msg],
+                },
+              }
+            })
+            if (selectedSwarmMemberRef.current?.swarmId === event.swarmId) {
+              setMemberStreamRefreshToken(t => t + 1)
+            }
+          }
           if (event.type === 'composer.draft.appended') {
             const draftKey = toMiniAppDraftKey(event.conversationId)
             setDrafts(prev => {
@@ -644,7 +825,7 @@ function App() {
       if (retryTimer !== undefined) window.clearTimeout(retryTimer)
       unsubscribe?.()
     }
-  }, [refreshHistory])
+  }, [refreshHistory, refreshSwarmsList, refreshSwarmDetail, loadSwarmModels])
 
   // Subscribe to realtime message queue updates before fetching initial snapshot so no event is missed.
   useEffect(() => {
@@ -674,11 +855,31 @@ function App() {
     }
   }, [conversationId, applyQueueSnapshot])
 
-  // Inform Electron Main when switching narrow rail / expanded board / MiniApp desk layout.
+  // Inform Electron Main when switching narrow rail / expanded board / MiniApp or Swarm desk layout.
   useEffect(() => {
-    const mode: LayoutMode = app ? 'desk' : panel || chatDrawer ? 'expanded' : 'narrow'
+    const mode: LayoutMode =
+      app || isSwarmMemberOpen || panel === 'swarm'
+        ? 'desk'
+        : panel || chatDrawer
+          ? 'expanded'
+          : 'narrow'
     shellHost?.setLayoutMode(mode)
-  }, [app, panel, chatDrawer])
+  }, [app, isSwarmMemberOpen, panel, chatDrawer])
+
+  // Load full Swarm detail when opening the Swarm Overview or Member Detail workbench.
+  useEffect(() => {
+    const targetId =
+      selectedSwarmMember?.swarmId ?? (panel === 'swarm' ? effectiveActiveSwarmId : undefined)
+    if (!targetId) return
+    void refreshSwarmDetail(targetId)
+    loadSwarmModels()
+  }, [
+    panel,
+    effectiveActiveSwarmId,
+    selectedSwarmMember?.swarmId,
+    refreshSwarmDetail,
+    loadSwarmModels,
+  ])
 
   const refreshSnapshotFromCore = useCallback(() => {
     if (!bridge) return
@@ -715,7 +916,7 @@ function App() {
       .listCommands(targetConvId)
       .then(list => {
         if (seq !== slashLoadSeqRef.current || conversationIdRef.current !== targetConvId) return
-        setSlashCommands(list)
+        setSlashCommands(mergeSwarmSlashCommand(list))
         setSlashCommandsStatus('ready')
       })
       .catch(() => {
@@ -850,9 +1051,438 @@ function App() {
     [],
   )
 
+  const handleStartSwarm = useCallback(
+    async (input: SwarmStartInput) => {
+      const swarmBridge = bridge?.swarm
+      if (!swarmBridge) {
+        const now = new Date().toISOString()
+        const id = `mock-swarm-${Date.now()}`
+        const coordId = `${id}-coord`
+        const wsId = `${id}-ws-root`
+        const coordMember: SwarmMember = {
+          id: coordId,
+          swarmId: id,
+          name: 'coordinator',
+          role: 'swarm-coordinator',
+          brief: input.goal,
+          generation: 1,
+          model: input.model || 'preview/gemini-flash',
+          workspaceId: wsId,
+          workspaceKind: 'inherit',
+          workspacePath: '(preview workspace)',
+          workspaceLifecycle: 'active',
+          access: 'write',
+          state: 'waiting',
+          stopReason: null,
+          pendingApprovals: 0,
+          queuedDeliveries: 0,
+          createdAt: now,
+          updatedAt: now,
+        }
+        const detail: SwarmDetail = {
+          id,
+          title: input.title?.trim() || input.goal.slice(0, 28),
+          goal: input.goal,
+          coordinatorMemberId: coordId,
+          coordinatorMode: input.coordinatorMode ?? 'fork',
+          sourceConversationId: input.sourceConversationId ?? conversationIdRef.current,
+          rootWorkspacePath: '(preview workspace)',
+          status: 'active',
+          memberCounts: { total: 1, working: 0, waiting: 1, stopped: 0, killed: 0 },
+          pendingApprovals: 0,
+          lastSeq: 1,
+          members: [coordMember],
+          workspaces: [
+            {
+              id: wsId,
+              swarmId: id,
+              kind: 'inherit',
+              path: '(preview workspace)',
+              lifecycle: 'active',
+              canCleanup: false,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          messages: [
+            {
+              id: `${id}-msg-1`,
+              swarmId: id,
+              seq: 1,
+              authorName: 'system',
+              kind: 'brief',
+              mentions: ['coordinator'],
+              body: `协作目标：${input.goal}`,
+              createdAt: now,
+            },
+          ],
+          pendingDeliveryCount: 0,
+          createdAt: now,
+          updatedAt: now,
+        }
+        setSwarms(prev => upsertSwarmSummary(prev, detail))
+        setSwarmDetails(prev => ({ ...prev, [detail.id]: detail }))
+        setActiveSwarmId(detail.id)
+        setSwarmStartFormOpen(false)
+        setSelectedSwarmMember(null)
+        show('swarm')
+        notify('已发起多智能体协作（预览模式）')
+        return
+      }
+      const detail = await swarmBridge.start(input)
+      setSwarms(prev => upsertSwarmSummary(prev, detail))
+      setSwarmDetails(prev => ({ ...prev, [detail.id]: detail }))
+      setActiveSwarmId(detail.id)
+      setSwarmStartFormOpen(false)
+      setSelectedSwarmMember(null)
+      show('swarm')
+      notify(`已启动协作：${detail.title}`)
+    },
+    [show],
+  )
+
+  const handlePostSwarmMessage = useCallback(
+    async (swarmId: string, input: SwarmPostMessageInput) => {
+      const swarmBridge = bridge?.swarm
+      if (!swarmBridge) {
+        const now = new Date().toISOString()
+        setSwarmDetails(prev => {
+          const existing = prev[swarmId]
+          if (!existing) return prev
+          const seq = existing.lastSeq + 1
+          const msg: SwarmMessage = {
+            id: `${swarmId}-msg-${seq}`,
+            swarmId,
+            seq,
+            authorName: '你',
+            kind: input.kind ?? 'post',
+            mentions: input.mentions ?? [],
+            body: input.text,
+            createdAt: now,
+          }
+          return {
+            ...prev,
+            [swarmId]: {
+              ...existing,
+              lastSeq: seq,
+              messages: [...existing.messages, msg],
+            },
+          }
+        })
+        setLatestSwarmSnippet(prev => ({ ...prev, [swarmId]: `你: ${input.text}` }))
+        notify(input.urgent ? '已紧急插话到协作室（预览模式）' : '已发送到共享留言板（预览模式）')
+        return
+      }
+      const msg = await swarmBridge.postMessage(swarmId, input)
+      setLatestSwarmSnippet(prev => ({
+        ...prev,
+        [swarmId]: `${msg.authorName}: ${msg.body}`,
+      }))
+      setSwarmDetails(prev => {
+        const existing = prev[swarmId]
+        if (!existing) return prev
+        if (existing.messages.some(m => m.id === msg.id)) return prev
+        return {
+          ...prev,
+          [swarmId]: {
+            ...existing,
+            lastSeq: Math.max(existing.lastSeq, msg.seq),
+            messages: [...existing.messages, msg],
+          },
+        }
+      })
+      notify(input.urgent ? '已发送紧急插话到协作室' : '已发布到共享留言板')
+    },
+    [],
+  )
+
+  const handleAddSwarmMembers = useCallback(
+    async (swarmId: string, input: SwarmAddMemberInput) => {
+      const swarmBridge = bridge?.swarm
+      if (!swarmBridge) {
+        const now = new Date().toISOString()
+        const memberId = `${swarmId}-member-${Date.now()}`
+        const wsId = `${swarmId}-ws-${Date.now()}`
+        const role =
+          input.role === 'readonly' || input.role === 'swarm-readonly'
+            ? 'swarm-readonly'
+            : 'swarm-worker'
+        setSwarmDetails(prev => {
+          const existing = prev[swarmId]
+          if (!existing) return prev
+          const newMember: SwarmMember = {
+            id: memberId,
+            swarmId,
+            name: input.name,
+            role,
+            brief: input.brief,
+            parentMemberId: existing.coordinatorMemberId,
+            generation: 1,
+            model: input.model || 'preview/gemini-flash',
+            workspaceId: wsId,
+            workspaceKind: input.workspace ?? 'inherit',
+            workspacePath:
+              input.workspace === 'share'
+                ? `H:\\Worktrees\\swarm-preview-${input.name}`
+                : existing.rootWorkspacePath,
+            workspaceBranch: input.workspace === 'share' ? `swarm/preview-${input.name}` : undefined,
+            workspaceLifecycle: 'active',
+            access: role === 'swarm-readonly' ? 'read' : (input.access ?? 'write'),
+            state: 'waiting',
+            stopReason: null,
+            pendingApprovals: 0,
+            queuedDeliveries: 0,
+            createdAt: now,
+            updatedAt: now,
+          }
+          const updated: SwarmDetail = {
+            ...existing,
+            members: [...existing.members, newMember],
+            memberCounts: {
+              ...existing.memberCounts,
+              total: existing.memberCounts.total + 1,
+              waiting: existing.memberCounts.waiting + 1,
+            },
+            workspaces: [
+              ...existing.workspaces,
+              {
+                id: wsId,
+                swarmId,
+                kind: input.workspace ?? 'inherit',
+                path: newMember.workspacePath ?? existing.rootWorkspacePath,
+                branch: newMember.workspaceBranch,
+                lifecycle: 'active',
+                canCleanup: false,
+                createdAt: now,
+                updatedAt: now,
+              },
+            ],
+            updatedAt: now,
+          }
+          setSwarms(list => upsertSwarmSummary(list, updated))
+          return { ...prev, [swarmId]: updated }
+        })
+        notify(`已添加成员 @${input.name}（预览模式）`)
+        return
+      }
+      const res = await swarmBridge.addMembers(swarmId, input)
+      setSwarmDetails(prev => ({ ...prev, [res.swarm.id]: res.swarm }))
+      setSwarms(prev => upsertSwarmSummary(prev, res.swarm))
+      notify(`已添加成员：${res.members.map(m => `@${m.name}`).join('、')}`)
+    },
+    [],
+  )
+
+  const handleFinishSwarm = useCallback(async (swarmId: string, input?: SwarmFinishInput) => {
+    const swarmBridge = bridge?.swarm
+    if (!swarmBridge) {
+      const now = new Date().toISOString()
+      setSwarmDetails(prev => {
+        const existing = prev[swarmId]
+        if (!existing) return prev
+        const updated: SwarmDetail = {
+          ...existing,
+          status: 'finished',
+          summary: input?.summary || '协作已完成（预览模式）',
+          updatedAt: now,
+        }
+        setSwarms(list => upsertSwarmSummary(list, updated))
+        return { ...prev, [swarmId]: updated }
+      })
+      notify('已结束协作（预览模式）')
+      return
+    }
+    const detail = await swarmBridge.finish(swarmId, input)
+    setSwarmDetails(prev => ({ ...prev, [detail.id]: detail }))
+    setSwarms(prev => upsertSwarmSummary(prev, detail))
+    notify(`已结束协作：${detail.title}`)
+  }, [])
+
+  const handleLoadMemberMessages = useCallback(
+    async (swarmId: string, memberId: string): Promise<readonly SwarmMemberMessage[]> => {
+      const swarmBridge = bridge?.swarm
+      if (!swarmBridge) {
+        return mockSwarmMemberMessages[`${swarmId}:${memberId}`] ?? []
+      }
+      return swarmBridge.getMemberMessages(swarmId, memberId)
+    },
+    [mockSwarmMemberMessages],
+  )
+
+  const handleChatSwarmMember = useCallback(
+    async (swarmId: string, memberId: string, input: SwarmMemberChatInput) => {
+      const swarmBridge = bridge?.swarm
+      if (!swarmBridge) {
+        const now = new Date().toISOString()
+        const key = `${swarmId}:${memberId}`
+        setMockSwarmMemberMessages(prev => ({
+          ...prev,
+          [key]: [
+            ...(prev[key] ?? []),
+            { id: `u-${Date.now()}`, at: now, role: 'user', text: input.text },
+            {
+              id: `a-${Date.now() + 1}`,
+              at: now,
+              role: 'assistant',
+              text: '收到指令（预览模式，不会执行本地改动）。',
+            },
+          ],
+        }))
+        return
+      }
+      const updatedMember = await swarmBridge.chatMember(swarmId, memberId, input)
+      setSwarmDetails(prev => {
+        const existing = prev[swarmId]
+        if (!existing) return prev
+        return {
+          ...prev,
+          [swarmId]: {
+            ...existing,
+            members: existing.members.map(m => (m.id === updatedMember.id ? updatedMember : m)),
+          },
+        }
+      })
+      void refreshSwarmDetail(swarmId)
+    },
+    [refreshSwarmDetail],
+  )
+
+  const handleSwitchSwarmMemberModel = useCallback(
+    async (
+      swarmId: string,
+      memberId: string,
+      input: SwarmMemberModelInput,
+    ): Promise<SwarmMemberModelResult> => {
+      const swarmBridge = bridge?.swarm
+      if (!swarmBridge) {
+        const target = input.model ?? `${input.providerId}/${input.modelId}`
+        const detail = swarmDetails[swarmId]
+        const existingMember = detail?.members.find(m => m.id === memberId)
+        if (!existingMember) throw new Error('成员不存在')
+        const nextMember: SwarmMember = { ...existingMember, model: target }
+        setSwarmDetails(prev => {
+          const cur = prev[swarmId]
+          if (!cur) return prev
+          const updated: SwarmDetail = {
+            ...cur,
+            members: cur.members.map(m => (m.id === memberId ? nextMember : m)),
+          }
+          setSwarms(list => upsertSwarmSummary(list, updated))
+          return { ...prev, [swarmId]: updated }
+        })
+        return { member: nextMember, effectiveModel: target }
+      }
+      const res = await swarmBridge.switchMemberModel(swarmId, memberId, input)
+      setSwarmDetails(prev => {
+        const cur = prev[swarmId]
+        if (!cur) return prev
+        const updated: SwarmDetail = {
+          ...cur,
+          members: cur.members.map(m => (m.id === res.member.id ? res.member : m)),
+        }
+        setSwarms(list => upsertSwarmSummary(list, updated))
+        return { ...prev, [swarmId]: updated }
+      })
+      return res
+    },
+    [swarmDetails],
+  )
+
+  const handleStopSwarmMember = useCallback(
+    async (swarmId: string, memberId: string) => {
+      const swarmBridge = bridge?.swarm
+      if (!swarmBridge) return
+      const updatedMember = await swarmBridge.stopMember(swarmId, memberId)
+      setSwarmDetails(prev => {
+        const cur = prev[swarmId]
+        if (!cur) return prev
+        const updated: SwarmDetail = {
+          ...cur,
+          members: cur.members.map(m => (m.id === updatedMember.id ? updatedMember : m)),
+        }
+        setSwarms(list => upsertSwarmSummary(list, updated))
+        return { ...prev, [swarmId]: updated }
+      })
+      void refreshSwarmDetail(swarmId)
+      notify(`已停止 @${updatedMember.name}`)
+    },
+    [refreshSwarmDetail],
+  )
+
+  const handleKillSwarmMember = useCallback(async (swarmId: string, memberId: string) => {
+    const swarmBridge = bridge?.swarm
+    if (!swarmBridge) return
+    const detail = await swarmBridge.killMember(swarmId, memberId)
+    setSwarmDetails(prev => ({ ...prev, [detail.id]: detail }))
+    setSwarms(prev => upsertSwarmSummary(prev, detail))
+    notify('已终止该成员')
+  }, [])
+
+  const handleCleanupSwarmWorkspace = useCallback(
+    async (
+      swarmId: string,
+      workspaceId: string,
+      input?: SwarmWorkspaceCleanupInput,
+    ): Promise<SwarmWorkspaceCleanupResult> => {
+      const swarmBridge = bridge?.swarm
+      if (!swarmBridge) {
+        throw new Error('预览模式不支持清理工作区')
+      }
+      const res = await swarmBridge.cleanupWorkspace(swarmId, workspaceId, input)
+      void refreshSwarmDetail(swarmId)
+      return res
+    },
+    [refreshSwarmDetail],
+  )
+
+  const openSwarmOverview = useCallback(
+    (swarmId?: string) => {
+      setAppId(undefined)
+      setSelectedSwarmMember(null)
+      toggle(false)
+      if (swarmId) {
+        setActiveSwarmId(swarmId)
+        setSwarmStartFormOpen(false)
+      }
+      show('swarm')
+    },
+    [show],
+  )
+
+  const openSwarmMember = useCallback(
+    (swarmId: string, memberId: string) => {
+      setAppId(undefined)
+      setActiveSwarmId(swarmId)
+      setSelectedSwarmMember({ swarmId, memberId })
+      toggle(false)
+      void refreshSwarmDetail(swarmId)
+    },
+    [refreshSwarmDetail],
+  )
+
   async function handleUnmatchedSlashCommand(token: string, args: string) {
     const targetKey = conversationKey
     const name = normalizeCommandName(token)
+    if (name === 'swarm' || name === 'collab') {
+      setDrafts(prev => ({ ...prev, [targetKey]: '' }))
+      const trimmedGoal = args.trim()
+      if (!trimmedGoal) {
+        setSwarmStartFormOpen(true)
+        openSwarmOverview()
+        return
+      }
+      try {
+        await handleStartSwarm({
+          goal: trimmedGoal,
+          sourceConversationId: conversationId,
+          coordinatorMode: conversationId === 'bunny' ? 'fork' : undefined,
+        })
+      } catch (err) {
+        setDrafts(prev => ({ ...prev, [targetKey]: `/swarm ${trimmedGoal}` }))
+        notify(err instanceof Error ? err.message : '启动协作失败，请稍后重试')
+      }
+      return
+    }
     if (name === 'btw' || name === 'side') {
       if (!args.trim()) {
         setDrafts(prev => ({ ...prev, [targetKey]: '/btw ' }))
@@ -885,6 +1515,26 @@ function App() {
 
     // Clear composer input once accepted; restore if arguments are rejected.
     setDrafts(prev => ({ ...prev, [targetKey]: '' }))
+
+    if (name === 'swarm' || name === 'collab') {
+      const trimmedGoal = args.trim()
+      if (!trimmedGoal) {
+        setSwarmStartFormOpen(true)
+        openSwarmOverview()
+        return
+      }
+      try {
+        await handleStartSwarm({
+          goal: trimmedGoal,
+          sourceConversationId: targetConvId,
+          coordinatorMode: targetConvId === 'bunny' ? 'fork' : undefined,
+        })
+      } catch (err) {
+        setDrafts(prev => ({ ...prev, [targetKey]: `/swarm ${trimmedGoal}` }))
+        notify(err instanceof Error ? err.message : '启动协作失败，请稍后重试')
+      }
+      return
+    }
 
     if (name === 'btw') {
       if (!args.trim()) {
@@ -1639,38 +2289,49 @@ function App() {
     }
   }
 
-  // Query whether the currently visible pending permission card supports "allowAlways".
+  // Query whether currently pending permission cards (main chat + Swarm Decision Inbox) support "allowAlways".
+  const pendingPermissionCardIdsKey = pending
+    .filter(c => c.kind === 'permission')
+    .map(c => c.id)
+    .join(',')
   useEffect(() => {
     const cliSecurity = bridge?.cliSecurity
-    if (!cliSecurity || !card || card.kind !== 'permission') return
-    const targetCardId = card.id
+    if (!cliSecurity || !pendingPermissionCardIdsKey) return
+    const ids = pendingPermissionCardIdsKey.split(',').filter(Boolean)
     let cancelled = false
-    void cliSecurity
-      .getPermissionOptions(targetCardId)
-      .then(opts => {
-        if (cancelled) return
-        setAllowAlwaysByCardId(prev =>
-          prev[targetCardId] === opts.allowAlwaysSupported
-            ? prev
-            : { ...prev, [targetCardId]: opts.allowAlwaysSupported },
-        )
-      })
-      .catch(() => {
-        if (cancelled) return
-        setAllowAlwaysByCardId(prev =>
-          prev[targetCardId] === false ? prev : { ...prev, [targetCardId]: false },
-        )
-      })
+    for (const targetCardId of ids) {
+      if (allowAlwaysByCardId[targetCardId] !== undefined) continue
+      void cliSecurity
+        .getPermissionOptions(targetCardId)
+        .then(opts => {
+          if (cancelled) return
+          setAllowAlwaysByCardId(prev =>
+            prev[targetCardId] === opts.allowAlwaysSupported
+              ? prev
+              : { ...prev, [targetCardId]: opts.allowAlwaysSupported },
+          )
+        })
+        .catch(() => {
+          if (cancelled) return
+          setAllowAlwaysByCardId(prev =>
+            prev[targetCardId] === false ? prev : { ...prev, [targetCardId]: false },
+          )
+        })
+    }
     return () => {
       cancelled = true
     }
-  }, [card?.id, card?.kind])
+  }, [pendingPermissionCardIdsKey])
 
-  function handleResolveCard(result: string, name?: string, payload?: RequestResolution) {
-    if (!card) return
+  function handleResolveSpecificCard(
+    targetCard: InlineCard,
+    result: string,
+    name?: string,
+    payload?: RequestResolution,
+  ) {
     if (bridge) {
-      if (!payload || submittingCardId === card.id) return
-      const targetCardId = card.id
+      if (!payload || submittingCardId === targetCard.id) return
+      const targetCardId = targetCard.id
       setSubmittingCardId(targetCardId)
       const action =
         payload.kind === 'permission'
@@ -1685,6 +2346,9 @@ function App() {
         .then(() => {
           if (targetCardId === 'signature' && name) setSignature(name)
           setAnswers(prev => ({ ...prev, [targetCardId]: result }))
+          if (targetCard.swarmId) {
+            void refreshSwarmDetail(targetCard.swarmId)
+          }
           notify(result)
         })
         .catch(err => {
@@ -1699,9 +2363,14 @@ function App() {
       return
     }
 
-    if (card.id === 'signature' && name) setSignature(name)
-    setAnswers(prev => ({ ...prev, [card.id]: result }))
+    if (targetCard.id === 'signature' && name) setSignature(name)
+    setAnswers(prev => ({ ...prev, [targetCard.id]: result }))
     notify(result)
+  }
+
+  function handleResolveCard(result: string, name?: string, payload?: RequestResolution) {
+    if (!card) return
+    handleResolveSpecificCard(card, result, name, payload)
   }
 
   async function handleChooseAndGrantFolder(): Promise<void> {
@@ -1906,209 +2575,332 @@ function App() {
   return (
     <main
       data-theme={activeTheme}
-      className={`${app ? 'desk' : panel || chatDrawer ? 'expanded' : ''} ${preview ? 'peek' : ''}`}
+      className={`${
+        app || isSwarmMemberOpen
+          ? 'desk'
+          : panel === 'swarm'
+            ? 'desk swarm-desk'
+            : panel || chatDrawer
+              ? 'expanded'
+              : ''
+      } ${preview ? 'peek' : ''}`}
     >
-      <section className="chat">
-        <header>
-          {app ? (
-            <>
-              <button className="back" onClick={() => enter()}>
-                <ArrowLeft /> Bunny
-              </button>
-              <strong className="truncate">{app.name}</strong>
-              <details key={conversationKey} className="plugins">
-                <summary>
-                  <Blocks /> 插件
-                </summary>
-                <div className="popover">
-                  <strong>临时插件</strong>
-                  <p>换段生效，点击「翻篇」开始新段。</p>
-                  {activePlugins.map(p => (
-                    <label key={p.id}>
-                      <input
-                        type="checkbox"
-                        checked={p.selected}
-                        disabled={p.own}
-                        onChange={() => togglePlugin(p.id)}
-                      />
-                      {p.name}
-                      <small>{p.active ? '使用中' : '未启用'}</small>
-                    </label>
-                  ))}
-                </div>
-              </details>
-              <button className="mobile" onClick={() => toggle(true)}>
-                预览
-              </button>
-            </>
-          ) : (
-            <>
-              <span className="avatar">
-                <Rabbit size={23} />
-              </span>
-              <strong className="brand">Bunny</strong>
-              <span className="pill">{status.label}</span>
-              <nav className="ml-auto flex">
-                <button
-                  title={boardOpen ? '收起看板' : '展开看板'}
-                  aria-pressed={boardOpen}
-                  onClick={() => show(boardOpen ? undefined : 'tasks')}
-                >
-                  <PanelRight />
-                </button>
-                <button
-                  title="小程序"
-                  aria-pressed={panel === 'miniapps'}
-                  onClick={() => show('miniapps')}
-                >
-                  <LayoutGrid />
-                </button>
-                <button
-                  title="设置"
-                  aria-pressed={panel === 'settings'}
-                  onClick={() => show('settings')}
-                >
-                  <Settings2 />
-                </button>
-              </nav>
-            </>
-          )}
-        </header>
-        {app && notice && (
-          <button
-            className="notice"
-            onClick={() => {
-              if (bridge) {
-                const targetNoticeId = notice.id
-                void bridge
-                  .markNoticeRead(targetNoticeId)
-                  .then(() => {
-                    markHandled(previous => [...previous, targetNoticeId])
-                  })
-                  .catch(() => undefined)
-              } else {
-                markHandled(previous => [...previous, notice.id])
-              }
-              enter()
-            }}
-          >
-            <Rabbit /> {notice.text}
-            <span className="ml-auto">返回 Bunny</span>
-          </button>
-        )}
-        <div className="feed" key={`feed-${conversationKey}`} ref={feed}>
-          <Feed
-            detail={!!app}
-            messages={messages}
-            enter={enter}
-            answers={answers}
-            board={activeShell.board}
-            cards={activeShell.cards}
-          />
-          {card && (
-            <Request
-              key={card.id}
-              card={card}
-              resolve={handleResolveCard}
-              allowAlwaysSupported={
-                card.kind === 'permission' ? Boolean(allowAlwaysByCardId[card.id]) : false
-              }
-              submitting={submittingCardId === card.id}
-            />
-          )}
-        </div>
-        {activeBtw && activeBtw.conversationId === conversationId && (
-          <BtwCard
-            question={activeBtw.question}
-            result={activeBtw.result}
-            onClose={() => {
-              btwSeqRef.current += 1
-              setActiveBtw(null)
-            }}
-          />
-        )}
-        <Composer
-          key={`composer-${conversationKey}`}
-          value={draft}
-          change={value => setDrafts(prev => ({ ...prev, [conversationKey]: value }))}
-          send={send}
-          flip={flip}
-          detail={!!app}
-          onDropFiles={isElectron ? handleDropFiles : undefined}
-          allowAttachmentOnlySend={!isElectron || hasRealtime}
-          busy={busy}
-          deliveryMode={deliveryMode}
-          onDeliveryModeChange={(mode: 'steer' | 'enqueue') =>
-            setDeliveryModes(prev => ({ ...prev, [conversationKey]: mode }))
+      {isSwarmMemberOpen && selectedSwarmMember && inspectedMember ? (
+        <SwarmMemberView
+          swarm={
+            inspectedSwarmDetail ?? {
+              ...(inspectedSwarmSummary ?? {
+                id: selectedSwarmMember.swarmId,
+                title: '协作室',
+                goal: '',
+                coordinatorMemberId: '',
+                coordinatorMode: 'fork',
+                rootWorkspacePath: '',
+                status: 'active',
+                memberCounts: { total: 1, working: 0, waiting: 1, stopped: 0, killed: 0 },
+                pendingApprovals: 0,
+                lastSeq: 0,
+                members: [inspectedMember],
+                createdAt: inspectedMember.createdAt,
+                updatedAt: inspectedMember.updatedAt,
+              }),
+              workspaces: [],
+              messages: [],
+              pendingDeliveryCount: 0,
+            }
           }
-          queue={queueMessages}
-          onEditQueued={handleEditQueued}
-          onReorderQueued={handleReorderQueued}
-          onDeleteQueued={handleDeleteQueued}
-          attachments={attachments}
-          folders={folders}
-          onPickAttachments={isElectron && hasRealtime ? handlePickAttachments : undefined}
-          onRemoveAttachment={handleRemoveAttachment}
-          onRemoveFolder={handleRemoveFolder}
-          runningTasks={runningTasks}
-          onStopCurrent={!isElectron || hasRealtime ? handleStopCurrent : undefined}
-          onStopTask={!isElectron || hasRealtime ? handleStopTask : undefined}
-          onStopAll={handleStopAll}
-          onCompact={!isElectron || hasRealtime ? handleCompact : undefined}
-          activeSegmentId={activeSegmentId}
-          turnOverConfirmation={pendingTurnOver}
-          onPrepareTurnOver={!isElectron || hasRealtime ? handlePrepareTurnOver : undefined}
-          onConfirmTurnOver={!isElectron || hasRealtime ? handleConfirmTurnOver : undefined}
-          onCancelTurnOver={() => clearTurnOverConfirmation(conversationKey)}
-          turnOverError={turnOverError}
-          onDismissTurnOverError={() =>
-            setTurnOverErrors(prev => {
-              if (!prev[conversationKey]) return prev
-              const next = { ...prev }
-              delete next[conversationKey]
-              return next
-            })
-          }
-          slashCommands={slashCommands}
-          slashCommandsLoading={slashCommandsLoading}
-          slashCommandsReady={slashCommandsStatus === 'ready'}
-          onSlashMenuOpen={loadSlashCommands}
-          onExecuteSlashCommand={handleExecuteSlashCommand}
-          onUnmatchedSlashCommand={handleUnmatchedSlashCommand}
-        />
-      </section>
-      {chatDrawer ? (
-        <CliChatDrawer
-          tab={chatDrawer}
-          onTabChange={setChatDrawer}
-          onClose={() => openChatDrawer(null)}
-          conversationId={conversationId}
-          cliChat={bridge?.cliChat}
-          onNotify={notify}
-          onAskBtw={handleAskBtw}
-          onConversationMutated={refreshSnapshotFromCore}
-        />
-      ) : app ? (
-        <Paper
-          app={app}
-          edits={appEdits}
-          signature={signature}
-          back={() => toggle(false)}
-          board={activeShell.board}
+          member={inspectedMember}
+          workspace={inspectedWorkspace}
+          memberPendingCards={swarmPendingCards.filter(
+            c =>
+              c.swarmId === selectedSwarmMember.swarmId &&
+              c.memberId === selectedSwarmMember.memberId,
+          )}
+          allowAlwaysByCardId={allowAlwaysByCardId}
+          submittingCardId={submittingCardId}
+          modelOptions={swarmModelOptions}
+          refreshToken={memberStreamRefreshToken}
+          peekInspector={preview}
+          onTogglePeek={toggle}
+          loadMessages={handleLoadMemberMessages}
+          onBack={() => openSwarmOverview(selectedSwarmMember.swarmId)}
+          onChatMember={handleChatSwarmMember}
+          onSwitchModel={handleSwitchSwarmMemberModel}
+          onStopMember={handleStopSwarmMember}
+          onKillMember={handleKillSwarmMember}
+          onCleanupWorkspace={handleCleanupSwarmWorkspace}
+          onResolveCard={handleResolveSpecificCard}
         />
       ) : (
         <>
-          {panel && panel !== 'settings' && (
-            <Board
-              tab={panel}
-              show={show}
-              enter={enter}
-              history={history}
-              decision={answers.replace}
-              board={activeShell.board}
-              onSearch={isElectron ? q => void refreshHistory(q) : undefined}
-              onOpenCliPanel={openChatDrawer}
+          <section className="chat">
+            <header>
+              {app ? (
+                <>
+                  <button className="back" onClick={() => enter()}>
+                    <ArrowLeft /> Bunny
+                  </button>
+                  <strong className="truncate">{app.name}</strong>
+                  <details key={conversationKey} className="plugins">
+                    <summary>
+                      <Blocks /> 插件
+                    </summary>
+                    <div className="popover">
+                      <strong>临时插件</strong>
+                      <p>换段生效，点击「翻篇」开始新段。</p>
+                      {activePlugins.map(p => (
+                        <label key={p.id}>
+                          <input
+                            type="checkbox"
+                            checked={p.selected}
+                            disabled={p.own}
+                            onChange={() => togglePlugin(p.id)}
+                          />
+                          {p.name}
+                          <small>{p.active ? '使用中' : '未启用'}</small>
+                        </label>
+                      ))}
+                    </div>
+                  </details>
+                  <button className="mobile" onClick={() => toggle(true)}>
+                    预览
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="avatar">
+                    <Rabbit size={23} />
+                  </span>
+                  <strong className="brand">Bunny</strong>
+                  <span className="pill">{status.label}</span>
+                  <nav className="ml-auto flex">
+                    <button
+                      title="协作室 (Swarm)"
+                      aria-pressed={panel === 'swarm'}
+                      className="swarm-nav-btn"
+                      onClick={() => {
+                        if (panel === 'swarm') {
+                          show(undefined)
+                        } else {
+                          openSwarmOverview(activeSwarmId ?? swarms[0]?.id)
+                        }
+                      }}
+                    >
+                      <Users />
+                      {swarmHeaderBadge > 0 && (
+                        <span className="swarm-nav-dot" aria-label={`${swarmHeaderBadge} 项协作动态`}>
+                          {swarmHeaderBadge}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      title={boardOpen ? '收起看板' : '展开看板'}
+                      aria-pressed={boardOpen && panel !== 'swarm'}
+                      onClick={() => show(boardOpen ? undefined : 'tasks')}
+                    >
+                      <PanelRight />
+                    </button>
+                    <button
+                      title="小程序"
+                      aria-pressed={panel === 'miniapps'}
+                      onClick={() => show('miniapps')}
+                    >
+                      <LayoutGrid />
+                    </button>
+                    <button
+                      title="设置"
+                      aria-pressed={panel === 'settings'}
+                      onClick={() => show('settings')}
+                    >
+                      <Settings2 />
+                    </button>
+                  </nav>
+                </>
+              )}
+            </header>
+            {app && notice && (
+              <button
+                className="notice"
+                onClick={() => {
+                  if (bridge) {
+                    const targetNoticeId = notice.id
+                    void bridge
+                      .markNoticeRead(targetNoticeId)
+                      .then(() => {
+                        markHandled(previous => [...previous, targetNoticeId])
+                      })
+                      .catch(() => undefined)
+                  } else {
+                    markHandled(previous => [...previous, notice.id])
+                  }
+                  enter()
+                }}
+              >
+                <Rabbit /> {notice.text}
+                <span className="ml-auto">返回 Bunny</span>
+              </button>
+            )}
+            {!app && (
+              <SwarmStrip
+                swarms={swarms}
+                pendingCards={swarmPendingCards}
+                allowAlwaysByCardId={allowAlwaysByCardId}
+                submittingCardId={submittingCardId}
+                latestSnippetBySwarmId={latestSwarmSnippet}
+                dismissedFinishedIds={dismissedFinishedSwarmIds}
+                onOpenOverview={openSwarmOverview}
+                onInspectMember={openSwarmMember}
+                onInterject={handlePostSwarmMessage}
+                onResolveCard={handleResolveSpecificCard}
+                onDismissFinished={id =>
+                  setDismissedFinishedSwarmIds(prev => (prev.includes(id) ? prev : [...prev, id]))
+                }
+              />
+            )}
+            <div className="feed" key={`feed-${conversationKey}`} ref={feed}>
+              <Feed
+                detail={!!app}
+                messages={messages}
+                enter={enter}
+                answers={answers}
+                board={activeShell.board}
+                cards={activeShell.cards}
+              />
+              {card && (
+                <Request
+                  key={card.id}
+                  card={card}
+                  resolve={handleResolveCard}
+                  allowAlwaysSupported={
+                    card.kind === 'permission' ? Boolean(allowAlwaysByCardId[card.id]) : false
+                  }
+                  submitting={submittingCardId === card.id}
+                />
+              )}
+            </div>
+            {activeBtw && activeBtw.conversationId === conversationId && (
+              <BtwCard
+                question={activeBtw.question}
+                result={activeBtw.result}
+                onClose={() => {
+                  btwSeqRef.current += 1
+                  setActiveBtw(null)
+                }}
+              />
+            )}
+            <Composer
+              key={`composer-${conversationKey}`}
+              value={draft}
+              change={value => setDrafts(prev => ({ ...prev, [conversationKey]: value }))}
+              send={send}
+              flip={flip}
+              detail={!!app}
+              onDropFiles={isElectron ? handleDropFiles : undefined}
+              allowAttachmentOnlySend={!isElectron || hasRealtime}
+              busy={busy}
+              deliveryMode={deliveryMode}
+              onDeliveryModeChange={(mode: 'steer' | 'enqueue') =>
+                setDeliveryModes(prev => ({ ...prev, [conversationKey]: mode }))
+              }
+              queue={queueMessages}
+              onEditQueued={handleEditQueued}
+              onReorderQueued={handleReorderQueued}
+              onDeleteQueued={handleDeleteQueued}
+              attachments={attachments}
+              folders={folders}
+              onPickAttachments={isElectron && hasRealtime ? handlePickAttachments : undefined}
+              onRemoveAttachment={handleRemoveAttachment}
+              onRemoveFolder={handleRemoveFolder}
+              runningTasks={runningTasks}
+              onStopCurrent={!isElectron || hasRealtime ? handleStopCurrent : undefined}
+              onStopTask={!isElectron || hasRealtime ? handleStopTask : undefined}
+              onStopAll={handleStopAll}
+              onCompact={!isElectron || hasRealtime ? handleCompact : undefined}
+              activeSegmentId={activeSegmentId}
+              turnOverConfirmation={pendingTurnOver}
+              onPrepareTurnOver={!isElectron || hasRealtime ? handlePrepareTurnOver : undefined}
+              onConfirmTurnOver={!isElectron || hasRealtime ? handleConfirmTurnOver : undefined}
+              onCancelTurnOver={() => clearTurnOverConfirmation(conversationKey)}
+              turnOverError={turnOverError}
+              onDismissTurnOverError={() =>
+                setTurnOverErrors(prev => {
+                  if (!prev[conversationKey]) return prev
+                  const next = { ...prev }
+                  delete next[conversationKey]
+                  return next
+                })
+              }
+              slashCommands={slashCommands}
+              slashCommandsLoading={slashCommandsLoading}
+              slashCommandsReady={slashCommandsStatus === 'ready'}
+              onSlashMenuOpen={loadSlashCommands}
+              onExecuteSlashCommand={handleExecuteSlashCommand}
+              onUnmatchedSlashCommand={handleUnmatchedSlashCommand}
             />
+          </section>
+          {chatDrawer ? (
+            <CliChatDrawer
+              tab={chatDrawer}
+              onTabChange={setChatDrawer}
+              onClose={() => openChatDrawer(null)}
+              conversationId={conversationId}
+              cliChat={bridge?.cliChat}
+              onNotify={notify}
+              onAskBtw={handleAskBtw}
+              onConversationMutated={refreshSnapshotFromCore}
+            />
+          ) : app ? (
+            <Paper
+              app={app}
+              edits={appEdits}
+              signature={signature}
+              back={() => toggle(false)}
+              board={activeShell.board}
+            />
+          ) : (
+            <>
+              {panel && panel !== 'settings' && (
+                <Board
+                  tab={panel}
+                  show={show}
+                  enter={enter}
+                  history={history}
+                  decision={answers.replace}
+                  board={activeShell.board}
+                  onSearch={isElectron ? q => void refreshHistory(q) : undefined}
+                  onOpenCliPanel={openChatDrawer}
+                  swarmBadgeCount={swarmHeaderBadge}
+                  swarmSlot={
+                    <SwarmPanel
+                      swarms={swarms}
+                      activeSwarmId={effectiveActiveSwarmId}
+                      activeDetail={
+                        effectiveActiveSwarmId ? swarmDetails[effectiveActiveSwarmId] : undefined
+                      }
+                      detailLoading={swarmDetailLoading}
+                      pendingCards={swarmPendingCards}
+                      allowAlwaysByCardId={allowAlwaysByCardId}
+                      submittingCardId={submittingCardId}
+                      modelOptions={swarmModelOptions}
+                      sourceConversationId={conversationId}
+                      startFormOpen={swarmStartFormOpen}
+                      onToggleStartForm={setSwarmStartFormOpen}
+                      onSelectSwarm={id => {
+                        setActiveSwarmId(id)
+                        void refreshSwarmDetail(id)
+                      }}
+                      onRefreshSwarm={id => void refreshSwarmDetail(id)}
+                      onStartSwarm={handleStartSwarm}
+                      onPostMessage={handlePostSwarmMessage}
+                      onAddMembers={handleAddSwarmMembers}
+                      onFinishSwarm={handleFinishSwarm}
+                      onSelectMember={openSwarmMember}
+                      onResolveCard={handleResolveSpecificCard}
+                    />
+                  }
+                />
+              )}
+            </>
           )}
         </>
       )}

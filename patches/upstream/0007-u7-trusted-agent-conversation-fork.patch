@@ -1,0 +1,1243 @@
+From c238910e5ea1edd26fd0eb110dd06cd5760bc957 Mon Sep 17 00:00:00 2001
+From: klarkxy <278370456@qq.com>
+Date: Mon, 28 Dec 2026 18:16:12 +0800
+Subject: [PATCH] feat(u7): trusted agent conversation fork with role-migration
+ projection
+
+---
+ .../session/trusted-agent-fork-projection.ts  | 471 ++++++++++++++
+ .../session/trusted-agent-fork-service.ts     | 591 ++++++++++++++++++
+ .../src/local/cli-contract.ts                 |  16 +
+ .../local-runtime-v2/src/local/cli-service.ts |  27 +
+ packages/local-runtime-v2/src/local/index.ts  |   5 +
+ packages/local-runtime-v2/src/services.ts     |  29 +
+ 6 files changed, 1139 insertions(+)
+ create mode 100644 packages/local-runtime-v2/src/application/session/trusted-agent-fork-projection.ts
+ create mode 100644 packages/local-runtime-v2/src/application/session/trusted-agent-fork-service.ts
+
+diff --git a/packages/local-runtime-v2/src/application/session/trusted-agent-fork-projection.ts b/packages/local-runtime-v2/src/application/session/trusted-agent-fork-projection.ts
+new file mode 100644
+index 00000000..3cd387c1
+--- /dev/null
++++ b/packages/local-runtime-v2/src/application/session/trusted-agent-fork-projection.ts
+@@ -0,0 +1,471 @@
++import { readSendToUserDelivery, SEND_TO_USER_TOOL_NAME } from '@mavis/agent-tools/send-to-user';
++import {
++  isRecallPointersMessage,
++  isStateDeltaMessage,
++  WAKE_LINE_CUSTOM_TYPE,
++} from '@mavis/harness';
++
++import type { CanonicalHistoryEnvelope } from '../../service/session-system/index.js';
++
++export type TrustedAgentForkRoleMigration = 'none' | 'coordinator-handoff';
++
++export interface TrustedForkProjectionResult {
++  readonly records: readonly CanonicalHistoryEnvelope[];
++  readonly transformedRecordCount: number;
++}
++
++const BUNNY_COORDINATOR_EXACT_TOOLS = new Set([
++  SEND_TO_USER_TOOL_NAME,
++  'working_state',
++  'remember',
++]);
++
++const BUNNY_COORDINATOR_TOOL_PREFIXES = [
++  'assignment_',
++  'bunny_task_space_',
++  'bunny_task_model_',
++] as const;
++
++const SUMMARY_ARG_KEYS = [
++  'title',
++  'name',
++  'space_id',
++  'space',
++  'session_id',
++  'agent_name',
++  'agent',
++  'model',
++  'provider_id',
++  'model_id',
++  'project',
++  'goal',
++] as const;
++
++const MAX_ARG_PREVIEW_CHARS = 80;
++const MAX_RESULT_PREVIEW_CHARS = 220;
++
++export function isBunnyCoordinatorToolName(name: string): boolean {
++  return (
++    BUNNY_COORDINATOR_EXACT_TOOLS.has(name) ||
++    BUNNY_COORDINATOR_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix))
++  );
++}
++
++/**
++ * Selects role-migration mode: explicit caller choice wins; omitted defaults to
++ * `'coordinator-handoff'` whenever a Bunny / coordinator session forks into a different Agent.
++ */
++export function resolveTrustedForkRoleMigration(input: {
++  readonly requested?: TrustedAgentForkRoleMigration;
++  readonly sourceAgentName: string;
++  readonly targetAgentName: string;
++  readonly sourceIsCoordinator: boolean;
++}): TrustedAgentForkRoleMigration {
++  if (input.requested === 'none' || input.requested === 'coordinator-handoff') {
++    return input.requested;
++  }
++  const sourceNorm = input.sourceAgentName.trim().toLowerCase();
++  const targetNorm = input.targetAgentName.trim().toLowerCase();
++  if ((input.sourceIsCoordinator || sourceNorm === 'bunny') && sourceNorm !== targetNorm) {
++    return 'coordinator-handoff';
++  }
++  return 'none';
++}
++
++/**
++ * Deterministically projects forked canonical history for cross-role handoff:
++ * - Strips coordinator-internal hidden custom messages (`bunny_state_delta`,
++ *   `bunny_recall_pointers`, `wake_reasons`).
++ * - Rewrites historical `send_to_user` calls + paired `toolResult`s into ordinary assistant text.
++ * - Rewrites historical Bunny-only coordinator tool calls (`assignment_*`, `bunny_task_space_*`,
++ *   `bunny_task_model_*`, `working_state`, `remember`) + paired `toolResult`s into concise factual
++ *   assistant text so multi-provider adapters never choke or invite calls to removed tools.
++ * - Guarantees zero orphaned `toolCall` or `toolResult` records.
++ */
++export function projectTrustedForkHistory(
++  records: readonly CanonicalHistoryEnvelope[],
++  mode: TrustedAgentForkRoleMigration,
++): TrustedForkProjectionResult {
++  if (mode === 'none') {
++    return {
++      records: withoutUnpairedCanonicalToolCalls(records),
++      transformedRecordCount: 0,
++    };
++  }
++
++  let transformedRecordCount = 0;
++  const projected: CanonicalHistoryEnvelope[] = [];
++  let index = 0;
++
++  while (index < records.length) {
++    const record = records[index];
++    if (!record) {
++      index += 1;
++      continue;
++    }
++
++    // Preserve index-0 lineage markers (compactionSummary carrying `history_artifact`).
++    const isLineageAnchor = index === 0 && record.history_artifact !== undefined;
++    if (!isLineageAnchor && isCoordinatorHiddenCustomMessage(record.message)) {
++      transformedRecordCount += 1;
++      index += 1;
++      continue;
++    }
++
++    if (record.message.role === 'toolResult') {
++      // Orphaned tool result outside an assistant round.
++      transformedRecordCount += 1;
++      index += 1;
++      continue;
++    }
++
++    if (record.message.role !== 'assistant') {
++      projected.push(record);
++      index += 1;
++      continue;
++    }
++
++    let end = index + 1;
++    while (records[end]?.message.role === 'toolResult') {
++      end += 1;
++    }
++    const results = records.slice(index + 1, end);
++    const round = projectCoordinatorAssistantRound(record, results);
++    projected.push(...round.records);
++    transformedRecordCount += round.transformedRecordCount;
++    index = end;
++  }
++
++  return {
++    records: mergeConsecutiveAssistantRecords(withoutUnpairedCanonicalToolCalls(projected)),
++    transformedRecordCount,
++  };
++}
++
++function isCoordinatorHiddenCustomMessage(message: unknown): boolean {
++  if (isStateDeltaMessage(message) || isRecallPointersMessage(message)) return true;
++  return (
++    isRecord(message) &&
++    message['role'] === 'custom' &&
++    message['customType'] === WAKE_LINE_CUSTOM_TYPE
++  );
++}
++
++function projectCoordinatorAssistantRound(
++  assistant: CanonicalHistoryEnvelope,
++  results: readonly CanonicalHistoryEnvelope[],
++): TrustedForkProjectionResult {
++  const rawContent = assistant.message['content'];
++  if (!Array.isArray(rawContent)) {
++    return { records: [assistant, ...results], transformedRecordCount: 0 };
++  }
++
++  const hasCoordinatorToolCall = rawContent.some((block) => {
++    const toolCall = readToolCallBlock(block);
++    return toolCall !== undefined && isBunnyCoordinatorToolName(toolCall.name);
++  });
++  if (!hasCoordinatorToolCall) {
++    return { records: [assistant, ...results], transformedRecordCount: 0 };
++  }
++
++  const resultsByCallId = new Map<string, CanonicalHistoryEnvelope>();
++  for (const result of results) {
++    const callId = readToolResultCallId(result.message);
++    if (callId && !resultsByCallId.has(callId)) {
++      resultsByCallId.set(callId, result);
++    }
++  }
++
++  const rewrittenCallIds = new Set<string>();
++  const nextBlocks: unknown[] = [];
++
++  for (const block of rawContent) {
++    if (isRecord(block) && block['type'] === 'thinking') {
++      // Dropping thinking blocks on rewritten assistant turns prevents provider-specific
++      // thinking signature mismatches after content mutation or cross-model handoff.
++      continue;
++    }
++    const toolCall = readToolCallBlock(block);
++    if (!toolCall || !isBunnyCoordinatorToolName(toolCall.name)) {
++      nextBlocks.push(block);
++      continue;
++    }
++
++    rewrittenCallIds.add(toolCall.id);
++    const pairedResult = resultsByCallId.get(toolCall.id);
++    const replacementText =
++      toolCall.name === SEND_TO_USER_TOOL_NAME
++        ? extractSendToUserText(toolCall.arguments, pairedResult?.message)
++        : formatMigratedCoordinatorToolNote(
++            toolCall.name,
++            toolCall.arguments,
++            pairedResult?.message,
++          );
++    if (replacementText) {
++      nextBlocks.push({ type: 'text', text: replacementText });
++    }
++  }
++
++  const keptResults = results.filter((result) => {
++    const callId = readToolResultCallId(result.message);
++    return callId !== undefined && !rewrittenCallIds.has(callId);
++  });
++  const droppedResultCount = results.length - keptResults.length;
++  const coalescedContent = coalesceAdjacentTextBlocks(nextBlocks);
++  const hasMeaningfulContent = coalescedContent.some((block) => {
++    if (!isRecord(block)) return false;
++    if (block['type'] === 'toolCall') return true;
++    if (block['type'] === 'text') {
++      return typeof block['text'] === 'string' && block['text'].trim().length > 0;
++    }
++    return true;
++  });
++
++  if (!hasMeaningfulContent) {
++    return {
++      records: [],
++      transformedRecordCount: 1 + results.length,
++    };
++  }
++
++  const hasRemainingToolCalls = coalescedContent.some(
++    (block) => isRecord(block) && block['type'] === 'toolCall',
++  );
++  const nextMessage: CanonicalHistoryEnvelope['message'] = {
++    ...assistant.message,
++    content: coalescedContent,
++    ...(!hasRemainingToolCalls && assistant.message['stopReason'] === 'toolUse'
++      ? { stopReason: 'stop' }
++      : {}),
++  };
++  const nextAssistant: CanonicalHistoryEnvelope = {
++    ...assistant,
++    message: nextMessage,
++  };
++  return {
++    records: [nextAssistant, ...keptResults],
++    transformedRecordCount: 1 + droppedResultCount,
++  };
++}
++
++/**
++ * Merges consecutive assistant records when the earlier record has no tool calls, so
++ * rewriting multi-step Bunny turns (e.g. `working_state` -> `assignment_create` ->
++ * `send_to_user`) never leaves consecutive `assistant` messages that strict providers
++ * (Anthropic, Google, OpenAI-compatible reasoning models) reject.
++ */
++function mergeConsecutiveAssistantRecords(
++  records: readonly CanonicalHistoryEnvelope[],
++): CanonicalHistoryEnvelope[] {
++  const merged: CanonicalHistoryEnvelope[] = [];
++  for (const record of records) {
++    const prev = merged.at(-1);
++    if (
++      prev &&
++      prev.message.role === 'assistant' &&
++      record.message.role === 'assistant' &&
++      record.history_artifact === undefined &&
++      readAssistantToolCallIds(prev.message).length === 0 &&
++      Array.isArray(prev.message['content']) &&
++      Array.isArray(record.message['content'])
++    ) {
++      const prevWithoutThinking = prev.message['content'].filter(
++        (block) => !(isRecord(block) && block['type'] === 'thinking'),
++      );
++      const recordWithoutThinking = record.message['content'].filter(
++        (block) => !(isRecord(block) && block['type'] === 'thinking'),
++      );
++      const combinedContent = coalesceAdjacentTextBlocks([
++        ...prevWithoutThinking,
++        ...recordWithoutThinking,
++      ]);
++      const hasToolCalls = readAssistantToolCallIds(record.message).length > 0;
++      merged[merged.length - 1] = {
++        ...record,
++        message: {
++          ...record.message,
++          content: combinedContent,
++          ...(!hasToolCalls && record.message['stopReason'] === 'toolUse'
++            ? { stopReason: 'stop' }
++            : {}),
++        },
++      };
++      continue;
++    }
++    merged.push(record);
++  }
++  return merged;
++}
++
++function coalesceAdjacentTextBlocks(blocks: readonly unknown[]): unknown[] {
++  const out: unknown[] = [];
++  for (const block of blocks) {
++    if (isRecord(block) && block['type'] === 'text' && typeof block['text'] === 'string') {
++      const text = block['text'].trim();
++      if (!text) continue;
++      const prev = out.at(-1);
++      if (isRecord(prev) && prev['type'] === 'text' && typeof prev['text'] === 'string') {
++        out[out.length - 1] = { type: 'text', text: `${prev['text']}\n\n${text}` };
++        continue;
++      }
++      out.push({ type: 'text', text });
++      continue;
++    }
++    out.push(block);
++  }
++  return out;
++}
++
++function extractSendToUserText(
++  args: unknown,
++  pairedResult: CanonicalHistoryEnvelope['message'] | undefined,
++): string | undefined {
++  if (pairedResult && pairedResult['isError'] === true) return undefined;
++  const delivered = readSendToUserDelivery(args);
++  if (delivered?.content.trim()) return delivered.content.trim();
++  if (!isRecord(args)) return undefined;
++  const content = args['content'];
++  if (typeof content === 'string') {
++    const trimmed = content.trim();
++    return trimmed || undefined;
++  }
++  if (Array.isArray(content)) {
++    const parts = content
++      .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
++      .map((entry) => entry.trim());
++    return parts.length > 0 ? parts.join('\n\n') : undefined;
++  }
++  return undefined;
++}
++
++function formatMigratedCoordinatorToolNote(
++  toolName: string,
++  args: unknown,
++  pairedResult: CanonicalHistoryEnvelope['message'] | undefined,
++): string {
++  const argPreview = summarizeToolArgs(args);
++  const isError = pairedResult?.['isError'] === true;
++  const resultPreview = summarizeToolResultText(pairedResult);
++  const head = argPreview ? `${toolName} (${argPreview})` : toolName;
++  if (resultPreview) {
++    return `[Prior coordinator action: ${head} -> ${isError ? 'error: ' : ''}${resultPreview}]`;
++  }
++  return `[Prior coordinator action: ${head}${isError ? ' -> error' : ''}]`;
++}
++
++function summarizeToolArgs(args: unknown): string {
++  if (!isRecord(args)) return '';
++  const parts: string[] = [];
++  for (const key of SUMMARY_ARG_KEYS) {
++    const value = args[key];
++    if (typeof value === 'string' && value.trim()) {
++      parts.push(`${key}=${truncateInline(value.trim(), MAX_ARG_PREVIEW_CHARS)}`);
++    }
++    if (parts.length >= 3) break;
++  }
++  return parts.join(', ');
++}
++
++function summarizeToolResultText(
++  message: CanonicalHistoryEnvelope['message'] | undefined,
++): string {
++  if (!message) return '';
++  const content = message['content'];
++  let raw = '';
++  if (typeof content === 'string') {
++    raw = content;
++  } else if (Array.isArray(content)) {
++    const chunks: string[] = [];
++    for (const block of content) {
++      if (isRecord(block) && block['type'] === 'text' && typeof block['text'] === 'string') {
++        chunks.push(block['text']);
++      }
++    }
++    raw = chunks.join(' ');
++  }
++  return truncateInline(raw.replace(/\s+/gu, ' ').trim(), MAX_RESULT_PREVIEW_CHARS);
++}
++
++function truncateInline(text: string, maxChars: number): string {
++  if (text.length <= maxChars) return text;
++  return `${text.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
++}
++
++/**
++ * Guarantees every remaining assistant `toolCall` is paired with its immediately following
++ * `toolResult`, dropping any unpaired tool calls, empty assistant records, or orphan results.
++ */
++export function withoutUnpairedCanonicalToolCalls(
++  records: readonly CanonicalHistoryEnvelope[],
++): CanonicalHistoryEnvelope[] {
++  const retained: CanonicalHistoryEnvelope[] = [];
++  let start = 0;
++  while (start < records.length) {
++    let end = start + 1;
++    while (records[end]?.message.role === 'toolResult') {
++      end += 1;
++    }
++    retained.push(...pairCanonicalToolGroup(records[start], records.slice(start + 1, end)));
++    start = end;
++  }
++  return retained;
++}
++
++function pairCanonicalToolGroup(
++  head: CanonicalHistoryEnvelope | undefined,
++  results: readonly CanonicalHistoryEnvelope[],
++): CanonicalHistoryEnvelope[] {
++  if (!head || head.message.role === 'toolResult') return [];
++  const unanswered = new Set(readAssistantToolCallIds(head.message));
++  const paired = results.filter((result) => {
++    const callId = readToolResultCallId(result.message);
++    return callId !== undefined && unanswered.delete(callId);
++  });
++  if (unanswered.size === 0) return [head, ...paired];
++  const content = head.message['content'];
++  if (!Array.isArray(content)) return [head, ...paired];
++  const kept = content.filter((block) => {
++    const call = readToolCallBlock(block);
++    return !call || !unanswered.has(call.id);
++  });
++  if (kept.length === 0) return [];
++  return [{ ...head, message: { ...head.message, content: kept } }, ...paired];
++}
++
++export function readAssistantToolCallIds(
++  message: CanonicalHistoryEnvelope['message'] | undefined,
++): string[] {
++  if (message?.role !== 'assistant') return [];
++  const content = message['content'];
++  if (!Array.isArray(content)) return [];
++  const ids: string[] = [];
++  for (const block of content) {
++    const call = readToolCallBlock(block);
++    if (call) ids.push(call.id);
++  }
++  return ids;
++}
++
++export function readToolResultCallId(
++  message: CanonicalHistoryEnvelope['message'] | undefined,
++): string | undefined {
++  if (message?.role !== 'toolResult') return undefined;
++  const callId = message['toolCallId'];
++  return typeof callId === 'string' && callId.trim().length > 0 ? callId : undefined;
++}
++
++function readToolCallBlock(
++  block: unknown,
++): { readonly id: string; readonly name: string; readonly arguments: unknown } | undefined {
++  if (!isRecord(block) || block['type'] !== 'toolCall') return undefined;
++  const id = block['id'];
++  const name = block['name'];
++  if (typeof id !== 'string' || !id.trim() || typeof name !== 'string' || !name.trim()) {
++    return undefined;
++  }
++  return { id, name, arguments: block['arguments'] };
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === 'object' && value !== null && !Array.isArray(value);
++}
+diff --git a/packages/local-runtime-v2/src/application/session/trusted-agent-fork-service.ts b/packages/local-runtime-v2/src/application/session/trusted-agent-fork-service.ts
+new file mode 100644
+index 00000000..a7c2a1de
+--- /dev/null
++++ b/packages/local-runtime-v2/src/application/session/trusted-agent-fork-service.ts
+@@ -0,0 +1,591 @@
++import { randomUUID } from 'node:crypto';
++import type { SessionInfoView } from '@mavis/protocol/local';
++import { withoutSourceBackgroundReminders } from '@mavis/harness';
++
++import {
++  canonicalActiveHistoryRevision,
++  inspectCanonicalHistorySequence,
++  type CanonicalHistoryEnvelope,
++  type SessionHistoryMutationCapability,
++  type SessionHistoryMutationRead,
++  type SessionRecord,
++} from '../../service/session-system/index.js';
++import { resolveForkDisplayBoundary } from '../../service/session-system/fork/display-boundary.js';
++import type { SessionRecordService } from '../../service/session-system/sessions/lifecycle/record-service.js';
++import type { ForkAssetPort, ForkDisplayPort } from './conversation-fork-contracts.js';
++import { publishBestEffort, type GlobalEventPublisher } from '../events.js';
++import type { SelectRuntimeModelInput } from './model-provider-contracts.js';
++import {
++  projectTrustedForkHistory,
++  readAssistantToolCallIds,
++  readToolResultCallId,
++  resolveTrustedForkRoleMigration,
++  withoutUnpairedCanonicalToolCalls,
++  type TrustedAgentForkRoleMigration,
++} from './trusted-agent-fork-projection.js';
++import { toSessionInfoView } from './wire.js';
++
++export type { TrustedAgentForkRoleMigration } from './trusted-agent-fork-projection.js';
++
++export interface TrustedAgentConversationForkModel {
++  readonly providerId: string;
++  readonly modelId: string;
++  readonly variant?: string | null;
++  readonly thinking?: { readonly effort?: string } | null;
++  readonly contextLimit?: number | null;
++}
++
++export interface TrustedAgentConversationForkTarget {
++  readonly agentName: string;
++  readonly workspaceDir: string;
++  readonly visibility?: 'hidden' | 'visible';
++  readonly title?: string;
++  readonly model?: TrustedAgentConversationForkModel;
++  readonly roleMigration?: TrustedAgentForkRoleMigration;
++  readonly appendUserText?: string;
++  readonly parentSessionId?: string | null;
++  readonly purpose?: string;
++}
++
++export interface TrustedAgentConversationForkInput {
++  readonly operationId?: string;
++  readonly sourceSessionId: string;
++  readonly assistantMessageId?: string;
++  readonly target: TrustedAgentConversationForkTarget;
++}
++
++export interface TrustedAgentConversationForkResult {
++  readonly session: SessionInfoView;
++  readonly sourceSessionId: string;
++  readonly sourceBoundaryMessageId?: string;
++  readonly historyRevision: string;
++  readonly roleMigrationApplied: TrustedAgentForkRoleMigration;
++  readonly copiedRecordCount: number;
++  readonly transformedRecordCount: number;
++}
++
++export interface TrustedAgentConversationForkDeps {
++  readonly sessions: {
++    get(sessionId: string): Promise<SessionRecord | undefined>;
++  };
++  readonly records: Pick<SessionRecordService, 'createInternalSession' | 'discardCreatedSession'>;
++  readonly historyMutation: SessionHistoryMutationCapability;
++  readonly display: ForkDisplayPort;
++  readonly assets: ForkAssetPort;
++  readonly isCoordinatorAgent: (agentName: string) => boolean;
++  readonly selectModel: (input: SelectRuntimeModelInput) => Promise<boolean>;
++  readonly publishGlobalEvent: GlobalEventPublisher;
++  readonly nowMs: () => number;
++}
++
++const RESERVED_NON_CONVERSATION_PURPOSE_PREFIXES = [
++  'local-task:',
++  'local-background-task:',
++  'team-plan:',
++  'peek_',
++  'peek:',
++  'channel:',
++  'im:',
++] as const;
++
++/**
++ * Trusted host-only conversation fork for cross-agent / hidden-session handoffs.
++ *
++ * Deliberately separate from the user-facing `forkSession` workflow (`mavis`/`main` eligibility):
++ * - Supports forking from `bunny`, custom agents, and `main`/`mavis`.
++ * - Uses caller-supplied `workspaceDir` explicitly (never creates `.worktrees` inside repos).
++ * - Never copies unsettled in-flight tool calls, pending queues, approvals, or credentials.
++ * - Always creates a `sessionKind: 'conversation'` session (never locked to a frozen task model).
++ */
++export async function forkTrustedAgentConversation(
++  deps: TrustedAgentConversationForkDeps,
++  input: TrustedAgentConversationForkInput,
++): Promise<TrustedAgentConversationForkResult> {
++  const sourceSessionId = input.sourceSessionId?.trim();
++  if (!sourceSessionId) {
++    throw new Error('sourceSessionId is required for trusted agent conversation fork.');
++  }
++  const targetAgentName = input.target?.agentName?.trim();
++  if (!targetAgentName) {
++    throw new Error('target.agentName is required for trusted agent conversation fork.');
++  }
++  const targetWorkspaceDir = input.target?.workspaceDir?.trim();
++  if (!targetWorkspaceDir) {
++    throw new Error('target.workspaceDir is required for trusted agent conversation fork.');
++  }
++  const targetPurpose = input.target.purpose?.trim();
++  if (
++    targetPurpose &&
++    RESERVED_NON_CONVERSATION_PURPOSE_PREFIXES.some((prefix) => targetPurpose.startsWith(prefix))
++  ) {
++    throw new Error(
++      `target.purpose '${targetPurpose}' uses a reserved non-conversation prefix.`,
++    );
++  }
++
++  const source = await deps.sessions.get(sourceSessionId);
++  if (!source) {
++    throw new Error(`Fork source session not found: ${sourceSessionId}`);
++  }
++  if (source.runtime !== 'pi-agent' || source.sessionOrigin !== 'local-runtime') {
++    throw new Error(
++      `Trusted agent fork requires a local pi-agent session: ${sourceSessionId}`,
++    );
++  }
++
++  const operationId = input.operationId?.trim() || `trusted-fork-${randomUUID()}`;
++  const history = await deps.historyMutation.read(source.sessionId);
++  const selected = await selectSettledForkPrefix({
++    deps,
++    source,
++    history,
++    assistantMessageId: input.assistantMessageId?.trim(),
++  });
++
++  const cleanedPrefix = withoutUnpairedCanonicalToolCalls(
++    withoutSourceBackgroundReminders(selected.prefix) as readonly CanonicalHistoryEnvelope[],
++  );
++  const sourceBoundaryMessageId = cleanedPrefix.at(-1)?.message_id;
++
++  const roleMigrationApplied = resolveTrustedForkRoleMigration({
++    requested: input.target.roleMigration,
++    sourceAgentName: source.agentName,
++    targetAgentName,
++    sourceIsCoordinator: deps.isCoordinatorAgent(source.agentName),
++  });
++  const projected = projectTrustedForkHistory(cleanedPrefix, roleMigrationApplied);
++
++  const appendText = input.target.appendUserText?.trim();
++  const active: CanonicalHistoryEnvelope[] = appendText
++    ? [
++        ...projected.records,
++        createAppendedUserEnvelope(projected.records, operationId, appendText, deps.nowMs()),
++      ]
++    : [...projected.records];
++
++  const snapshots = history.snapshots.filter(
++    (snapshot) => snapshot.generation < selected.generation,
++  );
++  const sameAgent = targetAgentName === source.agentName;
++  const inheritSourceModel = sameAgent && !input.target.model;
++  const visibility = input.target.visibility ?? 'hidden';
++
++  const child = await deps.records.createInternalSession({
++    agentName: targetAgentName,
++    workspaceDir: targetWorkspaceDir,
++    isDefaultWorkspace: false,
++    preserveDefaultWorkspaceIdentity: true,
++    sessionType: 'branch',
++    sessionKind: 'conversation',
++    parentSessionId: input.target.parentSessionId ?? null,
++    visibility,
++    title: input.target.title?.trim() || source.title || `${targetAgentName} fork`,
++    titleSource: input.target.title?.trim() ? 'manual' : 'auto',
++    ...(source.appMode ? { appMode: source.appMode } : {}),
++    toolCallMode: source.toolCallMode ?? 'native',
++    ...(targetPurpose ? { purpose: targetPurpose } : {}),
++    ...(inheritSourceModel && source.effectiveModel !== undefined
++      ? { effectiveModel: source.effectiveModel }
++      : {}),
++    ...(inheritSourceModel && source.effectiveModelVariant !== undefined
++      ? { effectiveModelVariant: source.effectiveModelVariant }
++      : {}),
++    ...(inheritSourceModel ? { effectiveModelThinking: source.effectiveModelThinking } : {}),
++    ...(inheritSourceModel
++      ? { effectiveModelContextWindow: source.effectiveModelContextWindow }
++      : {}),
++    ...(inheritSourceModel
++      ? { effectiveModelMaxOutputTokens: source.effectiveModelMaxOutputTokens }
++      : {}),
++    origin: 'user',
++  });
++
++  let assetsCopied: Awaited<ReturnType<ForkAssetPort['copyPrefix']>> | undefined;
++  try {
++    const staged = await deps.historyMutation.stageFork({
++      sourceSessionId: source.sessionId,
++      targetSessionId: child.sessionId,
++      operationId,
++      generation: selected.generation,
++      active,
++      snapshots,
++    });
++    await staged.publish();
++
++    if (input.target.model) {
++      await deps.selectModel({
++        sessionId: child.sessionId,
++        providerId: input.target.model.providerId,
++        modelId: input.target.model.modelId,
++        ...(input.target.model.variant !== undefined
++          ? { variant: input.target.model.variant ?? '' }
++          : {}),
++        ...(input.target.model.thinking !== undefined
++          ? { thinking: input.target.model.thinking }
++          : {}),
++        ...(input.target.model.contextLimit != null
++          ? { contextLimit: input.target.model.contextLimit }
++          : {}),
++        replaceSelection: true,
++      });
++    }
++
++    if (selected.settledDisplayMessageIds.length > 0) {
++      assetsCopied = await copyAssetsBestEffort(deps.assets, {
++        sourceSessionId: source.sessionId,
++        targetSessionId: child.sessionId,
++        messageIds: selected.settledDisplayMessageIds,
++        mode: 'records-only',
++      });
++    }
++
++    if (roleMigrationApplied === 'none' && selected.settledDisplayThroughId) {
++      await copyDisplayPrefixBestEffort(deps.display, {
++        sourceSessionId: source.sessionId,
++        targetSessionId: child.sessionId,
++        throughMessageId: selected.settledDisplayThroughId,
++      });
++    }
++  } catch (error) {
++    if (assetsCopied) {
++      await ignoreError(() =>
++        deps.assets.compensate({
++          targetSessionId: child.sessionId,
++          mode: assetsCopied!.mode,
++          ...(assetsCopied!.targetRoot ? { targetRoot: assetsCopied!.targetRoot } : {}),
++          copiedPaths: assetsCopied!.copiedPaths,
++        }),
++      );
++    }
++    await ignoreError(() => deps.display.deleteSession(child.sessionId));
++    await ignoreError(() => deps.records.discardCreatedSession(child.sessionId));
++    throw error;
++  }
++
++  const finalChild = (await deps.sessions.get(child.sessionId)) ?? child;
++  publishBestEffort(deps.publishGlobalEvent, {
++    type: 'session.created',
++    payload: {
++      sessionId: finalChild.sessionId,
++      agentName: finalChild.agentName,
++      sessionType: finalChild.sessionType,
++      sessionKind: finalChild.sessionKind,
++      visibility: finalChild.visibility ?? visibility,
++      ...(finalChild.title === undefined ? {} : { title: finalChild.title }),
++      ...(finalChild.parentSessionId === undefined
++        ? {}
++        : { parentSessionId: finalChild.parentSessionId }),
++    },
++  });
++
++  return {
++    session: toSessionInfoView(finalChild),
++    sourceSessionId: source.sessionId,
++    ...(sourceBoundaryMessageId ? { sourceBoundaryMessageId } : {}),
++    historyRevision: canonicalActiveHistoryRevision(active),
++    roleMigrationApplied,
++    copiedRecordCount: active.length,
++    transformedRecordCount: projected.transformedRecordCount,
++  };
++}
++
++interface SelectedSettledPrefix {
++  readonly generation: number;
++  readonly prefix: readonly CanonicalHistoryEnvelope[];
++  readonly settledDisplayMessageIds: readonly string[];
++  readonly settledDisplayThroughId?: string;
++}
++
++async function selectSettledForkPrefix(input: {
++  readonly deps: TrustedAgentConversationForkDeps;
++  readonly source: SessionRecord;
++  readonly history: SessionHistoryMutationRead;
++  readonly assistantMessageId?: string;
++}): Promise<SelectedSettledPrefix> {
++  const { deps, source, history, assistantMessageId } = input;
++  const displayMessages = await deps.display.list(source.sessionId);
++
++  if (!assistantMessageId) {
++    const inspection = inspectCanonicalHistorySequence(history.active);
++    const settledLength =
++      inspection.status === 'settled' ? history.active.length : inspection.settledPrefixLength;
++    const settledDisplay = collectSettledDisplayPrefix(displayMessages);
++    return {
++      generation: history.activeGeneration,
++      prefix: history.active.slice(0, settledLength),
++      settledDisplayMessageIds: settledDisplay.messageIds,
++      ...(settledDisplay.throughMessageId
++        ? { settledDisplayThroughId: settledDisplay.throughMessageId }
++        : {}),
++    };
++  }
++
++  // First try direct canonical message_id match (active generation first, then newest snapshots).
++  const directMatch = await locateCanonicalRecord(
++    deps.historyMutation,
++    source.sessionId,
++    history,
++    assistantMessageId,
++  );
++  if (directMatch) {
++    const prefixEnd = resolveStrictAssistantBoundaryEnd(
++      directMatch.records,
++      directMatch.index,
++      assistantMessageId,
++    );
++    const matchedDisplay = collectSettledDisplayPrefixThroughCanonical(
++      displayMessages,
++      assistantMessageId,
++    );
++    return {
++      generation: directMatch.generation,
++      prefix: directMatch.records.slice(0, prefixEnd),
++      settledDisplayMessageIds: matchedDisplay.messageIds,
++      ...(matchedDisplay.throughMessageId
++        ? { settledDisplayThroughId: matchedDisplay.throughMessageId }
++        : {}),
++    };
++  }
++
++  // Fallback: resolve Display msg_id to its canonical anchor.
++  const displayBoundary = resolveForkDisplayBoundary(displayMessages, assistantMessageId);
++  if (!displayBoundary.assistant || displayBoundary.assistantIndex < 0) {
++    throw new Error(`Fork boundary message not found: ${assistantMessageId}`);
++  }
++  if (isUnsettledDisplayMessage(displayBoundary.assistant)) {
++    throw new Error(`Fork boundary message is not settled: ${assistantMessageId}`);
++  }
++
++  const settledDisplaySlice = displayMessages
++    .slice(0, displayBoundary.assistantIndex + 1)
++    .filter((message) => !isUnsettledDisplayMessage(message));
++  const settledDisplayMessageIds = settledDisplaySlice.flatMap((message) =>
++    message.msg_id ? [message.msg_id] : [],
++  );
++  const settledDisplayThroughId = displayBoundary.assistant.msg_id;
++
++  if (displayBoundary.assistantCanonicalMessageId) {
++    const located = await locateCanonicalRecord(
++      deps.historyMutation,
++      source.sessionId,
++      history,
++      displayBoundary.assistantCanonicalMessageId,
++    );
++    if (located) {
++      const prefixEnd = resolveStrictAssistantBoundaryEnd(
++        located.records,
++        located.index,
++        displayBoundary.assistantCanonicalMessageId,
++      );
++      return {
++        generation: located.generation,
++        prefix: located.records.slice(0, prefixEnd),
++        settledDisplayMessageIds,
++        ...(settledDisplayThroughId ? { settledDisplayThroughId } : {}),
++      };
++    }
++  }
++
++  if (displayBoundary.beforeUserMessageId) {
++    const located = await locateCanonicalRecord(
++      deps.historyMutation,
++      source.sessionId,
++      history,
++      displayBoundary.beforeUserMessageId,
++    );
++    if (located) {
++      return {
++        generation: located.generation,
++        prefix: located.records.slice(0, located.index),
++        settledDisplayMessageIds,
++        ...(settledDisplayThroughId ? { settledDisplayThroughId } : {}),
++      };
++    }
++  }
++
++  if (displayBoundary.isLatestConversationMessage) {
++    const inspection = inspectCanonicalHistorySequence(history.active);
++    const settledLength =
++      inspection.status === 'settled' ? history.active.length : inspection.settledPrefixLength;
++    return {
++      generation: history.activeGeneration,
++      prefix: history.active.slice(0, settledLength),
++      settledDisplayMessageIds,
++      ...(settledDisplayThroughId ? { settledDisplayThroughId } : {}),
++    };
++  }
++
++  throw new Error(
++    `Fork boundary message could not be mapped to settled canonical history: ${assistantMessageId}`,
++  );
++}
++
++async function locateCanonicalRecord(
++  historyMutation: SessionHistoryMutationCapability,
++  sessionId: string,
++  history: SessionHistoryMutationRead,
++  messageId: string,
++): Promise<
++  | {
++      readonly generation: number;
++      readonly records: readonly CanonicalHistoryEnvelope[];
++      readonly index: number;
++    }
++  | undefined
++> {
++  const activeIndex = history.active.findIndex((record) => record.message_id === messageId);
++  if (activeIndex >= 0) {
++    return {
++      generation: history.activeGeneration,
++      records: history.active,
++      index: activeIndex,
++    };
++  }
++  const snapshotsNewestFirst = [...history.snapshots].sort(
++    (left, right) => right.generation - left.generation,
++  );
++  for (const snapshot of snapshotsNewestFirst) {
++    if (!snapshot.entries.some((entry) => entry.messageId === messageId)) continue;
++    const records = await historyMutation.readSnapshotRecords(sessionId, snapshot);
++    const index = records.findIndex((record) => record.message_id === messageId);
++    if (index >= 0) {
++      return {
++        generation: snapshot.generation,
++        records,
++        index,
++      };
++    }
++  }
++  return undefined;
++}
++
++/**
++ * Includes all contiguous tool results belonging to the boundary assistant record and
++ * rejects boundaries whose tool calls are still pending/unsettled.
++ */
++function resolveStrictAssistantBoundaryEnd(
++  records: readonly CanonicalHistoryEnvelope[],
++  index: number,
++  boundaryLabel: string,
++): number {
++  const target = records[index];
++  if (!target) {
++    throw new Error(`Fork boundary message not found: ${boundaryLabel}`);
++  }
++  if (target.message.role !== 'assistant') {
++    const inspection = inspectCanonicalHistorySequence(records.slice(0, index + 1));
++    if (inspection.status !== 'settled') {
++      throw new Error(`Fork boundary is not settled: ${boundaryLabel}`);
++    }
++    return index + 1;
++  }
++  const pendingCallIds = new Set(readAssistantToolCallIds(target.message));
++  let end = index + 1;
++  while (pendingCallIds.size > 0) {
++    const callId = readToolResultCallId(records[end]?.message);
++    if (!callId || !pendingCallIds.delete(callId)) break;
++    end += 1;
++  }
++  if (pendingCallIds.size > 0) {
++    throw new Error(
++      `Fork boundary assistant message has unsettled in-flight tool calls: ${boundaryLabel}`,
++    );
++  }
++  return end;
++}
++
++function createAppendedUserEnvelope(
++  existing: readonly CanonicalHistoryEnvelope[],
++  operationId: string,
++  text: string,
++  timestampMs: number,
++): CanonicalHistoryEnvelope {
++  const existingIds = new Set(existing.map((record) => record.message_id));
++  const sanitized = operationId.replace(/[^a-zA-Z0-9_-]/gu, '').slice(0, 32) || randomUUID().slice(0, 16);
++  let messageId = `msg-user-v1-fork-${sanitized}`;
++  while (existingIds.has(messageId)) {
++    messageId = `msg-user-v1-fork-${randomUUID().replaceAll('-', '').slice(0, 24)}`;
++  }
++  return {
++    message_id: messageId,
++    turn_id: `fork:${operationId}`,
++    message: {
++      role: 'user',
++      content: [{ type: 'text', text }],
++      timestamp: timestampMs,
++    },
++  };
++}
++
++function isUnsettledDisplayMessage(
++  message: { readonly source?: string } | undefined,
++): boolean {
++  return (
++    message?.source === 'streaming' ||
++    message?.source === 'optimistic' ||
++    message?.source === 'error'
++  );
++}
++
++function collectSettledDisplayPrefix(
++  messages: readonly { readonly msg_id?: string; readonly source?: string }[],
++): { readonly messageIds: readonly string[]; readonly throughMessageId?: string } {
++  const settled = messages.filter((message) => !isUnsettledDisplayMessage(message));
++  const messageIds = settled.flatMap((message) => (message.msg_id ? [message.msg_id] : []));
++  const lastSettledId = messageIds.at(-1);
++  return {
++    messageIds,
++    ...(lastSettledId ? { throughMessageId: lastSettledId } : {}),
++  };
++}
++
++function collectSettledDisplayPrefixThroughCanonical(
++  messages: readonly {
++    readonly msg_id?: string;
++    readonly canonical_message_id?: string;
++    readonly source?: string;
++  }[],
++  canonicalMessageId: string,
++): { readonly messageIds: readonly string[]; readonly throughMessageId?: string } {
++  const matchIndex = messages.findIndex(
++    (message) => message.canonical_message_id === canonicalMessageId,
++  );
++  if (matchIndex < 0) return collectSettledDisplayPrefix(messages);
++  return collectSettledDisplayPrefix(messages.slice(0, matchIndex + 1));
++}
++
++async function copyAssetsBestEffort(
++  assets: ForkAssetPort,
++  input: Parameters<ForkAssetPort['copyPrefix']>[0],
++): Promise<Awaited<ReturnType<ForkAssetPort['copyPrefix']>> | undefined> {
++  try {
++    return await assets.copyPrefix(input);
++  } catch {
++    await ignoreError(() =>
++      assets.compensate({
++        targetSessionId: input.targetSessionId,
++        mode: input.mode,
++      }),
++    );
++    return undefined;
++  }
++}
++
++async function copyDisplayPrefixBestEffort(
++  display: ForkDisplayPort,
++  input: Parameters<ForkDisplayPort['copyPrefix']>[0],
++): Promise<void> {
++  try {
++    await display.copyPrefix(input);
++  } catch {
++    // Canonical history is authoritative; display mirror failure must not fail trusted forks.
++  }
++}
++
++async function ignoreError(action: () => Promise<unknown>): Promise<void> {
++  try {
++    await action();
++  } catch {
++    // Best-effort cleanup.
++  }
++}
+diff --git a/packages/local-runtime-v2/src/local/cli-contract.ts b/packages/local-runtime-v2/src/local/cli-contract.ts
+index af38baef..9d7e069b 100644
+--- a/packages/local-runtime-v2/src/local/cli-contract.ts
++++ b/packages/local-runtime-v2/src/local/cli-contract.ts
+@@ -199,6 +199,22 @@ export interface CliBunnyAssignment {
+   readonly spaceId?: string;
+ }
+ 
++export type {
++  TrustedAgentConversationForkInput,
++  TrustedAgentConversationForkModel,
++  TrustedAgentConversationForkResult,
++  TrustedAgentConversationForkTarget,
++  TrustedAgentForkRoleMigration,
++} from '../application/session/trusted-agent-fork-service.js';
++
++export interface CliTrustedForkPort {
++  forkTrustedAgentConversation(
++    input: import('../application/session/trusted-agent-fork-service.js').TrustedAgentConversationForkInput,
++  ): Promise<
++    import('../application/session/trusted-agent-fork-service.js').TrustedAgentConversationForkResult
++  >;
++}
++
+ /** Tasks linked by the authoritative assignment graph, including parentless Sessions. */
+ export interface CliDispatchedTaskSession {
+   readonly assignmentCompletionState?: 'completed' | 'failed' | 'stopped';
+diff --git a/packages/local-runtime-v2/src/local/cli-service.ts b/packages/local-runtime-v2/src/local/cli-service.ts
+index 3f7f412f..ed581632 100644
+--- a/packages/local-runtime-v2/src/local/cli-service.ts
++++ b/packages/local-runtime-v2/src/local/cli-service.ts
+@@ -132,6 +132,18 @@ import type {
+   McpAuthTarget,
+   McpAuthTestResult,
+ } from "../application/session/process-local-application-contract.js";
++import type {
++  CliTrustedForkPort,
++  TrustedAgentConversationForkInput,
++  TrustedAgentConversationForkResult,
++} from "./cli-contract.js";
++export type {
++  TrustedAgentConversationForkInput,
++  TrustedAgentConversationForkModel,
++  TrustedAgentConversationForkResult,
++  TrustedAgentConversationForkTarget,
++  TrustedAgentForkRoleMigration,
++} from "./cli-contract.js";
+ 
+ export interface CliBunnyViewState {
+   readonly panelOpen: boolean;
+@@ -161,6 +173,7 @@ export interface CliServiceOptions {
+   readonly assignments?: CliBunnyAssignmentPort;
+   readonly sessionSystem?: CliSessionSystemPort;
+   readonly sessionActivity?: SessionActivityApplication;
++  readonly trustedFork?: CliTrustedForkPort;
+ }
+ 
+ export type CliSendMessageReq = ConversationSendMessageRequest;
+@@ -337,6 +350,20 @@ export class CliService {
+     );
+   }
+ 
++  /**
++   * Trusted host-only conversation fork supporting cross-agent handoffs (including `bunny` and
++   * custom agents) with deterministic coordinator role-migration history projection.
++   */
++  forkTrustedAgentConversation(
++    input: TrustedAgentConversationForkInput,
++  ): Promise<TrustedAgentConversationForkResult> {
++    const trustedFork = this.options.trustedFork;
++    if (!trustedFork) {
++      throw new Error("Runtime does not expose trusted agent conversation fork.");
++    }
++    return trustedFork.forkTrustedAgentConversation(input);
++  }
++
+   getSessionRewindPreview(
+     req: GetSessionRewindPreviewReq,
+     ctx: ProcessLocalContext = {},
+diff --git a/packages/local-runtime-v2/src/local/index.ts b/packages/local-runtime-v2/src/local/index.ts
+index e843651f..aad0b6c5 100644
+--- a/packages/local-runtime-v2/src/local/index.ts
++++ b/packages/local-runtime-v2/src/local/index.ts
+@@ -9,6 +9,11 @@ export {
+   type CliSendMessageReq,
+   type CliSendMessageOptions,
+   type CliServiceOptions,
++  type TrustedAgentConversationForkInput,
++  type TrustedAgentConversationForkModel,
++  type TrustedAgentConversationForkResult,
++  type TrustedAgentConversationForkTarget,
++  type TrustedAgentForkRoleMigration,
+ } from "./cli-service.js";
+ export {
+   PermissionReply,
+diff --git a/packages/local-runtime-v2/src/services.ts b/packages/local-runtime-v2/src/services.ts
+index 3174fc5f..197ad034 100644
+--- a/packages/local-runtime-v2/src/services.ts
++++ b/packages/local-runtime-v2/src/services.ts
+@@ -125,6 +125,11 @@ import {
+   type ProductionSessionComposition,
+ } from "./application/session/runtime-session-composition.js";
+ import { createRuntimeUserApplications } from "./application/session/runtime-user-applications.js";
++import {
++  forkTrustedAgentConversation,
++  type TrustedAgentConversationForkInput,
++  type TrustedAgentConversationForkResult,
++} from "./application/session/trusted-agent-fork-service.js";
+ import { bindTaskAgentBindingCapture } from "./application/session/task-agent-ready-inventory.js";
+ import {
+   createSessionTurnLifecycleEvents,
+@@ -302,6 +307,11 @@ export interface RuntimeServices extends RuntimeMiniAppServices {
+   readonly workspace: WorkspaceSystem;
+   readonly sessionSystem: SessionSystemOwner;
+   readonly pinService: PinService;
++  readonly trustedFork: {
++    forkTrustedAgentConversation(
++      input: TrustedAgentConversationForkInput,
++    ): Promise<TrustedAgentConversationForkResult>;
++  };
+   readonly globalInstructions: GlobalInstructions;
+   readonly agentFavorites: AgentFavorites;
+   readonly composerSendBehavior: ComposerSendBehaviorPreference;
+@@ -756,6 +766,25 @@ export async function createRuntimeServices(
+     workspace,
+     sessionSystem,
+     pinService,
++    trustedFork: {
++      forkTrustedAgentConversation: (forkInput) =>
++        forkTrustedAgentConversation(
++          {
++            sessions: sessionSystem.sessions.repository,
++            records: sessionSystem.sessions.records,
++            historyMutation: sessionSystem.sessions.historyMutation,
++            display: sessionSystem.fork.display,
++            assets: sessionSystem.fork.assets,
++            isCoordinatorAgent: (agentName) =>
++              sessionSystem.coordinatorOwnership.standing({ sessionId: "", agentName }) ===
++              "coordinator",
++            selectModel: (modelInput) => modelProviderApplication.select(modelInput),
++            publishGlobalEvent: writeGlobalEvent,
++            nowMs,
++          },
++          forkInput,
++        ),
++    },
+     globalInstructions,
+     agentFavorites: new AgentFavorites(options.db, options.agentService),
+     composerSendBehavior: new ComposerSendBehaviorPreference(options.db),
+-- 
+2.46.0.windows.1
+

@@ -128,6 +128,18 @@ export const IPC_CHANNELS = {
   cliExtensionsListSkillHub: 'tiny-bunny:cli-extensions:skills:list-hub',
   cliExtensionsPreviewSkill: 'tiny-bunny:cli-extensions:skills:preview',
   cliExtensionsInstallSkill: 'tiny-bunny:cli-extensions:skills:install',
+  swarmList: 'tiny-bunny:swarm:list',
+  swarmStart: 'tiny-bunny:swarm:start',
+  swarmGet: 'tiny-bunny:swarm:get',
+  swarmPostMessage: 'tiny-bunny:swarm:post-message',
+  swarmAddMembers: 'tiny-bunny:swarm:add-members',
+  swarmGetMemberMessages: 'tiny-bunny:swarm:get-member-messages',
+  swarmChatMember: 'tiny-bunny:swarm:chat-member',
+  swarmSwitchMemberModel: 'tiny-bunny:swarm:switch-member-model',
+  swarmStopMember: 'tiny-bunny:swarm:stop-member',
+  swarmKillMember: 'tiny-bunny:swarm:kill-member',
+  swarmFinish: 'tiny-bunny:swarm:finish',
+  swarmCleanupWorkspace: 'tiny-bunny:swarm:cleanup-workspace',
 } as const
 
 /**

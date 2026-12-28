@@ -22,11 +22,13 @@ import {
   TINY_BUNNY_ROLE_AGENT_NAMES,
   buildBunnySystemPromptOverrides,
   ensureCapabilityRoleAgents,
+  ensureSwarmRoleAgents,
   renderCapabilityCatalog,
   syncAppDetailAgents,
   syncBunnyGlobalInstructionsCatalog,
   type CapabilityCatalogPluginEntry,
   type EnsureCapabilityRoleAgentsResult,
+  type EnsureSwarmRoleAgentsResult,
   type FourTierModelConfig,
   type MiniAppDetailDescriptor,
   type RenderCapabilityCatalogOptions,
@@ -57,6 +59,7 @@ export type TinyBunnyRuntimeConfig = LocalRuntimeConfig & {
 
 export interface TinyBunnyCapabilityTiersState {
   readonly roles: EnsureCapabilityRoleAgentsResult;
+  readonly swarmRoles?: EnsureSwarmRoleAgentsResult;
   readonly appDetails: SyncAppDetailAgentsResult;
   readonly catalogText: string;
   readonly defaultTaskAgent: string;
@@ -128,6 +131,8 @@ export interface TinyBunnyRuntimeHostOptions {
   readonly authContextGetter?: CreateLocalRuntimeHostOptions['authContextGetter'];
   /** Optional 401 auth context invalidation/recovery hook wired into local-runtime-v2. */
   readonly authContextInvalidator?: CreateLocalRuntimeHostOptions['authContextInvalidator'];
+  /** Optional process-local host tool contributor (U7/U8) for native host tools such as Swarm `swarm`/`board`. */
+  readonly hostToolContributor?: CreateLocalRuntimeHostOptions['hostToolContributor'];
   /** Optional config transformer applied after base defaults and isolation guards. */
   readonly configTransform?: (config: TinyBunnyRuntimeConfig) => TinyBunnyRuntimeConfig;
 }
@@ -349,6 +354,9 @@ export async function createTinyBunnyRuntimeHost(
     ...(options.authContextInvalidator
       ? { authContextInvalidator: options.authContextInvalidator }
       : {}),
+    ...(options.hostToolContributor
+      ? { hostToolContributor: options.hostToolContributor }
+      : {}),
     isContextWindowUsageEnabled: () => true,
     telemetry: NOOP_TELEMETRY,
     metricsReporter: NOOP_METRICS_REPORTER,
@@ -382,12 +390,17 @@ export async function createTinyBunnyRuntimeHost(
     const registryHandle = { dataDir, host };
     let currentCatalogEntries: readonly CapabilityCatalogPluginEntry[] = initialCatalogEntries;
     let currentRoles: EnsureCapabilityRoleAgentsResult | undefined;
+    let currentSwarmRoles: EnsureSwarmRoleAgentsResult | undefined;
     let currentAppDetails: SyncAppDetailAgentsResult | undefined;
     let currentCatalogText: string | undefined = initialCatalogText;
     let currentGlobalInstructionsPath: string | undefined = globalInstructionsPath;
 
     if (enableCapabilityTiers) {
       currentRoles = await ensureCapabilityRoleAgents(registryHandle, {
+        models: options.models,
+        defaultWorkspaceDir: options.defaultWorkspaceDir,
+      });
+      currentSwarmRoles = await ensureSwarmRoleAgents(registryHandle, {
         models: options.models,
         defaultWorkspaceDir: options.defaultWorkspaceDir,
       });
@@ -418,6 +431,7 @@ export async function createTinyBunnyRuntimeHost(
       if (!enableCapabilityTiers || !currentRoles || !currentAppDetails) return undefined;
       return {
         roles: currentRoles,
+        ...(currentSwarmRoles ? { swarmRoles: currentSwarmRoles } : {}),
         appDetails: currentAppDetails,
         catalogText: currentCatalogText ?? '',
         defaultTaskAgent: effectiveDefaultTaskAgent ?? TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
@@ -456,6 +470,10 @@ export async function createTinyBunnyRuntimeHost(
       },
       syncCapabilityRoles: async (models) => {
         const nextRoles = await ensureCapabilityRoleAgents(registryHandle, {
+          models: models ?? options.models,
+          defaultWorkspaceDir: options.defaultWorkspaceDir,
+        });
+        currentSwarmRoles = await ensureSwarmRoleAgents(registryHandle, {
           models: models ?? options.models,
           defaultWorkspaceDir: options.defaultWorkspaceDir,
         });

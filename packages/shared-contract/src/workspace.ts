@@ -29,7 +29,7 @@ export interface MiniApp {
   lastUsedAt?: Timestamp
   errorMessage?: string
 }
-export type BoardTab = 'tasks' | 'library' | 'miniapps'
+export type BoardTab = 'tasks' | 'library' | 'miniapps' | 'swarm'
 export interface Board {
   tasks: readonly Task[]
   library: readonly LibraryItem[]

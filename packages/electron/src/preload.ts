@@ -87,6 +87,22 @@ import type {
   Settings,
   SettingsChange,
   ShellState,
+  SwarmAddMemberInput,
+  SwarmAddMemberResult,
+  SwarmBridge,
+  SwarmDetail,
+  SwarmFinishInput,
+  SwarmMember,
+  SwarmMemberChatInput,
+  SwarmMemberMessage,
+  SwarmMemberModelInput,
+  SwarmMemberModelResult,
+  SwarmMessage,
+  SwarmPostMessageInput,
+  SwarmStartInput,
+  SwarmSummary,
+  SwarmWorkspaceCleanupInput,
+  SwarmWorkspaceCleanupResult,
   Task,
   TurnOverConfirmation,
   TurnOverResult,
@@ -641,12 +657,75 @@ const cliExtensions: CliExtensionsBridge = Object.freeze({
   },
 })
 
+const swarm: SwarmBridge = Object.freeze({
+  list(): Promise<readonly SwarmSummary[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmList)
+  },
+
+  start(input: SwarmStartInput): Promise<SwarmDetail> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmStart, input)
+  },
+
+  get(swarmId: string): Promise<SwarmDetail> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmGet, swarmId)
+  },
+
+  postMessage(swarmId: string, input: SwarmPostMessageInput): Promise<SwarmMessage> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmPostMessage, swarmId, input)
+  },
+
+  addMembers(swarmId: string, input: SwarmAddMemberInput): Promise<SwarmAddMemberResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmAddMembers, swarmId, input)
+  },
+
+  getMemberMessages(swarmId: string, memberId: string): Promise<readonly SwarmMemberMessage[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmGetMemberMessages, swarmId, memberId)
+  },
+
+  chatMember(
+    swarmId: string,
+    memberId: string,
+    input: SwarmMemberChatInput,
+  ): Promise<SwarmMember> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmChatMember, swarmId, memberId, input)
+  },
+
+  switchMemberModel(
+    swarmId: string,
+    memberId: string,
+    input: SwarmMemberModelInput,
+  ): Promise<SwarmMemberModelResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmSwitchMemberModel, swarmId, memberId, input)
+  },
+
+  stopMember(swarmId: string, memberId: string): Promise<SwarmMember> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmStopMember, swarmId, memberId)
+  },
+
+  killMember(swarmId: string, memberId: string): Promise<SwarmDetail> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmKillMember, swarmId, memberId)
+  },
+
+  finish(swarmId: string, input?: SwarmFinishInput): Promise<SwarmDetail> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmFinish, swarmId, input)
+  },
+
+  cleanupWorkspace(
+    swarmId: string,
+    workspaceId: string,
+    input?: SwarmWorkspaceCleanupInput,
+  ): Promise<SwarmWorkspaceCleanupResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmCleanupWorkspace, swarmId, workspaceId, input)
+  },
+})
+
 const bridge: BunnyBridge = {
   realtime,
   cliAccount,
   cliSecurity,
   cliChat,
   cliExtensions,
+  swarm,
   subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void {
     const subscriptionId = `${docSubscriptionPrefix}-sub-${++nextSubscriptionSeq}`
     let active = true

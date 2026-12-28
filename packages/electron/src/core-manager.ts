@@ -136,6 +136,21 @@ import type {
   SendConversationResult,
   Settings,
   SettingsChange,
+  SwarmAddMemberInput,
+  SwarmAddMemberResult,
+  SwarmDetail,
+  SwarmFinishInput,
+  SwarmMember,
+  SwarmMemberChatInput,
+  SwarmMemberMessage,
+  SwarmMemberModelInput,
+  SwarmMemberModelResult,
+  SwarmMessage,
+  SwarmPostMessageInput,
+  SwarmStartInput,
+  SwarmSummary,
+  SwarmWorkspaceCleanupInput,
+  SwarmWorkspaceCleanupResult,
   Task,
   TurnOverConfirmation,
   TurnOverResult,
@@ -1842,6 +1857,106 @@ export class CoreManager {
 
   grantFolder(input: FolderGrantInput): Promise<Settings> {
     return this.request<Settings>('POST', '/v1/folders/grants', input)
+  }
+
+  // ---- Swarm Control Plane API ----
+
+  listSwarms(): Promise<readonly SwarmSummary[]> {
+    return this.request<readonly SwarmSummary[]>('GET', '/v1/swarms')
+  }
+
+  startSwarm(input: SwarmStartInput): Promise<SwarmDetail> {
+    return this.request<SwarmDetail>('POST', '/v1/swarms', input)
+  }
+
+  getSwarm(swarmId: string): Promise<SwarmDetail> {
+    return this.request<SwarmDetail>('GET', `/v1/swarms/${encodeURIComponent(swarmId)}`)
+  }
+
+  postSwarmMessage(swarmId: string, input: SwarmPostMessageInput): Promise<SwarmMessage> {
+    return this.request<SwarmMessage>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(swarmId)}/messages`,
+      input,
+    )
+  }
+
+  addSwarmMembers(swarmId: string, input: SwarmAddMemberInput): Promise<SwarmAddMemberResult> {
+    return this.request<SwarmAddMemberResult>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(swarmId)}/members`,
+      input,
+    )
+  }
+
+  getSwarmMemberMessages(
+    swarmId: string,
+    memberId: string,
+  ): Promise<readonly SwarmMemberMessage[]> {
+    return this.request<readonly SwarmMemberMessage[]>(
+      'GET',
+      `/v1/swarms/${encodeURIComponent(swarmId)}/members/${encodeURIComponent(memberId)}/messages`,
+    )
+  }
+
+  chatSwarmMember(
+    swarmId: string,
+    memberId: string,
+    input: SwarmMemberChatInput,
+  ): Promise<SwarmMember> {
+    return this.request<SwarmMember>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(swarmId)}/members/${encodeURIComponent(memberId)}/chat`,
+      input,
+    )
+  }
+
+  switchSwarmMemberModel(
+    swarmId: string,
+    memberId: string,
+    input: SwarmMemberModelInput,
+  ): Promise<SwarmMemberModelResult> {
+    return this.request<SwarmMemberModelResult>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(swarmId)}/members/${encodeURIComponent(memberId)}/model`,
+      input,
+    )
+  }
+
+  stopSwarmMember(swarmId: string, memberId: string): Promise<SwarmMember> {
+    return this.request<SwarmMember>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(swarmId)}/members/${encodeURIComponent(memberId)}/stop`,
+      {},
+    )
+  }
+
+  killSwarmMember(swarmId: string, memberId: string): Promise<SwarmDetail> {
+    return this.request<SwarmDetail>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(swarmId)}/members/${encodeURIComponent(memberId)}/kill`,
+      {},
+    )
+  }
+
+  finishSwarm(swarmId: string, input?: SwarmFinishInput): Promise<SwarmDetail> {
+    return this.request<SwarmDetail>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(swarmId)}/finish`,
+      input ?? {},
+    )
+  }
+
+  cleanupSwarmWorkspace(
+    swarmId: string,
+    workspaceId: string,
+    input?: SwarmWorkspaceCleanupInput,
+  ): Promise<SwarmWorkspaceCleanupResult> {
+    return this.request<SwarmWorkspaceCleanupResult>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(swarmId)}/workspaces/${encodeURIComponent(workspaceId)}/cleanup`,
+      input ?? {},
+    )
   }
 
   /**

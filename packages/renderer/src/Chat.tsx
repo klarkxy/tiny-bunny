@@ -446,7 +446,11 @@ export function Composer({
         return
       }
       const normalizedToken = normalizeCommandName(parsedSlash.commandToken)
-      const isDirectSideCommand = normalizedToken === 'btw' || normalizedToken === 'side'
+      const isDirectSideCommand =
+        normalizedToken === 'btw' ||
+        normalizedToken === 'side' ||
+        normalizedToken === 'swarm' ||
+        normalizedToken === 'collab'
       if (isDirectSideCommand || !slashCommandsReady || slashCommandsLoading) {
         setSlashDismissed(false)
         void onUnmatchedSlashCommand?.(parsedSlash.commandToken, parsedSlash.args)

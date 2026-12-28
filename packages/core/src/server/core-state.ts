@@ -140,6 +140,11 @@ import { CliExtensionsService } from './cli-extensions-service.js';
 import { ConversationQueueEventHub, CoreEventLog } from './event-log.js';
 import { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
+import {
+  SwarmService,
+  type SwarmMonitorOptions,
+  type SwarmOfflineTurnExecutor,
+} from '../swarm/index.js';
 
 export type CoreRuntimeMode = 'auto' | 'offline' | 'live';
 
@@ -208,6 +213,10 @@ export interface TinyBunnyCoreEngineOptions {
   /** Optional platform/sandbox adapter override for cross-platform sandbox verification. */
   readonly platform?: NodeJS.Platform;
   readonly sandboxAdapter?: CliSandboxEnforcementAdapter;
+  /** Optional Swarm workspace/monitor/offline-executor overrides for deterministic verification. */
+  readonly swarmWorktreeBaseRoot?: string;
+  readonly swarmMonitorOptions?: SwarmMonitorOptions;
+  readonly swarmOfflineTurnExecutor?: SwarmOfflineTurnExecutor;
 }
 
 interface RuntimeCardMeta {
@@ -728,6 +737,7 @@ export class TinyBunnyCoreEngine {
   readonly cliSecurity: CliSecurityService;
   readonly cliChat: CliChatService;
   readonly cliExtensions: CliExtensionsService;
+  readonly swarm: SwarmService;
   readonly events: CoreEventLog;
   readonly queueEvents: ConversationQueueEventHub;
   readonly miniAppGateway: MiniAppGateway;
@@ -791,6 +801,7 @@ export class TinyBunnyCoreEngine {
   private bunnyAgentName?: string;
   private runtimeEventAbort?: AbortController;
   private runtimeEventPump?: Promise<void>;
+  private swarmRecovered = false;
   private closed = false;
 
   constructor(options: TinyBunnyCoreEngineOptions) {
@@ -877,6 +888,9 @@ export class TinyBunnyCoreEngine {
         this.runtimeCardMeta.delete(requestId);
         this.persistState();
         this.events.emit({ type: 'card.changed', card: resolved });
+        if (currentCard.swarmId) {
+          this.swarm.notifyPendingCardChanged(currentCard.swarmId);
+        }
         this.refreshStatusAfterCardChange(currentCard.source);
       },
       ...(options.platform ? { platform: options.platform } : {}),
@@ -894,6 +908,7 @@ export class TinyBunnyCoreEngine {
         for (const binding of this.miniAppRuntimeSessions.values()) {
           if (binding.runtimeSessionId === runtimeSessionId) return true;
         }
+        if (this.swarm.isSwarmHiddenRuntimeSessionId(runtimeSessionId)) return true;
         return false;
       },
       resolveConversationRuntimeSessionId: async (conversationId) => {
@@ -1025,6 +1040,101 @@ export class TinyBunnyCoreEngine {
       ...(options.maxRetainedEvents !== undefined
         ? { maxRetainedEvents: options.maxRetainedEvents }
         : {}),
+    });
+    this.swarm = new SwarmService({
+      dataDir: this.dataDir,
+      ...(this.defaultWorkspaceDir ? { defaultWorkspaceDir: this.defaultWorkspaceDir } : {}),
+      ...(options.swarmWorktreeBaseRoot ? { worktreeBaseRoot: options.swarmWorktreeBaseRoot } : {}),
+      ...(options.swarmMonitorOptions ? { monitorOptions: options.swarmMonitorOptions } : {}),
+      ...(options.swarmOfflineTurnExecutor
+        ? { offlineTurnExecutor: options.swarmOfflineTurnExecutor }
+        : {}),
+      getLiveRuntimeHost: () => this.runtimeHost,
+      ensureLiveRuntime: () => this.ensureLiveRuntime(),
+      isOfflineMode: () => this.runtimeMode === 'offline',
+      getBunnyMainSessionId: () => this.bunnyMainSessionId,
+      resolveRuntimeProviderId: (providerId) => this.settings.toRuntimeProviderId(providerId),
+      resolveSourceSession: async ({ sourceConversationId, sourceSessionId }) => {
+        if (sourceSessionId?.trim()) {
+          const sid = sourceSessionId.trim();
+          if (sid === 'bunny' || (this.bunnyMainSessionId && sid === this.bunnyMainSessionId)) {
+            if (!this.runtimeHost && this.runtimeMode !== 'offline') {
+              await this.ensureLiveRuntime();
+            }
+            const bunnySessionId = this.bunnyMainSessionId;
+            if (!bunnySessionId) return undefined;
+            const info = await this.runtimeHost?.cliService
+              .getSession({ id: bunnySessionId })
+              .catch(() => undefined);
+            return {
+              sessionId: bunnySessionId,
+              conversationId: 'bunny',
+              agentName: this.bunnyAgentName ?? 'bunny',
+              workspaceDir: info?.session?.workspaceDir || this.defaultWorkspaceDir,
+              isBunnyMain: true,
+            };
+          }
+          const host = this.runtimeHost ?? (this.runtimeMode !== 'offline' ? await this.ensureLiveRuntime() : undefined);
+          if (host) {
+            const info = await host.cliService.getSession({ id: sid }).catch(() => undefined);
+            if (info?.session) {
+              return {
+                sessionId: info.session.sessionId,
+                ...(sourceConversationId ? { conversationId: sourceConversationId } : {}),
+                agentName: info.session.agentName || 'main',
+                workspaceDir: info.session.workspaceDir || this.defaultWorkspaceDir,
+                isBunnyMain:
+                  Boolean(this.bunnyMainSessionId && info.session.sessionId === this.bunnyMainSessionId) ||
+                  info.session.agentName === 'bunny',
+              };
+            }
+          }
+          return {
+            sessionId: sid,
+            ...(sourceConversationId ? { conversationId: sourceConversationId } : {}),
+            agentName: 'main',
+            workspaceDir: this.defaultWorkspaceDir,
+            isBunnyMain: false,
+          };
+        }
+        if (sourceConversationId?.trim()) {
+          const ctx = await this.resolveVisibleConversationSessionContext(sourceConversationId.trim());
+          if (!ctx) return undefined;
+          return {
+            sessionId: ctx.sessionId,
+            conversationId: ctx.conversationId,
+            agentName: ctx.agentName || 'bunny',
+            workspaceDir: ctx.workspaceDir || this.defaultWorkspaceDir,
+            isBunnyMain: ctx.conversationId === 'bunny',
+          };
+        }
+        return undefined;
+      },
+      getPendingApprovalCountBySessionId: (runtimeSessionId) => {
+        let count = 0;
+        for (const card of this.state.cards) {
+          if (card.state !== 'pending') continue;
+          const meta = this.runtimeCardMeta.get(card.id);
+          if (meta?.sessionId === runtimeSessionId) {
+            count += 1;
+          }
+        }
+        return count;
+      },
+      onSwarmUpdated: (summary) => {
+        this.events.emit({ type: 'swarm.updated', swarm: summary });
+      },
+      onSwarmMessage: (swarmId, message) => {
+        this.events.emit({ type: 'swarm.message', swarmId, message });
+      },
+      onSwarmFinished: ({ swarm, summary }) => {
+        this.publishNotice({
+          id: `notice-swarm-done-${swarm.id}`,
+          at: new Date().toISOString(),
+          text: `协作「${swarm.title}」已完成：${summary.slice(0, 140)}`,
+          target: { kind: 'completed', taskId: swarm.id },
+        });
+      },
     });
     this.queueEvents = new ConversationQueueEventHub();
     this.miniAppGateway = new MiniAppGateway({
@@ -1664,7 +1774,12 @@ export class TinyBunnyCoreEngine {
    * already staged under `<dataDir>/plugins`). In offline mode, starts immediately.
    */
   async init(): Promise<void> {
-    if (this.closed || this.runtimeMode === 'offline') return;
+    if (this.closed) return;
+    if (!this.swarmRecovered) {
+      this.swarmRecovered = true;
+      this.swarm.recoverOnStartup();
+    }
+    if (this.runtimeMode === 'offline') return;
     await this.cliAccount.ensureRestoredAuthState();
     if (!this.shouldRunLiveRuntime()) return;
     await this.ensureLiveRuntime();
@@ -1733,6 +1848,7 @@ export class TinyBunnyCoreEngine {
           authContextGetter: () => this.cliAccount.getRuntimeAuthContext(),
           authContextInvalidator: (rejectedToken, loginEpoch) =>
             this.cliAccount.invalidateRuntimeAuthContext(rejectedToken, loginEpoch),
+          hostToolContributor: this.swarm.getHostToolContributor(),
           configTransform: (config) => this.applyRuntimeProviderConfig(config),
           ...(this.defaultWorkspaceDir ? { defaultWorkspaceDir: this.defaultWorkspaceDir } : {}),
         });
@@ -1984,17 +2100,29 @@ export class TinyBunnyCoreEngine {
         typeof payload.reason === 'string' && payload.reason.trim() ? payload.reason.trim() : undefined;
       const createdAtMs = typeof payload.createdAt === 'number' ? payload.createdAt : Date.now();
       const source = this.resolveRuntimeSource(sessionId);
+      const swarmTag = sessionId ? this.swarm.resolveDecisionCardTag(sessionId) : undefined;
 
       const card: PermissionCard = {
         id: requestId,
         at: new Date(createdAtMs).toISOString(),
         kind: 'permission',
         source,
-        requester: agentName === this.bunnyAgentName ? 'Bunny' : agentName,
+        requester: swarmTag
+          ? swarmTag.memberName
+          : agentName === this.bunnyAgentName
+            ? 'Bunny'
+            : agentName,
         target,
         action: toolName,
         ...(reason ? { reason } : {}),
         ...(ruleContents.length > 1 ? { items: ruleContents } : {}),
+        ...(swarmTag
+          ? {
+              swarmId: swarmTag.swarmId,
+              memberId: swarmTag.memberId,
+              memberName: swarmTag.memberName,
+            }
+          : {}),
         state: 'pending',
       };
       const allowAlwaysSupported = payload.allowAlwaysSupported === true;
@@ -2005,6 +2133,9 @@ export class TinyBunnyCoreEngine {
         allowAlwaysSupported,
       });
       this.publishCard(card);
+      if (swarmTag) {
+        this.swarm.notifyPendingCardChanged(swarmTag.swarmId);
+      }
       this.publishNotice({
         id: `notice-perm-${requestId}`,
         at: card.at,
@@ -2019,10 +2150,12 @@ export class TinyBunnyCoreEngine {
       if (!requestId) return;
       const idx = this.state.cards.findIndex((c) => c.id === requestId && c.kind === 'permission');
       let affectedSource: Source | undefined;
+      let affectedSwarmId: string | undefined;
       if (idx >= 0 && this.state.cards[idx].state === 'pending') {
         const card = this.state.cards[idx];
         if (card.kind === 'permission') {
           affectedSource = card.source;
+          affectedSwarmId = card.swarmId;
           const decision = typeof payload.decision === 'string' ? payload.decision : 'deny';
           const resolved: PermissionCard = {
             ...card,
@@ -2035,6 +2168,9 @@ export class TinyBunnyCoreEngine {
         }
       }
       this.runtimeCardMeta.delete(requestId);
+      if (affectedSwarmId) {
+        this.swarm.notifyPendingCardChanged(affectedSwarmId);
+      }
       this.refreshStatusAfterCardChange(affectedSource);
       return;
     }
@@ -2112,20 +2248,35 @@ export class TinyBunnyCoreEngine {
           ? requestObj.title.trim()
           : '需要你的确认';
       const source = this.resolveRuntimeSource(sessionId);
+      const swarmTag = sessionId ? this.swarm.resolveDecisionCardTag(sessionId) : undefined;
 
       const card: QuestionCard = {
         id: requestId,
         at: new Date(createdAtMs).toISOString(),
         kind: 'question',
         source,
-        requester: agentName === this.bunnyAgentName ? 'Bunny' : agentName,
+        requester: swarmTag
+          ? swarmTag.memberName
+          : agentName === this.bunnyAgentName
+            ? 'Bunny'
+            : agentName,
         target: title,
         action: questions[0]?.prompt || title,
         questions,
+        ...(swarmTag
+          ? {
+              swarmId: swarmTag.swarmId,
+              memberId: swarmTag.memberId,
+              memberName: swarmTag.memberName,
+            }
+          : {}),
         state: 'pending',
       };
       this.runtimeCardMeta.set(requestId, { kind: 'question', agentName, sessionId });
       this.publishCard(card);
+      if (swarmTag) {
+        this.swarm.notifyPendingCardChanged(swarmTag.swarmId);
+      }
       this.publishNotice({
         id: `notice-q-${requestId}`,
         at: card.at,
@@ -2157,11 +2308,13 @@ export class TinyBunnyCoreEngine {
 
       if (statusStr === 'dismissed' || statusStr === 'expired' || statusStr === 'superseded') {
         let affectedSource: Source | undefined;
+        let affectedSwarmId: string | undefined;
         const idx = this.state.cards.findIndex((c) => c.id === requestId && c.kind === 'question');
         if (idx >= 0 && this.state.cards[idx].state === 'pending') {
           const card = this.state.cards[idx];
           if (card.kind === 'question') {
             affectedSource = card.source;
+            affectedSwarmId = card.swarmId;
             const expired: QuestionCard = { ...card, state: 'expired' };
             this.state.cards[idx] = expired;
             this.persistState();
@@ -2169,6 +2322,9 @@ export class TinyBunnyCoreEngine {
           }
         }
         this.runtimeCardMeta.delete(requestId);
+        if (affectedSwarmId) {
+          this.swarm.notifyPendingCardChanged(affectedSwarmId);
+        }
         this.refreshStatusAfterCardChange(affectedSource);
       }
     }
@@ -6393,6 +6549,9 @@ export class TinyBunnyCoreEngine {
     this.runtimeCardMeta.delete(cardId);
     this.persistState();
     this.events.emit({ type: 'card.changed', card: resolved });
+    if (currentCard.swarmId) {
+      this.swarm.notifyPendingCardChanged(currentCard.swarmId);
+    }
     this.refreshStatusAfterCardChange(currentCard.source);
   }
 
@@ -6512,6 +6671,9 @@ export class TinyBunnyCoreEngine {
     this.runtimeCardMeta.delete(cardId);
     this.persistState();
     this.events.emit({ type: 'card.changed', card: resolved });
+    if (currentCard.swarmId) {
+      this.swarm.notifyPendingCardChanged(currentCard.swarmId);
+    }
     this.refreshStatusAfterCardChange(currentCard.source);
   }
 
@@ -6619,6 +6781,7 @@ export class TinyBunnyCoreEngine {
       this.runtimeEventPump = undefined;
     }
 
+    await this.swarm.close().catch(() => undefined);
     await this.cliAccount.close().catch(() => undefined);
     this.events.closeAll();
     this.queueEvents.closeAll();

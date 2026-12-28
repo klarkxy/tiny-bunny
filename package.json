@@ -34,6 +34,9 @@
     "verify:m3-shell": "electron dist/electron/main.js --verify-m3-shell",
     "verify:m4-core": "node scripts/run-electron-node.mjs dist/core/m4-verify.js",
     "verify:m4-shell": "electron dist/electron/main.js --verify-m4-shell",
+    "verify:swarm-p0": "node scripts/run-electron-node.mjs dist/core/swarm-p0-verify.js",
+    "verify:swarm-p1": "node scripts/run-electron-node.mjs dist/core/swarm-p1-verify.js",
+    "verify:swarm-live": "node scripts/run-electron-node.mjs dist/core/swarm-live-verify.js",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/electron/tsconfig.json && tsc --noEmit -p packages/renderer/tsconfig.json"
   },
   "dependencies": {

@@ -37,6 +37,10 @@
       "types": "./src/miniapp/index.ts",
       "default": "./src/miniapp/index.ts"
     },
+    "./swarm": {
+      "types": "./src/swarm/index.ts",
+      "default": "./src/swarm/index.ts"
+    },
     "./m2-verify": {
       "types": "./src/m2-verify.ts",
       "default": "./src/m2-verify.ts"

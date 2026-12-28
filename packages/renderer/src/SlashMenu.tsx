@@ -7,7 +7,17 @@ export interface ParsedSlashDraft {
   readonly args: string
 }
 
+export const SWARM_SLASH_COMMAND: CliSlashCommand = {
+  id: 'swarm',
+  name: 'swarm',
+  aliases: ['collab'],
+  source: 'bunny',
+  description: '发起多智能体协作（Swarm）或打开协作室看板',
+  availability: 'available',
+}
+
 export const PREVIEW_SLASH_COMMANDS: readonly CliSlashCommand[] = [
+  SWARM_SLASH_COMMAND,
   {
     id: 'usage',
     name: 'usage',

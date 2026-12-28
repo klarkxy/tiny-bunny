@@ -111,6 +111,7 @@ export function renderCapabilityCatalog(
     `- Complex, ambiguous, or multi-file work needing design/research first: dispatch to \`${TINY_BUNNY_ROLE_AGENT_NAMES.planner}\` (read-only, 0 plugins, dedicated reasoning model) to produce a concrete plan, then execute via \`${defaultTaskAgent}\`.`,
     `- Tasks requiring specific plugin/MCP tools: dispatch \`assignment_create(agent_name="${defaultTaskAgent}", ${mcpParam}=["<server>"])\` with ONLY the exact MCP server name(s) listed below.`,
     `- Broad/exploratory multi-plugin tasks where exact servers cannot be narrowed upfront: fall back to \`${TINY_BUNNY_ROLE_AGENT_NAMES.workerFull}\`.`,
+    '- Multi-role parallel collaboration (e.g. parallel implementation + independent review/verification, or explicit `/swarm` collaboration): call `swarm(action="start", goal="...", title="...")` to launch a dedicated background Swarm Coordinator while you stay responsive to the user.',
     '- Dedicated side-by-side MiniApp editing: direct the user to the MiniApp detail workspace (runs directly on `app-<pluginId>` with only that app’s MCP).',
     '',
     '## Installed Plugin / MCP Capability Catalog',

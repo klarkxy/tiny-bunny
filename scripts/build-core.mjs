@@ -139,6 +139,9 @@ const sharedCoreEntries = {
   "p1-extensions-verify": "packages/core/src/p1-extensions-verify.ts",
   "m3-verify": "packages/core/src/m3-verify.ts",
   "m4-verify": "packages/core/src/m4-verify.ts",
+  "swarm-p0-verify": "packages/core/src/swarm-p0-verify.ts",
+  "swarm-p1-verify": "packages/core/src/swarm-p1-verify.ts",
+  "swarm-live-verify": "packages/core/src/swarm-live-verify.ts",
 };
 
 const standaloneWorkerEntries = {
