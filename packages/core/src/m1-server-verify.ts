@@ -3,6 +3,7 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -32,6 +33,7 @@ import { PermissionReply as RuntimePermissionReply } from '@mavis/protocol/local
 import { resolveIsolatedDataDir } from './data-dir.js';
 import { PureHistoryStore } from './history/index.js';
 import {
+  CoreEventLog,
   getIpcDescriptorPath,
   parseCursorSequence,
   readIpcDescriptor,
@@ -3621,6 +3623,120 @@ export async function runM1ServerVerify(options: {
     } finally {
       await p0R2AttServer.close().catch(() => undefined);
     }
+
+    // Event log compaction, backward chunk tail-reads, UTF-8 boundary safety, and tail repair
+    const eventLogDir = path.join(dataDir, 'event-log-compaction-check');
+    const maxRetained = 50;
+    const totalEmitted = maxRetained * 2 + 30; // 130 > 2 * maxRetained
+    const utf8Filler = '你好世界🚀TinyBunny边界测试'.repeat(80); // ~2.5 KiB per event -> >300 KiB total across 64 KiB chunks
+    const eventLog1 = new CoreEventLog(eventLogDir, { maxRetainedEvents: maxRetained });
+    for (let i = 1; i <= totalEmitted; i += 1) {
+      eventLog1.emit({
+        type: 'message.delta',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-compact',
+        messageId: `msg-${i}`,
+        text: `chunk-${i}-${utf8Filler}`,
+      });
+    }
+    await eventLog1.flush();
+
+    const compactedLines = readFileSync(eventLog1.filePath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    assert.ok(
+      compactedLines.length <= maxRetained,
+      `Expected events.jsonl to compact to <= ${maxRetained} lines, got ${compactedLines.length}`,
+    );
+    assert.equal(
+      readdirSync(eventLogDir).filter((name) => name.endsWith('.tmp')).length,
+      0,
+      'Compaction must not leave stale .tmp files behind',
+    );
+
+    // Append trailing partial JSON corruption and verify reload repairs tail and restores exact retained window.
+    appendFileSync(eventLog1.filePath, '{"cursor":"ev-999999","type":"notice.read"', 'utf8');
+    const eventLog2 = new CoreEventLog(eventLogDir, { maxRetainedEvents: maxRetained });
+    assert.equal(eventLog2.currentCursor(), `ev-${totalEmitted}`);
+    const earliestResumable = `ev-${totalEmitted - maxRetained}`;
+    const replayed = eventLog2.listAfter(earliestResumable);
+    assert.equal(replayed.length, maxRetained);
+    assert.equal(replayed[0]?.cursor, `ev-${totalEmitted - maxRetained + 1}`);
+    assert.equal(replayed[replayed.length - 1]?.cursor, `ev-${totalEmitted}`);
+    assert.equal(
+      replayed[0]?.type === 'message.delta' ? replayed[0].text : '',
+      `chunk-${totalEmitted - maxRetained + 1}-${utf8Filler}`,
+      'Multibyte UTF-8 payload across 64 KiB chunk boundary must decode intact',
+    );
+    const repairedTailRaw = readFileSync(eventLog2.filePath, 'utf8');
+    assert.ok(repairedTailRaw.endsWith('\n'), 'Repaired events.jsonl must end with newline');
+    assert.equal(
+      repairedTailRaw.trim().split('\n').length,
+      maxRetained,
+      'Trailing partial JSON corruption must be truncated on reload',
+    );
+
+    // Legacy oversized file exceeding 2 * maxRetainedEvents with missing trailing newline + corruption.
+    const legacyDir = path.join(dataDir, 'event-log-legacy-compact');
+    mkdirSync(legacyDir, { recursive: true });
+    const legacyCount = maxRetained * 2 + 25;
+    const legacyLines: string[] = [];
+    for (let i = 1; i <= legacyCount; i += 1) {
+      legacyLines.push(
+        JSON.stringify({
+          cursor: `ev-${i}`,
+          at: '2026-01-01T00:00:00.000Z',
+          type: 'message.delta',
+          source: { kind: 'bunny' },
+          segmentId: 'seg-legacy',
+          messageId: `legacy-${i}`,
+          text: `legacy-${i}-${utf8Filler}`,
+        }),
+      );
+    }
+    writeFileSync(
+      path.join(legacyDir, 'events.jsonl'),
+      `${legacyLines.join('\n')}\n{"cursor":"ev-broken"`,
+      'utf8',
+    );
+    const legacyLog = new CoreEventLog(legacyDir, { maxRetainedEvents: maxRetained });
+    assert.equal(legacyLog.currentCursor(), `ev-${legacyCount}`);
+    await legacyLog.flush();
+    const legacyCompactedLines = readFileSync(legacyLog.filePath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    assert.equal(
+      legacyCompactedLines.length,
+      maxRetained,
+      `Legacy oversized events.jsonl must compact on startup to ${maxRetained} lines`,
+    );
+    const legacyReloaded = new CoreEventLog(legacyDir, { maxRetainedEvents: maxRetained });
+    assert.equal(legacyReloaded.currentCursor(), `ev-${legacyCount}`);
+    assert.equal(legacyReloaded.listAfter(`ev-${legacyCount - maxRetained}`).length, maxRetained);
+
+    // Missing trailing newline repair on valid final line.
+    const noNlDir = path.join(dataDir, 'event-log-no-trailing-nl');
+    mkdirSync(noNlDir, { recursive: true });
+    writeFileSync(
+      path.join(noNlDir, 'events.jsonl'),
+      JSON.stringify({
+        cursor: 'ev-1',
+        at: '2026-01-01T00:00:00.000Z',
+        type: 'notice.read',
+        noticeId: 'n-1',
+      }),
+      'utf8',
+    );
+    const noNlLog = new CoreEventLog(noNlDir, { maxRetainedEvents: maxRetained });
+    assert.equal(noNlLog.currentCursor(), 'ev-1');
+    noNlLog.emit({ type: 'notice.read', noticeId: 'n-2' });
+    await noNlLog.flush();
+    const noNlReloaded = new CoreEventLog(noNlDir, { maxRetainedEvents: maxRetained });
+    assert.equal(noNlReloaded.currentCursor(), 'ev-2');
+    assert.equal(noNlReloaded.listAfter('ev-0').length, 2);
+    pass('CoreEventLog compaction, tail-only reads, multibyte UTF-8 chunk boundaries, and tail repair verified');
 
     return {
       passed: true,
