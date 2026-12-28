@@ -684,6 +684,10 @@ summary svg:last-child {
   font-size: 12px;
   color: var(--muted);
 }
+button:enabled:hover {
+  color: var(--ink);
+  background: var(--alt);
+}
 .delivery-switch button[aria-pressed="true"],
 .delivery-switch button[aria-selected="true"] {
   background: var(--surface);
@@ -1237,7 +1241,6 @@ select {
 .plugins summary {
   padding: 0 9px;
 }
-button:enabled:hover,
 .plugins summary:hover {
   color: var(--ink);
   background: var(--alt);
