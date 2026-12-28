@@ -9,51 +9,48 @@ export {
 
 export {
   CliAccountService,
-  SUPPORTED_CLI_PROVIDER_PROTOCOLS,
   type CliAccountServiceDeps,
+  SUPPORTED_CLI_PROVIDER_PROTOCOLS,
 } from './cli-account-service.js';
-
 export {
-  ConversationQueueEventHub,
-  CoreEventLog,
-  formatCursor,
-  parseCursorSequence,
-  type CoreEventLogOptions,
-  type CoreEventPayload,
-} from './event-log.js';
-
-export {
-  TinyBunnyCoreEngine,
   type CoreRuntimeMode,
   type RuntimeLifecycleBridge,
   type RuntimeReplyBridge,
+  TinyBunnyCoreEngine,
   type TinyBunnyCoreEngineOptions,
 } from './core-state.js';
-
 export {
+  type CoreDaemonCliOptions,
   parseCoreDaemonArgs,
   runCoreDaemon,
-  type CoreDaemonCliOptions,
 } from './daemon.js';
+export {
+  ConversationQueueEventHub,
+  CoreEventLog,
+  type CoreEventLogOptions,
+  type CoreEventPayload,
+  formatCursor,
+  parseCursorSequence,
+} from './event-log.js';
 
 export {
-  createCoreHttpServer,
-  startCoreServer,
   type CreateCoreHttpServerOptions,
+  createCoreHttpServer,
   type RunningCoreServer,
   type StartCoreServerOptions,
+  startCoreServer,
 } from './http-server.js';
 
 export {
+  type CoreIpcFile,
   generateOwnerToken,
   getIpcDescriptorPath,
   readIpcDescriptor,
   removeIpcDescriptorIfOwned,
   writeIpcDescriptorAtomic,
-  type CoreIpcFile,
 } from './ipc-descriptor.js';
 
-export { SettingsStore, isLoopbackUrl } from './settings-store.js';
+export { isLoopbackUrl, SettingsStore } from './settings-store.js';
 
 export {
   HttpError,

@@ -1,4 +1,10 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, truncateSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  truncateSync,
+} from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -18,7 +24,9 @@ export interface PureHistoryStoreOptions {
   readonly dataDir: string;
 }
 
-function normalizeArtifacts(artifacts: readonly ArtifactRef[] | undefined): readonly ArtifactRef[] {
+function normalizeArtifacts(
+  artifacts: readonly ArtifactRef[] | undefined,
+): readonly ArtifactRef[] {
   if (!Array.isArray(artifacts) || artifacts.length === 0) return [];
   const normalized: ArtifactRef[] = [];
   for (const item of artifacts) {
@@ -32,12 +40,17 @@ function normalizeArtifacts(artifacts: readonly ArtifactRef[] | undefined): read
 }
 
 function normalizeConversation(source: unknown): Conversation | undefined {
-  if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
+  if (!source || typeof source !== 'object' || Array.isArray(source))
+    return undefined;
   const candidate = source as Record<string, unknown>;
   if (candidate.kind === 'bunny') {
     return { kind: 'bunny' };
   }
-  if (candidate.kind === 'miniapp' && typeof candidate.appId === 'string' && candidate.appId.trim()) {
+  if (
+    candidate.kind === 'miniapp' &&
+    typeof candidate.appId === 'string' &&
+    candidate.appId.trim()
+  ) {
     return { kind: 'miniapp', appId: candidate.appId.trim() };
   }
   return undefined;
@@ -52,12 +65,15 @@ export function sanitizeHistoryEntry(raw: unknown): HistoryEntry | undefined {
   const rec = raw as Record<string, unknown>;
   const id = typeof rec.id === 'string' ? rec.id.trim() : '';
   const at = typeof rec.at === 'string' ? rec.at.trim() : '';
-  const segmentId = typeof rec.segmentId === 'string' ? rec.segmentId.trim() : '';
+  const segmentId =
+    typeof rec.segmentId === 'string' ? rec.segmentId.trim() : '';
   const source = normalizeConversation(rec.source);
   const text = typeof rec.text === 'string' ? rec.text.trim() : '';
   if (!id || !at || !segmentId || !source || !text) return undefined;
 
-  const artifacts = normalizeArtifacts(rec.artifacts as readonly ArtifactRef[] | undefined);
+  const artifacts = normalizeArtifacts(
+    rec.artifacts as readonly ArtifactRef[] | undefined,
+  );
 
   if (rec.role === 'user') {
     return {
@@ -97,7 +113,9 @@ export function extractPureHistoryEntries(
 ): HistoryEntry[] {
   const entries: HistoryEntry[] = [];
   const normalizedSource: Conversation =
-    source.kind === 'bunny' ? { kind: 'bunny' } : { kind: 'miniapp', appId: source.appId };
+    source.kind === 'bunny'
+      ? { kind: 'bunny' }
+      : { kind: 'miniapp', appId: source.appId };
 
   for (const message of messages) {
     if (message.kind === 'user') {
@@ -161,7 +179,10 @@ function cloneHistoryEntry(entry: HistoryEntry): HistoryEntry {
         ? ({ kind: 'bunny' } as const)
         : ({ kind: 'miniapp', appId: entry.source.appId } as const),
     segmentId: entry.segmentId,
-    artifacts: entry.artifacts.map((item) => ({ id: item.id, title: item.title })),
+    artifacts: entry.artifacts.map((item) => ({
+      id: item.id,
+      title: item.title,
+    })),
   };
   if (entry.role === 'user') {
     return { ...base, role: 'user', text: entry.text };
@@ -197,7 +218,9 @@ export class PureHistoryStore {
     while (offset < rawBuf.length) {
       const nlIdx = rawBuf.indexOf(0x0a, offset);
       const lineEnd = nlIdx >= 0 ? nlIdx + 1 : rawBuf.length;
-      const lineText = rawBuf.subarray(offset, nlIdx >= 0 ? nlIdx : rawBuf.length).toString('utf8');
+      const lineText = rawBuf
+        .subarray(offset, nlIdx >= 0 ? nlIdx : rawBuf.length)
+        .toString('utf8');
       const trimmed = lineText.trim();
       const isLastLine = nlIdx < 0 || lineEnd === rawBuf.length;
 
@@ -255,13 +278,20 @@ export class PureHistoryStore {
   /**
    * Appends validated Pure History entries to disk first, committing to memory ONLY after disk write succeeds.
    */
-  async appendEntries(candidates: readonly HistoryEntry[]): Promise<readonly HistoryEntry[]> {
+  async appendEntries(
+    candidates: readonly HistoryEntry[],
+  ): Promise<readonly HistoryEntry[]> {
     const runWrite = async (): Promise<readonly HistoryEntry[]> => {
       const accepted: HistoryEntry[] = [];
       const batchSeen = new Set<string>();
       for (const candidate of candidates) {
         const sanitized = sanitizeHistoryEntry(candidate);
-        if (!sanitized || this.seenIds.has(sanitized.id) || batchSeen.has(sanitized.id)) continue;
+        if (
+          !sanitized ||
+          this.seenIds.has(sanitized.id) ||
+          batchSeen.has(sanitized.id)
+        )
+          continue;
         batchSeen.add(sanitized.id);
         accepted.push(sanitized);
       }
@@ -304,13 +334,20 @@ export class PureHistoryStore {
   /**
    * Case-insensitive substring/token search across Pure History entries, returned newest-first.
    */
-  search(query: string, options: PureHistorySearchOptions = {}): readonly HistoryEntry[] {
+  search(
+    query: string,
+    options: PureHistorySearchOptions = {},
+  ): readonly HistoryEntry[] {
     const limit =
-      typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
+      typeof options.limit === 'number' &&
+      Number.isFinite(options.limit) &&
+      options.limit > 0
         ? Math.min(Math.floor(options.limit), 500)
         : 200;
     const normalizedQuery = query.trim().toLowerCase();
-    const tokens = normalizedQuery ? normalizedQuery.split(/\s+/u).filter(Boolean) : [];
+    const tokens = normalizedQuery
+      ? normalizedQuery.split(/\s+/u).filter(Boolean)
+      : [];
 
     const indexed = this.entries
       .map((entry, idx) => ({ entry, idx }))

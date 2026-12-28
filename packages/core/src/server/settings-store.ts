@@ -1,5 +1,12 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 
 import type { FolderGrantInput } from '@tiny-bunny/core-contract';
@@ -14,7 +21,9 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import type { TinyBunnyRuntimeConfig } from '../runtime-host.js';
 
-export type RuntimeCustomProvidersMap = NonNullable<TinyBunnyRuntimeConfig['custom_provider']>;
+export type RuntimeCustomProvidersMap = NonNullable<
+  TinyBunnyRuntimeConfig['custom_provider']
+>;
 
 import {
   HttpError,
@@ -25,7 +34,11 @@ import {
 const CUSTOM_PROVIDER_PREFIX = 'custom_provider:';
 const CUSTOM_OPENAI_PROVIDER_ID = 'custom-openai';
 const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
-const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const FORBIDDEN_RECORD_KEYS = new Set([
+  '__proto__',
+  'prototype',
+  'constructor',
+]);
 const IPV4_LOOPBACK_RE =
   /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/u;
 
@@ -33,7 +46,7 @@ function getOwnNonEmptyString(
   record: Readonly<Record<string, string>>,
   key: string,
 ): string | undefined {
-  if (FORBIDDEN_RECORD_KEYS.has(key) || !Object.prototype.hasOwnProperty.call(record, key)) {
+  if (FORBIDDEN_RECORD_KEYS.has(key) || !Object.hasOwn(record, key)) {
     return undefined;
   }
   const value = record[key];
@@ -178,13 +191,17 @@ const DEFAULT_PROVIDERS: ReadonlyArray<{
   },
 ];
 
-const DEFAULT_PROVIDERS_BY_ID = new Map(DEFAULT_PROVIDERS.map((p) => [p.id, p]));
+const DEFAULT_PROVIDERS_BY_ID = new Map(
+  DEFAULT_PROVIDERS.map((p) => [p.id, p]),
+);
 
 function createDefaultStoredSettings(): StoredSettingsFile {
   const hasMiniMaxEnv = Boolean(process.env.MINIMAX_API_KEY?.trim());
   const envBaseUrl = readEnvOpenAiBaseUrl();
   const envModels = readEnvOpenAiModels();
-  const hasEnvCustomOpenAiKey = Boolean(process.env.TINY_BUNNY_OPENAI_API_KEY?.trim());
+  const hasEnvCustomOpenAiKey = Boolean(
+    process.env.TINY_BUNNY_OPENAI_API_KEY?.trim(),
+  );
   const useEnvCustomDefault =
     !hasMiniMaxEnv &&
     envBaseUrl.length > 0 &&
@@ -193,9 +210,18 @@ function createDefaultStoredSettings(): StoredSettingsFile {
 
   const defaultRoles: ModelSettings = useEnvCustomDefault
     ? {
-        bunny: { providerId: CUSTOM_OPENAI_PROVIDER_ID, modelId: envModels[0]! },
-        planner: { providerId: CUSTOM_OPENAI_PROVIDER_ID, modelId: envModels[0]! },
-        worker: { providerId: CUSTOM_OPENAI_PROVIDER_ID, modelId: envModels[0]! },
+        bunny: {
+          providerId: CUSTOM_OPENAI_PROVIDER_ID,
+          modelId: envModels[0],
+        },
+        planner: {
+          providerId: CUSTOM_OPENAI_PROVIDER_ID,
+          modelId: envModels[0],
+        },
+        worker: {
+          providerId: CUSTOM_OPENAI_PROVIDER_ID,
+          modelId: envModels[0],
+        },
         detail: { inheritWorker: true },
       }
     : {
@@ -212,7 +238,9 @@ function createDefaultStoredSettings(): StoredSettingsFile {
         id: p.id,
         name: p.name,
         models: [...p.models],
-        ...(p.supportsCustomEndpoint ? { supportsCustomEndpoint: true, baseUrl: p.baseUrl ?? '' } : {}),
+        ...(p.supportsCustomEndpoint
+          ? { supportsCustomEndpoint: true, baseUrl: p.baseUrl ?? '' }
+          : {}),
       })),
     },
     connections: [],
@@ -231,7 +259,10 @@ function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
   const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const payload = `${JSON.stringify(data, null, 2)}\n`;
   try {
-    writeFileSync(tempPath, payload, { encoding: 'utf8', ...(mode ? { mode } : {}) });
+    writeFileSync(tempPath, payload, {
+      encoding: 'utf8',
+      ...(mode ? { mode } : {}),
+    });
     let lastError: unknown;
     for (let attempt = 1; attempt <= 5; attempt += 1) {
       try {
@@ -240,7 +271,10 @@ function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
       } catch (error) {
         lastError = error;
         const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (attempt < 5 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+        if (
+          attempt < 5 &&
+          (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
+        ) {
           const until = Date.now() + 20 * attempt;
           while (Date.now() < until) {
             // brief backoff for Windows file lock
@@ -280,10 +314,13 @@ export class SettingsStore {
       return fallback;
     }
     try {
-      const parsed = JSON.parse(readFileSync(this.settingsPath, 'utf8')) as Partial<StoredSettingsFile>;
+      const parsed = JSON.parse(
+        readFileSync(this.settingsPath, 'utf8'),
+      ) as Partial<StoredSettingsFile>;
       const roles = parsed.models?.roles ?? fallback.models.roles;
       const providers: StoredProviderEntry[] =
-        Array.isArray(parsed.models?.providers) && parsed.models.providers.length > 0
+        Array.isArray(parsed.models?.providers) &&
+        parsed.models.providers.length > 0
           ? parsed.models.providers
               .filter(
                 (p) =>
@@ -298,12 +335,16 @@ export class SettingsStore {
                 const defaultDef = DEFAULT_PROVIDERS_BY_ID.get(id);
                 const supportsCustomEndpoint =
                   typeof p.supportsCustomEndpoint === 'boolean'
-                    ? p.supportsCustomEndpoint || Boolean(defaultDef?.supportsCustomEndpoint)
+                    ? p.supportsCustomEndpoint ||
+                      Boolean(defaultDef?.supportsCustomEndpoint)
                     : Boolean(defaultDef?.supportsCustomEndpoint);
                 let sanitizedBaseUrl = '';
                 if (typeof p.baseUrl === 'string' && p.baseUrl.trim()) {
                   try {
-                    sanitizedBaseUrl = validateProviderBaseUrl(p.baseUrl, 'baseUrl');
+                    sanitizedBaseUrl = validateProviderBaseUrl(
+                      p.baseUrl,
+                      'baseUrl',
+                    );
                   } catch {
                     sanitizedBaseUrl = '';
                   }
@@ -311,11 +352,23 @@ export class SettingsStore {
                 const models = sanitizeStoredModels(p.models);
                 return {
                   id,
-                  name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : defaultDef?.name ?? id,
+                  name:
+                    typeof p.name === 'string' && p.name.trim()
+                      ? p.name.trim()
+                      : (defaultDef?.name ?? id),
                   models,
-                  ...(supportsCustomEndpoint ? { supportsCustomEndpoint: true, baseUrl: sanitizedBaseUrl } : {}),
-                  ...(p.baseUrlCleared === true ? { baseUrlCleared: true } : {}),
-                  ...(p.modelsConfigured === true ? { modelsConfigured: true } : {}),
+                  ...(supportsCustomEndpoint
+                    ? {
+                        supportsCustomEndpoint: true,
+                        baseUrl: sanitizedBaseUrl,
+                      }
+                    : {}),
+                  ...(p.baseUrlCleared === true
+                    ? { baseUrlCleared: true }
+                    : {}),
+                  ...(p.modelsConfigured === true
+                    ? { modelsConfigured: true }
+                    : {}),
                 };
               })
           : fallback.models.providers;
@@ -328,7 +381,10 @@ export class SettingsStore {
             name: defaultProvider.name,
             models: [...defaultProvider.models],
             ...(defaultProvider.supportsCustomEndpoint
-              ? { supportsCustomEndpoint: true, baseUrl: defaultProvider.baseUrl ?? '' }
+              ? {
+                  supportsCustomEndpoint: true,
+                  baseUrl: defaultProvider.baseUrl ?? '',
+                }
               : {}),
           });
         }
@@ -340,7 +396,9 @@ export class SettingsStore {
             name: String(c.name),
             enabled: Boolean(c.enabled),
             state:
-              c.state === 'connected' || c.state === 'disconnected' || c.state === 'needs-attention'
+              c.state === 'connected' ||
+              c.state === 'disconnected' ||
+              c.state === 'needs-attention'
                 ? c.state
                 : c.enabled
                   ? 'connected'
@@ -349,7 +407,13 @@ export class SettingsStore {
         : [];
       const folders: FolderGrant[] = Array.isArray(parsed.files?.folders)
         ? parsed.files.folders
-            .filter((f) => f && typeof f === 'object' && f.folder && typeof f.folder.id === 'string')
+            .filter(
+              (f) =>
+                f &&
+                typeof f === 'object' &&
+                f.folder &&
+                typeof f.folder.id === 'string',
+            )
             .map((f) => ({
               folder: {
                 id: String(f.folder.id),
@@ -357,14 +421,21 @@ export class SettingsStore {
                 kind: f.folder.kind === 'repository' ? 'repository' : 'folder',
               },
               access: f.access === 'read-write' ? 'read-write' : 'read',
-              grantedAt: typeof f.grantedAt === 'string' ? f.grantedAt : new Date().toISOString(),
+              grantedAt:
+                typeof f.grantedAt === 'string'
+                  ? f.grantedAt
+                  : new Date().toISOString(),
             }))
         : [];
       const rawTheme = parsed.preferences?.theme;
       const theme: Settings['preferences']['theme'] =
-        rawTheme === 'light' || rawTheme === 'dark' || rawTheme === 'system' ? rawTheme : 'system';
+        rawTheme === 'light' || rawTheme === 'dark' || rawTheme === 'system'
+          ? rawTheme
+          : 'system';
       const keepInTray =
-        typeof parsed.preferences?.keepInTray === 'boolean' ? parsed.preferences.keepInTray : true;
+        typeof parsed.preferences?.keepInTray === 'boolean'
+          ? parsed.preferences.keepInTray
+          : true;
 
       return {
         models: { roles, providers },
@@ -385,14 +456,20 @@ export class SettingsStore {
     };
     if (!existsSync(this.secretsPath)) return empty;
     try {
-      const parsed = JSON.parse(readFileSync(this.secretsPath, 'utf8')) as Partial<PrivateSecretsFile>;
+      const parsed = JSON.parse(
+        readFileSync(this.secretsPath, 'utf8'),
+      ) as Partial<PrivateSecretsFile>;
       return {
         apiKeys:
-          parsed.apiKeys && typeof parsed.apiKeys === 'object' && !Array.isArray(parsed.apiKeys)
+          parsed.apiKeys &&
+          typeof parsed.apiKeys === 'object' &&
+          !Array.isArray(parsed.apiKeys)
             ? Object.fromEntries(
                 Object.entries(parsed.apiKeys).filter(
                   ([k, v]) =>
-                    !FORBIDDEN_RECORD_KEYS.has(k) && typeof v === 'string' && v.trim().length > 0,
+                    !FORBIDDEN_RECORD_KEYS.has(k) &&
+                    typeof v === 'string' &&
+                    v.trim().length > 0,
                 ),
               )
             : {},
@@ -406,7 +483,9 @@ export class SettingsStore {
             ? Object.fromEntries(
                 Object.entries(parsed.folderPaths).filter(
                   ([k, v]) =>
-                    !FORBIDDEN_RECORD_KEYS.has(k) && typeof v === 'string' && v.trim().length > 0,
+                    !FORBIDDEN_RECORD_KEYS.has(k) &&
+                    typeof v === 'string' &&
+                    v.trim().length > 0,
                 ),
               )
             : {},
@@ -425,7 +504,9 @@ export class SettingsStore {
           id: p.id,
           name: p.name,
           models: [...p.models],
-          ...(p.supportsCustomEndpoint ? { supportsCustomEndpoint: true, baseUrl: p.baseUrl ?? '' } : {}),
+          ...(p.supportsCustomEndpoint
+            ? { supportsCustomEndpoint: true, baseUrl: p.baseUrl ?? '' }
+            : {}),
           ...(p.baseUrlCleared ? { baseUrlCleared: true } : {}),
           ...(p.modelsConfigured ? { modelsConfigured: true } : {}),
         })),
@@ -462,9 +543,12 @@ export class SettingsStore {
 
   private hasEnvApiKey(providerId: string): boolean {
     if (this.secrets.removedEnvProviders.includes(providerId)) return false;
-    if (providerId === 'minimax') return Boolean(process.env.MINIMAX_API_KEY?.trim());
-    if (providerId === 'openai') return Boolean(process.env.OPENAI_API_KEY?.trim());
-    if (providerId === 'anthropic') return Boolean(process.env.ANTHROPIC_API_KEY?.trim());
+    if (providerId === 'minimax')
+      return Boolean(process.env.MINIMAX_API_KEY?.trim());
+    if (providerId === 'openai')
+      return Boolean(process.env.OPENAI_API_KEY?.trim());
+    if (providerId === 'anthropic')
+      return Boolean(process.env.ANTHROPIC_API_KEY?.trim());
     if (providerId === CUSTOM_OPENAI_PROVIDER_ID) {
       return Boolean(process.env.TINY_BUNNY_OPENAI_API_KEY?.trim());
     }
@@ -483,7 +567,8 @@ export class SettingsStore {
 
   /** Clears a saved local key atomically (persist-before-commit) without suppressing environment detection. */
   clearSavedApiKey(providerId: string): void {
-    if (getOwnNonEmptyString(this.secrets.apiKeys, providerId) === undefined) return;
+    if (getOwnNonEmptyString(this.secrets.apiKeys, providerId) === undefined)
+      return;
     const nextApiKeys = { ...this.secrets.apiKeys };
     delete nextApiKeys[providerId];
     const nextSecrets: PrivateSecretsFile = {
@@ -501,9 +586,12 @@ export class SettingsStore {
     const storedKey = getOwnNonEmptyString(this.secrets.apiKeys, providerId);
     if (storedKey) return storedKey;
     if (this.secrets.removedEnvProviders.includes(providerId)) return undefined;
-    if (providerId === 'minimax') return process.env.MINIMAX_API_KEY?.trim() || undefined;
-    if (providerId === 'openai') return process.env.OPENAI_API_KEY?.trim() || undefined;
-    if (providerId === 'anthropic') return process.env.ANTHROPIC_API_KEY?.trim() || undefined;
+    if (providerId === 'minimax')
+      return process.env.MINIMAX_API_KEY?.trim() || undefined;
+    if (providerId === 'openai')
+      return process.env.OPENAI_API_KEY?.trim() || undefined;
+    if (providerId === 'anthropic')
+      return process.env.ANTHROPIC_API_KEY?.trim() || undefined;
     if (providerId === CUSTOM_OPENAI_PROVIDER_ID) {
       return process.env.TINY_BUNNY_OPENAI_API_KEY?.trim() || undefined;
     }
@@ -563,7 +651,7 @@ export class SettingsStore {
     if (!trimmed) return trimmed;
     if (trimmed.startsWith(CUSTOM_PROVIDER_PREFIX)) return trimmed;
     const customProviders = this.getCustomProvidersForRuntime();
-    if (Object.prototype.hasOwnProperty.call(customProviders, trimmed)) {
+    if (Object.hasOwn(customProviders, trimmed)) {
       return `${CUSTOM_PROVIDER_PREFIX}${trimmed}`;
     }
     return trimmed;
@@ -576,7 +664,7 @@ export class SettingsStore {
    *   (including built-in official `openai` with a key, or any custom endpoint with models + key/loopback).
    */
   hasConfiguredLiveProvider(): boolean {
-    if (Boolean(this.getApiKey('minimax'))) return true;
+    if (this.getApiKey('minimax')) return true;
     return Object.keys(this.getCustomProvidersForRuntime()).length > 0;
   }
 
@@ -585,7 +673,8 @@ export class SettingsStore {
    */
   isCustomEndpointProvider(providerId: string): boolean {
     return Boolean(
-      this.stored.models.providers.find((p) => p.id === providerId)?.supportsCustomEndpoint,
+      this.stored.models.providers.find((p) => p.id === providerId)
+        ?.supportsCustomEndpoint,
     );
   }
 
@@ -600,18 +689,18 @@ export class SettingsStore {
     const providerId = preferred.providerId.trim();
     const modelId = preferred.modelId.trim();
     if (providerId && modelId) {
-      if (providerId === 'minimax' && Boolean(this.getApiKey('minimax'))) {
+      if (providerId === 'minimax' && this.getApiKey('minimax')) {
         return preferred;
       }
-      if (Object.prototype.hasOwnProperty.call(customProviders, providerId)) {
+      if (Object.hasOwn(customProviders, providerId)) {
         const runtimeModels = customProviders[providerId]?.models;
-        if (runtimeModels && Object.prototype.hasOwnProperty.call(runtimeModels, modelId)) {
+        if (runtimeModels && Object.hasOwn(runtimeModels, modelId)) {
           return preferred;
         }
       } else if (
         providerId !== 'minimax' &&
         !this.isCustomEndpointProvider(providerId) &&
-        Boolean(this.getApiKey(providerId))
+        this.getApiKey(providerId)
       ) {
         return preferred;
       }
@@ -619,23 +708,25 @@ export class SettingsStore {
 
     // Fall back to the first truly ready live provider (custom-openai -> other custom_provider -> minimax).
     const ordered = [
-      ...this.stored.models.providers.filter((p) => p.id === CUSTOM_OPENAI_PROVIDER_ID),
+      ...this.stored.models.providers.filter(
+        (p) => p.id === CUSTOM_OPENAI_PROVIDER_ID,
+      ),
       ...this.stored.models.providers.filter(
         (p) => p.id !== CUSTOM_OPENAI_PROVIDER_ID && p.id !== 'minimax',
       ),
       ...this.stored.models.providers.filter((p) => p.id === 'minimax'),
     ];
     for (const provider of ordered) {
-      if (Object.prototype.hasOwnProperty.call(customProviders, provider.id)) {
+      if (Object.hasOwn(customProviders, provider.id)) {
         const models = this.resolveProviderModels(provider);
         if (models.length > 0) {
-          return { providerId: provider.id, modelId: models[0]! };
+          return { providerId: provider.id, modelId: models[0] };
         }
       }
-      if (provider.id === 'minimax' && Boolean(this.getApiKey('minimax'))) {
+      if (provider.id === 'minimax' && this.getApiKey('minimax')) {
         const models = this.resolveProviderModels(provider);
         if (models.length > 0) {
-          return { providerId: provider.id, modelId: models[0]! };
+          return { providerId: provider.id, modelId: models[0] };
         }
       }
     }
@@ -646,7 +737,9 @@ export class SettingsStore {
    * Returns true only when the folder is currently granted in persisted settings.
    */
   isFolderGranted(folderId: string): boolean {
-    return this.stored.files.folders.some((item) => item.folder.id === folderId);
+    return this.stored.files.folders.some(
+      (item) => item.folder.id === folderId,
+    );
   }
 
   /**
@@ -662,22 +755,26 @@ export class SettingsStore {
    * Returns Renderer-safe Settings snapshot with all hard invariants enforced.
    */
   getSettings(): Settings {
-    const providers: ProviderStatus[] = this.stored.models.providers.map((provider) => {
-      const effectiveBaseUrl = this.resolveProviderBaseUrl(provider);
-      const effectiveModels = this.resolveProviderModels(provider);
-      return {
-        id: provider.id,
-        name: provider.name,
-        keyConfigured:
-          Boolean(getOwnNonEmptyString(this.secrets.apiKeys, provider.id)) ||
-          this.hasEnvApiKey(provider.id),
-        models: [...effectiveModels],
-        ...(provider.supportsCustomEndpoint ? { supportsCustomEndpoint: true } : {}),
-        ...(provider.supportsCustomEndpoint || effectiveBaseUrl
-          ? { baseUrl: effectiveBaseUrl }
-          : {}),
-      };
-    });
+    const providers: ProviderStatus[] = this.stored.models.providers.map(
+      (provider) => {
+        const effectiveBaseUrl = this.resolveProviderBaseUrl(provider);
+        const effectiveModels = this.resolveProviderModels(provider);
+        return {
+          id: provider.id,
+          name: provider.name,
+          keyConfigured:
+            Boolean(getOwnNonEmptyString(this.secrets.apiKeys, provider.id)) ||
+            this.hasEnvApiKey(provider.id),
+          models: [...effectiveModels],
+          ...(provider.supportsCustomEndpoint
+            ? { supportsCustomEndpoint: true }
+            : {}),
+          ...(provider.supportsCustomEndpoint || effectiveBaseUrl
+            ? { baseUrl: effectiveBaseUrl }
+            : {}),
+        };
+      },
+    );
 
     return {
       models: {
@@ -714,7 +811,9 @@ export class SettingsStore {
   }
 
   syncConnection(connection: Connection): void {
-    const index = this.stored.connections.findIndex((item) => item.id === connection.id);
+    const index = this.stored.connections.findIndex(
+      (item) => item.id === connection.id,
+    );
     if (index >= 0) {
       const existing = this.stored.connections[index];
       this.stored.connections[index] = {
@@ -729,7 +828,9 @@ export class SettingsStore {
   }
 
   upsertAuthoritativeConnection(connection: Connection): void {
-    const index = this.stored.connections.findIndex((item) => item.id === connection.id);
+    const index = this.stored.connections.findIndex(
+      (item) => item.id === connection.id,
+    );
     if (index >= 0) {
       this.stored.connections[index] = { ...connection };
     } else {
@@ -740,7 +841,9 @@ export class SettingsStore {
 
   removeConnection(id: string): void {
     const before = this.stored.connections.length;
-    this.stored.connections = this.stored.connections.filter((item) => item.id !== id);
+    this.stored.connections = this.stored.connections.filter(
+      (item) => item.id !== id,
+    );
     if (this.stored.connections.length !== before) {
       this.persistSettings();
     }
@@ -765,12 +868,17 @@ export class SettingsStore {
           FORBIDDEN_RECORD_KEYS.has(change.providerId) ||
           !DEFAULT_PROVIDERS_BY_ID.has(change.providerId)
         ) {
-          throw new HttpError(400, 'VALIDATION_ERROR', `Unknown providerId "${change.providerId}".`);
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            `Unknown providerId "${change.providerId}".`,
+          );
         }
         this.secrets.apiKeys[change.providerId] = change.value;
-        this.secrets.removedEnvProviders = this.secrets.removedEnvProviders.filter(
-          (id) => id !== change.providerId,
-        );
+        this.secrets.removedEnvProviders =
+          this.secrets.removedEnvProviders.filter(
+            (id) => id !== change.providerId,
+          );
         this.persistSecrets();
         return this.getSettings();
       }
@@ -779,9 +887,13 @@ export class SettingsStore {
           FORBIDDEN_RECORD_KEYS.has(change.providerId) ||
           !DEFAULT_PROVIDERS_BY_ID.has(change.providerId)
         ) {
-          throw new HttpError(400, 'VALIDATION_ERROR', `Unknown providerId "${change.providerId}".`);
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            `Unknown providerId "${change.providerId}".`,
+          );
         }
-        if (Object.prototype.hasOwnProperty.call(this.secrets.apiKeys, change.providerId)) {
+        if (Object.hasOwn(this.secrets.apiKeys, change.providerId)) {
           delete this.secrets.apiKeys[change.providerId];
         }
         if (!this.secrets.removedEnvProviders.includes(change.providerId)) {
@@ -793,7 +905,9 @@ export class SettingsStore {
       case 'configure-provider': {
         const providerId = change.providerId.trim();
         const defaultDef = DEFAULT_PROVIDERS_BY_ID.get(providerId);
-        const provider = this.stored.models.providers.find((p) => p.id === providerId);
+        const provider = this.stored.models.providers.find(
+          (p) => p.id === providerId,
+        );
         if (
           FORBIDDEN_RECORD_KEYS.has(providerId) ||
           !defaultDef?.supportsCustomEndpoint ||
@@ -828,9 +942,15 @@ export class SettingsStore {
         return this.getSettings();
       }
       case 'connection': {
-        const idx = this.stored.connections.findIndex((c) => c.id === change.id);
+        const idx = this.stored.connections.findIndex(
+          (c) => c.id === change.id,
+        );
         if (idx < 0) {
-          throw new HttpError(404, 'NOT_FOUND', `Connection "${change.id}" was not found.`);
+          throw new HttpError(
+            404,
+            'NOT_FOUND',
+            `Connection "${change.id}" was not found.`,
+          );
         }
         this.stored.connections[idx] = {
           ...this.stored.connections[idx],

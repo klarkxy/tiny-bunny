@@ -1,6 +1,3 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { createRoot } from 'react-dom/client'
-import { ArrowLeft, Blocks, LayoutGrid, PanelRight, Rabbit, Settings2 } from 'lucide-react'
 import type {
   AttachmentRef,
   BoardTab,
@@ -19,87 +16,104 @@ import type {
   MiniApp,
   PluginSelection,
   QueuedMessage,
-  Settings as SettingsData,
   SettingsChange,
+  Settings as SettingsData,
   ShellState,
   TurnOverConfirmation,
   TurnOverResult,
-} from '@tiny-bunny/shared-contract'
-import { mockShell, mockHistory, mockStatuses } from '@tiny-bunny/shared-contract/mock-data'
-import { Composer, Feed, Request, type RequestResolution } from './Chat'
-import { BtwCard, CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels'
-import type { ExtensionsTab } from './CliExtensionsPanel'
-import { Board, Paper, Settings } from './Panels'
-import { PREVIEW_SLASH_COMMANDS, normalizeCommandName } from './SlashMenu'
-import './style.css'
+} from '@tiny-bunny/shared-contract';
+import {
+  mockHistory,
+  mockShell,
+  mockStatuses,
+} from '@tiny-bunny/shared-contract/mock-data';
+import {
+  ArrowLeft,
+  Blocks,
+  LayoutGrid,
+  PanelRight,
+  Rabbit,
+  Settings2,
+} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Composer, Feed, Request, type RequestResolution } from './Chat';
+import { BtwCard, CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels';
+import type { ExtensionsTab } from './CliExtensionsPanel';
+import { Board, Paper, Settings } from './Panels';
+import { normalizeCommandName, PREVIEW_SLASH_COMMANDS } from './SlashMenu';
+import './style.css';
 
-type LayoutMode = 'narrow' | 'expanded' | 'desk'
+type LayoutMode = 'narrow' | 'expanded' | 'desk';
 
 interface BunnyShellHost {
-  setLayoutMode(mode: LayoutMode): void
-  resolveDroppedFiles(files: readonly File[]): Promise<readonly FolderRef[]>
+  setLayoutMode(mode: LayoutMode): void;
+  resolveDroppedFiles(files: readonly File[]): Promise<readonly FolderRef[]>;
 }
 
 declare global {
   interface Window {
-    tinyBunny?: BunnyBridge
-    tinyBunnyShell?: BunnyShellHost
+    tinyBunny?: BunnyBridge;
+    tinyBunnyShell?: BunnyShellHost;
   }
 }
 
-const bridge: BunnyBridge | undefined = typeof window !== 'undefined' ? window.tinyBunny : undefined
+const bridge: BunnyBridge | undefined =
+  typeof window !== 'undefined' ? window.tinyBunny : undefined;
 const shellHost: BunnyShellHost | undefined =
-  typeof window !== 'undefined' ? window.tinyBunnyShell : undefined
+  typeof window !== 'undefined' ? window.tinyBunnyShell : undefined;
 
-let messageNumber = 0
-const nextId = () => `local-${++messageNumber}`
+let messageNumber = 0;
+const nextId = () => `local-${++messageNumber}`;
 
-let requestNumber = 0
+let requestNumber = 0;
 const nextRequestId = () =>
   typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
-    : `req-${Date.now()}-${++requestNumber}`
+    : `req-${Date.now()}-${++requestNumber}`;
 
 function toConversationKey(targetAppId?: string): string {
-  return targetAppId ? `miniapp:${targetAppId}` : 'bunny'
+  return targetAppId ? `miniapp:${targetAppId}` : 'bunny';
 }
 
 function toMiniAppDraftKey(rawAppOrConversationId: string): string {
   return rawAppOrConversationId.startsWith('miniapp:')
     ? rawAppOrConversationId
-    : toConversationKey(rawAppOrConversationId)
+    : toConversationKey(rawAppOrConversationId);
 }
 
 function parseQueueRevision(revision: string): number | undefined {
-  const match = /(\d+)$/.exec(revision.trim())
-  if (!match) return undefined
-  const num = Number(match[1])
-  return Number.isSafeInteger(num) ? num : undefined
+  const match = /(\d+)$/.exec(revision.trim());
+  if (!match) return undefined;
+  const num = Number(match[1]);
+  return Number.isSafeInteger(num) ? num : undefined;
 }
 
 function dedupeById<T extends { id: string }>(
   existing: readonly T[],
   incoming: readonly T[],
 ): readonly T[] {
-  if (incoming.length === 0) return existing
-  const map = new Map<string, T>()
-  for (const item of existing) map.set(item.id, item)
-  for (const item of incoming) map.set(item.id, item)
-  return [...map.values()]
+  if (incoming.length === 0) return existing;
+  const map = new Map<string, T>();
+  for (const item of existing) map.set(item.id, item);
+  for (const item of incoming) map.set(item.id, item);
+  return [...map.values()];
 }
 
-function formatTurnOverFailure(code: Extract<TurnOverResult, { status: 'failed' }>['code']): string {
+function formatTurnOverFailure(
+  code: Extract<TurnOverResult, { status: 'failed' }>['code'],
+): string {
   switch (code) {
     case 'busy':
-      return '当前回复还在进行中，已为你保留全部对话、草稿和排队消息，请等完成或停止后再试。'
+      return '当前回复还在进行中，已为你保留全部对话、草稿和排队消息，请等完成或停止后再试。';
     case 'confirmation-expired':
-      return '翻篇确认已过期，已为你保留当前内容，请再点一次确认翻篇。'
+      return '翻篇确认已过期，已为你保留当前内容，请再点一次确认翻篇。';
     case 'stale-segment':
-      return '页面状态刚刚更新，已为你保留当前内容，请重新确认翻篇。'
+      return '页面状态刚刚更新，已为你保留当前内容，请重新确认翻篇。';
     case 'runtime-unavailable':
-      return '核心服务暂不可用，已为你保留全部对话、草稿和排队消息，请稍后再试。'
+      return '核心服务暂不可用，已为你保留全部对话、草稿和排队消息，请稍后再试。';
     case 'reset-failed':
-      return '重置上下文未成功，已为你保留全部对话、草稿和排队消息，可稍后重试。'
+      return '重置上下文未成功，已为你保留全部对话、草稿和排队消息，可稍后重试。';
   }
 }
 
@@ -118,23 +132,26 @@ function formatCompactionResult(result: CompactionResult): string {
         1,
         Math.min(
           99,
-          Math.round(((result.beforeTokens - result.afterTokens) / result.beforeTokens) * 100),
+          Math.round(
+            ((result.beforeTokens - result.afterTokens) / result.beforeTokens) *
+              100,
+          ),
         ),
-      )
-      return `上下文压缩完成，节省约 ${pct}% 空间`
+      );
+      return `上下文压缩完成，节省约 ${pct}% 空间`;
     }
-    return '上下文压缩完成'
+    return '上下文压缩完成';
   }
   if (result.status === 'not-needed') {
-    return '当前上下文还很精简，暂不需要压缩'
+    return '当前上下文还很精简，暂不需要压缩';
   }
   switch (result.code) {
     case 'busy':
-      return '当前正在回复中，请等完成或停止后再压缩上下文'
+      return '当前正在回复中，请等完成或停止后再压缩上下文';
     case 'runtime-unavailable':
-      return '核心服务暂不可用，稍后再试压缩上下文'
+      return '核心服务暂不可用，稍后再试压缩上下文';
     case 'compaction-failed':
-      return '压缩上下文未成功，原有对话均已保留'
+      return '压缩上下文未成功，原有对话均已保留';
   }
 }
 
@@ -149,14 +166,18 @@ const emptyLiveSettings: SettingsData = {
     providers: [],
   },
   connections: [],
-  files: { folders: [], confirmOriginalChanges: true, isolateRepositories: true },
+  files: {
+    folders: [],
+    confirmOriginalChanges: true,
+    isolateRepositories: true,
+  },
   preferences: {
     theme: 'system',
     keepInTray: true,
     history: { searchable: true, content: 'user-and-final' },
     telemetry: false,
   },
-}
+};
 
 const emptyLiveShell: ShellState = {
   mode: { kind: 'bunny' },
@@ -171,14 +192,14 @@ const emptyLiveShell: ShellState = {
   cards: [],
   notices: [],
   settings: emptyLiveSettings,
-}
+};
 
 function appNameFromState(state: ShellState, id: string): string {
-  return state.board.miniapps.find(a => a.id === id)?.name ?? 'Bunny'
+  return state.board.miniapps.find((a) => a.id === id)?.name ?? 'Bunny';
 }
 
 function projectHistory(entries: readonly HistoryEntry[], state: ShellState) {
-  return entries.map(item => ({
+  return entries.map((item) => ({
     text: item.text,
     who:
       item.role === 'user'
@@ -186,7 +207,7 @@ function projectHistory(entries: readonly HistoryEntry[], state: ShellState) {
         : item.source.kind === 'bunny'
           ? 'Bunny'
           : appNameFromState(state, item.source.appId),
-  }))
+  }));
 }
 
 function upsertById<T extends { id: string }>(
@@ -194,27 +215,37 @@ function upsertById<T extends { id: string }>(
   item: T,
   position: 'start' | 'end' = 'end',
 ): readonly T[] {
-  const index = list.findIndex(entry => entry.id === item.id)
+  const index = list.findIndex((entry) => entry.id === item.id);
   if (index >= 0) {
-    const copy = [...list]
-    copy[index] = item
-    return copy
+    const copy = [...list];
+    copy[index] = item;
+    return copy;
   }
-  return position === 'start' ? [item, ...list] : [...list, item]
+  return position === 'start' ? [item, ...list] : [...list, item];
 }
 
 function ensureDetail(state: ShellState, appId: string): DetailState {
-  const existing = state.details[appId]
-  if (existing) return existing
-  const app = state.board.miniapps.find(item => item.id === appId)
+  const existing = state.details[appId];
+  if (existing) return existing;
+  const app = state.board.miniapps.find((item) => item.id === appId);
   return {
     source: { kind: 'miniapp', appId },
     sessionId: `${appId}-chat`,
     segmentId: `${appId}-1`,
     status: { state: 'idle', label: '我在' },
     messages: [],
-    plugins: app ? [{ id: app.id, name: app.name, own: true, active: true, selected: true }] : [],
-  }
+    plugins: app
+      ? [
+          {
+            id: app.id,
+            name: app.name,
+            own: true,
+            active: true,
+            selected: true,
+          },
+        ]
+      : [],
+  };
 }
 
 function applyMessageDelta(
@@ -223,38 +254,54 @@ function applyMessageDelta(
   text: string,
   at: string,
 ): readonly ChatMessage[] {
-  const index = messages.findIndex(m => m.id === messageId)
+  const index = messages.findIndex((m) => m.id === messageId);
   if (index >= 0) {
-    const existing = messages[index]!
+    const existing = messages[index];
     if (existing.kind === 'assistant') {
-      const copy = [...messages]
-      copy[index] = { ...existing, phase: 'streaming', text: existing.text + text }
-      return copy
+      const copy = [...messages];
+      copy[index] = {
+        ...existing,
+        phase: 'streaming',
+        text: existing.text + text,
+      };
+      return copy;
     }
-    return messages
+    return messages;
   }
   return [
     ...messages,
-    { id: messageId, kind: 'assistant', phase: 'streaming', text, artifacts: [], at },
-  ]
+    {
+      id: messageId,
+      kind: 'assistant',
+      phase: 'streaming',
+      text,
+      artifacts: [],
+      at,
+    },
+  ];
 }
 
 function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
   switch (event.type) {
     case 'message.delta': {
       if (event.source.kind === 'bunny') {
-        if (event.segmentId !== state.bunny.segmentId) return state
+        if (event.segmentId !== state.bunny.segmentId) return state;
         return {
           ...state,
           bunny: {
             ...state.bunny,
-            messages: applyMessageDelta(state.bunny.messages, event.messageId, event.text, event.at),
+            messages: applyMessageDelta(
+              state.bunny.messages,
+              event.messageId,
+              event.text,
+              event.at,
+            ),
           },
-        }
+        };
       }
-      const existing = state.details[event.source.appId]
-      if (existing && event.segmentId !== existing.segmentId) return state
-      const detail = existing ?? ensureDetail(state, event.source.appId)
+      const existing = state.details[event.source.appId];
+      if (existing && event.segmentId !== existing.segmentId) return state;
+      const detail = existing ?? ensureDetail(state, event.source.appId);
       return {
         ...state,
         details: {
@@ -262,26 +309,31 @@ function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
           [event.source.appId]: {
             ...detail,
             segmentId: event.segmentId,
-            messages: applyMessageDelta(detail.messages, event.messageId, event.text, event.at),
+            messages: applyMessageDelta(
+              detail.messages,
+              event.messageId,
+              event.text,
+              event.at,
+            ),
           },
         },
-      }
+      };
     }
     case 'message.upsert': {
       if (event.source.kind === 'bunny') {
-        if (event.segmentId !== state.bunny.segmentId) return state
+        if (event.segmentId !== state.bunny.segmentId) return state;
         return {
           ...state,
           bunny: {
             ...state.bunny,
             messages: upsertById(state.bunny.messages, event.message),
           },
-        }
+        };
       }
       if (event.source.kind === 'miniapp') {
-        const existing = state.details[event.source.appId]
-        if (existing && event.segmentId !== existing.segmentId) return state
-        const detail = existing ?? ensureDetail(state, event.source.appId)
+        const existing = state.details[event.source.appId];
+        if (existing && event.segmentId !== existing.segmentId) return state;
+        const detail = existing ?? ensureDetail(state, event.source.appId);
         return {
           ...state,
           details: {
@@ -292,31 +344,31 @@ function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
               messages: upsertById(detail.messages, event.message),
             },
           },
-        }
+        };
       }
-      return state
+      return state;
     }
     case 'status.changed': {
       if (event.source.kind === 'bunny') {
-        return { ...state, bunny: { ...state.bunny, status: event.status } }
+        return { ...state, bunny: { ...state.bunny, status: event.status } };
       }
-      const detail = ensureDetail(state, event.source.appId)
+      const detail = ensureDetail(state, event.source.appId);
       return {
         ...state,
         details: {
           ...state.details,
           [event.source.appId]: { ...detail, status: event.status },
         },
-      }
+      };
     }
     case 'segment.changed': {
       if (event.source.kind === 'bunny') {
         return {
           ...state,
           bunny: { ...state.bunny, segmentId: event.segmentId, messages: [] },
-        }
+        };
       }
-      const detail = ensureDetail(state, event.source.appId)
+      const detail = ensureDetail(state, event.source.appId);
       return {
         ...state,
         details: {
@@ -325,162 +377,195 @@ function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
             ...detail,
             segmentId: event.segmentId,
             messages: [],
-            plugins: detail.plugins.map(p => ({ ...p, active: p.selected })),
+            plugins: detail.plugins.map((p) => ({ ...p, active: p.selected })),
           },
         },
-      }
+      };
     }
     case 'task.changed':
       return {
         ...state,
-        board: { ...state.board, tasks: upsertById(state.board.tasks, event.task, 'start') },
-      }
+        board: {
+          ...state.board,
+          tasks: upsertById(state.board.tasks, event.task, 'start'),
+        },
+      };
     case 'library.added':
       return {
         ...state,
-        board: { ...state.board, library: upsertById(state.board.library, event.item, 'start') },
-      }
+        board: {
+          ...state.board,
+          library: upsertById(state.board.library, event.item, 'start'),
+        },
+      };
     case 'card.changed':
-      return { ...state, cards: upsertById(state.cards, event.card) }
+      return { ...state, cards: upsertById(state.cards, event.card) };
     case 'miniapp.changed':
       return {
         ...state,
-        board: { ...state.board, miniapps: upsertById(state.board.miniapps, event.app) },
-      }
+        board: {
+          ...state.board,
+          miniapps: upsertById(state.board.miniapps, event.app),
+        },
+      };
     case 'composer.draft.appended':
-      return state
+      return state;
     case 'notice.changed':
-      return { ...state, notices: upsertById(state.notices, event.notice, 'start') }
+      return {
+        ...state,
+        notices: upsertById(state.notices, event.notice, 'start'),
+      };
     case 'notice.read':
-      return { ...state, notices: state.notices.filter(n => n.id !== event.noticeId) }
+      return {
+        ...state,
+        notices: state.notices.filter((n) => n.id !== event.noticeId),
+      };
   }
 }
 
 const initialMockThreads: Record<string, readonly ChatMessage[]> = {
   bunny: mockShell.bunny.messages,
-}
-const initialMockPlugins: Record<string, readonly PluginSelection[]> = {}
+};
+const initialMockPlugins: Record<string, readonly PluginSelection[]> = {};
 for (const app of mockShell.board.miniapps) {
-  const detail = mockShell.details[app.id]
-  const key = toConversationKey(app.id)
-  initialMockThreads[key] = detail?.messages ?? []
-  initialMockPlugins[key] = detail?.plugins ?? [{ ...app, own: true, active: true, selected: true }]
+  const detail = mockShell.details[app.id];
+  const key = toConversationKey(app.id);
+  initialMockThreads[key] = detail?.messages ?? [];
+  initialMockPlugins[key] = detail?.plugins ?? [
+    { ...app, own: true, active: true, selected: true },
+  ];
 }
-const mockHistorySeed = projectHistory(mockHistory, mockShell)
+const mockHistorySeed = projectHistory(mockHistory, mockShell);
 
 function App() {
-  const isElectron = Boolean(bridge)
-  const [liveShell, setLiveShell] = useState<ShellState>(emptyLiveShell)
-  const [appId, setAppId] = useState<string>()
-  const [panel, setPanel] = useState<BoardTab | 'settings'>()
-  const [chatDrawer, setChatDrawer] = useState<CliChatDrawerTab | null>(null)
-  const [extensionsTab, setExtensionsTab] = useState<ExtensionsTab>('mcp')
-  const [extensionsFocusSeq, setExtensionsFocusSeq] = useState(0)
-  const [slashCommands, setSlashCommands] = useState<readonly CliSlashCommand[]>(
-    isElectron ? [] : PREVIEW_SLASH_COMMANDS,
-  )
-  const [slashCommandsLoading, setSlashCommandsLoading] = useState(false)
-  const [slashCommandsStatus, setSlashCommandsStatus] = useState<'loading' | 'ready' | 'error'>(
-    isElectron ? 'loading' : 'ready',
-  )
+  const isElectron = Boolean(bridge);
+  const [liveShell, setLiveShell] = useState<ShellState>(emptyLiveShell);
+  const [appId, setAppId] = useState<string>();
+  const [panel, setPanel] = useState<BoardTab | 'settings'>();
+  const [chatDrawer, setChatDrawer] = useState<CliChatDrawerTab | null>(null);
+  const [extensionsTab, setExtensionsTab] = useState<ExtensionsTab>('mcp');
+  const [extensionsFocusSeq, setExtensionsFocusSeq] = useState(0);
+  const [slashCommands, setSlashCommands] = useState<
+    readonly CliSlashCommand[]
+  >(isElectron ? [] : PREVIEW_SLASH_COMMANDS);
+  const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
+  const [slashCommandsStatus, setSlashCommandsStatus] = useState<
+    'loading' | 'ready' | 'error'
+  >(isElectron ? 'loading' : 'ready');
   const [activeBtw, setActiveBtw] = useState<{
-    readonly seq: number
-    readonly conversationId: ConversationId
-    readonly question: string
-    readonly pending?: boolean
-    readonly result: CliBtwResult
-  } | null>(null)
-  const slashLoadSeqRef = useRef(0)
-  const btwSeqRef = useRef(0)
+    readonly seq: number;
+    readonly conversationId: ConversationId;
+    readonly question: string;
+    readonly pending?: boolean;
+    readonly result: CliBtwResult;
+  } | null>(null);
+  const slashLoadSeqRef = useRef(0);
+  const btwSeqRef = useRef(0);
 
   const show = useCallback((next?: BoardTab | 'settings') => {
-    setPanel(next)
-    if (next) setChatDrawer(null)
-  }, [])
+    setPanel(next);
+    if (next) setChatDrawer(null);
+  }, []);
 
   const openChatDrawer = useCallback((next: CliChatDrawerTab | null) => {
-    setChatDrawer(next)
-    if (next) setPanel(undefined)
-  }, [])
+    setChatDrawer(next);
+    if (next) setPanel(undefined);
+  }, []);
 
   const openExtensionsTab = useCallback((nextTab: ExtensionsTab) => {
-    setExtensionsTab(nextTab)
-    setExtensionsFocusSeq(seq => seq + 1)
-    setChatDrawer(null)
-    setPanel('settings')
-  }, [])
+    setExtensionsTab(nextTab);
+    setExtensionsFocusSeq((seq) => seq + 1);
+    setChatDrawer(null);
+    setPanel('settings');
+  }, []);
   const [theme, setTheme] = useState<string>(
-    isElectron ? emptyLiveShell.settings.preferences.theme : mockShell.settings.preferences.theme,
-  )
-  const [mockThreads, setMockThreads] = useState(initialMockThreads)
-  const [mockPlugins, setMockPlugins] = useState(initialMockPlugins)
-  const [drafts, setDrafts] = useState<Record<string, string>>({})
+    isElectron
+      ? emptyLiveShell.settings.preferences.theme
+      : mockShell.settings.preferences.theme,
+  );
+  const [mockThreads, setMockThreads] = useState(initialMockThreads);
+  const [mockPlugins, setMockPlugins] = useState(initialMockPlugins);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [pendingAttachments, setPendingAttachments] = useState<
     Record<string, readonly AttachmentRef[]>
-  >({})
-  const [pendingFolders, setPendingFolders] = useState<Record<string, readonly FolderRef[]>>({})
-  const [deliveryModes, setDeliveryModes] = useState<Record<string, 'steer' | 'enqueue'>>({})
-  const [queues, setQueues] = useState<Record<string, ConversationQueue>>({})
-  const [turnOverErrors, setTurnOverErrors] = useState<Record<string, string>>({})
+  >({});
+  const [pendingFolders, setPendingFolders] = useState<
+    Record<string, readonly FolderRef[]>
+  >({});
+  const [deliveryModes, setDeliveryModes] = useState<
+    Record<string, 'steer' | 'enqueue'>
+  >({});
+  const [queues, setQueues] = useState<Record<string, ConversationQueue>>({});
+  const [turnOverErrors, setTurnOverErrors] = useState<Record<string, string>>(
+    {},
+  );
   const [turnOverConfirmations, setTurnOverConfirmations] = useState<
     Record<string, TurnOverConfirmation>
-  >({})
-  const [edits, setEdits] = useState<Record<string, string[]>>({})
-  const [history, setHistory] = useState(isElectron ? [] : mockHistorySeed)
-  const [answers, setAnswers] = useState<Record<string, string>>({})
-  const [signature, setSignature] = useState<string>()
-  const [toast, notify] = useState('')
-  const [preview, toggle] = useState(false)
-  const [handled, markHandled] = useState<string[]>([])
-  const [submittingCardId, setSubmittingCardId] = useState<string>()
-  const [allowAlwaysByCardId, setAllowAlwaysByCardId] = useState<Record<string, boolean>>({})
-  const feed = useRef<HTMLDivElement>(null)
-  const shellRef = useRef<ShellState>(liveShell)
-  const queuesRef = useRef<Record<string, ConversationQueue>>(queues)
-  const turnOverConfirmationsRef =
-    useRef<Record<string, TurnOverConfirmation>>(turnOverConfirmations)
-  const historySearchSeq = useRef(0)
-  shellRef.current = liveShell
-  queuesRef.current = queues
-  turnOverConfirmationsRef.current = turnOverConfirmations
+  >({});
+  const [edits, setEdits] = useState<Record<string, string[]>>({});
+  const [history, setHistory] = useState(isElectron ? [] : mockHistorySeed);
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [signature, setSignature] = useState<string>();
+  const [toast, notify] = useState('');
+  const [preview, toggle] = useState(false);
+  const [handled, markHandled] = useState<string[]>([]);
+  const [submittingCardId, setSubmittingCardId] = useState<string>();
+  const [allowAlwaysByCardId, setAllowAlwaysByCardId] = useState<
+    Record<string, boolean>
+  >({});
+  const feed = useRef<HTMLDivElement>(null);
+  const shellRef = useRef<ShellState>(liveShell);
+  const queuesRef = useRef<Record<string, ConversationQueue>>(queues);
+  const turnOverConfirmationsRef = useRef<Record<string, TurnOverConfirmation>>(
+    turnOverConfirmations,
+  );
+  const historySearchSeq = useRef(0);
+  shellRef.current = liveShell;
+  queuesRef.current = queues;
+  turnOverConfirmationsRef.current = turnOverConfirmations;
 
-  const hasRealtime = Boolean(bridge?.realtime)
-  const activeShell = isElectron ? liveShell : mockShell
-  const activeTheme = isElectron ? liveShell.settings.preferences.theme : theme
-  const app = appId ? activeShell.board.miniapps.find(a => a.id === appId) : undefined
-  const conversationKey = toConversationKey(app?.id)
+  const hasRealtime = Boolean(bridge?.realtime);
+  const activeShell = isElectron ? liveShell : mockShell;
+  const activeTheme = isElectron ? liveShell.settings.preferences.theme : theme;
+  const app = appId
+    ? activeShell.board.miniapps.find((a) => a.id === appId)
+    : undefined;
+  const conversationKey = toConversationKey(app?.id);
   const conversationId: ConversationId = isElectron
     ? app
       ? (liveShell.details[app.id]?.conversationId ?? conversationKey)
       : (liveShell.bunny.conversationId ?? 'bunny')
-    : conversationKey
-  const conversationIdRef = useRef(conversationId)
-  conversationIdRef.current = conversationId
+    : conversationKey;
+  const conversationIdRef = useRef(conversationId);
+  conversationIdRef.current = conversationId;
   const activeSegmentId = isElectron
     ? app
       ? (liveShell.details[app.id]?.segmentId ?? '')
       : liveShell.bunny.segmentId
-    : 'mock'
-  const draft = drafts[conversationKey] ?? ''
-  const attachments = pendingAttachments[conversationKey] ?? []
-  const folders = pendingFolders[conversationKey] ?? []
-  const deliveryMode: 'steer' | 'enqueue' = deliveryModes[conversationKey] ?? 'enqueue'
-  const activeQueue = queues[conversationId]
-  const queueMessages: readonly QueuedMessage[] = activeQueue?.messages ?? []
-  const turnOverError = turnOverErrors[conversationKey]
-  const pendingTurnOver = turnOverConfirmations[conversationKey]
+    : 'mock';
+  const draft = drafts[conversationKey] ?? '';
+  const attachments = pendingAttachments[conversationKey] ?? [];
+  const folders = pendingFolders[conversationKey] ?? [];
+  const deliveryMode: 'steer' | 'enqueue' =
+    deliveryModes[conversationKey] ?? 'enqueue';
+  const activeQueue = queues[conversationId];
+  const queueMessages: readonly QueuedMessage[] = activeQueue?.messages ?? [];
+  const turnOverError = turnOverErrors[conversationKey];
+  const pendingTurnOver = turnOverConfirmations[conversationKey];
 
   const messages: readonly ChatMessage[] = isElectron
     ? app
       ? (liveShell.details[app.id]?.messages ?? [])
       : liveShell.bunny.messages
-    : (mockThreads[conversationKey] ?? [])
+    : (mockThreads[conversationKey] ?? []);
 
   const activePlugins: readonly PluginSelection[] = isElectron
     ? app
-      ? (liveShell.details[app.id]?.plugins ?? [{ ...app, own: true, active: true, selected: true }])
+      ? (liveShell.details[app.id]?.plugins ?? [
+          { ...app, own: true, active: true, selected: true },
+        ])
       : []
-    : (mockPlugins[conversationKey] ?? [])
+    : (mockPlugins[conversationKey] ?? []);
 
   const appEdits: string[] = app
     ? isElectron
@@ -489,14 +574,16 @@ function App() {
             (m): m is Extract<ChatMessage, { kind: 'user' }> =>
               m.kind === 'user' && m.text.trim().length > 0,
           )
-          .map(m => m.text)
+          .map((m) => m.text)
       : (edits[conversationKey] ?? [])
-    : []
+    : [];
 
-  const pending = activeShell.cards.filter(c => c.state === 'pending' && !answers[c.id])
-  const card = pending.find(c =>
+  const pending = activeShell.cards.filter(
+    (c) => c.state === 'pending' && !answers[c.id],
+  );
+  const card = pending.find((c) =>
     c.source.kind !== 'miniapp' ? !app : !app || c.source.appId === app.id,
-  )
+  );
   const status = isElectron
     ? app
       ? (liveShell.details[app.id]?.status ?? mockStatuses.idle)
@@ -505,271 +592,321 @@ function App() {
       ? mockStatuses.waiting
       : app
         ? mockStatuses.idle
-        : mockStatuses.background
-  const busy = status.state === 'working' || status.state === 'waiting'
+        : mockStatuses.background;
+  const busy = status.state === 'working' || status.state === 'waiting';
   const runningTasks = activeShell.board.tasks.filter(
-    t => t.state === 'running' || t.state === 'queued' || t.state === 'waiting',
-  )
-  const boardOpen = !!panel && panel !== 'settings'
+    (t) =>
+      t.state === 'running' || t.state === 'queued' || t.state === 'waiting',
+  );
+  const boardOpen = !!panel && panel !== 'settings';
   const notice = activeShell.notices.find(
-    n =>
+    (n) =>
       !handled.includes(n.id) &&
       (n.target.kind !== 'request' || !answers[n.target.requestId]),
-  )
+  );
 
   const applyQueueSnapshot = useCallback(
     (incoming: ConversationQueue, options?: { force?: boolean }) => {
-      setQueues(prev => {
-        const current = prev[incoming.conversationId]
+      setQueues((prev) => {
+        const current = prev[incoming.conversationId];
         if (!options?.force && current) {
-          const currentSeq = parseQueueRevision(current.revision)
-          const incomingSeq = parseQueueRevision(incoming.revision)
-          if (currentSeq !== undefined && incomingSeq !== undefined && incomingSeq < currentSeq) {
-            return prev
+          const currentSeq = parseQueueRevision(current.revision);
+          const incomingSeq = parseQueueRevision(incoming.revision);
+          if (
+            currentSeq !== undefined &&
+            incomingSeq !== undefined &&
+            incomingSeq < currentSeq
+          ) {
+            return prev;
           }
           if (current.revision === incoming.revision) {
-            return prev
+            return prev;
           }
         }
-        const next = { ...prev, [incoming.conversationId]: incoming }
-        queuesRef.current = next
-        return next
-      })
+        const next = { ...prev, [incoming.conversationId]: incoming };
+        queuesRef.current = next;
+        return next;
+      });
     },
     [],
-  )
+  );
 
   const refreshSettingsFromCore = useCallback(() => {
-    if (!bridge) return
+    if (!bridge) return;
     void bridge
       .getSettings()
-      .then(updated => {
-        shellRef.current = { ...shellRef.current, settings: updated }
-        setLiveShell(prev => ({ ...prev, settings: updated }))
+      .then((updated) => {
+        shellRef.current = { ...shellRef.current, settings: updated };
+        setLiveShell((prev) => ({ ...prev, settings: updated }));
       })
-      .catch(() => undefined)
-  }, [])
+      .catch(() => undefined);
+  }, []);
 
   const refreshHistory = useCallback(async (query = '') => {
-    if (!bridge) return
-    const seq = ++historySearchSeq.current
+    if (!bridge) return;
+    const seq = ++historySearchSeq.current;
     try {
-      const items = await bridge.searchHistory(query)
+      const items = await bridge.searchHistory(query);
       if (seq === historySearchSeq.current) {
-        setHistory(projectHistory(items, shellRef.current))
+        setHistory(projectHistory(items, shellRef.current));
       }
     } catch {
       // Keep previous history list when Core is offline.
     }
-  }, [])
+  }, []);
 
   // Electron live bridge bootstrap: fetch initial snapshot + subscribe SSE from snapshot cursor.
   useEffect(() => {
-    if (!bridge) return
-    let cancelled = false
-    let unsubscribe: (() => void) | undefined
-    let retryTimer: number | undefined
+    if (!bridge) return;
+    let cancelled = false;
+    let unsubscribe: (() => void) | undefined;
+    let retryTimer: number | undefined;
 
     const connect = async () => {
       try {
-        const snapshot = await bridge.getSnapshot()
-        if (cancelled) return
-        shellRef.current = snapshot.state
-        setLiveShell(snapshot.state)
-        const restoredDrafts: Record<string, string> = {}
-        for (const [detailAppId, detail] of Object.entries(snapshot.state.details)) {
-          if (detail && typeof detail.draft === 'string' && detail.draft.length > 0) {
-            restoredDrafts[toConversationKey(detailAppId)] = detail.draft
+        const snapshot = await bridge.getSnapshot();
+        if (cancelled) return;
+        shellRef.current = snapshot.state;
+        setLiveShell(snapshot.state);
+        const restoredDrafts: Record<string, string> = {};
+        for (const [detailAppId, detail] of Object.entries(
+          snapshot.state.details,
+        )) {
+          if (
+            detail &&
+            typeof detail.draft === 'string' &&
+            detail.draft.length > 0
+          ) {
+            restoredDrafts[toConversationKey(detailAppId)] = detail.draft;
           }
         }
         if (Object.keys(restoredDrafts).length > 0) {
-          setDrafts(prev => {
-            const next = { ...prev }
+          setDrafts((prev) => {
+            const next = { ...prev };
             for (const [key, draftText] of Object.entries(restoredDrafts)) {
               if (!next[key]) {
-                next[key] = draftText
+                next[key] = draftText;
               }
             }
-            return next
-          })
+            return next;
+          });
         }
-        void refreshHistory('')
+        void refreshHistory('');
 
-        unsubscribe = bridge.subscribe({ afterCursor: snapshot.cursor }, event => {
-          if (cancelled) return
-          setLiveShell(prev => applyCoreEvent(prev, event))
-          if (event.type === 'composer.draft.appended') {
-            const draftKey = toMiniAppDraftKey(event.conversationId)
-            setDrafts(prev => {
-              const current = prev[draftKey] ?? ''
-              return { ...prev, [draftKey]: current + event.text }
-            })
-          }
-          if (event.type === 'segment.changed') {
-            const changedKey =
-              event.source.kind === 'bunny' ? 'bunny' : toConversationKey(event.source.appId)
-            setTurnOverConfirmations(prev => {
-              if (!prev[changedKey]) return prev
-              const next = { ...prev }
-              delete next[changedKey]
-              return next
-            })
-            setTurnOverErrors(prev => {
-              if (!prev[changedKey]) return prev
-              const next = { ...prev }
-              delete next[changedKey]
-              return next
-            })
-            void refreshHistory('')
-          }
-        })
+        unsubscribe = bridge.subscribe(
+          { afterCursor: snapshot.cursor },
+          (event) => {
+            if (cancelled) return;
+            setLiveShell((prev) => applyCoreEvent(prev, event));
+            if (event.type === 'composer.draft.appended') {
+              const draftKey = toMiniAppDraftKey(event.conversationId);
+              setDrafts((prev) => {
+                const current = prev[draftKey] ?? '';
+                return { ...prev, [draftKey]: current + event.text };
+              });
+            }
+            if (event.type === 'segment.changed') {
+              const changedKey =
+                event.source.kind === 'bunny'
+                  ? 'bunny'
+                  : toConversationKey(event.source.appId);
+              setTurnOverConfirmations((prev) => {
+                if (!prev[changedKey]) return prev;
+                const next = { ...prev };
+                delete next[changedKey];
+                return next;
+              });
+              setTurnOverErrors((prev) => {
+                if (!prev[changedKey]) return prev;
+                const next = { ...prev };
+                delete next[changedKey];
+                return next;
+              });
+              void refreshHistory('');
+            }
+          },
+        );
       } catch {
-        if (cancelled) return
-        setLiveShell(prev => ({
+        if (cancelled) return;
+        setLiveShell((prev) => ({
           ...prev,
           bunny: {
             ...prev.bunny,
             status: { state: 'failed', label: '等待 Core 连接…' },
           },
-        }))
+        }));
         retryTimer = window.setTimeout(() => {
-          void connect()
-        }, 2000)
+          void connect();
+        }, 2000);
       }
-    }
+    };
 
-    void connect()
+    void connect();
     return () => {
-      cancelled = true
-      if (retryTimer !== undefined) window.clearTimeout(retryTimer)
-      unsubscribe?.()
-    }
-  }, [refreshHistory])
+      cancelled = true;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      unsubscribe?.();
+    };
+  }, [refreshHistory]);
 
   // Subscribe to realtime message queue updates before fetching initial snapshot so no event is missed.
   useEffect(() => {
-    const realtime = bridge?.realtime
-    if (!realtime || !conversationId) return
-    let cancelled = false
+    const realtime = bridge?.realtime;
+    if (!realtime || !conversationId) return;
+    let cancelled = false;
 
-    const unsubscribe = realtime.subscribeQueue(conversationId, {}, event => {
-      if (cancelled) return
+    const unsubscribe = realtime.subscribeQueue(conversationId, {}, (event) => {
+      if (cancelled) return;
       if (event.type === 'queue.changed' && event.queue) {
         // Synthetic authoritative resync frames emitted on connect/reconnect carry an empty cursor.
-        applyQueueSnapshot(event.queue, { force: event.cursor === '' })
+        applyQueueSnapshot(event.queue, { force: event.cursor === '' });
       }
-    })
+    });
 
     void realtime
       .listQueue(conversationId)
-      .then(queue => {
-        if (cancelled) return
-        applyQueueSnapshot(queue)
+      .then((queue) => {
+        if (cancelled) return;
+        applyQueueSnapshot(queue);
       })
-      .catch(() => undefined)
+      .catch(() => undefined);
 
     return () => {
-      cancelled = true
-      unsubscribe()
-    }
-  }, [conversationId, applyQueueSnapshot])
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [conversationId, applyQueueSnapshot]);
 
   // Inform Electron Main when switching narrow rail / expanded board / MiniApp desk layout.
   useEffect(() => {
-    const mode: LayoutMode = app ? 'desk' : panel || chatDrawer ? 'expanded' : 'narrow'
-    shellHost?.setLayoutMode(mode)
-  }, [app, panel, chatDrawer])
+    const mode: LayoutMode = app
+      ? 'desk'
+      : panel || chatDrawer
+        ? 'expanded'
+        : 'narrow';
+    shellHost?.setLayoutMode(mode);
+  }, [app, panel, chatDrawer]);
 
   const refreshSnapshotFromCore = useCallback(() => {
-    if (!bridge) return
+    if (!bridge) return;
     void bridge
       .getSnapshot()
-      .then(snap => {
-        shellRef.current = snap.state
-        setLiveShell(snap.state)
+      .then((snap) => {
+        shellRef.current = snap.state;
+        setLiveShell(snap.state);
       })
-      .catch(() => undefined)
-  }, [])
+      .catch(() => undefined);
+  }, []);
 
   const previewCommands = useCallback((): readonly CliSlashCommand[] => {
-    if (!bridge?.cliExtensions) return PREVIEW_SLASH_COMMANDS
-    return PREVIEW_SLASH_COMMANDS.map(cmd =>
+    if (!bridge?.cliExtensions) return PREVIEW_SLASH_COMMANDS;
+    return PREVIEW_SLASH_COMMANDS.map((cmd) =>
       cmd.id === 'mcp' || cmd.id === 'plugins' || cmd.id === 'skills'
         ? { ...cmd, availability: 'available', unavailableReason: undefined }
         : cmd,
-    )
-  }, [])
+    );
+  }, []);
 
   const loadSlashCommands = useCallback(() => {
-    const cliChat = bridge?.cliChat
+    const cliChat = bridge?.cliChat;
     if (!cliChat) {
-      setSlashCommands(previewCommands())
-      setSlashCommandsStatus('ready')
-      return
+      setSlashCommands(previewCommands());
+      setSlashCommandsStatus('ready');
+      return;
     }
-    const targetConvId = conversationIdRef.current
-    const seq = ++slashLoadSeqRef.current
-    setSlashCommandsLoading(true)
-    setSlashCommandsStatus(prev => (prev === 'ready' ? 'ready' : 'loading'))
+    const targetConvId = conversationIdRef.current;
+    const seq = ++slashLoadSeqRef.current;
+    setSlashCommandsLoading(true);
+    setSlashCommandsStatus((prev) => (prev === 'ready' ? 'ready' : 'loading'));
     void cliChat
       .listCommands(targetConvId)
-      .then(list => {
-        if (seq !== slashLoadSeqRef.current || conversationIdRef.current !== targetConvId) return
-        setSlashCommands(list)
-        setSlashCommandsStatus('ready')
+      .then((list) => {
+        if (
+          seq !== slashLoadSeqRef.current ||
+          conversationIdRef.current !== targetConvId
+        )
+          return;
+        setSlashCommands(list);
+        setSlashCommandsStatus('ready');
       })
       .catch(() => {
-        if (seq !== slashLoadSeqRef.current || conversationIdRef.current !== targetConvId) return
-        setSlashCommandsStatus(prev => (prev === 'ready' ? 'ready' : 'error'))
+        if (
+          seq !== slashLoadSeqRef.current ||
+          conversationIdRef.current !== targetConvId
+        )
+          return;
+        setSlashCommandsStatus((prev) =>
+          prev === 'ready' ? 'ready' : 'error',
+        );
       })
       .finally(() => {
-        if (seq === slashLoadSeqRef.current && conversationIdRef.current === targetConvId) {
-          setSlashCommandsLoading(false)
+        if (
+          seq === slashLoadSeqRef.current &&
+          conversationIdRef.current === targetConvId
+        ) {
+          setSlashCommandsLoading(false);
         }
-      })
-  }, [previewCommands])
+      });
+  }, [previewCommands]);
 
   const handleExtensionsUpdated = useCallback(() => {
-    refreshSettingsFromCore()
-    refreshSnapshotFromCore()
-  }, [refreshSettingsFromCore, refreshSnapshotFromCore])
+    refreshSettingsFromCore();
+    refreshSnapshotFromCore();
+  }, [refreshSettingsFromCore, refreshSnapshotFromCore]);
 
   useEffect(() => {
-    loadSlashCommands()
-  }, [conversationId, loadSlashCommands])
+    void conversationId;
+    loadSlashCommands();
+  }, [conversationId, loadSlashCommands]);
+
+  const activeBtwSeq = activeBtw?.seq;
+  const activeBtwPending = activeBtw?.pending;
+  const activeBtwConversationId = activeBtw?.conversationId;
+  const activeBtwResultId = activeBtw?.result.id;
+  const activeBtwResultState = activeBtw?.result.state;
 
   // Poll live /btw side question until terminal state without interrupting main thread.
   useEffect(() => {
-    if (!activeBtw || activeBtw.pending) return
-    const cliChat = bridge?.cliChat
-    if (!cliChat) return
-    if (activeBtw.result.state !== 'accepted' && activeBtw.result.state !== 'running') return
-    let cancelled = false
-    let polls = 0
-    const targetSeq = activeBtw.seq
-    const targetConvId = activeBtw.conversationId
-    const targetBtwId = activeBtw.result.id
+    if (
+      activeBtwSeq === undefined ||
+      activeBtwPending ||
+      !activeBtwConversationId ||
+      !activeBtwResultId
+    )
+      return;
+    const cliChat = bridge?.cliChat;
+    if (!cliChat) return;
+    if (
+      activeBtwResultState !== 'accepted' &&
+      activeBtwResultState !== 'running'
+    )
+      return;
+    let cancelled = false;
+    let polls = 0;
+    const targetSeq = activeBtwSeq;
+    const targetConvId = activeBtwConversationId;
+    const targetBtwId = activeBtwResultId;
 
     const tick = () => {
-      if (cancelled || polls >= 60) return
-      polls += 1
+      if (cancelled || polls >= 60) return;
+      polls += 1;
       void cliChat
         .getBtw(targetConvId, targetBtwId)
-        .then(next => {
+        .then((next) => {
           if (
             cancelled ||
             targetSeq !== btwSeqRef.current ||
             conversationIdRef.current !== targetConvId
           ) {
-            return
+            return;
           }
-          setActiveBtw(prev =>
+          setActiveBtw((prev) =>
             prev && prev.seq === targetSeq && prev.result.id === targetBtwId
               ? { ...prev, result: next }
               : prev,
-          )
+          );
           if (next.state === 'accepted' || next.state === 'running') {
-            timer = window.setTimeout(tick, 900)
+            timer = window.setTimeout(tick, 900);
           }
         })
         .catch(() => {
@@ -779,142 +916,163 @@ function App() {
             targetSeq === btwSeqRef.current &&
             conversationIdRef.current === targetConvId
           ) {
-            timer = window.setTimeout(tick, 1500)
+            timer = window.setTimeout(tick, 1500);
           }
-        })
-    }
+        });
+    };
 
-    let timer = window.setTimeout(tick, 700)
+    let timer = window.setTimeout(tick, 700);
     return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [
-    activeBtw?.seq,
-    activeBtw?.pending,
-    activeBtw?.conversationId,
-    activeBtw?.result.id,
-    activeBtw?.result.state,
-  ])
+    activeBtwSeq,
+    activeBtwPending,
+    activeBtwConversationId,
+    activeBtwResultId,
+    activeBtwResultState,
+  ]);
 
   // Invalidate in-flight /btw requests and dismiss stale card when switching conversations.
   useEffect(() => {
-    btwSeqRef.current += 1
-    setActiveBtw(prev => (prev && prev.conversationId !== conversationId ? null : prev))
-  }, [conversationId])
+    btwSeqRef.current += 1;
+    setActiveBtw((prev) =>
+      prev && prev.conversationId !== conversationId ? null : prev,
+    );
+  }, [conversationId]);
 
-  const handleAskBtw = useCallback(
-    async (rawQuestion: string) => {
-      const question = rawQuestion.trim()
-      if (!question) return
-      const targetConvId = conversationIdRef.current
-      const seq = ++btwSeqRef.current
-      const cliChat = bridge?.cliChat
-      if (!cliChat) {
-        setActiveBtw({
-          seq,
-          conversationId: targetConvId,
-          question,
-          result: {
-            id: `preview-btw-${Date.now()}`,
-            state: 'finished',
-            text: '这是浏览器预览模式的独立旁问结果，不会写入主对话记录，也不会中断当前任务。',
-          },
-        })
-        return
+  const handleAskBtw = useCallback(async (rawQuestion: string) => {
+    const question = rawQuestion.trim();
+    if (!question) return;
+    const targetConvId = conversationIdRef.current;
+    const seq = ++btwSeqRef.current;
+    const cliChat = bridge?.cliChat;
+    if (!cliChat) {
+      setActiveBtw({
+        seq,
+        conversationId: targetConvId,
+        question,
+        result: {
+          id: `preview-btw-${Date.now()}`,
+          state: 'finished',
+          text: '这是浏览器预览模式的独立旁问结果，不会写入主对话记录，也不会中断当前任务。',
+        },
+      });
+      return;
+    }
+    setActiveBtw({
+      seq,
+      conversationId: targetConvId,
+      question,
+      pending: true,
+      result: { id: `pending-btw-${seq}`, state: 'accepted' },
+    });
+    try {
+      const res = await cliChat.askBtw(targetConvId, {
+        text: question,
+        requestId: nextRequestId(),
+      });
+      if (
+        seq !== btwSeqRef.current ||
+        conversationIdRef.current !== targetConvId
+      ) {
+        return;
       }
       setActiveBtw({
         seq,
         conversationId: targetConvId,
         question,
-        pending: true,
-        result: { id: `pending-btw-${seq}`, state: 'accepted' },
-      })
-      try {
-        const res = await cliChat.askBtw(targetConvId, {
-          text: question,
-          requestId: nextRequestId(),
-        })
-        if (seq !== btwSeqRef.current || conversationIdRef.current !== targetConvId) {
-          return
-        }
-        setActiveBtw({ seq, conversationId: targetConvId, question, pending: false, result: res })
-      } catch (err) {
-        if (seq !== btwSeqRef.current || conversationIdRef.current !== targetConvId) {
-          return
-        }
-        setActiveBtw(prev => (prev && prev.seq === seq ? null : prev))
-        notify(err instanceof Error ? err.message : '发起旁问失败，主对话未受影响')
+        pending: false,
+        result: res,
+      });
+    } catch (err) {
+      if (
+        seq !== btwSeqRef.current ||
+        conversationIdRef.current !== targetConvId
+      ) {
+        return;
       }
-    },
-    [],
-  )
+      setActiveBtw((prev) => (prev && prev.seq === seq ? null : prev));
+      notify(
+        err instanceof Error ? err.message : '发起旁问失败，主对话未受影响',
+      );
+    }
+  }, []);
 
   async function handleUnmatchedSlashCommand(token: string, args: string) {
-    const targetKey = conversationKey
-    const name = normalizeCommandName(token)
+    const targetKey = conversationKey;
+    const name = normalizeCommandName(token);
     if (name === 'btw' || name === 'side') {
       if (!args.trim()) {
-        setDrafts(prev => ({ ...prev, [targetKey]: '/btw ' }))
-        notify('请在 /btw 后写下想顺手问的问题')
-        return
+        setDrafts((prev) => ({ ...prev, [targetKey]: '/btw ' }));
+        notify('请在 /btw 后写下想顺手问的问题');
+        return;
       }
-      setDrafts(prev => ({ ...prev, [targetKey]: '' }))
-      await handleAskBtw(args)
-      return
+      setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
+      await handleAskBtw(args);
+      return;
     }
     if (slashCommandsStatus === 'loading' || slashCommandsLoading) {
-      notify('命令目录正在加载，已为你保留输入，请稍候再试')
-      return
+      notify('命令目录正在加载，已为你保留输入，请稍候再试');
+      return;
     }
     if (slashCommandsStatus === 'error') {
-      loadSlashCommands()
-      notify('命令目录暂未就绪，正在重试加载，已为你保留输入')
+      loadSlashCommands();
+      notify('命令目录暂未就绪，正在重试加载，已为你保留输入');
     }
   }
 
-  async function handleExecuteSlashCommand(command: CliSlashCommand, args: string) {
-    const targetKey = conversationKey
-    const targetConvId = conversationId
-    const name = normalizeCommandName(command.name)
+  async function handleExecuteSlashCommand(
+    command: CliSlashCommand,
+    args: string,
+  ) {
+    const targetKey = conversationKey;
+    const targetConvId = conversationId;
+    const name = normalizeCommandName(command.name);
 
     if (command.availability !== 'available') {
-      notify(command.unavailableReason ? `暂不可用：${command.unavailableReason}` : '该命令当前暂不可用')
-      return
+      notify(
+        command.unavailableReason
+          ? `暂不可用：${command.unavailableReason}`
+          : '该命令当前暂不可用',
+      );
+      return;
     }
 
     // Clear composer input once accepted; restore if arguments are rejected.
-    setDrafts(prev => ({ ...prev, [targetKey]: '' }))
+    setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
 
     if (name === 'btw') {
       if (!args.trim()) {
-        setDrafts(prev => ({ ...prev, [targetKey]: '/btw ' }))
-        return
+        setDrafts((prev) => ({ ...prev, [targetKey]: '/btw ' }));
+        return;
       }
-      await handleAskBtw(args)
-      return
+      await handleAskBtw(args);
+      return;
     }
 
     if (name === 'compact') {
-      await handleCompact(args || undefined)
-      return
+      await handleCompact(args || undefined);
+      return;
     }
 
     if (name === 'plan') {
-      const cliChat = bridge?.cliChat
-      const trimmedArgs = args.trim()
-      const lower = trimmedArgs.toLowerCase()
+      const cliChat = bridge?.cliChat;
+      const trimmedArgs = args.trim();
+      const lower = trimmedArgs.toLowerCase();
       if (!cliChat || !trimmedArgs || lower === 'status' || lower === 'view') {
-        openChatDrawer('workflow')
-        return
+        openChatDrawer('workflow');
+        return;
       }
-      const kind = lower === 'exit' || lower === 'off' ? 'plan-exit' : 'plan-entry'
+      const kind =
+        lower === 'exit' || lower === 'off' ? 'plan-exit' : 'plan-entry';
       const text =
         kind === 'plan-exit'
           ? '请退出计划模式并开始按确认方案执行。'
           : lower === 'enter' || lower === 'on' || lower === 'start'
             ? '请先为当前需求制定一份清晰的实现计划。'
-            : trimmedArgs
+            : trimmedArgs;
       try {
         await cliChat.send(targetConvId, {
           text,
@@ -922,19 +1080,19 @@ function App() {
           folders: [],
           requestId: nextRequestId(),
           clientIntent: { kind },
-        })
-        notify(kind === 'plan-exit' ? '已请求退出计划模式' : '已发起计划模式')
+        });
+        notify(kind === 'plan-exit' ? '已请求退出计划模式' : '已发起计划模式');
       } catch (err) {
-        notify(err instanceof Error ? err.message : '发起计划模式失败')
+        notify(err instanceof Error ? err.message : '发起计划模式失败');
       }
-      return
+      return;
     }
 
     if (name === 'review') {
-      const cliChat = bridge?.cliChat
+      const cliChat = bridge?.cliChat;
       if (!cliChat || !args.trim()) {
-        openChatDrawer('workflow')
-        return
+        openChatDrawer('workflow');
+        return;
       }
       try {
         await cliChat.send(targetConvId, {
@@ -943,95 +1101,114 @@ function App() {
           folders: [],
           requestId: nextRequestId(),
           reviewRequest: { kind: 'custom', instructions: args.trim() },
-        })
-        notify('已发起自定义代码评审')
+        });
+        notify('已发起自定义代码评审');
       } catch (err) {
-        notify(err instanceof Error ? err.message : '发起代码评审失败')
+        notify(err instanceof Error ? err.message : '发起代码评审失败');
       }
-      return
+      return;
     }
 
-    const cliChat = bridge?.cliChat
+    const cliChat = bridge?.cliChat;
     if (!cliChat) {
-      if (name === 'usage' || name === 'cost') openChatDrawer('usage')
-      else if (name === 'sessions' || name === 'resume') openChatDrawer('sessions')
-      else if (name === 'goal') openChatDrawer('workflow')
-      else if (name === 'tasks' || name === 'space') show('tasks')
-      else if (name === 'library') show('library')
-      else if (name === 'mcp') openExtensionsTab('mcp')
-      else if (name === 'plugins' || name === 'plugin') openExtensionsTab('plugins')
-      else if (name === 'skills' || name === 'skill') openExtensionsTab('skills')
-      else if (name === 'account' || name === 'security') show('settings')
-      else notify(`已触发 /${name}（预览模式）`)
-      return
+      if (name === 'usage' || name === 'cost') openChatDrawer('usage');
+      else if (name === 'sessions' || name === 'resume')
+        openChatDrawer('sessions');
+      else if (name === 'goal') openChatDrawer('workflow');
+      else if (name === 'tasks' || name === 'space') show('tasks');
+      else if (name === 'library') show('library');
+      else if (name === 'mcp') openExtensionsTab('mcp');
+      else if (name === 'plugins' || name === 'plugin')
+        openExtensionsTab('plugins');
+      else if (name === 'skills' || name === 'skill')
+        openExtensionsTab('skills');
+      else if (name === 'account' || name === 'security') show('settings');
+      else notify(`已触发 /${name}（预览模式）`);
+      return;
     }
 
     if (name === 'goal' && !args.trim()) {
-      openChatDrawer('workflow')
-      return
+      openChatDrawer('workflow');
+      return;
     }
 
     try {
       const result = await cliChat.executeCommand(targetConvId, {
         commandId: command.id,
         args,
-      })
+      });
       if (result.status === 'open-panel') {
-        if (result.panel === 'usage') openChatDrawer('usage')
-        else if (result.panel === 'sessions') openChatDrawer('sessions')
-        else if (result.panel === 'tasks') show(name === 'library' ? 'library' : 'tasks')
+        if (result.panel === 'usage') openChatDrawer('usage');
+        else if (result.panel === 'sessions') openChatDrawer('sessions');
+        else if (result.panel === 'tasks')
+          show(name === 'library' ? 'library' : 'tasks');
         else if (result.panel === 'extensions') {
-          if (name === 'plugins' || name === 'plugin') openExtensionsTab('plugins')
-          else if (name === 'skills' || name === 'skill') openExtensionsTab('skills')
-          else openExtensionsTab('mcp')
-        } else show('settings')
+          if (name === 'plugins' || name === 'plugin')
+            openExtensionsTab('plugins');
+          else if (name === 'skills' || name === 'skill')
+            openExtensionsTab('skills');
+          else openExtensionsTab('mcp');
+        } else show('settings');
       } else if (result.status === 'handled') {
-        if (name === 'library') show('library')
-        else if (name === 'space') show('tasks')
-        refreshSnapshotFromCore()
-        notify(`已执行 /${name}`)
+        if (name === 'library') show('library');
+        else if (name === 'space') show('tasks');
+        refreshSnapshotFromCore();
+        notify(`已执行 /${name}`);
       } else if (result.reason === 'invalid-arguments') {
-        setDrafts(prev => ({ ...prev, [targetKey]: `/${name} ${args}`.trimEnd() + ' ' }))
-        notify('命令参数不完整或格式无效，请补充后重试')
+        setDrafts((prev) => ({
+          ...prev,
+          [targetKey]: `/${name} ${args}`.trimEnd() + ' ',
+        }));
+        notify('命令参数不完整或格式无效，请补充后重试');
       } else if (result.reason === 'confirmation-required') {
-        notify('该操作需要二次确认，请使用对应确认按钮操作')
+        notify('该操作需要二次确认，请使用对应确认按钮操作');
       } else {
-        notify(command.unavailableReason ? `暂不可用：${command.unavailableReason}` : '该命令当前暂不可用')
+        notify(
+          command.unavailableReason
+            ? `暂不可用：${command.unavailableReason}`
+            : '该命令当前暂不可用',
+        );
       }
     } catch (err) {
-      notify(err instanceof Error ? err.message : `执行 /${name} 失败`)
+      notify(err instanceof Error ? err.message : `执行 /${name} 失败`);
     }
   }
 
   useEffect(() => {
-    if (!toast) return
-    const timer = window.setTimeout(() => notify(''), 2300)
-    return () => clearTimeout(timer)
-  }, [toast])
+    if (!toast) return;
+    const timer = window.setTimeout(() => notify(''), 2300);
+    return () => clearTimeout(timer);
+  }, [toast]);
 
   useEffect(() => {
-    feed.current?.scrollTo(0, feed.current.scrollHeight)
-  }, [conversationKey, messages, card?.id])
+    void conversationKey;
+    void messages;
+    void card?.id;
+    feed.current?.scrollTo(0, feed.current.scrollHeight);
+  }, [conversationKey, messages, card?.id]);
 
   function enter(next?: MiniApp) {
-    setAppId(next?.id)
-    show(undefined)
-    toggle(false)
+    setAppId(next?.id);
+    show(undefined);
+    toggle(false);
     if (bridge && next) {
-      const targetKey = toConversationKey(next.id)
-      void bridge.openMiniApp(next.id).catch(() => undefined)
+      const targetKey = toConversationKey(next.id);
+      void bridge.openMiniApp(next.id).catch(() => undefined);
       void bridge
         .getMiniAppDetail(next.id)
-        .then(detail => {
-          setLiveShell(prev => ({
+        .then((detail) => {
+          setLiveShell((prev) => ({
             ...prev,
             details: { ...prev.details, [next.id]: detail },
-          }))
-          if (typeof detail.draft === 'string' && detail.draft.length > 0) {
-            setDrafts(prev => (prev[targetKey] ? prev : { ...prev, [targetKey]: detail.draft! }))
+          }));
+          const detailDraft = detail.draft;
+          if (typeof detailDraft === 'string' && detailDraft.length > 0) {
+            setDrafts((prev) =>
+              prev[targetKey] ? prev : { ...prev, [targetKey]: detailDraft },
+            );
           }
         })
-        .catch(() => undefined)
+        .catch(() => undefined);
     }
   }
 
@@ -1039,258 +1216,309 @@ function App() {
     if (bridge) {
       const action = app
         ? bridge.turnOverMiniApp(app.id, {
-            pluginIds: activePlugins.filter(p => p.selected).map(p => p.id),
+            pluginIds: activePlugins.filter((p) => p.selected).map((p) => p.id),
           })
-        : bridge.turnOver()
+        : bridge.turnOver();
       void action
         .then(() => {
-          void refreshHistory('')
-          notify(messages.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
+          void refreshHistory('');
+          notify(
+            messages.length
+              ? '已归档原话和最终答复，翻到新的一页'
+              : '已翻到新的一页',
+          );
         })
-        .catch(err => notify(err instanceof Error ? err.message : '翻篇失败，请稍后重试'))
-      return
+        .catch((err) =>
+          notify(err instanceof Error ? err.message : '翻篇失败，请稍后重试'),
+        );
+      return;
     }
 
-    const clean = messages.flatMap(m =>
+    const clean = messages.flatMap((m) =>
       m.kind === 'user' || (m.kind === 'assistant' && m.phase === 'final')
         ? [
             {
-              who: m.kind === 'user' ? '你' : appNameFromState(mockShell, app?.id ?? 'bunny'),
+              who:
+                m.kind === 'user'
+                  ? '你'
+                  : appNameFromState(mockShell, app?.id ?? 'bunny'),
               text: m.text,
             },
           ]
         : [],
-    )
-    setHistory([...clean, ...history])
-    setMockThreads({ ...mockThreads, [conversationKey]: [] })
+    );
+    setHistory([...clean, ...history]);
+    setMockThreads({ ...mockThreads, [conversationKey]: [] });
     if (app) {
       setMockPlugins({
         ...mockPlugins,
-        [conversationKey]: activePlugins.map(p => ({ ...p, active: p.selected })),
-      })
+        [conversationKey]: activePlugins.map((p) => ({
+          ...p,
+          active: p.selected,
+        })),
+      });
     }
-    notify(clean.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
+    notify(
+      clean.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页',
+    );
   }
 
   function clearTurnOverConfirmation(targetKey: string) {
-    setTurnOverConfirmations(prev => {
-      if (!prev[targetKey]) return prev
-      const next = { ...prev }
-      delete next[targetKey]
-      return next
-    })
+    setTurnOverConfirmations((prev) => {
+      if (!prev[targetKey]) return prev;
+      const next = { ...prev };
+      delete next[targetKey];
+      return next;
+    });
   }
 
-  async function handlePrepareTurnOver(): Promise<TurnOverConfirmation | undefined> {
-    const targetKey = conversationKey
-    const targetConversationId = conversationId
-    setTurnOverErrors(prev => {
-      if (!prev[targetKey]) return prev
-      const next = { ...prev }
-      delete next[targetKey]
-      return next
-    })
-    const realtime = bridge?.realtime
+  async function handlePrepareTurnOver(): Promise<
+    TurnOverConfirmation | undefined
+  > {
+    const targetKey = conversationKey;
+    const targetConversationId = conversationId;
+    setTurnOverErrors((prev) => {
+      if (!prev[targetKey]) return prev;
+      const next = { ...prev };
+      delete next[targetKey];
+      return next;
+    });
+    const realtime = bridge?.realtime;
     if (!realtime) {
       const mockConfirmation: TurnOverConfirmation = {
         conversationId: targetConversationId,
         segmentId: activeSegmentId,
         confirmationId: `mock-${Date.now()}`,
         expiresAt: new Date(Date.now() + 300_000).toISOString(),
-      }
-      setTurnOverConfirmations(prev => ({ ...prev, [targetKey]: mockConfirmation }))
-      return mockConfirmation
+      };
+      setTurnOverConfirmations((prev) => ({
+        ...prev,
+        [targetKey]: mockConfirmation,
+      }));
+      return mockConfirmation;
     }
     try {
-      const confirmation = await realtime.prepareTurnOver(targetConversationId)
-      setTurnOverConfirmations(prev => ({ ...prev, [targetKey]: confirmation }))
-      return confirmation
+      const confirmation = await realtime.prepareTurnOver(targetConversationId);
+      setTurnOverConfirmations((prev) => ({
+        ...prev,
+        [targetKey]: confirmation,
+      }));
+      return confirmation;
     } catch (err) {
-      clearTurnOverConfirmation(targetKey)
-      const message = err instanceof Error ? err.message : '准备翻篇失败，原有对话已保留。'
-      setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-      notify('准备翻篇失败，已保留当前内容')
-      return undefined
+      clearTurnOverConfirmation(targetKey);
+      const message =
+        err instanceof Error ? err.message : '准备翻篇失败，原有对话已保留。';
+      setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+      notify('准备翻篇失败，已保留当前内容');
+      return undefined;
     }
   }
 
   async function handleConfirmTurnOver(
     expectedConfirmation: TurnOverConfirmation,
-  ): Promise<TurnOverResult | void> {
-    const targetKey = conversationKey
-    const targetAppId = app?.id
-    const targetConversationId = conversationId
-    setTurnOverErrors(prev => {
-      if (!prev[targetKey]) return prev
-      const next = { ...prev }
-      delete next[targetKey]
-      return next
-    })
+  ): Promise<TurnOverResult | undefined> {
+    const targetKey = conversationKey;
+    const targetAppId = app?.id;
+    const targetConversationId = conversationId;
+    setTurnOverErrors((prev) => {
+      if (!prev[targetKey]) return prev;
+      const next = { ...prev };
+      delete next[targetKey];
+      return next;
+    });
 
-    const stored = turnOverConfirmationsRef.current[targetKey]
+    const stored = turnOverConfirmationsRef.current[targetKey];
     const currentSegmentId = isElectron
       ? targetAppId
         ? (shellRef.current.details[targetAppId]?.segmentId ?? '')
         : shellRef.current.bunny.segmentId
-      : activeSegmentId
-    const expiresMs = Date.parse(expectedConfirmation.expiresAt)
+      : activeSegmentId;
+    const expiresMs = Date.parse(expectedConfirmation.expiresAt);
 
-    clearTurnOverConfirmation(targetKey)
+    clearTurnOverConfirmation(targetKey);
 
-    if (!stored || stored.confirmationId !== expectedConfirmation.confirmationId) {
-      const message = '翻篇确认已失效，请重新点击「翻篇」确认。'
-      setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-      notify('翻篇确认已失效，请重新确认')
-      return undefined
+    if (
+      !stored ||
+      stored.confirmationId !== expectedConfirmation.confirmationId
+    ) {
+      const message = '翻篇确认已失效，请重新点击「翻篇」确认。';
+      setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+      notify('翻篇确认已失效，请重新确认');
+      return undefined;
     }
     if (expectedConfirmation.segmentId !== currentSegmentId) {
-      const message = '当前页面已切换到新段，请重新点击「翻篇」确认。'
-      setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-      notify('页面已换段，请重新确认翻篇')
-      return undefined
+      const message = '当前页面已切换到新段，请重新点击「翻篇」确认。';
+      setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+      notify('页面已换段，请重新确认翻篇');
+      return undefined;
     }
     if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
-      const message = '翻篇确认已过期，已为你保留当前内容，请重新点击「翻篇」确认。'
-      setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-      notify('翻篇确认已过期，请重新确认')
-      return undefined
+      const message =
+        '翻篇确认已过期，已为你保留当前内容，请重新点击「翻篇」确认。';
+      setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+      notify('翻篇确认已过期，请重新确认');
+      return undefined;
     }
 
-    const realtime = bridge?.realtime
+    const realtime = bridge?.realtime;
     if (!realtime) {
-      flip()
-      return
+      flip();
+      return;
     }
 
     try {
-      const result = await realtime.turnOver(expectedConfirmation.conversationId, {
-        confirmationId: expectedConfirmation.confirmationId,
-      })
+      const result = await realtime.turnOver(
+        expectedConfirmation.conversationId,
+        {
+          confirmationId: expectedConfirmation.confirmationId,
+        },
+      );
       if (result.status === 'turned-over') {
-        void refreshHistory('')
+        void refreshHistory('');
         if (targetAppId && bridge) {
           void bridge
             .getMiniAppDetail(targetAppId)
-            .then(detail => {
-              setLiveShell(prev => ({
+            .then((detail) => {
+              setLiveShell((prev) => ({
                 ...prev,
                 details: { ...prev.details, [targetAppId]: detail },
-              }))
+              }));
             })
-            .catch(() => undefined)
+            .catch(() => undefined);
         }
-        notify(messages.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
+        notify(
+          messages.length
+            ? '已归档原话和最终答复，翻到新的一页'
+            : '已翻到新的一页',
+        );
       } else {
-        const message = formatTurnOverFailure(result.code)
-        setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-        notify('翻篇未完成，已为你保留当前内容')
+        const message = formatTurnOverFailure(result.code);
+        setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+        notify('翻篇未完成，已为你保留当前内容');
       }
-      return result
+      return result;
     } catch {
-      notify('翻篇响应超时或连接中断，正在核实页面状态…')
+      notify('翻篇响应超时或连接中断，正在核实页面状态…');
       try {
+        if (!bridge) return undefined;
         const [freshSnapshot, freshQueue] = await Promise.all([
-          bridge!.getSnapshot(),
+          bridge.getSnapshot(),
           realtime.listQueue(targetConversationId).catch(() => undefined),
-        ])
-        shellRef.current = freshSnapshot.state
-        setLiveShell(freshSnapshot.state)
+        ]);
+        shellRef.current = freshSnapshot.state;
+        setLiveShell(freshSnapshot.state);
         if (freshQueue) {
-          applyQueueSnapshot(freshQueue, { force: true })
+          applyQueueSnapshot(freshQueue, { force: true });
         }
-        let verifiedSegmentId = freshSnapshot.state.bunny.segmentId
+        let verifiedSegmentId = freshSnapshot.state.bunny.segmentId;
         if (targetAppId) {
-          const freshDetail = await bridge!
+          const freshDetail = await bridge
             .getMiniAppDetail(targetAppId)
-            .catch(() => freshSnapshot.state.details[targetAppId])
+            .catch(() => freshSnapshot.state.details[targetAppId]);
           if (freshDetail) {
-            setLiveShell(prev => ({
+            setLiveShell((prev) => ({
               ...prev,
               details: { ...prev.details, [targetAppId]: freshDetail },
-            }))
-            verifiedSegmentId = freshDetail.segmentId
+            }));
+            verifiedSegmentId = freshDetail.segmentId;
           } else {
-            verifiedSegmentId = ''
+            verifiedSegmentId = '';
           }
         }
 
-        if (verifiedSegmentId && verifiedSegmentId !== expectedConfirmation.segmentId) {
-          void refreshHistory('')
-          notify('已核实：翻篇已完成并开启新的一页')
+        if (
+          verifiedSegmentId &&
+          verifiedSegmentId !== expectedConfirmation.segmentId
+        ) {
+          void refreshHistory('');
+          notify('已核实：翻篇已完成并开启新的一页');
         } else {
-          const message = '翻篇未完成，已核实原对话仍在当前页，可稍后重试。'
-          setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-          notify('已核实：翻篇未完成，当前内容仍在')
+          const message = '翻篇未完成，已核实原对话仍在当前页，可稍后重试。';
+          setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+          notify('已核实：翻篇未完成，当前内容仍在');
         }
       } catch {
-        const message = '与核心服务连接中断，暂无法确认翻篇结果，请恢复连接后核对当前页面。'
-        setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-        notify('连接中断，暂无法确认翻篇结果')
+        const message =
+          '与核心服务连接中断，暂无法确认翻篇结果，请恢复连接后核对当前页面。';
+        setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+        notify('连接中断，暂无法确认翻篇结果');
       }
-      return undefined
+      return undefined;
     }
   }
 
-  async function handleCompact(customInstructions?: string): Promise<CompactionResult | void> {
-    const trimmed = customInstructions?.trim() || undefined
-    const realtime = bridge?.realtime
+  async function handleCompact(
+    customInstructions?: string,
+  ): Promise<CompactionResult | undefined> {
+    const trimmed = customInstructions?.trim() || undefined;
+    const realtime = bridge?.realtime;
     if (!realtime) {
-      notify(trimmed ? `已按「${trimmed}」压缩上下文（预览模式）` : '已压缩上下文（预览模式）')
-      return { status: 'compacted' }
+      notify(
+        trimmed
+          ? `已按「${trimmed}」压缩上下文（预览模式）`
+          : '已压缩上下文（预览模式）',
+      );
+      return { status: 'compacted' };
     }
     try {
-      const result = await realtime.compactConversation(conversationId, trimmed)
-      notify(formatCompactionResult(result))
-      return result
+      const result = await realtime.compactConversation(
+        conversationId,
+        trimmed,
+      );
+      notify(formatCompactionResult(result));
+      return result;
     } catch (err) {
-      notify(err instanceof Error ? err.message : '压缩上下文失败，原对话已保留')
-      return { status: 'failed', code: 'compaction-failed' }
+      notify(
+        err instanceof Error ? err.message : '压缩上下文失败，原对话已保留',
+      );
+      return { status: 'failed', code: 'compaction-failed' };
     }
   }
 
   function send(requestedMode?: DeliveryMode) {
-    const text = draft.trim()
-    const sendAttachments = pendingAttachments[conversationKey] ?? []
-    const sendFolders = pendingFolders[conversationKey] ?? []
+    const text = draft.trim();
+    const sendAttachments = pendingAttachments[conversationKey] ?? [];
+    const sendFolders = pendingFolders[conversationKey] ?? [];
     if (bridge && !bridge.realtime) {
-      if (!text) return
+      if (!text) return;
     } else if (!text && sendAttachments.length === 0) {
-      return
+      return;
     }
 
-    const effectiveMode: DeliveryMode = requestedMode ?? (busy ? deliveryMode : 'send')
+    const effectiveMode: DeliveryMode =
+      requestedMode ?? (busy ? deliveryMode : 'send');
 
     if (bridge) {
-      const targetKey = conversationKey
-      const targetConversationId = conversationId
-      setDrafts(prev => ({ ...prev, [targetKey]: '' }))
-      setPendingAttachments(prev => ({ ...prev, [targetKey]: [] }))
-      setPendingFolders(prev => ({ ...prev, [targetKey]: [] }))
+      const targetKey = conversationKey;
+      const targetConversationId = conversationId;
+      setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
+      setPendingAttachments((prev) => ({ ...prev, [targetKey]: [] }));
+      setPendingFolders((prev) => ({ ...prev, [targetKey]: [] }));
 
       const restoreOnFailure = (err: unknown) => {
         if (text) {
-          setDrafts(prev => ({
+          setDrafts((prev) => ({
             ...prev,
             [targetKey]: prev[targetKey] ? `${text}\n${prev[targetKey]}` : text,
-          }))
+          }));
         }
         if (sendAttachments.length > 0) {
-          setPendingAttachments(prev => ({
+          setPendingAttachments((prev) => ({
             ...prev,
             [targetKey]: dedupeById(sendAttachments, prev[targetKey] ?? []),
-          }))
+          }));
         }
         if (sendFolders.length > 0) {
-          setPendingFolders(prev => ({
+          setPendingFolders((prev) => ({
             ...prev,
             [targetKey]: dedupeById(sendFolders, prev[targetKey] ?? []),
-          }))
+          }));
         }
-        notify(err instanceof Error ? err.message : '发送失败，Core 暂不可用')
-      }
+        notify(err instanceof Error ? err.message : '发送失败，Core 暂不可用');
+      };
 
       if (bridge.realtime) {
-        const realtime = bridge.realtime
+        const realtime = bridge.realtime;
         void realtime
           .send(targetConversationId, {
             requestId: nextRequestId(),
@@ -1299,33 +1527,39 @@ function App() {
             folders: sendFolders,
             deliveryMode: effectiveMode,
           })
-          .then(result => {
+          .then((result) => {
             if (result.deliveryMode === 'enqueue') {
-              notify('已加入排队，稍后按序发送')
+              notify('已加入排队，稍后按序发送');
               void realtime
                 .listQueue(targetConversationId)
-                .then(queue => applyQueueSnapshot(queue))
-                .catch(() => undefined)
+                .then((queue) => applyQueueSnapshot(queue))
+                .catch(() => undefined);
             } else if (result.deliveryMode === 'steer') {
-              notify('已插话到当前回复')
+              notify('已插话到当前回复');
             }
           })
-          .catch(restoreOnFailure)
-        return
+          .catch(restoreOnFailure);
+        return;
       }
 
-      const legacyAttachments = sendAttachments.map(a => ({
+      const legacyAttachments = sendAttachments.map((a) => ({
         id: a.id,
         name: a.name,
         kind: a.kind === 'image' ? ('image' as const) : ('file' as const),
-      }))
-      const payload = { text, attachments: legacyAttachments, folders: sendFolders }
-      const call = app ? bridge.chatMiniApp(app.id, payload) : bridge.wish(payload)
-      void call.catch(restoreOnFailure)
-      return
+      }));
+      const payload = {
+        text,
+        attachments: legacyAttachments,
+        folders: sendFolders,
+      };
+      const call = app
+        ? bridge.chatMiniApp(app.id, payload)
+        : bridge.wish(payload);
+      void call.catch(restoreOnFailure);
+      return;
     }
 
-    const at = new Date().toISOString()
+    const at = new Date().toISOString();
     if (effectiveMode === 'enqueue') {
       const queued: QueuedMessage = {
         id: nextId(),
@@ -1333,13 +1567,13 @@ function App() {
         attachments: sendAttachments,
         folders: sendFolders,
         enqueuedAt: at,
-      }
-      setQueues(prev => {
+      };
+      setQueues((prev) => {
         const current = prev[conversationId] ?? {
           conversationId,
           revision: '0',
           messages: [],
-        }
+        };
         return {
           ...prev,
           [conversationId]: {
@@ -1347,17 +1581,20 @@ function App() {
             revision: String(Number(current.revision) + 1),
             messages: [...current.messages, queued],
           },
-        }
-      })
-      setDrafts(prev => ({ ...prev, [conversationKey]: '' }))
-      setPendingAttachments(prev => ({ ...prev, [conversationKey]: [] }))
-      setPendingFolders(prev => ({ ...prev, [conversationKey]: [] }))
-      notify('已加入排队（预览模式）')
-      return
+        };
+      });
+      setDrafts((prev) => ({ ...prev, [conversationKey]: '' }));
+      setPendingAttachments((prev) => ({ ...prev, [conversationKey]: [] }));
+      setPendingFolders((prev) => ({ ...prev, [conversationKey]: [] }));
+      notify('已加入排队（预览模式）');
+      return;
     }
 
     if (app && text) {
-      setEdits(prev => ({ ...prev, [conversationKey]: [...(prev[conversationKey] ?? []), text] }))
+      setEdits((prev) => ({
+        ...prev,
+        [conversationKey]: [...(prev[conversationKey] ?? []), text],
+      }));
     }
     setMockThreads({
       ...mockThreads,
@@ -1368,7 +1605,7 @@ function App() {
           text,
           at,
           id: nextId(),
-          attachments: sendAttachments.map(a => ({
+          attachments: sendAttachments.map((a) => ({
             id: a.id,
             name: a.name,
             kind: a.kind === 'image' ? 'image' : 'file',
@@ -1382,104 +1619,123 @@ function App() {
           at,
           id: nextId(),
           artifacts: [],
-          text: app ? '已把这条修改意见记在预览下方。' : '愿望记下了。这是演示版，不会改动你的文件。',
+          text: app
+            ? '已把这条修改意见记在预览下方。'
+            : '愿望记下了。这是演示版，不会改动你的文件。',
         },
       ],
-    })
-    setDrafts({ ...drafts, [conversationKey]: '' })
-    setPendingAttachments(prev => ({ ...prev, [conversationKey]: [] }))
-    setPendingFolders(prev => ({ ...prev, [conversationKey]: [] }))
+    });
+    setDrafts({ ...drafts, [conversationKey]: '' });
+    setPendingAttachments((prev) => ({ ...prev, [conversationKey]: [] }));
+    setPendingFolders((prev) => ({ ...prev, [conversationKey]: [] }));
   }
 
   async function ensureLatestQueue(
     targetConversationId: ConversationId,
   ): Promise<ConversationQueue | undefined> {
-    const existing = queuesRef.current[targetConversationId]
-    if (existing) return existing
-    const realtime = bridge?.realtime
-    if (!realtime) return undefined
-    const fetched = await realtime.listQueue(targetConversationId)
-    applyQueueSnapshot(fetched)
-    return fetched
+    const existing = queuesRef.current[targetConversationId];
+    if (existing) return existing;
+    const realtime = bridge?.realtime;
+    if (!realtime) return undefined;
+    const fetched = await realtime.listQueue(targetConversationId);
+    applyQueueSnapshot(fetched);
+    return fetched;
   }
 
-  async function handleEditQueued(messageId: string, text: string): Promise<boolean> {
-    const trimmed = text.trim()
-    if (!trimmed) return false
-    const targetKey = conversationKey
-    const targetConversationId = conversationId
-    const realtime = bridge?.realtime
+  async function handleEditQueued(
+    messageId: string,
+    text: string,
+  ): Promise<boolean> {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    const targetKey = conversationKey;
+    const targetConversationId = conversationId;
+    const realtime = bridge?.realtime;
     if (!realtime) {
-      let found = false
-      setQueues(prev => {
-        const current = prev[targetConversationId]
-        if (!current) return prev
-        if (!current.messages.some(m => m.id === messageId)) return prev
-        found = true
+      let found = false;
+      setQueues((prev) => {
+        const current = prev[targetConversationId];
+        if (!current) return prev;
+        if (!current.messages.some((m) => m.id === messageId)) return prev;
+        found = true;
         return {
           ...prev,
           [targetConversationId]: {
             ...current,
             revision: String(Number(current.revision) + 1),
-            messages: current.messages.map(m => (m.id === messageId ? { ...m, text: trimmed } : m)),
+            messages: current.messages.map((m) =>
+              m.id === messageId ? { ...m, text: trimmed } : m,
+            ),
           },
-        }
-      })
-      return found
+        };
+      });
+      return found;
     }
     try {
-      const current = await ensureLatestQueue(targetConversationId)
-      if (!current) return false
-      const existing = current.messages.find(m => m.id === messageId)
+      const current = await ensureLatestQueue(targetConversationId);
+      if (!current) return false;
+      const existing = current.messages.find((m) => m.id === messageId);
       if (!existing) {
-        setDrafts(prev => ({
+        setDrafts((prev) => ({
           ...prev,
-          [targetKey]: prev[targetKey] ? `${prev[targetKey]}\n${trimmed}` : trimmed,
-        }))
-        notify('该排队消息刚已发出，你的修改已放回输入框')
-        return true
+          [targetKey]: prev[targetKey]
+            ? `${prev[targetKey]}\n${trimmed}`
+            : trimmed,
+        }));
+        notify('该排队消息刚已发出，你的修改已放回输入框');
+        return true;
       }
-      const updated = await realtime.updateQueuedMessage(targetConversationId, messageId, {
-        expectedRevision: current.revision,
-        content: {
-          text: trimmed,
-          attachments: existing.attachments,
-          folders: existing.folders,
+      const updated = await realtime.updateQueuedMessage(
+        targetConversationId,
+        messageId,
+        {
+          expectedRevision: current.revision,
+          content: {
+            text: trimmed,
+            attachments: existing.attachments,
+            folders: existing.folders,
+          },
         },
-      })
-      applyQueueSnapshot(updated)
-      return true
+      );
+      applyQueueSnapshot(updated);
+      return true;
     } catch (err) {
-      const fresh = await realtime.listQueue(targetConversationId).catch(() => undefined)
+      const fresh = await realtime
+        .listQueue(targetConversationId)
+        .catch(() => undefined);
       if (fresh) {
-        applyQueueSnapshot(fresh)
-        const latest = queuesRef.current[targetConversationId] ?? fresh
-        if (!latest.messages.some(m => m.id === messageId)) {
-          setDrafts(prev => ({
+        applyQueueSnapshot(fresh);
+        const latest = queuesRef.current[targetConversationId] ?? fresh;
+        if (!latest.messages.some((m) => m.id === messageId)) {
+          setDrafts((prev) => ({
             ...prev,
-            [targetKey]: prev[targetKey] ? `${prev[targetKey]}\n${trimmed}` : trimmed,
-          }))
-          notify('该排队消息刚已发出，你的修改已放回输入框')
-          return true
+            [targetKey]: prev[targetKey]
+              ? `${prev[targetKey]}\n${trimmed}`
+              : trimmed,
+          }));
+          notify('该排队消息刚已发出，你的修改已放回输入框');
+          return true;
         }
       }
-      notify(err instanceof Error ? err.message : '保存失败，请直接重试或修改')
-      return false
+      notify(err instanceof Error ? err.message : '保存失败，请直接重试或修改');
+      return false;
     }
   }
 
-  async function handleReorderQueued(messageIds: readonly string[]): Promise<void> {
-    const targetConversationId = conversationId
-    const realtime = bridge?.realtime
+  async function handleReorderQueued(
+    messageIds: readonly string[],
+  ): Promise<void> {
+    const targetConversationId = conversationId;
+    const realtime = bridge?.realtime;
     if (!realtime) {
-      setQueues(prev => {
-        const current = prev[targetConversationId]
-        if (!current) return prev
-        const byId = new Map(current.messages.map(m => [m.id, m]))
+      setQueues((prev) => {
+        const current = prev[targetConversationId];
+        if (!current) return prev;
+        const byId = new Map(current.messages.map((m) => [m.id, m]));
         const reordered = messageIds
-          .map(msgId => byId.get(msgId))
-          .filter((item): item is QueuedMessage => Boolean(item))
-        if (reordered.length !== current.messages.length) return prev
+          .map((msgId) => byId.get(msgId))
+          .filter((item): item is QueuedMessage => Boolean(item));
+        if (reordered.length !== current.messages.length) return prev;
         return {
           ...prev,
           [targetConversationId]: {
@@ -1487,58 +1743,69 @@ function App() {
             revision: String(Number(current.revision) + 1),
             messages: reordered,
           },
-        }
-      })
-      return
+        };
+      });
+      return;
     }
     try {
-      const current = await ensureLatestQueue(targetConversationId)
-      if (!current) return
-      const updated = await realtime.reorderQueuedMessages(targetConversationId, {
-        expectedRevision: current.revision,
-        messageIds,
-      })
-      applyQueueSnapshot(updated)
+      const current = await ensureLatestQueue(targetConversationId);
+      if (!current) return;
+      const updated = await realtime.reorderQueuedMessages(
+        targetConversationId,
+        {
+          expectedRevision: current.revision,
+          messageIds,
+        },
+      );
+      applyQueueSnapshot(updated);
     } catch (err) {
       void realtime
         .listQueue(targetConversationId)
-        .then(fresh => applyQueueSnapshot(fresh))
-        .catch(() => undefined)
-      notify(err instanceof Error ? err.message : '排队顺序刚发生变化，已刷新请重试')
+        .then((fresh) => applyQueueSnapshot(fresh))
+        .catch(() => undefined);
+      notify(
+        err instanceof Error ? err.message : '排队顺序刚发生变化，已刷新请重试',
+      );
     }
   }
 
   async function handleDeleteQueued(messageId: string): Promise<void> {
-    const targetConversationId = conversationId
-    const realtime = bridge?.realtime
+    const targetConversationId = conversationId;
+    const realtime = bridge?.realtime;
     if (!realtime) {
-      setQueues(prev => {
-        const current = prev[targetConversationId]
-        if (!current) return prev
+      setQueues((prev) => {
+        const current = prev[targetConversationId];
+        if (!current) return prev;
         return {
           ...prev,
           [targetConversationId]: {
             ...current,
             revision: String(Number(current.revision) + 1),
-            messages: current.messages.filter(m => m.id !== messageId),
+            messages: current.messages.filter((m) => m.id !== messageId),
           },
-        }
-      })
-      return
+        };
+      });
+      return;
     }
     try {
-      const current = await ensureLatestQueue(targetConversationId)
-      if (!current) return
-      const updated = await realtime.deleteQueuedMessage(targetConversationId, messageId, {
-        expectedRevision: current.revision,
-      })
-      applyQueueSnapshot(updated)
+      const current = await ensureLatestQueue(targetConversationId);
+      if (!current) return;
+      const updated = await realtime.deleteQueuedMessage(
+        targetConversationId,
+        messageId,
+        {
+          expectedRevision: current.revision,
+        },
+      );
+      applyQueueSnapshot(updated);
     } catch (err) {
       void realtime
         .listQueue(targetConversationId)
-        .then(fresh => applyQueueSnapshot(fresh))
-        .catch(() => undefined)
-      notify(err instanceof Error ? err.message : '排队列表刚发生变化，已刷新请重试')
+        .then((fresh) => applyQueueSnapshot(fresh))
+        .catch(() => undefined);
+      notify(
+        err instanceof Error ? err.message : '排队列表刚发生变化，已刷新请重试',
+      );
     }
   }
 
@@ -1547,11 +1814,13 @@ function App() {
       void bridge.realtime
         .stopCurrent(conversationId)
         .then(() => notify('已停止当前回复'))
-        .catch(err => notify(err instanceof Error ? err.message : '停止当前回复失败'))
-      return
+        .catch((err) =>
+          notify(err instanceof Error ? err.message : '停止当前回复失败'),
+        );
+      return;
     }
     if (!isElectron) {
-      notify('已停止当前回复（预览模式）')
+      notify('已停止当前回复（预览模式）');
     }
   }
 
@@ -1560,346 +1829,404 @@ function App() {
       void bridge.realtime
         .stopTask(taskId)
         .then(() => notify('已停止该后台任务'))
-        .catch(err => notify(err instanceof Error ? err.message : '停止后台任务失败'))
-      return
+        .catch((err) =>
+          notify(err instanceof Error ? err.message : '停止后台任务失败'),
+        );
+      return;
     }
     if (!isElectron) {
-      notify('已停止该后台任务（预览模式）')
+      notify('已停止该后台任务（预览模式）');
     }
   }
 
   function handleStopAll() {
-    const stopAction = bridge?.realtime?.stopAll ?? bridge?.stopAll
+    const stopAction = bridge?.realtime?.stopAll ?? bridge?.stopAll;
     if (stopAction) {
       void stopAction()
         .then(() => notify('已停止全部运行中的回复和后台任务'))
-        .catch(err => notify(err instanceof Error ? err.message : '全部停止失败'))
-      return
+        .catch((err) =>
+          notify(err instanceof Error ? err.message : '全部停止失败'),
+        );
+      return;
     }
-    notify('已全部停止（预览模式）')
+    notify('已全部停止（预览模式）');
   }
 
   function handlePickAttachments() {
-    const realtime = bridge?.realtime
-    if (!realtime) return
-    const targetKey = conversationKey
+    const realtime = bridge?.realtime;
+    if (!realtime) return;
+    const targetKey = conversationKey;
     void realtime
       .pickAttachments()
-      .then(picked => {
-        if (picked.length === 0) return
-        setPendingAttachments(prev => ({
+      .then((picked) => {
+        if (picked.length === 0) return;
+        setPendingAttachments((prev) => ({
           ...prev,
           [targetKey]: dedupeById(prev[targetKey] ?? [], picked),
-        }))
-        notify(`已添加附件：${picked.map(item => item.name).join('、')}`)
+        }));
+        notify(`已添加附件：${picked.map((item) => item.name).join('、')}`);
       })
-      .catch(err => notify(err instanceof Error ? err.message : '选择附件失败'))
+      .catch((err) =>
+        notify(err instanceof Error ? err.message : '选择附件失败'),
+      );
   }
 
   function handleRemoveAttachment(attachmentId: string) {
-    const targetKey = conversationKey
-    setPendingAttachments(prev => ({
+    const targetKey = conversationKey;
+    setPendingAttachments((prev) => ({
       ...prev,
-      [targetKey]: (prev[targetKey] ?? []).filter(item => item.id !== attachmentId),
-    }))
+      [targetKey]: (prev[targetKey] ?? []).filter(
+        (item) => item.id !== attachmentId,
+      ),
+    }));
   }
 
   function handleRemoveFolder(folderId: string) {
-    const targetKey = conversationKey
-    setPendingFolders(prev => ({
+    const targetKey = conversationKey;
+    setPendingFolders((prev) => ({
       ...prev,
-      [targetKey]: (prev[targetKey] ?? []).filter(item => item.id !== folderId),
-    }))
+      [targetKey]: (prev[targetKey] ?? []).filter(
+        (item) => item.id !== folderId,
+      ),
+    }));
   }
 
   function togglePlugin(pluginId: string) {
-    if (!app) return
-    const nextList = activePlugins.map(x =>
+    if (!app) return;
+    const nextList = activePlugins.map((x) =>
       x.id === pluginId ? { ...x, selected: !x.selected } : x,
-    )
+    );
     if (bridge) {
-      const targetAppId = app.id
+      const targetAppId = app.id;
       void bridge
         .updateMiniAppPlugins(
           targetAppId,
-          nextList.filter(p => p.selected).map(p => p.id),
+          nextList.filter((p) => p.selected).map((p) => p.id),
         )
         .then(() => {
-          setLiveShell(prev => {
-            const detail = ensureDetail(prev, targetAppId)
+          setLiveShell((prev) => {
+            const detail = ensureDetail(prev, targetAppId);
             return {
               ...prev,
-              details: { ...prev.details, [targetAppId]: { ...detail, plugins: nextList } },
-            }
-          })
+              details: {
+                ...prev.details,
+                [targetAppId]: { ...detail, plugins: nextList },
+              },
+            };
+          });
         })
-        .catch(err => notify(err instanceof Error ? err.message : '更新插件选择失败'))
+        .catch((err) =>
+          notify(err instanceof Error ? err.message : '更新插件选择失败'),
+        );
     } else {
-      setMockPlugins({ ...mockPlugins, [conversationKey]: nextList })
+      setMockPlugins({ ...mockPlugins, [conversationKey]: nextList });
     }
   }
 
+  const permissionCardId = card?.kind === 'permission' ? card.id : undefined;
+
   // Query whether the currently visible pending permission card supports "allowAlways".
   useEffect(() => {
-    const cliSecurity = bridge?.cliSecurity
-    if (!cliSecurity || !card || card.kind !== 'permission') return
-    const targetCardId = card.id
-    let cancelled = false
+    const cliSecurity = bridge?.cliSecurity;
+    if (!cliSecurity || !permissionCardId) return;
+    const targetCardId = permissionCardId;
+    let cancelled = false;
     void cliSecurity
       .getPermissionOptions(targetCardId)
-      .then(opts => {
-        if (cancelled) return
-        setAllowAlwaysByCardId(prev =>
+      .then((opts) => {
+        if (cancelled) return;
+        setAllowAlwaysByCardId((prev) =>
           prev[targetCardId] === opts.allowAlwaysSupported
             ? prev
             : { ...prev, [targetCardId]: opts.allowAlwaysSupported },
-        )
+        );
       })
       .catch(() => {
-        if (cancelled) return
-        setAllowAlwaysByCardId(prev =>
-          prev[targetCardId] === false ? prev : { ...prev, [targetCardId]: false },
-        )
-      })
+        if (cancelled) return;
+        setAllowAlwaysByCardId((prev) =>
+          prev[targetCardId] === false
+            ? prev
+            : { ...prev, [targetCardId]: false },
+        );
+      });
     return () => {
-      cancelled = true
-    }
-  }, [card?.id, card?.kind])
+      cancelled = true;
+    };
+  }, [permissionCardId]);
 
-  function handleResolveCard(result: string, name?: string, payload?: RequestResolution) {
-    if (!card) return
+  function handleResolveCard(
+    result: string,
+    name?: string,
+    payload?: RequestResolution,
+  ) {
+    if (!card) return;
     if (bridge) {
-      if (!payload || submittingCardId === card.id) return
-      const targetCardId = card.id
-      setSubmittingCardId(targetCardId)
+      if (!payload || submittingCardId === card.id) return;
+      const targetCardId = card.id;
+      setSubmittingCardId(targetCardId);
       const action =
         payload.kind === 'permission'
           ? bridge.cliSecurity
             ? bridge.cliSecurity.replyPermission(
                 targetCardId,
-                payload.decision ?? (payload.reply === 'deny' ? 'deny' : 'allowOnce'),
+                payload.decision ??
+                  (payload.reply === 'deny' ? 'deny' : 'allowOnce'),
               )
             : bridge.replyPermission(targetCardId, { reply: payload.reply })
-          : bridge.answerQuestions(targetCardId, { answers: payload.answers })
+          : bridge.answerQuestions(targetCardId, { answers: payload.answers });
       void action
         .then(() => {
-          if (targetCardId === 'signature' && name) setSignature(name)
-          setAnswers(prev => ({ ...prev, [targetCardId]: result }))
-          notify(result)
+          if (targetCardId === 'signature' && name) setSignature(name);
+          setAnswers((prev) => ({ ...prev, [targetCardId]: result }));
+          notify(result);
         })
-        .catch(err => {
-          if (payload.kind === 'permission' && payload.decision === 'allowAlways') {
-            setAllowAlwaysByCardId(prev => ({ ...prev, [targetCardId]: false }))
+        .catch((err) => {
+          if (
+            payload.kind === 'permission' &&
+            payload.decision === 'allowAlways'
+          ) {
+            setAllowAlwaysByCardId((prev) => ({
+              ...prev,
+              [targetCardId]: false,
+            }));
           }
-          notify(err instanceof Error ? err.message : '提交回复失败')
+          notify(err instanceof Error ? err.message : '提交回复失败');
         })
         .finally(() => {
-          setSubmittingCardId(prev => (prev === targetCardId ? undefined : prev))
-        })
-      return
+          setSubmittingCardId((prev) =>
+            prev === targetCardId ? undefined : prev,
+          );
+        });
+      return;
     }
 
-    if (card.id === 'signature' && name) setSignature(name)
-    setAnswers(prev => ({ ...prev, [card.id]: result }))
-    notify(result)
+    if (card.id === 'signature' && name) setSignature(name);
+    setAnswers((prev) => ({ ...prev, [card.id]: result }));
+    notify(result);
   }
 
   async function handleChooseAndGrantFolder(): Promise<void> {
-    if (!bridge) return
+    if (!bridge) return;
     try {
-      const folder = await bridge.chooseFolder()
-      if (!folder) return
+      const folder = await bridge.chooseFolder();
+      if (!folder) return;
       if (bridge.cliSecurity) {
-        const grants = await bridge.cliSecurity.grantFolder(folder, 'read')
-        setLiveShell(prev => {
+        const grants = await bridge.cliSecurity.grantFolder(folder, 'read');
+        setLiveShell((prev) => {
           const updatedSettings = {
             ...prev.settings,
             files: { ...prev.settings.files, folders: grants },
-          }
-          shellRef.current = { ...prev, settings: updatedSettings }
-          return { ...prev, settings: updatedSettings }
-        })
+          };
+          shellRef.current = { ...prev, settings: updatedSettings };
+          return { ...prev, settings: updatedSettings };
+        });
       } else {
         const updated = await bridge.updateSettings({
           kind: 'grant-folder',
           folder,
           access: 'read',
-        })
-        shellRef.current = { ...shellRef.current, settings: updated }
-        setLiveShell(prev => ({ ...prev, settings: updated }))
+        });
+        shellRef.current = { ...shellRef.current, settings: updated };
+        setLiveShell((prev) => ({ ...prev, settings: updated }));
       }
-      notify(`已授权文件夹：@${folder.name}`)
+      notify(`已授权文件夹：@${folder.name}`);
     } catch (err) {
-      notify(err instanceof Error ? err.message : '授权文件夹失败')
+      notify(err instanceof Error ? err.message : '授权文件夹失败');
     }
   }
 
   async function handleRevokeAuthorizedFolder(folderId: string): Promise<void> {
-    if (!bridge) return
+    if (!bridge) return;
     try {
       if (bridge.cliSecurity) {
-        const grants = await bridge.cliSecurity.revokeFolder(folderId)
-        setLiveShell(prev => {
+        const grants = await bridge.cliSecurity.revokeFolder(folderId);
+        setLiveShell((prev) => {
           const updatedSettings = {
             ...prev.settings,
             files: { ...prev.settings.files, folders: grants },
-          }
-          shellRef.current = { ...prev, settings: updatedSettings }
-          return { ...prev, settings: updatedSettings }
-        })
+          };
+          shellRef.current = { ...prev, settings: updatedSettings };
+          return { ...prev, settings: updatedSettings };
+        });
       } else {
-        const updated = await bridge.updateSettings({ kind: 'revoke-folder', folderId })
-        shellRef.current = { ...shellRef.current, settings: updated }
-        setLiveShell(prev => ({ ...prev, settings: updated }))
+        const updated = await bridge.updateSettings({
+          kind: 'revoke-folder',
+          folderId,
+        });
+        shellRef.current = { ...shellRef.current, settings: updated };
+        setLiveShell((prev) => ({ ...prev, settings: updated }));
       }
-      setPendingFolders(prev => {
-        let changed = false
-        const next: Record<string, readonly FolderRef[]> = {}
+      setPendingFolders((prev) => {
+        let changed = false;
+        const next: Record<string, readonly FolderRef[]> = {};
         for (const [key, list] of Object.entries(prev)) {
-          const filtered = list.filter(f => f.id !== folderId)
-          if (filtered.length !== list.length) changed = true
-          next[key] = filtered
+          const filtered = list.filter((f) => f.id !== folderId);
+          if (filtered.length !== list.length) changed = true;
+          next[key] = filtered;
         }
-        return changed ? next : prev
-      })
-      notify('已撤销文件夹授权')
+        return changed ? next : prev;
+      });
+      notify('已撤销文件夹授权');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '撤销文件夹授权失败')
+      notify(err instanceof Error ? err.message : '撤销文件夹授权失败');
     }
   }
 
-  async function handleSettingsChange(change: SettingsChange): Promise<boolean> {
-    if (!bridge) return false
+  async function handleSettingsChange(
+    change: SettingsChange,
+  ): Promise<boolean> {
+    if (!bridge) return false;
     try {
-      const updated = await bridge.updateSettings(change)
-      setLiveShell(prev => ({ ...prev, settings: updated }))
+      const updated = await bridge.updateSettings(change);
+      setLiveShell((prev) => ({ ...prev, settings: updated }));
       if (change.kind === 'revoke-folder') {
-        setPendingFolders(prev => {
-          let changed = false
-          const next: Record<string, readonly FolderRef[]> = {}
+        setPendingFolders((prev) => {
+          let changed = false;
+          const next: Record<string, readonly FolderRef[]> = {};
           for (const [key, list] of Object.entries(prev)) {
-            const filtered = list.filter(f => f.id !== change.folderId)
-            if (filtered.length !== list.length) changed = true
-            next[key] = filtered
+            const filtered = list.filter((f) => f.id !== change.folderId);
+            if (filtered.length !== list.length) changed = true;
+            next[key] = filtered;
           }
-          return changed ? next : prev
-        })
+          return changed ? next : prev;
+        });
       }
-      if (change.kind === 'set-key') notify('密钥已保存')
-      else if (change.kind === 'remove-key') notify('密钥已移除')
-      return true
+      if (change.kind === 'set-key') notify('密钥已保存');
+      else if (change.kind === 'remove-key') notify('密钥已移除');
+      return true;
     } catch (err) {
-      notify(err instanceof Error ? err.message : '保存设置失败')
-      return false
+      notify(err instanceof Error ? err.message : '保存设置失败');
+      return false;
     }
   }
 
   function handleDropFiles(files: readonly File[]) {
     if ((shellHost || bridge?.realtime) && files.length > 0) {
-      const targetKey = conversationKey
-      const foldersPromise: Promise<{ items: readonly FolderRef[]; error?: string }> = shellHost
+      const targetKey = conversationKey;
+      const foldersPromise: Promise<{
+        items: readonly FolderRef[];
+        error?: string;
+      }> = shellHost
         ? shellHost
             .resolveDroppedFiles(files)
-            .then(items => ({ items }))
-            .catch(err => ({
+            .then((items) => ({ items }))
+            .catch((err) => ({
               items: [] as readonly FolderRef[],
               error: err instanceof Error ? err.message : '解析文件夹失败',
             }))
-        : Promise.resolve({ items: [] as readonly FolderRef[] })
+        : Promise.resolve({ items: [] as readonly FolderRef[] });
 
-      const attachmentsPromise: Promise<{ items: readonly AttachmentRef[]; error?: string }> =
-        bridge?.realtime
-          ? bridge.realtime
-              .takeDroppedAttachments()
-              .then(items => ({ items }))
-              .catch(err => ({
-                items: [] as readonly AttachmentRef[],
-                error: err instanceof Error ? err.message : '添加附件失败',
-              }))
-          : Promise.resolve({ items: [] as readonly AttachmentRef[] })
+      const attachmentsPromise: Promise<{
+        items: readonly AttachmentRef[];
+        error?: string;
+      }> = bridge?.realtime
+        ? bridge.realtime
+            .takeDroppedAttachments()
+            .then((items) => ({ items }))
+            .catch((err) => ({
+              items: [] as readonly AttachmentRef[],
+              error: err instanceof Error ? err.message : '添加附件失败',
+            }))
+        : Promise.resolve({ items: [] as readonly AttachmentRef[] });
 
       void Promise.all([foldersPromise, attachmentsPromise]).then(
         async ([folderOutcome, attachmentOutcome]) => {
-          const authorizedFolders: FolderRef[] = []
-          const folderErrors: string[] = []
-          if (folderOutcome.error) folderErrors.push(folderOutcome.error)
+          const authorizedFolders: FolderRef[] = [];
+          const folderErrors: string[] = [];
+          if (folderOutcome.error) folderErrors.push(folderOutcome.error);
 
           if (folderOutcome.items.length > 0) {
             if (bridge) {
               const knownGrantedIds = new Set(
-                shellRef.current.settings.files.folders.map(entry => entry.folder.id),
-              )
+                shellRef.current.settings.files.folders.map(
+                  (entry) => entry.folder.id,
+                ),
+              );
               for (const folder of folderOutcome.items) {
                 if (knownGrantedIds.has(folder.id)) {
-                  authorizedFolders.push(folder)
-                  continue
+                  authorizedFolders.push(folder);
+                  continue;
                 }
                 try {
                   const updated = await bridge.updateSettings({
                     kind: 'grant-folder',
                     folder,
                     access: 'read',
-                  })
-                  shellRef.current = { ...shellRef.current, settings: updated }
-                  setLiveShell(prev => ({ ...prev, settings: updated }))
-                  knownGrantedIds.add(folder.id)
-                  authorizedFolders.push(folder)
+                  });
+                  shellRef.current = { ...shellRef.current, settings: updated };
+                  setLiveShell((prev) => ({ ...prev, settings: updated }));
+                  knownGrantedIds.add(folder.id);
+                  authorizedFolders.push(folder);
                 } catch (err) {
                   folderErrors.push(
                     `文件夹「${folder.name}」授权失败：${err instanceof Error ? err.message : '请稍后重试'}`,
-                  )
+                  );
                 }
               }
             } else {
-              authorizedFolders.push(...folderOutcome.items)
+              authorizedFolders.push(...folderOutcome.items);
             }
           }
 
           if (authorizedFolders.length > 0) {
-            setPendingFolders(prev => ({
+            setPendingFolders((prev) => ({
               ...prev,
               [targetKey]: dedupeById(prev[targetKey] ?? [], authorizedFolders),
-            }))
+            }));
           }
-          const droppedAttachments = attachmentOutcome.items
+          const droppedAttachments = attachmentOutcome.items;
           if (droppedAttachments.length > 0) {
-            setPendingAttachments(prev => ({
+            setPendingAttachments((prev) => ({
               ...prev,
-              [targetKey]: dedupeById(prev[targetKey] ?? [], droppedAttachments),
-            }))
+              [targetKey]: dedupeById(
+                prev[targetKey] ?? [],
+                droppedAttachments,
+              ),
+            }));
           }
 
-          const successParts: string[] = []
+          const successParts: string[] = [];
           if (droppedAttachments.length > 0) {
-            successParts.push(`附件 ${droppedAttachments.map(item => item.name).join('、')}`)
+            successParts.push(
+              `附件 ${droppedAttachments.map((item) => item.name).join('、')}`,
+            );
           }
           if (authorizedFolders.length > 0) {
-            successParts.push(`已授权文件夹 ${authorizedFolders.map(item => item.name).join('、')}`)
+            successParts.push(
+              `已授权文件夹 ${authorizedFolders.map((item) => item.name).join('、')}`,
+            );
           }
 
-          const errorParts: string[] = []
-          if (attachmentOutcome.error) errorParts.push(`附件：${attachmentOutcome.error}`)
-          if (folderErrors.length > 0) errorParts.push(folderErrors.join('；'))
+          const errorParts: string[] = [];
+          if (attachmentOutcome.error)
+            errorParts.push(`附件：${attachmentOutcome.error}`);
+          if (folderErrors.length > 0) errorParts.push(folderErrors.join('；'));
 
           if (successParts.length > 0 && errorParts.length > 0) {
-            notify(`已添加${successParts.join('，')}；部分失败（${errorParts.join('；')}）`)
+            notify(
+              `已添加${successParts.join('，')}；部分失败（${errorParts.join('；')}）`,
+            );
           } else if (successParts.length > 0) {
-            notify(`已添加${successParts.join('，')}`)
+            notify(`已添加${successParts.join('，')}`);
           } else if (errorParts.length > 0) {
-            notify(errorParts.join('；'))
+            notify(errorParts.join('；'));
           } else {
-            notify('未识别到可附加的文件或文件夹')
+            notify('未识别到可附加的文件或文件夹');
           }
         },
-      )
-      return
+      );
+      return;
     }
-    const names = files.map(f => f.webkitRelativePath || f.name).filter(Boolean)
+    const names = files
+      .map((f) => f.webkitRelativePath || f.name)
+      .filter(Boolean);
     if (names.length) {
-      setDrafts(prev => ({
+      setDrafts((prev) => ({
         ...prev,
-        [conversationKey]: [prev[conversationKey] ?? '', ...names].filter(Boolean).join(' '),
-      }))
+        [conversationKey]: [prev[conversationKey] ?? '', ...names]
+          .filter(Boolean)
+          .join(' '),
+      }));
     }
   }
 
@@ -1912,7 +2239,7 @@ function App() {
         <header>
           {app ? (
             <>
-              <button className="back" onClick={() => enter()}>
+              <button type="button" className="back" onClick={() => enter()}>
                 <ArrowLeft /> Bunny
               </button>
               <strong className="truncate">{app.name}</strong>
@@ -1923,7 +2250,7 @@ function App() {
                 <div className="popover">
                   <strong>临时插件</strong>
                   <p>换段生效，点击「翻篇」开始新段。</p>
-                  {activePlugins.map(p => (
+                  {activePlugins.map((p) => (
                     <label key={p.id}>
                       <input
                         type="checkbox"
@@ -1937,7 +2264,11 @@ function App() {
                   ))}
                 </div>
               </details>
-              <button className="mobile" onClick={() => toggle(true)}>
+              <button
+                type="button"
+                className="mobile"
+                onClick={() => toggle(true)}
+              >
                 预览
               </button>
             </>
@@ -1950,6 +2281,7 @@ function App() {
               <span className="pill">{status.label}</span>
               <nav className="ml-auto flex">
                 <button
+                  type="button"
                   title={boardOpen ? '收起看板' : '展开看板'}
                   aria-pressed={boardOpen}
                   onClick={() => show(boardOpen ? undefined : 'tasks')}
@@ -1957,6 +2289,7 @@ function App() {
                   <PanelRight />
                 </button>
                 <button
+                  type="button"
                   title="小程序"
                   aria-pressed={panel === 'miniapps'}
                   onClick={() => show('miniapps')}
@@ -1964,6 +2297,7 @@ function App() {
                   <LayoutGrid />
                 </button>
                 <button
+                  type="button"
                   title="设置"
                   aria-pressed={panel === 'settings'}
                   onClick={() => show('settings')}
@@ -1976,20 +2310,21 @@ function App() {
         </header>
         {app && notice && (
           <button
+            type="button"
             className="notice"
             onClick={() => {
               if (bridge) {
-                const targetNoticeId = notice.id
+                const targetNoticeId = notice.id;
                 void bridge
                   .markNoticeRead(targetNoticeId)
                   .then(() => {
-                    markHandled(previous => [...previous, targetNoticeId])
+                    markHandled((previous) => [...previous, targetNoticeId]);
                   })
-                  .catch(() => undefined)
+                  .catch(() => undefined);
               } else {
-                markHandled(previous => [...previous, notice.id])
+                markHandled((previous) => [...previous, notice.id]);
               }
-              enter()
+              enter();
             }}
           >
             <Rabbit /> {notice.text}
@@ -2011,7 +2346,9 @@ function App() {
               card={card}
               resolve={handleResolveCard}
               allowAlwaysSupported={
-                card.kind === 'permission' ? Boolean(allowAlwaysByCardId[card.id]) : false
+                card.kind === 'permission'
+                  ? Boolean(allowAlwaysByCardId[card.id])
+                  : false
               }
               submitting={submittingCardId === card.id}
             />
@@ -2022,15 +2359,17 @@ function App() {
             question={activeBtw.question}
             result={activeBtw.result}
             onClose={() => {
-              btwSeqRef.current += 1
-              setActiveBtw(null)
+              btwSeqRef.current += 1;
+              setActiveBtw(null);
             }}
           />
         )}
         <Composer
           key={`composer-${conversationKey}`}
           value={draft}
-          change={value => setDrafts(prev => ({ ...prev, [conversationKey]: value }))}
+          change={(value) =>
+            setDrafts((prev) => ({ ...prev, [conversationKey]: value }))
+          }
           send={send}
           flip={flip}
           detail={!!app}
@@ -2039,7 +2378,7 @@ function App() {
           busy={busy}
           deliveryMode={deliveryMode}
           onDeliveryModeChange={(mode: 'steer' | 'enqueue') =>
-            setDeliveryModes(prev => ({ ...prev, [conversationKey]: mode }))
+            setDeliveryModes((prev) => ({ ...prev, [conversationKey]: mode }))
           }
           queue={queueMessages}
           onEditQueued={handleEditQueued}
@@ -2047,26 +2386,34 @@ function App() {
           onDeleteQueued={handleDeleteQueued}
           attachments={attachments}
           folders={folders}
-          onPickAttachments={isElectron && hasRealtime ? handlePickAttachments : undefined}
+          onPickAttachments={
+            isElectron && hasRealtime ? handlePickAttachments : undefined
+          }
           onRemoveAttachment={handleRemoveAttachment}
           onRemoveFolder={handleRemoveFolder}
           runningTasks={runningTasks}
-          onStopCurrent={!isElectron || hasRealtime ? handleStopCurrent : undefined}
+          onStopCurrent={
+            !isElectron || hasRealtime ? handleStopCurrent : undefined
+          }
           onStopTask={!isElectron || hasRealtime ? handleStopTask : undefined}
           onStopAll={handleStopAll}
           onCompact={!isElectron || hasRealtime ? handleCompact : undefined}
           activeSegmentId={activeSegmentId}
           turnOverConfirmation={pendingTurnOver}
-          onPrepareTurnOver={!isElectron || hasRealtime ? handlePrepareTurnOver : undefined}
-          onConfirmTurnOver={!isElectron || hasRealtime ? handleConfirmTurnOver : undefined}
+          onPrepareTurnOver={
+            !isElectron || hasRealtime ? handlePrepareTurnOver : undefined
+          }
+          onConfirmTurnOver={
+            !isElectron || hasRealtime ? handleConfirmTurnOver : undefined
+          }
           onCancelTurnOver={() => clearTurnOverConfirmation(conversationKey)}
           turnOverError={turnOverError}
           onDismissTurnOverError={() =>
-            setTurnOverErrors(prev => {
-              if (!prev[conversationKey]) return prev
-              const next = { ...prev }
-              delete next[conversationKey]
-              return next
+            setTurnOverErrors((prev) => {
+              if (!prev[conversationKey]) return prev;
+              const next = { ...prev };
+              delete next[conversationKey];
+              return next;
             })
           }
           slashCommands={slashCommands}
@@ -2106,7 +2453,7 @@ function App() {
               history={history}
               decision={answers.replace}
               board={activeShell.board}
-              onSearch={isElectron ? q => void refreshHistory(q) : undefined}
+              onSearch={isElectron ? (q) => void refreshHistory(q) : undefined}
               onOpenCliPanel={openChatDrawer}
             />
           )}
@@ -2127,34 +2474,42 @@ function App() {
         extensionsTab={extensionsTab}
         extensionsFocusSeq={extensionsFocusSeq}
         activeConversationId={conversationId}
-        onChooseAndGrantFolder={isElectron ? handleChooseAndGrantFolder : undefined}
+        onChooseAndGrantFolder={
+          isElectron ? handleChooseAndGrantFolder : undefined
+        }
         onRevokeFolder={isElectron ? handleRevokeAuthorizedFolder : undefined}
         onNotify={notify}
         onAccountUpdated={refreshSettingsFromCore}
         onExtensionsUpdated={handleExtensionsUpdated}
         onSkillsChanged={loadSlashCommands}
-        onOpenMiniApp={pluginId => {
-          const matched = activeShell.board.miniapps.find(a => a.id === pluginId)
+        onOpenMiniApp={(pluginId) => {
+          const matched = activeShell.board.miniapps.find(
+            (a) => a.id === pluginId,
+          );
           if (matched) {
-            enter(matched)
-            return
+            enter(matched);
+            return;
           }
           if (bridge) {
             void bridge
               .listMiniApps()
-              .then(list => {
-                setLiveShell(prev => ({ ...prev, board: { ...prev.board, miniapps: list } }))
-                const fresh = list.find(a => a.id === pluginId)
-                if (fresh) enter(fresh)
-                else notify('该插件对应的小程序尚未就绪，请稍后刷新重试')
+              .then((list) => {
+                setLiveShell((prev) => ({
+                  ...prev,
+                  board: { ...prev.board, miniapps: list },
+                }));
+                const fresh = list.find((a) => a.id === pluginId);
+                if (fresh) enter(fresh);
+                else notify('该插件对应的小程序尚未就绪，请稍后刷新重试');
               })
-              .catch(() => notify('打开小程序失败，请稍后重试'))
+              .catch(() => notify('打开小程序失败，请稍后重试'));
           }
         }}
       />
-      {toast && <output role="status">{toast}</output>}
+      {toast && <output>{toast}</output>}
     </main>
-  )
+  );
 }
 
-createRoot(document.getElementById('root')!).render(<App />)
+const rootEl = document.getElementById('root');
+if (rootEl) createRoot(rootEl).render(<App />);

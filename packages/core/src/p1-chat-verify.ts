@@ -11,7 +11,7 @@ import {
 import http from 'node:http';
 import { homedir } from 'node:os';
 import path from 'node:path';
-
+import type { CoreCliGoalState } from '@tiny-bunny/core-contract';
 import type {
   ChatMessage,
   CliBtwResult,
@@ -28,8 +28,10 @@ import type {
   CliUsageSummary,
   SendConversationResult,
 } from '@tiny-bunny/shared-contract';
-import type { CoreCliGoalState } from '@tiny-bunny/core-contract';
-import { assertSafeIsolatedDataDir, resolveIsolatedDataDir } from './data-dir.js';
+import {
+  assertSafeIsolatedDataDir,
+  resolveIsolatedDataDir,
+} from './data-dir.js';
 import { startCoreServer } from './server/http-server.js';
 
 interface RawHttpResponse {
@@ -58,7 +60,9 @@ function rawHttpRequest(options: {
           ...(options.body !== undefined
             ? {
                 'Content-Type': 'application/json',
-                'Content-Length': String(Buffer.byteLength(options.body, 'utf8')),
+                'Content-Length': String(
+                  Buffer.byteLength(options.body, 'utf8'),
+                ),
               }
             : {}),
           ...options.headers,
@@ -140,7 +144,10 @@ function resolveVerifyWorkspace(options: {
 }
 
 export async function runP1ChatVerify(
-  cliOptions: { readonly dataDir?: string; readonly keepDataDir?: boolean } = {},
+  cliOptions: {
+    readonly dataDir?: string;
+    readonly keepDataDir?: boolean;
+  } = {},
 ): Promise<void> {
   const { runRoot } = resolveVerifyWorkspace({
     explicitDir: cliOptions.dataDir,
@@ -157,7 +164,9 @@ export async function runP1ChatVerify(
     };
 
     // 0. Exclusive workspace & external directory zero-touch guard
-    const simExternalParent = mkdtempSync(path.join(runRoot, 'external-parent-guard-'));
+    const simExternalParent = mkdtempSync(
+      path.join(runRoot, 'external-parent-guard-'),
+    );
     const sentinelFile = path.join(simExternalParent, 'notes.txt');
     writeFileSync(sentinelFile, 'pre-existing-chat-notes-intact\n', 'utf8');
     const probeWorkspace = resolveVerifyWorkspace({
@@ -176,7 +185,9 @@ export async function runP1ChatVerify(
     );
 
     const homeMinimaxDir = path.join(homedir(), '.minimax');
-    const homeMinimaxBefore = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+    const homeMinimaxBefore = existsSync(homeMinimaxDir)
+      ? statSync(homeMinimaxDir).mtimeMs
+      : null;
 
     const dataDir = path.join(runRoot, 'main-run');
     mkdirSync(dataDir, { recursive: true });
@@ -207,7 +218,11 @@ export async function runP1ChatVerify(
       enableLiveMcp: false,
       writeIpcFile: false,
     });
-    assert.equal(server1.engine.isLiveRuntimeActive, true, 'Live runtime must start for P1-C verify');
+    assert.equal(
+      server1.engine.isLiveRuntimeActive,
+      true,
+      'Live runtime must start for P1-C verify',
+    );
 
     const liveHost = server1.engine.getLiveRuntimeHost();
     assert.ok(liveHost, 'Live host must be active');
@@ -267,7 +282,11 @@ export async function runP1ChatVerify(
         reviewRequest: { kind: 'uncommitted', includeUntracked: true },
       }),
     });
-    assert.equal(badBothRes.status, 400, 'clientIntent and reviewRequest must be mutually exclusive');
+    assert.equal(
+      badBothRes.status,
+      400,
+      'clientIntent and reviewRequest must be mutually exclusive',
+    );
 
     const planEntryRes = await rawHttpRequest({
       port: server1.port,
@@ -283,7 +302,10 @@ export async function runP1ChatVerify(
       }),
     });
     assert.equal(planEntryRes.status, 200);
-    assert.equal(planEntryRes.json<SendConversationResult>().deliveryMode, 'send');
+    assert.equal(
+      planEntryRes.json<SendConversationResult>().deliveryMode,
+      'send',
+    );
     await server1.engine.waitForIdle();
     assert.equal(sentPayloads.at(-1)?.clientIntent, 'plan-entry');
 
@@ -330,9 +352,13 @@ export async function runP1ChatVerify(
     });
     assert.equal(reviewSendRes.status, 200);
     await server1.engine.waitForIdle();
-    assert.deepEqual(sentPayloads.at(-1)?.reviewRequest, { scope: 'local_changes' });
+    assert.deepEqual(sentPayloads.at(-1)?.reviewRequest, {
+      scope: 'local_changes',
+    });
     assert.ok(sentPayloads.at(-1)?.content?.includes('Code Review Request'));
-    pass('Typed Plan (plan-entry/plan-exit) & Review send path + plan state verified');
+    pass(
+      'Typed Plan (plan-entry/plan-exit) & Review send path + plan state verified',
+    );
 
     // 2. Goal lifecycle: create, get, pause, budget clear, resume, wrong goalId 404, delete
     const goalState0 = (
@@ -351,7 +377,10 @@ export async function runP1ChatVerify(
         method: 'POST',
         path: '/v1/cli/chat/conversations/bunny/goal',
         headers: authHeaders(server1.ownerToken, server1.port),
-        body: JSON.stringify({ objective: 'Ship P1-C cleanly', tokenBudget: 50_000 }),
+        body: JSON.stringify({
+          objective: 'Ship P1-C cleanly',
+          tokenBudget: 50_000,
+        }),
       });
       assert.equal(createdGoalRes.status, 200);
       const goal = createdGoalRes.json<CliGoal>();
@@ -369,14 +398,21 @@ export async function runP1ChatVerify(
       assert.equal(pausedGoalRes.status, 200);
       const pausedGoal = pausedGoalRes.json<CliGoal>();
       assert.equal(pausedGoal.state, 'paused');
-      assert.equal(pausedGoal.tokenBudget, undefined, 'Explicit tokenBudget: null must clear budget');
+      assert.equal(
+        pausedGoal.tokenBudget,
+        undefined,
+        'Explicit tokenBudget: null must clear budget',
+      );
 
       const resumedGoalRes = await rawHttpRequest({
         port: server1.port,
         method: 'PATCH',
         path: `/v1/cli/chat/conversations/bunny/goal/${encodeURIComponent(goal.id)}`,
         headers: authHeaders(server1.ownerToken, server1.port),
-        body: JSON.stringify({ state: 'active', objective: 'Ship P1-C with zero defects' }),
+        body: JSON.stringify({
+          state: 'active',
+          objective: 'Ship P1-C with zero defects',
+        }),
       });
       assert.equal(resumedGoalRes.status, 200);
       assert.equal(resumedGoalRes.json<CliGoal>().state, 'active');
@@ -407,11 +443,17 @@ export async function runP1ChatVerify(
       ).json<CoreCliGoalState>();
       assert.equal(goalAfterDelete.goal, undefined);
     }
-    pass('Goal lifecycle (create, budget set/clear, pause/resume, goalId check & delete) verified');
+    pass(
+      'Goal lifecycle (create, budget set/clear, pause/resume, goalId check & delete) verified',
+    );
 
     // 3. /usage real usage summary — strictly omit unknown costUsd (NEVER fabricate 0!)
-    const origGetUsage = liveHost.cliService.getSessionUsage.bind(liveHost.cliService);
-    const origGetUsageSummary = liveHost.cliService.getSessionUsageSummary.bind(liveHost.cliService);
+    const origGetUsage = liveHost.cliService.getSessionUsage.bind(
+      liveHost.cliService,
+    );
+    const origGetUsageSummary = liveHost.cliService.getSessionUsageSummary.bind(
+      liveHost.cliService,
+    );
 
     liveHost.cliService.getSessionUsage = (async () => ({
       summary: {
@@ -487,17 +529,21 @@ export async function runP1ChatVerify(
 
     liveHost.cliService.getSessionUsage = origGetUsage;
     liveHost.cliService.getSessionUsageSummary = origGetUsageSummary;
-    pass('/usage summary (token aggregation, speed, strict omission of unpriced costUsd) verified');
+    pass(
+      '/usage summary (token aggregation, speed, strict omission of unpriced costUsd) verified',
+    );
 
     // 4. Visible sessions, hidden-session filtering, tree, rename/archive, fork, two-step rewind & edit
     const createdVisible = await liveHost.cliService.createSession({
       name: 'bunny',
       title: 'Visible Research Thread',
     });
-    const rawVisibleId = createdVisible.sessionId ?? createdVisible.session?.sessionId;
+    const rawVisibleId =
+      createdVisible.sessionId ?? createdVisible.session?.sessionId;
     assert.ok(rawVisibleId, 'Upstream createSession must return a sessionId');
 
-    const bunnyRootId = (await liveHost.cliService.getBunnyRoot()).mainSessionId;
+    const bunnyRootId = (await liveHost.cliService.getBunnyRoot())
+      .mainSessionId;
 
     const listRes = await rawHttpRequest({
       port: server1.port,
@@ -507,13 +553,22 @@ export async function runP1ChatVerify(
     });
     assert.equal(listRes.status, 200);
     assert.ok(
-      !listRes.body.includes(rawVisibleId) && !listRes.body.includes(bunnyRootId),
+      !listRes.body.includes(rawVisibleId) &&
+        !listRes.body.includes(bunnyRootId),
       'Session list must NEVER leak raw runtime session IDs or hidden Bunny root session ID',
     );
     const listed = listRes.json<CliSessionList>();
-    const visibleSession = listed.sessions.find((s) => s.title === 'Visible Research Thread');
-    assert.ok(visibleSession, 'User-visible session must appear in GET /v1/cli/chat/sessions');
-    assert.ok(visibleSession.id.startsWith('session:'), 'Visible session ID must be an opaque session: handle');
+    const visibleSession = listed.sessions.find(
+      (s) => s.title === 'Visible Research Thread',
+    );
+    assert.ok(
+      visibleSession,
+      'User-visible session must appear in GET /v1/cli/chat/sessions',
+    );
+    assert.ok(
+      visibleSession.id.startsWith('session:'),
+      'Visible session ID must be an opaque session: handle',
+    );
 
     // Direct raw runtime session ID must be rejected with 404
     const rawIdAttemptRes = await rawHttpRequest({
@@ -522,7 +577,11 @@ export async function runP1ChatVerify(
       path: `/v1/cli/chat/sessions/${encodeURIComponent(rawVisibleId)}/messages`,
       headers: authHeaders(server1.ownerToken, server1.port),
     });
-    assert.equal(rawIdAttemptRes.status, 404, 'Raw runtime sessionId must be rejected on public sessions route');
+    assert.equal(
+      rawIdAttemptRes.status,
+      404,
+      'Raw runtime sessionId must be rejected on public sessions route',
+    );
 
     // Rename & archive/unarchive
     const renameRes = await rawHttpRequest({
@@ -556,7 +615,9 @@ export async function runP1ChatVerify(
         headers: authHeaders(server1.ownerToken, server1.port),
       })
     ).json<CliSessionList>();
-    assert.ok(listWithArchived.sessions.some((s) => s.id === visibleSession.id));
+    assert.ok(
+      listWithArchived.sessions.some((s) => s.id === visibleSession.id),
+    );
 
     await rawHttpRequest({
       port: server1.port,
@@ -574,9 +635,24 @@ export async function runP1ChatVerify(
       editContent?: string;
       timestamp: number;
     }> = [
-      { msgId: 'u-msg-1', role: 'user', msgContent: 'First question', timestamp: Date.now() - 2000 },
-      { msgId: 'a-msg-1', role: 'assistant', msgContent: 'First answer', timestamp: Date.now() - 1000 },
-      { msgId: 'u-msg-2', role: 'user', msgContent: 'Second question', timestamp: Date.now() },
+      {
+        msgId: 'u-msg-1',
+        role: 'user',
+        msgContent: 'First question',
+        timestamp: Date.now() - 2000,
+      },
+      {
+        msgId: 'a-msg-1',
+        role: 'assistant',
+        msgContent: 'First answer',
+        timestamp: Date.now() - 1000,
+      },
+      {
+        msgId: 'u-msg-2',
+        role: 'user',
+        msgContent: 'Second question',
+        timestamp: Date.now(),
+      },
     ];
     let mockConflict = true;
     let mockMultiTurnLateConflict = false;
@@ -586,7 +662,9 @@ export async function runP1ChatVerify(
       parentSessionId: rawVisibleId,
       title: 'Forked Branch',
     });
-    const rawForkChildId = forkedChildSession.sessionId ?? forkedChildSession.session?.sessionId!;
+    const rawForkChildId =
+      forkedChildSession.sessionId ?? forkedChildSession.session?.sessionId;
+    assert.ok(rawForkChildId, 'expected forked child session id');
 
     liveHost.cliService.getMessages = (async (req: { id: string }) => {
       if (req.id === rawVisibleId) {
@@ -659,7 +737,9 @@ export async function runP1ChatVerify(
       deletedMessageIds: ['u-msg-2'],
     })) as typeof liveHost.cliService.rewindSession;
 
-    liveHost.cliService.editSessionMessage = (async (req: { content: string }) => {
+    liveHost.cliService.editSessionMessage = (async (req: {
+      content: string;
+    }) => {
       editedText = req.content;
       return { rewound: true, userMessageId: 'u-msg-1' };
     }) as typeof liveHost.cliService.editSessionMessage;
@@ -683,7 +763,10 @@ export async function runP1ChatVerify(
       body: JSON.stringify({ messageId: 'a-msg-1', isolateWorktree: false }),
     });
     assert.equal(forkRes.status, 200);
-    assert.ok(!forkRes.body.includes(rawForkChildId), 'Fork response must use opaque session handle');
+    assert.ok(
+      !forkRes.body.includes(rawForkChildId),
+      'Fork response must use opaque session handle',
+    );
     const forkedView = forkRes.json<CliSession>();
     assert.ok(forkedView.id.startsWith('session:'));
 
@@ -696,7 +779,10 @@ export async function runP1ChatVerify(
     assert.equal(treeRes.status, 200);
     const tree = treeRes.json<CliSessionTree>();
     assert.equal(tree.session.id, visibleSession.id);
-    assert.ok(tree.children.some((c) => c.session.id === forkedView.id), 'Session tree must include forked child');
+    assert.ok(
+      tree.children.some((c) => c.session.id === forkedView.id),
+      'Session tree must include forked child',
+    );
 
     // Rewind preview with conflict -> sanitize path label & reject apply with `conflict`
     const conflictPreviewRes = await rawHttpRequest({
@@ -708,7 +794,8 @@ export async function runP1ChatVerify(
     });
     assert.equal(conflictPreviewRes.status, 200);
     assert.ok(
-      !conflictPreviewRes.body.includes('secret-user') && !conflictPreviewRes.body.includes('C:\\'),
+      !conflictPreviewRes.body.includes('secret-user') &&
+        !conflictPreviewRes.body.includes('C:\\'),
       'Rewind preview must NEVER leak raw host paths',
     );
     const conflictPreview = conflictPreviewRes.json<CliRewindPreview>();
@@ -724,7 +811,10 @@ export async function runP1ChatVerify(
         body: JSON.stringify({ previewId: conflictPreview.previewId }),
       })
     ).json<CliRewindResult>();
-    assert.deepEqual(applyConflictRes, { status: 'rejected', reason: 'conflict' });
+    assert.deepEqual(applyConflictRes, {
+      status: 'rejected',
+      reason: 'conflict',
+    });
 
     // Multi-turn same file: turn 1 ready + turn 2 skipped -> merged as `conflict` (conflict wins)
     mockMultiTurnLateConflict = true;
@@ -734,7 +824,10 @@ export async function runP1ChatVerify(
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
         headers: authHeaders(server1.ownerToken, server1.port),
-        body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
+        body: JSON.stringify({
+          messageId: 'u-msg-2',
+          includeFileChanges: true,
+        }),
       })
     ).json<CliRewindPreview>();
     assert.equal(multiTurnConflictPreview.files.length, 1);
@@ -753,7 +846,10 @@ export async function runP1ChatVerify(
         body: JSON.stringify({ previewId: multiTurnConflictPreview.previewId }),
       })
     ).json<CliRewindResult>();
-    assert.deepEqual(applyMultiTurnConflict, { status: 'rejected', reason: 'conflict' });
+    assert.deepEqual(applyMultiTurnConflict, {
+      status: 'rejected',
+      reason: 'conflict',
+    });
     mockMultiTurnLateConflict = false;
 
     // Equal-length content edit & editContent mutation must invalidate rewind preview as `stale`
@@ -764,11 +860,14 @@ export async function runP1ChatVerify(
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
         headers: authHeaders(server1.ownerToken, server1.port),
-        body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
+        body: JSON.stringify({
+          messageId: 'u-msg-2',
+          includeFileChanges: true,
+        }),
       })
     ).json<CliRewindPreview>();
-    assert.equal(mockMessages[2]!.msgContent.length, 'Second questioX'.length);
-    mockMessages[2]!.msgContent = 'Second questioX';
+    assert.equal(mockMessages[2].msgContent.length, 'Second questioX'.length);
+    mockMessages[2].msgContent = 'Second questioX';
     const applyEqualLenStale = (
       await rawHttpRequest({
         port: server1.port,
@@ -790,10 +889,13 @@ export async function runP1ChatVerify(
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
         headers: authHeaders(server1.ownerToken, server1.port),
-        body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
+        body: JSON.stringify({
+          messageId: 'u-msg-2',
+          includeFileChanges: true,
+        }),
       })
     ).json<CliRewindPreview>();
-    mockMessages[2]!.editContent = 'Edited variant';
+    mockMessages[2].editContent = 'Edited variant';
     const applyEditContentStale = (
       await rawHttpRequest({
         port: server1.port,
@@ -816,7 +918,10 @@ export async function runP1ChatVerify(
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
         headers: authHeaders(server1.ownerToken, server1.port),
-        body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
+        body: JSON.stringify({
+          messageId: 'u-msg-2',
+          includeFileChanges: true,
+        }),
       })
     ).json<CliRewindPreview>();
     mockMessages.push({
@@ -843,7 +948,10 @@ export async function runP1ChatVerify(
         method: 'POST',
         path: `/v1/cli/chat/sessions/${encodeURIComponent(visibleSession.id)}/rewind/preview`,
         headers: authHeaders(server1.ownerToken, server1.port),
-        body: JSON.stringify({ messageId: 'u-msg-2', includeFileChanges: true }),
+        body: JSON.stringify({
+          messageId: 'u-msg-2',
+          includeFileChanges: true,
+        }),
       })
     ).json<CliRewindPreview>();
     assert.equal(freshPreview.files[0]?.state, 'ready');
@@ -868,16 +976,22 @@ export async function runP1ChatVerify(
     });
     assert.equal(editRes.status, 204);
     assert.equal(editedText, 'Edited first question');
-    pass('Visible sessions (hidden filtering, opaque handles, rename/archive, tree, fork, two-step rewind & edit) verified');
+    pass(
+      'Visible sessions (hidden filtering, opaque handles, rename/archive, tree, fork, two-step rewind & edit) verified',
+    );
 
     // 5. /btw side question idempotency & zero parent pollution
-    const parentMsgCountBefore = server1.engine.getSnapshot().state.bunny.messages.length;
+    const parentMsgCountBefore =
+      server1.engine.getSnapshot().state.bunny.messages.length;
     const btwRes1 = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/chat/conversations/bunny/btw',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ requestId: 'btw-req-1', text: 'Quick clarification on schema?' }),
+      body: JSON.stringify({
+        requestId: 'btw-req-1',
+        text: 'Quick clarification on schema?',
+      }),
     });
     assert.equal(btwRes1.status, 200);
     const btw1 = btwRes1.json<CliBtwResult>();
@@ -894,7 +1008,10 @@ export async function runP1ChatVerify(
       method: 'POST',
       path: '/v1/cli/chat/conversations/bunny/btw',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ requestId: 'btw-req-1', text: 'Quick clarification on schema?' }),
+      body: JSON.stringify({
+        requestId: 'btw-req-1',
+        text: 'Quick clarification on schema?',
+      }),
     });
     assert.equal(btwResDup.status, 200);
     assert.equal(btwResDup.json<CliBtwResult>().id, btw1.id);
@@ -919,8 +1036,12 @@ export async function runP1ChatVerify(
     assert.equal(btwGetRes.json<CliBtwResult>().id, btw1.id);
 
     // Regression (a35f05f04b09): in-flight /btw record must never be evicted by terminal LRU pruning
-    const origCreateSessionBtw = liveHost.cliService.createSession.bind(liveHost.cliService);
-    const origSendMessageBtw = liveHost.cliService.sendMessage.bind(liveHost.cliService);
+    const origCreateSessionBtw = liveHost.cliService.createSession.bind(
+      liveHost.cliService,
+    );
+    const origSendMessageBtw = liveHost.cliService.sendMessage.bind(
+      liveHost.cliService,
+    );
     let releaseSlowBtw!: () => void;
     const slowBtwGate = new Promise<void>((resolve) => {
       releaseSlowBtw = resolve;
@@ -934,7 +1055,9 @@ export async function runP1ChatVerify(
         slowBtwStarted();
         await slowBtwGate;
       }
-      return { sessionId: `side-${Date.now()}-${Math.random().toString(16).slice(2)}` };
+      return {
+        sessionId: `side-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+      };
     }) as typeof liveHost.cliService.createSession;
     liveHost.cliService.sendMessage = (async () => ({
       ok: true as const,
@@ -980,11 +1103,19 @@ export async function runP1ChatVerify(
     liveHost.cliService.createSession = origCreateSessionBtw;
     liveHost.cliService.sendMessage = origSendMessageBtw;
 
-    pass('/btw side question (idempotency, conflict guard, in-flight LRU protection, readback & zero parent pollution) verified');
+    pass(
+      '/btw side question (idempotency, conflict guard, in-flight LRU protection, readback & zero parent pollution) verified',
+    );
 
     // 6. Slash command catalog (/cost alias, Bunny commands, dynamic skill, internal guard & execution)
     liveHost.cliService.listRuntimeSkills = (async () => ({
-      skills: [{ name: 'deploy-preview', description: 'Deploy preview environment', enabled: true }],
+      skills: [
+        {
+          name: 'deploy-preview',
+          description: 'Deploy preview environment',
+          enabled: true,
+        },
+      ],
     })) as unknown as typeof liveHost.cliService.listRuntimeSkills;
 
     const cmdsRes = await rawHttpRequest({
@@ -996,12 +1127,30 @@ export async function runP1ChatVerify(
     assert.equal(cmdsRes.status, 200);
     const commands = cmdsRes.json<CliSlashCommand[]>();
     const usageCmd = commands.find((c) => c.name === 'usage');
-    assert.ok(usageCmd && usageCmd.aliases.includes('cost'), '/usage must declare /cost as alias');
-    assert.ok(commands.some((c) => c.name === 'new-bunny' && c.source === 'bunny'));
+    assert.ok(
+      usageCmd?.aliases.includes('cost'),
+      '/usage must declare /cost as alias',
+    );
+    assert.ok(
+      commands.some((c) => c.name === 'new-bunny' && c.source === 'bunny'),
+    );
     assert.ok(commands.some((c) => c.name === 'space' && c.source === 'bunny'));
-    assert.ok(commands.some((c) => c.name === 'library' && c.source === 'bunny'));
-    assert.ok(commands.some((c) => c.name === 'deploy-preview' && c.source === 'skill'));
-    for (const internalName of ['archive', 'config', 'decision', 'allow', 'always', 'deny', 'permissions', 'stop']) {
+    assert.ok(
+      commands.some((c) => c.name === 'library' && c.source === 'bunny'),
+    );
+    assert.ok(
+      commands.some((c) => c.name === 'deploy-preview' && c.source === 'skill'),
+    );
+    for (const internalName of [
+      'archive',
+      'config',
+      'decision',
+      'allow',
+      'always',
+      'deny',
+      'permissions',
+      'stop',
+    ]) {
       assert.ok(
         !commands.some((c) => c.name === internalName),
         `Internal command /${internalName} must NOT appear in default slash catalog`,
@@ -1048,7 +1197,9 @@ export async function runP1ChatVerify(
       })
     ).json<CliCommandResult>();
     assert.deepEqual(suggExec, { status: 'handled' });
-    pass('Slash command catalog (/cost alias, Bunny commands, dynamic skill, internal guard & execution) verified');
+    pass(
+      'Slash command catalog (/cost alias, Bunny commands, dynamic skill, internal guard & execution) verified',
+    );
 
     // 7. Feature flags (ptc / promptSuggestion) persistence across Core restart & ~/.minimax zero-touch
     const setPtcRes = (
@@ -1093,8 +1244,16 @@ export async function runP1ChatVerify(
         headers: authHeaders(server2.ownerToken, server2.port),
       })
     ).json<CliChatFlagState>();
-    assert.equal(restartedPtc.configured, false, 'ptc=false must persist across restart');
-    assert.equal(restartedPtc.effective, false, 'ptc effective must match persisted value after restart');
+    assert.equal(
+      restartedPtc.configured,
+      false,
+      'ptc=false must persist across restart',
+    );
+    assert.equal(
+      restartedPtc.effective,
+      false,
+      'ptc effective must match persisted value after restart',
+    );
     assert.equal(restartedPtc.applies, 'next-context');
 
     const restartedSugg = (
@@ -1105,7 +1264,11 @@ export async function runP1ChatVerify(
         headers: authHeaders(server2.ownerToken, server2.port),
       })
     ).json<CliChatFlagState>();
-    assert.equal(restartedSugg.configured, true, 'promptSuggestion=true must persist across restart');
+    assert.equal(
+      restartedSugg.configured,
+      true,
+      'promptSuggestion=true must persist across restart',
+    );
     assert.equal(restartedSugg.effective, true);
     assert.equal(restartedSugg.applies, 'now');
 
@@ -1126,10 +1289,15 @@ export async function runP1ChatVerify(
     // Regression (7463f0608771): unconditional boot reconciliation & configured/effective separation
     const liveHost2 = server2.engine.getLiveRuntimeHost();
     assert.ok(liveHost2, 'Restarted live runtime host must exist');
-    const origGetPtc2 = liveHost2.cliService.getPtcEnabled.bind(liveHost2.cliService);
-    const origSetPtc2 = liveHost2.cliService.setPtcEnabled.bind(liveHost2.cliService);
+    const origGetPtc2 = liveHost2.cliService.getPtcEnabled.bind(
+      liveHost2.cliService,
+    );
+    const origSetPtc2 = liveHost2.cliService.setPtcEnabled.bind(
+      liveHost2.cliService,
+    );
     let bootReconcileTarget: boolean | undefined;
-    liveHost2.cliService.getPtcEnabled = (async () => true) as typeof liveHost2.cliService.getPtcEnabled;
+    liveHost2.cliService.getPtcEnabled = (async () =>
+      true) as typeof liveHost2.cliService.getPtcEnabled;
     liveHost2.cliService.setPtcEnabled = (async (val: boolean) => {
       bootReconcileTarget = val;
       throw new Error('simulated runtime ptc write failure');
@@ -1156,7 +1324,9 @@ export async function runP1ChatVerify(
     await server2.engine.cliChat.syncPersistedFlagsToLiveHost(liveHost2);
 
     // Regression (08de4db3f562): promptSuggestion runtime failure rolls back persisted state
-    const origSetSugg2 = liveHost2.cliService.setPromptSuggestionEnabled.bind(liveHost2.cliService);
+    const origSetSugg2 = liveHost2.cliService.setPromptSuggestionEnabled.bind(
+      liveHost2.cliService,
+    );
     liveHost2.cliService.setPromptSuggestionEnabled = (async () => {
       throw new Error('simulated runtime promptSuggestion failure');
     }) as typeof liveHost2.cliService.setPromptSuggestionEnabled;
@@ -1167,7 +1337,10 @@ export async function runP1ChatVerify(
       headers: authHeaders(server2.ownerToken, server2.port),
       body: JSON.stringify({ enabled: false }),
     });
-    assert.ok(failedSuggRes.status >= 400, 'Non-whitelist promptSuggestion failure must return error');
+    assert.ok(
+      failedSuggRes.status >= 400,
+      'Non-whitelist promptSuggestion failure must return error',
+    );
     liveHost2.cliService.setPromptSuggestionEnabled = origSetSugg2;
     const afterFailedSugg = (
       await rawHttpRequest({
@@ -1183,21 +1356,32 @@ export async function runP1ChatVerify(
       'Failed promptSuggestion update must roll back persisted configured value to true',
     );
 
-    const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+    const homeMinimaxAfter = existsSync(homeMinimaxDir)
+      ? statSync(homeMinimaxDir).mtimeMs
+      : null;
     assert.equal(
       homeMinimaxAfter,
       homeMinimaxBefore,
       '~/.minimax must remain completely untouched by P1-C verification',
     );
-    pass('Feature flags (ptc & promptSuggestion) restart persistence & ~/.minimax zero-touch isolation verified');
+    pass(
+      'Feature flags (ptc & promptSuggestion) restart persistence & ~/.minimax zero-touch isolation verified',
+    );
 
-    console.log(`\n[tiny-bunny] P1-C chat & commands verification PASSED (${checks.length} check groups).`);
+    console.log(
+      `\n[tiny-bunny] P1-C chat & commands verification PASSED (${checks.length} check groups).`,
+    );
   } finally {
     await server1?.close().catch(() => undefined);
     await server2?.close().catch(() => undefined);
     if (!cliOptions.keepDataDir) {
       try {
-        rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        rmSync(runRoot, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 50,
+        });
       } catch {
         // best-effort cleanup
       }
@@ -1208,7 +1392,7 @@ export async function runP1ChatVerify(
 const parsedArgs = parseVerifyArgs(process.argv.slice(2));
 const strippedArgv: string[] = process.argv.slice(0, 2);
 for (let i = 2; i < process.argv.length; i += 1) {
-  const arg = process.argv[i]!;
+  const arg = process.argv[i];
   if (arg === '--data-dir') {
     i += 1;
     continue;

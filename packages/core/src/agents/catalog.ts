@@ -1,18 +1,27 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 
 import type { CreateLocalRuntimeHostOptions } from '@mavis/local-runtime-v2/process-local';
 
 import { normalizeAppDetailAgentName } from './app-detail.js';
 import {
-  TINY_BUNNY_ROLE_AGENT_NAMES,
   normalizeUniqueStringList,
+  TINY_BUNNY_ROLE_AGENT_NAMES,
   type TinyBunnyRoleAgentName,
 } from './roles.js';
 
-export const CAPABILITY_CATALOG_BLOCK_START = '<!-- tiny-bunny:capability-catalog:start -->';
-export const CAPABILITY_CATALOG_BLOCK_END = '<!-- tiny-bunny:capability-catalog:end -->';
+export const CAPABILITY_CATALOG_BLOCK_START =
+  '<!-- tiny-bunny:capability-catalog:start -->';
+export const CAPABILITY_CATALOG_BLOCK_END =
+  '<!-- tiny-bunny:capability-catalog:end -->';
 
 export interface CapabilityCatalogPluginEntry {
   /** Plugin / MiniApp / MCP logical ID. */
@@ -78,9 +87,21 @@ function stripHtmlCommentDelimiters(raw: string): string {
  * and control characters so untrusted plugin metadata cannot break catalog framing or inject
  * prompt/Markdown structures.
  */
-function sanitizeCatalogInlineText(raw: string, maxChars: number, fallback: string): string {
-  const cleaned = stripHtmlCommentDelimiters(raw)
-    .replace(/[\u0000-\u001f\u007f]/gu, ' ')
+function replaceControlChars(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    out += code <= 0x1f || code === 0x7f ? ' ' : text[i];
+  }
+  return out;
+}
+
+function sanitizeCatalogInlineText(
+  raw: string,
+  maxChars: number,
+  fallback: string,
+): string {
+  const cleaned = replaceControlChars(stripHtmlCommentDelimiters(raw))
     .replace(/[`*_~[\]#>|\\]/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim();
@@ -98,7 +119,8 @@ export function renderCapabilityCatalog(
   options: RenderCapabilityCatalogOptions = {},
 ): string {
   const maxSummaryChars = options.maxSummaryChars ?? 140;
-  const defaultTaskAgent = options.defaultTaskAgent?.trim() || TINY_BUNNY_ROLE_AGENT_NAMES.workerLite;
+  const defaultTaskAgent =
+    options.defaultTaskAgent?.trim() || TINY_BUNNY_ROLE_AGENT_NAMES.workerLite;
   const mcpParam = options.mcpServersParamName?.trim() || 'mcpServers';
 
   const lines: string[] = [
@@ -117,13 +139,19 @@ export function renderCapabilityCatalog(
   ];
 
   if (entries.length === 0) {
-    lines.push('- (No plugins or MCP servers installed yet. Dispatch with 0 plugins.)');
+    lines.push(
+      '- (No plugins or MCP servers installed yet. Dispatch with 0 plugins.)',
+    );
   } else {
     const sorted = [...entries].sort((a, b) => a.id.localeCompare(b.id, 'en'));
     for (const entry of sorted) {
       const id = entry.id.trim();
       if (!id) continue;
-      const safeId = sanitizeCatalogInlineText(id, MAX_CATALOG_ID_CHARS, 'plugin');
+      const safeId = sanitizeCatalogInlineText(
+        id,
+        MAX_CATALOG_ID_CHARS,
+        'plugin',
+      );
       const safeName = entry.name?.trim()
         ? sanitizeCatalogInlineText(entry.name, MAX_CATALOG_NAME_CHARS, '')
         : '';
@@ -135,10 +163,15 @@ export function renderCapabilityCatalog(
       );
       const servers =
         entry.mcpServers !== undefined
-          ? normalizeUniqueStringList(entry.mcpServers, `catalog[${id}].mcpServers`)
+          ? normalizeUniqueStringList(
+              entry.mcpServers,
+              `catalog[${id}].mcpServers`,
+            )
           : [id];
       const serverHint =
-        servers.length > 0 ? `${mcpParam}=${JSON.stringify(servers)}` : `${mcpParam}=[]`;
+        servers.length > 0
+          ? `${mcpParam}=${JSON.stringify(servers)}`
+          : `${mcpParam}=[]`;
       const safeDetailAgent =
         entry.kind === 'miniapp'
           ? sanitizeCatalogInlineText(
@@ -163,9 +196,10 @@ export function buildBunnySystemPromptOverrides(
   catalogText: string,
   existing?: CreateLocalRuntimeHostOptions['systemPromptOverrides'],
 ): NonNullable<CreateLocalRuntimeHostOptions['systemPromptOverrides']> {
-  const parts = [existing?.appendSystemPrompt?.trim(), catalogText.trim()].filter(
-    (part): part is string => Boolean(part),
-  );
+  const parts = [
+    existing?.appendSystemPrompt?.trim(),
+    catalogText.trim(),
+  ].filter((part): part is string => Boolean(part));
   return {
     ...(existing?.customPrompt ? { customPrompt: existing.customPrompt } : {}),
     ...(parts.length > 0 ? { appendSystemPrompt: parts.join('\n\n') } : {}),
@@ -175,7 +209,10 @@ export function buildBunnySystemPromptOverrides(
 function writeFileAtomically(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
   mkdirSync(dir, { recursive: true });
-  const tempPath = path.join(dir, `.agents-md-tmp-${process.pid}-${randomUUID().slice(0, 8)}`);
+  const tempPath = path.join(
+    dir,
+    `.agents-md-tmp-${process.pid}-${randomUUID().slice(0, 8)}`,
+  );
   try {
     writeFileSync(tempPath, content, 'utf8');
     renameSync(tempPath, filePath);
@@ -199,14 +236,19 @@ interface FencedLinePair {
  * `END` with no intervening `START`). Orphan `START` or `END` markers are ignored so user text
  * between malformed/duplicated markers is never swallowed.
  */
-function findValidManagedFencePairs(lines: readonly string[]): readonly FencedLinePair[] {
+function findValidManagedFencePairs(
+  lines: readonly string[],
+): readonly FencedLinePair[] {
   const pairs: FencedLinePair[] = [];
   let openStartLine = -1;
   for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i]!.trim();
+    const trimmed = lines[i].trim();
     if (trimmed === CAPABILITY_CATALOG_BLOCK_START) {
       openStartLine = i;
-    } else if (trimmed === CAPABILITY_CATALOG_BLOCK_END && openStartLine !== -1) {
+    } else if (
+      trimmed === CAPABILITY_CATALOG_BLOCK_END &&
+      openStartLine !== -1
+    ) {
       pairs.push({ startLine: openStartLine, endLine: i });
       openStartLine = -1;
     }
@@ -245,7 +287,7 @@ export function syncBunnyGlobalInstructionsCatalog(
     const segments: string[] = [];
     let cursor = 0;
     for (let idx = 0; idx < pairs.length; idx += 1) {
-      const pair = pairs[idx]!;
+      const pair = pairs[idx];
       const userChunk = lines.slice(cursor, pair.startLine).join('\n').trim();
       if (userChunk) segments.push(userChunk);
       if (idx === lastPairIndex && managedBlock) {
@@ -257,7 +299,9 @@ export function syncBunnyGlobalInstructionsCatalog(
     if (trailingChunk) segments.push(trailingChunk);
     next = segments.join('\n\n');
   } else if (managedBlock) {
-    next = [normalizedExisting.trimEnd(), managedBlock].filter(Boolean).join('\n\n');
+    next = [normalizedExisting.trimEnd(), managedBlock]
+      .filter(Boolean)
+      .join('\n\n');
   } else {
     next = normalizedExisting.trimEnd();
   }
@@ -277,11 +321,16 @@ export function syncBunnyGlobalInstructionsCatalog(
 /**
  * Validates and normalizes an on-demand `mcpServers` allowlist before dispatch.
  */
-export function validateDynamicMcpServers(mcpServers: unknown): readonly string[] {
+export function validateDynamicMcpServers(
+  mcpServers: unknown,
+): readonly string[] {
   if (!Array.isArray(mcpServers)) {
     throw new Error('mcpServers must be an array of non-empty strings.');
   }
-  return normalizeUniqueStringList(mcpServers as readonly string[], 'mcpServers');
+  return normalizeUniqueStringList(
+    mcpServers as readonly string[],
+    'mcpServers',
+  );
 }
 
 /**
@@ -304,7 +353,8 @@ export function resolveDynamicMcpDispatchPlan(
     return {
       agent: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
       mcpServers: [],
-      reason: 'Complex/ambiguous task routed to read-only planner first (0 plugins).',
+      reason:
+        'Complex/ambiguous task routed to read-only planner first (0 plugins).',
     };
   }
 
@@ -320,11 +370,14 @@ export function resolveDynamicMcpDispatchPlan(
     return {
       agent: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
       mcpServers: [],
-      reason: 'Simple execution task routed directly to worker-lite with 0 plugins.',
+      reason:
+        'Simple execution task routed directly to worker-lite with 0 plugins.',
     };
   }
 
-  const catalogById = new Map(catalog.map((entry) => [entry.id.trim().toLowerCase(), entry]));
+  const catalogById = new Map(
+    catalog.map((entry) => [entry.id.trim().toLowerCase(), entry]),
+  );
   const resolvedServers: string[] = [];
   for (const item of normalizeUniqueStringList(requested, 'requiredPlugins')) {
     const matched = catalogById.get(item.toLowerCase());
@@ -335,7 +388,10 @@ export function resolveDynamicMcpDispatchPlan(
       resolvedServers.push(item);
     }
   }
-  const uniqueServers = normalizeUniqueStringList(resolvedServers, 'mcpServers');
+  const uniqueServers = normalizeUniqueStringList(
+    resolvedServers,
+    'mcpServers',
+  );
   return {
     agent: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
     mcpServers: uniqueServers,

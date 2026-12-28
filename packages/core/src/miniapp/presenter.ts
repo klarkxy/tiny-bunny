@@ -1,7 +1,6 @@
 import type { ServerResponse } from 'node:http';
-
-import type { MiniAppPresenterSignal } from '@tiny-bunny/core-contract';
 import type { CreateLocalRuntimeHostOptions } from '@mavis/local-runtime-v2/process-local';
+import type { MiniAppPresenterSignal } from '@tiny-bunny/core-contract';
 
 export type UpstreamMiniAppPresenter = NonNullable<
   CreateLocalRuntimeHostOptions['miniAppSurface']
@@ -54,12 +53,15 @@ export class TinyBunnyMiniAppPresenter implements UpstreamMiniAppPresenter {
   private readonly onClose: TinyBunnyMiniAppPresenterOptions['onClose'];
   private readonly heartbeatIntervalMs: number;
   private readonly sseClients = new Set<SignalSseClient>();
-  private readonly listeners = new Set<(signal: MiniAppPresenterSignal) => void>();
+  private readonly listeners = new Set<
+    (signal: MiniAppPresenterSignal) => void
+  >();
 
   constructor(options: TinyBunnyMiniAppPresenterOptions) {
     this.onOpen = options.onOpen;
     this.onClose = options.onClose;
-    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.heartbeatIntervalMs =
+      options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   }
 
   activeClientCount(): number {

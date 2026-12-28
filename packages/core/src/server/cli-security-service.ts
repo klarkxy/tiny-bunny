@@ -1,12 +1,19 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { isIP } from 'node:net';
 import path from 'node:path';
 
 import {
-  PermissionReply as RuntimePermissionReply,
   type ReplyPermissionInput,
   type ReplyPermissionResult,
+  PermissionReply as RuntimePermissionReply,
 } from '@mavis/protocol/local';
 import type {
   CoreReplyCliPermissionInput,
@@ -28,13 +35,13 @@ import type {
   CliSandboxNetworkMode,
   CliSandboxStatus,
 } from '@tiny-bunny/shared-contract';
-import { LocalPermissionRuleStore } from '../../../../vendor/minimax-code/packages/local-runtime-v2/src/service/permission/rules/rules.js';
 import type {
   LocalPermissionAction,
   LocalPermissionMatcher,
   LocalPermissionRule,
   LocalPermissionRuleValue,
 } from '../../../../vendor/minimax-code/packages/local-runtime-v2/src/service/permission/rules/rule-model.js';
+import { LocalPermissionRuleStore } from '../../../../vendor/minimax-code/packages/local-runtime-v2/src/service/permission/rules/rules.js';
 import type { TinyBunnyRuntimeHost } from '../runtime-host.js';
 import type { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
@@ -47,29 +54,17 @@ export const CLI_PERMISSION_MODES: ReadonlySet<CliPermissionMode> = new Set([
   'off',
 ]);
 
-export const CLI_PERMISSION_DECISIONS: ReadonlySet<CliPermissionDecision> = new Set([
-  'allowOnce',
-  'allowAlways',
-  'deny',
-]);
+export const CLI_PERMISSION_DECISIONS: ReadonlySet<CliPermissionDecision> =
+  new Set(['allowOnce', 'allowAlways', 'deny']);
 
-export const CLI_PERMISSION_RULE_EFFECTS: ReadonlySet<CliPermissionRuleEffect> = new Set([
-  'allow',
-  'ask',
-  'deny',
-]);
+export const CLI_PERMISSION_RULE_EFFECTS: ReadonlySet<CliPermissionRuleEffect> =
+  new Set(['allow', 'ask', 'deny']);
 
-export const CLI_SANDBOX_FILESYSTEM_MODES: ReadonlySet<CliSandboxFilesystemMode> = new Set([
-  'read_only',
-  'workspace_write',
-  'delete_guard',
-  'full_access',
-]);
+export const CLI_SANDBOX_FILESYSTEM_MODES: ReadonlySet<CliSandboxFilesystemMode> =
+  new Set(['read_only', 'workspace_write', 'delete_guard', 'full_access']);
 
-export const CLI_SANDBOX_NETWORK_MODES: ReadonlySet<CliSandboxNetworkMode> = new Set([
-  'deny',
-  'allow_all',
-]);
+export const CLI_SANDBOX_NETWORK_MODES: ReadonlySet<CliSandboxNetworkMode> =
+  new Set(['deny', 'allow_all']);
 
 const ALL_PATH_ACTIONS: readonly LocalPermissionAction[] = [
   'read',
@@ -142,7 +137,9 @@ export interface CliSecurityServiceDeps {
   readonly getLiveRuntimeHost: () => TinyBunnyRuntimeHost | undefined;
   readonly getActiveReplyBridge: () => CliPermissionReplyBridge | undefined;
   readonly resolveAuthorizedFolderPath: (folderId: string) => string;
-  readonly getPendingPermissionCard: (requestId: string) => PendingPermissionCardInfo | undefined;
+  readonly getPendingPermissionCard: (
+    requestId: string,
+  ) => PendingPermissionCardInfo | undefined;
   readonly markPermissionCardAnswered: (
     requestId: string,
     reply: 'allow-once' | 'deny',
@@ -201,7 +198,10 @@ function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
   const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const payload = `${JSON.stringify(data, null, 2)}\n`;
   try {
-    writeFileSync(tempPath, payload, { encoding: 'utf8', ...(mode ? { mode } : {}) });
+    writeFileSync(tempPath, payload, {
+      encoding: 'utf8',
+      ...(mode ? { mode } : {}),
+    });
     let lastError: unknown;
     for (let attempt = 1; attempt <= 5; attempt += 1) {
       try {
@@ -210,7 +210,10 @@ function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
       } catch (error) {
         lastError = error;
         const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (attempt < 5 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+        if (
+          attempt < 5 &&
+          (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
+        ) {
           const until = Date.now() + 20 * attempt;
           while (Date.now() < until) {
             // brief backoff for Windows file lock
@@ -277,29 +280,49 @@ function extractStaticGlobPrefix(pattern: string): string | undefined {
   return dirPart;
 }
 
-function isSameOrSubpath(parentNormalized: string, candidateNormalized: string): boolean {
+function isSameOrSubpath(
+  parentNormalized: string,
+  candidateNormalized: string,
+): boolean {
   if (candidateNormalized === parentNormalized) return true;
   if (parentNormalized === '/') return candidateNormalized.startsWith('/');
   return candidateNormalized.startsWith(`${parentNormalized}/`);
 }
 
 function isValidPermissionMode(value: unknown): value is CliPermissionMode {
-  return typeof value === 'string' && CLI_PERMISSION_MODES.has(value as CliPermissionMode);
+  return (
+    typeof value === 'string' &&
+    CLI_PERMISSION_MODES.has(value as CliPermissionMode)
+  );
 }
 
-export function normalizeConversationScopeId(conversationId?: string): string | undefined {
+export function normalizeConversationScopeId(
+  conversationId?: string,
+): string | undefined {
   if (conversationId === undefined) return undefined;
   const trimmed = conversationId.trim();
   if (!trimmed) return undefined;
   if (trimmed === 'bunny') return 'bunny';
   if (trimmed.startsWith('miniapp:')) {
     const appId = trimmed.slice('miniapp:'.length);
-    if (!appId || FORBIDDEN_KEYS.has(appId) || !SAFE_CONVERSATION_APP_RE.test(appId)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', `Invalid conversationId "${conversationId}".`);
+    if (
+      !appId ||
+      FORBIDDEN_KEYS.has(appId) ||
+      !SAFE_CONVERSATION_APP_RE.test(appId)
+    ) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Invalid conversationId "${conversationId}".`,
+      );
     }
     return `miniapp:${appId}`;
   }
-  throw new HttpError(400, 'VALIDATION_ERROR', `Invalid conversationId "${conversationId}".`);
+  throw new HttpError(
+    400,
+    'VALIDATION_ERROR',
+    `Invalid conversationId "${conversationId}".`,
+  );
 }
 
 function assertValidToolName(raw: string): string {
@@ -315,14 +338,22 @@ function assertValidToolName(raw: string): string {
 }
 
 function isValidDomainPattern(host: string): boolean {
-  if (host.includes('://') || host.includes('/') || host.includes(':') || /\s/u.test(host)) {
+  if (
+    host.includes('://') ||
+    host.includes('/') ||
+    host.includes(':') ||
+    /\s/u.test(host)
+  ) {
     return false;
   }
   if (host === 'localhost') return true;
   if (host.startsWith('*.')) {
     const domain = host.slice(2);
     const parts = domain.split('.');
-    return parts.length >= 2 && parts.every((part) => part.length > 0 && !part.includes('*'));
+    return (
+      parts.length >= 2 &&
+      parts.every((part) => part.length > 0 && !part.includes('*'))
+    );
   }
   if (host.includes('*')) return false;
   return host.includes('.') && !host.startsWith('.') && !host.endsWith('.');
@@ -331,7 +362,11 @@ function isValidDomainPattern(host: string): boolean {
 function assertPort(port: string | undefined, pattern: string): void {
   if (port === undefined) return;
   const value = Number(port);
-  if (!/^[1-9][0-9]{0,4}$/u.test(port) || !Number.isInteger(value) || value > 65_535) {
+  if (
+    !/^[1-9][0-9]{0,4}$/u.test(port) ||
+    !Number.isInteger(value) ||
+    value > 65_535
+  ) {
     throw new HttpError(
       400,
       'VALIDATION_ERROR',
@@ -367,7 +402,8 @@ export function assertValidSandboxDeniedDomain(pattern: string): string {
   }
   const portSeparator = trimmed.lastIndexOf(':');
   const host = portSeparator > -1 ? trimmed.slice(0, portSeparator) : trimmed;
-  const port = portSeparator > -1 ? trimmed.slice(portSeparator + 1) : undefined;
+  const port =
+    portSeparator > -1 ? trimmed.slice(portSeparator + 1) : undefined;
   assertPort(port, trimmed);
   if (host === '*') return trimmed;
   if (!isValidDomainPattern(host)) reject();
@@ -385,11 +421,17 @@ function canonicalMatcherFingerprint(
   if (matcher.kind === 'command') {
     return `${value.toolName}|command|${matcher.pattern}`;
   }
-  const actions = matcher.actions?.length ? [...matcher.actions].sort().join(',') : 'all';
+  const actions = matcher.actions?.length
+    ? [...matcher.actions].sort().join(',')
+    : 'all';
   return `${value.toolName}|path|${normalizePathForCompare(stripTrailingGlob(matcher.pattern), platform)}|${actions}`;
 }
 
-function computeRuleId(source: CliPermissionRule['source'], effect: CliPermissionRuleEffect, key: string): string {
+function computeRuleId(
+  source: CliPermissionRule['source'],
+  effect: CliPermissionRuleEffect,
+  key: string,
+): string {
   const digest = createHash('sha256')
     .update(`${source}|${effect}|${key}`)
     .digest('hex')
@@ -423,7 +465,9 @@ function mapRuntimeError(error: unknown, fallbackMessage: string): HttpError {
       ? (error as { status: number }).status
       : 500;
   const message =
-    error instanceof Error && error.message.trim() ? error.message.trim() : fallbackMessage;
+    error instanceof Error && error.message.trim()
+      ? error.message.trim()
+      : fallbackMessage;
   if (status === 400) return new HttpError(400, 'VALIDATION_ERROR', message);
   if (status === 403) return new HttpError(403, 'FORBIDDEN', message);
   if (status === 404) return new HttpError(404, 'NOT_FOUND', message);
@@ -446,7 +490,10 @@ export class CliSecurityService {
   constructor(deps: CliSecurityServiceDeps) {
     this.deps = deps;
     this.securityFilePath = path.join(deps.dataDir, 'private-security.json');
-    this.managedRulesPath = path.join(deps.dataDir, 'managed-permission-rules.json');
+    this.managedRulesPath = path.join(
+      deps.dataDir,
+      'managed-permission-rules.json',
+    );
     this.fallbackRuleStore = new LocalPermissionRuleStore(() => deps.dataDir);
     this.persisted = this.loadPersistedSecurity();
   }
@@ -463,12 +510,18 @@ export class CliSecurityService {
       return fallback;
     }
     try {
-      const parsed = JSON.parse(readFileSync(this.securityFilePath, 'utf8')) as Partial<PersistedSecurityFile>;
-      const globalPermissionMode = isValidPermissionMode(parsed.globalPermissionMode)
+      const parsed = JSON.parse(
+        readFileSync(this.securityFilePath, 'utf8'),
+      ) as Partial<PersistedSecurityFile>;
+      const globalPermissionMode = isValidPermissionMode(
+        parsed.globalPermissionMode,
+      )
         ? parsed.globalPermissionMode
         : 'default';
-      const globalPermissionModeExplicit = parsed.globalPermissionModeExplicit === true;
-      const globalPermissionModePendingSync = parsed.globalPermissionModePendingSync === true;
+      const globalPermissionModeExplicit =
+        parsed.globalPermissionModeExplicit === true;
+      const globalPermissionModePendingSync =
+        parsed.globalPermissionModePendingSync === true;
       const sandbox = this.sanitizeLoadedSandbox(parsed.sandbox);
       return {
         version: 1,
@@ -486,9 +539,12 @@ export class CliSecurityService {
     const def = defaultSandboxConfig();
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return def;
     const obj = raw as Record<string, unknown>;
-    const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : def.enabled;
+    const enabled =
+      typeof obj.enabled === 'boolean' ? obj.enabled : def.enabled;
     const fsObj =
-      obj.filesystem && typeof obj.filesystem === 'object' && !Array.isArray(obj.filesystem)
+      obj.filesystem &&
+      typeof obj.filesystem === 'object' &&
+      !Array.isArray(obj.filesystem)
         ? (obj.filesystem as Record<string, unknown>)
         : {};
     const fsMode =
@@ -497,13 +553,27 @@ export class CliSecurityService {
         ? (fsObj.mode as CliSandboxFilesystemMode)
         : def.filesystem.mode;
     const denyReadFolderIds = Array.isArray(fsObj.denyReadFolderIds)
-      ? [...new Set(fsObj.denyReadFolderIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0))]
+      ? [
+          ...new Set(
+            fsObj.denyReadFolderIds.filter(
+              (x): x is string => typeof x === 'string' && x.trim().length > 0,
+            ),
+          ),
+        ]
       : [];
     const denyWriteFolderIds = Array.isArray(fsObj.denyWriteFolderIds)
-      ? [...new Set(fsObj.denyWriteFolderIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0))]
+      ? [
+          ...new Set(
+            fsObj.denyWriteFolderIds.filter(
+              (x): x is string => typeof x === 'string' && x.trim().length > 0,
+            ),
+          ),
+        ]
       : [];
     const netObj =
-      obj.network && typeof obj.network === 'object' && !Array.isArray(obj.network)
+      obj.network &&
+      typeof obj.network === 'object' &&
+      !Array.isArray(obj.network)
         ? (obj.network as Record<string, unknown>)
         : {};
     const netMode =
@@ -557,7 +627,12 @@ export class CliSecurityService {
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    chainSetter(previous.then(() => gate, () => gate));
+    chainSetter(
+      previous.then(
+        () => gate,
+        () => gate,
+      ),
+    );
     await previous.catch(() => undefined);
     try {
       return await fn();
@@ -628,7 +703,9 @@ export class CliSecurityService {
     }
   }
 
-  async getPermissionMode(conversationId?: string): Promise<CliPermissionModeState> {
+  async getPermissionMode(
+    conversationId?: string,
+  ): Promise<CliPermissionModeState> {
     // Validate optional conversationId syntax even though runtime permission mode is process-wide.
     normalizeConversationScopeId(conversationId);
     const globalMode = await this.readGlobalPermissionMode();
@@ -638,7 +715,9 @@ export class CliSecurityService {
     };
   }
 
-  async setPermissionMode(input: CoreSetPermissionModeInput): Promise<CliPermissionModeState> {
+  async setPermissionMode(
+    input: CoreSetPermissionModeInput,
+  ): Promise<CliPermissionModeState> {
     if (!isValidPermissionMode(input.mode)) {
       throw new HttpError(
         400,
@@ -672,7 +751,10 @@ export class CliSecurityService {
             }
             pendingSync = false;
           } catch (error) {
-            throw mapRuntimeError(error, 'Failed to update runtime permission mode.');
+            throw mapRuntimeError(
+              error,
+              'Failed to update runtime permission mode.',
+            );
           }
         }
         const next: PersistedSecurityFile = {
@@ -693,13 +775,19 @@ export class CliSecurityService {
   async getPermissionOptions(requestId: string): Promise<CliPermissionOptions> {
     const trimmed = requestId.trim();
     if (!trimmed) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'requestId must not be empty.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'requestId must not be empty.',
+      );
     }
     const host = this.deps.getLiveRuntimeHost();
     if (host) {
       try {
         const pending = await host.cliService.listPendingPermissions({});
-        const match = (pending.requests ?? []).find((req) => req.requestId === trimmed);
+        const match = (pending.requests ?? []).find(
+          (req) => req.requestId === trimmed,
+        );
         if (match) {
           return {
             requestId: trimmed,
@@ -712,11 +800,16 @@ export class CliSecurityService {
     }
     const card = this.deps.getPendingPermissionCard(trimmed);
     if (!card) {
-      throw new HttpError(404, 'NOT_FOUND', `Permission request "${trimmed}" was not found.`);
+      throw new HttpError(
+        404,
+        'NOT_FOUND',
+        `Permission request "${trimmed}" was not found.`,
+      );
     }
     return {
       requestId: trimmed,
-      allowAlwaysSupported: card.state === 'pending' && card.allowAlwaysSupported === true,
+      allowAlwaysSupported:
+        card.state === 'pending' && card.allowAlwaysSupported === true,
     };
   }
 
@@ -726,7 +819,11 @@ export class CliSecurityService {
   ): Promise<void> {
     const trimmed = requestId.trim();
     if (!trimmed) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'requestId must not be empty.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'requestId must not be empty.',
+      );
     }
     if (!CLI_PERMISSION_DECISIONS.has(input.decision)) {
       throw new HttpError(
@@ -753,7 +850,9 @@ export class CliSecurityService {
       if (host) {
         try {
           const pending = await host.cliService.listPendingPermissions({});
-          const match = (pending.requests ?? []).find((req) => req.requestId === trimmed);
+          const match = (pending.requests ?? []).find(
+            (req) => req.requestId === trimmed,
+          );
           if (match) {
             livePending = {
               agentName: match.agentName ?? 'bunny',
@@ -767,7 +866,11 @@ export class CliSecurityService {
 
       const card = this.deps.getPendingPermissionCard(trimmed);
       if (!livePending && !card) {
-        throw new HttpError(404, 'NOT_FOUND', `Permission request "${trimmed}" was not found.`);
+        throw new HttpError(
+          404,
+          'NOT_FOUND',
+          `Permission request "${trimmed}" was not found.`,
+        );
       }
       if (!livePending && card && card.state !== 'pending') {
         throw new HttpError(
@@ -812,7 +915,8 @@ export class CliSecurityService {
             reply: runtimeReply,
           });
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+          const message =
+            error instanceof Error ? error.message : String(error);
           throw new HttpError(
             502,
             'RUNTIME_REPLY_FAILED',
@@ -842,7 +946,10 @@ export class CliSecurityService {
     await run;
   }
 
-  private getRuleStore(): Pick<LocalPermissionRuleStore, 'listRules' | 'applyUpdate'> {
+  private getRuleStore(): Pick<
+    LocalPermissionRuleStore,
+    'listRules' | 'applyUpdate'
+  > {
     const host = this.deps.getLiveRuntimeHost();
     if (host) {
       try {
@@ -865,25 +972,36 @@ export class CliSecurityService {
     for (const grant of folders) {
       const hostPath = this.deps.settings.getFolderPath(grant.folder.id);
       if (!hostPath) continue;
-      byNormalizedPath.set(normalizePathForCompare(hostPath, platform), grant.folder.id);
+      byNormalizedPath.set(
+        normalizePathForCompare(hostPath, platform),
+        grant.folder.id,
+      );
     }
     return byNormalizedPath;
   }
 
-  private getFolderGrantAccess(folderId: string): 'read' | 'read-write' | undefined {
+  private getFolderGrantAccess(
+    folderId: string,
+  ): 'read' | 'read-write' | undefined {
     return this.deps.settings
       .getSettings()
       .files.folders.find((grant) => grant.folder.id === folderId)?.access;
   }
 
-  private readManagedRules(folderIndex: ReadonlyMap<string, string>): CliPermissionRule[] {
+  private readManagedRules(
+    folderIndex: ReadonlyMap<string, string>,
+  ): CliPermissionRule[] {
     if (!existsSync(this.managedRulesPath)) return [];
     try {
-      const parsed = JSON.parse(readFileSync(this.managedRulesPath, 'utf8')) as unknown;
+      const parsed = JSON.parse(
+        readFileSync(this.managedRulesPath, 'utf8'),
+      ) as unknown;
       const items = Array.isArray(parsed)
         ? parsed
-        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { rules?: unknown }).rules)
-          ? ((parsed as { rules: unknown[] }).rules)
+        : parsed &&
+            typeof parsed === 'object' &&
+            Array.isArray((parsed as { rules?: unknown }).rules)
+          ? (parsed as { rules: unknown[] }).rules
           : [];
       const result: CliPermissionRule[] = [];
       const seenIds = new Set<string>();
@@ -898,13 +1016,24 @@ export class CliSecurityService {
           continue;
         }
         const rawTarget = rec.target;
-        if (!rawTarget || typeof rawTarget !== 'object' || Array.isArray(rawTarget)) continue;
+        if (
+          !rawTarget ||
+          typeof rawTarget !== 'object' ||
+          Array.isArray(rawTarget)
+        )
+          continue;
         const targetObj = rawTarget as Record<string, unknown>;
-        const rawToolName = typeof targetObj.toolName === 'string' ? targetObj.toolName.trim() : '';
+        const rawToolName =
+          typeof targetObj.toolName === 'string'
+            ? targetObj.toolName.trim()
+            : '';
         if (!rawToolName || !SAFE_TOOL_NAME_RE.test(rawToolName)) continue;
         let target: CliPermissionRuleTarget;
         let key: string;
-        if (targetObj.kind === 'folder' && typeof targetObj.folderId === 'string') {
+        if (
+          targetObj.kind === 'folder' &&
+          typeof targetObj.folderId === 'string'
+        ) {
           const folderId = targetObj.folderId.trim();
           const hasGrant = [...folderIndex.values()].includes(folderId);
           if (!folderId || !hasGrant) continue;
@@ -916,7 +1045,11 @@ export class CliSecurityService {
         } else {
           continue;
         }
-        const id = computeRuleId('managed', effect as CliPermissionRuleEffect, key);
+        const id = computeRuleId(
+          'managed',
+          effect as CliPermissionRuleEffect,
+          key,
+        );
         if (seenIds.has(id)) continue;
         seenIds.add(id);
         result.push({
@@ -952,7 +1085,10 @@ export class CliSecurityService {
       let editable = true;
 
       if (matcher?.kind === 'path') {
-        const basePath = normalizePathForCompare(stripTrailingGlob(matcher.pattern), platform);
+        const basePath = normalizePathForCompare(
+          stripTrailingGlob(matcher.pattern),
+          platform,
+        );
         const matchedFolderId = folderIndex.get(basePath);
         if (matchedFolderId) {
           source = 'workspace';
@@ -1014,7 +1150,11 @@ export class CliSecurityService {
 
     const folderId = input.target.folderId.trim();
     if (!folderId) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'rule.target.folderId must not be empty.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'rule.target.folderId must not be empty.',
+      );
     }
     const authorizedPath = this.deps.resolveAuthorizedFolderPath(folderId);
     const access = this.getFolderGrantAccess(folderId) ?? 'read';
@@ -1042,7 +1182,9 @@ export class CliSecurityService {
     };
   }
 
-  private toWireRulePayload(ruleValue: LocalPermissionRuleValue): Record<string, unknown> {
+  private toWireRulePayload(
+    ruleValue: LocalPermissionRuleValue,
+  ): Record<string, unknown> {
     if (ruleValue.matcher) {
       if (ruleValue.matcher.kind === 'path') {
         return {
@@ -1063,7 +1205,9 @@ export class CliSecurityService {
     }
     return {
       tool_name: ruleValue.toolName,
-      ...(ruleValue.ruleContent ? { rule_content: ruleValue.ruleContent } : { matcher: { kind: 'tool' } }),
+      ...(ruleValue.ruleContent
+        ? { rule_content: ruleValue.ruleContent }
+        : { matcher: { kind: 'tool' } }),
     };
   }
 
@@ -1080,10 +1224,16 @@ export class CliSecurityService {
     }
   }
 
-  async changeRule(input: CliPermissionRuleChange): Promise<CliPermissionRules> {
+  async changeRule(
+    input: CliPermissionRuleChange,
+  ): Promise<CliPermissionRules> {
     const expectedRevision = input.expectedRevision.trim();
     if (!expectedRevision) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'expectedRevision must not be empty.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'expectedRevision must not be empty.',
+      );
     }
     return this.runSerialized(
       () => this.ruleMutationChain,
@@ -1112,7 +1262,11 @@ export class CliSecurityService {
             canonicalMatcherFingerprint(built.ruleValue, platform),
           );
           if (entries.some((entry) => entry.view.id === candidateId)) {
-            throw new HttpError(409, 'DUPLICATE_RULE', 'An identical permission rule already exists.');
+            throw new HttpError(
+              409,
+              'DUPLICATE_RULE',
+              'An identical permission rule already exists.',
+            );
           }
           try {
             await store.applyUpdate({
@@ -1129,7 +1283,11 @@ export class CliSecurityService {
           const targetId = input.id.trim();
           const existing = entries.find((entry) => entry.view.id === targetId);
           if (!existing) {
-            throw new HttpError(404, 'NOT_FOUND', `Permission rule "${targetId}" was not found.`);
+            throw new HttpError(
+              404,
+              'NOT_FOUND',
+              `Permission rule "${targetId}" was not found.`,
+            );
           }
           if (!existing.view.editable || !existing.rawRule) {
             throw new HttpError(
@@ -1153,7 +1311,11 @@ export class CliSecurityService {
           const targetId = input.id.trim();
           const existing = entries.find((entry) => entry.view.id === targetId);
           if (!existing) {
-            throw new HttpError(404, 'NOT_FOUND', `Permission rule "${targetId}" was not found.`);
+            throw new HttpError(
+              404,
+              'NOT_FOUND',
+              `Permission rule "${targetId}" was not found.`,
+            );
           }
           if (!existing.view.editable || !existing.rawRule) {
             throw new HttpError(
@@ -1168,12 +1330,21 @@ export class CliSecurityService {
             input.rule.effect,
             canonicalMatcherFingerprint(built.ruleValue, platform),
           );
-          if (nextId !== targetId && entries.some((entry) => entry.view.id === nextId)) {
-            throw new HttpError(409, 'DUPLICATE_RULE', 'An identical permission rule already exists.');
+          if (
+            nextId !== targetId &&
+            entries.some((entry) => entry.view.id === nextId)
+          ) {
+            throw new HttpError(
+              409,
+              'DUPLICATE_RULE',
+              'An identical permission rule already exists.',
+            );
           }
           if (nextId !== targetId) {
             const oldBehavior = existing.rawRule.ruleBehavior;
-            const oldPayload = this.toWireRulePayload(existing.rawRule.ruleValue);
+            const oldPayload = this.toWireRulePayload(
+              existing.rawRule.ruleValue,
+            );
             try {
               await store.applyUpdate({
                 type: 'addRules',
@@ -1183,7 +1354,10 @@ export class CliSecurityService {
                 rules: [built.wirePayload],
               });
             } catch (error) {
-              throw mapRuntimeError(error, 'Failed to save updated permission rule.');
+              throw mapRuntimeError(
+                error,
+                'Failed to save updated permission rule.',
+              );
             }
             try {
               await store.applyUpdate({
@@ -1204,7 +1378,10 @@ export class CliSecurityService {
                   rules: [built.wirePayload],
                 })
                 .catch(() => undefined);
-              throw mapRuntimeError(error, 'Failed to remove superseded permission rule.');
+              throw mapRuntimeError(
+                error,
+                'Failed to remove superseded permission rule.',
+              );
             }
           }
         }
@@ -1236,7 +1413,10 @@ export class CliSecurityService {
       },
       async () => {
         const platform = this.effectivePlatform();
-        const normalizedFolder = normalizePathForCompare(resolvedFolderPath, platform);
+        const normalizedFolder = normalizePathForCompare(
+          resolvedFolderPath,
+          platform,
+        );
         const store = this.getRuleStore();
         const rawRules = await store.listRules({ source: 'global' });
         const toRemove: Record<string, unknown>[] = [];
@@ -1247,7 +1427,10 @@ export class CliSecurityService {
           if (matcher?.kind !== 'path') continue;
           const staticPrefix = extractStaticGlobPrefix(matcher.pattern);
           if (!staticPrefix) continue;
-          const normalizedPrefix = normalizePathForCompare(staticPrefix, platform);
+          const normalizedPrefix = normalizePathForCompare(
+            staticPrefix,
+            platform,
+          );
           if (!isSameOrSubpath(normalizedFolder, normalizedPrefix)) continue;
           const hasNonReadAction =
             !matcher.actions ||
@@ -1287,7 +1470,10 @@ export class CliSecurityService {
             });
           }
         } catch (error) {
-          throw mapRuntimeError(error, 'Failed to tighten folder permission rules after read-only downgrade.');
+          throw mapRuntimeError(
+            error,
+            'Failed to tighten folder permission rules after read-only downgrade.',
+          );
         }
       },
     );
@@ -1297,7 +1483,10 @@ export class CliSecurityService {
    * Synchronizes permission rules and sandbox folder references when a folder grant is revoked
    * so revoked folders cannot retain stale workspace rules (including nested glob patterns) or deny lists.
    */
-  async onFolderRevoked(folderId: string, resolvedFolderPath?: string): Promise<void> {
+  async onFolderRevoked(
+    folderId: string,
+    resolvedFolderPath?: string,
+  ): Promise<void> {
     const trimmedId = folderId.trim();
     if (!trimmedId) return;
 
@@ -1309,17 +1498,26 @@ export class CliSecurityService {
       async () => {
         if (!resolvedFolderPath) return;
         const platform = this.effectivePlatform();
-        const normalizedTarget = normalizePathForCompare(resolvedFolderPath, platform);
+        const normalizedTarget = normalizePathForCompare(
+          resolvedFolderPath,
+          platform,
+        );
         const store = this.getRuleStore();
         try {
           const rawRules = await store.listRules({ source: 'global' });
-          const toRemoveByBehavior = new Map<CliPermissionRuleEffect, Record<string, unknown>[]>();
+          const toRemoveByBehavior = new Map<
+            CliPermissionRuleEffect,
+            Record<string, unknown>[]
+          >();
           for (const raw of rawRules) {
             const matcher = raw.ruleValue.matcher;
             if (matcher?.kind !== 'path') continue;
             const staticPrefix = extractStaticGlobPrefix(matcher.pattern);
             if (!staticPrefix) continue;
-            const normalizedPrefix = normalizePathForCompare(staticPrefix, platform);
+            const normalizedPrefix = normalizePathForCompare(
+              staticPrefix,
+              platform,
+            );
             if (!isSameOrSubpath(normalizedTarget, normalizedPrefix)) continue;
             const list = toRemoveByBehavior.get(raw.ruleBehavior) ?? [];
             list.push(this.toWireRulePayload(raw.ruleValue));
@@ -1336,7 +1534,10 @@ export class CliSecurityService {
             });
           }
         } catch (error) {
-          throw mapRuntimeError(error, 'Failed to remove permission rules for revoked folder.');
+          throw mapRuntimeError(
+            error,
+            'Failed to remove permission rules for revoked folder.',
+          );
         }
       },
     );
@@ -1348,8 +1549,12 @@ export class CliSecurityService {
       },
       async () => {
         const cur = this.persisted.sandbox;
-        const nextDenyRead = cur.filesystem.denyReadFolderIds.filter((id) => id !== trimmedId);
-        const nextDenyWrite = cur.filesystem.denyWriteFolderIds.filter((id) => id !== trimmedId);
+        const nextDenyRead = cur.filesystem.denyReadFolderIds.filter(
+          (id) => id !== trimmedId,
+        );
+        const nextDenyWrite = cur.filesystem.denyWriteFolderIds.filter(
+          (id) => id !== trimmedId,
+        );
         if (
           nextDenyRead.length === cur.filesystem.denyReadFolderIds.length &&
           nextDenyWrite.length === cur.filesystem.denyWriteFolderIds.length
@@ -1369,7 +1574,9 @@ export class CliSecurityService {
           sandbox: nextSandbox,
         });
         if (this.deps.sandboxAdapter) {
-          await this.evaluateSandboxStatus(nextSandbox, true).catch(() => undefined);
+          await this.evaluateSandboxStatus(nextSandbox, true).catch(
+            () => undefined,
+          );
         }
       },
     );
@@ -1377,7 +1584,11 @@ export class CliSecurityService {
 
   private validateSandboxConfig(raw: CliSandboxConfig): CliSandboxConfig {
     if (typeof raw.enabled !== 'boolean') {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'sandbox.enabled must be a boolean.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'sandbox.enabled must be a boolean.',
+      );
     }
     if (!CLI_SANDBOX_FILESYSTEM_MODES.has(raw.filesystem.mode)) {
       throw new HttpError(
@@ -1426,7 +1637,8 @@ export class CliSecurityService {
         );
       }
       this.deps.resolveAuthorizedFolderPath(trimmed);
-      if (!denyWriteFolderIds.includes(trimmed)) denyWriteFolderIds.push(trimmed);
+      if (!denyWriteFolderIds.includes(trimmed))
+        denyWriteFolderIds.push(trimmed);
     }
 
     const deniedDomains: string[] = [];

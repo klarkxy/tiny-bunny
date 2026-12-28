@@ -1,21 +1,3 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  Blocks,
-  CheckCircle2,
-  Download,
-  FolderInput,
-  KeyRound,
-  Link2,
-  Pencil,
-  Plug,
-  Plus,
-  RefreshCw,
-  Search,
-  Sparkles,
-  Trash2,
-  Wrench,
-  X,
-} from 'lucide-react'
 import type {
   CliExtensionsBridge,
   CliInstalledPlugin,
@@ -32,24 +14,42 @@ import type {
   CliSkillOrigin,
   CliSkillPreview,
   ConversationId,
-} from '@tiny-bunny/shared-contract'
+} from '@tiny-bunny/shared-contract';
+import {
+  Blocks,
+  CheckCircle2,
+  Download,
+  FolderInput,
+  KeyRound,
+  Link2,
+  Pencil,
+  Plug,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Trash2,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-export type ExtensionsTab = 'mcp' | 'plugins' | 'skills'
-type PluginSubTab = 'installed' | 'marketplace' | 'local'
+export type ExtensionsTab = 'mcp' | 'plugins' | 'skills';
+type PluginSubTab = 'installed' | 'marketplace' | 'local';
 
 const MCP_ORIGIN_LABELS: Record<CliMcpOrigin, string> = {
   user: '个人配置',
   project: '项目配置',
   plugin: '插件自带',
   builtin: '系统内置',
-}
+};
 
 const MCP_TRANSPORT_LABELS: Record<CliMcpTransport, string> = {
   stdio: '本机程序',
   'streamable-http': '远程流式服务',
   http: '远程接口',
   sse: '实时事件流',
-}
+};
 
 const MCP_AUTH_LABELS: Record<CliMcpAuthState, string> = {
   'not-required': '无需授权',
@@ -59,37 +59,37 @@ const MCP_AUTH_LABELS: Record<CliMcpAuthState, string> = {
   expired: '授权已过期',
   failed: '授权未通过',
   unavailable: '暂不可用',
-}
+};
 
 const SKILL_ORIGIN_LABELS: Record<CliSkillOrigin, string> = {
   builtin: '系统内置',
   user: '个人技能',
   workspace: '工作区技能',
   plugin: '插件技能',
-}
+};
 
 function isValidHttpsSkillUrl(raw: string): boolean {
-  const trimmed = raw.trim()
-  if (!trimmed) return false
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
   try {
-    const parsed = new URL(trimmed)
-    return parsed.protocol === 'https:' && Boolean(parsed.hostname)
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' && Boolean(parsed.hostname);
   } catch {
-    return false
+    return false;
   }
 }
 
 export interface CliExtensionsPanelProps {
-  readonly cliExtensions: CliExtensionsBridge
-  readonly visible: boolean
-  readonly initialTab?: ExtensionsTab
-  readonly focusSeq?: number
-  readonly activeConversationId?: ConversationId
-  readonly connectionsFingerprint?: string
-  readonly onNotify?: (message: string) => void
-  readonly onExtensionsUpdated?: () => void
-  readonly onSkillsChanged?: () => void
-  readonly onOpenMiniApp?: (pluginId: string) => void
+  readonly cliExtensions: CliExtensionsBridge;
+  readonly visible: boolean;
+  readonly initialTab?: ExtensionsTab;
+  readonly focusSeq?: number;
+  readonly activeConversationId?: ConversationId;
+  readonly connectionsFingerprint?: string;
+  readonly onNotify?: (message: string) => void;
+  readonly onExtensionsUpdated?: () => void;
+  readonly onSkillsChanged?: () => void;
+  readonly onOpenMiniApp?: (pluginId: string) => void;
 }
 
 export function CliExtensionsPanel({
@@ -104,135 +104,171 @@ export function CliExtensionsPanel({
   onSkillsChanged,
   onOpenMiniApp,
 }: CliExtensionsPanelProps) {
-  const [tab, setTab] = useState<ExtensionsTab>(initialTab)
-  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
+  const [tab, setTab] = useState<ExtensionsTab>(initialTab);
+  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  );
 
   // --- MCP state ---
-  const [mcpServers, setMcpServers] = useState<readonly CliMcpServer[]>([])
-  const [mcpLoading, setMcpLoading] = useState(false)
-  const [mcpBusyId, setMcpBusyId] = useState<string | null>(null)
-  const [confirmDeleteMcpId, setConfirmDeleteMcpId] = useState<string | null>(null)
-  const [probeById, setProbeById] = useState<Record<string, CliMcpProbeResult>>({})
-  const [authAttemptById, setAuthAttemptById] = useState<Record<string, CliMcpAuthAttempt>>({})
-  const [sessionOverride, setSessionOverride] = useState<CliMcpSessionOverride>({ kind: 'inherit' })
-  const [sessionDraftMode, setSessionDraftMode] = useState<'inherit' | 'replace'>('inherit')
-  const [sessionDraftIds, setSessionDraftIds] = useState<readonly string[]>([])
-  const [sessionSaving, setSessionSaving] = useState(false)
-  const mcpSeqRef = useRef(0)
-  const sessionMcpSeqRef = useRef(0)
-  const activeConversationIdRef = useRef(activeConversationId)
-  activeConversationIdRef.current = activeConversationId
+  const [mcpServers, setMcpServers] = useState<readonly CliMcpServer[]>([]);
+  const [mcpLoading, setMcpLoading] = useState(false);
+  const [mcpBusyId, setMcpBusyId] = useState<string | null>(null);
+  const [confirmDeleteMcpId, setConfirmDeleteMcpId] = useState<string | null>(
+    null,
+  );
+  const [probeById, setProbeById] = useState<Record<string, CliMcpProbeResult>>(
+    {},
+  );
+  const [authAttemptById, setAuthAttemptById] = useState<
+    Record<string, CliMcpAuthAttempt>
+  >({});
+  const [sessionOverride, setSessionOverride] = useState<CliMcpSessionOverride>(
+    { kind: 'inherit' },
+  );
+  const [sessionDraftMode, setSessionDraftMode] = useState<
+    'inherit' | 'replace'
+  >('inherit');
+  const [sessionDraftIds, setSessionDraftIds] = useState<readonly string[]>([]);
+  const [sessionSaving, setSessionSaving] = useState(false);
+  const mcpSeqRef = useRef(0);
+  const sessionMcpSeqRef = useRef(0);
+  const activeConversationIdRef = useRef(activeConversationId);
+  activeConversationIdRef.current = activeConversationId;
 
   // --- Plugins state ---
-  const [pluginSubTab, setPluginSubTab] = useState<PluginSubTab>('installed')
-  const [installedPlugins, setInstalledPlugins] = useState<readonly CliInstalledPlugin[]>([])
-  const [marketplacePlugins, setMarketplacePlugins] = useState<readonly CliPluginListing[]>([])
-  const [localPlugins, setLocalPlugins] = useState<readonly CliPluginListing[]>([])
-  const [pluginsLoading, setPluginsLoading] = useState(false)
-  const [pluginBusyId, setPluginBusyId] = useState<string | null>(null)
-  const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(null)
-  const pluginsSeqRef = useRef(0)
+  const [pluginSubTab, setPluginSubTab] = useState<PluginSubTab>('installed');
+  const [installedPlugins, setInstalledPlugins] = useState<
+    readonly CliInstalledPlugin[]
+  >([]);
+  const [marketplacePlugins, setMarketplacePlugins] = useState<
+    readonly CliPluginListing[]
+  >([]);
+  const [localPlugins, setLocalPlugins] = useState<readonly CliPluginListing[]>(
+    [],
+  );
+  const [pluginsLoading, setPluginsLoading] = useState(false);
+  const [pluginBusyId, setPluginBusyId] = useState<string | null>(null);
+  const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(
+    null,
+  );
+  const pluginsSeqRef = useRef(0);
 
   // --- Skills & SkillHub state ---
-  const [skills, setSkills] = useState<readonly CliSkill[]>([])
-  const [skillsLoading, setSkillsLoading] = useState(false)
-  const [skillBusyId, setSkillBusyId] = useState<string | null>(null)
-  const [hubQuery, setHubQuery] = useState('')
-  const [hubCatalog, setHubCatalog] = useState<CliSkillHubCatalog | null>(null)
-  const [hubLoading, setHubLoading] = useState(false)
-  const [remoteSkillUrl, setRemoteSkillUrl] = useState('')
-  const [skillPreview, setSkillPreview] = useState<CliSkillPreview | null>(null)
-  const [skillInstalling, setSkillInstalling] = useState(false)
-  const skillsSeqRef = useRef(0)
-  const hubSeqRef = useRef(0)
-  const mcpMutationSeqRef = useRef(0)
-  const pluginsMutationSeqRef = useRef(0)
-  const skillsMutationSeqRef = useRef(0)
-  const lastFocusSeqRef = useRef(focusSeq)
-  const mcpServersRef = useRef<readonly CliMcpServer[]>(mcpServers)
-  mcpServersRef.current = mcpServers
-  const hubQueryRef = useRef(hubQuery)
-  hubQueryRef.current = hubQuery
-  const onExtensionsUpdatedRef = useRef(onExtensionsUpdated)
-  onExtensionsUpdatedRef.current = onExtensionsUpdated
-  const onSkillsChangedRef = useRef(onSkillsChanged)
-  onSkillsChangedRef.current = onSkillsChanged
+  const [skills, setSkills] = useState<readonly CliSkill[]>([]);
+  const [skillsLoading, setSkillsLoading] = useState(false);
+  const [skillBusyId, setSkillBusyId] = useState<string | null>(null);
+  const [hubQuery, setHubQuery] = useState('');
+  const [hubCatalog, setHubCatalog] = useState<CliSkillHubCatalog | null>(null);
+  const [hubLoading, setHubLoading] = useState(false);
+  const [remoteSkillUrl, setRemoteSkillUrl] = useState('');
+  const [skillPreview, setSkillPreview] = useState<CliSkillPreview | null>(
+    null,
+  );
+  const [skillInstalling, setSkillInstalling] = useState(false);
+  const skillsSeqRef = useRef(0);
+  const hubSeqRef = useRef(0);
+  const mcpMutationSeqRef = useRef(0);
+  const pluginsMutationSeqRef = useRef(0);
+  const skillsMutationSeqRef = useRef(0);
+  const lastFocusSeqRef = useRef(focusSeq);
+  const mcpServersRef = useRef<readonly CliMcpServer[]>(mcpServers);
+  mcpServersRef.current = mcpServers;
+  const hubQueryRef = useRef(hubQuery);
+  hubQueryRef.current = hubQuery;
+  const onExtensionsUpdatedRef = useRef(onExtensionsUpdated);
+  onExtensionsUpdatedRef.current = onExtensionsUpdated;
+  const onSkillsChangedRef = useRef(onSkillsChanged);
+  onSkillsChangedRef.current = onSkillsChanged;
 
   useEffect(() => {
     if (focusSeq > lastFocusSeqRef.current) {
-      lastFocusSeqRef.current = focusSeq
-      setTab(initialTab)
+      lastFocusSeqRef.current = focusSeq;
+      setTab(initialTab);
     }
-  }, [focusSeq, initialTab])
+  }, [focusSeq, initialTab]);
 
   const report = useCallback(
     (ok: boolean, text: string) => {
-      setBanner({ ok, text })
-      onNotify?.(text)
+      setBanner({ ok, text });
+      onNotify?.(text);
     },
     [onNotify],
-  )
+  );
 
   const clearProbeForServer = useCallback((serverId: string) => {
-    setProbeById(prev => {
-      if (!prev[serverId]) return prev
-      const next = { ...prev }
-      delete next[serverId]
-      return next
-    })
-  }, [])
+    setProbeById((prev) => {
+      if (!prev[serverId]) return prev;
+      const next = { ...prev };
+      delete next[serverId];
+      return next;
+    });
+  }, []);
 
   const loadMcp = useCallback(async () => {
-    const seq = ++mcpSeqRef.current
-    const startMutationSeq = mcpMutationSeqRef.current
-    const convId = activeConversationIdRef.current
-    const sessionSeq = ++sessionMcpSeqRef.current
-    setMcpLoading(true)
+    const seq = ++mcpSeqRef.current;
+    const startMutationSeq = mcpMutationSeqRef.current;
+    const convId = activeConversationIdRef.current;
+    const sessionSeq = ++sessionMcpSeqRef.current;
+    setMcpLoading(true);
     try {
       const [servers, override] = await Promise.all([
         cliExtensions.listMcpServers(),
-        convId ? cliExtensions.getSessionMcp(convId).catch(() => null) : Promise.resolve(null),
-      ])
-      if (seq !== mcpSeqRef.current || mcpMutationSeqRef.current !== startMutationSeq) return
+        convId
+          ? cliExtensions.getSessionMcp(convId).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (
+        seq !== mcpSeqRef.current ||
+        mcpMutationSeqRef.current !== startMutationSeq
+      )
+        return;
 
-      const authorizingServers = servers.filter(s => s.auth === 'authorizing')
+      const authorizingServers = servers.filter(
+        (s) => s.auth === 'authorizing',
+      );
       const recoveredAttempts =
         authorizingServers.length > 0
           ? await Promise.all(
-              authorizingServers.map(async s => {
-                const attempt = await cliExtensions.getMcpAuth(s.id).catch(() => null)
-                return [s.id, attempt] as const
+              authorizingServers.map(async (s) => {
+                const attempt = await cliExtensions
+                  .getMcpAuth(s.id)
+                  .catch(() => null);
+                return [s.id, attempt] as const;
               }),
             )
-          : []
-      if (seq !== mcpSeqRef.current || mcpMutationSeqRef.current !== startMutationSeq) return
+          : [];
+      if (
+        seq !== mcpSeqRef.current ||
+        mcpMutationSeqRef.current !== startMutationSeq
+      )
+        return;
 
-      const recoveredMap = new Map<string, CliMcpAuthAttempt>()
+      const recoveredMap = new Map<string, CliMcpAuthAttempt>();
       for (const [id, attempt] of recoveredAttempts) {
-        if (attempt) recoveredMap.set(id, attempt)
+        if (attempt) recoveredMap.set(id, attempt);
       }
 
-      const reconciledServers = servers.map(server => {
-        const recovered = recoveredMap.get(server.id)
+      const reconciledServers = servers.map((server) => {
+        const recovered = recoveredMap.get(server.id);
         if (recovered && recovered.state !== server.auth) {
-          return { ...server, auth: recovered.state }
+          return { ...server, auth: recovered.state };
         }
-        return server
-      })
+        return server;
+      });
 
-      const prevById = new Map(mcpServersRef.current.map(s => [s.id, s]))
-      const reconciledById = new Map(reconciledServers.map(s => [s.id, s]))
-      setProbeById(prev => {
-        let changed = false
-        const next: Record<string, CliMcpProbeResult> = {}
+      const prevById = new Map(mcpServersRef.current.map((s) => [s.id, s]));
+      const reconciledById = new Map(reconciledServers.map((s) => [s.id, s]));
+      setProbeById((prev) => {
+        let changed = false;
+        const next: Record<string, CliMcpProbeResult> = {};
         for (const [id, result] of Object.entries(prev)) {
-          const newSrv = reconciledById.get(id)
+          const newSrv = reconciledById.get(id);
           if (!newSrv) {
-            changed = true
-            continue
+            changed = true;
+            continue;
           }
-          const recovered = recoveredMap.get(id)
-          const oldSrv = prevById.get(id)
+          const recovered = recoveredMap.get(id);
+          const oldSrv = prevById.get(id);
           if (
             (recovered && recovered.state !== 'authorizing') ||
             (oldSrv &&
@@ -240,592 +276,692 @@ export function CliExtensionsPanel({
                 oldSrv.enabled !== newSrv.enabled ||
                 oldSrv.transport !== newSrv.transport))
           ) {
-            changed = true
-            continue
+            changed = true;
+            continue;
           }
-          next[id] = result
+          next[id] = result;
         }
-        return changed ? next : prev
-      })
+        return changed ? next : prev;
+      });
 
-      setMcpServers(reconciledServers)
-      setAuthAttemptById(prev => {
-        const next: Record<string, CliMcpAuthAttempt> = {}
+      setMcpServers(reconciledServers);
+      setAuthAttemptById((prev) => {
+        const next: Record<string, CliMcpAuthAttempt> = {};
         for (const srv of reconciledServers) {
-          if (srv.auth !== 'authorizing') continue
-          const recovered = recoveredMap.get(srv.id)
+          if (srv.auth !== 'authorizing') continue;
+          const recovered = recoveredMap.get(srv.id);
           if (recovered && recovered.state === 'authorizing') {
-            const preservedAttemptId = recovered.attemptId ?? prev[srv.id]?.attemptId
+            const preservedAttemptId =
+              recovered.attemptId ?? prev[srv.id]?.attemptId;
             next[srv.id] = {
               state: 'authorizing',
               ...(preservedAttemptId ? { attemptId: preservedAttemptId } : {}),
-            }
+            };
           } else if (prev[srv.id]?.state === 'authorizing') {
-            next[srv.id] = prev[srv.id]!
+            next[srv.id] = prev[srv.id];
           }
         }
-        return next
-      })
+        return next;
+      });
 
       if (
         override &&
         sessionSeq === sessionMcpSeqRef.current &&
         activeConversationIdRef.current === convId
       ) {
-        setSessionOverride(override)
-        setSessionDraftMode(override.kind)
-        setSessionDraftIds(override.kind === 'replace' ? [...override.serverIds] : [])
+        setSessionOverride(override);
+        setSessionDraftMode(override.kind);
+        setSessionDraftIds(
+          override.kind === 'replace' ? [...override.serverIds] : [],
+        );
       }
     } catch (err) {
-      if (seq !== mcpSeqRef.current) return
-      setBanner({ ok: false, text: err instanceof Error ? err.message : '读取外部工具列表失败' })
+      if (seq !== mcpSeqRef.current) return;
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : '读取外部工具列表失败',
+      });
     } finally {
-      if (seq === mcpSeqRef.current) setMcpLoading(false)
+      if (seq === mcpSeqRef.current) setMcpLoading(false);
     }
-  }, [cliExtensions])
+  }, [cliExtensions]);
 
   const loadPlugins = useCallback(
     async (forceRefresh = false) => {
-      const seq = ++pluginsSeqRef.current
-      const startMutationSeq = pluginsMutationSeqRef.current
-      setPluginsLoading(true)
+      const seq = ++pluginsSeqRef.current;
+      const startMutationSeq = pluginsMutationSeqRef.current;
+      setPluginsLoading(true);
       try {
         const installedPromise = forceRefresh
           ? cliExtensions.refreshPlugins()
-          : cliExtensions.listInstalledPlugins()
+          : cliExtensions.listInstalledPlugins();
         const [installed, market, local] = await Promise.all([
           installedPromise,
-          cliExtensions.listMarketplacePlugins().catch(() => [] as readonly CliPluginListing[]),
-          cliExtensions.listLocalPlugins().catch(() => [] as readonly CliPluginListing[]),
-        ])
+          cliExtensions
+            .listMarketplacePlugins()
+            .catch(() => [] as readonly CliPluginListing[]),
+          cliExtensions
+            .listLocalPlugins()
+            .catch(() => [] as readonly CliPluginListing[]),
+        ]);
         if (forceRefresh) {
-          onExtensionsUpdatedRef.current?.()
-          onSkillsChangedRef.current?.()
+          onExtensionsUpdatedRef.current?.();
+          onSkillsChangedRef.current?.();
         }
-        if (seq !== pluginsSeqRef.current || pluginsMutationSeqRef.current !== startMutationSeq) {
-          return
+        if (
+          seq !== pluginsSeqRef.current ||
+          pluginsMutationSeqRef.current !== startMutationSeq
+        ) {
+          return;
         }
-        setInstalledPlugins(installed)
-        setMarketplacePlugins(market)
-        setLocalPlugins(local)
+        setInstalledPlugins(installed);
+        setMarketplacePlugins(market);
+        setLocalPlugins(local);
       } catch (err) {
-        if (seq !== pluginsSeqRef.current) return
-        setBanner({ ok: false, text: err instanceof Error ? err.message : '读取插件列表失败' })
+        if (seq !== pluginsSeqRef.current) return;
+        setBanner({
+          ok: false,
+          text: err instanceof Error ? err.message : '读取插件列表失败',
+        });
       } finally {
-        if (seq === pluginsSeqRef.current) setPluginsLoading(false)
+        if (seq === pluginsSeqRef.current) setPluginsLoading(false);
       }
     },
     [cliExtensions],
-  )
+  );
 
   const loadSkills = useCallback(async () => {
-    const seq = ++skillsSeqRef.current
-    const startMutationSeq = skillsMutationSeqRef.current
-    setSkillsLoading(true)
+    const seq = ++skillsSeqRef.current;
+    const startMutationSeq = skillsMutationSeqRef.current;
+    setSkillsLoading(true);
     try {
-      const list = await cliExtensions.listSkills(activeConversationIdRef.current)
-      if (seq !== skillsSeqRef.current || skillsMutationSeqRef.current !== startMutationSeq) return
-      setSkills(list)
+      const list = await cliExtensions.listSkills(
+        activeConversationIdRef.current,
+      );
+      if (
+        seq !== skillsSeqRef.current ||
+        skillsMutationSeqRef.current !== startMutationSeq
+      )
+        return;
+      setSkills(list);
     } catch (err) {
-      if (seq !== skillsSeqRef.current) return
-      setBanner({ ok: false, text: err instanceof Error ? err.message : '读取技能列表失败' })
+      if (seq !== skillsSeqRef.current) return;
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : '读取技能列表失败',
+      });
     } finally {
-      if (seq === skillsSeqRef.current) setSkillsLoading(false)
+      if (seq === skillsSeqRef.current) setSkillsLoading(false);
     }
-  }, [cliExtensions])
+  }, [cliExtensions]);
 
   const loadSkillHub = useCallback(
     async (queryOverride?: string) => {
-      const seq = ++hubSeqRef.current
-      const q = (queryOverride ?? hubQueryRef.current).trim()
-      setHubLoading(true)
+      const seq = ++hubSeqRef.current;
+      const q = (queryOverride ?? hubQueryRef.current).trim();
+      setHubLoading(true);
       try {
-        const catalog = await cliExtensions.listSkillHub(q || undefined)
-        if (seq !== hubSeqRef.current) return
-        setHubCatalog(catalog)
+        const catalog = await cliExtensions.listSkillHub(q || undefined);
+        if (seq !== hubSeqRef.current) return;
+        setHubCatalog(catalog);
       } catch (err) {
-        if (seq !== hubSeqRef.current) return
+        if (seq !== hubSeqRef.current) return;
         setHubCatalog({
           state: 'unavailable',
-          reason: err instanceof Error ? err.message : '技能库暂不可达，请稍后重试',
-        })
+          reason:
+            err instanceof Error ? err.message : '技能库暂不可达，请稍后重试',
+        });
       } finally {
-        if (seq === hubSeqRef.current) setHubLoading(false)
+        if (seq === hubSeqRef.current) setHubLoading(false);
       }
     },
     [cliExtensions],
-  )
+  );
 
-  const prevConnectionsRef = useRef<string | undefined>(connectionsFingerprint)
+  const prevConnectionsRef = useRef<string | undefined>(connectionsFingerprint);
 
   useEffect(() => {
-    if (!visible) return
-    if (tab === 'mcp') void loadMcp()
-    else if (tab === 'plugins') void loadPlugins(false)
+    if (!visible) return;
+    void activeConversationId;
+    if (tab === 'mcp') void loadMcp();
+    else if (tab === 'plugins') void loadPlugins(false);
     else if (tab === 'skills') {
-      void loadSkills()
-      void loadSkillHub()
+      void loadSkills();
+      void loadSkillHub();
     }
-  }, [visible, tab, activeConversationId, loadMcp, loadPlugins, loadSkills, loadSkillHub])
+  }, [
+    visible,
+    tab,
+    activeConversationId,
+    loadMcp,
+    loadPlugins,
+    loadSkills,
+    loadSkillHub,
+  ]);
 
   useEffect(() => {
-    if (prevConnectionsRef.current === connectionsFingerprint) return
-    prevConnectionsRef.current = connectionsFingerprint
-    onSkillsChangedRef.current?.()
-    if (!visible) return
+    if (prevConnectionsRef.current === connectionsFingerprint) return;
+    prevConnectionsRef.current = connectionsFingerprint;
+    onSkillsChangedRef.current?.();
+    if (!visible) return;
     if (tab === 'plugins') {
-      void loadPlugins(false)
+      void loadPlugins(false);
     } else if (tab === 'skills') {
-      void loadSkills()
+      void loadSkills();
     }
-  }, [visible, tab, connectionsFingerprint, loadPlugins, loadSkills])
+  }, [visible, tab, connectionsFingerprint, loadPlugins, loadSkills]);
 
   // Poll in-flight MCP OAuth attempts while MCP tab is visible so completion/expiry reflects live.
   const authorizingMcpIdsKey = useMemo(() => {
-    const ids = new Set<string>()
+    const ids = new Set<string>();
     for (const s of mcpServers) {
-      if (s.auth === 'authorizing') ids.add(s.id)
+      if (s.auth === 'authorizing') ids.add(s.id);
     }
     for (const [id, attempt] of Object.entries(authAttemptById)) {
-      if (attempt.state === 'authorizing') ids.add(id)
+      if (attempt.state === 'authorizing') ids.add(id);
     }
-    return [...ids].sort().join(',')
-  }, [mcpServers, authAttemptById])
+    return [...ids].sort().join(',');
+  }, [mcpServers, authAttemptById]);
 
   useEffect(() => {
-    if (!visible || tab !== 'mcp' || !authorizingMcpIdsKey) return
-    const targetIds = authorizingMcpIdsKey.split(',').filter(Boolean)
-    let cancelled = false
-    let polls = 0
+    if (!visible || tab !== 'mcp' || !authorizingMcpIdsKey) return;
+    const targetIds = authorizingMcpIdsKey.split(',').filter(Boolean);
+    let cancelled = false;
+    let polls = 0;
 
     const pollOnce = () => {
-      if (cancelled || polls >= 40) return
-      polls += 1
-      const startMutationSeq = mcpMutationSeqRef.current
+      if (cancelled || polls >= 40) return;
+      polls += 1;
+      const startMutationSeq = mcpMutationSeqRef.current;
       void Promise.all(
-        targetIds.map(async id => {
-          const next = await cliExtensions.getMcpAuth(id).catch(() => null)
-          return [id, next] as const
+        targetIds.map(async (id) => {
+          const next = await cliExtensions.getMcpAuth(id).catch(() => null);
+          return [id, next] as const;
         }),
-      ).then(results => {
-        if (cancelled || mcpMutationSeqRef.current !== startMutationSeq) return
-        let anyTerminal = false
+      ).then((results) => {
+        if (cancelled || mcpMutationSeqRef.current !== startMutationSeq) return;
+        let anyTerminal = false;
         for (const [id, attempt] of results) {
-          if (!attempt) continue
+          if (!attempt) continue;
           if (attempt.state !== 'authorizing') {
-            anyTerminal = true
-            clearProbeForServer(id)
+            anyTerminal = true;
+            clearProbeForServer(id);
           }
         }
-        setAuthAttemptById(prev => {
-          const next = { ...prev }
+        setAuthAttemptById((prev) => {
+          const next = { ...prev };
           for (const [id, attempt] of results) {
-            if (!attempt) continue
+            if (!attempt) continue;
             if (attempt.state === 'authorizing') {
-              const preservedAttemptId = attempt.attemptId ?? prev[id]?.attemptId
+              const preservedAttemptId =
+                attempt.attemptId ?? prev[id]?.attemptId;
               next[id] = {
                 state: 'authorizing',
-                ...(preservedAttemptId ? { attemptId: preservedAttemptId } : {}),
-              }
+                ...(preservedAttemptId
+                  ? { attemptId: preservedAttemptId }
+                  : {}),
+              };
             } else {
-              delete next[id]
+              delete next[id];
             }
           }
-          return next
-        })
+          return next;
+        });
         if (anyTerminal) {
-          void loadMcp()
+          void loadMcp();
         } else if (!cancelled && polls < 40) {
-          timer = window.setTimeout(pollOnce, 1500)
+          timer = window.setTimeout(pollOnce, 1500);
         }
-      })
-    }
+      });
+    };
 
-    let timer = window.setTimeout(pollOnce, 1500)
+    let timer = window.setTimeout(pollOnce, 1500);
     return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
-  }, [visible, tab, authorizingMcpIdsKey, cliExtensions, clearProbeForServer, loadMcp])
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    visible,
+    tab,
+    authorizingMcpIdsKey,
+    cliExtensions,
+    clearProbeForServer,
+    loadMcp,
+  ]);
 
   // --- MCP handlers ---
   async function handleCreateMcp() {
-    if (mcpBusyId) return
-    setMcpBusyId('__create__')
-    mcpMutationSeqRef.current += 1
+    if (mcpBusyId) return;
+    setMcpBusyId('__create__');
+    mcpMutationSeqRef.current += 1;
     try {
-      const edit = await cliExtensions.beginMcpServerEdit()
-      if (!edit) return
-      const created = await cliExtensions.createMcpServer(edit)
-      mcpMutationSeqRef.current += 1
-      await loadMcp()
-      onExtensionsUpdated?.()
-      report(true, `已添加外部工具「${created.name}」`)
+      const edit = await cliExtensions.beginMcpServerEdit();
+      if (!edit) return;
+      const created = await cliExtensions.createMcpServer(edit);
+      mcpMutationSeqRef.current += 1;
+      await loadMcp();
+      onExtensionsUpdated?.();
+      report(true, `已添加外部工具「${created.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '添加外部工具失败')
+      report(false, err instanceof Error ? err.message : '添加外部工具失败');
     } finally {
-      setMcpBusyId(null)
+      setMcpBusyId(null);
     }
   }
 
   async function handleEditMcp(server: CliMcpServer) {
-    if (!server.editable || mcpBusyId) return
-    setMcpBusyId(server.id)
-    mcpMutationSeqRef.current += 1
+    if (!server.editable || mcpBusyId) return;
+    setMcpBusyId(server.id);
+    mcpMutationSeqRef.current += 1;
     try {
-      const edit = await cliExtensions.beginMcpServerEdit(server.id)
-      if (!edit) return
-      const updated = await cliExtensions.updateMcpServer(server.id, edit)
-      mcpMutationSeqRef.current += 1
-      clearProbeForServer(server.id)
-      await loadMcp()
-      onExtensionsUpdated?.()
-      report(true, `已更新外部工具「${updated.name}」`)
+      const edit = await cliExtensions.beginMcpServerEdit(server.id);
+      if (!edit) return;
+      const updated = await cliExtensions.updateMcpServer(server.id, edit);
+      mcpMutationSeqRef.current += 1;
+      clearProbeForServer(server.id);
+      await loadMcp();
+      onExtensionsUpdated?.();
+      report(true, `已更新外部工具「${updated.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '更新外部工具失败')
+      report(false, err instanceof Error ? err.message : '更新外部工具失败');
     } finally {
-      setMcpBusyId(null)
+      setMcpBusyId(null);
     }
   }
 
   async function handleToggleMcp(server: CliMcpServer, enabled: boolean) {
-    if (!server.editable || mcpBusyId) return
-    setMcpBusyId(server.id)
-    mcpMutationSeqRef.current += 1
+    if (!server.editable || mcpBusyId) return;
+    setMcpBusyId(server.id);
+    mcpMutationSeqRef.current += 1;
     try {
-      const updated = await cliExtensions.setMcpServerEnabled(server.id, enabled)
-      mcpMutationSeqRef.current += 1
-      setMcpServers(prev => prev.map(item => (item.id === updated.id ? updated : item)))
-      clearProbeForServer(server.id)
-      onExtensionsUpdated?.()
-      report(true, enabled ? `已启用「${updated.name}」` : `已停用「${updated.name}」`)
+      const updated = await cliExtensions.setMcpServerEnabled(
+        server.id,
+        enabled,
+      );
+      mcpMutationSeqRef.current += 1;
+      setMcpServers((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      clearProbeForServer(server.id);
+      onExtensionsUpdated?.();
+      report(
+        true,
+        enabled ? `已启用「${updated.name}」` : `已停用「${updated.name}」`,
+      );
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '切换外部工具状态失败')
+      report(
+        false,
+        err instanceof Error ? err.message : '切换外部工具状态失败',
+      );
     } finally {
-      setMcpBusyId(null)
+      setMcpBusyId(null);
     }
   }
 
   async function handleDeleteMcp(server: CliMcpServer) {
-    if (!server.editable || mcpBusyId) return
-    setMcpBusyId(server.id)
-    mcpMutationSeqRef.current += 1
+    if (!server.editable || mcpBusyId) return;
+    setMcpBusyId(server.id);
+    mcpMutationSeqRef.current += 1;
     try {
-      await cliExtensions.deleteMcpServer(server.id)
-      mcpMutationSeqRef.current += 1
-      setConfirmDeleteMcpId(null)
-      clearProbeForServer(server.id)
-      setAuthAttemptById(prev => {
-        if (!prev[server.id]) return prev
-        const next = { ...prev }
-        delete next[server.id]
-        return next
-      })
-      await loadMcp()
-      onExtensionsUpdated?.()
-      report(true, `已删除外部工具「${server.name}」`)
+      await cliExtensions.deleteMcpServer(server.id);
+      mcpMutationSeqRef.current += 1;
+      setConfirmDeleteMcpId(null);
+      clearProbeForServer(server.id);
+      setAuthAttemptById((prev) => {
+        if (!prev[server.id]) return prev;
+        const next = { ...prev };
+        delete next[server.id];
+        return next;
+      });
+      await loadMcp();
+      onExtensionsUpdated?.();
+      report(true, `已删除外部工具「${server.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '删除外部工具失败')
+      report(false, err instanceof Error ? err.message : '删除外部工具失败');
     } finally {
-      setMcpBusyId(null)
+      setMcpBusyId(null);
     }
   }
 
   async function handleProbeMcp(server: CliMcpServer) {
-    if (mcpBusyId) return
-    setMcpBusyId(server.id)
+    if (mcpBusyId) return;
+    setMcpBusyId(server.id);
     try {
-      const result = await cliExtensions.probeMcpServer(server.id)
-      setProbeById(prev => ({ ...prev, [server.id]: result }))
+      const result = await cliExtensions.probeMcpServer(server.id);
+      setProbeById((prev) => ({ ...prev, [server.id]: result }));
       if (result.state === 'connected') {
-        report(true, `「${server.name}」连接正常，发现 ${result.toolNames.length} 个可用工具`)
+        report(
+          true,
+          `「${server.name}」连接正常，发现 ${result.toolNames.length} 个可用工具`,
+        );
       } else {
-        report(false, `「${server.name}」${result.reason}`)
+        report(false, `「${server.name}」${result.reason}`);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '检查连接失败'
-      setProbeById(prev => ({ ...prev, [server.id]: { state: 'failed', reason: msg } }))
-      report(false, msg)
+      const msg = err instanceof Error ? err.message : '检查连接失败';
+      setProbeById((prev) => ({
+        ...prev,
+        [server.id]: { state: 'failed', reason: msg },
+      }));
+      report(false, msg);
     } finally {
-      setMcpBusyId(null)
+      setMcpBusyId(null);
     }
   }
 
   async function handleStartMcpAuth(server: CliMcpServer) {
-    if (mcpBusyId) return
-    setMcpBusyId(server.id)
-    mcpMutationSeqRef.current += 1
+    if (mcpBusyId) return;
+    setMcpBusyId(server.id);
+    mcpMutationSeqRef.current += 1;
     try {
-      const attempt = await cliExtensions.startMcpAuth(server.id)
-      mcpMutationSeqRef.current += 1
-      clearProbeForServer(server.id)
-      setAuthAttemptById(prev => {
-        const next = { ...prev }
-        if (attempt.state === 'authorizing') next[server.id] = attempt
-        else delete next[server.id]
-        return next
-      })
-      await loadMcp()
+      const attempt = await cliExtensions.startMcpAuth(server.id);
+      mcpMutationSeqRef.current += 1;
+      clearProbeForServer(server.id);
+      setAuthAttemptById((prev) => {
+        const next = { ...prev };
+        if (attempt.state === 'authorizing') next[server.id] = attempt;
+        else delete next[server.id];
+        return next;
+      });
+      await loadMcp();
       if (attempt.state === 'connected') {
-        report(true, `「${server.name}」授权已完成`)
+        report(true, `「${server.name}」授权已完成`);
       } else if (attempt.state === 'authorizing') {
-        report(true, `已发起「${server.name}」网页授权，请在浏览器完成后等待状态自动刷新`)
+        report(
+          true,
+          `已发起「${server.name}」网页授权，请在浏览器完成后等待状态自动刷新`,
+        );
       } else {
-        report(false, `「${server.name}」授权状态：${MCP_AUTH_LABELS[attempt.state]}`)
+        report(
+          false,
+          `「${server.name}」授权状态：${MCP_AUTH_LABELS[attempt.state]}`,
+        );
       }
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '发起授权失败')
+      report(false, err instanceof Error ? err.message : '发起授权失败');
     } finally {
-      setMcpBusyId(null)
+      setMcpBusyId(null);
     }
   }
 
   async function handleCancelMcpAuth(server: CliMcpServer) {
-    const attemptId = authAttemptById[server.id]?.attemptId
-    if (!attemptId || mcpBusyId) return
-    setMcpBusyId(server.id)
-    mcpMutationSeqRef.current += 1
+    const attemptId = authAttemptById[server.id]?.attemptId;
+    if (!attemptId || mcpBusyId) return;
+    setMcpBusyId(server.id);
+    mcpMutationSeqRef.current += 1;
     try {
-      const next = await cliExtensions.cancelMcpAuth(server.id, attemptId)
-      mcpMutationSeqRef.current += 1
-      clearProbeForServer(server.id)
-      setAuthAttemptById(prev => {
-        const copy = { ...prev }
-        if (next.state === 'authorizing') copy[server.id] = next
-        else delete copy[server.id]
-        return copy
-      })
-      await loadMcp()
-      report(true, `已取消「${server.name}」授权`)
+      const next = await cliExtensions.cancelMcpAuth(server.id, attemptId);
+      mcpMutationSeqRef.current += 1;
+      clearProbeForServer(server.id);
+      setAuthAttemptById((prev) => {
+        const copy = { ...prev };
+        if (next.state === 'authorizing') copy[server.id] = next;
+        else delete copy[server.id];
+        return copy;
+      });
+      await loadMcp();
+      report(true, `已取消「${server.name}」授权`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '取消授权失败')
+      report(false, err instanceof Error ? err.message : '取消授权失败');
     } finally {
-      setMcpBusyId(null)
+      setMcpBusyId(null);
     }
   }
 
   async function handleClearMcpAuth(server: CliMcpServer) {
-    if (mcpBusyId) return
-    setMcpBusyId(server.id)
-    mcpMutationSeqRef.current += 1
+    if (mcpBusyId) return;
+    setMcpBusyId(server.id);
+    mcpMutationSeqRef.current += 1;
     try {
-      const next = await cliExtensions.clearMcpAuth(server.id)
-      mcpMutationSeqRef.current += 1
-      clearProbeForServer(server.id)
-      setAuthAttemptById(prev => {
-        const copy = { ...prev }
-        if (next.state === 'authorizing') copy[server.id] = next
-        else delete copy[server.id]
-        return copy
-      })
-      await loadMcp()
-      report(true, `已清除「${server.name}」授权凭据`)
+      const next = await cliExtensions.clearMcpAuth(server.id);
+      mcpMutationSeqRef.current += 1;
+      clearProbeForServer(server.id);
+      setAuthAttemptById((prev) => {
+        const copy = { ...prev };
+        if (next.state === 'authorizing') copy[server.id] = next;
+        else delete copy[server.id];
+        return copy;
+      });
+      await loadMcp();
+      report(true, `已清除「${server.name}」授权凭据`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '清除授权失败')
+      report(false, err instanceof Error ? err.message : '清除授权失败');
     } finally {
-      setMcpBusyId(null)
+      setMcpBusyId(null);
     }
   }
 
   function toggleSessionServerId(serverId: string) {
-    setSessionDraftIds(prev =>
-      prev.includes(serverId) ? prev.filter(id => id !== serverId) : [...prev, serverId],
-    )
+    setSessionDraftIds((prev) =>
+      prev.includes(serverId)
+        ? prev.filter((id) => id !== serverId)
+        : [...prev, serverId],
+    );
   }
 
   async function handleSaveSessionMcp() {
-    const convId = activeConversationIdRef.current
-    if (!convId || sessionSaving) return
+    const convId = activeConversationIdRef.current;
+    if (!convId || sessionSaving) return;
     const payload: CliMcpSessionOverride =
       sessionDraftMode === 'inherit'
         ? { kind: 'inherit' }
-        : { kind: 'replace', serverIds: sessionDraftIds }
-    const seq = ++sessionMcpSeqRef.current
-    setSessionSaving(true)
+        : { kind: 'replace', serverIds: sessionDraftIds };
+    const seq = ++sessionMcpSeqRef.current;
+    setSessionSaving(true);
     try {
-      const updated = await cliExtensions.setSessionMcp(convId, payload)
-      if (seq === sessionMcpSeqRef.current && activeConversationIdRef.current === convId) {
-        setSessionOverride(updated)
-        setSessionDraftMode(updated.kind)
-        setSessionDraftIds(updated.kind === 'replace' ? [...updated.serverIds] : [])
+      const updated = await cliExtensions.setSessionMcp(convId, payload);
+      if (
+        seq === sessionMcpSeqRef.current &&
+        activeConversationIdRef.current === convId
+      ) {
+        setSessionOverride(updated);
+        setSessionDraftMode(updated.kind);
+        setSessionDraftIds(
+          updated.kind === 'replace' ? [...updated.serverIds] : [],
+        );
       }
       report(
         true,
         updated.kind === 'inherit'
           ? '当前对话已恢复跟随默认外部工具范围'
           : `当前对话已限定使用 ${updated.serverIds.length} 个所选外部工具`,
-      )
+      );
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '保存当前对话外部工具范围失败')
+      report(
+        false,
+        err instanceof Error ? err.message : '保存当前对话外部工具范围失败',
+      );
     } finally {
-      setSessionSaving(false)
+      setSessionSaving(false);
     }
   }
 
   // --- Plugins handlers ---
   const installedPluginKeySet = useMemo(
-    () => new Set(installedPlugins.map(p => `${p.source}:${p.id}`)),
+    () => new Set(installedPlugins.map((p) => `${p.source}:${p.id}`)),
     [installedPlugins],
-  )
+  );
   const installedPluginSourceById = useMemo(() => {
-    const map = new Map<string, CliInstalledPlugin['source']>()
+    const map = new Map<string, CliInstalledPlugin['source']>();
     for (const p of installedPlugins) {
-      map.set(p.id, p.source)
+      map.set(p.id, p.source);
     }
-    return map
-  }, [installedPlugins])
+    return map;
+  }, [installedPlugins]);
 
   async function handleInstallListing(listing: CliPluginListing) {
-    if (pluginBusyId) return
-    setPluginBusyId(listing.id)
-    pluginsMutationSeqRef.current += 1
+    if (pluginBusyId) return;
+    setPluginBusyId(listing.id);
+    pluginsMutationSeqRef.current += 1;
     try {
       const installed = await cliExtensions.installPlugin(
         listing.source === 'marketplace'
           ? { source: 'marketplace', listingId: listing.id }
           : { source: 'local', listingId: listing.id },
-      )
-      pluginsMutationSeqRef.current += 1
-      await loadPlugins(false)
-      onExtensionsUpdated?.()
-      onSkillsChanged?.()
-      report(true, `已安装插件「${installed.name}」`)
+      );
+      pluginsMutationSeqRef.current += 1;
+      await loadPlugins(false);
+      onExtensionsUpdated?.();
+      onSkillsChanged?.();
+      report(true, `已安装插件「${installed.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '安装插件失败')
+      report(false, err instanceof Error ? err.message : '安装插件失败');
     } finally {
-      setPluginBusyId(null)
+      setPluginBusyId(null);
     }
   }
 
   async function handleImportLocalPlugin() {
-    if (pluginBusyId) return
-    setPluginBusyId('__pick_local__')
-    pluginsMutationSeqRef.current += 1
+    if (pluginBusyId) return;
+    setPluginBusyId('__pick_local__');
+    pluginsMutationSeqRef.current += 1;
     try {
-      const picked = await cliExtensions.pickLocalPlugin()
-      if (!picked) return
+      const picked = await cliExtensions.pickLocalPlugin();
+      if (!picked) return;
       const installed = await cliExtensions.installPlugin({
         source: 'local',
         packageSelectionId: picked.packageSelectionId,
-      })
-      pluginsMutationSeqRef.current += 1
-      await loadPlugins(false)
-      onExtensionsUpdated?.()
-      onSkillsChanged?.()
-      setPluginSubTab('installed')
-      report(true, `已导入并安装本地插件「${installed.name}」`)
+      });
+      pluginsMutationSeqRef.current += 1;
+      await loadPlugins(false);
+      onExtensionsUpdated?.();
+      onSkillsChanged?.();
+      setPluginSubTab('installed');
+      report(true, `已导入并安装本地插件「${installed.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '导入本地插件失败')
+      report(false, err instanceof Error ? err.message : '导入本地插件失败');
     } finally {
-      setPluginBusyId(null)
+      setPluginBusyId(null);
     }
   }
 
-  async function handleTogglePlugin(plugin: CliInstalledPlugin, enabled: boolean) {
-    if (pluginBusyId) return
-    setPluginBusyId(plugin.id)
-    pluginsMutationSeqRef.current += 1
+  async function handleTogglePlugin(
+    plugin: CliInstalledPlugin,
+    enabled: boolean,
+  ) {
+    if (pluginBusyId) return;
+    setPluginBusyId(plugin.id);
+    pluginsMutationSeqRef.current += 1;
     try {
-      const updated = await cliExtensions.setPluginEnabled(plugin.id, enabled)
-      pluginsMutationSeqRef.current += 1
-      setInstalledPlugins(prev => prev.map(item => (item.id === updated.id ? updated : item)))
-      onExtensionsUpdated?.()
-      onSkillsChanged?.()
-      report(true, enabled ? `已启用插件「${updated.name}」` : `已停用插件「${updated.name}」`)
+      const updated = await cliExtensions.setPluginEnabled(plugin.id, enabled);
+      pluginsMutationSeqRef.current += 1;
+      setInstalledPlugins((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      onExtensionsUpdated?.();
+      onSkillsChanged?.();
+      report(
+        true,
+        enabled
+          ? `已启用插件「${updated.name}」`
+          : `已停用插件「${updated.name}」`,
+      );
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '切换插件状态失败')
+      report(false, err instanceof Error ? err.message : '切换插件状态失败');
     } finally {
-      setPluginBusyId(null)
+      setPluginBusyId(null);
     }
   }
 
   async function handleUninstallPlugin(plugin: CliInstalledPlugin) {
-    if (pluginBusyId) return
-    setPluginBusyId(plugin.id)
-    pluginsMutationSeqRef.current += 1
+    if (pluginBusyId) return;
+    setPluginBusyId(plugin.id);
+    pluginsMutationSeqRef.current += 1;
     try {
-      await cliExtensions.uninstallPlugin(plugin.id)
-      pluginsMutationSeqRef.current += 1
-      setConfirmUninstallId(null)
-      await loadPlugins(false)
-      onExtensionsUpdated?.()
-      onSkillsChanged?.()
-      report(true, `已卸载插件「${plugin.name}」`)
+      await cliExtensions.uninstallPlugin(plugin.id);
+      pluginsMutationSeqRef.current += 1;
+      setConfirmUninstallId(null);
+      await loadPlugins(false);
+      onExtensionsUpdated?.();
+      onSkillsChanged?.();
+      report(true, `已卸载插件「${plugin.name}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '卸载插件失败')
+      report(false, err instanceof Error ? err.message : '卸载插件失败');
     } finally {
-      setPluginBusyId(null)
+      setPluginBusyId(null);
     }
   }
 
   // --- Skills & SkillHub handlers ---
   async function handleToggleSkill(skill: CliSkill, enabled: boolean) {
-    if (!skill.editable || skillBusyId) return
-    setSkillBusyId(skill.id)
-    skillsMutationSeqRef.current += 1
+    if (!skill.editable || skillBusyId) return;
+    setSkillBusyId(skill.id);
+    skillsMutationSeqRef.current += 1;
     try {
-      const updated = await cliExtensions.setSkillEnabled(skill.id, enabled)
-      skillsMutationSeqRef.current += 1
-      setSkills(prev => prev.map(item => (item.id === updated.id ? updated : item)))
-      onSkillsChanged?.()
-      report(true, enabled ? `已启用技能「${updated.name}」` : `已停用技能「${updated.name}」`)
+      const updated = await cliExtensions.setSkillEnabled(skill.id, enabled);
+      skillsMutationSeqRef.current += 1;
+      setSkills((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      onSkillsChanged?.();
+      report(
+        true,
+        enabled
+          ? `已启用技能「${updated.name}」`
+          : `已停用技能「${updated.name}」`,
+      );
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '切换技能状态失败')
+      report(false, err instanceof Error ? err.message : '切换技能状态失败');
     } finally {
-      setSkillBusyId(null)
+      setSkillBusyId(null);
     }
   }
 
   async function handlePreviewCatalogSkill(catalogId: string) {
-    if (skillInstalling) return
-    setSkillInstalling(true)
-    setSkillPreview(null)
+    if (skillInstalling) return;
+    setSkillInstalling(true);
+    setSkillPreview(null);
     try {
-      const preview = await cliExtensions.previewSkill({ catalogId })
-      setSkillPreview(preview)
+      const preview = await cliExtensions.previewSkill({ catalogId });
+      setSkillPreview(preview);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '获取技能预览失败')
+      report(false, err instanceof Error ? err.message : '获取技能预览失败');
     } finally {
-      setSkillInstalling(false)
+      setSkillInstalling(false);
     }
   }
 
   async function handlePreviewRemoteUrl() {
-    if (skillInstalling) return
-    const trimmed = remoteSkillUrl.trim()
+    if (skillInstalling) return;
+    const trimmed = remoteSkillUrl.trim();
     if (!isValidHttpsSkillUrl(trimmed)) {
-      report(false, '请填写有效的 https:// 远端技能链接（不支持本机文件路径）')
-      return
+      report(false, '请填写有效的 https:// 远端技能链接（不支持本机文件路径）');
+      return;
     }
-    setSkillInstalling(true)
-    setSkillPreview(null)
+    setSkillInstalling(true);
+    setSkillPreview(null);
     try {
-      const preview = await cliExtensions.previewSkill({ url: trimmed })
-      setSkillPreview(preview)
+      const preview = await cliExtensions.previewSkill({ url: trimmed });
+      setSkillPreview(preview);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '预览远端技能失败')
+      report(false, err instanceof Error ? err.message : '预览远端技能失败');
     } finally {
-      setSkillInstalling(false)
+      setSkillInstalling(false);
     }
   }
 
   async function handleConfirmInstallSkill() {
-    if (!skillPreview || skillInstalling) return
-    setSkillInstalling(true)
-    skillsMutationSeqRef.current += 1
+    if (!skillPreview || skillInstalling) return;
+    setSkillInstalling(true);
+    skillsMutationSeqRef.current += 1;
     try {
-      const installed = await cliExtensions.installSkill(skillPreview.previewId)
-      skillsMutationSeqRef.current += 1
-      setSkillPreview(null)
-      setRemoteSkillUrl('')
-      await loadSkills()
-      onSkillsChanged?.()
-      report(true, `已安装技能「${installed.name}」，可直接在输入栏用 / 调用`)
+      const installed = await cliExtensions.installSkill(
+        skillPreview.previewId,
+      );
+      skillsMutationSeqRef.current += 1;
+      setSkillPreview(null);
+      setRemoteSkillUrl('');
+      await loadSkills();
+      onSkillsChanged?.();
+      report(true, `已安装技能「${installed.name}」，可直接在输入栏用 / 调用`);
     } catch (err) {
-      setSkillPreview(null)
-      report(false, err instanceof Error ? err.message : '安装技能失败，请重新预览确认')
+      setSkillPreview(null);
+      report(
+        false,
+        err instanceof Error ? err.message : '安装技能失败，请重新预览确认',
+      );
     } finally {
-      setSkillInstalling(false)
+      setSkillInstalling(false);
     }
   }
 
@@ -840,7 +976,6 @@ export function CliExtensionsPanel({
             type="button"
             role="tab"
             aria-selected={tab === 'mcp'}
-            aria-pressed={tab === 'mcp'}
             onClick={() => setTab('mcp')}
           >
             外部工具
@@ -849,7 +984,6 @@ export function CliExtensionsPanel({
             type="button"
             role="tab"
             aria-selected={tab === 'plugins'}
-            aria-pressed={tab === 'plugins'}
             onClick={() => setTab('plugins')}
           >
             插件与小程序
@@ -858,7 +992,6 @@ export function CliExtensionsPanel({
             type="button"
             role="tab"
             aria-selected={tab === 'skills'}
-            aria-pressed={tab === 'skills'}
             onClick={() => setTab('skills')}
           >
             技能与技能库
@@ -867,7 +1000,11 @@ export function CliExtensionsPanel({
       </div>
 
       {banner && (
-        <div className="account-banner" role="status" data-tone={banner.ok ? 'ok' : 'error'}>
+        <div
+          className="account-banner"
+          role="status"
+          data-tone={banner.ok ? 'ok' : 'error'}
+        >
           <span>{banner.text}</span>
           <button
             type="button"
@@ -913,30 +1050,39 @@ export function CliExtensionsPanel({
               <p className="account-hint">尚未接入任何外部工具服务。</p>
             ) : (
               <div className="provider-list">
-                {mcpServers.map(server => {
-                  const anyMcpBusy = Boolean(mcpBusyId)
-                  const probe = probeById[server.id]
-                  const attempt = authAttemptById[server.id]
+                {mcpServers.map((server) => {
+                  const anyMcpBusy = Boolean(mcpBusyId);
+                  const probe = probeById[server.id];
+                  const attempt = authAttemptById[server.id];
                   const effectiveAuth =
-                    server.auth === 'authorizing' && attempt?.state === 'authorizing'
+                    server.auth === 'authorizing' &&
+                    attempt?.state === 'authorizing'
                       ? attempt.state
-                      : server.auth
-                  const confirmingDelete = confirmDeleteMcpId === server.id
+                      : server.auth;
+                  const confirmingDelete = confirmDeleteMcpId === server.id;
                   return (
                     <div key={server.id} className="provider-item">
                       <div className="provider-item-head">
                         <strong className="truncate">{server.name}</strong>
-                        <span className="provider-badge">{MCP_ORIGIN_LABELS[server.origin]}</span>
-                        <small className="ml-auto">{MCP_TRANSPORT_LABELS[server.transport]}</small>
+                        <span className="provider-badge">
+                          {MCP_ORIGIN_LABELS[server.origin]}
+                        </span>
+                        <small className="ml-auto">
+                          {MCP_TRANSPORT_LABELS[server.transport]}
+                        </small>
                       </div>
                       <div className="account-row">
-                        <small>授权状态：{MCP_AUTH_LABELS[effectiveAuth]}</small>
+                        <small>
+                          授权状态：{MCP_AUTH_LABELS[effectiveAuth]}
+                        </small>
                         <label className="account-check ml-auto">
                           <input
                             type="checkbox"
                             checked={server.enabled}
                             disabled={!server.editable || anyMcpBusy}
-                            onChange={e => void handleToggleMcp(server, e.target.checked)}
+                            onChange={(e) =>
+                              void handleToggleMcp(server, e.target.checked)
+                            }
                           />
                           <span>{server.enabled ? '已启用' : '已停用'}</span>
                         </label>
@@ -945,7 +1091,9 @@ export function CliExtensionsPanel({
                       {probe && (
                         <div
                           className="account-banner"
-                          data-tone={probe.state === 'connected' ? 'ok' : 'error'}
+                          data-tone={
+                            probe.state === 'connected' ? 'ok' : 'error'
+                          }
                         >
                           <span>
                             {probe.state === 'connected'
@@ -967,8 +1115,10 @@ export function CliExtensionsPanel({
                           <Plug size={12} /> 检查连接
                         </button>
 
-                        {effectiveAuth !== 'not-required' && effectiveAuth !== 'unavailable' && (
-                          effectiveAuth === 'authorizing' && attempt?.attemptId ? (
+                        {effectiveAuth !== 'not-required' &&
+                          effectiveAuth !== 'unavailable' &&
+                          (effectiveAuth === 'authorizing' &&
+                          attempt?.attemptId ? (
                             <button
                               type="button"
                               className="mini-btn"
@@ -995,8 +1145,7 @@ export function CliExtensionsPanel({
                             >
                               <KeyRound size={12} /> 前往授权
                             </button>
-                          )
-                        )}
+                          ))}
 
                         {server.editable && (
                           <>
@@ -1041,7 +1190,7 @@ export function CliExtensionsPanel({
                         )}
                       </div>
                     </div>
-                  )
+                  );
                 })}
               </div>
             )}
@@ -1058,7 +1207,10 @@ export function CliExtensionsPanel({
                 </small>
               </div>
               <div className="account-actions">
-                <div className="delivery-switch" role="group" aria-label="对话外部工具范围">
+                <fieldset
+                  className="delivery-switch"
+                  aria-label="对话外部工具范围"
+                >
                   <button
                     type="button"
                     aria-pressed={sessionDraftMode === 'inherit'}
@@ -1075,7 +1227,7 @@ export function CliExtensionsPanel({
                   >
                     仅用所选
                   </button>
-                </div>
+                </fieldset>
                 <button
                   type="button"
                   className="mini-btn primary-soft ml-auto"
@@ -1085,13 +1237,16 @@ export function CliExtensionsPanel({
                   {sessionSaving ? '保存中…' : '保存范围'}
                 </button>
               </div>
-              {sessionDraftMode === 'replace' && (
-                mcpServers.length === 0 ? (
+              {sessionDraftMode === 'replace' &&
+                (mcpServers.length === 0 ? (
                   <p className="account-hint">暂无可选的外部工具服务。</p>
                 ) : (
                   <div className="sandbox-folder-checks">
-                    {mcpServers.map(server => (
-                      <label key={`sess-mcp-${server.id}`} className="account-check">
+                    {mcpServers.map((server) => (
+                      <label
+                        key={`sess-mcp-${server.id}`}
+                        className="account-check"
+                      >
                         <input
                           type="checkbox"
                           checked={sessionDraftIds.includes(server.id)}
@@ -1102,8 +1257,7 @@ export function CliExtensionsPanel({
                       </label>
                     ))}
                   </div>
-                )
-              )}
+                ))}
             </div>
           )}
         </>
@@ -1135,7 +1289,7 @@ export function CliExtensionsPanel({
           </div>
 
           <div className="account-actions">
-            <div className="delivery-switch" role="group" aria-label="插件分类">
+            <fieldset className="delivery-switch" aria-label="插件分类">
               <button
                 type="button"
                 aria-pressed={pluginSubTab === 'installed'}
@@ -1157,36 +1311,47 @@ export function CliExtensionsPanel({
               >
                 本地发现（{localPlugins.length}）
               </button>
-            </div>
+            </fieldset>
           </div>
 
-          {pluginSubTab === 'installed' && (
-            installedPlugins.length === 0 ? (
-              <p className="account-hint">尚未安装任何插件，可从插件市场安装或导入本地插件目录。</p>
+          {pluginSubTab === 'installed' &&
+            (installedPlugins.length === 0 ? (
+              <p className="account-hint">
+                尚未安装任何插件，可从插件市场安装或导入本地插件目录。
+              </p>
             ) : (
               <div className="provider-list">
-                {installedPlugins.map(plugin => {
-                  const anyPluginBusy = Boolean(pluginBusyId)
-                  const enabled = plugin.state === 'enabled'
-                  const confirming = confirmUninstallId === plugin.id
+                {installedPlugins.map((plugin) => {
+                  const anyPluginBusy = Boolean(pluginBusyId);
+                  const enabled = plugin.state === 'enabled';
+                  const confirming = confirmUninstallId === plugin.id;
                   return (
-                    <div key={`${plugin.source}:${plugin.id}`} className="provider-item">
+                    <div
+                      key={`${plugin.source}:${plugin.id}`}
+                      className="provider-item"
+                    >
                       <div className="provider-item-head">
                         <strong className="truncate">{plugin.name}</strong>
                         {plugin.version && <small>v{plugin.version}</small>}
                         <span className="provider-badge">
                           {plugin.source === 'marketplace' ? '市场' : '本地'}
                         </span>
-                        {plugin.hasMiniApp && <span className="provider-badge">含小程序</span>}
+                        {plugin.hasMiniApp && (
+                          <span className="provider-badge">含小程序</span>
+                        )}
                       </div>
-                      {plugin.description && <small>{plugin.description}</small>}
+                      {plugin.description && (
+                        <small>{plugin.description}</small>
+                      )}
                       <div className="account-actions">
                         <label className="account-check">
                           <input
                             type="checkbox"
                             checked={enabled}
                             disabled={anyPluginBusy}
-                            onChange={e => void handleTogglePlugin(plugin, e.target.checked)}
+                            onChange={(e) =>
+                              void handleTogglePlugin(plugin, e.target.checked)
+                            }
                           />
                           <span>
                             {plugin.state === 'enabled'
@@ -1213,7 +1378,9 @@ export function CliExtensionsPanel({
                                 type="button"
                                 className="mini-btn primary-soft"
                                 disabled={anyPluginBusy}
-                                onClick={() => void handleUninstallPlugin(plugin)}
+                                onClick={() =>
+                                  void handleUninstallPlugin(plugin)
+                                }
                               >
                                 确认卸载
                               </button>
@@ -1239,24 +1406,30 @@ export function CliExtensionsPanel({
                         </div>
                       </div>
                     </div>
-                  )
+                  );
                 })}
               </div>
-            )
-          )}
+            ))}
 
-          {pluginSubTab === 'marketplace' && (
-            marketplacePlugins.length === 0 ? (
-              <p className="account-hint">插件市场暂无可用条目，可点击右上角刷新重试。</p>
+          {pluginSubTab === 'marketplace' &&
+            (marketplacePlugins.length === 0 ? (
+              <p className="account-hint">
+                插件市场暂无可用条目，可点击右上角刷新重试。
+              </p>
             ) : (
               <div className="provider-list">
-                {marketplacePlugins.map(item => {
-                  const sameSourceInstalled = installedPluginKeySet.has(`${item.source}:${item.id}`)
+                {marketplacePlugins.map((item) => {
+                  const sameSourceInstalled = installedPluginKeySet.has(
+                    `${item.source}:${item.id}`,
+                  );
                   const conflictSource = !sameSourceInstalled
                     ? installedPluginSourceById.get(item.id)
-                    : undefined
+                    : undefined;
                   return (
-                    <div key={`${item.source}:${item.id}`} className="provider-item">
+                    <div
+                      key={`${item.source}:${item.id}`}
+                      className="provider-item"
+                    >
                       <div className="provider-item-head">
                         <strong className="truncate">{item.name}</strong>
                         {item.version && <small>v{item.version}</small>}
@@ -1264,7 +1437,9 @@ export function CliExtensionsPanel({
                           type="button"
                           className="mini-btn primary-soft ml-auto"
                           disabled={
-                            sameSourceInstalled || Boolean(conflictSource) || Boolean(pluginBusyId)
+                            sameSourceInstalled ||
+                            Boolean(conflictSource) ||
+                            Boolean(pluginBusyId)
                           }
                           title={
                             conflictSource
@@ -1288,24 +1463,30 @@ export function CliExtensionsPanel({
                       </div>
                       {item.description && <small>{item.description}</small>}
                     </div>
-                  )
+                  );
                 })}
               </div>
-            )
-          )}
+            ))}
 
-          {pluginSubTab === 'local' && (
-            localPlugins.length === 0 ? (
-              <p className="account-hint">暂未发现可安装的本地插件包，可点击「导入本地插件」手动选择目录。</p>
+          {pluginSubTab === 'local' &&
+            (localPlugins.length === 0 ? (
+              <p className="account-hint">
+                暂未发现可安装的本地插件包，可点击「导入本地插件」手动选择目录。
+              </p>
             ) : (
               <div className="provider-list">
-                {localPlugins.map(item => {
-                  const sameSourceInstalled = installedPluginKeySet.has(`${item.source}:${item.id}`)
+                {localPlugins.map((item) => {
+                  const sameSourceInstalled = installedPluginKeySet.has(
+                    `${item.source}:${item.id}`,
+                  );
                   const conflictSource = !sameSourceInstalled
                     ? installedPluginSourceById.get(item.id)
-                    : undefined
+                    : undefined;
                   return (
-                    <div key={`${item.source}:${item.id}`} className="provider-item">
+                    <div
+                      key={`${item.source}:${item.id}`}
+                      className="provider-item"
+                    >
                       <div className="provider-item-head">
                         <strong className="truncate">{item.name}</strong>
                         {item.version && <small>v{item.version}</small>}
@@ -1313,7 +1494,9 @@ export function CliExtensionsPanel({
                           type="button"
                           className="mini-btn primary-soft ml-auto"
                           disabled={
-                            sameSourceInstalled || Boolean(conflictSource) || Boolean(pluginBusyId)
+                            sameSourceInstalled ||
+                            Boolean(conflictSource) ||
+                            Boolean(pluginBusyId)
                           }
                           title={
                             conflictSource
@@ -1331,11 +1514,10 @@ export function CliExtensionsPanel({
                       </div>
                       {item.description && <small>{item.description}</small>}
                     </div>
-                  )
+                  );
                 })}
               </div>
-            )
-          )}
+            ))}
         </div>
       )}
 
@@ -1357,26 +1539,35 @@ export function CliExtensionsPanel({
               </button>
             </div>
             <p className="account-hint">
-              启用的技能会自动加入输入框的 / 快捷命令；系统内置与插件技能为只读。
+              启用的技能会自动加入输入框的 /
+              快捷命令；系统内置与插件技能为只读。
             </p>
             {skills.length === 0 ? (
               <p className="account-hint">当前没有已加载的技能。</p>
             ) : (
               <div className="provider-list">
-                {skills.map(skill => (
+                {skills.map((skill) => (
                   <div key={skill.id} className="provider-item">
                     <div className="provider-item-head">
                       <strong className="truncate">{skill.name}</strong>
-                      <span className="provider-badge">{SKILL_ORIGIN_LABELS[skill.origin]}</span>
+                      <span className="provider-badge">
+                        {SKILL_ORIGIN_LABELS[skill.origin]}
+                      </span>
                       <label className="account-check ml-auto">
                         <input
                           type="checkbox"
                           checked={skill.enabled}
                           disabled={!skill.editable || Boolean(skillBusyId)}
-                          onChange={e => void handleToggleSkill(skill, e.target.checked)}
+                          onChange={(e) =>
+                            void handleToggleSkill(skill, e.target.checked)
+                          }
                         />
                         <span>
-                          {!skill.editable ? '只读' : skill.enabled ? '已启用' : '已停用'}
+                          {!skill.editable
+                            ? '只读'
+                            : skill.enabled
+                              ? '已启用'
+                              : '已停用'}
                         </span>
                       </label>
                     </div>
@@ -1407,9 +1598,9 @@ export function CliExtensionsPanel({
                 className="composer-input"
                 placeholder="搜索技能库名称或用途…"
                 value={hubQuery}
-                onChange={e => setHubQuery(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter') void loadSkillHub(hubQuery)
+                onChange={(e) => setHubQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void loadSkillHub(hubQuery);
                 }}
               />
               <button
@@ -1425,7 +1616,9 @@ export function CliExtensionsPanel({
             {hubCatalog && hubCatalog.state !== 'available' ? (
               <div className="account-banner" data-tone="error">
                 <span>
-                  {hubCatalog.state === 'disabled' ? '技能库未开启：' : '技能库暂不可用：'}
+                  {hubCatalog.state === 'disabled'
+                    ? '技能库未开启：'
+                    : '技能库暂不可用：'}
                   {hubCatalog.reason}
                 </span>
               </div>
@@ -1433,7 +1626,7 @@ export function CliExtensionsPanel({
               <p className="account-hint">没有找到匹配的技能库条目。</p>
             ) : hubCatalog ? (
               <div className="provider-list">
-                {hubCatalog.items.map(item => (
+                {hubCatalog.items.map((item) => (
                   <div key={item.id} className="provider-item">
                     <div className="provider-item-head">
                       <strong className="truncate">{item.name}</strong>
@@ -1454,7 +1647,9 @@ export function CliExtensionsPanel({
 
             <div className="account-divider" />
 
-            <p className="account-hint">也可通过远端安全链接预览并安装技能（仅支持 https:// 链接）：</p>
+            <p className="account-hint">
+              也可通过远端安全链接预览并安装技能（仅支持 https:// 链接）：
+            </p>
             <div className="inline-panel-row">
               <Link2 size={14} />
               <input
@@ -1464,9 +1659,9 @@ export function CliExtensionsPanel({
                 placeholder="https://example.com/skills/demo"
                 value={remoteSkillUrl}
                 disabled={skillInstalling}
-                onChange={e => setRemoteSkillUrl(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter') void handlePreviewRemoteUrl()
+                onChange={(e) => setRemoteSkillUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handlePreviewRemoteUrl();
                 }}
               />
               <button
@@ -1519,5 +1714,5 @@ export function CliExtensionsPanel({
         </>
       )}
     </div>
-  )
+  );
 }

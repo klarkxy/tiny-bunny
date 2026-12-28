@@ -5,34 +5,33 @@ import {
   getDefaultLocalRuntimeConfig,
   resetDefaultLocalRuntimeConfig,
 } from '@mavis/local-runtime-v2';
+import type { CliService } from '@mavis/local-runtime-v2/cli-service';
 import type {
-  CreateLocalRuntimeHostOptions,
   CreatedLocalRuntimeHost,
+  CreateLocalRuntimeHostOptions,
   LocalRuntimeConfig,
 } from '@mavis/local-runtime-v2/process-local';
-import type { CliService } from '@mavis/local-runtime-v2/cli-service';
-
+import {
+  buildBunnySystemPromptOverrides,
+  type CapabilityCatalogPluginEntry,
+  type EnsureCapabilityRoleAgentsResult,
+  ensureCapabilityRoleAgents,
+  type FourTierModelConfig,
+  type MiniAppDetailDescriptor,
+  type RenderCapabilityCatalogOptions,
+  renderCapabilityCatalog,
+  type SyncAppDetailAgentsOptions,
+  type SyncAppDetailAgentsResult,
+  syncAppDetailAgents,
+  syncBunnyGlobalInstructionsCatalog,
+  TINY_BUNNY_ROLE_AGENT_NAMES,
+} from './agents/index.js';
 import {
   assertSafeIsolatedDataDir,
   enforceZeroTelemetryEnvironment,
   markSelfAppliedDataDir,
   resolveIsolatedDataDir,
 } from './data-dir.js';
-import {
-  TINY_BUNNY_ROLE_AGENT_NAMES,
-  buildBunnySystemPromptOverrides,
-  ensureCapabilityRoleAgents,
-  renderCapabilityCatalog,
-  syncAppDetailAgents,
-  syncBunnyGlobalInstructionsCatalog,
-  type CapabilityCatalogPluginEntry,
-  type EnsureCapabilityRoleAgentsResult,
-  type FourTierModelConfig,
-  type MiniAppDetailDescriptor,
-  type RenderCapabilityCatalogOptions,
-  type SyncAppDetailAgentsOptions,
-  type SyncAppDetailAgentsResult,
-} from './agents/index.js';
 
 export {
   assertSafeIsolatedDataDir,
@@ -129,7 +128,9 @@ export interface TinyBunnyRuntimeHostOptions {
   /** Optional 401 auth context invalidation/recovery hook wired into local-runtime-v2. */
   readonly authContextInvalidator?: CreateLocalRuntimeHostOptions['authContextInvalidator'];
   /** Optional config transformer applied after base defaults and isolation guards. */
-  readonly configTransform?: (config: TinyBunnyRuntimeConfig) => TinyBunnyRuntimeConfig;
+  readonly configTransform?: (
+    config: TinyBunnyRuntimeConfig,
+  ) => TinyBunnyRuntimeConfig;
 }
 
 export interface TinyBunnyRuntimeHost {
@@ -147,15 +148,23 @@ export interface TinyBunnyRuntimeHost {
     catalogOptions?: RenderCapabilityCatalogOptions,
   ): Promise<string>;
   /** Re-syncs capability role agents (`planner` / `worker-lite` / `worker-full`) and refreshes `capabilityTiers.roles`. */
-  syncCapabilityRoles(models?: FourTierModelConfig): Promise<EnsureCapabilityRoleAgentsResult>;
+  syncCapabilityRoles(
+    models?: FourTierModelConfig,
+  ): Promise<EnsureCapabilityRoleAgentsResult>;
   /** Re-syncs `app-<pluginId>` detail agents (changes apply on next turn-over / new session). */
-  syncAppDetails(options?: SyncAppDetailAgentsOptions): Promise<SyncAppDetailAgentsResult>;
+  syncAppDetails(
+    options?: SyncAppDetailAgentsOptions,
+  ): Promise<SyncAppDetailAgentsResult>;
   close(): Promise<void>;
 }
 
-const NOOP_TELEMETRY: NonNullable<CreateLocalRuntimeHostOptions['telemetry']> = () => undefined;
+const NOOP_TELEMETRY: NonNullable<
+  CreateLocalRuntimeHostOptions['telemetry']
+> = () => undefined;
 
-const NOOP_METRICS_REPORTER: NonNullable<CreateLocalRuntimeHostOptions['metricsReporter']> = {
+const NOOP_METRICS_REPORTER: NonNullable<
+  CreateLocalRuntimeHostOptions['metricsReporter']
+> = {
   async reportBatch() {
     return { accepted: 0 };
   },
@@ -176,7 +185,9 @@ function buildRuntimeConfig(
   options: {
     readonly defaultTaskAgent?: string;
     readonly enablePtc?: boolean;
-    readonly configTransform?: (config: TinyBunnyRuntimeConfig) => TinyBunnyRuntimeConfig;
+    readonly configTransform?: (
+      config: TinyBunnyRuntimeConfig,
+    ) => TinyBunnyRuntimeConfig;
   } = {},
 ): TinyBunnyRuntimeConfig {
   const base = getDefaultLocalRuntimeConfig() as TinyBunnyRuntimeConfig;
@@ -186,12 +197,16 @@ function buildRuntimeConfig(
     bunny: {
       ...base.bunny,
       enabled: enableBunny,
-      ...(options.defaultTaskAgent ? { defaultTaskAgent: options.defaultTaskAgent } : {}),
+      ...(options.defaultTaskAgent
+        ? { defaultTaskAgent: options.defaultTaskAgent }
+        : {}),
     },
     ...(options.enablePtc !== undefined
       ? {
           beta: {
-            ...((base.beta ?? {}) as NonNullable<TinyBunnyRuntimeConfig['beta']>),
+            ...((base.beta ?? {}) as NonNullable<
+              TinyBunnyRuntimeConfig['beta']
+            >),
             ptc: options.enablePtc,
           },
         }
@@ -205,7 +220,9 @@ function buildRuntimeConfig(
         }
       : {}),
   };
-  const transformed = options.configTransform ? options.configTransform(projected) : projected;
+  const transformed = options.configTransform
+    ? options.configTransform(projected)
+    : projected;
   return {
     ...transformed,
     dataDir,
@@ -253,7 +270,10 @@ function alignCatalogEntriesWithSyncedAppDetails(
   for (const synced of syncedApps) {
     const key = synced.pluginId.trim().toLowerCase();
     if (!key) continue;
-    const resolvedMcp = synced.mcpServers ?? [...synced.ownMcpServers, ...synced.extraMcpServers];
+    const resolvedMcp = synced.mcpServers ?? [
+      ...synced.ownMcpServers,
+      ...synced.extraMcpServers,
+    ];
     const existing = byId.get(key);
     if (existing) {
       byId.set(key, {
@@ -292,9 +312,12 @@ export async function createTinyBunnyRuntimeHost(
   const enableCapabilityTiers = options.enableCapabilityTiers === true;
   const effectiveDefaultTaskAgent =
     options.defaultTaskAgent?.trim() ||
-    (enableCapabilityTiers ? TINY_BUNNY_ROLE_AGENT_NAMES.workerLite : undefined);
+    (enableCapabilityTiers
+      ? TINY_BUNNY_ROLE_AGENT_NAMES.workerLite
+      : undefined);
   const injectGlobalCatalog =
-    options.injectCapabilityCatalogToGlobalInstructions ?? enableCapabilityTiers;
+    options.injectCapabilityCatalogToGlobalInstructions ??
+    enableCapabilityTiers;
 
   enforceZeroTelemetryEnvironment();
   applyIsolatedDataDirEnvironment(dataDir);
@@ -306,7 +329,9 @@ export async function createTinyBunnyRuntimeHost(
     options.miniApps,
   );
   const catalogRenderOptions: RenderCapabilityCatalogOptions = {
-    ...(effectiveDefaultTaskAgent ? { defaultTaskAgent: effectiveDefaultTaskAgent } : {}),
+    ...(effectiveDefaultTaskAgent
+      ? { defaultTaskAgent: effectiveDefaultTaskAgent }
+      : {}),
     ...options.capabilityCatalogOptions,
   };
   const initialCatalogText = enableCapabilityTiers
@@ -315,7 +340,10 @@ export async function createTinyBunnyRuntimeHost(
 
   const effectiveSystemPromptOverrides =
     initialCatalogText !== undefined
-      ? buildBunnySystemPromptOverrides(initialCatalogText, options.systemPromptOverrides)
+      ? buildBunnySystemPromptOverrides(
+          initialCatalogText,
+          options.systemPromptOverrides,
+        )
       : options.systemPromptOverrides;
 
   let globalInstructionsPath: string | undefined;
@@ -326,8 +354,10 @@ export async function createTinyBunnyRuntimeHost(
     ).filePath;
   }
 
-  const runtimeOwnerKind: 'electron' | 'tui' = profile === 'cli' ? 'tui' : 'electron';
-  const capabilityProfile: 'cli' | undefined = profile === 'cli' ? 'cli' : undefined;
+  const runtimeOwnerKind: 'electron' | 'tui' =
+    profile === 'cli' ? 'tui' : 'electron';
+  const capabilityProfile: 'cli' | undefined =
+    profile === 'cli' ? 'cli' : undefined;
 
   const hostOptions: CreateLocalRuntimeHostOptions = {
     dataDir,
@@ -337,15 +367,21 @@ export async function createTinyBunnyRuntimeHost(
     legacyOpencodeEnabled: false,
     enableLiveMcp: options.enableLiveMcp !== false,
     appVersion: options.appVersion ?? '0.1.0-m0',
-    ...(options.defaultWorkspaceDir ? { defaultWorkspaceDir: options.defaultWorkspaceDir } : {}),
-    ...(options.miniAppSurface ? { miniAppSurface: options.miniAppSurface } : {}),
+    ...(options.defaultWorkspaceDir
+      ? { defaultWorkspaceDir: options.defaultWorkspaceDir }
+      : {}),
+    ...(options.miniAppSurface
+      ? { miniAppSurface: options.miniAppSurface }
+      : {}),
     ...(effectiveSystemPromptOverrides
       ? { systemPromptOverrides: effectiveSystemPromptOverrides }
       : {}),
     ...(effectiveDefaultTaskAgent
       ? { bunnyDefaultTaskAgent: effectiveDefaultTaskAgent }
       : {}),
-    ...(options.authContextGetter ? { authContextGetter: options.authContextGetter } : {}),
+    ...(options.authContextGetter
+      ? { authContextGetter: options.authContextGetter }
+      : {}),
     ...(options.authContextInvalidator
       ? { authContextInvalidator: options.authContextInvalidator }
       : {}),
@@ -354,9 +390,15 @@ export async function createTinyBunnyRuntimeHost(
     metricsReporter: NOOP_METRICS_REPORTER,
     configGetter: () =>
       buildRuntimeConfig(dataDir, enableBunny, profile, {
-        ...(effectiveDefaultTaskAgent ? { defaultTaskAgent: effectiveDefaultTaskAgent } : {}),
-        ...(options.enablePtc !== undefined ? { enablePtc: options.enablePtc } : {}),
-        ...(options.configTransform ? { configTransform: options.configTransform } : {}),
+        ...(effectiveDefaultTaskAgent
+          ? { defaultTaskAgent: effectiveDefaultTaskAgent }
+          : {}),
+        ...(options.enablePtc !== undefined
+          ? { enablePtc: options.enablePtc }
+          : {}),
+        ...(options.configTransform
+          ? { configTransform: options.configTransform }
+          : {}),
       }),
     capabilities:
       profile === 'cli'
@@ -375,16 +417,20 @@ export async function createTinyBunnyRuntimeHost(
   try {
     await host.ready;
     if (!host.cliService) {
-      throw new Error('Tiny Bunny local-runtime-v2 host did not expose CliService.');
+      throw new Error(
+        'Tiny Bunny local-runtime-v2 host did not expose CliService.',
+      );
     }
     await host.apiHost.ensureBuiltinAgents();
 
     const registryHandle = { dataDir, host };
-    let currentCatalogEntries: readonly CapabilityCatalogPluginEntry[] = initialCatalogEntries;
+    let currentCatalogEntries: readonly CapabilityCatalogPluginEntry[] =
+      initialCatalogEntries;
     let currentRoles: EnsureCapabilityRoleAgentsResult | undefined;
     let currentAppDetails: SyncAppDetailAgentsResult | undefined;
     let currentCatalogText: string | undefined = initialCatalogText;
-    let currentGlobalInstructionsPath: string | undefined = globalInstructionsPath;
+    let currentGlobalInstructionsPath: string | undefined =
+      globalInstructionsPath;
 
     if (enableCapabilityTiers) {
       currentRoles = await ensureCapabilityRoleAgents(registryHandle, {
@@ -392,12 +438,18 @@ export async function createTinyBunnyRuntimeHost(
         defaultWorkspaceDir: options.defaultWorkspaceDir,
       });
       currentAppDetails = await syncAppDetailAgents(registryHandle, {
-        ...(options.miniApps !== undefined ? { miniApps: options.miniApps } : {}),
-        ...(options.models?.worker ? { workerModel: options.models.worker } : {}),
+        ...(options.miniApps !== undefined
+          ? { miniApps: options.miniApps }
+          : {}),
+        ...(options.models?.worker
+          ? { workerModel: options.models.worker }
+          : {}),
         ...(options.models?.appDetailOverrides
           ? { modelOverrides: options.models.appDetailOverrides }
           : {}),
-        ...(options.defaultWorkspaceDir ? { defaultWorkspaceDir: options.defaultWorkspaceDir } : {}),
+        ...(options.defaultWorkspaceDir
+          ? { defaultWorkspaceDir: options.defaultWorkspaceDir }
+          : {}),
       });
 
       currentCatalogEntries = alignCatalogEntriesWithSyncedAppDetails(
@@ -405,7 +457,10 @@ export async function createTinyBunnyRuntimeHost(
         currentAppDetails.synced,
       );
 
-      currentCatalogText = renderCapabilityCatalog(currentCatalogEntries, catalogRenderOptions);
+      currentCatalogText = renderCapabilityCatalog(
+        currentCatalogEntries,
+        catalogRenderOptions,
+      );
       if (injectGlobalCatalog) {
         currentGlobalInstructionsPath = syncBunnyGlobalInstructionsCatalog(
           dataDir,
@@ -414,13 +469,17 @@ export async function createTinyBunnyRuntimeHost(
       }
     }
 
-    const buildCapabilityTiersSnapshot = (): TinyBunnyCapabilityTiersState | undefined => {
-      if (!enableCapabilityTiers || !currentRoles || !currentAppDetails) return undefined;
+    const buildCapabilityTiersSnapshot = ():
+      | TinyBunnyCapabilityTiersState
+      | undefined => {
+      if (!enableCapabilityTiers || !currentRoles || !currentAppDetails)
+        return undefined;
       return {
         roles: currentRoles,
         appDetails: currentAppDetails,
         catalogText: currentCatalogText ?? '',
-        defaultTaskAgent: effectiveDefaultTaskAgent ?? TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+        defaultTaskAgent:
+          effectiveDefaultTaskAgent ?? TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
         ...(currentGlobalInstructionsPath
           ? { globalInstructionsPath: currentGlobalInstructionsPath }
           : {}),
@@ -450,7 +509,10 @@ export async function createTinyBunnyRuntimeHost(
         });
         currentCatalogText = text;
         if (injectGlobalCatalog) {
-          currentGlobalInstructionsPath = syncBunnyGlobalInstructionsCatalog(dataDir, text).filePath;
+          currentGlobalInstructionsPath = syncBunnyGlobalInstructionsCatalog(
+            dataDir,
+            text,
+          ).filePath;
         }
         return text;
       },
@@ -468,7 +530,9 @@ export async function createTinyBunnyRuntimeHost(
             ? syncOptions.modelOverrides
             : options.models?.appDetailOverrides;
         const nextAppDetails = await syncAppDetailAgents(registryHandle, {
-          ...(options.models?.worker ? { workerModel: options.models.worker } : {}),
+          ...(options.models?.worker
+            ? { workerModel: options.models.worker }
+            : {}),
           ...(options.defaultWorkspaceDir
             ? { defaultWorkspaceDir: options.defaultWorkspaceDir }
             : {}),
@@ -503,9 +567,12 @@ export async function createTinyBunnyRuntimeHost(
     try {
       await host.apiHost.close();
     } catch (cleanupError) {
-      const startupSummary = error instanceof Error ? error.message : String(error);
+      const startupSummary =
+        error instanceof Error ? error.message : String(error);
       const cleanupSummary =
-        cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+        cleanupError instanceof Error
+          ? cleanupError.message
+          : String(cleanupError);
       throw new AggregateError(
         [error, cleanupError],
         `Tiny Bunny runtime host startup failed (${startupSummary}); cleanup also failed (${cleanupSummary}).`,

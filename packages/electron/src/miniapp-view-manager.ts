@@ -1,17 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
-
-import {
-  BrowserWindow,
-  dialog,
-  ipcMain,
-  screen,
-  session,
-  WebContentsView,
-  type IpcMainEvent,
-  type IpcMainInvokeEvent,
-  type Rectangle,
-} from 'electron'
-
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   MiniAppAgentAnswerGatewayRequest,
   MiniAppAgentCreateGatewayRequest,
@@ -26,20 +13,31 @@ import type {
   MiniAppWindowOptions,
   MiniAppWindowPatch,
   MiniAppWindowState,
-} from '@tiny-bunny/core-contract'
+} from '@tiny-bunny/core-contract';
+import {
+  BrowserWindow,
+  dialog,
+  type IpcMainEvent,
+  type IpcMainInvokeEvent,
+  ipcMain,
+  type Rectangle,
+  screen,
+  session,
+  WebContentsView,
+} from 'electron';
 
-import { MINIAPP_IPC_CHANNELS, type ShellLayoutMode } from './channels.js'
-import { CoreHttpError, type CoreManager } from './core-manager.js'
+import { MINIAPP_IPC_CHANNELS, type ShellLayoutMode } from './channels.js';
+import { CoreHttpError, type CoreManager } from './core-manager.js';
 
-const MAX_MESSAGE_APPEND_LENGTH = 100_000
-const MIN_WINDOW_DIM = 200
-const MAX_WINDOW_DIM = 10_000
-const DEFAULT_POPOUT_WIDTH = 960
-const DEFAULT_POPOUT_HEIGHT = 700
-const DEFAULT_MIN_WIDTH = 480
-const DEFAULT_MIN_HEIGHT = 360
-const MAX_401_RETRIES_PER_WINDOW = 2
-const RETRY_WINDOW_MS = 10_000
+const MAX_MESSAGE_APPEND_LENGTH = 100_000;
+const MIN_WINDOW_DIM = 200;
+const MAX_WINDOW_DIM = 10_000;
+const DEFAULT_POPOUT_WIDTH = 960;
+const DEFAULT_POPOUT_HEIGHT = 700;
+const DEFAULT_MIN_WIDTH = 480;
+const DEFAULT_MIN_HEIGHT = 360;
+const MAX_401_RETRIES_PER_WINDOW = 2;
+const RETRY_WINDOW_MS = 10_000;
 
 const ALLOWED_WINDOW_PATCH_KEYS = new Set([
   'mode',
@@ -52,71 +50,79 @@ const ALLOWED_WINDOW_PATCH_KEYS = new Set([
   'alwaysOnTop',
   'clickThrough',
   'skipTaskbar',
-])
+]);
 
 export interface MessageAppendConfirmRequest {
-  readonly appId: string
-  readonly displayName: string
-  readonly text: string
+  readonly appId: string;
+  readonly displayName: string;
+  readonly text: string;
 }
 
 export interface MiniAppViewManagerOptions {
-  readonly coreManager: CoreManager
-  readonly getMainWindow: () => BrowserWindow | null
-  readonly miniAppPreloadPath: string
+  readonly coreManager: CoreManager;
+  readonly getMainWindow: () => BrowserWindow | null;
+  readonly miniAppPreloadPath: string;
   /** Optional confirmation hook (defaults to per-call native `dialog.showMessageBox`). */
-  readonly confirmMessageAppend?: (request: MessageAppendConfirmRequest) => Promise<boolean>
+  readonly confirmMessageAppend?: (
+    request: MessageAppendConfirmRequest,
+  ) => Promise<boolean>;
   /** Optional headless/offscreen visibility override for automated verification. */
-  readonly showPopoutWindows?: boolean
+  readonly showPopoutWindows?: boolean;
 }
 
 interface ManagedMiniAppSurface {
-  readonly appId: string
-  readonly windowId: string
-  readonly webContentsId: number
-  readonly partition: string
-  readonly view: WebContentsView
+  readonly appId: string;
+  readonly windowId: string;
+  readonly webContentsId: number;
+  readonly partition: string;
+  readonly view: WebContentsView;
   /** Latest open sequence that owns/adopted this surface (fixes concurrent open race). */
-  ownerSeq: number
+  ownerSeq: number;
   /** Whether this MiniApp surface is currently opened inside a host chat context. */
-  inChat: boolean
-  coords: MiniAppLaunchCoordinates
-  mode: 'inline' | 'window'
-  modeTransitionInFlight: boolean
-  popoutWindow: BrowserWindow | null
-  popoutVisible: boolean
-  popoutResizable: boolean
-  popoutFrame: boolean
-  popoutTransparent: boolean
-  popoutAlwaysOnTop: boolean
-  popoutClickThrough: boolean
-  popoutSkipTaskbar: boolean
-  popoutMinWidth: number
-  popoutMinHeight: number
-  lastInlineBounds: Rectangle | null
-  closingPopout: boolean
-  disposing: boolean
-  unauthorizedRecoveryPromise: Promise<void> | null
-  unauthorizedRecoveryTimestamps: number[]
-  readonly activeAgentRuns: Map<string, { readonly requestId: string; readonly controller: AbortController }>
-  lastDraftAppend?: MiniAppMessageAppendResult
+  inChat: boolean;
+  coords: MiniAppLaunchCoordinates;
+  mode: 'inline' | 'window';
+  modeTransitionInFlight: boolean;
+  popoutWindow: BrowserWindow | null;
+  popoutVisible: boolean;
+  popoutResizable: boolean;
+  popoutFrame: boolean;
+  popoutTransparent: boolean;
+  popoutAlwaysOnTop: boolean;
+  popoutClickThrough: boolean;
+  popoutSkipTaskbar: boolean;
+  popoutMinWidth: number;
+  popoutMinHeight: number;
+  lastInlineBounds: Rectangle | null;
+  closingPopout: boolean;
+  disposing: boolean;
+  unauthorizedRecoveryPromise: Promise<void> | null;
+  unauthorizedRecoveryTimestamps: number[];
+  readonly activeAgentRuns: Map<
+    string,
+    { readonly requestId: string; readonly controller: AbortController }
+  >;
+  lastDraftAppend?: MiniAppMessageAppendResult;
 }
 
 interface MiniAppIpcResult<T> {
-  readonly ok: boolean
-  readonly value?: T
-  readonly errorCode?: MiniAppBridgeErrorCode
-  readonly retryable?: boolean
-  readonly reason?: 'session_busy' | 'queue_full'
+  readonly ok: boolean;
+  readonly value?: T;
+  readonly errorCode?: MiniAppBridgeErrorCode;
+  readonly retryable?: boolean;
+  readonly reason?: 'session_busy' | 'queue_full';
 }
 
 function okResult<T>(value: T): MiniAppIpcResult<T> {
-  return { ok: true, value }
+  return { ok: true, value };
 }
 
 function errResult(
   errorCode: MiniAppBridgeErrorCode,
-  meta?: { readonly retryable?: boolean; readonly reason?: 'session_busy' | 'queue_full' },
+  meta?: {
+    readonly retryable?: boolean;
+    readonly reason?: 'session_busy' | 'queue_full';
+  },
 ): MiniAppIpcResult<never> {
   return {
     ok: false,
@@ -129,89 +135,116 @@ function errResult(
     ...(meta?.reason === 'session_busy' || meta?.reason === 'queue_full'
       ? { reason: meta.reason }
       : {}),
-  }
+  };
 }
 
 function errResultFromCoreError(
   error: unknown,
   fallback: MiniAppBridgeErrorCode,
 ): MiniAppIpcResult<never> {
-  const errorCode = mapCoreErrorToBridgeCode(error, fallback)
+  const errorCode = mapCoreErrorToBridgeCode(error, fallback);
   if (error instanceof CoreHttpError) {
     return errResult(errorCode, {
       retryable: error.retryable,
       reason: error.reason,
-    })
+    });
   }
-  return errResult(errorCode)
+  return errResult(errorCode);
 }
 
 function isLoadAbortedError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false
-  const candidate = error as { errno?: unknown; code?: unknown; message?: unknown }
-  if (candidate.errno === -3) return true
-  if (candidate.code === 'ERR_ABORTED') return true
-  return typeof candidate.message === 'string' && candidate.message.includes('ERR_ABORTED')
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as {
+    errno?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+  if (candidate.errno === -3) return true;
+  if (candidate.code === 'ERR_ABORTED') return true;
+  return (
+    typeof candidate.message === 'string' &&
+    candidate.message.includes('ERR_ABORTED')
+  );
 }
 
 function sanitizePartitionId(appId: string): string {
-  const trimmed = appId.trim()
-  const prefix = (trimmed.replace(/[^a-zA-Z0-9._-]/gu, '_') || 'unknown').slice(0, 48)
-  const digest = createHash('sha256').update(trimmed).digest('hex').slice(0, 12)
-  return `${prefix}-${digest}`
+  const trimmed = appId.trim();
+  const prefix = (trimmed.replace(/[^a-zA-Z0-9._-]/gu, '_') || 'unknown').slice(
+    0,
+    48,
+  );
+  const digest = createHash('sha256')
+    .update(trimmed)
+    .digest('hex')
+    .slice(0, 12);
+  return `${prefix}-${digest}`;
 }
 
 export function buildMiniAppPartition(appId: string): string {
-  return `persist:miniapp-${sanitizePartitionId(appId)}`
+  return `persist:miniapp-${sanitizePartitionId(appId)}`;
 }
 
-function parseExactLoopbackOrigin(origin: string): { origin: string; port: string } | null {
+function parseExactLoopbackOrigin(
+  origin: string,
+): { origin: string; port: string } | null {
   try {
-    const parsed = new URL(origin)
-    if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1' || !parsed.port) {
-      return null
+    const parsed = new URL(origin);
+    if (
+      parsed.protocol !== 'http:' ||
+      parsed.hostname !== '127.0.0.1' ||
+      !parsed.port
+    ) {
+      return null;
     }
-    return { origin: parsed.origin, port: parsed.port }
+    return { origin: parsed.origin, port: parsed.port };
   } catch {
-    return null
+    return null;
   }
 }
 
-function isExactLoopbackOriginUrl(targetUrl: string, expectedOrigin: string): boolean {
-  const expected = parseExactLoopbackOrigin(expectedOrigin)
-  if (!expected) return false
+function isExactLoopbackOriginUrl(
+  targetUrl: string,
+  expectedOrigin: string,
+): boolean {
+  const expected = parseExactLoopbackOrigin(expectedOrigin);
+  if (!expected) return false;
   try {
-    const parsed = new URL(targetUrl)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'ws:') return false
-    if (parsed.hostname !== '127.0.0.1') return false
-    return parsed.port === expected.port
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'ws:') return false;
+    if (parsed.hostname !== '127.0.0.1') return false;
+    return parsed.port === expected.port;
   } catch {
-    return false
+    return false;
   }
 }
 
-function isExactHttpNavigationUrl(targetUrl: string, expectedOrigin: string): boolean {
-  const expected = parseExactLoopbackOrigin(expectedOrigin)
-  if (!expected) return false
+function isExactHttpNavigationUrl(
+  targetUrl: string,
+  expectedOrigin: string,
+): boolean {
+  const expected = parseExactLoopbackOrigin(expectedOrigin);
+  if (!expected) return false;
   try {
-    const parsed = new URL(targetUrl)
+    const parsed = new URL(targetUrl);
     return (
       parsed.protocol === 'http:' &&
       parsed.hostname === '127.0.0.1' &&
       parsed.port === expected.port
-    )
+    );
   } catch {
-    return false
+    return false;
   }
 }
 
 export function validateLaunchCoordinates(coords: MiniAppLaunchCoordinates): {
-  readonly expectedOrigin: string
-  readonly entryUrl: string
+  readonly expectedOrigin: string;
+  readonly entryUrl: string;
 } {
-  const expected = parseExactLoopbackOrigin(coords.origin)
+  const expected = parseExactLoopbackOrigin(coords.origin);
   if (!expected || Number(expected.port) !== coords.port) {
-    throw new Error(`Refusing invalid loopback MiniApp origin: ${coords.origin}`)
+    throw new Error(
+      `Refusing invalid loopback MiniApp origin: ${coords.origin}`,
+    );
   }
   if (
     !coords.loopbackHeader ||
@@ -220,9 +253,20 @@ export function validateLaunchCoordinates(coords: MiniAppLaunchCoordinates): {
     typeof coords.loopbackHeader.value !== 'string' ||
     !coords.loopbackHeader.value.trim()
   ) {
-    throw new Error(`Refusing MiniApp launch without valid loopback credential header.`)
+    throw new Error(
+      `Refusing MiniApp launch without valid loopback credential header.`,
+    );
   }
-  const rawPath = typeof coords.surfacePath === 'string' ? coords.surfacePath.trim() : ''
+  function hasControlChars(text: string): boolean {
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code <= 0x1f || code === 0x7f) return true;
+    }
+    return false;
+  }
+
+  const rawPath =
+    typeof coords.surfacePath === 'string' ? coords.surfacePath.trim() : '';
   if (
     !rawPath ||
     rawPath.includes('\\') ||
@@ -230,54 +274,63 @@ export function validateLaunchCoordinates(coords: MiniAppLaunchCoordinates): {
     rawPath.includes('@') ||
     rawPath.includes('?') ||
     rawPath.includes('#') ||
-    /[\x00-\x1f\x7f]/u.test(rawPath)
+    hasControlChars(rawPath)
   ) {
-    throw new Error(`Refusing unsafe MiniApp surface path: ${coords.surfacePath}`)
+    throw new Error(
+      `Refusing unsafe MiniApp surface path: ${coords.surfacePath}`,
+    );
   }
-  const normalizedPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+  const normalizedPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
   if (normalizedPath === '/__mavis' || normalizedPath.startsWith('/__mavis/')) {
-    throw new Error(`Refusing Host-reserved MiniApp surface path: ${normalizedPath}`)
+    throw new Error(
+      `Refusing Host-reserved MiniApp surface path: ${normalizedPath}`,
+    );
   }
-  let resolved: URL
+  let resolved: URL;
   try {
-    resolved = new URL(normalizedPath, expected.origin)
+    resolved = new URL(normalizedPath, expected.origin);
   } catch {
-    throw new Error(`Refusing unparseable MiniApp surface URL: ${normalizedPath}`)
+    throw new Error(
+      `Refusing unparseable MiniApp surface URL: ${normalizedPath}`,
+    );
   }
   if (resolved.origin !== expected.origin) {
-    throw new Error(`Refusing cross-origin MiniApp surface URL: ${resolved.origin}`)
+    throw new Error(
+      `Refusing cross-origin MiniApp surface URL: ${resolved.origin}`,
+    );
   }
   return {
     expectedOrigin: expected.origin,
     entryUrl: resolved.toString(),
-  }
+  };
 }
 
 function buildSurfaceEntryUrl(coords: MiniAppLaunchCoordinates): string {
-  return validateLaunchCoordinates(coords).entryUrl
+  return validateLaunchCoordinates(coords).entryUrl;
 }
 
 function clampDim(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, Math.round(value)))
+  return Math.max(min, Math.min(max, Math.round(value)));
 }
 
 function overlapsAnyDisplay(rect: Rectangle): boolean {
-  const displays = screen.getAllDisplays()
-  if (displays.length === 0) return true
-  const right = rect.x + rect.width
-  const bottom = rect.y + rect.height
+  const displays = screen.getAllDisplays();
+  if (displays.length === 0) return true;
+  const right = rect.x + rect.width;
+  const bottom = rect.y + rect.height;
   return displays.some((display) => {
-    const b = display.bounds
-    const overlapW = Math.min(right, b.x + b.width) - Math.max(rect.x, b.x)
-    const overlapH = Math.min(bottom, b.y + b.height) - Math.max(rect.y, b.y)
-    return overlapW > 0 && overlapH > 0
-  })
+    const b = display.bounds;
+    const overlapW = Math.min(right, b.x + b.width) - Math.max(rect.x, b.x);
+    const overlapH = Math.min(bottom, b.y + b.height) - Math.max(rect.y, b.y);
+    return overlapW > 0 && overlapH > 0;
+  });
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
-  const proto = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function mapCoreErrorToBridgeCode(
@@ -285,48 +338,52 @@ function mapCoreErrorToBridgeCode(
   fallback: MiniAppBridgeErrorCode,
 ): MiniAppBridgeErrorCode {
   if (error instanceof CoreHttpError) {
-    const code = (error.errorCode ?? '').toUpperCase()
-    const msg = error.message.toLowerCase()
+    const code = (error.errorCode ?? '').toUpperCase();
+    const msg = error.message.toLowerCase();
     if (code === 'NOT_ALLOWED' || msg === 'not_allowed') {
-      return 'not_allowed'
+      return 'not_allowed';
     }
     if (code === 'NOT_PERMITTED' || msg === 'not_permitted') {
-      return 'not_permitted'
+      return 'not_permitted';
     }
     if (code === 'TEXT_TOO_LARGE' || msg === 'text_too_large') {
-      return 'text_too_large'
+      return 'text_too_large';
     }
     if (code === 'TARGET_UNAVAILABLE' || msg === 'target_unavailable') {
-      return 'target_unavailable'
+      return 'target_unavailable';
     }
     if (code === 'BUSY' || msg === 'busy') {
-      return 'busy'
+      return 'busy';
     }
     if (code === 'SESSION_NOT_FOUND' || msg === 'session_not_found') {
-      return 'session_not_found'
+      return 'session_not_found';
     }
     if (code === 'REQUEST_NOT_FOUND' || msg === 'request_not_found') {
-      return 'request_not_found'
+      return 'request_not_found';
     }
     if (
       code === 'AGENT_UNAVAILABLE' ||
       code === 'RUNTIME_UNAVAILABLE' ||
       msg === 'runtime_unavailable'
     ) {
-      return 'runtime_unavailable'
+      return 'runtime_unavailable';
     }
-    if (code === 'REQUEST_CANCELLED' || code === 'CANCELLED' || msg === 'cancelled') {
-      return 'cancelled'
+    if (
+      code === 'REQUEST_CANCELLED' ||
+      code === 'CANCELLED' ||
+      msg === 'cancelled'
+    ) {
+      return 'cancelled';
     }
     if (
       code === 'AGENT_OUTCOME_UNKNOWN' ||
       code === 'RESULT_UNKNOWN' ||
       msg === 'result_unknown'
     ) {
-      return 'result_unknown'
+      return 'result_unknown';
     }
     if (code === 'INLINE_MODE' || msg === 'inline_mode') {
-      return 'inline_mode'
+      return 'inline_mode';
     }
     if (
       code === 'INVALID_ARGUMENTS' ||
@@ -334,17 +391,18 @@ function mapCoreErrorToBridgeCode(
       code === 'INVALID_REQUEST' ||
       msg === 'invalid_request'
     ) {
-      return 'invalid_request'
+      return 'invalid_request';
     }
-    if (error.statusCode === 403) return 'not_permitted'
-    if (error.statusCode === 413) return 'text_too_large'
-    if (error.statusCode === 409) return 'busy'
-    if (error.statusCode === 503) return 'runtime_unavailable'
-    if (error.statusCode === 502) return 'result_unknown'
-    if (error.statusCode === 400) return 'invalid_request'
-    if (error.statusCode === 404) return fallback === 'result_unknown' ? 'target_unavailable' : fallback
+    if (error.statusCode === 403) return 'not_permitted';
+    if (error.statusCode === 413) return 'text_too_large';
+    if (error.statusCode === 409) return 'busy';
+    if (error.statusCode === 503) return 'runtime_unavailable';
+    if (error.statusCode === 502) return 'result_unknown';
+    if (error.statusCode === 400) return 'invalid_request';
+    if (error.statusCode === 404)
+      return fallback === 'result_unknown' ? 'target_unavailable' : fallback;
   }
-  return fallback
+  return fallback;
 }
 
 /**
@@ -356,63 +414,69 @@ function mapCoreErrorToBridgeCode(
  * inside Electron Main and NEVER enter the Shell UI Renderer.
  */
 export class MiniAppViewManager {
-  private readonly coreManager: CoreManager
-  private readonly getMainWindow: () => BrowserWindow | null
-  private readonly miniAppPreloadPath: string
-  private readonly confirmMessageAppend: (request: MessageAppendConfirmRequest) => Promise<boolean>
-  private readonly showPopoutWindows: boolean
+  private readonly coreManager: CoreManager;
+  private readonly getMainWindow: () => BrowserWindow | null;
+  private readonly miniAppPreloadPath: string;
+  private readonly confirmMessageAppend: (
+    request: MessageAppendConfirmRequest,
+  ) => Promise<boolean>;
+  private readonly showPopoutWindows: boolean;
 
-  private readonly surfaces = new Map<string, ManagedMiniAppSurface>()
-  private readonly surfaceByWebContentsId = new Map<number, ManagedMiniAppSurface>()
-  private readonly openSequenceByApp = new Map<string, number>()
-  private activeInlineAppId: string | null = null
-  private currentShellLayoutMode: ShellLayoutMode = 'narrow'
-  private boundMainWindow: BrowserWindow | null = null
-  private disposed = false
+  private readonly surfaces = new Map<string, ManagedMiniAppSurface>();
+  private readonly surfaceByWebContentsId = new Map<
+    number,
+    ManagedMiniAppSurface
+  >();
+  private readonly openSequenceByApp = new Map<string, number>();
+  private activeInlineAppId: string | null = null;
+  private currentShellLayoutMode: ShellLayoutMode = 'narrow';
+  private boundMainWindow: BrowserWindow | null = null;
+  private disposed = false;
 
   private readonly onMainWindowResizeBound = () => {
-    this.syncInlineBounds()
-  }
+    this.syncInlineBounds();
+  };
 
   constructor(options: MiniAppViewManagerOptions) {
-    this.coreManager = options.coreManager
-    this.getMainWindow = options.getMainWindow
-    this.miniAppPreloadPath = options.miniAppPreloadPath
-    this.showPopoutWindows = options.showPopoutWindows ?? true
+    this.coreManager = options.coreManager;
+    this.getMainWindow = options.getMainWindow;
+    this.miniAppPreloadPath = options.miniAppPreloadPath;
+    this.showPopoutWindows = options.showPopoutWindows ?? true;
     this.confirmMessageAppend =
-      options.confirmMessageAppend ?? ((request) => this.showNativeAppendConfirmation(request))
+      options.confirmMessageAppend ??
+      ((request) => this.showNativeAppendConfirmation(request));
 
-    this.registerIpcHandlers()
+    this.registerIpcHandlers();
   }
 
   getActiveInlineAppId(): string | null {
-    return this.activeInlineAppId
+    return this.activeInlineAppId;
   }
 
   /** Sets whether a mounted surface is open in a chat context (used for chat-context enforcement/tests). */
   setSurfaceInChat(appId: string, inChat: boolean): void {
-    const surface = this.surfaces.get(appId)
+    const surface = this.surfaces.get(appId);
     if (surface && !surface.disposing) {
-      surface.inChat = inChat
+      surface.inChat = inChat;
     }
   }
 
   /** Test/verification introspection (Main-process only; never exposed over Shell IPC). */
   getSurfaceHandle(appId: string):
     | {
-        readonly appId: string
-        readonly windowId: string
-        readonly partition: string
-        readonly mode: 'inline' | 'window'
-        readonly view: WebContentsView
-        readonly popoutWindow: BrowserWindow | null
-        readonly origin: string
-        readonly generation: string
-        readonly activeAgentRunCount: number
+        readonly appId: string;
+        readonly windowId: string;
+        readonly partition: string;
+        readonly mode: 'inline' | 'window';
+        readonly view: WebContentsView;
+        readonly popoutWindow: BrowserWindow | null;
+        readonly origin: string;
+        readonly generation: string;
+        readonly activeAgentRunCount: number;
       }
     | undefined {
-    const surface = this.surfaces.get(appId)
-    if (!surface || surface.disposing) return undefined
+    const surface = this.surfaces.get(appId);
+    if (!surface || surface.disposing) return undefined;
     return {
       appId: surface.appId,
       windowId: surface.windowId,
@@ -423,75 +487,80 @@ export class MiniAppViewManager {
       origin: surface.coords.origin,
       generation: surface.coords.generation,
       activeAgentRunCount: surface.activeAgentRuns.size,
-    }
+    };
   }
 
   onShellLayoutModeChange(mode: ShellLayoutMode): void {
-    this.currentShellLayoutMode = mode
+    this.currentShellLayoutMode = mode;
     if (mode !== 'desk') {
-      this.detachInlineViewsFromMainWindow()
-      return
+      this.detachInlineViewsFromMainWindow();
+      return;
     }
     if (this.activeInlineAppId) {
-      const surface = this.surfaces.get(this.activeInlineAppId)
+      const surface = this.surfaces.get(this.activeInlineAppId);
       if (surface && surface.mode === 'inline') {
-        this.attachInlineSurface(surface)
+        this.attachInlineSurface(surface);
       }
     }
   }
 
   private nextOpenSeq(appId: string): number {
-    const next = (this.openSequenceByApp.get(appId) ?? 0) + 1
-    this.openSequenceByApp.set(appId, next)
-    return next
+    const next = (this.openSequenceByApp.get(appId) ?? 0) + 1;
+    this.openSequenceByApp.set(appId, next);
+    return next;
   }
 
   private isOpenSeqCurrent(appId: string, seq: number): boolean {
-    return !this.disposed && this.openSequenceByApp.get(appId) === seq
+    return !this.disposed && this.openSequenceByApp.get(appId) === seq;
   }
 
   async openMiniApp(appId: string): Promise<void> {
-    if (this.disposed) return
-    const seq = this.nextOpenSeq(appId)
-    const viewToken = await this.coreManager.openMiniApp(appId)
-    if (!this.isOpenSeqCurrent(appId, seq)) return
+    if (this.disposed) return;
+    const seq = this.nextOpenSeq(appId);
+    const viewToken = await this.coreManager.openMiniApp(appId);
+    if (!this.isOpenSeqCurrent(appId, seq)) return;
     if (!viewToken) {
-      throw new Error(`Core did not return a viewToken when opening MiniApp "${appId}".`)
+      throw new Error(
+        `Core did not return a viewToken when opening MiniApp "${appId}".`,
+      );
     }
-    await this.openWithViewTokenInternal(appId, viewToken, seq)
+    await this.openWithViewTokenInternal(appId, viewToken, seq);
   }
 
   async openFromSignal(signal: MiniAppPresenterSignal): Promise<void> {
-    if (this.disposed) return
+    if (this.disposed) return;
     if (signal.kind === 'close') {
-      await this.closeMiniApp(signal.appId)
-      return
+      await this.closeMiniApp(signal.appId);
+      return;
     }
     if (signal.kind === 'generation.changed') {
-      await this.handleGenerationChanged(signal.appId, signal.generation)
-      return
+      await this.handleGenerationChanged(signal.appId, signal.generation);
+      return;
     }
     if (signal.kind === 'open') {
       if (signal.viewToken) {
-        await this.openWithViewToken(signal.appId, signal.viewToken)
+        await this.openWithViewToken(signal.appId, signal.viewToken);
       } else {
-        await this.openMiniApp(signal.appId)
+        await this.openMiniApp(signal.appId);
       }
     }
   }
 
-  async handleGenerationChanged(appId: string, newGeneration?: string): Promise<void> {
-    if (this.disposed) return
-    const surface = this.surfaces.get(appId)
-    if (!surface || surface.disposing) return
-    if (newGeneration && surface.coords.generation === newGeneration) return
-    await this.recoverFromUnauthorized(appId, surface.coords.generation)
+  async handleGenerationChanged(
+    appId: string,
+    newGeneration?: string,
+  ): Promise<void> {
+    if (this.disposed) return;
+    const surface = this.surfaces.get(appId);
+    if (!surface || surface.disposing) return;
+    if (newGeneration && surface.coords.generation === newGeneration) return;
+    await this.recoverFromUnauthorized(appId, surface.coords.generation);
   }
 
   async openWithViewToken(appId: string, viewToken: string): Promise<void> {
-    if (this.disposed) return
-    const seq = this.nextOpenSeq(appId)
-    await this.openWithViewTokenInternal(appId, viewToken, seq)
+    if (this.disposed) return;
+    const seq = this.nextOpenSeq(appId);
+    await this.openWithViewTokenInternal(appId, viewToken, seq);
   }
 
   private async openWithViewTokenInternal(
@@ -499,42 +568,42 @@ export class MiniAppViewManager {
     viewToken: string,
     seq: number,
   ): Promise<void> {
-    if (!this.isOpenSeqCurrent(appId, seq)) return
-    const coords = await this.coreManager.redeemMiniAppLaunch(appId, viewToken)
-    if (!this.isOpenSeqCurrent(appId, seq)) return
-    await this.mountOrReloadSurface(coords, seq)
+    if (!this.isOpenSeqCurrent(appId, seq)) return;
+    const coords = await this.coreManager.redeemMiniAppLaunch(appId, viewToken);
+    if (!this.isOpenSeqCurrent(appId, seq)) return;
+    await this.mountOrReloadSurface(coords, seq);
   }
 
   async closeMiniApp(appId: string): Promise<void> {
     // Advance the per-app open sequence immediately so any in-flight open/redeem/mount aborts.
-    this.nextOpenSeq(appId)
-    const surface = this.surfaces.get(appId)
+    this.nextOpenSeq(appId);
+    const surface = this.surfaces.get(appId);
     if (!surface || surface.disposing) {
       if (this.activeInlineAppId === appId) {
-        this.activeInlineAppId = null
+        this.activeInlineAppId = null;
       }
-      return
+      return;
     }
-    await this.disposeSurface(surface)
+    await this.disposeSurface(surface);
   }
 
   private cancelAllSurfaceAgentRuns(surface: ManagedMiniAppSurface): void {
-    const hadRuns = surface.activeAgentRuns.size > 0
+    const hadRuns = surface.activeAgentRuns.size > 0;
     for (const active of surface.activeAgentRuns.values()) {
       try {
-        active.controller.abort()
+        active.controller.abort();
       } catch {
         // Ignore abort errors.
       }
     }
-    surface.activeAgentRuns.clear()
+    surface.activeAgentRuns.clear();
     if (hadRuns) {
       void this.coreManager
         .cancelMiniAppAgent(surface.appId, {
           cancelAll: true,
           generation: surface.coords.generation,
         })
-        .catch(() => undefined)
+        .catch(() => undefined);
     }
   }
 
@@ -543,48 +612,51 @@ export class MiniAppViewManager {
    * any newer surface that may have replaced it.
    */
   private async disposeSurface(surface: ManagedMiniAppSurface): Promise<void> {
-    if (surface.disposing) return
-    surface.disposing = true
-    this.cancelAllSurfaceAgentRuns(surface)
+    if (surface.disposing) return;
+    surface.disposing = true;
+    this.cancelAllSurfaceAgentRuns(surface);
 
     if (this.surfaces.get(surface.appId) === surface) {
-      this.surfaces.delete(surface.appId)
+      this.surfaces.delete(surface.appId);
     }
     if (this.surfaceByWebContentsId.get(surface.webContentsId) === surface) {
-      this.surfaceByWebContentsId.delete(surface.webContentsId)
+      this.surfaceByWebContentsId.delete(surface.webContentsId);
     }
-    if (this.activeInlineAppId === surface.appId && !this.surfaces.has(surface.appId)) {
-      this.activeInlineAppId = null
+    if (
+      this.activeInlineAppId === surface.appId &&
+      !this.surfaces.has(surface.appId)
+    ) {
+      this.activeInlineAppId = null;
     }
 
     // Clear webRequest hooks bound to this isolated partition only if no newer surface owns it.
     if (!this.surfaces.has(surface.appId)) {
       try {
-        const viewSession = session.fromPartition(surface.partition)
-        viewSession.webRequest.onBeforeSendHeaders(null)
-        viewSession.webRequest.onCompleted(null)
+        const viewSession = session.fromPartition(surface.partition);
+        viewSession.webRequest.onBeforeSendHeaders(null);
+        viewSession.webRequest.onCompleted(null);
       } catch {
         // Ignore session teardown errors.
       }
     }
 
-    this.detachViewFromMainWindow(surface.view)
+    this.detachViewFromMainWindow(surface.view);
 
     if (surface.popoutWindow && !surface.popoutWindow.isDestroyed()) {
-      surface.closingPopout = true
+      surface.closingPopout = true;
       try {
-        surface.popoutWindow.contentView.removeChildView(surface.view)
+        surface.popoutWindow.contentView.removeChildView(surface.view);
       } catch {
         // Ignore view detachment errors.
       }
-      surface.popoutWindow.destroy()
-      surface.popoutWindow = null
+      surface.popoutWindow.destroy();
+      surface.popoutWindow = null;
     }
 
     try {
-      const wc = surface.view.webContents
+      const wc = surface.view.webContents;
       if (wc && !wc.isDestroyed()) {
-        wc.close({ waitForBeforeUnload: false })
+        wc.close({ waitForBeforeUnload: false });
       }
     } catch {
       // Ignore webContents close errors.
@@ -592,22 +664,28 @@ export class MiniAppViewManager {
   }
 
   async disposeAll(): Promise<void> {
-    if (this.disposed) return
-    this.disposed = true
-    this.unregisterIpcHandlers()
+    if (this.disposed) return;
+    this.disposed = true;
+    this.unregisterIpcHandlers();
     if (this.boundMainWindow && !this.boundMainWindow.isDestroyed()) {
-      this.boundMainWindow.removeListener('resize', this.onMainWindowResizeBound)
+      this.boundMainWindow.removeListener(
+        'resize',
+        this.onMainWindowResizeBound,
+      );
     }
-    this.boundMainWindow = null
+    this.boundMainWindow = null;
     for (const appId of [...this.surfaces.keys()]) {
-      await this.closeMiniApp(appId)
+      await this.closeMiniApp(appId);
     }
   }
 
-  private async mountOrReloadSurface(coords: MiniAppLaunchCoordinates, seq: number): Promise<void> {
-    if (!this.isOpenSeqCurrent(coords.appId, seq)) return
-    const targetUrl = buildSurfaceEntryUrl(coords)
-    const existing = this.surfaces.get(coords.appId)
+  private async mountOrReloadSurface(
+    coords: MiniAppLaunchCoordinates,
+    seq: number,
+  ): Promise<void> {
+    if (!this.isOpenSeqCurrent(coords.appId, seq)) return;
+    const targetUrl = buildSurfaceEntryUrl(coords);
+    const existing = this.surfaces.get(coords.appId);
 
     if (
       existing &&
@@ -618,45 +696,53 @@ export class MiniAppViewManager {
       const generationChanged =
         existing.coords.generation !== coords.generation ||
         existing.coords.origin !== coords.origin ||
-        existing.coords.loopbackHeader.value !== coords.loopbackHeader.value
+        existing.coords.loopbackHeader.value !== coords.loopbackHeader.value;
       // Adopt ownership of the reused surface so an earlier overlapping open never tears it down.
-      existing.ownerSeq = seq
-      existing.coords = coords
+      existing.ownerSeq = seq;
+      existing.coords = coords;
       if (generationChanged) {
-        this.cancelAllSurfaceAgentRuns(existing)
+        this.cancelAllSurfaceAgentRuns(existing);
       }
       if (existing.popoutWindow && !existing.popoutWindow.isDestroyed()) {
-        existing.popoutWindow.setTitle(coords.displayName)
+        existing.popoutWindow.setTitle(coords.displayName);
       }
       if (existing.mode === 'inline') {
-        this.activeInlineAppId = coords.appId
-        this.attachInlineSurface(existing)
-      } else if (existing.popoutWindow && !existing.popoutWindow.isDestroyed()) {
+        this.activeInlineAppId = coords.appId;
+        this.attachInlineSurface(existing);
+      } else if (
+        existing.popoutWindow &&
+        !existing.popoutWindow.isDestroyed()
+      ) {
         if (this.showPopoutWindows) {
-          existing.popoutWindow.show()
-          existing.popoutWindow.focus()
+          existing.popoutWindow.show();
+          existing.popoutWindow.focus();
         }
       }
-      if (generationChanged || existing.view.webContents.getURL() !== targetUrl) {
+      if (
+        generationChanged ||
+        existing.view.webContents.getURL() !== targetUrl
+      ) {
         try {
-          await existing.view.webContents.loadURL(targetUrl)
+          await existing.view.webContents.loadURL(targetUrl);
         } catch (error) {
           // Ignore ONLY expected navigation aborts (ERR_ABORTED / -3) when superseded by a newer reload.
           if (!isLoadAbortedError(error)) {
-            throw error
+            throw error;
           }
         }
       }
-      return
+      return;
     }
 
-    const partition = buildMiniAppPartition(coords.appId)
-    const viewSession = session.fromPartition(partition)
+    const partition = buildMiniAppPartition(coords.appId);
+    const viewSession = session.fromPartition(partition);
 
     // Deny privileged Chromium permission requests by default inside MiniApp views.
-    viewSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
-      callback(false)
-    })
+    viewSession.setPermissionRequestHandler(
+      (_webContents, _permission, callback) => {
+        callback(false);
+      },
+    );
 
     const view = new WebContentsView({
       webPreferences: {
@@ -670,10 +756,10 @@ export class MiniAppViewManager {
         allowRunningInsecureContent: false,
         spellcheck: false,
       },
-    })
+    });
 
-    const webContentsId = view.webContents.id
-    const spec = coords.surfaceWindow
+    const webContentsId = view.webContents.id;
+    const spec = coords.surfaceWindow;
     const surface: ManagedMiniAppSurface = {
       appId: coords.appId,
       windowId: `mw-${randomUUID().slice(0, 12)}`,
@@ -693,7 +779,11 @@ export class MiniAppViewManager {
       popoutAlwaysOnTop: false,
       popoutClickThrough: false,
       popoutSkipTaskbar: spec?.skipTaskbar ?? false,
-      popoutMinWidth: clampDim(spec?.minWidth ?? DEFAULT_MIN_WIDTH, MIN_WINDOW_DIM, MAX_WINDOW_DIM),
+      popoutMinWidth: clampDim(
+        spec?.minWidth ?? DEFAULT_MIN_WIDTH,
+        MIN_WINDOW_DIM,
+        MAX_WINDOW_DIM,
+      ),
       popoutMinHeight: clampDim(
         spec?.minHeight ?? DEFAULT_MIN_HEIGHT,
         MIN_WINDOW_DIM,
@@ -705,24 +795,24 @@ export class MiniAppViewManager {
       unauthorizedRecoveryPromise: null,
       unauthorizedRecoveryTimestamps: [],
       activeAgentRuns: new Map(),
-    }
+    };
 
-    this.surfaces.set(coords.appId, surface)
-    this.surfaceByWebContentsId.set(webContentsId, surface)
+    this.surfaces.set(coords.appId, surface);
+    this.surfaceByWebContentsId.set(webContentsId, surface);
 
     // Inject per-generation loopback credential ONLY to exact `http(s?->http)/ws://127.0.0.1:<port>/*`.
     viewSession.webRequest.onBeforeSendHeaders((details, callback) => {
-      const headers = { ...details.requestHeaders }
-      const current = this.surfaces.get(coords.appId)
-      const headerName = current?.coords.loopbackHeader.name
-      const headerValue = current?.coords.loopbackHeader.value
-      const expectedOrigin = current?.coords.origin
+      const headers = { ...details.requestHeaders };
+      const current = this.surfaces.get(coords.appId);
+      const headerName = current?.coords.loopbackHeader.name;
+      const headerValue = current?.coords.loopbackHeader.value;
+      const expectedOrigin = current?.coords.origin;
 
       if (headerName) {
-        const lower = headerName.toLowerCase()
+        const lower = headerName.toLowerCase();
         for (const key of Object.keys(headers)) {
           if (key.toLowerCase() === lower) {
-            delete headers[key]
+            delete headers[key];
           }
         }
       }
@@ -733,171 +823,199 @@ export class MiniAppViewManager {
         expectedOrigin &&
         isExactLoopbackOriginUrl(details.url, expectedOrigin)
       ) {
-        headers[headerName] = headerValue
+        headers[headerName] = headerValue;
       }
-      callback({ requestHeaders: headers })
-    })
+      callback({ requestHeaders: headers });
+    });
 
     // Detect 401 from bound loopback origin (stale generation after plugin restart) and rotate.
     viewSession.webRequest.onCompleted((details) => {
-      if (details.statusCode !== 401) return
-      const current = this.surfaces.get(coords.appId)
-      if (!current || current.disposing) return
-      if (details.webContentsId !== current.webContentsId) return
-      if (!isExactLoopbackOriginUrl(details.url, current.coords.origin)) return
-      void this.recoverFromUnauthorized(coords.appId, current.coords.generation)
-    })
+      if (details.statusCode !== 401) return;
+      const current = this.surfaces.get(coords.appId);
+      if (!current || current.disposing) return;
+      if (details.webContentsId !== current.webContentsId) return;
+      if (!isExactLoopbackOriginUrl(details.url, current.coords.origin)) return;
+      void this.recoverFromUnauthorized(
+        coords.appId,
+        current.coords.generation,
+      );
+    });
 
     // Strictly block popups, cross-origin navigations, and cross-origin redirects.
-    view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     view.webContents.on('will-navigate', (event, url) => {
-      const current = this.surfaces.get(coords.appId)
+      const current = this.surfaces.get(coords.appId);
       if (!current || !isExactHttpNavigationUrl(url, current.coords.origin)) {
-        event.preventDefault()
+        event.preventDefault();
       }
-    })
+    });
     view.webContents.on('will-redirect', (event, url) => {
-      const current = this.surfaces.get(coords.appId)
+      const current = this.surfaces.get(coords.appId);
       if (!current || !isExactHttpNavigationUrl(url, current.coords.origin)) {
-        event.preventDefault()
+        event.preventDefault();
       }
-    })
+    });
     view.webContents.on('will-frame-navigate', (event) => {
-      const current = this.surfaces.get(coords.appId)
-      if (!current || !isExactHttpNavigationUrl(event.url, current.coords.origin)) {
-        event.preventDefault()
+      const current = this.surfaces.get(coords.appId);
+      if (
+        !current ||
+        !isExactHttpNavigationUrl(event.url, current.coords.origin)
+      ) {
+        event.preventDefault();
       }
-    })
+    });
 
     // Ctrl+W / Cmd+W in popped-out window returns the MiniApp view smoothly back to inline.
     view.webContents.on('before-input-event', (event, input) => {
-      const current = this.surfaces.get(coords.appId)
-      if (!current || current.mode !== 'window') return
+      const current = this.surfaces.get(coords.appId);
+      if (current?.mode !== 'window') return;
       const isCloseShortcut =
         input.type === 'keyDown' &&
         input.key.toLowerCase() === 'w' &&
         (input.control || input.meta) &&
         !input.alt &&
-        !input.shift
+        !input.shift;
       if (isCloseShortcut) {
-        event.preventDefault()
-        void this.returnToInline(coords.appId)
+        event.preventDefault();
+        void this.returnToInline(coords.appId);
       }
-    })
+    });
 
     // Cancel all in-flight page Agent runs when the page reloads, navigates, or crashes.
-    view.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-      if (isMainFrame && !isInPlace) {
-        this.cancelAllSurfaceAgentRuns(surface)
-      }
-    })
+    view.webContents.on(
+      'did-start-navigation',
+      (_event, _url, isInPlace, isMainFrame) => {
+        if (isMainFrame && !isInPlace) {
+          this.cancelAllSurfaceAgentRuns(surface);
+        }
+      },
+    );
     view.webContents.on('render-process-gone', () => {
-      this.cancelAllSurfaceAgentRuns(surface)
-    })
+      this.cancelAllSurfaceAgentRuns(surface);
+    });
 
     view.webContents.once('destroyed', () => {
-      this.cancelAllSurfaceAgentRuns(surface)
+      this.cancelAllSurfaceAgentRuns(surface);
       if (this.surfaceByWebContentsId.get(webContentsId) === surface) {
-        this.surfaceByWebContentsId.delete(webContentsId)
+        this.surfaceByWebContentsId.delete(webContentsId);
       }
-    })
+    });
 
     if (!this.isOpenSeqCurrent(coords.appId, seq)) {
       if (surface.ownerSeq === seq) {
-        await this.disposeSurface(surface)
+        await this.disposeSurface(surface);
       }
-      return
+      return;
     }
 
-    this.activeInlineAppId = coords.appId
-    this.attachInlineSurface(surface)
+    this.activeInlineAppId = coords.appId;
+    this.attachInlineSurface(surface);
     try {
-      await view.webContents.loadURL(targetUrl)
+      await view.webContents.loadURL(targetUrl);
     } catch (error) {
       // If a newer concurrent open adopted this surface and restarted navigation, do not tear it down.
       if (surface.ownerSeq !== seq) {
-        return
+        return;
       }
       if (!this.isOpenSeqCurrent(coords.appId, seq)) {
-        await this.disposeSurface(surface)
-        return
+        await this.disposeSurface(surface);
+        return;
       }
-      throw error
+      throw error;
     }
     // Only dispose if this exact open call still owns the surface and was explicitly invalidated
     // (never close a view that a newer concurrent open has already adopted!).
     if (!this.isOpenSeqCurrent(coords.appId, seq) && surface.ownerSeq === seq) {
-      await this.disposeSurface(surface)
+      await this.disposeSurface(surface);
     }
   }
 
-  private async recoverFromUnauthorized(appId: string, staleGeneration: string): Promise<void> {
-    const surface = this.surfaces.get(appId)
-    if (!surface || surface.disposing || this.disposed) return
+  private async recoverFromUnauthorized(
+    appId: string,
+    _staleGeneration: string,
+  ): Promise<void> {
+    const surface = this.surfaces.get(appId);
+    if (!surface || surface.disposing || this.disposed) return;
     if (surface.unauthorizedRecoveryPromise) {
-      return surface.unauthorizedRecoveryPromise
+      return surface.unauthorizedRecoveryPromise;
     }
 
-    const now = Date.now()
-    surface.unauthorizedRecoveryTimestamps = surface.unauthorizedRecoveryTimestamps.filter(
-      (ts) => now - ts < RETRY_WINDOW_MS,
-    )
-    if (surface.unauthorizedRecoveryTimestamps.length >= MAX_401_RETRIES_PER_WINDOW) {
-      return
+    const now = Date.now();
+    surface.unauthorizedRecoveryTimestamps =
+      surface.unauthorizedRecoveryTimestamps.filter(
+        (ts) => now - ts < RETRY_WINDOW_MS,
+      );
+    if (
+      surface.unauthorizedRecoveryTimestamps.length >=
+      MAX_401_RETRIES_PER_WINDOW
+    ) {
+      return;
     }
-    surface.unauthorizedRecoveryTimestamps.push(now)
+    surface.unauthorizedRecoveryTimestamps.push(now);
 
     const task = (async () => {
       try {
-        const viewToken = await this.coreManager.openMiniApp(appId)
-        if (!viewToken || surface.disposing || this.disposed) return
-        const nextCoords = await this.coreManager.redeemMiniAppLaunch(appId, viewToken)
-        if (surface.disposing || this.disposed) return
-        const current = this.surfaces.get(appId)
-        if (!current || current !== surface) return
-        this.cancelAllSurfaceAgentRuns(current)
-        current.coords = nextCoords
-        const wc = current.view.webContents
+        const viewToken = await this.coreManager.openMiniApp(appId);
+        if (!viewToken || surface.disposing || this.disposed) return;
+        const nextCoords = await this.coreManager.redeemMiniAppLaunch(
+          appId,
+          viewToken,
+        );
+        if (surface.disposing || this.disposed) return;
+        const current = this.surfaces.get(appId);
+        if (!current || current !== surface) return;
+        this.cancelAllSurfaceAgentRuns(current);
+        current.coords = nextCoords;
+        const wc = current.view.webContents;
         if (wc && !wc.isDestroyed()) {
-          const targetUrl = buildSurfaceEntryUrl(nextCoords)
-          await wc.loadURL(targetUrl)
+          const targetUrl = buildSurfaceEntryUrl(nextCoords);
+          await wc.loadURL(targetUrl);
         }
       } catch {
         // Leave page in 401 state if runtime is permanently unavailable.
       }
     })().finally(() => {
       if (surface.unauthorizedRecoveryPromise === task) {
-        surface.unauthorizedRecoveryPromise = null
+        surface.unauthorizedRecoveryPromise = null;
       }
-    })
+    });
 
-    surface.unauthorizedRecoveryPromise = task
-    return task
+    surface.unauthorizedRecoveryPromise = task;
+    return task;
   }
 
   private ensureMainWindowResizeHook(win: BrowserWindow): void {
-    if (this.boundMainWindow === win) return
+    if (this.boundMainWindow === win) return;
     if (this.boundMainWindow && !this.boundMainWindow.isDestroyed()) {
-      this.boundMainWindow.removeListener('resize', this.onMainWindowResizeBound)
+      this.boundMainWindow.removeListener(
+        'resize',
+        this.onMainWindowResizeBound,
+      );
     }
-    this.boundMainWindow = win
-    win.on('resize', this.onMainWindowResizeBound)
+    this.boundMainWindow = win;
+    win.on('resize', this.onMainWindowResizeBound);
   }
 
   private computeInlineBounds(win: BrowserWindow): Rectangle {
-    const content = win.getContentBounds()
-    const chatRailWidth = Math.min(420, Math.max(320, Math.round(content.width * 0.4)))
-    const x = Math.min(chatRailWidth, Math.max(0, content.width - MIN_WINDOW_DIM))
-    const width = Math.max(MIN_WINDOW_DIM, content.width - x)
-    const height = Math.max(MIN_WINDOW_DIM, content.height)
-    return { x, y: 0, width, height }
+    const content = win.getContentBounds();
+    const chatRailWidth = Math.min(
+      420,
+      Math.max(320, Math.round(content.width * 0.4)),
+    );
+    const x = Math.min(
+      chatRailWidth,
+      Math.max(0, content.width - MIN_WINDOW_DIM),
+    );
+    const width = Math.max(MIN_WINDOW_DIM, content.width - x);
+    const height = Math.max(MIN_WINDOW_DIM, content.height);
+    return { x, y: 0, width, height };
   }
 
   private detachViewFromMainWindow(view: WebContentsView): void {
-    const win = this.getMainWindow()
-    if (!win || win.isDestroyed()) return
+    const win = this.getMainWindow();
+    if (!win || win.isDestroyed()) return;
     try {
-      win.contentView.removeChildView(view)
+      win.contentView.removeChildView(view);
     } catch {
       // View may not currently be attached.
     }
@@ -906,51 +1024,56 @@ export class MiniAppViewManager {
   private detachInlineViewsFromMainWindow(): void {
     for (const surface of this.surfaces.values()) {
       if (surface.mode === 'inline') {
-        this.detachViewFromMainWindow(surface.view)
+        this.detachViewFromMainWindow(surface.view);
       }
     }
   }
 
   private attachInlineSurface(surface: ManagedMiniAppSurface): void {
-    if (surface.mode !== 'inline' || surface.disposing) return
-    if (this.currentShellLayoutMode !== 'desk') return
-    const win = this.getMainWindow()
-    if (!win || win.isDestroyed()) return
-    this.ensureMainWindowResizeHook(win)
+    if (surface.mode !== 'inline' || surface.disposing) return;
+    if (this.currentShellLayoutMode !== 'desk') return;
+    const win = this.getMainWindow();
+    if (!win || win.isDestroyed()) return;
+    this.ensureMainWindowResizeHook(win);
 
     // Detach any other inline MiniApp view before attaching the active one.
     for (const other of this.surfaces.values()) {
       if (other !== surface && other.mode === 'inline') {
-        this.detachViewFromMainWindow(other.view)
+        this.detachViewFromMainWindow(other.view);
       }
     }
 
-    const bounds = this.computeInlineBounds(win)
-    surface.lastInlineBounds = bounds
+    const bounds = this.computeInlineBounds(win);
+    surface.lastInlineBounds = bounds;
     try {
-      win.contentView.addChildView(surface.view)
+      win.contentView.addChildView(surface.view);
     } catch {
       // Ignore if already attached.
     }
-    surface.view.setBounds(bounds)
+    surface.view.setBounds(bounds);
   }
 
   private syncInlineBounds(): void {
-    if (this.currentShellLayoutMode !== 'desk' || !this.activeInlineAppId) return
-    const surface = this.surfaces.get(this.activeInlineAppId)
-    if (!surface || surface.mode !== 'inline' || surface.disposing) return
-    const win = this.getMainWindow()
-    if (!win || win.isDestroyed()) return
-    const bounds = this.computeInlineBounds(win)
-    surface.lastInlineBounds = bounds
-    surface.view.setBounds(bounds)
+    if (this.currentShellLayoutMode !== 'desk' || !this.activeInlineAppId)
+      return;
+    const surface = this.surfaces.get(this.activeInlineAppId);
+    if (surface?.mode !== 'inline' || surface.disposing) return;
+    const win = this.getMainWindow();
+    if (!win || win.isDestroyed()) return;
+    const bounds = this.computeInlineBounds(win);
+    surface.lastInlineBounds = bounds;
+    surface.view.setBounds(bounds);
   }
 
   private buildWindowState(surface: ManagedMiniAppSurface): MiniAppWindowState {
-    if (surface.mode === 'inline' || !surface.popoutWindow || surface.popoutWindow.isDestroyed()) {
-      return { mode: 'inline' }
+    if (
+      surface.mode === 'inline' ||
+      !surface.popoutWindow ||
+      surface.popoutWindow.isDestroyed()
+    ) {
+      return { mode: 'inline' };
     }
-    const bounds = surface.popoutWindow.getBounds()
+    const bounds = surface.popoutWindow.getBounds();
     const options: MiniAppWindowOptions = {
       width: bounds.width,
       height: bounds.height,
@@ -965,16 +1088,16 @@ export class MiniAppViewManager {
       alwaysOnTop: surface.popoutAlwaysOnTop,
       clickThrough: surface.popoutClickThrough,
       skipTaskbar: surface.popoutSkipTaskbar,
-    }
-    return { mode: 'window', window: options }
+    };
+    return { mode: 'window', window: options };
   }
 
   private emitWindowState(surface: ManagedMiniAppSurface): void {
-    const wc = surface.view.webContents
-    if (surface.disposing || !wc || wc.isDestroyed()) return
-    const state = this.buildWindowState(surface)
+    const wc = surface.view.webContents;
+    if (surface.disposing || !wc || wc.isDestroyed()) return;
+    const state = this.buildWindowState(surface);
     try {
-      wc.send(MINIAPP_IPC_CHANNELS.windowStateChanged, state)
+      wc.send(MINIAPP_IPC_CHANNELS.windowStateChanged, state);
     } catch {
       // Ignore send errors on closing webContents.
     }
@@ -985,32 +1108,42 @@ export class MiniAppViewManager {
     patch: MiniAppWindowPatch,
   ): MiniAppBridgeErrorCode | null {
     if (patch.alwaysOnTop === true && spec?.alwaysOnTop !== true) {
-      return 'not_permitted'
+      return 'not_permitted';
     }
     if (patch.clickThrough === true && spec?.clickThrough !== true) {
-      return 'not_permitted'
+      return 'not_permitted';
     }
-    return null
+    return null;
   }
 
   private async popOutToWindow(
     surface: ManagedMiniAppSurface,
     patch: MiniAppWindowPatch,
   ): Promise<MiniAppIpcResult<MiniAppWindowState>> {
-    const spec = surface.coords.surfaceWindow
-    const permissionError = this.assertWindowPatchPermissions(spec, patch)
-    if (permissionError) return errResult(permissionError)
+    const spec = surface.coords.surfaceWindow;
+    const permissionError = this.assertWindowPatchPermissions(spec, patch);
+    if (permissionError) return errResult(permissionError);
 
-    const minWidth = clampDim(spec?.minWidth ?? DEFAULT_MIN_WIDTH, MIN_WINDOW_DIM, MAX_WINDOW_DIM)
+    const minWidth = clampDim(
+      spec?.minWidth ?? DEFAULT_MIN_WIDTH,
+      MIN_WINDOW_DIM,
+      MAX_WINDOW_DIM,
+    );
     const minHeight = clampDim(
       spec?.minHeight ?? DEFAULT_MIN_HEIGHT,
       MIN_WINDOW_DIM,
       MAX_WINDOW_DIM,
-    )
+    );
     const rawWidth =
-      patch.width ?? spec?.width ?? surface.lastInlineBounds?.width ?? DEFAULT_POPOUT_WIDTH
+      patch.width ??
+      spec?.width ??
+      surface.lastInlineBounds?.width ??
+      DEFAULT_POPOUT_WIDTH;
     const rawHeight =
-      patch.height ?? spec?.height ?? surface.lastInlineBounds?.height ?? DEFAULT_POPOUT_HEIGHT
+      patch.height ??
+      spec?.height ??
+      surface.lastInlineBounds?.height ??
+      DEFAULT_POPOUT_HEIGHT;
     if (
       !Number.isFinite(rawWidth) ||
       !Number.isFinite(rawHeight) ||
@@ -1019,41 +1152,45 @@ export class MiniAppViewManager {
       rawHeight < MIN_WINDOW_DIM ||
       rawHeight > MAX_WINDOW_DIM
     ) {
-      return errResult('invalid_request')
+      return errResult('invalid_request');
     }
-    const width = Math.max(minWidth, Math.round(rawWidth))
-    const height = Math.max(minHeight, Math.round(rawHeight))
-    const effectiveMinWidth = Math.min(minWidth, width)
-    const effectiveMinHeight = Math.min(minHeight, height)
+    const width = Math.max(minWidth, Math.round(rawWidth));
+    const height = Math.max(minHeight, Math.round(rawHeight));
+    const effectiveMinWidth = Math.min(minWidth, width);
+    const effectiveMinHeight = Math.min(minHeight, height);
 
-    const resizable = patch.resizable ?? spec?.resizable ?? true
-    const frame = spec?.frame ?? true
-    const transparent = spec?.transparent === true && frame === false
-    const alwaysOnTop = patch.alwaysOnTop ?? (spec?.alwaysOnTop === true ? true : false)
-    const clickThrough = patch.clickThrough ?? (spec?.clickThrough === true ? true : false)
-    const skipTaskbar = patch.skipTaskbar ?? spec?.skipTaskbar ?? false
-    const visible = patch.visible ?? true
+    const resizable = patch.resizable ?? spec?.resizable ?? true;
+    const frame = spec?.frame ?? true;
+    const transparent = spec?.transparent === true && frame === false;
+    const alwaysOnTop =
+      patch.alwaysOnTop ?? (spec?.alwaysOnTop === true ? true : false);
+    const clickThrough =
+      patch.clickThrough ?? (spec?.clickThrough === true ? true : false);
+    const skipTaskbar = patch.skipTaskbar ?? spec?.skipTaskbar ?? false;
+    const visible = patch.visible ?? true;
 
-    let x: number | undefined
-    let y: number | undefined
+    let x: number | undefined;
+    let y: number | undefined;
     if (patch.x !== undefined || patch.y !== undefined) {
-      const primaryBounds = screen.getPrimaryDisplay().workArea
+      const primaryBounds = screen.getPrimaryDisplay().workArea;
       const candidateX =
         patch.x !== undefined
           ? Math.round(patch.x)
-          : Math.round(primaryBounds.x + (primaryBounds.width - width) / 2)
+          : Math.round(primaryBounds.x + (primaryBounds.width - width) / 2);
       const candidateY =
         patch.y !== undefined
           ? Math.round(patch.y)
-          : Math.round(primaryBounds.y + (primaryBounds.height - height) / 2)
-      if (!overlapsAnyDisplay({ x: candidateX, y: candidateY, width, height })) {
-        return errResult('invalid_request')
+          : Math.round(primaryBounds.y + (primaryBounds.height - height) / 2);
+      if (
+        !overlapsAnyDisplay({ x: candidateX, y: candidateY, width, height })
+      ) {
+        return errResult('invalid_request');
       }
-      x = candidateX
-      y = candidateY
+      x = candidateX;
+      y = candidateY;
     }
 
-    this.detachViewFromMainWindow(surface.view)
+    this.detachViewFromMainWindow(surface.view);
 
     const popout = new BrowserWindow({
       width,
@@ -1071,154 +1208,175 @@ export class MiniAppViewManager {
       show: false,
       autoHideMenuBar: true,
       backgroundColor: transparent ? '#00000000' : '#ffffff',
-    })
+    });
 
-    surface.popoutWindow = popout
-    surface.mode = 'window'
-    surface.popoutVisible = visible
-    surface.popoutResizable = resizable
-    surface.popoutFrame = frame
-    surface.popoutTransparent = transparent
-    surface.popoutAlwaysOnTop = alwaysOnTop
-    surface.popoutClickThrough = clickThrough
-    surface.popoutSkipTaskbar = skipTaskbar
-    surface.popoutMinWidth = effectiveMinWidth
-    surface.popoutMinHeight = effectiveMinHeight
-    surface.closingPopout = false
+    surface.popoutWindow = popout;
+    surface.mode = 'window';
+    surface.popoutVisible = visible;
+    surface.popoutResizable = resizable;
+    surface.popoutFrame = frame;
+    surface.popoutTransparent = transparent;
+    surface.popoutAlwaysOnTop = alwaysOnTop;
+    surface.popoutClickThrough = clickThrough;
+    surface.popoutSkipTaskbar = skipTaskbar;
+    surface.popoutMinWidth = effectiveMinWidth;
+    surface.popoutMinHeight = effectiveMinHeight;
+    surface.closingPopout = false;
 
-    popout.contentView.addChildView(surface.view)
+    popout.contentView.addChildView(surface.view);
     const syncPopoutViewBounds = () => {
-      const wc = surface.view.webContents
-      if (popout.isDestroyed() || !wc || wc.isDestroyed()) return
-      const content = popout.getContentBounds()
+      const wc = surface.view.webContents;
+      if (popout.isDestroyed() || !wc || wc.isDestroyed()) return;
+      const content = popout.getContentBounds();
       surface.view.setBounds({
         x: 0,
         y: 0,
         width: Math.max(1, content.width),
         height: Math.max(1, content.height),
-      })
-    }
-    syncPopoutViewBounds()
+      });
+    };
+    syncPopoutViewBounds();
 
     if (clickThrough) {
-      popout.setIgnoreMouseEvents(true, { forward: true })
+      popout.setIgnoreMouseEvents(true, { forward: true });
     }
 
     if (visible && this.showPopoutWindows) {
-      popout.show()
+      popout.show();
     }
 
     popout.on('resize', () => {
-      syncPopoutViewBounds()
-      this.emitWindowState(surface)
-    })
+      syncPopoutViewBounds();
+      this.emitWindowState(surface);
+    });
     popout.on('move', () => {
-      this.emitWindowState(surface)
-    })
+      this.emitWindowState(surface);
+    });
     popout.on('show', () => {
-      surface.popoutVisible = true
-      this.emitWindowState(surface)
-    })
+      surface.popoutVisible = true;
+      this.emitWindowState(surface);
+    });
     popout.on('hide', () => {
-      surface.popoutVisible = false
-      this.emitWindowState(surface)
-    })
+      surface.popoutVisible = false;
+      this.emitWindowState(surface);
+    });
     popout.on('close', (event) => {
-      if (surface.disposing || surface.closingPopout) return
-      event.preventDefault()
-      void this.returnToInline(surface.appId)
-    })
+      if (surface.disposing || surface.closingPopout) return;
+      event.preventDefault();
+      void this.returnToInline(surface.appId);
+    });
 
-    const nextState = this.buildWindowState(surface)
-    this.emitWindowState(surface)
+    const nextState = this.buildWindowState(surface);
+    this.emitWindowState(surface);
     void this.coreManager
-      .callMiniAppBridge(surface.appId, { method: 'window.update', args: { state: nextState } })
-      .catch(() => undefined)
-    return okResult(nextState)
+      .callMiniAppBridge(surface.appId, {
+        method: 'window.update',
+        args: { state: nextState },
+      })
+      .catch(() => undefined);
+    return okResult(nextState);
   }
 
-  async returnToInline(appId: string): Promise<MiniAppIpcResult<MiniAppWindowState>> {
-    const surface = this.surfaces.get(appId)
-    if (!surface || surface.disposing) return errResult('invalid_request')
+  async returnToInline(
+    appId: string,
+  ): Promise<MiniAppIpcResult<MiniAppWindowState>> {
+    const surface = this.surfaces.get(appId);
+    if (!surface || surface.disposing) return errResult('invalid_request');
     if (surface.mode === 'inline') {
-      return okResult({ mode: 'inline' })
+      return okResult({ mode: 'inline' });
     }
 
-    const popout = surface.popoutWindow
-    surface.popoutWindow = null
-    surface.mode = 'inline'
-    surface.popoutAlwaysOnTop = false
-    surface.popoutClickThrough = false
-    surface.popoutVisible = true
+    const popout = surface.popoutWindow;
+    surface.popoutWindow = null;
+    surface.mode = 'inline';
+    surface.popoutAlwaysOnTop = false;
+    surface.popoutClickThrough = false;
+    surface.popoutVisible = true;
 
     if (popout && !popout.isDestroyed()) {
-      surface.closingPopout = true
+      surface.closingPopout = true;
       try {
-        popout.contentView.removeChildView(surface.view)
+        popout.contentView.removeChildView(surface.view);
       } catch {
         // Ignore detachment errors.
       }
-      popout.destroy()
+      popout.destroy();
     }
 
     if (this.activeInlineAppId === appId || !this.activeInlineAppId) {
-      this.activeInlineAppId = appId
-      this.attachInlineSurface(surface)
+      this.activeInlineAppId = appId;
+      this.attachInlineSurface(surface);
     }
 
-    const nextState: MiniAppWindowState = { mode: 'inline' }
-    this.emitWindowState(surface)
+    const nextState: MiniAppWindowState = { mode: 'inline' };
+    this.emitWindowState(surface);
     void this.coreManager
-      .callMiniAppBridge(surface.appId, { method: 'window.update', args: { state: nextState } })
-      .catch(() => undefined)
-    return okResult(nextState)
+      .callMiniAppBridge(surface.appId, {
+        method: 'window.update',
+        args: { state: nextState },
+      })
+      .catch(() => undefined);
+    return okResult(nextState);
   }
 
   private applyPopoutPatch(
     surface: ManagedMiniAppSurface,
     patch: MiniAppWindowPatch,
   ): MiniAppIpcResult<MiniAppWindowState> {
-    const popout = surface.popoutWindow
-    if (!popout || popout.isDestroyed()) return errResult('inline_mode')
+    const popout = surface.popoutWindow;
+    if (!popout || popout.isDestroyed()) return errResult('inline_mode');
 
-    const permissionError = this.assertWindowPatchPermissions(surface.coords.surfaceWindow, patch)
-    if (permissionError) return errResult(permissionError)
+    const permissionError = this.assertWindowPatchPermissions(
+      surface.coords.surfaceWindow,
+      patch,
+    );
+    if (permissionError) return errResult(permissionError);
 
-    const nextResizable = patch.resizable ?? surface.popoutResizable
-    if ((patch.width !== undefined || patch.height !== undefined) && !nextResizable) {
-      return errResult('invalid_request')
+    const nextResizable = patch.resizable ?? surface.popoutResizable;
+    if (
+      (patch.width !== undefined || patch.height !== undefined) &&
+      !nextResizable
+    ) {
+      return errResult('invalid_request');
     }
 
-    const currentBounds = popout.getBounds()
+    const currentBounds = popout.getBounds();
     const nextWidth =
-      patch.width !== undefined ? Math.round(patch.width) : currentBounds.width
+      patch.width !== undefined ? Math.round(patch.width) : currentBounds.width;
     const nextHeight =
-      patch.height !== undefined ? Math.round(patch.height) : currentBounds.height
+      patch.height !== undefined
+        ? Math.round(patch.height)
+        : currentBounds.height;
     if (
       patch.width !== undefined &&
       (nextWidth < surface.popoutMinWidth || nextWidth > MAX_WINDOW_DIM)
     ) {
-      return errResult('invalid_request')
+      return errResult('invalid_request');
     }
     if (
       patch.height !== undefined &&
       (nextHeight < surface.popoutMinHeight || nextHeight > MAX_WINDOW_DIM)
     ) {
-      return errResult('invalid_request')
+      return errResult('invalid_request');
     }
 
-    const nextX = patch.x !== undefined ? Math.round(patch.x) : currentBounds.x
-    const nextY = patch.y !== undefined ? Math.round(patch.y) : currentBounds.y
+    const nextX = patch.x !== undefined ? Math.round(patch.x) : currentBounds.x;
+    const nextY = patch.y !== undefined ? Math.round(patch.y) : currentBounds.y;
     if (
       (patch.x !== undefined || patch.y !== undefined) &&
-      !overlapsAnyDisplay({ x: nextX, y: nextY, width: nextWidth, height: nextHeight })
+      !overlapsAnyDisplay({
+        x: nextX,
+        y: nextY,
+        width: nextWidth,
+        height: nextHeight,
+      })
     ) {
-      return errResult('invalid_request')
+      return errResult('invalid_request');
     }
 
     if (patch.resizable !== undefined) {
-      surface.popoutResizable = patch.resizable
-      popout.setResizable(patch.resizable)
+      surface.popoutResizable = patch.resizable;
+      popout.setResizable(patch.resizable);
     }
     if (
       patch.width !== undefined ||
@@ -1226,35 +1384,43 @@ export class MiniAppViewManager {
       patch.x !== undefined ||
       patch.y !== undefined
     ) {
-      popout.setBounds({ x: nextX, y: nextY, width: nextWidth, height: nextHeight })
+      popout.setBounds({
+        x: nextX,
+        y: nextY,
+        width: nextWidth,
+        height: nextHeight,
+      });
     }
     if (patch.alwaysOnTop !== undefined) {
-      surface.popoutAlwaysOnTop = patch.alwaysOnTop
-      popout.setAlwaysOnTop(patch.alwaysOnTop)
+      surface.popoutAlwaysOnTop = patch.alwaysOnTop;
+      popout.setAlwaysOnTop(patch.alwaysOnTop);
     }
     if (patch.clickThrough !== undefined) {
-      surface.popoutClickThrough = patch.clickThrough
-      popout.setIgnoreMouseEvents(patch.clickThrough, { forward: true })
+      surface.popoutClickThrough = patch.clickThrough;
+      popout.setIgnoreMouseEvents(patch.clickThrough, { forward: true });
     }
     if (patch.skipTaskbar !== undefined) {
-      surface.popoutSkipTaskbar = patch.skipTaskbar
-      popout.setSkipTaskbar(patch.skipTaskbar)
+      surface.popoutSkipTaskbar = patch.skipTaskbar;
+      popout.setSkipTaskbar(patch.skipTaskbar);
     }
     if (patch.visible !== undefined) {
-      surface.popoutVisible = patch.visible
+      surface.popoutVisible = patch.visible;
       if (patch.visible) {
-        if (this.showPopoutWindows) popout.show()
+        if (this.showPopoutWindows) popout.show();
       } else {
-        popout.hide()
+        popout.hide();
       }
     }
 
-    const nextState = this.buildWindowState(surface)
-    this.emitWindowState(surface)
+    const nextState = this.buildWindowState(surface);
+    this.emitWindowState(surface);
     void this.coreManager
-      .callMiniAppBridge(surface.appId, { method: 'window.update', args: { state: nextState } })
-      .catch(() => undefined)
-    return okResult(nextState)
+      .callMiniAppBridge(surface.appId, {
+        method: 'window.update',
+        args: { state: nextState },
+      })
+      .catch(() => undefined);
+    return okResult(nextState);
   }
 
   private async showNativeAppendConfirmation(
@@ -1263,8 +1429,8 @@ export class MiniAppViewManager {
     const preview =
       request.text.length > 600
         ? `${request.text.slice(0, 600)}\n…（共 ${request.text.length} 字符）`
-        : request.text
-    const parent = this.getMainWindow()
+        : request.text;
+    const parent = this.getMainWindow();
     const dialogOptions = {
       type: 'question' as const,
       buttons: ['取消', '追加到输入框'],
@@ -1274,185 +1440,190 @@ export class MiniAppViewManager {
       title: '确认追加消息草稿',
       message: `「${request.displayName}」请求将以下内容追加到当前对话输入框（仅追加未发送草稿，不会自动发送）：`,
       detail: preview || '（空文本）',
-    }
+    };
     const result =
       parent && !parent.isDestroyed()
         ? await dialog.showMessageBox(parent, dialogOptions)
-        : await dialog.showMessageBox(dialogOptions)
-    return result.response === 1
+        : await dialog.showMessageBox(dialogOptions);
+    return result.response === 1;
   }
 
   private resolveTrustedMiniAppSender(
     event: IpcMainInvokeEvent | IpcMainEvent,
   ): ManagedMiniAppSurface | null {
-    const surface = this.surfaceByWebContentsId.get(event.sender.id)
-    if (!surface || surface.disposing) return null
-    if (event.sender !== surface.view.webContents) return null
-    if (event.senderFrame !== event.sender.mainFrame) return null
-    const frameUrl = event.senderFrame?.url || event.sender.getURL()
+    const surface = this.surfaceByWebContentsId.get(event.sender.id);
+    if (!surface || surface.disposing) return null;
+    if (event.sender !== surface.view.webContents) return null;
+    if (event.senderFrame !== event.sender.mainFrame) return null;
+    const frameUrl = event.senderFrame?.url || event.sender.getURL();
     if (!isExactHttpNavigationUrl(frameUrl, surface.coords.origin)) {
-      return null
+      return null;
     }
-    return surface
+    return surface;
   }
 
   private readonly onBootstrap = (event: IpcMainEvent): void => {
-    const surface = this.resolveTrustedMiniAppSender(event)
+    const surface = this.resolveTrustedMiniAppSender(event);
     if (!surface) {
-      event.returnValue = null
-      return
+      event.returnValue = null;
+      return;
     }
     event.returnValue = {
       windowId: surface.windowId,
       expectedOrigin: surface.coords.origin,
-    }
-  }
+    };
+  };
 
   private readonly onMessageAppend = async (
     event: IpcMainInvokeEvent,
     payload: unknown,
   ): Promise<MiniAppIpcResult<void>> => {
-    const surface = this.resolveTrustedMiniAppSender(event)
-    if (!surface) return errResult('not_allowed')
+    const surface = this.resolveTrustedMiniAppSender(event);
+    if (!surface) return errResult('not_allowed');
     if (!isPlainObject(payload) || typeof payload.text !== 'string') {
-      return errResult('invalid_request')
+      return errResult('invalid_request');
     }
-    const text = payload.text
+    const text = payload.text;
     if (text.length > MAX_MESSAGE_APPEND_LENGTH) {
-      return errResult('text_too_large')
+      return errResult('text_too_large');
     }
 
-    let approved = false
+    let approved = false;
     try {
       approved = await this.confirmMessageAppend({
         appId: surface.appId,
         displayName: surface.coords.displayName,
         text,
-      })
+      });
     } catch {
-      return errResult('user_cancelled')
+      return errResult('user_cancelled');
     }
     if (!approved) {
-      return errResult('user_cancelled')
+      return errResult('user_cancelled');
     }
 
     try {
-      const result = await this.coreManager.callMiniAppBridge<MiniAppMessageAppendResult>(
-        surface.appId,
-        {
-          method: 'message.append',
-          args: { text, confirmed: true },
-        },
-      )
-      surface.lastDraftAppend = result
-      return okResult(undefined)
+      const result =
+        await this.coreManager.callMiniAppBridge<MiniAppMessageAppendResult>(
+          surface.appId,
+          {
+            method: 'message.append',
+            args: { text, confirmed: true },
+          },
+        );
+      surface.lastDraftAppend = result;
+      return okResult(undefined);
     } catch (error) {
-      return errResult(mapCoreErrorToBridgeCode(error, 'result_unknown'))
+      return errResult(mapCoreErrorToBridgeCode(error, 'result_unknown'));
     }
-  }
+  };
 
   private readonly onWindowGetState = (
     event: IpcMainInvokeEvent,
   ): MiniAppIpcResult<MiniAppWindowState> => {
-    const surface = this.resolveTrustedMiniAppSender(event)
-    if (!surface) return errResult('not_allowed')
-    return okResult(this.buildWindowState(surface))
-  }
+    const surface = this.resolveTrustedMiniAppSender(event);
+    if (!surface) return errResult('not_allowed');
+    return okResult(this.buildWindowState(surface));
+  };
 
   private readonly onWindowUpdate = async (
     event: IpcMainInvokeEvent,
     payload: unknown,
   ): Promise<MiniAppIpcResult<MiniAppWindowState>> => {
-    const surface = this.resolveTrustedMiniAppSender(event)
-    if (!surface) return errResult('not_allowed')
+    const surface = this.resolveTrustedMiniAppSender(event);
+    if (!surface) return errResult('not_allowed');
     if (!isPlainObject(payload) || !isPlainObject(payload.patch)) {
-      return errResult('invalid_request')
+      return errResult('invalid_request');
     }
 
-    const rawPatch = payload.patch
+    const rawPatch = payload.patch;
     for (const key of Object.keys(rawPatch)) {
       if (!ALLOWED_WINDOW_PATCH_KEYS.has(key)) {
-        return errResult('invalid_request')
+        return errResult('invalid_request');
       }
     }
-    const patch = rawPatch as MiniAppWindowPatch
-    const userGesture = payload.userGesture === true
+    const patch = rawPatch as MiniAppWindowPatch;
+    const userGesture = payload.userGesture === true;
 
-    const targetMode = patch.mode
+    const targetMode = patch.mode;
     if (targetMode !== undefined) {
       if (targetMode !== 'inline' && targetMode !== 'window') {
-        return errResult('invalid_request')
+        return errResult('invalid_request');
       }
       if (!userGesture) {
-        return errResult('not_permitted')
+        return errResult('not_permitted');
       }
       if (surface.modeTransitionInFlight) {
-        return errResult('busy')
+        return errResult('busy');
       }
       if (targetMode === 'window' && surface.mode === 'inline') {
-        surface.modeTransitionInFlight = true
+        surface.modeTransitionInFlight = true;
         try {
-          return await this.popOutToWindow(surface, patch)
+          return await this.popOutToWindow(surface, patch);
         } finally {
-          surface.modeTransitionInFlight = false
+          surface.modeTransitionInFlight = false;
         }
       }
       if (targetMode === 'inline' && surface.mode === 'window') {
-        const extraKeys = Object.keys(patch).filter((k) => k !== 'mode')
+        const extraKeys = Object.keys(patch).filter((k) => k !== 'mode');
         if (extraKeys.length > 0) {
-          return errResult('inline_mode')
+          return errResult('inline_mode');
         }
-        surface.modeTransitionInFlight = true
+        surface.modeTransitionInFlight = true;
         try {
-          return await this.returnToInline(surface.appId)
+          return await this.returnToInline(surface.appId);
         } finally {
-          surface.modeTransitionInFlight = false
+          surface.modeTransitionInFlight = false;
         }
       }
     }
 
     if (surface.mode === 'inline') {
-      const nonModeKeys = Object.keys(patch).filter((k) => k !== 'mode')
+      const nonModeKeys = Object.keys(patch).filter((k) => k !== 'mode');
       if (nonModeKeys.length > 0) {
-        return errResult('inline_mode')
+        return errResult('inline_mode');
       }
-      return okResult({ mode: 'inline' })
+      return okResult({ mode: 'inline' });
     }
 
-    return this.applyPopoutPatch(surface, patch)
-  }
+    return this.applyPopoutPatch(surface, patch);
+  };
 
   private readonly onWindowFocus = (
     event: IpcMainInvokeEvent,
     payload: unknown,
   ): MiniAppIpcResult<void> => {
-    const surface = this.resolveTrustedMiniAppSender(event)
-    if (!surface) return errResult('not_allowed')
+    const surface = this.resolveTrustedMiniAppSender(event);
+    if (!surface) return errResult('not_allowed');
     if (!isPlainObject(payload) || payload.userGesture !== true) {
-      return errResult('not_permitted')
+      return errResult('not_permitted');
     }
-    if (surface.mode === 'window' && surface.popoutWindow && !surface.popoutWindow.isDestroyed()) {
-      if (surface.popoutWindow.isMinimized()) surface.popoutWindow.restore()
+    if (
+      surface.mode === 'window' &&
+      surface.popoutWindow &&
+      !surface.popoutWindow.isDestroyed()
+    ) {
+      if (surface.popoutWindow.isMinimized()) surface.popoutWindow.restore();
       if (this.showPopoutWindows) {
-        surface.popoutWindow.show()
-        surface.popoutWindow.focus()
+        surface.popoutWindow.show();
+        surface.popoutWindow.focus();
       }
-      return okResult(undefined)
+      return okResult(undefined);
     }
-    const win = this.getMainWindow()
+    const win = this.getMainWindow();
     if (win && !win.isDestroyed()) {
-      if (win.isMinimized()) win.restore()
-      win.focus()
+      if (win.isMinimized()) win.restore();
+      win.focus();
     }
-    return okResult(undefined)
-  }
+    return okResult(undefined);
+  };
 
   private readonly onAgentStreamStart = async (
     event: IpcMainInvokeEvent,
     payload: unknown,
   ): Promise<MiniAppIpcResult<MiniAppAgentRunResult>> => {
-    const surface = this.resolveTrustedMiniAppSender(event)
-    if (!surface) return errResult('not_permitted')
+    const surface = this.resolveTrustedMiniAppSender(event);
+    if (!surface) return errResult('not_permitted');
     if (
       !isPlainObject(payload) ||
       (payload.method !== 'agent.run' && payload.method !== 'agent.answer') ||
@@ -1462,92 +1633,104 @@ export class MiniAppViewManager {
       !payload.requestId.trim() ||
       !isPlainObject(payload.args)
     ) {
-      return errResult('invalid_request')
+      return errResult('invalid_request');
     }
 
-    const streamId = payload.streamId
-    const requestId = payload.requestId
-    const hasEventListener = payload.hasEventListener === true
-    const generation = surface.coords.generation
-    const inChat = surface.inChat
-    const controller = new AbortController()
-    surface.activeAgentRuns.set(streamId, { requestId, controller })
+    const streamId = payload.streamId;
+    const requestId = payload.requestId;
+    const hasEventListener = payload.hasEventListener === true;
+    const generation = surface.coords.generation;
+    const inChat = surface.inChat;
+    const controller = new AbortController();
+    surface.activeAgentRuns.set(streamId, { requestId, controller });
 
     const forwardEvent = (agentEvent: unknown) => {
-      if (surface.disposing) return
-      const wc = surface.view.webContents
-      if (!wc || wc.isDestroyed()) return
-      if (!isExactHttpNavigationUrl(wc.getURL(), surface.coords.origin)) return
+      if (surface.disposing) return;
+      const wc = surface.view.webContents;
+      if (!wc || wc.isDestroyed()) return;
+      if (!isExactHttpNavigationUrl(wc.getURL(), surface.coords.origin)) return;
       try {
         wc.send(MINIAPP_IPC_CHANNELS.agentStreamEvent, {
           streamId,
           event: agentEvent,
-        })
+        });
       } catch {
         // Ignore send errors on closing webContents.
       }
-    }
+    };
 
     try {
-      let result: MiniAppAgentRunResult
+      let result: MiniAppAgentRunResult;
       if (payload.method === 'agent.run') {
-        const rawArgs = payload.args
+        const rawArgs = payload.args;
         const reqBody: MiniAppAgentRunGatewayRequest = {
           text: typeof rawArgs.text === 'string' ? rawArgs.text : '',
-          ...(typeof rawArgs.sessionId === 'string' ? { sessionId: rawArgs.sessionId } : {}),
+          ...(typeof rawArgs.sessionId === 'string'
+            ? { sessionId: rawArgs.sessionId }
+            : {}),
           ...(rawArgs.model !== undefined
             ? { model: rawArgs.model as MiniAppAgentRunGatewayRequest['model'] }
             : {}),
-          ...(typeof rawArgs.agent === 'string' ? { agent: rawArgs.agent } : {}),
+          ...(typeof rawArgs.agent === 'string'
+            ? { agent: rawArgs.agent }
+            : {}),
           requestId,
           hasEventListener,
           generation,
           inChat,
-        }
+        };
         result = await this.coreManager.streamMiniAppAgentRun(
           surface.appId,
           reqBody,
           hasEventListener ? forwardEvent : undefined,
           controller.signal,
-        )
+        );
       } else {
-        const rawArgs = payload.args
+        const rawArgs = payload.args;
         const reqBody: MiniAppAgentAnswerGatewayRequest = {
-          sessionId: typeof rawArgs.sessionId === 'string' ? rawArgs.sessionId : '',
-          questionId: typeof rawArgs.questionId === 'string' ? rawArgs.questionId : '',
+          sessionId:
+            typeof rawArgs.sessionId === 'string' ? rawArgs.sessionId : '',
+          questionId:
+            typeof rawArgs.questionId === 'string' ? rawArgs.questionId : '',
           answers: Array.isArray(rawArgs.answers)
             ? (rawArgs.answers as MiniAppAgentAnswerGatewayRequest['answers'])
             : [],
           ...(rawArgs.model !== undefined
-            ? { model: rawArgs.model as MiniAppAgentAnswerGatewayRequest['model'] }
+            ? {
+                model:
+                  rawArgs.model as MiniAppAgentAnswerGatewayRequest['model'],
+              }
             : {}),
           requestId,
           hasEventListener,
           generation,
           inChat,
-        }
+        };
         result = await this.coreManager.streamMiniAppAgentAnswer(
           surface.appId,
           reqBody,
           hasEventListener ? forwardEvent : undefined,
           controller.signal,
-        )
+        );
       }
-      return okResult(result)
+      return okResult(result);
     } catch (error) {
-      return errResultFromCoreError(error, 'result_unknown')
+      return errResultFromCoreError(error, 'result_unknown');
     } finally {
-      surface.activeAgentRuns.delete(streamId)
+      surface.activeAgentRuns.delete(streamId);
     }
-  }
+  };
 
-  private readonly onAgentCancel = (event: IpcMainEvent, payload: unknown): void => {
-    const surface = this.resolveTrustedMiniAppSender(event)
-    if (!surface || !isPlainObject(payload)) return
+  private readonly onAgentCancel = (
+    event: IpcMainEvent,
+    payload: unknown,
+  ): void => {
+    const surface = this.resolveTrustedMiniAppSender(event);
+    if (!surface || !isPlainObject(payload)) return;
 
     if (payload.cancelAll === true) {
-      this.cancelAllSurfaceAgentRuns(surface)
-      return
+      this.cancelAllSurfaceAgentRuns(surface);
+      return;
     }
     if (typeof payload.requestId === 'string' && payload.requestId.trim()) {
       // Forward cancel to Core while keeping the SSE stream open so Core returns the
@@ -1557,23 +1740,23 @@ export class MiniAppViewManager {
           requestId: payload.requestId,
           generation: surface.coords.generation,
         })
-        .catch(() => undefined)
+        .catch(() => undefined);
     }
-  }
+  };
 
   private readonly onAgentCall = async (
     event: IpcMainInvokeEvent,
     payload: unknown,
   ): Promise<MiniAppIpcResult<unknown>> => {
-    const surface = this.resolveTrustedMiniAppSender(event)
-    if (!surface) return errResult('not_permitted')
+    const surface = this.resolveTrustedMiniAppSender(event);
+    if (!surface) return errResult('not_permitted');
     if (!isPlainObject(payload) || typeof payload.method !== 'string') {
-      return errResult('invalid_request')
+      return errResult('invalid_request');
     }
-    const args = isPlainObject(payload.args) ? payload.args : {}
-    const generation = surface.coords.generation
-    const inChat = surface.inChat
-    const inChatQuery: '0' | '1' = inChat ? '1' : '0'
+    const args = isPlainObject(payload.args) ? payload.args : {};
+    const generation = surface.coords.generation;
+    const inChat = surface.inChat;
+    const inChatQuery: '0' | '1' = inChat ? '1' : '0';
 
     try {
       switch (payload.method) {
@@ -1583,84 +1766,108 @@ export class MiniAppViewManager {
             requestId: typeof args.requestId === 'string' ? args.requestId : '',
             decision: args.decision as 'allowOnce' | 'deny',
             generation,
-          }
-          await this.coreManager.replyMiniAppAgent(surface.appId, reqBody)
-          return okResult(undefined)
+          };
+          await this.coreManager.replyMiniAppAgent(surface.appId, reqBody);
+          return okResult(undefined);
         }
         case 'agent.open': {
-          const sessionId = typeof args.sessionId === 'string' ? args.sessionId : ''
+          const sessionId =
+            typeof args.sessionId === 'string' ? args.sessionId : '';
           await this.coreManager.openMiniAppAgentSession(surface.appId, {
             sessionId,
             generation,
             inChat,
-          })
-          return okResult(undefined)
+          });
+          return okResult(undefined);
         }
         case 'agent.create': {
           const reqBody: MiniAppAgentCreateGatewayRequest = {
             ...(typeof args.agent === 'string' ? { agent: args.agent } : {}),
             generation,
             inChat,
-          }
-          const created = await this.coreManager.createMiniAppAgentSession(surface.appId, reqBody)
-          return okResult(created)
+          };
+          const created = await this.coreManager.createMiniAppAgentSession(
+            surface.appId,
+            reqBody,
+          );
+          return okResult(created);
         }
         case 'agent.models': {
-          const models = await this.coreManager.getMiniAppAgentModels(surface.appId, {
-            generation,
-            inChat: inChatQuery,
-          })
-          return okResult(models)
+          const models = await this.coreManager.getMiniAppAgentModels(
+            surface.appId,
+            {
+              generation,
+              inChat: inChatQuery,
+            },
+          );
+          return okResult(models);
         }
         case 'agent.agents': {
-          const agents = await this.coreManager.getMiniAppAgentAgents(surface.appId, {
-            generation,
-            inChat: inChatQuery,
-          })
-          return okResult(agents)
+          const agents = await this.coreManager.getMiniAppAgentAgents(
+            surface.appId,
+            {
+              generation,
+              inChat: inChatQuery,
+            },
+          );
+          return okResult(agents);
         }
         case 'agent.session': {
-          const sessionInfo = await this.coreManager.getMiniAppAgentSession(surface.appId, {
-            ...(typeof args.sessionId === 'string' ? { sessionId: args.sessionId } : {}),
-            generation,
-            inChat: inChatQuery,
-          })
-          return okResult(sessionInfo)
+          const sessionInfo = await this.coreManager.getMiniAppAgentSession(
+            surface.appId,
+            {
+              ...(typeof args.sessionId === 'string'
+                ? { sessionId: args.sessionId }
+                : {}),
+              generation,
+              inChat: inChatQuery,
+            },
+          );
+          return okResult(sessionInfo);
         }
         case 'agent.sessions': {
-          const sessions = await this.coreManager.getMiniAppAgentSessions(surface.appId, {
-            generation,
-            inChat: inChatQuery,
-          })
-          return okResult(sessions)
+          const sessions = await this.coreManager.getMiniAppAgentSessions(
+            surface.appId,
+            {
+              generation,
+              inChat: inChatQuery,
+            },
+          );
+          return okResult(sessions);
         }
         default:
-          return errResult('invalid_request')
+          return errResult('invalid_request');
       }
     } catch (error) {
-      return errResultFromCoreError(error, 'runtime_unavailable')
+      return errResultFromCoreError(error, 'runtime_unavailable');
     }
-  }
+  };
 
   private registerIpcHandlers(): void {
-    ipcMain.on(MINIAPP_IPC_CHANNELS.bootstrap, this.onBootstrap)
-    ipcMain.handle(MINIAPP_IPC_CHANNELS.messageAppend, this.onMessageAppend)
-    ipcMain.handle(MINIAPP_IPC_CHANNELS.windowGetState, this.onWindowGetState)
-    ipcMain.handle(MINIAPP_IPC_CHANNELS.windowUpdate, this.onWindowUpdate)
-    ipcMain.handle(MINIAPP_IPC_CHANNELS.windowFocus, this.onWindowFocus)
-    ipcMain.handle(MINIAPP_IPC_CHANNELS.agentCall, this.onAgentCall)
-    ipcMain.handle(MINIAPP_IPC_CHANNELS.agentStreamStart, this.onAgentStreamStart)
-    ipcMain.on(MINIAPP_IPC_CHANNELS.agentCancel, this.onAgentCancel)
+    ipcMain.on(MINIAPP_IPC_CHANNELS.bootstrap, this.onBootstrap);
+    ipcMain.handle(MINIAPP_IPC_CHANNELS.messageAppend, this.onMessageAppend);
+    ipcMain.handle(MINIAPP_IPC_CHANNELS.windowGetState, this.onWindowGetState);
+    ipcMain.handle(MINIAPP_IPC_CHANNELS.windowUpdate, this.onWindowUpdate);
+    ipcMain.handle(MINIAPP_IPC_CHANNELS.windowFocus, this.onWindowFocus);
+    ipcMain.handle(MINIAPP_IPC_CHANNELS.agentCall, this.onAgentCall);
+    ipcMain.handle(
+      MINIAPP_IPC_CHANNELS.agentStreamStart,
+      this.onAgentStreamStart,
+    );
+    ipcMain.on(MINIAPP_IPC_CHANNELS.agentCancel, this.onAgentCancel);
   }
 
   private unregisterIpcHandlers(): void {
-    ipcMain.removeListener(MINIAPP_IPC_CHANNELS.bootstrap, this.onBootstrap)
-    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.messageAppend)
-    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.windowGetState)
-    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.windowUpdate)
-    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.windowFocus)
-    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.agentCall)
-    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.agentStreamStart)
-    ipcMain.removeListener(MINIAPP_IPC_CHANNELS.agentCancel, this.onAgentCancel)
+    ipcMain.removeListener(MINIAPP_IPC_CHANNELS.bootstrap, this.onBootstrap);
+    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.messageAppend);
+    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.windowGetState);
+    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.windowUpdate);
+    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.windowFocus);
+    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.agentCall);
+    ipcMain.removeHandler(MINIAPP_IPC_CHANNELS.agentStreamStart);
+    ipcMain.removeListener(
+      MINIAPP_IPC_CHANNELS.agentCancel,
+      this.onAgentCancel,
+    );
   }
 }

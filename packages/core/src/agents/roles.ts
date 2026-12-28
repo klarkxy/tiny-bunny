@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 
 import type { CreatedLocalRuntimeHost } from '@mavis/local-runtime-v2/process-local';
@@ -142,7 +149,9 @@ export interface AgentRegistryHostHandle {
 export function assertValidCustomAgentName(name: string): string {
   const trimmed = name.trim();
   if (!trimmed || trimmed !== name) {
-    throw new Error(`Invalid custom agent name: "${name}" (cannot be empty or padded).`);
+    throw new Error(
+      `Invalid custom agent name: "${name}" (cannot be empty or padded).`,
+    );
   }
   if (trimmed.length > MAX_AGENT_NAME_LENGTH) {
     throw new Error(
@@ -155,10 +164,14 @@ export function assertValidCustomAgentName(name: string): string {
     );
   }
   if (WINDOWS_RESERVED_AGENT_NAMES.test(trimmed)) {
-    throw new Error(`Invalid custom agent name: "${name}" is a Windows reserved device name.`);
+    throw new Error(
+      `Invalid custom agent name: "${name}" is a Windows reserved device name.`,
+    );
   }
   if (RESERVED_BUILTIN_AGENT_NAMES.has(trimmed)) {
-    throw new Error(`Invalid custom agent name: "${name}" conflicts with a reserved builtin agent.`);
+    throw new Error(
+      `Invalid custom agent name: "${name}" conflicts with a reserved builtin agent.`,
+    );
   }
   return trimmed;
 }
@@ -188,7 +201,9 @@ export function normalizeUniqueStringList(
   const out: string[] = [];
   for (const item of values) {
     if (typeof item !== 'string' || item.trim().length === 0) {
-      throw new Error(`Invalid ${fieldName} entry: expected a non-empty string.`);
+      throw new Error(
+        `Invalid ${fieldName} entry: expected a non-empty string.`,
+      );
     }
     const trimmed = item.trim();
     const key = trimmed.normalize('NFKC').toLocaleLowerCase('en-US');
@@ -204,7 +219,11 @@ function yamlScalar(value: string): string {
   return JSON.stringify(value);
 }
 
-function appendYamlStringList(lines: string[], key: string, values: readonly string[]): void {
+function appendYamlStringList(
+  lines: string[],
+  key: string,
+  values: readonly string[],
+): void {
   if (values.length === 0) {
     lines.push(`${key}: []`);
     return;
@@ -219,7 +238,9 @@ function appendYamlStringList(lines: string[], key: string, values: readonly str
  * Renders a deterministic canonical `agent.md` document matching
  * `packages/local-runtime-v2/src/service/agent/storage/canonical-agent-config.ts`.
  */
-export function serializeCanonicalAgentMarkdown(spec: CanonicalAgentSpec): string {
+export function serializeCanonicalAgentMarkdown(
+  spec: CanonicalAgentSpec,
+): string {
   const name = assertValidCustomAgentName(spec.name);
   const description = spec.description.trim();
   if (!description) {
@@ -240,7 +261,11 @@ export function serializeCanonicalAgentMarkdown(spec: CanonicalAgentSpec): strin
     lines.push(`effort: ${yamlScalar(spec.effort.trim())}`);
   }
   if (spec.tools !== undefined) {
-    appendYamlStringList(lines, 'tools', normalizeUniqueStringList(spec.tools, 'tools'));
+    appendYamlStringList(
+      lines,
+      'tools',
+      normalizeUniqueStringList(spec.tools, 'tools'),
+    );
   }
   if (spec.disallowedTools !== undefined) {
     appendYamlStringList(
@@ -257,7 +282,11 @@ export function serializeCanonicalAgentMarkdown(spec: CanonicalAgentSpec): strin
     );
   }
   if (spec.skills !== undefined) {
-    appendYamlStringList(lines, 'skills', normalizeUniqueStringList(spec.skills, 'skills'));
+    appendYamlStringList(
+      lines,
+      'skills',
+      normalizeUniqueStringList(spec.skills, 'skills'),
+    );
   }
 
   const xMavisLines: string[] = [];
@@ -266,18 +295,30 @@ export function serializeCanonicalAgentMarkdown(spec: CanonicalAgentSpec): strin
   }
   if (spec.contextWindow !== undefined) {
     if (!Number.isSafeInteger(spec.contextWindow) || spec.contextWindow <= 0) {
-      throw new Error(`Agent "${name}" contextWindow must be a positive safe integer.`);
+      throw new Error(
+        `Agent "${name}" contextWindow must be a positive safe integer.`,
+      );
     }
     xMavisLines.push(`  contextWindow: ${spec.contextWindow}`);
   }
   if (spec.maxOutputTokens !== undefined) {
-    if (!Number.isSafeInteger(spec.maxOutputTokens) || spec.maxOutputTokens <= 0) {
-      throw new Error(`Agent "${name}" maxOutputTokens must be a positive safe integer.`);
+    if (
+      !Number.isSafeInteger(spec.maxOutputTokens) ||
+      spec.maxOutputTokens <= 0
+    ) {
+      throw new Error(
+        `Agent "${name}" maxOutputTokens must be a positive safe integer.`,
+      );
     }
     xMavisLines.push(`  maxOutputTokens: ${spec.maxOutputTokens}`);
   }
-  if (spec.defaultWorkspaceDir !== undefined && spec.defaultWorkspaceDir.trim() !== '') {
-    xMavisLines.push(`  defaultWorkspaceDir: ${yamlScalar(spec.defaultWorkspaceDir.trim())}`);
+  if (
+    spec.defaultWorkspaceDir !== undefined &&
+    spec.defaultWorkspaceDir.trim() !== ''
+  ) {
+    xMavisLines.push(
+      `  defaultWorkspaceDir: ${yamlScalar(spec.defaultWorkspaceDir.trim())}`,
+    );
   }
   if (xMavisLines.length > 0) {
     lines.push('x-mavis:');
@@ -286,13 +327,18 @@ export function serializeCanonicalAgentMarkdown(spec: CanonicalAgentSpec): strin
 
   lines.push('---');
   const body = spec.systemPrompt.trim();
-  return body.length > 0 ? `${lines.join('\n')}\n\n${body}\n` : `${lines.join('\n')}\n`;
+  return body.length > 0
+    ? `${lines.join('\n')}\n\n${body}\n`
+    : `${lines.join('\n')}\n`;
 }
 
 function writeFileAtomically(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
   mkdirSync(dir, { recursive: true });
-  const tempPath = path.join(dir, `.agent-md-tmp-${process.pid}-${randomUUID().slice(0, 8)}`);
+  const tempPath = path.join(
+    dir,
+    `.agent-md-tmp-${process.pid}-${randomUUID().slice(0, 8)}`,
+  );
   try {
     writeFileSync(tempPath, content, 'utf8');
     renameSync(tempPath, filePath);
@@ -321,11 +367,17 @@ export async function upsertCanonicalLocalAgent(
 ): Promise<SyncedAgentRecord> {
   const name = assertValidCustomAgentName(spec.name);
   const displayName = spec.displayName.trim() || name;
-  const serialized = serializeCanonicalAgentMarkdown({ ...spec, name, displayName });
+  const serialized = serializeCanonicalAgentMarkdown({
+    ...spec,
+    name,
+    displayName,
+  });
   const agentFilePath = path.join(runtime.dataDir, 'agents', name, 'agent.md');
 
   const existed = existsSync(agentFilePath);
-  const currentContent = existed ? readFileSync(agentFilePath, 'utf8') : undefined;
+  const currentContent = existed
+    ? readFileSync(agentFilePath, 'utf8')
+    : undefined;
 
   let action: AgentSyncAction;
   if (!existed) {
@@ -352,7 +404,9 @@ export async function upsertCanonicalLocalAgent(
     agentFilePath,
     ...(spec.model ? { model: spec.model } : {}),
     ...(spec.effort ? { effort: spec.effort } : {}),
-    ...(spec.mcpServers !== undefined ? { mcpServers: [...spec.mcpServers] } : {}),
+    ...(spec.mcpServers !== undefined
+      ? { mcpServers: [...spec.mcpServers] }
+      : {}),
     ...(spec.tools !== undefined ? { tools: [...spec.tools] } : {}),
   };
 }
@@ -362,8 +416,12 @@ function modelFields(spec?: AgentModelSpec): Partial<CanonicalAgentSpec> {
   return {
     ...(spec.model ? { model: spec.model } : {}),
     ...(spec.effort ? { effort: spec.effort } : {}),
-    ...(spec.contextWindow !== undefined ? { contextWindow: spec.contextWindow } : {}),
-    ...(spec.maxOutputTokens !== undefined ? { maxOutputTokens: spec.maxOutputTokens } : {}),
+    ...(spec.contextWindow !== undefined
+      ? { contextWindow: spec.contextWindow }
+      : {}),
+    ...(spec.maxOutputTokens !== undefined
+      ? { maxOutputTokens: spec.maxOutputTokens }
+      : {}),
   };
 }
 
@@ -377,11 +435,17 @@ function mergeModelSpec(
   return {
     ...(base.model ? { model: base.model } : {}),
     ...(base.effort ? { effort: base.effort } : {}),
-    ...(base.contextWindow !== undefined ? { contextWindow: base.contextWindow } : {}),
-    ...(base.maxOutputTokens !== undefined ? { maxOutputTokens: base.maxOutputTokens } : {}),
+    ...(base.contextWindow !== undefined
+      ? { contextWindow: base.contextWindow }
+      : {}),
+    ...(base.maxOutputTokens !== undefined
+      ? { maxOutputTokens: base.maxOutputTokens }
+      : {}),
     ...(override.model ? { model: override.model } : {}),
     ...(override.effort ? { effort: override.effort } : {}),
-    ...(override.contextWindow !== undefined ? { contextWindow: override.contextWindow } : {}),
+    ...(override.contextWindow !== undefined
+      ? { contextWindow: override.contextWindow }
+      : {}),
     ...(override.maxOutputTokens !== undefined
       ? { maxOutputTokens: override.maxOutputTokens }
       : {}),
@@ -478,9 +542,18 @@ export async function ensureCapabilityRoleAgents(
   runtime: AgentRegistryHostHandle,
   options: EnsureCapabilityRoleAgentsOptions = {},
 ): Promise<EnsureCapabilityRoleAgentsResult> {
-  const plannerSpec = buildPlannerAgentSpec(options.models, options.defaultWorkspaceDir);
-  const workerLiteSpec = buildWorkerLiteAgentSpec(options.models, options.defaultWorkspaceDir);
-  const workerFullSpec = buildWorkerFullAgentSpec(options.models, options.defaultWorkspaceDir);
+  const plannerSpec = buildPlannerAgentSpec(
+    options.models,
+    options.defaultWorkspaceDir,
+  );
+  const workerLiteSpec = buildWorkerLiteAgentSpec(
+    options.models,
+    options.defaultWorkspaceDir,
+  );
+  const workerFullSpec = buildWorkerFullAgentSpec(
+    options.models,
+    options.defaultWorkspaceDir,
+  );
 
   const planner = await upsertCanonicalLocalAgent(runtime, plannerSpec);
   const workerLite = await upsertCanonicalLocalAgent(runtime, workerLiteSpec);

@@ -1,8 +1,8 @@
 export {
-  PureHistoryStore,
   ensureHistoryDirSync,
   extractPureHistoryEntries,
-  sanitizeHistoryEntry,
   type PureHistorySearchOptions,
+  PureHistoryStore,
   type PureHistoryStoreOptions,
+  sanitizeHistoryEntry,
 } from './pure-history-store.js';

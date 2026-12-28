@@ -1,4 +1,8 @@
-import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import http, {
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 
 import type {
@@ -8,24 +12,24 @@ import type {
   MiniAppAgentStreamFrame,
 } from '@tiny-bunny/core-contract';
 import {
-  MiniAppAgentGatewayError,
   isHostReservedMavisPath,
+  MiniAppAgentGatewayError,
 } from '../miniapp/index.js';
-import {
-  generateOwnerToken,
-  getIpcDescriptorPath,
-  removeIpcDescriptorIfOwned,
-  writeIpcDescriptorAtomic,
-  type CoreIpcFile,
-} from './ipc-descriptor.js';
+import { handleCliAccountHttpRoute } from './cli-account-routes.js';
+import { handleCliChatHttpRoute } from './cli-chat-routes.js';
+import { handleCliExtensionsHttpRoute } from './cli-extensions-routes.js';
+import { handleCliSecurityHttpRoute } from './cli-security-routes.js';
 import {
   TinyBunnyCoreEngine,
   type TinyBunnyCoreEngineOptions,
 } from './core-state.js';
-import { handleCliAccountHttpRoute } from './cli-account-routes.js';
-import { handleCliSecurityHttpRoute } from './cli-security-routes.js';
-import { handleCliChatHttpRoute } from './cli-chat-routes.js';
-import { handleCliExtensionsHttpRoute } from './cli-extensions-routes.js';
+import {
+  type CoreIpcFile,
+  generateOwnerToken,
+  getIpcDescriptorPath,
+  removeIpcDescriptorIfOwned,
+  writeIpcDescriptorAtomic,
+} from './ipc-descriptor.js';
 import {
   HttpError,
   parseMiniAppAgentContextQuery,
@@ -127,7 +131,10 @@ function toAgentPageErrorPayload(error: unknown): MiniAppAgentPageErrorPayload {
   };
 }
 
-function writeAgentSseFrame(res: ServerResponse, frame: MiniAppAgentStreamFrame): void {
+function writeAgentSseFrame(
+  res: ServerResponse,
+  frame: MiniAppAgentStreamFrame,
+): void {
   if (res.writableEnded || res.destroyed) return;
   try {
     res.write(`data: ${JSON.stringify(frame)}\n\n`);
@@ -167,7 +174,8 @@ function sendError(res: ServerResponse, error: unknown): void {
     });
     return;
   }
-  const message = error instanceof Error ? error.message : 'Internal server error';
+  const message =
+    error instanceof Error ? error.message : 'Internal server error';
   sendJson(res, 500, {
     error: {
       code: 'INTERNAL_ERROR',
@@ -180,7 +188,11 @@ function decodeSegment(raw: string): string {
   try {
     const decoded = decodeURIComponent(raw);
     if (!decoded.trim()) {
-      throw new HttpError(400, 'INVALID_URL', 'Path parameter must not be empty.');
+      throw new HttpError(
+        400,
+        'INVALID_URL',
+        'Path parameter must not be empty.',
+      );
     }
     return decoded;
   } catch (error) {
@@ -197,8 +209,11 @@ export interface CreateCoreHttpServerOptions {
   readonly requestShutdown?: () => void;
 }
 
-export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Server {
-  const { engine, ownerToken, getListeningPort, startedAt, requestShutdown } = options;
+export function createCoreHttpServer(
+  options: CreateCoreHttpServerOptions,
+): Server {
+  const { engine, ownerToken, getListeningPort, startedAt, requestShutdown } =
+    options;
 
   return http.createServer((req: IncomingMessage, res: ServerResponse) => {
     void handleRequest(req, res).catch((error) => {
@@ -206,7 +221,10 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     });
   });
 
-  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async function handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
     const listeningPort = getListeningPort();
     validateHostHeader(req.headers.host, listeningPort);
     validateOriginHeader(req.headers.origin, listeningPort);
@@ -239,11 +257,24 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
 
     // Host-reserved /__mavis prefix always returns 404 on Core HTTP API.
     if (isHostReservedMavisPath(pathname)) {
-      throw new HttpError(404, 'NOT_FOUND', `Host-reserved route not found: ${method} ${pathname}`);
+      throw new HttpError(
+        404,
+        'NOT_FOUND',
+        `Host-reserved route not found: ${method} ${pathname}`,
+      );
     }
 
     // P1-A CLI Account, OAuth, 4-protocol Providers, Models & Advisor routes
-    if (await handleCliAccountHttpRoute(req, res, method, pathname, parsedUrl, engine.cliAccount)) {
+    if (
+      await handleCliAccountHttpRoute(
+        req,
+        res,
+        method,
+        pathname,
+        parsedUrl,
+        engine.cliAccount,
+      )
+    ) {
       return;
     }
 
@@ -462,7 +493,9 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       const id = decodeSegment(match[1]);
       const messageId = decodeSegment(match[2]);
       const rawBody = await readJsonBody(req, { optional: true });
-      const fallbackExpectedRevision = parsedUrl.searchParams.get('expectedRevision')?.trim();
+      const fallbackExpectedRevision = parsedUrl.searchParams
+        .get('expectedRevision')
+        ?.trim();
       const body = validateDeleteQueuedMessageInput(
         rawBody !== undefined
           ? rawBody
@@ -485,12 +518,16 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     match = /^\/v1\/conversations\/([^/]+)\/compact$/u.exec(pathname);
     if (match && method === 'POST') {
       const id = decodeSegment(match[1]);
-      const body = validateCompactionInput(await readJsonBody(req, { optional: true }));
+      const body = validateCompactionInput(
+        await readJsonBody(req, { optional: true }),
+      );
       sendJson(res, 200, await engine.compactConversation(id, body));
       return;
     }
 
-    match = /^\/v1\/conversations\/([^/]+)\/turn-over\/prepare$/u.exec(pathname);
+    match = /^\/v1\/conversations\/([^/]+)\/turn-over\/prepare$/u.exec(
+      pathname,
+    );
     if (match && method === 'POST') {
       const id = decodeSegment(match[1]);
       sendJson(res, 200, engine.prepareTurnOver(id));
@@ -566,7 +603,9 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     match = /^\/v1\/miniapps\/([^/]+)\/turn-over$/u.exec(pathname);
     if (match && method === 'POST') {
       const id = decodeSegment(match[1]);
-      const body = validateDetailTurnOver(await readJsonBody(req, { optional: true }));
+      const body = validateDetailTurnOver(
+        await readJsonBody(req, { optional: true }),
+      );
       await engine.turnOverMiniApp(id, body, 'manual');
       sendNoContent(res);
       return;
@@ -614,9 +653,10 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     }
 
     // M4 Core Agent Gateway routes: `/v1/miniapps/:id/agent/*`
-    match = /^\/v1\/miniapps\/([^/]+)\/agent\/(run|answer|reply|cancel|open|create|models|agents|session|sessions)$/u.exec(
-      pathname,
-    );
+    match =
+      /^\/v1\/miniapps\/([^/]+)\/agent\/(run|answer|reply|cancel|open|create|models|agents|session|sessions)$/u.exec(
+        pathname,
+      );
     if (match) {
       const id = decodeSegment(match[1]);
       const action = match[2];
@@ -783,14 +823,22 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       }
     }
 
-    throw new HttpError(404, 'NOT_FOUND', `Route not found: ${method} ${pathname}`);
+    throw new HttpError(
+      404,
+      'NOT_FOUND',
+      `Route not found: ${method} ${pathname}`,
+    );
   }
 }
 
-export async function startCoreServer(options: StartCoreServerOptions): Promise<RunningCoreServer> {
+export async function startCoreServer(
+  options: StartCoreServerOptions,
+): Promise<RunningCoreServer> {
   const host = options.host ?? '127.0.0.1';
   if (host !== '127.0.0.1' && host !== 'localhost') {
-    throw new Error(`Tiny Bunny Core refuses to bind to non-loopback host: ${host}`);
+    throw new Error(
+      `Tiny Bunny Core refuses to bind to non-loopback host: ${host}`,
+    );
   }
   const requestedPort = options.port ?? 0;
   const ownerToken = options.ownerToken ?? generateOwnerToken();
@@ -811,10 +859,15 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
       ? { miniMaxOAuthClientFactory: options.miniMaxOAuthClientFactory }
       : {}),
     ...(options.miniMaxOAuthEndpointEnvironment
-      ? { miniMaxOAuthEndpointEnvironment: options.miniMaxOAuthEndpointEnvironment }
+      ? {
+          miniMaxOAuthEndpointEnvironment:
+            options.miniMaxOAuthEndpointEnvironment,
+        }
       : {}),
     ...(options.platform ? { platform: options.platform } : {}),
-    ...(options.sandboxAdapter ? { sandboxAdapter: options.sandboxAdapter } : {}),
+    ...(options.sandboxAdapter
+      ? { sandboxAdapter: options.sandboxAdapter }
+      : {}),
   });
   await engine.init();
 
@@ -888,7 +941,11 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
             });
             await engine.close();
             if (writeIpcFile) {
-              removeIpcDescriptorIfOwned(engine.dataDir, process.pid, ownerToken);
+              removeIpcDescriptorIfOwned(
+                engine.dataDir,
+                process.pid,
+                ownerToken,
+              );
             }
           } finally {
             options.onClosed?.();

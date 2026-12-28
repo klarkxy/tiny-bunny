@@ -1,26 +1,26 @@
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const root = fileURLToPath(new URL("../", import.meta.url));
-const require = createRequire(path.join(root, "package.json"));
-const force = process.argv.includes("--force");
+const root = fileURLToPath(new URL('../', import.meta.url));
+const require = createRequire(path.join(root, 'package.json'));
+const force = process.argv.includes('--force');
 
-const electronBinary = require("electron");
-if (typeof electronBinary !== "string" || !electronBinary) {
+const electronBinary = require('electron');
+if (typeof electronBinary !== 'string' || !electronBinary) {
   throw new Error(
-    "Electron binary not found. Run `pnpm install` first (ensure `electron` build script is allowed).",
+    'Electron binary not found. Run `pnpm install` first (ensure `electron` build script is allowed).',
   );
 }
 
 const electronPkg = JSON.parse(
-  readFileSync(require.resolve("electron/package.json"), "utf8"),
+  readFileSync(require.resolve('electron/package.json'), 'utf8'),
 );
 const electronVersion = electronPkg.version;
 
-const betterSqlitePkgPath = require.resolve("better-sqlite3/package.json");
+const betterSqlitePkgPath = require.resolve('better-sqlite3/package.json');
 const betterSqliteDir = path.dirname(betterSqlitePkgPath);
 const betterSqliteRequire = createRequire(betterSqlitePkgPath);
 
@@ -29,21 +29,21 @@ function probeBetterSqliteInElectron() {
     const out = execFileSync(
       electronBinary,
       [
-        "-e",
+        '-e',
         [
           "const Database = require('better-sqlite3');",
           "const db = new Database(':memory:');",
           "const row = db.prepare('SELECT 1 AS ok').get();",
-          "db.close();",
-          "if (!row || row.ok !== 1) process.exit(2);",
-          "console.log(`ABI=${process.versions.modules} node=${process.versions.node}`);",
-        ].join(" "),
+          'db.close();',
+          'if (!row || row.ok !== 1) process.exit(2);',
+          'console.log("ABI=" + process.versions.modules + " node=" + process.versions.node);',
+        ].join(' '),
       ],
       {
         cwd: root,
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
       },
     ).trim();
     return { ok: true, info: out };
@@ -51,7 +51,7 @@ function probeBetterSqliteInElectron() {
     return {
       ok: false,
       detail:
-        error?.stderr?.toString?.("utf8")?.trim() ||
+        error?.stderr?.toString?.('utf8')?.trim() ||
         (error instanceof Error ? error.message : String(error)),
     };
   }
@@ -74,20 +74,20 @@ console.log(
 let aligned = false;
 try {
   const prebuildInstallBin = betterSqliteRequire.resolve(
-    "prebuild-install/bin.js",
+    'prebuild-install/bin.js',
   );
   execFileSync(
     process.execPath,
     [
       prebuildInstallBin,
-      "--runtime=electron",
+      '--runtime=electron',
       `--target=${electronVersion}`,
       `--arch=${process.arch}`,
-      "--force",
+      '--force',
     ],
     {
       cwd: betterSqliteDir,
-      stdio: "inherit",
+      stdio: 'inherit',
     },
   );
   aligned = true;
@@ -98,24 +98,24 @@ try {
 }
 
 if (!aligned) {
-  const rebuildCli = require.resolve("@electron/rebuild/lib/cli.js");
+  const rebuildCli = require.resolve('@electron/rebuild/lib/cli.js');
   execFileSync(
     process.execPath,
     [
       rebuildCli,
-      "--force",
-      "--version",
+      '--force',
+      '--version',
       electronVersion,
-      "--arch",
+      '--arch',
       process.arch,
-      "--only",
-      "better-sqlite3",
-      "--module-dir",
+      '--only',
+      'better-sqlite3',
+      '--module-dir',
       root,
     ],
     {
       cwd: root,
-      stdio: "inherit",
+      stdio: 'inherit',
     },
   );
 }

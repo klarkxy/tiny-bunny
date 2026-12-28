@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { homedir } from 'node:os';
@@ -28,7 +36,10 @@ import type {
   CliProviderView,
 } from '@tiny-bunny/shared-contract';
 
-import { assertSafeIsolatedDataDir, resolveIsolatedDataDir } from './data-dir.js';
+import {
+  assertSafeIsolatedDataDir,
+  resolveIsolatedDataDir,
+} from './data-dir.js';
 import { startCoreServer } from './server/index.js';
 
 interface RawHttpResult {
@@ -50,7 +61,9 @@ function rawHttpRequest(options: {
       options.body !== undefined &&
       !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
     ) {
-      headers['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
+      headers['Content-Length'] = String(
+        Buffer.byteLength(options.body, 'utf8'),
+      );
     }
     const req = http.request(
       {
@@ -94,7 +107,11 @@ function authHeaders(token: string, port: number): Record<string, string> {
 
 interface FourProtocolStubServer {
   readonly baseUrl: string;
-  readonly requests: Array<{ readonly method: string; readonly url: string; readonly headers: http.IncomingHttpHeaders }>;
+  readonly requests: Array<{
+    readonly method: string;
+    readonly url: string;
+    readonly headers: http.IncomingHttpHeaders;
+  }>;
   close(): Promise<void>;
 }
 
@@ -106,7 +123,11 @@ const PROTOCOL_SECRETS: Readonly<Record<CliProviderProtocol, string>> = {
 };
 
 async function startFourProtocolStubServer(): Promise<FourProtocolStubServer> {
-  const requests: Array<{ readonly method: string; readonly url: string; readonly headers: http.IncomingHttpHeaders }> = [];
+  const requests: Array<{
+    readonly method: string;
+    readonly url: string;
+    readonly headers: http.IncomingHttpHeaders;
+  }> = [];
   const server = http.createServer(async (req, res) => {
     const method = (req.method ?? 'GET').toUpperCase();
     const rawUrl = req.url ?? '/';
@@ -116,7 +137,11 @@ async function startFourProtocolStubServer(): Promise<FourProtocolStubServer> {
 
     const chunks: Buffer[] = [];
     for await (const chunk of req) {
-      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer));
+      chunks.push(
+        typeof chunk === 'string'
+          ? Buffer.from(chunk, 'utf8')
+          : (chunk as Buffer),
+      );
     }
     const rawBody = Buffer.concat(chunks).toString('utf8');
     let parsedBody: Record<string, unknown> = {};
@@ -154,7 +179,10 @@ async function startFourProtocolStubServer(): Promise<FourProtocolStubServer> {
         });
         return;
       }
-      if (method === 'POST' && pathname === '/openai-comp/v1/chat/completions') {
+      if (
+        method === 'POST' &&
+        pathname === '/openai-comp/v1/chat/completions'
+      ) {
         if (parsedBody.model === 'missing-model') {
           sendJson(404, { error: { message: 'Model not found' } });
           return;
@@ -213,19 +241,28 @@ async function startFourProtocolStubServer(): Promise<FourProtocolStubServer> {
     if (pathname.startsWith('/anthropic')) {
       const apiKey = req.headers['x-api-key'];
       if (apiKey !== PROTOCOL_SECRETS['anthropic-messages']) {
-        sendJson(401, { error: { type: 'authentication_error', message: 'Invalid Anthropic key' } });
+        sendJson(401, {
+          error: {
+            type: 'authentication_error',
+            message: 'Invalid Anthropic key',
+          },
+        });
         return;
       }
       if (method === 'GET' && pathname === '/anthropic/v1/models') {
         sendJson(200, {
-          data: [{ id: 'claude-stub-sonnet', display_name: 'Claude Stub Sonnet' }],
+          data: [
+            { id: 'claude-stub-sonnet', display_name: 'Claude Stub Sonnet' },
+          ],
           has_more: false,
         });
         return;
       }
       if (method === 'POST' && pathname === '/anthropic/v1/messages') {
         if (parsedBody.model === 'missing-model') {
-          sendJson(404, { error: { type: 'not_found_error', message: 'Model not found' } });
+          sendJson(404, {
+            error: { type: 'not_found_error', message: 'Model not found' },
+          });
           return;
         }
         sendJson(200, {
@@ -283,7 +320,9 @@ async function startFourProtocolStubServer(): Promise<FourProtocolStubServer> {
       }
     }
 
-    sendJson(404, { error: { message: `Unknown stub route ${method} ${pathname}` } });
+    sendJson(404, {
+      error: { message: `Unknown stub route ${method} ${pathname}` },
+    });
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -317,7 +356,10 @@ function createMockMiniMaxOAuthHarness(): {
     revokedTokens: [] as string[],
     factory: (region: 'cn' | 'en'): OAuthClient => ({
       async startDeviceAuthorization() {
-        const origin = region === 'en' ? 'https://account.minimax.io' : 'https://account.minimax.cn';
+        const origin =
+          region === 'en'
+            ? 'https://account.minimax.io'
+            : 'https://account.minimax.cn';
         const code = region === 'en' ? 'GLBL-4242' : 'CN01-8888';
         return {
           deviceCode: `dev-code-${region}`,
@@ -421,7 +463,10 @@ function resolveVerifyWorkspace(options: {
 }
 
 export async function runP1AccountVerify(
-  cliOptions: { readonly dataDir?: string; readonly keepDataDir?: boolean } = {},
+  cliOptions: {
+    readonly dataDir?: string;
+    readonly keepDataDir?: boolean;
+  } = {},
 ): Promise<void> {
   const { runRoot } = resolveVerifyWorkspace({
     explicitDir: cliOptions.dataDir,
@@ -448,9 +493,15 @@ export async function runP1AccountVerify(
     };
 
     // #1 CRITICAL self-check: external directory containing pre-existing user files is NEVER modified or deleted.
-    const simExternalParent = mkdtempSync(path.join(runRoot, 'external-parent-guard-'));
+    const simExternalParent = mkdtempSync(
+      path.join(runRoot, 'external-parent-guard-'),
+    );
     const sentinelFile = path.join(simExternalParent, 'notes.txt');
-    writeFileSync(sentinelFile, 'pre-existing-user-notes-must-stay-intact\n', 'utf8');
+    writeFileSync(
+      sentinelFile,
+      'pre-existing-user-notes-must-stay-intact\n',
+      'utf8',
+    );
     const probeWorkspace = resolveVerifyWorkspace({
       env: { MINIMAX_DATA_DIR: simExternalParent },
     });
@@ -473,7 +524,9 @@ export async function runP1AccountVerify(
 
     // Snapshot ~/.minimax state before test to prove zero-touch isolation.
     const homeMinimaxDir = path.join(homedir(), '.minimax');
-    const homeMinimaxBefore = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+    const homeMinimaxBefore = existsSync(homeMinimaxDir)
+      ? statSync(homeMinimaxDir).mtimeMs
+      : null;
 
     // Clear MiniMax env vars so tests control env detection deterministically.
     delete process.env.MINIMAX_API_KEY;
@@ -506,7 +559,11 @@ export async function runP1AccountVerify(
       writeIpcFile: false,
       miniMaxOAuthClientFactory: oauthHarness.factory,
     });
-    assert.equal(server1.engine.isLiveRuntimeActive, true, 'Live runtime must start with zero MiniMax key');
+    assert.equal(
+      server1.engine.isLiveRuntimeActive,
+      true,
+      'Live runtime must start with zero MiniMax key',
+    );
 
     const initialStatusRes = await rawHttpRequest({
       port: server1.port,
@@ -521,7 +578,9 @@ export async function runP1AccountVerify(
     assert.equal(initialStatus.minimax.apiKeySource, 'none');
     assert.equal(initialStatus.minimax.oauth.state, 'signed-out');
     assert.ok(
-      ['signed-out', 'unavailable', 'signed-in'].includes(initialStatus.codex.state),
+      ['signed-out', 'unavailable', 'signed-in'].includes(
+        initialStatus.codex.state,
+      ),
       `Unexpected Codex status: ${initialStatus.codex.state}`,
     );
 
@@ -621,7 +680,10 @@ export async function runP1AccountVerify(
       const savedView = saveRes.json<CliProviderView>();
       assert.equal(savedView.protocol, fixture.protocol);
       assert.equal(savedView.keyConfigured, true);
-      assert.ok(savedView.revision.length > 0, `Provider revision must be non-empty for ${fixture.protocol}`);
+      assert.ok(
+        savedView.revision.length > 0,
+        `Provider revision must be non-empty for ${fixture.protocol}`,
+      );
       createdProviders.set(fixture.protocol, savedView);
 
       // #23: Idempotent retry on identical candidateId + target + modelIds returns cached view instead of 404.
@@ -636,7 +698,11 @@ export async function runP1AccountVerify(
             modelIds: candidate.models.map((m) => m.id),
           }),
         });
-        assert.equal(retrySaveRes.status, 200, 'Retrying identical candidate save must succeed idempotently');
+        assert.equal(
+          retrySaveRes.status,
+          200,
+          'Retrying identical candidate save must succeed idempotently',
+        );
         assert.equal(retrySaveRes.json<CliProviderView>().id, savedView.id);
       }
 
@@ -669,7 +735,8 @@ export async function runP1AccountVerify(
     }
 
     // Verify expectedRevision 409 conflict & valid update + delete on openai-responses
-    const respProvider = createdProviders.get('openai-responses')!;
+    const respProvider = createdProviders.get('openai-responses');
+    assert.ok(respProvider, 'expected openai-responses provider');
     const staleUpdateRes = await rawHttpRequest({
       port: server1.port,
       method: 'PUT',
@@ -686,7 +753,11 @@ export async function runP1AccountVerify(
         },
       }),
     });
-    assert.equal(staleUpdateRes.status, 409, 'Update with stale expectedRevision must return 409');
+    assert.equal(
+      staleUpdateRes.status,
+      409,
+      'Update with stale expectedRevision must return 409',
+    );
 
     const okUpdateRes = await rawHttpRequest({
       port: server1.port,
@@ -704,11 +775,19 @@ export async function runP1AccountVerify(
         },
       }),
     });
-    assert.equal(okUpdateRes.status, 200, `Expected 200 updating provider, got ${okUpdateRes.body}`);
+    assert.equal(
+      okUpdateRes.status,
+      200,
+      `Expected 200 updating provider, got ${okUpdateRes.body}`,
+    );
     assertZeroSecretsInBody(okUpdateRes.body, 'update provider');
     const updatedRespProvider = okUpdateRes.json<CliProviderView>();
     assert.equal(updatedRespProvider.name, 'Stub OpenAI Resp Renamed');
-    assert.notEqual(updatedRespProvider.revision, respProvider.revision, 'Revision must rotate on update');
+    assert.notEqual(
+      updatedRespProvider.revision,
+      respProvider.revision,
+      'Revision must rotate on update',
+    );
 
     // Negative connectivity test: bad key -> unauthorized
     const badKeyCreateRes = await rawHttpRequest({
@@ -734,7 +813,10 @@ export async function runP1AccountVerify(
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({ modelId: 'comp-fast' }),
     });
-    assert.deepEqual(badKeyTestRes.json<CliProviderTestResult>(), { ok: false, code: 'unauthorized' });
+    assert.deepEqual(badKeyTestRes.json<CliProviderTestResult>(), {
+      ok: false,
+      code: 'unauthorized',
+    });
 
     // Stale delete -> 409; valid delete -> 204
     const staleDeleteRes = await rawHttpRequest({
@@ -744,7 +826,11 @@ export async function runP1AccountVerify(
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({ expectedRevision: 'stale-rev' }),
     });
-    assert.equal(staleDeleteRes.status, 409, 'Delete with stale expectedRevision must return 409');
+    assert.equal(
+      staleDeleteRes.status,
+      409,
+      'Delete with stale expectedRevision must return 409',
+    );
 
     const okDeleteRes = await rawHttpRequest({
       port: server1.port,
@@ -754,7 +840,9 @@ export async function runP1AccountVerify(
       body: JSON.stringify({ expectedRevision: badKeyProvider.revision }),
     });
     assert.equal(okDeleteRes.status, 204);
-    pass('All 4 protocols (completions/responses/anthropic/google) discover, save, test, revision-409 & delete verified');
+    pass(
+      'All 4 protocols (completions/responses/anthropic/google) discover, save, test, revision-409 & delete verified',
+    );
 
     // 3. Model catalog, selection (variant:'' preserved vs failure not swallowed), favorite & Advisor
     const modelsRes = await rawHttpRequest({
@@ -766,14 +854,22 @@ export async function runP1AccountVerify(
     assert.equal(modelsRes.status, 200);
     assertZeroSecretsInBody(modelsRes.body, 'list models');
     const modelOptions = modelsRes.json<CliModelOption[]>();
-    const compProvider = createdProviders.get('openai-completions')!;
-    const anthProvider = createdProviders.get('anthropic-messages')!;
+    const compProvider = createdProviders.get('openai-completions');
+    const anthProvider = createdProviders.get('anthropic-messages');
+    assert.ok(compProvider, 'expected openai-completions provider');
+    assert.ok(anthProvider, 'expected anthropic-messages provider');
     assert.ok(
-      modelOptions.some((m) => m.providerId === compProvider.id && m.modelId === 'comp-fast'),
+      modelOptions.some(
+        (m) => m.providerId === compProvider.id && m.modelId === 'comp-fast',
+      ),
       'Custom openai-completions model must appear in runtime model catalog',
     );
     assert.ok(
-      modelOptions.some((m) => m.providerId === anthProvider.id && m.modelId === 'claude-stub-sonnet'),
+      modelOptions.some(
+        (m) =>
+          m.providerId === anthProvider.id &&
+          m.modelId === 'claude-stub-sonnet',
+      ),
       'Custom anthropic-messages model must appear in runtime model catalog',
     );
 
@@ -784,7 +880,10 @@ export async function runP1AccountVerify(
       path: '/v1/cli/account/models/select',
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
-        selection: { providerId: compProvider.id, modelId: 'nonexistent-model' },
+        selection: {
+          providerId: compProvider.id,
+          modelId: 'nonexistent-model',
+        },
       }),
     });
     assert.ok(
@@ -806,11 +905,19 @@ export async function runP1AccountVerify(
         },
       }),
     });
-    assert.equal(selectOffRes.status, 200, `Expected 200 selecting model, got ${selectOffRes.body}`);
+    assert.equal(
+      selectOffRes.status,
+      200,
+      `Expected 200 selecting model, got ${selectOffRes.body}`,
+    );
     const selectedOff = selectOffRes.json<CliModelSelection>();
     assert.equal(selectedOff.providerId, compProvider.id);
     assert.equal(selectedOff.modelId, 'comp-fast');
-    assert.strictEqual(selectedOff.variant, '', 'Explicit empty-string variant must be preserved');
+    assert.strictEqual(
+      selectedOff.variant,
+      '',
+      'Explicit empty-string variant must be preserved',
+    );
 
     // Session-scoped selection on bunny conversation (#8: distinct from global default)
     const selectBunnyRes = await rawHttpRequest({
@@ -937,7 +1044,11 @@ export async function runP1AccountVerify(
         },
       }),
     });
-    assert.equal(advisorSelectRes.status, 200, `Advisor select failed: ${advisorSelectRes.body}`);
+    assert.equal(
+      advisorSelectRes.status,
+      200,
+      `Advisor select failed: ${advisorSelectRes.body}`,
+    );
     const advisorSelected = advisorSelectRes.json<CliAdvisorState>();
     assert.equal(advisorSelected.enabled, true);
     assert.equal(advisorSelected.model?.providerId, anthProvider.id);
@@ -970,7 +1081,9 @@ export async function runP1AccountVerify(
     ).json<CliAdvisorState>();
     assert.equal(advisorReEnabled.enabled, true);
     assert.equal(advisorReEnabled.model?.modelId, 'claude-stub-sonnet');
-    pass('Model catalog, variant:"" selection, error propagation, favorites & independent Advisor verified');
+    pass(
+      'Model catalog, variant:"" selection, error propagation, favorites & independent Advisor verified',
+    );
 
     // 4. MiniMax source switching (saveAndUse:false preserves Token Plan!), restricted baseURL, key deletion & env detection
     const saveMmKeyRes = await rawHttpRequest({
@@ -1001,7 +1114,10 @@ export async function runP1AccountVerify(
       body: JSON.stringify({ source: 'minimax_api_key' }),
     });
     assert.equal(switchToApiRes.status, 200);
-    assert.equal(switchToApiRes.json<CliAccountStatus>().minimax.source, 'minimax_api_key');
+    assert.equal(
+      switchToApiRes.json<CliAccountStatus>().minimax.source,
+      'minimax_api_key',
+    );
 
     // Restricted minimax_api.baseURL rejects non-loopback http:// and persists valid https:// / loopback URL
     const badBaseUrlRes = await rawHttpRequest({
@@ -1021,8 +1137,14 @@ export async function runP1AccountVerify(
       body: JSON.stringify({ baseUrl: `${stub.baseUrl}/anthropic` }),
     });
     assert.equal(okBaseUrlRes.status, 200);
-    const configYamlText = readFileSync(path.join(dataDir, 'config.yaml'), 'utf8');
-    assert.ok(configYamlText.includes(`${stub.baseUrl}/anthropic`), 'minimax_api.baseURL must persist in config.yaml');
+    const configYamlText = readFileSync(
+      path.join(dataDir, 'config.yaml'),
+      'utf8',
+    );
+    assert.ok(
+      configYamlText.includes(`${stub.baseUrl}/anthropic`),
+      'minimax_api.baseURL must persist in config.yaml',
+    );
 
     const clearBaseUrlRes = await rawHttpRequest({
       port: server1.port,
@@ -1055,9 +1177,14 @@ export async function runP1AccountVerify(
     });
     assert.equal(envStatusRes.status, 200);
     assertZeroSecretsInBody(envStatusRes.body, 'env minimax status');
-    assert.equal(envStatusRes.json<CliAccountStatus>().minimax.apiKeySource, 'environment');
+    assert.equal(
+      envStatusRes.json<CliAccountStatus>().minimax.apiKeySource,
+      'environment',
+    );
     delete process.env.MINIMAX_API_KEY;
-    pass('MiniMax token_plan vs api_key switching, restricted baseURL, key deletion & env detection verified');
+    pass(
+      'MiniMax token_plan vs api_key switching, restricted baseURL, key deletion & env detection verified',
+    );
 
     // 5. MiniMax OAuth state machine (cn manual -> cancel -> global browser -> signed-in -> logout, zero token leak, Codex isolated)
     oauthHarness.allowGrant = false;
@@ -1066,7 +1193,11 @@ export async function runP1AccountVerify(
       method: 'POST',
       path: '/v1/cli/account/oauth/start',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ provider: 'minimax', region: 'cn', interaction: 'manual' }),
+      body: JSON.stringify({
+        provider: 'minimax',
+        region: 'cn',
+        interaction: 'manual',
+      }),
     });
     assert.equal(startManualRes.status, 200);
     assertZeroSecretsInBody(startManualRes.body, 'oauth start manual');
@@ -1074,14 +1205,19 @@ export async function runP1AccountVerify(
     assert.equal(manualStarted.state.state, 'authorizing');
     assert.equal(manualStarted.state.interaction, 'manual');
     assert.equal(manualStarted.launch?.userCode, 'CN01-8888');
-    assert.ok(manualStarted.launch?.verificationUrl?.includes('account.minimax.cn'));
+    assert.ok(
+      manualStarted.launch?.verificationUrl?.includes('account.minimax.cn'),
+    );
 
     const cancelManualRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
       path: '/v1/cli/account/oauth/cancel',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ provider: 'minimax', attemptId: manualStarted.state.attemptId }),
+      body: JSON.stringify({
+        provider: 'minimax',
+        attemptId: manualStarted.state.attemptId,
+      }),
     });
     assert.equal(cancelManualRes.status, 200);
     assert.equal(cancelManualRes.json<CliOAuthState>().state, 'cancelled');
@@ -1092,7 +1228,11 @@ export async function runP1AccountVerify(
       method: 'POST',
       path: '/v1/cli/account/oauth/start',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ provider: 'minimax', region: 'global', interaction: 'browser' }),
+      body: JSON.stringify({
+        provider: 'minimax',
+        region: 'global',
+        interaction: 'browser',
+      }),
     });
     assert.equal(startBrowserRes.status, 200);
     assertZeroSecretsInBody(startBrowserRes.body, 'oauth start global');
@@ -1104,7 +1244,10 @@ export async function runP1AccountVerify(
         method: 'POST',
         path: '/v1/cli/account/oauth/complete',
         headers: authHeaders(server1.ownerToken, server1.port),
-        body: JSON.stringify({ provider: 'minimax', attemptId: finalOAuthState.attemptId }),
+        body: JSON.stringify({
+          provider: 'minimax',
+          attemptId: finalOAuthState.attemptId,
+        }),
       });
       assert.equal(completeRes.status, 200);
       assertZeroSecretsInBody(completeRes.body, 'oauth complete');
@@ -1149,7 +1292,9 @@ export async function runP1AccountVerify(
       oauthHarness.revokedTokens.includes(oauthHarness.refreshTokenSecret),
       'MiniMax logout must revoke the stored refresh token',
     );
-    pass('MiniMax OAuth state machine (cn/global, manual/browser, cancel, login, logout), zero token leak & Codex isolation verified');
+    pass(
+      'MiniMax OAuth state machine (cn/global, manual/browser, cancel, login, logout), zero token leak & Codex isolation verified',
+    );
 
     // 6. Restart read-back with runtimeMode:'auto' + ZERO MiniMax Key live execution for Bunny & MiniApp
     await server1.close();
@@ -1175,10 +1320,22 @@ export async function runP1AccountVerify(
       headers: authHeaders(server2.ownerToken, server2.port),
     });
     assert.equal(persistedProvidersRes.status, 200);
-    assertZeroSecretsInBody(persistedProvidersRes.body, 'persisted providers after restart');
+    assertZeroSecretsInBody(
+      persistedProvidersRes.body,
+      'persisted providers after restart',
+    );
     const persistedProviders = persistedProvidersRes.json<CliProviderView[]>();
-    assert.equal(persistedProviders.length, 4, 'All 4 protocol providers must survive Core restart');
-    for (const proto of ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'] as const) {
+    assert.equal(
+      persistedProviders.length,
+      4,
+      'All 4 protocol providers must survive Core restart',
+    );
+    for (const proto of [
+      'openai-completions',
+      'openai-responses',
+      'anthropic-messages',
+      'google-generative-ai',
+    ] as const) {
       assert.ok(
         persistedProviders.some((p) => p.protocol === proto && p.keyConfigured),
         `Protocol ${proto} must persist with keyConfigured:true across restart`,
@@ -1204,7 +1361,11 @@ export async function runP1AccountVerify(
         headers: authHeaders(server2.ownerToken, server2.port),
       })
     ).json<CliAccountStatus>();
-    assert.equal(persistedStatus.minimax.apiKeySource, 'none', 'Deleted MiniMax key must not resurrect after restart');
+    assert.equal(
+      persistedStatus.minimax.apiKeySource,
+      'none',
+      'Deleted MiniMax key must not resurrect after restart',
+    );
     assert.equal(persistedStatus.minimax.oauth.state, 'signed-out');
 
     // Verify zero-MiniMax-Key live execution path for BOTH Bunny main chat AND MiniApp detail chat
@@ -1219,7 +1380,10 @@ export async function runP1AccountVerify(
           yield {
             dataJson: JSON.stringify({
               type: 'agent_message',
-              agent_message: { role: 'assistant', content: 'Custom provider live reply.' },
+              agent_message: {
+                role: 'assistant',
+                content: 'Custom provider live reply.',
+              },
             }),
           };
           yield { dataJson: '[DONE]' };
@@ -1274,13 +1438,17 @@ export async function runP1AccountVerify(
       'getSettings().models.providers must include enabled CLI custom providers for role selectors',
     );
     assert.ok(
-      server2.engine.capabilityTiers?.roles.workerLite.model?.includes(compProvider.id),
+      server2.engine.capabilityTiers?.roles.workerLite.model?.includes(
+        compProvider.id,
+      ),
       `Worker role must fall back to runnable CLI custom provider when MiniMax has no credentials; got ${server2.engine.capabilityTiers?.roles.workerLite.model}`,
     );
 
     // #2 & #4: MiniApp Agent Gateway models & live execution must work with CLI-only custom provider (zero legacy keys)
     const customAppPluginDir = path.join(dataDir, 'plugins', 'customapp');
-    mkdirSync(path.join(customAppPluginDir, '.minimax-plugin'), { recursive: true });
+    mkdirSync(path.join(customAppPluginDir, '.minimax-plugin'), {
+      recursive: true,
+    });
     mkdirSync(path.join(customAppPluginDir, 'miniapp'), { recursive: true });
     writeFileSync(
       path.join(customAppPluginDir, '.minimax-plugin', 'plugin.json'),
@@ -1292,11 +1460,16 @@ export async function runP1AccountVerify(
       JSON.stringify({ agentAccess: ['session.run', 'session.read'] }),
       'utf8',
     );
-    const miniAppAgentModels = server2.engine.handleMiniAppAgentModels('customapp', {
-      inChat: true,
-    });
+    const miniAppAgentModels = server2.engine.handleMiniAppAgentModels(
+      'customapp',
+      {
+        inChat: true,
+      },
+    );
     assert.ok(
-      miniAppAgentModels.models.some((m) => m.providerId === compProvider.id && m.modelId === 'comp-fast'),
+      miniAppAgentModels.models.some(
+        (m) => m.providerId === compProvider.id && m.modelId === 'comp-fast',
+      ),
       'MiniApp Agent models catalog must include CLI custom provider models',
     );
     assert.equal(
@@ -1304,10 +1477,13 @@ export async function runP1AccountVerify(
       compProvider.id,
       'MiniApp Agent default model must fall back to runnable CLI custom provider',
     );
-    const liveMiniAppAgentRun = await server2.engine.handleMiniAppAgentRun('customapp', {
-      text: 'Run via MiniApp agent gateway on CLI custom provider',
-      inChat: true,
-    });
+    const liveMiniAppAgentRun = await server2.engine.handleMiniAppAgentRun(
+      'customapp',
+      {
+        text: 'Run via MiniApp agent gateway on CLI custom provider',
+        inChat: true,
+      },
+    );
     assert.equal(
       liveMiniAppAgentRun.status,
       'finished',
@@ -1315,13 +1491,17 @@ export async function runP1AccountVerify(
     );
 
     // Verify ~/.minimax was completely untouched
-    const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+    const homeMinimaxAfter = existsSync(homeMinimaxDir)
+      ? statSync(homeMinimaxDir).mtimeMs
+      : null;
     assert.equal(
       homeMinimaxAfter,
       homeMinimaxBefore,
       '~/.minimax must remain completely untouched by isolated P1-A verification',
     );
-    pass('Restart persistence, zero-MiniMax-Key Bunny/MiniApp/AgentGateway live execution, role fallback & ~/.minimax isolation verified');
+    pass(
+      'Restart persistence, zero-MiniMax-Key Bunny/MiniApp/AgentGateway live execution, role fallback & ~/.minimax isolation verified',
+    );
 
     // 7. Margo R1/R2 dedicated lifecycle regressions:
     // (#5) OAuth-only user cold restart auto-recovers online without opening Settings
@@ -1339,15 +1519,24 @@ export async function runP1AccountVerify(
       writeIpcFile: false,
       miniMaxOAuthClientFactory: oauthOnlyHarness.factory,
     });
-    let oauthOnlyServer2: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    let oauthOnlyServer2:
+      | Awaited<ReturnType<typeof startCoreServer>>
+      | undefined;
     try {
       const startRes = (
         await rawHttpRequest({
           port: oauthOnlyServer1.port,
           method: 'POST',
           path: '/v1/cli/account/oauth/start',
-          headers: authHeaders(oauthOnlyServer1.ownerToken, oauthOnlyServer1.port),
-          body: JSON.stringify({ provider: 'minimax', region: 'global', interaction: 'browser' }),
+          headers: authHeaders(
+            oauthOnlyServer1.ownerToken,
+            oauthOnlyServer1.port,
+          ),
+          body: JSON.stringify({
+            provider: 'minimax',
+            region: 'global',
+            interaction: 'browser',
+          }),
         })
       ).json<CoreOAuthStartResponse>();
       if (startRes.state.state === 'authorizing') {
@@ -1355,8 +1544,14 @@ export async function runP1AccountVerify(
           port: oauthOnlyServer1.port,
           method: 'POST',
           path: '/v1/cli/account/oauth/complete',
-          headers: authHeaders(oauthOnlyServer1.ownerToken, oauthOnlyServer1.port),
-          body: JSON.stringify({ provider: 'minimax', attemptId: startRes.state.attemptId }),
+          headers: authHeaders(
+            oauthOnlyServer1.ownerToken,
+            oauthOnlyServer1.port,
+          ),
+          body: JSON.stringify({
+            provider: 'minimax',
+            attemptId: startRes.state.attemptId,
+          }),
         });
       }
       await oauthOnlyServer1.close();
@@ -1420,7 +1615,10 @@ export async function runP1AccountVerify(
     }
 
     // #6 negative case: when config.yaml ALREADY explicitly selected token_plan, keep token_plan.
-    const explicitTokenPlanDir = path.join(runRoot, 'r1-legacy-explicit-token-plan');
+    const explicitTokenPlanDir = path.join(
+      runRoot,
+      'r1-legacy-explicit-token-plan',
+    );
     mkdirSync(explicitTokenPlanDir, { recursive: true });
     writeFileSync(
       path.join(explicitTokenPlanDir, 'config.yaml'),
@@ -1444,7 +1642,10 @@ export async function runP1AccountVerify(
           port: explicitTokenPlanServer.port,
           method: 'GET',
           path: '/v1/cli/account/status',
-          headers: authHeaders(explicitTokenPlanServer.ownerToken, explicitTokenPlanServer.port),
+          headers: authHeaders(
+            explicitTokenPlanServer.ownerToken,
+            explicitTokenPlanServer.port,
+          ),
         })
       ).json<CliAccountStatus>();
       assert.equal(
@@ -1490,7 +1691,8 @@ export async function runP1AccountVerify(
     });
     try {
       assert.equal(saveOnlyServer.engine.isLiveRuntimeActive, true);
-      const saveOnlyCatalog = saveOnlyServer.engine.cliAccount.getRunnableCliModelCatalog();
+      const saveOnlyCatalog =
+        saveOnlyServer.engine.cliAccount.getRunnableCliModelCatalog();
       assert.equal(
         saveOnlyCatalog.minimaxReady,
         false,
@@ -1502,27 +1704,37 @@ export async function runP1AccountVerify(
         'Fallback defaultModel must stay on the enabled custom provider rather than unlogged-in MiniMax',
       );
       assert.ok(
-        saveOnlyServer.engine.capabilityTiers?.roles.workerLite.model?.includes('custom_provider:openai'),
+        saveOnlyServer.engine.capabilityTiers?.roles.workerLite.model?.includes(
+          'custom_provider:openai',
+        ),
         `Worker role must stay on custom_provider:openai under token_plan saveAndUse:false; got ${saveOnlyServer.engine.capabilityTiers?.roles.workerLite.model}`,
       );
       // 424abf869603 + ec7c8cd39420: CLI provider sharing bare name `openai` stays visible in getSettings() & grantFolder()
       const settingsWithBuiltinCollision = saveOnlyServer.engine.getSettings();
       assert.ok(
         settingsWithBuiltinCollision.models.providers.some(
-          (p) => p.id === 'custom_provider:openai' && p.models.includes('cli-only-model-x'),
+          (p) =>
+            p.id === 'custom_provider:openai' &&
+            p.models.includes('cli-only-model-x'),
         ),
         'CLI provider whose bare key matches built-in `openai` must still appear in getSettings().models.providers',
       );
       const grantedFolderPath = path.join(runRoot, 'r2-grant-folder-target');
       mkdirSync(grantedFolderPath, { recursive: true });
       const settingsAfterGrant = saveOnlyServer.engine.grantFolder({
-        folder: { id: 'r2-grant-folder', kind: 'folder', name: 'R2 Grant Check' },
+        folder: {
+          id: 'r2-grant-folder',
+          kind: 'folder',
+          name: 'R2 Grant Check',
+        },
         path: grantedFolderPath,
         access: 'read',
       });
       assert.ok(
         settingsAfterGrant.models.providers.some(
-          (p) => p.id === 'custom_provider:openai' && p.models.includes('cli-only-model-x'),
+          (p) =>
+            p.id === 'custom_provider:openai' &&
+            p.models.includes('cli-only-model-x'),
         ),
         'grantFolder() must return merged settings retaining CLI providers',
       );
@@ -1576,11 +1788,14 @@ export async function runP1AccountVerify(
       writeIpcFile: false,
     });
     try {
-      const codexCatalog = codexOnlyServer.engine.cliAccount.getRunnableCliModelCatalog();
+      const codexCatalog =
+        codexOnlyServer.engine.cliAccount.getRunnableCliModelCatalog();
       assert.equal(codexCatalog.minimaxReady, false);
       assert.ok(
         codexCatalog.providers.some(
-          (p) => p.id === 'custom_provider:openai-codex' && p.models.includes('gpt-5.3-codex'),
+          (p) =>
+            p.id === 'custom_provider:openai-codex' &&
+            p.models.includes('gpt-5.3-codex'),
         ),
         'Connected Codex OAuth provider must appear in runnable CLI model catalog',
       );
@@ -1598,9 +1813,13 @@ export async function runP1AccountVerify(
       await codexOnlyServer.close().catch(() => undefined);
     }
 
-    pass('Margo R1/R2 lifecycle regressions (exclusive workspace, OAuth-only recovery, token_plan source gating, Codex OAuth live readiness & built-in name merge) verified');
+    pass(
+      'Margo R1/R2 lifecycle regressions (exclusive workspace, OAuth-only recovery, token_plan source gating, Codex OAuth live readiness & built-in name merge) verified',
+    );
 
-    console.log(`\n[tiny-bunny] P1-A account & 4-protocol verification PASSED (${checks.length} check groups).`);
+    console.log(
+      `\n[tiny-bunny] P1-A account & 4-protocol verification PASSED (${checks.length} check groups).`,
+    );
   } finally {
     await server1?.close().catch(() => undefined);
     await server2?.close().catch(() => undefined);
@@ -1611,7 +1830,12 @@ export async function runP1AccountVerify(
     }
     if (!cliOptions.keepDataDir) {
       try {
-        rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        rmSync(runRoot, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 50,
+        });
       } catch {
         // best-effort cleanup
       }
@@ -1624,7 +1848,7 @@ const parsedArgs = parseVerifyArgs(process.argv.slice(2));
 // does not override per-server isolated `MINIMAX_DATA_DIR` values in multi-server lifecycle checks.
 const strippedArgv: string[] = process.argv.slice(0, 2);
 for (let i = 2; i < process.argv.length; i += 1) {
-  const arg = process.argv[i]!;
+  const arg = process.argv[i];
   if (arg === '--data-dir') {
     i += 1;
     continue;

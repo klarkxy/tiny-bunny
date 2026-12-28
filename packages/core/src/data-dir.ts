@@ -17,7 +17,9 @@ function stripWindowsExtendedPrefix(inputPath: string): string {
   return inputPath;
 }
 
-export function canonicalizePathWithExistingAncestor(inputPath: string): string {
+export function canonicalizePathWithExistingAncestor(
+  inputPath: string,
+): string {
   const cleaned = stripWindowsExtendedPrefix(inputPath);
   const resolved = path.resolve(cleaned);
   const trailingSegments: string[] = [];
@@ -43,7 +45,9 @@ export function canonicalizePathWithExistingAncestor(inputPath: string): string 
     }
   }
 
-  return trailingSegments.length > 0 ? path.join(realBase, ...trailingSegments) : realBase;
+  return trailingSegments.length > 0
+    ? path.join(realBase, ...trailingSegments)
+    : realBase;
 }
 
 function normalizePathForComparison(inputPath: string): string {
@@ -51,7 +55,10 @@ function normalizePathForComparison(inputPath: string): string {
   return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
-export function isSameOrSubpath(candidatePath: string, forbiddenRoot: string): boolean {
+export function isSameOrSubpath(
+  candidatePath: string,
+  forbiddenRoot: string,
+): boolean {
   const candidate = normalizePathForComparison(candidatePath);
   const root = normalizePathForComparison(forbiddenRoot);
   if (candidate === root) return true;
@@ -72,7 +79,9 @@ export function isSameOrSubpath(candidatePath: string, forbiddenRoot: string): b
 export function assertSafeIsolatedDataDir(dataDir: string): string {
   const trimmed = dataDir.trim();
   if (!trimmed) {
-    throw new Error('Tiny Bunny requires a non-empty isolated MINIMAX_DATA_DIR.');
+    throw new Error(
+      'Tiny Bunny requires a non-empty isolated MINIMAX_DATA_DIR.',
+    );
   }
   const resolved = canonicalizePathWithExistingAncestor(trimmed);
   const userMinimaxDir = path.join(homedir(), '.minimax');
@@ -82,7 +91,10 @@ export function assertSafeIsolatedDataDir(dataDir: string): string {
         'Use an isolated directory under H:\\Temp\\tiny-bunny-dev\\<runId>.',
     );
   }
-  if (process.platform === 'win32' && isSameOrSubpath(resolved, 'H:\\Code\\tiny-bunny')) {
+  if (
+    process.platform === 'win32' &&
+    isSameOrSubpath(resolved, 'H:\\Code\\tiny-bunny')
+  ) {
     throw new Error(
       `Refusing to start Tiny Bunny with dataDir inside H:\\Code\\tiny-bunny (${resolved}).`,
     );
@@ -95,7 +107,8 @@ function readExternalMinimaxDataDirEnv(): string | undefined {
   if (!envValue) return undefined;
   if (
     lastSelfAppliedDataDir !== undefined &&
-    normalizePathForComparison(envValue) === normalizePathForComparison(lastSelfAppliedDataDir)
+    normalizePathForComparison(envValue) ===
+      normalizePathForComparison(lastSelfAppliedDataDir)
   ) {
     return undefined;
   }
@@ -107,7 +120,10 @@ function readExternalMinimaxDataDirEnv(): string | undefined {
  * Ignores `MINIMAX_DATA_DIR` values written earlier in this same process by `markSelfAppliedDataDir`
  * so creating a second host without an explicit `dataDir` always gets a fresh directory.
  */
-export function resolveIsolatedDataDir(explicitDataDir?: string, runId?: string): string {
+export function resolveIsolatedDataDir(
+  explicitDataDir?: string,
+  runId?: string,
+): string {
   const candidate =
     explicitDataDir?.trim() ||
     process.env.TINY_BUNNY_DATA_DIR?.trim() ||

@@ -1,9 +1,15 @@
-import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
-import http from 'node:http'
-import { homedir, tmpdir } from 'node:os'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { type ChildProcess, spawn } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs';
+import http from 'node:http';
+import { homedir, tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import type {
   CoreCliGoalState,
@@ -65,7 +71,7 @@ import type {
   MiniAppOpenResponse,
   MiniAppPresenterSignal,
   RegisterAttachmentsInput,
-} from '@tiny-bunny/core-contract'
+} from '@tiny-bunny/core-contract';
 import type {
   AttachmentRef,
   ChatMessage,
@@ -141,51 +147,54 @@ import type {
   TurnOverResult,
   UpdateQueuedMessageInput,
   Wish,
-} from '@tiny-bunny/shared-contract'
+} from '@tiny-bunny/shared-contract';
 
 export interface CoreManagerOptions {
   /** Isolated data directory holding ipc.json, history, and runtime data. */
-  readonly dataDir?: string
+  readonly dataDir?: string;
   /** Path to compiled Core sidecar entrypoint (default: dist/core/core-daemon.js). */
-  readonly coreEntryPath?: string
+  readonly coreEntryPath?: string;
   /** Working directory for the spawned Core process. */
-  readonly cwd?: string
+  readonly cwd?: string;
   /** Startup timeout waiting for ipc.json and healthy /v1/snapshot (ms). */
-  readonly startupTimeoutMs?: number
+  readonly startupTimeoutMs?: number;
   /** Optional fallback directory when env vars are unset (e.g. Electron userData). */
-  readonly fallbackDataDir?: string
+  readonly fallbackDataDir?: string;
 }
 
 export interface CoreStatus {
-  readonly running: boolean
-  readonly pid?: number
-  readonly managedByUs: boolean
-  readonly dataDir: string
+  readonly running: boolean;
+  readonly pid?: number;
+  readonly managedByUs: boolean;
+  readonly dataDir: string;
 }
 
 export class CoreHttpError extends Error {
-  readonly statusCode: number
-  readonly errorCode?: string
-  readonly retryable?: boolean
-  readonly reason?: 'session_busy' | 'queue_full'
+  readonly statusCode: number;
+  readonly errorCode?: string;
+  readonly retryable?: boolean;
+  readonly reason?: 'session_busy' | 'queue_full';
   constructor(
     statusCode: number,
     message: string,
     errorCode?: string,
     options?: {
-      readonly retryable?: boolean
-      readonly reason?: 'session_busy' | 'queue_full'
+      readonly retryable?: boolean;
+      readonly reason?: 'session_busy' | 'queue_full';
     },
   ) {
-    super(message)
-    this.name = 'CoreHttpError'
-    this.statusCode = statusCode
-    this.errorCode = errorCode
+    super(message);
+    this.name = 'CoreHttpError';
+    this.statusCode = statusCode;
+    this.errorCode = errorCode;
     if (typeof options?.retryable === 'boolean') {
-      this.retryable = options.retryable
+      this.retryable = options.retryable;
     }
-    if (options?.reason === 'session_busy' || options?.reason === 'queue_full') {
-      this.reason = options.reason
+    if (
+      options?.reason === 'session_busy' ||
+      options?.reason === 'queue_full'
+    ) {
+      this.reason = options.reason;
     }
   }
 }
@@ -194,48 +203,49 @@ function parseCoreHttpErrorBody(
   text: string,
   fallbackDetail: string,
 ): {
-  readonly detail: string
-  readonly errorCode?: string
-  readonly retryable?: boolean
-  readonly reason?: 'session_busy' | 'queue_full'
+  readonly detail: string;
+  readonly errorCode?: string;
+  readonly retryable?: boolean;
+  readonly reason?: 'session_busy' | 'queue_full';
 } {
-  let detail = fallbackDetail
-  let errorCode: string | undefined
-  let retryable: boolean | undefined
-  let reason: 'session_busy' | 'queue_full' | undefined
+  let detail = fallbackDetail;
+  let errorCode: string | undefined;
+  let retryable: boolean | undefined;
+  let reason: 'session_busy' | 'queue_full' | undefined;
   if (text) {
     try {
       const parsed = JSON.parse(text) as {
         error?:
           | string
           | {
-              code?: string
-              message?: string
-              retryable?: unknown
-              reason?: unknown
-              details?: { retryable?: unknown; reason?: unknown }
-            }
-        message?: string
-      }
+              code?: string;
+              message?: string;
+              retryable?: unknown;
+              reason?: unknown;
+              details?: { retryable?: unknown; reason?: unknown };
+            };
+        message?: string;
+      };
       if (typeof parsed.error === 'string' && parsed.error) {
-        detail = parsed.error
+        detail = parsed.error;
       } else if (parsed.error && typeof parsed.error === 'object') {
         if (typeof parsed.error.code === 'string' && parsed.error.code) {
-          errorCode = parsed.error.code
+          errorCode = parsed.error.code;
         }
         if (typeof parsed.error.message === 'string' && parsed.error.message) {
-          detail = parsed.error.message
+          detail = parsed.error.message;
         }
-        const rawRetryable = parsed.error.retryable ?? parsed.error.details?.retryable
+        const rawRetryable =
+          parsed.error.retryable ?? parsed.error.details?.retryable;
         if (typeof rawRetryable === 'boolean') {
-          retryable = rawRetryable
+          retryable = rawRetryable;
         }
-        const rawReason = parsed.error.reason ?? parsed.error.details?.reason
+        const rawReason = parsed.error.reason ?? parsed.error.details?.reason;
         if (rawReason === 'session_busy' || rawReason === 'queue_full') {
-          reason = rawReason
+          reason = rawReason;
         }
       } else if (typeof parsed.message === 'string' && parsed.message) {
-        detail = parsed.message
+        detail = parsed.message;
       }
     } catch {
       // Keep plain text error body.
@@ -246,130 +256,151 @@ function parseCoreHttpErrorBody(
     ...(errorCode ? { errorCode } : {}),
     ...(retryable !== undefined ? { retryable } : {}),
     ...(reason ? { reason } : {}),
-  }
+  };
 }
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost'])
-const DEFAULT_STARTUP_TIMEOUT_MS = 25_000
-const SHUTDOWN_WAIT_MS = 3_500
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
+const DEFAULT_STARTUP_TIMEOUT_MS = 25_000;
+const SHUTDOWN_WAIT_MS = 3_500;
 
 function stripWindowsExtendedPrefix(inputPath: string): string {
-  if (process.platform !== 'win32') return inputPath
+  if (process.platform !== 'win32') return inputPath;
   if (inputPath.startsWith('\\\\?\\UNC\\')) {
-    return `\\\\${inputPath.slice('\\\\?\\UNC\\'.length)}`
+    return `\\\\${inputPath.slice('\\\\?\\UNC\\'.length)}`;
   }
   if (inputPath.startsWith('\\\\?\\')) {
-    return inputPath.slice('\\\\?\\'.length)
+    return inputPath.slice('\\\\?\\'.length);
   }
-  return inputPath
+  return inputPath;
 }
 
 function canonicalizePathWithExistingAncestor(inputPath: string): string {
-  const resolved = path.resolve(stripWindowsExtendedPrefix(inputPath))
-  const trailingSegments: string[] = []
-  let current = resolved
+  const resolved = path.resolve(stripWindowsExtendedPrefix(inputPath));
+  const trailingSegments: string[] = [];
+  let current = resolved;
 
   while (!existsSync(current)) {
-    const parent = path.dirname(current)
-    if (parent === current) break
-    trailingSegments.unshift(path.basename(current))
-    current = parent
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    trailingSegments.unshift(path.basename(current));
+    current = parent;
   }
 
-  let realBase = current
+  let realBase = current;
   if (existsSync(current)) {
     try {
-      realBase = realpathSync.native(current)
+      realBase = realpathSync.native(current);
     } catch {
       try {
-        realBase = realpathSync(current)
+        realBase = realpathSync(current);
       } catch {
-        realBase = current
+        realBase = current;
       }
     }
   }
 
-  return trailingSegments.length > 0 ? path.join(realBase, ...trailingSegments) : realBase
+  return trailingSegments.length > 0
+    ? path.join(realBase, ...trailingSegments)
+    : realBase;
 }
 
 function normalizeForComparison(inputPath: string): string {
-  const canonical = canonicalizePathWithExistingAncestor(inputPath)
-  return process.platform === 'win32' ? canonical.toLowerCase() : canonical
+  const canonical = canonicalizePathWithExistingAncestor(inputPath);
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
-function isSameOrSubpath(candidatePath: string, forbiddenRoot: string): boolean {
-  const candidate = normalizeForComparison(candidatePath)
-  const root = normalizeForComparison(forbiddenRoot)
-  if (candidate === root) return true
-  const rel = path.relative(root, candidate)
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+function isSameOrSubpath(
+  candidatePath: string,
+  forbiddenRoot: string,
+): boolean {
+  const candidate = normalizeForComparison(candidatePath);
+  const root = normalizeForComparison(forbiddenRoot);
+  if (candidate === root) return true;
+  const rel = path.relative(root, candidate);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 export function assertSafeElectronDataDir(dataDir: string): string {
-  const trimmed = dataDir.trim()
+  const trimmed = dataDir.trim();
   if (!trimmed) {
-    throw new Error('Tiny Bunny Electron requires a non-empty isolated dataDir.')
+    throw new Error(
+      'Tiny Bunny Electron requires a non-empty isolated dataDir.',
+    );
   }
-  const resolved = canonicalizePathWithExistingAncestor(trimmed)
-  const userMinimaxDir = path.join(homedir(), '.minimax')
+  const resolved = canonicalizePathWithExistingAncestor(trimmed);
+  const userMinimaxDir = path.join(homedir(), '.minimax');
   if (isSameOrSubpath(resolved, userMinimaxDir)) {
-    throw new Error(`Refusing to share user ~/.minimax dataDir (${resolved}).`)
+    throw new Error(`Refusing to share user ~/.minimax dataDir (${resolved}).`);
   }
-  if (process.platform === 'win32' && isSameOrSubpath(resolved, 'H:\\Code\\tiny-bunny')) {
-    throw new Error(`Refusing to place Core dataDir inside H:\\Code\\tiny-bunny (${resolved}).`)
+  if (
+    process.platform === 'win32' &&
+    isSameOrSubpath(resolved, 'H:\\Code\\tiny-bunny')
+  ) {
+    throw new Error(
+      `Refusing to place Core dataDir inside H:\\Code\\tiny-bunny (${resolved}).`,
+    );
   }
-  return resolved
+  return resolved;
 }
 
-export function resolveElectronDataDir(explicit?: string, fallback?: string): string {
+export function resolveElectronDataDir(
+  explicit?: string,
+  fallback?: string,
+): string {
   // Never read generic CLI MINIMAX_DATA_DIR to avoid colliding with mcode CLI profile/lease.
   const candidate =
     explicit?.trim() ||
     process.env.TINY_BUNNY_DATA_DIR?.trim() ||
-    fallback?.trim()
+    fallback?.trim();
   if (candidate) {
-    return assertSafeElectronDataDir(candidate)
+    return assertSafeElectronDataDir(candidate);
   }
   const defaultDir =
     process.platform === 'win32' && existsSync('H:\\')
       ? path.join('H:\\Temp\\tiny-bunny-dev', 'desktop')
-      : path.join(tmpdir(), 'tiny-bunny-dev', 'desktop')
-  return assertSafeElectronDataDir(defaultDir)
+      : path.join(tmpdir(), 'tiny-bunny-dev', 'desktop');
+  return assertSafeElectronDataDir(defaultDir);
 }
 
 function resolveDefaultCoreEntry(): string {
-  const envEntry = process.env.TINY_BUNNY_CORE_ENTRY?.trim()
-  if (envEntry) return path.resolve(envEntry)
+  const envEntry = process.env.TINY_BUNNY_CORE_ENTRY?.trim();
+  if (envEntry) return path.resolve(envEntry);
 
-  const moduleDir = path.dirname(fileURLToPath(import.meta.url))
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(moduleDir, '../core/core-daemon.js'),
     path.resolve(moduleDir, '../../dist/core/core-daemon.js'),
     path.resolve(process.cwd(), 'dist/core/core-daemon.js'),
-  ]
+  ];
   for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate
+    if (existsSync(candidate)) return candidate;
   }
-  return candidates[0]!
+  return candidates[0];
 }
 
 function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    process.kill(pid, 0)
-    return true
+    process.kill(pid, 0);
+    return true;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code
-    return code === 'EPERM'
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === 'EPERM';
   }
 }
 
-export function parseCoreIpcDescriptor(raw: unknown): CoreIpcDescriptor | undefined {
-  if (!raw || typeof raw !== 'object') return undefined
-  const record = raw as Record<string, unknown>
-  if (record.schemaVersion !== 1) return undefined
-  if (typeof record.pid !== 'number' || !Number.isInteger(record.pid) || record.pid <= 0) {
-    return undefined
+export function parseCoreIpcDescriptor(
+  raw: unknown,
+): CoreIpcDescriptor | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const record = raw as Record<string, unknown>;
+  if (record.schemaVersion !== 1) return undefined;
+  if (
+    typeof record.pid !== 'number' ||
+    !Number.isInteger(record.pid) ||
+    record.pid <= 0
+  ) {
+    return undefined;
   }
   if (
     typeof record.port !== 'number' ||
@@ -377,22 +408,25 @@ export function parseCoreIpcDescriptor(raw: unknown): CoreIpcDescriptor | undefi
     record.port <= 0 ||
     record.port > 65535
   ) {
-    return undefined
+    return undefined;
   }
-  if (typeof record.ownerToken !== 'string' || record.ownerToken.trim().length === 0) {
-    return undefined
+  if (
+    typeof record.ownerToken !== 'string' ||
+    record.ownerToken.trim().length === 0
+  ) {
+    return undefined;
   }
-  if (typeof record.origin !== 'string') return undefined
-  let parsedUrl: URL
+  if (typeof record.origin !== 'string') return undefined;
+  let parsedUrl: URL;
   try {
-    parsedUrl = new URL(record.origin)
+    parsedUrl = new URL(record.origin);
   } catch {
-    return undefined
+    return undefined;
   }
-  if (parsedUrl.protocol !== 'http:') return undefined
-  if (!LOOPBACK_HOSTS.has(parsedUrl.hostname)) return undefined
-  const urlPort = parsedUrl.port ? Number(parsedUrl.port) : 80
-  if (urlPort !== record.port) return undefined
+  if (parsedUrl.protocol !== 'http:') return undefined;
+  if (!LOOPBACK_HOSTS.has(parsedUrl.hostname)) return undefined;
+  const urlPort = parsedUrl.port ? Number(parsedUrl.port) : 80;
+  if (urlPort !== record.port) return undefined;
 
   return {
     schemaVersion: 1,
@@ -400,25 +434,25 @@ export function parseCoreIpcDescriptor(raw: unknown): CoreIpcDescriptor | undefi
     origin: `http://${parsedUrl.hostname}:${record.port}`,
     port: record.port,
     ownerToken: record.ownerToken,
-  }
+  };
 }
 
 function readDescriptorFile(ipcPath: string): CoreIpcDescriptor | undefined {
-  if (!existsSync(ipcPath)) return undefined
+  if (!existsSync(ipcPath)) return undefined;
   try {
-    const raw = JSON.parse(readFileSync(ipcPath, 'utf8')) as unknown
-    return parseCoreIpcDescriptor(raw)
+    const raw = JSON.parse(readFileSync(ipcPath, 'utf8')) as unknown;
+    return parseCoreIpcDescriptor(raw);
   } catch {
-    return undefined
+    return undefined;
   }
 }
 
 function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 interface ActiveSubscription {
-  close(): void
+  close(): void;
 }
 
 /**
@@ -428,52 +462,58 @@ interface ActiveSubscription {
  * Security invariant: ownerToken and viewTokens NEVER leave this Main-process class.
  */
 export class CoreManager {
-  readonly dataDir: string
-  readonly ipcPath: string
-  private readonly coreEntryPath: string
-  private readonly cwd: string
-  private readonly startupTimeoutMs: number
+  readonly dataDir: string;
+  readonly ipcPath: string;
+  private readonly coreEntryPath: string;
+  private readonly cwd: string;
+  private readonly startupTimeoutMs: number;
 
-  private descriptor: CoreIpcDescriptor | undefined
-  private child: ChildProcess | undefined
-  private ownedSidecar = false
-  private startPromise: Promise<CoreIpcDescriptor> | undefined
-  private stopping = false
-  private readonly miniAppViewTokens = new Map<string, string>()
-  private readonly activeSubscriptions = new Set<ActiveSubscription>()
-  private readonly statusListeners = new Set<(status: CoreStatus) => void>()
+  private descriptor: CoreIpcDescriptor | undefined;
+  private child: ChildProcess | undefined;
+  private ownedSidecar = false;
+  private startPromise: Promise<CoreIpcDescriptor> | undefined;
+  private stopping = false;
+  private readonly miniAppViewTokens = new Map<string, string>();
+  private readonly activeSubscriptions = new Set<ActiveSubscription>();
+  private readonly statusListeners = new Set<(status: CoreStatus) => void>();
 
   constructor(options: CoreManagerOptions = {}) {
-    this.dataDir = resolveElectronDataDir(options.dataDir, options.fallbackDataDir)
-    this.ipcPath = path.join(this.dataDir, 'ipc.json')
+    this.dataDir = resolveElectronDataDir(
+      options.dataDir,
+      options.fallbackDataDir,
+    );
+    this.ipcPath = path.join(this.dataDir, 'ipc.json');
     this.coreEntryPath = options.coreEntryPath
       ? path.resolve(options.coreEntryPath)
-      : resolveDefaultCoreEntry()
-    this.cwd = options.cwd ?? path.dirname(path.dirname(this.coreEntryPath))
-    this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
+      : resolveDefaultCoreEntry();
+    this.cwd = options.cwd ?? path.dirname(path.dirname(this.coreEntryPath));
+    this.startupTimeoutMs =
+      options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
   }
 
   getStatus(): CoreStatus {
     return {
       running: Boolean(this.descriptor),
       pid: this.descriptor?.pid ?? this.child?.pid,
-      managedByUs: this.ownedSidecar && Boolean(this.child && this.child.exitCode === null),
+      managedByUs:
+        this.ownedSidecar &&
+        Boolean(this.child && this.child.exitCode === null),
       dataDir: this.dataDir,
-    }
+    };
   }
 
   onStatusChange(listener: (status: CoreStatus) => void): () => void {
-    this.statusListeners.add(listener)
+    this.statusListeners.add(listener);
     return () => {
-      this.statusListeners.delete(listener)
-    }
+      this.statusListeners.delete(listener);
+    };
   }
 
   private emitStatus(): void {
-    const status = this.getStatus()
+    const status = this.getStatus();
     for (const listener of this.statusListeners) {
       try {
-        listener(status)
+        listener(status);
       } catch {
         // Ignore observer errors.
       }
@@ -485,44 +525,48 @@ export class CoreManager {
    * Never exposed over Shell IPC.
    */
   getMiniAppViewToken(appId: string): string | undefined {
-    return this.miniAppViewTokens.get(appId)
+    return this.miniAppViewTokens.get(appId);
   }
 
   async ensureRunning(): Promise<void> {
-    await this.ensureDescriptor()
+    await this.ensureDescriptor();
   }
 
   private async ensureDescriptor(): Promise<CoreIpcDescriptor> {
     if (this.stopping) {
-      throw new Error('CoreManager is shutting down.')
+      throw new Error('CoreManager is shutting down.');
     }
     if (this.descriptor && (await this.probeDescriptor(this.descriptor))) {
-      return this.descriptor
+      return this.descriptor;
     }
     if (!this.startPromise) {
       this.startPromise = this.attachOrSpawn().finally(() => {
-        this.startPromise = undefined
-      })
+        this.startPromise = undefined;
+      });
     }
-    return this.startPromise
+    return this.startPromise;
   }
 
   private async attachOrSpawn(): Promise<CoreIpcDescriptor> {
-    mkdirSync(this.dataDir, { recursive: true })
+    mkdirSync(this.dataDir, { recursive: true });
 
     // 1. Try attaching to an already running healthy Core daemon (supports H5 shell restarts).
-    const existing = readDescriptorFile(this.ipcPath)
-    if (existing && isProcessAlive(existing.pid) && (await this.probeDescriptor(existing))) {
-      this.descriptor = existing
-      this.ownedSidecar = false
-      this.emitStatus()
-      return existing
+    const existing = readDescriptorFile(this.ipcPath);
+    if (
+      existing &&
+      isProcessAlive(existing.pid) &&
+      (await this.probeDescriptor(existing))
+    ) {
+      this.descriptor = existing;
+      this.ownedSidecar = false;
+      this.emitStatus();
+      return existing;
     }
 
     // 2. Remove stale ipc.json before spawning so we never read leftover credentials.
     if (existsSync(this.ipcPath)) {
       try {
-        rmSync(this.ipcPath, { force: true })
+        rmSync(this.ipcPath, { force: true });
       } catch {
         // Core daemon overwrites ipc.json atomically on startup.
       }
@@ -531,7 +575,7 @@ export class CoreManager {
     if (!existsSync(this.coreEntryPath)) {
       throw new Error(
         `Missing Tiny Bunny Core daemon bundle at ${this.coreEntryPath}. Run \`pnpm run build:core\` first.`,
-      )
+      );
     }
 
     // 3. Spawn Core strictly via Electron executable in Node mode (ELECTRON_RUN_AS_NODE=1).
@@ -543,86 +587,100 @@ export class CoreManager {
       TINY_BUNNY_DATA_DIR: this.dataDir,
       MINIMAX_DATA_DIR: this.dataDir,
       MAVIS_DATA_DIR: this.dataDir,
-    }
-    delete childEnv.MINIMAX_PROFILE
+    };
+    delete childEnv.MINIMAX_PROFILE;
 
-    const child = spawn(process.execPath, [this.coreEntryPath, '--data-dir', this.dataDir], {
-      cwd: existsSync(this.cwd) ? this.cwd : process.cwd(),
-      env: childEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
-    this.child = child
-    this.ownedSidecar = true
+    const child = spawn(
+      process.execPath,
+      [this.coreEntryPath, '--data-dir', this.dataDir],
+      {
+        cwd: existsSync(this.cwd) ? this.cwd : process.cwd(),
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    );
+    this.child = child;
+    this.ownedSidecar = true;
 
-    const stderrChunks: string[] = []
-    let spawnError: Error | undefined
-    let exitedEarly = false
-    let exitSummary = ''
+    const stderrChunks: string[] = [];
+    let spawnError: Error | undefined;
+    let exitedEarly = false;
+    let exitSummary = '';
 
     child.stderr?.on('data', (chunk: Buffer) => {
-      stderrChunks.push(chunk.toString('utf8'))
-      if (stderrChunks.length > 32) stderrChunks.shift()
-    })
+      stderrChunks.push(chunk.toString('utf8'));
+      if (stderrChunks.length > 32) stderrChunks.shift();
+    });
     child.stdout?.on('data', () => {
       // Drain stdout so the sidecar never blocks on a full pipe buffer.
-    })
+    });
     child.once('error', (error) => {
-      spawnError = error
-    })
+      spawnError = error;
+    });
     child.once('exit', (code, signal) => {
-      exitedEarly = true
-      exitSummary = `code=${code ?? 'null'} signal=${signal ?? 'null'}`
+      exitedEarly = true;
+      exitSummary = `code=${code ?? 'null'} signal=${signal ?? 'null'}`;
       if (this.child === child) {
-        this.child = undefined
-        this.ownedSidecar = false
+        this.child = undefined;
+        this.ownedSidecar = false;
       }
       if (this.descriptor?.pid === child.pid) {
-        this.descriptor = undefined
+        this.descriptor = undefined;
       }
-      this.emitStatus()
-    })
+      this.emitStatus();
+    });
 
-    const deadline = Date.now() + this.startupTimeoutMs
+    const deadline = Date.now() + this.startupTimeoutMs;
     while (Date.now() < deadline) {
       if (spawnError) {
-        throw new Error(`Failed to spawn Tiny Bunny Core: ${spawnError.message}`)
+        throw new Error(
+          `Failed to spawn Tiny Bunny Core: ${spawnError.message}`,
+        );
       }
       if (exitedEarly) {
-        const stderrTail = stderrChunks.join('').trim()
+        const stderrTail = stderrChunks.join('').trim();
         throw new Error(
           `Tiny Bunny Core exited during startup (${exitSummary})${stderrTail ? `: ${stderrTail}` : ''}`,
-        )
+        );
       }
 
-      const candidate = readDescriptorFile(this.ipcPath)
+      const candidate = readDescriptorFile(this.ipcPath);
       if (candidate && (!child.pid || candidate.pid === child.pid)) {
         if (await this.probeDescriptor(candidate)) {
-          this.descriptor = candidate
-          this.emitStatus()
-          return candidate
+          this.descriptor = candidate;
+          this.emitStatus();
+          return candidate;
         }
       }
-      await delay(100)
+      await delay(100);
     }
 
-    const stderrTail = stderrChunks.join('').trim()
+    const stderrTail = stderrChunks.join('').trim();
     try {
-      child.kill('SIGTERM')
+      child.kill('SIGTERM');
     } catch {
       // Ignore cleanup errors.
     }
     throw new Error(
       `Timed out waiting for Tiny Bunny Core (${this.ipcPath})${stderrTail ? `: ${stderrTail}` : ''}`,
-    )
+    );
   }
 
-  private async probeDescriptor(descriptor: CoreIpcDescriptor): Promise<boolean> {
+  private async probeDescriptor(
+    descriptor: CoreIpcDescriptor,
+  ): Promise<boolean> {
     try {
-      await this.rawJsonRequest(descriptor, 'GET', '/v1/snapshot', undefined, 2_500)
-      return true
+      await this.rawJsonRequest(
+        descriptor,
+        'GET',
+        '/v1/snapshot',
+        undefined,
+        2_500,
+      );
+      return true;
     } catch {
-      return false
+      return false;
     }
   }
 
@@ -634,15 +692,15 @@ export class CoreManager {
     timeoutMs = 30_000,
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
-      const payload = body === undefined ? undefined : JSON.stringify(body)
+      const payload = body === undefined ? undefined : JSON.stringify(body);
       const headers: Record<string, string | number> = {
         Authorization: `Bearer ${descriptor.ownerToken}`,
         Accept: 'application/json',
         Host: `127.0.0.1:${descriptor.port}`,
-      }
+      };
       if (payload !== undefined) {
-        headers['Content-Type'] = 'application/json; charset=utf-8'
-        headers['Content-Length'] = Buffer.byteLength(payload)
+        headers['Content-Type'] = 'application/json; charset=utf-8';
+        headers['Content-Length'] = Buffer.byteLength(payload);
       }
 
       const req = http.request(
@@ -655,18 +713,18 @@ export class CoreManager {
           timeout: timeoutMs,
         },
         (res) => {
-          const chunks: Buffer[] = []
-          res.on('data', (chunk: Buffer) => chunks.push(chunk))
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
           res.on('end', () => {
-            const status = res.statusCode ?? 0
-            const text = Buffer.concat(chunks).toString('utf8').trim()
+            const status = res.statusCode ?? 0;
+            const text = Buffer.concat(chunks).toString('utf8').trim();
             if (status >= 200 && status < 300) {
               if (!text || status === 204) {
-                resolve(undefined as T)
-                return
+                resolve(undefined as T);
+                return;
               }
               try {
-                resolve(JSON.parse(text) as T)
+                resolve(JSON.parse(text) as T);
               } catch (error) {
                 reject(
                   new Error(
@@ -674,34 +732,41 @@ export class CoreManager {
                       error instanceof Error ? error.message : String(error)
                     }`,
                   ),
-                )
+                );
               }
-              return
+              return;
             }
 
             const parsedError = parseCoreHttpErrorBody(
               text,
               text || res.statusMessage || `HTTP ${status}`,
-            )
+            );
             reject(
-              new CoreHttpError(status, parsedError.detail, parsedError.errorCode, {
-                retryable: parsedError.retryable,
-                reason: parsedError.reason,
-              }),
-            )
-          })
+              new CoreHttpError(
+                status,
+                parsedError.detail,
+                parsedError.errorCode,
+                {
+                  retryable: parsedError.retryable,
+                  reason: parsedError.reason,
+                },
+              ),
+            );
+          });
         },
-      )
+      );
 
       req.on('timeout', () => {
-        req.destroy(new Error(`Core request timed out: ${method} ${routePath}`))
-      })
-      req.on('error', (error) => reject(error))
+        req.destroy(
+          new Error(`Core request timed out: ${method} ${routePath}`),
+        );
+      });
+      req.on('error', (error) => reject(error));
       if (payload !== undefined) {
-        req.write(payload)
+        req.write(payload);
       }
-      req.end()
-    })
+      req.end();
+    });
   }
 
   private async request<T>(
@@ -710,47 +775,54 @@ export class CoreManager {
     body?: unknown,
     options?: { readonly retryOnTransportError?: boolean },
   ): Promise<T> {
-    let descriptor = await this.ensureDescriptor()
+    let descriptor = await this.ensureDescriptor();
     try {
-      return await this.rawJsonRequest<T>(descriptor, method, routePath, body)
+      return await this.rawJsonRequest<T>(descriptor, method, routePath, body);
     } catch (error) {
-      const isAuthRetry = error instanceof CoreHttpError && error.statusCode === 401
+      const isAuthRetry =
+        error instanceof CoreHttpError && error.statusCode === 401;
       const isTransportRetry =
         options?.retryOnTransportError !== false &&
         error instanceof Error &&
         'code' in error &&
         ['ECONNREFUSED', 'ECONNRESET', 'EPIPE'].includes(
           String((error as NodeJS.ErrnoException).code),
-        )
+        );
       if ((!isAuthRetry && !isTransportRetry) || this.stopping) {
-        throw error
+        throw error;
       }
-      this.descriptor = undefined
-      descriptor = await this.ensureDescriptor()
-      return this.rawJsonRequest<T>(descriptor, method, routePath, body)
+      this.descriptor = undefined;
+      descriptor = await this.ensureDescriptor();
+      return this.rawJsonRequest<T>(descriptor, method, routePath, body);
     }
   }
 
   // ---- Typed Core API methods ----
 
   getSnapshot(): Promise<CoreSnapshot> {
-    return this.request<CoreSnapshot>('GET', '/v1/snapshot')
+    return this.request<CoreSnapshot>('GET', '/v1/snapshot');
   }
 
   wish(input: Wish): Promise<void> {
-    return this.request<void>('POST', '/v1/wish', input)
+    return this.request<void>('POST', '/v1/wish', input);
   }
 
   turnOver(): Promise<void> {
-    return this.request<void>('POST', '/v1/turn-over', {})
+    return this.request<void>('POST', '/v1/turn-over', {});
   }
 
   stopAll(): Promise<void> {
-    return this.request<void>('POST', '/v1/stop', {})
+    return this.request<void>('POST', '/v1/stop', {});
   }
 
-  registerAttachments(input: RegisterAttachmentsInput): Promise<readonly AttachmentRef[]> {
-    return this.request<readonly AttachmentRef[]>('POST', '/v1/attachments/register', input)
+  registerAttachments(
+    input: RegisterAttachmentsInput,
+  ): Promise<readonly AttachmentRef[]> {
+    return this.request<readonly AttachmentRef[]>(
+      'POST',
+      '/v1/attachments/register',
+      input,
+    );
   }
 
   sendConversationMessage(
@@ -761,14 +833,14 @@ export class CoreManager {
       'POST',
       `/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
       input,
-    )
+    );
   }
 
   listQueue(conversationId: ConversationId): Promise<ConversationQueue> {
     return this.request<ConversationQueue>(
       'GET',
       `/v1/conversations/${encodeURIComponent(conversationId)}/queue`,
-    )
+    );
   }
 
   updateQueuedMessage(
@@ -780,7 +852,7 @@ export class CoreManager {
       'PATCH',
       `/v1/conversations/${encodeURIComponent(conversationId)}/queue/${encodeURIComponent(messageId)}`,
       input,
-    )
+    );
   }
 
   reorderQueuedMessages(
@@ -791,7 +863,7 @@ export class CoreManager {
       'PUT',
       `/v1/conversations/${encodeURIComponent(conversationId)}/queue/order`,
       input,
-    )
+    );
   }
 
   deleteQueuedMessage(
@@ -803,7 +875,7 @@ export class CoreManager {
       'DELETE',
       `/v1/conversations/${encodeURIComponent(conversationId)}/queue/${encodeURIComponent(messageId)}`,
       input,
-    )
+    );
   }
 
   stopCurrent(conversationId: ConversationId): Promise<void> {
@@ -811,11 +883,15 @@ export class CoreManager {
       'POST',
       `/v1/conversations/${encodeURIComponent(conversationId)}/stop`,
       {},
-    )
+    );
   }
 
   stopTask(taskId: string): Promise<void> {
-    return this.request<void>('POST', `/v1/tasks/${encodeURIComponent(taskId)}/stop`, {})
+    return this.request<void>(
+      'POST',
+      `/v1/tasks/${encodeURIComponent(taskId)}/stop`,
+      {},
+    );
   }
 
   compactConversation(
@@ -823,20 +899,22 @@ export class CoreManager {
     customInstructions?: string,
   ): Promise<CompactionResult> {
     const body: CompactionInput =
-      customInstructions !== undefined ? { customInstructions } : {}
+      customInstructions !== undefined ? { customInstructions } : {};
     return this.request<CompactionResult>(
       'POST',
       `/v1/conversations/${encodeURIComponent(conversationId)}/compact`,
       body,
-    )
+    );
   }
 
-  prepareTurnOver(conversationId: ConversationId): Promise<TurnOverConfirmation> {
+  prepareTurnOver(
+    conversationId: ConversationId,
+  ): Promise<TurnOverConfirmation> {
     return this.request<TurnOverConfirmation>(
       'POST',
       `/v1/conversations/${encodeURIComponent(conversationId)}/turn-over/prepare`,
       {},
-    )
+    );
   }
 
   confirmTurnOver(
@@ -847,65 +925,115 @@ export class CoreManager {
       'POST',
       `/v1/conversations/${encodeURIComponent(conversationId)}/turn-over`,
       input,
-    )
+    );
   }
 
   // ---- P1-A: Account, OAuth, 4-protocol providers, model capabilities & advisor ----
 
   getCliAccountStatus(): Promise<CliAccountStatus> {
-    return this.request<CliAccountStatus>('GET', '/v1/cli/account/status')
+    return this.request<CliAccountStatus>('GET', '/v1/cli/account/status');
   }
 
   setMiniMaxModelSource(source: MiniMaxModelSource): Promise<CliAccountStatus> {
-    return this.request<CliAccountStatus>('PUT', '/v1/cli/account/minimax/source', { source })
+    return this.request<CliAccountStatus>(
+      'PUT',
+      '/v1/cli/account/minimax/source',
+      { source },
+    );
   }
 
-  setMiniMaxApiKey(input: CoreSetMiniMaxApiKeyInput): Promise<CliAccountStatus> {
-    return this.request<CliAccountStatus>('PUT', '/v1/cli/account/minimax/api-key', input)
+  setMiniMaxApiKey(
+    input: CoreSetMiniMaxApiKeyInput,
+  ): Promise<CliAccountStatus> {
+    return this.request<CliAccountStatus>(
+      'PUT',
+      '/v1/cli/account/minimax/api-key',
+      input,
+    );
   }
 
   removeMiniMaxApiKey(): Promise<CliAccountStatus> {
-    return this.request<CliAccountStatus>('DELETE', '/v1/cli/account/minimax/api-key')
+    return this.request<CliAccountStatus>(
+      'DELETE',
+      '/v1/cli/account/minimax/api-key',
+    );
   }
 
-  setMiniMaxBaseUrl(input: CoreSetMiniMaxBaseUrlInput): Promise<CliAccountStatus> {
-    return this.request<CliAccountStatus>('PUT', '/v1/cli/account/minimax/base-url', input)
+  setMiniMaxBaseUrl(
+    input: CoreSetMiniMaxBaseUrlInput,
+  ): Promise<CliAccountStatus> {
+    return this.request<CliAccountStatus>(
+      'PUT',
+      '/v1/cli/account/minimax/base-url',
+      input,
+    );
   }
 
   startCliOAuth(input: CliOAuthStartInput): Promise<CoreOAuthStartResponse> {
-    return this.request<CoreOAuthStartResponse>('POST', '/v1/cli/account/oauth/start', input)
+    return this.request<CoreOAuthStartResponse>(
+      'POST',
+      '/v1/cli/account/oauth/start',
+      input,
+    );
   }
 
   cancelCliOAuth(input: CoreOAuthCancelInput): Promise<CliOAuthState> {
-    return this.request<CliOAuthState>('POST', '/v1/cli/account/oauth/cancel', input)
+    return this.request<CliOAuthState>(
+      'POST',
+      '/v1/cli/account/oauth/cancel',
+      input,
+    );
   }
 
   completeCliOAuth(input: CoreOAuthCompleteInput): Promise<CliOAuthState> {
-    return this.request<CliOAuthState>('POST', '/v1/cli/account/oauth/complete', input)
+    return this.request<CliOAuthState>(
+      'POST',
+      '/v1/cli/account/oauth/complete',
+      input,
+    );
   }
 
-  logoutCliOAuth(input: CoreOAuthLogoutInput): Promise<CoreOAuthLogoutResponse> {
-    return this.request<CoreOAuthLogoutResponse>('POST', '/v1/cli/account/oauth/logout', input)
+  logoutCliOAuth(
+    input: CoreOAuthLogoutInput,
+  ): Promise<CoreOAuthLogoutResponse> {
+    return this.request<CoreOAuthLogoutResponse>(
+      'POST',
+      '/v1/cli/account/oauth/logout',
+      input,
+    );
   }
 
   listCliProviderPresets(): Promise<readonly CliProviderPreset[]> {
-    return this.request<readonly CliProviderPreset[]>('GET', '/v1/cli/account/provider-presets')
+    return this.request<readonly CliProviderPreset[]>(
+      'GET',
+      '/v1/cli/account/provider-presets',
+    );
   }
 
   listCliProviders(): Promise<readonly CliProviderView[]> {
-    return this.request<readonly CliProviderView[]>('GET', '/v1/cli/account/providers')
+    return this.request<readonly CliProviderView[]>(
+      'GET',
+      '/v1/cli/account/providers',
+    );
   }
 
   createCliProvider(input: CoreProviderSecretDraft): Promise<CliProviderView> {
-    return this.request<CliProviderView>('POST', '/v1/cli/account/providers', input)
+    return this.request<CliProviderView>(
+      'POST',
+      '/v1/cli/account/providers',
+      input,
+    );
   }
 
-  updateCliProvider(id: string, input: CoreProviderUpdateInput): Promise<CliProviderView> {
+  updateCliProvider(
+    id: string,
+    input: CoreProviderUpdateInput,
+  ): Promise<CliProviderView> {
     return this.request<CliProviderView>(
       'PUT',
       `/v1/cli/account/providers/${encodeURIComponent(id)}`,
       input,
-    )
+    );
   }
 
   deleteCliProvider(id: string, input: CoreProviderDeleteInput): Promise<void> {
@@ -913,11 +1041,17 @@ export class CoreManager {
       'DELETE',
       `/v1/cli/account/providers/${encodeURIComponent(id)}`,
       input,
-    )
+    );
   }
 
-  discoverCliProviderModels(input: CoreProviderDiscoverInput): Promise<CliProviderCandidate> {
-    return this.request<CliProviderCandidate>('POST', '/v1/cli/account/providers/discover', input)
+  discoverCliProviderModels(
+    input: CoreProviderDiscoverInput,
+  ): Promise<CliProviderCandidate> {
+    return this.request<CliProviderCandidate>(
+      'POST',
+      '/v1/cli/account/providers/discover',
+      input,
+    );
   }
 
   saveCliProviderCandidate(
@@ -929,100 +1063,140 @@ export class CoreManager {
       `/v1/cli/account/providers/candidates/${encodeURIComponent(candidateId)}/save`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
-  testCliProvider(id: string, input: CoreProviderTestInput): Promise<CliProviderTestResult> {
+  testCliProvider(
+    id: string,
+    input: CoreProviderTestInput,
+  ): Promise<CliProviderTestResult> {
     return this.request<CliProviderTestResult>(
       'POST',
       `/v1/cli/account/providers/${encodeURIComponent(id)}/test`,
       input,
-    )
+    );
   }
 
   listCliModels(conversationId?: string): Promise<readonly CliModelOption[]> {
     const query = conversationId
       ? `?conversationId=${encodeURIComponent(conversationId)}`
-      : ''
-    return this.request<readonly CliModelOption[]>('GET', `/v1/cli/account/models${query}`)
+      : '';
+    return this.request<readonly CliModelOption[]>(
+      'GET',
+      `/v1/cli/account/models${query}`,
+    );
   }
 
   selectCliModel(input: CoreSelectModelInput): Promise<CliModelSelection> {
-    return this.request<CliModelSelection>('POST', '/v1/cli/account/models/select', input)
+    return this.request<CliModelSelection>(
+      'POST',
+      '/v1/cli/account/models/select',
+      input,
+    );
   }
 
-  setCliModelFavorite(input: CoreSetModelFavoriteInput): Promise<{ readonly favorite: boolean }> {
+  setCliModelFavorite(
+    input: CoreSetModelFavoriteInput,
+  ): Promise<{ readonly favorite: boolean }> {
     return this.request<{ readonly favorite: boolean }>(
       'POST',
       '/v1/cli/account/models/favorite',
       input,
-    )
+    );
   }
 
   getCliAdvisor(conversationId?: string): Promise<CliAdvisorState> {
     const query = conversationId
       ? `?conversationId=${encodeURIComponent(conversationId)}`
-      : ''
-    return this.request<CliAdvisorState>('GET', `/v1/cli/account/advisor${query}`)
+      : '';
+    return this.request<CliAdvisorState>(
+      'GET',
+      `/v1/cli/account/advisor${query}`,
+    );
   }
 
   setCliAdvisorEnabled(enabled: boolean): Promise<CliAdvisorState> {
-    return this.request<CliAdvisorState>('PUT', '/v1/cli/account/advisor/enabled', { enabled })
+    return this.request<CliAdvisorState>(
+      'PUT',
+      '/v1/cli/account/advisor/enabled',
+      { enabled },
+    );
   }
 
   selectCliAdvisor(input: CoreSelectAdvisorInput): Promise<CliAdvisorState> {
-    return this.request<CliAdvisorState>('PUT', '/v1/cli/account/advisor/model', input)
+    return this.request<CliAdvisorState>(
+      'PUT',
+      '/v1/cli/account/advisor/model',
+      input,
+    );
   }
 
   // ---- P1-B: Permission mode, allowAlways, persistent rules & honest sandbox ----
 
-  getCliPermissionMode(conversationId?: ConversationId): Promise<CliPermissionModeState> {
+  getCliPermissionMode(
+    conversationId?: ConversationId,
+  ): Promise<CliPermissionModeState> {
     const query = conversationId
       ? `?conversationId=${encodeURIComponent(conversationId)}`
-      : ''
+      : '';
     return this.request<CliPermissionModeState>(
       'GET',
       `/v1/cli/security/permission-mode${query}`,
-    )
+    );
   }
 
-  setCliPermissionMode(input: CoreSetPermissionModeInput): Promise<CliPermissionModeState> {
+  setCliPermissionMode(
+    input: CoreSetPermissionModeInput,
+  ): Promise<CliPermissionModeState> {
     return this.request<CliPermissionModeState>(
       'PUT',
       '/v1/cli/security/permission-mode',
       input,
-    )
+    );
   }
 
   getCliPermissionOptions(requestId: string): Promise<CliPermissionOptions> {
     return this.request<CliPermissionOptions>(
       'GET',
       `/v1/cli/security/permissions/${encodeURIComponent(requestId)}/options`,
-    )
+    );
   }
 
-  replyCliPermission(requestId: string, input: CoreReplyCliPermissionInput): Promise<void> {
+  replyCliPermission(
+    requestId: string,
+    input: CoreReplyCliPermissionInput,
+  ): Promise<void> {
     return this.request<void>(
       'POST',
       `/v1/cli/security/permissions/${encodeURIComponent(requestId)}/reply`,
       input,
-    )
+    );
   }
 
   listCliPermissionRules(): Promise<CliPermissionRules> {
-    return this.request<CliPermissionRules>('GET', '/v1/cli/security/rules')
+    return this.request<CliPermissionRules>('GET', '/v1/cli/security/rules');
   }
 
-  changeCliPermissionRule(input: CliPermissionRuleChange): Promise<CliPermissionRules> {
-    return this.request<CliPermissionRules>('POST', '/v1/cli/security/rules/change', input)
+  changeCliPermissionRule(
+    input: CliPermissionRuleChange,
+  ): Promise<CliPermissionRules> {
+    return this.request<CliPermissionRules>(
+      'POST',
+      '/v1/cli/security/rules/change',
+      input,
+    );
   }
 
   getCliSandbox(): Promise<CliSandboxStatus> {
-    return this.request<CliSandboxStatus>('GET', '/v1/cli/security/sandbox')
+    return this.request<CliSandboxStatus>('GET', '/v1/cli/security/sandbox');
   }
 
   configureCliSandbox(config: CliSandboxConfig): Promise<CliSandboxStatus> {
-    return this.request<CliSandboxStatus>('PUT', '/v1/cli/security/sandbox', config)
+    return this.request<CliSandboxStatus>(
+      'PUT',
+      '/v1/cli/security/sandbox',
+      config,
+    );
   }
 
   // ---- P1-C: Plan/Goal/Review, /usage, sessions/fork/rewind/edit, /btw, flags & slash commands ----
@@ -1036,30 +1210,33 @@ export class CoreManager {
       `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/send`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   getCliPlan(conversationId: ConversationId): Promise<CliPlanState> {
     return this.request<CliPlanState>(
       'GET',
       `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/plan`,
-    )
+    );
   }
 
   getCliGoal(conversationId: ConversationId): Promise<CoreCliGoalState> {
     return this.request<CoreCliGoalState>(
       'GET',
       `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/goal`,
-    )
+    );
   }
 
-  createCliGoal(conversationId: ConversationId, input: CliGoalInput): Promise<CliGoal> {
+  createCliGoal(
+    conversationId: ConversationId,
+    input: CliGoalInput,
+  ): Promise<CliGoal> {
     return this.request<CliGoal>(
       'POST',
       `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/goal`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   updateCliGoal(
@@ -1072,7 +1249,7 @@ export class CoreManager {
       `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/goal/${encodeURIComponent(goalId)}`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   deleteCliGoal(conversationId: ConversationId, goalId: string): Promise<void> {
@@ -1081,57 +1258,66 @@ export class CoreManager {
       `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/goal/${encodeURIComponent(goalId)}`,
       undefined,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   getCliUsage(conversationId: ConversationId): Promise<CliUsageSummary> {
     return this.request<CliUsageSummary>(
       'GET',
       `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/usage`,
-    )
+    );
   }
 
   listCliSessions(query?: CliSessionListQuery): Promise<CliSessionList> {
-    const params = new URLSearchParams()
-    if (query?.q !== undefined) params.set('q', query.q)
+    const params = new URLSearchParams();
+    if (query?.q !== undefined) params.set('q', query.q);
     if (query?.includeArchived !== undefined) {
-      params.set('includeArchived', query.includeArchived ? 'true' : 'false')
+      params.set('includeArchived', query.includeArchived ? 'true' : 'false');
     }
-    if (query?.cursor !== undefined) params.set('cursor', query.cursor)
-    const qs = params.toString()
-    return this.request<CliSessionList>('GET', `/v1/cli/chat/sessions${qs ? `?${qs}` : ''}`)
+    if (query?.cursor !== undefined) params.set('cursor', query.cursor);
+    const qs = params.toString();
+    return this.request<CliSessionList>(
+      'GET',
+      `/v1/cli/chat/sessions${qs ? `?${qs}` : ''}`,
+    );
   }
 
   getCliSessionTree(id: ConversationId): Promise<CliSessionTree> {
     return this.request<CliSessionTree>(
       'GET',
       `/v1/cli/chat/sessions/${encodeURIComponent(id)}/tree`,
-    )
+    );
   }
 
   readCliSession(id: ConversationId): Promise<readonly ChatMessage[]> {
     return this.request<readonly ChatMessage[]>(
       'GET',
       `/v1/cli/chat/sessions/${encodeURIComponent(id)}/messages`,
-    )
+    );
   }
 
-  updateCliSession(id: ConversationId, patch: CoreUpdateSessionInput): Promise<CliSession> {
+  updateCliSession(
+    id: ConversationId,
+    patch: CoreUpdateSessionInput,
+  ): Promise<CliSession> {
     return this.request<CliSession>(
       'PATCH',
       `/v1/cli/chat/sessions/${encodeURIComponent(id)}`,
       patch,
       { retryOnTransportError: false },
-    )
+    );
   }
 
-  forkCliSession(id: ConversationId, input: CliSessionForkInput): Promise<CliSession> {
+  forkCliSession(
+    id: ConversationId,
+    input: CliSessionForkInput,
+  ): Promise<CliSession> {
     return this.request<CliSession>(
       'POST',
       `/v1/cli/chat/sessions/${encodeURIComponent(id)}/fork`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   previewCliRewind(
@@ -1143,16 +1329,19 @@ export class CoreManager {
       `/v1/cli/chat/sessions/${encodeURIComponent(id)}/rewind/preview`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
-  rewindCliSession(id: ConversationId, input: CoreRewindApplyInput): Promise<CliRewindResult> {
+  rewindCliSession(
+    id: ConversationId,
+    input: CoreRewindApplyInput,
+  ): Promise<CliRewindResult> {
     return this.request<CliRewindResult>(
       'POST',
       `/v1/cli/chat/sessions/${encodeURIComponent(id)}/rewind`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   editCliMessage(
@@ -1165,7 +1354,7 @@ export class CoreManager {
       `/v1/cli/chat/sessions/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   askCliBtw(id: ConversationId, input: CliBtwInput): Promise<CliBtwResult> {
@@ -1174,37 +1363,42 @@ export class CoreManager {
       `/v1/cli/chat/conversations/${encodeURIComponent(id)}/btw`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   getCliBtw(id: ConversationId, btwId: string): Promise<CliBtwResult> {
     return this.request<CliBtwResult>(
       'GET',
       `/v1/cli/chat/conversations/${encodeURIComponent(id)}/btw/${encodeURIComponent(btwId)}`,
-    )
+    );
   }
 
   getCliChatFlag(flag: CliChatFlag): Promise<CliChatFlagState> {
     return this.request<CliChatFlagState>(
       'GET',
       `/v1/cli/chat/flags/${encodeURIComponent(flag)}`,
-    )
+    );
   }
 
-  setCliChatFlag(flag: CliChatFlag, input: CoreSetChatFlagInput): Promise<CliChatFlagState> {
+  setCliChatFlag(
+    flag: CliChatFlag,
+    input: CoreSetChatFlagInput,
+  ): Promise<CliChatFlagState> {
     return this.request<CliChatFlagState>(
       'PUT',
       `/v1/cli/chat/flags/${encodeURIComponent(flag)}`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
-  listCliCommands(conversationId: ConversationId): Promise<readonly CliSlashCommand[]> {
+  listCliCommands(
+    conversationId: ConversationId,
+  ): Promise<readonly CliSlashCommand[]> {
     return this.request<readonly CliSlashCommand[]>(
       'GET',
       `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/commands`,
-    )
+    );
   }
 
   executeCliCommand(
@@ -1216,51 +1410,65 @@ export class CoreManager {
       `/v1/cli/chat/conversations/${encodeURIComponent(conversationId)}/commands/execute`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   // ---- P1-D: Extensions Center — MCP, Plugins & MiniApps, Skills & SkillHub ----
 
   listCliMcpServers(): Promise<readonly CliMcpServer[]> {
-    return this.request<readonly CliMcpServer[]>('GET', '/v1/cli/extensions/mcp/servers')
+    return this.request<readonly CliMcpServer[]>(
+      'GET',
+      '/v1/cli/extensions/mcp/servers',
+    );
   }
 
   getCliMcpServer(id: string): Promise<CliMcpServer> {
     return this.request<CliMcpServer>(
       'GET',
       `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}`,
-    )
+    );
   }
 
   getCliMcpServerEditMeta(id: string): Promise<CoreMcpServerEditMeta> {
     return this.request<CoreMcpServerEditMeta>(
       'GET',
       `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/edit-meta`,
-    )
+    );
   }
 
   createCliMcpServer(input: CoreMcpServerCreateInput): Promise<CliMcpServer> {
-    return this.request<CliMcpServer>('POST', '/v1/cli/extensions/mcp/servers', input, {
-      retryOnTransportError: false,
-    })
+    return this.request<CliMcpServer>(
+      'POST',
+      '/v1/cli/extensions/mcp/servers',
+      input,
+      {
+        retryOnTransportError: false,
+      },
+    );
   }
 
-  updateCliMcpServer(id: string, input: CoreMcpServerUpdateInput): Promise<CliMcpServer> {
+  updateCliMcpServer(
+    id: string,
+    input: CoreMcpServerUpdateInput,
+  ): Promise<CliMcpServer> {
     return this.request<CliMcpServer>(
       'PUT',
       `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
-  setCliMcpServerEnabled(id: string, input: CoreSetEnabledInput): Promise<CliMcpServer> {
+  setCliMcpServerEnabled(
+    id: string,
+    input: CoreSetEnabledInput,
+  ): Promise<CliMcpServer> {
     return this.request<CliMcpServer>(
       'PUT',
       `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/enabled`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   deleteCliMcpServer(id: string): Promise<void> {
@@ -1269,7 +1477,7 @@ export class CoreManager {
       `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}`,
       undefined,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   probeCliMcpServer(id: string): Promise<CliMcpProbeResult> {
@@ -1278,14 +1486,16 @@ export class CoreManager {
       `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/probe`,
       {},
       { retryOnTransportError: false },
-    )
+    );
   }
 
-  getCliSessionMcp(conversationId: ConversationId): Promise<CliMcpSessionOverride> {
+  getCliSessionMcp(
+    conversationId: ConversationId,
+  ): Promise<CliMcpSessionOverride> {
     return this.request<CliMcpSessionOverride>(
       'GET',
       `/v1/cli/extensions/mcp/sessions/${encodeURIComponent(conversationId)}`,
-    )
+    );
   }
 
   setCliSessionMcp(
@@ -1297,14 +1507,14 @@ export class CoreManager {
       `/v1/cli/extensions/mcp/sessions/${encodeURIComponent(conversationId)}`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   getCliMcpAuth(id: string): Promise<CliMcpAuthAttempt> {
     return this.request<CliMcpAuthAttempt>(
       'GET',
       `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/auth`,
-    )
+    );
   }
 
   startCliMcpAuth(
@@ -1316,25 +1526,31 @@ export class CoreManager {
       `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/auth/start`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
-  completeCliMcpAuth(id: string, input: CoreMcpAuthCompleteInput): Promise<CliMcpAuthAttempt> {
+  completeCliMcpAuth(
+    id: string,
+    input: CoreMcpAuthCompleteInput,
+  ): Promise<CliMcpAuthAttempt> {
     return this.request<CliMcpAuthAttempt>(
       'POST',
       `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/auth/complete`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
-  cancelCliMcpAuth(id: string, input: CoreMcpAuthCancelInput): Promise<CliMcpAuthAttempt> {
+  cancelCliMcpAuth(
+    id: string,
+    input: CoreMcpAuthCancelInput,
+  ): Promise<CliMcpAuthAttempt> {
     return this.request<CliMcpAuthAttempt>(
       'POST',
       `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/auth/cancel`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   clearCliMcpAuth(id: string): Promise<CliMcpAuthAttempt> {
@@ -1343,45 +1559,53 @@ export class CoreManager {
       `/v1/cli/extensions/mcp/servers/${encodeURIComponent(id)}/auth`,
       undefined,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   listCliMarketplacePlugins(q?: string): Promise<readonly CliPluginListing[]> {
-    const query = q ? `?q=${encodeURIComponent(q)}` : ''
+    const query = q ? `?q=${encodeURIComponent(q)}` : '';
     return this.request<readonly CliPluginListing[]>(
       'GET',
       `/v1/cli/extensions/plugins/marketplace${query}`,
-    )
+    );
   }
 
   listCliLocalPlugins(q?: string): Promise<readonly CliPluginListing[]> {
-    const query = q ? `?q=${encodeURIComponent(q)}` : ''
+    const query = q ? `?q=${encodeURIComponent(q)}` : '';
     return this.request<readonly CliPluginListing[]>(
       'GET',
       `/v1/cli/extensions/plugins/local${query}`,
-    )
+    );
   }
 
   listCliInstalledPlugins(): Promise<readonly CliInstalledPlugin[]> {
     return this.request<readonly CliInstalledPlugin[]>(
       'GET',
       '/v1/cli/extensions/plugins/installed',
-    )
+    );
   }
 
   installCliPlugin(input: CorePluginInstallInput): Promise<CliInstalledPlugin> {
-    return this.request<CliInstalledPlugin>('POST', '/v1/cli/extensions/plugins/install', input, {
-      retryOnTransportError: false,
-    })
+    return this.request<CliInstalledPlugin>(
+      'POST',
+      '/v1/cli/extensions/plugins/install',
+      input,
+      {
+        retryOnTransportError: false,
+      },
+    );
   }
 
-  setCliPluginEnabled(id: string, input: CoreSetEnabledInput): Promise<CliInstalledPlugin> {
+  setCliPluginEnabled(
+    id: string,
+    input: CoreSetEnabledInput,
+  ): Promise<CliInstalledPlugin> {
     return this.request<CliInstalledPlugin>(
       'PUT',
       `/v1/cli/extensions/plugins/${encodeURIComponent(id)}/enabled`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   uninstallCliPlugin(id: string): Promise<void> {
@@ -1390,7 +1614,7 @@ export class CoreManager {
       `/v1/cli/extensions/plugins/${encodeURIComponent(id)}`,
       undefined,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   refreshCliPlugins(): Promise<readonly CliInstalledPlugin[]> {
@@ -1399,88 +1623,127 @@ export class CoreManager {
       '/v1/cli/extensions/plugins/refresh',
       {},
       { retryOnTransportError: false },
-    )
+    );
   }
 
   listCliSkills(conversationId?: ConversationId): Promise<readonly CliSkill[]> {
-    const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : ''
-    return this.request<readonly CliSkill[]>('GET', `/v1/cli/extensions/skills${query}`)
+    const query = conversationId
+      ? `?conversationId=${encodeURIComponent(conversationId)}`
+      : '';
+    return this.request<readonly CliSkill[]>(
+      'GET',
+      `/v1/cli/extensions/skills${query}`,
+    );
   }
 
-  setCliSkillEnabled(id: string, input: CoreSetEnabledInput): Promise<CliSkill> {
+  setCliSkillEnabled(
+    id: string,
+    input: CoreSetEnabledInput,
+  ): Promise<CliSkill> {
     return this.request<CliSkill>(
       'PUT',
       `/v1/cli/extensions/skills/${encodeURIComponent(id)}/enabled`,
       input,
       { retryOnTransportError: false },
-    )
+    );
   }
 
   listCliSkillHub(q?: string): Promise<CliSkillHubCatalog> {
-    const query = q ? `?q=${encodeURIComponent(q)}` : ''
-    return this.request<CliSkillHubCatalog>('GET', `/v1/cli/extensions/skills/hub${query}`)
+    const query = q ? `?q=${encodeURIComponent(q)}` : '';
+    return this.request<CliSkillHubCatalog>(
+      'GET',
+      `/v1/cli/extensions/skills/hub${query}`,
+    );
   }
 
   previewCliSkill(input: CoreSkillPreviewInput): Promise<CliSkillPreview> {
-    return this.request<CliSkillPreview>('POST', '/v1/cli/extensions/skills/preview', input, {
-      retryOnTransportError: false,
-    })
+    return this.request<CliSkillPreview>(
+      'POST',
+      '/v1/cli/extensions/skills/preview',
+      input,
+      {
+        retryOnTransportError: false,
+      },
+    );
   }
 
   installCliSkill(input: CoreSkillInstallInput): Promise<CliSkill> {
-    return this.request<CliSkill>('POST', '/v1/cli/extensions/skills/install', input, {
-      retryOnTransportError: false,
-    })
+    return this.request<CliSkill>(
+      'POST',
+      '/v1/cli/extensions/skills/install',
+      input,
+      {
+        retryOnTransportError: false,
+      },
+    );
   }
 
   replyPermission(id: string, input: PermissionResponse): Promise<void> {
-    return this.request<void>('POST', `/v1/permissions/${encodeURIComponent(id)}`, input)
+    return this.request<void>(
+      'POST',
+      `/v1/permissions/${encodeURIComponent(id)}`,
+      input,
+    );
   }
 
   answerQuestions(id: string, input: QuestionResponse): Promise<void> {
-    return this.request<void>('POST', `/v1/questions/${encodeURIComponent(id)}`, input)
+    return this.request<void>(
+      'POST',
+      `/v1/questions/${encodeURIComponent(id)}`,
+      input,
+    );
   }
 
   listTasks(): Promise<readonly Task[]> {
-    return this.request<readonly Task[]>('GET', '/v1/tasks')
+    return this.request<readonly Task[]>('GET', '/v1/tasks');
   }
 
   listLibrary(): Promise<readonly LibraryItem[]> {
-    return this.request<readonly LibraryItem[]>('GET', '/v1/library')
+    return this.request<readonly LibraryItem[]>('GET', '/v1/library');
   }
 
   searchHistory(q: string): Promise<readonly HistoryEntry[]> {
     return this.request<readonly HistoryEntry[]>(
       'GET',
       `/v1/history/search?q=${encodeURIComponent(q)}`,
-    )
+    );
   }
 
   markNoticeRead(noticeId: string): Promise<void> {
-    return this.request<void>('POST', `/v1/notices/${encodeURIComponent(noticeId)}/read`, {})
+    return this.request<void>(
+      'POST',
+      `/v1/notices/${encodeURIComponent(noticeId)}/read`,
+      {},
+    );
   }
 
   readMessages(sessionId: string): Promise<readonly ChatMessage[]> {
     return this.request<readonly ChatMessage[]>(
       'GET',
       `/v1/sessions/${encodeURIComponent(sessionId)}/messages`,
-    )
+    );
   }
 
   listMiniApps(): Promise<readonly MiniApp[]> {
-    return this.request<readonly MiniApp[]>('GET', '/v1/miniapps')
+    return this.request<readonly MiniApp[]>('GET', '/v1/miniapps');
   }
 
   getMiniAppDetail(appId: string): Promise<DetailState> {
-    return this.request<DetailState>('GET', `/v1/miniapps/${encodeURIComponent(appId)}/detail`)
+    return this.request<DetailState>(
+      'GET',
+      `/v1/miniapps/${encodeURIComponent(appId)}/detail`,
+    );
   }
 
-  updateMiniAppPlugins(appId: string, pluginIds: readonly string[]): Promise<void> {
+  updateMiniAppPlugins(
+    appId: string,
+    pluginIds: readonly string[],
+  ): Promise<void> {
     return this.request<void>(
       'PUT',
       `/v1/miniapps/${encodeURIComponent(appId)}/plugins`,
       { pluginIds },
-    )
+    );
   }
 
   async openMiniApp(appId: string): Promise<string> {
@@ -1488,12 +1751,12 @@ export class CoreManager {
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/open`,
       {},
-    )
-    const token = result?.viewToken?.trim() ?? ''
+    );
+    const token = result?.viewToken?.trim() ?? '';
     if (token) {
-      this.miniAppViewTokens.set(appId, token)
+      this.miniAppViewTokens.set(appId, token);
     }
-    return token
+    return token;
   }
 
   /**
@@ -1504,41 +1767,46 @@ export class CoreManager {
     appId: string,
     viewToken: string,
   ): Promise<MiniAppLaunchCoordinates> {
-    const trimmed = viewToken.trim()
+    const trimmed = viewToken.trim();
     if (!trimmed) {
-      throw new Error(`Missing viewToken when redeeming MiniApp launch for "${appId}".`)
+      throw new Error(
+        `Missing viewToken when redeeming MiniApp launch for "${appId}".`,
+      );
     }
     const coords = await this.request<MiniAppLaunchCoordinates>(
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/launch`,
       { viewToken: trimmed },
-    )
+    );
     if (this.miniAppViewTokens.get(appId) === trimmed) {
-      this.miniAppViewTokens.delete(appId)
+      this.miniAppViewTokens.delete(appId);
     }
-    return coords
+    return coords;
   }
 
   /**
    * Main-process-only bridge call to Core (`message.append`, `window.*`, `agent.*`).
    */
-  callMiniAppBridge<Result = unknown>(appId: string, call: MiniAppCall): Promise<Result> {
+  callMiniAppBridge<Result = unknown>(
+    appId: string,
+    call: MiniAppCall,
+  ): Promise<Result> {
     return this.request<Result>(
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/bridge`,
       call,
-    )
+    );
   }
 
   private buildAgentQueryString(query?: MiniAppAgentSessionQuery): string {
-    if (!query) return ''
-    const params = new URLSearchParams()
-    if (query.generation) params.set('generation', query.generation)
-    if (query.hostSessionId) params.set('hostSessionId', query.hostSessionId)
-    if (query.inChat !== undefined) params.set('inChat', query.inChat)
-    if (query.sessionId !== undefined) params.set('sessionId', query.sessionId)
-    const encoded = params.toString()
-    return encoded ? `?${encoded}` : ''
+    if (!query) return '';
+    const params = new URLSearchParams();
+    if (query.generation) params.set('generation', query.generation);
+    if (query.hostSessionId) params.set('hostSessionId', query.hostSessionId);
+    if (query.inChat !== undefined) params.set('inChat', query.inChat);
+    if (query.sessionId !== undefined) params.set('sessionId', query.sessionId);
+    const encoded = params.toString();
+    return encoded ? `?${encoded}` : '';
   }
 
   private async streamMiniAppAgentPost(
@@ -1548,21 +1816,22 @@ export class CoreManager {
     signal?: AbortSignal,
   ): Promise<MiniAppAgentRunResult> {
     if (signal?.aborted) {
-      throw new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
+      throw new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED');
     }
-    const descriptor = await this.ensureDescriptor()
-    const payload = JSON.stringify(body)
+    const descriptor = await this.ensureDescriptor();
+    const payload = JSON.stringify(body);
 
     return new Promise<MiniAppAgentRunResult>((resolve, reject) => {
-      let settled = false
-      let terminalReceived = false
+      let settled = false;
+      let terminalReceived = false;
       const finish = (error?: Error, result?: MiniAppAgentRunResult) => {
-        if (settled) return
-        settled = true
-        signal?.removeEventListener('abort', onAbort)
-        if (error) reject(error)
-        else resolve(result!)
-      }
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        if (error) reject(error);
+        else if (result) resolve(result);
+        else reject(new Error('MiniApp agent run ended without a result.'));
+      };
 
       const req = http.request(
         {
@@ -1579,137 +1848,168 @@ export class CoreManager {
           },
         },
         (res) => {
-          const status = res.statusCode ?? 0
-          const contentType = String(res.headers['content-type'] ?? '').toLowerCase()
+          const status = res.statusCode ?? 0;
+          const contentType = String(
+            res.headers['content-type'] ?? '',
+          ).toLowerCase();
 
-          if (status < 200 || status >= 300 || !contentType.includes('text/event-stream')) {
-            const chunks: Buffer[] = []
-            res.on('data', (chunk: Buffer) => chunks.push(chunk))
+          if (
+            status < 200 ||
+            status >= 300 ||
+            !contentType.includes('text/event-stream')
+          ) {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
             res.on('end', () => {
-              const text = Buffer.concat(chunks).toString('utf8').trim()
+              const text = Buffer.concat(chunks).toString('utf8').trim();
               if (status >= 200 && status < 300 && text) {
                 try {
-                  finish(undefined, JSON.parse(text) as MiniAppAgentRunResult)
-                  return
+                  finish(undefined, JSON.parse(text) as MiniAppAgentRunResult);
+                  return;
                 } catch {
-                  finish(new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'))
-                  return
+                  finish(
+                    new CoreHttpError(
+                      502,
+                      'result_unknown',
+                      'AGENT_OUTCOME_UNKNOWN',
+                    ),
+                  );
+                  return;
                 }
               }
               const parsedError = parseCoreHttpErrorBody(
                 text,
                 text || res.statusMessage || `HTTP ${status}`,
-              )
+              );
               finish(
-                new CoreHttpError(status, parsedError.detail, parsedError.errorCode, {
-                  retryable: parsedError.retryable,
-                  reason: parsedError.reason,
-                }),
-              )
-            })
-            res.on('error', (error) => finish(error))
-            return
+                new CoreHttpError(
+                  status,
+                  parsedError.detail,
+                  parsedError.errorCode,
+                  {
+                    retryable: parsedError.retryable,
+                    reason: parsedError.reason,
+                  },
+                ),
+              );
+            });
+            res.on('error', (error) => finish(error));
+            return;
           }
 
-          let buffer = ''
-          let dataLines: string[] = []
+          let buffer = '';
+          let dataLines: string[] = [];
 
           const flushFrame = () => {
-            if (dataLines.length === 0) return
-            const rawData = dataLines.join('\n').trim()
-            dataLines = []
-            if (!rawData) return
-            let frame: MiniAppAgentStreamFrame
+            if (dataLines.length === 0) return;
+            const rawData = dataLines.join('\n').trim();
+            dataLines = [];
+            if (!rawData) return;
+            let frame: MiniAppAgentStreamFrame;
             try {
-              frame = JSON.parse(rawData) as MiniAppAgentStreamFrame
+              frame = JSON.parse(rawData) as MiniAppAgentStreamFrame;
             } catch {
-              return
+              return;
             }
-            if (!frame || typeof frame !== 'object') return
+            if (!frame || typeof frame !== 'object') return;
             if (frame.type === 'event') {
               try {
-                onEvent?.(frame.event)
+                onEvent?.(frame.event);
               } catch {
                 // Isolate event callback errors.
               }
-              return
+              return;
             }
             if (frame.type === 'result') {
-              terminalReceived = true
-              finish(undefined, frame.result)
-              return
+              terminalReceived = true;
+              finish(undefined, frame.result);
+              return;
             }
             if (frame.type === 'error') {
-              terminalReceived = true
-              const pageCode = frame.error?.code || 'result_unknown'
-              const nodeCode = frame.error?.nodeCode
+              terminalReceived = true;
+              const pageCode = frame.error?.code || 'result_unknown';
+              const nodeCode = frame.error?.nodeCode;
               finish(
                 new CoreHttpError(500, pageCode, nodeCode ?? pageCode, {
                   retryable:
-                    pageCode === 'result_unknown' ? false : frame.error?.retryable,
+                    pageCode === 'result_unknown'
+                      ? false
+                      : frame.error?.retryable,
                   reason: frame.error?.reason,
                 }),
-              )
+              );
             }
-          }
+          };
 
-          res.setEncoding('utf8')
+          res.setEncoding('utf8');
           res.on('data', (chunk: string) => {
-            if (settled) return
-            buffer += chunk.replace(/\r\n/g, '\n')
-            let idx = buffer.indexOf('\n')
+            if (settled) return;
+            buffer += chunk.replace(/\r\n/g, '\n');
+            let idx = buffer.indexOf('\n');
             while (idx !== -1) {
-              const line = buffer.slice(0, idx)
-              buffer = buffer.slice(idx + 1)
+              const line = buffer.slice(0, idx);
+              buffer = buffer.slice(idx + 1);
               if (line === '') {
-                flushFrame()
+                flushFrame();
               } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trimStart())
+                dataLines.push(line.slice(5).trimStart());
               }
-              idx = buffer.indexOf('\n')
+              idx = buffer.indexOf('\n');
             }
-          })
+          });
 
           res.on('end', () => {
-            flushFrame()
+            flushFrame();
             if (!terminalReceived && !settled) {
               finish(
                 signal?.aborted
                   ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
-                  : new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'),
-              )
+                  : new CoreHttpError(
+                      502,
+                      'result_unknown',
+                      'AGENT_OUTCOME_UNKNOWN',
+                    ),
+              );
             }
-          })
+          });
           res.on('error', () => {
             finish(
               signal?.aborted
                 ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
-                : new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'),
-            )
-          })
+                : new CoreHttpError(
+                    502,
+                    'result_unknown',
+                    'AGENT_OUTCOME_UNKNOWN',
+                  ),
+            );
+          });
         },
-      )
+      );
 
       const onAbort = () => {
         try {
-          req.destroy()
+          req.destroy();
         } catch {
           // Ignore destroy error.
         }
-        finish(new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED'))
-      }
-      signal?.addEventListener('abort', onAbort, { once: true })
+        finish(new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       req.on('error', () => {
         finish(
           signal?.aborted
             ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
-            : new CoreHttpError(503, 'runtime_unavailable', 'AGENT_UNAVAILABLE'),
-        )
-      })
-      req.write(payload)
-      req.end()
-    })
+            : new CoreHttpError(
+                503,
+                'runtime_unavailable',
+                'AGENT_UNAVAILABLE',
+              ),
+        );
+      });
+      req.write(payload);
+      req.end();
+    });
   }
 
   streamMiniAppAgentRun(
@@ -1723,7 +2023,7 @@ export class CoreManager {
       input,
       onEvent,
       signal,
-    )
+    );
   }
 
   streamMiniAppAgentAnswer(
@@ -1737,31 +2037,40 @@ export class CoreManager {
       input,
       onEvent,
       signal,
-    )
+    );
   }
 
-  replyMiniAppAgent(appId: string, input: MiniAppAgentReplyGatewayRequest): Promise<void> {
+  replyMiniAppAgent(
+    appId: string,
+    input: MiniAppAgentReplyGatewayRequest,
+  ): Promise<void> {
     return this.request<void>(
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/agent/reply`,
       input,
-    )
+    );
   }
 
-  cancelMiniAppAgent(appId: string, input: MiniAppAgentCancelGatewayRequest): Promise<void> {
+  cancelMiniAppAgent(
+    appId: string,
+    input: MiniAppAgentCancelGatewayRequest,
+  ): Promise<void> {
     return this.request<void>(
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/agent/cancel`,
       input,
-    )
+    );
   }
 
-  openMiniAppAgentSession(appId: string, input: MiniAppAgentOpenGatewayRequest): Promise<void> {
+  openMiniAppAgentSession(
+    appId: string,
+    input: MiniAppAgentOpenGatewayRequest,
+  ): Promise<void> {
     return this.request<void>(
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/agent/open`,
       input,
-    )
+    );
   }
 
   createMiniAppAgentSession(
@@ -1772,7 +2081,7 @@ export class CoreManager {
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/agent/create`,
       input,
-    )
+    );
   }
 
   getMiniAppAgentModels(
@@ -1782,7 +2091,7 @@ export class CoreManager {
     return this.request<MiniAppAgentModels>(
       'GET',
       `/v1/miniapps/${encodeURIComponent(appId)}/agent/models${this.buildAgentQueryString(query)}`,
-    )
+    );
   }
 
   getMiniAppAgentAgents(
@@ -1792,7 +2101,7 @@ export class CoreManager {
     return this.request<MiniAppAgentAgents>(
       'GET',
       `/v1/miniapps/${encodeURIComponent(appId)}/agent/agents${this.buildAgentQueryString(query)}`,
-    )
+    );
   }
 
   getMiniAppAgentSession(
@@ -1802,7 +2111,7 @@ export class CoreManager {
     return this.request<MiniAppAgentSessionInfo>(
       'GET',
       `/v1/miniapps/${encodeURIComponent(appId)}/agent/session${this.buildAgentQueryString(query)}`,
-    )
+    );
   }
 
   getMiniAppAgentSessions(
@@ -1812,16 +2121,24 @@ export class CoreManager {
     return this.request<MiniAppAgentSessionsResult>(
       'GET',
       `/v1/miniapps/${encodeURIComponent(appId)}/agent/sessions${this.buildAgentQueryString(query)}`,
-    )
+    );
   }
 
   async stopMiniApp(appId: string): Promise<void> {
-    this.miniAppViewTokens.delete(appId)
-    await this.request<void>('POST', `/v1/miniapps/${encodeURIComponent(appId)}/stop`, {})
+    this.miniAppViewTokens.delete(appId);
+    await this.request<void>(
+      'POST',
+      `/v1/miniapps/${encodeURIComponent(appId)}/stop`,
+      {},
+    );
   }
 
   chatMiniApp(appId: string, input: Wish): Promise<void> {
-    return this.request<void>('POST', `/v1/miniapps/${encodeURIComponent(appId)}/chat`, input)
+    return this.request<void>(
+      'POST',
+      `/v1/miniapps/${encodeURIComponent(appId)}/chat`,
+      input,
+    );
   }
 
   turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void> {
@@ -1829,19 +2146,19 @@ export class CoreManager {
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/turn-over`,
       input ?? {},
-    )
+    );
   }
 
   getSettings(): Promise<Settings> {
-    return this.request<Settings>('GET', '/v1/settings')
+    return this.request<Settings>('GET', '/v1/settings');
   }
 
   updateSettings(change: SettingsChange): Promise<Settings> {
-    return this.request<Settings>('PUT', '/v1/settings', change)
+    return this.request<Settings>('PUT', '/v1/settings', change);
   }
 
   grantFolder(input: FolderGrantInput): Promise<Settings> {
-    return this.request<Settings>('POST', '/v1/folders/grants', input)
+    return this.request<Settings>('POST', '/v1/folders/grants', input);
   }
 
   /**
@@ -1854,35 +2171,37 @@ export class CoreManager {
     onEvent: (event: CoreEvent) => void,
     onError?: (error: Error) => void,
   ): () => void {
-    let closed = false
-    let currentReq: http.ClientRequest | undefined
-    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
-    let lastCursor = options.afterCursor
-    let backoffMs = 400
+    let closed = false;
+    let currentReq: http.ClientRequest | undefined;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastCursor = options.afterCursor;
+    let backoffMs = 400;
 
     const scheduleReconnect = () => {
-      if (closed || this.stopping || reconnectTimer) return
-      const wait = backoffMs
-      backoffMs = Math.min(backoffMs * 2, 5_000)
+      if (closed || this.stopping || reconnectTimer) return;
+      const wait = backoffMs;
+      backoffMs = Math.min(backoffMs * 2, 5_000);
       reconnectTimer = setTimeout(() => {
-        reconnectTimer = undefined
-        void connect()
-      }, wait)
-    }
+        reconnectTimer = undefined;
+        void connect();
+      }, wait);
+    };
 
     const connect = async () => {
-      if (closed || this.stopping) return
-      let descriptor: CoreIpcDescriptor
+      if (closed || this.stopping) return;
+      let descriptor: CoreIpcDescriptor;
       try {
-        descriptor = await this.ensureDescriptor()
+        descriptor = await this.ensureDescriptor();
       } catch (error) {
-        onError?.(error instanceof Error ? error : new Error(String(error)))
-        scheduleReconnect()
-        return
+        onError?.(error instanceof Error ? error : new Error(String(error)));
+        scheduleReconnect();
+        return;
       }
-      if (closed || this.stopping) return
+      if (closed || this.stopping) return;
 
-      const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
+      const query = lastCursor
+        ? `?afterCursor=${encodeURIComponent(lastCursor)}`
+        : '';
       const req = http.request(
         {
           hostname: '127.0.0.1',
@@ -1898,103 +2217,112 @@ export class CoreManager {
         },
         (res) => {
           if (res.statusCode !== 200) {
-            res.resume()
+            res.resume();
             if (res.statusCode === 401) {
-              this.descriptor = undefined
+              this.descriptor = undefined;
             } else if (res.statusCode === 409 || res.statusCode === 410) {
               // Cursor fell outside the Core retention window; resume from live edge on next retry.
-              lastCursor = undefined
+              lastCursor = undefined;
             }
-            onError?.(new CoreHttpError(res.statusCode ?? 0, `SSE returned HTTP ${res.statusCode}`))
-            scheduleReconnect()
-            return
+            onError?.(
+              new CoreHttpError(
+                res.statusCode ?? 0,
+                `SSE returned HTTP ${res.statusCode}`,
+              ),
+            );
+            scheduleReconnect();
+            return;
           }
 
-          backoffMs = 400
-          let buffer = ''
-          let dataLines: string[] = []
+          backoffMs = 400;
+          let buffer = '';
+          let dataLines: string[] = [];
 
           const flushFrame = () => {
-            if (dataLines.length === 0) return
-            const rawData = dataLines.join('\n').trim()
-            dataLines = []
-            if (!rawData) return
+            if (dataLines.length === 0) return;
+            const rawData = dataLines.join('\n').trim();
+            dataLines = [];
+            if (!rawData) return;
             try {
-              const parsed = JSON.parse(rawData) as CoreEvent
-              if (parsed && typeof parsed === 'object' && typeof parsed.cursor === 'string') {
-                lastCursor = parsed.cursor
-                onEvent(parsed)
+              const parsed = JSON.parse(rawData) as CoreEvent;
+              if (
+                parsed &&
+                typeof parsed === 'object' &&
+                typeof parsed.cursor === 'string'
+              ) {
+                lastCursor = parsed.cursor;
+                onEvent(parsed);
               }
             } catch {
               // Ignore malformed frames or heartbeats.
             }
-          }
+          };
 
-          res.setEncoding('utf8')
+          res.setEncoding('utf8');
           res.on('data', (chunk: string) => {
-            if (closed) return
-            buffer += chunk.replace(/\r\n/g, '\n')
-            let newlineIdx = buffer.indexOf('\n')
+            if (closed) return;
+            buffer += chunk.replace(/\r\n/g, '\n');
+            let newlineIdx = buffer.indexOf('\n');
             while (newlineIdx !== -1) {
-              const line = buffer.slice(0, newlineIdx)
-              buffer = buffer.slice(newlineIdx + 1)
+              const line = buffer.slice(0, newlineIdx);
+              buffer = buffer.slice(newlineIdx + 1);
               if (line === '') {
-                flushFrame()
+                flushFrame();
               } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trimStart())
+                dataLines.push(line.slice(5).trimStart());
               }
-              newlineIdx = buffer.indexOf('\n')
+              newlineIdx = buffer.indexOf('\n');
             }
-          })
+          });
 
           res.on('end', () => {
-            flushFrame()
+            flushFrame();
             if (!closed && !this.stopping) {
-              scheduleReconnect()
+              scheduleReconnect();
             }
-          })
+          });
           res.on('error', (error) => {
             if (!closed && !this.stopping) {
-              onError?.(error)
-              scheduleReconnect()
+              onError?.(error);
+              scheduleReconnect();
             }
-          })
+          });
         },
-      )
+      );
 
-      currentReq = req
+      currentReq = req;
       req.on('error', (error) => {
         if (!closed && !this.stopping) {
-          onError?.(error)
-          scheduleReconnect()
+          onError?.(error);
+          scheduleReconnect();
         }
-      })
-      req.end()
-    }
+      });
+      req.end();
+    };
 
     const handle: ActiveSubscription = {
       close: () => {
-        if (closed) return
-        closed = true
+        if (closed) return;
+        closed = true;
         if (reconnectTimer) {
-          clearTimeout(reconnectTimer)
-          reconnectTimer = undefined
+          clearTimeout(reconnectTimer);
+          reconnectTimer = undefined;
         }
         if (currentReq) {
           try {
-            currentReq.destroy()
+            currentReq.destroy();
           } catch {
             // Ignore stream abort errors.
           }
-          currentReq = undefined
+          currentReq = undefined;
         }
-        this.activeSubscriptions.delete(handle)
+        this.activeSubscriptions.delete(handle);
       },
-    }
+    };
 
-    this.activeSubscriptions.add(handle)
-    void connect()
-    return () => handle.close()
+    this.activeSubscriptions.add(handle);
+    void connect();
+    return () => handle.close();
   }
 
   /**
@@ -2007,16 +2335,16 @@ export class CoreManager {
     onEvent: (event: ConversationQueueEvent) => void,
     onError?: (error: Error) => void,
   ): () => void {
-    let closed = false
-    let currentReq: http.ClientRequest | undefined
-    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
-    let lastCursor = options.afterCursor
-    let connectedInstanceKey: string | undefined
-    let needsAuthoritativeSync = true
-    let syncSeq = 0
-    let connectionLiveEventSeq = 0
-    let backoffMs = 400
-    const encodedConversationId = encodeURIComponent(conversationId)
+    let closed = false;
+    let currentReq: http.ClientRequest | undefined;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastCursor = options.afterCursor;
+    let connectedInstanceKey: string | undefined;
+    let needsAuthoritativeSync = true;
+    let syncSeq = 0;
+    let connectionLiveEventSeq = 0;
+    let backoffMs = 400;
+    const encodedConversationId = encodeURIComponent(conversationId);
 
     const syncAuthoritativeQueue = async (
       descriptor: CoreIpcDescriptor,
@@ -2028,14 +2356,14 @@ export class CoreManager {
           descriptor,
           'GET',
           `/v1/conversations/${encodedConversationId}/queue`,
-        )
+        );
         if (
           closed ||
           this.stopping ||
           seq !== syncSeq ||
           connectionLiveEventSeq !== startLiveEventSeq
         ) {
-          return
+          return;
         }
         if (queue && typeof queue === 'object') {
           onEvent({
@@ -2043,48 +2371,50 @@ export class CoreManager {
             cursor: '',
             at: new Date().toISOString(),
             queue,
-          })
+          });
         }
       } catch (error) {
         if (!closed && !this.stopping && seq === syncSeq) {
-          needsAuthoritativeSync = true
-          onError?.(error instanceof Error ? error : new Error(String(error)))
+          needsAuthoritativeSync = true;
+          onError?.(error instanceof Error ? error : new Error(String(error)));
         }
       }
-    }
+    };
 
     const scheduleReconnect = () => {
-      if (closed || this.stopping || reconnectTimer) return
-      const wait = backoffMs
-      backoffMs = Math.min(backoffMs * 2, 5_000)
+      if (closed || this.stopping || reconnectTimer) return;
+      const wait = backoffMs;
+      backoffMs = Math.min(backoffMs * 2, 5_000);
       reconnectTimer = setTimeout(() => {
-        reconnectTimer = undefined
-        void connect()
-      }, wait)
-    }
+        reconnectTimer = undefined;
+        void connect();
+      }, wait);
+    };
 
     const connect = async () => {
-      if (closed || this.stopping) return
-      let descriptor: CoreIpcDescriptor
+      if (closed || this.stopping) return;
+      let descriptor: CoreIpcDescriptor;
       try {
-        descriptor = await this.ensureDescriptor()
+        descriptor = await this.ensureDescriptor();
       } catch (error) {
-        needsAuthoritativeSync = true
-        onError?.(error instanceof Error ? error : new Error(String(error)))
-        scheduleReconnect()
-        return
+        needsAuthoritativeSync = true;
+        onError?.(error instanceof Error ? error : new Error(String(error)));
+        scheduleReconnect();
+        return;
       }
-      if (closed || this.stopping) return
+      if (closed || this.stopping) return;
 
-      const instanceKey = `${descriptor.pid}:${descriptor.port}:${descriptor.ownerToken}`
+      const instanceKey = `${descriptor.pid}:${descriptor.port}:${descriptor.ownerToken}`;
       if (connectedInstanceKey && connectedInstanceKey !== instanceKey) {
         // Core restarted or switched instances; discard stale cursor and force full snapshot resync.
-        lastCursor = undefined
-        needsAuthoritativeSync = true
+        lastCursor = undefined;
+        needsAuthoritativeSync = true;
       }
-      connectedInstanceKey = instanceKey
+      connectedInstanceKey = instanceKey;
 
-      const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
+      const query = lastCursor
+        ? `?afterCursor=${encodeURIComponent(lastCursor)}`
+        : '';
       const req = http.request(
         {
           hostname: '127.0.0.1',
@@ -2100,40 +2430,44 @@ export class CoreManager {
         },
         (res) => {
           if (res.statusCode !== 200) {
-            res.resume()
+            res.resume();
             if (res.statusCode === 401) {
-              this.descriptor = undefined
-              needsAuthoritativeSync = true
+              this.descriptor = undefined;
+              needsAuthoritativeSync = true;
             } else if (res.statusCode === 409 || res.statusCode === 410) {
-              lastCursor = undefined
-              needsAuthoritativeSync = true
+              lastCursor = undefined;
+              needsAuthoritativeSync = true;
             }
             onError?.(
               new CoreHttpError(
                 res.statusCode ?? 0,
                 `Queue SSE returned HTTP ${res.statusCode}`,
               ),
-            )
-            scheduleReconnect()
-            return
+            );
+            scheduleReconnect();
+            return;
           }
 
-          backoffMs = 400
+          backoffMs = 400;
           if (needsAuthoritativeSync || !lastCursor) {
-            needsAuthoritativeSync = false
-            const seq = ++syncSeq
-            void syncAuthoritativeQueue(descriptor, seq, connectionLiveEventSeq)
+            needsAuthoritativeSync = false;
+            const seq = ++syncSeq;
+            void syncAuthoritativeQueue(
+              descriptor,
+              seq,
+              connectionLiveEventSeq,
+            );
           }
-          let buffer = ''
-          let dataLines: string[] = []
+          let buffer = '';
+          let dataLines: string[] = [];
 
           const flushFrame = () => {
-            if (dataLines.length === 0) return
-            const rawData = dataLines.join('\n').trim()
-            dataLines = []
-            if (!rawData) return
+            if (dataLines.length === 0) return;
+            const rawData = dataLines.join('\n').trim();
+            dataLines = [];
+            if (!rawData) return;
             try {
-              const parsed = JSON.parse(rawData) as ConversationQueueEvent
+              const parsed = JSON.parse(rawData) as ConversationQueueEvent;
               if (
                 parsed &&
                 typeof parsed === 'object' &&
@@ -2142,83 +2476,83 @@ export class CoreManager {
                 parsed.queue &&
                 typeof parsed.queue === 'object'
               ) {
-                connectionLiveEventSeq += 1
-                lastCursor = parsed.cursor
-                onEvent(parsed)
+                connectionLiveEventSeq += 1;
+                lastCursor = parsed.cursor;
+                onEvent(parsed);
               }
             } catch {
               // Ignore malformed frames or heartbeats.
             }
-          }
+          };
 
-          res.setEncoding('utf8')
+          res.setEncoding('utf8');
           res.on('data', (chunk: string) => {
-            if (closed) return
-            buffer += chunk.replace(/\r\n/g, '\n')
-            let newlineIdx = buffer.indexOf('\n')
+            if (closed) return;
+            buffer += chunk.replace(/\r\n/g, '\n');
+            let newlineIdx = buffer.indexOf('\n');
             while (newlineIdx !== -1) {
-              const line = buffer.slice(0, newlineIdx)
-              buffer = buffer.slice(newlineIdx + 1)
+              const line = buffer.slice(0, newlineIdx);
+              buffer = buffer.slice(newlineIdx + 1);
               if (line === '') {
-                flushFrame()
+                flushFrame();
               } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trimStart())
+                dataLines.push(line.slice(5).trimStart());
               }
-              newlineIdx = buffer.indexOf('\n')
+              newlineIdx = buffer.indexOf('\n');
             }
-          })
+          });
 
           res.on('end', () => {
-            flushFrame()
+            flushFrame();
             if (!closed && !this.stopping) {
-              if (!lastCursor) needsAuthoritativeSync = true
-              scheduleReconnect()
+              if (!lastCursor) needsAuthoritativeSync = true;
+              scheduleReconnect();
             }
-          })
+          });
           res.on('error', (error) => {
             if (!closed && !this.stopping) {
-              if (!lastCursor) needsAuthoritativeSync = true
-              onError?.(error)
-              scheduleReconnect()
+              if (!lastCursor) needsAuthoritativeSync = true;
+              onError?.(error);
+              scheduleReconnect();
             }
-          })
+          });
         },
-      )
+      );
 
-      currentReq = req
+      currentReq = req;
       req.on('error', (error) => {
         if (!closed && !this.stopping) {
-          if (!lastCursor) needsAuthoritativeSync = true
-          onError?.(error)
-          scheduleReconnect()
+          if (!lastCursor) needsAuthoritativeSync = true;
+          onError?.(error);
+          scheduleReconnect();
         }
-      })
-      req.end()
-    }
+      });
+      req.end();
+    };
 
     const handle: ActiveSubscription = {
       close: () => {
-        if (closed) return
-        closed = true
+        if (closed) return;
+        closed = true;
         if (reconnectTimer) {
-          clearTimeout(reconnectTimer)
-          reconnectTimer = undefined
+          clearTimeout(reconnectTimer);
+          reconnectTimer = undefined;
         }
         if (currentReq) {
           try {
-            currentReq.destroy()
+            currentReq.destroy();
           } catch {
             // Ignore stream abort errors.
           }
-          currentReq = undefined
+          currentReq = undefined;
         }
-        this.activeSubscriptions.delete(handle)
+        this.activeSubscriptions.delete(handle);
       },
-    }
+    };
 
-    this.activeSubscriptions.add(handle)
-    void connect()
-    return () => handle.close()
+    this.activeSubscriptions.add(handle);
+    void connect();
+    return () => handle.close();
   }
 
   /**
@@ -2229,32 +2563,32 @@ export class CoreManager {
     onSignal: (signal: MiniAppPresenterSignal) => void,
     onError?: (error: Error) => void,
   ): () => void {
-    let closed = false
-    let currentReq: http.ClientRequest | undefined
-    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
-    let backoffMs = 400
+    let closed = false;
+    let currentReq: http.ClientRequest | undefined;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let backoffMs = 400;
 
     const scheduleReconnect = () => {
-      if (closed || this.stopping || reconnectTimer) return
-      const wait = backoffMs
-      backoffMs = Math.min(backoffMs * 2, 5_000)
+      if (closed || this.stopping || reconnectTimer) return;
+      const wait = backoffMs;
+      backoffMs = Math.min(backoffMs * 2, 5_000);
       reconnectTimer = setTimeout(() => {
-        reconnectTimer = undefined
-        void connect()
-      }, wait)
-    }
+        reconnectTimer = undefined;
+        void connect();
+      }, wait);
+    };
 
     const connect = async () => {
-      if (closed || this.stopping) return
-      let descriptor: CoreIpcDescriptor
+      if (closed || this.stopping) return;
+      let descriptor: CoreIpcDescriptor;
       try {
-        descriptor = await this.ensureDescriptor()
+        descriptor = await this.ensureDescriptor();
       } catch (error) {
-        onError?.(error instanceof Error ? error : new Error(String(error)))
-        scheduleReconnect()
-        return
+        onError?.(error instanceof Error ? error : new Error(String(error)));
+        scheduleReconnect();
+        return;
       }
-      if (closed || this.stopping) return
+      if (closed || this.stopping) return;
 
       const req = http.request(
         {
@@ -2271,109 +2605,109 @@ export class CoreManager {
         },
         (res) => {
           if (res.statusCode !== 200) {
-            res.resume()
+            res.resume();
             if (res.statusCode === 401) {
-              this.descriptor = undefined
+              this.descriptor = undefined;
             }
             onError?.(
               new CoreHttpError(
                 res.statusCode ?? 0,
                 `MiniApp signals SSE returned HTTP ${res.statusCode}`,
               ),
-            )
-            scheduleReconnect()
-            return
+            );
+            scheduleReconnect();
+            return;
           }
 
-          backoffMs = 400
-          let buffer = ''
-          let dataLines: string[] = []
+          backoffMs = 400;
+          let buffer = '';
+          let dataLines: string[] = [];
 
           const flushFrame = () => {
-            if (dataLines.length === 0) return
-            const rawData = dataLines.join('\n').trim()
-            dataLines = []
-            if (!rawData) return
+            if (dataLines.length === 0) return;
+            const rawData = dataLines.join('\n').trim();
+            dataLines = [];
+            if (!rawData) return;
             try {
-              const parsed = JSON.parse(rawData) as MiniAppPresenterSignal
+              const parsed = JSON.parse(rawData) as MiniAppPresenterSignal;
               if (
                 parsed &&
                 typeof parsed === 'object' &&
                 typeof parsed.kind === 'string' &&
                 typeof parsed.appId === 'string'
               ) {
-                onSignal(parsed)
+                onSignal(parsed);
               }
             } catch {
               // Ignore malformed frames or heartbeats.
             }
-          }
+          };
 
-          res.setEncoding('utf8')
+          res.setEncoding('utf8');
           res.on('data', (chunk: string) => {
-            if (closed) return
-            buffer += chunk.replace(/\r\n/g, '\n')
-            let newlineIdx = buffer.indexOf('\n')
+            if (closed) return;
+            buffer += chunk.replace(/\r\n/g, '\n');
+            let newlineIdx = buffer.indexOf('\n');
             while (newlineIdx !== -1) {
-              const line = buffer.slice(0, newlineIdx)
-              buffer = buffer.slice(newlineIdx + 1)
+              const line = buffer.slice(0, newlineIdx);
+              buffer = buffer.slice(newlineIdx + 1);
               if (line === '') {
-                flushFrame()
+                flushFrame();
               } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trimStart())
+                dataLines.push(line.slice(5).trimStart());
               }
-              newlineIdx = buffer.indexOf('\n')
+              newlineIdx = buffer.indexOf('\n');
             }
-          })
+          });
 
           res.on('end', () => {
-            flushFrame()
+            flushFrame();
             if (!closed && !this.stopping) {
-              scheduleReconnect()
+              scheduleReconnect();
             }
-          })
+          });
           res.on('error', (error) => {
             if (!closed && !this.stopping) {
-              onError?.(error)
-              scheduleReconnect()
+              onError?.(error);
+              scheduleReconnect();
             }
-          })
+          });
         },
-      )
+      );
 
-      currentReq = req
+      currentReq = req;
       req.on('error', (error) => {
         if (!closed && !this.stopping) {
-          onError?.(error)
-          scheduleReconnect()
+          onError?.(error);
+          scheduleReconnect();
         }
-      })
-      req.end()
-    }
+      });
+      req.end();
+    };
 
     const handle: ActiveSubscription = {
       close: () => {
-        if (closed) return
-        closed = true
+        if (closed) return;
+        closed = true;
         if (reconnectTimer) {
-          clearTimeout(reconnectTimer)
-          reconnectTimer = undefined
+          clearTimeout(reconnectTimer);
+          reconnectTimer = undefined;
         }
         if (currentReq) {
           try {
-            currentReq.destroy()
+            currentReq.destroy();
           } catch {
             // Ignore stream abort errors.
           }
-          currentReq = undefined
+          currentReq = undefined;
         }
-        this.activeSubscriptions.delete(handle)
+        this.activeSubscriptions.delete(handle);
       },
-    }
+    };
 
-    this.activeSubscriptions.add(handle)
-    void connect()
-    return () => handle.close()
+    this.activeSubscriptions.add(handle);
+    void connect();
+    return () => handle.close();
   }
 
   /**
@@ -2381,70 +2715,76 @@ export class CoreManager {
    * from the system tray (never called when merely closing the Shell window).
    */
   async stop(): Promise<void> {
-    this.stopping = true
+    this.stopping = true;
     for (const sub of [...this.activeSubscriptions]) {
-      sub.close()
+      sub.close();
     }
-    this.miniAppViewTokens.clear()
+    this.miniAppViewTokens.clear();
 
-    const descriptor = this.descriptor
-    const child = this.child
-    const owned = this.ownedSidecar
-    this.child = undefined
-    this.descriptor = undefined
-    this.ownedSidecar = false
-    this.emitStatus()
+    const descriptor = this.descriptor;
+    const child = this.child;
+    const owned = this.ownedSidecar;
+    this.child = undefined;
+    this.descriptor = undefined;
+    this.ownedSidecar = false;
+    this.emitStatus();
 
     // Never terminate an externally managed Core daemon that this Electron instance did not spawn.
     if (!owned) {
-      return
+      return;
     }
 
     if (descriptor) {
       try {
-        await this.rawJsonRequest(descriptor, 'POST', '/v1/shutdown', {}, 2_000)
+        await this.rawJsonRequest(
+          descriptor,
+          'POST',
+          '/v1/shutdown',
+          {},
+          2_000,
+        );
       } catch {
         // Core may already be stopping or unreachable; fall back to child signal below.
       }
     }
 
     if (!child || child.exitCode !== null || child.killed) {
-      return
+      return;
     }
 
     await new Promise<void>((resolve) => {
-      let settled = false
+      let settled = false;
       const finish = () => {
-        if (settled) return
-        settled = true
-        clearTimeout(graceTimer)
-        clearTimeout(killTimer)
-        resolve()
-      }
+        if (settled) return;
+        settled = true;
+        clearTimeout(graceTimer);
+        clearTimeout(killTimer);
+        resolve();
+      };
 
-      child.once('exit', finish)
+      child.once('exit', finish);
 
       // Give graceful /v1/shutdown a brief window before signalling the child process.
       const graceTimer = setTimeout(() => {
         if (child.exitCode === null) {
           try {
-            child.kill('SIGTERM')
+            child.kill('SIGTERM');
           } catch {
-            finish()
+            finish();
           }
         }
-      }, 1_200)
+      }, 1_200);
 
       const killTimer = setTimeout(() => {
         if (child.exitCode === null) {
           try {
-            child.kill('SIGKILL')
+            child.kill('SIGKILL');
           } catch {
             // Ignore final kill errors.
           }
         }
-        finish()
-      }, SHUTDOWN_WAIT_MS)
-    })
+        finish();
+      }, SHUTDOWN_WAIT_MS);
+    });
   }
 }

@@ -45,6 +45,7 @@ allowBuilds:
   canvas: false
   electron: true
   esbuild: true
+  lefthook: false
   protobufjs: false
 
 patchedDependencies:

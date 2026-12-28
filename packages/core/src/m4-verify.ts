@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   cpSync,
+  type Dirent,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -14,7 +15,16 @@ import http from 'node:http';
 import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-
+import {
+  createMiniAppLoopbackAuthStore,
+  createMiniAppNodeRuntimeAdapter,
+  getMiniAppAgentHostBridge,
+  getMiniAppLoopbackCredential,
+  type MiniAppCandidate,
+  PluginMcpRuntime,
+  readOptionalMiniAppContribution,
+  setMiniAppAgentHostBridge,
+} from '@mavis/local-runtime-v2';
 import type {
   MiniAppAgentAccessScope,
   MiniAppAgentAgents,
@@ -25,17 +35,6 @@ import type {
   MiniAppAgentSessionsResult,
   MiniAppAgentStreamFrame,
 } from '@tiny-bunny/core-contract';
-import {
-  MINIAPP_LOOPBACK_AUTH_HEADER,
-  PluginMcpRuntime,
-  createMiniAppLoopbackAuthStore,
-  createMiniAppNodeRuntimeAdapter,
-  getMiniAppAgentHostBridge,
-  getMiniAppLoopbackCredential,
-  readOptionalMiniAppContribution,
-  setMiniAppAgentHostBridge,
-  type MiniAppCandidate,
-} from '@mavis/local-runtime-v2';
 
 import {
   enforceZeroTelemetryEnvironment,
@@ -158,7 +157,10 @@ const EXPECTED_ALL_21_IDS = [
 ].sort();
 
 const MCP_READONLY_TOOL_BY_PLUGIN: Readonly<
-  Record<string, { readonly tool: string; readonly args: Record<string, unknown> }>
+  Record<
+    string,
+    { readonly tool: string; readonly args: Record<string, unknown> }
+  >
 > = Object.freeze({
   'self-drive-route-planner': { tool: 'map_open', args: {} },
   'chinese-divination': { tool: 'divination_almanac', args: {} },
@@ -204,7 +206,9 @@ function sanitizeValueRecursive(
   }
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    for (const [key, entry] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
       const cleanKey = sanitizeTextForReport(key, replacements);
       out[cleanKey] = sanitizeValueRecursive(entry, replacements);
     }
@@ -241,9 +245,14 @@ function readJsonObject(filePath: string): Record<string, unknown> {
   return JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
 }
 
-function collectDeclaredMcpServers(packageRoot: string, pluginJson: Record<string, unknown>): string[] {
+function collectDeclaredMcpServers(
+  packageRoot: string,
+  pluginJson: Record<string, unknown>,
+): string[] {
   const names: string[] = [];
-  const rawFiles = Array.isArray(pluginJson.mcpServers) ? pluginJson.mcpServers : [];
+  const rawFiles = Array.isArray(pluginJson.mcpServers)
+    ? pluginJson.mcpServers
+    : [];
   for (const rel of rawFiles) {
     if (typeof rel !== 'string' || !rel.trim()) continue;
     const full = path.join(packageRoot, rel);
@@ -259,7 +268,9 @@ function collectDeclaredMcpServers(packageRoot: string, pluginJson: Record<strin
   return names;
 }
 
-function discoverOfficialSamples(samplesRoot: string): readonly DiscoveredSample[] {
+function discoverOfficialSamples(
+  samplesRoot: string,
+): readonly DiscoveredSample[] {
   const found: DiscoveredSample[] = [];
   const visit = (dir: string, depth: number): void => {
     if (depth > 4) return;
@@ -272,7 +283,8 @@ function discoverOfficialSamples(samplesRoot: string): readonly DiscoveredSample
           ? pluginJson.name.trim()
           : path.basename(dir);
       const displayName =
-        typeof pluginJson.displayName === 'string' && pluginJson.displayName.trim()
+        typeof pluginJson.displayName === 'string' &&
+        pluginJson.displayName.trim()
           ? pluginJson.displayName.trim()
           : pluginId;
       found.push({
@@ -286,7 +298,12 @@ function discoverOfficialSamples(samplesRoot: string): readonly DiscoveredSample
     }
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'docs') continue;
+      if (
+        entry.name === '.git' ||
+        entry.name === 'node_modules' ||
+        entry.name === 'docs'
+      )
+        continue;
       visit(path.join(dir, entry.name), depth + 1);
     }
   };
@@ -306,7 +323,12 @@ function isTextAssetMime(mime: unknown): boolean {
 }
 
 function normalizeStagedAssetsLineEndings(stagedPluginDir: string): void {
-  const assetsJsonPath = path.join(stagedPluginDir, 'miniapp', 'node', 'assets.json');
+  const assetsJsonPath = path.join(
+    stagedPluginDir,
+    'miniapp',
+    'node',
+    'assets.json',
+  );
   if (!existsSync(assetsJsonPath)) return;
   let rawAssets: unknown;
   try {
@@ -314,10 +336,12 @@ function normalizeStagedAssetsLineEndings(stagedPluginDir: string): void {
   } catch {
     return;
   }
-  if (!rawAssets || typeof rawAssets !== 'object' || Array.isArray(rawAssets)) return;
+  if (!rawAssets || typeof rawAssets !== 'object' || Array.isArray(rawAssets))
+    return;
   const clientRoot = path.resolve(stagedPluginDir, 'miniapp', 'client');
   for (const rawEntry of Object.values(rawAssets as Record<string, unknown>)) {
-    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry))
+      continue;
     const entry = rawEntry as {
       readonly type?: unknown;
       readonly bytes?: unknown;
@@ -326,7 +350,11 @@ function normalizeStagedAssetsLineEndings(stagedPluginDir: string): void {
     };
     if (entry.gzip === true) continue;
     if (typeof entry.file !== 'string' || !entry.file.trim()) continue;
-    if (typeof entry.bytes !== 'number' || !Number.isInteger(entry.bytes) || entry.bytes < 0) {
+    if (
+      typeof entry.bytes !== 'number' ||
+      !Number.isInteger(entry.bytes) ||
+      entry.bytes < 0
+    ) {
       continue;
     }
     if (!isTextAssetMime(entry.type)) continue;
@@ -336,14 +364,20 @@ function normalizeStagedAssetsLineEndings(stagedPluginDir: string): void {
     if (!existsSync(assetPath)) continue;
     const currentBuf = readFileSync(assetPath);
     if (currentBuf.length === entry.bytes) continue;
-    const lfBuf = Buffer.from(currentBuf.toString('utf8').replace(/\r\n/gu, '\n'), 'utf8');
+    const lfBuf = Buffer.from(
+      currentBuf.toString('utf8').replace(/\r\n/gu, '\n'),
+      'utf8',
+    );
     if (lfBuf.length === entry.bytes) {
       writeFileSync(assetPath, lfBuf);
     }
   }
 }
 
-function stageIsolatedSamplePackage(sourceRoot: string, destRoot: string): void {
+function stageIsolatedSamplePackage(
+  sourceRoot: string,
+  destRoot: string,
+): void {
   cpSync(sourceRoot, destRoot, { recursive: true });
   normalizeStagedAssetsLineEndings(destRoot);
 }
@@ -358,7 +392,7 @@ function resolveBundledHostRunnerPath(): string {
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
-  return candidates[0]!;
+  return candidates[0];
 }
 
 function rawHttpRequest(options: {
@@ -398,7 +432,9 @@ function rawHttpRequest(options: {
       },
     );
     req.once('timeout', () => {
-      req.destroy(new Error(`HTTP request timed out: ${options.method} ${options.path}`));
+      req.destroy(
+        new Error(`HTTP request timed out: ${options.method} ${options.path}`),
+      );
     });
     req.once('error', reject);
     if (options.body !== undefined) {
@@ -533,14 +569,26 @@ function captureMinimaxSnapshot(): MinimaxDirSnapshot {
   const subtreeStats: M4SubtreeSnapshotStats[] = [];
 
   if (!existsSync(root)) {
-    return { exists: false, topLevelMtimeMs: null, topLevelEntries, files, subtreeStats };
+    return {
+      exists: false,
+      topLevelMtimeMs: null,
+      topLevelEntries,
+      files,
+      subtreeStats,
+    };
   }
 
   let topLevelMtimeMs: number | null = null;
   try {
     topLevelMtimeMs = statSync(root).mtimeMs;
   } catch {
-    return { exists: true, topLevelMtimeMs: null, topLevelEntries, files, subtreeStats };
+    return {
+      exists: true,
+      topLevelMtimeMs: null,
+      topLevelEntries,
+      files,
+      subtreeStats,
+    };
   }
 
   try {
@@ -581,7 +629,7 @@ function captureMinimaxSnapshot(): MinimaxDirSnapshot {
         truncated = true;
         return;
       }
-      let entries;
+      let entries: Dirent[];
       try {
         entries = readdirSync(dir, { withFileTypes: true });
       } catch {
@@ -611,7 +659,13 @@ function captureMinimaxSnapshot(): MinimaxDirSnapshot {
     });
   }
 
-  return { exists: true, topLevelMtimeMs, topLevelEntries, files, subtreeStats };
+  return {
+    exists: true,
+    topLevelMtimeMs,
+    topLevelEntries,
+    files,
+    subtreeStats,
+  };
 }
 
 function diffMinimaxSnapshots(
@@ -648,7 +702,10 @@ function diffMinimaxSnapshots(
     if (!beforeStat) {
       addedCount += 1;
       buckets.add(bucketOf(key));
-    } else if (beforeStat.size !== afterStat.size || beforeStat.mtimeMs !== afterStat.mtimeMs) {
+    } else if (
+      beforeStat.size !== afterStat.size ||
+      beforeStat.mtimeMs !== afterStat.mtimeMs
+    ) {
       modifiedCount += 1;
       buckets.add(bucketOf(key));
     }
@@ -687,7 +744,8 @@ function cleanupTempDataDirBestEffort(dataDir: string): void {
       retryDelay: 150,
     });
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN';
+    const code =
+      (error as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN';
     console.warn(
       `[tiny-bunny] Warning: temp verification dataDir cleanup deferred after retries (code=${code}); report output was preserved.`,
     );
@@ -697,16 +755,24 @@ function cleanupTempDataDirBestEffort(dataDir: string): void {
 /**
  * M4-U4-Node: real host-runner child process calling `context.agent` over U4 IPC.
  */
-async function verifyM4U4NodeAgentIpc(dataDir: string): Promise<M4VerifyCheckResult> {
+async function verifyM4U4NodeAgentIpc(
+  dataDir: string,
+): Promise<M4VerifyCheckResult> {
   const runnerPath = resolveBundledHostRunnerPath();
-  assert.ok(existsSync(runnerPath), `Bundled host-runner not found at ${runnerPath}`);
+  assert.ok(
+    existsSync(runnerPath),
+    `Bundled host-runner not found at ${runnerPath}`,
+  );
 
   const u4Dir = path.join(dataDir, 'm4-u4-node');
   mkdirSync(u4Dir, { recursive: true });
 
   const manifestMap = new Map<
     string,
-    { readonly agentAccess?: readonly MiniAppAgentAccessScope[]; readonly agentConcurrency?: number }
+    {
+      readonly agentAccess?: readonly MiniAppAgentAccessScope[];
+      readonly agentConcurrency?: number;
+    }
   >([
     ['u4-agent-probe', { agentAccess: ['session.run'], agentConcurrency: 2 }],
     ['u4-budget-probe', { agentAccess: ['session.run'], agentConcurrency: 32 }],
@@ -752,7 +818,8 @@ async function verifyM4U4NodeAgentIpc(dataDir: string): Promise<M4VerifyCheckRes
     loopbackAuthStore: authStore,
     agentBridge: hostBridge,
     runnerStartTimeoutMs: 10_000,
-    resolvePluginDataDir: (pluginId) => path.join(u4Dir, 'plugin-data', pluginId),
+    resolvePluginDataDir: (pluginId) =>
+      path.join(u4Dir, 'plugin-data', pluginId),
     verifyCandidate: async () => true,
     materializePackage: async ({ sourceRoot, targetRoot }) => {
       cpSync(sourceRoot, targetRoot, { recursive: true });
@@ -764,8 +831,16 @@ async function verifyM4U4NodeAgentIpc(dataDir: string): Promise<M4VerifyCheckRes
     const pkgRoot = path.join(u4Dir, 'fixtures', pluginId);
     mkdirSync(path.join(pkgRoot, 'miniapp', 'client'), { recursive: true });
     mkdirSync(path.join(pkgRoot, 'miniapp', 'node'), { recursive: true });
-    writeFileSync(path.join(pkgRoot, 'miniapp', 'client', 'index.html'), '<h1>u4</h1>', 'utf8');
-    writeFileSync(path.join(pkgRoot, 'miniapp', 'node', 'server.mjs'), serverCode, 'utf8');
+    writeFileSync(
+      path.join(pkgRoot, 'miniapp', 'client', 'index.html'),
+      '<h1>u4</h1>',
+      'utf8',
+    );
+    writeFileSync(
+      path.join(pkgRoot, 'miniapp', 'node', 'server.mjs'),
+      serverCode,
+      'utf8',
+    );
     return pkgRoot;
   };
 
@@ -775,7 +850,9 @@ async function verifyM4U4NodeAgentIpc(dataDir: string): Promise<M4VerifyCheckRes
     agentAccess?: readonly MiniAppAgentAccessScope[],
     agentConcurrency?: number,
   ): MiniAppCandidate => {
-    const digest = createHash('sha256').update(`${pluginId}:${packageRoot}`).digest('hex');
+    const digest = createHash('sha256')
+      .update(`${pluginId}:${packageRoot}`)
+      .digest('hex');
     return {
       pluginId,
       packageRoot,
@@ -1092,18 +1169,30 @@ export async function start(context) {
       port: rtNoAgent.port,
       method: 'GET',
       path: '/info',
-      headers: { Host: `127.0.0.1:${rtNoAgent.port}`, [cred.headerName]: cred.token },
+      headers: {
+        Host: `127.0.0.1:${rtNoAgent.port}`,
+        [cred.headerName]: cred.token,
+      },
     });
     assert.equal(infoRes.status, 200);
     const info = infoRes.json<{ hasAgent: boolean }>();
-    assert.equal(info.hasAgent, false, 'Plugin without agentAccess must have context.agent === undefined');
+    assert.equal(
+      info.hasAgent,
+      false,
+      'Plugin without agentAccess must have context.agent === undefined',
+    );
   } finally {
     await rtNoAgent.stop();
   }
 
   // B. Plugin WITH agentAccess: ['session.run'], agentConcurrency: 2
   const rtAgent = await adapter.prepare({
-    candidate: makeCandidate('u4-agent-probe', agentProbeRoot, ['session.run'], 2),
+    candidate: makeCandidate(
+      'u4-agent-probe',
+      agentProbeRoot,
+      ['session.run'],
+      2,
+    ),
     processGeneration: 'gen-agent-1',
     signal: new AbortController().signal,
     onLog: () => undefined,
@@ -1111,7 +1200,10 @@ export async function start(context) {
   try {
     const cred = authStore.get('u4-agent-probe', 'gen-agent-1');
     assert.ok(cred);
-    const headers = { Host: `127.0.0.1:${rtAgent.port}`, [cred.headerName]: cred.token };
+    const headers = {
+      Host: `127.0.0.1:${rtAgent.port}`,
+      [cred.headerName]: cred.token,
+    };
 
     const infoRes = await rawHttpRequest({
       port: rtAgent.port,
@@ -1124,8 +1216,15 @@ export async function start(context) {
       hasAgent: boolean;
       startCallError: { code: string; retryable: boolean } | null;
     }>();
-    assert.equal(info.hasAgent, true, 'Plugin with session.run must receive context.agent');
-    assert.ok(info.startCallError, 'Calling context.agent inside start(context) must reject');
+    assert.equal(
+      info.hasAgent,
+      true,
+      'Plugin with session.run must receive context.agent',
+    );
+    assert.ok(
+      info.startCallError,
+      'Calling context.agent inside start(context) must reject',
+    );
     assert.equal(info.startCallError.code, 'AGENT_UNAVAILABLE');
 
     const suiteRes = await rawHttpRequest({
@@ -1135,14 +1234,33 @@ export async function start(context) {
       headers,
       timeoutMs: 30_000,
     });
-    assert.equal(suiteRes.status, 200, `U4 Node suite failed: ${suiteRes.body}`);
+    assert.equal(
+      suiteRes.status,
+      200,
+      `U4 Node suite failed: ${suiteRes.body}`,
+    );
     const body = suiteRes.json<Record<string, unknown>>();
     assert.equal(body.ok, true);
-    assert.equal(body.hasHostModelOnNode, false, 'Node models() must not include host');
-    assert.equal(body.hasMainAgent, false, 'agents() must not include alias main');
-    assert.equal((body.mainRejected as { code: string }).code, 'INVALID_ARGUMENTS');
+    assert.equal(
+      body.hasHostModelOnNode,
+      false,
+      'Node models() must not include host',
+    );
+    assert.equal(
+      body.hasMainAgent,
+      false,
+      'agents() must not include alias main',
+    );
+    assert.equal(
+      (body.mainRejected as { code: string }).code,
+      'INVALID_ARGUMENTS',
+    );
     assert.equal(body.runStatus, 'finished');
-    assert.equal(body.runVariant, '', 'variant: "" must be preserved end-to-end');
+    assert.equal(
+      body.runVariant,
+      '',
+      'variant: "" must be preserved end-to-end',
+    );
     const eventTypes = body.eventTypes as string[];
     for (const expectedType of [
       'turn.started',
@@ -1152,26 +1270,53 @@ export async function start(context) {
       'message.committed',
       'turn.finished',
     ]) {
-      assert.ok(eventTypes.includes(expectedType), `Missing event type ${expectedType}`);
+      assert.ok(
+        eventTypes.includes(expectedType),
+        `Missing event type ${expectedType}`,
+      );
     }
-    assert.equal((body.agentChangeRejected as { code: string }).code, 'INVALID_ARGUMENTS');
+    assert.equal(
+      (body.agentChangeRejected as { code: string }).code,
+      'INVALID_ARGUMENTS',
+    );
     assert.ok(String(body.permAllowText).includes('permission=allowOnce'));
     assert.ok(String(body.permDenyText).includes('permission=deny'));
-    assert.equal((body.allowAlwaysRejected as { code: string }).code, 'INVALID_ARGUMENTS');
+    assert.equal(
+      (body.allowAlwaysRejected as { code: string }).code,
+      'INVALID_ARGUMENTS',
+    );
     assert.ok(String(body.childPermText).includes('child=true'));
     assert.ok(String(body.permAutoDenyText).includes('auto-denied'));
     assert.equal((body.earlyAnswerError as { code: string }).code, 'BUSY');
-    assert.equal((body.earlyAnswerError as { reason: string }).reason, 'session_busy');
+    assert.equal(
+      (body.earlyAnswerError as { reason: string }).reason,
+      'session_busy',
+    );
     assert.equal(body.ansStatus, 'finished');
     assert.ok(String(body.ansText).includes('detailed'));
-    assert.equal((body.dupAnswerError as { code: string }).code, 'REQUEST_NOT_FOUND');
-    assert.equal((body.unknownOutcomeErr as { code: string }).code, 'AGENT_OUTCOME_UNKNOWN');
-    assert.equal((body.unknownOutcomeErr as { retryable: boolean }).retryable, false);
+    assert.equal(
+      (body.dupAnswerError as { code: string }).code,
+      'REQUEST_NOT_FOUND',
+    );
+    assert.equal(
+      (body.unknownOutcomeErr as { code: string }).code,
+      'AGENT_OUTCOME_UNKNOWN',
+    );
+    assert.equal(
+      (body.unknownOutcomeErr as { retryable: boolean }).retryable,
+      false,
+    );
     assert.deepEqual(body.queuedPositions, [1, 2, 3, 4, 5, 6, 7, 8]);
     assert.equal((body.queueFullErr as { code: string }).code, 'BUSY');
     assert.equal((body.queueFullErr as { retryable: boolean }).retryable, true);
-    assert.equal((body.queueFullErr as { reason: string }).reason, 'queue_full');
-    assert.equal((body.queuedCancelErr as { code: string }).code, 'REQUEST_CANCELLED');
+    assert.equal(
+      (body.queueFullErr as { reason: string }).reason,
+      'queue_full',
+    );
+    assert.equal(
+      (body.queuedCancelErr as { code: string }).code,
+      'REQUEST_CANCELLED',
+    );
     assert.equal(body.abortedActiveStatus, 'aborted');
     suiteEvidence = body;
   } finally {
@@ -1180,7 +1325,12 @@ export async function start(context) {
 
   // C. 16 ordinary + 16 separate reply budget verification
   const rtBudget = await adapter.prepare({
-    candidate: makeCandidate('u4-budget-probe', budgetProbeRoot, ['session.run'], 32),
+    candidate: makeCandidate(
+      'u4-budget-probe',
+      budgetProbeRoot,
+      ['session.run'],
+      32,
+    ),
     processGeneration: 'gen-budget-1',
     signal: new AbortController().signal,
     onLog: () => undefined,
@@ -1192,7 +1342,10 @@ export async function start(context) {
       port: rtBudget.port,
       method: 'GET',
       path: '/run-budget-16',
-      headers: { Host: `127.0.0.1:${rtBudget.port}`, [cred.headerName]: cred.token },
+      headers: {
+        Host: `127.0.0.1:${rtBudget.port}`,
+        [cred.headerName]: cred.token,
+      },
       timeoutMs: 30_000,
     });
     assert.equal(res.status, 200, `16+16 budget check failed: ${res.body}`);
@@ -1274,7 +1427,11 @@ async function verifyM4PageGatewayAndSessionRead(
       method: 'POST',
       path: '/v1/wish',
       headers: authHeaders(),
-      body: JSON.stringify({ text: 'M4 host session check', attachments: [], folders: [] }),
+      body: JSON.stringify({
+        text: 'M4 host session check',
+        attachments: [],
+        folders: [],
+      }),
     });
     assert.equal(wishRes.status, 204);
     await server.engine.waitForIdle();
@@ -1287,7 +1444,10 @@ async function verifyM4PageGatewayAndSessionRead(
       headers: authHeaders(),
     });
     assert.equal(noAccessModels.status, 403);
-    assert.equal(noAccessModels.json<{ error: { code: string } }>().error.code, 'not_permitted');
+    assert.equal(
+      noAccessModels.json<{ error: { code: string } }>().error.code,
+      'not_permitted',
+    );
 
     // 2. cq-viewer (session.run + session.read): models(with host), agents, create, SSE run/answer, open, cancel
     const modelsRes = await rawHttpRequest({
@@ -1299,7 +1459,10 @@ async function verifyM4PageGatewayAndSessionRead(
     assert.equal(modelsRes.status, 200);
     const models = modelsRes.json<MiniAppAgentModels>();
     assert.ok(models.models.length > 0);
-    assert.ok(models.host, 'Page models() with inChat=1 must include host model');
+    assert.ok(
+      models.host,
+      'Page models() with inChat=1 must include host model',
+    );
 
     const agentsRes = await rawHttpRequest({
       port: server.port,
@@ -1309,8 +1472,13 @@ async function verifyM4PageGatewayAndSessionRead(
     });
     assert.equal(agentsRes.status, 200);
     const agents = agentsRes.json<MiniAppAgentAgents>();
-    assert.ok(agents.agents.some((a) => a.name === 'app-cq-viewer' && a.primary));
-    assert.equal(agents.agents.some((a) => a.name === 'main'), false);
+    assert.ok(
+      agents.agents.some((a) => a.name === 'app-cq-viewer' && a.primary),
+    );
+    assert.equal(
+      agents.agents.some((a) => a.name === 'main'),
+      false,
+    );
 
     // Reject main alias on create
     const mainCreateRes = await rawHttpRequest({
@@ -1321,7 +1489,10 @@ async function verifyM4PageGatewayAndSessionRead(
       body: JSON.stringify({ agent: 'main', inChat: true }),
     });
     assert.equal(mainCreateRes.status, 400);
-    assert.equal(mainCreateRes.json<{ error: { code: string } }>().error.code, 'invalid_request');
+    assert.equal(
+      mainCreateRes.json<{ error: { code: string } }>().error.code,
+      'invalid_request',
+    );
 
     // Create hidden session for cq-viewer
     const createRes = await rawHttpRequest({
@@ -1332,7 +1503,9 @@ async function verifyM4PageGatewayAndSessionRead(
       body: JSON.stringify({ inChat: true }),
     });
     assert.equal(createRes.status, 200);
-    const { sessionId: cqHiddenSession } = createRes.json<{ sessionId: string }>();
+    const { sessionId: cqHiddenSession } = createRes.json<{
+      sessionId: string;
+    }>();
     assert.ok(cqHiddenSession);
 
     // Reject changing agent on existing session
@@ -1349,7 +1522,10 @@ async function verifyM4PageGatewayAndSessionRead(
       }),
     });
     assert.equal(changeAgentRes.status, 400);
-    assert.equal(changeAgentRes.json<{ error: { code: string } }>().error.code, 'invalid_request');
+    assert.equal(
+      changeAgentRes.json<{ error: { code: string } }>().error.code,
+      'invalid_request',
+    );
 
     // Cross-plugin isolation: momo-collab MUST NOT continue or open cq-viewer's session
     const crossRunRes = await rawHttpRequest({
@@ -1357,10 +1533,17 @@ async function verifyM4PageGatewayAndSessionRead(
       method: 'POST',
       path: '/v1/miniapps/momo-collab/agent/run',
       headers: authHeaders(),
-      body: JSON.stringify({ sessionId: cqHiddenSession, text: 'steal session', inChat: true }),
+      body: JSON.stringify({
+        sessionId: cqHiddenSession,
+        text: 'steal session',
+        inChat: true,
+      }),
     });
     assert.equal(crossRunRes.status, 404);
-    assert.equal(crossRunRes.json<{ error: { code: string } }>().error.code, 'session_not_found');
+    assert.equal(
+      crossRunRes.json<{ error: { code: string } }>().error.code,
+      'session_not_found',
+    );
 
     const crossOpenRes = await rawHttpRequest({
       port: server.port,
@@ -1370,7 +1553,10 @@ async function verifyM4PageGatewayAndSessionRead(
       body: JSON.stringify({ sessionId: cqHiddenSession, inChat: true }),
     });
     assert.equal(crossOpenRes.status, 404);
-    assert.equal(crossOpenRes.json<{ error: { code: string } }>().error.code, 'session_not_found');
+    assert.equal(
+      crossOpenRes.json<{ error: { code: string } }>().error.code,
+      'session_not_found',
+    );
 
     // open(sessionId) outside chat rejects not_permitted; inside chat succeeds idempotently
     const openOutsideRes = await rawHttpRequest({
@@ -1381,7 +1567,10 @@ async function verifyM4PageGatewayAndSessionRead(
       body: JSON.stringify({ sessionId: cqHiddenSession, inChat: false }),
     });
     assert.equal(openOutsideRes.status, 403);
-    assert.equal(openOutsideRes.json<{ error: { code: string } }>().error.code, 'not_permitted');
+    assert.equal(
+      openOutsideRes.json<{ error: { code: string } }>().error.code,
+      'not_permitted',
+    );
 
     const openOk1 = await rawHttpRequest({
       port: server.port,
@@ -1415,10 +1604,14 @@ async function verifyM4PageGatewayAndSessionRead(
     });
     assert.equal(sseRun.status, 200);
     const sseEvents = sseRun.frames
-      .filter((f): f is { type: 'event'; event: MiniAppAgentRunEvent } => f.type === 'event')
+      .filter(
+        (f): f is { type: 'event'; event: MiniAppAgentRunEvent } =>
+          f.type === 'event',
+      )
       .map((f) => f.event.type);
     const sseResultFrame = sseRun.frames.find(
-      (f): f is { type: 'result'; result: MiniAppAgentRunResult } => f.type === 'result',
+      (f): f is { type: 'result'; result: MiniAppAgentRunResult } =>
+        f.type === 'result',
     );
     assert.ok(sseResultFrame, 'SSE run must terminate with result frame');
     assert.equal(sseResultFrame.result.status, 'finished');
@@ -1451,7 +1644,8 @@ async function verifyM4PageGatewayAndSessionRead(
     assert.equal(cancelRes.status, 204);
     const cancelledSse = await slowSsePromise;
     const cancelledResult = cancelledSse.frames.find(
-      (f): f is { type: 'result'; result: MiniAppAgentRunResult } => f.type === 'result',
+      (f): f is { type: 'result'; result: MiniAppAgentRunResult } =>
+        f.type === 'result',
     );
     assert.equal(cancelledResult?.result.status, 'aborted');
 
@@ -1469,7 +1663,10 @@ async function verifyM4PageGatewayAndSessionRead(
         inChat: true,
       }),
       onFrame: (frame) => {
-        if (frame.type === 'event' && frame.event.type === 'permission.requested') {
+        if (
+          frame.type === 'event' &&
+          frame.event.type === 'permission.requested'
+        ) {
           const reqId = frame.event.requestId;
           const sessId = frame.event.sessionId;
           void rawHttpRequest({
@@ -1477,7 +1674,11 @@ async function verifyM4PageGatewayAndSessionRead(
             method: 'POST',
             path: '/v1/miniapps/cq-viewer/agent/reply',
             headers: authHeaders(),
-            body: JSON.stringify({ sessionId: sessId, requestId: reqId, decision: 'allowAlways' }),
+            body: JSON.stringify({
+              sessionId: sessId,
+              requestId: reqId,
+              decision: 'allowAlways',
+            }),
           })
             .then((badRes) => {
               pageAllowAlwaysStatus = badRes.status;
@@ -1486,7 +1687,11 @@ async function verifyM4PageGatewayAndSessionRead(
                 method: 'POST',
                 path: '/v1/miniapps/cq-viewer/agent/reply',
                 headers: authHeaders(),
-                body: JSON.stringify({ sessionId: sessId, requestId: reqId, decision: 'allowOnce' }),
+                body: JSON.stringify({
+                  sessionId: sessId,
+                  requestId: reqId,
+                  decision: 'allowOnce',
+                }),
               });
             })
             .then((okRes) => {
@@ -1497,10 +1702,19 @@ async function verifyM4PageGatewayAndSessionRead(
     });
     assert.equal(permSse.status, 200);
     const permResultFrame = permSse.frames.find(
-      (f): f is { type: 'result'; result: MiniAppAgentRunResult } => f.type === 'result',
+      (f): f is { type: 'result'; result: MiniAppAgentRunResult } =>
+        f.type === 'result',
     );
-    assert.equal(pageAllowAlwaysStatus, 400, 'Page reply allowAlways must be rejected with 400');
-    assert.equal(pagePermReplyStatus, 204, 'Page reply allowOnce must succeed with 204');
+    assert.equal(
+      pageAllowAlwaysStatus,
+      400,
+      'Page reply allowAlways must be rejected with 400',
+    );
+    assert.equal(
+      pagePermReplyStatus,
+      204,
+      'Page reply allowOnce must succeed with 204',
+    );
     assert.equal(permResultFrame?.result.status, 'finished');
     assert.ok(permResultFrame?.result.text?.includes('permission=allowOnce'));
 
@@ -1518,7 +1732,8 @@ async function verifyM4PageGatewayAndSessionRead(
       }),
     });
     assert.equal(openedNoListenerRes.status, 200);
-    const openedNoListenerBody = openedNoListenerRes.json<MiniAppAgentRunResult>();
+    const openedNoListenerBody =
+      openedNoListenerRes.json<MiniAppAgentRunResult>();
     assert.equal(openedNoListenerBody.status, 'finished');
     assert.ok(openedNoListenerBody.text?.includes('auto-denied'));
 
@@ -1536,10 +1751,14 @@ async function verifyM4PageGatewayAndSessionRead(
     });
     assert.equal(qSse.status, 200);
     const qResultFrame = qSse.frames.find(
-      (f): f is { type: 'result'; result: MiniAppAgentRunResult } => f.type === 'result',
+      (f): f is { type: 'result'; result: MiniAppAgentRunResult } =>
+        f.type === 'result',
     );
     const pageQuestionId = qResultFrame?.result.pendingQuestion?.requestId;
-    assert.ok(pageQuestionId, 'Page SSE run must return pendingQuestion.requestId');
+    assert.ok(
+      pageQuestionId,
+      'Page SSE run must return pendingQuestion.requestId',
+    );
 
     const ansSse = await readAgentSseFrames({
       port: server.port,
@@ -1548,14 +1767,21 @@ async function verifyM4PageGatewayAndSessionRead(
       body: JSON.stringify({
         sessionId: cqHiddenSession,
         questionId: pageQuestionId,
-        answers: [{ stepId: 'step-1', selectedOptionIds: ['detailed'], selectedOther: false }],
+        answers: [
+          {
+            stepId: 'step-1',
+            selectedOptionIds: ['detailed'],
+            selectedOther: false,
+          },
+        ],
         hasEventListener: true,
         inChat: true,
       }),
     });
     assert.equal(ansSse.status, 200);
     const ansResultFrame = ansSse.frames.find(
-      (f): f is { type: 'result'; result: MiniAppAgentRunResult } => f.type === 'result',
+      (f): f is { type: 'result'; result: MiniAppAgentRunResult } =>
+        f.type === 'result',
     );
     assert.equal(ansResultFrame?.result.status, 'finished');
     assert.ok(ansResultFrame?.result.text?.includes('detailed'));
@@ -1586,14 +1812,18 @@ async function verifyM4PageGatewayAndSessionRead(
       body: JSON.stringify({ cancelAll: true }),
     });
     assert.equal(cancelAllRes.status, 204);
-    const [nodeRunResult, pageRunResult] = await Promise.all([nodeRunPromise, pageRunPromise]);
+    const [nodeRunResult, pageRunResult] = await Promise.all([
+      nodeRunPromise,
+      pageRunPromise,
+    ]);
     assert.equal(
       nodeRunResult.status,
       'finished',
       'Page cancelAll must NEVER cancel a Node-originated background run',
     );
     const pageCancelledResult = pageRunResult.frames.find(
-      (f): f is { type: 'result'; result: MiniAppAgentRunResult } => f.type === 'result',
+      (f): f is { type: 'result'; result: MiniAppAgentRunResult } =>
+        f.type === 'result',
     );
     assert.equal(pageCancelledResult?.result.status, 'aborted');
 
@@ -1618,7 +1848,9 @@ async function verifyM4PageGatewayAndSessionRead(
         });
       } catch (err) {
         prodErrCode =
-          err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+          err && typeof err === 'object' && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
         prodErrRetryable =
           err && typeof err === 'object' && 'retryable' in err
             ? Boolean((err as { retryable?: unknown }).retryable)
@@ -1652,7 +1884,10 @@ async function verifyM4PageGatewayAndSessionRead(
       headers: authHeaders(),
     });
     assert.equal(outsideSessionRes.status, 403);
-    assert.equal(outsideSessionRes.json<{ error: { code: string } }>().error.code, 'not_permitted');
+    assert.equal(
+      outsideSessionRes.json<{ error: { code: string } }>().error.code,
+      'not_permitted',
+    );
 
     const sessionsListRes = await rawHttpRequest({
       port: server.port,
@@ -1676,7 +1911,10 @@ async function verifyM4PageGatewayAndSessionRead(
       headers: authHeaders(),
     });
     assert.equal(singleSessionRes.status, 200);
-    assert.equal(singleSessionRes.json<MiniAppAgentSessionInfo>().sessionId, curSession.sessionId);
+    assert.equal(
+      singleSessionRes.json<MiniAppAgentSessionInfo>().sessionId,
+      curSession.sessionId,
+    );
 
     // momo-collab lacks session.read -> 403 not_permitted
     const momoReadRes = await rawHttpRequest({
@@ -1686,7 +1924,10 @@ async function verifyM4PageGatewayAndSessionRead(
       headers: authHeaders(),
     });
     assert.equal(momoReadRes.status, 403);
-    assert.equal(momoReadRes.json<{ error: { code: string } }>().error.code, 'not_permitted');
+    assert.equal(
+      momoReadRes.json<{ error: { code: string } }>().error.code,
+      'not_permitted',
+    );
 
     const momoListRes = await rawHttpRequest({
       port: server.port,
@@ -1695,14 +1936,25 @@ async function verifyM4PageGatewayAndSessionRead(
       headers: authHeaders(),
     });
     assert.equal(momoListRes.status, 403);
-    assert.equal(momoListRes.json<{ error: { code: string } }>().error.code, 'not_permitted');
+    assert.equal(
+      momoListRes.json<{ error: { code: string } }>().error.code,
+      'not_permitted',
+    );
 
     // 4. Persisted authorization grants in isolated <dataDir>
     assert.ok(existsSync(server.engine.miniAppAgentGateway.grantsPath));
-    const persistedGrants = readJsonObject(server.engine.miniAppAgentGateway.grantsPath) as {
-      grants: Record<string, { agentAccess: string[]; agentConcurrency: number }>;
+    const persistedGrants = readJsonObject(
+      server.engine.miniAppAgentGateway.grantsPath,
+    ) as {
+      grants: Record<
+        string,
+        { agentAccess: string[]; agentConcurrency: number }
+      >;
     };
-    assert.deepEqual(persistedGrants.grants['cq-viewer']?.agentAccess, ['session.run', 'session.read']);
+    assert.deepEqual(persistedGrants.grants['cq-viewer']?.agentAccess, [
+      'session.run',
+      'session.read',
+    ]);
     assert.equal(persistedGrants.grants['cq-viewer']?.agentConcurrency, 2);
     assert.equal(persistedGrants.grants['hello-miniapp'], undefined);
 
@@ -1725,10 +1977,17 @@ async function verifyM4PageGatewayAndSessionRead(
       headers: authHeaders(),
       body: JSON.stringify({
         method: 'message.append',
-        args: { text: 'y'.repeat(MAX_MESSAGE_APPEND_LENGTH - 60_000 + 1), confirmed: true },
+        args: {
+          text: 'y'.repeat(MAX_MESSAGE_APPEND_LENGTH - 60_000 + 1),
+          confirmed: true,
+        },
       }),
     });
-    assert.equal(appendOverflow.status, 413, 'Cumulative message.append > 100k must return 413');
+    assert.equal(
+      appendOverflow.status,
+      413,
+      'Cumulative message.append > 100k must return 413',
+    );
     const detailRes = await rawHttpRequest({
       port: server.port,
       method: 'GET',
@@ -1768,8 +2027,15 @@ async function verifyM4Matrix21OfficialSamples(
   samples: readonly DiscoveredSample[],
   dataDir: string,
   suiteSignal: AbortSignal,
-): Promise<{ readonly check: M4VerifyCheckResult; readonly rows: readonly M4SampleMatrixRow[] }> {
-  assert.equal(samples.length, 21, `Expected 21 official samples, found ${samples.length}`);
+): Promise<{
+  readonly check: M4VerifyCheckResult;
+  readonly rows: readonly M4SampleMatrixRow[];
+}> {
+  assert.equal(
+    samples.length,
+    21,
+    `Expected 21 official samples, found ${samples.length}`,
+  );
   assert.deepEqual(
     samples.map((s) => s.pluginId).sort(),
     EXPECTED_ALL_21_IDS,
@@ -1789,13 +2055,19 @@ async function verifyM4Matrix21OfficialSamples(
   );
 
   for (const sample of samples) {
-    stageIsolatedSamplePackage(sample.packageRoot, path.join(pluginsDir, sample.pluginId));
+    stageIsolatedSamplePackage(
+      sample.packageRoot,
+      path.join(pluginsDir, sample.pluginId),
+    );
   }
 
   // Register Core Agent Gateway bridge for U4 Node `context.agent` checks on the 8 Agent plugins.
   const manifestMetaByPlugin = new Map<
     string,
-    { readonly agentAccess?: readonly MiniAppAgentAccessScope[]; readonly agentConcurrency?: number }
+    {
+      readonly agentAccess?: readonly MiniAppAgentAccessScope[];
+      readonly agentConcurrency?: number;
+    }
   >();
   for (const sample of samples) {
     const contribution = await readOptionalMiniAppContribution(
@@ -1804,7 +2076,9 @@ async function verifyM4Matrix21OfficialSamples(
     );
     if (contribution) {
       manifestMetaByPlugin.set(sample.pluginId, {
-        ...(contribution.agentAccess ? { agentAccess: contribution.agentAccess } : {}),
+        ...(contribution.agentAccess
+          ? { agentAccess: contribution.agentAccess }
+          : {}),
         ...(contribution.agentConcurrency !== undefined
           ? { agentConcurrency: contribution.agentConcurrency }
           : {}),
@@ -1887,8 +2161,8 @@ async function verifyM4Matrix21OfficialSamples(
           agentAccess = contribution.agentAccess ?? [];
           agentConcurrency = contribution.agentConcurrency;
           if (contribution.mcpEndpoints.length > 0) {
-            mcpServer = contribution.mcpEndpoints[0]!.server;
-            mcpPath = contribution.mcpEndpoints[0]!.path;
+            mcpServer = contribution.mcpEndpoints[0].server;
+            mcpPath = contribution.mcpEndpoints[0].path;
           }
         }
 
@@ -1913,7 +2187,11 @@ async function verifyM4Matrix21OfficialSamples(
           headers: { Host: `127.0.0.1:${cred.port}` },
         });
         unauthStatus = unauthRes.status;
-        assert.equal(unauthStatus, 401, `${sample.pluginId} unauth surface must return 401`);
+        assert.equal(
+          unauthStatus,
+          401,
+          `${sample.pluginId} unauth surface must return 401`,
+        );
 
         const authRes = await rawHttpRequest({
           port: cred.port,
@@ -1928,7 +2206,10 @@ async function verifyM4Matrix21OfficialSamples(
           200,
           `${sample.pluginId} authenticated surface ${surfacePath} returned HTTP ${surfaceHttpStatus}`,
         );
-        assert.ok(surfaceBytes > 0, `${sample.pluginId} surface body must not be empty`);
+        assert.ok(
+          surfaceBytes > 0,
+          `${sample.pluginId} surface body must not be empty`,
+        );
 
         // 2. U3 MCP endpoint verification on all 8 MCP-bearing plugins
         if (mcpServer && mcpPath) {
@@ -1940,7 +2221,12 @@ async function verifyM4Matrix21OfficialSamples(
               Host: `127.0.0.1:${cred.port}`,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }),
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'ping',
+              params: {},
+            }),
           });
           assert.equal(
             unauthMcp.status,
@@ -1958,14 +2244,22 @@ async function verifyM4Matrix21OfficialSamples(
                 ...authHeaders,
                 'Content-Type': 'application/json',
               },
-              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }),
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'ping',
+                params: {},
+              }),
             });
             assert.equal(
               setupMcpRes.status,
               503,
               `minimax-video offline setup-mode MCP expected HTTP 503, got ${setupMcpRes.status}`,
             );
-            assert.ok(!setupMcpRes.body.includes(cred.token), 'Zero credential leak in setup response');
+            assert.ok(
+              !setupMcpRes.body.includes(cred.token),
+              'Zero credential leak in setup response',
+            );
             mcpCheckStatus = 'setup-mode-503';
             mcpZeroPlaintextLeak = true;
           } else {
@@ -1974,7 +2268,10 @@ async function verifyM4Matrix21OfficialSamples(
               url: new URL(mcpPath, cred.origin).toString(),
             };
             const configJson = JSON.stringify(transport);
-            assert.ok(!configJson.includes(cred.token), 'Zero plaintext credential in configJson');
+            assert.ok(
+              !configJson.includes(cred.token),
+              'Zero plaintext credential in configJson',
+            );
 
             const capturedLogs: string[] = [];
             const logger = {
@@ -1987,7 +2284,10 @@ async function verifyM4Matrix21OfficialSamples(
               error: (msg: string, meta?: Record<string, unknown>) =>
                 capturedLogs.push(`${msg} ${JSON.stringify(meta ?? {})}`),
             };
-            const mcpRuntime = new PluginMcpRuntime({ logger, listToolsTimeoutMs: 15_000 });
+            const mcpRuntime = new PluginMcpRuntime({
+              logger,
+              listToolsTimeoutMs: 15_000,
+            });
             try {
               const snapshotEntry = {
                 pluginId: { name: sample.pluginId, marketplace: 'local' },
@@ -2031,7 +2331,10 @@ async function verifyM4Matrix21OfficialSamples(
                 const binding = reconciled.runtimeToolBindings?.find(
                   (b) => b.mcpToolName === readOnlySpec.tool,
                 );
-                assert.ok(binding, `Missing expected read-only tool ${readOnlySpec.tool} on ${sample.pluginId}`);
+                assert.ok(
+                  binding,
+                  `Missing expected read-only tool ${readOnlySpec.tool} on ${sample.pluginId}`,
+                );
                 const execResult = await binding.tool.impl.execute(
                   {
                     sessionId: 'm4-matrix-session',
@@ -2075,7 +2378,10 @@ async function verifyM4Matrix21OfficialSamples(
             launched.launch.agentAccess?.includes('session.run'),
             `${sample.pluginId} launch metadata must declare session.run`,
           );
-          if (sample.pluginId === 'anatomy-gallery' || sample.pluginId === 'minimax-bot') {
+          if (
+            sample.pluginId === 'anatomy-gallery' ||
+            sample.pluginId === 'minimax-bot'
+          ) {
             const stateRes = await rawHttpRequest({
               port: cred.port,
               method: 'GET',
@@ -2125,7 +2431,8 @@ async function verifyM4Matrix21OfficialSamples(
             });
             assert.equal(stateRes.status, 200);
             assert.equal(
-              stateRes.json<{ companion?: { available?: boolean } }>().companion?.available,
+              stateRes.json<{ companion?: { available?: boolean } }>().companion
+                ?.available,
               true,
               'xinyu-daily /api/state must report companion.available: true',
             );
@@ -2139,7 +2446,8 @@ async function verifyM4Matrix21OfficialSamples(
         const stopStart = Date.now();
         await miniAppsApi.stop({ pluginId: sample.pluginId });
         stopMs = Date.now() - stopStart;
-        credentialRevokedAfterStop = getMiniAppLoopbackCredential(sample.pluginId, runId) === undefined;
+        credentialRevokedAfterStop =
+          getMiniAppLoopbackCredential(sample.pluginId, runId) === undefined;
         assert.equal(credentialRevokedAfterStop, true);
 
         rows.push({
@@ -2157,9 +2465,15 @@ async function verifyM4Matrix21OfficialSamples(
           mcpCheckStatus,
           ...(mcpToolsCount !== undefined ? { mcpToolsCount } : {}),
           ...(mcpCalledTool ? { mcpCalledTool } : {}),
-          ...(mcpZeroPlaintextLeak !== undefined ? { mcpZeroPlaintextLeak } : {}),
-          ...(agentInjectedVerified !== undefined ? { agentInjectedVerified } : {}),
-          ...(agentModelsViaIpcVerified !== undefined ? { agentModelsViaIpcVerified } : {}),
+          ...(mcpZeroPlaintextLeak !== undefined
+            ? { mcpZeroPlaintextLeak }
+            : {}),
+          ...(agentInjectedVerified !== undefined
+            ? { agentInjectedVerified }
+            : {}),
+          ...(agentModelsViaIpcVerified !== undefined
+            ? { agentModelsViaIpcVerified }
+            : {}),
           credentialRevokedAfterStop,
           startupMs,
           stopMs,
@@ -2167,7 +2481,9 @@ async function verifyM4Matrix21OfficialSamples(
         });
       } catch (error) {
         if (runId) {
-          await miniAppsApi.stop({ pluginId: sample.pluginId }).catch(() => undefined);
+          await miniAppsApi
+            .stop({ pluginId: sample.pluginId })
+            .catch(() => undefined);
           credentialRevokedAfterStop =
             getMiniAppLoopbackCredential(sample.pluginId, runId) === undefined;
         }
@@ -2186,9 +2502,15 @@ async function verifyM4Matrix21OfficialSamples(
           mcpCheckStatus,
           ...(mcpToolsCount !== undefined ? { mcpToolsCount } : {}),
           ...(mcpCalledTool ? { mcpCalledTool } : {}),
-          ...(mcpZeroPlaintextLeak !== undefined ? { mcpZeroPlaintextLeak } : {}),
-          ...(agentInjectedVerified !== undefined ? { agentInjectedVerified } : {}),
-          ...(agentModelsViaIpcVerified !== undefined ? { agentModelsViaIpcVerified } : {}),
+          ...(mcpZeroPlaintextLeak !== undefined
+            ? { mcpZeroPlaintextLeak }
+            : {}),
+          ...(agentInjectedVerified !== undefined
+            ? { agentInjectedVerified }
+            : {}),
+          ...(agentModelsViaIpcVerified !== undefined
+            ? { agentModelsViaIpcVerified }
+            : {}),
           credentialRevokedAfterStop,
           startupMs: startupMs || Date.now() - startAt,
           stopMs,
@@ -2206,8 +2528,12 @@ async function verifyM4Matrix21OfficialSamples(
   }
 
   const passedCount = rows.filter((r) => r.passed).length;
-  const mcpCount = rows.filter((r) => r.mcpCheckStatus !== 'none' && r.passed).length;
-  const agentCount = rows.filter((r) => r.agentInjectedVerified === true && r.passed).length;
+  const mcpCount = rows.filter(
+    (r) => r.mcpCheckStatus !== 'none' && r.passed,
+  ).length;
+  const agentCount = rows.filter(
+    (r) => r.agentInjectedVerified === true && r.passed,
+  ).length;
   const allPassed = passedCount === 21 && mcpCount === 8 && agentCount === 8;
 
   return {
@@ -2235,7 +2561,9 @@ async function verifyM4Matrix21OfficialSamples(
  * - M4-21-Full-Matrix: 21/21 official samples (13 non-Agent + 8 Agent + 8 MCP)
  * - ~/.minimax independent per-subtree snapshot zero-touch verification
  */
-export async function runM4Verify(options: M4VerifyOptions = {}): Promise<M4VerifyReport> {
+export async function runM4Verify(
+  options: M4VerifyOptions = {},
+): Promise<M4VerifyReport> {
   enforceZeroTelemetryEnvironment();
   // Never remove user-provided or environment-provided dataDir.
   const autoTemp =
@@ -2260,12 +2588,18 @@ export async function runM4Verify(options: M4VerifyOptions = {}): Promise<M4Veri
   let hardKillTimer: ReturnType<typeof setTimeout> | undefined;
   const suiteTimeoutHandle = setTimeout(() => {
     suiteTimedOut = true;
-    suiteAbort.abort(new Error(`M4 verification exceeded overall timeout (${suiteTimeoutMs}ms)`));
+    suiteAbort.abort(
+      new Error(
+        `M4 verification exceeded overall timeout (${suiteTimeoutMs}ms)`,
+      ),
+    );
     console.error(
       `[tiny-bunny] ERROR: M4 verification exceeded overall timeout (${suiteTimeoutMs}ms); initiating graceful shutdown via finally.`,
     );
     hardKillTimer = setTimeout(() => {
-      console.error('[tiny-bunny] FATAL: M4 verification cleanup hung after timeout; forcing exit 1.');
+      console.error(
+        '[tiny-bunny] FATAL: M4 verification cleanup hung after timeout; forcing exit 1.',
+      );
       process.exit(1);
     }, 10_000);
     hardKillTimer.unref?.();
@@ -2278,13 +2612,20 @@ export async function runM4Verify(options: M4VerifyOptions = {}): Promise<M4Veri
     fn: () => Promise<M4VerifyCheckResult>,
   ): Promise<void> => {
     if (suiteAbort.signal.aborted) {
-      checks.push({ id, name, passed: false, detail: 'Skipped due to suite timeout.' });
+      checks.push({
+        id,
+        name,
+        passed: false,
+        detail: 'Skipped due to suite timeout.',
+      });
       return;
     }
     try {
       const result = await fn();
       checks.push(result);
-      console.log(`[${result.passed ? 'PASS' : 'FAIL'}] ${result.id}: ${result.detail}`);
+      console.log(
+        `[${result.passed ? 'PASS' : 'FAIL'}] ${result.id}: ${result.detail}`,
+      );
     } catch (error) {
       const failed: M4VerifyCheckResult = {
         id,
@@ -2358,7 +2699,7 @@ export async function runM4Verify(options: M4VerifyOptions = {}): Promise<M4Veri
       },
     });
     console.log(
-      `[${minimaxDiff.touched || suiteTimedOut ? 'FAIL' : 'PASS'}] m4-isolation-minimax-dir: ${checks[checks.length - 1]!.detail}`,
+      `[${minimaxDiff.touched || suiteTimedOut ? 'FAIL' : 'PASS'}] m4-isolation-minimax-dir: ${checks[checks.length - 1].detail}`,
     );
 
     const passedCount = checks.filter((c) => c.passed).length;
@@ -2449,14 +2790,17 @@ function parseM4VerifyArgs(argv: readonly string[]): M4VerifyOptions {
     ...(dataDir ? { dataDir } : {}),
     ...(samplesDir ? { samplesDir } : {}),
     ...(jsonOut ? { jsonOut } : {}),
-    ...(timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}),
+    ...(timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? { timeoutMs }
+      : {}),
     keepDataDir,
   };
 }
 
 const isDirectEntry =
   Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  path.resolve(process.argv[1]) ===
+    path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectEntry) {
   const cliOptions = parseM4VerifyArgs(process.argv.slice(2));

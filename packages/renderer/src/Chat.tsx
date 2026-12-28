@@ -1,4 +1,22 @@
-import { useEffect, useRef, useState } from 'react'
+import type {
+  Answer,
+  AttachmentRef,
+  Board,
+  ChatMessage,
+  CliPermissionDecision,
+  CliSlashCommand,
+  CompactionResult,
+  DeliveryMode,
+  FolderRef,
+  InlineCard,
+  MiniApp,
+  PermissionReply,
+  QueuedMessage,
+  Task,
+  TurnOverConfirmation,
+  TurnOverResult,
+} from '@tiny-bunny/shared-contract';
+import { mockBoard, mockCards } from '@tiny-bunny/shared-contract/mock-data';
 import {
   ArrowDown,
   ArrowUp,
@@ -19,132 +37,202 @@ import {
   Square,
   Trash2,
   X,
-} from 'lucide-react'
-import type {
-  Answer,
-  AttachmentRef,
-  Board,
-  ChatMessage,
-  CliPermissionDecision,
-  CliSlashCommand,
-  CompactionResult,
-  DeliveryMode,
-  FolderRef,
-  InlineCard,
-  MiniApp,
-  PermissionReply,
-  QueuedMessage,
-  Task,
-  TurnOverConfirmation,
-  TurnOverResult,
-} from '@tiny-bunny/shared-contract'
-import { mockBoard, mockCards } from '@tiny-bunny/shared-contract/mock-data'
+} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import {
-  SlashMenu,
   filterSlashCommands,
   findSlashCommandByToken,
   normalizeCommandName,
   parseSlashDraft,
-} from './SlashMenu'
+  SlashMenu,
+} from './SlashMenu';
 
 function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return ''
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes >= 10 * 1024 ? 0 : 1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024)
+    return `${(bytes / 1024).toFixed(bytes >= 10 * 1024 ? 0 : 1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function attachmentKindLabel(kind: AttachmentRef['kind']): string {
   switch (kind) {
     case 'image':
-      return '图片'
+      return '图片';
     case 'video':
-      return '视频'
+      return '视频';
     case 'file':
-      return '文件'
+      return '文件';
   }
 }
 
 function AttachmentIcon({ kind }: { kind: AttachmentRef['kind'] }) {
-  if (kind === 'image') return <Image size={14} />
-  if (kind === 'video') return <Film size={14} />
-  return <FileText size={14} />
+  if (kind === 'image') return <Image size={14} />;
+  if (kind === 'video') return <Film size={14} />;
+  return <FileText size={14} />;
 }
 
 export function Progress({ task }: { task: Task }) {
-  const p = task.progress
-  return <details className="progress-card">
-    <summary><div className="flex items-center gap-2"><strong>{task.title}</strong>
-      {p && <small className="ml-auto">{p.done} / {p.total} {p.unit}</small>}<ChevronRight/></div>
-      <p>{task.label}</p>{p && <progress aria-label={task.title} value={p.done} max={p.total}/>}</summary>
-    <ol><li><Check/> 已读入印刷报价</li><li><Check/> 已统一印量和计价单位</li><li>{task.label}</li></ol>
-  </details>
+  const p = task.progress;
+  return (
+    <details className="progress-card">
+      <summary>
+        <div className="flex items-center gap-2">
+          <strong>{task.title}</strong>
+          {p && (
+            <small className="ml-auto">
+              {p.done} / {p.total} {p.unit}
+            </small>
+          )}
+          <ChevronRight />
+        </div>
+        <p>{task.label}</p>
+        {p && <progress aria-label={task.title} value={p.done} max={p.total} />}
+      </summary>
+      <ol>
+        <li>
+          <Check /> 已读入印刷报价
+        </li>
+        <li>
+          <Check /> 已统一印量和计价单位
+        </li>
+        <li>{task.label}</li>
+      </ol>
+    </details>
+  );
 }
 
-export function Feed({ messages, enter, answers, detail, board = mockBoard, cards = mockCards }: {
-  detail: boolean; messages: readonly ChatMessage[]; enter: (app: MiniApp) => void; answers: Record<string, string>
-  board?: Board; cards?: readonly InlineCard[]
+export function Feed({
+  messages,
+  enter,
+  answers,
+  detail,
+  board = mockBoard,
+  cards = mockCards,
+}: {
+  detail: boolean;
+  messages: readonly ChatMessage[];
+  enter: (app: MiniApp) => void;
+  answers: Record<string, string>;
+  board?: Board;
+  cards?: readonly InlineCard[];
 }) {
-  if (!messages.length) return <p className="empty">新的一页，想从哪里开始？</p>
-  return messages.map(m => {
+  if (!messages.length)
+    return <p className="empty">新的一页，想从哪里开始？</p>;
+  return messages.map((m) => {
     switch (m.kind) {
       case 'user': {
         type DisplayAttachment =
           | AttachmentRef
-          | { id: string; name: string; kind: 'file' | 'image'; sizeBytes?: number }
-        const refById = new Map<string, AttachmentRef>()
+          | {
+              id: string;
+              name: string;
+              kind: 'file' | 'image';
+              sizeBytes?: number;
+            };
+        const refById = new Map<string, AttachmentRef>();
         for (const ref of m.attachmentRefs ?? []) {
-          refById.set(ref.id, ref)
+          refById.set(ref.id, ref);
         }
-        const merged: DisplayAttachment[] = []
-        const seenIds = new Set<string>()
+        const merged: DisplayAttachment[] = [];
+        const seenIds = new Set<string>();
         for (const legacy of m.attachments) {
-          seenIds.add(legacy.id)
-          merged.push(refById.get(legacy.id) ?? legacy)
+          seenIds.add(legacy.id);
+          merged.push(refById.get(legacy.id) ?? legacy);
         }
         for (const ref of m.attachmentRefs ?? []) {
           if (!seenIds.has(ref.id)) {
-            seenIds.add(ref.id)
-            merged.push(ref)
+            seenIds.add(ref.id);
+            merged.push(ref);
           }
         }
-        return <div key={m.id} className="bubble">{m.text}
-          {(merged.length + m.folders.length > 0) && <div className="mt-2 flex flex-wrap gap-2">
-            {merged.map(f => <small key={f.id} className="bubble-chip">
-              <AttachmentIcon kind={f.kind}/>
-              <span className="truncate">{f.name}</span>
-              {typeof f.sizeBytes === 'number' && <span className="chip-meta">{formatBytes(f.sizeBytes)}</span>}
-            </small>)}
-            {m.folders.map(f => <small key={f.id} className="bubble-chip bubble-chip-folder">
-              <Folder size={14}/>@{f.name}
-            </small>)}
-          </div>}
-        </div>
+        return (
+          <div key={m.id} className="bubble">
+            {m.text}
+            {merged.length + m.folders.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-2">
+                {merged.map((f) => (
+                  <small key={f.id} className="bubble-chip">
+                    <AttachmentIcon kind={f.kind} />
+                    <span className="truncate">{f.name}</span>
+                    {typeof f.sizeBytes === 'number' && (
+                      <span className="chip-meta">
+                        {formatBytes(f.sizeBytes)}
+                      </span>
+                    )}
+                  </small>
+                ))}
+                {m.folders.map((f) => (
+                  <small key={f.id} className="bubble-chip bubble-chip-folder">
+                    <Folder size={14} />@{f.name}
+                  </small>
+                ))}
+              </div>
+            )}
+          </div>
+        );
       }
-      case 'assistant': return <div key={m.id} className="reply">{m.text}
-        {!detail && m.artifacts.map(a => {
-          const item = board.library.find(i => i.id === a.id)
-          const app = board.miniapps.find(i => i.id === item?.appId)
-          return app && <button className="link mt-2" key={a.id} onClick={() => enter(app)}><FileText/>用{app.name}继续施工<ChevronRight/></button>
-        })}</div>
+      case 'assistant':
+        return (
+          <div key={m.id} className="reply">
+            {m.text}
+            {!detail &&
+              m.artifacts.map((a) => {
+                const item = board.library.find((i) => i.id === a.id);
+                const app = board.miniapps.find((i) => i.id === item?.appId);
+                return (
+                  app && (
+                    <button
+                      type="button"
+                      className="link mt-2"
+                      key={a.id}
+                      onClick={() => enter(app)}
+                    >
+                      <FileText />用{app.name}继续施工
+                      <ChevronRight />
+                    </button>
+                  )
+                );
+              })}
+          </div>
+        );
       case 'progress': {
-        const task = board.tasks.find(t => t.id === m.taskId)
-        return task && <Progress key={m.id} task={task}/>
+        const task = board.tasks.find((t) => t.id === m.taskId);
+        return task && <Progress key={m.id} task={task} />;
       }
       case 'request': {
-        const card = cards.find(c => c.id === m.requestId)
-        const result = answers[m.requestId] ?? (card?.state === 'answered' && card.id === 'audience' ? '邀请对象：摊主' : '')
-        return result && <small key={m.id}><Check/>{result}</small>
+        const card = cards.find((c) => c.id === m.requestId);
+        const result =
+          answers[m.requestId] ??
+          (card?.state === 'answered' && card.id === 'audience'
+            ? '邀请对象：摊主'
+            : '');
+        return (
+          result && (
+            <small key={m.id}>
+              <Check />
+              {result}
+            </small>
+          )
+        );
       }
-      case 'notice': return <p key={m.id}>{m.text}</p>
-      case 'turn-over': return null
+      case 'notice':
+        return <p key={m.id}>{m.text}</p>;
+      case 'turn-over':
+        return null;
+      default:
+        return null;
     }
-  })
+  });
 }
 
 export type RequestResolution =
-  | { kind: 'permission'; reply: PermissionReply; decision?: CliPermissionDecision }
-  | { kind: 'question'; answers: readonly Answer[] }
+  | {
+      kind: 'permission';
+      reply: PermissionReply;
+      decision?: CliPermissionDecision;
+    }
+  | { kind: 'question'; answers: readonly Answer[] };
 
 export function Request({
   card,
@@ -152,132 +240,225 @@ export function Request({
   allowAlwaysSupported = false,
   submitting = false,
 }: {
-  card: InlineCard
-  resolve: (value: string, name?: string, payload?: RequestResolution) => void
-  allowAlwaysSupported?: boolean
-  submitting?: boolean
+  card: InlineCard;
+  resolve: (value: string, name?: string, payload?: RequestResolution) => void;
+  allowAlwaysSupported?: boolean;
+  submitting?: boolean;
 }) {
-  const [error, setError] = useState('')
-  const denyLabel = card.id === 'replace' ? '保留原表' : '拒绝'
-  const denyResult = card.id === 'replace' ? '已保留原表' : '已拒绝本次请求'
-  const allowOnceResult = card.id === 'replace' ? '已同意本次替换' : '已仅允许这次'
-  return <article className="request">
-    <small><ShieldCheck/>{card.requester} · {card.target}</small><h3>{card.action}</h3>
-    {card.reason && <p>{card.reason}</p>}
-    {card.kind === 'permission' ? <div className="actions">
-      <button
-        type="button"
-        disabled={submitting}
-        onClick={() =>
-          resolve(denyResult, undefined, { kind: 'permission', reply: 'deny', decision: 'deny' })
-        }
-      >{denyLabel}</button>
-      {allowAlwaysSupported && (
-        <button
-          type="button"
-          disabled={submitting}
-          onClick={() =>
-            resolve('已设为始终允许', undefined, {
-              kind: 'permission',
-              reply: 'allow-once',
-              decision: 'allowAlways',
-            })
-          }
-        >始终允许</button>
+  const [error, setError] = useState('');
+  const denyLabel = card.id === 'replace' ? '保留原表' : '拒绝';
+  const denyResult = card.id === 'replace' ? '已保留原表' : '已拒绝本次请求';
+  const allowOnceResult =
+    card.id === 'replace' ? '已同意本次替换' : '已仅允许这次';
+  return (
+    <article className="request">
+      <small>
+        <ShieldCheck />
+        {card.requester} · {card.target}
+      </small>
+      <h3>{card.action}</h3>
+      {card.reason && <p>{card.reason}</p>}
+      {card.kind === 'permission' ? (
+        <div className="actions">
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() =>
+              resolve(denyResult, undefined, {
+                kind: 'permission',
+                reply: 'deny',
+                decision: 'deny',
+              })
+            }
+          >
+            {denyLabel}
+          </button>
+          {allowAlwaysSupported && (
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() =>
+                resolve('已设为始终允许', undefined, {
+                  kind: 'permission',
+                  reply: 'allow-once',
+                  decision: 'allowAlways',
+                })
+              }
+            >
+              始终允许
+            </button>
+          )}
+          <button
+            type="button"
+            className="primary"
+            disabled={submitting}
+            onClick={() =>
+              resolve(allowOnceResult, undefined, {
+                kind: 'permission',
+                reply: 'allow-once',
+                decision: 'allowOnce',
+              })
+            }
+          >
+            仅允许这次
+          </button>
+        </div>
+      ) : (
+        <form
+          onChange={() => setError('')}
+          onSubmit={(event) => {
+            event.preventDefault();
+            const data = new FormData(event.currentTarget);
+            const missing = card.questions.find(
+              (q) => q.kind === 'multiple' && q.required && !data.has(q.id),
+            );
+            if (missing) {
+              setError(`「${missing.prompt}」请至少选择一项。`);
+              return;
+            }
+            const structured: Answer[] = [];
+            for (const q of card.questions) {
+              if (q.kind === 'text') {
+                structured.push({
+                  questionId: q.id,
+                  kind: 'text',
+                  text: String(data.get(q.id) ?? '').trim(),
+                });
+              } else if (q.kind === 'single') {
+                const pickedLabel = String(data.get(q.id) ?? '').trim();
+                const matched = q.options.find(
+                  (o) => o.label === pickedLabel || o.id === pickedLabel,
+                );
+                if (matched)
+                  structured.push({
+                    questionId: q.id,
+                    kind: 'single',
+                    optionId: matched.id,
+                  });
+              } else {
+                const pickedLabels = data
+                  .getAll(q.id)
+                  .map(String)
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                const optionIds = pickedLabels
+                  .map(
+                    (label) =>
+                      q.options.find((o) => o.label === label || o.id === label)
+                        ?.id,
+                  )
+                  .filter((x): x is string => Boolean(x));
+                structured.push({
+                  questionId: q.id,
+                  kind: 'multiple',
+                  optionIds,
+                });
+              }
+            }
+            const values = card.questions.flatMap((q) =>
+              data
+                .getAll(q.id)
+                .map(String)
+                .map((s) => s.trim())
+                .filter(Boolean),
+            );
+            resolve(
+              values.join('、') || '已提交',
+              String(data.get('name') ?? '').trim(),
+              { kind: 'question', answers: structured },
+            );
+          }}
+        >
+          {card.questions.map((q) => (
+            <fieldset key={q.id}>
+              <legend>
+                {q.prompt}
+                {q.required ? '' : '（选填）'}
+              </legend>
+              {q.kind === 'text' ? (
+                <input
+                  name={q.id}
+                  placeholder={q.placeholder}
+                  required={q.required}
+                />
+              ) : (
+                q.options.map((o) => (
+                  <label key={o.id}>
+                    <input
+                      type={q.kind === 'single' ? 'radio' : 'checkbox'}
+                      name={q.id}
+                      value={o.label}
+                      required={q.kind === 'single' && q.required}
+                    />
+                    {o.label}
+                  </label>
+                ))
+              )}
+            </fieldset>
+          ))}
+          {error && <p role="alert">{error}</p>}
+          <div className="actions">
+            <button className="primary" type="submit">
+              提交
+            </button>
+          </div>
+        </form>
       )}
-      <button
-        type="button"
-        className="primary"
-        disabled={submitting}
-        onClick={() =>
-          resolve(allowOnceResult, undefined, {
-            kind: 'permission',
-            reply: 'allow-once',
-            decision: 'allowOnce',
-          })
-        }
-      >仅允许这次</button>
-    </div> : <form onChange={() => setError('')} onSubmit={event => {
-      event.preventDefault()
-      const data = new FormData(event.currentTarget)
-      const missing = card.questions.find(q => q.kind === 'multiple' && q.required && !data.has(q.id))
-      if (missing) {
-        setError(`「${missing.prompt}」请至少选择一项。`)
-        return
-      }
-      const structured: Answer[] = []
-      for (const q of card.questions) {
-        if (q.kind === 'text') {
-          structured.push({ questionId: q.id, kind: 'text', text: String(data.get(q.id) ?? '').trim() })
-        } else if (q.kind === 'single') {
-          const pickedLabel = String(data.get(q.id) ?? '').trim()
-          const matched = q.options.find(o => o.label === pickedLabel || o.id === pickedLabel)
-          if (matched) structured.push({ questionId: q.id, kind: 'single', optionId: matched.id })
-        } else {
-          const pickedLabels = data.getAll(q.id).map(String).map(s => s.trim()).filter(Boolean)
-          const optionIds = pickedLabels
-            .map(label => q.options.find(o => o.label === label || o.id === label)?.id)
-            .filter((x): x is string => Boolean(x))
-          structured.push({ questionId: q.id, kind: 'multiple', optionIds })
-        }
-      }
-      const values = card.questions.flatMap(q => data.getAll(q.id).map(String).map(s => s.trim()).filter(Boolean))
-      resolve(values.join('、') || '已提交', String(data.get('name') ?? '').trim(), { kind: 'question', answers: structured })
-    }}>
-      {card.questions.map(q => <fieldset key={q.id}><legend>{q.prompt}{q.required ? '' : '（选填）'}</legend>
-        {q.kind === 'text' ? <input name={q.id} placeholder={q.placeholder} required={q.required}/> :
-          q.options.map(o => <label key={o.id}><input type={q.kind === 'single' ? 'radio' : 'checkbox'} name={q.id} value={o.label}
-            required={q.kind === 'single' && q.required}/>{o.label}</label>)}
-      </fieldset>)}
-      {error && <p role="alert">{error}</p>}
-      <div className="actions"><button className="primary" type="submit">提交</button></div>
-    </form>}
-  </article>
+    </article>
+  );
 }
 
 export interface ComposerProps {
-  value: string
-  change: (value: string) => void
-  send: (mode?: DeliveryMode) => void
-  flip: () => void
-  detail: boolean
-  onDropFiles?: (files: readonly File[]) => void
-  allowAttachmentOnlySend?: boolean
-  busy?: boolean
-  deliveryMode?: 'steer' | 'enqueue'
-  onDeliveryModeChange?: (mode: 'steer' | 'enqueue') => void
-  queue?: readonly QueuedMessage[]
-  onEditQueued?: (messageId: string, text: string) => Promise<boolean> | boolean
-  onReorderQueued?: (messageIds: readonly string[]) => Promise<void> | void
-  onDeleteQueued?: (messageId: string) => Promise<void> | void
-  attachments?: readonly AttachmentRef[]
-  folders?: readonly FolderRef[]
-  onPickAttachments?: () => void
-  onRemoveAttachment?: (attachmentId: string) => void
-  onRemoveFolder?: (folderId: string) => void
-  runningTasks?: readonly Task[]
-  onStopCurrent?: () => void
-  onStopTask?: (taskId: string) => void
-  onStopAll?: () => void
-  onCompact?: (customInstructions?: string) => Promise<CompactionResult | void> | void
-  activeSegmentId?: string
-  turnOverConfirmation?: TurnOverConfirmation
-  onPrepareTurnOver?: () => Promise<TurnOverConfirmation | undefined>
+  value: string;
+  change: (value: string) => void;
+  send: (mode?: DeliveryMode) => void;
+  flip: () => void;
+  detail: boolean;
+  onDropFiles?: (files: readonly File[]) => void;
+  allowAttachmentOnlySend?: boolean;
+  busy?: boolean;
+  deliveryMode?: 'steer' | 'enqueue';
+  onDeliveryModeChange?: (mode: 'steer' | 'enqueue') => void;
+  queue?: readonly QueuedMessage[];
+  onEditQueued?: (
+    messageId: string,
+    text: string,
+  ) => Promise<boolean> | boolean;
+  onReorderQueued?: (messageIds: readonly string[]) => Promise<void> | void;
+  onDeleteQueued?: (messageId: string) => Promise<void> | void;
+  attachments?: readonly AttachmentRef[];
+  folders?: readonly FolderRef[];
+  onPickAttachments?: () => void;
+  onRemoveAttachment?: (attachmentId: string) => void;
+  onRemoveFolder?: (folderId: string) => void;
+  runningTasks?: readonly Task[];
+  onStopCurrent?: () => void;
+  onStopTask?: (taskId: string) => void;
+  onStopAll?: () => void;
+  onCompact?: (
+    customInstructions?: string,
+  ) => Promise<CompactionResult | undefined>;
+  activeSegmentId?: string;
+  turnOverConfirmation?: TurnOverConfirmation;
+  onPrepareTurnOver?: () => Promise<TurnOverConfirmation | undefined>;
   onConfirmTurnOver?: (
     confirmation: TurnOverConfirmation,
-  ) => Promise<TurnOverResult | void> | void
-  onCancelTurnOver?: () => void
-  turnOverError?: string
-  onDismissTurnOverError?: () => void
-  slashCommands?: readonly CliSlashCommand[]
-  slashCommandsLoading?: boolean
-  slashCommandsReady?: boolean
-  onSlashMenuOpen?: () => void
+  ) => Promise<TurnOverResult | undefined>;
+  onCancelTurnOver?: () => void;
+  turnOverError?: string;
+  onDismissTurnOverError?: () => void;
+  slashCommands?: readonly CliSlashCommand[];
+  slashCommandsLoading?: boolean;
+  slashCommandsReady?: boolean;
+  onSlashMenuOpen?: () => void;
   onExecuteSlashCommand?: (
     command: CliSlashCommand,
     args: string,
-  ) => Promise<void> | void
-  onUnmatchedSlashCommand?: (token: string, args: string) => Promise<void> | void
+  ) => Promise<void> | void;
+  onUnmatchedSlashCommand?: (
+    token: string,
+    args: string,
+  ) => Promise<void> | void;
 }
 
 export function Composer({
@@ -319,295 +500,350 @@ export function Composer({
   onExecuteSlashCommand,
   onUnmatchedSlashCommand,
 }: ComposerProps) {
-  const [drag, highlight] = useState(false)
-  const [queueOpen, setQueueOpen] = useState(false)
-  const [editingQueueId, setEditingQueueId] = useState<string>()
-  const [editingQueueText, setEditingQueueText] = useState('')
-  const [busyQueueId, setBusyQueueId] = useState<string>()
-  const [stopMenuOpen, setStopMenuOpen] = useState(false)
-  const [slashDismissed, setSlashDismissed] = useState(false)
-  const [slashIndex, setSlashIndex] = useState(0)
-  const [inlinePanel, setInlinePanel] = useState<'compact' | 'turnover' | null>(null)
-  const [compactNote, setCompactNote] = useState('')
-  const [compacting, setCompacting] = useState(false)
-  const [preparingTurnOver, setPreparingTurnOver] = useState(false)
-  const [turningOver, setTurningOver] = useState(false)
+  const [drag, highlight] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [editingQueueId, setEditingQueueId] = useState<string>();
+  const [editingQueueText, setEditingQueueText] = useState('');
+  const [busyQueueId, setBusyQueueId] = useState<string>();
+  const [stopMenuOpen, setStopMenuOpen] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [inlinePanel, setInlinePanel] = useState<'compact' | 'turnover' | null>(
+    null,
+  );
+  const [compactNote, setCompactNote] = useState('');
+  const [compacting, setCompacting] = useState(false);
+  const [preparingTurnOver, setPreparingTurnOver] = useState(false);
+  const [turningOver, setTurningOver] = useState(false);
 
-  const files = useRef<HTMLInputElement>(null)
-  const stopMenuRef = useRef<HTMLDivElement>(null)
-  const panelOpSeqRef = useRef(0)
-  const editingQueueIdRef = useRef<string | undefined>(editingQueueId)
-  editingQueueIdRef.current = editingQueueId
-  const onCancelTurnOverRef = useRef(onCancelTurnOver)
-  onCancelTurnOverRef.current = onCancelTurnOver
+  const files = useRef<HTMLInputElement>(null);
+  const footerRef = useRef<HTMLElement>(null);
+  const stopMenuRef = useRef<HTMLDivElement>(null);
+  const queueEditTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const compactNoteInputRef = useRef<HTMLInputElement>(null);
+  const panelOpSeqRef = useRef(0);
+  const editingQueueIdRef = useRef<string | undefined>(editingQueueId);
+  editingQueueIdRef.current = editingQueueId;
+  const onCancelTurnOverRef = useRef(onCancelTurnOver);
+  onCancelTurnOverRef.current = onCancelTurnOver;
 
-  const parsedSlash = onExecuteSlashCommand ? parseSlashDraft(value) : null
-  const slashMenuOpen = Boolean(parsedSlash && parsedSlash.mode === 'menu' && !slashDismissed)
-  const filteredSlashCommands = slashMenuOpen
-    ? filterSlashCommands(slashCommands, parsedSlash!.commandToken)
-    : []
+  const parsedSlash = onExecuteSlashCommand ? parseSlashDraft(value) : null;
+  const parsedSlashMode = parsedSlash?.mode;
+  const parsedSlashToken = parsedSlash?.commandToken;
+  const slashMenuOpen = Boolean(parsedSlashMode === 'menu' && !slashDismissed);
+  const filteredSlashCommands =
+    slashMenuOpen && parsedSlashToken !== undefined
+      ? filterSlashCommands(slashCommands, parsedSlashToken)
+      : [];
   const activeSlashIndex =
     filteredSlashCommands.length > 0
       ? Math.min(slashIndex, filteredSlashCommands.length - 1)
-      : 0
-  const slashOpenWasRef = useRef(false)
+      : 0;
+  const slashOpenWasRef = useRef(false);
 
   useEffect(() => {
-    if (!parsedSlash) {
-      setSlashDismissed(false)
-      setSlashIndex(0)
-    } else {
-      setSlashIndex(0)
+    void parsedSlashToken;
+    if (!parsedSlashMode) {
+      setSlashDismissed(false);
     }
-  }, [parsedSlash?.commandToken, parsedSlash?.mode])
+    setSlashIndex(0);
+  }, [parsedSlashToken, parsedSlashMode]);
+
+  useEffect(() => {
+    if (editingQueueId) {
+      queueEditTextareaRef.current?.focus();
+    }
+  }, [editingQueueId]);
+
+  useEffect(() => {
+    if (inlinePanel === 'compact') {
+      compactNoteInputRef.current?.focus();
+    }
+  }, [inlinePanel]);
 
   useEffect(() => {
     if (slashMenuOpen && !slashOpenWasRef.current) {
-      onSlashMenuOpen?.()
+      onSlashMenuOpen?.();
     }
-    slashOpenWasRef.current = slashMenuOpen
-  }, [slashMenuOpen, onSlashMenuOpen])
+    slashOpenWasRef.current = slashMenuOpen;
+  }, [slashMenuOpen, onSlashMenuOpen]);
 
-  const canSend = value.trim().length > 0 || (allowAttachmentOnlySend && attachments.length > 0)
+  const canSend =
+    value.trim().length > 0 ||
+    (allowAttachmentOnlySend && attachments.length > 0);
   const canStop =
-    (busy || runningTasks.length > 0) && Boolean(onStopCurrent || onStopTask || onStopAll)
-  const lifecycleBusy = compacting || preparingTurnOver || turningOver
-  const anyQueueBusy = Boolean(busyQueueId)
+    (busy || runningTasks.length > 0) &&
+    Boolean(onStopCurrent || onStopTask || onStopAll);
+  const lifecycleBusy = compacting || preparingTurnOver || turningOver;
+  const anyQueueBusy = Boolean(busyQueueId);
 
   const validTurnOverConfirmation =
     turnOverConfirmation &&
     (!activeSegmentId || turnOverConfirmation.segmentId === activeSegmentId)
       ? turnOverConfirmation
-      : undefined
+      : undefined;
 
   useEffect(() => {
-    if (!stopMenuOpen) return
+    if (!stopMenuOpen) return;
     const onPointerDown = (event: MouseEvent) => {
-      if (stopMenuRef.current && !stopMenuRef.current.contains(event.target as Node)) {
-        setStopMenuOpen(false)
+      if (
+        stopMenuRef.current &&
+        !stopMenuRef.current.contains(event.target as Node)
+      ) {
+        setStopMenuOpen(false);
       }
-    }
+    };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setStopMenuOpen(false)
-    }
-    document.addEventListener('mousedown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
+      if (event.key === 'Escape') setStopMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
     return () => {
-      document.removeEventListener('mousedown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [stopMenuOpen])
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [stopMenuOpen]);
 
   useEffect(() => {
-    if (!canStop && stopMenuOpen) setStopMenuOpen(false)
-  }, [canStop, stopMenuOpen])
+    if (!canStop && stopMenuOpen) setStopMenuOpen(false);
+  }, [canStop, stopMenuOpen]);
 
   useEffect(() => {
-    if (inlinePanel !== 'turnover') return
+    if (inlinePanel !== 'turnover') return;
     if (!validTurnOverConfirmation) {
-      setInlinePanel(null)
-      return
+      setInlinePanel(null);
+      return;
     }
-    const expiresMs = Date.parse(validTurnOverConfirmation.expiresAt)
-    if (!Number.isFinite(expiresMs)) return
-    const remaining = expiresMs - Date.now()
+    const expiresMs = Date.parse(validTurnOverConfirmation.expiresAt);
+    if (!Number.isFinite(expiresMs)) return;
+    const remaining = expiresMs - Date.now();
     if (remaining <= 0) {
-      setInlinePanel(null)
-      onCancelTurnOverRef.current?.()
-      return
+      setInlinePanel(null);
+      onCancelTurnOverRef.current?.();
+      return;
     }
     const timer = window.setTimeout(() => {
-      setInlinePanel(prev => (prev === 'turnover' ? null : prev))
-      onCancelTurnOverRef.current?.()
-    }, remaining)
-    return () => window.clearTimeout(timer)
-  }, [inlinePanel, validTurnOverConfirmation])
+      setInlinePanel((prev) => (prev === 'turnover' ? null : prev));
+      onCancelTurnOverRef.current?.();
+    }, remaining);
+    return () => window.clearTimeout(timer);
+  }, [inlinePanel, validTurnOverConfirmation]);
 
   useEffect(() => {
     if (queue.length === 0) {
-      setQueueOpen(false)
+      setQueueOpen(false);
       if (!busyQueueId) {
-        setEditingQueueId(undefined)
-        setEditingQueueText('')
+        setEditingQueueId(undefined);
+        setEditingQueueText('');
       }
     }
-  }, [queue.length, busyQueueId])
+  }, [queue.length, busyQueueId]);
 
   const add = (list: FileList) =>
-    change([value, ...Array.from(list, f => f.webkitRelativePath || f.name)].filter(Boolean).join(' '))
+    change(
+      [value, ...Array.from(list, (f) => f.webkitRelativePath || f.name)]
+        .filter(Boolean)
+        .join(' '),
+    );
 
   const triggerSend = () => {
-    if (!canSend) return
+    if (!canSend) return;
     if (onExecuteSlashCommand && parsedSlash) {
-      const exact = findSlashCommandByToken(slashCommands, parsedSlash.commandToken)
+      const exact = findSlashCommandByToken(
+        slashCommands,
+        parsedSlash.commandToken,
+      );
       if (exact) {
-        setSlashDismissed(false)
-        void onExecuteSlashCommand(exact, parsedSlash.args)
-        return
+        setSlashDismissed(false);
+        void onExecuteSlashCommand(exact, parsedSlash.args);
+        return;
       }
-      const normalizedToken = normalizeCommandName(parsedSlash.commandToken)
-      const isDirectSideCommand = normalizedToken === 'btw' || normalizedToken === 'side'
+      const normalizedToken = normalizeCommandName(parsedSlash.commandToken);
+      const isDirectSideCommand =
+        normalizedToken === 'btw' || normalizedToken === 'side';
       if (isDirectSideCommand || !slashCommandsReady || slashCommandsLoading) {
-        setSlashDismissed(false)
-        void onUnmatchedSlashCommand?.(parsedSlash.commandToken, parsedSlash.args)
-        return
+        setSlashDismissed(false);
+        void onUnmatchedSlashCommand?.(
+          parsedSlash.commandToken,
+          parsedSlash.args,
+        );
+        return;
       }
     }
-    send(busy ? deliveryMode : 'send')
-  }
+    send(busy ? deliveryMode : 'send');
+  };
 
   const handleSelectSlashCommand = (cmd: CliSlashCommand) => {
-    setSlashDismissed(false)
-    if (!onExecuteSlashCommand) return
-    const normalized = normalizeCommandName(cmd.name)
+    setSlashDismissed(false);
+    if (!onExecuteSlashCommand) return;
+    const normalized = normalizeCommandName(cmd.name);
     if (cmd.availability === 'available' && normalized === 'btw') {
-      change(`/${normalized} `)
-      return
+      change(`/${normalized} `);
+      return;
     }
-    void onExecuteSlashCommand(cmd, '')
-  }
+    void onExecuteSlashCommand(cmd, '');
+  };
 
   function closeInlinePanel() {
-    if (lifecycleBusy) return
-    panelOpSeqRef.current += 1
+    if (lifecycleBusy) return;
+    panelOpSeqRef.current += 1;
     if (inlinePanel === 'turnover') {
-      onCancelTurnOver?.()
+      onCancelTurnOver?.();
     }
-    setInlinePanel(null)
+    setInlinePanel(null);
   }
 
   function toggleCompactPanel() {
-    if (lifecycleBusy) return
-    panelOpSeqRef.current += 1
+    if (lifecycleBusy) return;
+    panelOpSeqRef.current += 1;
     if (inlinePanel === 'turnover') {
-      onCancelTurnOver?.()
+      onCancelTurnOver?.();
     }
-    setInlinePanel(prev => (prev === 'compact' ? null : 'compact'))
+    setInlinePanel((prev) => (prev === 'compact' ? null : 'compact'));
   }
 
   async function submitCompact() {
-    if (!onCompact || lifecycleBusy) return
-    const opSeq = ++panelOpSeqRef.current
-    setCompacting(true)
+    if (!onCompact || lifecycleBusy) return;
+    const opSeq = ++panelOpSeqRef.current;
+    setCompacting(true);
     try {
-      await onCompact(compactNote.trim() || undefined)
+      await onCompact(compactNote.trim() || undefined);
       if (opSeq === panelOpSeqRef.current) {
-        setCompactNote('')
-        setInlinePanel(null)
+        setCompactNote('');
+        setInlinePanel(null);
       }
     } finally {
-      setCompacting(false)
+      setCompacting(false);
     }
   }
 
   async function openTurnOverConfirm() {
     if (!onConfirmTurnOver || !onPrepareTurnOver) {
-      flip()
-      return
+      flip();
+      return;
     }
-    if (lifecycleBusy) return
+    if (lifecycleBusy) return;
     if (inlinePanel === 'turnover') {
-      closeInlinePanel()
-      return
+      closeInlinePanel();
+      return;
     }
-    const opSeq = ++panelOpSeqRef.current
-    setPreparingTurnOver(true)
+    const opSeq = ++panelOpSeqRef.current;
+    setPreparingTurnOver(true);
     try {
-      const confirmation = await onPrepareTurnOver()
+      const confirmation = await onPrepareTurnOver();
       if (opSeq === panelOpSeqRef.current && confirmation) {
-        setInlinePanel('turnover')
+        setInlinePanel('turnover');
       }
     } finally {
-      setPreparingTurnOver(false)
+      setPreparingTurnOver(false);
     }
   }
 
   async function submitTurnOver() {
-    if (!onConfirmTurnOver || lifecycleBusy) return
-    const bound = validTurnOverConfirmation
+    if (!onConfirmTurnOver || lifecycleBusy) return;
+    const bound = validTurnOverConfirmation;
     if (!bound) {
-      setInlinePanel(null)
-      onCancelTurnOver?.()
-      return
+      setInlinePanel(null);
+      onCancelTurnOver?.();
+      return;
     }
-    const opSeq = ++panelOpSeqRef.current
-    setTurningOver(true)
+    const opSeq = ++panelOpSeqRef.current;
+    setTurningOver(true);
     try {
-      await onConfirmTurnOver(bound)
+      await onConfirmTurnOver(bound);
       if (opSeq === panelOpSeqRef.current) {
-        setInlinePanel(null)
+        setInlinePanel(null);
       }
     } finally {
-      setTurningOver(false)
+      setTurningOver(false);
     }
   }
 
   async function moveQueueItem(index: number, delta: -1 | 1) {
-    if (!onReorderQueued || anyQueueBusy) return
-    const nextIndex = index + delta
-    if (nextIndex < 0 || nextIndex >= queue.length) return
-    const item = queue[index]
-    if (!item) return
-    const ids = queue.map(entry => entry.id)
-    const [moved] = ids.splice(index, 1)
-    if (!moved) return
-    ids.splice(nextIndex, 0, moved)
-    setBusyQueueId(item.id)
+    if (!onReorderQueued || anyQueueBusy) return;
+    const nextIndex = index + delta;
+    if (nextIndex < 0 || nextIndex >= queue.length) return;
+    const item = queue[index];
+    if (!item) return;
+    const ids = queue.map((entry) => entry.id);
+    const [moved] = ids.splice(index, 1);
+    if (!moved) return;
+    ids.splice(nextIndex, 0, moved);
+    setBusyQueueId(item.id);
     try {
-      await onReorderQueued(ids)
+      await onReorderQueued(ids);
     } finally {
-      setBusyQueueId(undefined)
+      setBusyQueueId(undefined);
     }
   }
 
   async function saveQueueEdit(messageId: string) {
-    if (!onEditQueued || anyQueueBusy) return
-    const trimmed = editingQueueText.trim()
-    if (!trimmed) return
-    setBusyQueueId(messageId)
+    if (!onEditQueued || anyQueueBusy) return;
+    const trimmed = editingQueueText.trim();
+    if (!trimmed) return;
+    setBusyQueueId(messageId);
     try {
-      const saved = await onEditQueued(messageId, trimmed)
+      const saved = await onEditQueued(messageId, trimmed);
       if (saved && editingQueueIdRef.current === messageId) {
-        setEditingQueueId(undefined)
-        setEditingQueueText('')
+        setEditingQueueId(undefined);
+        setEditingQueueText('');
       }
     } finally {
-      setBusyQueueId(undefined)
+      setBusyQueueId(undefined);
     }
   }
 
   async function removeQueueItem(messageId: string) {
-    if (!onDeleteQueued || anyQueueBusy) return
-    setBusyQueueId(messageId)
+    if (!onDeleteQueued || anyQueueBusy) return;
+    setBusyQueueId(messageId);
     try {
-      await onDeleteQueued(messageId)
+      await onDeleteQueued(messageId);
       if (editingQueueIdRef.current === messageId) {
-        setEditingQueueId(undefined)
-        setEditingQueueText('')
+        setEditingQueueId(undefined);
+        setEditingQueueText('');
       }
     } finally {
-      setBusyQueueId(undefined)
+      setBusyQueueId(undefined);
     }
   }
 
-  const headQueued = queue[0]
+  const onDropFilesRef = useRef(onDropFiles);
+  onDropFilesRef.current = onDropFiles;
+  const addRef = useRef(add);
+  addRef.current = add;
+
+  useEffect(() => {
+    const el = footerRef.current;
+    if (!el) return;
+    const handleDragOver = (e: DragEvent) => {
+      e.preventDefault();
+      highlight(true);
+    };
+    const handleDragLeave = (e: DragEvent) => {
+      if (!el.contains(e.relatedTarget as Node | null)) highlight(false);
+    };
+    const handleDrop = (e: DragEvent) => {
+      e.preventDefault();
+      highlight(false);
+      const dtFiles = e.dataTransfer?.files;
+      if (!dtFiles) return;
+      if (onDropFilesRef.current) onDropFilesRef.current(Array.from(dtFiles));
+      else addRef.current(dtFiles);
+    };
+    el.addEventListener('dragover', handleDragOver);
+    el.addEventListener('dragleave', handleDragLeave);
+    el.addEventListener('drop', handleDrop);
+    return () => {
+      el.removeEventListener('dragover', handleDragOver);
+      el.removeEventListener('dragleave', handleDragLeave);
+      el.removeEventListener('drop', handleDrop);
+    };
+  }, []);
+
+  const headQueued = queue[0];
 
   return (
-    <footer
-      onDragOver={e => {
-        e.preventDefault()
-        highlight(true)
-      }}
-      onDragLeave={e => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) highlight(false)
-      }}
-      onDrop={e => {
-        e.preventDefault()
-        highlight(false)
-        if (onDropFiles) onDropFiles(Array.from(e.dataTransfer.files))
-        else add(e.dataTransfer.files)
-      }}
-    >
+    <footer ref={footerRef}>
       {turnOverError && (
         <div className="composer-alert" role="alert">
           <span>{turnOverError}</span>
@@ -630,7 +866,7 @@ export function Composer({
             type="button"
             className="queue-strip-toggle"
             aria-expanded={queueOpen}
-            onClick={() => setQueueOpen(open => !open)}
+            onClick={() => setQueueOpen((open) => !open)}
           >
             <ListOrdered size={14} />
             <strong>排队中（{queue.length}）</strong>
@@ -649,30 +885,36 @@ export function Composer({
           {queueOpen && (
             <ul className="queue-list">
               {queue.map((item, idx) => {
-                const isEditing = editingQueueId === item.id
-                const metaParts: string[] = []
-                if (item.attachments.length > 0) metaParts.push(`${item.attachments.length} 附件`)
-                if (item.folders.length > 0) metaParts.push(`${item.folders.length} 文件夹`)
+                const isEditing = editingQueueId === item.id;
+                const metaParts: string[] = [];
+                if (item.attachments.length > 0)
+                  metaParts.push(`${item.attachments.length} 附件`);
+                if (item.folders.length > 0)
+                  metaParts.push(`${item.folders.length} 文件夹`);
                 return (
                   <li key={item.id} className="queue-item">
                     <span className="queue-index">{idx + 1}</span>
                     {isEditing ? (
                       <div className="queue-edit-row">
                         <textarea
+                          ref={queueEditTextareaRef}
                           rows={2}
                           className="composer-input resize-none leading-snug"
                           aria-label="编辑排队消息"
                           value={editingQueueText}
                           disabled={anyQueueBusy}
-                          autoFocus
-                          onChange={e => setEditingQueueText(e.target.value)}
-                          onKeyDown={e => {
-                            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                              e.preventDefault()
-                              void saveQueueEdit(item.id)
+                          onChange={(e) => setEditingQueueText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (
+                              e.key === 'Enter' &&
+                              !e.shiftKey &&
+                              !e.nativeEvent.isComposing
+                            ) {
+                              e.preventDefault();
+                              void saveQueueEdit(item.id);
                             } else if (e.key === 'Escape' && !anyQueueBusy) {
-                              setEditingQueueId(undefined)
-                              setEditingQueueText('')
+                              setEditingQueueId(undefined);
+                              setEditingQueueText('');
                             }
                           }}
                         />
@@ -689,8 +931,8 @@ export function Composer({
                           className="mini-btn"
                           disabled={anyQueueBusy}
                           onClick={() => {
-                            setEditingQueueId(undefined)
-                            setEditingQueueText('')
+                            setEditingQueueId(undefined);
+                            setEditingQueueText('');
                           }}
                         >
                           取消
@@ -701,7 +943,10 @@ export function Composer({
                         <span className="queue-text truncate" title={item.text}>
                           {item.text || '（仅附件或文件夹）'}
                           {metaParts.length > 0 && (
-                            <small className="queue-meta"> · {metaParts.join(' / ')}</small>
+                            <small className="queue-meta">
+                              {' '}
+                              · {metaParts.join(' / ')}
+                            </small>
                           )}
                         </span>
                         <span className="queue-actions">
@@ -722,7 +967,9 @@ export function Composer({
                                 className="icon-xs"
                                 title="下移"
                                 aria-label="下移排队消息"
-                                disabled={anyQueueBusy || idx === queue.length - 1}
+                                disabled={
+                                  anyQueueBusy || idx === queue.length - 1
+                                }
                                 onClick={() => void moveQueueItem(idx, 1)}
                               >
                                 <ArrowDown size={13} />
@@ -737,8 +984,8 @@ export function Composer({
                               aria-label="编辑排队消息"
                               disabled={anyQueueBusy}
                               onClick={() => {
-                                setEditingQueueId(item.id)
-                                setEditingQueueText(item.text)
+                                setEditingQueueId(item.id);
+                                setEditingQueueText(item.text);
                               }}
                             >
                               <Pencil size={13} />
@@ -760,7 +1007,7 @@ export function Composer({
                       </>
                     )}
                   </li>
-                )
+                );
               })}
             </ul>
           )}
@@ -779,7 +1026,7 @@ export function Composer({
         )}
         {(attachments.length > 0 || folders.length > 0) && (
           <div className="chip-row">
-            {attachments.map(att => (
+            {attachments.map((att) => (
               <span
                 key={att.id}
                 className="chip chip-attachment"
@@ -802,8 +1049,12 @@ export function Composer({
                 )}
               </span>
             ))}
-            {folders.map(folder => (
-              <span key={folder.id} className="chip chip-folder" title={`授权文件夹：${folder.name}`}>
+            {folders.map((folder) => (
+              <span
+                key={folder.id}
+                className="chip chip-folder"
+                title={`授权文件夹：${folder.name}`}
+              >
                 <Folder size={13} />
                 <span className="chip-name truncate">@{folder.name}</span>
                 {onRemoveFolder && (
@@ -826,20 +1077,20 @@ export function Composer({
             <p>压缩上下文会整理较早记录，并保留工具执行脉络。</p>
             <div className="inline-panel-row">
               <input
+                ref={compactNoteInputRef}
                 type="text"
                 className="composer-input"
                 aria-label="压缩保留说明"
                 placeholder="可选：留一句希望保留的重点…"
                 value={compactNote}
                 disabled={lifecycleBusy}
-                autoFocus
-                onChange={e => setCompactNote(e.target.value)}
-                onKeyDown={e => {
+                onChange={(e) => setCompactNote(e.target.value)}
+                onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
-                    void submitCompact()
+                    e.preventDefault();
+                    void submitCompact();
                   } else if (e.key === 'Escape' && !lifecycleBusy) {
-                    closeInlinePanel()
+                    closeInlinePanel();
                   }
                 }}
               />
@@ -900,49 +1151,61 @@ export function Composer({
                 : '说说你的愿望，或拖入文件和文件夹…'
           }
           value={value}
-          onChange={e => {
-            setSlashDismissed(false)
-            change(e.target.value)
+          onChange={(e) => {
+            setSlashDismissed(false);
+            change(e.target.value);
           }}
-          onKeyDown={e => {
+          onKeyDown={(e) => {
             if (slashMenuOpen && !e.nativeEvent.isComposing) {
               if (e.key === 'ArrowDown' && filteredSlashCommands.length > 0) {
-                e.preventDefault()
-                setSlashIndex(idx => (idx + 1) % filteredSlashCommands.length)
-                return
+                e.preventDefault();
+                setSlashIndex(
+                  (idx) => (idx + 1) % filteredSlashCommands.length,
+                );
+                return;
               }
               if (e.key === 'ArrowUp' && filteredSlashCommands.length > 0) {
-                e.preventDefault()
+                e.preventDefault();
                 setSlashIndex(
-                  idx => (idx - 1 + filteredSlashCommands.length) % filteredSlashCommands.length,
-                )
-                return
+                  (idx) =>
+                    (idx - 1 + filteredSlashCommands.length) %
+                    filteredSlashCommands.length,
+                );
+                return;
               }
               if (e.key === 'Tab' && filteredSlashCommands.length > 0) {
-                const chosen = filteredSlashCommands[activeSlashIndex]
+                const chosen = filteredSlashCommands[activeSlashIndex];
                 if (chosen) {
-                  e.preventDefault()
-                  change(`/${normalizeCommandName(chosen.name)} `)
+                  e.preventDefault();
+                  change(`/${normalizeCommandName(chosen.name)} `);
                 }
-                return
+                return;
               }
               if (e.key === 'Escape') {
-                e.preventDefault()
-                setSlashDismissed(true)
-                return
+                e.preventDefault();
+                setSlashDismissed(true);
+                return;
               }
-              if (e.key === 'Enter' && !e.shiftKey && filteredSlashCommands.length > 0) {
-                const chosen = filteredSlashCommands[activeSlashIndex]
+              if (
+                e.key === 'Enter' &&
+                !e.shiftKey &&
+                filteredSlashCommands.length > 0
+              ) {
+                const chosen = filteredSlashCommands[activeSlashIndex];
                 if (chosen) {
-                  e.preventDefault()
-                  handleSelectSlashCommand(chosen)
-                  return
+                  e.preventDefault();
+                  handleSelectSlashCommand(chosen);
+                  return;
                 }
               }
             }
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault()
-              triggerSend()
+            if (
+              e.key === 'Enter' &&
+              !e.shiftKey &&
+              !e.nativeEvent.isComposing
+            ) {
+              e.preventDefault();
+              triggerSend();
             }
           }}
         />
@@ -954,9 +1217,9 @@ export function Composer({
               multiple
               hidden
               ref={files}
-              onChange={e => {
-                if (e.target.files) add(e.target.files)
-                e.target.value = ''
+              onChange={(e) => {
+                if (e.target.files) add(e.target.files);
+                e.target.value = '';
               }}
             />
           )}
@@ -965,7 +1228,9 @@ export function Composer({
             className="bar-btn"
             title="添加附件"
             aria-label="添加附件"
-            onClick={() => (onPickAttachments ? onPickAttachments() : files.current?.click())}
+            onClick={() =>
+              onPickAttachments ? onPickAttachments() : files.current?.click()
+            }
           >
             <Paperclip size={15} />
             <span className="bar-label">附件</span>
@@ -990,8 +1255,12 @@ export function Composer({
             type="button"
             className="bar-btn"
             title="翻篇归档（仅保留原话和最终答复）"
-            aria-expanded={inlinePanel === 'turnover' && Boolean(validTurnOverConfirmation)}
-            aria-pressed={inlinePanel === 'turnover' && Boolean(validTurnOverConfirmation)}
+            aria-expanded={
+              inlinePanel === 'turnover' && Boolean(validTurnOverConfirmation)
+            }
+            aria-pressed={
+              inlinePanel === 'turnover' && Boolean(validTurnOverConfirmation)
+            }
             disabled={lifecycleBusy}
             onClick={() => void openTurnOverConfirm()}
           >
@@ -1008,7 +1277,7 @@ export function Composer({
                   title="停止运行中的回复或后台任务"
                   aria-haspopup="menu"
                   aria-expanded={stopMenuOpen}
-                  onClick={() => setStopMenuOpen(open => !open)}
+                  onClick={() => setStopMenuOpen((open) => !open)}
                 >
                   <Square size={12} />
                   <span>停止</span>
@@ -1021,8 +1290,8 @@ export function Composer({
                         role="menuitem"
                         className="stop-menu-item"
                         onClick={() => {
-                          setStopMenuOpen(false)
-                          onStopCurrent()
+                          setStopMenuOpen(false);
+                          onStopCurrent();
                         }}
                       >
                         <strong>停当前</strong>
@@ -1032,15 +1301,15 @@ export function Composer({
                     {runningTasks.length > 0 && onStopTask && (
                       <div className="stop-menu-group">
                         <small className="stop-menu-heading">停后台任务</small>
-                        {runningTasks.map(task => (
+                        {runningTasks.map((task) => (
                           <button
                             key={task.id}
                             type="button"
                             role="menuitem"
                             className="stop-menu-item"
                             onClick={() => {
-                              setStopMenuOpen(false)
-                              onStopTask(task.id)
+                              setStopMenuOpen(false);
+                              onStopTask(task.id);
                             }}
                           >
                             <span className="truncate">{task.title}</span>
@@ -1055,8 +1324,8 @@ export function Composer({
                         role="menuitem"
                         className="stop-menu-item stop-menu-danger"
                         onClick={() => {
-                          setStopMenuOpen(false)
-                          onStopAll()
+                          setStopMenuOpen(false);
+                          onStopAll();
                         }}
                       >
                         <strong>全部停</strong>
@@ -1069,7 +1338,7 @@ export function Composer({
             )}
 
             {busy && (
-              <div className="delivery-switch" role="group" aria-label="运行中发送方式">
+              <fieldset className="delivery-switch" aria-label="运行中发送方式">
                 <button
                   type="button"
                   aria-pressed={deliveryMode === 'steer'}
@@ -1084,14 +1353,26 @@ export function Composer({
                 >
                   排队
                 </button>
-              </div>
+              </fieldset>
             )}
 
             <button
               type="button"
               className="primary"
-              title={busy ? (deliveryMode === 'steer' ? '插话发送' : '加入排队') : '发送'}
-              aria-label={busy ? (deliveryMode === 'steer' ? '插话发送' : '加入排队') : '发送'}
+              title={
+                busy
+                  ? deliveryMode === 'steer'
+                    ? '插话发送'
+                    : '加入排队'
+                  : '发送'
+              }
+              aria-label={
+                busy
+                  ? deliveryMode === 'steer'
+                    ? '插话发送'
+                    : '加入排队'
+                  : '发送'
+              }
               disabled={!canSend}
               onClick={triggerSend}
             >
@@ -1101,5 +1382,5 @@ export function Composer({
         </div>
       </div>
     </footer>
-  )
+  );
 }

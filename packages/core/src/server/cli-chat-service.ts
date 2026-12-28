@@ -1,5 +1,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 
 import { QuestionnaireStatus } from '@mavis/protocol/local';
@@ -77,7 +84,9 @@ export interface CliChatServiceDeps {
   readonly isHiddenRuntimeSessionId: (runtimeSessionId: string) => boolean;
   readonly resolveConversationRuntimeSessionId: (
     conversationId: string,
-  ) => Promise<{ readonly sessionId: string; readonly agentName: string } | undefined>;
+  ) => Promise<
+    { readonly sessionId: string; readonly agentName: string } | undefined
+  >;
   readonly isConversationBusy: (conversationId: string) => boolean;
   readonly getConversationQueueCount: (conversationId: string) => number;
   readonly isMiniMaxSignedIn: () => boolean;
@@ -90,10 +99,14 @@ export interface CliChatServiceDeps {
     conversationId: string,
     input: CompactionInput,
   ) => Promise<CompactionResult>;
-  readonly getConversationMessages: (conversationId: string) => readonly ChatMessage[];
+  readonly getConversationMessages: (
+    conversationId: string,
+  ) => readonly ChatMessage[];
   readonly resolveConversationSkillScope?: (
     conversationId: string,
-  ) => Promise<{ readonly agentName?: string; readonly workspaceDir?: string } | undefined>;
+  ) => Promise<
+    { readonly agentName?: string; readonly workspaceDir?: string } | undefined
+  >;
 }
 
 interface PersistedSessionHandlesFile {
@@ -143,7 +156,10 @@ function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
   const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const payload = `${JSON.stringify(data, null, 2)}\n`;
   try {
-    writeFileSync(tempPath, payload, { encoding: 'utf8', ...(mode ? { mode } : {}) });
+    writeFileSync(tempPath, payload, {
+      encoding: 'utf8',
+      ...(mode ? { mode } : {}),
+    });
     let lastError: unknown;
     for (let attempt = 1; attempt <= 5; attempt += 1) {
       try {
@@ -152,7 +168,10 @@ function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
       } catch (error) {
         lastError = error;
         const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (attempt < 5 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+        if (
+          attempt < 5 &&
+          (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
+        ) {
           const until = Date.now() + 20 * attempt;
           while (Date.now() < until) {
             // brief backoff for Windows file lock
@@ -186,7 +205,12 @@ function sanitizeFileLabel(rawPath: string): string {
   // Never leak absolute host paths, drive letters, or home directories to Shell UI.
   const base = path.posix.basename(trimmed);
   const parent = path.posix.basename(path.posix.dirname(trimmed));
-  if (parent && parent !== '.' && parent !== '/' && !/^[A-Za-z]:$/u.test(parent)) {
+  if (
+    parent &&
+    parent !== '.' &&
+    parent !== '/' &&
+    !/^[A-Za-z]:$/u.test(parent)
+  ) {
     return `${parent}/${base}`;
   }
   return base || 'file';
@@ -211,15 +235,22 @@ function mapGoalState(rawStatus: unknown): CliGoal['state'] {
 }
 
 function mapRawGoal(raw: Record<string, unknown>): CliGoal {
-  const id = typeof raw.goalId === 'string' && raw.goalId.trim() ? raw.goalId.trim() : 'goal';
+  const id =
+    typeof raw.goalId === 'string' && raw.goalId.trim()
+      ? raw.goalId.trim()
+      : 'goal';
   const objective = typeof raw.objective === 'string' ? raw.objective : '';
   const state = mapGoalState(raw.status);
   const tokenBudget =
-    typeof raw.tokenBudget === 'number' && Number.isFinite(raw.tokenBudget) && raw.tokenBudget > 0
+    typeof raw.tokenBudget === 'number' &&
+    Number.isFinite(raw.tokenBudget) &&
+    raw.tokenBudget > 0
       ? Math.floor(raw.tokenBudget)
       : undefined;
   const tokensUsed =
-    typeof raw.tokensUsed === 'number' && Number.isFinite(raw.tokensUsed) && raw.tokensUsed >= 0
+    typeof raw.tokensUsed === 'number' &&
+    Number.isFinite(raw.tokensUsed) &&
+    raw.tokensUsed >= 0
       ? Math.floor(raw.tokensUsed)
       : undefined;
   return {
@@ -231,7 +262,10 @@ function mapRawGoal(raw: Record<string, unknown>): CliGoal {
   };
 }
 
-function splitQualifiedModel(rawModel?: string): { providerId: string; modelId: string } {
+function splitQualifiedModel(rawModel?: string): {
+  providerId: string;
+  modelId: string;
+} {
   const trimmed = rawModel?.trim() ?? '';
   if (!trimmed) return { providerId: 'unknown', modelId: 'unknown' };
   const slash = trimmed.indexOf('/');
@@ -244,12 +278,15 @@ function splitQualifiedModel(rawModel?: string): { providerId: string; modelId: 
   return { providerId: 'default', modelId: trimmed };
 }
 
-function extractOutputTokensPerSecond(rows: readonly Record<string, unknown>[]): number | undefined {
+function extractOutputTokensPerSecond(
+  rows: readonly Record<string, unknown>[],
+): number | undefined {
   let totalOutputTokens = 0;
   let totalDurationSec = 0;
   for (const row of rows) {
     const out = typeof row.outputTokens === 'number' ? row.outputTokens : 0;
-    if (out <= 0 || typeof row.rawJson !== 'string' || !row.rawJson.trim()) continue;
+    if (out <= 0 || typeof row.rawJson !== 'string' || !row.rawJson.trim())
+      continue;
     try {
       const parsed = JSON.parse(row.rawJson) as Record<string, unknown>;
       const durationMs =
@@ -287,17 +324,24 @@ function mapRuntimeError(error: unknown, fallbackMessage: string): HttpError {
         ? (error as { key: string }).key
         : undefined;
   const message =
-    error instanceof Error && error.message.trim() ? error.message.trim() : fallbackMessage;
-  if (status === 400) return new HttpError(400, code || 'VALIDATION_ERROR', message);
+    error instanceof Error && error.message.trim()
+      ? error.message.trim()
+      : fallbackMessage;
+  if (status === 400)
+    return new HttpError(400, code || 'VALIDATION_ERROR', message);
   if (status === 403) return new HttpError(403, code || 'FORBIDDEN', message);
   if (status === 404) return new HttpError(404, code || 'NOT_FOUND', message);
   if (status === 409) return new HttpError(409, code || 'CONFLICT', message);
-  if (status === 501) return new HttpError(501, code || 'NOT_SUPPORTED', message);
-  if (status === 503) return new HttpError(503, code || 'RUNTIME_UNAVAILABLE', message);
+  if (status === 501)
+    return new HttpError(501, code || 'NOT_SUPPORTED', message);
+  if (status === 503)
+    return new HttpError(503, code || 'RUNTIME_UNAVAILABLE', message);
   return new HttpError(502, code || 'RUNTIME_ERROR', message);
 }
 
-function formatReviewPromptPrefix(review: NonNullable<CliChatSendInput['reviewRequest']>): string {
+function formatReviewPromptPrefix(
+  review: NonNullable<CliChatSendInput['reviewRequest']>,
+): string {
   switch (review.kind) {
     case 'uncommitted':
       return review.includeUntracked
@@ -315,24 +359,38 @@ function formatReviewPromptPrefix(review: NonNullable<CliChatSendInput['reviewRe
 function normalizeP1ConversationId(raw: string): ConversationId {
   const trimmed = raw.trim();
   if (!trimmed) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'conversationId must not be empty.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'conversationId must not be empty.',
+    );
   }
   if (trimmed === 'bunny') return 'bunny';
   if (SAFE_MINIAPP_CONV_RE.test(trimmed)) {
     const appId = trimmed.slice('miniapp:'.length);
     if (FORBIDDEN_KEYS.has(appId)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', `Invalid conversationId "${raw}".`);
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Invalid conversationId "${raw}".`,
+      );
     }
     return trimmed;
   }
   if (SAFE_HANDLE_RE.test(trimmed)) return trimmed;
-  throw new HttpError(400, 'VALIDATION_ERROR', `Invalid conversationId "${raw}".`);
+  throw new HttpError(
+    400,
+    'VALIDATION_ERROR',
+    `Invalid conversationId "${raw}".`,
+  );
 }
 
-function mapUpstreamMessages(rawMessages: readonly Record<string, unknown>[]): ChatMessage[] {
+function mapUpstreamMessages(
+  rawMessages: readonly Record<string, unknown>[],
+): ChatMessage[] {
   const out: ChatMessage[] = [];
   for (let idx = 0; idx < rawMessages.length; idx += 1) {
-    const m = rawMessages[idx]!;
+    const m = rawMessages[idx];
     const role = typeof m.role === 'string' ? m.role : '';
     if (role !== 'user' && role !== 'assistant') continue;
     const id =
@@ -341,7 +399,9 @@ function mapUpstreamMessages(rawMessages: readonly Record<string, unknown>[]): C
         : typeof m.id === 'string' && m.id.trim()
           ? m.id.trim()
           : `msg-${idx}`;
-    const at = toIsoTimestamp(typeof m.timestamp === 'number' ? m.timestamp : undefined);
+    const at = toIsoTimestamp(
+      typeof m.timestamp === 'number' ? m.timestamp : undefined,
+    );
     const text =
       typeof m.editContent === 'string' && role === 'user'
         ? m.editContent
@@ -402,7 +462,10 @@ export class CliChatService {
 
   constructor(deps: CliChatServiceDeps) {
     this.deps = deps;
-    this.handlesFilePath = path.join(deps.dataDir, 'private-chat-sessions.json');
+    this.handlesFilePath = path.join(
+      deps.dataDir,
+      'private-chat-sessions.json',
+    );
     this.flagsFilePath = path.join(deps.dataDir, 'private-chat-flags.json');
     this.loadPersistedHandles();
     this.flagsState = this.loadPersistedFlags();
@@ -414,8 +477,13 @@ export class CliChatService {
       const parsed = JSON.parse(
         readFileSync(this.handlesFilePath, 'utf8'),
       ) as Partial<PersistedSessionHandlesFile>;
-      if (parsed.handleToRuntime && typeof parsed.handleToRuntime === 'object') {
-        for (const [handle, runtimeId] of Object.entries(parsed.handleToRuntime)) {
+      if (
+        parsed.handleToRuntime &&
+        typeof parsed.handleToRuntime === 'object'
+      ) {
+        for (const [handle, runtimeId] of Object.entries(
+          parsed.handleToRuntime,
+        )) {
           if (
             !FORBIDDEN_KEYS.has(handle) &&
             SAFE_HANDLE_RE.test(handle) &&
@@ -437,10 +505,16 @@ export class CliChatService {
     for (const [handle, runtimeId] of this.handleToRuntime.entries()) {
       obj[handle] = runtimeId;
     }
-    writeJsonAtomic(this.handlesFilePath, { version: 1, handleToRuntime: obj }, 0o600);
+    writeJsonAtomic(
+      this.handlesFilePath,
+      { version: 1, handleToRuntime: obj },
+      0o600,
+    );
   }
 
-  private issueHandleForRuntimeSession(runtimeSessionId: string): ConversationId {
+  private issueHandleForRuntimeSession(
+    runtimeSessionId: string,
+  ): ConversationId {
     const existing = this.runtimeToHandle.get(runtimeSessionId);
     if (existing) return existing;
     const digest = createHash('sha256')
@@ -454,14 +528,19 @@ export class CliChatService {
     return handle;
   }
 
-  resolveVisibleSessionForExtensions(rawHandle: string): {
-    readonly handle: ConversationId;
-    readonly runtimeSessionId: string;
-  } | undefined {
+  resolveVisibleSessionForExtensions(rawHandle: string):
+    | {
+        readonly handle: ConversationId;
+        readonly runtimeSessionId: string;
+      }
+    | undefined {
     const trimmed = rawHandle.trim();
     if (!SAFE_HANDLE_RE.test(trimmed)) return undefined;
     const runtimeSessionId = this.handleToRuntime.get(trimmed);
-    if (!runtimeSessionId || this.deps.isHiddenRuntimeSessionId(runtimeSessionId)) {
+    if (
+      !runtimeSessionId ||
+      this.deps.isHiddenRuntimeSessionId(runtimeSessionId)
+    ) {
       return undefined;
     }
     return { handle: trimmed, runtimeSessionId };
@@ -480,7 +559,10 @@ export class CliChatService {
       );
     }
     const runtimeSessionId = this.handleToRuntime.get(trimmed);
-    if (!runtimeSessionId || this.deps.isHiddenRuntimeSessionId(runtimeSessionId)) {
+    if (
+      !runtimeSessionId ||
+      this.deps.isHiddenRuntimeSessionId(runtimeSessionId)
+    ) {
       throw new HttpError(
         404,
         'SESSION_NOT_FOUND',
@@ -495,7 +577,8 @@ export class CliChatService {
   }
 
   private isSessionVisible(raw: Record<string, unknown>): boolean {
-    const sessionId = typeof raw.sessionId === 'string' ? raw.sessionId.trim() : '';
+    const sessionId =
+      typeof raw.sessionId === 'string' ? raw.sessionId.trim() : '';
     if (!sessionId) return false;
     if (this.deps.isHiddenRuntimeSessionId(sessionId)) return false;
     if (raw.visibility === 'hidden') return false;
@@ -511,18 +594,26 @@ export class CliChatService {
     const agentName = typeof raw.agentName === 'string' ? raw.agentName : '';
     if (agentName.startsWith('app-')) return false;
     const sessionKind = raw.sessionKind;
-    if (sessionKind === 'subagent' || sessionKind === 'worker' || sessionKind === 'background') {
+    if (
+      sessionKind === 'subagent' ||
+      sessionKind === 'worker' ||
+      sessionKind === 'background'
+    ) {
       return false;
     }
     return true;
   }
 
-  private mapVisibleSession(raw: Record<string, unknown>): CliSession | undefined {
+  private mapVisibleSession(
+    raw: Record<string, unknown>,
+  ): CliSession | undefined {
     if (!this.isSessionVisible(raw)) return undefined;
     const runtimeSessionId = String(raw.sessionId).trim();
     const handle = this.issueHandleForRuntimeSession(runtimeSessionId);
     const title =
-      typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : '未命名对话';
+      typeof raw.title === 'string' && raw.title.trim()
+        ? raw.title.trim()
+        : '未命名对话';
     const updatedAt = toIsoTimestamp(
       typeof raw.updatedAt === 'number'
         ? raw.updatedAt
@@ -542,7 +633,11 @@ export class CliChatService {
     const fallback: PersistedChatFlagsFile = {
       version: 1,
       ptc: { configured: true, explicit: false, pendingSync: false },
-      promptSuggestion: { configured: false, explicit: false, pendingSync: false },
+      promptSuggestion: {
+        configured: false,
+        explicit: false,
+        pendingSync: false,
+      },
     };
     if (!existsSync(this.flagsFilePath)) return fallback;
     try {
@@ -552,7 +647,10 @@ export class CliChatService {
       return {
         version: 1,
         ptc: {
-          configured: typeof parsed.ptc?.configured === 'boolean' ? parsed.ptc.configured : true,
+          configured:
+            typeof parsed.ptc?.configured === 'boolean'
+              ? parsed.ptc.configured
+              : true,
           explicit: parsed.ptc?.explicit === true,
           pendingSync: parsed.ptc?.pendingSync === true,
         },
@@ -576,7 +674,9 @@ export class CliChatService {
   }
 
   getPersistedPtcEnabled(): boolean | undefined {
-    return this.flagsState.ptc.explicit ? this.flagsState.ptc.configured : undefined;
+    return this.flagsState.ptc.explicit
+      ? this.flagsState.ptc.configured
+      : undefined;
   }
 
   getPersistedPromptSuggestionEnabled(): boolean | undefined {
@@ -585,7 +685,9 @@ export class CliChatService {
       : undefined;
   }
 
-  async syncPersistedFlagsToLiveHost(host: TinyBunnyRuntimeHost): Promise<void> {
+  async syncPersistedFlagsToLiveHost(
+    host: TinyBunnyRuntimeHost,
+  ): Promise<void> {
     if (this.flagsState.ptc.explicit || this.flagsState.ptc.pendingSync) {
       let livePtc: boolean | undefined;
       try {
@@ -594,11 +696,18 @@ export class CliChatService {
       } catch {
         // Proceed to reconcile below.
       }
-      if (livePtc !== this.flagsState.ptc.configured || this.flagsState.ptc.pendingSync) {
+      if (
+        livePtc !== this.flagsState.ptc.configured ||
+        this.flagsState.ptc.pendingSync
+      ) {
         try {
-          const applied = await host.cliService.setPtcEnabled(this.flagsState.ptc.configured);
+          const applied = await host.cliService.setPtcEnabled(
+            this.flagsState.ptc.configured,
+          );
           const nextConfigured =
-            typeof applied === 'boolean' ? applied : this.flagsState.ptc.configured;
+            typeof applied === 'boolean'
+              ? applied
+              : this.flagsState.ptc.configured;
           if (
             this.flagsState.ptc.pendingSync ||
             nextConfigured !== this.flagsState.ptc.configured ||
@@ -631,7 +740,10 @@ export class CliChatService {
       }
     }
 
-    if (this.flagsState.promptSuggestion.explicit || this.flagsState.promptSuggestion.pendingSync) {
+    if (
+      this.flagsState.promptSuggestion.explicit ||
+      this.flagsState.promptSuggestion.pendingSync
+    ) {
       let liveSugg: boolean | undefined;
       try {
         const readVal = await host.cliService.getPromptSuggestionEnabled();
@@ -648,7 +760,9 @@ export class CliChatService {
             this.flagsState.promptSuggestion.configured,
           );
           const nextConfigured =
-            typeof applied === 'boolean' ? applied : this.flagsState.promptSuggestion.configured;
+            typeof applied === 'boolean'
+              ? applied
+              : this.flagsState.promptSuggestion.configured;
           if (
             this.flagsState.promptSuggestion.pendingSync ||
             nextConfigured !== this.flagsState.promptSuggestion.configured ||
@@ -664,9 +778,12 @@ export class CliChatService {
             });
           }
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+          const message =
+            error instanceof Error ? error.message : String(error);
           if (
-            /cannot update config field\s+"promptSuggestion\.enabled"/iu.test(message) &&
+            /cannot update config field\s+"promptSuggestion\.enabled"/iu.test(
+              message,
+            ) &&
             liveSugg === this.flagsState.promptSuggestion.configured
           ) {
             if (this.flagsState.promptSuggestion.pendingSync) {
@@ -713,12 +830,16 @@ export class CliChatService {
     sessionHandle: string,
     fn: () => Promise<T>,
   ): Promise<T> {
-    const previous = this.sessionWriteLocks.get(sessionHandle) ?? Promise.resolve();
+    const previous =
+      this.sessionWriteLocks.get(sessionHandle) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const nextChain = previous.then(() => gate, () => gate);
+    const nextChain = previous.then(
+      () => gate,
+      () => gate,
+    );
     this.sessionWriteLocks.set(sessionHandle, nextChain);
     await previous.catch(() => undefined);
     try {
@@ -733,17 +854,33 @@ export class CliChatService {
 
   private async resolveTargetRuntimeSession(
     rawConversationId: string,
-  ): Promise<{ readonly conversationId: ConversationId; readonly sessionId?: string; readonly agentName: string }> {
+  ): Promise<{
+    readonly conversationId: ConversationId;
+    readonly sessionId?: string;
+    readonly agentName: string;
+  }> {
     const conversationId = normalizeP1ConversationId(rawConversationId);
     if (conversationId.startsWith(SESSION_HANDLE_PREFIX)) {
-      const { runtimeSessionId } = this.resolveVisibleSessionHandle(conversationId);
+      const { runtimeSessionId } =
+        this.resolveVisibleSessionHandle(conversationId);
       const host = this.deps.getLiveRuntimeHost();
       let agentName = this.deps.getBunnyAgentName();
       if (host) {
         try {
-          const info = await host.cliService.getSession({ id: runtimeSessionId });
-          if (info.session && !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
-            throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${conversationId}" was not found.`);
+          const info = await host.cliService.getSession({
+            id: runtimeSessionId,
+          });
+          if (
+            info.session &&
+            !this.isSessionVisible(
+              info.session as unknown as Record<string, unknown>,
+            )
+          ) {
+            throw new HttpError(
+              404,
+              'SESSION_NOT_FOUND',
+              `Visible session "${conversationId}" was not found.`,
+            );
           }
           if (info.session?.agentName) agentName = info.session.agentName;
         } catch (error) {
@@ -752,7 +889,8 @@ export class CliChatService {
       }
       return { conversationId, sessionId: runtimeSessionId, agentName };
     }
-    const resolved = await this.deps.resolveConversationRuntimeSessionId(conversationId);
+    const resolved =
+      await this.deps.resolveConversationRuntimeSessionId(conversationId);
     return {
       conversationId,
       ...(resolved ? { sessionId: resolved.sessionId } : {}),
@@ -761,7 +899,8 @@ export class CliChatService {
   }
 
   private async requireLiveHost(): Promise<TinyBunnyRuntimeHost> {
-    const host = this.deps.getLiveRuntimeHost() ?? (await this.deps.ensureLiveRuntime());
+    const host =
+      this.deps.getLiveRuntimeHost() ?? (await this.deps.ensureLiveRuntime());
     if (!host) {
       throw new HttpError(
         503,
@@ -800,7 +939,8 @@ export class CliChatService {
     };
 
     if (conversationId.startsWith(SESSION_HANDLE_PREFIX)) {
-      const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(conversationId);
+      const { handle, runtimeSessionId } =
+        this.resolveVisibleSessionHandle(conversationId);
       const host = await this.requireLiveHost();
       return this.withSessionWriteLock(handle, async () => {
         const baseText = input.text.trim();
@@ -814,7 +954,9 @@ export class CliChatService {
           content,
           turnId: `sess-${randomUUID().slice(0, 8)}`,
           ...(extras.clientIntent ? { clientIntent: extras.clientIntent } : {}),
-          ...(extras.reviewRequest ? { reviewRequest: extras.reviewRequest } : {}),
+          ...(extras.reviewRequest
+            ? { reviewRequest: extras.reviewRequest }
+            : {}),
         });
         if (!opened.ok) {
           throw new HttpError(
@@ -862,25 +1004,31 @@ export class CliChatService {
     if (!host) {
       return {
         available: false,
-        active: this.planActiveByConversation.get(target.conversationId) === true,
+        active:
+          this.planActiveByConversation.get(target.conversationId) === true,
       };
     }
 
     let available = false;
     try {
-      available = host.cliService.getPlanModeCapabilities().entryEnabled === true;
+      available =
+        host.cliService.getPlanModeCapabilities().entryEnabled === true;
     } catch {
       available = false;
     }
 
-    let active = this.planActiveByConversation.get(target.conversationId) === true;
+    let active =
+      this.planActiveByConversation.get(target.conversationId) === true;
     let latestReview: CliPlanState['latestReview'];
 
     if (target.sessionId) {
       try {
-        const sessionInfo = await host.cliService.getSession({ id: target.sessionId });
-        const mode = (sessionInfo.session as { interactionMode?: unknown } | undefined)
-          ?.interactionMode;
+        const sessionInfo = await host.cliService.getSession({
+          id: target.sessionId,
+        });
+        const mode = (
+          sessionInfo.session as { interactionMode?: unknown } | undefined
+        )?.interactionMode;
         if (mode === 'plan') {
           active = true;
         } else if (mode === 'default') {
@@ -950,11 +1098,18 @@ export class CliChatService {
     }
   }
 
-  async createGoal(rawConversationId: string, input: CliGoalInput): Promise<CliGoal> {
+  async createGoal(
+    rawConversationId: string,
+    input: CliGoalInput,
+  ): Promise<CliGoal> {
     const target = await this.resolveTargetRuntimeSession(rawConversationId);
     const host = await this.requireLiveHost();
     if (!host.cliService.isGoalEnabled()) {
-      throw new HttpError(409, 'GOAL_DISABLED', 'Goals are not enabled in the current runtime.');
+      throw new HttpError(
+        409,
+        'GOAL_DISABLED',
+        'Goals are not enabled in the current runtime.',
+      );
     }
     if (!target.sessionId) {
       throw new HttpError(
@@ -967,7 +1122,9 @@ export class CliChatService {
       const created = await host.cliService.createGoal({
         sessionId: target.sessionId,
         objective: input.objective,
-        ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
+        ...(input.tokenBudget !== undefined
+          ? { tokenBudget: input.tokenBudget }
+          : {}),
       });
       return mapRawGoal(created as unknown as Record<string, unknown>);
     } catch (error) {
@@ -983,20 +1140,38 @@ export class CliChatService {
     const target = await this.resolveTargetRuntimeSession(rawConversationId);
     const host = await this.requireLiveHost();
     if (!host.cliService.isGoalEnabled()) {
-      throw new HttpError(409, 'GOAL_DISABLED', 'Goals are not enabled in the current runtime.');
+      throw new HttpError(
+        409,
+        'GOAL_DISABLED',
+        'Goals are not enabled in the current runtime.',
+      );
     }
     if (!target.sessionId) {
-      throw new HttpError(404, 'GOAL_NOT_FOUND', `Goal "${goalId}" was not found.`);
+      throw new HttpError(
+        404,
+        'GOAL_NOT_FOUND',
+        `Goal "${goalId}" was not found.`,
+      );
     }
-    const existing = await host.cliService.getGoal(target.sessionId).catch(() => undefined);
+    const existing = await host.cliService
+      .getGoal(target.sessionId)
+      .catch(() => undefined);
     const existingId = (existing as { goalId?: unknown } | undefined)?.goalId;
     if (!existing || existingId !== goalId) {
-      throw new HttpError(404, 'GOAL_NOT_FOUND', `Goal "${goalId}" was not found.`);
+      throw new HttpError(
+        404,
+        'GOAL_NOT_FOUND',
+        `Goal "${goalId}" was not found.`,
+      );
     }
     try {
       const updated = await host.cliService.patchGoal(target.sessionId, {
-        ...(patch.objective !== undefined ? { objective: patch.objective } : {}),
-        ...(patch.tokenBudget !== undefined ? { tokenBudget: patch.tokenBudget } : {}),
+        ...(patch.objective !== undefined
+          ? { objective: patch.objective }
+          : {}),
+        ...(patch.tokenBudget !== undefined
+          ? { tokenBudget: patch.tokenBudget }
+          : {}),
         ...(patch.state !== undefined ? { status: patch.state } : {}),
       });
       return mapRawGoal(updated as unknown as Record<string, unknown>);
@@ -1009,15 +1184,29 @@ export class CliChatService {
     const target = await this.resolveTargetRuntimeSession(rawConversationId);
     const host = await this.requireLiveHost();
     if (!host.cliService.isGoalEnabled()) {
-      throw new HttpError(409, 'GOAL_DISABLED', 'Goals are not enabled in the current runtime.');
+      throw new HttpError(
+        409,
+        'GOAL_DISABLED',
+        'Goals are not enabled in the current runtime.',
+      );
     }
     if (!target.sessionId) {
-      throw new HttpError(404, 'GOAL_NOT_FOUND', `Goal "${goalId}" was not found.`);
+      throw new HttpError(
+        404,
+        'GOAL_NOT_FOUND',
+        `Goal "${goalId}" was not found.`,
+      );
     }
-    const existing = await host.cliService.getGoal(target.sessionId).catch(() => undefined);
+    const existing = await host.cliService
+      .getGoal(target.sessionId)
+      .catch(() => undefined);
     const existingId = (existing as { goalId?: unknown } | undefined)?.goalId;
     if (!existing || existingId !== goalId) {
-      throw new HttpError(404, 'GOAL_NOT_FOUND', `Goal "${goalId}" was not found.`);
+      throw new HttpError(
+        404,
+        'GOAL_NOT_FOUND',
+        `Goal "${goalId}" was not found.`,
+      );
     }
     try {
       await host.cliService.clearGoal(target.sessionId);
@@ -1042,9 +1231,14 @@ export class CliChatService {
     try {
       const [usageResp, summaryResp] = await Promise.all([
         host.cliService.getSessionUsage({ id: target.sessionId }),
-        host.cliService.getSessionUsageSummary({ id: target.sessionId }).catch(() => undefined),
+        host.cliService
+          .getSessionUsageSummary({ id: target.sessionId })
+          .catch(() => undefined),
       ]);
-      const rows = (usageResp.rows ?? []) as unknown as Record<string, unknown>[];
+      const rows = (usageResp.rows ?? []) as unknown as Record<
+        string,
+        unknown
+      >[];
       const byModelMap = new Map<
         string,
         {
@@ -1072,25 +1266,31 @@ export class CliChatService {
 
       for (const row of rows) {
         const inputTokens =
-          typeof row.inputTokens === 'number' && Number.isFinite(row.inputTokens)
+          typeof row.inputTokens === 'number' &&
+          Number.isFinite(row.inputTokens)
             ? Math.max(0, Math.floor(row.inputTokens))
             : 0;
         const outputTokens =
-          typeof row.outputTokens === 'number' && Number.isFinite(row.outputTokens)
+          typeof row.outputTokens === 'number' &&
+          Number.isFinite(row.outputTokens)
             ? Math.max(0, Math.floor(row.outputTokens))
             : 0;
         const cacheReadTokens =
-          typeof row.cacheReadTokens === 'number' && Number.isFinite(row.cacheReadTokens)
+          typeof row.cacheReadTokens === 'number' &&
+          Number.isFinite(row.cacheReadTokens)
             ? Math.max(0, Math.floor(row.cacheReadTokens))
             : undefined;
         const cacheWriteTokens =
-          typeof row.cacheWriteTokens === 'number' && Number.isFinite(row.cacheWriteTokens)
+          typeof row.cacheWriteTokens === 'number' &&
+          Number.isFinite(row.cacheWriteTokens)
             ? Math.max(0, Math.floor(row.cacheWriteTokens))
             : undefined;
         // Strict pricing honesty: treat costUsd as known ONLY when a positive finite dollar cost
         // is reported by the pricing engine; never turn missing/unpriced rows into $0.
         const rawCost =
-          typeof row.costUsd === 'number' && Number.isFinite(row.costUsd) && row.costUsd > 0
+          typeof row.costUsd === 'number' &&
+          Number.isFinite(row.costUsd) &&
+          row.costUsd > 0
             ? row.costUsd
             : undefined;
 
@@ -1144,11 +1344,13 @@ export class CliChatService {
 
       const summary = summaryResp ?? usageResp.summary;
       const totalInput =
-        typeof summary?.inputTokens === 'number' && Number.isFinite(summary.inputTokens)
+        typeof summary?.inputTokens === 'number' &&
+        Number.isFinite(summary.inputTokens)
           ? Math.max(0, Math.floor(summary.inputTokens))
           : rowInputTotal;
       const totalOutput =
-        typeof summary?.outputTokens === 'number' && Number.isFinite(summary.outputTokens)
+        typeof summary?.outputTokens === 'number' &&
+        Number.isFinite(summary.outputTokens)
           ? Math.max(0, Math.floor(summary.outputTokens))
           : rowOutputTotal;
       const totalCacheRead =
@@ -1174,13 +1376,18 @@ export class CliChatService {
         summary.costUsd > 0
           ? summary.costUsd
           : undefined;
-      const totalCostUsd = summaryPricedCost ?? (anyPricedRow ? rowCostTotal : undefined);
+      const totalCostUsd =
+        summaryPricedCost ?? (anyPricedRow ? rowCostTotal : undefined);
 
       const totals: CliUsageTotals = {
         inputTokens: totalInput,
         outputTokens: totalOutput,
-        ...(totalCacheRead !== undefined ? { cacheReadTokens: totalCacheRead } : {}),
-        ...(totalCacheWrite !== undefined ? { cacheWriteTokens: totalCacheWrite } : {}),
+        ...(totalCacheRead !== undefined
+          ? { cacheReadTokens: totalCacheRead }
+          : {}),
+        ...(totalCacheWrite !== undefined
+          ? { cacheWriteTokens: totalCacheWrite }
+          : {}),
         ...(totalCostUsd !== undefined ? { costUsd: totalCostUsd } : {}),
       };
 
@@ -1190,7 +1397,9 @@ export class CliChatService {
         inputTokens: item.inputTokens,
         outputTokens: item.outputTokens,
         ...(item.hasCacheRead ? { cacheReadTokens: item.cacheReadTokens } : {}),
-        ...(item.hasCacheWrite ? { cacheWriteTokens: item.cacheWriteTokens } : {}),
+        ...(item.hasCacheWrite
+          ? { cacheWriteTokens: item.cacheWriteTokens }
+          : {}),
         ...(item.hasPricedCost ? { costUsd: item.costUsd } : {}),
       }));
 
@@ -1198,7 +1407,9 @@ export class CliChatService {
       return {
         totals,
         byModel,
-        ...(outputTokensPerSecond !== undefined ? { outputTokensPerSecond } : {}),
+        ...(outputTokensPerSecond !== undefined
+          ? { outputTokensPerSecond }
+          : {}),
       };
     } catch (error) {
       throw mapRuntimeError(error, 'Failed to read session usage summary.');
@@ -1226,7 +1437,9 @@ export class CliChatService {
       });
       const sessions: CliSession[] = [];
       for (const raw of page.sessions ?? []) {
-        const mapped = this.mapVisibleSession(raw as unknown as Record<string, unknown>);
+        const mapped = this.mapVisibleSession(
+          raw as unknown as Record<string, unknown>,
+        );
         if (!mapped) continue;
         if (!includeArchived && mapped.archived) continue;
         if (q && !mapped.title.toLowerCase().includes(q)) continue;
@@ -1234,7 +1447,9 @@ export class CliChatService {
       }
       return {
         sessions,
-        ...(page.hasMore && page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+        ...(page.hasMore && page.nextCursor
+          ? { nextCursor: page.nextCursor }
+          : {}),
       };
     } catch (error) {
       throw mapRuntimeError(error, 'Failed to list sessions.');
@@ -1247,10 +1462,16 @@ export class CliChatService {
     try {
       const info = await host.cliService.getSession({ id: runtimeSessionId });
       const rootMapped = info.session
-        ? this.mapVisibleSession(info.session as unknown as Record<string, unknown>)
+        ? this.mapVisibleSession(
+            info.session as unknown as Record<string, unknown>,
+          )
         : undefined;
       if (!rootMapped) {
-        throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+        throw new HttpError(
+          404,
+          'SESSION_NOT_FOUND',
+          `Visible session "${rawSessionId}" was not found.`,
+        );
       }
 
       const treePage = await host.cliService.getSessionTree({
@@ -1267,11 +1488,14 @@ export class CliChatService {
       for (const node of treePage.sessions ?? []) {
         const rawSession = node.session as unknown as Record<string, unknown>;
         const mapped = this.mapVisibleSession(rawSession);
-        const nodeId = typeof rawSession.sessionId === 'string' ? rawSession.sessionId : '';
+        const nodeId =
+          typeof rawSession.sessionId === 'string' ? rawSession.sessionId : '';
         if (mapped && nodeId) {
           byRuntimeId.set(nodeId, mapped);
           const parentId =
-            typeof rawSession.parentSessionId === 'string' ? rawSession.parentSessionId : '';
+            typeof rawSession.parentSessionId === 'string'
+              ? rawSession.parentSessionId
+              : '';
           if (parentId) {
             const list = childrenByParent.get(parentId) ?? [];
             if (!list.includes(nodeId)) list.push(nodeId);
@@ -1281,7 +1505,8 @@ export class CliChatService {
         for (const child of node.childSessions ?? []) {
           const rawChild = child as unknown as Record<string, unknown>;
           const childMapped = this.mapVisibleSession(rawChild);
-          const childId = typeof rawChild.sessionId === 'string' ? rawChild.sessionId : '';
+          const childId =
+            typeof rawChild.sessionId === 'string' ? rawChild.sessionId : '';
           if (childMapped && childId && nodeId) {
             byRuntimeId.set(childId, childMapped);
             const list = childrenByParent.get(nodeId) ?? [];
@@ -1294,7 +1519,12 @@ export class CliChatService {
       const visited = new Set<string>();
       const buildNode = (rtId: string): CliSessionTree => {
         visited.add(rtId);
-        const session = byRuntimeId.get(rtId)!;
+        const session = byRuntimeId.get(rtId);
+        if (!session) {
+          throw new Error(
+            `Missing runtime session "${rtId}" while building tree.`,
+          );
+        }
         const childIds = childrenByParent.get(rtId) ?? [];
         const children: CliSessionTree[] = [];
         for (const childId of childIds) {
@@ -1315,11 +1545,25 @@ export class CliChatService {
     const host = await this.requireLiveHost();
     try {
       const info = await host.cliService.getSession({ id: runtimeSessionId });
-      if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
-        throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+      if (
+        !info.session ||
+        !this.isSessionVisible(
+          info.session as unknown as Record<string, unknown>,
+        )
+      ) {
+        throw new HttpError(
+          404,
+          'SESSION_NOT_FOUND',
+          `Visible session "${rawSessionId}" was not found.`,
+        );
       }
-      const resp = await host.cliService.getMessages({ id: runtimeSessionId, limit: 200 });
-      return mapUpstreamMessages((resp.messages ?? []) as unknown as Record<string, unknown>[]);
+      const resp = await host.cliService.getMessages({
+        id: runtimeSessionId,
+        limit: 200,
+      });
+      return mapUpstreamMessages(
+        (resp.messages ?? []) as unknown as Record<string, unknown>[],
+      );
     } catch (error) {
       throw mapRuntimeError(error, 'Failed to read session messages.');
     }
@@ -1329,16 +1573,30 @@ export class CliChatService {
     rawSessionId: string,
     patch: CoreUpdateSessionInput,
   ): Promise<CliSession> {
-    const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
+    const { handle, runtimeSessionId } =
+      this.resolveVisibleSessionHandle(rawSessionId);
     const host = await this.requireLiveHost();
     if (patch.title === undefined && patch.archived === undefined) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'At least one of title or archived must be provided.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'At least one of title or archived must be provided.',
+      );
     }
     return this.withSessionWriteLock(handle, async () => {
       try {
         const info = await host.cliService.getSession({ id: runtimeSessionId });
-        if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
-          throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+        if (
+          !info.session ||
+          !this.isSessionVisible(
+            info.session as unknown as Record<string, unknown>,
+          )
+        ) {
+          throw new HttpError(
+            404,
+            'SESSION_NOT_FOUND',
+            `Visible session "${rawSessionId}" was not found.`,
+          );
         }
         if (patch.title !== undefined) {
           await host.cliService.updateSession({
@@ -1352,12 +1610,20 @@ export class CliChatService {
             archived: patch.archived,
           });
         }
-        const refreshed = await host.cliService.getSession({ id: runtimeSessionId });
+        const refreshed = await host.cliService.getSession({
+          id: runtimeSessionId,
+        });
         const mapped = refreshed.session
-          ? this.mapVisibleSession(refreshed.session as unknown as Record<string, unknown>)
+          ? this.mapVisibleSession(
+              refreshed.session as unknown as Record<string, unknown>,
+            )
           : undefined;
         if (!mapped) {
-          throw new HttpError(500, 'INTERNAL_ERROR', 'Updated session could not be read back.');
+          throw new HttpError(
+            500,
+            'INTERNAL_ERROR',
+            'Updated session could not be read back.',
+          );
         }
         return mapped;
       } catch (error) {
@@ -1370,13 +1636,23 @@ export class CliChatService {
     rawSessionId: string,
     input: CliSessionForkInput,
   ): Promise<CliSession> {
-    const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
+    const { handle, runtimeSessionId } =
+      this.resolveVisibleSessionHandle(rawSessionId);
     const host = await this.requireLiveHost();
     return this.withSessionWriteLock(handle, async () => {
       try {
         const info = await host.cliService.getSession({ id: runtimeSessionId });
-        if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
-          throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+        if (
+          !info.session ||
+          !this.isSessionVisible(
+            info.session as unknown as Record<string, unknown>,
+          )
+        ) {
+          throw new HttpError(
+            404,
+            'SESSION_NOT_FOUND',
+            `Visible session "${rawSessionId}" was not found.`,
+          );
         }
         const options = await host.cliService.getSessionForkOptions({
           id: runtimeSessionId,
@@ -1386,14 +1662,16 @@ export class CliChatService {
           throw new HttpError(
             409,
             'FORK_UNAVAILABLE',
-            options.unavailableReason || 'Session cannot be forked in its current state.',
+            options.unavailableReason ||
+              'Session cannot be forked in its current state.',
           );
         }
         if (input.isolateWorktree && !options.worktreeEligible) {
           throw new HttpError(
             409,
             'WORKTREE_UNAVAILABLE',
-            options.worktreeUnavailableReason || 'Isolated worktree fork is unavailable for this session.',
+            options.worktreeUnavailableReason ||
+              'Isolated worktree fork is unavailable for this session.',
           );
         }
         const forked = await host.cliService.forkSession({
@@ -1404,10 +1682,16 @@ export class CliChatService {
           createIsolatedWorktree: input.isolateWorktree === true,
         });
         const mapped = forked.session
-          ? this.mapVisibleSession(forked.session as unknown as Record<string, unknown>)
+          ? this.mapVisibleSession(
+              forked.session as unknown as Record<string, unknown>,
+            )
           : undefined;
         if (!mapped) {
-          throw new HttpError(502, 'FORK_FAILED', 'Runtime did not return a visible forked session.');
+          throw new HttpError(
+            502,
+            'FORK_FAILED',
+            'Runtime did not return a visible forked session.',
+          );
         }
         return mapped;
       } catch (error) {
@@ -1437,8 +1721,14 @@ export class CliChatService {
     readonly revision: string;
     readonly messages: readonly Record<string, unknown>[];
   }> {
-    const resp = await host.cliService.getMessages({ id: runtimeSessionId, limit: 500 });
-    const messages = (resp.messages ?? []) as unknown as Record<string, unknown>[];
+    const resp = await host.cliService.getMessages({
+      id: runtimeSessionId,
+      limit: 500,
+    });
+    const messages = (resp.messages ?? []) as unknown as Record<
+      string,
+      unknown
+    >[];
     const hash = createHash('sha256');
     hash.update(
       stableStringify({
@@ -1469,7 +1759,8 @@ export class CliChatService {
     rawSessionId: string,
     input: CliSessionRewindInput,
   ): Promise<CliRewindPreview> {
-    const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
+    const { handle, runtimeSessionId } =
+      this.resolveVisibleSessionHandle(rawSessionId);
     const host = await this.requireLiveHost();
 
     return this.withSessionWriteLock(handle, async () => {
@@ -1477,10 +1768,22 @@ export class CliChatService {
 
       try {
         const info = await host.cliService.getSession({ id: runtimeSessionId });
-        if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
-          throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+        if (
+          !info.session ||
+          !this.isSessionVisible(
+            info.session as unknown as Record<string, unknown>,
+          )
+        ) {
+          throw new HttpError(
+            404,
+            'SESSION_NOT_FOUND',
+            `Visible session "${rawSessionId}" was not found.`,
+          );
         }
-        const { revision, messages } = await this.computeSessionRevision(host, runtimeSessionId);
+        const { revision, messages } = await this.computeSessionRevision(
+          host,
+          runtimeSessionId,
+        );
         const targetIdx = messages.findIndex(
           (m) => String(m.msgId ?? '') === input.messageId && m.role === 'user',
         );
@@ -1512,10 +1815,12 @@ export class CliChatService {
             const fileStates = new Map<string, 'ready' | 'conflict'>();
             for (const turn of previewResp.turns ?? []) {
               for (const f of turn.files ?? []) {
-                const rawFilePath = typeof f.filePath === 'string' ? f.filePath : '';
+                const rawFilePath =
+                  typeof f.filePath === 'string' ? f.filePath : '';
                 if (!rawFilePath) continue;
                 const isConflict =
-                  f.skipped === true || (f as { status?: unknown }).status === 'conflict';
+                  f.skipped === true ||
+                  (f as { status?: unknown }).status === 'conflict';
                 const prev = fileStates.get(rawFilePath);
                 fileStates.set(
                   rawFilePath,
@@ -1536,7 +1841,10 @@ export class CliChatService {
               });
             }
           } catch (error) {
-            const mapped = mapRuntimeError(error, 'Rewind file preview failed.');
+            const mapped = mapRuntimeError(
+              error,
+              'Rewind file preview failed.',
+            );
             if (mapped.status === 501) {
               unsupported = true;
               files.push({
@@ -1576,14 +1884,22 @@ export class CliChatService {
     });
   }
 
-  async rewindSession(rawSessionId: string, previewId: string): Promise<CliRewindResult> {
-    const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
+  async rewindSession(
+    rawSessionId: string,
+    previewId: string,
+  ): Promise<CliRewindResult> {
+    const { handle, runtimeSessionId } =
+      this.resolveVisibleSessionHandle(rawSessionId);
     const host = await this.requireLiveHost();
 
     return this.withSessionWriteLock(handle, async () => {
       this.pruneExpiredRewindPreviews();
       const entry = this.rewindPreviews.get(previewId);
-      if (!entry || entry.sessionHandle !== handle || entry.runtimeSessionId !== runtimeSessionId) {
+      if (
+        !entry ||
+        entry.sessionHandle !== handle ||
+        entry.runtimeSessionId !== runtimeSessionId
+      ) {
         return { status: 'rejected', reason: 'stale' };
       }
       if (Date.now() > entry.expiresAtMs) {
@@ -1626,7 +1942,8 @@ export class CliChatService {
       } catch (error) {
         this.rewindPreviews.delete(previewId);
         const mapped = mapRuntimeError(error, 'Failed to rewind session.');
-        if (mapped.status === 501) return { status: 'rejected', reason: 'unsupported' };
+        if (mapped.status === 501)
+          return { status: 'rejected', reason: 'unsupported' };
         if (mapped.status === 409) {
           return {
             status: 'rejected',
@@ -1638,18 +1955,36 @@ export class CliChatService {
     });
   }
 
-  async editMessage(rawSessionId: string, messageId: string, text: string): Promise<void> {
-    const { handle, runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
+  async editMessage(
+    rawSessionId: string,
+    messageId: string,
+    text: string,
+  ): Promise<void> {
+    const { handle, runtimeSessionId } =
+      this.resolveVisibleSessionHandle(rawSessionId);
     const host = await this.requireLiveHost();
     const trimmed = text.trim();
     if (!trimmed) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'Edited message text must not be empty.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'Edited message text must not be empty.',
+      );
     }
     return this.withSessionWriteLock(handle, async () => {
       try {
         const info = await host.cliService.getSession({ id: runtimeSessionId });
-        if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
-          throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
+        if (
+          !info.session ||
+          !this.isSessionVisible(
+            info.session as unknown as Record<string, unknown>,
+          )
+        ) {
+          throw new HttpError(
+            404,
+            'SESSION_NOT_FOUND',
+            `Visible session "${rawSessionId}" was not found.`,
+          );
         }
         await host.cliService.editSessionMessage({
           id: runtimeSessionId,
@@ -1701,7 +2036,10 @@ export class CliChatService {
     };
   }
 
-  async askBtw(rawConversationId: string, input: CliBtwInput): Promise<CliBtwResult> {
+  async askBtw(
+    rawConversationId: string,
+    input: CliBtwInput,
+  ): Promise<CliBtwResult> {
     const target = await this.resolveTargetRuntimeSession(rawConversationId);
     const reqKey = `${target.conversationId}|${input.requestId}`;
     const existingId = this.btwByRequestKey.get(reqKey);
@@ -1743,9 +2081,12 @@ export class CliChatService {
     const host = this.deps.getLiveRuntimeHost();
     if (!host || !target.sessionId) {
       // Deterministic isolated offline side reply — never touches parent messages or turns.
-      const parentMessages = this.deps.getConversationMessages(target.conversationId);
+      const parentMessages = this.deps.getConversationMessages(
+        target.conversationId,
+      );
       const lastMsg = parentMessages.at(-1);
-      const lastParent = lastMsg && 'text' in lastMsg ? lastMsg.text.trim() : undefined;
+      const lastParent =
+        lastMsg && 'text' in lastMsg ? lastMsg.text.trim() : undefined;
       const contextHint = lastParent
         ? `（已参考当前对话最近上下文）`
         : '（当前对话尚无历史上下文）';
@@ -1786,11 +2127,16 @@ export class CliChatService {
         try {
           const parsed = JSON.parse(frame.dataJson) as Record<string, unknown>;
           if (parsed.type === 'agent_message') {
-            const msg = parsed.agent_message as Record<string, unknown> | undefined;
+            const msg = parsed.agent_message as
+              | Record<string, unknown>
+              | undefined;
             if (msg?.role === 'assistant' && typeof msg.content === 'string') {
               accumulated = msg.content;
             }
-          } else if (parsed.type === 'delta' && typeof parsed.text === 'string') {
+          } else if (
+            parsed.type === 'delta' &&
+            typeof parsed.text === 'string'
+          ) {
             accumulated += parsed.text;
           } else if (
             parsed.type === 'text_delta' &&
@@ -1819,11 +2165,18 @@ export class CliChatService {
     }
   }
 
-  async getBtw(rawConversationId: string, btwId: string): Promise<CliBtwResult> {
+  async getBtw(
+    rawConversationId: string,
+    btwId: string,
+  ): Promise<CliBtwResult> {
     const conversationId = normalizeP1ConversationId(rawConversationId);
     const record = this.btwById.get(btwId.trim());
     if (!record || record.conversationId !== conversationId) {
-      throw new HttpError(404, 'BTW_NOT_FOUND', `Side question "${btwId}" was not found.`);
+      throw new HttpError(
+        404,
+        'BTW_NOT_FOUND',
+        `Side question "${btwId}" was not found.`,
+      );
     }
     return this.toBtwView(record);
   }
@@ -1878,13 +2231,19 @@ export class CliChatService {
     };
   }
 
-  async setFlag(flag: CliChatFlag, enabled: boolean): Promise<CliChatFlagState> {
+  async setFlag(
+    flag: CliChatFlag,
+    enabled: boolean,
+  ): Promise<CliChatFlagState> {
     const previous = this.flagMutationChain;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    this.flagMutationChain = previous.then(() => gate, () => gate);
+    this.flagMutationChain = previous.then(
+      () => gate,
+      () => gate,
+    );
     await previous.catch(() => undefined);
 
     try {
@@ -1920,7 +2279,9 @@ export class CliChatService {
           }
         }
         const effective =
-          this.runtimeBootPtcEffective !== undefined ? this.runtimeBootPtcEffective : applied;
+          this.runtimeBootPtcEffective !== undefined
+            ? this.runtimeBootPtcEffective
+            : applied;
         return {
           configured: applied,
           effective,
@@ -1932,7 +2293,11 @@ export class CliChatService {
       // Persist first with `pendingSync: true` so a write failure never leaves live runtime diverged.
       this.commitFlags({
         ...this.flagsState,
-        promptSuggestion: { configured: enabled, explicit: true, pendingSync: true },
+        promptSuggestion: {
+          configured: enabled,
+          explicit: true,
+          pendingSync: true,
+        },
       });
       let applied = enabled;
       if (host) {
@@ -1940,8 +2305,13 @@ export class CliChatService {
           const res = await host.cliService.setPromptSuggestionEnabled(enabled);
           if (typeof res === 'boolean') applied = res;
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (/cannot update config field\s+"promptSuggestion\.enabled"/iu.test(message)) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          if (
+            /cannot update config field\s+"promptSuggestion\.enabled"/iu.test(
+              message,
+            )
+          ) {
             // Upstream local-runtime updateConfig whitelist omits `promptSuggestion.enabled`.
             // Persisting in Core's private-chat-flags.json + projecting via `configTransform`
             // keeps `host.cliService.getPromptSuggestionEnabled()` authoritative immediately and
@@ -1953,13 +2323,20 @@ export class CliChatService {
             } catch {
               // Keep pendingSync: true on disk for deterministic next-boot reconciliation.
             }
-            throw mapRuntimeError(error, 'Failed to update prompt suggestion flag.');
+            throw mapRuntimeError(
+              error,
+              'Failed to update prompt suggestion flag.',
+            );
           }
         }
         try {
           this.commitFlags({
             ...this.flagsState,
-            promptSuggestion: { configured: applied, explicit: true, pendingSync: false },
+            promptSuggestion: {
+              configured: applied,
+              explicit: true,
+              pendingSync: false,
+            },
           });
         } catch {
           // Disk already holds configured=enabled with pendingSync=true for deterministic recovery.
@@ -1988,7 +2365,9 @@ export class CliChatService {
   // 7. P1 Slash Commands Catalog & Execution
   // ---------------------------------------------------------------------------
 
-  async listCommands(rawConversationId: string): Promise<readonly CliSlashCommand[]> {
+  async listCommands(
+    rawConversationId: string,
+  ): Promise<readonly CliSlashCommand[]> {
     const conversationId = normalizeP1ConversationId(rawConversationId);
     const busy = this.deps.isConversationBusy(conversationId);
     const queueCount = this.deps.getConversationQueueCount(conversationId);
@@ -2114,7 +2493,9 @@ export class CliChatService {
     // Bunny dynamic commands when in Bunny main conversation
     if (conversationId === 'bunny') {
       commands.push(
-        makeBuiltin('new-bunny', '开始全新 Bunny 对话段（需确认）', { source: 'bunny' }),
+        makeBuiltin('new-bunny', '开始全新 Bunny 对话段（需确认）', {
+          source: 'bunny',
+        }),
         makeBuiltin('space', '查看或切换 Bunny 事项空间', { source: 'bunny' }),
         makeBuiltin('library', '查看 Bunny 成果库', { source: 'bunny' }),
       );
@@ -2134,12 +2515,14 @@ export class CliChatService {
           .catch(() => undefined);
         const skillsResp = await host.cliService.listRuntimeSkills({
           ...(skillScope?.agentName ? { agentName: skillScope.agentName } : {}),
-          ...(skillScope?.workspaceDir ? { workspaceDir: skillScope.workspaceDir } : {}),
+          ...(skillScope?.workspaceDir
+            ? { workspaceDir: skillScope.workspaceDir }
+            : {}),
         });
         const skillItems = Array.isArray(skillsResp)
           ? skillsResp
           : Array.isArray((skillsResp as { skills?: unknown })?.skills)
-            ? ((skillsResp as { skills: unknown[] }).skills)
+            ? (skillsResp as { skills: unknown[] }).skills
             : [];
         for (const item of skillItems) {
           if (!item || typeof item !== 'object') continue;
@@ -2183,7 +2566,9 @@ export class CliChatService {
     // Normalize both `builtin:usage`, `usage`, `cost`, `skill:foo`, `bunny:new-bunny`.
     const colonIdx = rawId.indexOf(':');
     const prefix = colonIdx > 0 ? rawId.slice(0, colonIdx) : '';
-    const bareName = (colonIdx > 0 ? rawId.slice(colonIdx + 1) : rawId).toLowerCase();
+    const bareName = (
+      colonIdx > 0 ? rawId.slice(colonIdx + 1) : rawId
+    ).toLowerCase();
 
     // Protect the 8 internal commands: never bypass confirmation!
     if (INTERNAL_SLASH_COMMANDS.has(bareName)) {
@@ -2339,7 +2724,8 @@ export class CliChatService {
         if (!args) return { status: 'open-panel', panel: 'tasks' };
         const lower = args.toLowerCase();
         const cur = await this.getGoal(conversationId);
-        if (!cur.enabled) return { status: 'rejected', reason: 'not-available' };
+        if (!cur.enabled)
+          return { status: 'rejected', reason: 'not-available' };
         if (lower === 'pause' || lower === 'resume') {
           if (!cur.goal) return { status: 'rejected', reason: 'not-available' };
           await this.updateGoal(conversationId, cur.goal.id, {

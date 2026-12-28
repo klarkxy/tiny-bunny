@@ -1,7 +1,7 @@
-import { fileURLToPath } from 'node:url'
-import { defineConfig } from 'vite'
-import react from '@vitejs/plugin-react'
-import tailwind from '@tailwindcss/vite'
+import { fileURLToPath } from 'node:url';
+import tailwind from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import { defineConfig } from 'vite';
 
 export default defineConfig({
   base: './',
@@ -10,11 +10,15 @@ export default defineConfig({
     alias: [
       {
         find: '@tiny-bunny/shared-contract/mock-data',
-        replacement: fileURLToPath(new URL('../shared-contract/src/mock-data.ts', import.meta.url)),
+        replacement: fileURLToPath(
+          new URL('../shared-contract/src/mock-data.ts', import.meta.url),
+        ),
       },
       {
         find: '@tiny-bunny/shared-contract',
-        replacement: fileURLToPath(new URL('../shared-contract/src/index.ts', import.meta.url)),
+        replacement: fileURLToPath(
+          new URL('../shared-contract/src/index.ts', import.meta.url),
+        ),
       },
     ],
   },
@@ -30,4 +34,4 @@ export default defineConfig({
       ],
     },
   },
-})
+});

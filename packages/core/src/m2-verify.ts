@@ -6,17 +6,17 @@ import path from 'node:path';
 import {
   CAPABILITY_CATALOG_BLOCK_END,
   CAPABILITY_CATALOG_BLOCK_START,
+  type CapabilityCatalogPluginEntry,
+  type FourTierModelConfig,
   FROZEN_MCP_SERVERS_NONE,
-  PLANNER_DISALLOWED_TOOLS,
-  TINY_BUNNY_ROLE_AGENT_NAMES,
+  type MiniAppDetailDescriptor,
   normalizeAppDetailAgentName,
+  PLANNER_DISALLOWED_TOOLS,
   renderCapabilityCatalog,
   resolveDynamicMcpDispatchPlan,
   syncBunnyGlobalInstructionsCatalog,
+  TINY_BUNNY_ROLE_AGENT_NAMES,
   upsertCanonicalLocalAgent,
-  type CapabilityCatalogPluginEntry,
-  type FourTierModelConfig,
-  type MiniAppDetailDescriptor,
 } from './agents/index.js';
 import {
   createTinyBunnyRuntimeHost,
@@ -109,7 +109,10 @@ interface BoundAssignmentToolsLike {
     name: string;
     goal?: string;
   }) => Promise<{ space: { id: string; name: string } }>;
-  setTaskModel?: (input: { callerSessionId: string; model: string }) => Promise<unknown>;
+  setTaskModel?: (input: {
+    callerSessionId: string;
+    model: string;
+  }) => Promise<unknown>;
   cancelAssignment?: (input: {
     callerSessionId: string;
     sessionId: string;
@@ -122,7 +125,10 @@ interface BoundAssignmentToolsLike {
 }
 
 interface BetterSqlite3ReadonlyDb {
-  prepare(sql: string): { get(...params: unknown[]): unknown; all(...params: unknown[]): unknown[] };
+  prepare(sql: string): {
+    get(...params: unknown[]): unknown;
+    all(...params: unknown[]): unknown[];
+  };
   close(): void;
 }
 
@@ -132,7 +138,9 @@ type BetterSqlite3Ctor = new (
 ) => BetterSqlite3ReadonlyDb;
 
 type OwnerNativeTool = Awaited<
-  ReturnType<TinyBunnyRuntimeHost['host']['apiHost']['buildOwnerTurnToolSources']>
+  ReturnType<
+    TinyBunnyRuntimeHost['host']['apiHost']['buildOwnerTurnToolSources']
+  >
 >['nativeTools'][number];
 
 const OFFLINE_PROVIDER_KEY = 'm2-offline';
@@ -142,7 +150,10 @@ const MODEL_WORKER = `${OFFLINE_PROVIDER_ID}/m2-worker-main`;
 const MODEL_GLOBAL_TASK = `${OFFLINE_PROVIDER_ID}/m2-global-task-default`;
 const MODEL_APP_OVERRIDE = `${OFFLINE_PROVIDER_ID}/m2-app-custom-model`;
 
-function arraysEqual(left: readonly string[] | undefined, right: readonly string[]): boolean {
+function arraysEqual(
+  left: readonly string[] | undefined,
+  right: readonly string[],
+): boolean {
   if (!left || left.length !== right.length) return false;
   return left.every((item, idx) => item === right[idx]);
 }
@@ -241,9 +252,15 @@ function readSessionTokenTotalsFromDb(
         const cacheWriteTokens = Number(row?.cache_write_tokens ?? 0);
         const safeIn = Number.isFinite(inputTokens) ? inputTokens : 0;
         const safeOut = Number.isFinite(outputTokens) ? outputTokens : 0;
-        const safeReason = Number.isFinite(reasoningTokens) ? reasoningTokens : 0;
-        const safeCacheRead = Number.isFinite(cacheReadTokens) ? cacheReadTokens : 0;
-        const safeCacheWrite = Number.isFinite(cacheWriteTokens) ? cacheWriteTokens : 0;
+        const safeReason = Number.isFinite(reasoningTokens)
+          ? reasoningTokens
+          : 0;
+        const safeCacheRead = Number.isFinite(cacheReadTokens)
+          ? cacheReadTokens
+          : 0;
+        const safeCacheWrite = Number.isFinite(cacheWriteTokens)
+          ? cacheWriteTokens
+          : 0;
         return {
           inputTokens: safeIn,
           outputTokens: safeOut,
@@ -251,7 +268,8 @@ function readSessionTokenTotalsFromDb(
           cacheReadTokens: safeCacheRead,
           cacheWriteTokens: safeCacheWrite,
           callCount,
-          totalTokens: safeIn + safeOut + safeReason + safeCacheRead + safeCacheWrite,
+          totalTokens:
+            safeIn + safeOut + safeReason + safeCacheRead + safeCacheWrite,
         };
       }
     } catch {
@@ -274,16 +292,26 @@ function readSessionTokenTotalsFromDb(
       for (const row of rows) {
         if (!row.payload_json) continue;
         try {
-          const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+          const parsed = JSON.parse(row.payload_json) as Record<
+            string,
+            unknown
+          >;
           const usage = (parsed.usage ??
             (parsed.message as Record<string, unknown> | undefined)?.usage) as
             | Record<string, unknown>
             | undefined;
           if (!usage || typeof usage !== 'object') continue;
-          const input = Number(usage.input ?? usage.inputTokens ?? usage.input_tokens ?? 0);
-          const output = Number(usage.output ?? usage.outputTokens ?? usage.output_tokens ?? 0);
+          const input = Number(
+            usage.input ?? usage.inputTokens ?? usage.input_tokens ?? 0,
+          );
+          const output = Number(
+            usage.output ?? usage.outputTokens ?? usage.output_tokens ?? 0,
+          );
           const reasoning = Number(
-            usage.reasoning ?? usage.reasoningTokens ?? usage.reasoning_tokens ?? 0,
+            usage.reasoning ??
+              usage.reasoningTokens ??
+              usage.reasoning_tokens ??
+              0,
           );
           const cacheRead = Number(
             usage.cacheRead ??
@@ -316,7 +344,12 @@ function readSessionTokenTotalsFromDb(
         cacheReadTokens,
         cacheWriteTokens,
         callCount,
-        totalTokens: inputTokens + outputTokens + reasoningTokens + cacheReadTokens + cacheWriteTokens,
+        totalTokens:
+          inputTokens +
+          outputTokens +
+          reasoningTokens +
+          cacheReadTokens +
+          cacheWriteTokens,
       };
     } catch {
       return empty;
@@ -328,9 +361,12 @@ function readSessionTokenTotalsFromDb(
   }
 }
 
-function withOfflineMockProvider(config: TinyBunnyRuntimeConfig): TinyBunnyRuntimeConfig {
+function withOfflineMockProvider(
+  config: TinyBunnyRuntimeConfig,
+): TinyBunnyRuntimeConfig {
   const existingCustom =
-    (config as unknown as { custom_provider?: Record<string, unknown> }).custom_provider ?? {};
+    (config as unknown as { custom_provider?: Record<string, unknown> })
+      .custom_provider ?? {};
   return {
     ...config,
     defaultModel: MODEL_GLOBAL_TASK,
@@ -365,11 +401,16 @@ function withOfflineMockProvider(config: TinyBunnyRuntimeConfig): TinyBunnyRunti
   } as TinyBunnyRuntimeConfig;
 }
 
-function getBoundAssignmentTools(runtime: TinyBunnyRuntimeHost): BoundAssignmentToolsLike {
-  const tools = (runtime.host.apiHost as unknown as { boundAssignmentTools?: unknown })
-    .boundAssignmentTools as BoundAssignmentToolsLike | undefined;
+function getBoundAssignmentTools(
+  runtime: TinyBunnyRuntimeHost,
+): BoundAssignmentToolsLike {
+  const tools = (
+    runtime.host.apiHost as unknown as { boundAssignmentTools?: unknown }
+  ).boundAssignmentTools as BoundAssignmentToolsLike | undefined;
   if (!tools) {
-    throw new Error('Runtime apiHost did not expose boundAssignmentTools for Bunny.');
+    throw new Error(
+      'Runtime apiHost did not expose boundAssignmentTools for Bunny.',
+    );
   }
   return tools;
 }
@@ -389,20 +430,27 @@ async function resolveBunnyAssignmentCreateTool(
     cuModeActive: false,
     miniappAvailable: true,
   });
-  const tool = sources.nativeTools.find((entry) => entry.def.name === 'assignment_create');
+  const tool = sources.nativeTools.find(
+    (entry) => entry.def.name === 'assignment_create',
+  );
   if (!tool) {
-    throw new Error('Bunny native tool sources did not expose assignment_create.');
+    throw new Error(
+      'Bunny native tool sources did not expose assignment_create.',
+    );
   }
   return tool;
 }
 
-function readSessionIdFromObject(obj: Record<string, unknown> | undefined): string | undefined {
+function readSessionIdFromObject(
+  obj: Record<string, unknown> | undefined,
+): string | undefined {
   if (!obj) return undefined;
   const direct = obj.sessionId ?? obj.session_id;
   if (typeof direct === 'string' && direct.trim()) return direct.trim();
   const nestedResult = obj.result as Record<string, unknown> | undefined;
   const fromResult = nestedResult?.sessionId ?? nestedResult?.session_id;
-  if (typeof fromResult === 'string' && fromResult.trim()) return fromResult.trim();
+  if (typeof fromResult === 'string' && fromResult.trim())
+    return fromResult.trim();
   const nestedData = obj.data as Record<string, unknown> | undefined;
   const fromData = nestedData?.sessionId ?? nestedData?.session_id;
   if (typeof fromData === 'string' && fromData.trim()) return fromData.trim();
@@ -438,12 +486,17 @@ function extractAssignmentSessionId(toolResult: unknown): string {
     try {
       const inner = JSON.parse(text) as Record<string, unknown>;
       if (inner.ok === false) {
-        throw new Error(`assignment_create failed: ${String(inner.error ?? text)}`);
+        throw new Error(
+          `assignment_create failed: ${String(inner.error ?? text)}`,
+        );
       }
       const id = readSessionIdFromObject(inner);
       if (id) return id;
     } catch (error) {
-      if (error instanceof Error && error.message.startsWith('assignment_create failed:')) {
+      if (
+        error instanceof Error &&
+        error.message.startsWith('assignment_create failed:')
+      ) {
         throw error;
       }
       const match = /mvs_[a-zA-Z0-9]+/u.exec(text);
@@ -499,7 +552,9 @@ async function executeBunnyAssignmentCreate(input: {
     ((raw as { isError?: unknown }).isError === true ||
       (raw as { ok?: unknown }).ok === false)
   ) {
-    throw new Error(`assignment_create returned error result: ${JSON.stringify(raw)}`);
+    throw new Error(
+      `assignment_create returned error result: ${JSON.stringify(raw)}`,
+    );
   }
 
   return { sessionId: extractAssignmentSessionId(raw), raw };
@@ -526,14 +581,24 @@ function formatError(error: unknown): string {
  *    - `assignment_create(..., mcpServers=[...])` freezes exact MCP allowlist, `[]` -> `[":none"]`,
  *      omitted inherits target agent config, and invalid elements are rejected.
  */
-export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2VerifyReport> {
-  const dataDir = resolveIsolatedDataDir(options.dataDir, `m2-verify-${randomUUID().slice(0, 8)}`);
+export async function runM2Verify(
+  options: M2VerifyOptions = {},
+): Promise<M2VerifyReport> {
+  const dataDir = resolveIsolatedDataDir(
+    options.dataDir,
+    `m2-verify-${randomUUID().slice(0, 8)}`,
+  );
   const workspaceDir = path.join(dataDir, 'workspace');
   mkdirSync(workspaceDir, { recursive: true });
 
   // Seed user-authored AGENTS.md content beforehand to verify fenced catalog sync preserves it.
-  const userSentinelLine = 'User custom global instruction sentinel: keep-me-intact.';
-  writeFileSync(path.join(dataDir, 'AGENTS.md'), `${userSentinelLine}\n`, 'utf8');
+  const userSentinelLine =
+    'User custom global instruction sentinel: keep-me-intact.';
+  writeFileSync(
+    path.join(dataDir, 'AGENTS.md'),
+    `${userSentinelLine}\n`,
+    'utf8',
+  );
 
   const models: FourTierModelConfig = {
     planner: { model: MODEL_PLANNER, effort: 'high' },
@@ -607,31 +672,43 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     // Check 1: Capability role agents registered & frozen tool/MCP boundaries
     // -------------------------------------------------------------------------
     try {
-      const plannerSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-planner',
-      });
-      const workerLiteSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-worker-lite',
-      });
-      const workerFullSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-worker-full',
-      });
+      const plannerSession =
+        await runtime.host.apiHost.agentRoutes.createSession({
+          agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-planner',
+        });
+      const workerLiteSession =
+        await runtime.host.apiHost.agentRoutes.createSession({
+          agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-worker-lite',
+        });
+      const workerFullSession =
+        await runtime.host.apiHost.agentRoutes.createSession({
+          agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-worker-full',
+        });
 
-      const plannerDef = readFrozenSessionAgentDefinition(dataDir, plannerSession.sessionId);
-      const workerLiteDef = readFrozenSessionAgentDefinition(dataDir, workerLiteSession.sessionId);
-      const workerFullDef = readFrozenSessionAgentDefinition(dataDir, workerFullSession.sessionId);
+      const plannerDef = readFrozenSessionAgentDefinition(
+        dataDir,
+        plannerSession.sessionId,
+      );
+      const workerLiteDef = readFrozenSessionAgentDefinition(
+        dataDir,
+        workerLiteSession.sessionId,
+      );
+      const workerFullDef = readFrozenSessionAgentDefinition(
+        dataDir,
+        workerFullSession.sessionId,
+      );
 
       const plannerTools = plannerDef?.capabilities?.tools ?? [];
       const plannerHasForbiddenTools = PLANNER_DISALLOWED_TOOLS.some((t) =>
@@ -646,10 +723,14 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         workerLiteTools.includes('write') &&
         workerLiteTools.includes('edit') &&
         workerLiteTools.includes('bash');
-      const workerLiteMcpOk = arraysEqual(workerLiteDef?.capabilities?.mcpServers, [
-        FROZEN_MCP_SERVERS_NONE,
-      ]);
-      const workerFullMcpOk = arraysEqual(workerFullDef?.capabilities?.mcpServers, []);
+      const workerLiteMcpOk = arraysEqual(
+        workerLiteDef?.capabilities?.mcpServers,
+        [FROZEN_MCP_SERVERS_NONE],
+      );
+      const workerFullMcpOk = arraysEqual(
+        workerFullDef?.capabilities?.mcpServers,
+        [],
+      );
 
       const passed =
         !plannerHasForbiddenTools &&
@@ -690,26 +771,32 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       const kanbanAgentName = normalizeAppDetailAgentName('kanban');
       const notesAgentName = normalizeAppDetailAgentName('notes');
 
-      const kanbanBeforeSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: kanbanAgentName,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-app-kanban-before',
-      });
-      const notesSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: notesAgentName,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-app-notes',
-      });
+      const kanbanBeforeSession =
+        await runtime.host.apiHost.agentRoutes.createSession({
+          agentName: kanbanAgentName,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-app-kanban-before',
+        });
+      const notesSession = await runtime.host.apiHost.agentRoutes.createSession(
+        {
+          agentName: notesAgentName,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-app-notes',
+        },
+      );
 
       const kanbanBeforeDef = readFrozenSessionAgentDefinition(
         dataDir,
         kanbanBeforeSession.sessionId,
       );
-      const notesDef = readFrozenSessionAgentDefinition(dataDir, notesSession.sessionId);
+      const notesDef = readFrozenSessionAgentDefinition(
+        dataDir,
+        notesSession.sessionId,
+      );
 
       // Update kanban detail agent with an extra MCP server; verify existing session stays frozen
       // while a newly created session (after turn-over) picks up the extra MCP server.
@@ -722,34 +809,48 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
             mcpServers: ['kanban-mcp'],
             extraMcpServers: ['calendar-mcp'],
           },
-          miniApps[1]!,
+          miniApps[1],
         ],
       });
 
-      const kanbanAfterSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: kanbanAgentName,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-app-kanban-after-turnover',
-      });
+      const kanbanAfterSession =
+        await runtime.host.apiHost.agentRoutes.createSession({
+          agentName: kanbanAgentName,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-app-kanban-after-turnover',
+        });
 
       const kanbanBeforeStillFrozen = readFrozenSessionAgentDefinition(
         dataDir,
         kanbanBeforeSession.sessionId,
       );
-      const kanbanAfterDef = readFrozenSessionAgentDefinition(dataDir, kanbanAfterSession.sessionId);
+      const kanbanAfterDef = readFrozenSessionAgentDefinition(
+        dataDir,
+        kanbanAfterSession.sessionId,
+      );
 
       const kanbanModelKey = `${kanbanBeforeDef?.model?.providerId}/${kanbanBeforeDef?.model?.modelId}`;
       const notesModelKey = `${notesDef?.model?.providerId}/${notesDef?.model?.modelId}`;
 
       const passed =
-        arraysEqual(kanbanBeforeDef?.capabilities?.mcpServers, ['kanban-mcp']) &&
+        arraysEqual(kanbanBeforeDef?.capabilities?.mcpServers, [
+          'kanban-mcp',
+        ]) &&
         kanbanModelKey === MODEL_WORKER &&
-        arraysEqual(notesDef?.capabilities?.mcpServers, ['notes-mcp', 'extra-docs-mcp']) &&
+        arraysEqual(notesDef?.capabilities?.mcpServers, [
+          'notes-mcp',
+          'extra-docs-mcp',
+        ]) &&
         notesModelKey === MODEL_APP_OVERRIDE &&
-        arraysEqual(kanbanBeforeStillFrozen?.capabilities?.mcpServers, ['kanban-mcp']) &&
-        arraysEqual(kanbanAfterDef?.capabilities?.mcpServers, ['kanban-mcp', 'calendar-mcp']);
+        arraysEqual(kanbanBeforeStillFrozen?.capabilities?.mcpServers, [
+          'kanban-mcp',
+        ]) &&
+        arraysEqual(kanbanAfterDef?.capabilities?.mcpServers, [
+          'kanban-mcp',
+          'calendar-mcp',
+        ]);
 
       recordCheck({
         id: 'app-detail-agents-isolation-and-turnover',
@@ -763,8 +864,10 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
           kanbanModelKey,
           notesMcp: notesDef?.capabilities?.mcpServers,
           notesModelKey,
-          kanbanOldSessionAfterUpdateMcp: kanbanBeforeStillFrozen?.capabilities?.mcpServers,
-          kanbanNewSessionAfterUpdateMcp: kanbanAfterDef?.capabilities?.mcpServers,
+          kanbanOldSessionAfterUpdateMcp:
+            kanbanBeforeStillFrozen?.capabilities?.mcpServers,
+          kanbanNewSessionAfterUpdateMcp:
+            kanbanAfterDef?.capabilities?.mcpServers,
         },
       });
     } catch (error) {
@@ -780,7 +883,10 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     // Check 3: Capability catalog injection & dispatch routing helper
     // -------------------------------------------------------------------------
     try {
-      const agentsMdContent = readFileSync(path.join(dataDir, 'AGENTS.md'), 'utf8');
+      const agentsMdContent = readFileSync(
+        path.join(dataDir, 'AGENTS.md'),
+        'utf8',
+      );
       const hasUserSentinel = agentsMdContent.includes(userSentinelLine);
       const hasFence =
         agentsMdContent.includes(CAPABILITY_CATALOG_BLOCK_START) &&
@@ -792,13 +898,22 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         agentsMdContent.includes('planner');
 
       const simplePlan = resolveDynamicMcpDispatchPlan({}, catalogPlugins);
-      const complexPlan = resolveDynamicMcpDispatchPlan({ complex: true }, catalogPlugins);
+      const complexPlan = resolveDynamicMcpDispatchPlan(
+        { complex: true },
+        catalogPlugins,
+      );
       const targetedPlan = resolveDynamicMcpDispatchPlan(
         { requiredPlugins: ['kanban', 'search'] },
         catalogPlugins,
       );
-      const fullPlan = resolveDynamicMcpDispatchPlan({ requireAllPlugins: true }, catalogPlugins);
-      const detailPlan = resolveDynamicMcpDispatchPlan({ miniAppPluginId: 'kanban' }, catalogPlugins);
+      const fullPlan = resolveDynamicMcpDispatchPlan(
+        { requireAllPlugins: true },
+        catalogPlugins,
+      );
+      const detailPlan = resolveDynamicMcpDispatchPlan(
+        { miniAppPluginId: 'kanban' },
+        catalogPlugins,
+      );
 
       // Verify metadata sanitization strips HTML comments, backticks, and Markdown controls.
       const sanitizedCatalog = renderCapabilityCatalog([
@@ -819,7 +934,8 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       // Verify malformed/orphan fences never swallow user content in AGENTS.md.
       const orphanFenceDir = path.join(dataDir, 'orphan-fence-test');
       mkdirSync(orphanFenceDir, { recursive: true });
-      const preservedMidUserLine = 'Important user note between malformed markers.';
+      const preservedMidUserLine =
+        'Important user note between malformed markers.';
       writeFileSync(
         path.join(orphanFenceDir, 'AGENTS.md'),
         [
@@ -831,8 +947,14 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         ].join('\n') + '\n',
         'utf8',
       );
-      syncBunnyGlobalInstructionsCatalog(orphanFenceDir, 'Updated managed body');
-      const orphanAfter = readFileSync(path.join(orphanFenceDir, 'AGENTS.md'), 'utf8');
+      syncBunnyGlobalInstructionsCatalog(
+        orphanFenceDir,
+        'Updated managed body',
+      );
+      const orphanAfter = readFileSync(
+        path.join(orphanFenceDir, 'AGENTS.md'),
+        'utf8',
+      );
       const orphanFencePreservedUserText =
         orphanAfter.includes(preservedMidUserLine) &&
         orphanAfter.includes('Updated managed body') &&
@@ -876,7 +998,13 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
           metadataSanitizedOk,
           orphanFencePreservedUserText,
           alignedCatalogOk,
-          plans: { simplePlan, complexPlan, targetedPlan, fullPlan, detailPlan },
+          plans: {
+            simplePlan,
+            complexPlan,
+            targetedPlan,
+            fullPlan,
+            detailPlan,
+          },
         },
       });
     } catch (error) {
@@ -893,7 +1021,9 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     // -------------------------------------------------------------------------
     const spaceName = 'm2-verify-space';
     if (!assignmentTools.createWorkline || !assignmentTools.setTaskModel) {
-      throw new Error('Bunny boundAssignmentTools missing createWorkline or setTaskModel.');
+      throw new Error(
+        'Bunny boundAssignmentTools missing createWorkline or setTaskModel.',
+      );
     }
     await assignmentTools.createWorkline({
       callerSessionId: bunnyMainSessionId,
@@ -911,7 +1041,8 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       {
         name: 'worker-unpinned',
         displayName: 'Worker Unpinned',
-        description: 'Temporary custom worker without declared model for global taskModel fallback verification.',
+        description:
+          'Temporary custom worker without declared model for global taskModel fallback verification.',
         mcpServers: [],
         systemPrompt: 'Temporary unpinned worker.',
       },
@@ -956,18 +1087,28 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       });
       dispatchedSessionIds.push(unpinnedDispatch.sessionId);
 
-      const plannerSession = await runtime.host.apiHost.getSessionById(plannerDispatch.sessionId);
+      const plannerSession = await runtime.host.apiHost.getSessionById(
+        plannerDispatch.sessionId,
+      );
       const workerLiteSession = await runtime.host.apiHost.getSessionById(
         workerLiteDispatch.sessionId,
       );
-      const unpinnedSession = await runtime.host.apiHost.getSessionById(unpinnedDispatch.sessionId);
+      const unpinnedSession = await runtime.host.apiHost.getSessionById(
+        unpinnedDispatch.sessionId,
+      );
 
-      const plannerFrozen = readFrozenSessionAgentDefinition(dataDir, plannerDispatch.sessionId);
+      const plannerFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        plannerDispatch.sessionId,
+      );
       const workerLiteFrozen = readFrozenSessionAgentDefinition(
         dataDir,
         workerLiteDispatch.sessionId,
       );
-      const unpinnedFrozen = readFrozenSessionAgentDefinition(dataDir, unpinnedDispatch.sessionId);
+      const unpinnedFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        unpinnedDispatch.sessionId,
+      );
 
       const plannerModel = `${plannerFrozen?.model?.providerId}/${plannerFrozen?.model?.modelId}`;
       const plannerEffort = plannerFrozen?.model?.thinking?.effort;
@@ -1032,11 +1173,17 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       });
       dispatchedSessionIds.push(defaultDispatch.sessionId);
 
-      const defaultSession = await runtime.host.apiHost.getSessionById(defaultDispatch.sessionId);
-      const defaultFrozen = readFrozenSessionAgentDefinition(dataDir, defaultDispatch.sessionId);
+      const defaultSession = await runtime.host.apiHost.getSessionById(
+        defaultDispatch.sessionId,
+      );
+      const defaultFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        defaultDispatch.sessionId,
+      );
       const passed =
         defaultSession?.agentName === TINY_BUNNY_ROLE_AGENT_NAMES.workerLite &&
-        defaultFrozen?.exactOwnerName === TINY_BUNNY_ROLE_AGENT_NAMES.workerLite;
+        defaultFrozen?.exactOwnerName ===
+          TINY_BUNNY_ROLE_AGENT_NAMES.workerLite;
 
       recordCheck({
         id: 'u5-default-task-agent',
@@ -1132,14 +1279,30 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         rejectedNonStringEntry = true;
       }
 
-      const pickedFrozen = readFrozenSessionAgentDefinition(dataDir, pickedDispatch.sessionId);
-      const noneFrozen = readFrozenSessionAgentDefinition(dataDir, noneDispatch.sessionId);
-      const inheritFrozen = readFrozenSessionAgentDefinition(dataDir, inheritDispatch.sessionId);
+      const pickedFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        pickedDispatch.sessionId,
+      );
+      const noneFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        noneDispatch.sessionId,
+      );
+      const inheritFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        inheritDispatch.sessionId,
+      );
 
       const passed =
-        arraysEqual(pickedFrozen?.capabilities?.mcpServers, ['kanban-mcp', 'search-mcp']) &&
-        arraysEqual(noneFrozen?.capabilities?.mcpServers, [FROZEN_MCP_SERVERS_NONE]) &&
-        arraysEqual(inheritFrozen?.capabilities?.mcpServers, [FROZEN_MCP_SERVERS_NONE]) &&
+        arraysEqual(pickedFrozen?.capabilities?.mcpServers, [
+          'kanban-mcp',
+          'search-mcp',
+        ]) &&
+        arraysEqual(noneFrozen?.capabilities?.mcpServers, [
+          FROZEN_MCP_SERVERS_NONE,
+        ]) &&
+        arraysEqual(inheritFrozen?.capabilities?.mcpServers, [
+          FROZEN_MCP_SERVERS_NONE,
+        ]) &&
         rejectedBlankEntry &&
         rejectedNonStringEntry;
 
@@ -1205,7 +1368,9 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
   return report;
 }
 
-async function consumeStreamWithDeadline<T extends { readonly dataJson?: string }>(
+async function consumeStreamWithDeadline<
+  T extends { readonly dataJson?: string },
+>(
   source: AsyncIterable<T> | Iterable<T>,
   deadlineMs: number,
   onTimeout: () => Promise<void>,
@@ -1282,7 +1447,10 @@ function parseBenchEnvModels(raw: string | undefined): string[] {
   return models;
 }
 
-function normalizeCustomBenchModelRef(raw: string | undefined, fallbackModelId: string): {
+function normalizeCustomBenchModelRef(
+  raw: string | undefined,
+  fallbackModelId: string,
+): {
   readonly qualified: string;
   readonly modelId: string;
 } {
@@ -1346,13 +1514,18 @@ function resolveBenchBackendFromEnv(): {
   readonly skipReason?: string;
 } {
   const minimaxKey = process.env.MINIMAX_API_KEY?.trim() || '';
-  const explicitTinyBunnyBaseUrl = process.env.TINY_BUNNY_OPENAI_BASE_URL?.trim() || '';
-  const rawCustomBaseUrl = explicitTinyBunnyBaseUrl || process.env.OPENAI_BASE_URL?.trim() || '';
+  const explicitTinyBunnyBaseUrl =
+    process.env.TINY_BUNNY_OPENAI_BASE_URL?.trim() || '';
+  const rawCustomBaseUrl =
+    explicitTinyBunnyBaseUrl || process.env.OPENAI_BASE_URL?.trim() || '';
   const rawEnvModels = parseBenchEnvModels(process.env.TINY_BUNNY_OPENAI_MODEL);
   const normalizedEnvModels: string[] = [];
   for (const rawModel of rawEnvModels) {
     try {
-      const normalized = normalizeCustomBenchModelRef(rawModel, rawModel).modelId;
+      const normalized = normalizeCustomBenchModelRef(
+        rawModel,
+        rawModel,
+      ).modelId;
       if (normalized) normalizedEnvModels.push(normalized);
     } catch {
       // Skip malformed custom_provider:* entries in TINY_BUNNY_OPENAI_MODEL.
@@ -1364,7 +1537,10 @@ function resolveBenchBackendFromEnv(): {
   let validatedCustomBaseUrl = '';
   if (rawCustomBaseUrl) {
     try {
-      validatedCustomBaseUrl = validateProviderBaseUrl(rawCustomBaseUrl, 'TINY_BUNNY_OPENAI_BASE_URL');
+      validatedCustomBaseUrl = validateProviderBaseUrl(
+        rawCustomBaseUrl,
+        'TINY_BUNNY_OPENAI_BASE_URL',
+      );
     } catch {
       validatedCustomBaseUrl = '';
     }
@@ -1372,9 +1548,13 @@ function resolveBenchBackendFromEnv(): {
   const customApiKey =
     process.env.TINY_BUNNY_OPENAI_API_KEY?.trim() ||
     process.env.OPENAI_API_KEY?.trim() ||
-    (validatedCustomBaseUrl && isLoopbackUrl(validatedCustomBaseUrl) ? 'local-byok' : '');
+    (validatedCustomBaseUrl && isLoopbackUrl(validatedCustomBaseUrl)
+      ? 'local-byok'
+      : '');
 
-  const customReady = Boolean(validatedCustomBaseUrl && customModel && customApiKey);
+  const customReady = Boolean(
+    validatedCustomBaseUrl && customModel && customApiKey,
+  );
 
   // Prefer explicit TINY_BUNNY_OPENAI_BASE_URL + TINY_BUNNY_OPENAI_MODEL when set.
   if (explicitTinyBunnyBaseUrl && customReady) {
@@ -1439,13 +1619,18 @@ async function runSingleBenchWish(input: {
   let resolvedBunnyModel = input.bunnyModel;
   let resolvedPlannerModel = input.plannerModel;
   let resolvedWorkerModel = input.workerModel;
-  let configTransform: ((config: TinyBunnyRuntimeConfig) => TinyBunnyRuntimeConfig) | undefined;
+  let configTransform:
+    | ((config: TinyBunnyRuntimeConfig) => TinyBunnyRuntimeConfig)
+    | undefined;
 
   let runtime: TinyBunnyRuntimeHost | undefined;
   let mainSessionId = '';
   try {
     if (input.backend.kind === 'custom-openai') {
-      const bunnyRef = normalizeCustomBenchModelRef(input.bunnyModel, input.backend.defaultModelId);
+      const bunnyRef = normalizeCustomBenchModelRef(
+        input.bunnyModel,
+        input.backend.defaultModelId,
+      );
       const plannerRef = normalizeCustomBenchModelRef(
         input.plannerModel,
         input.backend.defaultModelId,
@@ -1482,7 +1667,9 @@ async function runSingleBenchWish(input: {
               apiKey: customBackend.apiKey,
               authMode: 'api-key',
             },
-            models: Object.fromEntries(modelIds.map((m) => [m, { name: m, reasoning: true }])),
+            models: Object.fromEntries(
+              modelIds.map((m) => [m, { name: m, reasoning: true }]),
+            ),
           },
         },
       });
@@ -1496,8 +1683,12 @@ async function runSingleBenchWish(input: {
       defaultTaskAgent,
       enablePtc: true,
       models: {
-        ...(resolvedPlannerModel ? { planner: { model: resolvedPlannerModel } } : {}),
-        ...(resolvedWorkerModel ? { worker: { model: resolvedWorkerModel } } : {}),
+        ...(resolvedPlannerModel
+          ? { planner: { model: resolvedPlannerModel } }
+          : {}),
+        ...(resolvedWorkerModel
+          ? { worker: { model: resolvedWorkerModel } }
+          : {}),
       },
       ...(configTransform ? { configTransform } : {}),
     });
@@ -1530,26 +1721,45 @@ async function runSingleBenchWish(input: {
       turnId: `bench-${input.id}-${randomUUID().slice(0, 6)}`,
     });
     if (!opened.ok) {
-      throw new Error(`sendMessage failed (${opened.status}): ${opened.body.message}`);
+      throw new Error(
+        `sendMessage failed (${opened.status}): ${opened.body.message}`,
+      );
     }
     const activeRuntime = runtime;
     await consumeStreamWithDeadline(opened.source, deadline, async () => {
-      await activeRuntime.cliService.abortSession({ id: mainSessionId }).catch(() => undefined);
+      await activeRuntime.cliService
+        .abortSession({ id: mainSessionId })
+        .catch(() => undefined);
     });
 
-    let openAssignments = await runtime.cliService.listBunnyOpenAssignments(agentName, 20);
+    let openAssignments = await runtime.cliService.listBunnyOpenAssignments(
+      agentName,
+      20,
+    );
     while (openAssignments.length > 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 2_000));
-      openAssignments = await runtime.cliService.listBunnyOpenAssignments(agentName, 20);
+      openAssignments = await runtime.cliService.listBunnyOpenAssignments(
+        agentName,
+        20,
+      );
     }
 
-    const dispatched = await runtime.cliService.listDispatchedTaskSessions([mainSessionId], 20);
-    const messages = await runtime.cliService.getMessages({ id: mainSessionId, limit: 10 });
+    const dispatched = await runtime.cliService.listDispatchedTaskSessions(
+      [mainSessionId],
+      20,
+    );
+    const messages = await runtime.cliService.getMessages({
+      id: mainSessionId,
+      limit: 10,
+    });
     const latestAssistant = [...(messages.messages ?? [])]
       .reverse()
       .find((m) => m.role === 'assistant' && m.msgContent?.trim());
 
-    const sessionIds = [mainSessionId, ...dispatched.map((task) => task.sessionId)];
+    const sessionIds = [
+      mainSessionId,
+      ...dispatched.map((task) => task.sessionId),
+    ];
     const tokens = readSessionTokenTotalsFromDb(caseDataDir, sessionIds);
 
     return {
@@ -1565,8 +1775,12 @@ async function runSingleBenchWish(input: {
       totalCacheWriteTokens: tokens.cacheWriteTokens,
       totalTokens: tokens.totalTokens,
       llmCalls: tokens.callCount,
-      succeeded: openAssignments.length === 0 && Boolean(latestAssistant?.msgContent?.trim()),
-      assistantPreview: (latestAssistant?.msgContent ?? '').trim().slice(0, 200),
+      succeeded:
+        openAssignments.length === 0 &&
+        Boolean(latestAssistant?.msgContent?.trim()),
+      assistantPreview: (latestAssistant?.msgContent ?? '')
+        .trim()
+        .slice(0, 200),
     };
   } catch (error) {
     let dispatchedAgents: string[] = [];
@@ -1620,7 +1834,10 @@ async function runSingleBenchWish(input: {
 export async function runM2OnlineBenchmark(
   options: M2OnlineBenchOptions = {},
 ): Promise<M2OnlineBenchReport> {
-  const dataDir = resolveIsolatedDataDir(options.dataDir, `m2-bench-${randomUUID().slice(0, 8)}`);
+  const dataDir = resolveIsolatedDataDir(
+    options.dataDir,
+    `m2-bench-${randomUUID().slice(0, 8)}`,
+  );
   const resolved = resolveBenchBackendFromEnv();
   if (!resolved.backend) {
     const skippedReport: M2OnlineBenchReport = {
@@ -1633,7 +1850,11 @@ export async function runM2OnlineBenchmark(
     if (options.jsonOut) {
       const outPath = path.resolve(options.jsonOut);
       mkdirSync(path.dirname(outPath), { recursive: true });
-      writeFileSync(outPath, `${JSON.stringify(skippedReport, null, 2)}\n`, 'utf8');
+      writeFileSync(
+        outPath,
+        `${JSON.stringify(skippedReport, null, 2)}\n`,
+        'utf8',
+      );
     }
     return skippedReport;
   }

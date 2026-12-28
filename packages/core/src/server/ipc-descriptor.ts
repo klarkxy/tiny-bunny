@@ -1,5 +1,12 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 
 import type { CoreIpcDescriptor } from '@tiny-bunny/core-contract';
@@ -26,7 +33,10 @@ function tokensMatch(left: string, right: string): boolean {
 /**
  * Atomically writes `<dataDir>/ipc.json` via same-directory temp file + rename.
  */
-export function writeIpcDescriptorAtomic(dataDir: string, descriptor: CoreIpcFile): string {
+export function writeIpcDescriptorAtomic(
+  dataDir: string,
+  descriptor: CoreIpcFile,
+): string {
   mkdirSync(dataDir, { recursive: true });
   const targetPath = getIpcDescriptorPath(dataDir);
   const tempPath = path.join(
@@ -121,7 +131,10 @@ export function removeIpcDescriptorIfOwned(
 ): boolean {
   const current = readIpcDescriptor(dataDir);
   if (!current) return false;
-  if (current.pid !== expectedPid || !tokensMatch(current.ownerToken, expectedOwnerToken)) {
+  if (
+    current.pid !== expectedPid ||
+    !tokensMatch(current.ownerToken, expectedOwnerToken)
+  ) {
     return false;
   }
   const targetPath = getIpcDescriptorPath(dataDir);

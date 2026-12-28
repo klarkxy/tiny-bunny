@@ -27,7 +27,8 @@ import {
 import { HttpError, readJsonBody } from './validation.js';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
@@ -40,12 +41,20 @@ function assertOnlyKeys(
   const allowedSet = new Set(allowed);
   for (const key of Object.keys(obj)) {
     if (!allowedSet.has(key)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', `Unexpected field "${key}" in ${label}.`);
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Unexpected field "${key}" in ${label}.`,
+      );
     }
   }
 }
 
-function requireNonEmptyString(value: unknown, field: string, maxLength = 512): string {
+function requireNonEmptyString(
+  value: unknown,
+  field: string,
+  maxLength = 512,
+): string {
   if (typeof value !== 'string') {
     throw new HttpError(400, 'VALIDATION_ERROR', `${field} must be a string.`);
   }
@@ -54,7 +63,11 @@ function requireNonEmptyString(value: unknown, field: string, maxLength = 512): 
     throw new HttpError(400, 'VALIDATION_ERROR', `${field} must not be empty.`);
   }
   if (trimmed.length > maxLength) {
-    throw new HttpError(400, 'VALIDATION_ERROR', `${field} exceeds maximum length (${maxLength}).`);
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${field} exceeds maximum length (${maxLength}).`,
+    );
   }
   return trimmed;
 }
@@ -73,10 +86,18 @@ function requireStringArray(
   maxItemLength = 256,
 ): readonly string[] {
   if (!Array.isArray(value)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', `${field} must be an array of strings.`);
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${field} must be an array of strings.`,
+    );
   }
   if (value.length > maxItems) {
-    throw new HttpError(400, 'VALIDATION_ERROR', `${field} exceeds maximum length (${maxItems}).`);
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${field} exceeds maximum length (${maxItems}).`,
+    );
   }
   const out: string[] = [];
   for (let i = 0; i < value.length; i += 1) {
@@ -87,10 +108,17 @@ function requireStringArray(
 
 function validatePermissionModeInput(raw: unknown): CoreSetPermissionModeInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Permission mode body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Permission mode body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['mode', 'conversationId'], 'permission mode');
-  if (typeof raw.mode !== 'string' || !CLI_PERMISSION_MODES.has(raw.mode as CliPermissionMode)) {
+  if (
+    typeof raw.mode !== 'string' ||
+    !CLI_PERMISSION_MODES.has(raw.mode as CliPermissionMode)
+  ) {
     throw new HttpError(
       400,
       'VALIDATION_ERROR',
@@ -107,9 +135,15 @@ function validatePermissionModeInput(raw: unknown): CoreSetPermissionModeInput {
   };
 }
 
-function validateReplyCliPermissionInput(raw: unknown): CoreReplyCliPermissionInput {
+function validateReplyCliPermissionInput(
+  raw: unknown,
+): CoreReplyCliPermissionInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Permission reply body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Permission reply body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['decision'], 'permission reply');
   if (
@@ -125,7 +159,10 @@ function validateReplyCliPermissionInput(raw: unknown): CoreReplyCliPermissionIn
   return { decision: raw.decision as CliPermissionDecision };
 }
 
-function validateRuleInput(raw: unknown, label = 'rule'): CliPermissionRuleInput {
+function validateRuleInput(
+  raw: unknown,
+  label = 'rule',
+): CliPermissionRuleInput {
   if (!isPlainObject(raw)) {
     throw new HttpError(400, 'VALIDATION_ERROR', `${label} must be an object.`);
   }
@@ -141,7 +178,11 @@ function validateRuleInput(raw: unknown, label = 'rule'): CliPermissionRuleInput
     );
   }
   if (!isPlainObject(raw.target)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', `${label}.target must be an object.`);
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.target must be an object.`,
+    );
   }
   const kind = raw.target.kind;
   let target: CliPermissionRuleTarget;
@@ -149,14 +190,30 @@ function validateRuleInput(raw: unknown, label = 'rule'): CliPermissionRuleInput
     assertOnlyKeys(raw.target, ['kind', 'toolName'], `${label}.target`);
     target = {
       kind: 'tool',
-      toolName: requireNonEmptyString(raw.target.toolName, `${label}.target.toolName`, 128),
+      toolName: requireNonEmptyString(
+        raw.target.toolName,
+        `${label}.target.toolName`,
+        128,
+      ),
     };
   } else if (kind === 'folder') {
-    assertOnlyKeys(raw.target, ['kind', 'toolName', 'folderId'], `${label}.target`);
+    assertOnlyKeys(
+      raw.target,
+      ['kind', 'toolName', 'folderId'],
+      `${label}.target`,
+    );
     target = {
       kind: 'folder',
-      toolName: requireNonEmptyString(raw.target.toolName, `${label}.target.toolName`, 128),
-      folderId: requireNonEmptyString(raw.target.folderId, `${label}.target.folderId`, 128),
+      toolName: requireNonEmptyString(
+        raw.target.toolName,
+        `${label}.target.toolName`,
+        128,
+      ),
+      folderId: requireNonEmptyString(
+        raw.target.folderId,
+        `${label}.target.folderId`,
+        128,
+      ),
     };
   } else {
     throw new HttpError(
@@ -173,10 +230,18 @@ function validateRuleInput(raw: unknown, label = 'rule'): CliPermissionRuleInput
 
 function validateRuleChangeInput(raw: unknown): CliPermissionRuleChange {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Rule change body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Rule change body must be an object.',
+    );
   }
   const kind = raw.kind;
-  const expectedRevision = requireNonEmptyString(raw.expectedRevision, 'expectedRevision', 128);
+  const expectedRevision = requireNonEmptyString(
+    raw.expectedRevision,
+    'expectedRevision',
+    128,
+  );
   if (kind === 'create') {
     assertOnlyKeys(raw, ['kind', 'expectedRevision', 'rule'], 'rule change');
     return {
@@ -186,7 +251,11 @@ function validateRuleChangeInput(raw: unknown): CliPermissionRuleChange {
     };
   }
   if (kind === 'update') {
-    assertOnlyKeys(raw, ['kind', 'expectedRevision', 'id', 'rule'], 'rule change');
+    assertOnlyKeys(
+      raw,
+      ['kind', 'expectedRevision', 'id', 'rule'],
+      'rule change',
+    );
     return {
       kind: 'update',
       expectedRevision,
@@ -211,13 +280,25 @@ function validateRuleChangeInput(raw: unknown): CliPermissionRuleChange {
 
 function validateSandboxConfigInput(raw: unknown): CliSandboxConfig {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Sandbox config body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Sandbox config body must be an object.',
+    );
   }
-  assertOnlyKeys(raw, ['enabled', 'filesystem', 'network', 'localAccess'], 'sandbox config');
+  assertOnlyKeys(
+    raw,
+    ['enabled', 'filesystem', 'network', 'localAccess'],
+    'sandbox config',
+  );
   const enabled = requireBoolean(raw.enabled, 'enabled');
 
   if (!isPlainObject(raw.filesystem)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'filesystem must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'filesystem must be an object.',
+    );
   }
   assertOnlyKeys(
     raw.filesystem,
@@ -226,7 +307,9 @@ function validateSandboxConfigInput(raw: unknown): CliSandboxConfig {
   );
   if (
     typeof raw.filesystem.mode !== 'string' ||
-    !CLI_SANDBOX_FILESYSTEM_MODES.has(raw.filesystem.mode as CliSandboxFilesystemMode)
+    !CLI_SANDBOX_FILESYSTEM_MODES.has(
+      raw.filesystem.mode as CliSandboxFilesystemMode,
+    )
   ) {
     throw new HttpError(
       400,
@@ -299,11 +382,24 @@ export async function handleCliSecurityHttpRoute(args: {
   readonly url: URL;
   readonly cliSecurity: CliSecurityService;
   readonly decodeSegment: (raw: string) => string;
-  readonly sendJson: (res: ServerResponse, status: number, body: unknown) => void;
+  readonly sendJson: (
+    res: ServerResponse,
+    status: number,
+    body: unknown,
+  ) => void;
   readonly sendNoContent: (res: ServerResponse) => void;
 }): Promise<boolean> {
-  const { req, res, method, pathname, url, cliSecurity, decodeSegment, sendJson, sendNoContent } =
-    args;
+  const {
+    req,
+    res,
+    method,
+    pathname,
+    url,
+    cliSecurity,
+    decodeSegment,
+    sendJson,
+    sendNoContent,
+  } = args;
 
   if (!pathname.startsWith('/v1/cli/security/')) {
     return false;
@@ -321,16 +417,19 @@ export async function handleCliSecurityHttpRoute(args: {
     return true;
   }
 
-  const optionsMatch = /^\/v1\/cli\/security\/permissions\/([^/]+)\/options$/u.exec(pathname);
+  const optionsMatch =
+    /^\/v1\/cli\/security\/permissions\/([^/]+)\/options$/u.exec(pathname);
   if (method === 'GET' && optionsMatch) {
-    const requestId = decodeSegment(optionsMatch[1]!);
+    const requestId = decodeSegment(optionsMatch[1]);
     sendJson(res, 200, await cliSecurity.getPermissionOptions(requestId));
     return true;
   }
 
-  const replyMatch = /^\/v1\/cli\/security\/permissions\/([^/]+)\/reply$/u.exec(pathname);
+  const replyMatch = /^\/v1\/cli\/security\/permissions\/([^/]+)\/reply$/u.exec(
+    pathname,
+  );
   if (method === 'POST' && replyMatch) {
-    const requestId = decodeSegment(replyMatch[1]!);
+    const requestId = decodeSegment(replyMatch[1]);
     const body = validateReplyCliPermissionInput(await readJsonBody(req));
     await cliSecurity.replyPermission(requestId, body);
     sendNoContent(res);

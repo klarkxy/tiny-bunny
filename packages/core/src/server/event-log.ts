@@ -1,4 +1,10 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, truncateSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  truncateSync,
+} from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -13,7 +19,9 @@ import type {
 
 import { HttpError } from './validation.js';
 
-type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
+  ? Omit<T, K>
+  : never;
 export type CoreEventPayload = DistributiveOmit<CoreEvent, 'cursor' | 'at'>;
 
 interface StoredEventRecord {
@@ -38,11 +46,19 @@ export interface CoreEventLogOptions {
 export function parseCursorSequence(cursor: string): number {
   const match = CURSOR_REGEX.exec(cursor.trim());
   if (!match) {
-    throw new HttpError(400, 'INVALID_CURSOR', `Invalid cursor format: "${cursor}".`);
+    throw new HttpError(
+      400,
+      'INVALID_CURSOR',
+      `Invalid cursor format: "${cursor}".`,
+    );
   }
   const seq = Number(match[1]);
   if (!Number.isSafeInteger(seq) || seq < 0) {
-    throw new HttpError(400, 'INVALID_CURSOR', `Invalid cursor sequence: "${cursor}".`);
+    throw new HttpError(
+      400,
+      'INVALID_CURSOR',
+      `Invalid cursor sequence: "${cursor}".`,
+    );
   }
   return seq;
 }
@@ -171,7 +187,8 @@ export class CoreEventLog {
         await mkdir(path.dirname(this.filePath), { recursive: true });
         await appendFile(this.filePath, line, 'utf8');
       } catch (error) {
-        this.lastWriteError = error instanceof Error ? error : new Error(String(error));
+        this.lastWriteError =
+          error instanceof Error ? error : new Error(String(error));
       }
     };
     this.writeQueue = this.writeQueue.then(runWrite, runWrite);
@@ -230,7 +247,9 @@ export class CoreEventLog {
   listAfter(afterCursor?: Cursor): readonly CoreEvent[] {
     if (!afterCursor) return [];
     const afterSeq = this.validateReplayCursor(afterCursor);
-    return this.retained.filter((record) => record.seq > afterSeq).map((record) => record.event);
+    return this.retained
+      .filter((record) => record.seq > afterSeq)
+      .map((record) => record.event);
   }
 
   /**
@@ -241,7 +260,9 @@ export class CoreEventLog {
    */
   attachSseClient(res: ServerResponse, afterCursor?: Cursor): () => void {
     const replayAfterSeq =
-      afterCursor !== undefined ? this.validateReplayCursor(afterCursor) : undefined;
+      afterCursor !== undefined
+        ? this.validateReplayCursor(afterCursor)
+        : undefined;
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -335,11 +356,19 @@ const QUEUE_CURSOR_REGEX = /^qev-(\d+)$/u;
 function parseQueueCursorSequence(cursor: string): number {
   const match = QUEUE_CURSOR_REGEX.exec(cursor.trim());
   if (!match) {
-    throw new HttpError(400, 'INVALID_CURSOR', `Invalid queue cursor format: "${cursor}".`);
+    throw new HttpError(
+      400,
+      'INVALID_CURSOR',
+      `Invalid queue cursor format: "${cursor}".`,
+    );
   }
   const seq = Number(match[1]);
   if (!Number.isSafeInteger(seq) || seq < 0) {
-    throw new HttpError(400, 'INVALID_CURSOR', `Invalid queue cursor sequence: "${cursor}".`);
+    throw new HttpError(
+      400,
+      'INVALID_CURSOR',
+      `Invalid queue cursor sequence: "${cursor}".`,
+    );
   }
   return seq;
 }
@@ -385,7 +414,10 @@ export class ConversationQueueEventHub {
     return formatQueueCursor(entry?.seq ?? 0);
   }
 
-  emit(queue: ConversationQueue, at = new Date().toISOString()): ConversationQueueEvent {
+  emit(
+    queue: ConversationQueue,
+    at = new Date().toISOString(),
+  ): ConversationQueueEvent {
     const entry = this.getOrCreate(queue.conversationId);
     const nextSeq = ++entry.seq;
     const event: ConversationQueueEvent = {
@@ -489,7 +521,10 @@ export class ConversationQueueEventHub {
     return cleanup;
   }
 
-  private detachClient(clients: Set<QueueSseClient>, client: QueueSseClient): void {
+  private detachClient(
+    clients: Set<QueueSseClient>,
+    client: QueueSseClient,
+  ): void {
     clearInterval(client.heartbeat);
     clients.delete(client);
   }

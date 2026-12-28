@@ -1,10 +1,10 @@
-import type { FolderRef } from '@tiny-bunny/shared-contract'
+import type { FolderRef } from '@tiny-bunny/shared-contract';
 
-export type ShellLayoutMode = 'narrow' | 'expanded' | 'desk'
+export type ShellLayoutMode = 'narrow' | 'expanded' | 'desk';
 
 export interface BunnyShellBridge {
-  setLayoutMode(mode: ShellLayoutMode): void
-  resolveDroppedFiles(files: readonly File[]): Promise<readonly FolderRef[]>
+  setLayoutMode(mode: ShellLayoutMode): void;
+  resolveDroppedFiles(files: readonly File[]): Promise<readonly FolderRef[]>;
 }
 
 export const IPC_CHANNELS = {
@@ -35,7 +35,8 @@ export const IPC_CHANNELS = {
   eventsData: 'tiny-bunny:events:data',
   shellLayoutMode: 'tiny-bunny:shell:layout-mode',
   realtimePickAttachments: 'tiny-bunny:realtime:pick-attachments',
-  realtimeRegisterDroppedAttachments: 'tiny-bunny:realtime:register-dropped-attachments',
+  realtimeRegisterDroppedAttachments:
+    'tiny-bunny:realtime:register-dropped-attachments',
   realtimeSend: 'tiny-bunny:realtime:send',
   realtimeListQueue: 'tiny-bunny:realtime:list-queue',
   realtimeQueueSubscribe: 'tiny-bunny:realtime:queue:subscribe',
@@ -53,7 +54,8 @@ export const IPC_CHANNELS = {
   cliAccountSetMiniMaxSource: 'tiny-bunny:cli-account:set-minimax-source',
   cliAccountBeginCredentialEdit: 'tiny-bunny:cli-account:begin-credential-edit',
   cliAccountSetMiniMaxApiKey: 'tiny-bunny:cli-account:set-minimax-api-key',
-  cliAccountRemoveMiniMaxApiKey: 'tiny-bunny:cli-account:remove-minimax-api-key',
+  cliAccountRemoveMiniMaxApiKey:
+    'tiny-bunny:cli-account:remove-minimax-api-key',
   cliAccountStartOAuth: 'tiny-bunny:cli-account:oauth-start',
   cliAccountCancelOAuth: 'tiny-bunny:cli-account:oauth-cancel',
   cliAccountLogout: 'tiny-bunny:cli-account:oauth-logout',
@@ -62,8 +64,10 @@ export const IPC_CHANNELS = {
   cliAccountCreateProvider: 'tiny-bunny:cli-account:create-provider',
   cliAccountUpdateProvider: 'tiny-bunny:cli-account:update-provider',
   cliAccountDeleteProvider: 'tiny-bunny:cli-account:delete-provider',
-  cliAccountDiscoverProviderModels: 'tiny-bunny:cli-account:discover-provider-models',
-  cliAccountSaveProviderCandidate: 'tiny-bunny:cli-account:save-provider-candidate',
+  cliAccountDiscoverProviderModels:
+    'tiny-bunny:cli-account:discover-provider-models',
+  cliAccountSaveProviderCandidate:
+    'tiny-bunny:cli-account:save-provider-candidate',
   cliAccountTestProvider: 'tiny-bunny:cli-account:test-provider',
   cliAccountListModels: 'tiny-bunny:cli-account:list-models',
   cliAccountSelectModel: 'tiny-bunny:cli-account:select-model',
@@ -72,7 +76,8 @@ export const IPC_CHANNELS = {
   cliAccountSelectAdvisor: 'tiny-bunny:cli-account:select-advisor',
   cliSecurityGetPermissionMode: 'tiny-bunny:cli-security:get-permission-mode',
   cliSecuritySetPermissionMode: 'tiny-bunny:cli-security:set-permission-mode',
-  cliSecurityGetPermissionOptions: 'tiny-bunny:cli-security:get-permission-options',
+  cliSecurityGetPermissionOptions:
+    'tiny-bunny:cli-security:get-permission-options',
   cliSecurityReplyPermission: 'tiny-bunny:cli-security:reply-permission',
   cliSecurityListRules: 'tiny-bunny:cli-security:list-rules',
   cliSecurityChangeRule: 'tiny-bunny:cli-security:change-rule',
@@ -115,12 +120,15 @@ export const IPC_CHANNELS = {
   cliExtensionsStartMcpAuth: 'tiny-bunny:cli-extensions:mcp:start-auth',
   cliExtensionsCancelMcpAuth: 'tiny-bunny:cli-extensions:mcp:cancel-auth',
   cliExtensionsClearMcpAuth: 'tiny-bunny:cli-extensions:mcp:clear-auth',
-  cliExtensionsListMarketplacePlugins: 'tiny-bunny:cli-extensions:plugins:list-marketplace',
+  cliExtensionsListMarketplacePlugins:
+    'tiny-bunny:cli-extensions:plugins:list-marketplace',
   cliExtensionsListLocalPlugins: 'tiny-bunny:cli-extensions:plugins:list-local',
-  cliExtensionsListInstalledPlugins: 'tiny-bunny:cli-extensions:plugins:list-installed',
+  cliExtensionsListInstalledPlugins:
+    'tiny-bunny:cli-extensions:plugins:list-installed',
   cliExtensionsPickLocalPlugin: 'tiny-bunny:cli-extensions:plugins:pick-local',
   cliExtensionsInstallPlugin: 'tiny-bunny:cli-extensions:plugins:install',
-  cliExtensionsSetPluginEnabled: 'tiny-bunny:cli-extensions:plugins:set-enabled',
+  cliExtensionsSetPluginEnabled:
+    'tiny-bunny:cli-extensions:plugins:set-enabled',
   cliExtensionsUninstallPlugin: 'tiny-bunny:cli-extensions:plugins:uninstall',
   cliExtensionsRefreshPlugins: 'tiny-bunny:cli-extensions:plugins:refresh',
   cliExtensionsListSkills: 'tiny-bunny:cli-extensions:skills:list',
@@ -128,7 +136,7 @@ export const IPC_CHANNELS = {
   cliExtensionsListSkillHub: 'tiny-bunny:cli-extensions:skills:list-hub',
   cliExtensionsPreviewSkill: 'tiny-bunny:cli-extensions:skills:preview',
   cliExtensionsInstallSkill: 'tiny-bunny:cli-extensions:skills:install',
-} as const
+} as const;
 
 /**
  * Isolated IPC channels bound strictly to managed MiniApp WebContentsView frames.
@@ -145,4 +153,4 @@ export const MINIAPP_IPC_CHANNELS = {
   agentStreamStart: 'tiny-bunny:miniapp:agent:stream-start',
   agentStreamEvent: 'tiny-bunny:miniapp:agent:stream-event',
   agentCancel: 'tiny-bunny:miniapp:agent:cancel',
-} as const
+} as const;

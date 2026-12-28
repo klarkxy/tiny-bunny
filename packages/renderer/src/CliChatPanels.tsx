@@ -1,4 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type {
+  ChatMessage,
+  CliBtwResult,
+  CliChatBridge,
+  CliChatFlag,
+  CliChatFlagState,
+  CliGoal,
+  CliPlanState,
+  CliReviewRequest,
+  CliRewindPreview,
+  CliSession,
+  CliSessionTree,
+  CliUsageSummary,
+  ConversationId,
+} from '@tiny-bunny/shared-contract';
 import {
   Archive,
   BarChart3,
@@ -19,24 +33,10 @@ import {
   Target,
   Trash2,
   X,
-} from 'lucide-react'
-import type {
-  ChatMessage,
-  CliBtwResult,
-  CliChatBridge,
-  CliChatFlag,
-  CliChatFlagState,
-  CliGoal,
-  CliPlanState,
-  CliReviewRequest,
-  CliRewindPreview,
-  CliSession,
-  CliSessionTree,
-  CliUsageSummary,
-  ConversationId,
-} from '@tiny-bunny/shared-contract'
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-export type CliChatDrawerTab = 'usage' | 'sessions' | 'workflow'
+export type CliChatDrawerTab = 'usage' | 'sessions' | 'workflow';
 
 const BTW_STATE_LABELS: Record<CliBtwResult['state'], string> = {
   accepted: '已受理',
@@ -44,36 +44,40 @@ const BTW_STATE_LABELS: Record<CliBtwResult['state'], string> = {
   finished: '已完成',
   cancelled: '已取消',
   failed: '未完成',
-}
+};
 
 const GOAL_STATE_LABELS: Record<CliGoal['state'], string> = {
   active: '进行中',
   paused: '已暂停',
   completed: '已完成',
   'budget-exhausted': '已达预算上限',
-}
+};
 
-const REWIND_FILE_LABELS: Record<'ready' | 'conflict' | 'unavailable', string> = {
-  ready: '可回退',
-  conflict: '存在冲突',
-  unavailable: '不可回退',
-}
+const REWIND_FILE_LABELS: Record<'ready' | 'conflict' | 'unavailable', string> =
+  {
+    ready: '可回退',
+    conflict: '存在冲突',
+    unavailable: '不可回退',
+  };
 
-const REWIND_REJECT_REASONS: Record<'stale' | 'conflict' | 'unsupported', string> = {
+const REWIND_REJECT_REASONS: Record<
+  'stale' | 'conflict' | 'unsupported',
+  string
+> = {
   stale: '回退预览已过期或会话已变化，未执行回退，请重新预览确认。',
   conflict: '部分文件存在改动冲突，未执行回退，请先处理冲突后再试。',
   unsupported: '当前会话不支持此回退操作，原对话与文件均已保留。',
-}
+};
 
 function formatCount(n: number): string {
-  return Number.isFinite(n) ? n.toLocaleString('zh-CN') : '0'
+  return Number.isFinite(n) ? n.toLocaleString('zh-CN') : '0';
 }
 
 /** Never fabricate $0 when costUsd is omitted. */
 function formatCostUsd(costUsd?: number): string {
-  if (typeof costUsd !== 'number' || !Number.isFinite(costUsd)) return '未知'
-  if (costUsd === 0) return '$0.0000'
-  return costUsd < 0.0001 ? '< $0.0001' : `$${costUsd.toFixed(4)}`
+  if (typeof costUsd !== 'number' || !Number.isFinite(costUsd)) return '未知';
+  if (costUsd === 0) return '$0.0000';
+  return costUsd < 0.0001 ? '< $0.0001' : `$${costUsd.toFixed(4)}`;
 }
 
 function formatChatMessageText(msg: ChatMessage): string {
@@ -81,50 +85,56 @@ function formatChatMessageText(msg: ChatMessage): string {
     case 'user':
     case 'assistant':
     case 'notice':
-      return msg.text
+      return msg.text;
     case 'turn-over':
-      return '—— 已翻到新的一页 ——'
+      return '—— 已翻到新的一页 ——';
     case 'progress':
-      return '（后台任务进度记录）'
+      return '（后台任务进度记录）';
     case 'request':
-      return '（交互确认卡片）'
+      return '（交互确认卡片）';
   }
 }
 
-function formatSessionMarkdown(title: string, messages: readonly ChatMessage[]): string {
-  const lines: string[] = [`# ${title || '会话记录'}`, '']
+function formatSessionMarkdown(
+  title: string,
+  messages: readonly ChatMessage[],
+): string {
+  const lines: string[] = [`# ${title || '会话记录'}`, ''];
   for (const msg of messages) {
     if (msg.kind === 'user') {
-      lines.push('## 我', '', msg.text, '')
+      lines.push('## 我', '', msg.text, '');
     } else if (msg.kind === 'assistant') {
-      lines.push('## Bunny', '', msg.text, '')
+      lines.push('## Bunny', '', msg.text, '');
     } else if (msg.kind === 'notice') {
-      lines.push(`> ${msg.text}`, '')
+      lines.push(`> ${msg.text}`, '');
     } else if (msg.kind === 'turn-over') {
-      lines.push('---', '')
+      lines.push('---', '');
     }
   }
-  return lines.join('\n').trim() + '\n'
+  return lines.join('\n').trim() + '\n';
 }
 
 function nextClientRequestId(prefix: string): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `${prefix}-${crypto.randomUUID()}`
+  if (
+    typeof crypto !== 'undefined' &&
+    typeof crypto.randomUUID === 'function'
+  ) {
+    return `${prefix}-${crypto.randomUUID()}`;
   }
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function downloadMarkdown(filename: string, content: string): void {
-  const safeName = filename.replace(/[\\/:*?"<>|]+/gu, '-').trim() || 'session'
-  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = `${safeName}.md`
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  const safeName = filename.replace(/[\\/:*?"<>|]+/gu, '-').trim() || 'session';
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${safeName}.md`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -132,76 +142,88 @@ function downloadMarkdown(filename: string, content: string): void {
 /* -------------------------------------------------------------------------- */
 
 export interface CliChatFlagsSectionProps {
-  readonly cliChat: CliChatBridge
-  readonly visible: boolean
-  readonly onNotify?: (message: string) => void
+  readonly cliChat: CliChatBridge;
+  readonly visible: boolean;
+  readonly onNotify?: (message: string) => void;
 }
 
-export function CliChatFlagsSection({ cliChat, visible, onNotify }: CliChatFlagsSectionProps) {
-  const [ptc, setPtc] = useState<CliChatFlagState | null>(null)
-  const [promptSuggestion, setPromptSuggestion] = useState<CliChatFlagState | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [busyFlag, setBusyFlag] = useState<CliChatFlag | null>(null)
-  const [error, setError] = useState<string | null>(null)
+export function CliChatFlagsSection({
+  cliChat,
+  visible,
+  onNotify,
+}: CliChatFlagsSectionProps) {
+  const [ptc, setPtc] = useState<CliChatFlagState | null>(null);
+  const [promptSuggestion, setPromptSuggestion] =
+    useState<CliChatFlagState | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busyFlag, setBusyFlag] = useState<CliChatFlag | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  const loadSeqRef = useRef(0)
-  const mutationSeqRef = useRef<Record<CliChatFlag, number>>({ ptc: 0, promptSuggestion: 0 })
+  const loadSeqRef = useRef(0);
+  const mutationSeqRef = useRef<Record<CliChatFlag, number>>({
+    ptc: 0,
+    promptSuggestion: 0,
+  });
 
   const loadFlags = useCallback(async () => {
-    const seq = ++loadSeqRef.current
-    const startPtc = mutationSeqRef.current.ptc
-    const startSuggest = mutationSeqRef.current.promptSuggestion
-    setLoading(true)
-    setError(null)
+    const seq = ++loadSeqRef.current;
+    const startPtc = mutationSeqRef.current.ptc;
+    const startSuggest = mutationSeqRef.current.promptSuggestion;
+    setLoading(true);
+    setError(null);
     try {
       const [nextPtc, nextSuggest] = await Promise.all([
         cliChat.getFlag('ptc'),
         cliChat.getFlag('promptSuggestion'),
-      ])
-      if (seq !== loadSeqRef.current) return
-      if (mutationSeqRef.current.ptc === startPtc) setPtc(nextPtc)
+      ]);
+      if (seq !== loadSeqRef.current) return;
+      if (mutationSeqRef.current.ptc === startPtc) setPtc(nextPtc);
       if (mutationSeqRef.current.promptSuggestion === startSuggest) {
-        setPromptSuggestion(nextSuggest)
+        setPromptSuggestion(nextSuggest);
       }
     } catch (err) {
-      if (seq !== loadSeqRef.current) return
-      setError(err instanceof Error ? err.message : '读取对话功能开关失败')
+      if (seq !== loadSeqRef.current) return;
+      setError(err instanceof Error ? err.message : '读取对话功能开关失败');
     } finally {
-      if (seq === loadSeqRef.current) setLoading(false)
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [cliChat])
+  }, [cliChat]);
 
   useEffect(() => {
-    if (!visible) return
-    void loadFlags()
-  }, [visible, loadFlags])
+    if (!visible) return;
+    void loadFlags();
+  }, [visible, loadFlags]);
 
   async function toggleFlag(flag: CliChatFlag, enabled: boolean) {
-    if (busyFlag) return
-    const mutationSeq = ++mutationSeqRef.current[flag]
-    setBusyFlag(flag)
-    setError(null)
+    if (busyFlag) return;
+    const mutationSeq = ++mutationSeqRef.current[flag];
+    setBusyFlag(flag);
+    setError(null);
     try {
-      const updated = await cliChat.setFlag(flag, enabled)
+      const updated = await cliChat.setFlag(flag, enabled);
       if (mutationSeqRef.current[flag] === mutationSeq) {
-        if (flag === 'ptc') setPtc(updated)
-        else setPromptSuggestion(updated)
+        if (flag === 'ptc') setPtc(updated);
+        else setPromptSuggestion(updated);
       }
       if (flag === 'ptc') {
         onNotify?.(
           updated.configured
             ? '已开启多工具编排加速（新段或压缩后生效）'
             : '已关闭多工具编排加速（新段或压缩后生效）',
-        )
+        );
       } else {
-        onNotify?.(updated.configured ? '已开启输入建议（立即生效）' : '已关闭输入建议（立即生效）')
+        onNotify?.(
+          updated.configured
+            ? '已开启输入建议（立即生效）'
+            : '已关闭输入建议（立即生效）',
+        );
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '保存开关失败'
-      setError(msg)
-      onNotify?.(msg)
+      const msg = err instanceof Error ? err.message : '保存开关失败';
+      setError(msg);
+      onNotify?.(msg);
     } finally {
-      setBusyFlag(null)
+      setBusyFlag(null);
     }
   }
 
@@ -239,7 +261,7 @@ export function CliChatFlagsSection({ cliChat, visible, onNotify }: CliChatFlags
             className="ml-auto"
             checked={Boolean(ptc?.configured)}
             disabled={!ptc || busyFlag !== null}
-            onChange={e => void toggleFlag('ptc', e.target.checked)}
+            onChange={(e) => void toggleFlag('ptc', e.target.checked)}
           />
         </label>
         <p className="account-hint">
@@ -255,7 +277,9 @@ export function CliChatFlagsSection({ cliChat, visible, onNotify }: CliChatFlags
           <span>
             智能输入建议
             <small className="chat-flag-tag">
-              {promptSuggestion?.applies === 'next-context' ? '新段或压缩后生效' : '立即生效'}
+              {promptSuggestion?.applies === 'next-context'
+                ? '新段或压缩后生效'
+                : '立即生效'}
             </small>
           </span>
           <input
@@ -263,13 +287,15 @@ export function CliChatFlagsSection({ cliChat, visible, onNotify }: CliChatFlags
             className="ml-auto"
             checked={Boolean(promptSuggestion?.configured)}
             disabled={!promptSuggestion || busyFlag !== null}
-            onChange={e => void toggleFlag('promptSuggestion', e.target.checked)}
+            onChange={(e) =>
+              void toggleFlag('promptSuggestion', e.target.checked)
+            }
           />
         </label>
         <p className="account-hint">在回复完成后提示下一步可继续追问的方向。</p>
       </div>
     </div>
-  )
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -277,14 +303,14 @@ export function CliChatFlagsSection({ cliChat, visible, onNotify }: CliChatFlags
 /* -------------------------------------------------------------------------- */
 
 export interface BtwCardProps {
-  readonly question: string
-  readonly result: CliBtwResult
-  readonly onClose: () => void
+  readonly question: string;
+  readonly result: CliBtwResult;
+  readonly onClose: () => void;
 }
 
 export function BtwCard({ question, result, onClose }: BtwCardProps) {
   return (
-    <div className="btw-card" role="region" aria-label="旁问回复">
+    <section className="btw-card" aria-label="旁问回复">
       <div className="btw-card-head">
         <MessageCircleQuestion size={14} />
         <strong>旁问</strong>
@@ -304,12 +330,16 @@ export function BtwCard({ question, result, onClose }: BtwCardProps) {
       {result.text ? (
         <div className="btw-answer">{result.text}</div>
       ) : result.state === 'accepted' || result.state === 'running' ? (
-        <p className="account-hint">正在后台独立回答，不会打断当前任务或写入主对话…</p>
+        <p className="account-hint">
+          正在后台独立回答，不会打断当前任务或写入主对话…
+        </p>
       ) : result.state === 'failed' ? (
-        <p className="account-hint">旁问未能完成，主对话未受影响，可稍后重试。</p>
+        <p className="account-hint">
+          旁问未能完成，主对话未受影响，可稍后重试。
+        </p>
       ) : null}
-    </div>
-  )
+    </section>
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -317,16 +347,24 @@ export function BtwCard({ question, result, onClose }: BtwCardProps) {
 /* -------------------------------------------------------------------------- */
 
 interface SessionTreeNodeProps {
-  readonly node: CliSessionTree
-  readonly depth: number
-  readonly selectedId?: string
-  readonly onSelect: (session: CliSession) => void
+  readonly node: CliSessionTree;
+  readonly depth: number;
+  readonly selectedId?: string;
+  readonly onSelect: (session: CliSession) => void;
 }
 
-function SessionTreeNode({ node, depth, selectedId, onSelect }: SessionTreeNodeProps) {
-  const active = node.session.id === selectedId
+function SessionTreeNode({
+  node,
+  depth,
+  selectedId,
+  onSelect,
+}: SessionTreeNodeProps) {
+  const active = node.session.id === selectedId;
   return (
-    <div className="session-tree-node" style={{ paddingLeft: depth > 0 ? 12 : 0 }}>
+    <div
+      className="session-tree-node"
+      style={{ paddingLeft: depth > 0 ? 12 : 0 }}
+    >
       <button
         type="button"
         className="session-tree-btn"
@@ -335,11 +373,13 @@ function SessionTreeNode({ node, depth, selectedId, onSelect }: SessionTreeNodeP
       >
         <GitBranch size={12} />
         <span className="truncate">{node.session.title || '未命名会话'}</span>
-        {node.session.archived && <small className="provider-badge">已归档</small>}
+        {node.session.archived && (
+          <small className="provider-badge">已归档</small>
+        )}
       </button>
       {node.children.length > 0 && (
         <div className="session-tree-children">
-          {node.children.map(child => (
+          {node.children.map((child) => (
             <SessionTreeNode
               key={child.session.id}
               node={child}
@@ -351,18 +391,18 @@ function SessionTreeNode({ node, depth, selectedId, onSelect }: SessionTreeNodeP
         </div>
       )}
     </div>
-  )
+  );
 }
 
 export interface CliChatDrawerProps {
-  readonly tab: CliChatDrawerTab
-  readonly onTabChange: (tab: CliChatDrawerTab) => void
-  readonly onClose: () => void
-  readonly conversationId: ConversationId
-  readonly cliChat?: CliChatBridge
-  readonly onNotify?: (message: string) => void
-  readonly onAskBtw?: (text: string) => Promise<void> | void
-  readonly onConversationMutated?: () => void
+  readonly tab: CliChatDrawerTab;
+  readonly onTabChange: (tab: CliChatDrawerTab) => void;
+  readonly onClose: () => void;
+  readonly conversationId: ConversationId;
+  readonly cliChat?: CliChatBridge;
+  readonly onNotify?: (message: string) => void;
+  readonly onAskBtw?: (text: string) => Promise<void> | void;
+  readonly onConversationMutated?: () => void;
 }
 
 export function CliChatDrawer({
@@ -375,278 +415,319 @@ export function CliChatDrawer({
   onAskBtw,
   onConversationMutated,
 }: CliChatDrawerProps) {
-  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
+  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  );
 
   // --- Usage state ---
-  const [usage, setUsage] = useState<CliUsageSummary | null>(null)
-  const [usageLoading, setUsageLoading] = useState(false)
-  const usageSeqRef = useRef(0)
+  const [usage, setUsage] = useState<CliUsageSummary | null>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
+  const usageSeqRef = useRef(0);
 
   // --- Workflow (Goal + Plan + Review + Btw) state ---
-  const [planState, setPlanState] = useState<CliPlanState | null>(null)
-  const [goalEnabled, setGoalEnabled] = useState(true)
-  const [goal, setGoal] = useState<CliGoal | undefined>(undefined)
-  const [workflowLoading, setWorkflowLoading] = useState(false)
-  const [workflowBusy, setWorkflowBusy] = useState(false)
-  const [goalObjective, setGoalObjective] = useState('')
-  const [goalBudgetText, setGoalBudgetText] = useState('')
-  const [editingGoal, setEditingGoal] = useState(false)
-  const [planNote, setPlanNote] = useState('')
-  const [reviewKind, setReviewKind] = useState<CliReviewRequest['kind']>('uncommitted')
-  const [reviewIncludeUntracked, setReviewIncludeUntracked] = useState(true)
-  const [reviewRef, setReviewRef] = useState('main')
-  const [reviewInstructions, setReviewInstructions] = useState('')
-  const [btwDraft, setBtwDraft] = useState('')
-  const workflowSeqRef = useRef(0)
+  const [planState, setPlanState] = useState<CliPlanState | null>(null);
+  const [goalEnabled, setGoalEnabled] = useState(true);
+  const [goal, setGoal] = useState<CliGoal | undefined>(undefined);
+  const [workflowLoading, setWorkflowLoading] = useState(false);
+  const [workflowBusy, setWorkflowBusy] = useState(false);
+  const [goalObjective, setGoalObjective] = useState('');
+  const [goalBudgetText, setGoalBudgetText] = useState('');
+  const [editingGoal, setEditingGoal] = useState(false);
+  const [planNote, setPlanNote] = useState('');
+  const [reviewKind, setReviewKind] =
+    useState<CliReviewRequest['kind']>('uncommitted');
+  const [reviewIncludeUntracked, setReviewIncludeUntracked] = useState(true);
+  const [reviewRef, setReviewRef] = useState('main');
+  const [reviewInstructions, setReviewInstructions] = useState('');
+  const [btwDraft, setBtwDraft] = useState('');
+  const workflowSeqRef = useRef(0);
 
   // --- Sessions state ---
-  const [sessionQuery, setSessionQuery] = useState('')
-  const [includeArchived, setIncludeArchived] = useState(false)
-  const [sessions, setSessions] = useState<readonly CliSession[]>([])
-  const [nextCursor, setNextCursor] = useState<string | undefined>(undefined)
-  const [sessionsLoading, setSessionsLoading] = useState(false)
-  const [sessionBusy, setSessionBusy] = useState(false)
-  const [selectedSession, setSelectedSession] = useState<CliSession | null>(null)
-  const [loadedDetailSessionId, setLoadedDetailSessionId] = useState<string | null>(null)
-  const [detailError, setDetailError] = useState<string | null>(null)
-  const [sessionTree, setSessionTree] = useState<CliSessionTree | null>(null)
-  const [sessionMessages, setSessionMessages] = useState<readonly ChatMessage[]>([])
-  const [detailLoading, setDetailLoading] = useState(false)
-  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
-  const [renameTitle, setRenameTitle] = useState('')
-  const [editingMsgId, setEditingMsgId] = useState<string | null>(null)
-  const [editingMsgText, setEditingMsgText] = useState('')
-  const [forkIsolateWorktree, setForkIsolateWorktree] = useState(false)
-  const [rewindTargetMsgId, setRewindTargetMsgId] = useState<string | null>(null)
-  const [rewindIncludeFiles, setRewindIncludeFiles] = useState(false)
-  const [rewindPreview, setRewindPreview] = useState<CliRewindPreview | null>(null)
-  const sessionsSeqRef = useRef(0)
-  const detailSeqRef = useRef(0)
-  const selectedSessionIdRef = useRef<string | undefined>(selectedSession?.id)
-  selectedSessionIdRef.current = selectedSession?.id
-  const sessionQueryRef = useRef(sessionQuery)
-  sessionQueryRef.current = sessionQuery
-  const includeArchivedRef = useRef(includeArchived)
-  includeArchivedRef.current = includeArchived
+  const [sessionQuery, setSessionQuery] = useState('');
+  const [includeArchived, setIncludeArchived] = useState(false);
+  const [sessions, setSessions] = useState<readonly CliSession[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [sessionBusy, setSessionBusy] = useState(false);
+  const [selectedSession, setSelectedSession] = useState<CliSession | null>(
+    null,
+  );
+  const [loadedDetailSessionId, setLoadedDetailSessionId] = useState<
+    string | null
+  >(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [sessionTree, setSessionTree] = useState<CliSessionTree | null>(null);
+  const [sessionMessages, setSessionMessages] = useState<
+    readonly ChatMessage[]
+  >([]);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(
+    null,
+  );
+  const [renameTitle, setRenameTitle] = useState('');
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingMsgText, setEditingMsgText] = useState('');
+  const [forkIsolateWorktree, setForkIsolateWorktree] = useState(false);
+  const [rewindTargetMsgId, setRewindTargetMsgId] = useState<string | null>(
+    null,
+  );
+  const [rewindIncludeFiles, setRewindIncludeFiles] = useState(false);
+  const [rewindPreview, setRewindPreview] = useState<CliRewindPreview | null>(
+    null,
+  );
+  const sessionsSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+  const selectedSessionIdRef = useRef<string | undefined>(selectedSession?.id);
+  selectedSessionIdRef.current = selectedSession?.id;
+  const sessionQueryRef = useRef(sessionQuery);
+  sessionQueryRef.current = sessionQuery;
+  const includeArchivedRef = useRef(includeArchived);
+  includeArchivedRef.current = includeArchived;
 
   const report = useCallback(
     (ok: boolean, text: string) => {
-      setBanner({ ok, text })
-      onNotify?.(text)
+      setBanner({ ok, text });
+      onNotify?.(text);
     },
     [onNotify],
-  )
+  );
 
   const loadUsage = useCallback(async () => {
     if (!cliChat) {
       setUsage({
         totals: { inputTokens: 0, outputTokens: 0 },
         byModel: [],
-      })
-      return
+      });
+      return;
     }
-    const seq = ++usageSeqRef.current
-    setUsageLoading(true)
+    const seq = ++usageSeqRef.current;
+    setUsageLoading(true);
     try {
-      const next = await cliChat.getUsage(conversationId)
-      if (seq !== usageSeqRef.current) return
-      setUsage(next)
+      const next = await cliChat.getUsage(conversationId);
+      if (seq !== usageSeqRef.current) return;
+      setUsage(next);
     } catch (err) {
-      if (seq !== usageSeqRef.current) return
-      setBanner({ ok: false, text: err instanceof Error ? err.message : '读取用量失败' })
+      if (seq !== usageSeqRef.current) return;
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : '读取用量失败',
+      });
     } finally {
-      if (seq === usageSeqRef.current) setUsageLoading(false)
+      if (seq === usageSeqRef.current) setUsageLoading(false);
     }
-  }, [cliChat, conversationId])
+  }, [cliChat, conversationId]);
 
   const loadWorkflow = useCallback(async () => {
     if (!cliChat) {
-      setPlanState({ available: true, active: false })
-      setGoalEnabled(true)
-      setGoal(undefined)
-      return
+      setPlanState({ available: true, active: false });
+      setGoalEnabled(true);
+      setGoal(undefined);
+      return;
     }
-    const seq = ++workflowSeqRef.current
-    setWorkflowLoading(true)
+    const seq = ++workflowSeqRef.current;
+    setWorkflowLoading(true);
     try {
       const [nextPlan, nextGoal] = await Promise.all([
         cliChat.getPlan(conversationId),
         cliChat.getGoal(conversationId),
-      ])
-      if (seq !== workflowSeqRef.current) return
-      setPlanState(nextPlan)
-      setGoalEnabled(nextGoal.enabled)
-      setGoal(nextGoal.goal)
+      ]);
+      if (seq !== workflowSeqRef.current) return;
+      setPlanState(nextPlan);
+      setGoalEnabled(nextGoal.enabled);
+      setGoal(nextGoal.goal);
     } catch (err) {
-      if (seq !== workflowSeqRef.current) return
-      setBanner({ ok: false, text: err instanceof Error ? err.message : '读取计划与目标状态失败' })
+      if (seq !== workflowSeqRef.current) return;
+      setBanner({
+        ok: false,
+        text: err instanceof Error ? err.message : '读取计划与目标状态失败',
+      });
     } finally {
-      if (seq === workflowSeqRef.current) setWorkflowLoading(false)
+      if (seq === workflowSeqRef.current) setWorkflowLoading(false);
     }
-  }, [cliChat, conversationId])
+  }, [cliChat, conversationId]);
 
   const loadSessions = useCallback(
-    async (options?: { readonly appendCursor?: string; readonly q?: string; readonly archived?: boolean }) => {
+    async (options?: {
+      readonly appendCursor?: string;
+      readonly q?: string;
+      readonly archived?: boolean;
+    }) => {
       if (!cliChat) {
-        setSessions([])
-        setNextCursor(undefined)
-        return
+        setSessions([]);
+        setNextCursor(undefined);
+        return;
       }
-      const seq = ++sessionsSeqRef.current
-      setSessionsLoading(true)
+      const seq = ++sessionsSeqRef.current;
+      setSessionsLoading(true);
       try {
         const res = await cliChat.listSessions({
           q: options?.q ?? sessionQueryRef.current,
           includeArchived: options?.archived ?? includeArchivedRef.current,
           ...(options?.appendCursor ? { cursor: options.appendCursor } : {}),
-        })
-        if (seq !== sessionsSeqRef.current) return
-        setSessions(prev => (options?.appendCursor ? [...prev, ...res.sessions] : res.sessions))
-        setNextCursor(res.nextCursor)
+        });
+        if (seq !== sessionsSeqRef.current) return;
+        setSessions((prev) =>
+          options?.appendCursor ? [...prev, ...res.sessions] : res.sessions,
+        );
+        setNextCursor(res.nextCursor);
       } catch (err) {
-        if (seq !== sessionsSeqRef.current) return
-        setBanner({ ok: false, text: err instanceof Error ? err.message : '读取会话列表失败' })
+        if (seq !== sessionsSeqRef.current) return;
+        setBanner({
+          ok: false,
+          text: err instanceof Error ? err.message : '读取会话列表失败',
+        });
       } finally {
-        if (seq === sessionsSeqRef.current) setSessionsLoading(false)
+        if (seq === sessionsSeqRef.current) setSessionsLoading(false);
       }
     },
     [cliChat],
-  )
+  );
 
   const openSessionDetail = useCallback(
     async (session: CliSession) => {
-      const seq = ++detailSeqRef.current
-      setSelectedSession(session)
-      setLoadedDetailSessionId(null)
-      setDetailError(null)
-      setSessionTree(null)
-      setSessionMessages([])
-      setEditingMsgId(null)
-      setEditingMsgText('')
-      setRewindTargetMsgId(null)
-      setRewindPreview(null)
+      const seq = ++detailSeqRef.current;
+      setSelectedSession(session);
+      setLoadedDetailSessionId(null);
+      setDetailError(null);
+      setSessionTree(null);
+      setSessionMessages([]);
+      setEditingMsgId(null);
+      setEditingMsgText('');
+      setRewindTargetMsgId(null);
+      setRewindPreview(null);
       if (!cliChat) {
-        setSessionTree({ session, children: [] })
-        setSessionMessages([])
-        setLoadedDetailSessionId(session.id)
-        return
+        setSessionTree({ session, children: [] });
+        setSessionMessages([]);
+        setLoadedDetailSessionId(session.id);
+        return;
       }
-      setDetailLoading(true)
+      setDetailLoading(true);
       try {
         const [tree, msgs] = await Promise.all([
           cliChat.getSessionTree(session.id),
           cliChat.readSession(session.id),
-        ])
-        if (seq !== detailSeqRef.current) return
-        setSessionTree(tree)
-        setSessionMessages(msgs)
-        setLoadedDetailSessionId(session.id)
-        setDetailError(null)
+        ]);
+        if (seq !== detailSeqRef.current) return;
+        setSessionTree(tree);
+        setSessionMessages(msgs);
+        setLoadedDetailSessionId(session.id);
+        setDetailError(null);
       } catch (err) {
-        if (seq !== detailSeqRef.current) return
-        const msg = err instanceof Error ? err.message : '读取会话详情失败'
-        setLoadedDetailSessionId(null)
-        setDetailError(msg)
-        setBanner({ ok: false, text: msg })
+        if (seq !== detailSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : '读取会话详情失败';
+        setLoadedDetailSessionId(null);
+        setDetailError(msg);
+        setBanner({ ok: false, text: msg });
       } finally {
-        if (seq === detailSeqRef.current) setDetailLoading(false)
+        if (seq === detailSeqRef.current) setDetailLoading(false);
       }
     },
     [cliChat],
-  )
+  );
 
   useEffect(() => {
-    setBanner(null)
-    if (tab === 'usage') void loadUsage()
-    else if (tab === 'workflow') void loadWorkflow()
-    else if (tab === 'sessions') void loadSessions()
-  }, [tab, conversationId, loadUsage, loadWorkflow, loadSessions])
+    void conversationId;
+    setBanner(null);
+    if (tab === 'usage') void loadUsage();
+    else if (tab === 'workflow') void loadWorkflow();
+    else if (tab === 'sessions') void loadSessions();
+  }, [tab, conversationId, loadUsage, loadWorkflow, loadSessions]);
 
   // --- Goal handlers ---
-  function parseOptionalBudget(raw: string): { valid: boolean; value?: number } {
-    const trimmed = raw.trim()
-    if (!trimmed) return { valid: true, value: undefined }
-    const num = Number(trimmed)
-    if (!Number.isInteger(num) || num <= 0) return { valid: false }
-    return { valid: true, value: num }
+  function parseOptionalBudget(raw: string): {
+    valid: boolean;
+    value?: number;
+  } {
+    const trimmed = raw.trim();
+    if (!trimmed) return { valid: true, value: undefined };
+    const num = Number(trimmed);
+    if (!Number.isInteger(num) || num <= 0) return { valid: false };
+    return { valid: true, value: num };
   }
 
   async function handleSaveGoal() {
-    if (!cliChat || workflowBusy) return
-    const objective = goalObjective.trim()
+    if (!cliChat || workflowBusy) return;
+    const objective = goalObjective.trim();
     if (!objective) {
-      report(false, '请先填写目标说明')
-      return
+      report(false, '请先填写目标说明');
+      return;
     }
-    const budget = parseOptionalBudget(goalBudgetText)
+    const budget = parseOptionalBudget(goalBudgetText);
     if (!budget.valid) {
-      report(false, '用量上限请填写正整数，或留空表示不限制')
-      return
+      report(false, '用量上限请填写正整数，或留空表示不限制');
+      return;
     }
-    setWorkflowBusy(true)
+    setWorkflowBusy(true);
     try {
       if (goal && editingGoal) {
         const updated = await cliChat.updateGoal(conversationId, goal.id, {
           objective,
           tokenBudget: budget.value ?? null,
-        })
-        setGoal(updated)
-        setEditingGoal(false)
-        report(true, '对话目标已更新')
+        });
+        setGoal(updated);
+        setEditingGoal(false);
+        report(true, '对话目标已更新');
       } else {
         const created = await cliChat.createGoal(conversationId, {
           objective,
           ...(budget.value !== undefined ? { tokenBudget: budget.value } : {}),
-        })
-        setGoal(created)
-        setGoalObjective('')
-        setGoalBudgetText('')
-        report(true, '已设置当前对话目标')
+        });
+        setGoal(created);
+        setGoalObjective('');
+        setGoalBudgetText('');
+        report(true, '已设置当前对话目标');
       }
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '保存对话目标失败')
+      report(false, err instanceof Error ? err.message : '保存对话目标失败');
     } finally {
-      setWorkflowBusy(false)
+      setWorkflowBusy(false);
     }
   }
 
   async function handleToggleGoalPause() {
-    if (!cliChat || !goal || workflowBusy) return
-    const nextState = goal.state === 'paused' ? 'active' : 'paused'
-    setWorkflowBusy(true)
+    if (!cliChat || !goal || workflowBusy) return;
+    const nextState = goal.state === 'paused' ? 'active' : 'paused';
+    setWorkflowBusy(true);
     try {
-      const updated = await cliChat.updateGoal(conversationId, goal.id, { state: nextState })
-      setGoal(updated)
-      report(true, nextState === 'paused' ? '已暂停目标追踪' : '已恢复目标追踪')
+      const updated = await cliChat.updateGoal(conversationId, goal.id, {
+        state: nextState,
+      });
+      setGoal(updated);
+      report(
+        true,
+        nextState === 'paused' ? '已暂停目标追踪' : '已恢复目标追踪',
+      );
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '切换目标状态失败')
+      report(false, err instanceof Error ? err.message : '切换目标状态失败');
     } finally {
-      setWorkflowBusy(false)
+      setWorkflowBusy(false);
     }
   }
 
   async function handleDeleteGoal() {
-    if (!cliChat || !goal || workflowBusy) return
-    setWorkflowBusy(true)
+    if (!cliChat || !goal || workflowBusy) return;
+    setWorkflowBusy(true);
     try {
-      await cliChat.deleteGoal(conversationId, goal.id)
-      setGoal(undefined)
-      setEditingGoal(false)
-      report(true, '已清除当前对话目标')
+      await cliChat.deleteGoal(conversationId, goal.id);
+      setGoal(undefined);
+      setEditingGoal(false);
+      report(true, '已清除当前对话目标');
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '清除目标失败')
+      report(false, err instanceof Error ? err.message : '清除目标失败');
     } finally {
-      setWorkflowBusy(false)
+      setWorkflowBusy(false);
     }
   }
 
   // --- Plan & Review typed sends ---
   async function handleSendPlanIntent(kind: 'plan-entry' | 'plan-exit') {
-    if (!cliChat || workflowBusy) return
+    if (!cliChat || workflowBusy) return;
     const text =
       planNote.trim() ||
-      (kind === 'plan-entry' ? '请先为当前需求制定一份清晰的实现计划。' : '计划已确认，可以退出计划模式并开始执行。')
-    setWorkflowBusy(true)
+      (kind === 'plan-entry'
+        ? '请先为当前需求制定一份清晰的实现计划。'
+        : '计划已确认，可以退出计划模式并开始执行。');
+    setWorkflowBusy(true);
     try {
       await cliChat.send(conversationId, {
         text,
@@ -654,52 +735,61 @@ export function CliChatDrawer({
         folders: [],
         requestId: nextClientRequestId('plan'),
         clientIntent: { kind },
-      })
-      setPlanNote('')
-      onConversationMutated?.()
-      await loadWorkflow()
-      report(true, kind === 'plan-entry' ? '已发起计划模式' : '已请求退出计划模式')
+      });
+      setPlanNote('');
+      onConversationMutated?.();
+      await loadWorkflow();
+      report(
+        true,
+        kind === 'plan-entry' ? '已发起计划模式' : '已请求退出计划模式',
+      );
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '发送计划模式请求失败')
+      report(
+        false,
+        err instanceof Error ? err.message : '发送计划模式请求失败',
+      );
     } finally {
-      setWorkflowBusy(false)
+      setWorkflowBusy(false);
     }
   }
 
   async function handleSendReview() {
-    if (!cliChat || workflowBusy) return
-    let reviewRequest: CliReviewRequest
-    let defaultText: string
+    if (!cliChat || workflowBusy) return;
+    let reviewRequest: CliReviewRequest;
+    let defaultText: string;
     if (reviewKind === 'uncommitted') {
-      reviewRequest = { kind: 'uncommitted', includeUntracked: reviewIncludeUntracked }
-      defaultText = '请评审当前工作区未提交的改动。'
+      reviewRequest = {
+        kind: 'uncommitted',
+        includeUntracked: reviewIncludeUntracked,
+      };
+      defaultText = '请评审当前工作区未提交的改动。';
     } else if (reviewKind === 'base') {
-      const ref = reviewRef.trim()
+      const ref = reviewRef.trim();
       if (!ref) {
-        report(false, '请填写要对比的基线分支或引用名称')
-        return
+        report(false, '请填写要对比的基线分支或引用名称');
+        return;
       }
-      reviewRequest = { kind: 'base', ref }
-      defaultText = `请对比基线 ${ref} 评审当前改动。`
+      reviewRequest = { kind: 'base', ref };
+      defaultText = `请对比基线 ${ref} 评审当前改动。`;
     } else if (reviewKind === 'commit') {
-      const ref = reviewRef.trim()
+      const ref = reviewRef.trim();
       if (!ref) {
-        report(false, '请填写要评审的提交号')
-        return
+        report(false, '请填写要评审的提交号');
+        return;
       }
-      reviewRequest = { kind: 'commit', ref }
-      defaultText = `请评审提交 ${ref} 的改动。`
+      reviewRequest = { kind: 'commit', ref };
+      defaultText = `请评审提交 ${ref} 的改动。`;
     } else {
-      const instructions = reviewInstructions.trim()
+      const instructions = reviewInstructions.trim();
       if (!instructions) {
-        report(false, '请填写本次评审的具体关注点')
-        return
+        report(false, '请填写本次评审的具体关注点');
+        return;
       }
-      reviewRequest = { kind: 'custom', instructions }
-      defaultText = instructions
+      reviewRequest = { kind: 'custom', instructions };
+      defaultText = instructions;
     }
 
-    setWorkflowBusy(true)
+    setWorkflowBusy(true);
     try {
       await cliChat.send(conversationId, {
         text: defaultText,
@@ -707,83 +797,91 @@ export function CliChatDrawer({
         folders: [],
         requestId: nextClientRequestId('review'),
         reviewRequest,
-      })
-      onConversationMutated?.()
-      report(true, '已发起代码评审')
+      });
+      onConversationMutated?.();
+      report(true, '已发起代码评审');
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '发起代码评审失败')
+      report(false, err instanceof Error ? err.message : '发起代码评审失败');
     } finally {
-      setWorkflowBusy(false)
+      setWorkflowBusy(false);
     }
   }
 
   async function handleSubmitBtw() {
-    const trimmed = btwDraft.trim()
-    if (!trimmed || !onAskBtw) return
-    setBtwDraft('')
-    await onAskBtw(trimmed)
+    const trimmed = btwDraft.trim();
+    if (!trimmed || !onAskBtw) return;
+    setBtwDraft('');
+    await onAskBtw(trimmed);
   }
 
   // --- Session CRUD / Fork / Edit / Two-step Rewind ---
   async function handleRenameSession(session: CliSession) {
-    if (!cliChat || sessionBusy) return
-    const nextTitle = renameTitle.trim()
+    if (!cliChat || sessionBusy) return;
+    const nextTitle = renameTitle.trim();
     if (!nextTitle) {
-      report(false, '请输入新的会话标题')
-      return
+      report(false, '请输入新的会话标题');
+      return;
     }
-    setSessionBusy(true)
+    setSessionBusy(true);
     try {
-      const updated = await cliChat.updateSession(session.id, { title: nextTitle })
-      setSessions(prev => prev.map(item => (item.id === updated.id ? updated : item)))
-      setSelectedSession(curr => (curr?.id === updated.id ? updated : curr))
-      setRenamingSessionId(null)
-      setRenameTitle('')
-      report(true, '会话标题已更新')
+      const updated = await cliChat.updateSession(session.id, {
+        title: nextTitle,
+      });
+      setSessions((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      setSelectedSession((curr) => (curr?.id === updated.id ? updated : curr));
+      setRenamingSessionId(null);
+      setRenameTitle('');
+      report(true, '会话标题已更新');
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '重命名会话失败')
+      report(false, err instanceof Error ? err.message : '重命名会话失败');
     } finally {
-      setSessionBusy(false)
+      setSessionBusy(false);
     }
   }
 
   async function handleToggleArchive(session: CliSession) {
-    if (!cliChat || sessionBusy) return
-    setSessionBusy(true)
+    if (!cliChat || sessionBusy) return;
+    setSessionBusy(true);
     try {
-      const updated = await cliChat.updateSession(session.id, { archived: !session.archived })
+      const updated = await cliChat.updateSession(session.id, {
+        archived: !session.archived,
+      });
       if (!includeArchivedRef.current && updated.archived) {
-        setSessions(prev => prev.filter(item => item.id !== updated.id))
+        setSessions((prev) => prev.filter((item) => item.id !== updated.id));
       } else {
-        setSessions(prev => prev.map(item => (item.id === updated.id ? updated : item)))
+        setSessions((prev) =>
+          prev.map((item) => (item.id === updated.id ? updated : item)),
+        );
       }
-      setSelectedSession(curr => (curr?.id === updated.id ? updated : curr))
-      report(true, updated.archived ? '会话已归档' : '已取消归档')
+      setSelectedSession((curr) => (curr?.id === updated.id ? updated : curr));
+      report(true, updated.archived ? '会话已归档' : '已取消归档');
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '更新归档状态失败')
+      report(false, err instanceof Error ? err.message : '更新归档状态失败');
     } finally {
-      setSessionBusy(false)
+      setSessionBusy(false);
     }
   }
 
   async function handleForkSession(session: CliSession, messageId?: string) {
-    if (!cliChat || sessionBusy) return
-    const startDetailSeq = detailSeqRef.current
-    setSessionBusy(true)
+    if (!cliChat || sessionBusy) return;
+    const startDetailSeq = detailSeqRef.current;
+    setSessionBusy(true);
     try {
       const forked = await cliChat.forkSession(session.id, {
         ...(messageId ? { messageId } : {}),
         isolateWorktree: forkIsolateWorktree,
-      })
-      await loadSessions()
+      });
+      await loadSessions();
       if (detailSeqRef.current === startDetailSeq) {
-        await openSessionDetail(forked)
+        await openSessionDetail(forked);
       }
-      report(true, `已创建分叉会话「${forked.title}」`)
+      report(true, `已创建分叉会话「${forked.title}」`);
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '创建会话分叉失败')
+      report(false, err instanceof Error ? err.message : '创建会话分叉失败');
     } finally {
-      setSessionBusy(false)
+      setSessionBusy(false);
     }
   }
 
@@ -792,106 +890,123 @@ export function CliChatDrawer({
       !detailLoading &&
       !detailError &&
       loadedDetailSessionId === selectedSession.id,
-  )
+  );
 
   async function handleSaveMessageEdit(messageId: string) {
-    if (!cliChat || !selectedSession || !detailReady || sessionBusy) return
-    const targetSession = selectedSession
-    const nextText = editingMsgText.trim()
+    if (!cliChat || !selectedSession || !detailReady || sessionBusy) return;
+    const targetSession = selectedSession;
+    const nextText = editingMsgText.trim();
     if (!nextText) {
-      report(false, '消息内容不能为空')
-      return
+      report(false, '消息内容不能为空');
+      return;
     }
-    setSessionBusy(true)
+    setSessionBusy(true);
     try {
-      await cliChat.editMessage(targetSession.id, messageId, nextText)
-      setEditingMsgId(null)
-      setEditingMsgText('')
+      await cliChat.editMessage(targetSession.id, messageId, nextText);
+      setEditingMsgId(null);
+      setEditingMsgText('');
       if (selectedSessionIdRef.current === targetSession.id) {
-        await openSessionDetail(targetSession)
+        await openSessionDetail(targetSession);
       }
-      onConversationMutated?.()
-      report(true, '已更新该条消息')
+      onConversationMutated?.();
+      report(true, '已更新该条消息');
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '编辑消息失败')
+      report(false, err instanceof Error ? err.message : '编辑消息失败');
     } finally {
-      setSessionBusy(false)
+      setSessionBusy(false);
     }
   }
 
   async function handlePreviewRewind(messageId: string) {
-    if (!cliChat || !selectedSession || !detailReady || sessionBusy) return
-    const targetSessionId = selectedSession.id
-    setSessionBusy(true)
-    setRewindPreview(null)
+    if (!cliChat || !selectedSession || !detailReady || sessionBusy) return;
+    const targetSessionId = selectedSession.id;
+    setSessionBusy(true);
+    setRewindPreview(null);
     try {
       const preview = await cliChat.previewRewind(targetSessionId, {
         messageId,
         includeFileChanges: rewindIncludeFiles,
-      })
+      });
       if (selectedSessionIdRef.current === targetSessionId) {
-        setRewindPreview(preview)
+        setRewindPreview(preview);
       }
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '生成回退预览失败')
+      report(false, err instanceof Error ? err.message : '生成回退预览失败');
     } finally {
-      setSessionBusy(false)
+      setSessionBusy(false);
     }
   }
 
   async function handleConfirmRewind() {
-    if (!cliChat || !selectedSession || !detailReady || !rewindPreview || sessionBusy) return
-    const targetSession = selectedSession
-    setSessionBusy(true)
+    if (
+      !cliChat ||
+      !selectedSession ||
+      !detailReady ||
+      !rewindPreview ||
+      sessionBusy
+    )
+      return;
+    const targetSession = selectedSession;
+    setSessionBusy(true);
     try {
-      const res = await cliChat.rewindSession(targetSession.id, rewindPreview.previewId)
+      const res = await cliChat.rewindSession(
+        targetSession.id,
+        rewindPreview.previewId,
+      );
       if (res.status === 'applied') {
-        setRewindTargetMsgId(null)
-        setRewindPreview(null)
+        setRewindTargetMsgId(null);
+        setRewindPreview(null);
         if (selectedSessionIdRef.current === targetSession.id) {
-          await openSessionDetail(targetSession)
+          await openSessionDetail(targetSession);
         }
-        onConversationMutated?.()
-        report(true, '已按预览完成会话回退')
+        onConversationMutated?.();
+        report(true, '已按预览完成会话回退');
       } else {
-        setRewindPreview(null)
-        report(false, REWIND_REJECT_REASONS[res.reason])
+        setRewindPreview(null);
+        report(false, REWIND_REJECT_REASONS[res.reason]);
       }
     } catch (err) {
-      setRewindPreview(null)
-      report(false, err instanceof Error ? err.message : '执行回退失败，原内容已保留')
+      setRewindPreview(null);
+      report(
+        false,
+        err instanceof Error ? err.message : '执行回退失败，原内容已保留',
+      );
     } finally {
-      setSessionBusy(false)
+      setSessionBusy(false);
     }
   }
 
   async function handleCopyMarkdown() {
-    if (!selectedSession || !detailReady) return
-    const md = formatSessionMarkdown(selectedSession.title, sessionMessages)
+    if (!selectedSession || !detailReady) return;
+    const md = formatSessionMarkdown(selectedSession.title, sessionMessages);
     try {
-      await navigator.clipboard.writeText(md)
-      report(true, '已复制会话 Markdown 到剪贴板')
+      await navigator.clipboard.writeText(md);
+      report(true, '已复制会话 Markdown 到剪贴板');
     } catch {
-      report(false, '复制失败，请尝试导出文件')
+      report(false, '复制失败，请尝试导出文件');
     }
   }
 
   function handleExportMarkdown() {
-    if (!selectedSession || !detailReady) return
-    const md = formatSessionMarkdown(selectedSession.title, sessionMessages)
-    downloadMarkdown(selectedSession.title || selectedSession.id, md)
-    report(true, '已导出 Markdown 文件')
+    if (!selectedSession || !detailReady) return;
+    const md = formatSessionMarkdown(selectedSession.title, sessionMessages);
+    downloadMarkdown(selectedSession.title || selectedSession.id, md);
+    report(true, '已导出 Markdown 文件');
   }
 
   const rewindHasConflict = useMemo(
-    () => Boolean(rewindPreview?.files.some(f => f.state === 'conflict')),
+    () => Boolean(rewindPreview?.files.some((f) => f.state === 'conflict')),
     [rewindPreview],
-  )
+  );
 
   return (
     <aside className="cli-chat-drawer">
       <header>
-        <button type="button" aria-pressed={tab === 'usage'} onClick={() => onTabChange('usage')}>
+        <button
+          type="button"
+          aria-pressed={tab === 'usage'}
+          onClick={() => onTabChange('usage')}
+        >
           <BarChart3 size={14} /> 用量
         </button>
         <button
@@ -908,7 +1023,12 @@ export function CliChatDrawer({
         >
           <Compass size={14} /> 目标与计划
         </button>
-        <button type="button" className="ml-auto" title="收起面板" onClick={onClose}>
+        <button
+          type="button"
+          className="ml-auto"
+          title="收起面板"
+          onClick={onClose}
+        >
           <X />
         </button>
       </header>
@@ -973,19 +1093,25 @@ export function CliChatDrawer({
                   {usage.outputTokensPerSecond !== undefined && (
                     <div className="usage-stat">
                       <small>输出速度</small>
-                      <strong>{usage.outputTokensPerSecond.toFixed(1)} / 秒</strong>
+                      <strong>
+                        {usage.outputTokensPerSecond.toFixed(1)} / 秒
+                      </strong>
                     </div>
                   )}
                   {usage.totals.cacheReadTokens !== undefined && (
                     <div className="usage-stat">
                       <small>缓存读取</small>
-                      <strong>{formatCount(usage.totals.cacheReadTokens)}</strong>
+                      <strong>
+                        {formatCount(usage.totals.cacheReadTokens)}
+                      </strong>
                     </div>
                   )}
                   {usage.totals.cacheWriteTokens !== undefined && (
                     <div className="usage-stat">
                       <small>缓存写入</small>
-                      <strong>{formatCount(usage.totals.cacheWriteTokens)}</strong>
+                      <strong>
+                        {formatCount(usage.totals.cacheWriteTokens)}
+                      </strong>
                     </div>
                   )}
                 </div>
@@ -999,7 +1125,10 @@ export function CliChatDrawer({
                       </span>
                     </div>
                     {usage.quota.resetsAt && (
-                      <small>重置时间：{usage.quota.resetsAt.slice(0, 16).replace('T', ' ')}</small>
+                      <small>
+                        重置时间：
+                        {usage.quota.resetsAt.slice(0, 16).replace('T', ' ')}
+                      </small>
                     )}
                   </div>
                 )}
@@ -1012,17 +1141,20 @@ export function CliChatDrawer({
                     <p className="account-hint">本段还没有产生模型调用记录。</p>
                   ) : (
                     <div className="provider-list">
-                      {usage.byModel.map(row => (
+                      {usage.byModel.map((row) => (
                         <div
                           key={`${row.providerId}:${row.modelId}`}
                           className="provider-item"
                         >
                           <div className="provider-item-head">
                             <strong className="truncate">{row.modelId}</strong>
-                            <small className="provider-badge ml-auto">{row.providerId}</small>
+                            <small className="provider-badge ml-auto">
+                              {row.providerId}
+                            </small>
                           </div>
                           <small>
-                            输入 {formatCount(row.inputTokens)} · 输出 {formatCount(row.outputTokens)}
+                            输入 {formatCount(row.inputTokens)} · 输出{' '}
+                            {formatCount(row.outputTokens)}
                             {row.cacheReadTokens !== undefined
                               ? ` · 缓存读 ${formatCount(row.cacheReadTokens)}`
                               : ''}
@@ -1062,9 +1194,10 @@ export function CliChatDrawer({
                   className="composer-input"
                   placeholder="搜索会话标题…"
                   value={sessionQuery}
-                  onChange={e => setSessionQuery(e.target.value)}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter') void loadSessions({ q: sessionQuery })
+                  onChange={(e) => setSessionQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter')
+                      void loadSessions({ q: sessionQuery });
                   }}
                 />
                 <button
@@ -1080,10 +1213,10 @@ export function CliChatDrawer({
                 <input
                   type="checkbox"
                   checked={includeArchived}
-                  onChange={e => {
-                    const next = e.target.checked
-                    setIncludeArchived(next)
-                    void loadSessions({ archived: next })
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setIncludeArchived(next);
+                    void loadSessions({ archived: next });
                   }}
                 />
                 <span>显示已归档会话</span>
@@ -1093,9 +1226,9 @@ export function CliChatDrawer({
                 <p className="account-hint">暂无可显示的会话记录。</p>
               ) : (
                 <div className="provider-list">
-                  {sessions.map(session => {
-                    const isRenaming = renamingSessionId === session.id
-                    const isSelected = selectedSession?.id === session.id
+                  {sessions.map((session) => {
+                    const isRenaming = renamingSessionId === session.id;
+                    const isSelected = selectedSession?.id === session.id;
                     return (
                       <div key={session.id} className="provider-item">
                         {isRenaming ? (
@@ -1106,10 +1239,12 @@ export function CliChatDrawer({
                               aria-label="新的会话标题"
                               value={renameTitle}
                               disabled={sessionBusy}
-                              onChange={e => setRenameTitle(e.target.value)}
-                              onKeyDown={e => {
-                                if (e.key === 'Enter') void handleRenameSession(session)
-                                else if (e.key === 'Escape') setRenamingSessionId(null)
+                              onChange={(e) => setRenameTitle(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter')
+                                  void handleRenameSession(session);
+                                else if (e.key === 'Escape')
+                                  setRenamingSessionId(null);
                               }}
                             />
                             <button
@@ -1132,10 +1267,16 @@ export function CliChatDrawer({
                         ) : (
                           <>
                             <div className="provider-item-head">
-                              <strong className="truncate">{session.title || '未命名会话'}</strong>
-                              {session.archived && <span className="provider-badge">已归档</span>}
+                              <strong className="truncate">
+                                {session.title || '未命名会话'}
+                              </strong>
+                              {session.archived && (
+                                <span className="provider-badge">已归档</span>
+                              )}
                               <small className="ml-auto">
-                                {session.updatedAt.slice(5, 16).replace('T', ' ')}
+                                {session.updatedAt
+                                  .slice(5, 16)
+                                  .replace('T', ' ')}
                               </small>
                             </div>
                             <div className="account-actions">
@@ -1152,8 +1293,8 @@ export function CliChatDrawer({
                                 className="mini-btn"
                                 disabled={sessionBusy}
                                 onClick={() => {
-                                  setRenamingSessionId(session.id)
-                                  setRenameTitle(session.title)
+                                  setRenamingSessionId(session.id);
+                                  setRenameTitle(session.title);
                                 }}
                               >
                                 <Pencil size={12} /> 改名
@@ -1162,9 +1303,12 @@ export function CliChatDrawer({
                                 type="button"
                                 className="mini-btn"
                                 disabled={sessionBusy}
-                                onClick={() => void handleToggleArchive(session)}
+                                onClick={() =>
+                                  void handleToggleArchive(session)
+                                }
                               >
-                                <Archive size={12} /> {session.archived ? '取消归档' : '归档'}
+                                <Archive size={12} />{' '}
+                                {session.archived ? '取消归档' : '归档'}
                               </button>
                               <button
                                 type="button"
@@ -1178,7 +1322,7 @@ export function CliChatDrawer({
                           </>
                         )}
                       </div>
-                    )
+                    );
                   })}
                 </div>
               )}
@@ -1188,7 +1332,9 @@ export function CliChatDrawer({
                   type="button"
                   className="mini-btn"
                   disabled={sessionsLoading}
-                  onClick={() => void loadSessions({ appendCursor: nextCursor })}
+                  onClick={() =>
+                    void loadSessions({ appendCursor: nextCursor })
+                  }
                 >
                   加载更多会话
                 </button>
@@ -1198,7 +1344,9 @@ export function CliChatDrawer({
             {selectedSession && (
               <div className="account-card">
                 <div className="account-card-head">
-                  <strong className="truncate">{selectedSession.title || '会话详情'}</strong>
+                  <strong className="truncate">
+                    {selectedSession.title || '会话详情'}
+                  </strong>
                   <div className="account-actions ml-auto">
                     <button
                       type="button"
@@ -1223,7 +1371,7 @@ export function CliChatDrawer({
                   <input
                     type="checkbox"
                     checked={forkIsolateWorktree}
-                    onChange={e => setForkIsolateWorktree(e.target.checked)}
+                    onChange={(e) => setForkIsolateWorktree(e.target.checked)}
                   />
                   <span>分叉时隔离代码工作树</span>
                 </label>
@@ -1235,7 +1383,7 @@ export function CliChatDrawer({
                       node={sessionTree}
                       depth={0}
                       selectedId={selectedSession.id}
-                      onSelect={sess => void openSessionDetail(sess)}
+                      onSelect={(sess) => void openSessionDetail(sess)}
                     />
                   </div>
                 )}
@@ -1243,7 +1391,11 @@ export function CliChatDrawer({
                 {detailLoading ? (
                   <p className="account-hint">正在读取会话消息…</p>
                 ) : detailError ? (
-                  <div className="account-banner" role="alert" data-tone="error">
+                  <div
+                    className="account-banner"
+                    role="alert"
+                    data-tone="error"
+                  >
                     <span>{detailError}</span>
                     <button
                       type="button"
@@ -1259,11 +1411,15 @@ export function CliChatDrawer({
                   <p className="account-hint">该会话暂无可展示消息。</p>
                 ) : (
                   <div className="provider-list">
-                    {sessionMessages.map(msg => {
-                      const isEditing = editingMsgId === msg.id
-                      const isRewindTarget = rewindTargetMsgId === msg.id
+                    {sessionMessages.map((msg) => {
+                      const isEditing = editingMsgId === msg.id;
+                      const isRewindTarget = rewindTargetMsgId === msg.id;
                       const roleLabel =
-                        msg.kind === 'user' ? '我' : msg.kind === 'assistant' ? 'Bunny' : '系统'
+                        msg.kind === 'user'
+                          ? '我'
+                          : msg.kind === 'assistant'
+                            ? 'Bunny'
+                            : '系统';
                       return (
                         <div key={msg.id} className="provider-item">
                           <div className="provider-item-head">
@@ -1274,14 +1430,19 @@ export function CliChatDrawer({
                           </div>
 
                           {isEditing ? (
-                            <div className="provider-editor" style={{ marginTop: 2 }}>
+                            <div
+                              className="provider-editor"
+                              style={{ marginTop: 2 }}
+                            >
                               <textarea
                                 rows={3}
                                 className="composer-input"
                                 aria-label="编辑消息正文"
                                 value={editingMsgText}
                                 disabled={sessionBusy}
-                                onChange={e => setEditingMsgText(e.target.value)}
+                                onChange={(e) =>
+                                  setEditingMsgText(e.target.value)
+                                }
                               />
                               <div className="account-actions justify-end">
                                 <button
@@ -1289,8 +1450,8 @@ export function CliChatDrawer({
                                   className="mini-btn"
                                   disabled={sessionBusy}
                                   onClick={() => {
-                                    setEditingMsgId(null)
-                                    setEditingMsgText('')
+                                    setEditingMsgId(null);
+                                    setEditingMsgText('');
                                   }}
                                 >
                                   取消
@@ -1298,15 +1459,21 @@ export function CliChatDrawer({
                                 <button
                                   type="button"
                                   className="mini-btn primary-soft"
-                                  disabled={sessionBusy || !editingMsgText.trim()}
-                                  onClick={() => void handleSaveMessageEdit(msg.id)}
+                                  disabled={
+                                    sessionBusy || !editingMsgText.trim()
+                                  }
+                                  onClick={() =>
+                                    void handleSaveMessageEdit(msg.id)
+                                  }
                                 >
                                   保存修改
                                 </button>
                               </div>
                             </div>
                           ) : (
-                            <p className="session-msg-body">{formatChatMessageText(msg)}</p>
+                            <p className="session-msg-body">
+                              {formatChatMessageText(msg)}
+                            </p>
                           )}
 
                           {msg.kind === 'user' && !isEditing && detailReady && (
@@ -1316,8 +1483,8 @@ export function CliChatDrawer({
                                 className="mini-btn"
                                 disabled={sessionBusy}
                                 onClick={() => {
-                                  setEditingMsgId(msg.id)
-                                  setEditingMsgText(msg.text)
+                                  setEditingMsgId(msg.id);
+                                  setEditingMsgText(msg.text);
                                 }}
                               >
                                 <Pencil size={12} /> 编辑
@@ -1327,8 +1494,10 @@ export function CliChatDrawer({
                                 className="mini-btn"
                                 disabled={sessionBusy}
                                 onClick={() => {
-                                  setRewindTargetMsgId(isRewindTarget ? null : msg.id)
-                                  setRewindPreview(null)
+                                  setRewindTargetMsgId(
+                                    isRewindTarget ? null : msg.id,
+                                  );
+                                  setRewindPreview(null);
                                 }}
                               >
                                 <RotateCcw size={12} /> 回退到此
@@ -1342,7 +1511,12 @@ export function CliChatDrawer({
                                 type="button"
                                 className="mini-btn"
                                 disabled={sessionBusy}
-                                onClick={() => void handleForkSession(selectedSession, msg.id)}
+                                onClick={() =>
+                                  void handleForkSession(
+                                    selectedSession,
+                                    msg.id,
+                                  )
+                                }
                               >
                                 <GitBranch size={12} /> 从此分叉
                               </button>
@@ -1357,9 +1531,9 @@ export function CliChatDrawer({
                                   type="checkbox"
                                   checked={rewindIncludeFiles}
                                   disabled={sessionBusy}
-                                  onChange={e => {
-                                    setRewindIncludeFiles(e.target.checked)
-                                    setRewindPreview(null)
+                                  onChange={(e) => {
+                                    setRewindIncludeFiles(e.target.checked);
+                                    setRewindPreview(null);
                                   }}
                                 />
                                 <span>同时回退该点之后的文件改动</span>
@@ -1369,7 +1543,9 @@ export function CliChatDrawer({
                                   type="button"
                                   className="mini-btn"
                                   disabled={sessionBusy}
-                                  onClick={() => void handlePreviewRewind(msg.id)}
+                                  onClick={() =>
+                                    void handlePreviewRewind(msg.id)
+                                  }
                                 >
                                   预览回退影响
                                 </button>
@@ -1378,8 +1554,8 @@ export function CliChatDrawer({
                                   className="mini-btn"
                                   disabled={sessionBusy}
                                   onClick={() => {
-                                    setRewindTargetMsgId(null)
-                                    setRewindPreview(null)
+                                    setRewindTargetMsgId(null);
+                                    setRewindPreview(null);
                                   }}
                                 >
                                   取消
@@ -1389,14 +1565,21 @@ export function CliChatDrawer({
                               {rewindPreview && (
                                 <div className="candidate-box">
                                   <small>
-                                    预计回退 <b>{rewindPreview.messagesAffected}</b> 条消息（预览有效期至{' '}
+                                    预计回退{' '}
+                                    <b>{rewindPreview.messagesAffected}</b>{' '}
+                                    条消息（预览有效期至{' '}
                                     {rewindPreview.expiresAt.slice(11, 19)}）
                                   </small>
                                   {rewindPreview.files.length > 0 ? (
                                     <div className="provider-list">
-                                      {rewindPreview.files.map(file => (
-                                        <div key={file.id} className="account-row">
-                                          <span className="truncate">{file.label}</span>
+                                      {rewindPreview.files.map((file) => (
+                                        <div
+                                          key={file.id}
+                                          className="account-row"
+                                        >
+                                          <span className="truncate">
+                                            {file.label}
+                                          </span>
                                           <small
                                             className="sandbox-pill ml-auto"
                                             data-state={
@@ -1435,7 +1618,7 @@ export function CliChatDrawer({
                             </div>
                           )}
                         </div>
-                      )
+                      );
                     })}
                   </div>
                 )}
@@ -1467,7 +1650,9 @@ export function CliChatDrawer({
                   <Target size={14} /> 对话目标
                 </strong>
                 {goal && (
-                  <small className="provider-badge ml-auto">{GOAL_STATE_LABELS[goal.state]}</small>
+                  <small className="provider-badge ml-auto">
+                    {GOAL_STATE_LABELS[goal.state]}
+                  </small>
                 )}
               </div>
               {!goalEnabled ? (
@@ -1506,11 +1691,13 @@ export function CliChatDrawer({
                       className="mini-btn"
                       disabled={workflowBusy}
                       onClick={() => {
-                        setGoalObjective(goal.objective)
+                        setGoalObjective(goal.objective);
                         setGoalBudgetText(
-                          goal.tokenBudget !== undefined ? String(goal.tokenBudget) : '',
-                        )
-                        setEditingGoal(true)
+                          goal.tokenBudget !== undefined
+                            ? String(goal.tokenBudget)
+                            : '',
+                        );
+                        setEditingGoal(true);
                       }}
                     >
                       <Pencil size={12} /> 编辑
@@ -1534,7 +1721,7 @@ export function CliChatDrawer({
                     placeholder="写下本轮对话想达成的明确目标…"
                     value={goalObjective}
                     disabled={!cliChat || workflowBusy}
-                    onChange={e => setGoalObjective(e.target.value)}
+                    onChange={(e) => setGoalObjective(e.target.value)}
                   />
                   <input
                     type="text"
@@ -1543,7 +1730,7 @@ export function CliChatDrawer({
                     placeholder="可选：用量上限（正整数，留空不限制）"
                     value={goalBudgetText}
                     disabled={!cliChat || workflowBusy}
-                    onChange={e => setGoalBudgetText(e.target.value)}
+                    onChange={(e) => setGoalBudgetText(e.target.value)}
                   />
                   <div className="account-actions justify-end">
                     {editingGoal && (
@@ -1559,7 +1746,9 @@ export function CliChatDrawer({
                     <button
                       type="button"
                       className="mini-btn primary-soft"
-                      disabled={!cliChat || workflowBusy || !goalObjective.trim()}
+                      disabled={
+                        !cliChat || workflowBusy || !goalObjective.trim()
+                      }
                       onClick={() => void handleSaveGoal()}
                     >
                       {editingGoal ? '保存目标' : '设定目标'}
@@ -1576,7 +1765,10 @@ export function CliChatDrawer({
                   <Sparkles size={14} /> 计划模式
                 </strong>
                 {planState && (
-                  <small className="ml-auto" data-tone={planState.active ? 'ok' : undefined}>
+                  <small
+                    className="ml-auto"
+                    data-tone={planState.active ? 'ok' : undefined}
+                  >
                     {!planState.available
                       ? '当前不可用'
                       : planState.active
@@ -1595,7 +1787,7 @@ export function CliChatDrawer({
                 placeholder="可选：补充本次计划或执行要求…"
                 value={planNote}
                 disabled={!cliChat || workflowBusy || !planState?.available}
-                onChange={e => setPlanNote(e.target.value)}
+                onChange={(e) => setPlanNote(e.target.value)}
               />
               <div className="account-actions">
                 <button
@@ -1627,7 +1819,9 @@ export function CliChatDrawer({
                 <select
                   value={reviewKind}
                   disabled={!cliChat || workflowBusy}
-                  onChange={e => setReviewKind(e.target.value as CliReviewRequest['kind'])}
+                  onChange={(e) =>
+                    setReviewKind(e.target.value as CliReviewRequest['kind'])
+                  }
                 >
                   <option value="uncommitted">未提交改动</option>
                   <option value="base">对比基线分支</option>
@@ -1642,7 +1836,9 @@ export function CliChatDrawer({
                     type="checkbox"
                     checked={reviewIncludeUntracked}
                     disabled={!cliChat || workflowBusy}
-                    onChange={e => setReviewIncludeUntracked(e.target.checked)}
+                    onChange={(e) =>
+                      setReviewIncludeUntracked(e.target.checked)
+                    }
                   />
                   <span>包含未跟踪的新文件</span>
                 </label>
@@ -1653,10 +1849,12 @@ export function CliChatDrawer({
                   type="text"
                   className="composer-input"
                   aria-label={reviewKind === 'base' ? '基线分支名' : '提交哈希'}
-                  placeholder={reviewKind === 'base' ? '例如 main' : '输入提交号（SHA）'}
+                  placeholder={
+                    reviewKind === 'base' ? '例如 main' : '输入提交号（SHA）'
+                  }
                   value={reviewRef}
                   disabled={!cliChat || workflowBusy}
-                  onChange={e => setReviewRef(e.target.value)}
+                  onChange={(e) => setReviewRef(e.target.value)}
                 />
               )}
 
@@ -1668,7 +1866,7 @@ export function CliChatDrawer({
                   placeholder="描述希望重点检查的模块、风险或约束…"
                   value={reviewInstructions}
                   disabled={!cliChat || workflowBusy}
-                  onChange={e => setReviewInstructions(e.target.value)}
+                  onChange={(e) => setReviewInstructions(e.target.value)}
                 />
               )}
 
@@ -1701,11 +1899,11 @@ export function CliChatDrawer({
                   aria-label="旁问内容"
                   placeholder="想顺手问什么？"
                   value={btwDraft}
-                  onChange={e => setBtwDraft(e.target.value)}
-                  onKeyDown={e => {
+                  onChange={(e) => setBtwDraft(e.target.value)}
+                  onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                      e.preventDefault()
-                      void handleSubmitBtw()
+                      e.preventDefault();
+                      void handleSubmitBtw();
                     }
                   }}
                 />
@@ -1723,5 +1921,5 @@ export function CliChatDrawer({
         )}
       </div>
     </aside>
-  )
+  );
 }

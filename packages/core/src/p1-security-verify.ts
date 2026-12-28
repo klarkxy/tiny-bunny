@@ -20,7 +20,10 @@ import type {
   CliSandboxConfig,
   CliSandboxStatus,
 } from '@tiny-bunny/shared-contract';
-import { assertSafeIsolatedDataDir, resolveIsolatedDataDir } from './data-dir.js';
+import {
+  assertSafeIsolatedDataDir,
+  resolveIsolatedDataDir,
+} from './data-dir.js';
 import type { CliSandboxEnforcementAdapter } from './server/cli-security-service.js';
 import { startCoreServer } from './server/http-server.js';
 
@@ -50,7 +53,9 @@ function rawHttpRequest(options: {
           ...(options.body !== undefined
             ? {
                 'Content-Type': 'application/json',
-                'Content-Length': String(Buffer.byteLength(options.body, 'utf8')),
+                'Content-Length': String(
+                  Buffer.byteLength(options.body, 'utf8'),
+                ),
               }
             : {}),
           ...options.headers,
@@ -132,7 +137,10 @@ function resolveVerifyWorkspace(options: {
 }
 
 export async function runP1SecurityVerify(
-  cliOptions: { readonly dataDir?: string; readonly keepDataDir?: boolean } = {},
+  cliOptions: {
+    readonly dataDir?: string;
+    readonly keepDataDir?: boolean;
+  } = {},
 ): Promise<void> {
   const { runRoot } = resolveVerifyWorkspace({
     explicitDir: cliOptions.dataDir,
@@ -151,7 +159,9 @@ export async function runP1SecurityVerify(
     };
 
     // 0. Exclusive workspace & external directory zero-touch guard
-    const simExternalParent = mkdtempSync(path.join(runRoot, 'external-parent-guard-'));
+    const simExternalParent = mkdtempSync(
+      path.join(runRoot, 'external-parent-guard-'),
+    );
     const sentinelFile = path.join(simExternalParent, 'notes.txt');
     writeFileSync(sentinelFile, 'pre-existing-security-notes-intact\n', 'utf8');
     const probeWorkspace = resolveVerifyWorkspace({
@@ -175,7 +185,9 @@ export async function runP1SecurityVerify(
     );
 
     const homeMinimaxDir = path.join(homedir(), '.minimax');
-    const homeMinimaxBefore = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+    const homeMinimaxBefore = existsSync(homeMinimaxDir)
+      ? statSync(homeMinimaxDir).mtimeMs
+      : null;
 
     const dataDir = path.join(runRoot, 'main-run');
     mkdirSync(dataDir, { recursive: true });
@@ -211,7 +223,11 @@ export async function runP1SecurityVerify(
       writeIpcFile: false,
       platform: 'win32',
     });
-    assert.equal(server1.engine.isLiveRuntimeActive, true, 'Live runtime must start for P1-B verify');
+    assert.equal(
+      server1.engine.isLiveRuntimeActive,
+      true,
+      'Live runtime must start for P1-B verify',
+    );
 
     const initialModeRes = await rawHttpRequest({
       port: server1.port,
@@ -222,7 +238,9 @@ export async function runP1SecurityVerify(
     assert.equal(initialModeRes.status, 200);
     const initialMode = initialModeRes.json<CliPermissionModeState>();
     assert.ok(
-      ['default', 'auto', 'bypassPermissions', 'acceptEdits', 'off'].includes(initialMode.configured),
+      ['default', 'auto', 'bypassPermissions', 'acceptEdits', 'off'].includes(
+        initialMode.configured,
+      ),
       `Initial permission mode must be valid; got ${initialMode.configured}`,
     );
     assert.equal(initialMode.effective, initialMode.configured);
@@ -243,7 +261,11 @@ export async function runP1SecurityVerify(
         headers: authHeaders(server1.ownerToken, server1.port),
         body: JSON.stringify({ mode }),
       });
-      assert.equal(setRes.status, 200, `Setting global permission mode "${mode}" must succeed`);
+      assert.equal(
+        setRes.status,
+        200,
+        `Setting global permission mode "${mode}" must succeed`,
+      );
       const state = setRes.json<CliPermissionModeState>();
       assert.equal(state.configured, mode);
       assert.equal(state.effective, mode);
@@ -285,7 +307,10 @@ export async function runP1SecurityVerify(
       method: 'PUT',
       path: '/v1/cli/security/permission-mode',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ mode: 'bypassPermissions', conversationId: 'bunny' }),
+      body: JSON.stringify({
+        mode: 'bypassPermissions',
+        conversationId: 'bunny',
+      }),
     });
     assert.equal(
       convSetRes.status,
@@ -321,7 +346,9 @@ export async function runP1SecurityVerify(
       configured: 'auto',
       effective: 'auto',
     });
-    pass('All 5 permission modes (global enforcement, conversation override rejection & validation) verified');
+    pass(
+      'All 5 permission modes (global enforcement, conversation override rejection & validation) verified',
+    );
 
     // 2. Pending permissions & strict allowAlways enforcement + cross-session rule persistence
     const liveHost = server1.engine.getLiveRuntimeHost();
@@ -367,7 +394,9 @@ export async function runP1SecurityVerify(
     );
     // Request must STILL be pending in upstream ApprovalService
     assert.ok(
-      permCtx.approvalService.listPending().some((p) => p.requestId === nonPersistAsk.requestId),
+      permCtx.approvalService
+        .listPending()
+        .some((p) => p.requestId === nonPersistAsk.requestId),
       'Rejected allowAlways must leave the request pending',
     );
 
@@ -456,7 +485,9 @@ export async function runP1SecurityVerify(
       'allow',
       'Persisted allowAlways rule must take effect in a subsequent brand-new session',
     );
-    pass('Pending permission allowAlways gating (reject unsupported, persist supported, enforce on new session) verified');
+    pass(
+      'Pending permission allowAlways gating (reject unsupported, persist supported, enforce on new session) verified',
+    );
 
     // 3. Persistent permission rules CRUD, expectedRevision 409, managed read-only, folder grant/revoke linkage
     const grantRes = await rawHttpRequest({
@@ -481,10 +512,19 @@ export async function runP1SecurityVerify(
     assert.equal(rulesRes0.status, 200);
     const rules0 = rulesRes0.json<CliPermissionRules>();
     const managedRule = rules0.rules.find(
-      (r) => r.source === 'managed' && r.target.toolName === 'managed_dangerous_tool',
+      (r) =>
+        r.source === 'managed' &&
+        r.target.toolName === 'managed_dangerous_tool',
     );
-    assert.ok(managedRule, 'Seeded managed rule must appear in GET /v1/cli/security/rules');
-    assert.equal(managedRule.editable, false, 'Managed rule must be read-only (editable: false)');
+    assert.ok(
+      managedRule,
+      'Seeded managed rule must appear in GET /v1/cli/security/rules',
+    );
+    assert.equal(
+      managedRule.editable,
+      false,
+      'Managed rule must be read-only (editable: false)',
+    );
 
     // Create a user tool rule (ask on web_fetch)
     const createToolRes = await rawHttpRequest({
@@ -503,9 +543,16 @@ export async function runP1SecurityVerify(
     });
     assert.equal(createToolRes.status, 200);
     const rules1 = createToolRes.json<CliPermissionRules>();
-    assert.notEqual(rules1.revision, rules0.revision, 'Creating a rule must advance revision');
+    assert.notEqual(
+      rules1.revision,
+      rules0.revision,
+      'Creating a rule must advance revision',
+    );
     const createdToolRule = rules1.rules.find(
-      (r) => r.target.kind === 'tool' && r.target.toolName === 'web_fetch' && r.effect === 'ask',
+      (r) =>
+        r.target.kind === 'tool' &&
+        r.target.toolName === 'web_fetch' &&
+        r.effect === 'ask',
     );
     assert.ok(createdToolRule, 'Created tool rule must be present');
     assert.equal(createdToolRule.source, 'user');
@@ -520,10 +567,17 @@ export async function runP1SecurityVerify(
       body: JSON.stringify({
         kind: 'create',
         expectedRevision: rules0.revision,
-        rule: { effect: 'deny', target: { kind: 'tool', toolName: 'web_search' } },
+        rule: {
+          effect: 'deny',
+          target: { kind: 'tool', toolName: 'web_search' },
+        },
       }),
     });
-    assert.equal(staleRevRes.status, 409, 'Stale expectedRevision must return 409 REVISION_CONFLICT');
+    assert.equal(
+      staleRevRes.status,
+      409,
+      'Stale expectedRevision must return 409 REVISION_CONFLICT',
+    );
 
     // Managed rule update & delete must be rejected with 403 RULE_NOT_EDITABLE
     const editManagedRes = await rawHttpRequest({
@@ -535,10 +589,17 @@ export async function runP1SecurityVerify(
         kind: 'update',
         expectedRevision: rules1.revision,
         id: managedRule.id,
-        rule: { effect: 'allow', target: { kind: 'tool', toolName: 'managed_dangerous_tool' } },
+        rule: {
+          effect: 'allow',
+          target: { kind: 'tool', toolName: 'managed_dangerous_tool' },
+        },
       }),
     });
-    assert.equal(editManagedRes.status, 403, 'Updating managed rule must return 403');
+    assert.equal(
+      editManagedRes.status,
+      403,
+      'Updating managed rule must return 403',
+    );
 
     const deleteManagedRes = await rawHttpRequest({
       port: server1.port,
@@ -551,7 +612,11 @@ export async function runP1SecurityVerify(
         id: managedRule.id,
       }),
     });
-    assert.equal(deleteManagedRes.status, 403, 'Deleting managed rule must return 403');
+    assert.equal(
+      deleteManagedRes.status,
+      403,
+      'Deleting managed rule must return 403',
+    );
 
     // Unauthorized folderId in folder rule must return 403 FOLDER_NOT_AUTHORIZED
     const unauthFolderRuleRes = await rawHttpRequest({
@@ -564,11 +629,19 @@ export async function runP1SecurityVerify(
         expectedRevision: rules1.revision,
         rule: {
           effect: 'allow',
-          target: { kind: 'folder', toolName: 'write', folderId: 'folder-not-granted' },
+          target: {
+            kind: 'folder',
+            toolName: 'write',
+            folderId: 'folder-not-granted',
+          },
         },
       }),
     });
-    assert.equal(unauthFolderRuleRes.status, 403, 'Unauthorized folderId must return 403');
+    assert.equal(
+      unauthFolderRuleRes.status,
+      403,
+      'Unauthorized folderId must return 403',
+    );
 
     // Create valid workspace folder rule pointing to authorized folderId (zero raw path in response).
     // Use `glob` (not seeded by acceptEdits) to prove strict inside-folder vs outside-folder matching.
@@ -582,14 +655,20 @@ export async function runP1SecurityVerify(
         expectedRevision: rules1.revision,
         rule: {
           effect: 'allow',
-          target: { kind: 'folder', toolName: 'glob', folderId: 'folder-p1b-1' },
+          target: {
+            kind: 'folder',
+            toolName: 'glob',
+            folderId: 'folder-p1b-1',
+          },
         },
       }),
     });
     assert.equal(createFolderRuleRes.status, 200);
     assert.ok(
       !createFolderRuleRes.body.includes(grantedFolderPath) &&
-        !createFolderRuleRes.body.includes(grantedFolderPath.replaceAll('\\', '/')),
+        !createFolderRuleRes.body.includes(
+          grantedFolderPath.replaceAll('\\', '/'),
+        ),
       'Permission rules response must NEVER leak raw host filesystem paths',
     );
     const rules2 = createFolderRuleRes.json<CliPermissionRules>();
@@ -599,7 +678,10 @@ export async function runP1SecurityVerify(
         r.target.folderId === 'folder-p1b-1' &&
         r.target.toolName === 'glob',
     );
-    assert.ok(createdFolderRule, 'Created folder rule must project with folderId');
+    assert.ok(
+      createdFolderRule,
+      'Created folder rule must project with folderId',
+    );
     assert.equal(createdFolderRule.source, 'workspace');
     assert.equal(createdFolderRule.editable, true);
 
@@ -623,13 +705,19 @@ export async function runP1SecurityVerify(
     const rules3 = updateToolRes.json<CliPermissionRules>();
     assert.ok(
       rules3.rules.some(
-        (r) => r.target.kind === 'tool' && r.target.toolName === 'web_fetch' && r.effect === 'deny',
+        (r) =>
+          r.target.kind === 'tool' &&
+          r.target.toolName === 'web_fetch' &&
+          r.effect === 'deny',
       ),
       'Updated tool rule must reflect new effect "deny"',
     );
     assert.ok(
       !rules3.rules.some(
-        (r) => r.target.kind === 'tool' && r.target.toolName === 'web_fetch' && r.effect === 'ask',
+        (r) =>
+          r.target.kind === 'tool' &&
+          r.target.toolName === 'web_fetch' &&
+          r.effect === 'ask',
       ),
       'Superseded "ask" tool rule must be removed on update',
     );
@@ -661,7 +749,11 @@ export async function runP1SecurityVerify(
         expectedRevision: rules3.revision,
         rule: {
           effect: 'allow',
-          target: { kind: 'folder', toolName: 'write', folderId: 'folder-p1b-ro' },
+          target: {
+            kind: 'folder',
+            toolName: 'write',
+            folderId: 'folder-p1b-ro',
+          },
         },
       }),
     });
@@ -682,17 +774,25 @@ export async function runP1SecurityVerify(
         expectedRevision: rules3.revision,
         rule: {
           effect: 'allow',
-          target: { kind: 'folder', toolName: 'grep', folderId: 'folder-p1b-ro' },
+          target: {
+            kind: 'folder',
+            toolName: 'grep',
+            folderId: 'folder-p1b-ro',
+          },
         },
       }),
     });
     assert.equal(roReadRuleRes.status, 200);
-    const rawGlobalRulesAfterRo = await permCtx.permissionRules.listRules({ source: 'global' });
+    const rawGlobalRulesAfterRo = await permCtx.permissionRules.listRules({
+      source: 'global',
+    });
     const storedRoRule = rawGlobalRulesAfterRo.find(
       (r) =>
         r.ruleValue.toolName === 'grep' &&
         r.ruleValue.matcher?.kind === 'path' &&
-        r.ruleValue.matcher.pattern.toLowerCase().includes('authorized-readonly-folder'),
+        r.ruleValue.matcher.pattern
+          .toLowerCase()
+          .includes('authorized-readonly-folder'),
     );
     assert.ok(storedRoRule && storedRoRule.ruleValue.matcher?.kind === 'path');
     assert.deepEqual(
@@ -708,15 +808,25 @@ export async function runP1SecurityVerify(
       mode: 'default',
       sessionId: 'sess-p1b-folder-check',
     });
-    assert.equal(insideFolderCheck.behavior, 'allow', 'Folder rule must allow glob inside granted folder');
+    assert.equal(
+      insideFolderCheck.behavior,
+      'allow',
+      'Folder rule must allow glob inside granted folder',
+    );
     const outsideFolderCheck = await permCtx.permissionRules.check({
       toolName: 'glob',
       input: { path: path.join(outsideFolderPath, 'doc.md') },
       mode: 'default',
       sessionId: 'sess-p1b-folder-check',
     });
-    assert.equal(outsideFolderCheck.behavior, 'ask', 'Folder rule must NOT allow glob outside granted folder');
-    pass('Permission rules CRUD, expectedRevision 409, managed read-only, read-only folder restriction & zero raw path leak verified');
+    assert.equal(
+      outsideFolderCheck.behavior,
+      'ask',
+      'Folder rule must NOT allow glob outside granted folder',
+    );
+    pass(
+      'Permission rules CRUD, expectedRevision 409, managed read-only, read-only folder restriction & zero raw path leak verified',
+    );
 
     // 4. Cross-platform honest sandbox (Windows disabled/unsupported, invalid domain/folder rejection)
     const initialSandboxRes = await rawHttpRequest({
@@ -732,7 +842,12 @@ export async function runP1SecurityVerify(
     assert.equal(initialSandbox.configured.enabled, false);
 
     // Invalid deniedDomain must return 400
-    for (const badDomain of ['https://evil.com/path', 'foo*bar.com', 'example.com:99999', 'not a domain']) {
+    for (const badDomain of [
+      'https://evil.com/path',
+      'foo*bar.com',
+      'example.com:99999',
+      'not a domain',
+    ]) {
       const badDomainRes = await rawHttpRequest({
         port: server1.port,
         method: 'PUT',
@@ -806,7 +921,9 @@ export async function runP1SecurityVerify(
     assert.equal(enableSandboxRes.status, 200);
     assert.ok(
       !enableSandboxRes.body.includes(grantedFolderPath) &&
-        !enableSandboxRes.body.includes(grantedFolderPath.replaceAll('\\', '/')),
+        !enableSandboxRes.body.includes(
+          grantedFolderPath.replaceAll('\\', '/'),
+        ),
       'Sandbox response must NEVER leak raw host paths',
     );
     const enabledSandbox = enableSandboxRes.json<CliSandboxStatus>();
@@ -817,11 +934,14 @@ export async function runP1SecurityVerify(
       'Windows host MUST honestly report state: "unsupported" when sandbox is enabled (never "enforced")',
     );
     assert.ok(
-      enabledSandbox.state === 'unsupported' && enabledSandbox.reason.length > 10,
+      enabledSandbox.state === 'unsupported' &&
+        enabledSandbox.reason.length > 10,
       'Unsupported sandbox status must include a clear human-readable reason',
     );
     assert.deepEqual(enabledSandbox.configured, enabledSandboxConfig);
-    pass('Windows honest sandbox (disabled / unsupported, domain & folderId validation, zero fake enforcement) verified');
+    pass(
+      'Windows honest sandbox (disabled / unsupported, domain & folderId validation, zero fake enforcement) verified',
+    );
 
     // 5. Restart persistence + folder revocation cleanup + delete rule + ~/.minimax zero-touch
     await server1.close();
@@ -844,7 +964,10 @@ export async function runP1SecurityVerify(
         headers: authHeaders(server2.ownerToken, server2.port),
       })
     ).json<CliPermissionModeState>();
-    assert.deepEqual(restartedGlobalMode, { configured: 'auto', effective: 'auto' });
+    assert.deepEqual(restartedGlobalMode, {
+      configured: 'auto',
+      effective: 'auto',
+    });
 
     const restartedConvMode = (
       await rawHttpRequest({
@@ -854,7 +977,10 @@ export async function runP1SecurityVerify(
         headers: authHeaders(server2.ownerToken, server2.port),
       })
     ).json<CliPermissionModeState>();
-    assert.deepEqual(restartedConvMode, { configured: 'auto', effective: 'auto' });
+    assert.deepEqual(restartedConvMode, {
+      configured: 'auto',
+      effective: 'auto',
+    });
 
     // Rules survive restart
     const restartedRules = (
@@ -867,7 +993,10 @@ export async function runP1SecurityVerify(
     ).json<CliPermissionRules>();
     assert.ok(
       restartedRules.rules.some(
-        (r) => r.target.kind === 'tool' && r.target.toolName === 'web_fetch' && r.effect === 'deny',
+        (r) =>
+          r.target.kind === 'tool' &&
+          r.target.toolName === 'web_fetch' &&
+          r.effect === 'deny',
       ),
       'Updated user tool rule must survive Core restart',
     );
@@ -910,11 +1039,19 @@ export async function runP1SecurityVerify(
       rules: [
         {
           tool_name: 'read',
-          matcher: { kind: 'path', pattern: nestedGlobPattern, actions: ['read'] },
+          matcher: {
+            kind: 'path',
+            pattern: nestedGlobPattern,
+            actions: ['read'],
+          },
         },
         {
           tool_name: 'list',
-          matcher: { kind: 'path', pattern: externalPathPattern, actions: ['read'] },
+          matcher: {
+            kind: 'path',
+            pattern: externalPathPattern,
+            actions: ['read'],
+          },
         },
       ],
     });
@@ -928,7 +1065,10 @@ export async function runP1SecurityVerify(
       })
     ).json<CliPermissionRules>();
     const externalListRule = rulesWithExternal.rules.find(
-      (r) => r.target.kind === 'tool' && r.target.toolName === 'list' && r.editable === false,
+      (r) =>
+        r.target.kind === 'tool' &&
+        r.target.toolName === 'list' &&
+        r.editable === false,
     );
     assert.ok(
       externalListRule,
@@ -945,7 +1085,11 @@ export async function runP1SecurityVerify(
         id: externalListRule.id,
       }),
     });
-    assert.equal(deleteExternalRes.status, 403, 'Deleting read-only external path rule must return 403');
+    assert.equal(
+      deleteExternalRes.status,
+      403,
+      'Deleting read-only external path rule must return 403',
+    );
 
     // Downgrading `folder-p1b-1` from read-write -> read must tighten its `glob` rule to actions: ['read']
     const downgradeRes = await rawHttpRequest({
@@ -960,14 +1104,21 @@ export async function runP1SecurityVerify(
       }),
     });
     assert.equal(downgradeRes.status, 200);
-    const rawAfterDowngrade = await permCtx2.permissionRules.listRules({ source: 'global' });
+    const rawAfterDowngrade = await permCtx2.permissionRules.listRules({
+      source: 'global',
+    });
     const downgradedGlobRule = rawAfterDowngrade.find(
       (r) =>
         r.ruleValue.toolName === 'glob' &&
         r.ruleValue.matcher?.kind === 'path' &&
-        r.ruleValue.matcher.pattern.toLowerCase().includes('authorized-workspace-folder'),
+        r.ruleValue.matcher.pattern
+          .toLowerCase()
+          .includes('authorized-workspace-folder'),
     );
-    assert.ok(downgradedGlobRule && downgradedGlobRule.ruleValue.matcher?.kind === 'path');
+    assert.ok(
+      downgradedGlobRule &&
+        downgradedGlobRule.ruleValue.matcher?.kind === 'path',
+    );
     assert.deepEqual(
       downgradedGlobRule.ruleValue.matcher.actions,
       ['read'],
@@ -984,7 +1135,9 @@ export async function runP1SecurityVerify(
     });
     assert.equal(revokeRes.status, 200);
 
-    const rawAfterRevoke = await permCtx2.permissionRules.listRules({ source: 'global' });
+    const rawAfterRevoke = await permCtx2.permissionRules.listRules({
+      source: 'global',
+    });
     assert.ok(
       !rawAfterRevoke.some(
         (r) =>
@@ -1012,7 +1165,8 @@ export async function runP1SecurityVerify(
     ).json<CliPermissionRules>();
     assert.ok(
       !rulesAfterRevoke.rules.some(
-        (r) => r.target.kind === 'folder' && r.target.folderId === 'folder-p1b-1',
+        (r) =>
+          r.target.kind === 'folder' && r.target.folderId === 'folder-p1b-1',
       ),
       'Revoking a folder must remove its associated workspace permission rule',
     );
@@ -1068,14 +1222,17 @@ export async function runP1SecurityVerify(
     });
     assert.equal(disableSandboxRes.status, 200);
     assert.equal(disableSandboxRes.json<CliSandboxStatus>().state, 'disabled');
-    pass('Restart persistence, folder revocation cleanup (rules + sandbox) & rule deletion verified');
+    pass(
+      'Restart persistence, folder revocation cleanup (rules + sandbox) & rule deletion verified',
+    );
 
     // 6. Verified adapter enforcement branch (macOS srt-macos adapter explicitly confirms enforced)
     const enforcedDir = path.join(runRoot, 'enforced-adapter-run');
     mkdirSync(enforcedDir, { recursive: true });
     const mockMacAdapter: CliSandboxEnforcementAdapter = {
       async applyConfig(config) {
-        if (!config.enabled) return { platform: 'darwin', configured: config, state: 'disabled' };
+        if (!config.enabled)
+          return { platform: 'darwin', configured: config, state: 'disabled' };
         return {
           platform: 'darwin',
           configured: config,
@@ -1122,13 +1279,17 @@ export async function runP1SecurityVerify(
     assert.equal(enforcedStatus.effective.filesystem.mode, 'read_only');
 
     // Verify ~/.minimax was completely untouched
-    const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+    const homeMinimaxAfter = existsSync(homeMinimaxDir)
+      ? statSync(homeMinimaxDir).mtimeMs
+      : null;
     assert.equal(
       homeMinimaxAfter,
       homeMinimaxBefore,
       '~/.minimax must remain completely untouched by P1-B security verification',
     );
-    pass('Adapter-confirmed enforced sandbox branch & ~/.minimax zero-touch isolation verified');
+    pass(
+      'Adapter-confirmed enforced sandbox branch & ~/.minimax zero-touch isolation verified',
+    );
 
     console.log(
       `\n[tiny-bunny] P1-B security & sandbox verification PASSED (${checks.length} check groups).`,
@@ -1139,7 +1300,12 @@ export async function runP1SecurityVerify(
     await enforcedServer?.close().catch(() => undefined);
     if (!cliOptions.keepDataDir) {
       try {
-        rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        rmSync(runRoot, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 50,
+        });
       } catch {
         // best-effort cleanup (Windows may retain transient SQLite handle until exit)
       }
@@ -1152,7 +1318,7 @@ const parsedArgs = parseVerifyArgs(process.argv.slice(2));
 // never overrides per-server isolated `MINIMAX_DATA_DIR` values across multi-server checks.
 const strippedArgv: string[] = process.argv.slice(0, 2);
 for (let i = 2; i < process.argv.length; i += 1) {
-  const arg = process.argv[i]!;
+  const arg = process.argv[i];
   if (arg === '--data-dir') {
     i += 1;
     continue;

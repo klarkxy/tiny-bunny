@@ -12,7 +12,9 @@
     "baseUrl": ".",
     "paths": {
       "@tiny-bunny/shared-contract": ["../shared-contract/src/index.ts"],
-      "@tiny-bunny/shared-contract/mock-data": ["../shared-contract/src/mock-data.ts"]
+      "@tiny-bunny/shared-contract/mock-data": [
+        "../shared-contract/src/mock-data.ts"
+      ]
     }
   },
   "include": ["src", "vite.config.ts"]
