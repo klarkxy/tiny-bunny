@@ -10,18 +10,23 @@ permissions:
   contents: read
 
 jobs:
-  biome:
-    name: Biome & Lefthook
+  quality:
+    name: Biome, Lefthook & Typecheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
 
       - uses: pnpm/action-setup@v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: "22"
           cache: pnpm
+
+      - name: Sync upstream patches
+        run: node scripts/sync-upstream.mjs
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
@@ -31,3 +36,11 @@ jobs:
 
       - name: Run Biome checks
         run: pnpm run check
+
+      - name: Run TypeScript typecheck
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: pnpm run typecheck
+
+      - name: Verify upstream sync
+        run: pnpm run sync:upstream:check
