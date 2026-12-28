@@ -1,8 +1,10 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 
 import type { CoreIpcDescriptor } from '@tiny-bunny/core-contract';
+
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 
 export interface CoreIpcFile extends CoreIpcDescriptor {
   readonly startedAt: string;
@@ -27,52 +29,9 @@ function tokensMatch(left: string, right: string): boolean {
  * Atomically writes `<dataDir>/ipc.json` via same-directory temp file + rename.
  */
 export function writeIpcDescriptorAtomic(dataDir: string, descriptor: CoreIpcFile): string {
-  mkdirSync(dataDir, { recursive: true });
   const targetPath = getIpcDescriptorPath(dataDir);
-  const tempPath = path.join(
-    dataDir,
-    `.ipc.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
-  );
-  const payload = `${JSON.stringify(descriptor, null, 2)}\n`;
-
-  try {
-    writeFileSync(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
-    renameWithRetry(tempPath, targetPath);
-    return targetPath;
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) unlinkSync(tempPath);
-    } catch {
-      // Ignore cleanup errors after write failure.
-    }
-    throw error;
-  }
-}
-
-function renameWithRetry(src: string, dest: string, maxAttempts = 5): void {
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      renameSync(src, dest);
-      return;
-    } catch (error) {
-      lastError = error;
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (
-        attempt < maxAttempts &&
-        (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
-      ) {
-        // Brief synchronous busy-wait for transient Windows rename lock.
-        const until = Date.now() + 20 * attempt;
-        while (Date.now() < until) {
-          // wait
-        }
-        continue;
-      }
-      throw error;
-    }
-  }
-  throw lastError;
+  writeJsonAtomic(targetPath, descriptor, { mode: 0o600, tempPrefix: '.ipc.' });
+  return targetPath;
 }
 
 export function readIpcDescriptor(dataDir: string): CoreIpcFile | undefined {
