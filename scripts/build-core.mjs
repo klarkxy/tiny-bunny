@@ -137,6 +137,7 @@ const sharedCoreEntries = {
   "p1-security-verify": "packages/core/src/p1-security-verify.ts",
   "p1-chat-verify": "packages/core/src/p1-chat-verify.ts",
   "p1-extensions-verify": "packages/core/src/p1-extensions-verify.ts",
+  "p2-bridges-verify": "packages/core/src/p2-bridges-verify.ts",
   "m3-verify": "packages/core/src/m3-verify.ts",
   "m4-verify": "packages/core/src/m4-verify.ts",
 };

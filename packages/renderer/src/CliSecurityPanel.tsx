@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react'
 import type {
+  CliBridgesBridge,
   CliPermissionMode,
   CliPermissionModeState,
   CliPermissionRule,
@@ -21,6 +22,7 @@ import type {
   CliSandboxFilesystemMode,
   CliSandboxNetworkMode,
   CliSandboxStatus,
+  CliSandboxViolation,
   CliSecurityBridge,
   FolderGrant,
 } from '@tiny-bunny/shared-contract'
@@ -32,6 +34,33 @@ import {
   InlineConfirm,
   LiveRegion,
 } from './a11y'
+
+const VIOLATION_OP_LABELS: Record<CliSandboxViolation['operation'], string> = {
+  delete_denied: '拦截删除',
+  write_denied: '拦截写入',
+  read_denied: '拦截读取',
+  network_denied: '拦截外网访问',
+  local_access_denied: '拦截本机服务访问',
+  unknown: '拦截未知操作',
+}
+
+const VIOLATION_TARGET_LABELS: Record<CliSandboxViolation['target'], string> = {
+  workspace: '工作区',
+  git: '代码仓库元数据',
+  'runtime-data': '核心数据区',
+  'session-temp': '临时目录',
+  'filesystem-other': '其他文件位置',
+  network: '外部网络',
+  'local-service': '本机服务',
+  unknown: '未知目标',
+}
+
+const VIOLATION_SOURCE_LABELS: Record<CliSandboxViolation['source'], string> = {
+  profile: '系统策略',
+  proxy: '网络代理',
+  backend: '沙箱后端',
+  runtime: '运行时',
+}
 
 const COMMON_MODES: readonly {
   readonly id: CliPermissionMode
@@ -193,10 +222,15 @@ function sandboxConfigToDraft(config: CliSandboxConfig): SandboxDraft {
 
 export interface CliSecurityPanelProps {
   readonly cliSecurity: CliSecurityBridge
+  readonly cliBridges?: CliBridgesBridge
   readonly visible: boolean
   readonly activeConversationId?: string
   readonly authorizedFolders: readonly FolderGrant[]
   readonly onChooseAndGrantFolder?: () => Promise<void> | void
+  readonly onUpdateFolderAccess?: (
+    folder: FolderGrant['folder'],
+    access: FolderGrant['access'],
+  ) => Promise<boolean> | void
   readonly onRevokeFolder?: (folderId: string) => Promise<void> | void
   readonly onNotify?: (message: string) => void
   readonly onSecurityUpdated?: () => void
@@ -204,9 +238,11 @@ export interface CliSecurityPanelProps {
 
 export function CliSecurityPanel({
   cliSecurity,
+  cliBridges,
   visible,
   authorizedFolders,
   onChooseAndGrantFolder,
+  onUpdateFolderAccess,
   onRevokeFolder,
   onNotify,
   onSecurityUpdated,
@@ -229,9 +265,14 @@ export function CliSecurityPanel({
   const [sandboxStatus, setSandboxStatus] = useState<CliSandboxStatus | null>(null)
   const [sandboxDraft, setSandboxDraft] = useState<SandboxDraft | null>(null)
   const [savingSandbox, setSavingSandbox] = useState(false)
+  const [violations, setViolations] = useState<readonly CliSandboxViolation[]>([])
+  const [violationsLoading, setViolationsLoading] = useState(false)
+  const [violationsError, setViolationsError] = useState<string | null>(null)
+  const violationsSeqRef = useRef(0)
 
   // 4. Folder grant action state
   const [folderBusy, setFolderBusy] = useState(false)
+  const [confirmUpgradeFolderId, setConfirmUpgradeFolderId] = useState<string | null>(null)
 
   const refreshSeqRef = useRef(0)
   const modeLoadSeqRef = useRef(0)
@@ -322,15 +363,33 @@ export function CliSecurityPanel({
     [cliSecurity],
   )
 
+  const loadViolations = useCallback(async () => {
+    if (!cliBridges) return
+    const seq = ++violationsSeqRef.current
+    setViolationsLoading(true)
+    setViolationsError(null)
+    try {
+      const list = await cliBridges.listSandboxViolations()
+      if (seq !== violationsSeqRef.current) return
+      setViolations(list)
+    } catch (err) {
+      if (seq !== violationsSeqRef.current) return
+      setViolationsError(err instanceof Error ? err.message : '读取沙箱拦截记录失败')
+    } finally {
+      if (seq === violationsSeqRef.current) setViolationsLoading(false)
+    }
+  }, [cliBridges])
+
   useEffect(() => {
     if (!visible) return
     sandboxDirtyRef.current = false
     void refreshAll({ preserveSandboxDraft: false })
-  }, [visible, refreshAll])
+    void loadViolations()
+  }, [visible, refreshAll, loadViolations])
 
   // Sync rules and prune revoked folders from sandbox draft whenever authorized folders change.
   const authorizedFoldersFingerprint = useMemo(
-    () => authorizedFolders.map(f => f.folder.id).join(','),
+    () => authorizedFolders.map(f => `${f.folder.id}:${f.access}`).join(','),
     [authorizedFolders],
   )
 
@@ -623,6 +682,24 @@ export function CliSecurityPanel({
     setFolderBusy(true)
     try {
       await onRevokeFolder(folderId)
+      setConfirmUpgradeFolderId(prev => (prev === folderId ? null : prev))
+    } finally {
+      setFolderBusy(false)
+    }
+  }
+
+  async function handleChangeFolderAccess(
+    grant: FolderGrant,
+    nextAccess: FolderGrant['access'],
+  ) {
+    if (!onUpdateFolderAccess || folderBusy) return
+    setFolderBusy(true)
+    try {
+      const ok = await onUpdateFolderAccess(grant.folder, nextAccess)
+      if (ok !== false) {
+        setConfirmUpgradeFolderId(null)
+        onSecurityUpdated?.()
+      }
     } finally {
       setFolderBusy(false)
     }
@@ -1037,23 +1114,81 @@ export function CliSecurityPanel({
           <p className="account-hint">还没有已授权的文件夹，可通过上方按钮或直接拖入目录授权。</p>
         ) : (
           <div className="provider-list">
-            {authorizedFolders.map(grant => (
-              <div className="setting-action" key={grant.folder.id} style={{ marginTop: 0 }}>
-                <span className="truncate">@{grant.folder.name}</span>
-                <small>{grant.grantedAt.slice(0, 10)} 授权</small>
-                {onRevokeFolder && (
-                  <button
-                    type="button"
-                    className="link ml-auto"
-                    aria-label={`撤销已授权文件夹 @${grant.folder.name}`}
-                    disabled={folderBusy}
-                    onClick={() => void handleRemoveFolder(grant.folder.id)}
-                  >
-                    撤销
-                  </button>
-                )}
-              </div>
-            ))}
+            {authorizedFolders.map(grant => {
+              const shortTag = grant.folder.id.replace(/^folder-/u, '').slice(0, 6)
+              const confirmingUpgrade = confirmUpgradeFolderId === grant.folder.id
+              return (
+                <div className="provider-item" key={grant.folder.id}>
+                  <div className="provider-item-head">
+                    <strong className="truncate">
+                      @{grant.folder.name} · {shortTag}
+                    </strong>
+                    <span className="provider-badge">
+                      {grant.access === 'read-write' ? '读写' : '只读'}
+                    </span>
+                    <small className="ml-auto">{grant.grantedAt.slice(0, 10)}</small>
+                  </div>
+                  <div className="account-actions">
+                    {onUpdateFolderAccess &&
+                      (grant.access === 'read' ? (
+                        confirmingUpgrade ? (
+                          <>
+                            <button
+                              type="button"
+                              className="mini-btn primary-soft"
+                              aria-label={`确认升级读写 @${grant.folder.name}`}
+                              disabled={folderBusy}
+                              onClick={() => void handleChangeFolderAccess(grant, 'read-write')}
+                            >
+                              确认升级读写
+                            </button>
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              aria-label={`取消升级 @${grant.folder.name}`}
+                              disabled={folderBusy}
+                              onClick={() => setConfirmUpgradeFolderId(null)}
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            aria-label={`升级为读写 @${grant.folder.name}`}
+                            disabled={folderBusy}
+                            onClick={() => setConfirmUpgradeFolderId(grant.folder.id)}
+                          >
+                            升级为读写
+                          </button>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          aria-label={`改为只读 @${grant.folder.name}`}
+                          disabled={folderBusy}
+                          onClick={() => void handleChangeFolderAccess(grant, 'read')}
+                        >
+                          改为只读
+                        </button>
+                      ))}
+                    {onRevokeFolder && (
+                      <button
+                        type="button"
+                        className="mini-btn ml-auto"
+                        aria-label={`撤销已授权文件夹 @${grant.folder.name}`}
+                        disabled={folderBusy}
+                        onClick={() => void handleRemoveFolder(grant.folder.id)}
+                      >
+                        撤销
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
           </div>
         )}
       </div>
@@ -1250,6 +1385,42 @@ export function CliSecurityPanel({
               </button>
             </div>
           </>
+        )}
+
+        {cliBridges && (
+          <details className="security-advanced">
+            <summary>最近拦截记录（{violations.length}）</summary>
+            <div className="candidate-box" style={{ marginTop: 6 }}>
+              <div className="account-card-head">
+                <small>仅展示脱敏类别与时间，不含本机路径</small>
+                <button
+                  type="button"
+                  className="mini-btn ml-auto"
+                  disabled={violationsLoading}
+                  onClick={() => void loadViolations()}
+                >
+                  <RefreshCw size={12} /> {violationsLoading ? '刷新中…' : '刷新'}
+                </button>
+              </div>
+              {violationsError ? (
+                <small>{violationsError}</small>
+              ) : violations.length === 0 ? (
+                <small>暂无沙箱拦截记录。</small>
+              ) : (
+                <div className="provider-list">
+                  {violations.map(v => (
+                    <div key={v.sequence} className="account-row">
+                      <span className="provider-badge">{VIOLATION_OP_LABELS[v.operation]}</span>
+                      <small>
+                        {VIOLATION_TARGET_LABELS[v.target]} · {VIOLATION_SOURCE_LABELS[v.source]} ·{' '}
+                        {new Date(v.timestampMs).toLocaleTimeString('zh-CN', { hour12: false })}
+                      </small>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </details>
         )}
       </div>
     </div>

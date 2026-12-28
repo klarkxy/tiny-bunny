@@ -1735,6 +1735,43 @@ function App() {
     }
   }
 
+  async function handleUpdateAuthorizedFolderAccess(
+    folder: FolderRef,
+    access: 'read' | 'read-write',
+  ): Promise<boolean> {
+    if (!bridge) return false
+    try {
+      if (bridge.cliSecurity) {
+        const grants = await bridge.cliSecurity.grantFolder(folder, access)
+        setLiveShell(prev => {
+          const updatedSettings = {
+            ...prev.settings,
+            files: { ...prev.settings.files, folders: grants },
+          }
+          shellRef.current = { ...prev, settings: updatedSettings }
+          return { ...prev, settings: updatedSettings }
+        })
+      } else {
+        const updated = await bridge.updateSettings({
+          kind: 'grant-folder',
+          folder,
+          access,
+        })
+        shellRef.current = { ...shellRef.current, settings: updated }
+        setLiveShell(prev => ({ ...prev, settings: updated }))
+      }
+      notify(
+        access === 'read-write'
+          ? `已将 @${folder.name} 升级为读写授权`
+          : `已将 @${folder.name} 改为只读授权`,
+      )
+      return true
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '更新文件夹授权级别失败')
+      return false
+    }
+  }
+
   async function handleRevokeAuthorizedFolder(folderId: string): Promise<void> {
     if (!bridge) return
     try {
@@ -2109,6 +2146,7 @@ function App() {
           onClose={() => openChatDrawer(null)}
           conversationId={conversationId}
           cliChat={bridge?.cliChat}
+          cliBridges={bridge?.cliBridges}
           onNotify={notify}
           onAskBtw={handleAskBtw}
           onConversationMutated={refreshSnapshotFromCore}
@@ -2149,10 +2187,12 @@ function App() {
         cliSecurity={bridge?.cliSecurity}
         cliChat={bridge?.cliChat}
         cliExtensions={bridge?.cliExtensions}
+        cliBridges={bridge?.cliBridges}
         extensionsTab={extensionsTab}
         extensionsFocusSeq={extensionsFocusSeq}
         activeConversationId={conversationId}
         onChooseAndGrantFolder={isElectron ? handleChooseAndGrantFolder : undefined}
+        onUpdateFolderAccess={isElectron ? handleUpdateAuthorizedFolderAccess : undefined}
         onRevokeFolder={isElectron ? handleRevokeAuthorizedFolder : undefined}
         onNotify={notify}
         onAccountUpdated={refreshSettingsFromCore}
