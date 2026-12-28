@@ -7,6 +7,7 @@ import type {
   CliAccountBridge,
   CliAccountStatus,
   CliAdvisorState,
+  CliBridgesBridge,
   CliBtwInput,
   CliBtwResult,
   CliChatBridge,
@@ -14,16 +15,36 @@ import type {
   CliChatFlagState,
   CliChatSendInput,
   CliCommandResult,
+  CliCronDefinition,
+  CliCronInput,
+  CliCronPage,
+  CliCronPageQuery,
+  CliCronRun,
   CliExtensionsBridge,
   CliGoal,
   CliGoalInput,
   CliGoalPatch,
+  CliHookCreate,
+  CliHookDelete,
+  CliHookEdit,
+  CliHookList,
+  CliHookScope,
+  CliHookScopeRef,
+  CliHookScopeToggle,
+  CliHookToggle,
+  CliHookUpdate,
   CliInstalledPlugin,
   CliMcpAuthAttempt,
   CliMcpProbeResult,
   CliMcpServer,
   CliMcpServerEdit,
   CliMcpSessionOverride,
+  CliMemoryChange,
+  CliMemoryProfile,
+  CliMemoryRole,
+  CliMemoryState,
+  CliMemoryTopic,
+  CliMemoryTopicDetail,
   CliModelOption,
   CliModelSelection,
   CliOAuthProvider,
@@ -50,8 +71,10 @@ import type {
   CliRewindResult,
   CliSandboxConfig,
   CliSandboxStatus,
+  CliSandboxViolation,
   CliSecurityBridge,
   CliSession,
+  CliSessionDiff,
   CliSessionForkInput,
   CliSessionList,
   CliSessionListQuery,
@@ -61,6 +84,9 @@ import type {
   CliSkillHubCatalog,
   CliSkillPreview,
   CliSlashCommand,
+  CliTurnDiff,
+  CliTurnDiffMutationResult,
+  CliTurnDiffSelector,
   CliUsageSummary,
   CompactionResult,
   ConfirmTurnOverInput,
@@ -641,12 +667,138 @@ const cliExtensions: CliExtensionsBridge = Object.freeze({
   },
 })
 
+const cliBridges: CliBridgesBridge = Object.freeze({
+  listCronDefinitions(query?: CliCronPageQuery): Promise<CliCronPage<CliCronDefinition>> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesListCronDefinitions, query)
+  },
+
+  getCronDefinition(cronId: string): Promise<CliCronDefinition> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetCronDefinition, cronId)
+  },
+
+  createCronDefinition(input: CliCronInput): Promise<CliCronDefinition> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesCreateCronDefinition, input)
+  },
+
+  updateCronDefinition(
+    cronId: string,
+    input: Partial<CliCronInput>,
+  ): Promise<CliCronDefinition> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesUpdateCronDefinition, cronId, input)
+  },
+
+  deleteCronDefinition(cronId: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesDeleteCronDefinition, cronId)
+  },
+
+  setCronEnabled(cronId: string, enabled: boolean): Promise<CliCronDefinition> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesSetCronEnabled, cronId, enabled)
+  },
+
+  triggerCronRun(cronId: string, requestId: string): Promise<CliCronRun> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesTriggerCronRun, cronId, requestId)
+  },
+
+  listCronRuns(cronId: string, query?: CliCronPageQuery): Promise<CliCronPage<CliCronRun>> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesListCronRuns, cronId, query)
+  },
+
+  listHooks(ref: CliHookScopeRef): Promise<CliHookList> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesListHooks, ref)
+  },
+
+  beginHookEdit(
+    scope: CliHookScope,
+    hookId?: string,
+    folderId?: string,
+  ): Promise<CliHookEdit | undefined> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesBeginHookEdit, scope, hookId, folderId)
+  },
+
+  createHook(input: CliHookCreate): Promise<CliHookList & { readonly hookId: string }> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesCreateHook, input)
+  },
+
+  updateHook(input: CliHookUpdate): Promise<CliHookList & { readonly hookId: string }> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesUpdateHook, input)
+  },
+
+  deleteHook(input: CliHookDelete): Promise<CliHookList> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesDeleteHook, input)
+  },
+
+  setHookEnabled(input: CliHookToggle): Promise<CliHookList> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesSetHookEnabled, input)
+  },
+
+  setHookScopeEnabled(input: CliHookScopeToggle): Promise<CliHookList> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesSetHookScopeEnabled, input)
+  },
+
+  getSessionDiff(id: ConversationId, messageId?: string): Promise<CliSessionDiff> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetSessionDiff, id, messageId)
+  },
+
+  getTurnDiff(id: ConversationId, selector: CliTurnDiffSelector): Promise<CliTurnDiff> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetTurnDiff, id, selector)
+  },
+
+  revertTurnDiff(id: ConversationId, changeSetId: string): Promise<CliTurnDiffMutationResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesRevertTurnDiff, id, changeSetId)
+  },
+
+  reapplyTurnDiff(id: ConversationId, changeSetId: string): Promise<CliTurnDiffMutationResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesReapplyTurnDiff, id, changeSetId)
+  },
+
+  getMemoryConfig(): Promise<CliMemoryState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetMemoryConfig)
+  },
+
+  updateMemoryConfig(change: CliMemoryChange): Promise<CliMemoryState> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesUpdateMemoryConfig, change)
+  },
+
+  getUserMemory(): Promise<CliMemoryProfile> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetUserMemory)
+  },
+
+  writeUserMemory(content: string): Promise<CliMemoryProfile> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesWriteUserMemory, content)
+  },
+
+  getAgentMemory(role: CliMemoryRole): Promise<CliMemoryProfile> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetAgentMemory, role)
+  },
+
+  writeAgentMemory(role: CliMemoryRole, content: string): Promise<CliMemoryProfile> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesWriteAgentMemory, role, content)
+  },
+
+  listMemoryTopics(role: CliMemoryRole): Promise<readonly CliMemoryTopic[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesListMemoryTopics, role)
+  },
+
+  getMemoryTopic(role: CliMemoryRole, topicId: string): Promise<CliMemoryTopicDetail> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesGetMemoryTopic, role, topicId)
+  },
+
+  deleteMemoryTopic(role: CliMemoryRole, topicId: string): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesDeleteMemoryTopic, role, topicId)
+  },
+
+  listSandboxViolations(): Promise<readonly CliSandboxViolation[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.cliBridgesListSandboxViolations)
+  },
+})
+
 const bridge: BunnyBridge = {
   realtime,
   cliAccount,
   cliSecurity,
   cliChat,
   cliExtensions,
+  cliBridges,
   subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void {
     const subscriptionId = `${docSubscriptionPrefix}-sub-${++nextSubscriptionSeq}`
     let active = true
