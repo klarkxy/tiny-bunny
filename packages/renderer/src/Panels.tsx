@@ -4,9 +4,12 @@ import type {
   Board as BoardData,
   BoardTab,
   CliAccountBridge,
+  CliBridgesBridge,
   CliChatBridge,
   CliExtensionsBridge,
   CliSecurityBridge,
+  FolderGrant,
+  FolderRef,
   MiniApp,
   ModelRef,
   Settings as SettingsData,
@@ -15,6 +18,7 @@ import type {
 import { mockBoard, mockSettings } from '@tiny-bunny/shared-contract/mock-data'
 import { Progress } from './Chat'
 import { CliAccountPanel } from './CliAccountPanel'
+import { CliBridgesPanel } from './CliBridgesPanel'
 import { CliChatFlagsSection, type CliChatDrawerTab } from './CliChatPanels'
 import { CliExtensionsPanel, type ExtensionsTab } from './CliExtensionsPanel'
 import { CliSecurityPanel } from './CliSecurityPanel'
@@ -134,10 +138,12 @@ export function Settings({
   cliSecurity,
   cliChat,
   cliExtensions,
+  cliBridges,
   extensionsTab = 'mcp',
   extensionsFocusSeq = 0,
   activeConversationId,
   onChooseAndGrantFolder,
+  onUpdateFolderAccess,
   onRevokeFolder,
   onNotify,
   onAccountUpdated,
@@ -156,10 +162,12 @@ export function Settings({
   cliSecurity?: CliSecurityBridge
   cliChat?: CliChatBridge
   cliExtensions?: CliExtensionsBridge
+  cliBridges?: CliBridgesBridge
   extensionsTab?: ExtensionsTab
   extensionsFocusSeq?: number
   activeConversationId?: string
   onChooseAndGrantFolder?: () => Promise<void> | void
+  onUpdateFolderAccess?: (folder: FolderRef, access: FolderGrant['access']) => Promise<boolean> | void
   onRevokeFolder?: (folderId: string) => Promise<void> | void
   onNotify?: (message: string) => void
   onAccountUpdated?: () => void
@@ -489,10 +497,12 @@ export function Settings({
         <section>
           <CliSecurityPanel
             cliSecurity={cliSecurity}
+            cliBridges={cliBridges}
             visible={visible}
             activeConversationId={activeConversationId}
             authorizedFolders={folders}
             onChooseAndGrantFolder={onChooseAndGrantFolder}
+            onUpdateFolderAccess={onUpdateFolderAccess}
             onRevokeFolder={onRevokeFolder}
             onNotify={onNotify}
             onSecurityUpdated={onAccountUpdated}
@@ -501,6 +511,19 @@ export function Settings({
       ) : (
         <section><h3>访问中的文件夹</h3>{folders.length ? folders.map(f => <div className="setting-action" key={f.folder.id}>{f.folder.name}<small>{f.grantedAt.slice(0,10)} 授权</small>
           <button className="link ml-auto" onClick={() => { if (live && onChange) void onChange({ kind: 'revoke-folder', folderId: f.folder.id }); else grant(false) }}>撤销</button></div>) : <p>没有已授权的文件夹。</p>}</section>
+      )}
+      {live && cliBridges && (
+        <section>
+          <CliBridgesPanel
+            cliBridges={cliBridges}
+            visible={visible}
+            activeConversationId={activeConversationId}
+            authorizedFolders={folders}
+            providers={providers}
+            onUpdateFolderAccess={onUpdateFolderAccess}
+            onNotify={onNotify}
+          />
+        </section>
       )}
       {live && cliChat && (
         <section>

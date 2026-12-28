@@ -216,6 +216,8 @@ select { margin-left: auto; font-size: 13px; max-width: 60%; }
 .session-tree-btn { width: 100%; min-height: 28px; padding: 3px 7px; border-radius: 8px; justify-content: flex-start; font-size: 12px; color: var(--ink); }
 .session-tree-children { display: flex; flex-direction: column; gap: 2px; border-left: 1px solid var(--line); margin-left: 6px; }
 .session-msg-body { font-size: 13px; color: var(--ink); white-space: pre-wrap; line-height: 1.55; }
+.diff-file-card { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); }
+.diff-patch { margin: 0; padding: 6px 8px; border-radius: 7px; background: var(--paper); border: 1px solid var(--line); font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-x: auto; max-height: 180px; white-space: pre; color: var(--ink); }
 .plugins { position: relative; margin-left: auto; }
 .plugins summary { padding: 0 9px; }
 .popover { position: absolute; top: 40px; right: 0; width: 225px; box-shadow: 0 10px 38px #3013221c; z-index: 1; }

@@ -16,6 +16,7 @@ export interface BunnyBridge {
   cliSecurity?: import('./cli-security.js').CliSecurityBridge
   cliChat?: import('./cli-chat.js').CliChatBridge
   cliExtensions?: import('./cli-extensions.js').CliExtensionsBridge
+  cliBridges?: import('./cli-bridges.js').CliBridgesBridge
   swarm?: import('./swarm.js').SwarmBridge
   /** Subscribe from the last applied SSE cursor; omitted cursor starts at the live edge. */
   subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void
