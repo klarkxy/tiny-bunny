@@ -333,8 +333,6 @@ export function Settings({
     }
   }
 
-  const endpointError = endpointFeedback && !endpointFeedback.ok ? endpointFeedback.text : null
-
   return <SidePanel label="应用设置" open={visible} onClose={close}>
     <header>
       <h2>设置</h2>
@@ -394,7 +392,6 @@ export function Settings({
             <FormField
               label="接口地址"
               hint="例如 https://api.example.com/v1"
-              error={endpointError}
             >
               {fieldProps => (
                 <input
@@ -416,7 +413,6 @@ export function Settings({
             <FormField
               label="可用模型"
               hint="逗号分隔，例如 model-a, model-b"
-              error={endpointError}
             >
               {fieldProps => (
                 <input

@@ -708,12 +708,13 @@ export function CliSecurityPanel({
   const modeReady = !modeLoadError && Boolean(modeState)
   const isAdvancedModeSelected =
     modeState?.configured === 'acceptEdits' || modeState?.configured === 'off'
-  const showSandboxWarning = Boolean(
+  const warningSandboxStatus =
     sandboxStatus &&
-      (sandboxStatus.state === 'unsupported' ||
-        sandboxStatus.state === 'unavailable' ||
-        sandboxStatus.state === 'pending'),
-  )
+    (sandboxStatus.state === 'unsupported' ||
+      sandboxStatus.state === 'unavailable' ||
+      sandboxStatus.state === 'pending')
+      ? sandboxStatus
+      : null
 
   return (
     <div className="account-center">
@@ -1228,11 +1229,11 @@ export function CliSecurityPanel({
         </p>
 
         <LiveRegion politeness="polite" role="status">
-          {showSandboxWarning && sandboxStatus?.state === 'unavailable' ? (
+          {warningSandboxStatus ? (
             <div className="account-banner" data-tone="error">
               <span>
-                {sandboxStatus.reason}
-                {sandboxStatus.configured.enabled
+                {warningSandboxStatus.reason}
+                {warningSandboxStatus.configured.enabled
                   ? '（你的偏好配置已保存，但当前系统不会执行操作系统级强制隔离。）'
                   : ''}
               </span>

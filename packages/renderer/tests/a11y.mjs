@@ -329,7 +329,7 @@ function getMockBridgeInitScript(options = {}) {
         stopAll: async () => {},
         replyPermission: async () => {},
         answerQuestions: async () => {},
-        listTasks: async () => snapshotState.tasks,
+        listTasks: async () => snapshotState.board.tasks,
         listLibrary: async () => [],
         searchHistory: async (q) =>
           q.includes('空')
@@ -337,11 +337,11 @@ function getMockBridgeInitScript(options = {}) {
             : [{ id: 'h-1', sessionId: 'sess-1', title: '无障碍改造会话', snippet: '已完成对比度修复', at: '2026-06-01T10:00:00Z' }],
         markNoticeRead: async () => {},
         readMessages: async () => snapshotState.bunny.messages,
-        listMiniApps: async () => snapshotState.miniApps,
+        listMiniApps: async () => snapshotState.board.miniapps,
         getMiniAppDetail: async (appId) => ({
-          app: snapshotState.miniApps[0],
+          app: snapshotState.board.miniapps.find(a => a.id === appId) || snapshotState.board.miniapps[0],
           messages: snapshotState.bunny.messages,
-          plugins: snapshotState.plugins,
+          plugins,
           selectedPluginIds: ['plg-1'],
         }),
         updateMiniAppPlugins: async () => {},
@@ -407,10 +407,16 @@ function getMockBridgeInitScript(options = {}) {
             rulesRevision = 'rev-' + (rules.length + 1);
             return { revision: rulesRevision, rules };
           },
-          grantFolder: async () => settingsState.folders,
+          grantFolder: async () => settingsState.files.folders,
           revokeFolder: async (folderId) => {
-            settingsState = { ...settingsState, folders: settingsState.folders.filter(f => f.id !== folderId) };
-            return settingsState.folders;
+            settingsState = {
+              ...settingsState,
+              files: {
+                ...settingsState.files,
+                folders: settingsState.files.folders.filter(f => f.folder.id !== folderId),
+              },
+            };
+            return settingsState.files.folders;
           },
           getSandbox: async () => ({
             platform: 'linux',

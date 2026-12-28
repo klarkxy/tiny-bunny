@@ -51,20 +51,33 @@ export function useFocusRestore(
 ): void {
   const openerRef = useRef<HTMLElement | null>(null)
   const wasActiveRef = useRef(false)
+  const restoreRafRef = useRef<number | null>(null)
+
+  const cancelPendingRestore = () => {
+    if (restoreRafRef.current !== null) {
+      window.cancelAnimationFrame(restoreRafRef.current)
+      restoreRafRef.current = null
+    }
+  }
 
   useEffect(() => {
-    if (active && !wasActiveRef.current) {
-      const current = document.activeElement
-      openerRef.current = current instanceof HTMLElement ? current : null
-      wasActiveRef.current = true
+    if (active) {
+      cancelPendingRestore()
+      if (!wasActiveRef.current) {
+        const current = document.activeElement
+        openerRef.current = current instanceof HTMLElement ? current : null
+        wasActiveRef.current = true
+      }
       return
     }
 
-    if (!active && wasActiveRef.current) {
+    if (wasActiveRef.current) {
+      cancelPendingRestore()
       wasActiveRef.current = false
       const target = openerRef.current
       openerRef.current = null
-      window.requestAnimationFrame(() => {
+      restoreRafRef.current = window.requestAnimationFrame(() => {
+        restoreRafRef.current = null
         if (!focusElementSafely(target)) {
           focusElementSafely(fallbackRef?.current)
         }
@@ -73,12 +86,17 @@ export function useFocusRestore(
   }, [active, fallbackRef])
 
   useEffect(() => {
+    // Cancel a pending unmount restore if React StrictMode synchronously remounts.
+    cancelPendingRestore()
     return () => {
       if (!wasActiveRef.current) return
-      wasActiveRef.current = false
-      const target = openerRef.current
-      openerRef.current = null
-      window.requestAnimationFrame(() => {
+      cancelPendingRestore()
+      restoreRafRef.current = window.requestAnimationFrame(() => {
+        restoreRafRef.current = null
+        if (!wasActiveRef.current) return
+        wasActiveRef.current = false
+        const target = openerRef.current
+        openerRef.current = null
         if (!focusElementSafely(target)) {
           focusElementSafely(fallbackRef?.current)
         }
