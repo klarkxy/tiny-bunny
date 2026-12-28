@@ -175,7 +175,7 @@ interface PendingSandboxActivation {
   readonly config: CliSandboxConfig;
   readonly denyReadCount: number;
   readonly runtimeConfigKey: string;
-  readonly expectedGeneration?: number;
+  readonly expectedGeneration: number;
 }
 
 function canonicalSandboxRuntimeKey(candidate: Record<string, unknown>): string {
@@ -1561,12 +1561,18 @@ export class CliSecurityService {
     readonly candidate: Record<string, unknown>;
     readonly unresolvedGrantedFolderIds: readonly string[];
   } {
+    const grantsConfirmed = this.deps.settings.isFolderGrantsSnapshotConfirmed();
     const grantedIds = this.getGrantedFolderIdSet();
     const denyRead: string[] = [];
     const denyWrite: string[] = [];
     const unresolvedGrantedFolderIds: string[] = [];
 
     for (const folderId of configured.filesystem.denyReadFolderIds) {
+      if (!grantsConfirmed) {
+        // settings.json failed to read/parse: never treat unconfirmed folder IDs as revoked.
+        unresolvedGrantedFolderIds.push(folderId);
+        continue;
+      }
       if (!grantedIds.has(folderId)) {
         // Confirmed revoked grant: omit from runtime deny list.
         continue;
@@ -1579,6 +1585,10 @@ export class CliSecurityService {
       }
     }
     for (const folderId of configured.filesystem.denyWriteFolderIds) {
+      if (!grantsConfirmed) {
+        unresolvedGrantedFolderIds.push(folderId);
+        continue;
+      }
       if (!grantedIds.has(folderId)) {
         continue;
       }
@@ -1633,24 +1643,44 @@ export class CliSecurityService {
 
         const platform = this.deps.platform ?? process.platform;
         const cur = cloneSandboxConfig(this.persisted.sandbox);
-        // Only prune folder IDs that are genuinely revoked from settings.json; never delete
-        // active grants whose private path mapping is merely temporarily unreadable.
-        const grantedIds = this.getGrantedFolderIdSet();
-        const prunedDenyRead = cur.filesystem.denyReadFolderIds.filter((id) => grantedIds.has(id));
-        const prunedDenyWrite = cur.filesystem.denyWriteFolderIds.filter((id) => grantedIds.has(id));
-        const nextSandbox: CliSandboxConfig = {
-          ...cur,
-          filesystem: {
-            ...cur.filesystem,
-            denyReadFolderIds: prunedDenyRead,
-            denyWriteFolderIds: prunedDenyWrite,
-          },
-        };
-        if (
-          prunedDenyRead.length !== cur.filesystem.denyReadFolderIds.length ||
-          prunedDenyWrite.length !== cur.filesystem.denyWriteFolderIds.length
+        const grantsConfirmed = this.deps.settings.isFolderGrantsSnapshotConfirmed();
+        let nextSandbox = cur;
+
+        if (grantsConfirmed) {
+          // Only prune folder IDs that are genuinely revoked from a confirmed settings.json load;
+          // never delete active grants whose private path mapping is merely temporarily unreadable.
+          const grantedIds = this.getGrantedFolderIdSet();
+          const prunedDenyRead = cur.filesystem.denyReadFolderIds.filter((id) => grantedIds.has(id));
+          const prunedDenyWrite = cur.filesystem.denyWriteFolderIds.filter((id) => grantedIds.has(id));
+          nextSandbox = {
+            ...cur,
+            filesystem: {
+              ...cur.filesystem,
+              denyReadFolderIds: prunedDenyRead,
+              denyWriteFolderIds: prunedDenyWrite,
+            },
+          };
+          if (
+            prunedDenyRead.length !== cur.filesystem.denyReadFolderIds.length ||
+            prunedDenyWrite.length !== cur.filesystem.denyWriteFolderIds.length
+          ) {
+            this.commitSandboxPersistedState(nextSandbox, true);
+          }
+        } else if (
+          cur.filesystem.denyReadFolderIds.length > 0 ||
+          cur.filesystem.denyWriteFolderIds.length > 0
         ) {
-          this.commitSandboxPersistedState(nextSandbox, true);
+          // settings.json failed to load: preserve folder restrictions & keep pending sync without
+          // mutating private-security.json or submitting a stripped policy to config.yaml.
+          this.confirmedAppliedSandbox = undefined;
+          this.pendingActivationSandbox = undefined;
+          if (!this.persisted.sandboxPendingSync) {
+            this.commitPersistedSecurity({
+              ...this.persisted,
+              sandboxPendingSync: true,
+            });
+          }
+          return;
         }
         this.sandboxUpdating = true;
         try {
@@ -1884,12 +1914,13 @@ export class CliSecurityService {
         const changedFieldsConfirmed =
           !runtimeConfigChanged ||
           (resultChangedFields !== undefined && resultChangedFields.length > 0);
-        const applyResultConfirmed =
+        const initializingResultConfirmed =
           resultGen !== undefined &&
           resultActivation !== 'disabled-retiring' &&
-          st.effectiveGeneration === resultGen &&
           generationAdvanced &&
           changedFieldsConfirmed;
+        const applyResultConfirmed =
+          initializingResultConfirmed && st.effectiveGeneration === resultGen;
 
         if (
           applyResultConfirmed &&
@@ -1910,7 +1941,7 @@ export class CliSecurityService {
               sandboxPendingSync: false,
             });
           }
-        } else if (st.state === 'initializing' && resultActivation !== 'disabled-retiring') {
+        } else if (st.state === 'initializing' && initializingResultConfirmed) {
           this.confirmedAppliedSandbox = undefined;
           this.pendingActivationSandbox = {
             host,
@@ -1918,7 +1949,7 @@ export class CliSecurityService {
             config: cloneSandboxConfig(safeConfigured),
             denyReadCount: submittedDenyReadCount,
             runtimeConfigKey: submittedRuntimeConfigKey,
-            ...(resultGen !== undefined ? { expectedGeneration: resultGen } : {}),
+            expectedGeneration: resultGen,
           };
           if (!this.persisted.sandboxPendingSync) {
             this.commitPersistedSecurity({
@@ -1953,8 +1984,7 @@ export class CliSecurityService {
       this.pendingActivationSandbox &&
       this.pendingActivationSandbox.host === host &&
       this.pendingActivationSandbox.configVersion === this.sandboxConfigVersion &&
-      (this.pendingActivationSandbox.expectedGeneration === undefined ||
-        st.effectiveGeneration >= this.pendingActivationSandbox.expectedGeneration) &&
+      st.effectiveGeneration === this.pendingActivationSandbox.expectedGeneration &&
       doesBackendStatusMatchSubmittedPolicy(
         st,
         this.pendingActivationSandbox.config,

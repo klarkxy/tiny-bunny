@@ -537,6 +537,7 @@ export class MainHookConfigManager {
   private readonly store = new Map<string, StoredHookEditEntry>()
   private readonly folderGrantGenerations = new Map<string, number>()
   private promptInFlight = false
+  private disposed = false
 
   constructor(options: HookConfigManagerOptions) {
     this.getParentWindow = options.getParentWindow
@@ -577,6 +578,9 @@ export class MainHookConfigManager {
     senderId: number,
     initial: HookEditMetaInitial,
   ): Promise<CliHookEdit | undefined> {
+    if (this.disposed) {
+      throw new Error('钩子编辑管理器已关闭，无法发起编辑。')
+    }
     if (this.promptInFlight) {
       throw new Error('已有一个钩子编辑窗口正在打开，请先完成或关闭。')
     }
@@ -597,7 +601,7 @@ export class MainHookConfigManager {
     this.promptInFlight = true
     try {
       const draft = await this.promptConfigImpl(initial)
-      if (!draft) return undefined
+      if (!draft || this.disposed) return undefined
 
       if (
         initial.scope === 'project' &&
@@ -620,6 +624,7 @@ export class MainHookConfigManager {
         }
       }
 
+      if (this.disposed) return undefined
       this.pruneExpired()
       const editId = `hook-${randomUUID()}`
       const expiresAtMs = Date.now() + this.ttlMs
@@ -724,6 +729,7 @@ export class MainHookConfigManager {
   }
 
   dispose(): void {
+    this.disposed = true
     this.store.clear()
     this.folderGrantGenerations.clear()
   }

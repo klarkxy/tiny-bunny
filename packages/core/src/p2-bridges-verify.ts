@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -1295,6 +1296,10 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     // Regression (R5 #9): concurrent getTurnDiff + revertTurnDiff on the same changeSetId
     // must NEVER return stale `canUndo: true` after revert transitions eligibility to reapply-only.
     let releaseRaceRead!: () => void;
+    let enteredRaceRead!: () => void;
+    const enteredRaceReadPromise = new Promise<void>((resolve) => {
+      enteredRaceRead = resolve;
+    });
     let raceReadCount = 0;
     let raceReverted = false;
     (diffBridge as { getTurnDiff: typeof diffBridge.getTurnDiff }).getTurnDiff = async () => {
@@ -1302,6 +1307,7 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       if (raceReadCount === 1) {
         await new Promise<void>((resolve) => {
           releaseRaceRead = resolve;
+          enteredRaceRead();
         });
         return {
           changeSetId: 'cs-turn-1',
@@ -1340,8 +1346,23 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({ changeSetId: 'cs-turn-1' }),
     });
-    // Wait briefly so raceRead enters getTurnDiff before triggering revert
-    await new Promise((r) => setTimeout(r, 30));
+    let raceWaitTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        enteredRaceReadPromise,
+        raceReadPromise.then((res) => {
+          throw new Error(`raceRead settled before entering getTurnDiff: ${res.status} ${res.body}`);
+        }),
+        new Promise<never>((_, reject) => {
+          raceWaitTimer = setTimeout(
+            () => reject(new Error('Timed out waiting for raceRead to enter getTurnDiff')),
+            5_000,
+          );
+        }),
+      ]);
+    } finally {
+      if (raceWaitTimer) clearTimeout(raceWaitTimer);
+    }
     const raceRevertRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
@@ -1774,7 +1795,8 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         | 'throw-plain-error'
         | 'stale-policy'
         | 'same-count-no-gen'
-        | 'initializing' = 'normal';
+        | 'initializing'
+        | 'initializing-no-gen' = 'normal';
       let releaseUpdateCfg: (() => void) | undefined;
 
       try {
@@ -1804,6 +1826,15 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
             return {
               effectiveGeneration: sbGen,
               activation: 'applied-live-global',
+              changedFields: [],
+            } as never;
+          }
+          if (mockApplyMode === 'initializing-no-gen') {
+            // Simulate backend reporting `initializing` without advancing generation / changedFields.
+            sbState = 'initializing';
+            return {
+              effectiveGeneration: sbGen,
+              activation: 'initialized',
               changedFields: [],
             } as never;
           }
@@ -2094,6 +2125,38 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         );
         assert.equal('effective' in sameCountSwapStatus, false);
 
+        // Regression (R5 P1 c71b2611cc32): initializing backend without generation advance /
+        // changedFields must NOT register pendingActivationSandbox or promote to enforced on ready!
+        mockApplyMode = 'initializing-no-gen';
+        const initNoGenPutRes = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'PUT',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+          body: JSON.stringify({
+            enabled: true,
+            filesystem: { mode: 'delete_guard', denyReadFolderIds: [], denyWriteFolderIds: [] },
+            network: { mode: 'deny', deniedDomains: ['same-count-init-stale.example'] },
+            localAccess: 'restricted',
+          }),
+        });
+        assert.equal(initNoGenPutRes.status, 200);
+        sbState = 'ready';
+        const initNoGenGetRes = await rawHttpRequest({
+          port: syncedLiveServer.port,
+          method: 'GET',
+          path: '/v1/cli/security/sandbox',
+          headers: authHeaders(syncedLiveServer.ownerToken, syncedLiveServer.port),
+        });
+        assert.equal(initNoGenGetRes.status, 200);
+        const initNoGenStatus = initNoGenGetRes.json<CliSandboxStatus>();
+        assert.notEqual(
+          initNoGenStatus.state,
+          'enforced',
+          'Initializing backend without generation advance/changedFields must NEVER promote stale policy to enforced (c71b2611cc32)',
+        );
+        assert.equal('effective' in initNoGenStatus, false);
+
         // Regression (R3 #3 93215174407c): older initializing config A finishing after newer config B
         // failed updateConfig must NOT promote A or clear config B's sandboxPendingSync!
         mockApplyMode = 'initializing';
@@ -2163,6 +2226,90 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       }
     } finally {
       await syncedLiveServer.close();
+    }
+
+    // Regression (R5 P1 670a7678b980): corrupt/unreadable settings.json on startup must NEVER
+    // permanently prune sandbox folder restrictions from private-security.json or submit a stripped policy.
+    const corruptSettingsDir = path.join(runRoot, 'sandbox-corrupt-settings-data');
+    mkdirSync(corruptSettingsDir, { recursive: true });
+    const seedCorruptServer = await startCoreServer({
+      dataDir: corruptSettingsDir,
+      runtimeMode: 'offline',
+      platform: 'darwin',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    try {
+      const seedGrantRes = await rawHttpRequest({
+        port: seedCorruptServer.port,
+        method: 'POST',
+        path: '/v1/folders/grants',
+        headers: authHeaders(seedCorruptServer.ownerToken, seedCorruptServer.port),
+        body: JSON.stringify({
+          folder: { id: 'secret-deny-folder', name: 'authorized-project', kind: 'folder' },
+          path: projectDir,
+          access: 'read-write',
+        }),
+      });
+      assert.equal(seedGrantRes.status, 200, seedGrantRes.body);
+      const seedSandboxRes = await rawHttpRequest({
+        port: seedCorruptServer.port,
+        method: 'PUT',
+        path: '/v1/cli/security/sandbox',
+        headers: authHeaders(seedCorruptServer.ownerToken, seedCorruptServer.port),
+        body: JSON.stringify({
+          enabled: true,
+          filesystem: {
+            mode: 'delete_guard',
+            denyReadFolderIds: ['secret-deny-folder'],
+            denyWriteFolderIds: ['secret-deny-folder'],
+          },
+          network: { mode: 'allow_all', deniedDomains: [] },
+          localAccess: 'restricted',
+        }),
+      });
+      assert.equal(seedSandboxRes.status, 200, seedSandboxRes.body);
+    } finally {
+      await seedCorruptServer.close();
+    }
+
+    // Corrupt settings.json temporarily and boot live runtime -> restrictions MUST survive!
+    const settingsJsonPath = path.join(corruptSettingsDir, 'settings.json');
+    const savedValidSettingsJson = readFileSync(settingsJsonPath, 'utf8');
+    writeFileSync(settingsJsonPath, '{corrupted-json-not-readable', 'utf8');
+    const corruptBootServer = await startCoreServer({
+      dataDir: corruptSettingsDir,
+      runtimeMode: 'live',
+      platform: 'darwin',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    try {
+      await (
+        corruptBootServer.engine as unknown as {
+          ensureLiveRuntime(): Promise<TinyBunnyRuntimeHost | undefined>;
+        }
+      ).ensureLiveRuntime();
+      const persistedAfterCorruptBoot = JSON.parse(
+        readFileSync(path.join(corruptSettingsDir, 'private-security.json'), 'utf8'),
+      ) as {
+        sandbox?: { filesystem?: { denyReadFolderIds?: string[]; denyWriteFolderIds?: string[] } };
+        sandboxPendingSync?: boolean;
+      };
+      assert.deepEqual(
+        persistedAfterCorruptBoot.sandbox?.filesystem?.denyReadFolderIds,
+        ['secret-deny-folder'],
+        'Unreadable settings.json at startup must NOT wipe sandbox denyReadFolderIds (670a7678b980)',
+      );
+      assert.deepEqual(
+        persistedAfterCorruptBoot.sandbox?.filesystem?.denyWriteFolderIds,
+        ['secret-deny-folder'],
+        'Unreadable settings.json at startup must NOT wipe sandbox denyWriteFolderIds (670a7678b980)',
+      );
+      assert.equal(persistedAfterCorruptBoot.sandboxPendingSync, true);
+    } finally {
+      await corruptBootServer.close();
+      writeFileSync(settingsJsonPath, savedValidSettingsJson, 'utf8');
     }
 
     const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
