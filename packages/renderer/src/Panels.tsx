@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { memo, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react'
 import { BarChart3, Calendar, ChevronRight, Compass, FileText, Flower2, History, Images, Paintbrush, Sheet, X } from 'lucide-react'
 import type {
   Board as BoardData,
@@ -21,13 +21,20 @@ import { CliSecurityPanel } from './CliSecurityPanel'
 
 const tabs = { tasks: '正在做', library: '抽屉', miniapps: '小程序' }
 const icons = [FileText, Sheet, Paintbrush, Calendar, Images]
-export function Board({ tab, show, enter, history, decision, board = mockBoard, onSearch, onOpenCliPanel }: {
+export const Board = memo(function Board({ tab, show, enter, history, decision, board = mockBoard, onSearch, onOpenCliPanel }: {
   tab: BoardTab; show: (tab?: BoardTab) => void; enter: (app: MiniApp) => void
   history: { who: string; text: string }[]; decision?: string
   board?: BoardData; onSearch?: (query: string) => void
   onOpenCliPanel?: (drawer: CliChatDrawerTab) => void
 }) {
   const [query, search] = useState('')
+  const miniappsById = useMemo(() => {
+    const map = new Map<string, MiniApp>()
+    for (const app of board.miniapps) {
+      if (!map.has(app.id)) map.set(app.id, app)
+    }
+    return map
+  }, [board.miniapps])
   const term = query.trim().toLowerCase()
   const results = onSearch ? history : history.filter(item => item.text.toLowerCase().includes(term))
   return <aside>
@@ -39,7 +46,7 @@ export function Board({ tab, show, enter, history, decision, board = mockBoard, 
           <div><strong>{task.title}</strong><p>{task.id === 'costs' && decision ? decision : task.label}</p></div>
           <small className="ml-auto">{task.updatedAt.slice(11,16)}</small></div>)}
       {tab === 'library' && board.library.map(item => {
-        const app = board.miniapps.find(a => a.id === item.appId)
+        const app = item.appId ? miniappsById.get(item.appId) : undefined
         const body = <>{item.kind === 'table' ? <Sheet/> : <FileText/>}<div><strong>{item.title}</strong><p>{item.summary}</p></div></>
         return app ? <button className="row" key={item.id} onClick={() => enter(app)}>{body}<ChevronRight className="ml-auto"/></button>
           : <details key={item.id}><summary className="row">{body}<ChevronRight className="ml-auto"/></summary><p>确认摊位、联系摊主、定物料、核报价、排班、分工、布场、检查入口。</p></details>
@@ -68,7 +75,7 @@ export function Board({ tab, show, enter, history, decision, board = mockBoard, 
       )}
     </div>
   </aside>
-}
+})
 
 const roles = { bunny: 'Bunny · 对话', planner: 'Planner · 规划', worker: 'Worker · 执行', detail: '小程序 · 细节' }
 
@@ -176,12 +183,15 @@ export function Settings({
     extensionsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }, [visible, extensionsFocusSeq])
 
-  const knownModelKeys = new Set<string>()
-  for (const p of providers) {
-    for (const modelId of p.models) {
-      knownModelKeys.add(encodeModelRef({ providerId: p.id, modelId }))
+  const knownModelKeys = useMemo(() => {
+    const keys = new Set<string>()
+    for (const p of providers) {
+      for (const modelId of p.models) {
+        keys.add(encodeModelRef({ providerId: p.id, modelId }))
+      }
     }
-  }
+    return keys
+  }, [providers])
 
   async function submitKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -490,7 +500,7 @@ export function Settings({
   </aside>
 }
 
-export function Paper({ app, edits, signature, back, board = mockBoard }: { app: MiniApp; edits: string[]; signature?: string; back: () => void; board?: BoardData }) {
+export const Paper = memo(function Paper({ app, edits, signature, back, board = mockBoard }: { app: MiniApp; edits: string[]; signature?: string; back: () => void; board?: BoardData }) {
   const item = board.library.find(i => i.appId === app.id)
   return <aside className="paper">
     <header><button className="mobile" onClick={back}>返回对话</button><strong>{item?.title ?? app.name}</strong><small className="ml-auto">预览</small></header>
@@ -503,4 +513,4 @@ export function Paper({ app, edits, signature, back, board = mockBoard }: { app:
       {edits.map((text, index) => <blockquote key={index}>{text}</blockquote>)}
     </article></div>
   </aside>
-}
+})

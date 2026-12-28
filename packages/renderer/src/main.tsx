@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ArrowLeft, Blocks, LayoutGrid, PanelRight, Rabbit, Settings2 } from 'lucide-react'
 import type {
@@ -11,9 +11,7 @@ import type {
   CompactionResult,
   ConversationId,
   ConversationQueue,
-  CoreEvent,
   DeliveryMode,
-  DetailState,
   FolderRef,
   HistoryEntry,
   MiniApp,
@@ -31,6 +29,12 @@ import { BtwCard, CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels'
 import type { ExtensionsTab } from './CliExtensionsPanel'
 import { Board, Paper, Settings } from './Panels'
 import { PREVIEW_SLASH_COMMANDS, normalizeCommandName } from './SlashMenu'
+import {
+  applyCoreEvents,
+  createCoreEventBatcher,
+  ensureDetail,
+  type CoreEventBatcher,
+} from './streaming-events'
 import './style.css'
 
 type LayoutMode = 'narrow' | 'expanded' | 'desk'
@@ -189,172 +193,9 @@ function projectHistory(entries: readonly HistoryEntry[], state: ShellState) {
   }))
 }
 
-function upsertById<T extends { id: string }>(
-  list: readonly T[],
-  item: T,
-  position: 'start' | 'end' = 'end',
-): readonly T[] {
-  const index = list.findIndex(entry => entry.id === item.id)
-  if (index >= 0) {
-    const copy = [...list]
-    copy[index] = item
-    return copy
-  }
-  return position === 'start' ? [item, ...list] : [...list, item]
-}
-
-function ensureDetail(state: ShellState, appId: string): DetailState {
-  const existing = state.details[appId]
-  if (existing) return existing
-  const app = state.board.miniapps.find(item => item.id === appId)
-  return {
-    source: { kind: 'miniapp', appId },
-    sessionId: `${appId}-chat`,
-    segmentId: `${appId}-1`,
-    status: { state: 'idle', label: '我在' },
-    messages: [],
-    plugins: app ? [{ id: app.id, name: app.name, own: true, active: true, selected: true }] : [],
-  }
-}
-
-function applyMessageDelta(
-  messages: readonly ChatMessage[],
-  messageId: string,
-  text: string,
-  at: string,
-): readonly ChatMessage[] {
-  const index = messages.findIndex(m => m.id === messageId)
-  if (index >= 0) {
-    const existing = messages[index]!
-    if (existing.kind === 'assistant') {
-      const copy = [...messages]
-      copy[index] = { ...existing, phase: 'streaming', text: existing.text + text }
-      return copy
-    }
-    return messages
-  }
-  return [
-    ...messages,
-    { id: messageId, kind: 'assistant', phase: 'streaming', text, artifacts: [], at },
-  ]
-}
-
-function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
-  switch (event.type) {
-    case 'message.delta': {
-      if (event.source.kind === 'bunny') {
-        if (event.segmentId !== state.bunny.segmentId) return state
-        return {
-          ...state,
-          bunny: {
-            ...state.bunny,
-            messages: applyMessageDelta(state.bunny.messages, event.messageId, event.text, event.at),
-          },
-        }
-      }
-      const existing = state.details[event.source.appId]
-      if (existing && event.segmentId !== existing.segmentId) return state
-      const detail = existing ?? ensureDetail(state, event.source.appId)
-      return {
-        ...state,
-        details: {
-          ...state.details,
-          [event.source.appId]: {
-            ...detail,
-            segmentId: event.segmentId,
-            messages: applyMessageDelta(detail.messages, event.messageId, event.text, event.at),
-          },
-        },
-      }
-    }
-    case 'message.upsert': {
-      if (event.source.kind === 'bunny') {
-        if (event.segmentId !== state.bunny.segmentId) return state
-        return {
-          ...state,
-          bunny: {
-            ...state.bunny,
-            messages: upsertById(state.bunny.messages, event.message),
-          },
-        }
-      }
-      if (event.source.kind === 'miniapp') {
-        const existing = state.details[event.source.appId]
-        if (existing && event.segmentId !== existing.segmentId) return state
-        const detail = existing ?? ensureDetail(state, event.source.appId)
-        return {
-          ...state,
-          details: {
-            ...state.details,
-            [event.source.appId]: {
-              ...detail,
-              segmentId: event.segmentId,
-              messages: upsertById(detail.messages, event.message),
-            },
-          },
-        }
-      }
-      return state
-    }
-    case 'status.changed': {
-      if (event.source.kind === 'bunny') {
-        return { ...state, bunny: { ...state.bunny, status: event.status } }
-      }
-      const detail = ensureDetail(state, event.source.appId)
-      return {
-        ...state,
-        details: {
-          ...state.details,
-          [event.source.appId]: { ...detail, status: event.status },
-        },
-      }
-    }
-    case 'segment.changed': {
-      if (event.source.kind === 'bunny') {
-        return {
-          ...state,
-          bunny: { ...state.bunny, segmentId: event.segmentId, messages: [] },
-        }
-      }
-      const detail = ensureDetail(state, event.source.appId)
-      return {
-        ...state,
-        details: {
-          ...state.details,
-          [event.source.appId]: {
-            ...detail,
-            segmentId: event.segmentId,
-            messages: [],
-            plugins: detail.plugins.map(p => ({ ...p, active: p.selected })),
-          },
-        },
-      }
-    }
-    case 'task.changed':
-      return {
-        ...state,
-        board: { ...state.board, tasks: upsertById(state.board.tasks, event.task, 'start') },
-      }
-    case 'library.added':
-      return {
-        ...state,
-        board: { ...state.board, library: upsertById(state.board.library, event.item, 'start') },
-      }
-    case 'card.changed':
-      return { ...state, cards: upsertById(state.cards, event.card) }
-    case 'miniapp.changed':
-      return {
-        ...state,
-        board: { ...state.board, miniapps: upsertById(state.board.miniapps, event.app) },
-      }
-    case 'composer.draft.appended':
-      return state
-    case 'notice.changed':
-      return { ...state, notices: upsertById(state.notices, event.notice, 'start') }
-    case 'notice.read':
-      return { ...state, notices: state.notices.filter(n => n.id !== event.noticeId) }
-  }
-}
+const EMPTY_ATTACHMENTS: readonly AttachmentRef[] = []
+const EMPTY_FOLDERS: readonly FolderRef[] = []
+const EMPTY_QUEUE: readonly QueuedMessage[] = []
 
 const initialMockThreads: Record<string, readonly ChatMessage[]> = {
   bunny: mockShell.bunny.messages,
@@ -368,7 +209,7 @@ for (const app of mockShell.board.miniapps) {
 }
 const mockHistorySeed = projectHistory(mockHistory, mockShell)
 
-function App() {
+export function App() {
   const isElectron = Boolean(bridge)
   const [liveShell, setLiveShell] = useState<ShellState>(emptyLiveShell)
   const [appId, setAppId] = useState<string>()
@@ -396,6 +237,7 @@ function App() {
   const show = useCallback((next?: BoardTab | 'settings') => {
     setPanel(next)
     if (next) setChatDrawer(null)
+    if (next !== 'settings') setExtensionsFocusSeq(0)
   }, [])
 
   const openChatDrawer = useCallback((next: CliChatDrawerTab | null) => {
@@ -435,6 +277,8 @@ function App() {
   const [submittingCardId, setSubmittingCardId] = useState<string>()
   const [allowAlwaysByCardId, setAllowAlwaysByCardId] = useState<Record<string, boolean>>({})
   const feed = useRef<HTMLDivElement>(null)
+  const scrollRafRef = useRef<number | null>(null)
+  const eventBatcherRef = useRef<CoreEventBatcher | null>(null)
   const shellRef = useRef<ShellState>(liveShell)
   const queuesRef = useRef<Record<string, ConversationQueue>>(queues)
   const turnOverConfirmationsRef =
@@ -462,11 +306,11 @@ function App() {
       : liveShell.bunny.segmentId
     : 'mock'
   const draft = drafts[conversationKey] ?? ''
-  const attachments = pendingAttachments[conversationKey] ?? []
-  const folders = pendingFolders[conversationKey] ?? []
+  const attachments = pendingAttachments[conversationKey] ?? EMPTY_ATTACHMENTS
+  const folders = pendingFolders[conversationKey] ?? EMPTY_FOLDERS
   const deliveryMode: 'steer' | 'enqueue' = deliveryModes[conversationKey] ?? 'enqueue'
   const activeQueue = queues[conversationId]
-  const queueMessages: readonly QueuedMessage[] = activeQueue?.messages ?? []
+  const queueMessages: readonly QueuedMessage[] = activeQueue?.messages ?? EMPTY_QUEUE
   const turnOverError = turnOverErrors[conversationKey]
   const pendingTurnOver = turnOverConfirmations[conversationKey]
 
@@ -475,23 +319,36 @@ function App() {
       ? (liveShell.details[app.id]?.messages ?? [])
       : liveShell.bunny.messages
     : (mockThreads[conversationKey] ?? [])
+  const messagesRef = useRef<readonly ChatMessage[]>(messages)
+  messagesRef.current = messages
 
   const activePlugins: readonly PluginSelection[] = isElectron
     ? app
       ? (liveShell.details[app.id]?.plugins ?? [{ ...app, own: true, active: true, selected: true }])
       : []
     : (mockPlugins[conversationKey] ?? [])
+  const activePluginsRef = useRef<readonly PluginSelection[]>(activePlugins)
+  activePluginsRef.current = activePlugins
 
-  const appEdits: string[] = app
-    ? isElectron
-      ? messages
-          .filter(
-            (m): m is Extract<ChatMessage, { kind: 'user' }> =>
-              m.kind === 'user' && m.text.trim().length > 0,
-          )
-          .map(m => m.text)
-      : (edits[conversationKey] ?? [])
-    : []
+  const prevAppEditsRef = useRef<string[]>([])
+  const appEdits: string[] = useMemo(() => {
+    const next = app
+      ? isElectron
+        ? messages
+            .filter(
+              (m): m is Extract<ChatMessage, { kind: 'user' }> =>
+                m.kind === 'user' && m.text.trim().length > 0,
+            )
+            .map(m => m.text)
+        : (edits[conversationKey] ?? [])
+      : []
+    const prev = prevAppEditsRef.current
+    if (prev.length === next.length && prev.every((value, idx) => value === next[idx])) {
+      return prev
+    }
+    prevAppEditsRef.current = next
+    return next
+  }, [app, isElectron, messages, edits, conversationKey])
 
   const pending = activeShell.cards.filter(c => c.state === 'pending' && !answers[c.id])
   const card = pending.find(c =>
@@ -507,8 +364,12 @@ function App() {
         ? mockStatuses.idle
         : mockStatuses.background
   const busy = status.state === 'working' || status.state === 'waiting'
-  const runningTasks = activeShell.board.tasks.filter(
-    t => t.state === 'running' || t.state === 'queued' || t.state === 'waiting',
+  const runningTasks = useMemo(
+    () =>
+      activeShell.board.tasks.filter(
+        t => t.state === 'running' || t.state === 'queued' || t.state === 'waiting',
+      ),
+    [activeShell.board.tasks],
   )
   const boardOpen = !!panel && panel !== 'settings'
   const notice = activeShell.notices.find(
@@ -595,9 +456,18 @@ function App() {
         }
         void refreshHistory('')
 
+        eventBatcherRef.current?.dispose()
+        const batcher = createCoreEventBatcher({
+          onApply: events => {
+            if (cancelled) return
+            setLiveShell(prev => applyCoreEvents(prev, events))
+          },
+        })
+        eventBatcherRef.current = batcher
+
         unsubscribe = bridge.subscribe({ afterCursor: snapshot.cursor }, event => {
           if (cancelled) return
-          setLiveShell(prev => applyCoreEvent(prev, event))
+          batcher.push(event)
           if (event.type === 'composer.draft.appended') {
             const draftKey = toMiniAppDraftKey(event.conversationId)
             setDrafts(prev => {
@@ -642,6 +512,8 @@ function App() {
     return () => {
       cancelled = true
       if (retryTimer !== undefined) window.clearTimeout(retryTimer)
+      eventBatcherRef.current?.dispose()
+      eventBatcherRef.current = null
       unsubscribe?.()
     }
   }, [refreshHistory])
@@ -850,30 +722,54 @@ function App() {
     [],
   )
 
-  async function handleUnmatchedSlashCommand(token: string, args: string) {
-    const targetKey = conversationKey
-    const name = normalizeCommandName(token)
-    if (name === 'btw' || name === 'side') {
-      if (!args.trim()) {
-        setDrafts(prev => ({ ...prev, [targetKey]: '/btw ' }))
-        notify('请在 /btw 后写下想顺手问的问题')
+  const handleCompact = useCallback(
+    async (customInstructions?: string): Promise<CompactionResult | void> => {
+      const trimmed = customInstructions?.trim() || undefined
+      const realtime = bridge?.realtime
+      if (!realtime) {
+        notify(trimmed ? `已按「${trimmed}」压缩上下文（预览模式）` : '已压缩上下文（预览模式）')
+        return { status: 'compacted' }
+      }
+      try {
+        const result = await realtime.compactConversation(conversationId, trimmed)
+        notify(formatCompactionResult(result))
+        return result
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '压缩上下文失败，原对话已保留')
+        return { status: 'failed', code: 'compaction-failed' }
+      }
+    },
+    [conversationId],
+  )
+
+  const handleUnmatchedSlashCommand = useCallback(
+    async (token: string, args: string) => {
+      const targetKey = conversationKey
+      const name = normalizeCommandName(token)
+      if (name === 'btw' || name === 'side') {
+        if (!args.trim()) {
+          setDrafts(prev => ({ ...prev, [targetKey]: '/btw ' }))
+          notify('请在 /btw 后写下想顺手问的问题')
+          return
+        }
+        setDrafts(prev => ({ ...prev, [targetKey]: '' }))
+        await handleAskBtw(args)
         return
       }
-      setDrafts(prev => ({ ...prev, [targetKey]: '' }))
-      await handleAskBtw(args)
-      return
-    }
-    if (slashCommandsStatus === 'loading' || slashCommandsLoading) {
-      notify('命令目录正在加载，已为你保留输入，请稍候再试')
-      return
-    }
-    if (slashCommandsStatus === 'error') {
-      loadSlashCommands()
-      notify('命令目录暂未就绪，正在重试加载，已为你保留输入')
-    }
-  }
+      if (slashCommandsStatus === 'loading' || slashCommandsLoading) {
+        notify('命令目录正在加载，已为你保留输入，请稍候再试')
+        return
+      }
+      if (slashCommandsStatus === 'error') {
+        loadSlashCommands()
+        notify('命令目录暂未就绪，正在重试加载，已为你保留输入')
+      }
+    },
+    [conversationKey, handleAskBtw, loadSlashCommands, slashCommandsLoading, slashCommandsStatus],
+  )
 
-  async function handleExecuteSlashCommand(command: CliSlashCommand, args: string) {
+  const handleExecuteSlashCommand = useCallback(
+    async (command: CliSlashCommand, args: string) => {
     const targetKey = conversationKey
     const targetConvId = conversationId
     const name = normalizeCommandName(command.name)
@@ -1001,7 +897,16 @@ function App() {
     } catch (err) {
       notify(err instanceof Error ? err.message : `执行 /${name} 失败`)
     }
-  }
+  }, [
+    conversationId,
+    conversationKey,
+    handleAskBtw,
+    handleCompact,
+    openChatDrawer,
+    openExtensionsTab,
+    refreshSnapshotFromCore,
+    show,
+  ])
 
   useEffect(() => {
     if (!toast) return
@@ -1010,48 +915,68 @@ function App() {
   }, [toast])
 
   useEffect(() => {
-    feed.current?.scrollTo(0, feed.current.scrollHeight)
+    if (scrollRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollRafRef.current)
+    }
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null
+      const el = feed.current
+      if (el) {
+        el.scrollTo(0, el.scrollHeight)
+      }
+    })
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current)
+        scrollRafRef.current = null
+      }
+    }
   }, [conversationKey, messages, card?.id])
 
-  function enter(next?: MiniApp) {
-    setAppId(next?.id)
-    show(undefined)
-    toggle(false)
-    if (bridge && next) {
-      const targetKey = toConversationKey(next.id)
-      void bridge.openMiniApp(next.id).catch(() => undefined)
-      void bridge
-        .getMiniAppDetail(next.id)
-        .then(detail => {
-          setLiveShell(prev => ({
-            ...prev,
-            details: { ...prev.details, [next.id]: detail },
-          }))
-          if (typeof detail.draft === 'string' && detail.draft.length > 0) {
-            setDrafts(prev => (prev[targetKey] ? prev : { ...prev, [targetKey]: detail.draft! }))
-          }
-        })
-        .catch(() => undefined)
-    }
-  }
+  const enter = useCallback(
+    (next?: MiniApp) => {
+      setAppId(next?.id)
+      show(undefined)
+      toggle(false)
+      if (bridge && next) {
+        const targetKey = toConversationKey(next.id)
+        void bridge.openMiniApp(next.id).catch(() => undefined)
+        void bridge
+          .getMiniAppDetail(next.id)
+          .then(detail => {
+            setLiveShell(prev => ({
+              ...prev,
+              details: { ...prev.details, [next.id]: detail },
+            }))
+            if (typeof detail.draft === 'string' && detail.draft.length > 0) {
+              setDrafts(prev => (prev[targetKey] ? prev : { ...prev, [targetKey]: detail.draft! }))
+            }
+          })
+          .catch(() => undefined)
+      }
+    },
+    [show],
+  )
 
-  function flip() {
+  const flip = useCallback(() => {
+    const currentMessages = messagesRef.current
+    const currentPlugins = activePluginsRef.current
     if (bridge) {
       const action = app
         ? bridge.turnOverMiniApp(app.id, {
-            pluginIds: activePlugins.filter(p => p.selected).map(p => p.id),
+            pluginIds: currentPlugins.filter(p => p.selected).map(p => p.id),
           })
         : bridge.turnOver()
       void action
         .then(() => {
           void refreshHistory('')
-          notify(messages.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
+          notify(currentMessages.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
         })
         .catch(err => notify(err instanceof Error ? err.message : '翻篇失败，请稍后重试'))
       return
     }
 
-    const clean = messages.flatMap(m =>
+    const clean = currentMessages.flatMap(m =>
       m.kind === 'user' || (m.kind === 'assistant' && m.phase === 'final')
         ? [
             {
@@ -1061,27 +986,27 @@ function App() {
           ]
         : [],
     )
-    setHistory([...clean, ...history])
-    setMockThreads({ ...mockThreads, [conversationKey]: [] })
+    setHistory(prev => [...clean, ...prev])
+    setMockThreads(prev => ({ ...prev, [conversationKey]: [] }))
     if (app) {
-      setMockPlugins({
-        ...mockPlugins,
-        [conversationKey]: activePlugins.map(p => ({ ...p, active: p.selected })),
-      })
+      setMockPlugins(prev => ({
+        ...prev,
+        [conversationKey]: currentPlugins.map(p => ({ ...p, active: p.selected })),
+      }))
     }
     notify(clean.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
-  }
+  }, [app, conversationKey, refreshHistory])
 
-  function clearTurnOverConfirmation(targetKey: string) {
+  const clearTurnOverConfirmation = useCallback((targetKey: string) => {
     setTurnOverConfirmations(prev => {
       if (!prev[targetKey]) return prev
       const next = { ...prev }
       delete next[targetKey]
       return next
     })
-  }
+  }, [])
 
-  async function handlePrepareTurnOver(): Promise<TurnOverConfirmation | undefined> {
+  const handlePrepareTurnOver = useCallback(async (): Promise<TurnOverConfirmation | undefined> => {
     const targetKey = conversationKey
     const targetConversationId = conversationId
     setTurnOverErrors(prev => {
@@ -1112,349 +1037,339 @@ function App() {
       notify('准备翻篇失败，已保留当前内容')
       return undefined
     }
-  }
+  }, [activeSegmentId, clearTurnOverConfirmation, conversationId, conversationKey])
 
-  async function handleConfirmTurnOver(
-    expectedConfirmation: TurnOverConfirmation,
-  ): Promise<TurnOverResult | void> {
-    const targetKey = conversationKey
-    const targetAppId = app?.id
-    const targetConversationId = conversationId
-    setTurnOverErrors(prev => {
-      if (!prev[targetKey]) return prev
-      const next = { ...prev }
-      delete next[targetKey]
-      return next
-    })
-
-    const stored = turnOverConfirmationsRef.current[targetKey]
-    const currentSegmentId = isElectron
-      ? targetAppId
-        ? (shellRef.current.details[targetAppId]?.segmentId ?? '')
-        : shellRef.current.bunny.segmentId
-      : activeSegmentId
-    const expiresMs = Date.parse(expectedConfirmation.expiresAt)
-
-    clearTurnOverConfirmation(targetKey)
-
-    if (!stored || stored.confirmationId !== expectedConfirmation.confirmationId) {
-      const message = '翻篇确认已失效，请重新点击「翻篇」确认。'
-      setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-      notify('翻篇确认已失效，请重新确认')
-      return undefined
-    }
-    if (expectedConfirmation.segmentId !== currentSegmentId) {
-      const message = '当前页面已切换到新段，请重新点击「翻篇」确认。'
-      setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-      notify('页面已换段，请重新确认翻篇')
-      return undefined
-    }
-    if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
-      const message = '翻篇确认已过期，已为你保留当前内容，请重新点击「翻篇」确认。'
-      setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-      notify('翻篇确认已过期，请重新确认')
-      return undefined
-    }
-
-    const realtime = bridge?.realtime
-    if (!realtime) {
-      flip()
-      return
-    }
-
-    try {
-      const result = await realtime.turnOver(expectedConfirmation.conversationId, {
-        confirmationId: expectedConfirmation.confirmationId,
-      })
-      if (result.status === 'turned-over') {
-        void refreshHistory('')
-        if (targetAppId && bridge) {
-          void bridge
-            .getMiniAppDetail(targetAppId)
-            .then(detail => {
-              setLiveShell(prev => ({
-                ...prev,
-                details: { ...prev.details, [targetAppId]: detail },
-              }))
-            })
-            .catch(() => undefined)
-        }
-        notify(messages.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
-      } else {
-        const message = formatTurnOverFailure(result.code)
-        setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-        notify('翻篇未完成，已为你保留当前内容')
-      }
-      return result
-    } catch {
-      notify('翻篇响应超时或连接中断，正在核实页面状态…')
-      try {
-        const [freshSnapshot, freshQueue] = await Promise.all([
-          bridge!.getSnapshot(),
-          realtime.listQueue(targetConversationId).catch(() => undefined),
-        ])
-        shellRef.current = freshSnapshot.state
-        setLiveShell(freshSnapshot.state)
-        if (freshQueue) {
-          applyQueueSnapshot(freshQueue, { force: true })
-        }
-        let verifiedSegmentId = freshSnapshot.state.bunny.segmentId
-        if (targetAppId) {
-          const freshDetail = await bridge!
-            .getMiniAppDetail(targetAppId)
-            .catch(() => freshSnapshot.state.details[targetAppId])
-          if (freshDetail) {
-            setLiveShell(prev => ({
-              ...prev,
-              details: { ...prev.details, [targetAppId]: freshDetail },
-            }))
-            verifiedSegmentId = freshDetail.segmentId
-          } else {
-            verifiedSegmentId = ''
-          }
-        }
-
-        if (verifiedSegmentId && verifiedSegmentId !== expectedConfirmation.segmentId) {
-          void refreshHistory('')
-          notify('已核实：翻篇已完成并开启新的一页')
-        } else {
-          const message = '翻篇未完成，已核实原对话仍在当前页，可稍后重试。'
-          setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-          notify('已核实：翻篇未完成，当前内容仍在')
-        }
-      } catch {
-        const message = '与核心服务连接中断，暂无法确认翻篇结果，请恢复连接后核对当前页面。'
-        setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-        notify('连接中断，暂无法确认翻篇结果')
-      }
-      return undefined
-    }
-  }
-
-  async function handleCompact(customInstructions?: string): Promise<CompactionResult | void> {
-    const trimmed = customInstructions?.trim() || undefined
-    const realtime = bridge?.realtime
-    if (!realtime) {
-      notify(trimmed ? `已按「${trimmed}」压缩上下文（预览模式）` : '已压缩上下文（预览模式）')
-      return { status: 'compacted' }
-    }
-    try {
-      const result = await realtime.compactConversation(conversationId, trimmed)
-      notify(formatCompactionResult(result))
-      return result
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '压缩上下文失败，原对话已保留')
-      return { status: 'failed', code: 'compaction-failed' }
-    }
-  }
-
-  function send(requestedMode?: DeliveryMode) {
-    const text = draft.trim()
-    const sendAttachments = pendingAttachments[conversationKey] ?? []
-    const sendFolders = pendingFolders[conversationKey] ?? []
-    if (bridge && !bridge.realtime) {
-      if (!text) return
-    } else if (!text && sendAttachments.length === 0) {
-      return
-    }
-
-    const effectiveMode: DeliveryMode = requestedMode ?? (busy ? deliveryMode : 'send')
-
-    if (bridge) {
+  const handleConfirmTurnOver = useCallback(
+    async (expectedConfirmation: TurnOverConfirmation): Promise<TurnOverResult | void> => {
       const targetKey = conversationKey
+      const targetAppId = app?.id
       const targetConversationId = conversationId
-      setDrafts(prev => ({ ...prev, [targetKey]: '' }))
-      setPendingAttachments(prev => ({ ...prev, [targetKey]: [] }))
-      setPendingFolders(prev => ({ ...prev, [targetKey]: [] }))
+      setTurnOverErrors(prev => {
+        if (!prev[targetKey]) return prev
+        const next = { ...prev }
+        delete next[targetKey]
+        return next
+      })
 
-      const restoreOnFailure = (err: unknown) => {
-        if (text) {
-          setDrafts(prev => ({
-            ...prev,
-            [targetKey]: prev[targetKey] ? `${text}\n${prev[targetKey]}` : text,
-          }))
-        }
-        if (sendAttachments.length > 0) {
-          setPendingAttachments(prev => ({
-            ...prev,
-            [targetKey]: dedupeById(sendAttachments, prev[targetKey] ?? []),
-          }))
-        }
-        if (sendFolders.length > 0) {
-          setPendingFolders(prev => ({
-            ...prev,
-            [targetKey]: dedupeById(sendFolders, prev[targetKey] ?? []),
-          }))
-        }
-        notify(err instanceof Error ? err.message : '发送失败，Core 暂不可用')
+      const stored = turnOverConfirmationsRef.current[targetKey]
+      const currentSegmentId = isElectron
+        ? targetAppId
+          ? (shellRef.current.details[targetAppId]?.segmentId ?? '')
+          : shellRef.current.bunny.segmentId
+        : activeSegmentId
+      const expiresMs = Date.parse(expectedConfirmation.expiresAt)
+
+      clearTurnOverConfirmation(targetKey)
+
+      if (!stored || stored.confirmationId !== expectedConfirmation.confirmationId) {
+        const message = '翻篇确认已失效，请重新点击「翻篇」确认。'
+        setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
+        notify('翻篇确认已失效，请重新确认')
+        return undefined
+      }
+      if (expectedConfirmation.segmentId !== currentSegmentId) {
+        const message = '当前页面已切换到新段，请重新点击「翻篇」确认。'
+        setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
+        notify('页面已换段，请重新确认翻篇')
+        return undefined
+      }
+      if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
+        const message = '翻篇确认已过期，已为你保留当前内容，请重新点击「翻篇」确认。'
+        setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
+        notify('翻篇确认已过期，请重新确认')
+        return undefined
       }
 
-      if (bridge.realtime) {
-        const realtime = bridge.realtime
-        void realtime
-          .send(targetConversationId, {
-            requestId: nextRequestId(),
-            text,
-            attachments: sendAttachments,
-            folders: sendFolders,
-            deliveryMode: effectiveMode,
-          })
-          .then(result => {
-            if (result.deliveryMode === 'enqueue') {
-              notify('已加入排队，稍后按序发送')
-              void realtime
-                .listQueue(targetConversationId)
-                .then(queue => applyQueueSnapshot(queue))
-                .catch(() => undefined)
-            } else if (result.deliveryMode === 'steer') {
-              notify('已插话到当前回复')
-            }
-          })
-          .catch(restoreOnFailure)
+      const realtime = bridge?.realtime
+      if (!realtime) {
+        flip()
         return
       }
 
-      const legacyAttachments = sendAttachments.map(a => ({
-        id: a.id,
-        name: a.name,
-        kind: a.kind === 'image' ? ('image' as const) : ('file' as const),
-      }))
-      const payload = { text, attachments: legacyAttachments, folders: sendFolders }
-      const call = app ? bridge.chatMiniApp(app.id, payload) : bridge.wish(payload)
-      void call.catch(restoreOnFailure)
-      return
-    }
+      try {
+        const result = await realtime.turnOver(expectedConfirmation.conversationId, {
+          confirmationId: expectedConfirmation.confirmationId,
+        })
+        if (result.status === 'turned-over') {
+          void refreshHistory('')
+          if (targetAppId && bridge) {
+            void bridge
+              .getMiniAppDetail(targetAppId)
+              .then(detail => {
+                setLiveShell(prev => ({
+                  ...prev,
+                  details: { ...prev.details, [targetAppId]: detail },
+                }))
+              })
+              .catch(() => undefined)
+          }
+          notify(
+            messagesRef.current.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页',
+          )
+        } else {
+          const message = formatTurnOverFailure(result.code)
+          setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
+          notify('翻篇未完成，已为你保留当前内容')
+        }
+        return result
+      } catch {
+        notify('翻篇响应超时或连接中断，正在核实页面状态…')
+        try {
+          const [freshSnapshot, freshQueue] = await Promise.all([
+            bridge!.getSnapshot(),
+            realtime.listQueue(targetConversationId).catch(() => undefined),
+          ])
+          shellRef.current = freshSnapshot.state
+          setLiveShell(freshSnapshot.state)
+          if (freshQueue) {
+            applyQueueSnapshot(freshQueue, { force: true })
+          }
+          let verifiedSegmentId = freshSnapshot.state.bunny.segmentId
+          if (targetAppId) {
+            const freshDetail = await bridge!
+              .getMiniAppDetail(targetAppId)
+              .catch(() => freshSnapshot.state.details[targetAppId])
+            if (freshDetail) {
+              setLiveShell(prev => ({
+                ...prev,
+                details: { ...prev.details, [targetAppId]: freshDetail },
+              }))
+              verifiedSegmentId = freshDetail.segmentId
+            } else {
+              verifiedSegmentId = ''
+            }
+          }
 
-    const at = new Date().toISOString()
-    if (effectiveMode === 'enqueue') {
-      const queued: QueuedMessage = {
-        id: nextId(),
-        text,
-        attachments: sendAttachments,
-        folders: sendFolders,
-        enqueuedAt: at,
+          if (verifiedSegmentId && verifiedSegmentId !== expectedConfirmation.segmentId) {
+            void refreshHistory('')
+            notify('已核实：翻篇已完成并开启新的一页')
+          } else {
+            const message = '翻篇未完成，已核实原对话仍在当前页，可稍后重试。'
+            setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
+            notify('已核实：翻篇未完成，当前内容仍在')
+          }
+        } catch {
+          const message = '与核心服务连接中断，暂无法确认翻篇结果，请恢复连接后核对当前页面。'
+          setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
+          notify('连接中断，暂无法确认翻篇结果')
+        }
+        return undefined
       }
-      setQueues(prev => {
-        const current = prev[conversationId] ?? {
-          conversationId,
-          revision: '0',
-          messages: [],
+    },
+    [
+      activeSegmentId,
+      app?.id,
+      applyQueueSnapshot,
+      clearTurnOverConfirmation,
+      conversationId,
+      conversationKey,
+      flip,
+      isElectron,
+      refreshHistory,
+    ],
+  )
+
+  const send = useCallback(
+    (requestedMode?: DeliveryMode) => {
+      const text = draft.trim()
+      const sendAttachments = pendingAttachments[conversationKey] ?? EMPTY_ATTACHMENTS
+      const sendFolders = pendingFolders[conversationKey] ?? EMPTY_FOLDERS
+      if (bridge && !bridge.realtime) {
+        if (!text) return
+      } else if (!text && sendAttachments.length === 0) {
+        return
+      }
+
+      const effectiveMode: DeliveryMode = requestedMode ?? (busy ? deliveryMode : 'send')
+
+      if (bridge) {
+        const targetKey = conversationKey
+        const targetConversationId = conversationId
+        setDrafts(prev => ({ ...prev, [targetKey]: '' }))
+        setPendingAttachments(prev => ({ ...prev, [targetKey]: [] }))
+        setPendingFolders(prev => ({ ...prev, [targetKey]: [] }))
+
+        const restoreOnFailure = (err: unknown) => {
+          if (text) {
+            setDrafts(prev => ({
+              ...prev,
+              [targetKey]: prev[targetKey] ? `${text}\n${prev[targetKey]}` : text,
+            }))
+          }
+          if (sendAttachments.length > 0) {
+            setPendingAttachments(prev => ({
+              ...prev,
+              [targetKey]: dedupeById(sendAttachments, prev[targetKey] ?? []),
+            }))
+          }
+          if (sendFolders.length > 0) {
+            setPendingFolders(prev => ({
+              ...prev,
+              [targetKey]: dedupeById(sendFolders, prev[targetKey] ?? []),
+            }))
+          }
+          notify(err instanceof Error ? err.message : '发送失败，Core 暂不可用')
         }
-        return {
-          ...prev,
-          [conversationId]: {
+
+        if (bridge.realtime) {
+          const realtime = bridge.realtime
+          void realtime
+            .send(targetConversationId, {
+              requestId: nextRequestId(),
+              text,
+              attachments: sendAttachments,
+              folders: sendFolders,
+              deliveryMode: effectiveMode,
+            })
+            .then(result => {
+              if (result.deliveryMode === 'enqueue') {
+                notify('已加入排队，稍后按序发送')
+                void realtime
+                  .listQueue(targetConversationId)
+                  .then(queue => applyQueueSnapshot(queue))
+                  .catch(() => undefined)
+              } else if (result.deliveryMode === 'steer') {
+                notify('已插话到当前回复')
+              }
+            })
+            .catch(restoreOnFailure)
+          return
+        }
+
+        const legacyAttachments = sendAttachments.map(a => ({
+          id: a.id,
+          name: a.name,
+          kind: a.kind === 'image' ? ('image' as const) : ('file' as const),
+        }))
+        const payload = { text, attachments: legacyAttachments, folders: sendFolders }
+        const call = app ? bridge.chatMiniApp(app.id, payload) : bridge.wish(payload)
+        void call.catch(restoreOnFailure)
+        return
+      }
+
+      const at = new Date().toISOString()
+      if (effectiveMode === 'enqueue') {
+        const queued: QueuedMessage = {
+          id: nextId(),
+          text,
+          attachments: sendAttachments,
+          folders: sendFolders,
+          enqueuedAt: at,
+        }
+        setQueues(prev => {
+          const current = prev[conversationId] ?? {
             conversationId,
-            revision: String(Number(current.revision) + 1),
-            messages: [...current.messages, queued],
+            revision: '0',
+            messages: [],
+          }
+          return {
+            ...prev,
+            [conversationId]: {
+              conversationId,
+              revision: String(Number(current.revision) + 1),
+              messages: [...current.messages, queued],
+            },
+          }
+        })
+        setDrafts(prev => ({ ...prev, [conversationKey]: '' }))
+        setPendingAttachments(prev => ({ ...prev, [conversationKey]: [] }))
+        setPendingFolders(prev => ({ ...prev, [conversationKey]: [] }))
+        notify('已加入排队（预览模式）')
+        return
+      }
+
+      if (app && text) {
+        setEdits(prev => ({ ...prev, [conversationKey]: [...(prev[conversationKey] ?? []), text] }))
+      }
+      setMockThreads(prev => ({
+        ...prev,
+        [conversationKey]: [
+          ...(prev[conversationKey] ?? []),
+          {
+            kind: 'user',
+            text,
+            at,
+            id: nextId(),
+            attachments: sendAttachments.map(a => ({
+              id: a.id,
+              name: a.name,
+              kind: a.kind === 'image' ? 'image' : 'file',
+            })),
+            attachmentRefs: sendAttachments,
+            folders: sendFolders,
           },
-        }
-      })
+          {
+            kind: 'assistant',
+            phase: 'final',
+            at,
+            id: nextId(),
+            artifacts: [],
+            text: app ? '已把这条修改意见记在预览下方。' : '愿望记下了。这是演示版，不会改动你的文件。',
+          },
+        ],
+      }))
       setDrafts(prev => ({ ...prev, [conversationKey]: '' }))
       setPendingAttachments(prev => ({ ...prev, [conversationKey]: [] }))
       setPendingFolders(prev => ({ ...prev, [conversationKey]: [] }))
-      notify('已加入排队（预览模式）')
-      return
-    }
+    },
+    [
+      app,
+      applyQueueSnapshot,
+      busy,
+      conversationId,
+      conversationKey,
+      deliveryMode,
+      draft,
+      pendingAttachments,
+      pendingFolders,
+    ],
+  )
 
-    if (app && text) {
-      setEdits(prev => ({ ...prev, [conversationKey]: [...(prev[conversationKey] ?? []), text] }))
-    }
-    setMockThreads({
-      ...mockThreads,
-      [conversationKey]: [
-        ...messages,
-        {
-          kind: 'user',
-          text,
-          at,
-          id: nextId(),
-          attachments: sendAttachments.map(a => ({
-            id: a.id,
-            name: a.name,
-            kind: a.kind === 'image' ? 'image' : 'file',
-          })),
-          attachmentRefs: sendAttachments,
-          folders: sendFolders,
-        },
-        {
-          kind: 'assistant',
-          phase: 'final',
-          at,
-          id: nextId(),
-          artifacts: [],
-          text: app ? '已把这条修改意见记在预览下方。' : '愿望记下了。这是演示版，不会改动你的文件。',
-        },
-      ],
-    })
-    setDrafts({ ...drafts, [conversationKey]: '' })
-    setPendingAttachments(prev => ({ ...prev, [conversationKey]: [] }))
-    setPendingFolders(prev => ({ ...prev, [conversationKey]: [] }))
-  }
+  const ensureLatestQueue = useCallback(
+    async (targetConversationId: ConversationId): Promise<ConversationQueue | undefined> => {
+      const existing = queuesRef.current[targetConversationId]
+      if (existing) return existing
+      const realtime = bridge?.realtime
+      if (!realtime) return undefined
+      const fetched = await realtime.listQueue(targetConversationId)
+      applyQueueSnapshot(fetched)
+      return fetched
+    },
+    [applyQueueSnapshot],
+  )
 
-  async function ensureLatestQueue(
-    targetConversationId: ConversationId,
-  ): Promise<ConversationQueue | undefined> {
-    const existing = queuesRef.current[targetConversationId]
-    if (existing) return existing
-    const realtime = bridge?.realtime
-    if (!realtime) return undefined
-    const fetched = await realtime.listQueue(targetConversationId)
-    applyQueueSnapshot(fetched)
-    return fetched
-  }
-
-  async function handleEditQueued(messageId: string, text: string): Promise<boolean> {
-    const trimmed = text.trim()
-    if (!trimmed) return false
-    const targetKey = conversationKey
-    const targetConversationId = conversationId
-    const realtime = bridge?.realtime
-    if (!realtime) {
-      let found = false
-      setQueues(prev => {
-        const current = prev[targetConversationId]
-        if (!current) return prev
-        if (!current.messages.some(m => m.id === messageId)) return prev
-        found = true
-        return {
-          ...prev,
-          [targetConversationId]: {
-            ...current,
-            revision: String(Number(current.revision) + 1),
-            messages: current.messages.map(m => (m.id === messageId ? { ...m, text: trimmed } : m)),
-          },
-        }
-      })
-      return found
-    }
-    try {
-      const current = await ensureLatestQueue(targetConversationId)
-      if (!current) return false
-      const existing = current.messages.find(m => m.id === messageId)
-      if (!existing) {
-        setDrafts(prev => ({
-          ...prev,
-          [targetKey]: prev[targetKey] ? `${prev[targetKey]}\n${trimmed}` : trimmed,
-        }))
-        notify('该排队消息刚已发出，你的修改已放回输入框')
-        return true
+  const handleEditQueued = useCallback(
+    async (messageId: string, text: string): Promise<boolean> => {
+      const trimmed = text.trim()
+      if (!trimmed) return false
+      const targetKey = conversationKey
+      const targetConversationId = conversationId
+      const realtime = bridge?.realtime
+      if (!realtime) {
+        let found = false
+        setQueues(prev => {
+          const current = prev[targetConversationId]
+          if (!current) return prev
+          if (!current.messages.some(m => m.id === messageId)) return prev
+          found = true
+          return {
+            ...prev,
+            [targetConversationId]: {
+              ...current,
+              revision: String(Number(current.revision) + 1),
+              messages: current.messages.map(m =>
+                m.id === messageId ? { ...m, text: trimmed } : m,
+              ),
+            },
+          }
+        })
+        return found
       }
-      const updated = await realtime.updateQueuedMessage(targetConversationId, messageId, {
-        expectedRevision: current.revision,
-        content: {
-          text: trimmed,
-          attachments: existing.attachments,
-          folders: existing.folders,
-        },
-      })
-      applyQueueSnapshot(updated)
-      return true
-    } catch (err) {
-      const fresh = await realtime.listQueue(targetConversationId).catch(() => undefined)
-      if (fresh) {
-        applyQueueSnapshot(fresh)
-        const latest = queuesRef.current[targetConversationId] ?? fresh
-        if (!latest.messages.some(m => m.id === messageId)) {
+      try {
+        const current = await ensureLatestQueue(targetConversationId)
+        if (!current) return false
+        const existing = current.messages.find(m => m.id === messageId)
+        if (!existing) {
           setDrafts(prev => ({
             ...prev,
             [targetKey]: prev[targetKey] ? `${prev[targetKey]}\n${trimmed}` : trimmed,
@@ -1462,87 +1377,118 @@ function App() {
           notify('该排队消息刚已发出，你的修改已放回输入框')
           return true
         }
+        const updated = await realtime.updateQueuedMessage(targetConversationId, messageId, {
+          expectedRevision: current.revision,
+          content: {
+            text: trimmed,
+            attachments: existing.attachments,
+            folders: existing.folders,
+          },
+        })
+        applyQueueSnapshot(updated)
+        return true
+      } catch (err) {
+        const fresh = await realtime.listQueue(targetConversationId).catch(() => undefined)
+        if (fresh) {
+          applyQueueSnapshot(fresh)
+          const latest = queuesRef.current[targetConversationId] ?? fresh
+          if (!latest.messages.some(m => m.id === messageId)) {
+            setDrafts(prev => ({
+              ...prev,
+              [targetKey]: prev[targetKey] ? `${prev[targetKey]}\n${trimmed}` : trimmed,
+            }))
+            notify('该排队消息刚已发出，你的修改已放回输入框')
+            return true
+          }
+        }
+        notify(err instanceof Error ? err.message : '保存失败，请直接重试或修改')
+        return false
       }
-      notify(err instanceof Error ? err.message : '保存失败，请直接重试或修改')
-      return false
-    }
-  }
+    },
+    [applyQueueSnapshot, conversationId, conversationKey, ensureLatestQueue],
+  )
 
-  async function handleReorderQueued(messageIds: readonly string[]): Promise<void> {
-    const targetConversationId = conversationId
-    const realtime = bridge?.realtime
-    if (!realtime) {
-      setQueues(prev => {
-        const current = prev[targetConversationId]
-        if (!current) return prev
-        const byId = new Map(current.messages.map(m => [m.id, m]))
-        const reordered = messageIds
-          .map(msgId => byId.get(msgId))
-          .filter((item): item is QueuedMessage => Boolean(item))
-        if (reordered.length !== current.messages.length) return prev
-        return {
-          ...prev,
-          [targetConversationId]: {
-            ...current,
-            revision: String(Number(current.revision) + 1),
-            messages: reordered,
-          },
-        }
-      })
-      return
-    }
-    try {
-      const current = await ensureLatestQueue(targetConversationId)
-      if (!current) return
-      const updated = await realtime.reorderQueuedMessages(targetConversationId, {
-        expectedRevision: current.revision,
-        messageIds,
-      })
-      applyQueueSnapshot(updated)
-    } catch (err) {
-      void realtime
-        .listQueue(targetConversationId)
-        .then(fresh => applyQueueSnapshot(fresh))
-        .catch(() => undefined)
-      notify(err instanceof Error ? err.message : '排队顺序刚发生变化，已刷新请重试')
-    }
-  }
+  const handleReorderQueued = useCallback(
+    async (messageIds: readonly string[]): Promise<void> => {
+      const targetConversationId = conversationId
+      const realtime = bridge?.realtime
+      if (!realtime) {
+        setQueues(prev => {
+          const current = prev[targetConversationId]
+          if (!current) return prev
+          const byId = new Map(current.messages.map(m => [m.id, m]))
+          const reordered = messageIds
+            .map(msgId => byId.get(msgId))
+            .filter((item): item is QueuedMessage => Boolean(item))
+          if (reordered.length !== current.messages.length) return prev
+          return {
+            ...prev,
+            [targetConversationId]: {
+              ...current,
+              revision: String(Number(current.revision) + 1),
+              messages: reordered,
+            },
+          }
+        })
+        return
+      }
+      try {
+        const current = await ensureLatestQueue(targetConversationId)
+        if (!current) return
+        const updated = await realtime.reorderQueuedMessages(targetConversationId, {
+          expectedRevision: current.revision,
+          messageIds,
+        })
+        applyQueueSnapshot(updated)
+      } catch (err) {
+        void realtime
+          .listQueue(targetConversationId)
+          .then(fresh => applyQueueSnapshot(fresh))
+          .catch(() => undefined)
+        notify(err instanceof Error ? err.message : '排队顺序刚发生变化，已刷新请重试')
+      }
+    },
+    [applyQueueSnapshot, conversationId, ensureLatestQueue],
+  )
 
-  async function handleDeleteQueued(messageId: string): Promise<void> {
-    const targetConversationId = conversationId
-    const realtime = bridge?.realtime
-    if (!realtime) {
-      setQueues(prev => {
-        const current = prev[targetConversationId]
-        if (!current) return prev
-        return {
-          ...prev,
-          [targetConversationId]: {
-            ...current,
-            revision: String(Number(current.revision) + 1),
-            messages: current.messages.filter(m => m.id !== messageId),
-          },
-        }
-      })
-      return
-    }
-    try {
-      const current = await ensureLatestQueue(targetConversationId)
-      if (!current) return
-      const updated = await realtime.deleteQueuedMessage(targetConversationId, messageId, {
-        expectedRevision: current.revision,
-      })
-      applyQueueSnapshot(updated)
-    } catch (err) {
-      void realtime
-        .listQueue(targetConversationId)
-        .then(fresh => applyQueueSnapshot(fresh))
-        .catch(() => undefined)
-      notify(err instanceof Error ? err.message : '排队列表刚发生变化，已刷新请重试')
-    }
-  }
+  const handleDeleteQueued = useCallback(
+    async (messageId: string): Promise<void> => {
+      const targetConversationId = conversationId
+      const realtime = bridge?.realtime
+      if (!realtime) {
+        setQueues(prev => {
+          const current = prev[targetConversationId]
+          if (!current) return prev
+          return {
+            ...prev,
+            [targetConversationId]: {
+              ...current,
+              revision: String(Number(current.revision) + 1),
+              messages: current.messages.filter(m => m.id !== messageId),
+            },
+          }
+        })
+        return
+      }
+      try {
+        const current = await ensureLatestQueue(targetConversationId)
+        if (!current) return
+        const updated = await realtime.deleteQueuedMessage(targetConversationId, messageId, {
+          expectedRevision: current.revision,
+        })
+        applyQueueSnapshot(updated)
+      } catch (err) {
+        void realtime
+          .listQueue(targetConversationId)
+          .then(fresh => applyQueueSnapshot(fresh))
+          .catch(() => undefined)
+        notify(err instanceof Error ? err.message : '排队列表刚发生变化，已刷新请重试')
+      }
+    },
+    [applyQueueSnapshot, conversationId, ensureLatestQueue],
+  )
 
-  function handleStopCurrent() {
+  const handleStopCurrent = useCallback(() => {
     if (bridge?.realtime) {
       void bridge.realtime
         .stopCurrent(conversationId)
@@ -1553,22 +1499,25 @@ function App() {
     if (!isElectron) {
       notify('已停止当前回复（预览模式）')
     }
-  }
+  }, [conversationId, isElectron])
 
-  function handleStopTask(taskId: string) {
-    if (bridge?.realtime) {
-      void bridge.realtime
-        .stopTask(taskId)
-        .then(() => notify('已停止该后台任务'))
-        .catch(err => notify(err instanceof Error ? err.message : '停止后台任务失败'))
-      return
-    }
-    if (!isElectron) {
-      notify('已停止该后台任务（预览模式）')
-    }
-  }
+  const handleStopTask = useCallback(
+    (taskId: string) => {
+      if (bridge?.realtime) {
+        void bridge.realtime
+          .stopTask(taskId)
+          .then(() => notify('已停止该后台任务'))
+          .catch(err => notify(err instanceof Error ? err.message : '停止后台任务失败'))
+        return
+      }
+      if (!isElectron) {
+        notify('已停止该后台任务（预览模式）')
+      }
+    },
+    [isElectron],
+  )
 
-  function handleStopAll() {
+  const handleStopAll = useCallback(() => {
     const stopAction = bridge?.realtime?.stopAll ?? bridge?.stopAll
     if (stopAction) {
       void stopAction()
@@ -1577,9 +1526,9 @@ function App() {
       return
     }
     notify('已全部停止（预览模式）')
-  }
+  }, [])
 
-  function handlePickAttachments() {
+  const handlePickAttachments = useCallback(() => {
     const realtime = bridge?.realtime
     if (!realtime) return
     const targetKey = conversationKey
@@ -1594,23 +1543,29 @@ function App() {
         notify(`已添加附件：${picked.map(item => item.name).join('、')}`)
       })
       .catch(err => notify(err instanceof Error ? err.message : '选择附件失败'))
-  }
+  }, [conversationKey])
 
-  function handleRemoveAttachment(attachmentId: string) {
-    const targetKey = conversationKey
-    setPendingAttachments(prev => ({
-      ...prev,
-      [targetKey]: (prev[targetKey] ?? []).filter(item => item.id !== attachmentId),
-    }))
-  }
+  const handleRemoveAttachment = useCallback(
+    (attachmentId: string) => {
+      const targetKey = conversationKey
+      setPendingAttachments(prev => ({
+        ...prev,
+        [targetKey]: (prev[targetKey] ?? []).filter(item => item.id !== attachmentId),
+      }))
+    },
+    [conversationKey],
+  )
 
-  function handleRemoveFolder(folderId: string) {
-    const targetKey = conversationKey
-    setPendingFolders(prev => ({
-      ...prev,
-      [targetKey]: (prev[targetKey] ?? []).filter(item => item.id !== folderId),
-    }))
-  }
+  const handleRemoveFolder = useCallback(
+    (folderId: string) => {
+      const targetKey = conversationKey
+      setPendingFolders(prev => ({
+        ...prev,
+        [targetKey]: (prev[targetKey] ?? []).filter(item => item.id !== folderId),
+      }))
+    },
+    [conversationKey],
+  )
 
   function togglePlugin(pluginId: string) {
     if (!app) return
@@ -1794,7 +1749,8 @@ function App() {
     }
   }
 
-  function handleDropFiles(files: readonly File[]) {
+  const handleDropFiles = useCallback(
+    (files: readonly File[]) => {
     if ((shellHost || bridge?.realtime) && files.length > 0) {
       const targetKey = conversationKey
       const foldersPromise: Promise<{ items: readonly FolderRef[]; error?: string }> = shellHost
@@ -1901,7 +1857,49 @@ function App() {
         [conversationKey]: [prev[conversationKey] ?? '', ...names].filter(Boolean).join(' '),
       }))
     }
-  }
+  }, [conversationKey])
+
+  const handleDraftChange = useCallback(
+    (value: string) => {
+      setDrafts(prev => ({ ...prev, [conversationKey]: value }))
+    },
+    [conversationKey],
+  )
+
+  const handleDeliveryModeChange = useCallback(
+    (mode: 'steer' | 'enqueue') => {
+      setDeliveryModes(prev => ({ ...prev, [conversationKey]: mode }))
+    },
+    [conversationKey],
+  )
+
+  const handleCancelTurnOver = useCallback(() => {
+    clearTurnOverConfirmation(conversationKey)
+  }, [clearTurnOverConfirmation, conversationKey])
+
+  const handleDismissTurnOverError = useCallback(() => {
+    setTurnOverErrors(prev => {
+      if (!prev[conversationKey]) return prev
+      const next = { ...prev }
+      delete next[conversationKey]
+      return next
+    })
+  }, [conversationKey])
+
+  const handleBoardSearch = useCallback(
+    (q: string) => {
+      void refreshHistory(q)
+    },
+    [refreshHistory],
+  )
+
+  const closePreview = useCallback(() => {
+    toggle(false)
+  }, [])
+
+  const closeSettings = useCallback(() => {
+    show(undefined)
+  }, [show])
 
   return (
     <main
@@ -2030,7 +2028,7 @@ function App() {
         <Composer
           key={`composer-${conversationKey}`}
           value={draft}
-          change={value => setDrafts(prev => ({ ...prev, [conversationKey]: value }))}
+          change={handleDraftChange}
           send={send}
           flip={flip}
           detail={!!app}
@@ -2038,9 +2036,7 @@ function App() {
           allowAttachmentOnlySend={!isElectron || hasRealtime}
           busy={busy}
           deliveryMode={deliveryMode}
-          onDeliveryModeChange={(mode: 'steer' | 'enqueue') =>
-            setDeliveryModes(prev => ({ ...prev, [conversationKey]: mode }))
-          }
+          onDeliveryModeChange={handleDeliveryModeChange}
           queue={queueMessages}
           onEditQueued={handleEditQueued}
           onReorderQueued={handleReorderQueued}
@@ -2059,16 +2055,9 @@ function App() {
           turnOverConfirmation={pendingTurnOver}
           onPrepareTurnOver={!isElectron || hasRealtime ? handlePrepareTurnOver : undefined}
           onConfirmTurnOver={!isElectron || hasRealtime ? handleConfirmTurnOver : undefined}
-          onCancelTurnOver={() => clearTurnOverConfirmation(conversationKey)}
+          onCancelTurnOver={handleCancelTurnOver}
           turnOverError={turnOverError}
-          onDismissTurnOverError={() =>
-            setTurnOverErrors(prev => {
-              if (!prev[conversationKey]) return prev
-              const next = { ...prev }
-              delete next[conversationKey]
-              return next
-            })
-          }
+          onDismissTurnOverError={handleDismissTurnOverError}
           slashCommands={slashCommands}
           slashCommandsLoading={slashCommandsLoading}
           slashCommandsReady={slashCommandsStatus === 'ready'}
@@ -2093,7 +2082,7 @@ function App() {
           app={app}
           edits={appEdits}
           signature={signature}
-          back={() => toggle(false)}
+          back={closePreview}
           board={activeShell.board}
         />
       ) : (
@@ -2106,55 +2095,60 @@ function App() {
               history={history}
               decision={answers.replace}
               board={activeShell.board}
-              onSearch={isElectron ? q => void refreshHistory(q) : undefined}
+              onSearch={isElectron ? handleBoardSearch : undefined}
               onOpenCliPanel={openChatDrawer}
             />
           )}
         </>
       )}
-      <Settings
-        visible={panel === 'settings'}
-        close={() => show(undefined)}
-        theme={activeTheme}
-        setTheme={setTheme}
-        settings={activeShell.settings}
-        onChange={isElectron ? handleSettingsChange : undefined}
-        live={isElectron}
-        cliAccount={bridge?.cliAccount}
-        cliSecurity={bridge?.cliSecurity}
-        cliChat={bridge?.cliChat}
-        cliExtensions={bridge?.cliExtensions}
-        extensionsTab={extensionsTab}
-        extensionsFocusSeq={extensionsFocusSeq}
-        activeConversationId={conversationId}
-        onChooseAndGrantFolder={isElectron ? handleChooseAndGrantFolder : undefined}
-        onRevokeFolder={isElectron ? handleRevokeAuthorizedFolder : undefined}
-        onNotify={notify}
-        onAccountUpdated={refreshSettingsFromCore}
-        onExtensionsUpdated={handleExtensionsUpdated}
-        onSkillsChanged={loadSlashCommands}
-        onOpenMiniApp={pluginId => {
-          const matched = activeShell.board.miniapps.find(a => a.id === pluginId)
-          if (matched) {
-            enter(matched)
-            return
-          }
-          if (bridge) {
-            void bridge
-              .listMiniApps()
-              .then(list => {
-                setLiveShell(prev => ({ ...prev, board: { ...prev.board, miniapps: list } }))
-                const fresh = list.find(a => a.id === pluginId)
-                if (fresh) enter(fresh)
-                else notify('该插件对应的小程序尚未就绪，请稍后刷新重试')
-              })
-              .catch(() => notify('打开小程序失败，请稍后重试'))
-          }
-        }}
-      />
+      {panel === 'settings' && (
+        <Settings
+          visible
+          close={closeSettings}
+          theme={activeTheme}
+          setTheme={setTheme}
+          settings={activeShell.settings}
+          onChange={isElectron ? handleSettingsChange : undefined}
+          live={isElectron}
+          cliAccount={bridge?.cliAccount}
+          cliSecurity={bridge?.cliSecurity}
+          cliChat={bridge?.cliChat}
+          cliExtensions={bridge?.cliExtensions}
+          extensionsTab={extensionsTab}
+          extensionsFocusSeq={extensionsFocusSeq}
+          activeConversationId={conversationId}
+          onChooseAndGrantFolder={isElectron ? handleChooseAndGrantFolder : undefined}
+          onRevokeFolder={isElectron ? handleRevokeAuthorizedFolder : undefined}
+          onNotify={notify}
+          onAccountUpdated={refreshSettingsFromCore}
+          onExtensionsUpdated={handleExtensionsUpdated}
+          onSkillsChanged={loadSlashCommands}
+          onOpenMiniApp={pluginId => {
+            const matched = activeShell.board.miniapps.find(a => a.id === pluginId)
+            if (matched) {
+              enter(matched)
+              return
+            }
+            if (bridge) {
+              void bridge
+                .listMiniApps()
+                .then(list => {
+                  setLiveShell(prev => ({ ...prev, board: { ...prev.board, miniapps: list } }))
+                  const fresh = list.find(a => a.id === pluginId)
+                  if (fresh) enter(fresh)
+                  else notify('该插件对应的小程序尚未就绪，请稍后刷新重试')
+                })
+                .catch(() => notify('打开小程序失败，请稍后重试'))
+            }
+          }}
+        />
+      )}
       {toast && <output role="status">{toast}</output>}
     </main>
   )
 }
 
-createRoot(document.getElementById('root')!).render(<App />)
+const rootElement = typeof document !== 'undefined' ? document.getElementById('root') : null
+if (rootElement) {
+  createRoot(rootElement).render(<App />)
+}
