@@ -713,18 +713,38 @@ export class SettingsStore {
     };
   }
 
-  syncConnection(connection: Connection): void {
+  syncConnection(
+    connection: Connection,
+    options?: { readonly persist?: boolean },
+  ): boolean {
     const index = this.stored.connections.findIndex((item) => item.id === connection.id);
     if (index >= 0) {
-      const existing = this.stored.connections[index];
-      this.stored.connections[index] = {
+      const existing = this.stored.connections[index]!;
+      const next: Connection = {
         ...connection,
         enabled: existing.enabled,
         state: existing.enabled ? connection.state : 'disconnected',
       };
+      if (
+        existing.id === next.id &&
+        existing.kind === next.kind &&
+        existing.name === next.name &&
+        existing.enabled === next.enabled &&
+        existing.state === next.state
+      ) {
+        return false;
+      }
+      this.stored.connections[index] = next;
     } else {
       this.stored.connections.push({ ...connection });
     }
+    if (options?.persist !== false) {
+      this.persistSettings();
+    }
+    return true;
+  }
+
+  flushSettings(): void {
     this.persistSettings();
   }
 
