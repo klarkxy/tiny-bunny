@@ -169,19 +169,56 @@ function cloneHistoryEntry(entry: HistoryEntry): HistoryEntry {
   return { ...base, role: 'assistant', phase: 'final', text: entry.text };
 }
 
+interface IndexedHistoryRecord {
+  readonly entry: HistoryEntry;
+  readonly haystack: string;
+  readonly seq: number;
+}
+
+function compareRecordsNewestFirst(a: IndexedHistoryRecord, b: IndexedHistoryRecord): number {
+  if (a.entry.at !== b.entry.at) {
+    return a.entry.at > b.entry.at ? -1 : 1;
+  }
+  return b.seq - a.seq;
+}
+
 /**
  * Append-only, case-insensitive searchable Pure History store persisted as JSONL under `<dataDir>/history/pure-history.jsonl`.
  */
 export class PureHistoryStore {
   readonly filePath: string;
-  private readonly entries: HistoryEntry[] = [];
+  private readonly records: IndexedHistoryRecord[] = [];
   private readonly seenIds = new Set<string>();
+  private nextSeq = 0;
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(options: PureHistoryStoreOptions) {
     const historyDir = path.join(options.dataDir, 'history');
     this.filePath = path.join(historyDir, 'pure-history.jsonl');
     this.loadFromDisk();
+  }
+
+  private insertRecordSorted(record: IndexedHistoryRecord): void {
+    const len = this.records.length;
+    if (len === 0 || compareRecordsNewestFirst(record, this.records[0]!) <= 0) {
+      this.records.unshift(record);
+      return;
+    }
+    if (compareRecordsNewestFirst(record, this.records[len - 1]!) >= 0) {
+      this.records.push(record);
+      return;
+    }
+    let lo = 0;
+    let hi = len;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (compareRecordsNewestFirst(this.records[mid]!, record) < 0) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    this.records.splice(lo, 0, record);
   }
 
   private loadFromDisk(): void {
@@ -215,7 +252,11 @@ export class PureHistoryStore {
         if (sanitized) {
           if (!this.seenIds.has(sanitized.id)) {
             this.seenIds.add(sanitized.id);
-            this.entries.push(sanitized);
+            this.records.push({
+              entry: sanitized,
+              haystack: buildSearchHaystack(sanitized),
+              seq: this.nextSeq++,
+            });
           }
           lastValidLineEnd = lineEnd;
           lastLineWasValid = true;
@@ -232,6 +273,8 @@ export class PureHistoryStore {
       offset = lineEnd;
     }
 
+    this.records.sort(compareRecordsNewestFirst);
+
     // Repair incomplete trailing fragment or missing trailing newline so subsequent JSONL appends stay intact.
     try {
       if (hadTrailingCorruption && lastValidLineEnd < rawBuf.length) {
@@ -245,7 +288,7 @@ export class PureHistoryStore {
   }
 
   count(): number {
-    return this.entries.length;
+    return this.records.length;
   }
 
   listAll(limit = 200): readonly HistoryEntry[] {
@@ -275,7 +318,11 @@ export class PureHistoryStore {
       // Commit to in-memory index ONLY after durable disk append succeeds.
       for (const entry of accepted) {
         this.seenIds.add(entry.id);
-        this.entries.push(entry);
+        this.insertRecordSorted({
+          entry,
+          haystack: buildSearchHaystack(entry),
+          seq: this.nextSeq++,
+        });
       }
 
       return accepted.map(cloneHistoryEntry);
@@ -311,25 +358,29 @@ export class PureHistoryStore {
         : 200;
     const normalizedQuery = query.trim().toLowerCase();
     const tokens = normalizedQuery ? normalizedQuery.split(/\s+/u).filter(Boolean) : [];
+    const sourceFilter = options.source;
 
-    const indexed = this.entries
-      .map((entry, idx) => ({ entry, idx }))
-      .filter(({ entry }) => {
-        if (options.source && !sameConversation(entry.source, options.source)) {
-          return false;
+    const results: HistoryEntry[] = [];
+    for (let i = 0; i < this.records.length; i += 1) {
+      const record = this.records[i]!;
+      if (sourceFilter && !sameConversation(record.entry.source, sourceFilter)) {
+        continue;
+      }
+      if (tokens.length > 0) {
+        let matched = true;
+        for (let t = 0; t < tokens.length; t += 1) {
+          if (!record.haystack.includes(tokens[t]!)) {
+            matched = false;
+            break;
+          }
         }
-        if (tokens.length === 0) return true;
-        const haystack = buildSearchHaystack(entry);
-        return tokens.every((token) => haystack.includes(token));
-      });
+        if (!matched) continue;
+      }
+      results.push(cloneHistoryEntry(record.entry));
+      if (results.length >= limit) break;
+    }
 
-    indexed.sort((a, b) => {
-      const timeCmp = b.entry.at.localeCompare(a.entry.at);
-      if (timeCmp !== 0) return timeCmp;
-      return b.idx - a.idx;
-    });
-
-    return indexed.slice(0, limit).map(({ entry }) => cloneHistoryEntry(entry));
+    return results;
   }
 
   /** Ensures any pending disk writes are flushed before shutdown. */
