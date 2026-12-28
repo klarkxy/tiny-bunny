@@ -150,7 +150,7 @@ export interface CoreManagerOptions {
   readonly coreEntryPath?: string
   /** Working directory for the spawned Core process. */
   readonly cwd?: string
-  /** Startup timeout waiting for ipc.json and healthy /v1/snapshot (ms). */
+  /** Startup timeout waiting for ipc.json and healthy /v1/health (ms). */
   readonly startupTimeoutMs?: number
   /** Optional fallback directory when env vars are unset (e.g. Electron userData). */
   readonly fallbackDataDir?: string
@@ -252,6 +252,15 @@ function parseCoreHttpErrorBody(
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost'])
 const DEFAULT_STARTUP_TIMEOUT_MS = 25_000
 const SHUTDOWN_WAIT_MS = 3_500
+const RETRYABLE_TRANSPORT_ERROR_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'EPIPE'])
+
+function isRetryableTransportError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    'code' in error &&
+    RETRYABLE_TRANSPORT_ERROR_CODES.has(String((error as NodeJS.ErrnoException).code))
+  )
+}
 
 function stripWindowsExtendedPrefix(inputPath: string): string {
   if (process.platform !== 'win32') return inputPath
@@ -489,15 +498,34 @@ export class CoreManager {
   }
 
   async ensureRunning(): Promise<void> {
-    await this.ensureDescriptor()
+    await this.ensureDescriptor(true)
   }
 
-  private async ensureDescriptor(): Promise<CoreIpcDescriptor> {
+  private invalidateDescriptor(failed: CoreIpcDescriptor): void {
+    if (this.descriptor === failed) {
+      this.descriptor = undefined
+    }
+  }
+
+  private async ensureDescriptor(verify = false): Promise<CoreIpcDescriptor> {
     if (this.stopping) {
       throw new Error('CoreManager is shutting down.')
     }
-    if (this.descriptor && (await this.probeDescriptor(this.descriptor))) {
-      return this.descriptor
+    const cached = this.descriptor
+    if (cached) {
+      if (!verify) {
+        return cached
+      }
+      if (await this.probeDescriptor(cached)) {
+        return cached
+      }
+      this.invalidateDescriptor(cached)
+      if (this.stopping) {
+        throw new Error('CoreManager is shutting down.')
+      }
+      if (this.descriptor) {
+        return this.descriptor
+      }
     }
     if (!this.startPromise) {
       this.startPromise = this.attachOrSpawn().finally(() => {
@@ -619,7 +647,7 @@ export class CoreManager {
 
   private async probeDescriptor(descriptor: CoreIpcDescriptor): Promise<boolean> {
     try {
-      await this.rawJsonRequest(descriptor, 'GET', '/v1/snapshot', undefined, 2_500)
+      await this.rawJsonRequest(descriptor, 'GET', '/v1/health', undefined, 2_500)
       return true
     } catch {
       return false
@@ -715,17 +743,14 @@ export class CoreManager {
       return await this.rawJsonRequest<T>(descriptor, method, routePath, body)
     } catch (error) {
       const isAuthRetry = error instanceof CoreHttpError && error.statusCode === 401
-      const isTransportRetry =
-        options?.retryOnTransportError !== false &&
-        error instanceof Error &&
-        'code' in error &&
-        ['ECONNREFUSED', 'ECONNRESET', 'EPIPE'].includes(
-          String((error as NodeJS.ErrnoException).code),
-        )
+      const isTransportError = isRetryableTransportError(error)
+      const isTransportRetry = options?.retryOnTransportError !== false && isTransportError
+      if (isAuthRetry || isTransportError) {
+        this.invalidateDescriptor(descriptor)
+      }
       if ((!isAuthRetry && !isTransportRetry) || this.stopping) {
         throw error
       }
-      this.descriptor = undefined
       descriptor = await this.ensureDescriptor()
       return this.rawJsonRequest<T>(descriptor, method, routePath, body)
     }
@@ -1550,18 +1575,67 @@ export class CoreManager {
     if (signal?.aborted) {
       throw new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
     }
-    const descriptor = await this.ensureDescriptor()
     const payload = JSON.stringify(body)
+    let descriptor = await this.ensureDescriptor()
+    const first = await this.rawStreamMiniAppAgentPost(
+      descriptor,
+      routePath,
+      payload,
+      onEvent,
+      signal,
+    )
+    if (first.ok) {
+      return first.result
+    }
+    if (!first.retryableStaleDescriptor || this.stopping || signal?.aborted) {
+      throw first.error
+    }
+    this.invalidateDescriptor(descriptor)
+    descriptor = await this.ensureDescriptor()
+    if (signal?.aborted) {
+      throw new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
+    }
+    const second = await this.rawStreamMiniAppAgentPost(
+      descriptor,
+      routePath,
+      payload,
+      onEvent,
+      signal,
+    )
+    if (second.ok) {
+      return second.result
+    }
+    if (second.retryableStaleDescriptor) {
+      this.invalidateDescriptor(descriptor)
+    }
+    throw second.error
+  }
 
-    return new Promise<MiniAppAgentRunResult>((resolve, reject) => {
+  private rawStreamMiniAppAgentPost(
+    descriptor: CoreIpcDescriptor,
+    routePath: string,
+    payload: string,
+    onEvent?: (event: MiniAppAgentRunEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly result: MiniAppAgentRunResult }
+    | { readonly ok: false; readonly error: Error; readonly retryableStaleDescriptor: boolean }
+  > {
+    return new Promise((resolve) => {
       let settled = false
+      let headersReceived = false
       let terminalReceived = false
-      const finish = (error?: Error, result?: MiniAppAgentRunResult) => {
+      const finishOk = (result: MiniAppAgentRunResult) => {
         if (settled) return
         settled = true
         signal?.removeEventListener('abort', onAbort)
-        if (error) reject(error)
-        else resolve(result!)
+        resolve({ ok: true, result })
+      }
+      const finishError = (error: Error, retryableStaleDescriptor = false) => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
+        resolve({ ok: false, error, retryableStaleDescriptor })
       }
 
       const req = http.request(
@@ -1579,6 +1653,7 @@ export class CoreManager {
           },
         },
         (res) => {
+          headersReceived = true
           const status = res.statusCode ?? 0
           const contentType = String(res.headers['content-type'] ?? '').toLowerCase()
 
@@ -1589,10 +1664,10 @@ export class CoreManager {
               const text = Buffer.concat(chunks).toString('utf8').trim()
               if (status >= 200 && status < 300 && text) {
                 try {
-                  finish(undefined, JSON.parse(text) as MiniAppAgentRunResult)
+                  finishOk(JSON.parse(text) as MiniAppAgentRunResult)
                   return
                 } catch {
-                  finish(new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'))
+                  finishError(new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'))
                   return
                 }
               }
@@ -1600,14 +1675,15 @@ export class CoreManager {
                 text,
                 text || res.statusMessage || `HTTP ${status}`,
               )
-              finish(
+              finishError(
                 new CoreHttpError(status, parsedError.detail, parsedError.errorCode, {
                   retryable: parsedError.retryable,
                   reason: parsedError.reason,
                 }),
+                status === 401,
               )
             })
-            res.on('error', (error) => finish(error))
+            res.on('error', (error) => finishError(error))
             return
           }
 
@@ -1636,14 +1712,14 @@ export class CoreManager {
             }
             if (frame.type === 'result') {
               terminalReceived = true
-              finish(undefined, frame.result)
+              finishOk(frame.result)
               return
             }
             if (frame.type === 'error') {
               terminalReceived = true
               const pageCode = frame.error?.code || 'result_unknown'
               const nodeCode = frame.error?.nodeCode
-              finish(
+              finishError(
                 new CoreHttpError(500, pageCode, nodeCode ?? pageCode, {
                   retryable:
                     pageCode === 'result_unknown' ? false : frame.error?.retryable,
@@ -1673,7 +1749,7 @@ export class CoreManager {
           res.on('end', () => {
             flushFrame()
             if (!terminalReceived && !settled) {
-              finish(
+              finishError(
                 signal?.aborted
                   ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
                   : new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'),
@@ -1681,7 +1757,7 @@ export class CoreManager {
             }
           })
           res.on('error', () => {
-            finish(
+            finishError(
               signal?.aborted
                 ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
                 : new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'),
@@ -1696,15 +1772,18 @@ export class CoreManager {
         } catch {
           // Ignore destroy error.
         }
-        finish(new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED'))
+        finishError(new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED'))
       }
       signal?.addEventListener('abort', onAbort, { once: true })
 
-      req.on('error', () => {
-        finish(
-          signal?.aborted
-            ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
-            : new CoreHttpError(503, 'runtime_unavailable', 'AGENT_UNAVAILABLE'),
+      req.on('error', (reqError) => {
+        if (signal?.aborted) {
+          finishError(new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED'))
+          return
+        }
+        finishError(
+          new CoreHttpError(503, 'runtime_unavailable', 'AGENT_UNAVAILABLE'),
+          !headersReceived && isRetryableTransportError(reqError),
         )
       })
       req.write(payload)
@@ -1900,7 +1979,7 @@ export class CoreManager {
           if (res.statusCode !== 200) {
             res.resume()
             if (res.statusCode === 401) {
-              this.descriptor = undefined
+              this.invalidateDescriptor(descriptor)
             } else if (res.statusCode === 409 || res.statusCode === 410) {
               // Cursor fell outside the Core retention window; resume from live edge on next retry.
               lastCursor = undefined
@@ -1955,6 +2034,7 @@ export class CoreManager {
           })
           res.on('error', (error) => {
             if (!closed && !this.stopping) {
+              this.invalidateDescriptor(descriptor)
               onError?.(error)
               scheduleReconnect()
             }
@@ -1965,6 +2045,7 @@ export class CoreManager {
       currentReq = req
       req.on('error', (error) => {
         if (!closed && !this.stopping) {
+          this.invalidateDescriptor(descriptor)
           onError?.(error)
           scheduleReconnect()
         }
@@ -2102,7 +2183,7 @@ export class CoreManager {
           if (res.statusCode !== 200) {
             res.resume()
             if (res.statusCode === 401) {
-              this.descriptor = undefined
+              this.invalidateDescriptor(descriptor)
               needsAuthoritativeSync = true
             } else if (res.statusCode === 409 || res.statusCode === 410) {
               lastCursor = undefined
@@ -2177,6 +2258,7 @@ export class CoreManager {
           })
           res.on('error', (error) => {
             if (!closed && !this.stopping) {
+              this.invalidateDescriptor(descriptor)
               if (!lastCursor) needsAuthoritativeSync = true
               onError?.(error)
               scheduleReconnect()
@@ -2188,6 +2270,7 @@ export class CoreManager {
       currentReq = req
       req.on('error', (error) => {
         if (!closed && !this.stopping) {
+          this.invalidateDescriptor(descriptor)
           if (!lastCursor) needsAuthoritativeSync = true
           onError?.(error)
           scheduleReconnect()
@@ -2273,7 +2356,7 @@ export class CoreManager {
           if (res.statusCode !== 200) {
             res.resume()
             if (res.statusCode === 401) {
-              this.descriptor = undefined
+              this.invalidateDescriptor(descriptor)
             }
             onError?.(
               new CoreHttpError(
@@ -2334,6 +2417,7 @@ export class CoreManager {
           })
           res.on('error', (error) => {
             if (!closed && !this.stopping) {
+              this.invalidateDescriptor(descriptor)
               onError?.(error)
               scheduleReconnect()
             }
@@ -2344,6 +2428,7 @@ export class CoreManager {
       currentReq = req
       req.on('error', (error) => {
         if (!closed && !this.stopping) {
+          this.invalidateDescriptor(descriptor)
           onError?.(error)
           scheduleReconnect()
         }
