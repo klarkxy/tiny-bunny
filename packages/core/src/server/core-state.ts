@@ -1066,6 +1066,7 @@ export class TinyBunnyCoreEngine {
       resolveAuthorizedFolderPath: (folderId) => this.resolveAuthorizedFolderPath(folderId),
       getFolderGrantAccess: (folderId) =>
         this.settings.getSettings().files.folders.find((g) => g.folder.id === folderId)?.access,
+      getFolderGrantGeneration: (folderId) => this.settings.getFolderGrantGeneration(folderId),
       toRuntimeProviderId: (providerId) => this.settings.toRuntimeProviderId(providerId),
     });
     this.events = new CoreEventLog(this.dataDir, {

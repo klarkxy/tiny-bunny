@@ -703,29 +703,40 @@ export interface CoreHookDefinitionInput {
 export interface CoreHookEditMeta {
   readonly scope: CliHookScope
   readonly folderId?: string
+  /** Core-persisted monotonic grant generation for project scope (cross-instance safe). */
+  readonly grantGeneration?: number
   readonly revision: string
   readonly hookId?: string
   readonly definition?: CoreHookDefinitionInput
   readonly enabled?: boolean
 }
 
-export type CoreHookCreateInput = CliHookMutation & {
-  readonly definition: CoreHookDefinitionInput
+export interface CoreHookGrantGuard {
+  /** Core-persisted project folder grant generation captured prior to mutation; Core rejects mismatches with 409. */
+  readonly expectedGrantGeneration?: number
 }
 
-export type CoreHookUpdateInput = CliHookMutation & {
-  readonly definition: CoreHookDefinitionInput
-}
+export type CoreHookCreateInput = CliHookMutation &
+  CoreHookGrantGuard & {
+    readonly definition: CoreHookDefinitionInput
+  }
 
-export type CoreHookDeleteInput = CliHookMutation
+export type CoreHookUpdateInput = CliHookMutation &
+  CoreHookGrantGuard & {
+    readonly definition: CoreHookDefinitionInput
+  }
 
-export type CoreHookToggleInput = CliHookMutation & {
-  readonly enabled: boolean
-}
+export type CoreHookDeleteInput = CliHookMutation & CoreHookGrantGuard
 
-export type CoreHookScopeToggleInput = CliHookMutation & {
-  readonly enabled: boolean
-}
+export type CoreHookToggleInput = CliHookMutation &
+  CoreHookGrantGuard & {
+    readonly enabled: boolean
+  }
+
+export type CoreHookScopeToggleInput = CliHookMutation &
+  CoreHookGrantGuard & {
+    readonly enabled: boolean
+  }
 
 export interface CoreTurnDiffMutationInput {
   readonly changeSetId: string

@@ -101,6 +101,7 @@ export interface CliBridgesServiceDeps {
   ) => Promise<ConversationId | undefined>;
   readonly resolveAuthorizedFolderPath: (folderId: string) => string;
   readonly getFolderGrantAccess: (folderId: string) => 'read' | 'read-write' | undefined;
+  readonly getFolderGrantGeneration: (folderId: string) => number | undefined;
   readonly toRuntimeProviderId?: (providerId: string) => string;
 }
 
@@ -113,6 +114,7 @@ interface InspectedTurnDiffRecord {
   readonly canUndo: boolean;
   readonly canReapply: boolean;
   readonly expiresAtMs: number;
+  readonly mutationVersion: number;
 }
 
 const MAX_CRON_TRIGGER_INFLIGHT = 64;
@@ -272,12 +274,16 @@ function isRelativeInsideRoot(rel: string, sep: string): boolean {
   return !parts.some((seg) => seg === '..');
 }
 
+function isUnambiguousWindowsAbsolutePath(rawPath: string): boolean {
+  return /^[A-Za-z]:[\\/]/u.test(rawPath) || rawPath.startsWith('\\\\');
+}
+
+function isForwardSlashUncLike(rawPath: string): boolean {
+  return /^\/\/[^\\/]+[\\/]+[^\\/]+/u.test(rawPath);
+}
+
 function isWindowsAbsolutePath(rawPath: string): boolean {
-  return (
-    /^[A-Za-z]:[\\/]/u.test(rawPath) ||
-    rawPath.startsWith('\\\\') ||
-    /^\/\/[^\\/]+[\\/]+[^\\/]+/u.test(rawPath)
-  );
+  return isUnambiguousWindowsAbsolutePath(rawPath) || isForwardSlashUncLike(rawPath);
 }
 
 function toWin32Path(rawPath: string): string {
@@ -286,40 +292,52 @@ function toWin32Path(rawPath: string): string {
 
 /**
  * Normalizes and confines a diff file path to a workspace-relative POSIX path.
- * Distinguishes Windows (drive / `\\server\share` / `//server/share`) vs POSIX absolute path
- * syntax BEFORE resolving so `///posix/path` retains POSIX case-sensitive semantics and foreign
- * paths (e.g. `D:\external\a.txt` on POSIX) are never joined into cwd.
+ * Determines workspace path semantics FIRST so ambiguous `//...` file paths (e.g. `//srv//team/a.ts`
+ * in a POSIX `/srv/team` workspace vs `//nas//share/project/a.ts` in a Windows UNC workspace)
+ * follow the workspace's root rules while rejecting foreign-OS absolute paths.
  */
 function normalizeSafeRelativePath(rawFile: string, workspaceDir?: string): string | undefined {
   const trimmed = rawFile.trim();
   if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return undefined;
 
   let relCandidate: string;
-  const isWinAbs = isWindowsAbsolutePath(trimmed);
-  const isPosixAbs = trimmed.startsWith('/') && !isWinAbs;
+  const wsIsWin = Boolean(workspaceDir && isWindowsAbsolutePath(workspaceDir));
+  const wsIsPosix = Boolean(workspaceDir && workspaceDir.startsWith('/') && !wsIsWin);
 
-  if (isWinAbs) {
-    if (!workspaceDir || !isWindowsAbsolutePath(workspaceDir)) return undefined;
-    const absWorkspace = path.win32.resolve(toWin32Path(workspaceDir));
-    const absCandidate = path.win32.resolve(toWin32Path(trimmed));
-    const rel = path.win32.relative(absWorkspace.toLowerCase(), absCandidate.toLowerCase());
-    if (!isRelativeInsideRoot(rel, path.win32.sep) || path.win32.isAbsolute(rel)) {
+  if (wsIsWin) {
+    if (isWindowsAbsolutePath(trimmed)) {
+      const absWorkspace = path.win32.resolve(toWin32Path(workspaceDir!));
+      const absCandidate = path.win32.resolve(toWin32Path(trimmed));
+      const rel = path.win32.relative(absWorkspace.toLowerCase(), absCandidate.toLowerCase());
+      if (!isRelativeInsideRoot(rel, path.win32.sep) || path.win32.isAbsolute(rel)) {
+        return undefined;
+      }
+      // Preserve original casing by computing relative on the resolved non-lowercased paths.
+      relCandidate = path.win32.relative(absWorkspace, absCandidate);
+    } else if (trimmed.startsWith('/')) {
+      return undefined;
+    } else {
+      relCandidate = trimmed;
+    }
+  } else if (wsIsPosix) {
+    if (isUnambiguousWindowsAbsolutePath(trimmed)) {
       return undefined;
     }
-    // Preserve original casing by computing relative on the resolved non-lowercased paths.
-    relCandidate = path.win32.relative(absWorkspace, absCandidate);
-  } else if (isPosixAbs) {
-    if (!workspaceDir) return undefined;
-    const wsPosixAbs = workspaceDir.startsWith('/') && !isWindowsAbsolutePath(workspaceDir);
-    if (!wsPosixAbs) return undefined;
-    const absWorkspace = path.posix.resolve(workspaceDir);
-    const absCandidate = path.posix.resolve(trimmed);
-    const rel = path.posix.relative(absWorkspace, absCandidate);
-    if (!isRelativeInsideRoot(rel, path.posix.sep) || path.posix.isAbsolute(rel)) {
-      return undefined;
+    if (trimmed.startsWith('/')) {
+      const absWorkspace = path.posix.resolve(workspaceDir!);
+      const absCandidate = path.posix.resolve(trimmed);
+      const rel = path.posix.relative(absWorkspace, absCandidate);
+      if (!isRelativeInsideRoot(rel, path.posix.sep) || path.posix.isAbsolute(rel)) {
+        return undefined;
+      }
+      relCandidate = rel;
+    } else {
+      relCandidate = trimmed;
     }
-    relCandidate = rel;
   } else {
+    if (isUnambiguousWindowsAbsolutePath(trimmed) || trimmed.startsWith('/')) {
+      return undefined;
+    }
     relCandidate = trimmed;
   }
 
@@ -375,35 +393,6 @@ function isKeyIdentifierCode(code: number): boolean {
   );
 }
 
-function isUrlQueryContext(line: string, fullKeyStart: number, eqIdx: number, valStart: number): boolean {
-  if (line[eqIdx] !== '=' || valStart !== eqIdx + 1 || fullKeyStart <= 0) return false;
-  // Require no whitespace between key and `=`.
-  if (fullKeyStart > eqIdx) return false;
-  const prev = line[fullKeyStart - 1];
-  if (prev === '?') return true;
-  if (prev !== '&') return false;
-  // Verify `?` appears earlier in the same whitespace-free URL token.
-  for (let k = fullKeyStart - 2; k >= 0; k -= 1) {
-    const ch = line[k]!;
-    if (ch === ' ' || ch === '\t' || ch === '"' || ch === "'") return false;
-    if (ch === '?') return true;
-  }
-  return false;
-}
-
-function isUrlQueryDelimiter(ch: string): boolean {
-  return (
-    ch === ' ' ||
-    ch === '\t' ||
-    ch === '"' ||
-    ch === "'" ||
-    ch === '&' ||
-    ch === '#' ||
-    ch === ')' ||
-    ch === '>'
-  );
-}
-
 function isEscapedQuoteAfterBoundary(ch: string | undefined): boolean {
   return (
     ch === undefined ||
@@ -415,34 +404,331 @@ function isEscapedQuoteAfterBoundary(ch: string | undefined): boolean {
     ch === '\t' ||
     ch === '"' ||
     ch === "'" ||
-    ch === ')'
+    ch === ')' ||
+    ch === '\\'
   );
 }
 
 /**
- * Single-line strictly O(N) separator-anchored scanner for sensitive config assignments.
- * Because `redactSensitiveAssignmentsLinear` isolates every line independently, trailing
- * backslashes can never cross line boundaries and unclosed quotes are unconditionally masked
- * to the end of the current line.
+ * Checks whether a run of `bsCount` backslashes immediately preceding quote `q` closes an
+ * escaped-quoted string opened with `openBs` backslashes (e.g., 1-layer JSON `\"`, 2-layer `\\\"`).
+ * At escape depth L where `openBs = 2^L - 1` and `unit = openBs + 1 = 2^L`, a literal trailing
+ * backslash in the inner string contributes `unit` backslashes in the outer string, so a closing
+ * quote has an EVEN count of inner backslashes `(bsCount - openBs) / unit`, whereas an escaped
+ * quote inside the secret has an ODD count.
  */
-function redactSensitiveAssignmentsLine(line: string): string {
+function isMatchingEscapedClosingQuote(openBs: number, bsCount: number): boolean {
+  if (bsCount < openBs) return false;
+  if (((openBs + 1) & openBs) === 0) {
+    const unit = openBs + 1;
+    const rem = bsCount - openBs;
+    if (rem % unit !== 0) return false;
+    return (rem / unit) % 2 === 0;
+  }
+  return bsCount === openBs;
+}
+
+function countTrailingBackslashes(text: string, minIdx: number, endIdx: number): number {
+  let count = 0;
+  for (let k = endIdx - 1; k >= minIdx && text[k] === '\\'; k -= 1) {
+    count += 1;
+  }
+  return count;
+}
+
+/**
+ * Returns true if `prefix` ends with a sensitive config assignment (`<sensitiveKey>[:=]\s*`),
+ * used to prevent an unclosed quote continuation from swallowing a new sensitive assignment's
+ * opening quote on the next line and leaving its value unredacted.
+ */
+function endsWithSensitiveAssignment(prefix: string): boolean {
+  let pos = prefix.length - 1;
+  while (pos >= 0 && (prefix[pos] === ' ' || prefix[pos] === '\t')) {
+    pos -= 1;
+  }
+  if (pos < 0 || (prefix[pos] !== ':' && prefix[pos] !== '=')) return false;
+  let left = pos - 1;
+  while (left >= 0 && (prefix[left] === ' ' || prefix[left] === '\t')) {
+    left -= 1;
+  }
+  if (left >= 0 && (prefix[left] === '"' || prefix[left] === "'")) {
+    left -= 1;
+    while (left >= 0 && prefix[left] === '\\') {
+      left -= 1;
+    }
+  }
+  const keyEnd = left + 1;
+  let fullKeyStart = keyEnd;
+  while (fullKeyStart > 0 && isKeyIdentifierCode(prefix.charCodeAt(fullKeyStart - 1))) {
+    fullKeyStart -= 1;
+  }
+  if (keyEnd === fullKeyStart) return false;
+  const tailStart = Math.max(fullKeyStart, keyEnd - MAX_SENSITIVE_KEY_TAIL_LEN);
+  return SENSITIVE_KEY_SUFFIX_RE.test(prefix.slice(tailStart, keyEnd));
+}
+
+type DiffLinePrefix = '+' | '-' | ' ' | '';
+
+type PendingRedactionContinuation =
+  | {
+      readonly kind: 'quoted';
+      readonly quote: '"' | "'";
+      readonly diffPrefix: DiffLinePrefix;
+    }
+  | {
+      readonly kind: 'escaped-quoted';
+      readonly quote: '"' | "'";
+      readonly openBs: number;
+      readonly diffPrefix: DiffLinePrefix;
+    }
+  | {
+      readonly kind: 'bare';
+      readonly diffPrefix: DiffLinePrefix;
+    };
+
+function isUnifiedDiffHeaderLine(line: string): boolean {
+  return (
+    line.startsWith('@@ ') ||
+    line.startsWith('+++ ') ||
+    line.startsWith('--- ') ||
+    line.startsWith('diff --git ') ||
+    line.startsWith('\\ No newline')
+  );
+}
+
+function splitDiffLinePrefix(line: string): {
+  readonly diffPrefix: DiffLinePrefix;
+  readonly body: string;
+  readonly isHeader: boolean;
+} {
+  if (isUnifiedDiffHeaderLine(line)) {
+    return { diffPrefix: '', body: line, isHeader: true };
+  }
+  const first = line[0];
+  if (first === '+' || first === '-' || first === ' ') {
+    return { diffPrefix: first, body: line.slice(1), isHeader: false };
+  }
+  return { diffPrefix: '', body: line, isHeader: false };
+}
+
+function scanQuotedValueFrom(
+  line: string,
+  v: number,
+  quote: '"' | "'",
+  diffPrefix: DiffLinePrefix,
+): {
+  readonly replacement: string;
+  readonly nextIndex: number;
+  readonly continuation: PendingRedactionContinuation | null;
+  readonly closed: boolean;
+} {
+  const len = line.length;
+  let j = v + 1;
+  let closed = false;
+  let endsWithLineContinuation = false;
+  while (j < len) {
+    if (line[j] === '\\') {
+      if (j + 1 >= len) {
+        endsWithLineContinuation = true;
+        j = len;
+        break;
+      }
+      j += 2;
+      continue;
+    }
+    if (line[j] === quote) {
+      j += 1;
+      closed = true;
+      break;
+    }
+    j += 1;
+  }
+  if (closed) {
+    return {
+      replacement: `${quote}[REDACTED]${quote}`,
+      nextIndex: j,
+      continuation: null,
+      closed: true,
+    };
+  }
+  return {
+    replacement: endsWithLineContinuation ? `${quote}[REDACTED]\\` : `${quote}[REDACTED]`,
+    nextIndex: len,
+    continuation: endsWithLineContinuation
+      ? { kind: 'quoted', quote, diffPrefix }
+      : null,
+    closed: false,
+  };
+}
+
+function scanEscapedQuotedValueFrom(
+  line: string,
+  v: number,
+  openBs: number,
+  quote: '"' | "'",
+  diffPrefix: DiffLinePrefix,
+): {
+  readonly replacement: string;
+  readonly nextIndex: number;
+  readonly continuation: PendingRedactionContinuation | null;
+  readonly closed: boolean;
+} {
+  const len = line.length;
+  const prefix = line.slice(v, v + openBs + 1);
+  let j = v + openBs + 1;
+  let closed = false;
+  while (j < len) {
+    if (line[j] === '\\') {
+      let bsEnd = j;
+      while (bsEnd < len && line[bsEnd] === '\\') {
+        bsEnd += 1;
+      }
+      const bsCount = bsEnd - j;
+      if (bsEnd < len && line[bsEnd] === quote) {
+        if (
+          isMatchingEscapedClosingQuote(openBs, bsCount) &&
+          isEscapedQuoteAfterBoundary(line[bsEnd + 1])
+        ) {
+          j = bsEnd + 1;
+          closed = true;
+          break;
+        }
+        j = bsEnd + 1;
+        continue;
+      }
+      j = bsEnd;
+      continue;
+    }
+    j += 1;
+  }
+  if (closed) {
+    return {
+      replacement: `${prefix}[REDACTED]${prefix}`,
+      nextIndex: j,
+      continuation: null,
+      closed: true,
+    };
+  }
+  const trailingBs = countTrailingBackslashes(line, v + openBs + 1, len);
+  const continues = trailingBs % 2 === 1;
+  return {
+    replacement: continues ? `${prefix}[REDACTED]\\` : `${prefix}[REDACTED]`,
+    nextIndex: len,
+    continuation: continues ? { kind: 'escaped-quoted', quote, openBs, diffPrefix } : null,
+    closed: false,
+  };
+}
+
+/**
+ * Single-line strictly O(N) forward lexical scanner for sensitive config assignments.
+ * Tracks URL query context, enclosing quotes, and balanced container stacks (`{`, `[`, `(`)
+ * in O(1) per character without backward rescans, and reports explicit backslash line
+ * continuations back to `redactSensitiveAssignmentsLinear`.
+ */
+function redactSensitiveAssignmentsBody(
+  line: string,
+  diffPrefix: DiffLinePrefix,
+): { readonly text: string; readonly continuation: PendingRedactionContinuation | null } {
   const len = line.length;
   let out = '';
   let lastEmit = 0;
   let i = 0;
-  let seenStructuralOpen = false;
+  let continuation: PendingRedactionContinuation | null = null;
+
+  // Strictly O(1) per-character forward lexical state.
+  let consecutiveBs = 0;
+  let enclosingQuote: '"' | "'" | '`' | null = null;
+  let quoteStackBase = -1;
+  const containerStack: Array<'{' | '[' | '('> = [];
+  let angleOpen = false;
+  let lastTokenBreak = -1;
+  let lastTokenBreakChar = '';
+  let lastTokenBreakEscBs = 0;
+  let lastQuestion = -1;
+
+  const advanceLexicalChar = (idx: number): void => {
+    const ch = line[idx]!;
+    if (ch === '\\') {
+      consecutiveBs += 1;
+      return;
+    }
+    const prevBs = consecutiveBs;
+    consecutiveBs = 0;
+
+    if (ch === '"' || ch === "'" || ch === '`') {
+      lastTokenBreak = idx;
+      lastTokenBreakChar = ch;
+      lastTokenBreakEscBs = prevBs;
+      if (enclosingQuote === null) {
+        const prevCode = idx > 0 ? line.charCodeAt(idx - 1) : 0;
+        const isApostrophe =
+          ch === "'" &&
+          prevBs === 0 &&
+          ((prevCode >= 65 && prevCode <= 90) ||
+            (prevCode >= 97 && prevCode <= 122) ||
+            (prevCode >= 48 && prevCode <= 57));
+        if (prevBs === 0 && !isApostrophe) {
+          enclosingQuote = ch;
+          quoteStackBase = containerStack.length;
+        }
+      } else if (ch === enclosingQuote && prevBs % 2 === 0) {
+        enclosingQuote = null;
+        if (quoteStackBase >= 0 && containerStack.length > quoteStackBase) {
+          containerStack.length = quoteStackBase;
+        }
+        quoteStackBase = -1;
+      }
+      return;
+    }
+
+    if (ch === ' ' || ch === '\t') {
+      lastTokenBreak = idx;
+      lastTokenBreakChar = ch;
+      lastTokenBreakEscBs = 0;
+      return;
+    }
+    if (ch === '?') {
+      lastQuestion = idx;
+      return;
+    }
+    if (ch === '<') {
+      lastTokenBreak = idx;
+      lastTokenBreakChar = '<';
+      lastTokenBreakEscBs = 0;
+      if (enclosingQuote === null) angleOpen = true;
+      return;
+    }
+    if (ch === '>') {
+      if (enclosingQuote === null) angleOpen = false;
+      return;
+    }
+    if (ch === '{' || ch === '[' || ch === '(') {
+      containerStack.push(ch);
+      if (ch === '(') {
+        lastTokenBreak = idx;
+        lastTokenBreakChar = '(';
+        lastTokenBreakEscBs = 0;
+      }
+      return;
+    }
+    if (ch === '}' || ch === ']' || ch === ')') {
+      const want = ch === '}' ? '{' : ch === ']' ? '[' : '(';
+      if (containerStack.length > 0 && containerStack[containerStack.length - 1] === want) {
+        containerStack.pop();
+      }
+    }
+  };
 
   while (i < len) {
     const ch = line[i]!;
-    if (ch === '{' || ch === '[') {
-      seenStructuralOpen = true;
-      i += 1;
-      continue;
-    }
     if (ch !== ':' && ch !== '=') {
+      advanceLexicalChar(i);
       i += 1;
       continue;
     }
+
+    // Reset backslash run at `:` / `=` separator.
+    consecutiveBs = 0;
 
     // Walk left past optional horizontal whitespace and optional closing key quote (at any escape depth).
     let left = i - 1;
@@ -476,6 +762,7 @@ function redactSensitiveAssignmentsLine(line: string): string {
     // Sensitive key confirmed: advance past `:`/`=` and optional horizontal whitespace.
     let v = i + 1;
     while (v < len && (line[v] === ' ' || line[v] === '\t')) {
+      advanceLexicalChar(v);
       v += 1;
     }
     if (v >= len) {
@@ -492,42 +779,18 @@ function redactSensitiveAssignmentsLine(line: string): string {
         openBs += 1;
       }
       if (v + openBs < len && (line[v + openBs] === '"' || line[v + openBs] === "'")) {
-        const q = line[v + openBs]!;
-        const prefix = line.slice(v, v + openBs + 1);
-        let j = v + openBs + 1;
-        let closed = false;
-        while (j < len) {
-          if (line[j] === '\\') {
-            let bsEnd = j;
-            while (bsEnd < len && line[bsEnd] === '\\') {
-              bsEnd += 1;
-            }
-            const bsCount = bsEnd - j;
-            if (bsEnd < len && line[bsEnd] === q) {
-              // Only close when backslash run matches opening escape depth AND is followed by a valid boundary.
-              if (bsCount === openBs && isEscapedQuoteAfterBoundary(line[bsEnd + 1])) {
-                j = bsEnd + 1;
-                closed = true;
-                break;
-              }
-              j = bsEnd + 1;
-              continue;
-            }
-            j = bsEnd;
-            continue;
-          }
-          j += 1;
+        const q = line[v + openBs] as '"' | "'";
+        const scanned = scanEscapedQuotedValueFrom(line, v, openBs, q, diffPrefix);
+        out += line.slice(lastEmit, v) + scanned.replacement;
+        lastEmit = scanned.nextIndex;
+        i = scanned.nextIndex;
+        continuation = scanned.continuation;
+        if (scanned.closed) {
+          lastTokenBreak = scanned.nextIndex - 1;
+          lastTokenBreakChar = q;
+          lastTokenBreakEscBs = openBs;
+          consecutiveBs = 0;
         }
-        if (closed) {
-          out += line.slice(lastEmit, v) + `${prefix}[REDACTED]${prefix}`;
-          lastEmit = j;
-          i = j;
-          continue;
-        }
-        // Unclosed escaped quote: unconditionally mask to end of current line.
-        out += line.slice(lastEmit, v) + `${prefix}[REDACTED]`;
-        lastEmit = len;
-        i = len;
         continue;
       }
     }
@@ -535,43 +798,84 @@ function redactSensitiveAssignmentsLine(line: string): string {
     // Case B: Regular quoted value (`"..."` or `'...'`).
     if (valCh === '"' || valCh === "'") {
       const q = valCh;
-      let j = v + 1;
-      let closed = false;
-      while (j < len) {
-        if (line[j] === '\\') {
-          j = Math.min(len, j + 2);
-          continue;
-        }
-        if (line[j] === q) {
-          j += 1;
-          closed = true;
-          break;
-        }
-        j += 1;
+      const scanned = scanQuotedValueFrom(line, v, q, diffPrefix);
+      out += line.slice(lastEmit, v) + scanned.replacement;
+      lastEmit = scanned.nextIndex;
+      i = scanned.nextIndex;
+      continuation = scanned.continuation;
+      if (scanned.closed) {
+        lastTokenBreak = scanned.nextIndex - 1;
+        lastTokenBreakChar = q;
+        lastTokenBreakEscBs = 0;
+        consecutiveBs = 0;
       }
-      if (closed) {
-        out += line.slice(lastEmit, v) + `${q}[REDACTED]${q}`;
-        lastEmit = j;
-        i = j;
-        continue;
-      }
-      // Unclosed quote (including trailing `\` or cross-window truncation): mask to end of line.
-      out += line.slice(lastEmit, v) + `${q}[REDACTED]`;
-      lastEmit = len;
-      i = len;
       continue;
     }
 
-    // Case C: Bare unquoted value. Distinguish URL query parameters from general config assignments
-    // so punctuation like `&`, `)`, `[`, `#` in unquoted secrets never terminates redaction early.
-    const urlQuery =
-      !hadSpaceBeforeSep && !keyHadQuote && isUrlQueryContext(line, fullKeyStart, i, v);
+    // Case C: Bare unquoted value. Distinguish URL query parameters in O(1) using forward state
+    // so quoted URLs never stop early on `>`, while unquoted `<...>` / `(...)` URLs and compact
+    // container calls (`configure(apiKey=fixture,timeout=30)`) stop cleanly at structural boundaries.
+    const prevKeyChar = fullKeyStart > 0 ? line[fullKeyStart - 1] : '';
+    const isUrlQuery =
+      !hadSpaceBeforeSep &&
+      !keyHadQuote &&
+      ch === '=' &&
+      v === i + 1 &&
+      fullKeyStart > 0 &&
+      (prevKeyChar === '?' ||
+        (prevKeyChar === '&' && lastQuestion > lastTokenBreak && lastQuestion < fullKeyStart));
+
     let j = v;
-    if (urlQuery) {
-      while (j < len && !isUrlQueryDelimiter(line[j]!)) {
+    if (isUrlQuery) {
+      const tokenStartedWithQuote =
+        lastTokenBreakChar === '"' || lastTokenBreakChar === "'" || lastTokenBreakChar === '`';
+      const activeUrlQuote = tokenStartedWithQuote
+        ? (lastTokenBreakChar as '"' | "'" | '`')
+        : enclosingQuote;
+      const activeUrlQuoteEscBs = tokenStartedWithQuote ? lastTokenBreakEscBs : 0;
+      const allowAngleStop = activeUrlQuote === null && (angleOpen || lastTokenBreakChar === '<');
+      const allowParenStop =
+        activeUrlQuote === null &&
+        containerStack.length > 0 &&
+        containerStack[containerStack.length - 1] === '(';
+
+      while (j < len) {
+        const cur = line[j]!;
+        if (cur === ' ' || cur === '\t' || cur === '&' || cur === '#') {
+          break;
+        }
+        if (activeUrlQuote !== null) {
+          if (activeUrlQuoteEscBs > 0 && cur === '\\') {
+            let bsEnd = j;
+            while (bsEnd < len && line[bsEnd] === '\\') {
+              bsEnd += 1;
+            }
+            if (
+              bsEnd < len &&
+              line[bsEnd] === activeUrlQuote &&
+              isMatchingEscapedClosingQuote(activeUrlQuoteEscBs, bsEnd - j)
+            ) {
+              break;
+            }
+            j = bsEnd;
+            continue;
+          }
+          if (cur === activeUrlQuote || (enclosingQuote !== null && cur === enclosingQuote)) {
+            break;
+          }
+        } else {
+          if (cur === '"' || cur === "'") break;
+          if (cur === '>' && allowAngleStop) break;
+          if (cur === ')' && allowParenStop) break;
+        }
         j += 1;
       }
     } else {
+      const topContainer =
+        containerStack.length > 0 ? containerStack[containerStack.length - 1] : undefined;
+      let localParen = 0;
+      let localBrace = 0;
+      let localBracket = 0;
       while (j < len) {
         const cur = line[j]!;
         if (cur === ' ' || cur === '\t' || cur === '"' || cur === "'") {
@@ -580,7 +884,36 @@ function redactSensitiveAssignmentsLine(line: string): string {
         // Never stop at zero length on punctuation; only allow structural endings after >=1 char.
         if (j > v) {
           if (cur === ';') break;
-          if (seenStructuralOpen && (cur === ',' || cur === '}' || cur === ']')) break;
+          if (topContainer !== undefined) {
+            if (cur === ',' && localParen === 0 && localBrace === 0 && localBracket === 0) {
+              break;
+            }
+            if (cur === '(') {
+              localParen += 1;
+            } else if (cur === ')') {
+              if (localParen > 0) {
+                localParen -= 1;
+              } else if (topContainer === '(') {
+                break;
+              }
+            } else if (cur === '{') {
+              localBrace += 1;
+            } else if (cur === '}') {
+              if (localBrace > 0) {
+                localBrace -= 1;
+              } else if (topContainer === '{') {
+                break;
+              }
+            } else if (cur === '[') {
+              localBracket += 1;
+            } else if (cur === ']') {
+              if (localBracket > 0) {
+                localBracket -= 1;
+              } else if (topContainer === '[') {
+                break;
+              }
+            }
+          }
         }
         j += 1;
       }
@@ -588,8 +921,14 @@ function redactSensitiveAssignmentsLine(line: string): string {
     if (j > v) {
       const bareVal = line.slice(v, j);
       if (!HARMLESS_SECRET_LITERAL_RE.test(bareVal)) {
-        out += line.slice(lastEmit, v) + '[REDACTED]';
+        const trailingBs =
+          !isUrlQuery && j === len ? countTrailingBackslashes(line, v, len) : 0;
+        const continues = trailingBs % 2 === 1;
+        out += line.slice(lastEmit, v) + (continues ? '[REDACTED]\\' : '[REDACTED]');
         lastEmit = j;
+        if (continues) {
+          continuation = { kind: 'bare', diffPrefix };
+        }
       }
       i = j;
       continue;
@@ -598,29 +937,212 @@ function redactSensitiveAssignmentsLine(line: string): string {
     i += 1;
   }
 
-  if (lastEmit === 0) return line;
-  return out + line.slice(lastEmit);
+  if (lastEmit === 0) return { text: line, continuation };
+  return { text: out + line.slice(lastEmit), continuation };
+}
+
+function applyContinuationToLineBody(
+  body: string,
+  cont: PendingRedactionContinuation,
+): { readonly text: string; readonly continuation: PendingRedactionContinuation | null } {
+  const len = body.length;
+  if (cont.kind === 'quoted') {
+    let j = 0;
+    let closeIdx = -1;
+    let endsWithLineContinuation = false;
+    while (j < len) {
+      if (body[j] === '\\') {
+        if (j + 1 >= len) {
+          endsWithLineContinuation = true;
+          j = len;
+          break;
+        }
+        j += 2;
+        continue;
+      }
+      if (body[j] === cont.quote) {
+        closeIdx = j;
+        break;
+      }
+      j += 1;
+    }
+    if (closeIdx < 0) {
+      return {
+        text: endsWithLineContinuation ? '[REDACTED]\\' : '[REDACTED]',
+        continuation: endsWithLineContinuation ? cont : null,
+      };
+    }
+    const consumed = body.slice(0, closeIdx);
+    // If the text before the quote is actually a new sensitive assignment (e.g. comment `// token = "a\`
+    // followed by `const apiKey = "secret"`), also redact the quoted value starting at `closeIdx`!
+    if (endsWithSensitiveAssignment(consumed)) {
+      const nextVal = scanQuotedValueFrom(body, closeIdx, cont.quote, cont.diffPrefix);
+      if (!nextVal.closed) {
+        return {
+          text: `[REDACTED]${nextVal.replacement}`,
+          continuation: nextVal.continuation,
+        };
+      }
+      const rest = redactSensitiveAssignmentsBody(body.slice(nextVal.nextIndex), cont.diffPrefix);
+      return {
+        text: `[REDACTED]${nextVal.replacement}${rest.text}`,
+        continuation: rest.continuation,
+      };
+    }
+    const rest = redactSensitiveAssignmentsBody(body.slice(closeIdx + 1), cont.diffPrefix);
+    return {
+      text: `[REDACTED]${cont.quote}${rest.text}`,
+      continuation: rest.continuation,
+    };
+  }
+
+  if (cont.kind === 'escaped-quoted') {
+    let j = 0;
+    let closeEnd = -1;
+    let closeStart = -1;
+    while (j < len) {
+      if (body[j] === '\\') {
+        let bsEnd = j;
+        while (bsEnd < len && body[bsEnd] === '\\') {
+          bsEnd += 1;
+        }
+        if (
+          bsEnd < len &&
+          body[bsEnd] === cont.quote &&
+          isMatchingEscapedClosingQuote(cont.openBs, bsEnd - j) &&
+          isEscapedQuoteAfterBoundary(body[bsEnd + 1])
+        ) {
+          closeStart = j;
+          closeEnd = bsEnd + 1;
+          break;
+        }
+        j = bsEnd;
+        continue;
+      }
+      j += 1;
+    }
+    if (closeEnd < 0) {
+      const trailingBs = countTrailingBackslashes(body, 0, len);
+      const continues = trailingBs % 2 === 1;
+      return {
+        text: continues ? '[REDACTED]\\' : '[REDACTED]',
+        continuation: continues ? cont : null,
+      };
+    }
+    const prefix = `${'\\'.repeat(cont.openBs)}${cont.quote}`;
+    const consumed = body.slice(0, closeStart);
+    if (endsWithSensitiveAssignment(consumed)) {
+      const nextVal = scanEscapedQuotedValueFrom(
+        body,
+        closeStart,
+        cont.openBs,
+        cont.quote,
+        cont.diffPrefix,
+      );
+      if (!nextVal.closed) {
+        return {
+          text: `[REDACTED]${nextVal.replacement}`,
+          continuation: nextVal.continuation,
+        };
+      }
+      const rest = redactSensitiveAssignmentsBody(body.slice(nextVal.nextIndex), cont.diffPrefix);
+      return {
+        text: `[REDACTED]${nextVal.replacement}${rest.text}`,
+        continuation: rest.continuation,
+      };
+    }
+    const rest = redactSensitiveAssignmentsBody(body.slice(closeEnd), cont.diffPrefix);
+    return {
+      text: `[REDACTED]${prefix}${rest.text}`,
+      continuation: rest.continuation,
+    };
+  }
+
+  // Bare unquoted line continuation (e.g. `.env` / shell `API_KEY=left\` + `right`).
+  let j = 0;
+  while (j < len && body[j] !== ' ' && body[j] !== '\t' && body[j] !== ';') {
+    j += 1;
+  }
+  const trailingBs = j === len ? countTrailingBackslashes(body, 0, len) : 0;
+  const continues = trailingBs % 2 === 1;
+  if (continues) {
+    return { text: '[REDACTED]\\', continuation: cont };
+  }
+  const rest = redactSensitiveAssignmentsBody(body.slice(j), cont.diffPrefix);
+  return {
+    text: (j > 0 ? '[REDACTED]' : '') + rest.text,
+    continuation: rest.continuation,
+  };
 }
 
 /**
- * Strictly O(N) line-isolated scanner for sensitive config assignments.
- * Preserves exact line separators (`\r\n`, `\n`, `\r`) and guarantees no line can interfere
- * with scanning of subsequent lines.
+ * Strictly O(N) unified-diff-aware scanner for sensitive config assignments.
+ * Preserves exact line separators (`\r\n`, `\n`, `\r`) and diff prefixes (`+`, `-`, ` `),
+ * isolating ordinary lines while propagating masking strictly across explicit backslash
+ * line continuations belonging to the same unified diff stream.
  */
 function redactSensitiveAssignmentsLinear(input: string): string {
   const len = input.length;
   let out = '';
   let lineStart = 0;
   let changed = false;
+  let activeContinuation: PendingRedactionContinuation | null = null;
+  let contextBranchContinuation: PendingRedactionContinuation | null = null;
 
   while (lineStart < len) {
     let lineEnd = lineStart;
     while (lineEnd < len && input[lineEnd] !== '\n' && input[lineEnd] !== '\r') {
       lineEnd += 1;
     }
-    const line = input.slice(lineStart, lineEnd);
-    const redactedLine = redactSensitiveAssignmentsLine(line);
-    if (redactedLine !== line) changed = true;
+    const rawLine = input.slice(lineStart, lineEnd);
+    const { diffPrefix, body, isHeader } = splitDiffLinePrefix(rawLine);
+
+    let redactedLine: string;
+    if (isHeader) {
+      activeContinuation = null;
+      contextBranchContinuation = null;
+      redactedLine = rawLine;
+    } else {
+      let matchingCont: PendingRedactionContinuation | null = null;
+      if (activeContinuation) {
+        if (activeContinuation.diffPrefix === diffPrefix) {
+          matchingCont = activeContinuation;
+        } else if (
+          activeContinuation.diffPrefix === ' ' &&
+          (diffPrefix === '-' || diffPrefix === '+')
+        ) {
+          matchingCont = { ...activeContinuation, diffPrefix };
+          if (diffPrefix === '-') {
+            contextBranchContinuation = { ...activeContinuation, diffPrefix: '+' };
+          }
+        }
+      }
+      if (!matchingCont && contextBranchContinuation && diffPrefix === '+') {
+        matchingCont = contextBranchContinuation;
+        contextBranchContinuation = null;
+      } else if (diffPrefix !== '-' && diffPrefix !== '+') {
+        contextBranchContinuation = null;
+      }
+
+      if (matchingCont) {
+        const res = applyContinuationToLineBody(body, matchingCont);
+        redactedLine = diffPrefix + res.text;
+        activeContinuation = res.continuation;
+      } else {
+        activeContinuation = null;
+        if (diffPrefix !== '-') {
+          contextBranchContinuation = null;
+        }
+        const res = redactSensitiveAssignmentsBody(body, diffPrefix);
+        redactedLine = diffPrefix + res.text;
+        activeContinuation = res.continuation;
+        if (activeContinuation && diffPrefix === ' ') {
+          contextBranchContinuation = { ...activeContinuation, diffPrefix: '+' };
+        }
+      }
+    }
+
+    if (redactedLine !== rawLine) changed = true;
     out += redactedLine;
     if (lineEnd < len) {
       if (input[lineEnd] === '\r' && lineEnd + 1 < len && input[lineEnd + 1] === '\n') {
@@ -638,77 +1160,264 @@ function redactSensitiveAssignmentsLinear(input: string): string {
   return changed ? out : input;
 }
 
-function collectHostRootVariants(hostRoots: {
+const SEP_TOKEN = -1;
+
+interface CompiledHostRootMatcher {
+  readonly placeholder: string;
+  readonly replaceRe: RegExp;
+  readonly isWin: boolean;
+  readonly isUnc: boolean;
+  readonly caseInsensitive: boolean;
+  /** Canonical KMP pattern: collapsed separator runs as `SEP_TOKEN` and code points (case-folded for Windows). */
+  readonly pattern: readonly number[];
+  readonly lps: readonly number[];
+  readonly rawLength: number;
+}
+
+interface PreparedHostRootRedactor {
+  readonly matchers: readonly CompiledHostRootMatcher[];
+  readonly maxRootLength: number;
+}
+
+function foldUnicodeCodePoint(cp: number): number {
+  const ch = String.fromCodePoint(cp);
+  const lower = ch.toLowerCase();
+  if (lower.length === 1 || (lower.length === 2 && (lower.codePointAt(0) ?? 0) > 0xffff)) {
+    return lower.codePointAt(0)!;
+  }
+  return cp;
+}
+
+function buildKmpLps(pattern: readonly number[]): number[] {
+  const n = pattern.length;
+  const lps = new Array<number>(n).fill(0);
+  let k = 0;
+  for (let i = 1; i < n; i += 1) {
+    while (k > 0 && pattern[i] !== pattern[k]) {
+      k = lps[k - 1]!;
+    }
+    if (pattern[i] === pattern[k]) {
+      k += 1;
+      lps[i] = k;
+    }
+  }
+  return lps;
+}
+
+function compileHostRootMatcher(root: string, placeholder: string): CompiledHostRootMatcher | undefined {
+  const trimmed = root.trim();
+  if (trimmed.length < 3) return undefined;
+
+  const isWin = isWindowsAbsolutePath(trimmed);
+  const isUnc = isWin && (trimmed.startsWith('\\\\') || isForwardSlashUncLike(trimmed));
+  const caseInsensitive = isWin;
+
+  let replacePattern: string;
+  const patternTokens: number[] = [];
+
+  if (isWin) {
+    const winNormalized = toWin32Path(trimmed);
+    const sepRe = '[\\\\/]+';
+    if (isUnc) {
+      const stripped = winNormalized.replace(/^[\\/]+/u, '').replace(/[\\/]+$/u, '');
+      const segments = stripped.split(/[\\/]+/u).filter(Boolean);
+      if (segments.length < 2) return undefined;
+      replacePattern = `[\\\\/]{2,}${segments.map(escapeRegExp).join(sepRe)}`;
+      patternTokens.push(SEP_TOKEN);
+      for (let s = 0; s < segments.length; s += 1) {
+        if (s > 0) patternTokens.push(SEP_TOKEN);
+        for (const ch of segments[s]!) {
+          patternTokens.push(foldUnicodeCodePoint(ch.codePointAt(0)!));
+        }
+      }
+    } else {
+      const driveMatch = /^([A-Za-z]:)[\\/]*(.*)$/u.exec(winNormalized);
+      if (!driveMatch) return undefined;
+      const drive = driveMatch[1]!;
+      const rest = driveMatch[2]!.replace(/[\\/]+$/u, '');
+      const segments = rest ? rest.split(/[\\/]+/u).filter(Boolean) : [];
+      replacePattern =
+        segments.length > 0
+          ? `${escapeRegExp(drive)}${sepRe}${segments.map(escapeRegExp).join(sepRe)}`
+          : `${escapeRegExp(drive)}${sepRe}`;
+      for (const ch of drive) {
+        patternTokens.push(foldUnicodeCodePoint(ch.codePointAt(0)!));
+      }
+      patternTokens.push(SEP_TOKEN);
+      for (let s = 0; s < segments.length; s += 1) {
+        if (s > 0) patternTokens.push(SEP_TOKEN);
+        for (const ch of segments[s]!) {
+          patternTokens.push(foldUnicodeCodePoint(ch.codePointAt(0)!));
+        }
+      }
+    }
+  } else if (trimmed.startsWith('/')) {
+    const stripped = trimmed.replace(/^\/+/u, '').replace(/\/+$/u, '');
+    const segments = stripped.split(/\/+/u).filter(Boolean);
+    if (segments.length === 0) return undefined;
+    replacePattern = `\\/+${segments.map(escapeRegExp).join('\\/+')}`;
+    patternTokens.push(SEP_TOKEN);
+    for (let s = 0; s < segments.length; s += 1) {
+      if (s > 0) patternTokens.push(SEP_TOKEN);
+      for (const ch of segments[s]!) {
+        patternTokens.push(ch.codePointAt(0)!);
+      }
+    }
+  } else {
+    replacePattern = escapeRegExp(trimmed);
+    for (const ch of trimmed) {
+      patternTokens.push(ch.codePointAt(0)!);
+    }
+  }
+
+  return {
+    placeholder,
+    replaceRe: new RegExp(replacePattern, caseInsensitive ? 'giu' : 'gu'),
+    isWin,
+    isUnc,
+    caseInsensitive,
+    pattern: patternTokens,
+    lps: buildKmpLps(patternTokens),
+    rawLength: trimmed.length,
+  };
+}
+
+function prepareHostRootRedactor(hostRoots: {
   readonly workspaceDir?: string;
   readonly dataDir: string;
   readonly homeDir: string;
-}): Array<{ readonly variants: readonly string[]; readonly placeholder: string }> {
-  const rootReplacements: Array<[string | undefined, string]> = [
+}): PreparedHostRootRedactor {
+  const candidates: Array<[string | undefined, string]> = [
     [hostRoots.workspaceDir, '<workspace>'],
     [hostRoots.dataDir, '<data>'],
     [hostRoots.homeDir, '<home>'],
   ];
-  const groups: Array<{ readonly variants: readonly string[]; readonly placeholder: string }> = [];
-  for (const [root, placeholder] of rootReplacements) {
-    if (!root || root.length < 3) continue;
-    const variants = [
-      ...new Set([root.replaceAll('\\', '\\\\'), root, root.replaceAll('\\', '/')]),
-    ].sort((a, b) => b.length - a.length);
-    groups.push({ variants, placeholder });
-  }
-  return groups;
-}
-
-function maxHostRootVariantLength(hostRoots: {
-  readonly workspaceDir?: string;
-  readonly dataDir: string;
-  readonly homeDir: string;
-}): number {
-  let maxLen = 0;
-  for (const group of collectHostRootVariants(hostRoots)) {
-    for (const variant of group.variants) {
-      if (variant.length > maxLen) maxLen = variant.length;
+  const matchers: CompiledHostRootMatcher[] = [];
+  let maxRootLength = 0;
+  for (const [root, placeholder] of candidates) {
+    if (!root) continue;
+    const compiled = compileHostRootMatcher(root, placeholder);
+    if (!compiled) continue;
+    matchers.push(compiled);
+    if (compiled.rawLength > maxRootLength) {
+      maxRootLength = compiled.rawLength;
     }
   }
-  return maxLen;
+  return { matchers, maxRootLength };
+}
+
+function countCodePointsFrom(text: string, startIdx: number): number {
+  let count = 0;
+  for (let i = startIdx; i < text.length; ) {
+    const cp = text.codePointAt(i)!;
+    count += 1;
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return count;
+}
+
+/**
+ * Finds the longest suffix of `text` (>= 3 code points) that matches a prefix of `matcher`
+ * under separator-equivalence and case rules, in O(|tail|) worst-case time via precomputed KMP.
+ */
+function matchTruncatedTailPrefixLength(text: string, matcher: CompiledHostRootMatcher): number {
+  const pat = matcher.pattern;
+  if (pat.length === 0 || text.length < 3) return 0;
+
+  const isSepChar = matcher.isWin
+    ? (code: number) => code === 47 || code === 92 // `/` or `\`
+    : (code: number) => code === 47; // `/`
+
+  // Collect up to `pat.length` collapsed tokens from the end of `text` walking backwards.
+  const revTokens: number[] = [];
+  const revStarts: number[] = [];
+  const revRunLens: number[] = [];
+  let idx = text.length;
+  while (idx > 0 && revTokens.length < pat.length) {
+    const lastUnit = text.charCodeAt(idx - 1);
+    if (isSepChar(lastUnit)) {
+      const runEnd = idx;
+      while (idx > 0 && isSepChar(text.charCodeAt(idx - 1))) {
+        idx -= 1;
+      }
+      revTokens.push(SEP_TOKEN);
+      revStarts.push(idx);
+      revRunLens.push(runEnd - idx);
+      continue;
+    }
+    // Decode UTF-16 code point backwards (handle surrogate pair if present).
+    let start = idx - 1;
+    if (
+      start > 0 &&
+      lastUnit >= 0xdc00 &&
+      lastUnit <= 0xdfff &&
+      text.charCodeAt(start - 1) >= 0xd800 &&
+      text.charCodeAt(start - 1) <= 0xdbff
+    ) {
+      start -= 1;
+    }
+    const rawCp = text.codePointAt(start)!;
+    const tok = matcher.caseInsensitive ? foldUnicodeCodePoint(rawCp) : rawCp;
+    revTokens.push(tok);
+    revStarts.push(start);
+    revRunLens.push(1);
+    idx = start;
+  }
+
+  const streamLen = revTokens.length;
+  if (streamLen === 0) return 0;
+
+  // Run KMP forward over the reversed buffer (`rev[streamLen - 1 - t]`).
+  let k = 0;
+  for (let t = 0; t < streamLen; t += 1) {
+    const tok = revTokens[streamLen - 1 - t]!;
+    while (k > 0 && pat[k] !== tok) {
+      k = matcher.lps[k - 1]!;
+    }
+    if (pat[k] === tok) {
+      k += 1;
+      if (k === pat.length && t < streamLen - 1) {
+        k = matcher.lps[k - 1]!;
+      }
+    }
+  }
+
+  // Pick the longest valid prefix match (k tokens ending at `text.length`).
+  while (k > 0) {
+    const startStreamIdx = streamLen - k;
+    const revIdx = streamLen - 1 - startStreamIdx;
+    const startTextIdx = revStarts[revIdx]!;
+    const startRunLen = revRunLens[revIdx]!;
+    const uncOk = !matcher.isUnc || (pat[0] === SEP_TOKEN && startRunLen >= 2);
+    if (uncOk && countCodePointsFrom(text, startTextIdx) >= 3) {
+      return text.length - startTextIdx;
+    }
+    k = matcher.lps[k - 1]!;
+  }
+  return 0;
 }
 
 function redactPatchText(
   rawPatch: string,
-  hostRoots: { readonly workspaceDir?: string; readonly dataDir: string; readonly homeDir: string },
+  redactor: PreparedHostRootRedactor,
   options?: { readonly preTruncated?: boolean },
 ): string {
   let text = rawPatch;
-  const rootGroups = collectHostRootVariants(hostRoots);
-  const caseInsensitiveRoots = process.platform === 'win32';
 
-  // Replace known host root paths across native, forward-slash, and JSON-escaped double-backslash forms.
-  for (const group of rootGroups) {
-    for (const variant of group.variants) {
-      const re = new RegExp(escapeRegExp(variant), caseInsensitiveRoots ? 'giu' : 'gu');
-      text = text.replace(re, group.placeholder);
-    }
+  // Replace known host root paths (native, forward-slash, repeated separators & JSON-escaped).
+  for (const matcher of redactor.matchers) {
+    matcher.replaceRe.lastIndex = 0;
+    text = text.replace(matcher.replaceRe, matcher.placeholder);
   }
 
   // If input was pre-truncated at the scan window boundary, strip any partial host root prefix at the tail
-  // using original-string Unicode regex match length so case-expanding chars never damage prior code units.
+  // using precompiled KMP prefix matchers (strictly O(L), exact UTF-16 slice boundaries).
   if (options?.preTruncated && text.length >= 3) {
     let bestStripLen = 0;
-    for (const group of rootGroups) {
-      for (const variant of group.variants) {
-        const chars = Array.from(variant);
-        const maxChars = Math.min(chars.length - 1, text.length);
-        for (let count = maxChars; count >= 3; count -= 1) {
-          const prefix = chars.slice(0, count).join('');
-          const re = new RegExp(`${escapeRegExp(prefix)}$`, caseInsensitiveRoots ? 'iu' : 'u');
-          const match = re.exec(text);
-          if (match) {
-            if (match[0].length > bestStripLen) {
-              bestStripLen = match[0].length;
-            }
-            break;
-          }
-        }
+    for (const matcher of redactor.matchers) {
+      const stripLen = matchTruncatedTailPrefixLength(text, matcher);
+      if (stripLen > bestStripLen) {
+        bestStripLen = stripLen;
       }
     }
     if (bestStripLen > 0) {
@@ -757,6 +1466,7 @@ export class CliBridgesService {
   private readonly cronTriggerInFlight = new Map<string, Promise<CliCronRun>>();
   private readonly cronTriggerCompleted = new Map<string, CompletedCronTrigger>();
   private readonly inspectedTurnDiffs = new Map<string, InspectedTurnDiffRecord>();
+  private readonly turnDiffMutationVersions = new Map<string, number>();
   private readonly activeTurnDiffReads = new Map<string, Set<Set<string>>>();
   private memoryConfigChain: Promise<void> = Promise.resolve();
 
@@ -1296,13 +2006,18 @@ export class CliBridgesService {
     scope: CliHookScope,
     folderId: string | undefined,
     accessMode: 'read' | 'write',
+    expectedGrantGeneration?: number,
   ): {
     readonly runtimeRef: { readonly scope: 'user' } | { readonly scope: 'project'; readonly projectDir: string };
     readonly publicRef: CliHookScopeRef;
+    readonly grantGeneration?: number;
   } {
     if (scope === 'user') {
       if (folderId !== undefined && folderId.trim().length > 0) {
         throw new HttpError(400, 'VALIDATION_ERROR', '用户级钩子不允许指定项目文件夹。');
+      }
+      if (expectedGrantGeneration !== undefined) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '用户级钩子不允许指定授权代次。');
       }
       return {
         runtimeRef: { scope: 'user' },
@@ -1315,6 +2030,7 @@ export class CliBridgesService {
         throw new HttpError(400, 'VALIDATION_ERROR', '项目级钩子必须指定已授权的项目文件夹。');
       }
       const projectDir = this.deps.resolveAuthorizedFolderPath(trimmedFolder);
+      const grantGeneration = this.deps.getFolderGrantGeneration(trimmedFolder);
       if (accessMode === 'write') {
         const grantAccess = this.deps.getFolderGrantAccess(trimmedFolder);
         if (grantAccess !== 'read-write') {
@@ -1324,10 +2040,23 @@ export class CliBridgesService {
             '当前项目文件夹仅为只读授权，修改自动化钩子需要先升级为读写授权。',
           );
         }
+        if (expectedGrantGeneration !== undefined) {
+          if (!Number.isInteger(expectedGrantGeneration) || expectedGrantGeneration < 1) {
+            throw new HttpError(400, 'VALIDATION_ERROR', 'expectedGrantGeneration 必须是正整数。');
+          }
+          if (grantGeneration === undefined || grantGeneration !== expectedGrantGeneration) {
+            throw new HttpError(
+              409,
+              'FOLDER_GRANT_STALE',
+              '目标项目文件夹授权已变更，请刷新并重新确认授权后再修改钩子。',
+            );
+          }
+        }
       }
       return {
         runtimeRef: { scope: 'project', projectDir },
         publicRef: { scope: 'project', folderId: trimmedFolder },
+        ...(grantGeneration !== undefined ? { grantGeneration } : {}),
       };
     }
     throw new HttpError(400, 'VALIDATION_ERROR', '无效的钩子作用域（仅支持 user 或 project）。');
@@ -1446,7 +2175,7 @@ export class CliBridgesService {
     hookId?: string,
   ): Promise<CoreHookEditMeta> {
     const { hookConfig } = await this.requireHookConfig();
-    const { runtimeRef, publicRef } = this.resolveHookScope(scope, folderId, 'write');
+    const { runtimeRef, publicRef, grantGeneration } = this.resolveHookScope(scope, folderId, 'write');
     let view;
     try {
       view = await hookConfig.list(runtimeRef);
@@ -1458,6 +2187,9 @@ export class CliBridgesService {
       return {
         scope: publicRef.scope,
         ...(publicRef.scope === 'project' ? { folderId: publicRef.folderId } : {}),
+        ...(publicRef.scope === 'project' && grantGeneration !== undefined
+          ? { grantGeneration }
+          : {}),
         revision: view.config.revision,
       };
     }
@@ -1468,6 +2200,9 @@ export class CliBridgesService {
     return {
       scope: publicRef.scope,
       ...(publicRef.scope === 'project' ? { folderId: publicRef.folderId } : {}),
+      ...(publicRef.scope === 'project' && grantGeneration !== undefined
+        ? { grantGeneration }
+        : {}),
       revision: view.config.revision,
       hookId: found.hookId,
       enabled: found.enabled,
@@ -1492,6 +2227,7 @@ export class CliBridgesService {
       input.scope,
       input.scope === 'project' ? input.folderId : undefined,
       'write',
+      input.expectedGrantGeneration,
     );
     const definition = this.validateHookDefinitionInput(input.definition);
     try {
@@ -1518,6 +2254,7 @@ export class CliBridgesService {
       input.scope,
       input.scope === 'project' ? input.folderId : undefined,
       'write',
+      input.expectedGrantGeneration,
     );
     const definition = this.validateHookDefinitionInput(input.definition);
     try {
@@ -1546,6 +2283,7 @@ export class CliBridgesService {
       input.scope,
       input.scope === 'project' ? input.folderId : undefined,
       'write',
+      input.expectedGrantGeneration,
     );
     try {
       const result = await hookConfig.delete(runtimeRef, trimmedId, input.expectedRevision);
@@ -1565,6 +2303,7 @@ export class CliBridgesService {
       input.scope,
       input.scope === 'project' ? input.folderId : undefined,
       'write',
+      input.expectedGrantGeneration,
     );
     try {
       const result = await hookConfig.setHookEnabled(
@@ -1585,6 +2324,7 @@ export class CliBridgesService {
       input.scope,
       input.scope === 'project' ? input.folderId : undefined,
       'write',
+      input.expectedGrantGeneration,
     );
     try {
       const result = await hookConfig.setScopeEnabled(
@@ -1615,6 +2355,8 @@ export class CliBridgesService {
       dataDir: this.deps.dataDir,
       homeDir: os.homedir(),
     };
+    const rootRedactor = prepareHostRootRedactor(hostRoots);
+    const rootMarginBytes = rootRedactor.maxRootLength * 4;
 
     for (const item of list) {
       if (files.length >= MAX_DIFF_FILES) {
@@ -1642,10 +2384,9 @@ export class CliBridgesService {
         } else {
           // Bound input BEFORE running redaction so giant/minified files cannot stall Core,
           // reserving extra bytes for host-root context and handling cross-window quotes safely.
-          const rootMarginBytes = maxHostRootVariantLength(hostRoots) * 4;
           const scanWindowBytes = cap * 2 + 4096 + rootMarginBytes;
           const preCapped = truncateUtf8(rawPatch, scanWindowBytes);
-          const redacted = redactPatchText(preCapped.text, hostRoots, {
+          const redacted = redactPatchText(preCapped.text, rootRedactor, {
             preTruncated: preCapped.truncated,
           });
           const capped = truncateUtf8(redacted, cap);
@@ -1733,24 +2474,27 @@ export class CliBridgesService {
     runtimeSessionId: string,
     turnDiff: CliTurnDiff,
     options: { readonly allowEmptyFiles?: boolean } = {},
-  ): void {
+  ): number | undefined {
     this.pruneInspectedTurnDiffs();
-    if (!turnDiff.changeSetId) return;
+    if (!turnDiff.changeSetId) return undefined;
     const key = `${runtimeSessionId}\0${turnDiff.changeSetId}`;
     // Do not register previews whose files were all filtered out as external/out-of-workspace.
     if (!options.allowEmptyFiles && turnDiff.files.length === 0 && turnDiff.truncated) {
       this.inspectedTurnDiffs.delete(key);
-      return;
+      return undefined;
     }
     if (!turnDiff.canUndo && !turnDiff.canReapply) {
       this.inspectedTurnDiffs.delete(key);
-      return;
+      return undefined;
     }
+    const mutationVersion = this.turnDiffMutationVersions.get(key) ?? 0;
     this.inspectedTurnDiffs.set(key, {
       canUndo: turnDiff.canUndo,
       canReapply: turnDiff.canReapply,
       expiresAtMs: Date.now() + INSPECTED_TURN_DIFF_TTL_MS,
+      mutationVersion,
     });
+    return mutationVersion;
   }
 
   private requireInspectedTurnDiff(
@@ -1777,11 +2521,23 @@ export class CliBridgesService {
     runtimeSessionId: string,
     changeSetIds: readonly (string | undefined)[],
   ): void {
+    const seen = new Set<string>();
+    for (const id of changeSetIds) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const key = `${runtimeSessionId}\0${id}`;
+      this.turnDiffMutationVersions.set(key, (this.turnDiffMutationVersions.get(key) ?? 0) + 1);
+      while (this.turnDiffMutationVersions.size > MAX_INSPECTED_TURN_DIFFS * 2) {
+        const oldestKey = this.turnDiffMutationVersions.keys().next().value;
+        if (!oldestKey) break;
+        this.turnDiffMutationVersions.delete(oldestKey);
+      }
+    }
     const readers = this.activeTurnDiffReads.get(runtimeSessionId);
     if (!readers || readers.size === 0) return;
     for (const readerSet of readers) {
-      for (const id of changeSetIds) {
-        if (id) readerSet.add(id);
+      for (const id of seen) {
+        readerSet.add(id);
       }
     }
   }
@@ -1815,44 +2571,57 @@ export class CliBridgesService {
       throw new HttpError(400, 'VALIDATION_ERROR', '缺少有效的单轮变更选择器。');
     }
 
-    const readOnce = async (): Promise<{ readonly mapped: CliTurnDiff; readonly mutatedMidFlight: boolean }> => {
-      const mutatedIds = new Set<string>();
-      let readers = this.activeTurnDiffReads.get(resolved.sessionId);
-      if (!readers) {
-        readers = new Set();
-        this.activeTurnDiffReads.set(resolved.sessionId, readers);
-      }
-      readers.add(mutatedIds);
-      try {
-        const resp = await diff.getTurnDiff({} as never, req as never);
-        const mapped = this.mapTurnDiffView(resp, resolved.workspaceDir);
-        const mutatedMidFlight = Boolean(mapped.changeSetId && mutatedIds.has(mapped.changeSetId));
-        // Perform eligibility registration synchronously before releasing the reader guard in `finally`
-        // so no queued mutation microtask can interleave and get overwritten by a stale preview.
-        if (!mutatedMidFlight) {
-          this.recordInspectedTurnDiff(resolved.sessionId, mapped);
-        }
-        return { mapped, mutatedMidFlight };
-      } finally {
-        readers.delete(mutatedIds);
-        if (readers.size === 0) {
-          this.activeTurnDiffReads.delete(resolved.sessionId);
-        }
-      }
-    };
-
     try {
-      let attempt = await readOnce();
-      if (attempt.mutatedMidFlight) {
-        // Re-fetch once if this exact changeSet mutated mid-flight so the caller gets fresh state.
-        attempt = await readOnce();
+      let lastMapped: CliTurnDiff | undefined;
+      for (let attemptIdx = 0; attemptIdx < 2; attemptIdx += 1) {
+        const mutatedIds = new Set<string>();
+        let readers = this.activeTurnDiffReads.get(resolved.sessionId);
+        if (!readers) {
+          readers = new Set();
+          this.activeTurnDiffReads.set(resolved.sessionId, readers);
+        }
+        readers.add(mutatedIds);
+        let resp: TurnDiffView;
+        try {
+          resp = await diff.getTurnDiff({} as never, req as never);
+        } finally {
+          readers.delete(mutatedIds);
+          if (readers.size === 0) {
+            this.activeTurnDiffReads.delete(resolved.sessionId);
+          }
+        }
+
+        // Synchronously map, check mid-flight mutations, register eligibility, and verify
+        // current eligibility version without any intervening `await` so no concurrent
+        // revert/reapply microtask can interleave between registration and return.
+        const mapped = this.mapTurnDiffView(resp, resolved.workspaceDir);
+        lastMapped = mapped;
+        const mutatedMidFlight = Boolean(mapped.changeSetId && mutatedIds.has(mapped.changeSetId));
+        if (mutatedMidFlight) {
+          continue;
+        }
+        const capturedVersion = this.recordInspectedTurnDiff(resolved.sessionId, mapped);
+        const allFilesFiltered = mapped.files.length === 0 && mapped.truncated;
+        if (mapped.changeSetId && !allFilesFiltered && (mapped.canUndo || mapped.canReapply)) {
+          const key = `${resolved.sessionId}\0${mapped.changeSetId}`;
+          const currentVersion = this.turnDiffMutationVersions.get(key) ?? 0;
+          const currentRecord = this.inspectedTurnDiffs.get(key);
+          if (
+            capturedVersion === undefined ||
+            currentVersion !== capturedVersion ||
+            !currentRecord ||
+            currentRecord.canUndo !== mapped.canUndo ||
+            currentRecord.canReapply !== mapped.canReapply
+          ) {
+            continue;
+          }
+        }
+        return mapped;
       }
-      if (!attempt.mutatedMidFlight) {
-        return attempt.mapped;
-      }
-      // Still racing on the same changeSet: never return actionable buttons for an unregistered preview.
+
+      // Still racing on the same changeSet: never return stale actionable buttons.
       return {
-        ...attempt.mapped,
+        ...(lastMapped ?? { files: [], truncated: false }),
         canUndo: false,
         canReapply: false,
       };

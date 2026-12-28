@@ -173,6 +173,59 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.ok(liveHost.host.desktopBridges.sandbox, 'U6 desktopBridges.sandbox must be present');
 
     // -------------------------------------------------------------------------
+    // 0. Non-Stub Real-Runtime Bridge Contract Verification (zero method overrides)
+    // -------------------------------------------------------------------------
+    const realSessionDiffRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/diff/conversations/bunny',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(realSessionDiffRes.status, 200, realSessionDiffRes.body);
+    const realSessionDiff = realSessionDiffRes.json<CliSessionDiff>();
+    assert.ok(Array.isArray(realSessionDiff.files), 'Real diff.getSessionDiff must return files array');
+    assert.equal(typeof realSessionDiff.truncated, 'boolean');
+
+    const realTurnDiffMissingRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/diff/conversations/bunny/turn',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ changeSetId: 'cs-real-runtime-nonexistent' }),
+    });
+    assert.ok(
+      realTurnDiffMissingRes.status === 200 || realTurnDiffMissingRes.status === 404,
+      `Real diff.getTurnDiff contract must respond cleanly (200 or 404), got ${realTurnDiffMissingRes.status}: ${realTurnDiffMissingRes.body}`,
+    );
+    assert.ok(
+      !realTurnDiffMissingRes.body.includes(dataDir) && !realTurnDiffMissingRes.body.includes(workspaceDir),
+      'Real diff.getTurnDiff response must not leak host paths',
+    );
+
+    const realSandboxGetRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/security/sandbox',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(realSandboxGetRes.status, 200, realSandboxGetRes.body);
+    const realSandboxInitial = realSandboxGetRes.json<CliSandboxStatus>();
+    assert.ok(
+      ['disabled', 'pending', 'enforced', 'unavailable', 'unsupported'].includes(realSandboxInitial.state),
+      `Unexpected real sandbox state: ${realSandboxInitial.state}`,
+    );
+
+    const realViolationsRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/sandbox/violations',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(realViolationsRes.status, 200, realViolationsRes.body);
+    assert.ok(Array.isArray(realViolationsRes.json<CliSandboxViolation[]>()));
+    pass('Non-stub real-runtime diff & sandbox bridge contracts verified without runtime overrides');
+
+    // -------------------------------------------------------------------------
     // 1. Cron V2: CRUD, hidden session rejection, idempotent trigger, status honesty & restart readback
     // -------------------------------------------------------------------------
     const badTargetRes = await rawHttpRequest({
@@ -427,6 +480,43 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     assert.equal(editMetaCreateRes.status, 200, editMetaCreateRes.body);
     assert.ok(!editMetaCreateRes.body.includes(projectDir), 'edit-meta must never leak configPath/projectDir');
     const createMeta = editMetaCreateRes.json<CoreHookEditMeta>();
+    assert.ok(
+      typeof createMeta.grantGeneration === 'number' &&
+        Number.isInteger(createMeta.grantGeneration) &&
+        createMeta.grantGeneration >= 1,
+      'Project hook edit-meta must expose Core-persisted positive integer grantGeneration',
+    );
+    const initialGrantGen = createMeta.grantGeneration;
+
+    // Validation: invalid expectedGrantGeneration & user-scope expectedGrantGeneration rejected with 400
+    const badGenZeroRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/hooks',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: createMeta.revision,
+        expectedGrantGeneration: 0,
+        definition: { event: 'PostToolUse', command: 'echo invalid-gen' },
+      }),
+    });
+    assert.equal(badGenZeroRes.status, 400, 'Non-positive expectedGrantGeneration must return 400');
+
+    const badUserGenRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/hooks',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'user',
+        expectedRevision: 'any',
+        expectedGrantGeneration: 1,
+        definition: { event: 'PostToolUse', command: 'echo user-gen-invalid' },
+      }),
+    });
+    assert.equal(badUserGenRes.status, 400, 'User-scope hook mutation must reject expectedGrantGeneration');
 
     const createHookRes = await rawHttpRequest({
       port: server1.port,
@@ -437,6 +527,7 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         scope: 'project',
         folderId: 'proj-hooks',
         expectedRevision: createMeta.revision,
+        expectedGrantGeneration: initialGrantGen,
         definition: {
           name: 'Lint Check',
           event: 'PostToolUse',
@@ -456,6 +547,121 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     const createdHookList = createHookRes.json<CliHookList & { hookId: string }>();
     assert.equal(createdHookList.hooks.length, 1);
     assert.equal(createdHookList.hooks[0]?.name, 'Lint Check');
+
+    // Cross-instance grant-generation enforcement: another Electron instance revokes & re-grants the same folderId
+    await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/settings',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ kind: 'revoke-folder', folderId: 'proj-hooks' }),
+    });
+    const regrantRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/folders/grants',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        folder: { id: 'proj-hooks', name: 'authorized-project', kind: 'folder' },
+        path: projectDir,
+        access: 'read-write',
+      }),
+    });
+    assert.equal(regrantRes.status, 200, regrantRes.body);
+
+    const afterRegrantMeta = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/bridges/hooks/edit-meta?scope=project&folderId=proj-hooks',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<CoreHookEditMeta>();
+    assert.ok(
+      typeof afterRegrantMeta.grantGeneration === 'number' &&
+        afterRegrantMeta.grantGeneration > initialGrantGen,
+      'Revoke + re-grant must strictly advance Core-persisted grantGeneration',
+    );
+
+    // Every hook write endpoint MUST reject the stale grantGeneration with 409 FOLDER_GRANT_STALE
+    const staleCreateGenRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/hooks',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: afterRegrantMeta.revision,
+        expectedGrantGeneration: initialGrantGen,
+        definition: { event: 'PostToolUse', command: 'echo stale-create' },
+      }),
+    });
+    assert.equal(staleCreateGenRes.status, 409, staleCreateGenRes.body);
+    assert.ok(staleCreateGenRes.body.includes('FOLDER_GRANT_STALE'));
+
+    const staleUpdateGenRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: afterRegrantMeta.revision,
+        expectedGrantGeneration: initialGrantGen,
+        definition: { event: 'PostToolUse', command: 'echo stale-update' },
+      }),
+    });
+    assert.equal(staleUpdateGenRes.status, 409, staleUpdateGenRes.body);
+    assert.ok(staleUpdateGenRes.body.includes('FOLDER_GRANT_STALE'));
+
+    const staleToggleGenRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}/enabled`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: afterRegrantMeta.revision,
+        expectedGrantGeneration: initialGrantGen,
+        enabled: false,
+      }),
+    });
+    assert.equal(staleToggleGenRes.status, 409, staleToggleGenRes.body);
+    assert.ok(staleToggleGenRes.body.includes('FOLDER_GRANT_STALE'));
+
+    const staleScopeGenRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'PUT',
+      path: '/v1/cli/bridges/hooks/scope/enabled',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: afterRegrantMeta.revision,
+        expectedGrantGeneration: initialGrantGen,
+        enabled: false,
+      }),
+    });
+    assert.equal(staleScopeGenRes.status, 409, staleScopeGenRes.body);
+    assert.ok(staleScopeGenRes.body.includes('FOLDER_GRANT_STALE'));
+
+    const staleDeleteGenRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'DELETE',
+      path: `/v1/cli/bridges/hooks/${encodeURIComponent(createdHookList.hookId)}`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: afterRegrantMeta.revision,
+        expectedGrantGeneration: initialGrantGen,
+      }),
+    });
+    assert.equal(staleDeleteGenRes.status, 409, staleDeleteGenRes.body);
+    assert.ok(staleDeleteGenRes.body.includes('FOLDER_GRANT_STALE'));
 
     // Main-only edit-meta for existing hook carries command for Main window (still no configPath)
     const editMetaUpdateRes = await rawHttpRequest({
@@ -568,6 +774,20 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     });
     assert.equal(createMcpRes.status, 200, createMcpRes.body);
 
+    // Non-stub real-runtime MCP live probe (zero overrides on mcpLive)
+    const realMcpProbeRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/extensions/mcp/servers/probe-live-demo/probe',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(realMcpProbeRes.status, 200, realMcpProbeRes.body);
+    assert.equal(
+      realMcpProbeRes.json<CliMcpProbeResult>().state,
+      'unavailable',
+      'Real un-mocked mcpLive probe with live pool disabled must honestly report unavailable',
+    );
+
     const mcpLive = liveHost.host.desktopBridges.mcpLive;
     const origTestConfigured = mcpLive.testConfiguredServer;
     const origListToolsLive = mcpLive.listToolsLive;
@@ -678,6 +898,7 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     const over128KeyName = `${'LONG_NS_'.repeat(20)}API_KEY`;
     const crossWindowQuotedSecret = `+const apiKey = "cross-window-secret-prefix-${'Z'.repeat(80_000)}";`;
     const doubleStringifiedSecret = `+const nestedEscaped = ${JSON.stringify(JSON.stringify({ apiKey: 'left"right-private' }))};`;
+    const doubleStringifiedTrailingBs = `+const trailingBsCfg = ${JSON.stringify(JSON.stringify({ apiKey: `fixture-bs-tail${String.fromCharCode(92)}`, enabled: true }))};`;
     (diffBridge as { getSessionDiff: typeof diffBridge.getSessionDiff }).getSessionDiff = async () => ({
       diffs: [
         {
@@ -691,14 +912,24 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
             `+  "API_TOKEN": "example-config-value",`,
             `+const config = '{"apiKey":"nested-json-secret-value"}';`,
             `+const endpoint = "https://api.example.com/v1?access_token=nested-url-secret&ok=1";`,
+            // R5 CRITICAL #1: quoted URL containing `>` must redact past `>` up to `&`, while unquoted `<...>` preserves `>`
+            `+const quotedGtUrl = "https://example.test/?access_token=fixture>private-tail&ok=2";`,
+            `+const angleUrl = <https://example.test/?access_token=angle-secret-val>;`,
             `+const ${over128KeyName} = "over-128-key-secret-value";`,
             // R4 CRITICAL regressions: unquoted punctuation, double-serialized escaped quotes,
             // unclosed escaped quote before newline, and trailing backslash before next line secret
             `+apiKey=alpha&bravo-unquoted`,
             `+apiKey=)leading-paren-secret`,
             doubleStringifiedSecret,
+            // R5 WARNING #5: serialized credential ending with literal `\` must NOT swallow sibling `enabled` field
+            doubleStringifiedTrailingBs,
+            // R5 WARNING #6: compact parenthesized call must preserve `,timeout=30)`
+            `+configure(apiKey=compact-arg-secret,timeout=30)`,
             `+apiKey=\\"unclosed-escaped-secret`,
             `+enabled=true`,
+            // R5 CRITICAL #2: explicit backslash line continuation must redact continued secret lines
+            `+const continuedApiKey = "fixture-cont-left\\`,
+            `+fixture-cont-right";`,
             `+// token = "example\\`,
             `+const apiKey = "next-line-private-value";`,
             `+  "root": "${jsonEscapedWorkspaceDir}",`,
@@ -771,6 +1002,12 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         !sessionDiffRes.body.includes('example-config-value') &&
         !sessionDiffRes.body.includes('nested-json-secret-value') &&
         !sessionDiffRes.body.includes('nested-url-secret') &&
+        !sessionDiffRes.body.includes('private-tail') &&
+        !sessionDiffRes.body.includes('angle-secret-val') &&
+        !sessionDiffRes.body.includes('fixture-bs-tail') &&
+        !sessionDiffRes.body.includes('compact-arg-secret') &&
+        !sessionDiffRes.body.includes('fixture-cont-left') &&
+        !sessionDiffRes.body.includes('fixture-cont-right') &&
         !sessionDiffRes.body.includes('over-128-key-secret-value') &&
         !sessionDiffRes.body.includes('cross-window-secret-prefix') &&
         !sessionDiffRes.body.includes('bravo-unquoted') &&
@@ -782,18 +1019,25 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
         !sessionDiffRes.body.includes(bunnyWorkspaceDir) &&
         !sessionDiffRes.body.includes(jsonEscapedWorkspaceDir) &&
         !sessionDiffRes.body.includes('outside-escape.txt'),
-      'Diff response must redact nested/long-key/cross-window/escaped/multiline/unquoted-punct secrets, JSON-escaped host paths, and drop external files',
+      'Diff response must redact nested/long-key/cross-window/escaped/multiline/quoted-gt-url/unquoted-punct secrets, JSON-escaped host paths, and drop external files',
     );
     assert.ok(
       sessionDiff.files[0]?.patch?.includes('&ok=1') &&
+        sessionDiff.files[0]?.patch?.includes('&ok=2') &&
+        sessionDiff.files[0]?.patch?.includes('access_token=[REDACTED]>') &&
+        sessionDiff.files[0]?.patch?.includes('\\"enabled\\":true') &&
+        sessionDiff.files[0]?.patch?.includes('configure(apiKey=[REDACTED],timeout=30)') &&
         sessionDiff.files[0]?.patch?.includes('+enabled=true'),
-      'URL sibling query param & subsequent line after unclosed escaped quote must remain intact',
+      'URL sibling query params, trailing-backslash serialized sibling fields, compact call args & subsequent lines must remain intact',
     );
 
-    // Regression (R4 900f0a65bf5e): forward-slash UNC with repeated separator `//nas//share/project/...`
-    // must still match standard UNC workspace `\\nas\share\project` without dropping the file.
+    // Regression (R4 900f0a65bf5e + R5 #3/#4/#7/#8):
+    // - Windows UNC repeated-separator file & patch body redaction (#7)
+    // - POSIX repeated-slash file `//srv//team/src/app.ts` preserved in `/srv/team` workspace (#3)
+    // - 5,000 query params linear scan (#4) & 3KiB workspace x 8 large pre-truncated files (#8)
     const origGetSession = liveHost.cliService.getSession.bind(liveHost.cliService);
     const origSessionDiffMock = diffBridge.getSessionDiff;
+    let mockWsDir = '\\\\nas\\share\\project';
     try {
       (liveHost.cliService as { getSession: typeof liveHost.cliService.getSession }).getSession =
         async (params) => {
@@ -803,7 +1047,7 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
               ...res,
               session: {
                 ...res.session,
-                workspaceDir: '\\\\nas\\share\\project',
+                workspaceDir: mockWsDir,
               },
             };
           }
@@ -817,7 +1061,7 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
               additions: 1,
               deletions: 0,
               status: 'modified',
-              diff: '+export const uncOk = true;',
+              diff: '+// Workspace: //nas//share/project\n+export const uncOk = true;',
             },
           ],
         });
@@ -831,6 +1075,92 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       const uncDiff = uncDiffRes.json<CliSessionDiff>();
       assert.equal(uncDiff.files.length, 1, 'UNC file with repeated separator must be preserved (900f0a65bf5e)');
       assert.equal(uncDiff.files[0]?.relativePath, 'src/app.ts');
+      assert.ok(
+        !uncDiffRes.body.includes('//nas//share/project') &&
+          uncDiff.files[0]?.patch?.includes('<workspace>'),
+        'Repeated-separator UNC root inside patch body must be redacted to <workspace> (R5 #7)',
+      );
+
+      // R5 #3: POSIX workspace `/srv/team` must preserve `//srv//team/src/app.ts` and drop `//etc//passwd`
+      mockWsDir = '/srv/team';
+      (diffBridge as { getSessionDiff: typeof diffBridge.getSessionDiff }).getSessionDiff =
+        async () => ({
+          diffs: [
+            {
+              file: '//srv//team/src/app.ts',
+              additions: 1,
+              deletions: 0,
+              status: 'modified',
+              diff: '+// posix root: //srv//team\n+export const posixOk = true;',
+            },
+            {
+              file: '//etc//passwd',
+              additions: 1,
+              deletions: 0,
+              status: 'modified',
+              diff: '+should-be-dropped',
+            },
+            {
+              file: 'D:\\external\\file.ts',
+              additions: 1,
+              deletions: 0,
+              status: 'modified',
+              diff: '+should-be-dropped',
+            },
+          ],
+        });
+      const posixRepeatedRes = await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/bridges/diff/conversations/bunny',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      });
+      assert.equal(posixRepeatedRes.status, 200, posixRepeatedRes.body);
+      const posixRepeated = posixRepeatedRes.json<CliSessionDiff>();
+      assert.equal(
+        posixRepeated.files.length,
+        1,
+        'POSIX workspace must accept //srv//team/src/app.ts while rejecting //etc//passwd and D:\\external (R5 #3)',
+      );
+      assert.equal(posixRepeated.files[0]?.relativePath, 'src/app.ts');
+      assert.ok(!posixRepeatedRes.body.includes('//srv//team'));
+
+      // R5 #4 + #8: performance bounds for 5,000 query params + 3 KiB deep workspace x 8 large files
+      mockWsDir = `/${Array.from({ length: 300 }, (_, idx) => `dir${String(idx).padStart(4, '0')}`).join('/')}`;
+      const manyQueryParamsLine = `+const bigUrl = "https://example.test/?a=1${'&token=true'.repeat(5000)}";`;
+      const bigPlainPatch = `+${'a'.repeat(110_000)}\n`;
+      (diffBridge as { getSessionDiff: typeof diffBridge.getSessionDiff }).getSessionDiff =
+        async () => ({
+          diffs: [
+            {
+              file: `${mockWsDir}/query-params.ts`,
+              additions: 1,
+              deletions: 0,
+              status: 'modified',
+              diff: manyQueryParamsLine,
+            },
+            ...Array.from({ length: 8 }, (_, idx) => ({
+              file: `${mockWsDir}/large-${idx}.ts`,
+              additions: 1,
+              deletions: 0,
+              status: 'modified',
+              diff: bigPlainPatch,
+            })),
+          ],
+        });
+      const perfStart = Date.now();
+      const perfDiffRes = await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/bridges/diff/conversations/bunny',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      });
+      const perfElapsedMs = Date.now() - perfStart;
+      assert.equal(perfDiffRes.status, 200, perfDiffRes.body);
+      assert.ok(
+        perfElapsedMs < 2_000,
+        `5,000 query params + 8x110KB files in 3KiB deep workspace must stay linear (took ${perfElapsedMs}ms)`,
+      );
     } finally {
       (liveHost.cliService as { getSession: typeof liveHost.cliService.getSession }).getSession =
         origGetSession;
@@ -961,6 +1291,76 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     const reapplied = okReapplyRes.json<CliTurnDiffMutationResult>();
     assert.equal(reapplied.success, true);
     if (reapplied.success) assert.equal(reapplied.turnDiff?.canUndo, true);
+
+    // Regression (R5 #9): concurrent getTurnDiff + revertTurnDiff on the same changeSetId
+    // must NEVER return stale `canUndo: true` after revert transitions eligibility to reapply-only.
+    let releaseRaceRead!: () => void;
+    let raceReadCount = 0;
+    let raceReverted = false;
+    (diffBridge as { getTurnDiff: typeof diffBridge.getTurnDiff }).getTurnDiff = async () => {
+      raceReadCount += 1;
+      if (raceReadCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseRaceRead = resolve;
+        });
+        return {
+          changeSetId: 'cs-turn-1',
+          canUndo: true,
+          canReapply: false,
+          fileChanges: [
+            { file: 'src/index.ts', additions: 2, deletions: 0, status: 'added', diff: '+export const ok = 1;' },
+          ],
+        };
+      }
+      return {
+        changeSetId: 'cs-turn-1',
+        canUndo: !raceReverted,
+        canReapply: raceReverted,
+        fileChanges: raceReverted
+          ? []
+          : [{ file: 'src/index.ts', additions: 2, deletions: 0, status: 'added', diff: '+export const ok = 1;' }],
+      };
+    };
+    (diffBridge as { revertTurnDiff: typeof diffBridge.revertTurnDiff }).revertTurnDiff = async () => {
+      raceReverted = true;
+      return {
+        success: true,
+        turnDiff: {
+          changeSetId: 'cs-turn-1',
+          canUndo: false,
+          canReapply: true,
+          fileChanges: [],
+        },
+      };
+    };
+    const raceReadPromise = rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/diff/conversations/bunny/turn',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ changeSetId: 'cs-turn-1' }),
+    });
+    // Wait briefly so raceRead enters getTurnDiff before triggering revert
+    await new Promise((r) => setTimeout(r, 30));
+    const raceRevertRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/diff/conversations/bunny/revert',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({ changeSetId: 'cs-turn-1' }),
+    });
+    assert.equal(raceRevertRes.status, 200);
+    assert.equal(raceRevertRes.json<CliTurnDiffMutationResult>().success, true);
+    releaseRaceRead();
+    const raceReadRes = await raceReadPromise;
+    assert.equal(raceReadRes.status, 200);
+    const raceTurnDiff = raceReadRes.json<CliTurnDiff>();
+    assert.equal(
+      raceTurnDiff.canUndo,
+      false,
+      'Concurrent getTurnDiff resolving after revert must never return stale canUndo: true (R5 #9)',
+    );
+    assert.equal(raceTurnDiff.canReapply, true);
 
     (diffBridge as { getSessionDiff: typeof diffBridge.getSessionDiff }).getSessionDiff =
       origGetSessionDiff;
@@ -1257,6 +1657,48 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
       })
     ).json<CliMemoryProfile>();
     assert.equal(reloadedUserMem.content, '# User Profile\nPrefer concise replies.');
+
+    // Verify Core-persisted folderGrantGeneration survives Core restart (re-granting proj-hooks advances strictly above initialGrantGen)
+    const restartRegrantRes = await rawHttpRequest({
+      port: server2.port,
+      method: 'POST',
+      path: '/v1/folders/grants',
+      headers: authHeaders(server2.ownerToken, server2.port),
+      body: JSON.stringify({
+        folder: { id: 'proj-hooks', name: 'authorized-project', kind: 'folder' },
+        path: projectDir,
+        access: 'read-write',
+      }),
+    });
+    assert.equal(restartRegrantRes.status, 200, restartRegrantRes.body);
+    const restartEditMeta = (
+      await rawHttpRequest({
+        port: server2.port,
+        method: 'GET',
+        path: '/v1/cli/bridges/hooks/edit-meta?scope=project&folderId=proj-hooks',
+        headers: authHeaders(server2.ownerToken, server2.port),
+      })
+    ).json<CoreHookEditMeta>();
+    assert.ok(
+      typeof restartEditMeta.grantGeneration === 'number' &&
+        restartEditMeta.grantGeneration > (afterRegrantMeta.grantGeneration ?? 0),
+      'Persisted folderGrantGeneration must monotonically survive Core restarts',
+    );
+    const restartStaleGenRes = await rawHttpRequest({
+      port: server2.port,
+      method: 'POST',
+      path: '/v1/cli/bridges/hooks',
+      headers: authHeaders(server2.ownerToken, server2.port),
+      body: JSON.stringify({
+        scope: 'project',
+        folderId: 'proj-hooks',
+        expectedRevision: restartEditMeta.revision,
+        expectedGrantGeneration: initialGrantGen,
+        definition: { event: 'PostToolUse', command: 'echo stale-after-restart' },
+      }),
+    });
+    assert.equal(restartStaleGenRes.status, 409, restartStaleGenRes.body);
+    assert.ok(restartStaleGenRes.body.includes('FOLDER_GRANT_STALE'));
 
     await server2.close();
     server2 = undefined;

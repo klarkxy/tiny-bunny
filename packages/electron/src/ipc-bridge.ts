@@ -1500,7 +1500,17 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
   const mcpConfigManager = new MainMcpConfigManager({ getParentWindow: getMainWindow })
 
   /** Main-process-only trusted Hook config editor manager. */
-  const hookConfigManager = new MainHookConfigManager({ getParentWindow: getMainWindow })
+  const hookConfigManager = new MainHookConfigManager({
+    getParentWindow: getMainWindow,
+    verifyProjectGrantGeneration: async (folderId) => {
+      try {
+        const meta = await coreManager.getCliHookEditMeta({ scope: 'project', folderId })
+        return meta.grantGeneration
+      } catch {
+        return undefined
+      }
+    },
+  })
 
   /** Main-process-only TTL + single-use registry for picked local plugin directories. */
   const localPluginStore = new MainLocalPluginSelectionStore()
@@ -3039,6 +3049,9 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             ...(folderId ? { folderId } : {}),
             ...(folderName ? { folderName } : {}),
             ...(grantGeneration !== undefined ? { grantGeneration } : {}),
+            ...(meta.grantGeneration !== undefined
+              ? { coreGrantGeneration: meta.grantGeneration }
+              : {}),
             ...(hookId ? { hookId } : {}),
             expectedRevision: meta.revision,
             ...(meta.definition
@@ -3078,17 +3091,26 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             }
             grantGeneration = hookConfigManager.getFolderGrantGeneration(folderId)
           }
-          const draft = hookConfigManager.consumeEdit(parsed.edit.editId, {
-            senderId: event.sender.id,
-            scope: parsed.scope,
-            ...(folderId ? { folderId } : {}),
-            ...(grantGeneration !== undefined ? { grantGeneration } : {}),
-            mode: 'create',
-            expectedRevision: parsed.expectedRevision,
-          })
+          const { draft, coreGrantGeneration } = hookConfigManager.consumeEditRecord(
+            parsed.edit.editId,
+            {
+              senderId: event.sender.id,
+              scope: parsed.scope,
+              ...(folderId ? { folderId } : {}),
+              ...(grantGeneration !== undefined ? { grantGeneration } : {}),
+              mode: 'create',
+              expectedRevision: parsed.expectedRevision,
+            },
+          )
           return coreManager.createCliHook({
             ...(parsed.scope === 'project'
-              ? { scope: 'project', folderId: parsed.folderId }
+              ? {
+                  scope: 'project',
+                  folderId: parsed.folderId,
+                  ...(coreGrantGeneration !== undefined
+                    ? { expectedGrantGeneration: coreGrantGeneration }
+                    : {}),
+                }
               : { scope: 'user' }),
             expectedRevision: parsed.expectedRevision,
             definition: toCoreHookDefinitionInput(draft),
@@ -3113,18 +3135,27 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             }
             grantGeneration = hookConfigManager.getFolderGrantGeneration(folderId)
           }
-          const draft = hookConfigManager.consumeEdit(parsed.edit.editId, {
-            senderId: event.sender.id,
-            scope: parsed.scope,
-            ...(folderId ? { folderId } : {}),
-            ...(grantGeneration !== undefined ? { grantGeneration } : {}),
-            mode: 'update',
-            hookId: parsed.hookId,
-            expectedRevision: parsed.expectedRevision,
-          })
+          const { draft, coreGrantGeneration } = hookConfigManager.consumeEditRecord(
+            parsed.edit.editId,
+            {
+              senderId: event.sender.id,
+              scope: parsed.scope,
+              ...(folderId ? { folderId } : {}),
+              ...(grantGeneration !== undefined ? { grantGeneration } : {}),
+              mode: 'update',
+              hookId: parsed.hookId,
+              expectedRevision: parsed.expectedRevision,
+            },
+          )
           return coreManager.updateCliHook(parsed.hookId, {
             ...(parsed.scope === 'project'
-              ? { scope: 'project', folderId: parsed.folderId }
+              ? {
+                  scope: 'project',
+                  folderId: parsed.folderId,
+                  ...(coreGrantGeneration !== undefined
+                    ? { expectedGrantGeneration: coreGrantGeneration }
+                    : {}),
+                }
               : { scope: 'user' }),
             expectedRevision: parsed.expectedRevision,
             definition: toCoreHookDefinitionInput(draft),

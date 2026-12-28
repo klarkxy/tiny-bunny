@@ -116,6 +116,7 @@ interface PrivateSecretsFile {
   apiKeys: Record<string, string>;
   removedEnvProviders: string[];
   folderPaths: Record<string, string>;
+  folderGrantGenerations: Record<string, number>;
 }
 
 interface StoredProviderEntry {
@@ -382,6 +383,7 @@ export class SettingsStore {
       apiKeys: {},
       removedEnvProviders: [],
       folderPaths: {},
+      folderGrantGenerations: {},
     };
     if (!existsSync(this.secretsPath)) return empty;
     try {
@@ -407,6 +409,20 @@ export class SettingsStore {
                 Object.entries(parsed.folderPaths).filter(
                   ([k, v]) =>
                     !FORBIDDEN_RECORD_KEYS.has(k) && typeof v === 'string' && v.trim().length > 0,
+                ),
+              )
+            : {},
+        folderGrantGenerations:
+          parsed.folderGrantGenerations &&
+          typeof parsed.folderGrantGenerations === 'object' &&
+          !Array.isArray(parsed.folderGrantGenerations)
+            ? Object.fromEntries(
+                Object.entries(parsed.folderGrantGenerations).filter(
+                  ([k, v]) =>
+                    !FORBIDDEN_RECORD_KEYS.has(k) &&
+                    typeof v === 'number' &&
+                    Number.isInteger(v) &&
+                    v >= 1,
                 ),
               )
             : {},
@@ -659,6 +675,32 @@ export class SettingsStore {
   }
 
   /**
+   * Core-persisted monotonic folder grant generation for cross-instance authorization checks.
+   * Returns undefined when the folder is not currently granted.
+   */
+  getFolderGrantGeneration(folderId: string): number | undefined {
+    if (FORBIDDEN_RECORD_KEYS.has(folderId) || !this.isFolderGranted(folderId)) {
+      return undefined;
+    }
+    const stored = Object.prototype.hasOwnProperty.call(this.secrets.folderGrantGenerations, folderId)
+      ? this.secrets.folderGrantGenerations[folderId]
+      : undefined;
+    return typeof stored === 'number' && Number.isInteger(stored) && stored >= 1 ? stored : 1;
+  }
+
+  private bumpFolderGrantGeneration(folderId: string): number {
+    if (FORBIDDEN_RECORD_KEYS.has(folderId)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', `Invalid folderId "${folderId}".`);
+    }
+    const current = Object.prototype.hasOwnProperty.call(this.secrets.folderGrantGenerations, folderId)
+      ? this.secrets.folderGrantGenerations[folderId]
+      : 0;
+    const next = (typeof current === 'number' && Number.isInteger(current) && current >= 0 ? current : 0) + 1;
+    this.secrets.folderGrantGenerations[folderId] = next;
+    return next;
+  }
+
+  /**
    * Returns Renderer-safe Settings snapshot with all hard invariants enforced.
    */
   getSettings(): Settings {
@@ -855,6 +897,8 @@ export class SettingsStore {
         } else {
           this.stored.files.folders.push(nextGrant);
         }
+        this.bumpFolderGrantGeneration(change.folder.id);
+        this.persistSecrets();
         this.persistSettings();
         return this.getSettings();
       }
@@ -863,6 +907,9 @@ export class SettingsStore {
           (item) => item.folder.id !== change.folderId,
         );
         delete this.secrets.folderPaths[change.folderId];
+        if (!FORBIDDEN_RECORD_KEYS.has(change.folderId)) {
+          this.bumpFolderGrantGeneration(change.folderId);
+        }
         this.persistSettings();
         this.persistSecrets();
         return this.getSettings();
@@ -884,6 +931,7 @@ export class SettingsStore {
    */
   grantHostFolder(input: FolderGrantInput): Settings {
     this.secrets.folderPaths[input.folder.id] = input.path;
+    this.bumpFolderGrantGeneration(input.folder.id);
     this.persistSecrets();
 
     const now = new Date().toISOString();

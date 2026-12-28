@@ -181,25 +181,47 @@ function parseHookDefinition(raw: unknown): CoreHookDefinitionInput {
 
 function parseHookMutationBase(
   raw: Record<string, unknown>,
-): { readonly scope: 'user'; readonly expectedRevision: string } | {
-  readonly scope: 'project';
-  readonly folderId: string;
-  readonly expectedRevision: string;
-} {
+):
+  | { readonly scope: 'user'; readonly expectedRevision: string }
+  | {
+      readonly scope: 'project';
+      readonly folderId: string;
+      readonly expectedRevision: string;
+      readonly expectedGrantGeneration?: number;
+    } {
   const scope = parseHookScope(raw.scope);
   if (typeof raw.expectedRevision !== 'string') {
     throw new HttpError(400, 'VALIDATION_ERROR', 'expectedRevision 必须是字符串。');
   }
+  let expectedGrantGeneration: number | undefined;
+  if (raw.expectedGrantGeneration !== undefined) {
+    if (
+      typeof raw.expectedGrantGeneration !== 'number' ||
+      !Number.isInteger(raw.expectedGrantGeneration) ||
+      raw.expectedGrantGeneration < 1
+    ) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'expectedGrantGeneration 必须是正整数。');
+    }
+    expectedGrantGeneration = raw.expectedGrantGeneration;
+  }
   if (scope === 'user') {
     if (raw.folderId !== undefined && raw.folderId !== '') {
       throw new HttpError(400, 'VALIDATION_ERROR', '用户级钩子不允许指定 folderId。');
+    }
+    if (expectedGrantGeneration !== undefined) {
+      throw new HttpError(400, 'VALIDATION_ERROR', '用户级钩子不允许指定 expectedGrantGeneration。');
     }
     return { scope: 'user', expectedRevision: raw.expectedRevision };
   }
   if (typeof raw.folderId !== 'string' || !raw.folderId.trim()) {
     throw new HttpError(400, 'VALIDATION_ERROR', '项目级钩子必须提供非空 folderId。');
   }
-  return { scope: 'project', folderId: raw.folderId, expectedRevision: raw.expectedRevision };
+  return {
+    scope: 'project',
+    folderId: raw.folderId,
+    expectedRevision: raw.expectedRevision,
+    ...(expectedGrantGeneration !== undefined ? { expectedGrantGeneration } : {}),
+  };
 }
 
 function parseTurnDiffSelector(raw: unknown): CliTurnDiffSelector {

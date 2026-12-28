@@ -11,6 +11,8 @@ export interface HookEditMetaInitial {
   readonly folderId?: string
   readonly folderName?: string
   readonly grantGeneration?: number
+  /** Core-persisted folder grant generation (cross-instance authoritative). */
+  readonly coreGrantGeneration?: number
   readonly hookId?: string
   readonly expectedRevision: string
   readonly name?: string
@@ -47,6 +49,8 @@ export interface HookConfigManagerOptions {
   readonly promptConfig?: (
     initial: HookEditMetaInitial,
   ) => Promise<ValidatedHookConfigDraft | undefined>
+  /** Optional Core lookup to verify authoritative persisted folder grant generation across instances. */
+  readonly verifyProjectGrantGeneration?: (folderId: string) => Promise<number | undefined>
 }
 
 interface StoredHookEditEntry {
@@ -54,11 +58,17 @@ interface StoredHookEditEntry {
   readonly scope: CliHookScope
   readonly folderId?: string
   readonly grantGeneration?: number
+  readonly coreGrantGeneration?: number
   readonly mode: 'create' | 'update'
   readonly hookId?: string
   readonly expectedRevision: string
   readonly draft: ValidatedHookConfigDraft
   readonly expiresAtMs: number
+}
+
+export interface ConsumedHookEditRecord {
+  readonly draft: ValidatedHookConfigDraft
+  readonly coreGrantGeneration?: number
 }
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000
@@ -521,6 +531,9 @@ export class MainHookConfigManager {
   private readonly promptConfigImpl: (
     initial: HookEditMetaInitial,
   ) => Promise<ValidatedHookConfigDraft | undefined>
+  private readonly verifyProjectGrantGenerationImpl?: (
+    folderId: string,
+  ) => Promise<number | undefined>
   private readonly store = new Map<string, StoredHookEditEntry>()
   private readonly folderGrantGenerations = new Map<string, number>()
   private promptInFlight = false
@@ -531,6 +544,7 @@ export class MainHookConfigManager {
     this.promptConfigImpl =
       options.promptConfig ??
       ((initial) => openIsolatedHookEditorWindow(this.getParentWindow(), initial))
+    this.verifyProjectGrantGenerationImpl = options.verifyProjectGrantGeneration
   }
 
   getFolderGrantGeneration(folderId: string): number {
@@ -570,6 +584,8 @@ export class MainHookConfigManager {
       initial.scope === 'project' && initial.folderId
         ? (initial.grantGeneration ?? this.getFolderGrantGeneration(initial.folderId))
         : undefined
+    const startCoreGrantGeneration =
+      initial.scope === 'project' && initial.folderId ? initial.coreGrantGeneration : undefined
     if (
       initial.scope === 'project' &&
       initial.folderId &&
@@ -590,6 +606,19 @@ export class MainHookConfigManager {
       ) {
         throw new Error('目标项目文件夹授权已变更，请重新确认授权后再编辑钩子。')
       }
+      if (
+        initial.scope === 'project' &&
+        initial.folderId &&
+        startCoreGrantGeneration !== undefined &&
+        this.verifyProjectGrantGenerationImpl
+      ) {
+        const currentCoreGrantGeneration = await this.verifyProjectGrantGenerationImpl(
+          initial.folderId,
+        )
+        if (currentCoreGrantGeneration !== startCoreGrantGeneration) {
+          throw new Error('目标项目文件夹授权已变更，请重新确认授权后再编辑钩子。')
+        }
+      }
 
       this.pruneExpired()
       const editId = `hook-${randomUUID()}`
@@ -599,6 +628,9 @@ export class MainHookConfigManager {
         scope: initial.scope,
         ...(initial.folderId ? { folderId: initial.folderId } : {}),
         ...(startGrantGeneration !== undefined ? { grantGeneration: startGrantGeneration } : {}),
+        ...(startCoreGrantGeneration !== undefined
+          ? { coreGrantGeneration: startCoreGrantGeneration }
+          : {}),
         mode: initial.mode,
         ...(initial.hookId ? { hookId: initial.hookId } : {}),
         expectedRevision: initial.expectedRevision,
@@ -611,18 +643,19 @@ export class MainHookConfigManager {
     }
   }
 
-  consumeEdit(
+  consumeEditRecord(
     editId: string,
     expected: {
       readonly senderId: number
       readonly scope: CliHookScope
       readonly folderId?: string
       readonly grantGeneration?: number
+      readonly coreGrantGeneration?: number
       readonly mode: 'create' | 'update'
       readonly hookId?: string
       readonly expectedRevision: string
     },
-  ): ValidatedHookConfigDraft {
+  ): ConsumedHookEditRecord {
     const trimmed = editId.trim()
     if (!trimmed) {
       throw new Error('缺少有效的钩子编辑凭据，请重新打开编辑窗口确认。')
@@ -649,6 +682,13 @@ export class MainHookConfigManager {
       if (entry.grantGeneration !== currentGrantGeneration) {
         throw new Error('目标项目文件夹授权已变更，原编辑凭据已作废，请重新编辑确认。')
       }
+      if (
+        entry.coreGrantGeneration !== undefined &&
+        expected.coreGrantGeneration !== undefined &&
+        entry.coreGrantGeneration !== expected.coreGrantGeneration
+      ) {
+        throw new Error('目标项目文件夹授权已变更，原编辑凭据已作废，请重新编辑确认。')
+      }
     }
     if (entry.mode !== expected.mode) {
       throw new Error('钩子操作类型不匹配，原编辑凭据已作废。')
@@ -659,7 +699,28 @@ export class MainHookConfigManager {
     if (entry.expectedRevision !== expected.expectedRevision) {
       throw new Error('钩子列表版本已变化，请刷新列表后重新编辑确认。')
     }
-    return entry.draft
+    return {
+      draft: entry.draft,
+      ...(entry.coreGrantGeneration !== undefined
+        ? { coreGrantGeneration: entry.coreGrantGeneration }
+        : {}),
+    }
+  }
+
+  consumeEdit(
+    editId: string,
+    expected: {
+      readonly senderId: number
+      readonly scope: CliHookScope
+      readonly folderId?: string
+      readonly grantGeneration?: number
+      readonly coreGrantGeneration?: number
+      readonly mode: 'create' | 'update'
+      readonly hookId?: string
+      readonly expectedRevision: string
+    },
+  ): ValidatedHookConfigDraft {
+    return this.consumeEditRecord(editId, expected).draft
   }
 
   dispose(): void {
