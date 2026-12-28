@@ -136,6 +136,40 @@ export const IPC_CHANNELS = {
   cliExtensionsListSkillHub: 'tiny-bunny:cli-extensions:skills:list-hub',
   cliExtensionsPreviewSkill: 'tiny-bunny:cli-extensions:skills:preview',
   cliExtensionsInstallSkill: 'tiny-bunny:cli-extensions:skills:install',
+  cliBridgesListCronDefinitions: 'tiny-bunny:cli-bridges:cron:list-definitions',
+  cliBridgesGetCronDefinition: 'tiny-bunny:cli-bridges:cron:get-definition',
+  cliBridgesCreateCronDefinition:
+    'tiny-bunny:cli-bridges:cron:create-definition',
+  cliBridgesUpdateCronDefinition:
+    'tiny-bunny:cli-bridges:cron:update-definition',
+  cliBridgesDeleteCronDefinition:
+    'tiny-bunny:cli-bridges:cron:delete-definition',
+  cliBridgesSetCronEnabled: 'tiny-bunny:cli-bridges:cron:set-enabled',
+  cliBridgesTriggerCronRun: 'tiny-bunny:cli-bridges:cron:trigger-run',
+  cliBridgesListCronRuns: 'tiny-bunny:cli-bridges:cron:list-runs',
+  cliBridgesListHooks: 'tiny-bunny:cli-bridges:hooks:list',
+  cliBridgesBeginHookEdit: 'tiny-bunny:cli-bridges:hooks:begin-edit',
+  cliBridgesCreateHook: 'tiny-bunny:cli-bridges:hooks:create',
+  cliBridgesUpdateHook: 'tiny-bunny:cli-bridges:hooks:update',
+  cliBridgesDeleteHook: 'tiny-bunny:cli-bridges:hooks:delete',
+  cliBridgesSetHookEnabled: 'tiny-bunny:cli-bridges:hooks:set-enabled',
+  cliBridgesSetHookScopeEnabled:
+    'tiny-bunny:cli-bridges:hooks:set-scope-enabled',
+  cliBridgesGetSessionDiff: 'tiny-bunny:cli-bridges:diff:get-session',
+  cliBridgesGetTurnDiff: 'tiny-bunny:cli-bridges:diff:get-turn',
+  cliBridgesRevertTurnDiff: 'tiny-bunny:cli-bridges:diff:revert-turn',
+  cliBridgesReapplyTurnDiff: 'tiny-bunny:cli-bridges:diff:reapply-turn',
+  cliBridgesGetMemoryConfig: 'tiny-bunny:cli-bridges:memory:get-config',
+  cliBridgesUpdateMemoryConfig: 'tiny-bunny:cli-bridges:memory:update-config',
+  cliBridgesGetUserMemory: 'tiny-bunny:cli-bridges:memory:get-user',
+  cliBridgesWriteUserMemory: 'tiny-bunny:cli-bridges:memory:write-user',
+  cliBridgesGetAgentMemory: 'tiny-bunny:cli-bridges:memory:get-agent',
+  cliBridgesWriteAgentMemory: 'tiny-bunny:cli-bridges:memory:write-agent',
+  cliBridgesListMemoryTopics: 'tiny-bunny:cli-bridges:memory:list-topics',
+  cliBridgesGetMemoryTopic: 'tiny-bunny:cli-bridges:memory:get-topic',
+  cliBridgesDeleteMemoryTopic: 'tiny-bunny:cli-bridges:memory:delete-topic',
+  cliBridgesListSandboxViolations:
+    'tiny-bunny:cli-bridges:sandbox:list-violations',
 } as const;
 
 /**

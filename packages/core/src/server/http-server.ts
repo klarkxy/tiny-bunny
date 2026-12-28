@@ -16,6 +16,7 @@ import {
   MiniAppAgentGatewayError,
 } from '../miniapp/index.js';
 import { handleCliAccountHttpRoute } from './cli-account-routes.js';
+import { handleCliBridgesHttpRoute } from './cli-bridges-routes.js';
 import { handleCliChatHttpRoute } from './cli-chat-routes.js';
 import { handleCliExtensionsHttpRoute } from './cli-extensions-routes.js';
 import { handleCliSecurityHttpRoute } from './cli-security-routes.js';
@@ -324,6 +325,23 @@ export function createCoreHttpServer(
         sendJson,
         sendNoContent,
       )
+    ) {
+      return;
+    }
+
+    // P2-E Desktop runtime narrow bridges: Cron V2, Hooks, Session/Turn Diff, Memory & Sandbox Violations
+    if (
+      await handleCliBridgesHttpRoute({
+        req,
+        res,
+        method,
+        pathname,
+        url: parsedUrl,
+        cliBridges: engine.cliBridges,
+        decodeSegment,
+        sendJson,
+        sendNoContent,
+      })
     ) {
       return;
     }

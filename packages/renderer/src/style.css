@@ -1204,6 +1204,32 @@ select {
   white-space: pre-wrap;
   line-height: 1.55;
 }
+.diff-file-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.diff-patch {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  font:
+    11.5px / 1.45 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    monospace;
+  overflow-x: auto;
+  max-height: 180px;
+  white-space: pre;
+  color: var(--ink);
+}
 .plugins {
   position: relative;
   margin-left: auto;

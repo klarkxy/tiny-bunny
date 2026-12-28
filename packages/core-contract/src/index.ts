@@ -22,6 +22,27 @@ import type {
   MiniMaxModelSource,
 } from '../../shared-contract/src/cli-account.js';
 import type {
+  CliCronDefinition,
+  CliCronInput,
+  CliCronPage,
+  CliCronPageQuery,
+  CliCronRun,
+  CliHookList,
+  CliHookMutation,
+  CliHookScope,
+  CliMemoryChange,
+  CliMemoryProfile,
+  CliMemoryRole,
+  CliMemoryState,
+  CliMemoryTopic,
+  CliMemoryTopicDetail,
+  CliSandboxViolation,
+  CliSessionDiff,
+  CliTurnDiff,
+  CliTurnDiffMutationResult,
+  CliTurnDiffSelector,
+} from '../../shared-contract/src/cli-bridges.js';
+import type {
   CliBtwInput,
   CliBtwResult,
   CliChatFlag,
@@ -110,12 +131,12 @@ export interface RegisterAttachmentsInput {
 
 type ByQueueMessage<T> = T & { params: { id: string; messageId: string } };
 
-type Get<T, Q = never> = [Q] extends [never]
-  ? { response: T }
-  : { response: T; query: Q };
-type Command<B = never, R = void> = [B] extends [never]
-  ? { response: R }
-  : { response: R; body: B };
+type Get<T, Q = never> = { response: T } & ([Q] extends [never]
+  ? Record<never, never>
+  : { query: Q });
+type Command<B = never, R = void> = { response: R } & ([B] extends [never]
+  ? Record<never, never>
+  : { body: B });
 type ById<T> = T & { params: { id: string } };
 
 export interface CoreLaunchCoordinates {
@@ -753,6 +774,67 @@ export interface CoreSkillInstallInput {
   readonly previewId: string;
 }
 
+export interface CoreTriggerCronRunInput {
+  readonly requestId: string;
+}
+
+/** Main-only hook definition payload; NEVER forward `command`/`commandWindows`/`configPath` to Renderer. */
+export interface CoreHookDefinitionInput {
+  readonly event: string;
+  readonly matcher?: string;
+  readonly command: string;
+  readonly commandWindows?: string;
+  readonly timeoutSeconds?: number;
+  readonly name?: string;
+}
+
+/** Main-only metadata for pre-filling the trusted Hook editor window and binding `expectedRevision`. */
+export interface CoreHookEditMeta {
+  readonly scope: CliHookScope;
+  readonly folderId?: string;
+  /** Core-persisted monotonic grant generation for project scope (cross-instance safe). */
+  readonly grantGeneration?: number;
+  readonly revision: string;
+  readonly hookId?: string;
+  readonly definition?: CoreHookDefinitionInput;
+  readonly enabled?: boolean;
+}
+
+export interface CoreHookGrantGuard {
+  /** Core-persisted project folder grant generation captured prior to mutation; Core rejects mismatches with 409. */
+  readonly expectedGrantGeneration?: number;
+}
+
+export type CoreHookCreateInput = CliHookMutation &
+  CoreHookGrantGuard & {
+    readonly definition: CoreHookDefinitionInput;
+  };
+
+export type CoreHookUpdateInput = CliHookMutation &
+  CoreHookGrantGuard & {
+    readonly definition: CoreHookDefinitionInput;
+  };
+
+export type CoreHookDeleteInput = CliHookMutation & CoreHookGrantGuard;
+
+export type CoreHookToggleInput = CliHookMutation &
+  CoreHookGrantGuard & {
+    readonly enabled: boolean;
+  };
+
+export type CoreHookScopeToggleInput = CliHookMutation &
+  CoreHookGrantGuard & {
+    readonly enabled: boolean;
+  };
+
+export interface CoreTurnDiffMutationInput {
+  readonly changeSetId: string;
+}
+
+export interface CoreWriteMemoryProfileInput {
+  readonly content: string;
+}
+
 export interface CoreApi<
   Call extends MiniAppCall = MiniAppCall,
   Result = unknown,
@@ -1086,6 +1168,94 @@ export interface CoreApi<
     CoreSkillInstallInput,
     CliSkill
   >;
+  // P2-E: Desktop runtime narrow bridges — Cron V2, Hooks, Session/Turn Diff, Memory & Sandbox Violations
+  'GET /v1/cli/bridges/cron/definitions': Get<
+    CliCronPage<CliCronDefinition>,
+    CliCronPageQuery
+  >;
+  'GET /v1/cli/bridges/cron/definitions/:id': ById<Get<CliCronDefinition>>;
+  'POST /v1/cli/bridges/cron/definitions': Command<
+    CliCronInput,
+    CliCronDefinition
+  >;
+  'PATCH /v1/cli/bridges/cron/definitions/:id': ById<
+    Command<Partial<CliCronInput>, CliCronDefinition>
+  >;
+  'DELETE /v1/cli/bridges/cron/definitions/:id': ById<Command>;
+  'PUT /v1/cli/bridges/cron/definitions/:id/enabled': ById<
+    Command<CoreSetEnabledInput, CliCronDefinition>
+  >;
+  'POST /v1/cli/bridges/cron/definitions/:id/run': ById<
+    Command<CoreTriggerCronRunInput, CliCronRun>
+  >;
+  'GET /v1/cli/bridges/cron/definitions/:id/runs': ById<
+    Get<CliCronPage<CliCronRun>, CliCronPageQuery>
+  >;
+  'GET /v1/cli/bridges/hooks': Get<
+    CliHookList,
+    { readonly scope: CliHookScope; readonly folderId?: string }
+  >;
+  'GET /v1/cli/bridges/hooks/edit-meta': Get<
+    CoreHookEditMeta,
+    {
+      readonly scope: CliHookScope;
+      readonly folderId?: string;
+      readonly hookId?: string;
+    }
+  >;
+  'POST /v1/cli/bridges/hooks': Command<
+    CoreHookCreateInput,
+    CliHookList & { readonly hookId: string }
+  >;
+  'PUT /v1/cli/bridges/hooks/:id': ById<
+    Command<CoreHookUpdateInput, CliHookList & { readonly hookId: string }>
+  >;
+  'DELETE /v1/cli/bridges/hooks/:id': ById<
+    Command<CoreHookDeleteInput, CliHookList>
+  >;
+  'PUT /v1/cli/bridges/hooks/:id/enabled': ById<
+    Command<CoreHookToggleInput, CliHookList>
+  >;
+  'PUT /v1/cli/bridges/hooks/scope/enabled': Command<
+    CoreHookScopeToggleInput,
+    CliHookList
+  >;
+  'GET /v1/cli/bridges/diff/conversations/:id': ById<
+    Get<CliSessionDiff, { readonly messageId?: string }>
+  >;
+  'POST /v1/cli/bridges/diff/conversations/:id/turn': ById<
+    Command<CliTurnDiffSelector, CliTurnDiff>
+  >;
+  'POST /v1/cli/bridges/diff/conversations/:id/revert': ById<
+    Command<CoreTurnDiffMutationInput, CliTurnDiffMutationResult>
+  >;
+  'POST /v1/cli/bridges/diff/conversations/:id/reapply': ById<
+    Command<CoreTurnDiffMutationInput, CliTurnDiffMutationResult>
+  >;
+  'GET /v1/cli/bridges/memory/config': Get<CliMemoryState>;
+  'PUT /v1/cli/bridges/memory/config': Command<CliMemoryChange, CliMemoryState>;
+  'GET /v1/cli/bridges/memory/user': Get<CliMemoryProfile>;
+  'PUT /v1/cli/bridges/memory/user': Command<
+    CoreWriteMemoryProfileInput,
+    CliMemoryProfile
+  >;
+  'GET /v1/cli/bridges/memory/agents/:role': Get<CliMemoryProfile> & {
+    params: { role: CliMemoryRole };
+  };
+  'PUT /v1/cli/bridges/memory/agents/:role': Command<
+    CoreWriteMemoryProfileInput,
+    CliMemoryProfile
+  > & { params: { role: CliMemoryRole } };
+  'GET /v1/cli/bridges/memory/agents/:role/topics': Get<
+    readonly CliMemoryTopic[]
+  > & { params: { role: CliMemoryRole } };
+  'GET /v1/cli/bridges/memory/agents/:role/topics/:topicId': Get<CliMemoryTopicDetail> & {
+    params: { role: CliMemoryRole; topicId: string };
+  };
+  'DELETE /v1/cli/bridges/memory/agents/:role/topics/:topicId': Command & {
+    params: { role: CliMemoryRole; topicId: string };
+  };
+  'GET /v1/cli/bridges/sandbox/violations': Get<readonly CliSandboxViolation[]>;
 }
 
 export interface CoreSnapshot {

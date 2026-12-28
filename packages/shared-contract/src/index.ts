@@ -3,6 +3,7 @@
 export type * from './bridge.js';
 export type * from './cards.js';
 export type * from './cli-account.js';
+export type * from './cli-bridges.js';
 export type * from './cli-chat.js';
 export type * from './cli-extensions.js';
 export type * from './cli-security.js';

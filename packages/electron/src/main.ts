@@ -45,6 +45,15 @@ protocol.registerSchemesAsPrivileged([
       corsEnabled: false,
     },
   },
+  {
+    scheme: 'tiny-bunny-hook',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: false,
+    },
+  },
 ]);
 
 const LAYOUT_WIDTHS: Record<ShellLayoutMode, number> = {
