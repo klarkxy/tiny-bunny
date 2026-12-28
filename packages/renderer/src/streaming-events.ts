@@ -213,6 +213,7 @@ export interface CoreEventBatcherOptions {
 export interface CoreEventBatcher {
   push(event: CoreEvent): void
   flush(): void
+  clear(): void
   dispose(): void
   readonly pendingCount: number
 }
@@ -261,6 +262,11 @@ export function createCoreEventBatcher(options: CoreEventBatcherOptions): CoreEv
     }
   }
 
+  const clear = () => {
+    cancelPendingFrame()
+    queue.length = 0
+  }
+
   return {
     push(event: CoreEvent) {
       if (event.type === 'message.delta') {
@@ -301,10 +307,8 @@ export function createCoreEventBatcher(options: CoreEventBatcherOptions): CoreEv
       }
     },
     flush,
-    dispose() {
-      cancelPendingFrame()
-      queue.length = 0
-    },
+    clear,
+    dispose: clear,
     get pendingCount() {
       return queue.length
     },

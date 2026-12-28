@@ -51,10 +51,6 @@ declare global {
   }
 }
 
-const bridge: BunnyBridge | undefined = typeof window !== 'undefined' ? window.tinyBunny : undefined
-const shellHost: BunnyShellHost | undefined =
-  typeof window !== 'undefined' ? window.tinyBunnyShell : undefined
-
 let messageNumber = 0
 const nextId = () => `local-${++messageNumber}`
 
@@ -210,6 +206,14 @@ for (const app of mockShell.board.miniapps) {
 const mockHistorySeed = projectHistory(mockHistory, mockShell)
 
 export function App() {
+  const bridge = useMemo<BunnyBridge | undefined>(
+    () => (typeof window !== 'undefined' ? window.tinyBunny : undefined),
+    [],
+  )
+  const shellHost = useMemo<BunnyShellHost | undefined>(
+    () => (typeof window !== 'undefined' ? window.tinyBunnyShell : undefined),
+    [],
+  )
   const isElectron = Boolean(bridge)
   const [liveShell, setLiveShell] = useState<ShellState>(emptyLiveShell)
   const [appId, setAppId] = useState<string>()
@@ -557,11 +561,12 @@ export function App() {
     void bridge
       .getSnapshot()
       .then(snap => {
+        eventBatcherRef.current?.clear()
         shellRef.current = snap.state
         setLiveShell(snap.state)
       })
       .catch(() => undefined)
-  }, [])
+  }, [bridge])
 
   const previewCommands = useCallback((): readonly CliSlashCommand[] => {
     if (!bridge?.cliExtensions) return PREVIEW_SLASH_COMMANDS
@@ -1119,6 +1124,7 @@ export function App() {
             bridge!.getSnapshot(),
             realtime.listQueue(targetConversationId).catch(() => undefined),
           ])
+          eventBatcherRef.current?.clear()
           shellRef.current = freshSnapshot.state
           setLiveShell(freshSnapshot.state)
           if (freshQueue) {

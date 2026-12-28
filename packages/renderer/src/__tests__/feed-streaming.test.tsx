@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   Board as BoardData,
   BoardTab,
+  BunnyBridge,
   ChatMessage,
+  CoreEvent,
   InlineCard,
   LibraryItem,
   MiniApp,
@@ -14,6 +16,7 @@ import type {
 } from '@tiny-bunny/shared-contract'
 import { mockSettings, mockShell } from '@tiny-bunny/shared-contract/mock-data'
 import { Composer, Feed, FeedRow } from '../Chat'
+import { App } from '../main'
 import { Board, Paper, Settings } from '../Panels'
 import { applyCoreEvents, createCoreEventBatcher } from '../streaming-events'
 
@@ -159,10 +162,58 @@ class FakeElement extends FakeNode {
   removeAttribute(name: string): void {
     this.attributes.delete(name)
   }
-  addEventListener(): void {}
-  removeEventListener(): void {}
-  dispatchEvent(): boolean {
-    return true
+  listeners = new Map<string, Set<(event: unknown) => void>>()
+
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(type, set)
+    }
+    set.add(listener)
+  }
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener)
+  }
+  dispatchEvent(event: {
+    type: string
+    bubbles?: boolean
+    target?: unknown
+    currentTarget?: unknown
+    defaultPrevented?: boolean
+    preventDefault?: () => void
+    stopPropagation?: () => void
+  }): boolean {
+    const evt = {
+      ...event,
+      target: event.target ?? this,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true
+      },
+      stopPropagation() {
+        stopped = true
+      },
+    }
+    let stopped = false
+    let node: FakeNode | null = this
+    while (node && !stopped) {
+      if (node instanceof FakeElement || node instanceof FakeDocument) {
+        const set = node.listeners.get(evt.type)
+        if (set) {
+          evt.currentTarget = node
+          for (const listener of [...set]) {
+            listener(evt)
+          }
+        }
+      }
+      if (!evt.bubbles) break
+      node = node.parentNode
+    }
+    return !evt.defaultPrevented
+  }
+  click(): void {
+    this.dispatchEvent({ type: 'click', bubbles: true })
   }
   contains(node: FakeNode | null): boolean {
     let cur = node
@@ -182,6 +233,7 @@ class FakeDocument extends FakeNode {
   documentElement: FakeElement
   body: FakeElement
   activeElement: FakeElement | null = null
+  listeners = new Map<string, Set<(event: unknown) => void>>()
 
   constructor(win: Record<string, unknown>) {
     super(9, '#document', null as unknown as FakeDocument)
@@ -192,6 +244,9 @@ class FakeDocument extends FakeNode {
     this.documentElement.appendChild(this.body)
   }
 
+  getElementById(_id: string): FakeElement | null {
+    return null
+  }
   createElement(tag: string): FakeElement {
     return new FakeElement(tag, this)
   }
@@ -207,8 +262,31 @@ class FakeDocument extends FakeNode {
     node.nodeName = '#comment'
     return node
   }
-  addEventListener(): void {}
-  removeEventListener(): void {}
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(type, set)
+    }
+    set.add(listener)
+  }
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener)
+  }
+}
+
+function findElements(root: FakeNode, predicate: (el: FakeElement) => boolean): FakeElement[] {
+  const results: FakeElement[] = []
+  const walk = (node: FakeNode) => {
+    for (const child of node.childNodes) {
+      if (child instanceof FakeElement) {
+        if (predicate(child)) results.push(child)
+        walk(child)
+      }
+    }
+  }
+  walk(root)
+  return results
 }
 
 function build200MessageFixture() {
@@ -588,6 +666,353 @@ describe('200-message feed streaming regression', () => {
     composerSpy.mockRestore()
     boardSpy.mockRestore()
     paperSpy.mockRestore()
+    act(() => {
+      root.unmount()
+    })
+  })
+
+  it('mounts the real exported App and prevents Composer, Board, Paper, and historical FeedRow re-renders during streaming', async () => {
+    const { shell } = build200MessageFixture()
+    const targetApp = shell.board.miniapps[0]!
+    const appDetail = {
+      source: { kind: 'miniapp' as const, appId: targetApp.id },
+      sessionId: `${targetApp.id}-chat`,
+      segmentId: `${targetApp.id}-seg-1`,
+      status: { state: 'idle' as const, label: '我在' },
+      messages: [
+        {
+          id: 'app-msg-0',
+          kind: 'user' as const,
+          text: '历史需求',
+          attachments: [],
+          folders: [],
+          at: '2026-01-01T00:00:00Z',
+        },
+        {
+          id: 'app-msg-active',
+          kind: 'assistant' as const,
+          phase: 'streaming' as const,
+          text: '',
+          artifacts: [],
+          at: '2026-01-01T00:00:00Z',
+        },
+      ],
+      plugins: [{ id: targetApp.id, name: targetApp.name, own: true, active: true, selected: true }],
+    }
+    const shellWithDetail: ShellState = {
+      ...shell,
+      details: { [targetApp.id]: appDetail },
+    }
+
+    let nextRafId = 1
+    const rafMap = new Map<number, () => void>()
+    const win = (globalThis as Record<string, unknown>).window as Record<string, unknown>
+    win.requestAnimationFrame = (cb: () => void) => {
+      const id = nextRafId++
+      rafMap.set(id, cb)
+      return id
+    }
+    win.cancelAnimationFrame = (id: number) => {
+      rafMap.delete(id)
+    }
+    const flushFrame = () => {
+      const entries = [...rafMap.entries()]
+      rafMap.clear()
+      for (const [, cb] of entries) cb()
+    }
+
+    let sseListener: ((event: CoreEvent) => void) | undefined
+    const mockBridge = {
+      getSnapshot: vi.fn().mockResolvedValue({ cursor: '0', state: shellWithDetail }),
+      subscribe: vi.fn((_opts: unknown, listener: (event: CoreEvent) => void) => {
+        sseListener = listener
+        return () => {
+          sseListener = undefined
+        }
+      }),
+      searchHistory: vi.fn().mockResolvedValue([]),
+      openMiniApp: vi.fn().mockResolvedValue(undefined),
+      getMiniAppDetail: vi.fn().mockResolvedValue(appDetail),
+    } as unknown as BunnyBridge
+    win.tinyBunny = mockBridge
+
+    const feedRowSpy = vi.spyOn(
+      FeedRow as unknown as { type: (props: { message: ChatMessage }) => unknown },
+      'type',
+    )
+    const composerSpy = vi.spyOn(
+      Composer as unknown as { type: (...args: unknown[]) => unknown },
+      'type',
+    )
+    const boardSpy = vi.spyOn(
+      Board as unknown as { type: (...args: unknown[]) => unknown },
+      'type',
+    )
+    const paperSpy = vi.spyOn(
+      Paper as unknown as { type: (...args: unknown[]) => unknown },
+      'type',
+    )
+
+    const root = createRoot(container as unknown as Element)
+    await act(async () => {
+      root.render(<App />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(sseListener).toBeDefined()
+
+    // Open Board panel via the real header button in App.
+    const openBoardBtn = findElements(
+      container,
+      el => el.tagName === 'BUTTON' && el.getAttribute('title') === '展开看板',
+    )[0]
+    expect(openBoardBtn).toBeDefined()
+    act(() => {
+      openBoardBtn!.click()
+    })
+
+    // Confirm Board is mounted and Settings is NOT mounted.
+    expect(boardSpy).toHaveBeenCalled()
+    expect(container.textContent).not.toContain('本地生效 · 无遥测')
+
+    feedRowSpy.mockClear()
+    composerSpy.mockClear()
+    boardSpy.mockClear()
+    paperSpy.mockClear()
+
+    const libraryFindSpy = vi.spyOn(shellWithDetail.board.library, 'find')
+    const miniappsFindSpy = vi.spyOn(shellWithDetail.board.miniapps, 'find')
+    const tasksFindSpy = vi.spyOn(shellWithDetail.board.tasks, 'find')
+    const cardsFindSpy = vi.spyOn(shellWithDetail.cards, 'find')
+
+    // Stream 300 tokens across 10 animation frames into Bunny chat while Board is open.
+    for (let frame = 0; frame < 10; frame++) {
+      act(() => {
+        for (let t = 0; t < 30; t++) {
+          sseListener!({
+            type: 'message.delta',
+            cursor: `b-${frame * 30 + t}`,
+            at: '2026-01-01T00:00:01Z',
+            source: { kind: 'bunny' },
+            segmentId: 'seg-1',
+            messageId: 'msg-active',
+            text: `tok-${frame * 30 + t} `,
+          })
+        }
+      })
+      act(() => {
+        flushFrame()
+      })
+    }
+
+    const bunnyRenderedRowIds = feedRowSpy.mock.calls.map(call => call[0].message.id)
+    expect(bunnyRenderedRowIds).toHaveLength(10)
+    expect(bunnyRenderedRowIds.every(id => id === 'msg-active')).toBe(true)
+    expect(composerSpy).toHaveBeenCalledTimes(0)
+    expect(boardSpy).toHaveBeenCalledTimes(0)
+    expect(libraryFindSpy).toHaveBeenCalledTimes(0)
+    expect(miniappsFindSpy).toHaveBeenCalledTimes(0)
+    expect(tasksFindSpy).toHaveBeenCalledTimes(0)
+    expect(cardsFindSpy).toHaveBeenCalledTimes(0)
+
+    // Switch to MiniApp desk view (mounts Paper) via the real Board UI.
+    const miniappsTabBtn = findElements(
+      container,
+      el => el.tagName === 'BUTTON' && el.textContent === '小程序',
+    )[0]
+    expect(miniappsTabBtn).toBeDefined()
+    act(() => {
+      miniappsTabBtn!.click()
+    })
+    const openAppBtn = findElements(
+      container,
+      el => el.tagName === 'BUTTON' && el.textContent.includes(targetApp.name),
+    )[0]
+    expect(openAppBtn).toBeDefined()
+    await act(async () => {
+      openAppBtn!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(paperSpy).toHaveBeenCalled()
+    feedRowSpy.mockClear()
+    composerSpy.mockClear()
+    paperSpy.mockClear()
+
+    // Stream 300 tokens across 10 animation frames into MiniApp chat while Paper is open.
+    for (let frame = 0; frame < 10; frame++) {
+      act(() => {
+        for (let t = 0; t < 30; t++) {
+          sseListener!({
+            type: 'message.delta',
+            cursor: `m-${frame * 30 + t}`,
+            at: '2026-01-01T00:00:02Z',
+            source: { kind: 'miniapp', appId: targetApp.id },
+            segmentId: appDetail.segmentId,
+            messageId: 'app-msg-active',
+            text: `app-tok-${frame * 30 + t} `,
+          })
+        }
+      })
+      act(() => {
+        flushFrame()
+      })
+    }
+
+    const appRenderedRowIds = feedRowSpy.mock.calls.map(call => call[0].message.id)
+    expect(appRenderedRowIds).toHaveLength(10)
+    expect(appRenderedRowIds.every(id => id === 'app-msg-active')).toBe(true)
+    expect(composerSpy).toHaveBeenCalledTimes(0)
+    expect(paperSpy).toHaveBeenCalledTimes(0)
+
+    feedRowSpy.mockRestore()
+    composerSpy.mockRestore()
+    boardSpy.mockRestore()
+    paperSpy.mockRestore()
+    act(() => {
+      root.unmount()
+    })
+  })
+
+  it('clears pending delta batch before overwriting liveShell during turn-over failure recovery', async () => {
+    const initialShell: ShellState = {
+      ...mockShell,
+      bunny: {
+        ...mockShell.bunny,
+        segmentId: 'seg-1',
+        messages: [
+          {
+            id: 'msg-1',
+            kind: 'assistant',
+            phase: 'streaming',
+            text: 'Base ',
+            artifacts: [],
+            at: '2026-01-01T00:00:00Z',
+          },
+        ],
+      },
+      board: { tasks: [], library: [], miniapps: [] },
+      details: {},
+      cards: [],
+      notices: [],
+      settings: mockSettings,
+    }
+    const recoveredShell: ShellState = {
+      ...initialShell,
+      bunny: {
+        ...initialShell.bunny,
+        messages: [
+          {
+            id: 'msg-1',
+            kind: 'assistant',
+            phase: 'streaming',
+            text: 'Base UNIQUE_CHUNK',
+            artifacts: [],
+            at: '2026-01-01T00:00:00Z',
+          },
+        ],
+      },
+    }
+
+    let nextRafId = 1
+    const rafMap = new Map<number, () => void>()
+    const win = (globalThis as Record<string, unknown>).window as Record<string, unknown>
+    win.requestAnimationFrame = (cb: () => void) => {
+      const id = nextRafId++
+      rafMap.set(id, cb)
+      return id
+    }
+    win.cancelAnimationFrame = (id: number) => {
+      rafMap.delete(id)
+    }
+    const flushFrame = () => {
+      const entries = [...rafMap.entries()]
+      rafMap.clear()
+      for (const [, cb] of entries) cb()
+    }
+
+    let sseListener: ((event: CoreEvent) => void) | undefined
+    const getSnapshot = vi
+      .fn()
+      .mockResolvedValueOnce({ cursor: '0', state: initialShell })
+      .mockResolvedValueOnce({ cursor: '1', state: recoveredShell })
+
+    const mockBridge = {
+      getSnapshot,
+      subscribe: vi.fn((_opts: unknown, listener: (event: CoreEvent) => void) => {
+        sseListener = listener
+        return () => {
+          sseListener = undefined
+        }
+      }),
+      searchHistory: vi.fn().mockResolvedValue([]),
+      realtime: {
+        subscribeQueue: vi.fn(() => () => {}),
+        listQueue: vi.fn().mockResolvedValue({ conversationId: 'bunny', revision: '0', messages: [] }),
+        prepareTurnOver: vi.fn().mockResolvedValue({
+          conversationId: 'bunny',
+          segmentId: 'seg-1',
+          confirmationId: 'conf-1',
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        }),
+        turnOver: vi.fn().mockRejectedValue(new Error('timeout')),
+      },
+    } as unknown as BunnyBridge
+    win.tinyBunny = mockBridge
+
+    const root = createRoot(container as unknown as Element)
+    await act(async () => {
+      root.render(<App />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Trigger prepareTurnOver via the Composer "翻篇" button.
+    const turnOverBtn = findElements(
+      container,
+      el => el.tagName === 'BUTTON' && el.textContent.includes('翻篇'),
+    )[0]
+    expect(turnOverBtn).toBeDefined()
+    await act(async () => {
+      turnOverBtn!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Enqueue a pending delta with the same segmentId right before turn-over fails and recovers via snapshot.
+    act(() => {
+      sseListener!({
+        type: 'message.delta',
+        cursor: '1',
+        at: '2026-01-01T00:00:01Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-1',
+        messageId: 'msg-1',
+        text: 'UNIQUE_CHUNK',
+      })
+    })
+
+    const confirmBtn = findElements(
+      container,
+      el => el.tagName === 'BUTTON' && el.textContent.includes('确认翻篇'),
+    )[0]
+    expect(confirmBtn).toBeDefined()
+    await act(async () => {
+      confirmBtn!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Flush any pending rAFs after snapshot recovery: the stale delta must NOT be appended a second time.
+    act(() => {
+      flushFrame()
+    })
+
+    const occurrences = container.textContent.split('UNIQUE_CHUNK').length - 1
+    expect(occurrences).toBe(1)
+
     act(() => {
       root.unmount()
     })

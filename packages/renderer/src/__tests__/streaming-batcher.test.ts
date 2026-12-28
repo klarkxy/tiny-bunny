@@ -346,4 +346,59 @@ describe('createCoreEventBatcher', () => {
     frames.flushFrame()
     expect(applied).toBe(0)
   })
+
+  it('discards pending deltas and cancels pending frame on clear() while remaining usable', () => {
+    const frames = createFrameController()
+    let state = makeBaseShell()
+    const appliedBatches: (readonly CoreEvent[])[] = []
+
+    const batcher = createCoreEventBatcher({
+      scheduleFrame: frames.scheduleFrame,
+      cancelFrame: frames.cancelFrame,
+      onApply(events) {
+        appliedBatches.push(events)
+        state = applyCoreEvents(state, events)
+      },
+    })
+
+    batcher.push({
+      type: 'message.delta',
+      cursor: '1',
+      at: '2026-01-01T00:00:01Z',
+      source: { kind: 'bunny' },
+      segmentId: 'seg-1',
+      messageId: 'a-1',
+      text: 'Already in snapshot',
+    })
+
+    expect(frames.pendingCount).toBe(1)
+    expect(batcher.pendingCount).toBe(1)
+
+    // Snapshot overwrite clears pending pre-snapshot deltas.
+    batcher.clear()
+    expect(frames.pendingCount).toBe(0)
+    expect(frames.canceled).toHaveLength(1)
+    expect(batcher.pendingCount).toBe(0)
+    frames.flushFrame()
+    expect(appliedBatches).toHaveLength(0)
+
+    // Subsequent deltas still batch and flush normally.
+    batcher.push({
+      type: 'message.delta',
+      cursor: '2',
+      at: '2026-01-01T00:00:02Z',
+      source: { kind: 'bunny' },
+      segmentId: 'seg-1',
+      messageId: 'a-1',
+      text: 'Fresh after snapshot',
+    })
+    frames.flushFrame()
+
+    expect(appliedBatches).toHaveLength(1)
+    expect(state.bunny.messages).toHaveLength(1)
+    expect(state.bunny.messages[0]).toMatchObject({
+      id: 'a-1',
+      text: 'Fresh after snapshot',
+    })
+  })
 })
