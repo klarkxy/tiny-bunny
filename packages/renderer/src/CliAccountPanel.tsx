@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
   Check,
   KeyRound,
@@ -172,6 +172,12 @@ function deriveDraftFromModelOption(model?: CliModelOption): {
   return { variant, effort, contextLimit }
 }
 
+interface ProviderEditorErrors {
+  readonly name?: string
+  readonly baseUrl?: string
+  readonly models?: string
+}
+
 interface ProviderEditorState {
   readonly mode: 'new' | 'edit'
   readonly providerId?: string
@@ -220,6 +226,8 @@ export function CliAccountPanel({
 
   // Provider editor + candidate discovery + delete confirmation
   const [editor, setEditor] = useState<ProviderEditorState | null>(null)
+  const [editorErrors, setEditorErrors] = useState<ProviderEditorErrors>({})
+  const [editorOpenSeq, setEditorOpenSeq] = useState(0)
   const [editorBusy, setEditorBusy] = useState(false)
   const [candidate, setCandidate] = useState<CliProviderCandidate | null>(null)
   const [selectedCandidateIds, setSelectedCandidateIds] = useState<readonly string[]>([])
@@ -229,6 +237,10 @@ export function CliAccountPanel({
   )
   const [confirmDeleteId, setConfirmDeleteId] = useState<string>()
 
+  // OAuth live-region announcements (deduplicated across 2s polling)
+  const [mmOAuthAnnouncement, setMmOAuthAnnouncement] = useState('')
+  const [codexOAuthAnnouncement, setCodexOAuthAnnouncement] = useState('')
+
   // Model detail selection (scoped to global or activeConversationId)
   const [modelScope, setModelScope] = useState<'global' | 'conversation'>('global')
   const [loadedScopeKey, setLoadedScopeKey] = useState<string | null>(null)
@@ -237,8 +249,38 @@ export function CliAccountPanel({
   const [variantChoice, setVariantChoice] = useState<'default' | 'off' | string>('default')
   const [effortChoice, setEffortChoice] = useState('')
   const [contextLimitDraft, setContextLimitDraft] = useState('')
+  const [contextLimitError, setContextLimitError] = useState<string | null>(null)
   const [applyingModel, setApplyingModel] = useState(false)
   const [advisorBusy, setAdvisorBusy] = useState(false)
+
+  const idPrefix = useId()
+  const editorNameErrorId = `${idPrefix}-provider-name-error`
+  const editorBaseUrlHintId = `${idPrefix}-provider-url-hint`
+  const editorBaseUrlErrorId = `${idPrefix}-provider-url-error`
+  const editorModelsHintId = `${idPrefix}-provider-models-hint`
+  const editorModelsErrorId = `${idPrefix}-provider-models-error`
+  const contextLimitHintId = `${idPrefix}-context-limit-hint`
+  const contextLimitErrorId = `${idPrefix}-context-limit-error`
+
+  const panelHeadingRef = useRef<HTMLHeadingElement>(null)
+  const refreshBtnRef = useRef<HTMLButtonElement>(null)
+  const addProviderBtnRef = useRef<HTMLButtonElement>(null)
+  const editorTriggerRef = useRef<HTMLElement | null>(null)
+  const pendingEditorFocusRestoreRef = useRef(false)
+  const editorNameInputRef = useRef<HTMLInputElement>(null)
+  const editorBaseUrlInputRef = useRef<HTMLInputElement>(null)
+  const editorModelsInputRef = useRef<HTMLInputElement>(null)
+  const contextLimitInputRef = useRef<HTMLInputElement>(null)
+  const providerDeleteBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  const confirmDeleteBtnRef = useRef<HTMLButtonElement | null>(null)
+  const pendingDeleteFocusTargetRef = useRef<
+    { kind: 'cancel'; providerId: string } | { kind: 'deleted'; nextProviderId?: string } | null
+  >(null)
+  const mmOAuthActionRef = useRef<HTMLButtonElement | null>(null)
+  const codexOAuthActionRef = useRef<HTMLButtonElement | null>(null)
+  const pendingOAuthFocusRef = useRef<CliOAuthProvider | null>(null)
+  const prevMmOAuthRef = useRef<{ state: CliOAuthState['state']; text: string } | null>(null)
+  const prevCodexOAuthRef = useRef<{ state: CliOAuthState['state']; text: string } | null>(null)
 
   const currentScopeKey = toModelScopeKey(modelScope, activeConversationId)
   const refreshSeqRef = useRef(0)
@@ -263,6 +305,7 @@ export function CliAccountPanel({
     setVariantChoice('default')
     setEffortChoice('')
     setContextLimitDraft('')
+    setContextLimitError(null)
     modelDraftDirtyRef.current = false
   }, [])
 
@@ -300,6 +343,7 @@ export function CliAccountPanel({
       setVariantChoice(nextDraft.variant)
       setEffortChoice(nextDraft.effort)
       setContextLimitDraft(nextDraft.contextLimit)
+      setContextLimitError(null)
       modelDraftDirtyRef.current = false
     },
     [],
@@ -408,6 +452,15 @@ export function CliAccountPanel({
     })
   }, [visible, modelScope, activeConversationId, loadModelsForScope])
 
+  // Keep previous OAuth state refs synchronized with status updates.
+  useEffect(() => {
+    if (!status) return
+    const nextMm = formatOAuthSummary(status.minimax.oauth)
+    prevMmOAuthRef.current = { state: status.minimax.oauth.state, text: nextMm.text }
+    const nextCodex = formatOAuthSummary(status.codex)
+    prevCodexOAuthRef.current = { state: status.codex.state, text: nextCodex.text }
+  }, [status])
+
   // Poll gently while either authorization flow is actively waiting.
   const isAuthorizing =
     status?.minimax.oauth.state === 'authorizing' || status?.codex.state === 'authorizing'
@@ -418,6 +471,23 @@ export function CliAccountPanel({
       void cliAccount
         .getStatus()
         .then(next => {
+          const nextMm = formatOAuthSummary(next.minimax.oauth)
+          const prevMm = prevMmOAuthRef.current
+          if (
+            prevMm &&
+            (prevMm.state !== next.minimax.oauth.state || prevMm.text !== nextMm.text)
+          ) {
+            setMmOAuthAnnouncement(`MiniMax 登录状态：${nextMm.text}`)
+          }
+          prevMmOAuthRef.current = { state: next.minimax.oauth.state, text: nextMm.text }
+
+          const nextCodex = formatOAuthSummary(next.codex)
+          const prevCodex = prevCodexOAuthRef.current
+          if (prevCodex && (prevCodex.state !== next.codex.state || prevCodex.text !== nextCodex.text)) {
+            setCodexOAuthAnnouncement(`Codex 授权状态：${nextCodex.text}`)
+          }
+          prevCodexOAuthRef.current = { state: next.codex.state, text: nextCodex.text }
+
           setStatus(next)
           if (
             next.minimax.oauth.state !== 'authorizing' &&
@@ -431,6 +501,66 @@ export function CliAccountPanel({
     }, 2000)
     return () => window.clearInterval(timer)
   }, [visible, isAuthorizing, cliAccount, refreshAll, onAccountUpdated])
+
+  // Move focus into the provider editor when opened or switched to another provider.
+  useEffect(() => {
+    if (!editor || editorOpenSeq === 0) return
+    editorNameInputRef.current?.focus()
+  }, [editorOpenSeq]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Restore focus after closing, canceling, or saving the provider editor.
+  useEffect(() => {
+    if (editor !== null || editorBusy || !pendingEditorFocusRestoreRef.current) return
+    pendingEditorFocusRestoreRef.current = false
+    const trigger = editorTriggerRef.current
+    editorTriggerRef.current = null
+    if (trigger && trigger.isConnected) {
+      trigger.focus()
+    } else {
+      addProviderBtnRef.current?.focus()
+    }
+  }, [editor, editorBusy])
+
+  // Move focus into inline delete confirmation on open, or restore after cancel/delete.
+  useEffect(() => {
+    if (confirmDeleteId) {
+      confirmDeleteBtnRef.current?.focus()
+      return
+    }
+    if (editorBusy) return
+    const target = pendingDeleteFocusTargetRef.current
+    if (!target) return
+    pendingDeleteFocusTargetRef.current = null
+    if (target.kind === 'cancel') {
+      const btn = providerDeleteBtnRefs.current[target.providerId]
+      if (btn && btn.isConnected) {
+        btn.focus()
+      } else {
+        addProviderBtnRef.current?.focus()
+      }
+      return
+    }
+    const nextBtn = target.nextProviderId
+      ? providerDeleteBtnRefs.current[target.nextProviderId]
+      : null
+    if (nextBtn && nextBtn.isConnected) {
+      nextBtn.focus()
+    } else {
+      addProviderBtnRef.current?.focus()
+    }
+  }, [confirmDeleteId, editorBusy, providers])
+
+  // Restore focus to the replacement OAuth action button only after user-initiated actions.
+  useEffect(() => {
+    if (accountBusy || !pendingOAuthFocusRef.current) return
+    const targetProvider = pendingOAuthFocusRef.current
+    pendingOAuthFocusRef.current = null
+    if (targetProvider === 'minimax') {
+      mmOAuthActionRef.current?.focus()
+    } else {
+      codexOAuthActionRef.current?.focus()
+    }
+  }, [accountBusy, status?.minimax.oauth.state, status?.codex.state])
 
   const selectedModel = useMemo(
     () => models.find(m => encodeModelKey(m.providerId, m.modelId) === selectedModelKey),
@@ -454,6 +584,7 @@ export function CliAccountPanel({
     setVariantChoice(nextDraft.variant)
     setEffortChoice(nextDraft.effort)
     setContextLimitDraft(nextDraft.contextLimit)
+    setContextLimitError(null)
     modelDraftDirtyRef.current = true
   }
 
@@ -534,6 +665,7 @@ export function CliAccountPanel({
 
   async function handleStartOAuth(provider: CliOAuthProvider) {
     if (accountBusy) return
+    pendingOAuthFocusRef.current = provider
     setAccountBusy(true)
     try {
       const nextState =
@@ -576,6 +708,7 @@ export function CliAccountPanel({
 
   async function handleCancelOAuth(provider: CliOAuthProvider, attemptId: string) {
     if (accountBusy) return
+    pendingOAuthFocusRef.current = provider
     setAccountBusy(true)
     try {
       const nextState = await cliAccount.cancelOAuth(provider, attemptId)
@@ -606,6 +739,7 @@ export function CliAccountPanel({
 
   async function handleLogout(provider: CliOAuthProvider) {
     if (accountBusy) return
+    pendingOAuthFocusRef.current = provider
     setAccountBusy(true)
     try {
       const nextState = await cliAccount.logout(provider)
@@ -638,8 +772,35 @@ export function CliAccountPanel({
     setSelectedCandidateIds([])
   }
 
-  function openNewProviderEditor() {
+  function closeEditorAndRestoreFocus() {
+    pendingEditorFocusRestoreRef.current = true
+    setEditor(null)
+    setEditorErrors({})
     clearCandidateState()
+  }
+
+  function handleDismissBanner() {
+    setBanner(null)
+    if (refreshBtnRef.current && !refreshBtnRef.current.disabled) {
+      refreshBtnRef.current.focus()
+    } else {
+      panelHeadingRef.current?.focus()
+    }
+  }
+
+  function handleEditorKeyDown(e: KeyboardEvent<HTMLFormElement>) {
+    if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey && !editorBusy) {
+      e.preventDefault()
+      closeEditorAndRestoreFocus()
+    }
+  }
+
+  function openNewProviderEditor(trigger?: HTMLElement | null) {
+    if (trigger !== undefined) {
+      editorTriggerRef.current = trigger
+    }
+    clearCandidateState()
+    setEditorErrors({})
     setEditor({
       mode: 'new',
       name: '',
@@ -650,10 +811,15 @@ export function CliAccountPanel({
       originalModelsById: {},
       keyConfigured: false,
     })
+    setEditorOpenSeq(seq => seq + 1)
   }
 
-  function openEditProviderEditor(provider: CliProviderView) {
+  function openEditProviderEditor(provider: CliProviderView, trigger?: HTMLElement | null) {
+    if (trigger !== undefined) {
+      editorTriggerRef.current = trigger
+    }
     clearCandidateState()
+    setEditorErrors({})
     const originalModelsById: Record<string, { readonly id: string; readonly displayName?: string }> =
       {}
     for (const model of provider.models) {
@@ -672,12 +838,18 @@ export function CliAccountPanel({
       originalModelsById,
       keyConfigured: provider.keyConfigured,
     })
+    setEditorOpenSeq(seq => seq + 1)
   }
 
   function applyPreset(presetId: string) {
     const preset = presets.find(p => p.id === presetId)
     if (!preset) return
     clearCandidateState()
+    setEditorErrors(prev => ({
+      ...prev,
+      ...(preset.name ? { name: undefined } : {}),
+      ...(preset.baseUrl ? { baseUrl: undefined } : {}),
+    }))
     setEditor(prev =>
       prev
         ? {
@@ -695,9 +867,12 @@ export function CliAccountPanel({
     if (!editor || editorBusy || editor.staleConflict) return
     const trimmedUrl = editor.baseUrl.trim()
     if (!trimmedUrl) {
+      setEditorErrors(prev => ({ ...prev, baseUrl: '请先填写接口地址，再安全录入密钥' }))
+      editorBaseUrlInputRef.current?.focus()
       report(false, '请先填写接口地址，再安全录入密钥')
       return
     }
+    setEditorErrors(prev => ({ ...prev, baseUrl: undefined }))
     setEditorBusy(true)
     try {
       const handle = await cliAccount.beginCredentialEdit({
@@ -756,9 +931,20 @@ export function CliAccountPanel({
     if (!editor || editorBusy || editor.staleConflict) return
     const draft = buildEditorDraft(editor)
     if (!draft.name || !draft.baseUrl) {
+      setEditorErrors(prev => ({
+        ...prev,
+        name: !draft.name ? '请填写来源名称' : undefined,
+        baseUrl: !draft.baseUrl ? '请填写接口地址' : undefined,
+      }))
+      if (!draft.name) {
+        editorNameInputRef.current?.focus()
+      } else {
+        editorBaseUrlInputRef.current?.focus()
+      }
       report(false, '请先填写来源名称和接口地址')
       return
     }
+    setEditorErrors(prev => ({ ...prev, name: undefined, baseUrl: undefined }))
     const consumedCredentialId = editor.credentialEditId
     setEditorBusy(true)
     try {
@@ -798,9 +984,14 @@ export function CliAccountPanel({
     if (!editor || !candidate || editorBusy || editor.staleConflict) return
     const modelIds = overrideModelIds ?? selectedCandidateIds
     if (modelIds.length === 0) {
+      setEditorErrors(prev => ({ ...prev, models: '请至少选择一个或填写一个模型名称' }))
+      if (overrideModelIds !== undefined) {
+        editorModelsInputRef.current?.focus()
+      }
       report(false, '请至少选择一个或填写一个模型名称')
       return
     }
+    setEditorErrors(prev => ({ ...prev, models: undefined }))
     setEditorBusy(true)
     try {
       const saved = await cliAccount.saveProviderCandidate(
@@ -808,8 +999,7 @@ export function CliAccountPanel({
         buildCandidateTarget(editor),
         modelIds,
       )
-      clearCandidateState()
-      setEditor(null)
+      closeEditorAndRestoreFocus()
       await refreshAll({ preserveModelDraft: true })
       onAccountUpdated?.()
       report(true, `已保存模型来源「${saved.name}」（共 ${saved.models.length} 个模型）`)
@@ -830,9 +1020,20 @@ export function CliAccountPanel({
     if (!editor || editorBusy || editor.staleConflict) return
     const draft = buildEditorDraft(editor)
     if (!draft.name || !draft.baseUrl) {
+      setEditorErrors(prev => ({
+        ...prev,
+        name: !draft.name ? '请填写来源名称' : undefined,
+        baseUrl: !draft.baseUrl ? '请填写接口地址' : undefined,
+      }))
+      if (!draft.name) {
+        editorNameInputRef.current?.focus()
+      } else {
+        editorBaseUrlInputRef.current?.focus()
+      }
       report(false, '请填写来源名称和接口地址')
       return
     }
+    setEditorErrors({})
     const consumedCredentialId = editor.credentialEditId
     setEditorBusy(true)
     try {
@@ -843,8 +1044,7 @@ export function CliAccountPanel({
               provider: draft,
             })
           : await cliAccount.createProvider(draft)
-      clearCandidateState()
-      setEditor(null)
+      closeEditorAndRestoreFocus()
       await refreshAll({ preserveModelDraft: true })
       onAccountUpdated?.()
       report(true, `已保存模型来源「${saved.name}」`)
@@ -927,12 +1127,19 @@ export function CliAccountPanel({
 
   async function handleDeleteProvider(provider: CliProviderView) {
     if (editorBusy) return
+    const currentList = providersRef.current
+    const idx = currentList.findIndex(p => p.id === provider.id)
+    const nextProviderId =
+      idx >= 0 ? (currentList[idx + 1]?.id ?? currentList[idx - 1]?.id) : undefined
     setEditorBusy(true)
     try {
       await cliAccount.deleteProvider(provider.id, provider.revision)
+      pendingDeleteFocusTargetRef.current = { kind: 'deleted', nextProviderId }
       setConfirmDeleteId(undefined)
       if (editor?.providerId === provider.id) {
+        pendingEditorFocusRestoreRef.current = false
         setEditor(null)
+        setEditorErrors({})
         clearCandidateState()
       }
       await refreshAll({ preserveModelDraft: true })
@@ -962,22 +1169,29 @@ export function CliAccountPanel({
       const parsed = Number(rawLimit)
       const maxLimit = selectedModel.contextLimit
       if (!Number.isInteger(parsed) || parsed < MIN_CONTEXT_LIMIT) {
-        report(false, `上下文上限需为不小于 ${MIN_CONTEXT_LIMIT} 的整数`)
+        const msg = `上下文上限需为不小于 ${MIN_CONTEXT_LIMIT} 的整数`
+        setContextLimitError(msg)
+        contextLimitInputRef.current?.focus()
+        report(false, msg)
         return
       }
       if (typeof maxLimit === 'number' && parsed > maxLimit) {
-        report(false, `上下文上限不能超过该模型支持的最大值 ${maxLimit}`)
+        const msg = `上下文上限不能超过该模型支持的最大值 ${maxLimit}`
+        setContextLimitError(msg)
+        contextLimitInputRef.current?.focus()
+        report(false, msg)
         return
       }
       if (parsed % CONTEXT_LIMIT_STEP !== 0 && parsed !== maxLimit) {
-        report(
-          false,
-          `上下文上限请填写 ${CONTEXT_LIMIT_STEP} 的整数倍（或模型最大值 ${maxLimit ?? ''}）`,
-        )
+        const msg = `上下文上限请填写 ${CONTEXT_LIMIT_STEP} 的整数倍（或模型最大值 ${maxLimit ?? ''}）`
+        setContextLimitError(msg)
+        contextLimitInputRef.current?.focus()
+        report(false, msg)
         return
       }
       validatedContextLimit = parsed
     }
+    setContextLimitError(null)
 
     const capturedScope = modelScope
     const capturedConvId = capturedScope === 'conversation' ? activeConversationId : undefined
@@ -1062,36 +1276,69 @@ export function CliAccountPanel({
   return (
     <div className="account-center">
       <div className="setting-action" style={{ marginTop: 0 }}>
-        <h3>账号与模型来源</h3>
+        <h3 ref={panelHeadingRef} tabIndex={-1}>
+          账号与模型来源
+        </h3>
         <button
+          ref={refreshBtnRef}
           type="button"
           className="mini-btn ml-auto"
           disabled={loading}
           onClick={() => void refreshAll({ preserveModelDraft: true })}
         >
-          <RefreshCw size={13} />
+          <RefreshCw size={13} aria-hidden="true" />
           {loading ? '刷新中…' : '刷新'}
         </button>
       </div>
 
-      {banner && (
-        <div className="account-banner" role="status" data-tone={banner.ok ? 'ok' : 'error'}>
-          <span>{banner.text}</span>
-          <button
-            type="button"
-            className="icon-xs"
-            aria-label="关闭提示"
-            onClick={() => setBanner(null)}
-          >
-            <X size={12} />
-          </button>
-        </div>
-      )}
+      <div
+        className={banner?.ok ? 'account-banner' : 'sr-only'}
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-tone={banner?.ok ? 'ok' : undefined}
+      >
+        {banner?.ok ? (
+          <>
+            <span>{banner.text}</span>
+            <button
+              type="button"
+              className="icon-xs"
+              aria-label="关闭提示"
+              onClick={handleDismissBanner}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          </>
+        ) : null}
+      </div>
+
+      <div
+        className={banner && !banner.ok ? 'account-banner' : 'sr-only'}
+        role="alert"
+        aria-live="assertive"
+        aria-atomic="true"
+        data-tone={banner && !banner.ok ? 'error' : undefined}
+      >
+        {banner && !banner.ok ? (
+          <>
+            <span>{banner.text}</span>
+            <button
+              type="button"
+              className="icon-xs"
+              aria-label="关闭提示"
+              onClick={handleDismissBanner}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          </>
+        ) : null}
+      </div>
 
       {/* 1. MiniMax 账号与凭据卡 */}
       <div className="account-card">
         <div className="account-card-head">
-          <strong>MiniMax 账号</strong>
+          <h4>MiniMax 账号</h4>
           {status && (
             <div className="delivery-switch ml-auto" role="group" aria-label="MiniMax 模型来源">
               <button
@@ -1119,22 +1366,27 @@ export function CliAccountPanel({
             登录状态：
             <b data-tone={mmOAuth?.tone ?? 'muted'}>{mmOAuth?.text ?? '读取中…'}</b>
           </small>
+          <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+            {mmOAuthAnnouncement}
+          </span>
         </div>
 
         {status?.minimax.oauth.state === 'signed-in' ? (
           <div className="account-actions">
             <button
+              ref={mmOAuthActionRef}
               type="button"
               className="mini-btn"
               disabled={accountBusy}
               onClick={() => void handleLogout('minimax')}
             >
-              <LogOut size={13} /> 退出登录
+              <LogOut size={13} aria-hidden="true" /> 退出登录
             </button>
           </div>
         ) : status?.minimax.oauth.state === 'authorizing' ? (
           <div className="account-actions">
             <button
+              ref={mmOAuthActionRef}
               type="button"
               className="mini-btn"
               disabled={accountBusy}
@@ -1171,12 +1423,13 @@ export function CliAccountPanel({
               <option value="manual">手动网页授权</option>
             </select>
             <button
+              ref={mmOAuthActionRef}
               type="button"
               className="mini-btn primary-soft"
               disabled={accountBusy}
               onClick={() => void handleStartOAuth('minimax')}
             >
-              <LogIn size={13} /> 登录
+              <LogIn size={13} aria-hidden="true" /> 登录
             </button>
           </div>
         )}
@@ -1216,7 +1469,7 @@ export function CliAccountPanel({
             disabled={accountBusy}
             onClick={() => void handleEditMiniMaxKey()}
           >
-            <KeyRound size={13} />
+            <KeyRound size={13} aria-hidden="true" />
             {status?.minimax.apiKeySource === 'saved' ? '更新密钥' : '安全录入密钥'}
           </button>
           {status?.minimax.apiKeySource === 'saved' && (
@@ -1226,7 +1479,7 @@ export function CliAccountPanel({
               disabled={accountBusy}
               onClick={() => void handleRemoveMiniMaxKey()}
             >
-              <Trash2 size={13} /> 删除密钥
+              <Trash2 size={13} aria-hidden="true" /> 删除密钥
             </button>
           )}
         </div>
@@ -1235,24 +1488,29 @@ export function CliAccountPanel({
       {/* 2. Codex 独立授权状态卡 */}
       <div className="account-card">
         <div className="account-card-head">
-          <strong>Codex 账号授权</strong>
+          <h4>Codex 账号授权</h4>
           <small className="ml-auto" data-tone={codexOAuth?.tone ?? 'muted'}>
             {codexOAuth?.text ?? '读取中…'}
           </small>
+          <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+            {codexOAuthAnnouncement}
+          </span>
         </div>
         <p className="account-hint">独立账号授权，与自定义 OpenAI Responses 密钥互不影响。</p>
         <div className="account-actions">
           {status?.codex.state === 'signed-in' ? (
             <button
+              ref={codexOAuthActionRef}
               type="button"
               className="mini-btn"
               disabled={accountBusy}
               onClick={() => void handleLogout('codex')}
             >
-              <LogOut size={13} /> 断开连接
+              <LogOut size={13} aria-hidden="true" /> 断开连接
             </button>
           ) : status?.codex.state === 'authorizing' ? (
             <button
+              ref={codexOAuthActionRef}
               type="button"
               className="mini-btn"
               disabled={accountBusy}
@@ -1267,12 +1525,13 @@ export function CliAccountPanel({
             </button>
           ) : (
             <button
+              ref={codexOAuthActionRef}
               type="button"
               className="mini-btn primary-soft"
               disabled={accountBusy}
               onClick={() => void handleStartOAuth('codex')}
             >
-              <LogIn size={13} /> 连接 Codex
+              <LogIn size={13} aria-hidden="true" /> 连接 Codex
             </button>
           )}
         </div>
@@ -1281,14 +1540,15 @@ export function CliAccountPanel({
       {/* 3. 四协议自定义模型来源管理 */}
       <div className="account-card">
         <div className="account-card-head">
-          <strong>自定义模型来源</strong>
+          <h4>自定义模型来源</h4>
           <button
+            ref={addProviderBtnRef}
             type="button"
             className="mini-btn primary-soft ml-auto"
             disabled={editorBusy}
-            onClick={openNewProviderEditor}
+            onClick={e => openNewProviderEditor(e.currentTarget)}
           >
-            <Plus size={13} /> 添加来源
+            <Plus size={13} aria-hidden="true" /> 添加来源
           </button>
         </div>
         <p className="account-hint">
@@ -1306,7 +1566,7 @@ export function CliAccountPanel({
               return (
                 <div key={provider.id} className="provider-item">
                   <div className="provider-item-head">
-                    <strong className="truncate">{provider.name}</strong>
+                    <h5 className="truncate">{provider.name}</h5>
                     <small className="provider-badge">
                       {PROTOCOL_LABELS[provider.protocol]}
                     </small>
@@ -1316,15 +1576,20 @@ export function CliAccountPanel({
                     {provider.baseUrl} · {provider.keyConfigured ? '已配密钥' : '未配密钥'} ·{' '}
                     {provider.models.length} 个模型
                   </small>
-                  {fb && (
-                    <small style={{ color: fb.ok ? 'var(--green)' : 'var(--rose)' }}>
-                      {fb.text}
-                    </small>
-                  )}
+                  <small
+                    role="status"
+                    aria-live="polite"
+                    aria-atomic="true"
+                    className={fb ? undefined : 'sr-only'}
+                    style={fb ? { color: fb.ok ? 'var(--green)' : 'var(--rose)' } : undefined}
+                  >
+                    {fb ? fb.text : ''}
+                  </small>
                   <div className="account-actions">
                     <button
                       type="button"
                       className="mini-btn"
+                      aria-label={`${provider.enabled ? '停用' : '启用'}模型来源 ${provider.name}`}
                       disabled={editorBusy}
                       onClick={() => void handleToggleProviderEnabled(provider)}
                     >
@@ -1333,43 +1598,90 @@ export function CliAccountPanel({
                     <button
                       type="button"
                       className="mini-btn"
+                      aria-label={`测试模型来源 ${provider.name} 连通性`}
                       disabled={Boolean(testingProviderKey)}
                       onClick={() => void handleTestProvider(provider)}
                     >
-                      <ShieldCheck size={13} />
+                      <ShieldCheck size={13} aria-hidden="true" />
                       {testingProviderKey === fbKey ? '测试中…' : '测通'}
                     </button>
                     <button
                       type="button"
                       className="mini-btn"
+                      aria-label={`编辑模型来源 ${provider.name}`}
                       disabled={editorBusy}
-                      onClick={() => openEditProviderEditor(provider)}
+                      onClick={e => openEditProviderEditor(provider, e.currentTarget)}
                     >
                       编辑
                     </button>
                     {confirmingDelete ? (
                       <>
                         <button
+                          ref={confirmDeleteBtnRef}
                           type="button"
                           className="mini-btn primary-soft"
+                          aria-label={`确认删除模型来源 ${provider.name}`}
                           disabled={editorBusy}
                           onClick={() => void handleDeleteProvider(provider)}
+                          onKeyDown={e => {
+                            if (
+                              e.key === 'Escape' &&
+                              !e.ctrlKey &&
+                              !e.metaKey &&
+                              !e.altKey &&
+                              !editorBusy
+                            ) {
+                              e.preventDefault()
+                              pendingDeleteFocusTargetRef.current = {
+                                kind: 'cancel',
+                                providerId: provider.id,
+                              }
+                              setConfirmDeleteId(undefined)
+                            }
+                          }}
                         >
                           确认删除
                         </button>
                         <button
                           type="button"
                           className="mini-btn"
+                          aria-label={`取消删除模型来源 ${provider.name}`}
                           disabled={editorBusy}
-                          onClick={() => setConfirmDeleteId(undefined)}
+                          onClick={() => {
+                            pendingDeleteFocusTargetRef.current = {
+                              kind: 'cancel',
+                              providerId: provider.id,
+                            }
+                            setConfirmDeleteId(undefined)
+                          }}
+                          onKeyDown={e => {
+                            if (
+                              e.key === 'Escape' &&
+                              !e.ctrlKey &&
+                              !e.metaKey &&
+                              !e.altKey &&
+                              !editorBusy
+                            ) {
+                              e.preventDefault()
+                              pendingDeleteFocusTargetRef.current = {
+                                kind: 'cancel',
+                                providerId: provider.id,
+                              }
+                              setConfirmDeleteId(undefined)
+                            }
+                          }}
                         >
                           取消
                         </button>
                       </>
                     ) : (
                       <button
+                        ref={el => {
+                          providerDeleteBtnRefs.current[provider.id] = el
+                        }}
                         type="button"
                         className="mini-btn"
+                        aria-label={`删除模型来源 ${provider.name}`}
                         disabled={editorBusy}
                         onClick={() => setConfirmDeleteId(provider.id)}
                       >
@@ -1384,44 +1696,56 @@ export function CliAccountPanel({
         )}
 
         {editor && (
-          <div className="provider-editor">
+          <form
+            className="provider-editor"
+            noValidate
+            onSubmit={e => {
+              e.preventDefault()
+              void handleSaveProvider()
+            }}
+            onKeyDown={handleEditorKeyDown}
+          >
             <div className="account-card-head">
-              <strong>{editor.mode === 'new' ? '新增模型来源' : `编辑「${editor.name}」`}</strong>
+              <h5>{editor.mode === 'new' ? '新增模型来源' : `编辑「${editor.name}」`}</h5>
               <button
                 type="button"
                 className="icon-xs ml-auto"
                 aria-label="关闭编辑表单"
-                onClick={() => {
-                  setEditor(null)
-                  clearCandidateState()
-                }}
+                onClick={closeEditorAndRestoreFocus}
               >
-                <X size={13} />
+                <X size={13} aria-hidden="true" />
               </button>
             </div>
 
-            {editor.staleConflict && (
-              <div className="account-banner" role="alert" data-tone="error">
-                <span>该来源已在别处更新，当前表单版本已过期，请加载最新配置后再修改保存。</span>
-                {editor.providerId && (
-                  <button
-                    type="button"
-                    className="mini-btn primary-soft"
-                    onClick={() => {
-                      const latest = providers.find(p => p.id === editor.providerId)
-                      if (latest) {
-                        openEditProviderEditor(latest)
-                      } else {
-                        setEditor(null)
-                        clearCandidateState()
-                      }
-                    }}
-                  >
-                    加载最新配置
-                  </button>
-                )}
-              </div>
-            )}
+            <div
+              className={editor.staleConflict ? 'account-banner' : 'sr-only'}
+              role="alert"
+              aria-live="assertive"
+              aria-atomic="true"
+              data-tone={editor.staleConflict ? 'error' : undefined}
+            >
+              {editor.staleConflict ? (
+                <>
+                  <span>该来源已在别处更新，当前表单版本已过期，请加载最新配置后再修改保存。</span>
+                  {editor.providerId && (
+                    <button
+                      type="button"
+                      className="mini-btn primary-soft"
+                      onClick={() => {
+                        const latest = providers.find(p => p.id === editor.providerId)
+                        if (latest) {
+                          openEditProviderEditor(latest)
+                        } else {
+                          closeEditorAndRestoreFocus()
+                        }
+                      }}
+                    >
+                      加载最新配置
+                    </button>
+                  )}
+                </>
+              ) : null}
+            </div>
 
             {editor.mode === 'new' && presets.length > 0 && (
               <label>
@@ -1446,18 +1770,29 @@ export function CliAccountPanel({
             <label>
               来源名称
               <input
+                ref={editorNameInputRef}
                 type="text"
                 className="composer-input"
                 placeholder="例如 公司中转 / Claude 代理"
+                required
+                aria-required="true"
+                aria-invalid={Boolean(editorErrors.name) || undefined}
+                aria-describedby={editorErrors.name ? editorNameErrorId : undefined}
                 value={editor.name}
                 disabled={editorBusy || editor.staleConflict}
                 onChange={e => {
                   const name = e.target.value
                   clearCandidateState()
+                  setEditorErrors(prev => (prev.name ? { ...prev, name: undefined } : prev))
                   setEditor(prev => (prev ? { ...prev, name } : prev))
                 }}
               />
             </label>
+            {editorErrors.name && (
+              <p id={editorNameErrorId} className="account-field-error">
+                {editorErrors.name}
+              </p>
+            )}
 
             <label>
               接口协议
@@ -1483,20 +1818,38 @@ export function CliAccountPanel({
             <label>
               接口地址
               <input
+                ref={editorBaseUrlInputRef}
                 type="text"
                 className="composer-input"
                 placeholder="https://api.example.com/v1"
+                required
+                aria-required="true"
+                aria-invalid={Boolean(editorErrors.baseUrl) || undefined}
+                aria-describedby={
+                  editorErrors.baseUrl
+                    ? `${editorBaseUrlHintId} ${editorBaseUrlErrorId}`
+                    : editorBaseUrlHintId
+                }
                 value={editor.baseUrl}
                 disabled={editorBusy || editor.staleConflict}
                 onChange={e => {
                   const baseUrl = e.target.value
                   clearCandidateState()
+                  setEditorErrors(prev => (prev.baseUrl ? { ...prev, baseUrl: undefined } : prev))
                   setEditor(prev =>
                     prev ? { ...prev, baseUrl, credentialEditId: undefined } : prev,
                   )
                 }}
               />
             </label>
+            <p id={editorBaseUrlHintId} className="account-hint">
+              填写完整接口地址，例如 https://api.example.com/v1
+            </p>
+            {editorErrors.baseUrl && (
+              <p id={editorBaseUrlErrorId} className="account-field-error">
+                {editorErrors.baseUrl}
+              </p>
+            )}
 
             <div className="account-actions">
               <button
@@ -1505,7 +1858,7 @@ export function CliAccountPanel({
                 disabled={editorBusy || editor.staleConflict}
                 onClick={() => void handleEditorCredential()}
               >
-                <KeyRound size={13} />
+                <KeyRound size={13} aria-hidden="true" />
                 {editor.credentialEditId
                   ? '已录入新密钥（重新录入）'
                   : editor.keyConfigured
@@ -1523,9 +1876,9 @@ export function CliAccountPanel({
             </div>
 
             {candidate && candidate.models.length > 0 && (
-              <div className="candidate-box">
+              <fieldset className="candidate-box">
+                <legend>勾选要启用的候选模型（已选 {selectedCandidateIds.length}）</legend>
                 <div className="account-card-head">
-                  <small>勾选要启用的候选模型（已选 {selectedCandidateIds.length}）</small>
                   <button
                     type="button"
                     className="link ml-auto"
@@ -1566,10 +1919,10 @@ export function CliAccountPanel({
                     disabled={editorBusy || editor.staleConflict || selectedCandidateIds.length === 0}
                     onClick={() => void handleSaveCandidate()}
                   >
-                    <Check size={13} /> 保存所选模型
+                    <Check size={13} aria-hidden="true" /> 保存所选模型
                   </button>
                 </div>
-              </div>
+              </fieldset>
             )}
 
             {candidate && candidate.models.length === 0 && (
@@ -1586,7 +1939,7 @@ export function CliAccountPanel({
                     }
                     onClick={() => void handleSaveCandidate(manualEditorModelIds)}
                   >
-                    <Check size={13} /> 用已验证凭据保存
+                    <Check size={13} aria-hidden="true" /> 用已验证凭据保存
                   </button>
                 </div>
               </div>
@@ -1595,16 +1948,32 @@ export function CliAccountPanel({
             <label>
               手动模型列表
               <input
+                ref={editorModelsInputRef}
                 type="text"
                 className="composer-input"
                 placeholder="逗号分隔，例如 gpt-4.1, o4-mini"
+                aria-invalid={Boolean(editorErrors.models) || undefined}
+                aria-describedby={
+                  editorErrors.models
+                    ? `${editorModelsHintId} ${editorModelsErrorId}`
+                    : editorModelsHintId
+                }
                 value={editor.modelsText}
                 disabled={editorBusy || editor.staleConflict}
-                onChange={e =>
+                onChange={e => {
+                  setEditorErrors(prev => (prev.models ? { ...prev, models: undefined } : prev))
                   setEditor(prev => (prev ? { ...prev, modelsText: e.target.value } : prev))
-                }
+                }}
               />
             </label>
+            <p id={editorModelsHintId} className="account-hint">
+              多个模型名称用逗号分隔，例如 gpt-4.1, o4-mini
+            </p>
+            {editorErrors.models && (
+              <p id={editorModelsErrorId} className="account-field-error">
+                {editorErrors.models}
+              </p>
+            )}
 
             <label className="account-check">
               <input
@@ -1625,30 +1994,26 @@ export function CliAccountPanel({
                 type="button"
                 className="mini-btn"
                 disabled={editorBusy}
-                onClick={() => {
-                  setEditor(null)
-                  clearCandidateState()
-                }}
+                onClick={closeEditorAndRestoreFocus}
               >
                 取消
               </button>
               <button
-                type="button"
+                type="submit"
                 className="mini-btn primary-soft"
                 disabled={editorBusy || editor.staleConflict}
-                onClick={() => void handleSaveProvider()}
               >
                 {editorBusy ? '保存中…' : '保存来源'}
               </button>
             </div>
-          </div>
+          </form>
         )}
       </div>
 
       {/* 4. 模型细项与独立顾问 */}
       <div className="account-card">
         <div className="account-card-head">
-          <strong>当前模型与思考细项</strong>
+          <h4>当前模型与思考细项</h4>
           {activeConversationId && (
             <div className="delivery-switch ml-auto" role="group" aria-label="选模范围">
               <button
@@ -1669,22 +2034,39 @@ export function CliAccountPanel({
           )}
         </div>
 
-        {modelsLoadError ? (
-          <div className="account-banner" role="alert" data-tone="error">
-            <span>{modelsLoadError}</span>
-            <button
-              type="button"
-              className="mini-btn"
-              onClick={() => void loadModelsForScope(modelScope, { preserveDraft: false })}
-            >
-              重试
-            </button>
-          </div>
-        ) : loadedScopeKey !== currentScopeKey ? (
-          <p className="account-hint">正在读取当前范围的模型设置…</p>
-        ) : models.length === 0 ? (
+        <div
+          className={modelsLoadError ? 'account-banner' : 'sr-only'}
+          role="alert"
+          aria-live="assertive"
+          aria-atomic="true"
+          data-tone={modelsLoadError ? 'error' : undefined}
+        >
+          {modelsLoadError ? (
+            <>
+              <span>{modelsLoadError}</span>
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => void loadModelsForScope(modelScope, { preserveDraft: false })}
+              >
+                重试
+              </button>
+            </>
+          ) : null}
+        </div>
+
+        <p
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          className={!modelsLoadError && loadedScopeKey !== currentScopeKey ? 'account-hint' : 'sr-only'}
+        >
+          {!modelsLoadError && loadedScopeKey !== currentScopeKey ? '正在读取当前范围的模型设置…' : ''}
+        </p>
+
+        {!modelsLoadError && loadedScopeKey === currentScopeKey && models.length === 0 ? (
           <p className="account-hint">暂无可用模型，请先登录 MiniMax 或添加自定义模型来源。</p>
-        ) : (
+        ) : !modelsLoadError && loadedScopeKey === currentScopeKey ? (
           <>
             <label>
               选择模型
@@ -1722,7 +2104,12 @@ export function CliAccountPanel({
             {selectedModel && (
               <div className="account-row">
                 <small>
-                  {selectedModel.favorite && <Star size={12} />}
+                  {selectedModel.favorite && (
+                    <>
+                      <Star size={12} aria-hidden="true" />
+                      <span className="sr-only">收藏模型，</span>
+                    </>
+                  )}
                   支持能力：
                   {selectedModel.inputKinds?.length
                     ? selectedModel.inputKinds
@@ -1782,24 +2169,42 @@ export function CliAccountPanel({
             )}
 
             {typeof selectedModel?.contextLimit === 'number' && (
-              <label>
-                上下文上限
-                <input
-                  type="number"
-                  min={MIN_CONTEXT_LIMIT}
-                  max={selectedModel.contextLimit}
-                  step={CONTEXT_LIMIT_STEP}
-                  className="composer-input"
-                  style={{ maxWidth: 132, marginLeft: 'auto' }}
-                  placeholder={`留空默认（≤ ${selectedModel.contextLimit}）`}
-                  value={contextLimitDraft}
-                  disabled={applyingModel}
-                  onChange={e => {
-                    setContextLimitDraft(e.target.value)
-                    modelDraftDirtyRef.current = true
-                  }}
-                />
-              </label>
+              <>
+                <label>
+                  上下文上限
+                  <input
+                    ref={contextLimitInputRef}
+                    type="number"
+                    min={MIN_CONTEXT_LIMIT}
+                    max={selectedModel.contextLimit}
+                    step={CONTEXT_LIMIT_STEP}
+                    className="composer-input"
+                    style={{ maxWidth: 132, marginLeft: 'auto' }}
+                    placeholder={`留空默认（≤ ${selectedModel.contextLimit}）`}
+                    aria-invalid={Boolean(contextLimitError) || undefined}
+                    aria-describedby={
+                      contextLimitError
+                        ? `${contextLimitHintId} ${contextLimitErrorId}`
+                        : contextLimitHintId
+                    }
+                    value={contextLimitDraft}
+                    disabled={applyingModel}
+                    onChange={e => {
+                      setContextLimitDraft(e.target.value)
+                      setContextLimitError(null)
+                      modelDraftDirtyRef.current = true
+                    }}
+                  />
+                </label>
+                <p id={contextLimitHintId} className="account-hint">
+                  留空使用默认；自定义需为 ≥ {MIN_CONTEXT_LIMIT} 且为 {CONTEXT_LIMIT_STEP} 整数倍的数值（或模型最大值 {selectedModel.contextLimit}）。
+                </p>
+                {contextLimitError && (
+                  <p id={contextLimitErrorId} className="account-field-error">
+                    {contextLimitError}
+                  </p>
+                )}
+              </>
             )}
 
             <div className="account-actions justify-end">
@@ -1818,14 +2223,14 @@ export function CliAccountPanel({
               </button>
             </div>
           </>
-        )}
+        ) : null}
 
         <div className="account-divider" />
 
         <div className="account-card-head">
-          <strong>
-            <Sparkles size={14} /> 独立顾问模型
-          </strong>
+          <h4>
+            <Sparkles size={14} aria-hidden="true" /> 独立顾问模型
+          </h4>
           <input
             type="checkbox"
             aria-label="开启独立顾问模型"

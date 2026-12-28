@@ -30,7 +30,7 @@ main.desk { width: min(1110px,100vw); }
 .chat, aside:not([hidden]) { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 header, button, small, summary, label, .actions, .row { display: flex; align-items: center; gap: 7px; }
 header { flex: none; height: 65px; padding: 0 18px; border-bottom: 1px solid var(--line); gap: 10px; }
-strong,h3,b { font-weight: 600; }
+strong,h3,h4,h5,b { font-weight: 600; }
 svg { flex-shrink: 0; stroke-width: 1.75; }
 svg[width='24'] { width: 18px; height: 18px; }
 button,summary,select,input[type=checkbox] { cursor: pointer; }
@@ -152,12 +152,13 @@ select { margin-left: auto; font-size: 13px; max-width: 60%; }
 .account-banner span { flex: 1; min-width: 0; }
 .account-card { display: flex; flex-direction: column; gap: 7px; padding: 11px 12px; border-radius: 12px; background: var(--paper); border: 1px solid var(--line); }
 .account-card-head { display: flex; align-items: center; gap: 7px; min-height: 24px; }
-.account-card-head strong { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; }
+.account-card-head strong, .account-card-head h4, .account-card-head h5 { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; margin: 0; }
 .account-row { display: flex; align-items: center; gap: 6px; }
 .account-row b[data-tone=ok], .account-card-head small[data-tone=ok] { color: var(--green); }
 .account-row b[data-tone=busy], .account-card-head small[data-tone=busy] { color: var(--amber); }
 .account-row b[data-tone=warn], .account-card-head small[data-tone=warn] { color: var(--rose); }
 .account-hint { font-size: 12px; color: var(--muted); line-height: 1.5; }
+.account-field-error { font-size: 12px; color: var(--rose); line-height: 1.45; }
 .account-divider { height: 1px; background: var(--line); margin: 3px 0; }
 .account-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .account-inline-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -166,10 +167,15 @@ select { margin-left: auto; font-size: 13px; max-width: 60%; }
 .provider-list { display: flex; flex-direction: column; gap: 7px; }
 .provider-item { display: flex; flex-direction: column; gap: 5px; padding: 9px 10px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); }
 .provider-item-head { display: flex; align-items: center; gap: 6px; }
+.provider-item-head h5 { font-size: 13px; margin: 0; min-width: 0; }
 .provider-badge { padding: 1px 6px; border-radius: 999px; background: var(--bubble); color: var(--rose); font-size: 11px; flex: none; }
 .provider-editor { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; padding: 10px; border-radius: 10px; background: var(--surface); border: 1px solid var(--rose); }
 .provider-editor label { margin-top: 2px; gap: 8px; }
+.provider-editor input[aria-invalid=true], .account-card input[aria-invalid=true] { border-color: var(--rose); }
 .candidate-box { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 9px; background: var(--paper); border: 1px solid var(--line); }
+fieldset.candidate-box { margin-top: 0; font-size: inherit; }
+fieldset.candidate-box legend { margin-bottom: 0; padding: 0 4px; font-size: 12px; color: var(--muted); }
+fieldset.candidate-box .candidate-list label { display: flex; margin-right: 0; }
 .candidate-list { display: flex; flex-direction: column; gap: 3px; max-height: 148px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .security-mode-grid { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; }
 .security-mode-item { width: 100%; min-height: 40px; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; }
