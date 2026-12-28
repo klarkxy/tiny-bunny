@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   Archive,
   BarChart3,
@@ -35,6 +35,15 @@ import type {
   CliUsageSummary,
   ConversationId,
 } from '@tiny-bunny/shared-contract'
+import {
+  AccessibleTabPanel,
+  AccessibleTabs,
+  FormField,
+  IconButton,
+  InlineConfirm,
+  LiveRegion,
+  SidePanel,
+} from './a11y'
 
 export type CliChatDrawerTab = 'usage' | 'sessions' | 'workflow'
 
@@ -220,11 +229,13 @@ export function CliChatFlagsSection({ cliChat, visible, onNotify }: CliChatFlags
         </button>
       </div>
 
-      {error && (
-        <div className="account-banner" role="alert" data-tone="error">
-          <span>{error}</span>
-        </div>
-      )}
+      <LiveRegion politeness="assertive" role="alert">
+        {error ? (
+          <div className="account-banner" data-tone="error">
+            <span>{error}</span>
+          </div>
+        ) : null}
+      </LiveRegion>
 
       <div className="account-card">
         <label className="setting-action" style={{ marginTop: 0 }}>
@@ -286,28 +297,30 @@ export function BtwCard({ question, result, onClose }: BtwCardProps) {
   return (
     <div className="btw-card" role="region" aria-label="旁问回复">
       <div className="btw-card-head">
-        <MessageCircleQuestion size={14} />
+        <MessageCircleQuestion size={14} aria-hidden="true" />
         <strong>旁问</strong>
-        <small className="btw-state" data-state={result.state}>
-          {BTW_STATE_LABELS[result.state]}
-        </small>
-        <button
-          type="button"
+        <LiveRegion as="span" politeness="polite" role="status">
+          <small className="btw-state" data-state={result.state}>
+            {BTW_STATE_LABELS[result.state]}
+          </small>
+        </LiveRegion>
+        <IconButton
           className="icon-xs ml-auto"
-          aria-label="关闭旁问"
+          label="关闭旁问"
+          icon={<X size={13} />}
           onClick={onClose}
-        >
-          <X size={13} />
-        </button>
+        />
       </div>
       <p className="btw-question">{question}</p>
-      {result.text ? (
-        <div className="btw-answer">{result.text}</div>
-      ) : result.state === 'accepted' || result.state === 'running' ? (
-        <p className="account-hint">正在后台独立回答，不会打断当前任务或写入主对话…</p>
-      ) : result.state === 'failed' ? (
-        <p className="account-hint">旁问未能完成，主对话未受影响，可稍后重试。</p>
-      ) : null}
+      <LiveRegion politeness="polite" role="status" atomic={false}>
+        {result.text ? (
+          <div className="btw-answer">{result.text}</div>
+        ) : result.state === 'accepted' || result.state === 'running' ? (
+          <p className="account-hint">正在后台独立回答，不会打断当前任务或写入主对话…</p>
+        ) : result.state === 'failed' ? (
+          <p className="account-hint">旁问未能完成，主对话未受影响，可稍后重试。</p>
+        ) : null}
+      </LiveRegion>
     </div>
   )
 }
@@ -883,55 +896,84 @@ export function CliChatDrawer({
     report(true, '已导出 Markdown 文件')
   }
 
+  const drawerTabsId = useId()
+  const closeDrawerBtnRef = useRef<HTMLButtonElement>(null)
   const rewindHasConflict = useMemo(
     () => Boolean(rewindPreview?.files.some(f => f.state === 'conflict')),
     [rewindPreview],
   )
 
   return (
-    <aside className="cli-chat-drawer">
+    <SidePanel label="对话工具抽屉" className="cli-chat-drawer" onClose={onClose}>
+      <h2 className="sr-only">对话工具抽屉</h2>
       <header>
-        <button type="button" aria-pressed={tab === 'usage'} onClick={() => onTabChange('usage')}>
-          <BarChart3 size={14} /> 用量
-        </button>
-        <button
-          type="button"
-          aria-pressed={tab === 'sessions'}
-          onClick={() => onTabChange('sessions')}
-        >
-          <History size={14} /> 会话
-        </button>
-        <button
-          type="button"
-          aria-pressed={tab === 'workflow'}
-          onClick={() => onTabChange('workflow')}
-        >
-          <Compass size={14} /> 目标与计划
-        </button>
-        <button type="button" className="ml-auto" title="收起面板" onClick={onClose}>
-          <X />
-        </button>
+        <AccessibleTabs
+          idPrefix={drawerTabsId}
+          ariaLabel="对话工具分类"
+          className="drawer-tabs"
+          tabs={[
+            {
+              id: 'usage' as const,
+              label: (
+                <>
+                  <BarChart3 size={14} aria-hidden="true" /> 用量
+                </>
+              ),
+            },
+            {
+              id: 'sessions' as const,
+              label: (
+                <>
+                  <History size={14} aria-hidden="true" /> 会话
+                </>
+              ),
+            },
+            {
+              id: 'workflow' as const,
+              label: (
+                <>
+                  <Compass size={14} aria-hidden="true" /> 目标与计划
+                </>
+              ),
+            },
+          ]}
+          value={tab}
+          onChange={onTabChange}
+        />
+        <IconButton
+          ref={closeDrawerBtnRef}
+          className="ml-auto"
+          label="收起对话工具抽屉"
+          title="收起面板"
+          icon={<X />}
+          onClick={onClose}
+        />
       </header>
 
       <div className="pages settings">
-        {banner && (
-          <div
-            className="account-banner"
-            style={{ marginBottom: 10 }}
-            role="status"
-            data-tone={banner.ok ? 'ok' : 'error'}
-          >
-            <span>{banner.text}</span>
-            <button
-              type="button"
-              className="icon-xs"
-              aria-label="关闭提示"
-              onClick={() => setBanner(null)}
+        <LiveRegion
+          politeness={banner?.ok === false ? 'assertive' : 'polite'}
+          role={banner?.ok === false ? 'alert' : 'status'}
+        >
+          {banner ? (
+            <div
+              className="account-banner"
+              style={{ marginBottom: 10 }}
+              data-tone={banner.ok ? 'ok' : 'error'}
             >
-              <X size={12} />
-            </button>
-          </div>
-        )}
+              <span>{banner.text}</span>
+              <IconButton
+                className="icon-xs"
+                label="关闭提示"
+                icon={<X size={12} />}
+                onClick={() => {
+                  setBanner(null)
+                  closeDrawerBtnRef.current?.focus()
+                }}
+              />
+            </div>
+          ) : null}
+        </LiveRegion>
 
         {!cliChat && (
           <p className="account-hint" style={{ marginBottom: 10 }}>
@@ -940,7 +982,7 @@ export function CliChatDrawer({
         )}
 
         {/* ------------------- TAB 1: USAGE ------------------- */}
-        {tab === 'usage' && (
+        <AccessibleTabPanel idPrefix={drawerTabsId} tabId="usage" active={tab === 'usage'}>
           <div className="account-center">
             <div className="setting-action" style={{ marginTop: 0 }}>
               <h3>当前对话用量统计</h3>
@@ -950,7 +992,7 @@ export function CliChatDrawer({
                 disabled={usageLoading}
                 onClick={() => void loadUsage()}
               >
-                <RefreshCw size={13} />
+                <RefreshCw size={13} aria-hidden="true" />
                 {usageLoading ? '刷新中…' : '刷新'}
               </button>
             </div>
@@ -993,7 +1035,7 @@ export function CliChatDrawer({
                 {usage.quota && (
                   <div className="account-card">
                     <div className="account-card-head">
-                      <strong>剩余额度</strong>
+                      <h4>剩余额度</h4>
                       <span className="ml-auto">
                         {formatCount(usage.quota.remaining)} {usage.quota.unit}
                       </span>
@@ -1006,7 +1048,7 @@ export function CliChatDrawer({
 
                 <div className="account-card">
                   <div className="account-card-head">
-                    <strong>分模型明细</strong>
+                    <h4>分模型明细</h4>
                   </div>
                   {usage.byModel.length === 0 ? (
                     <p className="account-hint">本段还没有产生模型调用记录。</p>
@@ -1036,10 +1078,10 @@ export function CliChatDrawer({
               </>
             )}
           </div>
-        )}
+        </AccessibleTabPanel>
 
         {/* ------------------- TAB 2: SESSIONS ------------------- */}
-        {tab === 'sessions' && (
+        <AccessibleTabPanel idPrefix={drawerTabsId} tabId="sessions" active={tab === 'sessions'}>
           <div className="account-center">
             <div className="setting-action" style={{ marginTop: 0 }}>
               <h3>可见会话管理</h3>
@@ -1049,24 +1091,29 @@ export function CliChatDrawer({
                 disabled={sessionsLoading}
                 onClick={() => void loadSessions()}
               >
-                <RefreshCw size={13} />
+                <RefreshCw size={13} aria-hidden="true" />
                 {sessionsLoading ? '刷新中…' : '刷新'}
               </button>
             </div>
 
             <div className="account-card">
               <div className="inline-panel-row">
-                <Search size={14} />
-                <input
-                  type="search"
-                  className="composer-input"
-                  placeholder="搜索会话标题…"
-                  value={sessionQuery}
-                  onChange={e => setSessionQuery(e.target.value)}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter') void loadSessions({ q: sessionQuery })
-                  }}
-                />
+                <Search size={14} aria-hidden="true" />
+                <FormField label="搜索会话标题" hiddenLabel className="flex-1 min-w-0">
+                  {fieldProps => (
+                    <input
+                      {...fieldProps}
+                      type="search"
+                      className="composer-input"
+                      placeholder="搜索会话标题…"
+                      value={sessionQuery}
+                      onChange={e => setSessionQuery(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') void loadSessions({ q: sessionQuery })
+                      }}
+                    />
+                  )}
+                </FormField>
                 <button
                   type="button"
                   className="mini-btn"
@@ -1096,20 +1143,26 @@ export function CliChatDrawer({
                   {sessions.map(session => {
                     const isRenaming = renamingSessionId === session.id
                     const isSelected = selectedSession?.id === session.id
+                    const sessionLabel = session.title || '未命名会话'
                     return (
                       <div key={session.id} className="provider-item">
                         {isRenaming ? (
-                          <div className="inline-panel-row">
+                          <InlineConfirm
+                            label={`重命名会话 ${sessionLabel}`}
+                            className="inline-panel-row"
+                            onCancel={() => {
+                              if (!sessionBusy) setRenamingSessionId(null)
+                            }}
+                          >
                             <input
                               type="text"
                               className="composer-input"
-                              aria-label="新的会话标题"
+                              aria-label={`新的会话标题（${sessionLabel}）`}
                               value={renameTitle}
                               disabled={sessionBusy}
                               onChange={e => setRenameTitle(e.target.value)}
                               onKeyDown={e => {
                                 if (e.key === 'Enter') void handleRenameSession(session)
-                                else if (e.key === 'Escape') setRenamingSessionId(null)
                               }}
                             />
                             <button
@@ -1128,11 +1181,11 @@ export function CliChatDrawer({
                             >
                               取消
                             </button>
-                          </div>
+                          </InlineConfirm>
                         ) : (
                           <>
                             <div className="provider-item-head">
-                              <strong className="truncate">{session.title || '未命名会话'}</strong>
+                              <strong className="truncate">{sessionLabel}</strong>
                               {session.archived && <span className="provider-badge">已归档</span>}
                               <small className="ml-auto">
                                 {session.updatedAt.slice(5, 16).replace('T', ' ')}
@@ -1143,6 +1196,7 @@ export function CliChatDrawer({
                                 type="button"
                                 className="mini-btn"
                                 aria-pressed={isSelected}
+                                aria-label={`查看详情：${sessionLabel}`}
                                 onClick={() => void openSessionDetail(session)}
                               >
                                 查看详情
@@ -1150,29 +1204,32 @@ export function CliChatDrawer({
                               <button
                                 type="button"
                                 className="mini-btn"
+                                aria-label={`改名会话 ${sessionLabel}`}
                                 disabled={sessionBusy}
                                 onClick={() => {
                                   setRenamingSessionId(session.id)
                                   setRenameTitle(session.title)
                                 }}
                               >
-                                <Pencil size={12} /> 改名
+                                <Pencil size={12} aria-hidden="true" /> 改名
                               </button>
                               <button
                                 type="button"
                                 className="mini-btn"
+                                aria-label={`${session.archived ? '取消归档' : '归档'}会话 ${sessionLabel}`}
                                 disabled={sessionBusy}
                                 onClick={() => void handleToggleArchive(session)}
                               >
-                                <Archive size={12} /> {session.archived ? '取消归档' : '归档'}
+                                <Archive size={12} aria-hidden="true" /> {session.archived ? '取消归档' : '归档'}
                               </button>
                               <button
                                 type="button"
                                 className="mini-btn"
+                                aria-label={`分叉会话 ${sessionLabel}`}
                                 disabled={sessionBusy}
                                 onClick={() => void handleForkSession(session)}
                               >
-                                <GitBranch size={12} /> 分叉
+                                <GitBranch size={12} aria-hidden="true" /> 分叉
                               </button>
                             </div>
                           </>
@@ -1198,7 +1255,7 @@ export function CliChatDrawer({
             {selectedSession && (
               <div className="account-card">
                 <div className="account-card-head">
-                  <strong className="truncate">{selectedSession.title || '会话详情'}</strong>
+                  <h4 className="truncate">{selectedSession.title || '会话详情'}</h4>
                   <div className="account-actions ml-auto">
                     <button
                       type="button"
@@ -1206,7 +1263,7 @@ export function CliChatDrawer({
                       disabled={!detailReady}
                       onClick={() => void handleCopyMarkdown()}
                     >
-                      <Copy size={12} /> 复制
+                      <Copy size={12} aria-hidden="true" /> 复制
                     </button>
                     <button
                       type="button"
@@ -1214,7 +1271,7 @@ export function CliChatDrawer({
                       disabled={!detailReady}
                       onClick={handleExportMarkdown}
                     >
-                      <Download size={12} /> 导出
+                      <Download size={12} aria-hidden="true" /> 导出
                     </button>
                   </div>
                 </div>
@@ -1240,30 +1297,35 @@ export function CliChatDrawer({
                   </div>
                 )}
 
+                <LiveRegion politeness="assertive" role="alert">
+                  {detailError ? (
+                    <div className="account-banner" data-tone="error">
+                      <span>{detailError}</span>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => void openSessionDetail(selectedSession)}
+                      >
+                        重试
+                      </button>
+                    </div>
+                  ) : null}
+                </LiveRegion>
+
                 {detailLoading ? (
                   <p className="account-hint">正在读取会话消息…</p>
-                ) : detailError ? (
-                  <div className="account-banner" role="alert" data-tone="error">
-                    <span>{detailError}</span>
-                    <button
-                      type="button"
-                      className="mini-btn"
-                      onClick={() => void openSessionDetail(selectedSession)}
-                    >
-                      重试
-                    </button>
-                  </div>
-                ) : !detailReady ? (
+                ) : detailError ? null : !detailReady ? (
                   <p className="account-hint">正在同步会话详情…</p>
                 ) : sessionMessages.length === 0 ? (
                   <p className="account-hint">该会话暂无可展示消息。</p>
                 ) : (
                   <div className="provider-list">
-                    {sessionMessages.map(msg => {
+                    {sessionMessages.map((msg, msgIdx) => {
                       const isEditing = editingMsgId === msg.id
                       const isRewindTarget = rewindTargetMsgId === msg.id
                       const roleLabel =
                         msg.kind === 'user' ? '我' : msg.kind === 'assistant' ? 'Bunny' : '系统'
+                      const msgTag = `第 ${msgIdx + 1} 条${roleLabel}消息（${msg.at.slice(11, 16)}）`
                       return (
                         <div key={msg.id} className="provider-item">
                           <div className="provider-item-head">
@@ -1274,11 +1336,21 @@ export function CliChatDrawer({
                           </div>
 
                           {isEditing ? (
-                            <div className="provider-editor" style={{ marginTop: 2 }}>
+                            <InlineConfirm
+                              label={`编辑${msgTag}`}
+                              className="provider-editor"
+                              style={{ marginTop: 2 }}
+                              onCancel={() => {
+                                if (!sessionBusy) {
+                                  setEditingMsgId(null)
+                                  setEditingMsgText('')
+                                }
+                              }}
+                            >
                               <textarea
                                 rows={3}
                                 className="composer-input"
-                                aria-label="编辑消息正文"
+                                aria-label={`编辑${msgTag}正文`}
                                 value={editingMsgText}
                                 disabled={sessionBusy}
                                 onChange={e => setEditingMsgText(e.target.value)}
@@ -1304,7 +1376,7 @@ export function CliChatDrawer({
                                   保存修改
                                 </button>
                               </div>
-                            </div>
+                            </InlineConfirm>
                           ) : (
                             <p className="session-msg-body">{formatChatMessageText(msg)}</p>
                           )}
@@ -1314,24 +1386,27 @@ export function CliChatDrawer({
                               <button
                                 type="button"
                                 className="mini-btn"
+                                aria-label={`编辑${msgTag}`}
                                 disabled={sessionBusy}
                                 onClick={() => {
                                   setEditingMsgId(msg.id)
                                   setEditingMsgText(msg.text)
                                 }}
                               >
-                                <Pencil size={12} /> 编辑
+                                <Pencil size={12} aria-hidden="true" /> 编辑
                               </button>
                               <button
                                 type="button"
                                 className="mini-btn"
+                                aria-label={`回退到${msgTag}`}
+                                aria-expanded={isRewindTarget}
                                 disabled={sessionBusy}
                                 onClick={() => {
                                   setRewindTargetMsgId(isRewindTarget ? null : msg.id)
                                   setRewindPreview(null)
                                 }}
                               >
-                                <RotateCcw size={12} /> 回退到此
+                                <RotateCcw size={12} aria-hidden="true" /> 回退到此
                               </button>
                             </div>
                           )}
@@ -1341,17 +1416,27 @@ export function CliChatDrawer({
                               <button
                                 type="button"
                                 className="mini-btn"
+                                aria-label={`从${msgTag}分叉`}
                                 disabled={sessionBusy}
                                 onClick={() => void handleForkSession(selectedSession, msg.id)}
                               >
-                                <GitBranch size={12} /> 从此分叉
+                                <GitBranch size={12} aria-hidden="true" /> 从此分叉
                               </button>
                             </div>
                           )}
 
                           {isRewindTarget && (
-                            <div className="provider-editor">
-                              <strong>两步确认回退</strong>
+                            <InlineConfirm
+                              label={`确认回退到${msgTag}`}
+                              className="provider-editor"
+                              onCancel={() => {
+                                if (!sessionBusy) {
+                                  setRewindTargetMsgId(null)
+                                  setRewindPreview(null)
+                                }
+                              }}
+                            >
+                              <h4>两步确认回退</h4>
                               <label className="account-check">
                                 <input
                                   type="checkbox"
@@ -1432,7 +1517,7 @@ export function CliChatDrawer({
                                   </div>
                                 </div>
                               )}
-                            </div>
+                            </InlineConfirm>
                           )}
                         </div>
                       )
@@ -1442,10 +1527,10 @@ export function CliChatDrawer({
               </div>
             )}
           </div>
-        )}
+        </AccessibleTabPanel>
 
         {/* ------------------- TAB 3: WORKFLOW ------------------- */}
-        {tab === 'workflow' && (
+        <AccessibleTabPanel idPrefix={drawerTabsId} tabId="workflow" active={tab === 'workflow'}>
           <div className="account-center">
             <div className="setting-action" style={{ marginTop: 0 }}>
               <h3>目标、计划、评审与旁问</h3>
@@ -1455,7 +1540,7 @@ export function CliChatDrawer({
                 disabled={workflowLoading}
                 onClick={() => void loadWorkflow()}
               >
-                <RefreshCw size={13} />
+                <RefreshCw size={13} aria-hidden="true" />
                 {workflowLoading ? '刷新中…' : '刷新'}
               </button>
             </div>
@@ -1463,9 +1548,9 @@ export function CliChatDrawer({
             {/* Goal card */}
             <div className="account-card">
               <div className="account-card-head">
-                <strong>
-                  <Target size={14} /> 对话目标
-                </strong>
+                <h4>
+                  <Target size={14} aria-hidden="true" /> 对话目标
+                </h4>
                 {goal && (
                   <small className="provider-badge ml-auto">{GOAL_STATE_LABELS[goal.state]}</small>
                 )}
@@ -1572,9 +1657,9 @@ export function CliChatDrawer({
             {/* Plan card */}
             <div className="account-card">
               <div className="account-card-head">
-                <strong>
-                  <Sparkles size={14} /> 计划模式
-                </strong>
+                <h4>
+                  <Sparkles size={14} aria-hidden="true" /> 计划模式
+                </h4>
                 {planState && (
                   <small className="ml-auto" data-tone={planState.active ? 'ok' : undefined}>
                     {!planState.available
@@ -1620,7 +1705,7 @@ export function CliChatDrawer({
             {/* Review card */}
             <div className="account-card">
               <div className="account-card-head">
-                <strong>代码评审</strong>
+                <h4>代码评审</h4>
               </div>
               <label>
                 评审范围
@@ -1687,9 +1772,9 @@ export function CliChatDrawer({
             {/* Quick /btw card */}
             <div className="account-card">
               <div className="account-card-head">
-                <strong>
-                  <MessageCircleQuestion size={14} /> 独立旁问（/btw）
-                </strong>
+                <h4>
+                  <MessageCircleQuestion size={14} aria-hidden="true" /> 独立旁问（/btw）
+                </h4>
               </div>
               <p className="account-hint">
                 临时插问一句细节，不会写入主对话记录，也不会打断正在进行的任务。
@@ -1720,8 +1805,8 @@ export function CliChatDrawer({
               </div>
             </div>
           </div>
-        )}
+        </AccessibleTabPanel>
       </div>
-    </aside>
+    </SidePanel>
   )
 }

@@ -6,7 +6,8 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:a11y": "node tests/a11y.mjs"
   },
   "dependencies": {
     "@tiny-bunny/shared-contract": "workspace:*",
@@ -20,6 +21,8 @@
     "@types/react": "^19.1.9",
     "@types/react-dom": "^19.1.7",
     "@vitejs/plugin-react": "^5.0.0",
+    "axe-core": "^4.14.1",
+    "playwright-core": "^1.66.1",
     "tailwindcss": "^4.1.11",
     "typescript": "~5.9.2",
     "vite": "^7.1.3"

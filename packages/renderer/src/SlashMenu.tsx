@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import type { CliSlashCommand } from '@tiny-bunny/shared-contract'
+import { LiveRegion, getComboBoxOptionId } from './a11y'
 
 export interface ParsedSlashDraft {
   readonly mode: 'menu' | 'args'
@@ -199,6 +200,7 @@ export function filterSlashCommands(
 }
 
 export interface SlashMenuProps {
+  readonly listboxId: string
   readonly commands: readonly CliSlashCommand[]
   readonly activeIndex: number
   readonly loading?: boolean
@@ -207,6 +209,7 @@ export interface SlashMenuProps {
 }
 
 export function SlashMenu({
+  listboxId,
   commands,
   activeIndex,
   loading = false,
@@ -222,14 +225,20 @@ export function SlashMenu({
     activeEl?.scrollIntoView({ block: 'nearest' })
   }, [activeIndex, commands.length])
 
+  const statusText =
+    loading && commands.length === 0
+      ? '正在读取可用命令…'
+      : commands.length === 0
+        ? '没有匹配的快捷命令'
+        : ''
+
   return (
-    <div className="slash-menu popover" role="listbox" aria-label="快捷命令" ref={listRef}>
-      {loading && commands.length === 0 ? (
-        <p className="slash-empty">正在读取可用命令…</p>
-      ) : commands.length === 0 ? (
-        <p className="slash-empty">没有匹配的快捷命令</p>
-      ) : (
-        commands.map((cmd, index) => {
+    <div className="slash-menu popover">
+      <LiveRegion politeness="polite" className={statusText ? 'slash-empty' : undefined}>
+        {statusText ? <p>{statusText}</p> : null}
+      </LiveRegion>
+      <div id={listboxId} role="listbox" aria-label="快捷命令" ref={listRef}>
+        {commands.map((cmd, index) => {
           const active = index === activeIndex
           const unavailable = cmd.availability !== 'available'
           const displayName = `/${normalizeCommandName(cmd.name)}`
@@ -240,9 +249,12 @@ export function SlashMenu({
           return (
             <button
               key={cmd.id}
+              id={getComboBoxOptionId(listboxId, cmd.id)}
               type="button"
               role="option"
+              tabIndex={-1}
               aria-selected={active}
+              aria-disabled={unavailable ? true : undefined}
               data-active={active ? 'true' : undefined}
               data-unavailable={unavailable ? 'true' : undefined}
               className="slash-item"
@@ -250,6 +262,8 @@ export function SlashMenu({
               onMouseDown={e => {
                 // Keep textarea focus intact while clicking an option.
                 e.preventDefault()
+              }}
+              onClick={() => {
                 onSelect(cmd)
               }}
             >
@@ -265,8 +279,8 @@ export function SlashMenu({
               </small>
             </button>
           )
-        })
-      )}
+        })}
+      </div>
     </div>
   )
 }

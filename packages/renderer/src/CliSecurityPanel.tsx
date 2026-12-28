@@ -24,6 +24,14 @@ import type {
   CliSecurityBridge,
   FolderGrant,
 } from '@tiny-bunny/shared-contract'
+import {
+  AccessibleRadio,
+  AccessibleRadioGroup,
+  FormField,
+  IconButton,
+  InlineConfirm,
+  LiveRegion,
+} from './a11y'
 
 const COMMON_MODES: readonly {
   readonly id: CliPermissionMode
@@ -436,13 +444,19 @@ export function CliSecurityPanel({
     })
   }
 
+  const [ruleToolError, setRuleToolError] = useState<string | null>(null)
+  const [deniedDomainsError, setDeniedDomainsError] = useState<string | null>(null)
+  const refreshBtnRef = useRef<HTMLButtonElement>(null)
+
   async function handleSaveRule() {
     if (!ruleEditor || ruleBusy || ruleEditor.staleConflict) return
     const trimmedTool = ruleEditor.toolName.trim()
     if (!trimmedTool) {
+      setRuleToolError('请填写要匹配的工具名称')
       report(false, '请填写要匹配的工具名称')
       return
     }
+    setRuleToolError(null)
     if (ruleEditor.targetKind === 'folder') {
       if (!ruleEditor.folderId || !authorizedFolderIdSet.has(ruleEditor.folderId)) {
         report(false, '请先选择一个已授权的文件夹')
@@ -547,12 +561,12 @@ export function CliSecurityPanel({
     if (!sandboxDraft || savingSandbox) return
     const parsedDomains = parseDeniedDomains(sandboxDraft.deniedDomainsText)
     if (parsedDomains.invalid) {
-      report(
-        false,
-        `域名「${parsedDomains.invalid}」格式无效，可填域名、localhost、通配符或带端口地址（如 example.com、*.internal.local:8443）`,
-      )
+      const msg = `域名「${parsedDomains.invalid}」格式无效，可填域名、localhost、通配符或带端口地址（如 example.com、*.internal.local:8443）`
+      setDeniedDomainsError(msg)
+      report(false, msg)
       return
     }
+    setDeniedDomainsError(null)
     const validDenyRead = sandboxDraft.denyReadFolderIds.filter(id => authorizedFolderIdSet.has(id))
     const validDenyWrite = sandboxDraft.denyWriteFolderIds.filter(id =>
       authorizedFolderIdSet.has(id),
@@ -617,42 +631,55 @@ export function CliSecurityPanel({
   const modeReady = !modeLoadError && Boolean(modeState)
   const isAdvancedModeSelected =
     modeState?.configured === 'acceptEdits' || modeState?.configured === 'off'
+  const showSandboxWarning = Boolean(
+    sandboxStatus &&
+      (sandboxStatus.state === 'unsupported' ||
+        sandboxStatus.state === 'unavailable' ||
+        sandboxStatus.state === 'pending'),
+  )
 
   return (
     <div className="account-center">
       <div className="setting-action" style={{ marginTop: 0 }}>
         <h3>权限、规则与沙箱</h3>
         <button
+          ref={refreshBtnRef}
           type="button"
           className="mini-btn ml-auto"
           disabled={loading}
           onClick={() => void refreshAll({ preserveSandboxDraft: true })}
         >
-          <RefreshCw size={13} />
+          <RefreshCw size={13} aria-hidden="true" />
           {loading ? '刷新中…' : '刷新'}
         </button>
       </div>
 
-      {banner && (
-        <div className="account-banner" role="status" data-tone={banner.ok ? 'ok' : 'error'}>
-          <span>{banner.text}</span>
-          <button
-            type="button"
-            className="icon-xs"
-            aria-label="关闭提示"
-            onClick={() => setBanner(null)}
-          >
-            <X size={12} />
-          </button>
-        </div>
-      )}
+      <LiveRegion
+        politeness={banner?.ok === false ? 'assertive' : 'polite'}
+        role={banner?.ok === false ? 'alert' : 'status'}
+      >
+        {banner ? (
+          <div className="account-banner" data-tone={banner.ok ? 'ok' : 'error'}>
+            <span>{banner.text}</span>
+            <IconButton
+              className="icon-xs"
+              label="关闭安全提示"
+              icon={<X size={12} />}
+              onClick={() => {
+                setBanner(null)
+                refreshBtnRef.current?.focus()
+              }}
+            />
+          </div>
+        ) : null}
+      </LiveRegion>
 
       {/* 1. 权限模式 */}
       <div className="account-card">
         <div className="account-card-head">
-          <strong>
-            <Shield size={14} /> 权限模式
-          </strong>
+          <h4>
+            <Shield size={14} aria-hidden="true" /> 权限模式
+          </h4>
           <small className="ml-auto">全局生效</small>
         </div>
 
@@ -660,18 +687,22 @@ export function CliSecurityPanel({
           全局生效（适用于主对话与所有小程序），控制执行文件改动、命令或工具前是否先询问你确认。
         </p>
 
-        {modeLoadError ? (
-          <div className="account-banner" role="alert" data-tone="error">
-            <span>{modeLoadError}</span>
-            <button
-              type="button"
-              className="mini-btn"
-              onClick={() => void loadPermissionMode()}
-            >
-              重试
-            </button>
-          </div>
-        ) : !modeReady || !modeState ? (
+        <LiveRegion politeness="assertive" role="alert">
+          {modeLoadError ? (
+            <div className="account-banner" data-tone="error">
+              <span>{modeLoadError}</span>
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => void loadPermissionMode()}
+              >
+                重试
+              </button>
+            </div>
+          ) : null}
+        </LiveRegion>
+
+        {modeLoadError ? null : !modeReady || !modeState ? (
           <p className="account-hint">正在读取权限模式…</p>
         ) : (
           <>
@@ -681,46 +712,45 @@ export function CliSecurityPanel({
                 {MODE_LABELS[modeState.effective]}」。
               </p>
             )}
-            <div className="security-mode-grid" role="radiogroup" aria-label="常用权限模式">
-              {COMMON_MODES.map(item => {
-                const active = modeState.configured === item.id
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className="security-mode-item"
-                    aria-pressed={active}
-                    disabled={savingMode}
-                    onClick={() => void handleSelectMode(item.id)}
-                  >
-                    <strong>{item.label}</strong>
-                    <small>{item.desc}</small>
-                  </button>
-                )
-              })}
-            </div>
+            <AccessibleRadioGroup
+              value={modeState.configured}
+              onChange={next => void handleSelectMode(next)}
+              ariaLabel="权限模式"
+              disabled={savingMode}
+              className="security-mode-grid"
+            >
+              {COMMON_MODES.map((item, idx) => (
+                <AccessibleRadio
+                  key={item.id}
+                  value={item.id}
+                  isFallbackTabStop={
+                    idx === 0 &&
+                    !COMMON_MODES.some(m => m.id === modeState.configured) &&
+                    !isAdvancedModeSelected
+                  }
+                  className="security-mode-item"
+                >
+                  <strong>{item.label}</strong>
+                  <small>{item.desc}</small>
+                </AccessibleRadio>
+              ))}
 
-            <details className="security-advanced" open={isAdvancedModeSelected}>
-              <summary>高级模式（自动接受编辑 / 关闭自动拦截）</summary>
-              <div className="security-mode-grid">
-                {ADVANCED_MODES.map(item => {
-                  const active = modeState.configured === item.id
-                  return (
-                    <button
+              <details className="security-advanced" open={isAdvancedModeSelected}>
+                <summary>高级模式（自动接受编辑 / 关闭自动拦截）</summary>
+                <div className="security-mode-grid">
+                  {ADVANCED_MODES.map(item => (
+                    <AccessibleRadio
                       key={item.id}
-                      type="button"
+                      value={item.id}
                       className="security-mode-item"
-                      aria-pressed={active}
-                      disabled={savingMode}
-                      onClick={() => void handleSelectMode(item.id)}
                     >
                       <strong>{item.label}</strong>
                       <small>{item.desc}</small>
-                    </button>
-                  )
-                })}
-              </div>
-            </details>
+                    </AccessibleRadio>
+                  ))}
+                </div>
+              </details>
+            </AccessibleRadioGroup>
           </>
         )}
       </div>
@@ -728,14 +758,17 @@ export function CliSecurityPanel({
       {/* 2. 持久权限规则 */}
       <div className="account-card">
         <div className="account-card-head">
-          <strong>持久化权限规则</strong>
+          <h4>持久化权限规则</h4>
           <button
             type="button"
             className="mini-btn primary-soft ml-auto"
             disabled={ruleBusy}
-            onClick={openCreateRuleEditor}
+            onClick={() => {
+              setRuleToolError(null)
+              openCreateRuleEditor()
+            }}
           >
-            <Plus size={13} /> 新增规则
+            <Plus size={13} aria-hidden="true" /> 新增规则
           </button>
         </div>
         <p className="account-hint">
@@ -752,6 +785,7 @@ export function CliSecurityPanel({
                 rule.target.kind === 'folder'
                   ? folderNameById.get(rule.target.folderId) ?? rule.target.folderId
                   : undefined
+              const ruleLabel = `${EFFECT_LABELS[rule.effect]} ${rule.target.toolName}${folderLabel ? `（@${folderLabel}）` : ''}`
               return (
                 <div key={rule.id} className="provider-item">
                   <div className="provider-item-head">
@@ -770,16 +804,26 @@ export function CliSecurityPanel({
                       <button
                         type="button"
                         className="mini-btn"
+                        aria-label={`编辑规则 ${ruleLabel}`}
                         disabled={ruleBusy}
-                        onClick={() => openEditRuleEditor(rule)}
+                        onClick={() => {
+                          setRuleToolError(null)
+                          openEditRuleEditor(rule)
+                        }}
                       >
                         编辑
                       </button>
                       {confirmingDelete ? (
-                        <>
+                        <InlineConfirm
+                          label={`确认删除规则 ${ruleLabel}`}
+                          role="group"
+                          className="account-actions"
+                          onCancel={() => setConfirmDeleteRuleId(undefined)}
+                        >
                           <button
                             type="button"
                             className="mini-btn primary-soft"
+                            aria-label={`确认删除规则 ${ruleLabel}`}
                             disabled={ruleBusy}
                             onClick={() => void handleDeleteRule(rule)}
                           >
@@ -788,20 +832,22 @@ export function CliSecurityPanel({
                           <button
                             type="button"
                             className="mini-btn"
+                            aria-label={`取消删除规则 ${ruleLabel}`}
                             disabled={ruleBusy}
                             onClick={() => setConfirmDeleteRuleId(undefined)}
                           >
                             取消
                           </button>
-                        </>
+                        </InlineConfirm>
                       ) : (
                         <button
                           type="button"
                           className="mini-btn"
+                          aria-label={`删除规则 ${ruleLabel}`}
                           disabled={ruleBusy}
                           onClick={() => setConfirmDeleteRuleId(rule.id)}
                         >
-                          <Trash2 size={12} /> 删除
+                          <Trash2 size={12} aria-hidden="true" /> 删除
                         </button>
                       )}
                     </div>
@@ -812,38 +858,50 @@ export function CliSecurityPanel({
           </div>
         )}
 
-        {ruleEditor && (
-          <div className="provider-editor">
-            <div className="account-card-head">
-              <strong>{ruleEditor.mode === 'create' ? '新增权限规则' : '编辑权限规则'}</strong>
-              <button
-                type="button"
-                className="icon-xs ml-auto"
-                aria-label="关闭规则表单"
-                onClick={() => setRuleEditor(null)}
-              >
-                <X size={13} />
-              </button>
+        <LiveRegion politeness="assertive" role="alert">
+          {ruleEditor?.staleConflict ? (
+            <div className="account-banner" data-tone="error">
+              <span>规则列表已在别处变更，请加载最新规则后再编辑。</span>
+              {ruleEditor.ruleId && (
+                <button
+                  type="button"
+                  className="mini-btn primary-soft"
+                  onClick={() => {
+                    const latest = rulesData.rules.find(r => r.id === ruleEditor.ruleId)
+                    if (latest && latest.editable) openEditRuleEditor(latest)
+                    else setRuleEditor(null)
+                  }}
+                >
+                  加载最新规则
+                </button>
+              )}
             </div>
+          ) : null}
+        </LiveRegion>
 
-            {ruleEditor.staleConflict && (
-              <div className="account-banner" role="alert" data-tone="error">
-                <span>规则列表已在别处变更，请加载最新规则后再编辑。</span>
-                {ruleEditor.ruleId && (
-                  <button
-                    type="button"
-                    className="mini-btn primary-soft"
-                    onClick={() => {
-                      const latest = rulesData.rules.find(r => r.id === ruleEditor.ruleId)
-                      if (latest && latest.editable) openEditRuleEditor(latest)
-                      else setRuleEditor(null)
-                    }}
-                  >
-                    加载最新规则
-                  </button>
-                )}
-              </div>
-            )}
+        {ruleEditor && (
+          <InlineConfirm
+            label={ruleEditor.mode === 'create' ? '新增权限规则' : '编辑权限规则'}
+            className="provider-editor"
+            onCancel={() => {
+              if (!ruleBusy) {
+                setRuleToolError(null)
+                setRuleEditor(null)
+              }
+            }}
+          >
+            <div className="account-card-head">
+              <h4>{ruleEditor.mode === 'create' ? '新增权限规则' : '编辑权限规则'}</h4>
+              <IconButton
+                className="icon-xs ml-auto"
+                label="关闭规则表单"
+                icon={<X size={13} />}
+                onClick={() => {
+                  setRuleToolError(null)
+                  setRuleEditor(null)
+                }}
+              />
+            </div>
 
             <label>
               规则动作
@@ -862,19 +920,27 @@ export function CliSecurityPanel({
               </select>
             </label>
 
-            <label>
-              工具名称
-              <input
-                type="text"
-                className="composer-input"
-                placeholder="例如 bash、write_file、edit_file"
-                value={ruleEditor.toolName}
-                disabled={ruleBusy || ruleEditor.staleConflict}
-                onChange={e =>
-                  setRuleEditor(prev => (prev ? { ...prev, toolName: e.target.value } : prev))
-                }
-              />
-            </label>
+            <FormField
+              label="工具名称"
+              hint="例如 bash、write_file、edit_file"
+              error={ruleToolError}
+            >
+              {fieldProps => (
+                <input
+                  {...fieldProps}
+                  type="text"
+                  required
+                  className="composer-input"
+                  placeholder="例如 bash、write_file、edit_file"
+                  value={ruleEditor.toolName}
+                  disabled={ruleBusy || ruleEditor.staleConflict}
+                  onChange={e => {
+                    if (ruleToolError) setRuleToolError(null)
+                    setRuleEditor(prev => (prev ? { ...prev, toolName: e.target.value } : prev))
+                  }}
+                />
+              )}
+            </FormField>
 
             <label>
               限定范围
@@ -928,7 +994,10 @@ export function CliSecurityPanel({
                 type="button"
                 className="mini-btn"
                 disabled={ruleBusy}
-                onClick={() => setRuleEditor(null)}
+                onClick={() => {
+                  setRuleToolError(null)
+                  setRuleEditor(null)
+                }}
               >
                 取消
               </button>
@@ -938,7 +1007,6 @@ export function CliSecurityPanel({
                 disabled={
                   ruleBusy ||
                   ruleEditor.staleConflict ||
-                  !ruleEditor.toolName.trim() ||
                   (ruleEditor.targetKind === 'folder' && !ruleEditor.folderId)
                 }
                 onClick={() => void handleSaveRule()}
@@ -946,14 +1014,14 @@ export function CliSecurityPanel({
                 {ruleBusy ? '保存中…' : '保存规则'}
               </button>
             </div>
-          </div>
+          </InlineConfirm>
         )}
       </div>
 
       {/* 3. 已授权文件夹（与规则、沙箱联动） */}
       <div className="account-card">
         <div className="account-card-head">
-          <strong>已授权文件夹</strong>
+          <h4>已授权文件夹</h4>
           {onChooseAndGrantFolder && (
             <button
               type="button"
@@ -961,7 +1029,7 @@ export function CliSecurityPanel({
               disabled={folderBusy}
               onClick={() => void handleAddFolder()}
             >
-              <FolderPlus size={13} /> 授权文件夹
+              <FolderPlus size={13} aria-hidden="true" /> 授权文件夹
             </button>
           )}
         </div>
@@ -977,6 +1045,7 @@ export function CliSecurityPanel({
                   <button
                     type="button"
                     className="link ml-auto"
+                    aria-label={`撤销已授权文件夹 @${grant.folder.name}`}
                     disabled={folderBusy}
                     onClick={() => void handleRemoveFolder(grant.folder.id)}
                   >
@@ -992,7 +1061,7 @@ export function CliSecurityPanel({
       {/* 4. 跨平台诚实系统级沙箱 */}
       <div className="account-card">
         <div className="account-card-head">
-          <strong>系统级沙箱</strong>
+          <h4>系统级沙箱</h4>
           {sandboxStatus && (
             <small
               className="ml-auto sandbox-pill"
@@ -1000,15 +1069,15 @@ export function CliSecurityPanel({
             >
               {sandboxStatus.state === 'enforced' ? (
                 <>
-                  <ShieldCheck size={12} /> 已生效（{sandboxStatus.backend}）
+                  <ShieldCheck size={12} aria-hidden="true" /> 已生效（{sandboxStatus.backend}）
                 </>
               ) : sandboxStatus.state === 'disabled' ? (
                 <>
-                  <ShieldOff size={12} /> 未开启
+                  <ShieldOff size={12} aria-hidden="true" /> 未开启
                 </>
               ) : (
                 <>
-                  <ShieldAlert size={12} />{' '}
+                  <ShieldAlert size={12} aria-hidden="true" />{' '}
                   {sandboxStatus.state === 'unsupported'
                     ? '当前系统不支持'
                     : sandboxStatus.state === 'unavailable'
@@ -1023,11 +1092,9 @@ export function CliSecurityPanel({
           沙箱由操作系统限制文件读写与网络访问，与上方权限模式相互独立。
         </p>
 
-        {sandboxStatus &&
-          (sandboxStatus.state === 'unsupported' ||
-            sandboxStatus.state === 'unavailable' ||
-            sandboxStatus.state === 'pending') && (
-            <div className="account-banner" role="status" data-tone="error">
+        <LiveRegion politeness="polite" role="status">
+          {showSandboxWarning && sandboxStatus?.state === 'unavailable' ? (
+            <div className="account-banner" data-tone="error">
               <span>
                 {sandboxStatus.reason}
                 {sandboxStatus.configured.enabled
@@ -1035,7 +1102,8 @@ export function CliSecurityPanel({
                   : ''}
               </span>
             </div>
-          )}
+          ) : null}
+        </LiveRegion>
 
         {sandboxDraft && (
           <>
@@ -1077,8 +1145,8 @@ export function CliSecurityPanel({
 
             {authorizedFolders.length > 0 && (
               <>
-                <div className="sandbox-folder-group">
-                  <small>禁止读取的已授权文件夹</small>
+                <fieldset className="sandbox-folder-group">
+                  <legend>禁止读取的已授权文件夹</legend>
                   <div className="sandbox-folder-checks">
                     {authorizedFolders.map(grant => (
                       <label key={`deny-read-${grant.folder.id}`} className="account-check">
@@ -1094,9 +1162,9 @@ export function CliSecurityPanel({
                       </label>
                     ))}
                   </div>
-                </div>
-                <div className="sandbox-folder-group">
-                  <small>禁止写入的已授权文件夹</small>
+                </fieldset>
+                <fieldset className="sandbox-folder-group">
+                  <legend>禁止写入的已授权文件夹</legend>
                   <div className="sandbox-folder-checks">
                     {authorizedFolders.map(grant => (
                       <label key={`deny-write-${grant.folder.id}`} className="account-check">
@@ -1112,7 +1180,7 @@ export function CliSecurityPanel({
                       </label>
                     ))}
                   </div>
-                </div>
+                </fieldset>
               </>
             )}
 
@@ -1132,21 +1200,28 @@ export function CliSecurityPanel({
               </select>
             </label>
 
-            <label>
-              禁止访问域名
-              <input
-                type="text"
-                className="composer-input"
-                placeholder="逗号分隔，例如 example.com, localhost:8080, *.internal.local:8443"
-                value={sandboxDraft.deniedDomainsText}
-                disabled={savingSandbox}
-                onChange={e => {
-                  sandboxDirtyRef.current = true
-                  const deniedDomainsText = e.target.value
-                  setSandboxDraft(prev => (prev ? { ...prev, deniedDomainsText } : prev))
-                }}
-              />
-            </label>
+            <FormField
+              label="禁止访问域名"
+              hint="逗号分隔，例如 example.com, localhost:8080, *.internal.local:8443"
+              error={deniedDomainsError}
+            >
+              {fieldProps => (
+                <input
+                  {...fieldProps}
+                  type="text"
+                  className="composer-input"
+                  placeholder="逗号分隔，例如 example.com, localhost:8080, *.internal.local:8443"
+                  value={sandboxDraft.deniedDomainsText}
+                  disabled={savingSandbox}
+                  onChange={e => {
+                    if (deniedDomainsError) setDeniedDomainsError(null)
+                    sandboxDirtyRef.current = true
+                    const deniedDomainsText = e.target.value
+                    setSandboxDraft(prev => (prev ? { ...prev, deniedDomainsText } : prev))
+                  }}
+                />
+              )}
+            </FormField>
 
             <label>
               本机服务访问

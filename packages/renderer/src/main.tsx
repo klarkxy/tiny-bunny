@@ -26,6 +26,7 @@ import type {
   TurnOverResult,
 } from '@tiny-bunny/shared-contract'
 import { mockShell, mockHistory, mockStatuses } from '@tiny-bunny/shared-contract/mock-data'
+import { IconButton, LiveRegion, hasModifierKeys } from './a11y'
 import { Composer, Feed, Request, type RequestResolution } from './Chat'
 import { BtwCard, CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels'
 import type { ExtensionsTab } from './CliExtensionsPanel'
@@ -1912,16 +1913,31 @@ function App() {
         <header>
           {app ? (
             <>
-              <button className="back" onClick={() => enter()}>
-                <ArrowLeft /> Bunny
+              <button type="button" className="back" onClick={() => enter()}>
+                <ArrowLeft aria-hidden="true" /> Bunny
               </button>
-              <strong className="truncate">{app.name}</strong>
-              <details key={conversationKey} className="plugins">
+              <h1 className="truncate">{app.name}</h1>
+              <details
+                key={conversationKey}
+                className="plugins"
+                onKeyDown={e => {
+                  if (
+                    e.key === 'Escape' &&
+                    !e.nativeEvent.isComposing &&
+                    !hasModifierKeys(e) &&
+                    e.currentTarget.open
+                  ) {
+                    e.preventDefault()
+                    e.currentTarget.open = false
+                    e.currentTarget.querySelector<HTMLElement>('summary')?.focus()
+                  }
+                }}
+              >
                 <summary>
-                  <Blocks /> 插件
+                  <Blocks aria-hidden="true" /> 插件
                 </summary>
                 <div className="popover">
-                  <strong>临时插件</strong>
+                  <h2>临时插件</h2>
                   <p>换段生效，点击「翻篇」开始新段。</p>
                   {activePlugins.map(p => (
                     <label key={p.id}>
@@ -1937,39 +1953,40 @@ function App() {
                   ))}
                 </div>
               </details>
-              <button className="mobile" onClick={() => toggle(true)}>
+              <button type="button" className="mobile" onClick={() => toggle(true)}>
                 预览
               </button>
             </>
           ) : (
             <>
-              <span className="avatar">
+              <span className="avatar" aria-hidden="true">
                 <Rabbit size={23} />
               </span>
-              <strong className="brand">Bunny</strong>
-              <span className="pill">{status.label}</span>
-              <nav className="ml-auto flex">
-                <button
-                  title={boardOpen ? '收起看板' : '展开看板'}
+              <h1 className="brand">Bunny</h1>
+              <LiveRegion as="span" politeness="polite" role="status" className="pill">
+                {status.label}
+              </LiveRegion>
+              <nav className="ml-auto flex" aria-label="主功能导航">
+                <IconButton
+                  label={boardOpen ? '收起看板' : '展开看板'}
+                  icon={<PanelRight />}
                   aria-pressed={boardOpen}
                   onClick={() => show(boardOpen ? undefined : 'tasks')}
-                >
-                  <PanelRight />
-                </button>
-                <button
+                />
+                <IconButton
+                  label={panel === 'miniapps' ? '收起小程序' : '打开小程序'}
                   title="小程序"
+                  icon={<LayoutGrid />}
                   aria-pressed={panel === 'miniapps'}
-                  onClick={() => show('miniapps')}
-                >
-                  <LayoutGrid />
-                </button>
-                <button
+                  onClick={() => show(panel === 'miniapps' ? undefined : 'miniapps')}
+                />
+                <IconButton
+                  label={panel === 'settings' ? '关闭设置' : '打开设置'}
                   title="设置"
+                  icon={<Settings2 />}
                   aria-pressed={panel === 'settings'}
-                  onClick={() => show('settings')}
-                >
-                  <Settings2 />
-                </button>
+                  onClick={() => show(panel === 'settings' ? undefined : 'settings')}
+                />
               </nav>
             </>
           )}
@@ -1996,7 +2013,15 @@ function App() {
             <span className="ml-auto">返回 Bunny</span>
           </button>
         )}
-        <div className="feed" key={`feed-${conversationKey}`} ref={feed}>
+        <div
+          className="feed"
+          role="log"
+          aria-live="polite"
+          aria-relevant="additions text"
+          aria-label="对话记录"
+          key={`feed-${conversationKey}`}
+          ref={feed}
+        >
           <Feed
             detail={!!app}
             messages={messages}
@@ -2152,7 +2177,14 @@ function App() {
           }
         }}
       />
-      {toast && <output role="status">{toast}</output>}
+      <LiveRegion
+        as="output"
+        politeness="polite"
+        role="status"
+        className={toast ? 'toast-live' : undefined}
+      >
+        {toast}
+      </LiveRegion>
     </main>
   )
 }

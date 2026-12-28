@@ -40,6 +40,15 @@ import type {
 } from '@tiny-bunny/shared-contract'
 import { mockBoard, mockCards } from '@tiny-bunny/shared-contract/mock-data'
 import {
+  ActionMenu,
+  ActionMenuGroup,
+  FormField,
+  IconButton,
+  InlineConfirm,
+  LiveRegion,
+  useComboBox,
+} from './a11y'
+import {
   SlashMenu,
   filterSlashCommands,
   findSlashCommandByToken,
@@ -162,7 +171,7 @@ export function Request({
   const denyResult = card.id === 'replace' ? '已保留原表' : '已拒绝本次请求'
   const allowOnceResult = card.id === 'replace' ? '已同意本次替换' : '已仅允许这次'
   return <article className="request">
-    <small><ShieldCheck/>{card.requester} · {card.target}</small><h3>{card.action}</h3>
+    <small><ShieldCheck aria-hidden="true"/>{card.requester} · {card.target}</small><h2>{card.action}</h2>
     {card.reason && <p>{card.reason}</p>}
     {card.kind === 'permission' ? <div className="actions">
       <button
@@ -225,11 +234,25 @@ export function Request({
       resolve(values.join('、') || '已提交', String(data.get('name') ?? '').trim(), { kind: 'question', answers: structured })
     }}>
       {card.questions.map(q => <fieldset key={q.id}><legend>{q.prompt}{q.required ? '' : '（选填）'}</legend>
-        {q.kind === 'text' ? <input name={q.id} placeholder={q.placeholder} required={q.required}/> :
+        {q.kind === 'text' ? (
+          <FormField label={q.prompt} hiddenLabel hint={q.placeholder}>
+            {fieldProps => (
+              <input
+                {...fieldProps}
+                name={q.id}
+                placeholder={q.placeholder}
+                required={q.required}
+              />
+            )}
+          </FormField>
+        ) : (
           q.options.map(o => <label key={o.id}><input type={q.kind === 'single' ? 'radio' : 'checkbox'} name={q.id} value={o.label}
-            required={q.kind === 'single' && q.required}/>{o.label}</label>)}
+            required={q.kind === 'single' && q.required}/>{o.label}</label>)
+        )}
       </fieldset>)}
-      {error && <p role="alert">{error}</p>}
+      <LiveRegion politeness="assertive" role="alert">
+        {error ? <p>{error}</p> : null}
+      </LiveRegion>
       <div className="actions"><button className="primary" type="submit">提交</button></div>
     </form>}
   </article>
@@ -334,7 +357,6 @@ export function Composer({
   const [turningOver, setTurningOver] = useState(false)
 
   const files = useRef<HTMLInputElement>(null)
-  const stopMenuRef = useRef<HTMLDivElement>(null)
   const panelOpSeqRef = useRef(0)
   const editingQueueIdRef = useRef<string | undefined>(editingQueueId)
   editingQueueIdRef.current = editingQueueId
@@ -350,6 +372,10 @@ export function Composer({
     filteredSlashCommands.length > 0
       ? Math.min(slashIndex, filteredSlashCommands.length - 1)
       : 0
+  const comboBox = useComboBox({
+    open: slashMenuOpen,
+    activeOptionKey: filteredSlashCommands[activeSlashIndex]?.id,
+  })
   const slashOpenWasRef = useRef(false)
 
   useEffect(() => {
@@ -379,24 +405,6 @@ export function Composer({
     (!activeSegmentId || turnOverConfirmation.segmentId === activeSegmentId)
       ? turnOverConfirmation
       : undefined
-
-  useEffect(() => {
-    if (!stopMenuOpen) return
-    const onPointerDown = (event: MouseEvent) => {
-      if (stopMenuRef.current && !stopMenuRef.current.contains(event.target as Node)) {
-        setStopMenuOpen(false)
-      }
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setStopMenuOpen(false)
-    }
-    document.addEventListener('mousedown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [stopMenuOpen])
 
   useEffect(() => {
     if (!canStop && stopMenuOpen) setStopMenuOpen(false)
@@ -608,21 +616,25 @@ export function Composer({
         else add(e.dataTransfer.files)
       }}
     >
-      {turnOverError && (
-        <div className="composer-alert" role="alert">
-          <span>{turnOverError}</span>
-          {onDismissTurnOverError && (
-            <button
-              type="button"
-              className="icon-xs"
-              aria-label="关闭提示"
-              onClick={onDismissTurnOverError}
-            >
-              <X size={13} />
-            </button>
-          )}
-        </div>
-      )}
+      <LiveRegion
+        politeness="assertive"
+        role="alert"
+        className={turnOverError ? 'composer-alert' : undefined}
+      >
+        {turnOverError ? (
+          <>
+            <span>{turnOverError}</span>
+            {onDismissTurnOverError && (
+              <IconButton
+                className="icon-xs"
+                label="关闭翻篇错误提示"
+                icon={<X size={13} />}
+                onClick={onDismissTurnOverError}
+              />
+            )}
+          </>
+        ) : null}
+      </LiveRegion>
 
       {queue.length > 0 && (
         <div className="queue-strip">
@@ -657,22 +669,27 @@ export function Composer({
                   <li key={item.id} className="queue-item">
                     <span className="queue-index">{idx + 1}</span>
                     {isEditing ? (
-                      <div className="queue-edit-row">
+                      <InlineConfirm
+                        label={`编辑第 ${idx + 1} 条排队消息`}
+                        className="queue-edit-row"
+                        onCancel={() => {
+                          if (!anyQueueBusy) {
+                            setEditingQueueId(undefined)
+                            setEditingQueueText('')
+                          }
+                        }}
+                      >
                         <textarea
                           rows={2}
                           className="composer-input resize-none leading-snug"
-                          aria-label="编辑排队消息"
+                          aria-label={`编辑第 ${idx + 1} 条排队消息`}
                           value={editingQueueText}
                           disabled={anyQueueBusy}
-                          autoFocus
                           onChange={e => setEditingQueueText(e.target.value)}
                           onKeyDown={e => {
                             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                               e.preventDefault()
                               void saveQueueEdit(item.id)
-                            } else if (e.key === 'Escape' && !anyQueueBusy) {
-                              setEditingQueueId(undefined)
-                              setEditingQueueText('')
                             }
                           }}
                         />
@@ -695,7 +712,7 @@ export function Composer({
                         >
                           取消
                         </button>
-                      </div>
+                      </InlineConfirm>
                     ) : (
                       <>
                         <span className="queue-text truncate" title={item.text}>
@@ -707,54 +724,46 @@ export function Composer({
                         <span className="queue-actions">
                           {onReorderQueued && (
                             <>
-                              <button
-                                type="button"
+                              <IconButton
                                 className="icon-xs"
                                 title="上移"
-                                aria-label="上移排队消息"
+                                label={`上移第 ${idx + 1} 条排队消息：${(item.text || '仅附件或文件夹').slice(0, 24)}`}
+                                icon={<ArrowUp size={13} />}
                                 disabled={anyQueueBusy || idx === 0}
                                 onClick={() => void moveQueueItem(idx, -1)}
-                              >
-                                <ArrowUp size={13} />
-                              </button>
-                              <button
-                                type="button"
+                              />
+                              <IconButton
                                 className="icon-xs"
                                 title="下移"
-                                aria-label="下移排队消息"
+                                label={`下移第 ${idx + 1} 条排队消息：${(item.text || '仅附件或文件夹').slice(0, 24)}`}
+                                icon={<ArrowDown size={13} />}
                                 disabled={anyQueueBusy || idx === queue.length - 1}
                                 onClick={() => void moveQueueItem(idx, 1)}
-                              >
-                                <ArrowDown size={13} />
-                              </button>
+                              />
                             </>
                           )}
                           {onEditQueued && (
-                            <button
-                              type="button"
+                            <IconButton
                               className="icon-xs"
                               title="编辑"
-                              aria-label="编辑排队消息"
+                              label={`编辑第 ${idx + 1} 条排队消息：${(item.text || '仅附件或文件夹').slice(0, 24)}`}
+                              icon={<Pencil size={13} />}
                               disabled={anyQueueBusy}
                               onClick={() => {
                                 setEditingQueueId(item.id)
                                 setEditingQueueText(item.text)
                               }}
-                            >
-                              <Pencil size={13} />
-                            </button>
+                            />
                           )}
                           {onDeleteQueued && (
-                            <button
-                              type="button"
+                            <IconButton
                               className="icon-xs"
                               title="删除"
-                              aria-label="删除排队消息"
+                              label={`删除第 ${idx + 1} 条排队消息：${(item.text || '仅附件或文件夹').slice(0, 24)}`}
+                              icon={<Trash2 size={13} />}
                               disabled={anyQueueBusy}
                               onClick={() => void removeQueueItem(item.id)}
-                            >
-                              <Trash2 size={13} />
-                            </button>
+                            />
                           )}
                         </span>
                       </>
@@ -770,6 +779,7 @@ export function Composer({
       <div className={`composer ${drag ? 'drag' : ''}`}>
         {slashMenuOpen && (
           <SlashMenu
+            listboxId={comboBox.listboxId}
             commands={filteredSlashCommands}
             activeIndex={activeSlashIndex}
             loading={slashCommandsLoading}
@@ -822,7 +832,11 @@ export function Composer({
         )}
 
         {inlinePanel === 'compact' && (
-          <div className="inline-panel">
+          <InlineConfirm
+            label="压缩上下文"
+            className="inline-panel"
+            onCancel={closeInlinePanel}
+          >
             <p>压缩上下文会整理较早记录，并保留工具执行脉络。</p>
             <div className="inline-panel-row">
               <input
@@ -832,14 +846,11 @@ export function Composer({
                 placeholder="可选：留一句希望保留的重点…"
                 value={compactNote}
                 disabled={lifecycleBusy}
-                autoFocus
                 onChange={e => setCompactNote(e.target.value)}
                 onKeyDown={e => {
                   if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                     e.preventDefault()
                     void submitCompact()
-                  } else if (e.key === 'Escape' && !lifecycleBusy) {
-                    closeInlinePanel()
                   }
                 }}
               />
@@ -860,11 +871,15 @@ export function Composer({
                 {compacting ? '压缩中…' : '开始压缩'}
               </button>
             </div>
-          </div>
+          </InlineConfirm>
         )}
 
         {inlinePanel === 'turnover' && validTurnOverConfirmation && (
-          <div className="inline-panel">
+          <InlineConfirm
+            label="确认翻篇归档"
+            className="inline-panel"
+            onCancel={closeInlinePanel}
+          >
             <p>翻篇归档只保留你的原话和最终答复，并开启新的一页。</p>
             <div className="inline-panel-row justify-end">
               <button
@@ -884,10 +899,11 @@ export function Composer({
                 {turningOver ? '翻篇中…' : '确认翻篇'}
               </button>
             </div>
-          </div>
+          </InlineConfirm>
         )}
 
         <textarea
+          {...comboBox.inputProps}
           rows={2}
           aria-label="输入消息"
           placeholder={
@@ -967,7 +983,7 @@ export function Composer({
             aria-label="添加附件"
             onClick={() => (onPickAttachments ? onPickAttachments() : files.current?.click())}
           >
-            <Paperclip size={15} />
+            <Paperclip size={15} aria-hidden="true" />
             <span className="bar-label">附件</span>
           </button>
 
@@ -976,12 +992,12 @@ export function Composer({
               type="button"
               className="bar-btn"
               title="压缩上下文（保留工具脉络）"
+              aria-label="压缩上下文"
               aria-expanded={inlinePanel === 'compact'}
-              aria-pressed={inlinePanel === 'compact'}
               disabled={lifecycleBusy}
               onClick={toggleCompactPanel}
             >
-              <Minimize2 size={15} />
+              <Minimize2 size={15} aria-hidden="true" />
               <span className="bar-label">压缩</span>
             </button>
           )}
@@ -990,82 +1006,85 @@ export function Composer({
             type="button"
             className="bar-btn"
             title="翻篇归档（仅保留原话和最终答复）"
+            aria-label="翻篇归档"
             aria-expanded={inlinePanel === 'turnover' && Boolean(validTurnOverConfirmation)}
-            aria-pressed={inlinePanel === 'turnover' && Boolean(validTurnOverConfirmation)}
             disabled={lifecycleBusy}
             onClick={() => void openTurnOverConfirm()}
           >
-            <BookOpen size={15} />
+            <BookOpen size={15} aria-hidden="true" />
             <span className="bar-label">翻篇</span>
           </button>
 
           <div className="composer-bar-right">
             {canStop && (
-              <div className="stop-wrap" ref={stopMenuRef}>
-                <button
-                  type="button"
-                  className="stop-trigger"
-                  title="停止运行中的回复或后台任务"
-                  aria-haspopup="menu"
-                  aria-expanded={stopMenuOpen}
-                  onClick={() => setStopMenuOpen(open => !open)}
-                >
-                  <Square size={12} />
-                  <span>停止</span>
-                </button>
-                {stopMenuOpen && (
-                  <div className="stop-menu popover" role="menu">
-                    {busy && onStopCurrent && (
+              <ActionMenu
+                open={stopMenuOpen}
+                onOpenChange={setStopMenuOpen}
+                wrapperClassName="stop-wrap"
+                triggerClassName="stop-trigger"
+                triggerTitle="停止运行中的回复或后台任务"
+                triggerAriaLabel="停止运行中的回复或后台任务"
+                triggerLabel={
+                  <>
+                    <Square size={12} aria-hidden="true" />
+                    <span>停止</span>
+                  </>
+                }
+                menuClassName="stop-menu popover"
+                menuAriaLabel="停止选项"
+              >
+                {busy && onStopCurrent && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="stop-menu-item"
+                    onClick={() => {
+                      setStopMenuOpen(false)
+                      onStopCurrent()
+                    }}
+                  >
+                    <strong>停当前</strong>
+                    <small>仅停止这一轮，保留排队消息</small>
+                  </button>
+                )}
+                {runningTasks.length > 0 && onStopTask && (
+                  <ActionMenuGroup
+                    label="停后台任务"
+                    className="stop-menu-group"
+                    labelClassName="stop-menu-heading"
+                  >
+                    {runningTasks.map(task => (
                       <button
+                        key={task.id}
                         type="button"
                         role="menuitem"
                         className="stop-menu-item"
                         onClick={() => {
                           setStopMenuOpen(false)
-                          onStopCurrent()
+                          onStopTask(task.id)
                         }}
                       >
-                        <strong>停当前</strong>
-                        <small>仅停止这一轮，保留排队消息</small>
+                        <span className="truncate">{task.title}</span>
+                        <small className="truncate">{task.label}</small>
                       </button>
-                    )}
-                    {runningTasks.length > 0 && onStopTask && (
-                      <div className="stop-menu-group">
-                        <small className="stop-menu-heading">停后台任务</small>
-                        {runningTasks.map(task => (
-                          <button
-                            key={task.id}
-                            type="button"
-                            role="menuitem"
-                            className="stop-menu-item"
-                            onClick={() => {
-                              setStopMenuOpen(false)
-                              onStopTask(task.id)
-                            }}
-                          >
-                            <span className="truncate">{task.title}</span>
-                            <small className="truncate">{task.label}</small>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    {onStopAll && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="stop-menu-item stop-menu-danger"
-                        onClick={() => {
-                          setStopMenuOpen(false)
-                          onStopAll()
-                        }}
-                      >
-                        <strong>全部停</strong>
-                        <small>停当前回复和全部后台任务</small>
-                      </button>
-                    )}
-                  </div>
+                    ))}
+                  </ActionMenuGroup>
                 )}
-              </div>
+                {onStopAll && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="stop-menu-item stop-menu-danger"
+                    onClick={() => {
+                      setStopMenuOpen(false)
+                      onStopAll()
+                    }}
+                  >
+                    <strong>全部停</strong>
+                    <small>停当前回复和全部后台任务</small>
+                  </button>
+                )}
+              </ActionMenu>
             )}
 
             {busy && (

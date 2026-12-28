@@ -13,13 +13,26 @@ import type {
   SettingsChange,
 } from '@tiny-bunny/shared-contract'
 import { mockBoard, mockSettings } from '@tiny-bunny/shared-contract/mock-data'
+import {
+  AccessibleTabPanel,
+  AccessibleTabs,
+  FormField,
+  IconButton,
+  LiveRegion,
+  SidePanel,
+  StatusBadge,
+} from './a11y'
 import { Progress } from './Chat'
 import { CliAccountPanel } from './CliAccountPanel'
 import { CliChatFlagsSection, type CliChatDrawerTab } from './CliChatPanels'
 import { CliExtensionsPanel, type ExtensionsTab } from './CliExtensionsPanel'
 import { CliSecurityPanel } from './CliSecurityPanel'
 
-const tabs = { tasks: '正在做', library: '抽屉', miniapps: '小程序' }
+const BOARD_TAB_ITEMS: readonly { id: BoardTab; label: string }[] = [
+  { id: 'tasks', label: '正在做' },
+  { id: 'library', label: '抽屉' },
+  { id: 'miniapps', label: '小程序' },
+]
 const icons = [FileText, Sheet, Paintbrush, Calendar, Images]
 export function Board({ tab, show, enter, history, decision, board = mockBoard, onSearch, onOpenCliPanel }: {
   tab: BoardTab; show: (tab?: BoardTab) => void; enter: (app: MiniApp) => void
@@ -28,46 +41,82 @@ export function Board({ tab, show, enter, history, decision, board = mockBoard, 
   onOpenCliPanel?: (drawer: CliChatDrawerTab) => void
 }) {
   const [query, search] = useState('')
+  const boardTabsId = useId()
   const term = query.trim().toLowerCase()
   const results = onSearch ? history : history.filter(item => item.text.toLowerCase().includes(term))
-  return <aside>
-    <header>{(Object.keys(tabs) as BoardTab[]).map(t => <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>{tabs[t]}</button>)}
-      <button className="ml-auto" title="收起" onClick={() => show()}><X/></button></header>
+  const searchStatusText = term
+    ? results.length > 0
+      ? `找到 ${results.length} 条历史记录`
+      : '没找到匹配的历史记录，换个词试试。'
+    : ''
+  return <SidePanel label="任务与资料看板" onClose={() => show()}>
+    <h2 className="sr-only">任务与资料看板</h2>
+    <header>
+      <AccessibleTabs
+        idPrefix={boardTabsId}
+        ariaLabel="看板分类"
+        className="board-tabs"
+        tabs={BOARD_TAB_ITEMS}
+        value={tab}
+        onChange={next => show(next)}
+      />
+      <IconButton className="ml-auto" label="收起看板" title="收起" icon={<X />} onClick={() => show()} />
+    </header>
     <div className="pages">
-      {tab === 'tasks' && board.tasks.map(task => task.progress ? <Progress key={task.id} task={task}/> :
-        <div className="row" key={task.id}><i data-state={task.id === 'costs' && decision ? 'completed' : task.state}/>
-          <div><strong>{task.title}</strong><p>{task.id === 'costs' && decision ? decision : task.label}</p></div>
-          <small className="ml-auto">{task.updatedAt.slice(11,16)}</small></div>)}
-      {tab === 'library' && board.library.map(item => {
-        const app = board.miniapps.find(a => a.id === item.appId)
-        const body = <>{item.kind === 'table' ? <Sheet/> : <FileText/>}<div><strong>{item.title}</strong><p>{item.summary}</p></div></>
-        return app ? <button className="row" key={item.id} onClick={() => enter(app)}>{body}<ChevronRight className="ml-auto"/></button>
-          : <details key={item.id}><summary className="row">{body}<ChevronRight className="ml-auto"/></summary><p>确认摊位、联系摊主、定物料、核报价、排班、分工、布场、检查入口。</p></details>
-      })}
-      {tab === 'miniapps' && board.miniapps.map((app, index) => {
-        const Icon = icons[index] ?? FileText
-        return <button className="row" key={app.id} onClick={() => enter(app)}><span className="avatar"><Icon/></span>
-          <div><strong>{app.name}</strong><p>{app.errorMessage ?? app.purpose}</p></div><ChevronRight className="ml-auto"/></button>
-      })}
-      <details className="history"><summary><History/>历史<ChevronRight className="ml-auto"/></summary>
-        <input type="search" placeholder="搜索原话和最终答复" value={query} onChange={e => { search(e.target.value); onSearch?.(e.target.value) }}/>
+      <AccessibleTabPanel idPrefix={boardTabsId} tabId="tasks" active={tab === 'tasks'}>
+        {board.tasks.map(task => task.progress ? <Progress key={task.id} task={task}/> :
+          <div className="row" key={task.id}>
+            <StatusBadge state={task.id === 'costs' && decision ? 'completed' : task.state}/>
+            <div><strong>{task.title}</strong><p>{task.id === 'costs' && decision ? decision : task.label}</p></div>
+            <small className="ml-auto">{task.updatedAt.slice(11,16)}</small></div>)}
+      </AccessibleTabPanel>
+      <AccessibleTabPanel idPrefix={boardTabsId} tabId="library" active={tab === 'library'}>
+        {board.library.map(item => {
+          const app = board.miniapps.find(a => a.id === item.appId)
+          const body = <>{item.kind === 'table' ? <Sheet aria-hidden="true"/> : <FileText aria-hidden="true"/>}<div><strong>{item.title}</strong><p>{item.summary}</p></div></>
+          return app ? <button type="button" className="row" key={item.id} onClick={() => enter(app)}>{body}<ChevronRight className="ml-auto" aria-hidden="true"/></button>
+            : <details key={item.id}><summary className="row">{body}<ChevronRight className="ml-auto" aria-hidden="true"/></summary><p>确认摊位、联系摊主、定物料、核报价、排班、分工、布场、检查入口。</p></details>
+        })}
+      </AccessibleTabPanel>
+      <AccessibleTabPanel idPrefix={boardTabsId} tabId="miniapps" active={tab === 'miniapps'}>
+        {board.miniapps.map((app, index) => {
+          const Icon = icons[index] ?? FileText
+          return <button type="button" className="row" key={app.id} onClick={() => enter(app)}><span className="avatar" aria-hidden="true"><Icon/></span>
+            <div><strong>{app.name}</strong><p>{app.errorMessage ?? app.purpose}</p></div><ChevronRight className="ml-auto" aria-hidden="true"/></button>
+        })}
+      </AccessibleTabPanel>
+      <details className="history"><summary><History aria-hidden="true"/>历史<ChevronRight className="ml-auto" aria-hidden="true"/></summary>
+        <FormField label="搜索历史原话和最终答复" hiddenLabel>
+          {fieldProps => (
+            <input
+              {...fieldProps}
+              type="search"
+              placeholder="搜索原话和最终答复"
+              value={query}
+              onChange={e => { search(e.target.value); onSearch?.(e.target.value) }}
+            />
+          )}
+        </FormField>
+        <LiveRegion politeness="polite" visuallyHidden>
+          {searchStatusText}
+        </LiveRegion>
         {results.length ? results.map((item, i) => <p key={i}><b>{item.who}</b>　{item.text}</p>) : <p>没找到，换个词试试。</p>}
       </details>
       {onOpenCliPanel && (
         <div className="board-cli-shortcuts">
           <button type="button" className="mini-btn" onClick={() => onOpenCliPanel('usage')}>
-            <BarChart3 size={13} /> 用量统计
+            <BarChart3 size={13} aria-hidden="true" /> 用量统计
           </button>
           <button type="button" className="mini-btn" onClick={() => onOpenCliPanel('sessions')}>
-            <History size={13} /> 会话管理
+            <History size={13} aria-hidden="true" /> 会话管理
           </button>
           <button type="button" className="mini-btn" onClick={() => onOpenCliPanel('workflow')}>
-            <Compass size={13} /> 目标与计划
+            <Compass size={13} aria-hidden="true" /> 目标与计划
           </button>
         </div>
       )}
     </div>
-  </aside>
+  </SidePanel>
 }
 
 const roles = { bunny: 'Bunny · 对话', planner: 'Planner · 规划', worker: 'Worker · 执行', detail: '小程序 · 细节' }
@@ -153,8 +202,6 @@ export function Settings({
   const extensionsSectionRef = useRef<HTMLElement>(null)
   const lastHandledExtensionsFocusSeqRef = useRef(0)
   const savingEndpoint = (savingProviderCounts[activeProviderId] ?? 0) > 0
-  const baseUrlInputId = useId()
-  const modelsInputId = useId()
   const [configured, configure] = useState(activeProvider?.keyConfigured ?? false)
   const [worker, select] = useState(settings.models.roles.worker.modelId)
   const keyConfigured = live ? (activeProvider?.keyConfigured ?? false) : configured
@@ -278,8 +325,14 @@ export function Settings({
     }
   }
 
-  return <aside hidden={!visible}>
-    <header><strong>设置</strong><small>{live ? '本地生效 · 无遥测' : '仅本次预览有效'}</small><button className="ml-auto" title="关闭设置" onClick={close}><X/></button></header>
+  const endpointError = endpointFeedback && !endpointFeedback.ok ? endpointFeedback.text : null
+
+  return <SidePanel label="应用设置" open={visible} onClose={close}>
+    <header>
+      <h2>设置</h2>
+      <small>{live ? '本地生效 · 无遥测' : '仅本次预览有效'}</small>
+      <IconButton className="ml-auto" label="关闭设置" icon={<X />} onClick={close} />
+    </header>
     <div className="pages settings">
       {live && cliAccount && (
         <section>
@@ -321,7 +374,7 @@ export function Settings({
               aria-label={`${activeProvider.name} API 密钥`}
               autoComplete="off"
               spellCheck={false}
-              className="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
+              className="min-w-0 flex-1 rounded-lg border border-[var(--control-border)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
               placeholder={keyConfigured ? '输入新密钥以更新（不回显）' : '输入自备 API 密钥（不回显）'}
               value={keyDraft}
               disabled={savingKey}
@@ -329,43 +382,62 @@ export function Settings({
             />
             <button type="submit" className="primary shrink-0" disabled={savingKey || !keyDraft.trim()}>保存密钥</button>
           </form>}
-          {live && activeProvider.supportsCustomEndpoint === true && <div className="mt-2 space-y-2 rounded-lg border border-[var(--line)] bg-[var(--alt)]/40 p-2.5">
-            <div>
-              <label htmlFor={baseUrlInputId} style={{ minHeight: 'auto', marginTop: 0 }}>接口地址</label>
-              <input
-                id={baseUrlInputId}
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
-                placeholder="例如 https://api.example.com/v1"
-                value={baseUrlDraft}
-                disabled={savingEndpoint}
-                onChange={e => {
-                  setBaseUrlDraft(e.target.value)
-                  if (endpointFeedback) setEndpointFeedback(null)
-                }}
-              />
-            </div>
-            <div>
-              <label htmlFor={modelsInputId} style={{ minHeight: 'auto', marginTop: 0 }}>可用模型</label>
-              <input
-                id={modelsInputId}
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
-                placeholder="逗号分隔，例如 model-a, model-b"
-                value={modelsDraft}
-                disabled={savingEndpoint}
-                onChange={e => {
-                  setModelsDraft(e.target.value)
-                  if (endpointFeedback) setEndpointFeedback(null)
-                }}
-              />
-            </div>
+          {live && activeProvider.supportsCustomEndpoint === true && <div className="mt-2 space-y-2 rounded-lg border border-[var(--control-border)] bg-[var(--alt)]/40 p-2.5">
+            <FormField
+              label="接口地址"
+              hint="例如 https://api.example.com/v1"
+              error={endpointError}
+            >
+              {fieldProps => (
+                <input
+                  {...fieldProps}
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="mt-1 w-full rounded-lg border border-[var(--control-border)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
+                  placeholder="例如 https://api.example.com/v1"
+                  value={baseUrlDraft}
+                  disabled={savingEndpoint}
+                  onChange={e => {
+                    setBaseUrlDraft(e.target.value)
+                    if (endpointFeedback) setEndpointFeedback(null)
+                  }}
+                />
+              )}
+            </FormField>
+            <FormField
+              label="可用模型"
+              hint="逗号分隔，例如 model-a, model-b"
+              error={endpointError}
+            >
+              {fieldProps => (
+                <input
+                  {...fieldProps}
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="mt-1 w-full rounded-lg border border-[var(--control-border)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
+                  placeholder="逗号分隔，例如 model-a, model-b"
+                  value={modelsDraft}
+                  disabled={savingEndpoint}
+                  onChange={e => {
+                    setModelsDraft(e.target.value)
+                    if (endpointFeedback) setEndpointFeedback(null)
+                  }}
+                />
+              )}
+            </FormField>
             <div className="setting-action" style={{ marginTop: 0 }}>
-              {endpointFeedback && <small role="status" style={{ color: endpointFeedback.ok ? 'var(--green)' : 'var(--rose)' }}>{endpointFeedback.text}</small>}
+              <LiveRegion
+                politeness={endpointFeedback?.ok === false ? 'assertive' : 'polite'}
+                role={endpointFeedback?.ok === false ? 'alert' : 'status'}
+              >
+                {endpointFeedback ? (
+                  <small style={{ color: endpointFeedback.ok ? 'var(--green-text)' : 'var(--rose)' }}>
+                    {endpointFeedback.text}
+                  </small>
+                ) : null}
+              </LiveRegion>
               <button
                 type="button"
                 className="primary ml-auto shrink-0"
@@ -467,7 +539,7 @@ export function Settings({
         </section>
       ) : (
         <section><h3>访问中的文件夹</h3>{folders.length ? folders.map(f => <div className="setting-action" key={f.folder.id}>{f.folder.name}<small>{f.grantedAt.slice(0,10)} 授权</small>
-          <button className="link ml-auto" onClick={() => { if (live && onChange) void onChange({ kind: 'revoke-folder', folderId: f.folder.id }); else grant(false) }}>撤销</button></div>) : <p>没有已授权的文件夹。</p>}</section>
+          <button type="button" className="link ml-auto" aria-label={`撤销文件夹 ${f.folder.name} 授权`} onClick={() => { if (live && onChange) void onChange({ kind: 'revoke-folder', folderId: f.folder.id }); else grant(false) }}>撤销</button></div>) : <p>没有已授权的文件夹。</p>}</section>
       )}
       {live && cliChat && (
         <section>
@@ -487,20 +559,21 @@ export function Settings({
           onChange={e => void onChange?.({ kind: 'preferences', preferences: { theme: settings.preferences.theme, keepInTray: e.target.checked } })}/></label>
         <p>无遥测。历史只保留你的原话和最终答复。</p></section>
     </div>
-  </aside>
+  </SidePanel>
 }
 
 export function Paper({ app, edits, signature, back, board = mockBoard }: { app: MiniApp; edits: string[]; signature?: string; back: () => void; board?: BoardData }) {
   const item = board.library.find(i => i.appId === app.id)
-  return <aside className="paper">
-    <header><button className="mobile" onClick={back}>返回对话</button><strong>{item?.title ?? app.name}</strong><small className="ml-auto">预览</small></header>
+  const heading = item?.title ?? app.name
+  return <SidePanel label={`预览 ${heading}`} className="paper" onClose={back}>
+    <header><button type="button" className="mobile" onClick={back}>返回对话</button><h2>{heading}</h2><small className="ml-auto">预览</small></header>
     <div className="pages"><article>
-      {app.id === 'notes' ? <><Flower2 size={40}/><h1>春日市集</h1><h2>给摊主的一封邀请函</h2>
+      {app.id === 'notes' ? <><Flower2 size={40} aria-hidden="true"/><h3>春日市集</h3><h4>给摊主的一封邀请函</h4>
         <p>春天来了，要不要一起摆个摊？</p><p>我们在河边的草坪上留了一排小摊位。带上你的手作、花束，或者刚出炉的面包，和老朋友一起过个慢悠悠的周末吧。</p>
         <p>请在 3 月 20 日前告诉我们你的摊位名和想带来的东西。</p><p className="text-right">{signature || '春日市集筹备组'}</p></>
-        : app.id === 'sheets' ? <><h2>场地与物料预算表</h2><table><tbody>{[['场地','1,200'],['物料','360'],['实际支出','1,560'],['可退押金','500']].map(([name, cost]) => <tr key={name}><th>{name}</th><td>¥ {cost}</td></tr>)}</tbody></table></>
-        : <><h2>{app.name}</h2><p>{app.purpose}。在对话里写下第一条想法。</p></>}
+        : app.id === 'sheets' ? <><h3>场地与物料预算表</h3><table><caption>场地与物料预算明细</caption><tbody>{[['场地','1,200'],['物料','360'],['实际支出','1,560'],['可退押金','500']].map(([name, cost]) => <tr key={name}><th scope="row">{name}</th><td>¥ {cost}</td></tr>)}</tbody></table></>
+        : <><h3>{app.name}</h3><p>{app.purpose}。在对话里写下第一条想法。</p></>}
       {edits.map((text, index) => <blockquote key={index}>{text}</blockquote>)}
     </article></div>
-  </aside>
+  </SidePanel>
 }
