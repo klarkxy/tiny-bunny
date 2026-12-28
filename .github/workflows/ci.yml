@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-core-checks:
+    name: Build & Core Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup pnpm
+        # Reads packageManager (pnpm@11.7.0) from package.json
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Sync and verify upstream patches
+        env:
+          # Prevent pnpm 11 from auto-running `pnpm install` before upstream patches are applied
+          pnpm_config_verify_deps_before_run: "false"
+        run: |
+          pnpm run sync:upstream
+          pnpm run sync:upstream:check
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Rebuild native bindings for Electron ABI
+        run: pnpm run rebuild:native
+
+      - name: Typecheck
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: pnpm run typecheck
+
+      - name: Build all packages
+        run: pnpm run build:all
+
+      - name: Run headless core verification suites
+        run: |
+          unset MINIMAX_DATA_DIR TINY_BUNNY_DATA_DIR MINIMAX_API_KEY
+          pnpm run smoke:probe
+          pnpm run verify:m1-core
+          pnpm run verify:p1-account
+          pnpm run verify:p1-security
+          pnpm run verify:p1-chat
+          pnpm run verify:p1-extensions
+          pnpm run verify:m2
+
+  miniapp-and-shell-checks:
+    name: MiniApp & Electron Shell Checks
+    needs: build-and-core-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout pinned MiniApp sample fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: MiniMax-AI/MiniMax-Code-MiniApps
+          # Pinned reference snapshot 62773d1 (20 plugins + hello-miniapp example)
+          ref: 62773d1de828d892733fb599a5e81a35f0ed2e4a
+          path: .tiny-bunny/MiniMax-Code-MiniApps
+          persist-credentials: false
+
+      - name: Setup pnpm
+        # Reads packageManager (pnpm@11.7.0) from package.json
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Sync and verify upstream patches
+        env:
+          # Prevent pnpm 11 from auto-running `pnpm install` before upstream patches are applied
+          pnpm_config_verify_deps_before_run: "false"
+        run: |
+          pnpm run sync:upstream
+          pnpm run sync:upstream:check
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Rebuild native bindings for Electron ABI
+        run: pnpm run rebuild:native
+
+      - name: Build all packages
+        run: pnpm run build:all
+
+      - name: Run MiniApp core verification suites (M3 & M4)
+        env:
+          TINY_BUNNY_MINIAPP_SAMPLES_DIR: ${{ github.workspace }}/.tiny-bunny/MiniMax-Code-MiniApps
+        run: |
+          unset MINIMAX_DATA_DIR TINY_BUNNY_DATA_DIR MINIMAX_API_KEY
+          pnpm run verify:m3-core
+          pnpm run verify:m4-core
+
+      - name: Enable unprivileged user namespaces for Electron on Ubuntu 24.04
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Run Electron H5 shell verification
+        env:
+          TINY_BUNNY_MINIAPP_SAMPLES_DIR: ${{ github.workspace }}/.tiny-bunny/MiniMax-Code-MiniApps
+        run: |
+          unset MINIMAX_DATA_DIR MINIMAX_API_KEY
+          H5_DATA_DIR="${{ runner.temp }}/tiny-bunny-h5-data"
+          rm -rf "$H5_DATA_DIR"
+          mkdir -p "$H5_DATA_DIR"
+          TINY_BUNNY_DATA_DIR="$H5_DATA_DIR" xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:electron-h5
+
+      - name: Run Electron MiniApp shell verification suites (M3 & M4)
+        env:
+          TINY_BUNNY_MINIAPP_SAMPLES_DIR: ${{ github.workspace }}/.tiny-bunny/MiniMax-Code-MiniApps
+        run: |
+          unset MINIMAX_DATA_DIR TINY_BUNNY_DATA_DIR MINIMAX_API_KEY
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:m3-shell
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:m4-shell
