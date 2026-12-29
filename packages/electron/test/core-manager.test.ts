@@ -460,7 +460,6 @@ describe('CoreManager probing and reactive retry', () => {
     const dataDir = makeDataDir()
     let wishCount = 0
     let sendMsgAttempts = 0
-    let replyAttempts = 0
     let agentRunCount = 0
     let dropNextWrite = true
 
@@ -486,11 +485,6 @@ describe('CoreManager probing and reactive retry', () => {
           }
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ mode: 'started', requestId: 'req-idempotent-1' }))
-          return true
-        }
-        if (req.method === 'POST' && url.pathname === '/v1/miniapps/app-1/agent/reply') {
-          replyAttempts += 1
-          req.socket.destroy()
           return true
         }
         if (req.method === 'POST' && url.pathname === '/v1/miniapps/app-1/agent/run') {
@@ -531,13 +525,7 @@ describe('CoreManager probing and reactive retry', () => {
     assert.equal(sendMsgAttempts, 2)
     assert.equal((msgRes as unknown as { requestId?: string }).requestId, 'req-idempotent-1')
 
-    // 3. replyMiniAppAgent carries a permission requestId (NOT a dedup key) and MUST NOT retry on ECONNRESET.
-    await assert.rejects(() =>
-      cm.replyMiniAppAgent('app-1', { requestId: 'perm-req-1', decision: 'allowOnce' } as never),
-    )
-    assert.equal(replyAttempts, 1, 'replyMiniAppAgent must not auto-retry on ECONNRESET')
-
-    // 4. Non-idempotent streamMiniAppAgentRun encountering pre-header ECONNRESET MUST NOT auto-retry.
+    // 3. Non-idempotent streamMiniAppAgentRun encountering pre-header ECONNRESET MUST NOT auto-retry.
     await assert.rejects(
       () => cm.streamMiniAppAgentRun('app-1', { prompt: 'once only' } as never),
       (err: unknown) => err instanceof CoreHttpError && err.errorCode === 'AGENT_UNAVAILABLE',
@@ -545,41 +533,165 @@ describe('CoreManager probing and reactive retry', () => {
     assert.equal(agentRunCount, 1, 'streamMiniAppAgentPost must not auto-retry on ECONNRESET')
   })
 
-  it('SSE reconnect verifies descriptor after graceful server shutdown without spurious ECONNREFUSED', async () => {
+  it('replyMiniAppAgent carrying requestId does NOT auto-retry on ECONNRESET (no requestId heuristic)', async () => {
     const dataDir = makeDataDir()
-    let activeSseRes: http.ServerResponse | undefined
+    let replyAttempts = 0
 
-    const srv1 = await startMockCoreServer({
-      ownerToken: 'tok-graceful-1',
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-reply',
       onRequest: (req, res, url) => {
-        if (req.method === 'GET' && url.pathname === '/v1/events') {
-          activeSseRes = res
-          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
-          res.write(
-            `data: ${JSON.stringify({ type: 'connected', cursor: 'g1', at: new Date().toISOString() })}\n\n`,
+        if (req.method === 'POST' && url.pathname === '/v1/miniapps/app-1/agent/reply') {
+          replyAttempts += 1
+          if (replyAttempts === 1) {
+            // Simulate Core settling the permission and resetting the connection before response.
+            req.socket.destroy()
+            return true
+          }
+          res.writeHead(404, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              error: { code: 'REQUEST_NOT_FOUND', message: 'Permission request already settled' },
+            }),
           )
           return true
         }
         return false
       },
     })
+    cleanupServers.push(srv)
+    writeIpcDescriptor(dataDir, srv.port, 'tok-reply')
+
+    const cm = new CoreManager({ dataDir })
+    cleanupManagers.push(cm)
+    await cm.ensureRunning()
+
+    await assert.rejects(
+      () =>
+        cm.replyMiniAppAgent('app-1', {
+          requestId: 'perm-req-123',
+          decision: 'allowOnce',
+        } as never),
+      (err: unknown) => !(err instanceof CoreHttpError && err.statusCode === 404),
+    )
+    assert.equal(
+      replyAttempts,
+      1,
+      'replyMiniAppAgent must not retry on ECONNRESET even though body has requestId',
+    )
+  })
+
+  it('request timeout invalidates stale descriptor, retries GET once, and does not retry non-idempotent POST', async () => {
+    const dataDir = makeDataDir()
+    let wedgedWishCount = 0
+
+    const wedgedSrv = await startMockCoreServer({
+      ownerToken: 'tok-wedged',
+      onRequest: (req, _res, url) => {
+        if (req.method === 'GET' && url.pathname === '/v1/tasks') {
+          // Accept TCP connection and hang forever without responding.
+          return true
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/wish') {
+          wedgedWishCount += 1
+          return true
+        }
+        return false
+      },
+    })
+    cleanupServers.push(wedgedSrv)
+    writeIpcDescriptor(dataDir, wedgedSrv.port, 'tok-wedged')
+
+    const cm = new CoreManager({ dataDir, requestTimeoutMs: 150 })
+    cleanupManagers.push(cm)
+    await cm.ensureRunning()
+
+    // Bring up a healthy replacement Core and update ipc.json.
+    const healthySrv = await startMockCoreServer({
+      ownerToken: 'tok-healthy',
+      onRequest: (req, res, url) => {
+        if (req.method === 'POST' && url.pathname === '/v1/wish') {
+          res.writeHead(204)
+          res.end()
+          return true
+        }
+        return false
+      },
+    })
+    cleanupServers.push(healthySrv)
+    writeIpcDescriptor(dataDir, healthySrv.port, 'tok-healthy')
+
+    // 1. GET times out on wedgedSrv, invalidates descriptor, attaches to healthySrv, and succeeds.
+    const tasks = await cm.listTasks()
+    assert.deepEqual(tasks, [])
+    assert.deepEqual(
+      healthySrv.requests.map((r) => `${r.method} ${r.path}`),
+      ['GET /v1/health', 'GET /v1/tasks'],
+    )
+
+    // 2. Non-idempotent POST timing out on a wedged Core does NOT auto-retry,
+    //    but invalidates the stale descriptor so the subsequent call recovers cleanly.
+    const cm2 = new CoreManager({ dataDir, requestTimeoutMs: 150 })
+    cleanupManagers.push(cm2)
+    writeIpcDescriptor(dataDir, wedgedSrv.port, 'tok-wedged')
+    await cm2.ensureRunning()
+    writeIpcDescriptor(dataDir, healthySrv.port, 'tok-healthy')
+    healthySrv.requests.length = 0
+
+    await assert.rejects(
+      () => cm2.wish({ text: 'timed out wish', attachments: [], folders: [] } as never),
+      (err: unknown) =>
+        err instanceof Error && (err as NodeJS.ErrnoException).code === 'ETIMEDOUT',
+    )
+    assert.equal(wedgedWishCount, 1, 'timed-out non-idempotent POST must not auto-retry')
+
+    // Next call re-probes /v1/health and succeeds on healthySrv without hanging.
+    await cm2.wish({ text: 'after timeout', attachments: [], folders: [] } as never)
+    assert.deepEqual(
+      healthySrv.requests.map((r) => `${r.method} ${r.path}`),
+      ['GET /v1/health', 'POST /v1/wish'],
+    )
+  })
+
+  it('graceful SSE end verifies cached descriptor before reconnecting without spurious onError', async () => {
+    const dataDir = makeDataDir()
+    let activeSseRes: http.ServerResponse | undefined
+
+    const srv1 = await startMockCoreServer({
+      ownerToken: 'tok-grace1',
+      onRequest: (req, res, url) => {
+        if (req.method === 'GET' && url.pathname === '/v1/events') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.write(
+            `data: ${JSON.stringify({ type: 'connected', cursor: 'g1', at: new Date().toISOString() })}\n\n`,
+          )
+          activeSseRes = res
+          return true
+        }
+        return false
+      },
+    })
     cleanupServers.push(srv1)
-    writeIpcDescriptor(dataDir, srv1.port, 'tok-graceful-1')
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-grace1')
 
     const cm = new CoreManager({ dataDir })
     cleanupManagers.push(cm)
 
     const cursors: string[] = []
     const errors: Error[] = []
-    const unsub = cm.subscribeEvents({}, (ev) => cursors.push(ev.cursor), {
-      onError: (err) => errors.push(err),
-    })
+    const unsub = cm.subscribeEvents(
+      {},
+      (ev) => cursors.push(ev.cursor),
+      (err) => errors.push(err),
+    )
 
     await waitFor(() => cursors.includes('g1'))
 
     // Simulate graceful Core shutdown: end SSE stream cleanly, close srv1, start srv2.
+    activeSseRes?.end()
+    await srv1.close()
+
     const srv2 = await startMockCoreServer({
-      ownerToken: 'tok-graceful-2',
+      ownerToken: 'tok-grace2',
       onRequest: (req, res, url) => {
         if (req.method === 'GET' && url.pathname === '/v1/events') {
           res.writeHead(200, { 'Content-Type': 'text/event-stream' })
@@ -592,13 +704,114 @@ describe('CoreManager probing and reactive retry', () => {
       },
     })
     cleanupServers.push(srv2)
-    writeIpcDescriptor(dataDir, srv2.port, 'tok-graceful-2')
-    activeSseRes?.end()
-    await srv1.close()
+    writeIpcDescriptor(dataDir, srv2.port, 'tok-grace2')
 
     await waitFor(() => cursors.includes('g2'))
-    assert.equal(errors.length, 0, 'graceful shutdown reconnect should verify descriptor without spurious errors')
+    assert.equal(
+      errors.length,
+      0,
+      `graceful SSE end should verify descriptor before reconnect with zero spurious errors, got: ${errors.map((e) => e.message).join(', ')}`,
+    )
+    assert.ok(srv2.requests.some((r) => r.path === '/v1/health'))
 
     unsub()
+  })
+
+  it('transient SSE stream error preserves ownedSidecar so stop() still shuts down spawned child', async () => {
+    const dataDir = makeDataDir()
+    const fakeCorePath = path.join(dataDir, 'fake-core.cjs')
+    writeFileSync(
+      fakeCorePath,
+      `
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+
+const dataDirIdx = process.argv.indexOf('--data-dir');
+const dataDir = dataDirIdx >= 0 ? process.argv[dataDirIdx + 1] : process.cwd();
+const token = 'owned-tok-1';
+let sseCount = 0;
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url || '/', 'http://127.0.0.1');
+  if (req.headers.authorization !== 'Bearer ' + token) {
+    res.writeHead(401);
+    res.end();
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/v1/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, pid: process.pid }));
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/v1/events') {
+    sseCount += 1;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: ' + JSON.stringify({ type: 'connected', cursor: 'owned-' + sseCount, at: new Date().toISOString() }) + '\\n\\n');
+    if (sseCount === 1) {
+      // Simulate transient socket reset on first SSE connection while Core remains healthy.
+      setTimeout(() => req.socket.destroy(), 50);
+    }
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/v1/shutdown') {
+    res.writeHead(204);
+    res.end(() => {
+      server.close(() => process.exit(0));
+    });
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+server.listen(0, '127.0.0.1', () => {
+  const port = server.address().port;
+  fs.writeFileSync(
+    path.join(dataDir, 'ipc.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      pid: process.pid,
+      origin: 'http://127.0.0.1:' + port,
+      port,
+      ownerToken: token,
+    }),
+    'utf8',
+  );
+});
+`,
+      'utf8',
+    )
+
+    const cm = new CoreManager({ dataDir, coreEntryPath: fakeCorePath, startupTimeoutMs: 5_000 })
+    cleanupManagers.push(cm)
+
+    await cm.ensureRunning()
+    const initialStatus = cm.getStatus()
+    assert.equal(initialStatus.managedByUs, true)
+    assert.ok(initialStatus.pid)
+
+    const cursors: string[] = []
+    const unsub = cm.subscribeEvents({}, (ev) => cursors.push(ev.cursor))
+
+    // Wait for initial SSE connection, transient reset, and successful reconnect.
+    await waitFor(() => cursors.includes('owned-1') && cursors.includes('owned-2'))
+
+    // Even after transient SSE reset + reconnect, managedByUs MUST remain true.
+    assert.equal(cm.getStatus().managedByUs, true)
+
+    unsub()
+    await cm.stop()
+
+    // Owned child process must have exited cleanly via /v1/shutdown.
+    const pid = initialStatus.pid!
+    await waitFor(() => {
+      try {
+        process.kill(pid, 0)
+        return false
+      } catch {
+        return true
+      }
+    })
   })
 })

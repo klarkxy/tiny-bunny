@@ -179,6 +179,8 @@ export interface CoreManagerOptions {
   readonly cwd?: string
   /** Startup timeout waiting for ipc.json and healthy /v1/health (ms). */
   readonly startupTimeoutMs?: number
+  /** Per-request JSON RPC timeout (ms, default 30_000). */
+  readonly requestTimeoutMs?: number
   /** Optional fallback directory when env vars are unset (e.g. Electron userData). */
   readonly fallbackDataDir?: string
 }
@@ -278,6 +280,7 @@ function parseCoreHttpErrorBody(
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost'])
 const DEFAULT_STARTUP_TIMEOUT_MS = 25_000
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const SHUTDOWN_WAIT_MS = 3_500
 const RETRYABLE_TRANSPORT_ERROR_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'EPIPE'])
 
@@ -492,6 +495,7 @@ export class CoreManager {
   private readonly coreEntryPath: string
   private readonly cwd: string
   private readonly startupTimeoutMs: number
+  private readonly requestTimeoutMs: number
 
   private descriptor: CoreIpcDescriptor | undefined
   private child: ChildProcess | undefined
@@ -510,6 +514,7 @@ export class CoreManager {
       : resolveDefaultCoreEntry()
     this.cwd = options.cwd ?? path.dirname(path.dirname(this.coreEntryPath))
     this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
   }
 
   getStatus(): CoreStatus {
@@ -591,10 +596,14 @@ export class CoreManager {
     // 1. Try attaching to an already running healthy Core daemon (supports H5 shell restarts).
     const existing = readDescriptorFile(this.ipcPath)
     if (existing && isProcessAlive(existing.pid) && (await this.probeDescriptor(existing))) {
+      const isOwnedChild = Boolean(
+        this.child &&
+          this.child.exitCode === null &&
+          this.child.signalCode === null &&
+          this.child.pid === existing.pid,
+      )
       this.descriptor = existing
-      if (!this.child || existing.pid !== this.child.pid) {
-        this.ownedSidecar = false
-      }
+      this.ownedSidecar = isOwnedChild
       this.emitStatus()
       return existing
     }
@@ -795,11 +804,12 @@ export class CoreManager {
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     routePath: string,
     body?: unknown,
-    options?: { readonly retryOnTransportError?: boolean },
+    options?: { readonly retryOnTransportError?: boolean; readonly timeoutMs?: number },
   ): Promise<T> {
     let descriptor = await this.ensureDescriptor()
+    const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs
     try {
-      return await this.rawJsonRequest<T>(descriptor, method, routePath, body)
+      return await this.rawJsonRequest<T>(descriptor, method, routePath, body, timeoutMs)
     } catch (error) {
       const isAuthRetry = error instanceof CoreHttpError && error.statusCode === 401
       const isTransportError = isRetryableTransportError(error)
@@ -807,8 +817,8 @@ export class CoreManager {
       const canRetryAmbiguousDrop = method === 'GET' || options?.retryOnTransportError === true
       const isTransportRetry =
         options?.retryOnTransportError !== false &&
-        isTransportError &&
-        (isConnectionRefusedError(error) || canRetryAmbiguousDrop)
+        ((isTransportError && (isConnectionRefusedError(error) || canRetryAmbiguousDrop)) ||
+          (isTimeout && canRetryAmbiguousDrop))
       if (isAuthRetry || isTransportError || isTimeout) {
         this.invalidateDescriptor(descriptor)
       }
@@ -816,7 +826,7 @@ export class CoreManager {
         throw error
       }
       descriptor = await this.ensureDescriptor()
-      return this.rawJsonRequest<T>(descriptor, method, routePath, body)
+      return this.rawJsonRequest<T>(descriptor, method, routePath, body, timeoutMs)
     }
   }
 
@@ -846,13 +856,12 @@ export class CoreManager {
     conversationId: ConversationId,
     input: SendConversationInput,
   ): Promise<SendConversationResult> {
-    const hasDedupRequestId =
-      typeof input.requestId === 'string' && input.requestId.trim().length > 0
+    const hasDedupKey = typeof input.requestId === 'string' && input.requestId.trim().length > 0
     return this.request<SendConversationResult>(
       'POST',
       `/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
       input,
-      hasDedupRequestId ? { retryOnTransportError: true } : undefined,
+      hasDedupKey ? { retryOnTransportError: true } : undefined,
     )
   }
 
@@ -2160,6 +2169,7 @@ export class CoreManager {
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/agent/reply`,
       input,
+      { retryOnTransportError: false },
     )
   }
 
@@ -2264,12 +2274,10 @@ export class CoreManager {
     let currentReq: http.ClientRequest | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
     let backoffMs = 400
-
-    let isReconnect = false
+    let verifyDescriptorOnNextConnect = false
 
     const scheduleReconnect = () => {
       if (closed || this.stopping || reconnectTimer) return
-      isReconnect = true
       const wait = backoffMs
       backoffMs = Math.min(backoffMs * 2, 5_000)
       reconnectTimer = setTimeout(() => {
@@ -2280,10 +2288,13 @@ export class CoreManager {
 
     const connect = async () => {
       if (closed || this.stopping) return
+      const shouldVerify = verifyDescriptorOnNextConnect
+      verifyDescriptorOnNextConnect = false
       let descriptor: CoreIpcDescriptor
       try {
-        descriptor = await this.ensureDescriptor(isReconnect)
+        descriptor = await this.ensureDescriptor(shouldVerify)
       } catch (error) {
+        verifyDescriptorOnNextConnect = true
         options.onDescriptorError?.()
         options.onError?.(error instanceof Error ? error : new Error(String(error)))
         scheduleReconnect()
@@ -2312,6 +2323,8 @@ export class CoreManager {
             res.resume()
             if (res.statusCode === 401) {
               this.invalidateDescriptor(descriptor)
+            } else {
+              verifyDescriptorOnNextConnect = true
             }
             options.onHttpErrorStatus?.(res.statusCode)
             options.onError?.(
@@ -2362,6 +2375,7 @@ export class CoreManager {
           res.on('end', () => {
             flushFrame()
             if (!closed && !this.stopping) {
+              verifyDescriptorOnNextConnect = true
               options.onDisconnect?.()
               scheduleReconnect()
             }
@@ -2370,6 +2384,8 @@ export class CoreManager {
             if (!closed && !this.stopping) {
               if (isConnectionRefusedError(error)) {
                 this.invalidateDescriptor(descriptor)
+              } else {
+                verifyDescriptorOnNextConnect = true
               }
               options.onDisconnect?.()
               options.onError?.(error)
@@ -2384,6 +2400,8 @@ export class CoreManager {
         if (!closed && !this.stopping) {
           if (isConnectionRefusedError(error)) {
             this.invalidateDescriptor(descriptor)
+          } else {
+            verifyDescriptorOnNextConnect = true
           }
           options.onDisconnect?.()
           options.onError?.(error)
