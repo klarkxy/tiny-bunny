@@ -349,7 +349,8 @@ export function resolveDynamicMcpDispatchPlan(
     return {
       agent: NATIVE_BUILTIN_ROLE_NAMES.verifier,
       mcpServers: [],
-      reason: 'Read-only independent verification routed to native built-in verifier.',
+      reason:
+        'Read-only independent verification routed to native built-in verifier subagent (invoke via task(agent_name="verifier", model, effort)).',
     };
   }
 

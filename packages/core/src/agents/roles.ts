@@ -249,7 +249,7 @@ export const TINY_BUNNY_ROLE_CAPABILITIES: readonly RoleCapabilityDescriptor[] =
     modelInheritance: 'worker-or-parent',
     summary: 'Native multi-session collaboration Supervisor (`mavis`) using native `task`/`task_append`.',
     runtimeBoundaryNote:
-      'Trusted built-in (`isAuthoritativeMainProfile=true`): exposes native task/task_append/task_query/task_output/task_stop while withholding all coordinator assignment_* tools; never inherits Planner model.',
+      'Trusted built-in (`isAuthoritativeMainProfile=true`): exposes native task/task_append/task_query/task_output/task_stop while withholding all coordinator assignment_* tools; policy defaults to cheap worker model and never inherits Planner (today runtime inherits bunnyTaskModel/defaultModel until #46 single-catalog role binding wires per-role selection).',
   }),
   Object.freeze({
     role: 'worker',
@@ -652,6 +652,20 @@ export function resolveRoleModelBinding(input: {
     }
   })();
 
+  const dedicatedPlannerModelKey = (() => {
+    const plannerKey = models?.planner?.model?.trim();
+    if (!plannerKey) return undefined;
+    if (plannerKey === models?.worker?.model?.trim() || plannerKey === models?.bunny?.model?.trim()) {
+      return undefined;
+    }
+    return plannerKey;
+  })();
+
+  const isForbiddenPlannerEscalation = (candidate: AgentModelSpec | undefined): boolean => {
+    const key = candidate?.model?.trim();
+    return Boolean(role !== 'planner' && dedicatedPlannerModelKey && key === dedicatedPlannerModelKey);
+  };
+
   const inheritedSpec: AgentModelSpec | undefined = (() => {
     switch (role) {
       case 'worker-full':
@@ -660,20 +674,15 @@ export function resolveRoleModelBinding(input: {
         return models?.worker;
       case 'worker':
       case 'explore':
-      case 'verifier':
-        return fallbackModel ?? models?.worker;
+      case 'verifier': {
+        const preferredParent = !isForbiddenPlannerEscalation(fallbackModel)
+          ? fallbackModel
+          : undefined;
+        return preferredParent ?? models?.worker;
+      }
       default:
         return undefined;
     }
-  })();
-
-  const dedicatedPlannerModelKey = (() => {
-    const plannerKey = models?.planner?.model?.trim();
-    if (!plannerKey) return undefined;
-    if (plannerKey === models?.worker?.model?.trim() || plannerKey === models?.bunny?.model?.trim()) {
-      return undefined;
-    }
-    return plannerKey;
   })();
 
   const safeFallback: AgentModelSpec | undefined = (() => {
@@ -686,7 +695,7 @@ export function resolveRoleModelBinding(input: {
       if (!key) continue;
       if (explicitSpec?.model?.trim() && key === explicitSpec.model.trim()) continue;
       // Never silently escalate non-planner roles onto a dedicated expensive Planner model.
-      if (role !== 'planner' && dedicatedPlannerModelKey && key === dedicatedPlannerModelKey) {
+      if (isForbiddenPlannerEscalation(candidate)) {
         continue;
       }
       if (isModelAvailableInCatalog(candidate, availableModels)) {
@@ -729,7 +738,10 @@ export function resolveRoleModelBinding(input: {
   if (inheritedSpec?.model?.trim()) {
     const mergedInherited = mergeModelSpec(inheritedSpec, explicitSpec);
     const key = mergedInherited?.model?.trim() ?? inheritedSpec.model.trim();
-    if (isModelAvailableInCatalog(mergedInherited, availableModels)) {
+    if (
+      !isForbiddenPlannerEscalation(mergedInherited) &&
+      isModelAvailableInCatalog(mergedInherited, availableModels)
+    ) {
       return {
         role,
         ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
@@ -739,10 +751,11 @@ export function resolveRoleModelBinding(input: {
       };
     }
     if (safeFallback) {
+      const mergedFallback = mergeModelSpec(safeFallback, explicitSpec);
       return {
         role,
         ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
-        effectiveModel: safeFallback,
+        effectiveModel: mergedFallback,
         status: 'fallback',
         staleModelKey: key,
         reason: `Inherited model "${key}" for role "${role}" is unavailable in active catalog; falling back to ${safeFallback.model}.`,
@@ -757,13 +770,17 @@ export function resolveRoleModelBinding(input: {
     };
   }
 
-  if (isModelAvailableInCatalog(fallbackModel, availableModels)) {
+  if (
+    !isForbiddenPlannerEscalation(fallbackModel) &&
+    isModelAvailableInCatalog(fallbackModel, availableModels)
+  ) {
+    const mergedDefault = mergeModelSpec(fallbackModel, explicitSpec);
     return {
       role,
       ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
-      effectiveModel: fallbackModel,
+      effectiveModel: mergedDefault,
       status: 'inherited',
-      reason: `Role "${role}" inherits runtime default model ${fallbackModel!.model}.`,
+      reason: `Role "${role}" inherits runtime default model ${mergedDefault!.model}.`,
     };
   }
 

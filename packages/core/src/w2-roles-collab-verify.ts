@@ -740,6 +740,46 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       );
       assert.equal(staleSupervisorNoEscalation.staleModelKey, 'removed-provider/old-worker');
 
+      // Non-planner roles MUST NOT inherit or fall back to dedicated Planner model via fallbackModel either!
+      for (const nonPlannerRole of ['worker', 'explore', 'verifier', 'bunny', 'supervisor', 'worker-lite'] as const) {
+        const blockedEscalation = resolveRoleModelBinding({
+          role: nonPlannerRole,
+          models: { planner: fourTier.planner },
+          availableModels: onlyPlannerCatalog,
+          fallbackModel: fourTier.planner,
+        });
+        assert.equal(
+          blockedEscalation.status,
+          'unavailable',
+          `Role "${nonPlannerRole}" must NEVER inherit dedicated Planner via fallbackModel`,
+        );
+      }
+      // When fallbackModel is Planner but cheap worker IS in catalog, worker/explore/verifier pick cheap worker instead!
+      const workerCatalog = new Set<string>([
+        'custom_provider:w2-mock/w2-planner-reasoner',
+        'custom_provider:w2-mock/w2-worker-cheap',
+      ]);
+      for (const childRole of ['worker', 'explore', 'verifier'] as const) {
+        const pickedWorker = resolveRoleModelBinding({
+          role: childRole,
+          models: { planner: fourTier.planner, worker: fourTier.worker },
+          availableModels: workerCatalog,
+          fallbackModel: fourTier.planner,
+        });
+        assert.equal(pickedWorker.status, 'inherited');
+        assert.equal(pickedWorker.effectiveModel?.model, 'custom_provider:w2-mock/w2-worker-cheap');
+      }
+      // Explicit effort without model on a role inheriting fallbackModel preserves explicit effort!
+      const effortPreserved = resolveRoleModelBinding({
+        role: 'verifier',
+        models: { verifier: { effort: 'low' }, planner: fourTier.planner },
+        availableModels: workerCatalog,
+        fallbackModel: fourTier.worker,
+      });
+      assert.equal(effortPreserved.status, 'inherited');
+      assert.equal(effortPreserved.effectiveModel?.model, 'custom_provider:w2-mock/w2-worker-cheap');
+      assert.equal(effortPreserved.effectiveModel?.effort, 'low');
+
       // Rendered catalog advertises honest native roles (mavis / explore / worker / verifier) and zero swarm-* roles
       const renderedCatalog = renderCapabilityCatalog([]);
       assert.ok(renderedCatalog.includes('mavis'));
@@ -763,6 +803,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       const roleModelsObserved = new Map<string, string>();
       let verifierWriteBlockedMsg = '';
       let invalidVerifierModelError = '';
+      let otherOwnerTaskId = '';
+      let otherOwnerChildReentered = false;
       let supervisorNonOwnerError = '';
       let supervisorTaskQueryResult = '';
 
@@ -793,6 +835,43 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           if (role === 'tool' && lastToolText.includes('delivered')) {
             return { text: 'Delivered.' };
           }
+          if (latestUser.includes('G1-OTHER-OWNER-DONE')) {
+            if (role !== 'tool') {
+              return {
+                toolCalls: [
+                  {
+                    name: 'send_to_user',
+                    arguments: { content: '对照会话已创建真实子任务：G1-OTHER-OWNER-DONE。', end_turn: true },
+                  },
+                ],
+              };
+            }
+            return { text: 'Done.' };
+          }
+          if (!latestUser.includes('<task-report') && latestUser.includes('RUN-G1-OTHER-OWNER')) {
+            if (role !== 'tool') {
+              return {
+                toolCalls: [
+                  {
+                    name: 'assignment_create',
+                    arguments: {
+                      title: 'G1跨会话归属对照任务',
+                      content: 'G1-OTHER-OWNER-SUPERVISOR',
+                      user_words: 'RUN-G1-OTHER-OWNER',
+                      done_when: ['创建一个由本会话拥有的真实子任务'],
+                      agent_name: NATIVE_BUILTIN_ROLE_NAMES.supervisor,
+                      ...(g1SpaceId ? { space: g1SpaceId } : {}),
+                    },
+                  },
+                ],
+              };
+            }
+            return {
+              toolCalls: [
+                { name: 'send_to_user', arguments: { content: '已启动对照归属会话。', end_turn: true } },
+              ],
+            };
+          }
           if (latestUser.includes('G1-ROLE-AUDIT-DONE')) {
             if (role !== 'tool') {
               return {
@@ -806,7 +885,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             }
             return { text: 'Done.' };
           }
-          if (latestUser.includes('RUN-G1-ROLE-AUDIT')) {
+          if (!latestUser.includes('<task-report') && latestUser.includes('RUN-G1-ROLE-AUDIT')) {
             if (role !== 'tool') {
               return {
                 toolCalls: [
@@ -831,6 +910,35 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             };
           }
           return { toolCalls: [{ name: 'send_to_user', arguments: { content: 'ok', end_turn: true } }] };
+        }
+
+        if (fullText.includes('G1-OTHER-OWNER-SUPERVISOR')) {
+          const otherChildOut = findToolMessageByCallId(req.messages, 'call_g1_other_child');
+          if (!otherChildOut) {
+            return {
+              toolCalls: [
+                {
+                  id: 'call_g1_other_child',
+                  name: 'task',
+                  arguments: {
+                    description: 'Other owner real child task',
+                    prompt: 'G1-OTHER-OWNER-CHILD',
+                    agent_name: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+                    run_in_background: false,
+                  },
+                },
+              ],
+            };
+          }
+          const tm = /task_id="([^"]+)"/u.exec(otherChildOut);
+          if (tm?.[1]) otherOwnerTaskId = tm[1];
+          return { text: 'G1-OTHER-OWNER-DONE' };
+        }
+        if (fullText.includes('G1-OTHER-OWNER-CHILD')) {
+          if (fullText.includes('UNAUTHORIZED-CROSS-SESSION-APPEND')) {
+            otherOwnerChildReentered = true;
+          }
+          return { text: 'other-owner-child-ok' };
         }
 
         if (fullText.includes('AUDIT-SUPERVISOR-ROLES')) {
@@ -914,8 +1022,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           const badModelOut = findToolMessageByCallId(req.messages, 'call_g1_verifier_bad_model') ?? '';
           invalidVerifierModelError = badModelOut;
 
-          // Step 2: Live-verify `task_query` works on Supervisor AND non-owner `task_append` is refused
+          // Step 2: Live-verify `task_query` works on Supervisor AND real cross-session non-owner `task_append` is refused
           if (!findToolMessageByCallId(req.messages, 'call_g1_unowned_append')) {
+            assert.ok(otherOwnerTaskId, 'Must capture real task_id from another Supervisor session');
             return {
               toolCalls: [
                 {
@@ -927,8 +1036,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                   id: 'call_g1_unowned_append',
                   name: 'task_append',
                   arguments: {
-                    task_id: 'task_not_owned_by_supervisor_001',
-                    content: 'unauthorized append attempt',
+                    task_id: otherOwnerTaskId,
+                    content: 'UNAUTHORIZED-CROSS-SESSION-APPEND attempt',
                   },
                 },
               ],
@@ -1084,6 +1193,30 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           );
         }
 
+        // First create a real child task owned by a separate Supervisor session so we test real cross-session owner enforcement
+        await rawHttpRequest({
+          port: g1Server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(g1Server.ownerToken, g1Server.port),
+          body: JSON.stringify({
+            requestId: 'req-w2-g1-other-owner',
+            deliveryMode: 'send',
+            text: 'RUN-G1-OTHER-OWNER',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        await waitUntil(
+          () =>
+            g1Server.engine
+              .getSnapshot()
+              .state.bunny.messages.some((m) => msgText(m).includes('G1-OTHER-OWNER-DONE')),
+          'G1 other-owner child task creation to complete',
+          25_000,
+        );
+        assert.ok(otherOwnerTaskId, 'Other Supervisor session must produce a real child task_id');
+
         await rawHttpRequest({
           port: g1Server.port,
           method: 'POST',
@@ -1107,10 +1240,20 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         );
         await g1Server.engine.waitForIdle();
 
-        // Assert actual runtime models: strong Planner runs on w2-planner-reasoner, daily Supervisor stays low-cost!
+        // Assert actual runtime models: strong Planner runs on w2-planner-reasoner, daily roles stay low-cost!
         assert.equal(roleModelsObserved.get('planner'), 'w2-planner-reasoner');
         assert.equal(roleModelsObserved.get('supervisor'), 'w2-bunny-model');
         assert.equal(roleModelsObserved.get('worker-lite'), 'w2-worker-cheap');
+        assert.ok(
+          roleModelsObserved.get('builtin-worker') &&
+            roleModelsObserved.get('builtin-worker') !== 'w2-planner-reasoner',
+          `Built-in worker must not escalate to Planner; got: ${roleModelsObserved.get('builtin-worker')}`,
+        );
+        assert.ok(
+          roleModelsObserved.get('explore') &&
+            roleModelsObserved.get('explore') !== 'w2-planner-reasoner',
+          `Built-in explore must not escalate to Planner; got: ${roleModelsObserved.get('explore')}`,
+        );
         assert.equal(
           roleModelsObserved.get('verifier'),
           'w2-verifier-model',
@@ -1205,9 +1348,26 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             invalidVerifierModelError.toLowerCase().includes('catalog'),
           `Unavailable verifier model must surface explicit failure; got: ${invalidVerifierModelError}`,
         );
+        const nonOwnerLower = supervisorNonOwnerError.toLowerCase();
         assert.ok(
-          supervisorNonOwnerError.length > 0,
-          'Unowned task_append must return explicit refusal/error',
+          nonOwnerLower.includes('error') ||
+            nonOwnerLower.includes('owner') ||
+            nonOwnerLower.includes('belong') ||
+            nonOwnerLower.includes('denied') ||
+            nonOwnerLower.includes('not found') ||
+            nonOwnerLower.includes('cannot'),
+          `Cross-session non-owner task_append must fail with explicit refusal/error; got: ${supervisorNonOwnerError}`,
+        );
+        assert.ok(
+          !nonOwnerLower.includes('mode="activated"') &&
+            !nonOwnerLower.includes('mode="queued"') &&
+            !nonOwnerLower.includes('mode="steered"'),
+          `Cross-session non-owner task_append must NEVER succeed; got: ${supervisorNonOwnerError}`,
+        );
+        assert.equal(
+          otherOwnerChildReentered,
+          false,
+          'Other Supervisor session child task must NEVER be re-entered by unauthorized cross-session task_append',
         );
 
         pass('Issue #30 role matrix, model routing, read-only verifier protection, user verifier model control & stale provider detection verified');
@@ -1701,20 +1861,21 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         );
         assert.equal(plannerCallCount, 0, 'Simple task must NOT invoke Planner');
 
-        // 2. Existing user plan -> skips Planner + querying native Plan does NOT auto-invoke Planner or create 2nd Goal!
+        // 2. Existing user plan -> skips Planner + querying native Plan/Goal routes does NOT auto-invoke Planner or create 2nd Goal!
         const goalsBefore = await rawHttpRequest({
           port: g2Server.port,
           method: 'GET',
-          path: '/v1/cli/chat/goals?conversationId=bunny',
+          path: '/v1/cli/chat/conversations/bunny/goal',
           headers: authHeaders(g2Server.ownerToken, g2Server.port),
         });
+        assert.equal(goalsBefore.status, 200, 'Native GET /v1/cli/chat/conversations/bunny/goal must return 200');
         const planBefore = await rawHttpRequest({
           port: g2Server.port,
           method: 'GET',
-          path: '/v1/cli/chat/plan?conversationId=bunny',
+          path: '/v1/cli/chat/conversations/bunny/plan',
           headers: authHeaders(g2Server.ownerToken, g2Server.port),
         });
-        assert.ok(planBefore.status === 200 || planBefore.status === 404);
+        assert.equal(planBefore.status, 200, 'Native GET /v1/cli/chat/conversations/bunny/plan must return 200');
 
         await rawHttpRequest({
           port: g2Server.port,
@@ -1739,17 +1900,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         const goalsAfter = await rawHttpRequest({
           port: g2Server.port,
           method: 'GET',
-          path: '/v1/cli/chat/goals?conversationId=bunny',
+          path: '/v1/cli/chat/conversations/bunny/goal',
           headers: authHeaders(g2Server.ownerToken, g2Server.port),
         });
+        assert.equal(goalsAfter.status, 200, 'Native GET /v1/cli/chat/conversations/bunny/goal after dispatch must return 200');
         assert.equal(plannerCallCount, 0, 'Existing plan + native Plan inspection must NOT invoke Planner');
-        if (goalsBefore.status === 200 && goalsAfter.status === 200) {
-          assert.equal(
-            goalsAfter.body,
-            goalsBefore.body,
-            'User-provided plan must NOT create a duplicate second work Goal',
-          );
-        }
+        assert.equal(
+          goalsAfter.body,
+          goalsBefore.body,
+          'User-provided plan must NOT create a duplicate second work Goal',
+        );
 
         // 3. Complex planning lifecycle -> Planner Round 1 -> Artifact persisted -> Routine rework skips Planner -> Replan via task_append -> Archived Planner explicitly reopened!
         await rawHttpRequest({
