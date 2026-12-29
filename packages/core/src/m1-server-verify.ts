@@ -8,6 +8,7 @@ import {
   rmSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
@@ -40,6 +41,7 @@ import {
 import { renameWithRetry } from './server/event-log.js';
 import {
   CoreEventLog,
+  TinyBunnyCoreEngine,
   getIpcDescriptorPath,
   parseCursorSequence,
   readIpcDescriptor,
@@ -4466,6 +4468,489 @@ export async function runM1ServerVerify(options: {
       pass('P0 Margo R2 regressions (atomic MiniApp turn-over, lost hidden session context replay, symlink swap & msf1 HEIF) verified');
     } finally {
       await p0R2AttServer.close().catch(() => undefined);
+    }
+
+    // -----------------------------------------------------------------------
+    // 22. Dirty-checked batched sync & manifest mtime/size cache regression
+    // -----------------------------------------------------------------------
+    const syncBenchDataDir = path.join(dataDir, 'sync-dirty-batch-verify');
+    mkdirSync(syncBenchDataDir, { recursive: true });
+    const syncEngine = new TinyBunnyCoreEngine({
+      dataDir: syncBenchDataDir,
+      runtimeMode: 'offline',
+    });
+    try {
+      const ITEM_COUNT = 50;
+      const pluginsRoot = path.join(syncBenchDataDir, 'plugins');
+      mkdirSync(pluginsRoot, { recursive: true });
+
+      for (let i = 0; i < ITEM_COUNT; i += 1) {
+        const id = `sync-app-${String(i).padStart(2, '0')}`;
+        const pkgRoot = path.join(pluginsRoot, id);
+        mkdirSync(path.join(pkgRoot, '.minimax-plugin'), { recursive: true });
+        mkdirSync(path.join(pkgRoot, 'miniapp'), { recursive: true });
+        writeFileSync(
+          path.join(pkgRoot, '.minimax-plugin', 'plugin.json'),
+          JSON.stringify({
+            name: id,
+            displayName: `Sync App ${i}`,
+            description: `Initial description ${i}`,
+            category: 'tools',
+          }),
+          'utf8',
+        );
+        writeFileSync(
+          path.join(pkgRoot, 'miniapp', 'miniapp.json'),
+          JSON.stringify({
+            surface: { window: { width: 800, height: 600 } },
+            agentAccess: ['session.read'],
+            agentConcurrency: 2,
+          }),
+          'utf8',
+        );
+      }
+
+      const baseTime = 1_760_000_000_000;
+      const liveMiniApps: Array<{
+        pluginId: string;
+        displayName?: string;
+        description?: string;
+        runtime: { status: string; errorCode?: string };
+      }> = Array.from({ length: ITEM_COUNT }, (_, i) => ({
+        pluginId: `sync-app-${String(i).padStart(2, '0')}`,
+        runtime: { status: 'stopped' },
+      }));
+
+      const dispatchedTasks: Array<{
+        sessionId: string;
+        title: string;
+        status: string;
+        assignmentCompletionState: string;
+        updatedAtMs: number;
+      }> = Array.from({ length: ITEM_COUNT }, (_, i) => ({
+        sessionId: `sync-task-${String(i).padStart(2, '0')}`,
+        title: `Sync Task ${i}`,
+        status: 'running',
+        assignmentCompletionState: 'running',
+        updatedAtMs: baseTime + i * 1000,
+      }));
+
+      const fakeHost = {
+        host: {
+          application: {
+            miniApps: {
+              list: async () => ({ miniApps: liveMiniApps }),
+            },
+          },
+        },
+        cliService: {
+          listDispatchedTaskSessions: async () => dispatchedTasks,
+        },
+        syncAppDetails: async () => undefined,
+        syncCapabilityCatalog: async () => undefined,
+      };
+
+      const internal = syncEngine as unknown as {
+        bunnyMainSessionId?: string;
+        persistState: () => void;
+        settings: { persistSettings: () => void; applyChange: (change: unknown) => unknown };
+        events: { emit: (payload: { type: string; [key: string]: unknown }) => unknown };
+        miniAppSurfaceWindows: Map<string, { width?: number; height?: number }>;
+        miniAppAgentAccess: Map<string, string[]>;
+        miniAppAgentConcurrency: Map<string, number>;
+        miniAppAgentGateway: { syncGrant: (id: string, meta: unknown) => void };
+        syncMiniAppsFromLiveRuntime: (host: unknown) => Promise<void>;
+        syncTasksFromLiveRuntime: (host: unknown) => Promise<void>;
+      };
+      internal.bunnyMainSessionId = 'bunny-sync-verify-main';
+
+      let stateWrites = 0;
+      let settingsWrites = 0;
+      let taskEvents = 0;
+      let miniAppEvents = 0;
+
+      const origPersistState = internal.persistState.bind(syncEngine);
+      internal.persistState = () => {
+        stateWrites += 1;
+        return origPersistState();
+      };
+      const origPersistSettings = internal.settings.persistSettings.bind(internal.settings);
+      internal.settings.persistSettings = () => {
+        settingsWrites += 1;
+        return origPersistSettings();
+      };
+      const origEmit = internal.events.emit.bind(internal.events);
+      internal.events.emit = (payload) => {
+        if (payload?.type === 'task.changed') taskEvents += 1;
+        if (payload?.type === 'miniapp.changed') miniAppEvents += 1;
+        return origEmit(payload);
+      };
+
+      const resetCounters = () => {
+        stateWrites = 0;
+        settingsWrites = 0;
+        taskEvents = 0;
+        miniAppEvents = 0;
+      };
+
+      // Initial MiniApp sync: 50 new MiniApps -> 1 batched state.json write, 1 batched settings.json write
+      resetCounters();
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 1, 'Initial 50-item MiniApp sync must batch into 1 state.json write');
+      assert.equal(settingsWrites, 1, 'Initial 50-item MiniApp sync must batch into 1 settings.json write');
+      assert.equal(miniAppEvents, ITEM_COUNT);
+
+      // Second MiniApp sync with 0 changes -> 0 writes, 0 events
+      resetCounters();
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 0, 'Unchanged 50-item MiniApp sync must perform 0 state.json writes');
+      assert.equal(settingsWrites, 0, 'Unchanged 50-item MiniApp sync must perform 0 settings.json writes');
+      assert.equal(miniAppEvents, 0, 'Unchanged 50-item MiniApp sync must emit 0 miniapp.changed events');
+
+      // Single MiniApp change -> 1 state write, 1 settings write
+      liveMiniApps[0]!.runtime = { status: 'failed', errorCode: 'BOOM' };
+      resetCounters();
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 1, 'Single-change MiniApp sync must perform 1 state.json write');
+      assert.equal(settingsWrites, 1, 'Single-change MiniApp sync must perform 1 settings.json write');
+      assert.equal(miniAppEvents, 1);
+
+      // 10 of 50 MiniApps change -> 1 state write, <= 1 settings write
+      for (let i = 0; i < 10; i += 1) {
+        liveMiniApps[i]!.displayName = `Renamed App ${i}`;
+      }
+      resetCounters();
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 1, '10-of-50 changed MiniApp sync must perform exactly 1 state.json write');
+      assert.ok(settingsWrites <= 1, '10-of-50 changed MiniApp sync must perform at most 1 settings.json write');
+      assert.equal(settingsWrites, 1);
+      assert.equal(miniAppEvents, 10);
+
+      // Disabled connection preserved without rewriting settings.json on unchanged sync
+      resetCounters();
+      internal.settings.applyChange({ kind: 'connection', id: 'sync-app-01', enabled: false });
+      assert.equal(settingsWrites, 1, 'SettingsStore.applyChange must immediately persist settings.json');
+      resetCounters();
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 0);
+      assert.equal(settingsWrites, 0, 'Disabled connection must stay clean across unchanged MiniApp sync');
+      const disabledConn = syncEngine
+        .getSettings()
+        .connections.find((c) => c.id === 'sync-app-01');
+      assert.equal(disabledConn?.enabled, false);
+      assert.equal(disabledConn?.state, 'disconnected');
+
+      // Manifest stat cache invalidation split into two independent steps:
+      // Step 1: modify ONLY plugin.json -> verify plugin metadata reloads while miniapp.json stays intact
+      const app00Root = path.join(pluginsRoot, 'sync-app-00');
+      const app00PluginJson = path.join(app00Root, '.minimax-plugin', 'plugin.json');
+      const app00MiniAppJson = path.join(app00Root, 'miniapp', 'miniapp.json');
+      liveMiniApps[0]!.displayName = undefined;
+      writeFileSync(
+        app00PluginJson,
+        JSON.stringify({
+          name: 'sync-app-00',
+          displayName: 'Manifest Reloaded App 0',
+          description: 'Updated description from plugin.json',
+          category: 'analytics',
+        }),
+        'utf8',
+      );
+      const futureTime1 = new Date(Date.now() + 5_000);
+      utimesSync(app00PluginJson, futureTime1, futureTime1);
+      resetCounters();
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 1);
+      assert.equal(settingsWrites, 1);
+      const reloadedApp = syncEngine
+        .getSnapshot()
+        .state.board.miniapps.find((a) => a.id === 'sync-app-00');
+      assert.equal(reloadedApp?.name, 'Manifest Reloaded App 0');
+      assert.equal(reloadedApp?.purpose, 'Updated description from plugin.json');
+      assert.equal(reloadedApp?.category, 'analytics');
+      assert.equal(internal.miniAppSurfaceWindows.get('sync-app-00')?.width, 800);
+      assert.equal(internal.miniAppAgentConcurrency.get('sync-app-00'), 2);
+
+      // Step 2: modify ONLY miniapp.json -> verify surface/agent metadata reloads independently
+      writeFileSync(
+        app00MiniAppJson,
+        JSON.stringify({
+          surface: { window: { width: 1280, height: 720 } },
+          agentAccess: ['session.read', 'session.run'],
+          agentConcurrency: 6,
+        }),
+        'utf8',
+      );
+      const futureTime2 = new Date(Date.now() + 10_000);
+      utimesSync(app00MiniAppJson, futureTime2, futureTime2);
+      resetCounters();
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 0, 'Surface-only miniapp.json edit must not rewrite unchanged board state');
+      assert.equal(settingsWrites, 0);
+      assert.equal(internal.miniAppSurfaceWindows.get('sync-app-00')?.width, 1280);
+      assert.equal(internal.miniAppAgentConcurrency.get('sync-app-00'), 6);
+      assert.deepEqual(internal.miniAppAgentAccess.get('sync-app-00'), ['session.read', 'session.run']);
+
+      // Corrupted miniapp/miniapp.json must still fall back to valid liveboard/liveboard.json
+      const app03Root = path.join(pluginsRoot, 'sync-app-03');
+      const app03MiniAppJson = path.join(app03Root, 'miniapp', 'miniapp.json');
+      const app03LiveboardDir = path.join(app03Root, 'liveboard');
+      const app03LiveboardJson = path.join(app03LiveboardDir, 'liveboard.json');
+      mkdirSync(app03LiveboardDir, { recursive: true });
+      writeFileSync(app03MiniAppJson, '{corrupted-json', 'utf8');
+      writeFileSync(
+        app03LiveboardJson,
+        JSON.stringify({
+          surface: { window: { width: 960, height: 640 } },
+          agentAccess: ['session.read'],
+          agentConcurrency: 3,
+        }),
+        'utf8',
+      );
+      const futureTime3 = new Date(Date.now() + 15_000);
+      utimesSync(app03MiniAppJson, futureTime3, futureTime3);
+      utimesSync(app03LiveboardJson, futureTime3, futureTime3);
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(
+        internal.miniAppSurfaceWindows.get('sync-app-03')?.width,
+        960,
+        'Corrupted miniapp.json must fall back to liveboard.json surface window',
+      );
+      assert.deepEqual(
+        internal.miniAppAgentAccess.get('sync-app-03'),
+        ['session.read'],
+        'Corrupted miniapp.json must fall back to liveboard.json agentAccess',
+      );
+      assert.equal(
+        internal.miniAppAgentConcurrency.get('sync-app-03'),
+        3,
+        'Corrupted miniapp.json must fall back to liveboard.json agentConcurrency',
+      );
+
+      // Updating liveboard.json while miniapp.json stays corrupted must invalidate cache
+      writeFileSync(
+        app03LiveboardJson,
+        JSON.stringify({
+          surface: { window: { width: 1024, height: 700 } },
+          agentAccess: ['session.read', 'session.run'],
+          agentConcurrency: 4,
+        }),
+        'utf8',
+      );
+      const futureTime4 = new Date(Date.now() + 20_000);
+      utimesSync(app03LiveboardJson, futureTime4, futureTime4);
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(internal.miniAppSurfaceWindows.get('sync-app-03')?.width, 1024);
+      assert.equal(internal.miniAppAgentConcurrency.get('sync-app-03'), 4);
+
+      // Repairing miniapp.json must invalidate cache and take precedence over liveboard.json
+      writeFileSync(
+        app03MiniAppJson,
+        JSON.stringify({
+          surface: { window: { width: 1440, height: 900 } },
+          agentAccess: ['session.run'],
+          agentConcurrency: 8,
+        }),
+        'utf8',
+      );
+      const futureTime5 = new Date(Date.now() + 25_000);
+      utimesSync(app03MiniAppJson, futureTime5, futureTime5);
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(internal.miniAppSurfaceWindows.get('sync-app-03')?.width, 1440);
+      assert.equal(internal.miniAppAgentConcurrency.get('sync-app-03'), 8);
+      assert.deepEqual(internal.miniAppAgentAccess.get('sync-app-03'), ['session.run']);
+
+      // Batched flush failure retry: persistState failure must not skip flushSettings,
+      // and next 0-change sync must retry persistState until it succeeds.
+      liveMiniApps[4]!.displayName = 'Retry State App 4';
+      let failNextStatePersist = true;
+      internal.persistState = () => {
+        if (failNextStatePersist) {
+          failNextStatePersist = false;
+          throw new Error('simulated state.json write failure');
+        }
+        stateWrites += 1;
+        return origPersistState();
+      };
+      resetCounters();
+      await assert.rejects(
+        () => internal.syncMiniAppsFromLiveRuntime(fakeHost),
+        /simulated state\.json write failure/,
+      );
+      assert.equal(stateWrites, 0);
+      assert.equal(
+        settingsWrites,
+        1,
+        'persistState failure must not prevent settings.flushSettings() in finally',
+      );
+      resetCounters();
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 1, 'Next 0-change sync must retry pending state.json persist');
+      assert.equal(settingsWrites, 0, 'Already-flushed settings.json must not rewrite on retry');
+      resetCounters();
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 0, 'Subsequent 0-change sync must be clean after retry succeeds');
+      assert.equal(settingsWrites, 0);
+
+      // Batched flush failure retry: persistSettings failure must retry on next 0-change sync.
+      liveMiniApps[5]!.displayName = 'Retry Settings App 5';
+      let failNextSettingsPersist = true;
+      internal.settings.persistSettings = () => {
+        if (failNextSettingsPersist) {
+          failNextSettingsPersist = false;
+          throw new Error('simulated settings.json write failure');
+        }
+        settingsWrites += 1;
+        return origPersistSettings();
+      };
+      resetCounters();
+      await assert.rejects(
+        () => internal.syncMiniAppsFromLiveRuntime(fakeHost),
+        /simulated settings\.json write failure/,
+      );
+      assert.equal(stateWrites, 1, 'state.json must still persist when settings flush fails');
+      assert.equal(settingsWrites, 0);
+      resetCounters();
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 0, 'Already-flushed state.json must not rewrite on settings retry');
+      assert.equal(settingsWrites, 1, 'Next 0-change sync must retry pending settings.json persist');
+      resetCounters();
+      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 0);
+      assert.equal(settingsWrites, 0);
+
+      // Mid-loop exception in syncMiniAppsFromLiveRuntime must still flush partial mutations in finally
+      liveMiniApps[0]!.displayName = 'Partial Flush App 0';
+      const origSyncGrant = internal.miniAppAgentGateway.syncGrant.bind(internal.miniAppAgentGateway);
+      let failOnceOnApp01 = true;
+      internal.miniAppAgentGateway.syncGrant = (id, meta) => {
+        if (failOnceOnApp01 && id === 'sync-app-01') {
+          failOnceOnApp01 = false;
+          throw new Error('simulated mid-loop syncGrant failure');
+        }
+        return origSyncGrant(id, meta);
+      };
+      resetCounters();
+      try {
+        await assert.rejects(
+          () => internal.syncMiniAppsFromLiveRuntime(fakeHost),
+          /simulated mid-loop syncGrant failure/,
+        );
+      } finally {
+        internal.miniAppAgentGateway.syncGrant = origSyncGrant;
+      }
+      assert.equal(stateWrites, 1, 'Mid-loop exception must still flush partial state.json changes');
+      assert.equal(settingsWrites, 1, 'Mid-loop exception must still flush partial settings.json changes');
+
+      // Initial 50-task sync -> 1 batched state write, 50 task.changed events
+      resetCounters();
+      await internal.syncTasksFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 1, 'Initial 50-item task sync must batch into 1 state.json write');
+      assert.equal(taskEvents, ITEM_COUNT);
+
+      // Unchanged 50-task sync -> 0 state writes, 0 task.changed events
+      resetCounters();
+      await internal.syncTasksFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 0, 'Unchanged 50-item task sync must perform 0 state.json writes');
+      assert.equal(taskEvents, 0, 'Unchanged 50-item task sync must emit 0 task.changed events');
+
+      // Single task change -> 1 state write, 1 task.changed event
+      dispatchedTasks[0]!.assignmentCompletionState = 'completed';
+      dispatchedTasks[0]!.updatedAtMs = baseTime + 500_000;
+      resetCounters();
+      await internal.syncTasksFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 1, 'Single-change task sync must perform 1 state.json write');
+      assert.equal(taskEvents, 1, 'Single-change task sync must emit 1 task.changed event');
+
+      // 5 of 50 tasks change -> 1 state write, 5 task.changed events
+      for (let i = 1; i <= 5; i += 1) {
+        dispatchedTasks[i]!.title = `Updated Task ${i}`;
+        dispatchedTasks[i]!.updatedAtMs = baseTime + 600_000 + i * 1000;
+      }
+      resetCounters();
+      await internal.syncTasksFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 1, '5-of-50 changed task sync must perform exactly 1 state.json write');
+      assert.equal(taskEvents, 5, '5-of-50 changed task sync must emit exactly 5 task.changed events');
+
+      // Task sync persistState failure must retry on next 0-change sync without duplicating task.changed
+      dispatchedTasks[6]!.title = 'Retry Task 6';
+      dispatchedTasks[6]!.updatedAtMs = baseTime + 650_000;
+      let failNextTaskPersist = true;
+      internal.persistState = () => {
+        if (failNextTaskPersist) {
+          failNextTaskPersist = false;
+          throw new Error('simulated task state.json write failure');
+        }
+        stateWrites += 1;
+        return origPersistState();
+      };
+      resetCounters();
+      await assert.rejects(
+        () => internal.syncTasksFromLiveRuntime(fakeHost),
+        /simulated task state\.json write failure/,
+      );
+      assert.equal(stateWrites, 0);
+      assert.equal(taskEvents, 1);
+      resetCounters();
+      await internal.syncTasksFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 1, 'Next 0-change task sync must retry pending state.json persist');
+      assert.equal(taskEvents, 0, 'Retry persist must not re-emit task.changed for unchanged tasks');
+      resetCounters();
+      await internal.syncTasksFromLiveRuntime(fakeHost);
+      assert.equal(stateWrites, 0);
+      assert.equal(taskEvents, 0);
+
+      // Single-item mutations outside sync loops still persist immediately
+      resetCounters();
+      syncEngine.publishTask({
+        id: 'single-task-direct',
+        title: 'Direct Task',
+        label: '正在处理中',
+        state: 'running',
+        updatedAt: new Date(baseTime + 700_000).toISOString(),
+        sessionId: 'single-task-direct',
+        artifacts: [{ id: 'art-1', title: 'Report' }],
+      });
+      assert.equal(stateWrites, 1, 'Single publishTask mutation must persist state.json immediately');
+      assert.equal(taskEvents, 1);
+
+      resetCounters();
+      syncEngine.publishTask({
+        id: 'single-task-direct',
+        title: 'Direct Task',
+        label: '正在处理中',
+        state: 'running',
+        updatedAt: new Date(baseTime + 700_000).toISOString(),
+        sessionId: 'single-task-direct',
+        artifacts: [{ id: 'art-1', title: 'Report' }],
+      });
+      assert.equal(stateWrites, 0, 'Identical publishTask must skip state.json write');
+      assert.equal(taskEvents, 0, 'Identical publishTask must skip task.changed emission');
+
+      // Artifact extra-field mutation must not be masked by isTaskEqual
+      resetCounters();
+      syncEngine.publishTask({
+        id: 'single-task-direct',
+        title: 'Direct Task',
+        label: '正在处理中',
+        state: 'running',
+        updatedAt: new Date(baseTime + 700_000).toISOString(),
+        sessionId: 'single-task-direct',
+        artifacts: [{ id: 'art-1', title: 'Report', summary: 'Updated summary' } as { id: string; title: string }],
+      });
+      assert.equal(stateWrites, 1, 'Artifact extra-field change must trigger state.json write');
+      assert.equal(taskEvents, 1, 'Artifact extra-field change must emit task.changed');
+
+      resetCounters();
+      await syncEngine.openMiniApp('sync-app-02');
+      assert.ok(stateWrites >= 1, 'openMiniApp must immediately persist state.json');
+      resetCounters();
+      await syncEngine.stopMiniApp('sync-app-02');
+      assert.equal(stateWrites, 1, 'stopMiniApp must immediately persist state.json');
+
+      pass('Dirty-checked batched MiniApp/task sync and manifest mtime/size cache verified');
+    } finally {
+      await syncEngine.close().catch(() => undefined);
     }
 
     // Event log compaction, backward chunk tail-reads, UTF-8 boundary safety, and tail repair

@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  statSync,
 } from 'node:fs';
 import path from 'node:path';
 
@@ -248,78 +249,252 @@ function readJsonObjectSafe(filePath: string): Record<string, unknown> | undefin
   }
 }
 
+interface FileStatSignature {
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+  readonly size: number;
+  readonly ino: number;
+}
+
+interface CachedLocalMiniAppManifestEntry {
+  readonly pluginJsonStat: FileStatSignature | undefined;
+  readonly miniAppJsonStat: FileStatSignature | undefined;
+  readonly liveboardJsonStat: FileStatSignature | undefined;
+  readonly meta: LocalMiniAppManifestMeta | undefined;
+}
+
+const localMiniAppManifestCache = new Map<string, Map<string, CachedLocalMiniAppManifestEntry>>();
+
+function statSignatureSafe(filePath: string): FileStatSignature | undefined {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return undefined;
+    return { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino };
+  } catch {
+    return undefined;
+  }
+}
+
+function isStatSignatureEqual(
+  a: FileStatSignature | undefined,
+  b: FileStatSignature | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.mtimeMs === b.mtimeMs &&
+    a.ctimeMs === b.ctimeMs &&
+    a.size === b.size &&
+    a.ino === b.ino
+  );
+}
+
+function parseLocalMiniAppManifestEntry(
+  dirName: string,
+  pluginJsonPath: string,
+  miniAppJsonPath: string,
+  liveboardJsonPath: string,
+): LocalMiniAppManifestMeta | undefined {
+  const pluginJson = readJsonObjectSafe(pluginJsonPath);
+  const miniAppJson =
+    readJsonObjectSafe(miniAppJsonPath) ?? readJsonObjectSafe(liveboardJsonPath);
+  if (!pluginJson || !miniAppJson) return undefined;
+
+  const id =
+    typeof pluginJson.name === 'string' && pluginJson.name.trim()
+      ? pluginJson.name.trim()
+      : dirName;
+  const displayName =
+    typeof pluginJson.displayName === 'string' && pluginJson.displayName.trim()
+      ? pluginJson.displayName.trim()
+      : undefined;
+  const description =
+    typeof pluginJson.description === 'string' && pluginJson.description.trim()
+      ? pluginJson.description.trim()
+      : undefined;
+  const category =
+    typeof pluginJson.category === 'string' && pluginJson.category.trim()
+      ? pluginJson.category.trim()
+      : undefined;
+
+  const rawSurface =
+    miniAppJson.surface && typeof miniAppJson.surface === 'object'
+      ? (miniAppJson.surface as Record<string, unknown>)
+      : undefined;
+  const rawWindow =
+    rawSurface?.window && typeof rawSurface.window === 'object' && !Array.isArray(rawSurface.window)
+      ? (rawSurface.window as MiniAppSurfaceWindowSpec)
+      : undefined;
+  const rawAgentAccess = Array.isArray(miniAppJson.agentAccess)
+    ? miniAppJson.agentAccess.filter(
+        (item): item is MiniAppAgentAccessScope =>
+          item === 'session.run' || item === 'session.read',
+      )
+    : undefined;
+  const rawAgentConcurrency =
+    typeof miniAppJson.agentConcurrency === 'number' &&
+    Number.isInteger(miniAppJson.agentConcurrency) &&
+    miniAppJson.agentConcurrency >= 1 &&
+    miniAppJson.agentConcurrency <= 32
+      ? miniAppJson.agentConcurrency
+      : undefined;
+
+  return {
+    id,
+    ...(displayName ? { displayName } : {}),
+    ...(description ? { description } : {}),
+    ...(category ? { category } : {}),
+    ...(rawWindow ? { surfaceWindow: { ...rawWindow } } : {}),
+    ...(rawAgentAccess && rawAgentAccess.length > 0 ? { agentAccess: rawAgentAccess } : {}),
+    ...(rawAgentConcurrency !== undefined ? { agentConcurrency: rawAgentConcurrency } : {}),
+  };
+}
+
 function readLocalMiniAppManifestMetadata(dataDir: string): Map<string, LocalMiniAppManifestMeta> {
   const result = new Map<string, LocalMiniAppManifestMeta>();
   const pluginsRoot = path.join(dataDir, 'plugins');
-  if (!existsSync(pluginsRoot)) return result;
+  if (!existsSync(pluginsRoot)) {
+    localMiniAppManifestCache.delete(pluginsRoot);
+    return result;
+  }
 
   let entries;
   try {
     entries = readdirSync(pluginsRoot, { withFileTypes: true });
   } catch {
+    localMiniAppManifestCache.delete(pluginsRoot);
     return result;
   }
 
+  let dirCache = localMiniAppManifestCache.get(pluginsRoot);
+  if (!dirCache) {
+    dirCache = new Map<string, CachedLocalMiniAppManifestEntry>();
+    localMiniAppManifestCache.set(pluginsRoot, dirCache);
+  }
+
+  const activeDirNames = new Set<string>();
+
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
+    activeDirNames.add(entry.name);
+
     const pkgRoot = path.join(pluginsRoot, entry.name);
-    const pluginJson = readJsonObjectSafe(path.join(pkgRoot, '.minimax-plugin', 'plugin.json'));
-    const miniAppJson =
-      readJsonObjectSafe(path.join(pkgRoot, 'miniapp', 'miniapp.json')) ??
-      readJsonObjectSafe(path.join(pkgRoot, 'liveboard', 'liveboard.json'));
-    if (!pluginJson || !miniAppJson) continue;
+    const pluginJsonPath = path.join(pkgRoot, '.minimax-plugin', 'plugin.json');
+    const miniAppJsonPath = path.join(pkgRoot, 'miniapp', 'miniapp.json');
+    const liveboardJsonPath = path.join(pkgRoot, 'liveboard', 'liveboard.json');
 
-    const id =
-      typeof pluginJson.name === 'string' && pluginJson.name.trim()
-        ? pluginJson.name.trim()
-        : entry.name;
-    const displayName =
-      typeof pluginJson.displayName === 'string' && pluginJson.displayName.trim()
-        ? pluginJson.displayName.trim()
-        : undefined;
-    const description =
-      typeof pluginJson.description === 'string' && pluginJson.description.trim()
-        ? pluginJson.description.trim()
-        : undefined;
-    const category =
-      typeof pluginJson.category === 'string' && pluginJson.category.trim()
-        ? pluginJson.category.trim()
-        : undefined;
+    const pluginJsonStat = statSignatureSafe(pluginJsonPath);
+    const miniAppJsonStat = statSignatureSafe(miniAppJsonPath);
+    const liveboardJsonStat = statSignatureSafe(liveboardJsonPath);
 
-    const rawSurface =
-      miniAppJson.surface && typeof miniAppJson.surface === 'object'
-        ? (miniAppJson.surface as Record<string, unknown>)
-        : undefined;
-    const rawWindow =
-      rawSurface?.window && typeof rawSurface.window === 'object' && !Array.isArray(rawSurface.window)
-        ? (rawSurface.window as MiniAppSurfaceWindowSpec)
-        : undefined;
-    const rawAgentAccess = Array.isArray(miniAppJson.agentAccess)
-      ? miniAppJson.agentAccess.filter(
-          (item): item is MiniAppAgentAccessScope =>
-            item === 'session.run' || item === 'session.read',
-        )
-      : undefined;
-    const rawAgentConcurrency =
-      typeof miniAppJson.agentConcurrency === 'number' &&
-      Number.isInteger(miniAppJson.agentConcurrency) &&
-      miniAppJson.agentConcurrency >= 1 &&
-      miniAppJson.agentConcurrency <= 32
-        ? miniAppJson.agentConcurrency
-        : undefined;
+    const cached = dirCache.get(entry.name);
+    let meta: LocalMiniAppManifestMeta | undefined;
+    if (
+      cached &&
+      isStatSignatureEqual(cached.pluginJsonStat, pluginJsonStat) &&
+      isStatSignatureEqual(cached.miniAppJsonStat, miniAppJsonStat) &&
+      isStatSignatureEqual(cached.liveboardJsonStat, liveboardJsonStat)
+    ) {
+      meta = cached.meta;
+    } else {
+      if (pluginJsonStat && (miniAppJsonStat || liveboardJsonStat)) {
+        meta = parseLocalMiniAppManifestEntry(
+          entry.name,
+          pluginJsonPath,
+          miniAppJsonPath,
+          liveboardJsonPath,
+        );
+      }
+      dirCache.set(entry.name, {
+        pluginJsonStat,
+        miniAppJsonStat,
+        liveboardJsonStat,
+        meta,
+      });
+    }
 
-    result.set(id, {
-      id,
-      ...(displayName ? { displayName } : {}),
-      ...(description ? { description } : {}),
-      ...(category ? { category } : {}),
-      ...(rawWindow ? { surfaceWindow: { ...rawWindow } } : {}),
-      ...(rawAgentAccess && rawAgentAccess.length > 0 ? { agentAccess: rawAgentAccess } : {}),
-      ...(rawAgentConcurrency !== undefined ? { agentConcurrency: rawAgentConcurrency } : {}),
-    });
+    if (meta) {
+      result.set(meta.id, meta);
+    }
+  }
+
+  for (const cachedDirName of [...dirCache.keys()]) {
+    if (!activeDirNames.has(cachedDirName)) {
+      dirCache.delete(cachedDirName);
+    }
   }
 
   return result;
+}
+
+function isJsonLikeEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!isJsonLikeEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const aRec = a as Record<string, unknown>;
+  const bRec = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRec);
+  const bKeys = Object.keys(bRec);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bRec, key)) return false;
+    if (!isJsonLikeEqual(aRec[key], bRec[key])) return false;
+  }
+  return true;
+}
+
+function isTaskEqual(a: Task, b: Task): boolean {
+  if (
+    a.id !== b.id ||
+    a.title !== b.title ||
+    a.label !== b.label ||
+    a.state !== b.state ||
+    a.updatedAt !== b.updatedAt ||
+    a.sessionId !== b.sessionId
+  ) {
+    return false;
+  }
+  if (Boolean(a.progress) !== Boolean(b.progress)) {
+    return false;
+  }
+  if (
+    a.progress &&
+    b.progress &&
+    (a.progress.done !== b.progress.done ||
+      a.progress.total !== b.progress.total ||
+      a.progress.unit !== b.progress.unit)
+  ) {
+    return false;
+  }
+  if (a.artifacts.length !== b.artifacts.length) {
+    return false;
+  }
+  for (let i = 0; i < a.artifacts.length; i += 1) {
+    if (!isJsonLikeEqual(a.artifacts[i], b.artifacts[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isMiniAppEqual(a: MiniApp, b: MiniApp): boolean {
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.purpose === b.purpose &&
+    a.category === b.category &&
+    a.state === b.state &&
+    a.lastUsedAt === b.lastUsedAt &&
+    a.errorMessage === b.errorMessage
+  );
 }
 
 function mapSurfaceRuntimeState(rawStatus: string | undefined): MiniApp['state'] {
@@ -1060,6 +1235,7 @@ export class TinyBunnyCoreEngine {
   private bunnyAgentName?: string;
   private runtimeEventAbort?: AbortController;
   private runtimeEventPump?: Promise<void>;
+  private statePersistPending = false;
   private closed = false;
 
   constructor(options: TinyBunnyCoreEngineOptions) {
@@ -1852,7 +2028,9 @@ export class TinyBunnyCoreEngine {
   }
 
   private persistState(): void {
+    this.statePersistPending = true;
     writeJsonAtomic(this.statePath, this.state);
+    this.statePersistPending = false;
   }
 
   private hasInstalledLocalMiniApps(): boolean {
@@ -2622,99 +2800,144 @@ export class TinyBunnyCoreEngine {
     const localMeta = readLocalMiniAppManifestMetadata(this.dataDir);
     const listed = await miniAppsApi.list();
     const seenIds = new Set<string>();
+    let stateDirty = false;
+    let settingsDirty = false;
+    let loopError: unknown;
+    let hasLoopError = false;
+    let persistError: unknown;
+    let hasPersistError = false;
 
-    for (const item of listed.miniApps) {
-      const id = item.pluginId?.trim();
-      if (!id) continue;
-      seenIds.add(id);
+    try {
+      for (const item of listed.miniApps) {
+        const id = item.pluginId?.trim();
+        if (!id) continue;
+        seenIds.add(id);
 
-      const meta = localMeta.get(id);
-      if (meta?.surfaceWindow) {
-        this.miniAppSurfaceWindows.set(id, { ...meta.surfaceWindow });
-      } else {
-        this.miniAppSurfaceWindows.delete(id);
-      }
-      if (meta?.agentAccess && meta.agentAccess.length > 0) {
-        this.miniAppAgentAccess.set(id, [...meta.agentAccess]);
-      } else {
-        this.miniAppAgentAccess.delete(id);
-      }
-      if (meta?.agentConcurrency !== undefined) {
-        this.miniAppAgentConcurrency.set(id, meta.agentConcurrency);
-      } else {
-        this.miniAppAgentConcurrency.delete(id);
-      }
-      this.miniAppAgentGateway.syncGrant(id, meta);
+        const meta = localMeta.get(id);
+        if (meta?.surfaceWindow) {
+          this.miniAppSurfaceWindows.set(id, { ...meta.surfaceWindow });
+        } else {
+          this.miniAppSurfaceWindows.delete(id);
+        }
+        if (meta?.agentAccess && meta.agentAccess.length > 0) {
+          this.miniAppAgentAccess.set(id, [...meta.agentAccess]);
+        } else {
+          this.miniAppAgentAccess.delete(id);
+        }
+        if (meta?.agentConcurrency !== undefined) {
+          this.miniAppAgentConcurrency.set(id, meta.agentConcurrency);
+        } else {
+          this.miniAppAgentConcurrency.delete(id);
+        }
+        this.miniAppAgentGateway.syncGrant(id, meta);
 
-      const existing = this.state.board.miniapps.find((a) => a.id === id);
-      const prevState = existing?.state;
-      const nextState = mapSurfaceRuntimeState(item.runtime?.status);
-      const nextErrorMessage =
-        nextState === 'failed' && item.runtime?.errorCode ? item.runtime.errorCode : undefined;
+        const existing = this.state.board.miniapps.find((a) => a.id === id);
+        const prevState = existing?.state;
+        const nextState = mapSurfaceRuntimeState(item.runtime?.status);
+        const nextErrorMessage =
+          nextState === 'failed' && item.runtime?.errorCode ? item.runtime.errorCode : undefined;
 
-      const updated = this.upsertMiniAppRecord({
-        id,
-        name: item.displayName || meta?.displayName || existing?.name || id,
-        purpose: item.description || meta?.description || existing?.purpose || '',
-        category: meta?.category || existing?.category || 'miniapp',
-        state: nextState,
-        ...(existing?.lastUsedAt ? { lastUsedAt: existing.lastUsedAt } : {}),
-        ...(nextErrorMessage ? { errorMessage: nextErrorMessage } : {}),
-      });
+        const upsertResult = this.upsertMiniAppRecordInternal(
+          {
+            id,
+            name: item.displayName || meta?.displayName || existing?.name || id,
+            purpose: item.description || meta?.description || existing?.purpose || '',
+            category: meta?.category || existing?.category || 'miniapp',
+            state: nextState,
+            ...(existing?.lastUsedAt ? { lastUsedAt: existing.lastUsedAt } : {}),
+            ...(nextErrorMessage ? { errorMessage: nextErrorMessage } : {}),
+          },
+          { persist: false },
+        );
+        const updated = upsertResult.app;
+        if (upsertResult.stateChanged) stateDirty = true;
+        if (upsertResult.settingsChanged) settingsDirty = true;
 
-      if (
-        !existing ||
-        existing.state !== updated.state ||
-        existing.name !== updated.name ||
-        existing.purpose !== updated.purpose ||
-        existing.errorMessage !== updated.errorMessage
-      ) {
-        this.events.emit({ type: 'miniapp.changed', app: updated });
-      }
+        if (
+          !existing ||
+          existing.state !== updated.state ||
+          existing.name !== updated.name ||
+          existing.purpose !== updated.purpose ||
+          existing.errorMessage !== updated.errorMessage
+        ) {
+          this.events.emit({ type: 'miniapp.changed', app: updated });
+        }
 
-      // Detect process generation rotation on running MiniApps and alert Electron Main.
-      if (nextState === 'running') {
-        const liveCred = getActiveMiniAppLoopbackCredential(id);
-        const prevGen = this.activeMiniAppGenerations.get(id);
-        if (liveCred) {
-          this.activeMiniAppGenerations.set(id, liveCred.processGeneration);
-          if (prevGen && prevGen !== liveCred.processGeneration) {
-            this.miniAppAgentGateway.cancelProcessRuns(id, prevGen);
-            this.miniAppPresenter.notifyGenerationChanged({
-              appId: id,
-              generation: liveCred.processGeneration,
-            });
+        // Detect process generation rotation on running MiniApps and alert Electron Main.
+        if (nextState === 'running') {
+          const liveCred = getActiveMiniAppLoopbackCredential(id);
+          const prevGen = this.activeMiniAppGenerations.get(id);
+          if (liveCred) {
+            this.activeMiniAppGenerations.set(id, liveCred.processGeneration);
+            if (prevGen && prevGen !== liveCred.processGeneration) {
+              this.miniAppAgentGateway.cancelProcessRuns(id, prevGen);
+              this.miniAppPresenter.notifyGenerationChanged({
+                appId: id,
+                generation: liveCred.processGeneration,
+              });
+            }
+          }
+        } else if (nextState === 'stopped' || nextState === 'failed') {
+          const wasActive =
+            prevState === 'running' ||
+            prevState === 'starting' ||
+            this.activeMiniAppGenerations.has(id);
+          if (wasActive) {
+            this.activeMiniAppGenerations.delete(id);
+            this.miniAppGateway.revokeApp(id);
+            this.miniAppAgentGateway.cancelProcessRuns(id);
+            this.miniAppPresenter.notifyClose(id);
           }
         }
-      } else if (nextState === 'stopped' || nextState === 'failed') {
-        const wasActive =
-          prevState === 'running' ||
-          prevState === 'starting' ||
-          this.activeMiniAppGenerations.has(id);
-        if (wasActive) {
-          this.activeMiniAppGenerations.delete(id);
-          this.miniAppGateway.revokeApp(id);
-          this.miniAppAgentGateway.cancelProcessRuns(id);
-          this.miniAppPresenter.notifyClose(id);
+      }
+
+      // Evict cached capability bounds and close views for uninstalled/disabled MiniApps.
+      for (const cachedId of [...this.miniAppSurfaceWindows.keys()]) {
+        if (!seenIds.has(cachedId)) this.miniAppSurfaceWindows.delete(cachedId);
+      }
+      for (const cachedId of [...this.miniAppAgentAccess.keys()]) {
+        if (!seenIds.has(cachedId)) this.miniAppAgentAccess.delete(cachedId);
+      }
+      for (const cachedId of [...this.miniAppAgentConcurrency.keys()]) {
+        if (!seenIds.has(cachedId)) this.miniAppAgentConcurrency.delete(cachedId);
+      }
+      for (const app of [...this.state.board.miniapps]) {
+        if (seenIds.has(app.id)) continue;
+        // Remove uninstalled/disabled MiniApps from the launchable board (and emit SSE state event)
+        // while preserving `this.state.details[app.id]`, `this.state.miniAppDrafts[app.id]`, and archives.
+        if (this.removeMiniAppFromBoard(app.id, { persist: false })) {
+          stateDirty = true;
+        }
+      }
+    } catch (error) {
+      loopError = error;
+      hasLoopError = true;
+    } finally {
+      if (stateDirty || this.statePersistPending) {
+        try {
+          this.persistState();
+        } catch (error) {
+          persistError = error;
+          hasPersistError = true;
+        }
+      }
+      if (settingsDirty || this.settings.hasPendingPersist()) {
+        try {
+          this.settings.flushSettings();
+        } catch (error) {
+          if (!hasPersistError) {
+            persistError = error;
+            hasPersistError = true;
+          }
         }
       }
     }
 
-    // Evict cached capability bounds and close views for uninstalled/disabled MiniApps.
-    for (const cachedId of [...this.miniAppSurfaceWindows.keys()]) {
-      if (!seenIds.has(cachedId)) this.miniAppSurfaceWindows.delete(cachedId);
+    if (hasLoopError) {
+      throw loopError;
     }
-    for (const cachedId of [...this.miniAppAgentAccess.keys()]) {
-      if (!seenIds.has(cachedId)) this.miniAppAgentAccess.delete(cachedId);
-    }
-    for (const cachedId of [...this.miniAppAgentConcurrency.keys()]) {
-      if (!seenIds.has(cachedId)) this.miniAppAgentConcurrency.delete(cachedId);
-    }
-    for (const app of [...this.state.board.miniapps]) {
-      if (seenIds.has(app.id)) continue;
-      // Remove uninstalled/disabled MiniApps from the launchable board (and emit SSE state event)
-      // while preserving `this.state.details[app.id]`, `this.state.miniAppDrafts[app.id]`, and archives.
-      this.removeMiniAppFromBoard(app.id);
+    if (hasPersistError) {
+      throw persistError;
     }
 
     if (seenIds.size > 0) {
@@ -3103,6 +3326,13 @@ export class TinyBunnyCoreEngine {
       }
     };
 
+    let stateDirty = false;
+    let liveOpenTasks = false;
+    let loopError: unknown;
+    let hasLoopError = false;
+    let persistError: unknown;
+    let hasPersistError = false;
+
     const upsertIfChanged = (task: Task): void => {
       const existing = this.state.board.tasks.find((t) => t.id === task.id);
       const merged: Task = existing
@@ -3111,92 +3341,117 @@ export class TinyBunnyCoreEngine {
             artifacts: existing.artifacts,
           }
         : task;
-      if (
-        existing &&
-        existing.title === merged.title &&
-        existing.label === merged.label &&
-        existing.state === merged.state &&
-        existing.sessionId === merged.sessionId &&
-        existing.updatedAt === merged.updatedAt
-      ) {
-        return;
+      if (this.upsertTask(merged, { persist: false })) {
+        stateDirty = true;
       }
-      this.upsertTask(merged);
     };
 
-    let liveOpenTasks = false;
-    if (typeof host.cliService.listBunnyAssignmentStatuses === 'function') {
-      const statuses: readonly CliBunnyAssignmentStatus[] =
-        await host.cliService.listBunnyAssignmentStatuses(this.bunnyAgentName || 'bunny', 50);
-      for (const item of statuses) {
-        const state = mapAssignmentStateToTaskState(item.state);
-        if (state === 'running' || state === 'queued' || state === 'waiting') {
-          liveOpenTasks = true;
+    try {
+      if (typeof host.cliService.listBunnyAssignmentStatuses === 'function') {
+        const statuses: readonly CliBunnyAssignmentStatus[] =
+          await host.cliService.listBunnyAssignmentStatuses(this.bunnyAgentName || 'bunny', 50);
+        for (const item of statuses) {
+          const state = mapAssignmentStateToTaskState(item.state);
+          if (state === 'running' || state === 'queued' || state === 'waiting') {
+            liveOpenTasks = true;
+          }
+          upsertIfChanged({
+            id: item.sessionId,
+            title: item.title?.trim() || item.sessionId,
+            label: toTaskLabel(state, {
+              ...(item.errorMessage ? { errorMessage: item.errorMessage } : {}),
+              ...(item.waitingDetail ? { waitingDetail: item.waitingDetail } : {}),
+            }),
+            state,
+            updatedAt: new Date(item.updatedAtMs || Date.now()).toISOString(),
+            sessionId: item.sessionId,
+            artifacts: [],
+          });
         }
-        upsertIfChanged({
-          id: item.sessionId,
-          title: item.title?.trim() || item.sessionId,
-          label: toTaskLabel(state, {
-            ...(item.errorMessage ? { errorMessage: item.errorMessage } : {}),
-            ...(item.waitingDetail ? { waitingDetail: item.waitingDetail } : {}),
-          }),
-          state,
-          updatedAt: new Date(item.updatedAtMs || Date.now()).toISOString(),
-          sessionId: item.sessionId,
-          artifacts: [],
-        });
-      }
-    } else {
-      const dispatched = await host.cliService.listDispatchedTaskSessions(
-        [this.bunnyMainSessionId],
-        50,
-      );
-      for (const item of dispatched) {
-        const state = mapAssignmentStateToTaskState(
-          item.assignmentCompletionState ?? item.status,
+      } else {
+        const dispatched = await host.cliService.listDispatchedTaskSessions(
+          [this.bunnyMainSessionId],
+          50,
         );
-        if (state === 'running' || state === 'queued' || state === 'waiting') {
-          liveOpenTasks = true;
+        for (const item of dispatched) {
+          const state = mapAssignmentStateToTaskState(
+            item.assignmentCompletionState ?? item.status,
+          );
+          if (state === 'running' || state === 'queued' || state === 'waiting') {
+            liveOpenTasks = true;
+          }
+          upsertIfChanged({
+            id: item.sessionId,
+            title: item.title?.trim() || item.sessionId,
+            label: toTaskLabel(state, {
+              ...(item.errorMessage ? { errorMessage: item.errorMessage } : {}),
+            }),
+            state,
+            updatedAt: new Date(item.updatedAtMs || Date.now()).toISOString(),
+            sessionId: item.sessionId,
+            artifacts: [],
+          });
         }
-        upsertIfChanged({
-          id: item.sessionId,
-          title: item.title?.trim() || item.sessionId,
-          label: toTaskLabel(state, {
-            ...(item.errorMessage ? { errorMessage: item.errorMessage } : {}),
-          }),
-          state,
-          updatedAt: new Date(item.updatedAtMs || Date.now()).toISOString(),
-          sessionId: item.sessionId,
-          artifacts: [],
-        });
+      }
+
+      const hasBoardOpenTasks = this.state.board.tasks.some(
+        (t) => t.state === 'running' || t.state === 'queued' || t.state === 'waiting',
+      );
+      if (
+        !this.isConversationBusy(BUNNY_CONVERSATION_ID) &&
+        !this.hasPendingCardsForConversation({ kind: 'bunny' })
+      ) {
+        if (hasBoardOpenTasks && this.state.bunny.status.state === 'idle') {
+          this.setConversationStatus({ kind: 'bunny' }, BACKGROUND_STATUS, { persist: false });
+          stateDirty = true;
+        } else if (!hasBoardOpenTasks && this.state.bunny.status.state === 'background') {
+          this.setConversationStatus({ kind: 'bunny' }, IDLE_STATUS, { persist: false });
+          stateDirty = true;
+        }
+      }
+    } catch (error) {
+      loopError = error;
+      hasLoopError = true;
+    } finally {
+      if (stateDirty || this.statePersistPending) {
+        try {
+          this.persistState();
+        } catch (error) {
+          persistError = error;
+          hasPersistError = true;
+        }
       }
     }
 
-    const hasBoardOpenTasks = this.state.board.tasks.some(
-      (t) => t.state === 'running' || t.state === 'queued' || t.state === 'waiting',
-    );
-    if (
-      !this.isConversationBusy(BUNNY_CONVERSATION_ID) &&
-      !this.hasPendingCardsForConversation({ kind: 'bunny' })
-    ) {
-      if (hasBoardOpenTasks && this.state.bunny.status.state === 'idle') {
-        this.setConversationStatus({ kind: 'bunny' }, BACKGROUND_STATUS);
-      } else if (!hasBoardOpenTasks && this.state.bunny.status.state === 'background') {
-        this.setConversationStatus({ kind: 'bunny' }, IDLE_STATUS);
-      }
+    if (hasLoopError) {
+      throw loopError;
+    }
+    if (hasPersistError) {
+      throw persistError;
     }
     return { synced: true, hasOpenTasks: liveOpenTasks };
   }
 
-  private upsertTask(task: Task): void {
+  private upsertTask(task: Task, options?: { readonly persist?: boolean }): boolean {
     const idx = this.state.board.tasks.findIndex((t) => t.id === task.id);
     if (idx >= 0) {
+      const existing = this.state.board.tasks[idx]!;
+      if (isTaskEqual(existing, task)) {
+        if (options?.persist !== false && this.statePersistPending) {
+          this.persistState();
+        }
+        return false;
+      }
       this.state.board.tasks[idx] = task;
     } else {
       this.state.board.tasks.unshift(task);
     }
-    this.persistState();
+    this.statePersistPending = true;
+    if (options?.persist !== false) {
+      this.persistState();
+    }
     this.events.emit({ type: 'task.changed', task });
+    return true;
   }
 
   private async resolveVisibleConversationSessionContext(rawConversationId: string): Promise<
@@ -3262,9 +3517,12 @@ export class TinyBunnyCoreEngine {
     };
   }
 
-  private removeMiniAppFromBoard(appId: string): void {
+  private removeMiniAppFromBoard(
+    appId: string,
+    options?: { readonly persist?: boolean },
+  ): boolean {
     const trimmedId = appId.trim();
-    if (!trimmedId) return;
+    if (!trimmedId) return false;
     this.miniAppGateway.revokeApp(trimmedId);
     this.miniAppAgentGateway.cancelProcessRuns(trimmedId);
     this.activeMiniAppGenerations.delete(trimmedId);
@@ -3274,31 +3532,68 @@ export class TinyBunnyCoreEngine {
     const removed = this.state.board.miniapps.find((item) => item.id === trimmedId);
     if (removed) {
       this.state.board.miniapps = this.state.board.miniapps.filter((item) => item.id !== trimmedId);
-      this.persistState();
+      this.statePersistPending = true;
+      if (options?.persist !== false) {
+        this.persistState();
+      }
       this.events.emit({
         type: 'miniapp.changed',
         app: { ...removed, state: 'stopped' },
       });
     }
     this.miniAppPresenter.notifyClose(trimmedId);
+    return Boolean(removed);
   }
 
-  private upsertMiniAppRecord(app: MiniApp): MiniApp {
+  private upsertMiniAppRecordInternal(
+    app: MiniApp,
+    options?: { readonly persist?: boolean },
+  ): {
+    readonly app: MiniApp;
+    readonly stateChanged: boolean;
+    readonly settingsChanged: boolean;
+  } {
     const idx = this.state.board.miniapps.findIndex((a) => a.id === app.id);
-    if (idx >= 0) {
-      this.state.board.miniapps[idx] = { ...this.state.board.miniapps[idx], ...app };
-    } else {
-      this.state.board.miniapps.push({ ...app });
+    const existing = idx >= 0 ? this.state.board.miniapps[idx] : undefined;
+    const merged: MiniApp = existing ? { ...existing, ...app } : { ...app };
+    const stateChanged = !existing || !isMiniAppEqual(existing, merged);
+
+    if (stateChanged) {
+      if (idx >= 0) {
+        this.state.board.miniapps[idx] = merged;
+      } else {
+        this.state.board.miniapps.push(merged);
+      }
+      this.statePersistPending = true;
     }
-    this.settings.syncConnection({
-      id: app.id,
-      kind: 'miniapp',
-      name: app.name,
-      enabled: true,
-      state: app.state === 'failed' ? 'needs-attention' : 'connected',
-    });
-    this.persistState();
-    return this.state.board.miniapps.find((a) => a.id === app.id)!;
+
+    const settingsChanged = this.settings.syncConnection(
+      {
+        id: app.id,
+        kind: 'miniapp',
+        name: app.name,
+        enabled: true,
+        state: app.state === 'failed' ? 'needs-attention' : 'connected',
+      },
+      { persist: options?.persist },
+    );
+
+    if ((stateChanged || this.statePersistPending) && options?.persist !== false) {
+      this.persistState();
+    }
+
+    return {
+      app: stateChanged ? merged : existing!,
+      stateChanged,
+      settingsChanged,
+    };
+  }
+
+  private upsertMiniAppRecord(
+    app: MiniApp,
+    options?: { readonly persist?: boolean },
+  ): MiniApp {
+    return this.upsertMiniAppRecordInternal(app, options).app;
   }
 
   private async ensureMiniAppDetailAgentRegistered(
@@ -3484,7 +3779,11 @@ export class TinyBunnyCoreEngine {
     return detail;
   }
 
-  private setConversationStatus(source: Conversation, status: AgentStatus): void {
+  private setConversationStatus(
+    source: Conversation,
+    status: AgentStatus,
+    options?: { readonly persist?: boolean },
+  ): void {
     if (source.kind === 'bunny') {
       this.state.bunny = {
         ...this.state.bunny,
@@ -3497,7 +3796,10 @@ export class TinyBunnyCoreEngine {
         status: { ...status },
       };
     }
-    this.persistState();
+    this.statePersistPending = true;
+    if (options?.persist !== false) {
+      this.persistState();
+    }
     this.events.emit({ type: 'status.changed', source, status: { ...status } });
   }
 
