@@ -117,6 +117,7 @@ interface PrivateSecretsFile {
   apiKeys: Record<string, string>;
   removedEnvProviders: string[];
   folderPaths: Record<string, string>;
+  folderGrantGenerations: Record<string, number>;
 }
 
 interface StoredProviderEntry {
@@ -232,6 +233,7 @@ export class SettingsStore {
   readonly secretsPath: string;
   private stored: StoredSettingsFile;
   private secrets: PrivateSecretsFile;
+  private settingsLoadFailed = false;
 
   constructor(dataDir: string) {
     this.settingsPath = path.join(dataDir, 'settings.json');
@@ -240,9 +242,19 @@ export class SettingsStore {
     this.secrets = this.loadSecrets();
   }
 
+  /**
+   * Returns true when the folder grant snapshot reflects a confirmed load of `settings.json`
+   * (either read cleanly or absent on first boot). Returns false if `settings.json` existed
+   * but failed to read/parse so callers never mistake load failure for revoked folder grants.
+   */
+  isFolderGrantsSnapshotConfirmed(): boolean {
+    return !this.settingsLoadFailed;
+  }
+
   private loadSettings(): StoredSettingsFile {
     const fallback = createDefaultStoredSettings();
     if (!existsSync(this.settingsPath)) {
+      this.settingsLoadFailed = false;
       return fallback;
     }
     try {
@@ -332,6 +344,7 @@ export class SettingsStore {
       const keepInTray =
         typeof parsed.preferences?.keepInTray === 'boolean' ? parsed.preferences.keepInTray : true;
 
+      this.settingsLoadFailed = false;
       return {
         models: { roles, providers },
         connections,
@@ -339,6 +352,7 @@ export class SettingsStore {
         preferences: { theme, keepInTray },
       };
     } catch {
+      this.settingsLoadFailed = true;
       return fallback;
     }
   }
@@ -348,6 +362,7 @@ export class SettingsStore {
       apiKeys: {},
       removedEnvProviders: [],
       folderPaths: {},
+      folderGrantGenerations: {},
     };
     if (!existsSync(this.secretsPath)) return empty;
     try {
@@ -373,6 +388,20 @@ export class SettingsStore {
                 Object.entries(parsed.folderPaths).filter(
                   ([k, v]) =>
                     !FORBIDDEN_RECORD_KEYS.has(k) && typeof v === 'string' && v.trim().length > 0,
+                ),
+              )
+            : {},
+        folderGrantGenerations:
+          parsed.folderGrantGenerations &&
+          typeof parsed.folderGrantGenerations === 'object' &&
+          !Array.isArray(parsed.folderGrantGenerations)
+            ? Object.fromEntries(
+                Object.entries(parsed.folderGrantGenerations).filter(
+                  ([k, v]) =>
+                    !FORBIDDEN_RECORD_KEYS.has(k) &&
+                    typeof v === 'number' &&
+                    Number.isInteger(v) &&
+                    v >= 1,
                 ),
               )
             : {},
@@ -625,6 +654,38 @@ export class SettingsStore {
   }
 
   /**
+   * Core-persisted monotonic folder grant generation for cross-instance authorization checks.
+   * Returns undefined when the folder is not currently granted.
+   */
+  getFolderGrantGeneration(folderId: string): number | undefined {
+    if (FORBIDDEN_RECORD_KEYS.has(folderId) || !this.isFolderGranted(folderId)) {
+      return undefined;
+    }
+    const stored = Object.prototype.hasOwnProperty.call(this.secrets.folderGrantGenerations, folderId)
+      ? this.secrets.folderGrantGenerations[folderId]
+      : undefined;
+    return typeof stored === 'number' && Number.isInteger(stored) && stored >= 1 ? stored : 1;
+  }
+
+  private computeNextFolderGrantGeneration(folderId: string, hadExistingGrant: boolean): number {
+    if (FORBIDDEN_RECORD_KEYS.has(folderId)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', `Invalid folderId "${folderId}".`);
+    }
+    const stored = Object.prototype.hasOwnProperty.call(this.secrets.folderGrantGenerations, folderId)
+      ? this.secrets.folderGrantGenerations[folderId]
+      : undefined;
+    // Legacy grants without an explicit persisted counter default to generation 1 in
+    // `getFolderGrantGeneration()`, so their first re-grant/revocation must advance to 2.
+    const current =
+      typeof stored === 'number' && Number.isInteger(stored) && stored >= 1
+        ? stored
+        : hadExistingGrant
+          ? 1
+          : 0;
+    return current + 1;
+  }
+
+  /**
    * Returns Renderer-safe Settings snapshot with all hard invariants enforced.
    */
   getSettings(): Settings {
@@ -816,21 +877,63 @@ export class SettingsStore {
           access: change.access,
           grantedAt: now,
         };
+        const nextGen = this.computeNextFolderGrantGeneration(change.folder.id, existingIdx >= 0);
+        const nextSecrets: PrivateSecretsFile = {
+          ...this.secrets,
+          folderGrantGenerations: {
+            ...this.secrets.folderGrantGenerations,
+            [change.folder.id]: nextGen,
+          },
+        };
+        const nextFolders = [...this.stored.files.folders];
         if (existingIdx >= 0) {
-          this.stored.files.folders[existingIdx] = nextGrant;
+          nextFolders[existingIdx] = nextGrant;
         } else {
-          this.stored.files.folders.push(nextGrant);
+          nextFolders.push(nextGrant);
         }
-        this.persistSettings();
+        // Persist private generation counter before committing in-memory folder grant state.
+        writeJsonAtomic(this.secretsPath, nextSecrets, 0o600);
+        this.secrets = nextSecrets;
+        const prevFolders = this.stored.files.folders;
+        this.stored.files.folders = nextFolders;
+        try {
+          this.persistSettings();
+        } catch (error) {
+          this.stored.files.folders = prevFolders;
+          throw error;
+        }
         return this.getSettings();
       }
       case 'revoke-folder': {
-        this.stored.files.folders = this.stored.files.folders.filter(
+        const hadExistingGrant = this.stored.files.folders.some(
+          (item) => item.folder.id === change.folderId,
+        );
+        const nextFolderPaths = { ...this.secrets.folderPaths };
+        delete nextFolderPaths[change.folderId];
+        const nextGenerations = { ...this.secrets.folderGrantGenerations };
+        if (!FORBIDDEN_RECORD_KEYS.has(change.folderId)) {
+          nextGenerations[change.folderId] = this.computeNextFolderGrantGeneration(
+            change.folderId,
+            hadExistingGrant,
+          );
+        }
+        const nextSecrets: PrivateSecretsFile = {
+          ...this.secrets,
+          folderPaths: nextFolderPaths,
+          folderGrantGenerations: nextGenerations,
+        };
+        const prevFolders = this.stored.files.folders;
+        this.stored.files.folders = prevFolders.filter(
           (item) => item.folder.id !== change.folderId,
         );
-        delete this.secrets.folderPaths[change.folderId];
-        this.persistSettings();
-        this.persistSecrets();
+        try {
+          this.persistSettings();
+        } catch (error) {
+          this.stored.files.folders = prevFolders;
+          throw error;
+        }
+        writeJsonAtomic(this.secretsPath, nextSecrets, 0o600);
+        this.secrets = nextSecrets;
         return this.getSettings();
       }
       case 'preferences': {
@@ -849,8 +952,23 @@ export class SettingsStore {
    * `grantedAt` is always generated by Core; canonical path stays in private storage only.
    */
   grantHostFolder(input: FolderGrantInput): Settings {
-    this.secrets.folderPaths[input.folder.id] = input.path;
-    this.persistSecrets();
+    const existingIdx = this.stored.files.folders.findIndex(
+      (item) => item.folder.id === input.folder.id,
+    );
+    const nextGen = this.computeNextFolderGrantGeneration(input.folder.id, existingIdx >= 0);
+    const nextSecrets: PrivateSecretsFile = {
+      ...this.secrets,
+      folderPaths: {
+        ...this.secrets.folderPaths,
+        [input.folder.id]: input.path,
+      },
+      folderGrantGenerations: {
+        ...this.secrets.folderGrantGenerations,
+        [input.folder.id]: nextGen,
+      },
+    };
+    writeJsonAtomic(this.secretsPath, nextSecrets, 0o600);
+    this.secrets = nextSecrets;
 
     const now = new Date().toISOString();
     const nextGrant: FolderGrant = {
@@ -858,15 +976,20 @@ export class SettingsStore {
       access: input.access,
       grantedAt: now,
     };
-    const existingIdx = this.stored.files.folders.findIndex(
-      (item) => item.folder.id === input.folder.id,
-    );
+    const prevFolders = this.stored.files.folders;
+    const nextFolders = [...prevFolders];
     if (existingIdx >= 0) {
-      this.stored.files.folders[existingIdx] = nextGrant;
+      nextFolders[existingIdx] = nextGrant;
     } else {
-      this.stored.files.folders.push(nextGrant);
+      nextFolders.push(nextGrant);
     }
-    this.persistSettings();
+    this.stored.files.folders = nextFolders;
+    try {
+      this.persistSettings();
+    } catch (error) {
+      this.stored.files.folders = prevFolders;
+      throw error;
+    }
     return this.getSettings();
   }
 }
