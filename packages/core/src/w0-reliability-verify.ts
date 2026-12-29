@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -604,12 +614,69 @@ function writeW0MockConfigYaml(
   );
 }
 
+const HOST_ISOLATION_ENV_KEYS = [
+  'TINY_BUNNY_DATA_DIR',
+  'MINIMAX_DATA_DIR',
+  'MAVIS_DATA_DIR',
+  'MINIMAX_PROFILE',
+  'MINIMAX_API_KEY',
+  'MINIMAX_CODING_API_KEY',
+  'OPENAI_API_KEY',
+  'OPENAI_BASE_URL',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'TINY_BUNNY_OPENAI_API_KEY',
+  'TINY_BUNNY_OPENAI_BASE_URL',
+  'TINY_BUNNY_OPENAI_MODEL',
+  'TINY_BUNNY_OFFLINE_TEST_EXECUTOR',
+  'TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR',
+] as const;
+
+interface HomeMinimaxSnapshot {
+  readonly exists: boolean;
+  readonly files: Record<string, { readonly exists: boolean; readonly size: number; readonly mtimeMs: number }>;
+  readonly subdirs: Record<string, readonly string[]>;
+}
+
+function snapshotHomeMinimaxState(homeMinimaxDir: string): HomeMinimaxSnapshot {
+  const exists = existsSync(homeMinimaxDir);
+  const files: HomeMinimaxSnapshot['files'] = {};
+  for (const name of ['config.yaml', '.config-state.json', 'settings.json', 'auth.json']) {
+    const target = path.join(homeMinimaxDir, name);
+    if (exists && existsSync(target)) {
+      const st = statSync(target);
+      files[name] = { exists: true, size: st.size, mtimeMs: st.mtimeMs };
+    } else {
+      files[name] = { exists: false, size: 0, mtimeMs: 0 };
+    }
+  }
+  const subdirs: Record<string, readonly string[]> = {};
+  for (const dirName of ['agents', 'plugins']) {
+    const target = path.join(homeMinimaxDir, dirName);
+    if (exists && existsSync(target)) {
+      subdirs[dirName] = readdirSync(target).sort();
+    } else {
+      subdirs[dirName] = [];
+    }
+  }
+  return { exists, files, subdirs };
+}
+
 export async function runW0ReliabilityVerify(): Promise<void> {
+  // Snapshot and clear host model/data-dir env vars so offline verification is immune to
+  // developer shell credentials (e.g. OPENAI_API_KEY, MINIMAX_API_KEY, TINY_BUNNY_DATA_DIR).
+  const savedHostEnv = new Map<string, string | undefined>();
+  for (const key of HOST_ISOLATION_ENV_KEYS) {
+    savedHostEnv.set(key, process.env[key]);
+    delete process.env[key];
+  }
+
   enforceZeroTelemetryEnvironment();
   const homeMinimaxDir = path.join(homedir(), '.minimax');
-  const homeMinimaxBefore = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
+  const homeMinimaxBefore = snapshotHomeMinimaxState(homeMinimaxDir);
 
   const baseRoot = resolveIsolatedDataDir(undefined, `w0-reliability-${Date.now()}`);
+  const baseRootExistedBefore = existsSync(baseRoot);
   mkdirSync(baseRoot, { recursive: true });
   const runRoot = mkdtempSync(path.join(baseRoot, 'suite-'));
   const checks: string[] = [];
@@ -1078,9 +1145,18 @@ export async function runW0ReliabilityVerify(): Promise<void> {
 
       // Step 5: Core restart preserves report with ZERO duplication AND backfills reports missed while Core was down
       liveHost1.cliService.getMessages = origGetMessages1;
+      const g1RuntimeMsgsBeforeRestart = await origGetMessages1({ id: bunnySessionId1, limit: 100 });
+      const deliverableRuntimeMsg = (g1RuntimeMsgsBeforeRestart.messages ?? []).find(
+        (m) => m.role === 'assistant' && (m.msgContent ?? '').includes('DELIVERABLE-W0-56'),
+      );
+      assert.ok(
+        deliverableRuntimeMsg,
+        'Real runtime SQLite session must retain DELIVERABLE-W0-56 assistant message before restart',
+      );
       await g1Server1.close();
       g1Server1 = undefined;
 
+      // 5A. Normal restart preserves previously projected report with ZERO duplication
       g1Server2 = await startCoreServer({
         dataDir: g1Dir,
         runtimeMode: 'live',
@@ -1095,7 +1171,46 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'Core restart must not lose or duplicate previously projected reports',
       );
 
-      // Verify missed report written to upstream session while disconnected is backfilled once and survives next restart without duplicating
+      // 5B. TRUE startup backfill WITHOUT any `session.finish` event:
+      // Simulate Core having crashed before persisting `DELIVERABLE-W0-56` into `state.json`
+      // while the completed report already exists in upstream SQLite -> restarting Core MUST
+      // backfill it automatically during `syncFromLiveRuntime` with zero `session.finish`!
+      await g1Server2.close();
+      g1Server2 = undefined;
+      const g1StatePath = path.join(g1Dir, 'state.json');
+      const mutatedState = JSON.parse(readFileSync(g1StatePath, 'utf8')) as {
+        bunny: { messages: ChatMessage[] };
+        bunnyProjectedRuntimeMessageIds?: string[];
+        bunnyProjectedRuntimeTurnIds?: string[];
+      };
+      mutatedState.bunny.messages = mutatedState.bunny.messages.filter(
+        (m) => !msgText(m).includes('DELIVERABLE-W0-56'),
+      );
+      const removedMsgId = deliverableRuntimeMsg.msgId?.trim();
+      const removedTurnId = deliverableRuntimeMsg.turnId?.trim();
+      mutatedState.bunnyProjectedRuntimeMessageIds = (
+        mutatedState.bunnyProjectedRuntimeMessageIds ?? []
+      ).filter((id) => (removedMsgId ? id !== removedMsgId : true) && !(removedTurnId && id.includes(removedTurnId)));
+      mutatedState.bunnyProjectedRuntimeTurnIds = (
+        mutatedState.bunnyProjectedRuntimeTurnIds ?? []
+      ).filter((id) => (removedTurnId ? id !== removedTurnId : true));
+      writeFileSync(g1StatePath, JSON.stringify(mutatedState, null, 2), 'utf8');
+
+      g1Server2 = await startCoreServer({
+        dataDir: g1Dir,
+        runtimeMode: 'live',
+        enableLiveMcp: false,
+        writeIpcFile: false,
+      });
+      await g1Server2.engine.waitForIdle();
+      const msgsAfterStartupBackfill = g1Server2.engine.getSnapshot().state.bunny.messages;
+      assert.equal(
+        msgsAfterStartupBackfill.filter((m) => msgText(m).includes('DELIVERABLE-W0-56')).length,
+        1,
+        'Core startup syncFromLiveRuntime must automatically backfill missed SQLite report without any session.finish event',
+      );
+
+      // 5C. Duplicate `session.finish` idempotency + mixed visible/internal XML stripping
       const liveHost2 = g1Server2.engine.getLiveRuntimeHost();
       const bunnySessionId2 = g1Server2.engine.getBunnyRuntimeSessionId();
       assert.ok(liveHost2 && bunnySessionId2);
@@ -1111,7 +1226,17 @@ export async function runW0ReliabilityVerify(): Promise<void> {
               msgId: 'msg-w0-backfill-1',
               turnId: 'wake-backfill-w0-1',
               role: 'assistant',
-              msgContent: '重启补回汇报：BACKFILL-RESTART-OK。',
+              msgContent: '重复事件幂等验证：BACKFILL-RESTART-OK。',
+              timestamp: Date.now(),
+              toolCalls: [],
+              attachments: [],
+            },
+            {
+              msgId: 'msg-w0-mixed-xml',
+              turnId: 'wake-backfill-w0-1',
+              role: 'assistant',
+              msgContent:
+                '前文可见：MIXED-VISIBLE-BEFORE\n<task-report>INTERNAL_MIXED_SECRET</task-report>\n后文可见：MIXED-VISIBLE-AFTER',
               timestamp: Date.now(),
               toolCalls: [],
               attachments: [],
@@ -1153,11 +1278,25 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       assert.equal(
         msgsAfterBackfill.filter((m) => msgText(m).includes('BACKFILL-RESTART-OK')).length,
         1,
-        'Backfilled report must be projected exactly once even on duplicate session.finish',
+        'Duplicate session.finish must project report exactly once',
+      );
+      const mixedProjected = msgsAfterBackfill.filter(
+        (m) =>
+          msgText(m).includes('MIXED-VISIBLE-BEFORE') &&
+          msgText(m).includes('MIXED-VISIBLE-AFTER'),
+      );
+      assert.equal(
+        mixedProjected.length,
+        1,
+        'Mixed assistant text with embedded <task-report> must preserve visible text once',
       );
       assert.ok(
-        !msgsAfterBackfill.some((m) => msgText(m).includes('INTERNAL_MUST_NOT_LEAK')),
-        'Internal <task-report> XML must never be projected into user-facing conversation',
+        !msgsAfterBackfill.some(
+          (m) =>
+            msgText(m).includes('INTERNAL_MUST_NOT_LEAK') ||
+            msgText(m).includes('INTERNAL_MIXED_SECRET'),
+        ),
+        'Internal <task-report> XML (standalone or embedded) must never leak into user-facing conversation',
       );
 
       // Step 5B: Multi-message same-turnId mid-turn sync & missing-msgId sliding-window dedupe regression
@@ -1260,8 +1399,28 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'Second message of a multi-message wake turn must NEVER be swallowed by premature turnId blacklisting',
       );
 
-      // Step 6: Turn over Bunny and verify report enters Pure History cleanly without internal XML
-      liveHost2.cliService.getMessages = origGetMessages2;
+      // Step 6: Turn over Bunny and verify BOTH previously projected reports AND any unprojected
+      // background report pending at turn-over time flush into Pure History without internal XML.
+      liveHost2.cliService.getMessages = (async (req) => {
+        const base = await origGetMessages2(req);
+        if (req.id !== bunnySessionId2) return base;
+        return {
+          ...base,
+          messages: [
+            ...(base.messages ?? []),
+            {
+              msgId: 'msg-w0-turnover-flush-1',
+              turnId: 'wake-turnover-flush-w0-1',
+              role: 'assistant',
+              msgContent: '翻页前未回流汇报：TURNOVER-FLUSH-OK。',
+              timestamp: Date.now(),
+              toolCalls: [],
+              attachments: [],
+            },
+          ],
+        };
+      }) as typeof liveHost2.cliService.getMessages;
+
       const turnOverRes = await rawHttpRequest({
         port: g1Server2.port,
         method: 'POST',
@@ -1269,6 +1428,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         headers: authHeaders(g1Server2.ownerToken, g1Server2.port),
       });
       assert.equal(turnOverRes.status, 204);
+      liveHost2.cliService.getMessages = origGetMessages2;
 
       const historyReport = (
         await rawHttpRequest({
@@ -1281,6 +1441,18 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       assert.ok(
         historyReport.some((h) => h.role === 'assistant' && h.text.includes('DELIVERABLE-W0-56')),
         'Background report must enter Pure History on turn-over',
+      );
+      const historyTurnoverFlush = (
+        await rawHttpRequest({
+          port: g1Server2.port,
+          method: 'GET',
+          path: '/v1/history/search?q=TURNOVER-FLUSH-OK',
+          headers: authHeaders(g1Server2.ownerToken, g1Server2.port),
+        })
+      ).json<HistoryEntry[]>();
+      assert.ok(
+        historyTurnoverFlush.some((h) => h.role === 'assistant' && h.text.includes('TURNOVER-FLUSH-OK')),
+        'Unprojected background report present at turn-over time must flush into Pure History instead of being dropped',
       );
       const historyInternalXml = (
         await rawHttpRequest({
@@ -1382,6 +1554,23 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       });
       await withTimeout(runningTurnStarted.promise, 'running assignment turn to start for #687');
 
+      // Directly verify `turn-mismatch` branch of #687 `interruptTurn` with a stale turnId while running
+      const runtimeConv = host.host.apiHost.runtimeConversation;
+      assert.ok(
+        runtimeConv?.ingress?.interruptTurn,
+        'Runtime apiHost must expose runtimeConversation.ingress.interruptTurn',
+      );
+      const mismatchRes = await runtimeConv.ingress.interruptTurn({
+        sessionId: runningAssigned.sessionId,
+        turnId: 'stale-turn-id-w0-mismatch',
+        reason: 'user_stop',
+      });
+      assert.equal(
+        mismatchRes.status,
+        'turn-mismatch',
+        `interruptTurn with mismatched turnId while running must return turn-mismatch; got ${JSON.stringify(mismatchRes)}`,
+      );
+
       const stopRes = await boundTools.stopAssignment({
         callerSessionId: bunnySessionId,
         sessionId: runningAssigned.sessionId,
@@ -1394,7 +1583,16 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       );
       runningTurnGate.resolve();
 
-      // Calling stopAssignment on an already-stopped / idle task must accurately see `not-running`
+      // Directly verify `not-running` branch on stopped/idle session AND `stopAssignment` rejection
+      const notRunningRes = await runtimeConv.ingress.interruptTurn({
+        sessionId: runningAssigned.sessionId,
+        reason: 'user_stop',
+      });
+      assert.equal(
+        notRunningRes.status,
+        'not-running',
+        `interruptTurn on already-stopped task must return not-running; got ${JSON.stringify(notRunningRes)}`,
+      );
       await assert.rejects(
         () =>
           boundTools.stopAssignment!({
@@ -1606,6 +1804,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         | 'quota-error'
         | 'empty-done'
         | 'truncated'
+        | 'truncated-after-agent-message'
+        | 'xml-only-chunks'
         | 'empty-with-task'
         | 'empty-with-card' = 'ok';
 
@@ -1647,6 +1847,62 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                 }),
               };
               // Stream ends unexpectedly WITHOUT [DONE] and WITHOUT final agent_message
+            })(),
+          };
+        }
+        if (g3Mode === 'truncated-after-agent-message') {
+          return {
+            ok: true as const,
+            source: (async function* () {
+              yield {
+                dataJson: JSON.stringify({
+                  type: 'agent_message',
+                  agent_message: {
+                    msg_id: 'msg-mid-drop-1',
+                    role: 'assistant',
+                    content: '中间态消息（随后断流）',
+                  },
+                }),
+              };
+              // Stream drops before [DONE]
+            })(),
+          };
+        }
+        if (g3Mode === 'xml-only-chunks') {
+          return {
+            ok: true as const,
+            source: (async function* () {
+              yield {
+                dataJson: JSON.stringify({
+                  type: 'agent_message_chunk',
+                  agent_message_chunk: {
+                    msg_id: 'msg-xml-only-1',
+                    role: 'assistant',
+                    content: '<task-report>',
+                  },
+                }),
+              };
+              yield {
+                dataJson: JSON.stringify({
+                  type: 'agent_message_chunk',
+                  agent_message_chunk: {
+                    msg_id: 'msg-xml-only-1',
+                    role: 'assistant',
+                    content: 'STREAM_INTERNAL_SECRET</task-report>',
+                  },
+                }),
+              };
+              yield {
+                dataJson: JSON.stringify({
+                  type: 'agent_message',
+                  agent_message: {
+                    msg_id: 'msg-xml-only-1',
+                    role: 'assistant',
+                    content: '<task-report>STREAM_INTERNAL_SECRET</task-report>',
+                  },
+                }),
+              };
+              yield { dataJson: '[DONE]' };
             })(),
           };
         }
@@ -1716,67 +1972,155 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       });
       assert.equal(enqHold.status, 200);
 
-      for (const failureCase of [
-        { mode: 'quota-error' as const, reqId: 'req-45-quota', target: 'bunny' },
-        { mode: 'empty-done' as const, reqId: 'req-45-empty', target: 'bunny' },
-        { mode: 'truncated' as const, reqId: 'req-45-trunc', target: 'bunny' },
-        { mode: 'quota-error' as const, reqId: 'req-45-app-quota', target: 'miniapp%3Adraft-preserve-app' },
-        { mode: 'empty-done' as const, reqId: 'req-45-app-empty', target: 'miniapp%3Adraft-preserve-app' },
-        { mode: 'truncated' as const, reqId: 'req-45-app-trunc', target: 'miniapp%3Adraft-preserve-app' },
-      ]) {
-        g3Mode = failureCase.mode;
-        const finalsBefore =
-          failureCase.target === 'bunny'
-            ? g3Server.engine
-                .getSnapshot()
-                .state.bunny.messages.filter((m) => m.kind === 'assistant' && m.phase === 'final').length
-            : (g3Server.engine.getSnapshot().state.details['draft-preserve-app']?.messages ?? []).filter(
-                (m) => m.kind === 'assistant' && m.phase === 'final',
-              ).length;
+      const g3Sse = await connectSse({
+        port: g3Server.port,
+        token: g3Server.ownerToken,
+        afterCursor: g3Server.engine.getSnapshot().cursor,
+      });
+      try {
+        for (const failureCase of [
+          { mode: 'quota-error' as const, reqId: 'req-45-quota', target: 'bunny' },
+          { mode: 'empty-done' as const, reqId: 'req-45-empty', target: 'bunny' },
+          { mode: 'truncated' as const, reqId: 'req-45-trunc', target: 'bunny' },
+          { mode: 'truncated-after-agent-message' as const, reqId: 'req-45-trunc-am', target: 'bunny' },
+          { mode: 'xml-only-chunks' as const, reqId: 'req-45-xml-only', target: 'bunny' },
+          { mode: 'quota-error' as const, reqId: 'req-45-app-quota', target: 'miniapp%3Adraft-preserve-app' },
+          { mode: 'empty-done' as const, reqId: 'req-45-app-empty', target: 'miniapp%3Adraft-preserve-app' },
+          { mode: 'truncated' as const, reqId: 'req-45-app-trunc', target: 'miniapp%3Adraft-preserve-app' },
+        ]) {
+          g3Mode = failureCase.mode;
+          const sseStartIdx = g3Sse.events.length;
+          const finalsBefore =
+            failureCase.target === 'bunny'
+              ? g3Server.engine
+                  .getSnapshot()
+                  .state.bunny.messages.filter((m) => m.kind === 'assistant' && m.phase === 'final').length
+              : (g3Server.engine.getSnapshot().state.details['draft-preserve-app']?.messages ?? []).filter(
+                  (m) => m.kind === 'assistant' && m.phase === 'final',
+                ).length;
 
-        const sendFail = await rawHttpRequest({
-          port: g3Server.port,
-          method: 'POST',
-          path: `/v1/conversations/${failureCase.target}/messages`,
-          headers: authHeaders(g3Server.ownerToken, g3Server.port),
-          body: JSON.stringify({
-            requestId: failureCase.reqId,
-            deliveryMode: 'send',
-            text: `trigger ${failureCase.mode}`,
-            attachments: [],
-            folders: [],
-          }),
-        });
-        assert.equal(sendFail.status, 200);
-        await g3Server.engine.waitForIdle();
+          const sendFail = await rawHttpRequest({
+            port: g3Server.port,
+            method: 'POST',
+            path: `/v1/conversations/${failureCase.target}/messages`,
+            headers: authHeaders(g3Server.ownerToken, g3Server.port),
+            body: JSON.stringify({
+              requestId: failureCase.reqId,
+              deliveryMode: 'send',
+              text: `trigger ${failureCase.mode}`,
+              attachments: [],
+              folders: [],
+            }),
+          });
+          assert.equal(sendFail.status, 200);
+          await g3Server.engine.waitForIdle();
 
-        const msgsAfter =
-          failureCase.target === 'bunny'
-            ? g3Server.engine.getSnapshot().state.bunny.messages
-            : g3Server.engine.getSnapshot().state.details['draft-preserve-app']?.messages ?? [];
-        const statusAfter =
-          failureCase.target === 'bunny'
-            ? g3Server.engine.getSnapshot().state.bunny.status
-            : g3Server.engine.getSnapshot().state.details['draft-preserve-app']?.status;
-        const finalsAfter = msgsAfter.filter(
-          (m) => m.kind === 'assistant' && m.phase === 'final',
-        ).length;
+          const msgsAfter =
+            failureCase.target === 'bunny'
+              ? g3Server.engine.getSnapshot().state.bunny.messages
+              : g3Server.engine.getSnapshot().state.details['draft-preserve-app']?.messages ?? [];
+          const statusAfter =
+            failureCase.target === 'bunny'
+              ? g3Server.engine.getSnapshot().state.bunny.status
+              : g3Server.engine.getSnapshot().state.details['draft-preserve-app']?.status;
+          const finalsAfter = msgsAfter.filter(
+            (m) => m.kind === 'assistant' && m.phase === 'final',
+          ).length;
 
-        assert.equal(
-          finalsAfter,
-          finalsBefore,
-          `${failureCase.target}/${failureCase.mode} must NEVER fabricate an assistant final message`,
-        );
-        assert.equal(
-          statusAfter?.state,
-          'failed',
-          `${failureCase.target}/${failureCase.mode} must end in status=failed`,
-        );
-        assert.ok(
-          !msgsAfter.some((m) => msgText(m).includes('已收到你的请求。')),
-          `${failureCase.target}/${failureCase.mode} must never synthesize placeholder text`,
-        );
+          assert.equal(
+            finalsAfter,
+            finalsBefore,
+            `${failureCase.target}/${failureCase.mode} must NEVER fabricate an assistant final message`,
+          );
+          assert.equal(
+            statusAfter?.state,
+            'failed',
+            `${failureCase.target}/${failureCase.mode} must end in status=failed`,
+          );
+          assert.ok(
+            !msgsAfter.some((m) => msgText(m).includes('已收到你的请求。')),
+            `${failureCase.target}/${failureCase.mode} must never synthesize placeholder text`,
+          );
+
+          if (failureCase.mode === 'truncated' && failureCase.target === 'bunny') {
+            await waitUntil(
+              () =>
+                g3Sse.events
+                  .slice(sseStartIdx)
+                  .some(
+                    (ev) =>
+                      ev.type === 'message.upsert' &&
+                      ev.message.kind === 'notice' &&
+                      msgText(ev.message).includes('响应流意外中断'),
+                  ),
+              'SSE replacement notice after truncated delta',
+            );
+            const caseEvents = g3Sse.events.slice(sseStartIdx);
+            const deltaEv = caseEvents.find(
+              (ev) => ev.type === 'message.delta' && ev.text.includes('半截内容'),
+            );
+            const noticeEv = caseEvents.find(
+              (ev) =>
+                ev.type === 'message.upsert' &&
+                ev.message.kind === 'notice' &&
+                msgText(ev.message).includes('响应流意外中断'),
+            );
+            assert.ok(deltaEv && deltaEv.type === 'message.delta');
+            assert.ok(noticeEv && noticeEv.type === 'message.upsert');
+            assert.equal(
+              noticeEv.message.id,
+              deltaEv.messageId,
+              'Truncated turn after message.delta must replace streaming bubble under the same messageId',
+            );
+          }
+
+          if (failureCase.mode === 'xml-only-chunks') {
+            await waitUntil(
+              () =>
+                g3Sse.events
+                  .slice(sseStartIdx)
+                  .some(
+                    (ev) =>
+                      ev.type === 'message.upsert' &&
+                      ev.message.kind === 'notice' &&
+                      msgText(ev.message).includes('模型未返回任何可见结果'),
+                  ),
+              'SSE error notice for xml-only-chunks',
+            );
+            const caseEvents = g3Sse.events.slice(sseStartIdx);
+            assert.ok(
+              !caseEvents.some(
+                (ev) =>
+                  ev.type === 'message.delta' && ev.text.includes('STREAM_INTERNAL_SECRET'),
+              ),
+              'Internal XML chunks must NEVER leak via message.delta SSE events',
+            );
+          }
+        }
+      } finally {
+        await g3Sse.close().catch(() => undefined);
       }
+
+      // Verify a late silent `session.finish` NEVER clobbers Bunny `failed` status back to `idle`!
+      const g3BunnySessionId = g3Server.engine.getBunnyRuntimeSessionId();
+      assert.ok(g3BunnySessionId);
+      assert.equal(g3Server.engine.getSnapshot().state.bunny.status.state, 'failed');
+      await g3Server.engine.handleRuntimeGlobalEvent({
+        type: 'session.finish',
+        payload: {
+          sessionId: g3BunnySessionId,
+          agentName: 'bunny',
+          turnId: 'late-silent-turn-w0',
+          silent: true,
+          status: 'finished',
+        },
+      });
+      await g3Server.engine.waitForIdle();
+      assert.equal(
+        g3Server.engine.getSnapshot().state.bunny.status.state,
+        'failed',
+        'Silent/no-op session.finish must NOT clobber Bunny failed status back to idle',
+      );
 
       const queueAfterFailures = (
         await rawHttpRequest({
@@ -1851,6 +2195,28 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         g3Server.engine.getSnapshot().state.bunny.status.state,
         'waiting',
         'Empty stream with real pending permission card must report status=waiting without fake final',
+      );
+
+      // Verify a truncated stream (`!sawDone`) is NOT masked as `waiting` by a pre-existing unrelated card!
+      g3Mode = 'truncated';
+      await rawHttpRequest({
+        port: g3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(g3Server.ownerToken, g3Server.port),
+        body: JSON.stringify({
+          requestId: 'req-45-trunc-with-old-card',
+          deliveryMode: 'send',
+          text: 'truncated stream with pre-existing pending card',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      await g3Server.engine.waitForIdle();
+      assert.equal(
+        g3Server.engine.getSnapshot().state.bunny.status.state,
+        'failed',
+        'Truncated stream (!sawDone) must report failed even when an older unrelated pending card exists',
       );
 
       // Clear queue before testing offline explicit opt-in & Pure History cleanliness
@@ -1945,6 +2311,17 @@ export async function runW0ReliabilityVerify(): Promise<void> {
           return { text: 'Delivered.' };
         }
 
+        // Count EVERY Bunny `<task-report>` wake referencing either tracked assignment session
+        // unconditionally (independent of final deliverable text) so premature wakes are caught.
+        if (role !== 'tool' && latestUser.includes('<task-report')) {
+          if (supervisorSessionId && latestUser.includes(supervisorSessionId)) {
+            supervisorBunnyWakes += 1;
+          }
+          if (normalTaskSessionId && latestUser.includes(normalTaskSessionId)) {
+            normalBunnyWakes += 1;
+          }
+        }
+
         // Handle Custom Supervisor Gap Probe report
         if (latestUser.includes('CUSTOM-SUPERVISOR-GAP-RECORDED')) {
           if (role !== 'tool') {
@@ -2011,7 +2388,6 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         // Handle Supervisor Assignment final report
         if (latestUser.includes('SUPERVISOR-ALL-DONE')) {
           if (role !== 'tool') {
-            supervisorBunnyWakes += 1;
             const targetId = supervisorSessionId || /mvs_[a-zA-Z0-9]+/u.exec(latestUser)?.[0] || '';
             return {
               toolCalls: [
@@ -2069,7 +2445,6 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         // Handle normal Assignment report + rework cycle
         if (latestUser.includes('NORMAL-R2-FINAL')) {
           if (role !== 'tool') {
-            normalBunnyWakes += 1;
             const targetId = normalTaskSessionId || /mvs_[a-zA-Z0-9]+/u.exec(latestUser)?.[0] || '';
             return {
               toolCalls: [
@@ -2091,7 +2466,6 @@ export async function runW0ReliabilityVerify(): Promise<void> {
 
         if (latestUser.includes('NORMAL-R1-DRAFT') && !normalReworkDispatched) {
           if (role !== 'tool') {
-            normalBunnyWakes += 1;
             normalReworkDispatched = true;
             const targetId = normalTaskSessionId || /mvs_[a-zA-Z0-9]+/u.exec(latestUser)?.[0] || '';
             return {
@@ -2224,25 +2598,24 @@ export async function runW0ReliabilityVerify(): Promise<void> {
           .filter((m) => m.role === 'system' || m.role === 'developer')
           .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')))
           .join('\n');
-        // Extract any task_ids / sub_session_ids from tool results
-        for (const match of fullText.matchAll(
-          /task_id="([^"]+)"[^>]*session_id="([^"]+)"/gu,
-        )) {
-          const [, tid, sid] = match;
-          if (tid && sid && !Object.values(childTaskIds).includes(tid)) {
-            if (!childTaskIds.planner) {
-              childTaskIds.planner = tid;
-              childSessionIds.planner = sid;
-            } else if (!childTaskIds.worker1) {
-              childTaskIds.worker1 = tid;
-              childSessionIds.worker1 = sid;
-            } else if (!childTaskIds.worker2) {
-              childTaskIds.worker2 = tid;
-              childSessionIds.worker2 = sid;
-            } else if (!childTaskIds.verifier) {
-              childTaskIds.verifier = tid;
-              childSessionIds.verifier = sid;
-            }
+        // Extract child `task_id` & `session_id` strictly by explicit `tool_call_id` (not positional order!)
+        const callIdToSlot: Record<string, 'planner' | 'worker1' | 'worker2' | 'verifier'> = {
+          call_g4_planner: 'planner',
+          call_g4_worker1: 'worker1',
+          call_g4_worker2: 'worker2',
+          call_g4_verifier: 'verifier',
+        };
+        for (const msg of req.messages) {
+          if (msg.role !== 'tool') continue;
+          const callId = typeof msg.tool_call_id === 'string' ? msg.tool_call_id : '';
+          const slot = callIdToSlot[callId];
+          if (!slot) continue;
+          const contentText =
+            typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
+          const match = /task_id="([^"]+)"[^>]*session_id="([^"]+)"/u.exec(contentText);
+          if (match?.[1] && match[2]) {
+            childTaskIds[slot] = match[1];
+            childSessionIds[slot] = match[2];
           }
         }
 
@@ -2260,6 +2633,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
           return {
             toolCalls: [
               {
+                id: 'call_g4_planner',
                 name: 'task',
                 arguments: {
                   description: 'G4规划子任务',
@@ -2269,6 +2643,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                 },
               },
               {
+                id: 'call_g4_worker1',
                 name: 'task',
                 arguments: {
                   description: 'G4施工子任务1',
@@ -2278,6 +2653,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                 },
               },
               {
+                id: 'call_g4_worker2',
                 name: 'task',
                 arguments: {
                   description: 'G4施工子任务2',
@@ -2287,6 +2663,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                 },
               },
               {
+                id: 'call_g4_verifier',
                 name: 'task',
                 arguments: {
                   description: 'G4验收子任务',
@@ -2527,16 +2904,21 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'w0-worker-model',
         `Worker-lite child must execute on w0-worker-model; saw ${childModelsSeen.get('worker1')}`,
       );
-      if (childSessionIds.planner) {
-        const plannerFrozen = readFrozenAgentDef(g4Dir, childSessionIds.planner);
-        assert.equal(plannerFrozen?.model?.modelId, 'w0-planner-model');
-        assert.deepEqual(plannerFrozen?.capabilities?.mcpServers, [FROZEN_MCP_SERVERS_NONE]);
-        for (const denied of PLANNER_DISALLOWED_TOOLS) {
-          assert.ok(
-            plannerFrozen?.capabilities?.disallowedTools?.includes(denied),
-            `Planner frozen definition must disallow ${denied}`,
-          );
-        }
+      assert.ok(
+        childSessionIds.planner &&
+          childSessionIds.worker1 &&
+          childSessionIds.worker2 &&
+          childSessionIds.verifier,
+        `All 4 Supervisor child sessions must be mapped by explicit tool_call_id; got ${JSON.stringify(childSessionIds)}`,
+      );
+      const plannerFrozen = readFrozenAgentDef(g4Dir, childSessionIds.planner);
+      assert.equal(plannerFrozen?.model?.modelId, 'w0-planner-model');
+      assert.deepEqual(plannerFrozen?.capabilities?.mcpServers, [FROZEN_MCP_SERVERS_NONE]);
+      for (const denied of PLANNER_DISALLOWED_TOOLS) {
+        assert.ok(
+          plannerFrozen?.capabilities?.disallowedTools?.includes(denied),
+          `Planner frozen definition must disallow ${denied}`,
+        );
       }
 
       // 4D. getSessionTree & getMessages coverage of hidden, archived, heterogeneous-model child sessions
@@ -2559,7 +2941,13 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         childTreeIds.length >= 4,
         `getSessionTree must list all 4 child sessions (planner, 2 workers, verifier); got ${childTreeIds.length}`,
       );
-      const archivedChildId = childSessionIds.worker2 ?? childTreeIds[0]!;
+      for (const slot of ['planner', 'worker1', 'worker2', 'verifier'] as const) {
+        assert.ok(
+          childTreeIds.includes(childSessionIds[slot]!),
+          `getSessionTree must contain mapped ${slot} session ${childSessionIds[slot]}`,
+        );
+      }
+      const archivedChildId = childSessionIds.worker2!;
       await g4Host1.cliService.archiveSession({ id: archivedChildId });
       const treeAfterArchive = await g4Host1.cliService.getSessionTree({
         name: 'mavis',
@@ -2618,6 +3006,14 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       assert.ok(
         (supervisorNodeAfterRestart?.childSessions?.length ?? 0) >= 4,
         `getSessionTree must remain queryable across Core restart with all 4 children (including archived); got ${supervisorNodeAfterRestart?.childSessions?.length ?? 0}`,
+      );
+      const archivedChildMsgsAfterRestart = await g4Host2.cliService.getMessages({
+        id: archivedChildId,
+        limit: 50,
+      });
+      assert.ok(
+        (archivedChildMsgsAfterRestart.messages?.length ?? 0) > 0,
+        'Restarted Core getMessages must still read archived child session messages',
       );
       // Verify `continuable`: idle/completed Assignment from before restart can still receive `assignment_send`!
       const continueAfterRestartRes = await rawHttpRequest({
@@ -2696,9 +3092,15 @@ export async function runW0ReliabilityVerify(): Promise<void> {
             reason: 'upstream 83d6ef8 local-turn-tool-authority.ts isAuthoritativeMainProfile requires trustedBuiltin=true (mavis or coordinator)',
           },
           recoveryCategories: {
-            queryable: ['getSessionTree', 'getMessages', 'listBunnyAssignmentStatuses'],
-            continuable: ['assignment_send on completed/idle task (verified post-restart)'],
-            restartOnly: ['interrupted active turn marked ROUND_INTERRUPTED_BY_RESTART'],
+            verifiedOffline: {
+              queryable: [
+                'getSessionTree (post-restart)',
+                'getMessages on archived child (post-restart)',
+                'listBunnyAssignmentStatuses (post-restart)',
+              ],
+              continuable: ['assignment_send on completed/idle task (verified post-restart)'],
+            },
+            untested: ['active-turn crash/restart interruption (ROUND_INTERRUPTED_BY_RESTART)'],
           },
         }),
       );
@@ -2708,14 +3110,20 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       await g4Server2?.close().catch(() => undefined);
     }
 
-    // Final ~/.minimax untouched check
-    const homeMinimaxAfter = existsSync(homeMinimaxDir) ? statSync(homeMinimaxDir).mtimeMs : null;
-    assert.equal(
+    // Final ~/.minimax untouched check (key config files + agents/plugins subdirectories)
+    const homeMinimaxAfter = snapshotHomeMinimaxState(homeMinimaxDir);
+    assert.deepEqual(
       homeMinimaxAfter,
       homeMinimaxBefore,
-      '~/.minimax must remain completely untouched by W0 reliability verification',
+      '~/.minimax key config files and agents/plugins entries must remain completely untouched by W0 reliability verification',
     );
-    pass('Zero-touch ~/.minimax & isolated dataDir verified');
+    assert.ok(
+      !(homeMinimaxAfter.subdirs.agents ?? []).some(
+        (name) => name.includes('w0-reliability') || name.includes('w0-supervisor'),
+      ),
+      '~/.minimax/agents must contain zero W0 test agents',
+    );
+    pass('Zero-touch ~/.minimax key config/agents/plugins & isolated dataDir verified');
 
     console.log(
       `\n[tiny-bunny] W0 Assignment Reliability verification PASSED (${checks.length} check groups).`,
@@ -2723,10 +3131,26 @@ export async function runW0ReliabilityVerify(): Promise<void> {
   } finally {
     globalThis.fetch = originalFetch;
     await mockLlm.close().catch(() => undefined);
+    // Only recursively delete our own `runRoot` created via `mkdtempSync`; NEVER recursively
+    // delete `baseRoot` so any external or shared parent directory is always safe.
     try {
-      rmSync(baseRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+      rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
     } catch {
-      // best-effort cleanup
+      // best-effort cleanup of runRoot
+    }
+    if (!baseRootExistedBefore) {
+      try {
+        rmdirSync(baseRoot);
+      } catch {
+        // non-recursive: only removes baseRoot when completely empty
+      }
+    }
+    for (const [key, value] of savedHostEnv.entries()) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
     }
   }
 }
