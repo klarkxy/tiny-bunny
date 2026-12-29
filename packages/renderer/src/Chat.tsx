@@ -144,9 +144,7 @@ export const FeedRow = memo(function FeedRow({
   cardsById,
   onSelectTask,
 }: FeedRowProps) {
-  const highlightStyle = highlighted
-    ? { outline: '2px solid var(--accent, #2563eb)', outlineOffset: 2, borderRadius: 10 }
-    : undefined
+  const highlightedAttr = highlighted ? 'true' : undefined
   switch (m.kind) {
     case 'user': {
       type DisplayAttachment =
@@ -168,7 +166,7 @@ export const FeedRow = memo(function FeedRow({
           merged.push(ref)
         }
       }
-      return <div className="bubble" data-message-id={m.id} style={highlightStyle}>{m.text}
+      return <div className="bubble" data-message-id={m.id} data-highlighted={highlightedAttr} tabIndex={-1}>{m.text}
         {(merged.length + m.folders.length > 0) && <div className="mt-2 flex flex-wrap gap-2">
           {merged.map(f => <small key={f.id} className="bubble-chip">
             <AttachmentIcon kind={f.kind}/>
@@ -181,7 +179,7 @@ export const FeedRow = memo(function FeedRow({
         </div>}
       </div>
     }
-    case 'assistant': return <div className="reply" data-message-id={m.id} style={highlightStyle}>{m.text}
+    case 'assistant': return <div className="reply" data-message-id={m.id} data-highlighted={highlightedAttr} tabIndex={-1}>{m.text}
       {!detail && m.artifacts.map(a => {
         const item = libraryById.get(a.id)
         const app = item?.appId ? miniappsById.get(item.appId) : undefined
