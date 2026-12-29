@@ -15,6 +15,7 @@ export const IPC_CHANNELS = {
   answerQuestions: 'tiny-bunny:answer-questions',
   listTasks: 'tiny-bunny:list-tasks',
   listLibrary: 'tiny-bunny:list-library',
+  openArtifact: 'tiny-bunny:open-artifact',
   searchHistory: 'tiny-bunny:search-history',
   queryHistory: 'tiny-bunny:query-history',
   locateHistoryEntry: 'tiny-bunny:locate-history-entry',

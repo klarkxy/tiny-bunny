@@ -779,4 +779,86 @@ describe('CoreManager probing and reactive retry', () => {
       /版本较旧/u,
     )
   })
+
+  it('surfaces HISTORY_UNAVAILABLE terminalNotice and forwards openMiniApp artifactId + mode-scoped resolveSystemPath', async () => {
+    const dataDir = makeDataDir()
+    const capturedBodies: Array<{ path: string; body: Record<string, unknown> }> = []
+
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-art-1',
+      onRequest: (req, res, url) => {
+        if (req.method === 'GET' && url.pathname === '/v1/sessions/child-failed/messages') {
+          res.writeHead(503, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 'HISTORY_UNAVAILABLE',
+                message: '会话 "child-failed" 的历史记录当前不可用（核心服务未连接实时运行时）。',
+                details: {
+                  terminalNotice: '该子会话未产出最终答复（执行失败：子任务超时）。',
+                },
+              },
+            }),
+          )
+          return true
+        }
+        if (
+          req.method === 'POST' &&
+          (url.pathname === '/v1/artifacts/art-1/open' || url.pathname === '/v1/miniapps/demo-app/open')
+        ) {
+          const chunks: Buffer[] = []
+          req.on('data', (c: Buffer) => chunks.push(c))
+          req.on('end', () => {
+            const parsed = chunks.length > 0 ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>) : {}
+            capturedBodies.push({ path: url.pathname, body: parsed })
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            if (url.pathname.includes('/artifacts/')) {
+              res.end(
+                JSON.stringify({
+                  mode: parsed.mode ?? 'system',
+                  artifactId: 'art-1',
+                  appId: 'demo-app',
+                  title: 'Report',
+                  authorized: true,
+                }),
+              )
+            } else {
+              res.end(JSON.stringify({ viewToken: 'vt-bound-1' }))
+            }
+          })
+          return true
+        }
+        return false
+      },
+    })
+    cleanupServers.push(srv)
+    writeIpcDescriptor(dataDir, srv.port, 'tok-art-1')
+
+    const cm = new CoreManager({ dataDir })
+    cleanupManagers.push(cm)
+    await cm.ensureRunning()
+
+    await assert.rejects(
+      () => cm.readMessages('child-failed'),
+      (err: unknown) =>
+        err instanceof CoreHttpError &&
+        err.errorCode === 'HISTORY_UNAVAILABLE' &&
+        err.message.includes('该子会话未产出最终答复（执行失败：子任务超时）。'),
+    )
+
+    await cm.openArtifact('art-1', 'miniapp')
+    await cm.openArtifact('art-1', 'system')
+    await cm.openMiniApp('demo-app', { artifactId: 'art-1' })
+
+    const miniAppOpenBody = capturedBodies.find(
+      (b) => b.path === '/v1/artifacts/art-1/open' && b.body.mode === 'miniapp',
+    )
+    assert.equal(miniAppOpenBody?.body.resolveSystemPath, undefined, 'miniapp open must not request resolveSystemPath')
+    const sysOpenBody = capturedBodies.find(
+      (b) => b.path === '/v1/artifacts/art-1/open' && b.body.mode === 'system',
+    )
+    assert.equal(sysOpenBody?.body.resolveSystemPath, true, 'system open must request resolveSystemPath')
+    const boundMiniAppBody = capturedBodies.find((b) => b.path === '/v1/miniapps/demo-app/open')
+    assert.equal(boundMiniAppBody?.body.artifactId, 'art-1', 'openMiniApp must forward artifactId to Core')
+  })
 })

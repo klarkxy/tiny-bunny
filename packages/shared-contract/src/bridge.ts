@@ -8,7 +8,7 @@ import type {
 import type { PermissionResponse, QuestionResponse } from './cards.js'
 import type { CoreEvent, EventSubscription } from './events.js'
 import type { Settings, SettingsChange } from './settings.js'
-import type { DetailState, LibraryItem, MiniApp, Task } from './workspace.js'
+import type { ArtifactOpenResult, DetailState, LibraryItem, MiniApp, Task } from './workspace.js'
 import type { ShellState } from './workspace.js'
 
 /** Omission keeps the app's default selection; an empty list explicitly selects none. */
@@ -32,6 +32,10 @@ export interface BunnyBridge {
   answerQuestions(id: string, input: QuestionResponse): Promise<void>
   listTasks(): Promise<readonly Task[]>
   listLibrary(): Promise<readonly LibraryItem[]>
+  openArtifact?(
+    artifactId: string,
+    mode?: 'miniapp' | 'system' | 'link',
+  ): Promise<ArtifactOpenResult>
   searchHistory(q: string): Promise<readonly HistoryEntry[]>
   queryHistory?(query: string, options?: HistorySearchOptions): Promise<HistorySearchPage>
   locateHistoryEntry?(entryId: string, contextRadius?: number): Promise<HistoryEntryContext | null>
@@ -41,7 +45,7 @@ export interface BunnyBridge {
   getMiniAppDetail(appId: string): Promise<DetailState>
   /** Plugin selection is staged and takes effect on that app's next segment. */
   updateMiniAppPlugins(appId: string, pluginIds: readonly string[]): Promise<void>
-  openMiniApp(appId: string): Promise<void>
+  openMiniApp(appId: string, options?: { readonly artifactId?: string }): Promise<void>
   /** Native folder picker stays in Electron Main; OS drag/drop resolution stays in preload. */
   chooseFolder(): Promise<import('./conversation.js').FolderRef | undefined>
   stopMiniApp(appId: string): Promise<void>

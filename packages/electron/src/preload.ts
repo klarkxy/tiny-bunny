@@ -857,6 +857,13 @@ const bridge: BunnyBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.listLibrary)
   },
 
+  openArtifact(
+    artifactId: string,
+    mode?: 'miniapp' | 'system' | 'link',
+  ) {
+    return ipcRenderer.invoke(IPC_CHANNELS.openArtifact, artifactId, mode)
+  },
+
   searchHistory(q: string): Promise<readonly HistoryEntry[]> {
     return ipcRenderer.invoke(IPC_CHANNELS.searchHistory, q)
   },
@@ -889,8 +896,8 @@ const bridge: BunnyBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.updateMiniAppPlugins, appId, pluginIds)
   },
 
-  openMiniApp(appId: string): Promise<void> {
-    return ipcRenderer.invoke(IPC_CHANNELS.openMiniApp, appId)
+  openMiniApp(appId: string, options?: { readonly artifactId?: string }): Promise<void> {
+    return ipcRenderer.invoke(IPC_CHANNELS.openMiniApp, appId, options)
   },
 
   chooseFolder(): Promise<FolderRef | undefined> {

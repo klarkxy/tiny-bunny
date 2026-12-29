@@ -28,7 +28,7 @@ export const MAX_VIDEO_ATTACHMENT_BYTES = 100 * 1024 * 1024; // 100 MiB for vide
 export interface StoredAttachmentRecord {
   readonly ref: AttachmentRef;
   readonly filePath: string;
-  readonly source: 'picker' | 'drop';
+  readonly source: 'picker' | 'drop' | 'artifact';
   readonly registeredAt: string;
 }
 
@@ -329,7 +329,12 @@ export class AttachmentRegistry {
             kind: rec.ref.kind,
           },
           filePath: rec.filePath,
-          source: rec.source === 'drop' ? 'drop' : 'picker',
+          source:
+            rec.source === 'drop'
+              ? 'drop'
+              : rec.source === 'artifact'
+                ? 'artifact'
+                : 'picker',
           registeredAt: typeof rec.registeredAt === 'string' ? rec.registeredAt : new Date().toISOString(),
         });
       }
@@ -346,7 +351,29 @@ export class AttachmentRegistry {
     writeJsonAtomic(this.filePath, file, { mode: 0o600 });
   }
 
-  private validateAndInspectFile(rawPath: string): {
+  private isInsideAllowedManagedWorkspace(
+    candidatePath: string,
+    allowedManagedWorkspaceDir?: string,
+  ): boolean {
+    if (!allowedManagedWorkspaceDir) return false;
+    try {
+      const canonicalWs = realpathSync(allowedManagedWorkspaceDir);
+      if (
+        !isSameOrSubpath(canonicalWs, this.dataDir) ||
+        sameResolvedPath(canonicalWs, this.dataDir)
+      ) {
+        return false;
+      }
+      return isSameOrSubpath(candidatePath, canonicalWs) && !sameResolvedPath(candidatePath, canonicalWs);
+    } catch {
+      return false;
+    }
+  }
+
+  private validateAndInspectFile(
+    rawPath: string,
+    options?: { readonly allowedManagedWorkspaceDir?: string },
+  ): {
     readonly realPath: string;
     readonly name: string;
     readonly mimeType: string;
@@ -358,7 +385,10 @@ export class AttachmentRegistry {
     if (isSameOrSubpath(canonicalInput, minimaxHome)) {
       throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside ~/.minimax is not permitted.');
     }
-    if (isSameOrSubpath(canonicalInput, this.dataDir)) {
+    if (
+      isSameOrSubpath(canonicalInput, this.dataDir) &&
+      !this.isInsideAllowedManagedWorkspace(canonicalInput, options?.allowedManagedWorkspaceDir)
+    ) {
       throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside Core dataDir is not permitted.');
     }
 
@@ -376,7 +406,10 @@ export class AttachmentRegistry {
     if (isSameOrSubpath(realPath, minimaxHome)) {
       throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside ~/.minimax is not permitted.');
     }
-    if (isSameOrSubpath(realPath, this.dataDir)) {
+    if (
+      isSameOrSubpath(realPath, this.dataDir) &&
+      !this.isInsideAllowedManagedWorkspace(realPath, options?.allowedManagedWorkspaceDir)
+    ) {
       throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside Core dataDir is not permitted.');
     }
 
@@ -462,8 +495,76 @@ export class AttachmentRegistry {
     return refs;
   }
 
-  private revalidateRegisteredRecord(record: StoredAttachmentRecord): ResolvedAttachment {
-    const inspected = this.validateAndInspectFile(record.filePath);
+  /**
+   * Core-internal helper binding an already boundary-verified artifact file to an opaque
+   * `AttachmentRef` for MiniApp handoff (#50). Never reachable from untrusted Renderer paths.
+   */
+  registerArtifactFile(
+    verifiedPath: string,
+    options?: {
+      readonly allowedManagedWorkspaceDir?: string;
+      readonly displayName?: string;
+    },
+  ): AttachmentRef {
+    const inspected = this.validateAndInspectFile(verifiedPath, {
+      ...(options?.allowedManagedWorkspaceDir
+        ? { allowedManagedWorkspaceDir: options.allowedManagedWorkspaceDir }
+        : {}),
+    });
+    const displayName = options?.displayName?.trim() || inspected.name;
+    for (const existing of this.records.values()) {
+      if (
+        existing.source === 'artifact' &&
+        sameResolvedPath(existing.filePath, inspected.realPath)
+      ) {
+        const updatedRef: AttachmentRef = {
+          id: existing.ref.id,
+          name: displayName,
+          mimeType: inspected.mimeType,
+          sizeBytes: inspected.sizeBytes,
+          kind: inspected.kind,
+        };
+        this.records.set(existing.ref.id, {
+          ...existing,
+          ref: updatedRef,
+          filePath: inspected.realPath,
+        });
+        this.persist();
+        return updatedRef;
+      }
+    }
+
+    const ref: AttachmentRef = {
+      id: `att-${randomUUID().slice(0, 12)}`,
+      name: displayName,
+      mimeType: inspected.mimeType,
+      sizeBytes: inspected.sizeBytes,
+      kind: inspected.kind,
+    };
+    this.records.set(ref.id, {
+      ref,
+      filePath: inspected.realPath,
+      source: 'artifact',
+      registeredAt: new Date().toISOString(),
+    });
+    this.persist();
+    return ref;
+  }
+
+  private revalidateRegisteredRecord(
+    record: StoredAttachmentRecord,
+    options?: {
+      readonly allowedManagedWorkspaceDir?: string;
+      readonly isArtifactPathAuthorized?: (realPath: string) => boolean;
+    },
+  ): ResolvedAttachment {
+    const isArtifact = record.source === 'artifact';
+    const inspected = this.validateAndInspectFile(
+      record.filePath,
+      isArtifact && options?.allowedManagedWorkspaceDir
+        ? { allowedManagedWorkspaceDir: options.allowedManagedWorkspaceDir }
+        : undefined,
+    );
     if (!sameResolvedPath(inspected.realPath, record.filePath)) {
       throw new HttpError(
         400,
@@ -471,9 +572,20 @@ export class AttachmentRegistry {
         'Attachment target changed on disk since registration; please re-select the file.',
       );
     }
+    if (
+      isArtifact &&
+      options?.isArtifactPathAuthorized &&
+      !options.isArtifactPathAuthorized(inspected.realPath)
+    ) {
+      throw new HttpError(
+        403,
+        'ARTIFACT_UNAUTHORIZED',
+        '该成果所在目录的访问授权已撤销，无法继续作为附件发送。',
+      );
+    }
     const authoritativeRef: AttachmentRef = {
       id: record.ref.id,
-      name: inspected.name,
+      name: isArtifact ? record.ref.name : inspected.name,
       mimeType: inspected.mimeType,
       sizeBytes: inspected.sizeBytes,
       kind: inspected.kind,
@@ -489,7 +601,13 @@ export class AttachmentRegistry {
    * Resolves owned attachment IDs strictly from Core's private registry and revalidates them on disk.
    * Client-supplied metadata (name/mimeType/sizeBytes/kind) is ignored in favor of authoritative Core values.
    */
-  resolveOwned(refs: readonly AttachmentRef[]): readonly ResolvedAttachment[] {
+  resolveOwned(
+    refs: readonly AttachmentRef[],
+    options?: {
+      readonly allowedManagedWorkspaceDir?: string;
+      readonly isArtifactPathAuthorized?: (realPath: string) => boolean;
+    },
+  ): readonly ResolvedAttachment[] {
     const resolved: ResolvedAttachment[] = [];
     for (const clientRef of refs) {
       const record = this.records.get(clientRef.id);
@@ -500,7 +618,7 @@ export class AttachmentRegistry {
           `Attachment "${clientRef.id}" is not registered by Core.`,
         );
       }
-      resolved.push(this.revalidateRegisteredRecord(record));
+      resolved.push(this.revalidateRegisteredRecord(record, options));
     }
     return resolved;
   }
