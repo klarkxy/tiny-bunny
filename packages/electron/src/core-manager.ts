@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { buildCoreChildEnv } from './env-guard.js'
+import { buildCoreChildEnv } from './env-guard.ts'
 
 import type {
   CoreCliGoalState,
@@ -465,6 +465,48 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+async function terminateChildAndWait(
+  child: ChildProcess,
+  graceMs = 2_000,
+  killMs = 2_000,
+): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return true
+  return new Promise<boolean>((resolve) => {
+    let settled = false
+    const finish = (exited: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(killTimer)
+      clearTimeout(finalTimer)
+      child.removeListener('exit', onExit)
+      resolve(exited)
+    }
+    const onExit = () => finish(true)
+    child.once('exit', onExit)
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // Child may already be exiting.
+    }
+    const killTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          // Ignore final kill errors.
+        }
+      }
+    }, graceMs)
+    killTimer.unref()
+    const finalTimer = setTimeout(() => {
+      finish(child.exitCode !== null || child.signalCode !== null)
+    }, graceMs + killMs)
+    finalTimer.unref()
+  })
+}
+
+type ProbeDescriptorOutcome = 'ok' | 'unreachable' | 'incompatible'
+
 interface ActiveSubscription {
   close(): void
 }
@@ -481,9 +523,11 @@ interface SseStreamOptions {
   onDisconnect?: () => void
 }
 
-const verifyChildEnvOverridesByManager = __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
-  ? new WeakMap<CoreManager, Readonly<Record<string, string>>>()
-  : undefined
+const verifyChildEnvOverridesByManager =
+  typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+  __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+    ? new WeakMap<CoreManager, Readonly<Record<string, string>>>()
+    : undefined
 
 /**
  * Owns the Core sidecar process lifecycle, ipc.json + ownerToken credentials,
@@ -511,12 +555,15 @@ export class CoreManager {
     this.dataDir = resolveElectronDataDir(options.dataDir, options.fallbackDataDir)
     this.ipcPath = path.join(this.dataDir, 'ipc.json')
     this.coreEntryPath =
-      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && options.coreEntryPath
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+      options.coreEntryPath
         ? path.resolve(options.coreEntryPath)
         : resolveDefaultCoreEntry()
     this.cwd = options.cwd ?? path.dirname(path.dirname(this.coreEntryPath))
     this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
     if (
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
       __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
       verifyChildEnvOverridesByManager &&
       options.childEnvOverrides
@@ -579,10 +626,16 @@ export class CoreManager {
       if (!verify) {
         return cached
       }
-      if (await this.probeDescriptor(cached)) {
+      const probe = await this.probeDescriptor(cached)
+      if (probe === 'ok') {
         return cached
       }
       this.invalidateDescriptor(cached)
+      if (probe === 'incompatible') {
+        throw new Error(
+          `Refusing to attach production Electron to verification/offline-test Core daemon (pid=${cached.pid}, dataDir=${this.dataDir}). Stop the verification daemon or use a separate data directory.`,
+        )
+      }
       if (this.stopping) {
         throw new Error('CoreManager is shutting down.')
       }
@@ -603,13 +656,21 @@ export class CoreManager {
 
     // 1. Try attaching to an already running healthy Core daemon (supports H5 shell restarts).
     const existing = readDescriptorFile(this.ipcPath)
-    if (existing && isProcessAlive(existing.pid) && (await this.probeDescriptor(existing))) {
-      this.descriptor = existing
-      if (!this.child || existing.pid !== this.child.pid) {
-        this.ownedSidecar = false
+    if (existing && isProcessAlive(existing.pid)) {
+      const probe = await this.probeDescriptor(existing)
+      if (probe === 'ok') {
+        this.descriptor = existing
+        if (!this.child || existing.pid !== this.child.pid) {
+          this.ownedSidecar = false
+        }
+        this.emitStatus()
+        return existing
       }
-      this.emitStatus()
-      return existing
+      if (probe === 'incompatible') {
+        throw new Error(
+          `Refusing to attach production Electron to verification/offline-test Core daemon (pid=${existing.pid}, dataDir=${this.dataDir}). Stop the verification daemon or use a separate data directory.`,
+        )
+      }
     }
 
     // 2. Remove stale ipc.json before spawning so we never read leftover credentials.
@@ -631,7 +692,8 @@ export class CoreManager {
     const childEnv = buildCoreChildEnv(
       process.env,
       this.dataDir,
-      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+        __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
         ? verifyChildEnvOverridesByManager?.get(this)
         : undefined,
     )
@@ -687,32 +749,48 @@ export class CoreManager {
 
       const candidate = readDescriptorFile(this.ipcPath)
       if (candidate && (!child.pid || candidate.pid === child.pid)) {
-        if (await this.probeDescriptor(candidate)) {
+        const probe = await this.probeDescriptor(candidate)
+        if (probe === 'ok') {
           this.descriptor = candidate
           this.emitStatus()
           return candidate
+        }
+        if (probe === 'incompatible') {
+          await terminateChildAndWait(child)
+          throw new Error(
+            `Refusing to attach production Electron to verification/offline-test Core daemon (pid=${candidate.pid}, dataDir=${this.dataDir}).`,
+          )
         }
       }
       await delay(100)
     }
 
     const stderrTail = stderrChunks.join('').trim()
-    try {
-      child.kill('SIGTERM')
-    } catch {
-      // Ignore cleanup errors.
-    }
+    await terminateChildAndWait(child)
     throw new Error(
       `Timed out waiting for Tiny Bunny Core (${this.ipcPath})${stderrTail ? `: ${stderrTail}` : ''}`,
     )
   }
 
-  private async probeDescriptor(descriptor: CoreIpcDescriptor): Promise<boolean> {
+  private async probeDescriptor(descriptor: CoreIpcDescriptor): Promise<ProbeDescriptorOutcome> {
     try {
-      await this.rawJsonRequest(descriptor, 'GET', '/v1/health', undefined, 2_500)
-      return true
+      const health = await this.rawJsonRequest<{
+        readonly ok?: unknown
+        readonly verifyBuild?: unknown
+        readonly offlineTestExecutorEnabled?: unknown
+      }>(descriptor, 'GET', '/v1/health', undefined, 2_500)
+      if (
+        !(
+          typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+          __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+        ) &&
+        (health?.offlineTestExecutorEnabled === true || health?.verifyBuild === true)
+      ) {
+        return 'incompatible'
+      }
+      return 'ok'
     } catch {
-      return false
+      return 'unreachable'
     }
   }
 
@@ -2629,7 +2707,7 @@ export class CoreManager {
       }
     }
 
-    if (!child || child.exitCode !== null || child.killed) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
       return
     }
 
@@ -2640,6 +2718,8 @@ export class CoreManager {
         settled = true
         clearTimeout(graceTimer)
         clearTimeout(killTimer)
+        clearTimeout(finalTimer)
+        child.removeListener('exit', finish)
         resolve()
       }
 
@@ -2647,25 +2727,28 @@ export class CoreManager {
 
       // Give graceful /v1/shutdown a brief window before signalling the child process.
       const graceTimer = setTimeout(() => {
-        if (child.exitCode === null) {
+        if (child.exitCode === null && child.signalCode === null) {
           try {
             child.kill('SIGTERM')
           } catch {
-            finish()
+            // Ignore signal errors if already exited.
           }
         }
       }, 1_200)
 
       const killTimer = setTimeout(() => {
-        if (child.exitCode === null) {
+        if (child.exitCode === null && child.signalCode === null) {
           try {
             child.kill('SIGKILL')
           } catch {
             // Ignore final kill errors.
           }
         }
-        finish()
       }, SHUTDOWN_WAIT_MS)
+
+      const finalTimer = setTimeout(() => {
+        finish()
+      }, SHUTDOWN_WAIT_MS + 1_500)
     })
   }
 }

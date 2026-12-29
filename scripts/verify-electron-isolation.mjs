@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -16,15 +17,18 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const electronOutDir = path.join(root, "dist/electron");
+const coreOutDir = path.join(root, "dist/core");
 const prodMainPath = path.join(electronOutDir, "main.js");
 const prodMetafilePath = path.join(electronOutDir, "metafile.json");
+const prodCoreDaemonPath = path.join(coreOutDir, "core-daemon.js");
+const prodCoreMetafilePath = path.join(coreOutDir, "metafile.json");
 const require = createRequire(path.join(root, "package.json"));
 
 const cliArgs = new Set(process.argv.slice(2));
 const staticOnly = cliArgs.has("--static-only");
 const requireRuntime = cliArgs.has("--require-runtime");
 
-const FORBIDDEN_BUNDLE_TOKENS = [
+const FORBIDDEN_ELECTRON_BUNDLE_TOKENS = [
   "--verify-h5",
   "--verify-m3-shell",
   "--verify-m4-shell",
@@ -60,12 +64,46 @@ const FORBIDDEN_BUNDLE_TOKENS = [
   "__TINY_BUNNY_ELECTRON_VERIFY_BUILD__",
 ];
 
+const FORBIDDEN_CORE_DAEMON_TOKENS = [
+  "DeterministicOfflineMiniAppAgentExecutor",
+  "[M4_TEST:DELAY:",
+  "[M4_TEST:PERMISSION]",
+  "[M4_TEST:QUESTION]",
+  "__TINY_BUNNY_CORE_VERIFY_BUILD__",
+];
+
 const FORBIDDEN_INPUT_PATTERNS = [
   /packages\/electron\/src\/verify\//i,
   /shared-contract\/src\/mock-data/i,
   /[-/]verify\.ts$/i,
   /headless-smoke\.ts$/i,
 ];
+
+const REQUIRED_ELECTRON_OUTPUTS = [
+  {
+    output: "dist/electron/main.js",
+    entryPoint: "packages/electron/src/main.ts",
+    requiredInputs: [
+      "packages/electron/src/main.ts",
+      "packages/electron/src/shell-runtime.ts",
+      "packages/electron/src/env-guard.ts",
+    ],
+  },
+  {
+    output: "dist/electron/preload.cjs",
+    entryPoint: "packages/electron/src/preload.ts",
+    requiredInputs: ["packages/electron/src/preload.ts"],
+  },
+  {
+    output: "dist/electron/miniapp-preload.cjs",
+    entryPoint: "packages/electron/src/miniapp-preload.ts",
+    requiredInputs: ["packages/electron/src/miniapp-preload.ts"],
+  },
+];
+
+function normalizePath(p) {
+  return String(p).replaceAll("\\", "/");
+}
 
 function checkStaticIsolation() {
   assert.ok(
@@ -104,27 +142,52 @@ function checkStaticIsolation() {
     `Unexpected non-production files in dist/electron: ${unexpectedFiles.join(", ")}`,
   );
 
-  // 2. Inspect esbuild production dependency graph (metafile.json).
+  // 2. Inspect esbuild production dependency graph (dist/electron/metafile.json) completely.
   const metafile = JSON.parse(readFileSync(prodMetafilePath, "utf8"));
-  const inputPaths = Object.keys(metafile.inputs ?? {}).map((p) =>
-    p.replaceAll("\\", "/"),
+  assert.ok(
+    metafile && typeof metafile === "object" && metafile.inputs && metafile.outputs,
+    "dist/electron/metafile.json must contain inputs and outputs records.",
   );
-  const outputPaths = Object.keys(metafile.outputs ?? {}).map((p) =>
-    p.replaceAll("\\", "/"),
+  const inputPaths = Object.keys(metafile.inputs).map(normalizePath);
+  const normalizedOutputs = new Map(
+    Object.entries(metafile.outputs).map(([k, v]) => [normalizePath(k), v]),
   );
 
-  assert.ok(
-    inputPaths.includes("packages/electron/src/main.ts"),
-    "Production metafile must include packages/electron/src/main.ts",
-  );
-  assert.ok(
-    inputPaths.includes("packages/electron/src/shell-runtime.ts"),
-    "Production metafile must include shared packages/electron/src/shell-runtime.ts",
-  );
-  assert.ok(
-    inputPaths.includes("packages/electron/src/env-guard.ts"),
-    "Production metafile must include packages/electron/src/env-guard.ts",
-  );
+  for (const req of REQUIRED_ELECTRON_OUTPUTS) {
+    const outRecord = normalizedOutputs.get(req.output);
+    assert.ok(
+      outRecord && typeof outRecord === "object",
+      `Production metafile missing required output record: ${req.output}`,
+    );
+    assert.equal(
+      normalizePath(outRecord.entryPoint ?? ""),
+      req.entryPoint,
+      `Unexpected entryPoint for ${req.output}: ${outRecord.entryPoint}`,
+    );
+    const outInputs = Object.keys(outRecord.inputs ?? {}).map(normalizePath);
+    assert.ok(
+      outInputs.length > 0,
+      `Production metafile output ${req.output} must list non-empty inputs.`,
+    );
+    for (const requiredInput of req.requiredInputs) {
+      assert.ok(
+        outInputs.includes(requiredInput),
+        `Production metafile output ${req.output} missing required input: ${requiredInput}`,
+      );
+      assert.ok(
+        inputPaths.includes(requiredInput),
+        `Production metafile top-level inputs missing required input: ${requiredInput}`,
+      );
+    }
+    const forbiddenOutInputs = outInputs.filter((inputPath) =>
+      FORBIDDEN_INPUT_PATTERNS.some((pattern) => pattern.test(inputPath)),
+    );
+    assert.deepEqual(
+      forbiddenOutInputs,
+      [],
+      `Production output ${req.output} pulled in forbidden inputs: ${forbiddenOutInputs.join(", ")}`,
+    );
+  }
 
   const forbiddenInputs = inputPaths.filter((inputPath) =>
     FORBIDDEN_INPUT_PATTERNS.some((pattern) => pattern.test(inputPath)),
@@ -135,8 +198,10 @@ function checkStaticIsolation() {
     `Production Electron dependency graph pulled in test/verify/mock inputs: ${forbiddenInputs.join(", ")}`,
   );
 
-  const forbiddenOutputs = outputPaths.filter(
-    (outPath) => !outPath.endsWith(".map") && !/^dist\/electron\/(main\.js|preload\.cjs|miniapp-preload\.cjs)$/.test(outPath),
+  const forbiddenOutputs = [...normalizedOutputs.keys()].filter(
+    (outPath) =>
+      !outPath.endsWith(".map") &&
+      !/^dist\/electron\/(main\.js|preload\.cjs|miniapp-preload\.cjs)$/.test(outPath),
   );
   assert.deepEqual(
     forbiddenOutputs,
@@ -155,11 +220,11 @@ function checkStaticIsolation() {
     "scripts/build-electron.mjs must not resolve @tiny-bunny/shared-contract/mock-data.",
   );
 
-  // 4. Inspect bundled JS files for any forbidden test harness, flag, env var, or mock symbols.
+  // 4. Inspect bundled Electron JS files for any forbidden test harness, flag, env var, or mock symbols.
   const bundleFiles = ["main.js", "preload.cjs", "miniapp-preload.cjs"];
   for (const fileName of bundleFiles) {
     const content = readFileSync(path.join(electronOutDir, fileName), "utf8");
-    const found = FORBIDDEN_BUNDLE_TOKENS.filter((token) =>
+    const found = FORBIDDEN_ELECTRON_BUNDLE_TOKENS.filter((token) =>
       content.includes(token),
     );
     assert.deepEqual(
@@ -169,11 +234,50 @@ function checkStaticIsolation() {
     );
   }
 
+  // 5. Inspect production Core daemon bundle (`dist/core/core-daemon.js`) and its metafile entry.
+  assert.ok(
+    existsSync(prodCoreDaemonPath) && existsSync(prodCoreMetafilePath),
+    "Missing dist/core/core-daemon.js or dist/core/metafile.json. Run `pnpm run build:core` first.",
+  );
+  const coreMetafile = JSON.parse(readFileSync(prodCoreMetafilePath, "utf8"));
+  const coreOutputs = new Map(
+    Object.entries(coreMetafile.outputs ?? {}).map(([k, v]) => [normalizePath(k), v]),
+  );
+  const coreDaemonOut = coreOutputs.get("dist/core/core-daemon.js");
+  assert.ok(
+    coreDaemonOut && typeof coreDaemonOut === "object",
+    "dist/core/metafile.json missing production dist/core/core-daemon.js record.",
+  );
+  assert.equal(
+    normalizePath(coreDaemonOut.entryPoint ?? ""),
+    "packages/core/src/core-daemon.ts",
+    `Unexpected core-daemon entryPoint: ${coreDaemonOut.entryPoint}`,
+  );
+  const coreChunkImports = (coreDaemonOut.imports ?? [])
+    .map((imp) => normalizePath(imp.path ?? ""))
+    .filter((p) => p.includes("/chunks/"));
+  assert.deepEqual(
+    coreChunkImports,
+    [],
+    `Production dist/core/core-daemon.js must be standalone without shared verify chunks: ${coreChunkImports.join(", ")}`,
+  );
+
+  const coreDaemonContent = readFileSync(prodCoreDaemonPath, "utf8");
+  const foundCoreTokens = FORBIDDEN_CORE_DAEMON_TOKENS.filter((token) =>
+    coreDaemonContent.includes(token),
+  );
+  assert.deepEqual(
+    foundCoreTokens,
+    [],
+    `Production dist/core/core-daemon.js contains forbidden offline test executor tokens: ${foundCoreTokens.join(", ")}`,
+  );
+
   return {
     outputFiles: outFiles.sort(),
     sourceInputCount: inputPaths.length,
-    scannedBundles: bundleFiles,
-    forbiddenTokensChecked: FORBIDDEN_BUNDLE_TOKENS.length,
+    scannedBundles: [...bundleFiles, "../core/core-daemon.js"],
+    forbiddenElectronTokensChecked: FORBIDDEN_ELECTRON_BUNDLE_TOKENS.length,
+    forbiddenCoreTokensChecked: FORBIDDEN_CORE_DAEMON_TOKENS.length,
   };
 }
 
@@ -186,16 +290,17 @@ function resolveElectronBinary() {
 }
 
 function makeTempDir(label) {
-  const baseDir =
-    process.platform === "win32" && existsSync("H:\\")
-      ? "H:\\Temp\\tiny-bunny-dev"
-      : path.join(tmpdir(), "tiny-bunny-verify");
-  const dir = path.join(baseDir, `${label}-${Date.now()}-${process.pid}`);
-  mkdirSync(dir, { recursive: true });
-  return dir;
+  if (process.platform === "win32" && existsSync("H:\\")) {
+    const baseDir = "H:\\Temp\\tiny-bunny-dev";
+    mkdirSync(baseDir, { recursive: true });
+    return mkdtempSync(path.join(baseDir, `${label}-`));
+  }
+  // Use mkdtempSync directly under tmpdir() so multi-user Linux hosts never collide on a shared directory.
+  return mkdtempSync(path.join(tmpdir(), `tiny-bunny-${label}-`));
 }
 
 function cleanupDir(dir) {
+  if (!dir) return;
   try {
     rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
   } catch {
@@ -226,146 +331,7 @@ function buildCleanBaseEnv() {
   return env;
 }
 
-function runElectronFlagRefusalCheck(electronBinary, flag) {
-  return new Promise((resolve, reject) => {
-    const userDataDir = makeTempDir("prod-flag-refusal");
-    const child = spawn(
-      electronBinary,
-      [prodMainPath, `--user-data-dir=${userDataDir}`, flag],
-      {
-        cwd: root,
-        env: buildCleanBaseEnv(),
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
-
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", (chunk) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr?.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
-    });
-
-    const timeout = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        // ignore
-      }
-      cleanupDir(userDataDir);
-      reject(
-        new Error(
-          `Production main.js did not reject CLI switch "${flag}" within 10s (stdout=${stdout.trim()} stderr=${stderr.trim()}).`,
-        ),
-      );
-    }, 10_000);
-
-    child.once("error", (err) => {
-      clearTimeout(timeout);
-      cleanupDir(userDataDir);
-      reject(err);
-    });
-
-    child.once("exit", (code, signal) => {
-      clearTimeout(timeout);
-      cleanupDir(userDataDir);
-      if (code !== 2) {
-        reject(
-          new Error(
-            `Expected production main.js with "${flag}" to exit with code 2, got code=${code} signal=${signal} stderr=${stderr.trim()}`,
-          ),
-        );
-        return;
-      }
-      if (!stderr.includes("Refusing unsupported verification/offline switch")) {
-        reject(
-          new Error(
-            `Expected refusal message on stderr for "${flag}", got: ${stderr.trim()}`,
-          ),
-        );
-        return;
-      }
-      resolve({ flag, exitCode: code });
-    });
-  });
-}
-
-function rawCoreRequest({ port, ownerToken, method, routePath, body }) {
-  return new Promise((resolve, reject) => {
-    const payload = body === undefined ? undefined : JSON.stringify(body);
-    const headers = {
-      Authorization: `Bearer ${ownerToken}`,
-      Accept: "application/json",
-      Host: `127.0.0.1:${port}`,
-    };
-    if (payload !== undefined) {
-      headers["Content-Type"] = "application/json; charset=utf-8";
-      headers["Content-Length"] = Buffer.byteLength(payload);
-    }
-
-    const req = http.request(
-      {
-        hostname: "127.0.0.1",
-        port,
-        path: routePath,
-        method,
-        headers,
-        timeout: 10_000,
-      },
-      (res) => {
-        const chunks = [];
-        res.on("data", (chunk) => chunks.push(chunk));
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8").trim();
-          let json;
-          try {
-            json = text ? JSON.parse(text) : undefined;
-          } catch {
-            json = undefined;
-          }
-          resolve({ status: res.statusCode ?? 0, text, json });
-        });
-      },
-    );
-    req.on("timeout", () => req.destroy(new Error(`Request timeout: ${method} ${routePath}`)));
-    req.on("error", reject);
-    if (payload !== undefined) req.write(payload);
-    req.end();
-  });
-}
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitForExit(child, timeoutMs) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise((resolve) => {
-    const timer = setTimeout(resolve, timeoutMs);
-    timer.unref();
-    child.once("exit", () => {
-      clearTimeout(timer);
-      resolve();
-    });
-  });
-}
-
-async function runLivePoisonedEnvCheck(electronBinary) {
-  const coreEntryPath = path.join(root, "dist/core/core-daemon.js");
-  assert.ok(
-    existsSync(coreEntryPath),
-    "Missing dist/core/core-daemon.js. Run `pnpm run build:core` before live isolation check.",
-  );
-
-  const dataDir = makeTempDir("prod-env-isolation-data");
-  const userDataDir = makeTempDir("prod-env-isolation-userdata");
-
-  // Stage a minimal MiniApp manifest declaring `agentAccess: ["session.run"]` so we can prove
-  // the Core sidecar spawned by production dist/electron/main.js rejects MiniApp Agent runs
-  // with AGENT_UNAVAILABLE (503) even when all offline test executor env vars are poisoned.
+function stageProbePlugin(dataDir) {
   const probePluginRoot = path.join(dataDir, "plugins", "prod-isolation-probe");
   mkdirSync(path.join(probePluginRoot, ".minimax-plugin"), { recursive: true });
   mkdirSync(path.join(probePluginRoot, "miniapp", "node"), { recursive: true });
@@ -397,58 +363,342 @@ async function runLivePoisonedEnvCheck(electronBinary) {
     path.join(probePluginRoot, "miniapp", "node", "server.mjs"),
     "export default {}\n",
   );
+}
 
-  const poisonedEnv = {
-    ...buildCleanBaseEnv(),
-    TINY_BUNNY_DATA_DIR: dataDir,
-    TINY_BUNNY_OFFLINE_TEST_EXECUTOR: "1",
-    TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR: "1",
-    tiny_bunny_offline_test_executor: "1",
-    TINY_BUNNY_ALLOW_LOCAL_SKILL_TEST_URL: "1",
-    TINY_BUNNY_CORE_ENTRY: path.join(dataDir, "nonexistent-hijack-core.js"),
-  };
+function runElectronFlagRefusalCheck(electronBinary, flag) {
+  return new Promise((resolve, reject) => {
+    const userDataDir = makeTempDir("prod-flag-refusal");
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      cleanupDir(userDataDir);
+      if (error) reject(error);
+      else resolve(value);
+    };
 
-  const child = spawn(
-    electronBinary,
-    [prodMainPath, `--user-data-dir=${userDataDir}`],
-    {
+    const child = spawn(
+      electronBinary,
+      [prodMainPath, `--user-data-dir=${userDataDir}`, flag],
+      {
+        cwd: root,
+        env: buildCleanBaseEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    const timeout = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      finish(
+        new Error(
+          `Production main.js did not reject CLI switch "${flag}" within 10s (stdout=${stdout.trim()} stderr=${stderr.trim()}).`,
+        ),
+      );
+    }, 10_000);
+
+    child.once("error", (err) => {
+      finish(err);
+    });
+
+    // Wait for `close` (not `exit`) so stdout/stderr pipes are fully flushed before checking stderr.
+    child.once("close", (code, signal) => {
+      if (code !== 2) {
+        finish(
+          new Error(
+            `Expected production main.js with "${flag}" to exit with code 2, got code=${code} signal=${signal} stderr=${stderr.trim()}`,
+          ),
+        );
+        return;
+      }
+      if (!stderr.includes("Refusing unsupported verification/offline switch")) {
+        finish(
+          new Error(
+            `Expected refusal message on stderr for "${flag}", got: ${stderr.trim()}`,
+          ),
+        );
+        return;
+      }
+      finish(undefined, { flag, exitCode: code });
+    });
+  });
+}
+
+function runDirectCoreOfflineFlagRefusalCheck(electronBinary) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (error) reject(error);
+      else resolve(value);
+    };
+
+    const child = spawn(electronBinary, [prodCoreDaemonPath, "--offline"], {
+      cwd: root,
+      env: {
+        ...buildCleanBaseEnv(),
+        ELECTRON_RUN_AS_NODE: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    let stderr = "";
+    child.stderr?.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    const timeout = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      finish(new Error(`Production core-daemon.js did not reject --offline within 10s: ${stderr.trim()}`));
+    }, 10_000);
+
+    child.once("error", (err) => finish(err));
+    child.once("close", (code, signal) => {
+      if (code === 0 || code === null) {
+        finish(
+          new Error(
+            `Expected production core-daemon.js --offline to exit non-zero, got code=${code} signal=${signal}`,
+          ),
+        );
+        return;
+      }
+      if (!stderr.includes("only supported in the verification core daemon build")) {
+        finish(
+          new Error(
+            `Expected --offline refusal message from production core-daemon.js, got: ${stderr.trim()}`,
+          ),
+        );
+        return;
+      }
+      finish(undefined, { flag: "--offline", exitCode: code });
+    });
+  });
+}
+
+function rawCoreRequest({ port, ownerToken, method, routePath, body, timeoutMs = 10_000 }) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const headers = {
+      Authorization: `Bearer ${ownerToken}`,
+      Accept: "application/json",
+      Host: `127.0.0.1:${port}`,
+    };
+    if (payload !== undefined) {
+      headers["Content-Type"] = "application/json; charset=utf-8";
+      headers["Content-Length"] = Buffer.byteLength(payload);
+    }
+
+    let req;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+
+    const deadlineTimer = setTimeout(() => {
+      const err = new Error(`Request timeout (${timeoutMs}ms): ${method} ${routePath}`);
+      try {
+        req?.destroy(err);
+      } catch {
+        // ignore
+      }
+      finish(err);
+    }, timeoutMs);
+    deadlineTimer.unref();
+
+    req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: routePath,
+        method,
+        headers,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.once("error", (err) => finish(err));
+        res.once("aborted", () =>
+          finish(new Error(`Core response aborted: ${method} ${routePath}`)),
+        );
+        res.once("close", () => {
+          if (!res.complete) {
+            finish(new Error(`Core closed response prematurely: ${method} ${routePath}`));
+          }
+        });
+        res.once("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8").trim();
+          let json;
+          try {
+            json = text ? JSON.parse(text) : undefined;
+          } catch {
+            json = undefined;
+          }
+          finish(undefined, { status: res.statusCode ?? 0, text, json });
+        });
+      },
+    );
+    req.once("timeout", () => {
+      const err = new Error(`Socket timeout: ${method} ${routePath}`);
+      req.destroy(err);
+      finish(err);
+    });
+    req.once("error", (err) => finish(err));
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+async function waitForPidExit(pid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await delay(100);
+  }
+  return !isPidAlive(pid);
+}
+
+async function terminatePidIfAlive(pid) {
+  if (!isPidAlive(pid)) return;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  if (await waitForPidExit(pid, 2_500)) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    return;
+  }
+  await waitForPidExit(pid, 2_000);
+}
+
+async function waitForExit(child, timeoutMs) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    timer.unref();
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+function tryReadIpcDescriptor(ipcPath) {
+  if (!existsSync(ipcPath)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(ipcPath, "utf8"));
+    if (parsed?.port && parsed?.ownerToken) return parsed;
+  } catch {
+    // Still writing or unreadable.
+  }
+  return undefined;
+}
+
+async function runDirectCorePoisonedEnvCheck(electronBinary) {
+  let dataDir;
+  let child;
+  let spawnError;
+  let discoveredDescriptor;
+
+  try {
+    dataDir = makeTempDir("prod-core-direct-data");
+    stageProbePlugin(dataDir);
+
+    const poisonedEnv = {
+      ...buildCleanBaseEnv(),
+      ELECTRON_RUN_AS_NODE: "1",
+      TINY_BUNNY_DATA_DIR: dataDir,
+      TINY_BUNNY_OFFLINE_TEST_EXECUTOR: "1",
+      TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR: "1",
+      tiny_bunny_offline_test_executor: "1",
+      TINY_BUNNY_ALLOW_LOCAL_SKILL_TEST_URL: "1",
+    };
+
+    child = spawn(electronBinary, [prodCoreDaemonPath, "--data-dir", dataDir], {
       cwd: root,
       env: poisonedEnv,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
-    },
-  );
+    });
 
-  const stderrChunks = [];
-  child.stderr?.on("data", (chunk) => {
-    stderrChunks.push(chunk.toString("utf8"));
-    if (stderrChunks.length > 32) stderrChunks.shift();
-  });
+    const stderrChunks = [];
+    child.stderr?.on("data", (chunk) => {
+      stderrChunks.push(chunk.toString("utf8"));
+      if (stderrChunks.length > 32) stderrChunks.shift();
+    });
+    child.stdout?.on("data", () => undefined);
+    child.once("error", (err) => {
+      spawnError = err;
+    });
 
-  let descriptor;
-  try {
     const ipcPath = path.join(dataDir, "ipc.json");
     const deadline = Date.now() + 25_000;
+    let readyHealth;
     while (Date.now() < deadline) {
-      if (child.exitCode !== null) {
+      if (spawnError) {
+        throw new Error(`Failed to spawn production core-daemon.js: ${spawnError.message}`);
+      }
+      if (child.exitCode !== null || child.signalCode !== null) {
         throw new Error(
-          `Production Electron exited unexpectedly (code=${child.exitCode}) before Core became ready: ${stderrChunks.join("").trim()}`,
+          `Production core-daemon.js exited unexpectedly (code=${child.exitCode} signal=${child.signalCode}): ${stderrChunks.join("").trim()}`,
         );
       }
-      if (existsSync(ipcPath)) {
+      const parsed = tryReadIpcDescriptor(ipcPath);
+      if (parsed) {
+        discoveredDescriptor = parsed;
         try {
-          const parsed = JSON.parse(readFileSync(ipcPath, "utf8"));
-          if (parsed?.port && parsed?.ownerToken) {
-            const snap = await rawCoreRequest({
-              port: parsed.port,
-              ownerToken: parsed.ownerToken,
-              method: "GET",
-              routePath: "/v1/snapshot",
-            });
-            if (snap.status === 200) {
-              descriptor = parsed;
-              break;
-            }
+          const health = await rawCoreRequest({
+            port: parsed.port,
+            ownerToken: parsed.ownerToken,
+            method: "GET",
+            routePath: "/v1/health",
+            timeoutMs: 3_000,
+          });
+          if (health.status === 200) {
+            readyHealth = health.json;
+            break;
           }
         } catch {
           // Core still initializing.
@@ -458,17 +708,171 @@ async function runLivePoisonedEnvCheck(electronBinary) {
     }
 
     assert.ok(
-      descriptor,
+      discoveredDescriptor && readyHealth,
+      `Timed out waiting for direct production core-daemon.js (${ipcPath}). stderr=${stderrChunks.join("").trim()}`,
+    );
+    assert.equal(readyHealth.verifyBuild, false, `Production core health verifyBuild must be false: ${JSON.stringify(readyHealth)}`);
+    assert.equal(
+      readyHealth.offlineTestExecutorEnabled,
+      false,
+      `Production core health offlineTestExecutorEnabled must be false: ${JSON.stringify(readyHealth)}`,
+    );
+
+    const runRes = await rawCoreRequest({
+      port: discoveredDescriptor.port,
+      ownerToken: discoveredDescriptor.ownerToken,
+      method: "POST",
+      routePath: "/v1/miniapps/prod-isolation-probe/agent/run",
+      body: {
+        text: "direct-prod-core-must-never-simulate-success",
+        inChat: true,
+      },
+    });
+    assert.equal(
+      runRes.status,
+      503,
+      `SECURITY FAILURE: Direct production core-daemon.js enabled simulated executor under poisoned env! status=${runRes.status} body=${runRes.text}`,
+    );
+    assert.equal(
+      runRes.json?.error?.code,
+      "runtime_unavailable",
+      `Expected runtime_unavailable error code, got: ${runRes.text}`,
+    );
+
+    return {
+      corePid: discoveredDescriptor.pid,
+      healthVerifyBuild: readyHealth.verifyBuild,
+      healthOfflineTestExecutorEnabled: readyHealth.offlineTestExecutorEnabled,
+      offlineExecutorStatus: runRes.status,
+      offlineExecutorErrorCode: runRes.json?.error?.code,
+    };
+  } finally {
+    if (!discoveredDescriptor && dataDir) {
+      discoveredDescriptor = tryReadIpcDescriptor(path.join(dataDir, "ipc.json"));
+    }
+    if (discoveredDescriptor) {
+      await rawCoreRequest({
+        port: discoveredDescriptor.port,
+        ownerToken: discoveredDescriptor.ownerToken,
+        method: "POST",
+        routePath: "/v1/shutdown",
+        body: {},
+        timeoutMs: 3_000,
+      }).catch(() => undefined);
+    }
+    if (child && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      await waitForExit(child, 4_000);
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        await waitForExit(child, 2_000);
+      }
+    }
+    if (discoveredDescriptor?.pid) {
+      await terminatePidIfAlive(discoveredDescriptor.pid);
+    }
+    cleanupDir(dataDir);
+  }
+}
+
+async function runLivePoisonedEnvCheck(electronBinary) {
+  assert.ok(
+    existsSync(prodCoreDaemonPath),
+    "Missing dist/core/core-daemon.js. Run `pnpm run build:core` before live isolation check.",
+  );
+
+  let dataDir;
+  let userDataDir;
+  let child;
+  let spawnError;
+  let discoveredDescriptor;
+
+  try {
+    dataDir = makeTempDir("prod-env-isolation-data");
+    userDataDir = makeTempDir("prod-env-isolation-userdata");
+    stageProbePlugin(dataDir);
+
+    const poisonedEnv = {
+      ...buildCleanBaseEnv(),
+      TINY_BUNNY_DATA_DIR: dataDir,
+      TINY_BUNNY_OFFLINE_TEST_EXECUTOR: "1",
+      TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR: "1",
+      tiny_bunny_offline_test_executor: "1",
+      TINY_BUNNY_ALLOW_LOCAL_SKILL_TEST_URL: "1",
+      TINY_BUNNY_CORE_ENTRY: path.join(dataDir, "nonexistent-hijack-core.js"),
+    };
+
+    child = spawn(
+      electronBinary,
+      [prodMainPath, `--user-data-dir=${userDataDir}`],
+      {
+        cwd: root,
+        env: poisonedEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+
+    const stderrChunks = [];
+    child.stderr?.on("data", (chunk) => {
+      stderrChunks.push(chunk.toString("utf8"));
+      if (stderrChunks.length > 32) stderrChunks.shift();
+    });
+    child.stdout?.on("data", () => undefined);
+    child.once("error", (err) => {
+      spawnError = err;
+    });
+
+    const ipcPath = path.join(dataDir, "ipc.json");
+    const deadline = Date.now() + 25_000;
+    let readyDescriptor;
+    while (Date.now() < deadline) {
+      if (spawnError) {
+        throw new Error(`Failed to spawn production Electron: ${spawnError.message}`);
+      }
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(
+          `Production Electron exited unexpectedly (code=${child.exitCode} signal=${child.signalCode}) before Core became ready: ${stderrChunks.join("").trim()}`,
+        );
+      }
+      const parsed = tryReadIpcDescriptor(ipcPath);
+      if (parsed) {
+        discoveredDescriptor = parsed;
+        try {
+          const snap = await rawCoreRequest({
+            port: parsed.port,
+            ownerToken: parsed.ownerToken,
+            method: "GET",
+            routePath: "/v1/snapshot",
+            timeoutMs: 3_000,
+          });
+          if (snap.status === 200) {
+            readyDescriptor = parsed;
+            break;
+          }
+        } catch {
+          // Core still initializing.
+        }
+      }
+      await delay(150);
+    }
+
+    assert.ok(
+      readyDescriptor,
       `Timed out waiting for production Electron Core sidecar (${ipcPath}). stderr=${stderrChunks.join("").trim()}`,
     );
 
-    // Proves:
-    // 1. TINY_BUNNY_CORE_ENTRY did NOT hijack Core startup (Core booted from built-in dist/core/core-daemon.js).
-    // 2. Poisoned TINY_BUNNY_OFFLINE_TEST_EXECUTOR / TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR / lowercase variant
-    //    were stripped before spawning Core, so MiniApp Agent run MUST fail with 503 runtime_unavailable / AGENT_UNAVAILABLE.
     const runRes = await rawCoreRequest({
-      port: descriptor.port,
-      ownerToken: descriptor.ownerToken,
+      port: readyDescriptor.port,
+      ownerToken: readyDescriptor.ownerToken,
       method: "POST",
       routePath: "/v1/miniapps/prod-isolation-probe/agent/run",
       body: {
@@ -490,36 +894,43 @@ async function runLivePoisonedEnvCheck(electronBinary) {
     );
 
     return {
-      corePid: descriptor.pid,
+      corePid: readyDescriptor.pid,
       coreEntryHijackBlocked: true,
       offlineExecutorStatus: runRes.status,
       offlineExecutorErrorCode: errorCode,
     };
   } finally {
-    if (descriptor) {
+    if (!discoveredDescriptor && dataDir) {
+      discoveredDescriptor = tryReadIpcDescriptor(path.join(dataDir, "ipc.json"));
+    }
+    if (discoveredDescriptor) {
       await rawCoreRequest({
-        port: descriptor.port,
-        ownerToken: descriptor.ownerToken,
+        port: discoveredDescriptor.port,
+        ownerToken: discoveredDescriptor.ownerToken,
         method: "POST",
         routePath: "/v1/shutdown",
         body: {},
+        timeoutMs: 3_000,
       }).catch(() => undefined);
     }
-    if (child.exitCode === null && child.signalCode === null) {
+    if (child && child.exitCode === null && child.signalCode === null) {
       try {
-        child.kill();
+        child.kill("SIGTERM");
       } catch {
         // ignore
+      }
+      await waitForExit(child, 5_000);
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        await waitForExit(child, 2_000);
       }
     }
-    await waitForExit(child, 5_000);
-    if (child.exitCode === null && child.signalCode === null) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-      await waitForExit(child, 2_000);
+    if (discoveredDescriptor?.pid) {
+      await terminatePidIfAlive(discoveredDescriptor.pid);
     }
     cleanupDir(dataDir);
     cleanupDir(userDataDir);
@@ -529,45 +940,62 @@ async function runLivePoisonedEnvCheck(electronBinary) {
 async function main() {
   const staticSummary = checkStaticIsolation();
   const untestedChecks = [];
+  let coreDaemonDirectSummary = null;
   let runtimeSummary = null;
 
-  const canRunRuntime =
-    !staticOnly &&
-    (process.platform === "win32" ||
-      process.platform === "darwin" ||
-      Boolean(process.env.DISPLAY));
-
-  if (requireRuntime && !canRunRuntime) {
-    throw new Error(
-      "Live Electron runtime isolation check requested (--require-runtime), but DISPLAY is unavailable on Linux.",
-    );
-  }
-
-  if (canRunRuntime) {
+  if (!staticOnly) {
     const electronBinary = resolveElectronBinary();
-    const refusedFlags = [];
-    for (const flag of [
-      "--verify-h5",
-      "--verify-m3-shell",
-      "--verify-m4-shell",
-      "--verify=1",
-      "--offline",
-      "--offline=1",
-    ]) {
-      refusedFlags.push(await runElectronFlagRefusalCheck(electronBinary, flag));
-    }
-    const poisonedEnvResult = await runLivePoisonedEnvCheck(electronBinary);
-    runtimeSummary = {
-      refusedFlags,
-      poisonedEnvResult,
+    // Direct production Core daemon checks use ELECTRON_RUN_AS_NODE=1 and need no GUI display.
+    const coreOfflineRefused = await runDirectCoreOfflineFlagRefusalCheck(electronBinary);
+    const corePoisonedEnv = await runDirectCorePoisonedEnvCheck(electronBinary);
+    coreDaemonDirectSummary = {
+      coreOfflineRefused,
+      corePoisonedEnv,
     };
+
+    const canRunElectronGui =
+      process.platform === "win32" ||
+      process.platform === "darwin" ||
+      Boolean(process.env.DISPLAY);
+
+    if (requireRuntime && !canRunElectronGui) {
+      throw new Error(
+        "Live Electron GUI runtime isolation check requested (--require-runtime), but DISPLAY is unavailable on Linux.",
+      );
+    }
+
+    if (canRunElectronGui) {
+      const refusedFlags = [];
+      for (const flag of [
+        "--verify-h5",
+        "--verify-m3-shell",
+        "--verify-m4-shell",
+        "--VERIFY_H5",
+        "--verify=1",
+        "--offline",
+        "--offline=1",
+        "--offlineMode=1",
+      ]) {
+        refusedFlags.push(await runElectronFlagRefusalCheck(electronBinary, flag));
+      }
+      const poisonedEnvResult = await runLivePoisonedEnvCheck(electronBinary);
+      runtimeSummary = {
+        refusedFlags,
+        poisonedEnvResult,
+      };
+    } else {
+      untestedChecks.push({
+        id: "live-electron-gui-cli-and-env-isolation",
+        area: "runtime",
+        reason:
+          "Skipped live Electron GUI spawn because DISPLAY is unset in headless Linux environment.",
+      });
+    }
   } else {
     untestedChecks.push({
-      id: "live-electron-cli-and-env-isolation",
+      id: "live-electron-and-core-runtime-isolation",
       area: "runtime",
-      reason: staticOnly
-        ? "Skipped live Electron spawn because --static-only was requested."
-        : "Skipped live Electron spawn because DISPLAY is unset in headless Linux environment.",
+      reason: "Skipped live Electron/Core spawn because --static-only was requested.",
     });
   }
 
@@ -576,6 +1004,7 @@ async function main() {
       {
         ok: true,
         staticSummary,
+        coreDaemonDirectSummary,
         runtimeSummary,
         untestedChecks,
       },

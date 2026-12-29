@@ -1,12 +1,25 @@
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { app, type BrowserWindow, type WebContents } from 'electron'
 
 import { assertSafeElectronDataDir, type CoreManager, type CoreManagerOptions } from '../core-manager.js'
 import type { MiniAppViewManagerOptions } from '../miniapp-view-manager.js'
 import { bootstrapShellRuntime, type ElectronShellController } from '../shell-runtime.js'
+
+const moduleDir = path.dirname(fileURLToPath(import.meta.url))
+
+const ONLINE_PROVIDER_ENV_KEYS = new Set([
+  'MINIMAX_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'TINY_BUNNY_OPENAI_API_KEY',
+  'TINY_BUNNY_OPENAI_BASE_URL',
+  'TINY_BUNNY_OPENAI_MODEL',
+])
 
 export interface UntestedCheck {
   readonly id: string
@@ -25,6 +38,28 @@ export interface IsolatedVerifyDataDir {
   cleanup(): void
 }
 
+export function stripOnlineModelEnvVars(env: NodeJS.ProcessEnv = process.env): void {
+  for (const key of Object.keys(env)) {
+    if (ONLINE_PROVIDER_ENV_KEYS.has(key.toUpperCase())) {
+      delete env[key]
+    }
+  }
+}
+
+export function resolveVerifyCoreEntry(): string {
+  const candidates = [
+    path.resolve(moduleDir, '../core/core-daemon-verify.js'),
+    path.resolve(moduleDir, '../../dist/core/core-daemon-verify.js'),
+    path.resolve(process.cwd(), 'dist/core/core-daemon-verify.js'),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  throw new Error(
+    `Missing verification Core daemon bundle (core-daemon-verify.js). Run \`pnpm run build:core\` first.`,
+  )
+}
+
 export function createIsolatedVerifyDataDir(prefix: string): IsolatedVerifyDataDir {
   const explicit = process.env.TINY_BUNNY_DATA_DIR?.trim()
   if (explicit) {
@@ -36,13 +71,17 @@ export function createIsolatedVerifyDataDir(prefix: string): IsolatedVerifyDataD
     }
   }
 
-  const folderName = `${prefix}-${Date.now()}-${process.pid}`
-  const baseDir =
-    process.platform === 'win32' && existsSync('H:\\')
-      ? 'H:\\Temp\\tiny-bunny-dev'
-      : path.join(tmpdir(), 'tiny-bunny-verify')
-  const resolved = assertSafeElectronDataDir(path.join(baseDir, folderName))
-  mkdirSync(resolved, { recursive: true })
+  let rawDir: string
+  if (process.platform === 'win32' && existsSync('H:\\')) {
+    const winTempBase = 'H:\\Temp\\tiny-bunny-dev'
+    mkdirSync(winTempBase, { recursive: true })
+    rawDir = mkdtempSync(path.join(winTempBase, `${prefix}-`))
+  } else {
+    // Use mkdtempSync directly under tmpdir() so each user owns an exclusive directory
+    // without colliding on a shared fixed parent folder on multi-user Linux hosts.
+    rawDir = mkdtempSync(path.join(tmpdir(), `tiny-bunny-${prefix}-`))
+  }
+  const resolved = assertSafeElectronDataDir(rawDir)
 
   let cleaned = false
   return {
@@ -192,14 +231,6 @@ export function waitForWindowClosed(win: BrowserWindow): Promise<void> {
   })
 }
 
-export function hasConfiguredOnlineModelEnv(env: NodeJS.ProcessEnv = process.env): boolean {
-  return Boolean(
-    env.MINIMAX_API_KEY?.trim() ||
-      env.TINY_BUNNY_OPENAI_API_KEY?.trim() ||
-      (env.TINY_BUNNY_OPENAI_BASE_URL?.trim() && env.TINY_BUNNY_OPENAI_MODEL?.trim()),
-  )
-}
-
 export interface VerifyEntrypointOptions {
   readonly prefix: string
   readonly coreManagerOptions?: Omit<CoreManagerOptions, 'dataDir' | 'fallbackDataDir'>
@@ -212,6 +243,8 @@ export interface VerifyEntrypointOptions {
 }
 
 export function runVerifyEntrypoint(options: VerifyEntrypointOptions): void {
+  // Offline verification suites must never inherit live LLM credentials or trigger billable calls.
+  stripOnlineModelEnvVars(process.env)
   const isolated = createIsolatedVerifyDataDir(options.prefix)
 
   void bootstrapShellRuntime({
@@ -227,19 +260,27 @@ export function runVerifyEntrypoint(options: VerifyEntrypointOptions): void {
     beforeCoreStart: options.beforeCoreStart,
     onReady: async (controller) => {
       let exitCode = 0
+      let shutdownCompleted = false
       try {
         await options.run(controller)
       } catch (error) {
         exitCode = 1
         console.error(error instanceof Error ? error.stack ?? error.message : String(error))
       } finally {
-        await controller.shutdownCoreWithTimeout(8_000)
-        isolated.cleanup()
+        shutdownCompleted = await controller.shutdownCoreWithTimeout(8_000)
+        if (shutdownCompleted) {
+          isolated.cleanup()
+        } else {
+          console.error(
+            `[tiny-bunny-verify] Core shutdown timed out; preserving ${isolated.dataDir} to avoid removing files under a live process.`,
+          )
+        }
       }
       app.exit(exitCode)
     },
   }).catch((error) => {
     console.error(error instanceof Error ? error.stack ?? error.message : String(error))
+    // CoreManager.attachOrSpawn() awaits child termination on timeout before rejecting.
     isolated.cleanup()
     app.exit(1)
   })

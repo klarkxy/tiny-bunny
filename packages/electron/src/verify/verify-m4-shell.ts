@@ -1,6 +1,7 @@
 import type { MessageAppendConfirmRequest } from '../miniapp-view-manager.js'
 import type { ElectronShellController } from '../shell-runtime.js'
 import {
+  resolveVerifyCoreEntry,
   runVerifyEntrypoint,
   stageMiniAppSamples,
   waitForWebContentsLoad,
@@ -422,6 +423,7 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
 runVerifyEntrypoint({
   prefix: 'm4-shell',
   coreManagerOptions: {
+    coreEntryPath: resolveVerifyCoreEntry(),
     childEnvOverrides: {
       TINY_BUNNY_OFFLINE_TEST_EXECUTOR: '1',
     },

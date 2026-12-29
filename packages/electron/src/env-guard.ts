@@ -27,14 +27,7 @@ export function findForbiddenProductionFlag(argv: readonly string[]): string | u
   for (const rawArg of argv) {
     const arg = rawArg.trim()
     const lower = arg.toLowerCase()
-    if (
-      lower === '--verify' ||
-      lower.startsWith('--verify-') ||
-      lower.startsWith('--verify=') ||
-      lower === '--offline' ||
-      lower.startsWith('--offline-') ||
-      lower.startsWith('--offline=')
-    ) {
+    if (lower.startsWith('--verify') || lower.startsWith('--offline')) {
       return arg
     }
   }
@@ -82,8 +75,17 @@ export function buildCoreChildEnv(
   dataDir: string,
   verifyOverrides?: Readonly<Record<string, string>>,
 ): NodeJS.ProcessEnv {
-  const overrideUpperKeys = __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ ? new Set<string>() : undefined
-  if (__TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && verifyOverrides && overrideUpperKeys) {
+  const overrideUpperKeys =
+    typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+      ? new Set<string>()
+      : undefined
+  if (
+    typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+    verifyOverrides &&
+    overrideUpperKeys
+  ) {
     for (const key of Object.keys(verifyOverrides)) {
       overrideUpperKeys.add(key.toUpperCase())
     }
@@ -95,7 +97,13 @@ export function buildCoreChildEnv(
     const upper = key.toUpperCase()
     if (MANAGED_CORE_ENV_KEYS.has(upper)) continue
     if (isBlockedProductionEnvKey(key)) continue
-    if (__TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && overrideUpperKeys?.has(upper)) continue
+    if (
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+      overrideUpperKeys?.has(upper)
+    ) {
+      continue
+    }
     childEnv[key] = value
   }
 
@@ -106,7 +114,11 @@ export function buildCoreChildEnv(
   childEnv.MINIMAX_DATA_DIR = dataDir
   childEnv.MAVIS_DATA_DIR = dataDir
 
-  if (__TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && verifyOverrides) {
+  if (
+    typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+    verifyOverrides
+  ) {
     for (const [key, value] of Object.entries(verifyOverrides)) {
       childEnv[key] = value
     }

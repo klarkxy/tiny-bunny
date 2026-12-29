@@ -378,11 +378,15 @@ export class MiniAppViewManager {
     this.coreManager = options.coreManager
     this.getMainWindow = options.getMainWindow
     this.miniAppPreloadPath = options.miniAppPreloadPath
-    this.showPopoutWindows = __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
-      ? (options.showPopoutWindows ?? true)
-      : true
+    this.showPopoutWindows =
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+        ? (options.showPopoutWindows ?? true)
+        : true
     this.confirmMessageAppend =
-      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && options.confirmMessageAppend
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+      options.confirmMessageAppend
         ? options.confirmMessageAppend
         : (request) => this.showNativeAppendConfirmation(request)
 

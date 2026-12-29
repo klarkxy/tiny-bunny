@@ -1,8 +1,7 @@
 import { readFileSync } from 'node:fs'
 
-import type { ElectronShellController, ShellTraySummary } from '../shell-runtime.js'
+import type { ElectronShellController } from '../shell-runtime.js'
 import {
-  hasConfiguredOnlineModelEnv,
   runVerifyEntrypoint,
   waitForWindowClosed,
   waitForWindowLoad,
@@ -11,14 +10,14 @@ import {
 
 /**
  * Dedicated H5 Electron shell verification entrypoint (`pnpm run verify:electron-h5`):
- * - Spawns real Core sidecar via ELECTRON_RUN_AS_NODE=1 in an isolated dataDir and verifies
- *   ownerToken never reaches Renderer.
- * - Verifies Tray menu/status setup & persistence across Shell window close/reopen.
+ * - Spawns real production Core sidecar via ELECTRON_RUN_AS_NODE=1 in an isolated dataDir
+ *   (with online LLM credentials stripped) and verifies ownerToken never reaches Renderer.
+ * - Verifies real Tray setup, menu labels, persistence across Shell window close, and teardown.
  * - Opens Shell window #1, receives snapshot + SSE events from a wish.
  * - Destroys Shell window #1 while Core sidecar remains alive.
  * - Mutates Core state while Shell is closed (wish + turn-over).
  * - Reopens Shell window #2 and verifies lossless resume from afterCursor + pure history archive.
- * - Explicitly marks online/network-dependent checks when running offline.
+ * - Explicitly reports online/network-dependent checks in `untestedChecks`.
  */
 async function runVerifyH5(controller: ElectronShellController): Promise<void> {
   const manager = controller.coreManager
@@ -30,29 +29,19 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
     throw new Error('Core did not produce a valid ipc.json descriptor with pid and ownerToken.')
   }
 
-  const untestedChecks: UntestedCheck[] = []
-  if (!hasConfiguredOnlineModelEnv()) {
-    untestedChecks.push({
+  const untestedChecks: UntestedCheck[] = [
+    {
       id: 'online-llm-streaming-and-oauth',
       area: 'network',
       reason:
-        'Network/online LLM provider credentials are disabled or unset in offline H5 verification.',
-    })
-  }
+        'H5 verification strips online provider credentials and executes strictly offline; live network LLM streaming and provider OAuth are not exercised.',
+    },
+  ]
 
   // 0. Exercise real Tray setup and verify Core PID status label in tray menu.
-  let trayBeforeClose: ShellTraySummary
-  let traySetupError: string | undefined
-  try {
-    trayBeforeClose = controller.setupTray()
-  } catch (error) {
-    traySetupError = error instanceof Error ? error.message : String(error)
-    trayBeforeClose = controller.updateTrayMenu()
-    untestedChecks.push({
-      id: 'native-tray-host',
-      area: 'tray',
-      reason: `Native Tray creation unavailable in headless environment: ${traySetupError}`,
-    })
+  const trayBeforeClose = controller.setupTray()
+  if (!trayBeforeClose.created || !trayBeforeClose.alive) {
+    throw new Error(`Expected native Tray to be created and alive: ${JSON.stringify(trayBeforeClose)}`)
   }
   if (!trayBeforeClose.statusLabel.includes(String(corePidBeforeClose))) {
     throw new Error(
@@ -115,7 +104,7 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
     throw new Error('Core sidecar did not stay alive after Shell window closed.')
   }
   const trayAfterClose = controller.getTraySummary()
-  if (trayBeforeClose.created && !trayAfterClose.alive) {
+  if (!trayAfterClose.alive) {
     throw new Error('Tray did not remain alive after Shell window closed.')
   }
 
@@ -165,13 +154,13 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
   // 5. Shut down Core and verify Tray is cleanly destroyed.
   await controller.shutdownCoreOnce()
   const trayAfterShutdown = controller.getTraySummary()
-  if (trayBeforeClose.created && trayAfterShutdown.alive) {
+  if (trayAfterShutdown.alive) {
     throw new Error('Tray was not destroyed during graceful shutdown.')
   }
 
   const report = {
     ok: true,
-    networkMode: hasConfiguredOnlineModelEnv() ? 'online-configured' : 'offline',
+    networkMode: 'offline',
     corePid: corePidBeforeClose,
     coreStayedAliveAfterClose: statusAfterClose.pid === corePidBeforeClose,
     ownerTokenIsolated: !phase1.leakedToken,
@@ -181,7 +170,6 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
       itemLabels: trayBeforeClose.itemLabels,
       aliveAfterWindowClose: trayAfterClose.alive,
       destroyedOnShutdown: !trayAfterShutdown.alive,
-      ...(traySetupError ? { setupError: traySetupError } : {}),
     },
     phase1,
     phase2,

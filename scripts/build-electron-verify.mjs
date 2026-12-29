@@ -1,5 +1,12 @@
 import { build } from "esbuild";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -87,8 +94,8 @@ const verifyDefines = {
 };
 
 const results = await Promise.all(
-  entries.map(([name, relPath]) =>
-    build({
+  entries.map(async ([name, relPath]) => {
+    const result = await build({
       absWorkingDir: root,
       entryPoints: [path.join(root, relPath)],
       outfile: path.join(outdir, `${name}.js`),
@@ -102,8 +109,9 @@ const results = await Promise.all(
       define: verifyDefines,
       plugins: [workspaceSourcePlugin],
       logLevel: "info",
-    }),
-  ),
+    });
+    return { name, metafile: result.metafile };
+  }),
 );
 
 writeFileSync(
@@ -120,16 +128,34 @@ writeFileSync(
   ) + "\n",
 );
 
-if (cleanOutdir) {
-  const mergedMetafile = {
-    inputs: Object.assign({}, ...results.map((r) => r.metafile.inputs)),
-    outputs: Object.assign({}, ...results.map((r) => r.metafile.outputs)),
-  };
+// Persist per-entry metafiles and rebuild merged metafile.json so partial `--only`
+// rebuilds never leave stale metadata describing outdated bundles.
+for (const { name, metafile } of results) {
   writeFileSync(
-    path.join(outdir, "metafile.json"),
-    JSON.stringify(mergedMetafile, null, 2) + "\n",
+    path.join(outdir, `metafile.${name}.json`),
+    JSON.stringify(metafile, null, 2) + "\n",
   );
 }
+
+const mergedInputs = {};
+const mergedOutputs = {};
+for (const fileName of readdirSync(outdir).sort()) {
+  if (!fileName.startsWith("metafile.") || !fileName.endsWith(".json")) continue;
+  const entryName = fileName.slice("metafile.".length, -".json".length);
+  if (!existsSync(path.join(outdir, `${entryName}.js`))) continue;
+  try {
+    const parsed = JSON.parse(readFileSync(path.join(outdir, fileName), "utf8"));
+    Object.assign(mergedInputs, parsed.inputs ?? {});
+    Object.assign(mergedOutputs, parsed.outputs ?? {});
+  } catch {
+    // Ignore unreadable fragment.
+  }
+}
+
+writeFileSync(
+  path.join(outdir, "metafile.json"),
+  JSON.stringify({ inputs: mergedInputs, outputs: mergedOutputs }, null, 2) + "\n",
+);
 
 console.log(
   `Built Tiny Bunny Electron verify bundle ${version} (${entries.map(([name]) => `${name}.js`).join(", ")}) -> ${path.relative(root, outdir)}`,

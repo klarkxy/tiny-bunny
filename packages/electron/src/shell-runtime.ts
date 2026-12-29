@@ -67,7 +67,7 @@ export interface ElectronShellController {
   updateTrayMenu(status?: CoreStatus): ShellTraySummary
   getTraySummary(): ShellTraySummary
   shutdownCoreOnce(): Promise<void>
-  shutdownCoreWithTimeout(timeoutMs?: number): Promise<void>
+  shutdownCoreWithTimeout(timeoutMs?: number): Promise<boolean>
   quitAppGracefully(): Promise<void>
 }
 
@@ -197,16 +197,27 @@ export function buildTrayMenuTemplate(options: {
 export async function bootstrapShellRuntime(
   verifyOptions?: VerifyShellRuntimeOptions,
 ): Promise<void> {
-  const effectiveVerifyOptions = __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ ? verifyOptions : undefined
+  const effectiveVerifyOptions =
+    typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+      ? verifyOptions
+      : undefined
   const allowMultiInstance =
-    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && effectiveVerifyOptions?.allowMultiInstance === true
+    typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+    effectiveVerifyOptions?.allowMultiInstance === true
   const instantResize =
-    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && effectiveVerifyOptions?.instantResize === true
+    typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+    effectiveVerifyOptions?.instantResize === true
   const keepRunningWhenAllWindowsClosed =
+    typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
     __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
     effectiveVerifyOptions?.keepRunningWhenAllWindowsClosed === true
   const failOnCoreStartupError =
-    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && effectiveVerifyOptions?.failOnCoreStartupError === true
+    typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+    effectiveVerifyOptions?.failOnCoreStartupError === true
 
   let mainWindow: BrowserWindow | null = null
   let tray: Tray | null = null
@@ -245,7 +256,11 @@ export async function bootstrapShellRuntime(
       Math.min(startBounds.x, workArea.x + workArea.width - desiredWidth),
     )
 
-    if (__TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && instantResize) {
+    if (
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+      instantResize
+    ) {
       win.setBounds({
         x: Math.round(targetX),
         y: startBounds.y,
@@ -423,14 +438,22 @@ export async function bootstrapShellRuntime(
     return shutdownPromise
   }
 
-  const shutdownCoreWithTimeout = async (timeoutMs = 8_000): Promise<void> => {
+  const shutdownCoreWithTimeout = async (timeoutMs = 8_000): Promise<boolean> => {
+    let completed = false
     await Promise.race([
-      shutdownCoreOnce().catch(() => undefined),
+      shutdownCoreOnce()
+        .then(() => {
+          completed = true
+        })
+        .catch(() => {
+          completed = true
+        }),
       new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, timeoutMs)
         timer.unref()
       }),
     ])
+    return completed
   }
 
   const quitAppGracefully = async (): Promise<void> => {
@@ -482,7 +505,9 @@ export async function bootstrapShellRuntime(
 
   coreManager = new CoreManager({
     fallbackDataDir: defaultFallbackDataDir,
-    ...(__TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && effectiveVerifyOptions?.coreManagerOptions
+    ...(typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+    effectiveVerifyOptions?.coreManagerOptions
       ? effectiveVerifyOptions.coreManagerOptions
       : {}),
   })
@@ -490,7 +515,11 @@ export async function bootstrapShellRuntime(
     updateTrayMenu(status)
   })
 
-  if (__TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && effectiveVerifyOptions?.beforeCoreStart) {
+  if (
+    typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+    effectiveVerifyOptions?.beforeCoreStart
+  ) {
     await effectiveVerifyOptions.beforeCoreStart(coreManager)
   }
 
@@ -498,7 +527,9 @@ export async function bootstrapShellRuntime(
     coreManager,
     getMainWindow: () => mainWindow,
     miniAppPreloadPath: resolveMiniAppPreloadPath(),
-    ...(__TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && effectiveVerifyOptions?.miniAppViewOptions
+    ...(typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+    effectiveVerifyOptions?.miniAppViewOptions
       ? effectiveVerifyOptions.miniAppViewOptions
       : {}),
   })
@@ -534,7 +565,11 @@ export async function bootstrapShellRuntime(
       })
     })
   } catch (error) {
-    if (__TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && failOnCoreStartupError) {
+    if (
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+      failOnCoreStartupError
+    ) {
       await shutdownCoreWithTimeout(8_000)
       throw error
     }
@@ -546,7 +581,11 @@ export async function bootstrapShellRuntime(
     )
   }
 
-  if (__TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && effectiveVerifyOptions?.onReady) {
+  if (
+    typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+    __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+    effectiveVerifyOptions?.onReady
+  ) {
     const controller: ElectronShellController = {
       coreManager,
       miniAppViewManager,
