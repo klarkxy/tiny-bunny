@@ -1,6 +1,8 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 
 import { QuestionnaireStatus } from '@mavis/protocol/local';
 import type {
@@ -136,41 +138,6 @@ interface StoredBtwRecord {
   state: CliBtwResult['state'];
   text?: string;
   readonly createdAtMs: number;
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const payload = `${JSON.stringify(data, null, 2)}\n`;
-  try {
-    writeFileSync(tempPath, payload, { encoding: 'utf8', ...(mode ? { mode } : {}) });
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      try {
-        renameSync(tempPath, filePath);
-        return;
-      } catch (error) {
-        lastError = error;
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (attempt < 5 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
-          const until = Date.now() + 20 * attempt;
-          while (Date.now() < until) {
-            // brief backoff for Windows file lock
-          }
-          continue;
-        }
-        throw error;
-      }
-    }
-    throw lastError;
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) unlinkSync(tempPath);
-    } catch {
-      // ignore cleanup failure
-    }
-    throw error;
-  }
 }
 
 function toIsoTimestamp(ms?: number): string {
@@ -437,7 +404,7 @@ export class CliChatService {
     for (const [handle, runtimeId] of this.handleToRuntime.entries()) {
       obj[handle] = runtimeId;
     }
-    writeJsonAtomic(this.handlesFilePath, { version: 1, handleToRuntime: obj }, 0o600);
+    writeJsonAtomic(this.handlesFilePath, { version: 1, handleToRuntime: obj }, { mode: 0o600 });
   }
 
   private issueHandleForRuntimeSession(runtimeSessionId: string): ConversationId {
@@ -452,6 +419,15 @@ export class CliChatService {
     this.runtimeToHandle.set(runtimeSessionId, handle);
     this.persistHandles();
     return handle;
+  }
+
+  toPublicSessionHandle(runtimeSessionId: string): ConversationId | undefined {
+    const trimmed = runtimeSessionId.trim();
+    if (!trimmed) return undefined;
+    const bunnyId = this.deps.getBunnyMainSessionId();
+    if (bunnyId && trimmed === bunnyId) return 'bunny';
+    if (this.deps.isHiddenRuntimeSessionId(trimmed)) return undefined;
+    return this.issueHandleForRuntimeSession(trimmed);
   }
 
   resolveVisibleSessionForExtensions(rawHandle: string): {
@@ -571,7 +547,7 @@ export class CliChatService {
   }
 
   private commitFlags(next: PersistedChatFlagsFile): void {
-    writeJsonAtomic(this.flagsFilePath, next, 0o600);
+    writeJsonAtomic(this.flagsFilePath, next, { mode: 0o600 });
     this.flagsState = next;
   }
 
