@@ -1,5 +1,5 @@
 import { Check } from 'lucide-react'
-import { useEffect, useId, useRef } from 'react'
+import { useCallback, useEffect, useId, useRef } from 'react'
 import type { CSSProperties, KeyboardEvent, ReactNode, RefObject } from 'react'
 
 export function getAccessibleTabId(idPrefix: string, value: string): string {
@@ -191,13 +191,16 @@ export function useViewFocusRestore({
   resolveTrigger,
 }: UseViewFocusRestoreOptions): {
   readonly captureTrigger: (element?: HTMLElement | null) => void
+  readonly skipNextRestore: () => void
 } {
   const capturedTriggerRef = useRef<HTMLElement | null>(null)
+  const skipRestoreRef = useRef(false)
   const wasActiveRef = useRef(false)
   const resolveTriggerRef = useRef(resolveTrigger)
   resolveTriggerRef.current = resolveTrigger
 
-  const captureTrigger = (element?: HTMLElement | null) => {
+  const captureTrigger = useCallback((element?: HTMLElement | null) => {
+    skipRestoreRef.current = false
     if (element) {
       capturedTriggerRef.current = element
       return
@@ -205,10 +208,16 @@ export function useViewFocusRestore({
     if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
       capturedTriggerRef.current = document.activeElement
     }
-  }
+  }, [])
+
+  const skipNextRestore = useCallback(() => {
+    skipRestoreRef.current = true
+    capturedTriggerRef.current = null
+  }, [])
 
   useEffect(() => {
     if (active && !wasActiveRef.current) {
+      skipRestoreRef.current = false
       if (
         !capturedTriggerRef.current &&
         typeof document !== 'undefined' &&
@@ -225,13 +234,16 @@ export function useViewFocusRestore({
 
     if (!active && wasActiveRef.current) {
       wasActiveRef.current = false
+      const shouldSkip = skipRestoreRef.current
+      skipRestoreRef.current = false
       const captured = capturedTriggerRef.current
       capturedTriggerRef.current = null
+      if (shouldSkip) return
       if (focusElementSafely(captured)) return
       if (focusElementSafely(resolveTriggerRef.current?.())) return
       focusElementSafely(fallbackRef?.current)
     }
   }, [active, targetRef, fallbackRef])
 
-  return { captureTrigger }
+  return { captureTrigger, skipNextRestore }
 }

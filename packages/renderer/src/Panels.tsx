@@ -405,6 +405,7 @@ export const Board = memo(function Board({
     prevActiveProjectIdRef.current = activeProjectId
     locateSeqRef.current += 1
     setLocateState({ status: 'idle' })
+    skipArchivedRestore()
     setArchivedSegmentView(null)
     const latest = latestHistoryFiltersRef.current
     if (latest.projectMode === 'current' && onQueryHistoryRef.current) {
@@ -446,6 +447,7 @@ export const Board = memo(function Board({
     setQuery(value)
     locateSeqRef.current += 1
     setLocateState({ status: 'idle' })
+    skipArchivedRestore()
     setArchivedSegmentView(null)
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current)
@@ -462,6 +464,7 @@ export const Board = memo(function Board({
     setHistoryScope(nextScope)
     locateSeqRef.current += 1
     setLocateState({ status: 'idle' })
+    skipArchivedRestore()
     setArchivedSegmentView(null)
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current)
@@ -474,6 +477,7 @@ export const Board = memo(function Board({
     setHistoryProjectMode(nextMode)
     locateSeqRef.current += 1
     setLocateState({ status: 'idle' })
+    skipArchivedRestore()
     setArchivedSegmentView(null)
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current)
@@ -487,6 +491,7 @@ export const Board = memo(function Board({
     setHistoryArtifactsOnly(next)
     locateSeqRef.current += 1
     setLocateState({ status: 'idle' })
+    skipArchivedRestore()
     setArchivedSegmentView(null)
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current)
@@ -613,24 +618,26 @@ export const Board = memo(function Board({
     lastSelectedTaskIdRef.current = selectedTask.id
   }
 
-  const { captureTrigger: captureTaskTrigger } = useViewFocusRestore({
-    active: Boolean(selectedTask),
-    targetRef: taskDetailHeadingRef,
-    fallbackRef: boardAsideRef,
-    resolveTrigger: () => {
-      const taskId = lastSelectedTaskIdRef.current
-      if (!taskId || !boardAsideRef.current) return null
-      return boardAsideRef.current.querySelector<HTMLElement>(
-        `[data-task-id="${escapeCssAttrValue(taskId)}"]`,
-      )
-    },
-  })
+  const { captureTrigger: captureTaskTrigger, skipNextRestore: skipTaskRestore } =
+    useViewFocusRestore({
+      active: Boolean(selectedTask),
+      targetRef: taskDetailHeadingRef,
+      fallbackRef: boardAsideRef,
+      resolveTrigger: () => {
+        const taskId = lastSelectedTaskIdRef.current
+        if (!taskId || !boardAsideRef.current) return null
+        return boardAsideRef.current.querySelector<HTMLElement>(
+          `[data-task-id="${escapeCssAttrValue(taskId)}"]`,
+        )
+      },
+    })
 
-  const { captureTrigger: captureArchivedTrigger } = useViewFocusRestore({
-    active: Boolean(archivedSegmentView),
-    targetRef: archivedHeadingRef,
-    fallbackRef: boardAsideRef,
-  })
+  const { captureTrigger: captureArchivedTrigger, skipNextRestore: skipArchivedRestore } =
+    useViewFocusRestore({
+      active: Boolean(archivedSegmentView),
+      targetRef: archivedHeadingRef,
+      fallbackRef: boardAsideRef,
+    })
 
   useEffect(() => {
     if (tab !== 'library' || !highlightedLibraryId || selectedTask) return
@@ -1369,6 +1376,7 @@ export const Board = memo(function Board({
           items={BOARD_TAB_ITEMS}
           value={tab}
           onChange={nextTab => {
+            skipTaskRestore()
             onSelectTask(null)
             show(nextTab)
           }}
@@ -1733,6 +1741,7 @@ export const Board = memo(function Board({
                         className="mini-btn"
                         aria-label={`前往当前新分段：${archivedExcerpt}`}
                         onClick={() => {
+                          skipArchivedRestore()
                           const loc = archivedSegmentView.context.location
                           if (loc.source.kind === 'bunny') {
                             enter(undefined)

@@ -12,7 +12,6 @@ import type {
   HistoryEntryContext,
   HistorySearchPage,
   ShellState,
-  Task,
 } from '@tiny-bunny/shared-contract'
 import { mockSettings, mockShell } from '@tiny-bunny/shared-contract/mock-data'
 import { App } from '../main'
@@ -890,6 +889,7 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
       hasMore: false,
     }
 
+    const enterMock = vi.fn()
     let setBoardExternal!: (next: BoardData) => void
     function Harness() {
       const [boardState, setBoardState] = useState<BoardData>(initialBoard)
@@ -902,7 +902,7 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
           show={next => {
             if (next) setTab(next)
           }}
-          enter={() => {}}
+          enter={enterMock}
           history={[]}
           onQueryHistory={() => {}}
           historyPage={historyPage}
@@ -1011,6 +1011,35 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
       returnListBtn.click()
     })
     expect(doc.activeElement).toBe(jumpBtn)
+
+    // 3b. Re-open archivedSegmentView and click "前往当前新分段" -> must NOT steal focus from enter(...) target
+    const navTarget = doc.createElement('div')
+    navTarget.setAttribute('tabindex', '-1')
+    doc.body.appendChild(navTarget)
+    enterMock.mockImplementationOnce(() => {
+      navTarget.focus()
+    })
+    act(() => {
+      jumpBtn.click()
+    })
+    const archivedHeadingAgain = findElements(
+      container,
+      el => el.tagName === 'H3' && el.textContent.includes('只读归档分段'),
+    )[0]!
+    expect(doc.activeElement).toBe(archivedHeadingAgain)
+
+    const goCurrentSegmentBtn = findElements(
+      container,
+      el =>
+        el.tagName === 'BUTTON' &&
+        (el.getAttribute('aria-label') ?? '').startsWith('前往当前新分段：'),
+    )[0]!
+    expect(goCurrentSegmentBtn).toBeDefined()
+    act(() => {
+      goCurrentSegmentBtn.click()
+    })
+    expect(enterMock).toHaveBeenCalledWith(undefined)
+    expect(doc.activeElement).toBe(navTarget)
 
     // 4. Library artifact highlight from Pure History scrolls and focuses target artifact
     const viewArtifactBtn = findElements(
