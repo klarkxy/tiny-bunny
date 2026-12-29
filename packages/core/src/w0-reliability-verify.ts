@@ -1160,6 +1160,106 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'Internal <task-report> XML must never be projected into user-facing conversation',
       );
 
+      // Step 5B: Multi-message same-turnId mid-turn sync & missing-msgId sliding-window dedupe regression
+      let multiTurnPhase: 1 | 2 = 1;
+      const multiTurnTs = Date.now();
+      liveHost2.cliService.getMessages = (async (req) => {
+        const base = await origGetMessages2(req);
+        if (req.id !== bunnySessionId2) return base;
+        const shiftedPrefix =
+          multiTurnPhase === 2
+            ? Array.from({ length: 4 }, (_, i) => ({
+                msgId: `msg-w0-shift-filler-${i}`,
+                turnId: 'wake-shift-filler',
+                role: 'user',
+                msgContent: `shift filler ${i}`,
+                timestamp: multiTurnTs - 1000 + i,
+                toolCalls: [],
+                attachments: [],
+              }))
+            : [];
+        const multiMessages = [
+          {
+            // Intentionally omit `msgId` to verify window-independent fallback key!
+            msgId: '',
+            turnId: 'wake-multi-w0-1',
+            role: 'assistant',
+            msgContent: '多消息后台汇报第一段：MULTI-TURN-PART-1。',
+            timestamp: multiTurnTs,
+            toolCalls: [],
+            attachments: [],
+          },
+          ...(multiTurnPhase === 2
+            ? [
+                {
+                  msgId: '',
+                  turnId: 'wake-multi-w0-1',
+                  role: 'assistant',
+                  msgContent: '多消息后台汇报终段：MULTI-TURN-PART-2。',
+                  timestamp: multiTurnTs + 50,
+                  toolCalls: [],
+                  attachments: [],
+                },
+              ]
+            : []),
+        ];
+        return {
+          ...base,
+          messages: [...shiftedPrefix, ...(base.messages ?? []), ...multiMessages],
+        };
+      }) as typeof liveHost2.cliService.getMessages;
+
+      // Interim sync BEFORE `wake-multi-w0-1` finishes (e.g. triggered by concurrent activity)
+      await g1Server2.engine.handleRuntimeGlobalEvent({
+        type: 'session.finish',
+        payload: {
+          sessionId: bunnySessionId2,
+          agentName: 'bunny',
+          status: 'finished',
+        },
+      });
+      await g1Server2.engine.waitForIdle();
+      assert.equal(
+        g1Server2.engine
+          .getSnapshot()
+          .state.bunny.messages.filter((m) => msgText(m).includes('MULTI-TURN-PART-1')).length,
+        1,
+        'Interim sync must project first message of an in-progress wake turn once',
+      );
+
+      // Now part 2 lands AND window indices shift by +4, followed by real `session.finish` for `wake-multi-w0-1` (twice)
+      multiTurnPhase = 2;
+      await g1Server2.engine.handleRuntimeGlobalEvent({
+        type: 'session.finish',
+        payload: {
+          sessionId: bunnySessionId2,
+          agentName: 'bunny',
+          turnId: 'wake-multi-w0-1',
+          status: 'finished',
+        },
+      });
+      await g1Server2.engine.handleRuntimeGlobalEvent({
+        type: 'session.finish',
+        payload: {
+          sessionId: bunnySessionId2,
+          agentName: 'bunny',
+          turnId: 'wake-multi-w0-1',
+          status: 'finished',
+        },
+      });
+      await g1Server2.engine.waitForIdle();
+      const msgsAfterMultiTurn = g1Server2.engine.getSnapshot().state.bunny.messages;
+      assert.equal(
+        msgsAfterMultiTurn.filter((m) => msgText(m).includes('MULTI-TURN-PART-1')).length,
+        1,
+        'Missing-msgId message must NEVER duplicate when sliding-window array index shifts',
+      );
+      assert.equal(
+        msgsAfterMultiTurn.filter((m) => msgText(m).includes('MULTI-TURN-PART-2')).length,
+        1,
+        'Second message of a multi-message wake turn must NEVER be swallowed by premature turnId blacklisting',
+      );
+
       // Step 6: Turn over Bunny and verify report enters Pure History cleanly without internal XML
       liveHost2.cliService.getMessages = origGetMessages2;
       const turnOverRes = await rawHttpRequest({

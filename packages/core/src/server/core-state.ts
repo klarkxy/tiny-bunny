@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -636,12 +636,44 @@ function extractVisibleAssistantReportText(message: {
   return text;
 }
 
-function normalizeRuntimeMessageTimestamp(timestamp: number | undefined): string {
+function normalizeRuntimeMessageTimestampMs(timestamp: number | undefined): number {
   if (typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0) {
-    const ms = timestamp < 1_000_000_000_000 ? timestamp * 1_000 : timestamp;
-    return new Date(ms).toISOString();
+    return timestamp < 1_000_000_000_000 ? Math.trunc(timestamp * 1_000) : Math.trunc(timestamp);
   }
-  return new Date().toISOString();
+  return 0;
+}
+
+function normalizeRuntimeMessageTimestamp(timestamp: number | undefined): string {
+  const ms = normalizeRuntimeMessageTimestampMs(timestamp);
+  return ms > 0 ? new Date(ms).toISOString() : new Date().toISOString();
+}
+
+/**
+ * Builds a window-independent idempotency key for an upstream Bunny runtime message.
+ * Uses `msg.msgId` when present; otherwise derives a deterministic key from `turnId` (or
+ * normalized timestamp), SHA-256 of visible text, and per-scope occurrence index so key
+ * stability never depends on sliding-window array positions across `limit: 100` / `limit: 200`.
+ */
+function buildBunnyRuntimeMessageDedupeKey(
+  message: {
+    readonly msgId?: string;
+    readonly turnId?: string;
+    readonly timestamp?: number;
+  },
+  visibleText: string,
+  occurrenceCounter: Map<string, number>,
+): string {
+  const explicitId = message.msgId?.trim();
+  if (explicitId) return explicitId;
+  const turnId = message.turnId?.trim();
+  const scope = turnId
+    ? `turn:${turnId}`
+    : `ts:${normalizeRuntimeMessageTimestampMs(message.timestamp)}`;
+  const digest = createHash('sha256').update(visibleText, 'utf8').digest('hex').slice(0, 16);
+  const baseKey = `no-id:${scope}:h:${digest}`;
+  const occ = occurrenceCounter.get(baseKey) ?? 0;
+  occurrenceCounter.set(baseKey, occ + 1);
+  return `${baseKey}:occ:${occ}`;
 }
 
 function extractStreamFrameUpdate(frame: SessionStreamFrameView): {
@@ -2696,13 +2728,20 @@ export class TinyBunnyCoreEngine {
       const messages = Array.isArray(resp.messages) ? resp.messages : [];
       const messageIds: string[] = [];
       const turnIds: string[] = [];
-      for (let idx = 0; idx < messages.length; idx += 1) {
-        const msg = messages[idx];
+      const occurrenceCounter = new Map<string, number>();
+      for (const msg of messages) {
         if (!msg) continue;
-        const msgKey =
-          msg.msgId?.trim() || (msg.turnId?.trim() ? `turn:${msg.turnId.trim()}:idx:${idx}` : '');
-        if (msgKey) messageIds.push(msgKey);
-        if (msg.turnId?.trim()) turnIds.push(msg.turnId.trim());
+        const explicitMsgId = msg.msgId?.trim();
+        const visibleText = extractVisibleAssistantReportText(msg);
+        if (visibleText) {
+          messageIds.push(buildBunnyRuntimeMessageDedupeKey(msg, visibleText, occurrenceCounter));
+        } else if (explicitMsgId) {
+          messageIds.push(explicitMsgId);
+        }
+        const turnId = msg.turnId?.trim();
+        if (turnId && !this.activeBunnyUserTurnIds.has(turnId)) {
+          turnIds.push(turnId);
+        }
       }
       this.recordBunnyProjectedRuntimeIds({ messageIds, turnIds, persist: false });
     } catch {
@@ -2748,10 +2787,9 @@ export class TinyBunnyCoreEngine {
       const messages = Array.isArray(resp.messages) ? resp.messages : [];
       const handledTurns = new Set(this.state.bunnyProjectedRuntimeTurnIds);
       const projectedMessages = new Set(this.state.bunnyProjectedRuntimeMessageIds);
-      const newlyProjectedTurnIds = new Set<string>();
+      const occurrenceCounter = new Map<string, number>();
 
-      for (let idx = 0; idx < messages.length; idx += 1) {
-        const msg = messages[idx];
+      for (const msg of messages) {
         if (!msg) continue;
         const turnId = msg.turnId?.trim() || undefined;
         if (turnId && this.activeBunnyUserTurnIds.has(turnId)) continue;
@@ -2760,16 +2798,11 @@ export class TinyBunnyCoreEngine {
         const visibleText = extractVisibleAssistantReportText(msg);
         if (!visibleText) continue;
 
-        const msgKey =
-          msg.msgId?.trim() ||
-          (turnId
-            ? `turn:${turnId}:idx:${idx}`
-            : `ts:${msg.timestamp ?? 0}:len:${visibleText.length}:idx:${idx}`);
+        const msgKey = buildBunnyRuntimeMessageDedupeKey(msg, visibleText, occurrenceCounter);
         if (projectedMessages.has(msgKey)) continue;
 
         projectedMessages.add(msgKey);
         this.recordBunnyProjectedRuntimeIds({ messageIds: [msgKey], persist: false });
-        if (turnId) newlyProjectedTurnIds.add(turnId);
 
         const chatMessage: ChatMessage = {
           id: msg.msgId?.trim()
@@ -2786,16 +2819,17 @@ export class TinyBunnyCoreEngine {
         projectedCount += 1;
       }
 
-      const turnsToRecord = [...newlyProjectedTurnIds];
+      // Only mark explicitly finished turns in `bunnyProjectedRuntimeTurnIds` so an interim
+      // sync during a multi-message background wake turn never blacklists later messages of that turn.
       if (
         options.finishedTurnId &&
         !this.activeBunnyUserTurnIds.has(options.finishedTurnId) &&
         !handledTurns.has(options.finishedTurnId)
       ) {
-        turnsToRecord.push(options.finishedTurnId);
-      }
-      if (turnsToRecord.length > 0) {
-        this.recordBunnyProjectedRuntimeIds({ turnIds: turnsToRecord, persist: true });
+        this.recordBunnyProjectedRuntimeIds({
+          turnIds: [options.finishedTurnId],
+          persist: true,
+        });
       }
     };
 
