@@ -37,7 +37,7 @@ export interface BunnyBridge {
   getMiniAppDetail(appId: string): Promise<DetailState>
   /** Plugin selection is staged and takes effect on that app's next segment. */
   updateMiniAppPlugins(appId: string, pluginIds: readonly string[]): Promise<void>
-  openMiniApp(appId: string): Promise<void>
+  openMiniApp(appId: string, options?: { readonly artifactId?: string }): Promise<void>
   /** Native folder picker stays in Electron Main; OS drag/drop resolution stays in preload. */
   chooseFolder(): Promise<import('./conversation.js').FolderRef | undefined>
   stopMiniApp(appId: string): Promise<void>

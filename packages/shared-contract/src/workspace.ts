@@ -9,6 +9,7 @@ import type {
   Timestamp,
 } from './conversation.js'
 import type { InlineCard } from './cards.js'
+import type { AttachmentRef } from './realtime-chat.js'
 import type { Settings } from './settings.js'
 
 export interface TaskChildSession {
@@ -48,6 +49,15 @@ export interface Task {
   /** Explicitly true when native assignment state is unavailable (never fabricated). */
   stateUnknown?: boolean
 }
+export interface ActiveMiniAppArtifact {
+  readonly artifactId: string
+  readonly title: string
+  readonly kind: ArtifactKind
+  readonly spaceId?: string
+  readonly spaceName?: string
+  /** Opaque Core-registered attachment handle for the exact verified deliverable (never a raw path). */
+  readonly attachment?: AttachmentRef
+}
 export type ArtifactOpenMode = 'miniapp' | 'system' | 'link' | 'unavailable'
 export type ArtifactOpenResult =
   | {
@@ -55,6 +65,11 @@ export type ArtifactOpenResult =
       readonly artifactId: string
       readonly appId: string
       readonly title: string
+      readonly kind?: ArtifactKind
+      readonly spaceId?: string
+      readonly spaceName?: string
+      /** Opaque Core-registered attachment handle bound to the exact verified deliverable file. */
+      readonly attachment?: AttachmentRef
     }
   | {
       readonly mode: 'link'
@@ -116,6 +131,8 @@ export interface DetailState extends ChatState {
   plugins: readonly PluginSelection[]
   /** Unsent composer draft persisted in Core so closing/reopening the Shell preserves it (H5). */
   draft?: string
+  /** Specific verified deliverable handed off into this MiniApp session by stable artifactId (#50). */
+  activeArtifact?: ActiveMiniAppArtifact
 }
 export interface BackgroundNotice {
   id: string

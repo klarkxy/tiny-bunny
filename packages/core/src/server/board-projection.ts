@@ -380,8 +380,12 @@ function buildChildSessionsIndex(
   }
 
   const childrenByTaskId = new Map<string, TaskChildSession[]>();
+  const descendantsByTaskId = new Map<string, Map<string, TaskChildSession>>();
+  const nativeChildToTaskId = new Map<string, string>();
   const childToTaskId = new Map<string, string>();
 
+  // Pass 1: Build authoritative native parent-child ownership across ALL primary tasks first,
+  // so no later historical fallback can duplicate or overwrite a child claimed natively by another task.
   for (const taskId of primaryTaskIds) {
     const existingParent = existingById.get(taskId);
     const existingChildrenById = new Map<string, TaskChildSession>();
@@ -399,7 +403,10 @@ function buildChildSessionsIndex(
 
       // Do not absorb another top-level primary Assignment into a sibling's child list.
       if (primaryTaskIds.has(current.sessionId)) continue;
+      // Guarantee single authoritative native parent ownership per child session.
+      if (nativeChildToTaskId.has(current.sessionId)) continue;
 
+      nativeChildToTaskId.set(current.sessionId, taskId);
       childToTaskId.set(current.sessionId, taskId);
       const existingChild = existingChildrenById.get(current.sessionId);
       descendantsById.set(current.sessionId, {
@@ -421,17 +428,30 @@ function buildChildSessionsIndex(
       }
     }
 
-    // If any session-tree query was incomplete/failed, preserve previously confirmed child
-    // sessions merged with freshly observed nodes so transient failures never wipe Task Detail.
-    if (!treeComplete) {
+    descendantsByTaskId.set(taskId, descendantsById);
+  }
+
+  // Pass 2: If any session-tree query was incomplete/failed, restore historical children ONLY
+  // when they were NOT claimed natively by another primary task and not already assigned.
+  if (!treeComplete) {
+    for (const taskId of primaryTaskIds) {
+      const existingParent = existingById.get(taskId);
+      const descendantsById = descendantsByTaskId.get(taskId)!;
       for (const prevChild of existingParent?.childSessions ?? []) {
-        if (!descendantsById.has(prevChild.sessionId) && !primaryTaskIds.has(prevChild.sessionId)) {
+        if (
+          !descendantsById.has(prevChild.sessionId) &&
+          !primaryTaskIds.has(prevChild.sessionId) &&
+          !nativeChildToTaskId.has(prevChild.sessionId) &&
+          !childToTaskId.has(prevChild.sessionId)
+        ) {
           descendantsById.set(prevChild.sessionId, prevChild);
           childToTaskId.set(prevChild.sessionId, taskId);
         }
       }
     }
+  }
 
+  for (const [taskId, descendantsById] of descendantsByTaskId.entries()) {
     if (descendantsById.size > 0) {
       const descendants = [...descendantsById.values()];
       descendants.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -483,20 +503,48 @@ export async function projectBoardTasksFromRuntime(
   }
   const allRootIds = [...rootIdSet];
 
-  // 3. Query authoritative Assignment statuses (spans all roots & spaces, limit >= 500, expanding
-  //    up to 2000 if saturated) AND dispatched task sessions (per-root fallback if saturated).
+  // 3. Query authoritative Assignment statuses (spans all roots & spaces, adaptively expanding
+  //    500 -> 2000 -> 10000 when saturated) AND dispatched task sessions (per-root + adaptive expansion).
+  const BOARD_TASK_MAX_FETCH_LIMIT = 10_000;
+  const fetchAdaptive = async <T>(
+    fetcher: (limit: number) => Promise<readonly T[]>,
+    initial: readonly T[],
+    initialLimit: number,
+  ): Promise<readonly T[]> => {
+    let current = initial;
+    let currentLimit = initialLimit;
+    const steps = [BOARD_TASK_EXPANDED_FETCH_LIMIT, BOARD_TASK_MAX_FETCH_LIMIT].filter(
+      (step) => step > currentLimit,
+    );
+    for (const nextLimit of steps) {
+      if (current.length < currentLimit) {
+        return current;
+      }
+      try {
+        const expanded = await fetcher(nextLimit);
+        current = expanded;
+        currentLimit = nextLimit;
+      } catch {
+        projectionIncomplete = true;
+        return current;
+      }
+    }
+    if (current.length >= currentLimit) {
+      projectionIncomplete = true;
+    }
+    return current;
+  };
+
   const statusBySessionId = new Map<string, CliBunnyAssignmentStatus>();
   const hasAssignmentStatusApi = typeof cliService.listBunnyAssignmentStatuses === 'function';
   if (hasAssignmentStatusApi) {
     let statuses = await cliService.listBunnyAssignmentStatuses!(bunnyAgentName, fetchLimit);
-    if (statuses.length >= fetchLimit && fetchLimit < BOARD_TASK_EXPANDED_FETCH_LIMIT) {
-      const expanded = await cliService
-        .listBunnyAssignmentStatuses!(bunnyAgentName, BOARD_TASK_EXPANDED_FETCH_LIMIT)
-        .catch(() => statuses);
-      statuses = expanded;
-      if (expanded.length >= BOARD_TASK_EXPANDED_FETCH_LIMIT) {
-        projectionIncomplete = true;
-      }
+    if (statuses.length >= fetchLimit) {
+      statuses = await fetchAdaptive(
+        (lim) => cliService.listBunnyAssignmentStatuses!(bunnyAgentName, lim),
+        statuses,
+        fetchLimit,
+      );
     }
     for (const status of statuses) {
       const sid = status.sessionId?.trim();
@@ -507,9 +555,25 @@ export async function projectBoardTasksFromRuntime(
   }
 
   const dispatchedBySessionId = new Map<string, CliDispatchedTaskSession>();
+  const mergeDispatchedRecord = (item: CliDispatchedTaskSession): void => {
+    const sid = item.sessionId?.trim();
+    if (!sid) return;
+    const prev = dispatchedBySessionId.get(sid);
+    if (!prev) {
+      dispatchedBySessionId.set(sid, item);
+      return;
+    }
+    const prevTs = toTimestampMs(prev.updatedAtMs) ?? -1;
+    const nextTs = toTimestampMs(item.updatedAtMs) ?? -1;
+    // Prefer strictly newer `updatedAtMs`; on equal or missing timestamps prefer the newer per-root observation.
+    if (nextTs >= prevTs) {
+      dispatchedBySessionId.set(sid, item);
+    }
+  };
+
   if (typeof cliService.listDispatchedTaskSessions === 'function' && allRootIds.length > 0) {
     let dispatchedFailed = false;
-    let dispatched = hasAssignmentStatusApi
+    let dispatched: readonly CliDispatchedTaskSession[] = hasAssignmentStatusApi
       ? await cliService.listDispatchedTaskSessions(allRootIds, fetchLimit).catch(() => {
           dispatchedFailed = true;
           return [];
@@ -521,34 +585,34 @@ export async function projectBoardTasksFromRuntime(
       if (allRootIds.length > 1) {
         const mergedDispatched: CliDispatchedTaskSession[] = [...dispatched];
         for (const rootId of allRootIds) {
-          const perRoot = await cliService
+          let perRootFailed = false;
+          let perRoot: readonly CliDispatchedTaskSession[] = await cliService
             .listDispatchedTaskSessions([rootId], fetchLimit)
             .catch(() => {
+              perRootFailed = true;
               projectionIncomplete = true;
               return [];
             });
-          if (perRoot.length >= fetchLimit) {
-            projectionIncomplete = true;
+          if (!perRootFailed && perRoot.length >= fetchLimit) {
+            perRoot = await fetchAdaptive(
+              (lim) => cliService.listDispatchedTaskSessions!([rootId], lim),
+              perRoot,
+              fetchLimit,
+            );
           }
           mergedDispatched.push(...perRoot);
         }
         dispatched = mergedDispatched;
-      } else if (fetchLimit < BOARD_TASK_EXPANDED_FETCH_LIMIT) {
-        dispatched = await cliService
-          .listDispatchedTaskSessions(allRootIds, BOARD_TASK_EXPANDED_FETCH_LIMIT)
-          .catch(() => dispatched);
-        if (dispatched.length >= BOARD_TASK_EXPANDED_FETCH_LIMIT) {
-          projectionIncomplete = true;
-        }
       } else {
-        projectionIncomplete = true;
+        dispatched = await fetchAdaptive(
+          (lim) => cliService.listDispatchedTaskSessions!(allRootIds, lim),
+          dispatched,
+          fetchLimit,
+        );
       }
     }
     for (const item of dispatched) {
-      const sid = item.sessionId?.trim();
-      if (sid && !dispatchedBySessionId.has(sid)) {
-        dispatchedBySessionId.set(sid, item);
-      }
+      mergeDispatchedRecord(item);
     }
   }
 

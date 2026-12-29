@@ -388,6 +388,9 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     }
 
     if (method === 'GET' && pathname === '/v1/tasks') {
+      if (engine.isBoardProjectionIncomplete()) {
+        res.setHeader('X-Tiny-Bunny-Tasks-Incomplete', 'true');
+      }
       sendJson(res, 200, engine.listTasks());
       return;
     }
@@ -680,7 +683,29 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     match = /^\/v1\/miniapps\/([^/]+)\/open$/u.exec(pathname);
     if (match && method === 'POST') {
       const id = decodeSegment(match[1]);
-      sendJson(res, 200, await engine.openMiniApp(id));
+      const rawBody = await readJsonBody(req, { optional: true });
+      let artifactId: string | undefined;
+      if (rawBody !== undefined) {
+        if (typeof rawBody !== 'object' || rawBody === null || Array.isArray(rawBody)) {
+          throw new HttpError(400, 'VALIDATION_ERROR', 'MiniApp open body must be an object.');
+        }
+        const rec = rawBody as Record<string, unknown>;
+        if (rec.artifactId !== undefined) {
+          if (typeof rec.artifactId !== 'string' || !rec.artifactId.trim()) {
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              'artifactId must be a non-empty string.',
+            );
+          }
+          artifactId = rec.artifactId.trim();
+        }
+      }
+      sendJson(
+        res,
+        200,
+        await engine.openMiniApp(id, artifactId ? { artifactId } : {}),
+      );
       return;
     }
 

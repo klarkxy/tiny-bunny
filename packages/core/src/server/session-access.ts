@@ -226,62 +226,132 @@ const INTERNAL_RUNTIME_XML_TAGS = new Set([
   'internal-context',
 ]);
 
+const MAX_INTERNAL_TAG_NAME_LEN = 32;
+
+function isTagNameChar(code: number): boolean {
+  return (
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 45 || // -
+    code === 95 // _
+  );
+}
+
+/**
+ * Single-pass O(n) scanner stripping internal runtime XML control blocks without letting
+ * unpaired `<` characters in prose either swallow later tags or trigger O(n^2) rescanning.
+ */
 function stripInternalRuntimeXmlBlocks(raw: string): string {
   if (!raw.includes('<')) return raw.trim();
-  let out = '';
+  const outParts: string[] = [];
   let idx = 0;
   const stack: string[] = [];
+  const len = raw.length;
 
-  while (idx < raw.length) {
+  while (idx < len) {
     const lt = raw.indexOf('<', idx);
     if (lt < 0) {
-      if (stack.length === 0) out += raw.slice(idx);
+      if (stack.length === 0) outParts.push(raw.slice(idx));
       break;
     }
     if (stack.length === 0 && lt > idx) {
-      out += raw.slice(idx, lt);
+      outParts.push(raw.slice(idx, lt));
     }
-    const gt = raw.indexOf('>', lt + 1);
-    if (gt < 0) {
-      if (stack.length === 0) out += raw.slice(lt);
-      break;
+
+    // Inspect ONLY the candidate tag prefix immediately after `<` (bounded O(1) work per `<`).
+    let p = lt + 1;
+    while (p < len && (raw.charCodeAt(p) === 32 || raw.charCodeAt(p) === 9)) {
+      p += 1;
     }
-    const tagBody = raw.slice(lt + 1, gt).trim();
-    const isClosing = tagBody.startsWith('/');
-    const isSelfClosing = tagBody.endsWith('/');
-    const rawName = (isClosing ? tagBody.slice(1) : tagBody)
-      .replace(/\/$/u, '')
-      .split(/[\s/>]/u)[0]
-      ?.toLowerCase();
+    let isClosing = false;
+    if (p < len && raw.charCodeAt(p) === 47) {
+      isClosing = true;
+      p += 1;
+    }
+    const nameStart = p;
+    while (
+      p < len &&
+      p - nameStart <= MAX_INTERNAL_TAG_NAME_LEN &&
+      isTagNameChar(raw.charCodeAt(p))
+    ) {
+      p += 1;
+    }
+
+    const nameLen = p - nameStart;
+    const afterNameCode = p < len ? raw.charCodeAt(p) : -1;
+    const validBoundaryAfterName =
+      afterNameCode === 62 || // >
+      afterNameCode === 47 || // /
+      afterNameCode === 32 || // space
+      afterNameCode === 9 || // tab
+      afterNameCode === 10 || // \n
+      afterNameCode === 13; // \r
+
+    const rawName =
+      nameLen > 0 && nameLen <= MAX_INTERNAL_TAG_NAME_LEN && validBoundaryAfterName
+        ? raw.slice(nameStart, p).toLowerCase()
+        : '';
 
     if (rawName && INTERNAL_RUNTIME_XML_TAGS.has(rawName)) {
-      if (isClosing) {
-        for (let i = stack.length - 1; i >= 0; i -= 1) {
-          if (stack[i] === rawName) {
-            stack.length = i;
-            break;
-          }
+      // Find matching `>` without crossing another `<` (prevents malformed opener swallowing later tags).
+      let gt = -1;
+      for (let scan = p; scan < len; scan += 1) {
+        const ch = raw.charCodeAt(scan);
+        if (ch === 62) {
+          gt = scan;
+          break;
         }
-      } else if (!isSelfClosing) {
-        stack.push(rawName);
+        if (ch === 60) {
+          break;
+        }
       }
-      idx = gt + 1;
-      continue;
+      if (gt >= 0) {
+        let trimEnd = gt - 1;
+        while (trimEnd >= p && (raw.charCodeAt(trimEnd) === 32 || raw.charCodeAt(trimEnd) === 9)) {
+          trimEnd -= 1;
+        }
+        const isSelfClosing = !isClosing && trimEnd >= p && raw.charCodeAt(trimEnd) === 47;
+        if (isClosing) {
+          for (let i = stack.length - 1; i >= 0; i -= 1) {
+            if (stack[i] === rawName) {
+              stack.length = i;
+              break;
+            }
+          }
+        } else if (!isSelfClosing) {
+          stack.push(rawName);
+        }
+        idx = gt + 1;
+        continue;
+      }
     }
 
-    // Consume ONLY the unpaired `<` so an earlier `<` in prose (e.g. `a < b <task-report>...`)
-    // never swallows a subsequent internal control block's opening tag.
+    // Not an internal control tag: emit `<` (when outside stripped block) and advance by 1 in O(1).
     if (stack.length === 0) {
-      out += '<';
+      outParts.push('<');
     }
     idx = lt + 1;
   }
 
-  return out.replace(/\n{3,}/gu, '\n\n').trim();
+  return outParts.join('').replace(/\n{3,}/gu, '\n\n').trim();
+}
+
+function isLikelyBasicAuthBase64(token: string): boolean {
+  if (token.length < 8 || token.length % 4 !== 0) return false;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/u.test(token)) return false;
+  try {
+    const decoded = Buffer.from(token, 'base64').toString('utf8');
+    // HTTP Basic credentials decode to `username:password` with printable ASCII characters.
+    return /^[\x21-\x7e]+:[\x20-\x7e]*$/u.test(decoded);
+  } catch {
+    return false;
+  }
 }
 
 const SENSITIVE_SECRET_PATTERNS: readonly [RegExp, string][] = [
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}\b/giu, '$1 [REDACTED]'],
+  [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}\b/giu, '$1 [REDACTED]'],
+  [/\b((?:Proxy-)?Authorization\s*:\s*Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu, '$1 [REDACTED]'],
   [/\b(?:sk|pk|api|tok|eyJ)[A-Za-z0-9._-]{16,}\b/gu, '[REDACTED_SECRET]'],
   [/(["']?(?:api[_-]?key|ownerToken|access[_-]?token|refresh[_-]?token|authorization|secret)["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic)\s+)?([^"'\s,;}{]{6,})/giu, '$1[REDACTED]'],
 ];
@@ -300,6 +370,12 @@ export function redactSensitiveText(text: string, extraSecrets: readonly string[
   for (const [pattern, replacement] of SENSITIVE_SECRET_PATTERNS) {
     clean = clean.replace(pattern, replacement);
   }
+  // Redact standalone `Basic <base64(user:pass)>` without touching ordinary prose like "basic configuration".
+  clean = clean.replace(
+    /\b(Basic)\s+([A-Za-z0-9+/]{8,}={0,2})\b/giu,
+    (full, scheme: string, candidate: string) =>
+      isLikelyBasicAuthBase64(candidate) ? `${scheme} [REDACTED]` : full,
+  );
   return clean;
 }
 
@@ -370,6 +446,7 @@ export function projectReadOnlySessionMessages(input: {
   readonly task?: Task;
   readonly terminalStatus?: ReadOnlyTerminalStatus;
   readonly extraSecrets?: readonly string[];
+  readonly limit?: number;
 }): readonly ChatMessage[] {
   const projected: ChatMessage[] = [];
   let hasAssistantReplyInLatestRound = false;
@@ -465,6 +542,13 @@ export function projectReadOnlySessionMessages(input: {
       tone: terminal.state === 'failed' ? 'error' : 'info',
       text: formatReadOnlyTerminalNotice(terminal, input.extraSecrets),
     });
+  }
+
+  if (typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit > 0) {
+    const cap = Math.floor(input.limit);
+    if (projected.length > cap) {
+      return projected.slice(-cap);
+    }
   }
 
   return projected;

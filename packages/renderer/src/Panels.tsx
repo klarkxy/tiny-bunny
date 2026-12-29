@@ -18,6 +18,9 @@ import {
   X,
 } from 'lucide-react'
 import type {
+  ActiveMiniAppArtifact,
+  ArtifactFileStatus,
+  ArtifactKind,
   Board as BoardData,
   BoardTab,
   ChatMessage,
@@ -118,6 +121,31 @@ function getTaskStateLabel(task: Task): string {
 function canStopTask(task: Task): boolean {
   if (task.stateUnknown || !isTaskActive(task.state)) return false
   return task.canStop !== false
+}
+
+function resolveBoardArtifactOpenAction(
+  item: {
+    readonly kind?: ArtifactKind
+    readonly appId?: string
+    readonly fileStatus?: ArtifactFileStatus
+  },
+  miniappsById: ReadonlyMap<string, MiniApp>,
+):
+  | { readonly kind: 'unavailable' }
+  | { readonly kind: 'link' }
+  | { readonly kind: 'miniapp'; readonly app: MiniApp }
+  | { readonly kind: 'system' } {
+  if (item.fileStatus === 'missing' || item.fileStatus === 'unavailable') {
+    return { kind: 'unavailable' }
+  }
+  if (item.kind === 'link') {
+    return { kind: 'link' }
+  }
+  const linkedApp = item.appId ? miniappsById.get(item.appId) : undefined
+  if (linkedApp) {
+    return { kind: 'miniapp', app: linkedApp }
+  }
+  return { kind: 'system' }
 }
 
 const VISIBLE_SESSION_HANDLE_RE = /^session:[a-f0-9]{16}$/u
@@ -249,8 +277,9 @@ export const Board = memo(function Board({
       ? board.tasks.find(t => t.id === selectedTaskId) ?? null
       : null
 
-  // Task detail async state (isolated per selected task via sequence counters).
+  // Task detail async state (isolated per selected task + viewed session via sequence counters).
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
+  const [messagesSessionId, setMessagesSessionId] = useState<string | null>(null)
   const [taskMessages, setTaskMessages] = useState<readonly ChatMessage[]>([])
   const [messagesLoading, setMessagesLoading] = useState(false)
   const [messagesError, setMessagesError] = useState<string | null>(null)
@@ -266,27 +295,36 @@ export const Board = memo(function Board({
   const onReadTaskMessagesRef = useRef(onReadTaskMessages)
   onReadTaskMessagesRef.current = onReadTaskMessages
 
-  const loadTaskMessages = useCallback(async (sessionId: string) => {
-    const reader = onReadTaskMessagesRef.current
-    if (!reader) return
-    const seq = ++msgSeqRef.current
-    setMessagesLoading(true)
-    setMessagesError(null)
-    try {
-      const list = await reader(sessionId)
-      if (seq !== msgSeqRef.current) return
-      setTaskMessages(
-        list.filter(
-          m => m.kind === 'user' || m.kind === 'assistant' || m.kind === 'notice',
-        ),
-      )
-    } catch (err) {
-      if (seq !== msgSeqRef.current) return
-      setMessagesError(err instanceof Error ? err.message : '读取任务会话记录失败')
-    } finally {
-      if (seq === msgSeqRef.current) setMessagesLoading(false)
-    }
-  }, [])
+  const loadTaskMessages = useCallback(
+    async (sessionId: string, options?: { readonly clearPrevious?: boolean }) => {
+      const reader = onReadTaskMessagesRef.current
+      if (!reader) return
+      const seq = ++msgSeqRef.current
+      if (options?.clearPrevious) {
+        setMessagesSessionId(sessionId)
+        setTaskMessages([])
+      }
+      setMessagesLoading(true)
+      setMessagesError(null)
+      try {
+        const list = await reader(sessionId)
+        if (seq !== msgSeqRef.current) return
+        setMessagesSessionId(sessionId)
+        setTaskMessages(
+          list.filter(
+            m => m.kind === 'user' || m.kind === 'assistant' || m.kind === 'notice',
+          ),
+        )
+      } catch (err) {
+        if (seq !== msgSeqRef.current) return
+        setMessagesSessionId(sessionId)
+        setMessagesError(err instanceof Error ? err.message : '读取任务会话记录失败')
+      } finally {
+        if (seq === msgSeqRef.current) setMessagesLoading(false)
+      }
+    },
+    [],
+  )
 
   const loadTaskDiff = useCallback(
     async (sessionId: string) => {
@@ -327,6 +365,7 @@ export const Board = memo(function Board({
     msgSeqRef.current += 1
     diffSeqRef.current += 1
     setActiveSessionId(selectedTask?.sessionId ?? null)
+    setMessagesSessionId(selectedTask?.sessionId ?? null)
     setTaskMessages([])
     setMessagesLoading(false)
     setMessagesError(null)
@@ -337,21 +376,24 @@ export const Board = memo(function Board({
     setFollowUpNote('')
 
     if (selectedTask?.sessionId && onReadTaskMessagesRef.current) {
-      void loadTaskMessages(selectedTask.sessionId)
+      void loadTaskMessages(selectedTask.sessionId, { clearPrevious: true })
     }
   }, [selectedTask?.id, selectedTask?.sessionId, loadTaskMessages])
 
   // If the currently viewed child session disappears from `selectedTask.childSessions`,
-  // fall back immediately to the main task session and reload its messages cleanly.
+  // immediately invalidate & clear stale child messages, fall back to the main task session, and reload.
   useEffect(() => {
     if (!selectedTask) return
     if (activeSessionId && activeSessionId !== validViewedSessionId) {
+      msgSeqRef.current += 1
       setActiveSessionId(validViewedSessionId)
+      setMessagesSessionId(validViewedSessionId)
+      setTaskMessages([])
+      setMessagesError(null)
       if (validViewedSessionId && onReadTaskMessagesRef.current) {
-        void loadTaskMessages(validViewedSessionId)
+        void loadTaskMessages(validViewedSessionId, { clearPrevious: true })
       } else {
-        setTaskMessages([])
-        setMessagesError(null)
+        setMessagesLoading(false)
       }
     }
   }, [selectedTask, activeSessionId, validViewedSessionId, loadTaskMessages])
@@ -384,11 +426,15 @@ export const Board = memo(function Board({
           : []
     const artifactEntries = selectedTask.artifacts.map(ref => {
       const libItem = board.library.find(item => item.id === ref.id)
+      const resolvedKind = libItem?.kind ?? ref.kind
       const resolvedAppId = libItem?.appId ?? ref.appId
-      const linkedApp = resolvedAppId ? miniappsById.get(resolvedAppId) : undefined
       const role = libItem?.role ?? ref.role ?? 'deliverable'
       const fileStatus = libItem?.fileStatus ?? ref.fileStatus ?? 'available'
-      return { ref, libItem, linkedApp, role, fileStatus }
+      const openAction = resolveBoardArtifactOpenAction(
+        { kind: resolvedKind, appId: resolvedAppId, fileStatus },
+        miniappsById,
+      )
+      return { ref, libItem, role, fileStatus, openAction }
     })
     const deliverableEntries = artifactEntries.filter(entry => entry.role !== 'evidence')
     const evidenceEntries = artifactEntries.filter(entry => entry.role === 'evidence')
@@ -397,6 +443,10 @@ export const Board = memo(function Board({
       viewedSessionId && viewedSessionId !== selectedTask.sessionId
         ? selectedTask.childSessions?.find(c => c.sessionId === viewedSessionId) ?? null
         : null
+    const displayedTaskMessages =
+      viewedSessionId && messagesSessionId === viewedSessionId ? taskMessages : []
+    const displayedMessagesError =
+      viewedSessionId && messagesSessionId === viewedSessionId ? messagesError : null
     const stoppable = canStopTask(selectedTask)
 
     return (
@@ -478,8 +528,11 @@ export const Board = memo(function Board({
                     type="button"
                     className={`mini-btn ${!viewingChild ? 'primary-soft' : ''}`}
                     onClick={() => {
-                      setActiveSessionId(selectedTask.sessionId!)
-                      void loadTaskMessages(selectedTask.sessionId!)
+                      const targetId = selectedTask.sessionId!
+                      setActiveSessionId(targetId)
+                      void loadTaskMessages(targetId, {
+                        clearPrevious: targetId !== messagesSessionId,
+                      })
                     }}
                   >
                     主任务记录
@@ -492,7 +545,9 @@ export const Board = memo(function Board({
                     className={`mini-btn ${viewingChild?.sessionId === child.sessionId ? 'primary-soft' : ''}`}
                     onClick={() => {
                       setActiveSessionId(child.sessionId)
-                      void loadTaskMessages(child.sessionId)
+                      void loadTaskMessages(child.sessionId, {
+                        clearPrevious: child.sessionId !== messagesSessionId,
+                      })
                     }}
                   >
                     {child.title}（只读）
@@ -502,11 +557,11 @@ export const Board = memo(function Board({
             )}
 
             {viewedSessionId ? (
-              messagesLoading && taskMessages.length === 0 ? (
+              messagesLoading && displayedTaskMessages.length === 0 ? (
                 <p className="account-hint">正在读取{viewingChild ? '子会话' : '任务'}记录…</p>
-              ) : messagesError ? (
+              ) : displayedMessagesError ? (
                 <div className="account-banner" role="alert" data-tone="error">
-                  <span>{messagesError}</span>
+                  <span>{displayedMessagesError}</span>
                   <button
                     type="button"
                     className="mini-btn"
@@ -515,9 +570,9 @@ export const Board = memo(function Board({
                     重试
                   </button>
                 </div>
-              ) : taskMessages.length > 0 ? (
+              ) : displayedTaskMessages.length > 0 ? (
                 <div className="provider-list">
-                  {taskMessages.map(msg => (
+                  {displayedTaskMessages.map(msg => (
                     <div key={msg.id} className="provider-item">
                       <div className="provider-item-head">
                         <span className="provider-badge">
@@ -674,9 +729,9 @@ export const Board = memo(function Board({
                   <p className="account-hint">暂无对外交付物，下方可展开查看验证证据。</p>
                 ) : (
                   <div className="provider-list">
-                    {deliverableEntries.map(({ ref, libItem, linkedApp, fileStatus }) => {
+                    {deliverableEntries.map(({ ref, libItem, fileStatus, openAction }) => {
                       const title = libItem?.title ?? ref.title
-                      const unavailable = fileStatus === 'missing' || fileStatus === 'unavailable'
+                      const unavailable = openAction.kind === 'unavailable'
                       return (
                         <div key={ref.id} className="provider-item">
                           <div className="provider-item-head">
@@ -695,20 +750,20 @@ export const Board = memo(function Board({
                             libItem?.summary && <small>{libItem.summary}</small>
                           )}
                           <div className="account-actions">
-                            {!unavailable && linkedApp && (
+                            {openAction.kind === 'miniapp' && (
                               <button
                                 type="button"
                                 className="mini-btn primary-soft"
                                 onClick={() =>
                                   onOpenArtifact
                                     ? void onOpenArtifact(ref.id, 'miniapp')
-                                    : enter(linkedApp)
+                                    : enter(openAction.app)
                                 }
                               >
-                                用 {linkedApp.name} 打开继续改 <ChevronRight size={13} />
+                                用 {openAction.app.name} 打开继续改 <ChevronRight size={13} />
                               </button>
                             )}
-                            {!unavailable && libItem?.kind === 'link' && onOpenArtifact && (
+                            {openAction.kind === 'link' && onOpenArtifact && (
                               <button
                                 type="button"
                                 className="mini-btn primary-soft"
@@ -717,19 +772,15 @@ export const Board = memo(function Board({
                                 打开链接 <ChevronRight size={13} />
                               </button>
                             )}
-                            {!unavailable &&
-                              !linkedApp &&
-                              libItem?.kind !== 'link' &&
-                              libItem?.openable === 'system' &&
-                              onOpenArtifact && (
-                                <button
-                                  type="button"
-                                  className="mini-btn primary-soft"
-                                  onClick={() => void onOpenArtifact(ref.id, 'system')}
-                                >
-                                  打开文件 <ChevronRight size={13} />
-                                </button>
-                              )}
+                            {openAction.kind === 'system' && onOpenArtifact && (
+                              <button
+                                type="button"
+                                className="mini-btn primary-soft"
+                                onClick={() => void onOpenArtifact(ref.id, 'system')}
+                              >
+                                打开文件 <ChevronRight size={13} />
+                              </button>
+                            )}
                             {onTellBunny && (
                               <button
                                 type="button"
@@ -937,10 +988,8 @@ export const Board = memo(function Board({
           const deliverables = visibleLibrary.filter(item => item.role !== 'evidence')
           const evidences = visibleLibrary.filter(item => item.role === 'evidence')
           const renderItem = (item: BoardData['library'][number]) => {
-            const unavailable =
-              item.fileStatus === 'missing' || item.fileStatus === 'unavailable'
-            const app =
-              !unavailable && item.appId ? miniappsById.get(item.appId) : undefined
+            const openAction = resolveBoardArtifactOpenAction(item, miniappsById)
+            const unavailable = openAction.kind === 'unavailable'
             const body = (
               <>
                 {item.kind === 'table' ? <Sheet /> : <FileText />}
@@ -961,13 +1010,15 @@ export const Board = memo(function Board({
                 </div>
               </>
             )
-            return app ? (
+            return openAction.kind === 'miniapp' ? (
               <button
                 type="button"
                 className="row"
                 key={item.id}
                 onClick={() =>
-                  onOpenArtifact ? void onOpenArtifact(item.id, 'miniapp') : enter(app)
+                  onOpenArtifact
+                    ? void onOpenArtifact(item.id, 'miniapp')
+                    : enter(openAction.app)
                 }
               >
                 {body}
@@ -988,7 +1039,7 @@ export const Board = memo(function Board({
                     {item.createdAt.slice(0, 16).replace('T', ' ')}
                   </p>
                   <div className="account-actions" style={{ marginTop: 6 }}>
-                    {!unavailable && item.kind === 'link' && onOpenArtifact && (
+                    {openAction.kind === 'link' && onOpenArtifact && (
                       <button
                         type="button"
                         className="mini-btn primary-soft"
@@ -997,18 +1048,15 @@ export const Board = memo(function Board({
                         打开链接
                       </button>
                     )}
-                    {!unavailable &&
-                      item.kind !== 'link' &&
-                      item.openable === 'system' &&
-                      onOpenArtifact && (
-                        <button
-                          type="button"
-                          className="mini-btn primary-soft"
-                          onClick={() => void onOpenArtifact(item.id, 'system')}
-                        >
-                          打开文件
-                        </button>
-                      )}
+                    {openAction.kind === 'system' && onOpenArtifact && (
+                      <button
+                        type="button"
+                        className="mini-btn primary-soft"
+                        onClick={() => void onOpenArtifact(item.id, 'system')}
+                      >
+                        打开文件
+                      </button>
+                    )}
                     {onTellBunny && (
                       <button
                         type="button"
@@ -1857,6 +1905,7 @@ export interface MiniAppSurfaceProps {
   readonly onRetryOpen?: (appId: string) => void
   readonly onTellBunny?: (text: string) => void
   readonly board: BoardData
+  readonly activeArtifact?: ActiveMiniAppArtifact
 }
 
 /**
@@ -1869,15 +1918,22 @@ export const MiniAppSurface = memo(function MiniAppSurface({
   onRetryOpen,
   onTellBunny,
   board,
+  activeArtifact,
 }: MiniAppSurfaceProps) {
-  const item = board.library.find(i => i.appId === app.id)
+  const item = activeArtifact
+    ? board.library.find(i => i.id === activeArtifact.artifactId)
+    : board.library.find(i => i.appId === app.id && i.kind !== 'link')
+  const headerTitle = activeArtifact?.title ?? item?.title ?? app.name
   return (
     <aside className="paper" aria-label={app.name}>
       <header>
         <button type="button" className="mobile" onClick={back}>
           返回对话
         </button>
-        <strong className="truncate">{item?.title ?? app.name}</strong>
+        <strong className="truncate">{headerTitle}</strong>
+        {activeArtifact?.spaceName && (
+          <span className="provider-badge">{activeArtifact.spaceName}</span>
+        )}
         <small className="ml-auto">{MINIAPP_STATE_LABELS[app.state]}</small>
       </header>
       <div className="pages">
@@ -1886,6 +1942,12 @@ export const MiniAppSurface = memo(function MiniAppSurface({
             <strong>{app.name}</strong>
             <span className="provider-badge ml-auto">{MINIAPP_STATE_LABELS[app.state]}</span>
           </div>
+          {activeArtifact && (
+            <p className="account-hint">
+              当前带入成果：{activeArtifact.title}
+              {activeArtifact.spaceName ? `（${activeArtifact.spaceName}）` : ''}
+            </p>
+          )}
           {app.purpose && <p className="account-hint">{app.purpose}</p>}
 
           {app.state === 'starting' && (

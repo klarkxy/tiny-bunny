@@ -8,6 +8,9 @@ import type { CoreSnapshot } from '@tiny-bunny/core-contract';
 import type { ChatMessage, LibraryItem, Task } from '@tiny-bunny/shared-contract';
 
 import { enforceZeroTelemetryEnvironment } from './data-dir.js';
+import { syncArtifactCatalogFromRuntime } from './server/artifact-catalog.js';
+import { projectBoardTasksFromRuntime } from './server/board-projection.js';
+import { projectReadOnlySessionMessages } from './server/session-access.js';
 import { startCoreServer, type RunningCoreServer } from './server/index.js';
 
 interface RawHttpResult {
@@ -914,7 +917,40 @@ async function run(): Promise<void> {
 
     const openReportMiniAppRes = await httpReq(server, 'POST', '/v1/artifacts/art-report/open', { mode: 'miniapp' });
     assert.equal(openReportMiniAppRes.status, 200);
-    assert.equal(openReportMiniAppRes.json<{ mode: string; appId: string }>().appId, 'demo-miniapp');
+    const openedReport = openReportMiniAppRes.json<{
+      mode: string;
+      artifactId: string;
+      appId: string;
+      title: string;
+      attachment?: { id: string; name: string };
+      hostPath?: string;
+    }>();
+    assert.equal(openedReport.appId, 'demo-miniapp');
+    assert.equal(openedReport.artifactId, 'art-report');
+    assert.ok(openedReport.attachment?.id, 'MiniApp open must return an opaque Core-registered AttachmentRef');
+    assert.equal(openedReport.hostPath, undefined, 'MiniApp open must NEVER expose raw hostPath');
+
+    // Open MiniApp explicitly bound to artifactId (#50) and verify DetailState.activeArtifact carries exact ID & attachment
+    const openMiniAppBoundRes = await httpReq(server, 'POST', '/v1/miniapps/demo-miniapp/open', {
+      artifactId: 'art-report',
+    });
+    assert.equal(openMiniAppBoundRes.status, 200);
+    const detailAfterArtifactOpen = (await httpReq(server, 'GET', '/v1/miniapps/demo-miniapp/detail')).json<{
+      activeArtifact?: { artifactId: string; title: string; attachment?: { id: string } };
+    }>();
+    assert.equal(detailAfterArtifactOpen.activeArtifact?.artifactId, 'art-report');
+    assert.equal(
+      detailAfterArtifactOpen.activeArtifact?.attachment?.id,
+      openedReport.attachment?.id,
+    );
+
+    // Explicit incompatible modes must be rejected with 422 ARTIFACT_MODE_UNSUPPORTED (never silently switch modes!)
+    const badTableLinkMode = await httpReq(server, 'POST', '/v1/artifacts/art-table/open', { mode: 'link' });
+    assert.equal(badTableLinkMode.status, 422);
+    assert.equal(badTableLinkMode.json<{ error: { code: string } }>().error.code, 'ARTIFACT_MODE_UNSUPPORTED');
+    const badLinkMiniAppMode = await httpReq(server, 'POST', '/v1/artifacts/art-link-ok/open', { mode: 'miniapp' });
+    assert.equal(badLinkMiniAppMode.status, 422);
+    assert.equal(badLinkMiniAppMode.json<{ error: { code: string } }>().error.code, 'ARTIFACT_MODE_UNSUPPORTED');
 
     const openTableNoAppRes = await httpReq(server, 'POST', '/v1/artifacts/art-table/open', { mode: 'miniapp' });
     assert.equal(openTableNoAppRes.status, 422, 'Requesting miniapp mode without matching MiniApp must return 422 ARTIFACT_NO_APP');
@@ -955,10 +991,15 @@ async function run(): Promise<void> {
       pathOrUrl: grantedDocFile,
       workspaceDir: grantedFolderDir,
     });
-    assert.equal(
-      (await httpReq(server, 'POST', '/v1/artifacts/art-revocable-folder/open', {})).status,
-      200,
-    );
+    const openRevocableBefore = await httpReq(server, 'POST', '/v1/artifacts/art-revocable-folder/open', {
+      mode: 'miniapp',
+    });
+    assert.equal(openRevocableBefore.status, 200);
+    const revocableAttachment = openRevocableBefore.json<{
+      attachment?: { id: string; name: string; mimeType: string; sizeBytes: number; kind: 'file' | 'image' | 'video' };
+    }>().attachment;
+    assert.ok(revocableAttachment?.id, 'Revocable MiniApp artifact must register opaque attachment');
+
     const revokeRes = await httpReq(server, 'PUT', '/v1/settings', {
       kind: 'revoke-folder',
       folderId: 'folder-revocable',
@@ -969,26 +1010,121 @@ async function run(): Promise<void> {
       403,
       'Revoking a granted folder must immediately block artifact open even with record.workspaceDir set',
     );
+    // Previously registered artifact attachment MUST also be blocked on send after folder revocation!
+    const sendRevokedAttRes = await httpReq(server, 'POST', '/v1/conversations/miniapp:demo-miniapp/messages', {
+      requestId: 'req-revoked-artifact-att',
+      text: 'try sending revoked artifact attachment',
+      attachments: [revocableAttachment],
+      folders: [],
+    });
+    assert.equal(
+      sendRevokedAttRes.status,
+      403,
+      'Sending an artifact attachment after folder revocation must fail with 403 ARTIFACT_UNAUTHORIZED',
+    );
+    const detailAfterRevoke = (await httpReq(server, 'GET', '/v1/miniapps/demo-miniapp/detail')).json<{
+      activeArtifact?: { artifactId: string };
+    }>();
+    assert.equal(
+      detailAfterRevoke.activeArtifact,
+      undefined,
+      'Revoking folder must clear activeArtifact bound to that revoked deliverable',
+    );
     const revokedLibItem = (await httpReq(server, 'GET', '/v1/library'))
       .json<LibraryItem[]>()
       .find((i) => i.id === 'art-revocable-folder');
     assert.equal(revokedLibItem?.fileStatus, 'unavailable');
 
-    // Re-granting the same folder must immediately restore fileStatus='available' and allow open (200)!
+    // Catalog sync running WHILE folder is revoked must still retain candidate path so re-grant recovers immediately!
+    const catalogRevokedFile = path.join(grantedFolderDir, 'catalog-revoked.md');
+    writeFileSync(catalogRevokedFile, '# Catalog Revoked Recovery\n', 'utf8');
+    await internal.syncTasksFromLiveRuntime({
+      cliService: {
+        listBunnySpaces: async () => [{ id: 'space-alpha', name: 'demo-app' }],
+        listBunnyAssignmentStatuses: async () => liveStatuses,
+        listArtifacts: async () => ({
+          artifacts: [
+            ...artifactPage1,
+            {
+              id: 'art-catalog-revoked',
+              name: 'catalog-revoked.md',
+              path: catalogRevokedFile,
+              extension: 'md',
+              category: 'document',
+              sessionId: 'task-001',
+              sessionTitle: '梳理架构方案',
+              workspaceDir: grantedFolderDir,
+              deliveredAtMs: Date.now(),
+              spaceId: 'space-alpha',
+            },
+          ],
+          hasMore: true,
+          nextCursor: 'page-2',
+          indexing: false,
+          indexErrorCount: 0,
+          spaces: [{ id: 'space-alpha', name: 'demo-app', count: 1 }],
+        }),
+      },
+    });
+    assert.equal(
+      (await httpReq(server, 'GET', '/v1/library'))
+        .json<LibraryItem[]>()
+        .find((i) => i.id === 'art-catalog-revoked')?.fileStatus,
+      'unavailable',
+    );
+
+    // Re-granting the same folder must immediately restore BOTH MiniApp and catalog-synced artifacts to available!
     const regrantRes = await httpReq(server, 'POST', '/v1/folders/grants', {
       folder: { id: 'folder-revocable', name: 'granted-folder', kind: 'folder' },
       path: grantedFolderDir,
       access: 'read',
     });
     assert.equal(regrantRes.status, 200);
-    const restoredLibItem = (await httpReq(server, 'GET', '/v1/library'))
-      .json<LibraryItem[]>()
-      .find((i) => i.id === 'art-revocable-folder');
+    const restoredLib = (await httpReq(server, 'GET', '/v1/library')).json<LibraryItem[]>();
+    const restoredLibItem = restoredLib.find((i) => i.id === 'art-revocable-folder');
     assert.equal(restoredLibItem?.fileStatus, 'available', 'Re-granting folder must restore artifact availability');
     assert.equal(
       (await httpReq(server, 'POST', '/v1/artifacts/art-revocable-folder/open', {})).status,
       200,
     );
+    const restoredCatalogItem = restoredLib.find((i) => i.id === 'art-catalog-revoked');
+    assert.equal(
+      restoredCatalogItem?.fileStatus,
+      'available',
+      'Catalog item synced during revocation must immediately restore on folder re-grant',
+    );
+    assert.equal(restoredCatalogItem?.appId, 'demo-miniapp', 'Restored document artifact must re-match MiniApp');
+    assert.equal(restoredCatalogItem?.openable, 'miniapp');
+    assert.ok(
+      !restoredCatalogItem?.summary.includes('不可访问'),
+      'Restored artifact summary must clear stale unavailable suffix',
+    );
+    assert.equal(
+      (await httpReq(server, 'POST', '/v1/artifacts/art-catalog-revoked/open', { mode: 'miniapp' })).status,
+      200,
+    );
+
+    // Recreating a previously missing file (`art-missing`) and revalidating restores MiniApp matching + clean summary
+    const recreatedMissingFile = path.join(workspaceDir, 'already-deleted.md');
+    writeFileSync(recreatedMissingFile, '# Recreated Report\n', 'utf8');
+    await httpReq(server, 'POST', '/v1/folders/grants', {
+      folder: { id: 'folder-revocable', name: 'granted-folder', kind: 'folder' },
+      path: grantedFolderDir,
+      access: 'read',
+    });
+    const recoveredMissing = (await httpReq(server, 'GET', '/v1/library'))
+      .json<LibraryItem[]>()
+      .find((i) => i.id === 'art-missing');
+    assert.equal(recoveredMissing?.fileStatus, 'available');
+    assert.equal(recoveredMissing?.appId, 'demo-miniapp', 'Recovered missing .md must re-match demo-miniapp');
+    assert.equal(recoveredMissing?.openable, 'miniapp');
+    assert.ok(!recoveredMissing?.summary.includes('文件已失效'), 'Recovered summary must not keep 文件已失效');
+    unlinkSync(recreatedMissingFile);
+    await httpReq(server, 'POST', '/v1/folders/grants', {
+      folder: { id: 'folder-revocable', name: 'granted-folder', kind: 'folder' },
+      path: grantedFolderDir,
+      access: 'read',
+    });
 
     // Fresh Core install with NO `defaultWorkspaceDir` and NO folder grants still allows artifacts
     // inside Core's own managed `dataDir/workspace` (while blocking sibling files in `dataDir`).
@@ -1105,6 +1241,32 @@ async function run(): Promise<void> {
       childFailedMsgs.some((m) => m.kind === 'notice' && m.text.includes('该子会话未产出最终答复')),
       'Failed child session with no assistant reply must show independent child terminal notice',
     );
+    // Requesting `?limit=1` on failed child session MUST strictly cap returned messages to 1 while keeping terminal notice!
+    const childFailedLimit1 = (await httpReq(server, 'GET', '/v1/sessions/child-failed/messages?limit=1')).json<ChatMessage[]>();
+    assert.equal(childFailedLimit1.length, 1, '?limit=1 must never exceed 1 message even when terminal notice is appended');
+    assert.equal(childFailedLimit1[0]?.kind, 'notice');
+
+    // Prose containing "basic configuration" must NOT be falsely redacted, while Basic base64 credentials MUST be redacted,
+    // and pathological unpaired `<` chains must run in O(n) without blocking!
+    const startScanMs = Date.now();
+    const proseCheck = projectReadOnlySessionMessages({
+      sessionId: 'scan-check',
+      rawMessages: [
+        {
+          msgId: 'm-basic',
+          role: 'user',
+          msgContent:
+            'Please review the basic configuration before deployment. Creds: Basic dXNlcjpwYXNz ' +
+            '<'.repeat(50_000) +
+            '>',
+        },
+      ],
+    });
+    assert.ok(Date.now() - startScanMs < 1_000, '50k unpaired `<` characters must scan in linear time');
+    assert.equal(proseCheck.length, 1);
+    const proseText = proseCheck[0]!.kind === 'user' ? proseCheck[0]!.text : '';
+    assert.ok(proseText.includes('basic configuration'), 'Ordinary English "basic configuration" must not be redacted');
+    assert.ok(!proseText.includes('dXNlcjpwYXNz'), 'Valid Basic base64 user:pass credential must be redacted');
 
     const archivedMsgsRes = await httpReq(server, 'GET', '/v1/sessions/task-archived-01/messages');
     assert.equal(archivedMsgsRes.status, 200);
@@ -1260,7 +1422,7 @@ async function run(): Promise<void> {
     assert.equal(restartedTask001?.childSessions?.length, 3);
 
     const restartedLibrary = (await httpReq(restartedServer, 'GET', '/v1/library')).json<LibraryItem[]>();
-    assert.equal(restartedLibrary.length, 68, 'All 66 catalog items + 2 MiniApp deliverables must survive Core restart');
+    assert.equal(restartedLibrary.length, 69, 'All 67 catalog items + 2 MiniApp deliverables must survive Core restart');
 
     // Persisted private artifact index allows system-open AND TOCTOU re-checks immediately after restart!
     assert.equal(
@@ -1330,9 +1492,14 @@ async function run(): Promise<void> {
     const task002AfterPartialFail = (await httpReq(restartedServer, 'GET', '/v1/tasks'))
       .json<Task[]>()
       .find((t) => t.id === 'task-002');
+    assert.ok(task002AfterPartialFail, 'Historical task-002 must exist after partial sync');
     assert.ok(
-      task002AfterPartialFail?.artifacts.some((a) => a.id === 'art-batch-55'),
+      task002AfterPartialFail.artifacts.some((a) => a.id === 'art-batch-55'),
       'Page-2 failure must preserve previously synced page-2 deliverables in task.artifacts',
+    );
+    assert.ok(
+      task002AfterPartialFail.artifacts.some((a) => a.id === 'art-table'),
+      'Partial sync must preserve existing art-table ref on task-002 before full prune',
     );
     assert.equal(
       (await httpReq(restartedServer, 'POST', '/v1/artifacts/art-batch-55/open', {})).status,
@@ -1362,9 +1529,218 @@ async function run(): Promise<void> {
     const unprojectedTask002 = (await httpReq(restartedServer, 'GET', '/v1/tasks'))
       .json<Task[]>()
       .find((t) => t.id === 'task-002');
+    assert.ok(unprojectedTask002, 'Historical unprojected task-002 must remain preserved after complete catalog sync');
     assert.ok(
-      !unprojectedTask002?.artifacts.some((a) => a.id === 'art-table'),
+      !unprojectedTask002.artifacts.some((a) => a.id === 'art-table'),
       'Complete catalog sync must also prune removed refs from unprojected historical tasks',
+    );
+
+    // When a pruned artifact REAPPEARS for an unprojected historical task (currently having 0 artifacts),
+    // task-002 must regain the artifact ref cleanly!
+    const artTableRow = artifactPage1.find((a) => a.id === 'art-table')!;
+    await restartedInternal.syncTasksFromLiveRuntime({
+      cliService: {
+        listBunnySpaces: async () => [{ id: 'space-alpha', name: 'demo-app' }],
+        listBunnyAssignmentStatuses: async () => [liveStatuses[0]!],
+        listArtifacts: async () => ({
+          artifacts: [artifactPage1[0]!, artTableRow],
+          hasMore: false,
+          indexing: false,
+          indexErrorCount: 0,
+          spaces: [{ id: 'space-alpha', name: 'demo-app', count: 1 }],
+        }),
+      },
+    });
+    const reappearedTask002 = (await httpReq(restartedServer, 'GET', '/v1/tasks'))
+      .json<Task[]>()
+      .find((t) => t.id === 'task-002');
+    assert.ok(
+      reappearedTask002?.artifacts.some((a) => a.id === 'art-table'),
+      'Unprojected historical task with 0 prior refs must regain reappearing catalog artifacts',
+    );
+
+    // Direct regression checks: cursor continuation beyond maxPages (#50), two-pass child dedupe + newer-timestamp merge + expansion-failure incomplete flag (#29)
+    const resumedPage1 = await syncArtifactCatalogFromRuntime({
+      cliService: {
+        listArtifacts: async (q) =>
+          !q?.cursor
+            ? {
+                artifacts: [artifactPage1[0]!],
+                hasMore: true,
+                nextCursor: 'resume-p2',
+                indexing: false,
+                indexErrorCount: 0,
+                spaces: [{ id: 'space-alpha', name: 'demo-app', count: 2 }],
+              }
+            : {
+                artifacts: [artTableRow],
+                hasMore: false,
+                indexing: false,
+                indexErrorCount: 0,
+                spaces: [{ id: 'space-alpha', name: 'demo-app', count: 2 }],
+              },
+      },
+      spaceNamesById: new Map([['space-alpha', 'demo-app']]),
+      childToTaskId: new Map(),
+      knownTaskSessionIds: new Set(['task-001', 'task-002']),
+      miniAppSessionToAppId: new Map(),
+      miniapps: [],
+      authorizedFolderPaths: [workspaceDir],
+      maxPages: 1,
+    });
+    assert.equal(resumedPage1.incomplete, true);
+    assert.equal(resumedPage1.nextCursor, 'resume-p2');
+    const resumedPage2 = await syncArtifactCatalogFromRuntime({
+      cliService: {
+        listArtifacts: async (q) => {
+          assert.equal(q?.cursor, 'resume-p2');
+          return {
+            artifacts: [artTableRow],
+            hasMore: false,
+            indexing: false,
+            indexErrorCount: 0,
+            spaces: [{ id: 'space-alpha', name: 'demo-app', count: 2 }],
+          };
+        },
+      },
+      spaceNamesById: new Map([['space-alpha', 'demo-app']]),
+      childToTaskId: new Map(),
+      knownTaskSessionIds: new Set(['task-001', 'task-002']),
+      miniAppSessionToAppId: new Map(),
+      miniapps: [],
+      authorizedFolderPaths: [workspaceDir],
+      startCursor: resumedPage1.nextCursor,
+      maxPages: 1,
+    });
+    assert.equal(resumedPage2.incomplete, false);
+    assert.equal(resumedPage2.resumedFromCursor, true);
+    assert.ok(resumedPage2.items.some((i) => i.id === 'art-table'));
+
+    const twoPassProjection = await projectBoardTasksFromRuntime({
+      cliService: {
+        listBunnySpaces: async () => [],
+        listBunnyAssignmentStatuses: async (_agent, lim) => {
+          if ((lim ?? 0) > 2) throw new Error('expansion failed');
+          return [
+            {
+              sessionId: 'task-B',
+              title: 'Task B',
+              state: 'running',
+              createdAtMs: 1000,
+              updatedAtMs: 2000,
+              pendingStart: false,
+            },
+            {
+              sessionId: 'task-A',
+              title: 'Task A',
+              state: 'running',
+              createdAtMs: 1000,
+              updatedAtMs: 1000,
+              pendingStart: false,
+            },
+          ];
+        },
+        listDispatchedTaskSessions: async (rootIds) => {
+          if (rootIds.length > 1) {
+            return [
+              {
+                sessionId: 'task-A',
+                assignerSessionId: 'root-1',
+                agentName: 'mavis',
+                sessionType: 'root' as const,
+                title: 'Task A',
+                status: 'running',
+                createdAtMs: 1000,
+                updatedAtMs: 1000,
+                archived: false,
+              },
+              {
+                sessionId: 'task-B',
+                assignerSessionId: 'root-2',
+                agentName: 'mavis',
+                sessionType: 'root' as const,
+                title: 'Task B',
+                status: 'running',
+                createdAtMs: 1000,
+                updatedAtMs: 1000,
+                archived: false,
+              },
+            ];
+          }
+          return [
+            {
+              sessionId: 'task-A',
+              assignerSessionId: 'root-1',
+              agentName: 'mavis',
+              sessionType: 'root' as const,
+              title: 'Task A',
+              status: 'completed',
+              createdAtMs: 1000,
+              updatedAtMs: 5000,
+              archived: true,
+            },
+          ];
+        },
+        getSessionTree: async (opts) => {
+          if (opts.name === 'mavis') throw new Error('partial tree failure');
+          return {
+            sessions: [
+              {
+                session: {
+                  sessionId: 'child-moved',
+                  parentSessionId: 'task-B',
+                  title: 'Child Moved',
+                  updatedAt: 3000,
+                },
+              },
+            ],
+            hasMore: false,
+          };
+        },
+      },
+      bunnyAgentName: 'bunny',
+      bunnyMainSessionId: 'root-2',
+      knownBunnyRootSessionIds: ['root-1', 'root-2'],
+      existingTasks: [
+        {
+          id: 'task-A',
+          title: 'Task A',
+          label: '进行中',
+          state: 'running',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          sessionId: 'task-A',
+          artifacts: [],
+          childSessions: [
+            { sessionId: 'child-moved', title: 'Child Moved', state: 'running', updatedAt: '2026-01-01T00:00:00.000Z', readOnly: true },
+          ],
+        },
+      ],
+      limit: 2,
+    });
+    assert.equal(twoPassProjection.incomplete, true, 'Expansion failure must mark projection.incomplete = true');
+    const projA = twoPassProjection.tasks.find((t) => t.id === 'task-A')!;
+    const projB = twoPassProjection.tasks.find((t) => t.id === 'task-B')!;
+    assert.equal(projA.archived, true, 'Multi-root merge must prefer newer updatedAtMs record');
+    assert.ok(projB.childSessions?.some((c) => c.sessionId === 'child-moved'), 'Native owner task-B must hold child-moved');
+    assert.ok(
+      !projA.childSessions?.some((c) => c.sessionId === 'child-moved'),
+      'Old parent task-A must NOT duplicate child-moved when task-B owns it natively',
+    );
+    assert.equal(twoPassProjection.childToTaskId.get('child-moved'), 'task-B');
+
+    // Disabling/removing a matched MiniApp immediately recalculates available local deliverables to `system` openable!
+    const restartedRemoveFn = restartedServer.engine as unknown as {
+      removeMiniAppFromBoard: (appId: string) => boolean;
+    };
+    restartedRemoveFn.removeMiniAppFromBoard('demo-miniapp');
+    const reportAfterMiniAppRemoved = (await httpReq(restartedServer, 'GET', '/v1/library'))
+      .json<LibraryItem[]>()
+      .find((i) => i.id === 'art-report');
+    assert.equal(reportAfterMiniAppRemoved?.appId, undefined, 'Removing MiniApp must clear appId on available artifacts');
+    assert.equal(reportAfterMiniAppRemoved?.openable, 'system', 'Removing MiniApp must switch available artifact to system openable');
+    assert.equal(
+      (await httpReq(restartedServer, 'POST', '/v1/artifacts/art-report/open', { mode: 'system' })).status,
+      200,
     );
 
     pass('Group 4: Tasks, Spaces, child sessions, Artifact Library, and read-only session guards persist across Core restart');

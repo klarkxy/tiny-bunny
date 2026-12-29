@@ -1694,6 +1694,9 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             mode = rawMode
           }
           const opened = await coreManager.openArtifact(validId, mode)
+          if (mode !== undefined && opened.mode !== mode) {
+            throw new Error(`成果打开模式不匹配：请求 "${mode}"，返回 "${opened.mode}"。`)
+          }
           if (opened.mode === 'link') {
             let parsed: URL
             try {
@@ -1714,8 +1717,9 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           }
           if (opened.mode === 'system') {
             // Host path stays strictly in Electron Main and is NEVER returned to Renderer.
-            const hostPath = opened.hostPath?.trim()
-            if (!hostPath || !path.isAbsolute(hostPath)) {
+            // Preserve the exact Core-verified realpath without `.trim()` (POSIX filenames may end in whitespace).
+            const hostPath = opened.hostPath
+            if (typeof hostPath !== 'string' || hostPath.trim().length === 0 || !path.isAbsolute(hostPath)) {
               throw new Error('无法定位已授权的本地文件路径。')
             }
             const err = await shell.openPath(hostPath)
@@ -1734,6 +1738,10 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             artifactId: opened.artifactId,
             appId: opened.appId,
             title: opened.title,
+            ...(opened.kind ? { kind: opened.kind } : {}),
+            ...(opened.spaceId ? { spaceId: opened.spaceId } : {}),
+            ...(opened.spaceName ? { spaceName: opened.spaceName } : {}),
+            ...(opened.attachment ? { attachment: opened.attachment } : {}),
           }
         },
       ],
@@ -1785,14 +1793,24 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       ],
       [
         IPC_CHANNELS.openMiniApp,
-        async (event, appId): Promise<void> => {
+        async (event, appId, rawOptions): Promise<void> => {
           assertTrustedSender(event)
           const validAppId = assertNonEmptyString(appId, 'appId')
+          let options: { readonly artifactId?: string } | undefined
+          if (rawOptions !== undefined) {
+            if (typeof rawOptions !== 'object' || rawOptions === null || Array.isArray(rawOptions)) {
+              throw new Error('openMiniApp options must be an object.')
+            }
+            const rec = rawOptions as Record<string, unknown>
+            if (rec.artifactId !== undefined) {
+              options = { artifactId: assertNonEmptyString(rec.artifactId, 'artifactId') }
+            }
+          }
           // Launch coordinates, viewToken, and loopback credentials remain strictly in Main.
           if (miniAppViewManager) {
-            await miniAppViewManager.openMiniApp(validAppId)
+            await miniAppViewManager.openMiniApp(validAppId, options)
           } else {
-            await coreManager.openMiniApp(validAppId)
+            await coreManager.openMiniApp(validAppId, options)
           }
         },
       ],
