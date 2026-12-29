@@ -218,6 +218,7 @@ export interface CliSecurityPanelProps {
   readonly visible: boolean
   readonly activeConversationId?: string
   readonly authorizedFolders: readonly FolderGrant[]
+  readonly showFolders?: boolean
   readonly onChooseAndGrantFolder?: () => Promise<void> | void
   readonly onUpdateFolderAccess?: (
     folder: FolderGrant['folder'],
@@ -233,6 +234,7 @@ export function CliSecurityPanel({
   cliBridges,
   visible,
   authorizedFolders,
+  showFolders = true,
   onChooseAndGrantFolder,
   onUpdateFolderAccess,
   onRevokeFolder,
@@ -258,6 +260,7 @@ export function CliSecurityPanel({
   const [sandboxDraft, setSandboxDraft] = useState<SandboxDraft | null>(null)
   const [savingSandbox, setSavingSandbox] = useState(false)
   const [violations, setViolations] = useState<readonly CliSandboxViolation[]>([])
+  const [violationsLoaded, setViolationsLoaded] = useState(false)
   const [violationsLoading, setViolationsLoading] = useState(false)
   const [violationsError, setViolationsError] = useState<string | null>(null)
   const violationsSeqRef = useRef(0)
@@ -364,6 +367,7 @@ export function CliSecurityPanel({
       const list = await cliBridges.listSandboxViolations()
       if (seq !== violationsSeqRef.current) return
       setViolations(list)
+      setViolationsLoaded(true)
     } catch (err) {
       if (seq !== violationsSeqRef.current) return
       setViolationsError(err instanceof Error ? err.message : '读取沙箱拦截记录失败')
@@ -376,8 +380,7 @@ export function CliSecurityPanel({
     if (!visible) return
     sandboxDirtyRef.current = false
     void refreshAll({ preserveSandboxDraft: false })
-    void loadViolations()
-  }, [visible, refreshAll, loadViolations])
+  }, [visible, refreshAll])
 
   // Sync rules and prune revoked folders from sandbox draft whenever authorized folders change.
   const authorizedFoldersFingerprint = useMemo(
@@ -1027,98 +1030,100 @@ export function CliSecurityPanel({
         )}
       </div>
 
-      {/* 3. 已授权文件夹（与规则、沙箱联动） */}
-      <div className="account-card">
-        <div className="account-card-head">
-          <strong>已授权文件夹</strong>
-          {onChooseAndGrantFolder && (
-            <button
-              type="button"
-              className="mini-btn primary-soft ml-auto"
-              disabled={folderBusy}
-              onClick={() => void handleAddFolder()}
-            >
-              <FolderPlus size={13} /> 授权文件夹
-            </button>
-          )}
-        </div>
-        {authorizedFolders.length === 0 ? (
-          <p className="account-hint">还没有已授权的文件夹，可通过上方按钮或直接拖入目录授权。</p>
-        ) : (
-          <div className="provider-list">
-            {authorizedFolders.map(grant => {
-              const shortTag = grant.folder.id.replace(/^folder-/u, '').slice(0, 6)
-              const confirmingUpgrade = confirmUpgradeFolderId === grant.folder.id
-              return (
-                <div className="provider-item" key={grant.folder.id}>
-                  <div className="provider-item-head">
-                    <strong className="truncate">
-                      @{grant.folder.name} · {shortTag}
-                    </strong>
-                    <span className="provider-badge">
-                      {grant.access === 'read-write' ? '读写' : '只读'}
-                    </span>
-                    <small className="ml-auto">{grant.grantedAt.slice(0, 10)}</small>
-                  </div>
-                  <div className="account-actions">
-                    {onUpdateFolderAccess &&
-                      (grant.access === 'read' ? (
-                        confirmingUpgrade ? (
-                          <>
-                            <button
-                              type="button"
-                              className="mini-btn primary-soft"
-                              disabled={folderBusy}
-                              onClick={() => void handleChangeFolderAccess(grant, 'read-write')}
-                            >
-                              确认升级读写
-                            </button>
+      {/* 3. 已授权文件夹（仅在未独立分组展示时显示） */}
+      {showFolders && (
+        <div className="account-card">
+          <div className="account-card-head">
+            <strong>已授权文件夹</strong>
+            {onChooseAndGrantFolder && (
+              <button
+                type="button"
+                className="mini-btn primary-soft ml-auto"
+                disabled={folderBusy}
+                onClick={() => void handleAddFolder()}
+              >
+                <FolderPlus size={13} /> 授权文件夹
+              </button>
+            )}
+          </div>
+          {authorizedFolders.length === 0 ? (
+            <p className="account-hint">还没有已授权的文件夹，可通过上方按钮或直接拖入目录授权。</p>
+          ) : (
+            <div className="provider-list">
+              {authorizedFolders.map(grant => {
+                const shortTag = grant.folder.id.replace(/^folder-/u, '').slice(0, 6)
+                const confirmingUpgrade = confirmUpgradeFolderId === grant.folder.id
+                return (
+                  <div className="provider-item" key={grant.folder.id}>
+                    <div className="provider-item-head">
+                      <strong className="truncate">
+                        @{grant.folder.name} · {shortTag}
+                      </strong>
+                      <span className="provider-badge">
+                        {grant.access === 'read-write' ? '读写' : '只读'}
+                      </span>
+                      <small className="ml-auto">{grant.grantedAt.slice(0, 10)}</small>
+                    </div>
+                    <div className="account-actions">
+                      {onUpdateFolderAccess &&
+                        (grant.access === 'read' ? (
+                          confirmingUpgrade ? (
+                            <>
+                              <button
+                                type="button"
+                                className="mini-btn primary-soft"
+                                disabled={folderBusy}
+                                onClick={() => void handleChangeFolderAccess(grant, 'read-write')}
+                              >
+                                确认升级读写
+                              </button>
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                disabled={folderBusy}
+                                onClick={() => setConfirmUpgradeFolderId(null)}
+                              >
+                                取消
+                              </button>
+                            </>
+                          ) : (
                             <button
                               type="button"
                               className="mini-btn"
                               disabled={folderBusy}
-                              onClick={() => setConfirmUpgradeFolderId(null)}
+                              onClick={() => setConfirmUpgradeFolderId(grant.folder.id)}
                             >
-                              取消
+                              升级为读写
                             </button>
-                          </>
+                          )
                         ) : (
                           <button
                             type="button"
                             className="mini-btn"
                             disabled={folderBusy}
-                            onClick={() => setConfirmUpgradeFolderId(grant.folder.id)}
+                            onClick={() => void handleChangeFolderAccess(grant, 'read')}
                           >
-                            升级为读写
+                            改为只读
                           </button>
-                        )
-                      ) : (
+                        ))}
+                      {onRevokeFolder && (
                         <button
                           type="button"
-                          className="mini-btn"
+                          className="mini-btn ml-auto"
                           disabled={folderBusy}
-                          onClick={() => void handleChangeFolderAccess(grant, 'read')}
+                          onClick={() => void handleRemoveFolder(grant.folder.id)}
                         >
-                          改为只读
+                          撤销
                         </button>
-                      ))}
-                    {onRevokeFolder && (
-                      <button
-                        type="button"
-                        className="mini-btn ml-auto"
-                        disabled={folderBusy}
-                        onClick={() => void handleRemoveFolder(grant.folder.id)}
-                      >
-                        撤销
-                      </button>
-                    )}
+                      )}
+                    </div>
                   </div>
-                </div>
-              )
-            })}
-          </div>
-        )}
-      </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 4. 跨平台诚实系统级沙箱 */}
       <div className="account-card">
@@ -1309,8 +1314,17 @@ export function CliSecurityPanel({
         )}
 
         {cliBridges && (
-          <details className="security-advanced">
-            <summary>最近拦截记录（{violations.length}）</summary>
+          <details
+            className="security-advanced"
+            onToggle={e => {
+              if (e.currentTarget.open && !violationsLoaded && !violationsLoading) {
+                void loadViolations()
+              }
+            }}
+          >
+            <summary>
+              最近拦截记录{violationsLoaded ? `（${violations.length}）` : ''}
+            </summary>
             <div className="candidate-box" style={{ marginTop: 6 }}>
               <div className="account-card-head">
                 <small>仅展示脱敏类别与时间，不含本机路径</small>

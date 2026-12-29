@@ -1966,10 +1966,13 @@ export class CliChatService {
 
   async listCommands(rawConversationId: string): Promise<readonly CliSlashCommand[]> {
     const conversationId = normalizeP1ConversationId(rawConversationId);
+    const isDetachedSession = conversationId.startsWith(SESSION_HANDLE_PREFIX);
+    if (isDetachedSession) {
+      this.resolveVisibleSessionHandle(conversationId);
+    }
     const busy = this.deps.isConversationBusy(conversationId);
-    const queueCount = this.deps.getConversationQueueCount(conversationId);
-    const signedIn = this.deps.isMiniMaxSignedIn();
     const idleReason = '当前正在回复，请等待完成或先停止后再执行。';
+    const detachedReason = '该命令仅支持在当前主对话或小程序对话中执行。';
 
     const makeBuiltin = (
       name: string,
@@ -1995,108 +1998,44 @@ export class CliChatService {
       };
     };
 
+    // V1 slash catalog: keep only commands with real actions or direct work/inspection targets.
     const commands: CliSlashCommand[] = [
-      // Conversation / history drawer P1 commands
-      makeBuiltin('new', '开启新对话并归档当前段（需确认）', {
-        aliases: ['clear'],
-        available: !busy,
-        unavailableReason: idleReason,
-      }),
-      makeBuiltin('sessions', '查找、切换或管理历史会话', {
-        aliases: ['resume'],
-        available: !busy,
-        unavailableReason: idleReason,
-      }),
-      makeBuiltin('history', '查看历史对话记录与纯净归档'),
-      makeBuiltin('fork', '从当前会话分叉出新分支', {
-        available: !busy,
-        unavailableReason: idleReason,
-      }),
-      makeBuiltin('rewind', '预览并回退到历史消息节点', {
-        available: !busy,
-        unavailableReason: idleReason,
-      }),
-      makeBuiltin('edit', '编辑历史用户消息并重新生成', {
-        available: !busy,
-        unavailableReason: idleReason,
-      }),
-      makeBuiltin('retry', '重试上一条失败回复', {
-        available: !busy,
-        unavailableReason: idleReason,
-      }),
-      makeBuiltin('rename', '重命名当前会话', {
-        available: !busy,
-        unavailableReason: idleReason,
-      }),
       makeBuiltin('compact', '压缩当前上下文释放空间', {
-        available: !busy,
-        unavailableReason: idleReason,
+        available: !isDetachedSession && !busy,
+        unavailableReason: isDetachedSession ? detachedReason : idleReason,
       }),
-      makeBuiltin('btw', '发起不中断主任务的旁问', {
-        aliases: ['side'],
-      }),
-      makeBuiltin('parent', '返回父会话', {
-        available: conversationId.startsWith(SESSION_HANDLE_PREFIX),
-        unavailableReason: '当前对话没有父会话。',
-      }),
-      makeBuiltin('transcript', '查看完整对话记录'),
-      makeBuiltin('copy', '复制最新答复为 Markdown'),
-      makeBuiltin('export', '导出当前对话为 Markdown'),
-
-      // Task / Plan / Goal / Review / Queue / Usage P1 commands
-      makeBuiltin('goal', '创建或管理当前会话目标与预算'),
-      makeBuiltin('plan', '进入/退出计划模式或查看最新计划'),
-      makeBuiltin('review', '评审本地未提交或指定范围代码改动'),
-      makeBuiltin('tasks', '查看后台任务与执行进度'),
       makeBuiltin('steer', '在回复进行中直接插话纠偏', {
-        available: busy,
-        unavailableReason: '仅在当前正在回复时可用。',
+        available: !isDetachedSession && busy,
+        unavailableReason: isDetachedSession ? detachedReason : '仅在当前正在回复时可用。',
       }),
-      makeBuiltin('queue', '查看或编辑待发送排队消息', {
-        available: busy || queueCount > 0,
-        unavailableReason: '当前没有运行中回复或排队消息。',
+      makeBuiltin('plan', '进入或退出计划模式（用法：/plan on 或 /plan off）', {
+        available: !isDetachedSession,
+        unavailableReason: detachedReason,
       }),
-      makeBuiltin('context', '查看当前上下文占用'),
+      makeBuiltin('tasks', '打开任务看板查看后台任务与进度'),
       makeBuiltin('usage', '查看用量统计与费用明细', {
         aliases: ['cost'],
       }),
-      makeBuiltin('add-dir', '授权本地文件夹并加入目录补全'),
-
-      // Settings / Capabilities P1 commands
-      makeBuiltin('model', '切换模型或调整思考档位'),
-      makeBuiltin('advisor', '开关或切换独立顾问模型'),
-      makeBuiltin('provider', '管理模型来源与接口配置'),
-      makeBuiltin('status', '查看账号与登录状态'),
-      makeBuiltin('login', '登录 MiniMax 账号', {
-        available: !signedIn,
-        unavailableReason: '当前已登录 MiniMax 账号。',
-      }),
-      makeBuiltin('logout', '退出 MiniMax 账号登录', {
-        available: signedIn,
-        unavailableReason: '当前尚未登录 MiniMax 账号。',
-      }),
-      makeBuiltin('permission', '切换权限模式或管理持久规则'),
-      makeBuiltin('plugins', '管理插件与小程序'),
-      makeBuiltin('skills', '查看与管理技能'),
-      makeBuiltin('mcp', '查看与配置外部连接（MCP）'),
-      makeBuiltin('settings', '打开设置与高级开关'),
-      makeBuiltin('suggestions', '开启或关闭下一句输入建议'),
-      makeBuiltin('reload', '重新加载配置与扩展', {
-        available: !busy,
-        unavailableReason: idleReason,
+      makeBuiltin('new', '翻篇并归档当前段（需确认）', {
+        aliases: ['clear'],
+        available: !isDetachedSession && !busy,
+        unavailableReason: isDetachedSession ? detachedReason : idleReason,
       }),
     ];
 
-    // Bunny dynamic commands when in Bunny main conversation
+    // Bunny-only commands when in Bunny main conversation
     if (conversationId === 'bunny') {
       commands.push(
-        makeBuiltin('new-bunny', '开始全新 Bunny 对话段（需确认）', { source: 'bunny' }),
-        makeBuiltin('space', '查看或切换 Bunny 事项空间', { source: 'bunny' }),
-        makeBuiltin('library', '查看 Bunny 成果库', { source: 'bunny' }),
+        makeBuiltin('new-bunny', '开始全新 Bunny 对话段（需确认）', {
+          source: 'bunny',
+          available: !busy,
+          unavailableReason: idleReason,
+        }),
+        makeBuiltin('library', '打开抽屉查看任务交付成果', { source: 'bunny' }),
       );
     }
 
-    // Dynamic runtime skills (never overriding built-in command names)
+    // Dynamic runtime skills (never overriding built-in or internal command names)
     const host = this.deps.getLiveRuntimeHost();
     if (host) {
       const takenNames = new Set<string>(INTERNAL_SLASH_COMMANDS);
@@ -2150,6 +2089,9 @@ export class CliChatService {
     input: CoreExecuteCommandInput,
   ): Promise<CliCommandResult> {
     const conversationId = normalizeP1ConversationId(rawConversationId);
+    if (conversationId.startsWith(SESSION_HANDLE_PREFIX)) {
+      this.resolveVisibleSessionHandle(conversationId);
+    }
     const rawId = input.commandId.trim();
     const args = input.args.trim();
     if (!rawId) {
@@ -2161,11 +2103,8 @@ export class CliChatService {
     const prefix = colonIdx > 0 ? rawId.slice(0, colonIdx) : '';
     const bareName = (colonIdx > 0 ? rawId.slice(colonIdx + 1) : rawId).toLowerCase();
 
-    // Protect the 8 internal commands: never bypass confirmation!
+    // Protect all 8 internal commands: never bypass confirmation or silently jump to a panel.
     if (INTERNAL_SLASH_COMMANDS.has(bareName)) {
-      if (bareName === 'permissions' || bareName === 'config') {
-        return { status: 'open-panel', panel: 'security' };
-      }
       return { status: 'rejected', reason: 'confirmation-required' };
     }
 
@@ -2200,70 +2139,19 @@ export class CliChatService {
         return { status: 'rejected', reason: 'confirmation-required' };
 
       case 'usage':
-      case 'context':
         return { status: 'open-panel', panel: 'usage' };
 
-      case 'sessions':
-      case 'history':
-      case 'fork':
-      case 'rewind':
-      case 'edit':
-      case 'transcript':
-      case 'parent':
-      case 'copy':
-      case 'export':
-      case 'retry':
-      case 'rename':
-        return { status: 'open-panel', panel: 'sessions' };
-
       case 'tasks':
-      case 'space':
       case 'library':
-      case 'queue':
         return { status: 'open-panel', panel: 'tasks' };
 
-      case 'model':
-      case 'advisor':
-      case 'provider':
-      case 'status':
-      case 'login':
-      case 'logout':
-        return { status: 'open-panel', panel: 'account' };
-
-      case 'permission':
-      case 'add-dir':
-      case 'settings':
-      case 'reload':
-        return { status: 'open-panel', panel: 'security' };
-
-      case 'plugins':
-      case 'skills':
-      case 'mcp':
-        return { status: 'open-panel', panel: 'extensions' };
-
-      case 'suggestions': {
-        if (!args) return { status: 'open-panel', panel: 'security' };
-        const lower = args.toLowerCase();
-        if (lower === 'on' || lower === 'off') {
-          await this.setFlag('promptSuggestion', lower === 'on');
-          return { status: 'handled' };
-        }
-        return { status: 'rejected', reason: 'invalid-arguments' };
-      }
-
       case 'compact': {
-        await this.deps.compactConversation(conversationId, {
+        const result = await this.deps.compactConversation(conversationId, {
           ...(args ? { customInstructions: args } : {}),
         });
-        return { status: 'handled' };
-      }
-
-      case 'btw': {
-        if (!args) return { status: 'open-panel', panel: 'sessions' };
-        await this.askBtw(conversationId, {
-          requestId: `cmd-btw-${randomUUID().slice(0, 12)}`,
-          text: args,
-        });
+        if (result.status === 'failed') {
+          return { status: 'rejected', reason: 'not-available' };
+        }
         return { status: 'handled' };
       }
 
@@ -2281,9 +2169,6 @@ export class CliChatService {
 
       case 'plan': {
         const lower = args.toLowerCase();
-        if (!lower || lower === 'status' || lower === 'view') {
-          return { status: 'open-panel', panel: 'tasks' };
-        }
         if (lower === 'on' || lower === 'off') {
           await this.send(conversationId, {
             requestId: `cmd-plan-${randomUUID().slice(0, 12)}`,
@@ -2295,41 +2180,6 @@ export class CliChatService {
           return { status: 'handled' };
         }
         return { status: 'rejected', reason: 'invalid-arguments' };
-      }
-
-      case 'review': {
-        const reviewRequest = !args
-          ? ({ kind: 'uncommitted', includeUntracked: true } as const)
-          : ({ kind: 'custom', instructions: args } as const);
-        await this.send(conversationId, {
-          requestId: `cmd-review-${randomUUID().slice(0, 12)}`,
-          text: args || '请评审当前未提交改动',
-          attachments: [],
-          folders: [],
-          reviewRequest,
-        });
-        return { status: 'handled' };
-      }
-
-      case 'goal': {
-        if (!args) return { status: 'open-panel', panel: 'tasks' };
-        const lower = args.toLowerCase();
-        const cur = await this.getGoal(conversationId);
-        if (!cur.enabled) return { status: 'rejected', reason: 'not-available' };
-        if (lower === 'pause' || lower === 'resume') {
-          if (!cur.goal) return { status: 'rejected', reason: 'not-available' };
-          await this.updateGoal(conversationId, cur.goal.id, {
-            state: lower === 'pause' ? 'paused' : 'active',
-          });
-          return { status: 'handled' };
-        }
-        if (lower === 'clear') {
-          if (!cur.goal) return { status: 'rejected', reason: 'not-available' };
-          await this.deleteGoal(conversationId, cur.goal.id);
-          return { status: 'handled' };
-        }
-        await this.createGoal(conversationId, { objective: args });
-        return { status: 'handled' };
       }
 
       default:
