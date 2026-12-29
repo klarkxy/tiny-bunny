@@ -1965,13 +1965,8 @@ export class CoreManager {
         )
         if (!hasAdvancedFilters) {
           const legacyItems = await this.searchHistory(q)
-          const limit =
-            typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
-              ? Math.floor(options.limit)
-              : undefined
-          const sliced = limit !== undefined ? legacyItems.slice(0, limit) : legacyItems
           return {
-            items: sliced,
+            items: legacyItems,
             hasMore: false,
             totalMatched: legacyItems.length,
           }
@@ -1999,7 +1994,7 @@ export class CoreManager {
       )
     } catch (err) {
       if (err instanceof CoreHttpError && err.statusCode === 404) {
-        if (/route not found/iu.test(err.message)) {
+        if (/^Route not found:\s*GET\s+/iu.test(err.message)) {
           throw new Error(
             '当前连接的 Core 服务版本较旧，不支持历史前后文定位，请重启应用以更新 Core 服务。',
           )

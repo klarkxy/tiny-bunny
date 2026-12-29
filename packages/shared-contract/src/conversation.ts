@@ -119,6 +119,8 @@ export interface ChatState {
   /** Public handle for the current Shell conversation; missing on M1–M4 snapshots. */
   conversationId?: import('./realtime-chat.js').ConversationId
   segmentId: string
+  /** Optional stable projectId pinned to this segment (aligned with Pure History projectId). */
+  projectId?: string
   status: AgentStatus
   messages: readonly ChatMessage[]
 }

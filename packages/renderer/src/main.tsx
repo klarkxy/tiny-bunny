@@ -296,6 +296,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const [focusedMessageId, setFocusedMessageId] = useState<string | null>(null)
   const focusedMessageIdRef = useRef<string | null>(null)
   focusedMessageIdRef.current = focusedMessageId
+  const scrolledFocusedIdRef = useRef<string | null>(null)
+  const historyBootstrappedRef = useRef(false)
   const [answers, setAnswers] = useState<Record<string, string>>({})
   const [toast, notify] = useState('')
   const [preview, toggle] = useState(false)
@@ -317,10 +319,13 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const hasRealtime = Boolean(liveBridge.realtime)
   const hasQueryHistory = Boolean(liveBridge.queryHistory)
   const hasLocateHistory = Boolean(liveBridge.locateHistoryEntry)
+  const activeTheme = liveShell.settings.preferences.theme
+  const app = appId ? liveShell.board.miniapps.find(a => a.id === appId) : undefined
+  const appDetail = app ? liveShell.details[app.id] : undefined
   const activeProjectId = useMemo(() => {
-    const first = liveShell.settings.files.folders[0]?.folder.id?.trim()
-    return first && first.length > 0 ? first : undefined
-  }, [liveShell.settings.files.folders])
+    const segProjectId = (app ? appDetail?.projectId : liveShell.bunny.projectId)?.trim()
+    return segProjectId && segProjectId.length > 0 ? segProjectId : undefined
+  }, [app, appDetail?.projectId, liveShell.bunny.projectId])
   const projectLabelsById = useMemo(() => {
     const map = new Map<string, string>()
     for (const grant of liveShell.settings.files.folders) {
@@ -332,8 +337,6 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     }
     return map
   }, [liveShell.settings.files.folders])
-  const activeTheme = liveShell.settings.preferences.theme
-  const app = appId ? liveShell.board.miniapps.find(a => a.id === appId) : undefined
   const conversationKey = toConversationKey(app?.id)
   const conversationId: ConversationId = app
     ? (liveShell.details[app.id]?.conversationId ?? conversationKey)
@@ -352,7 +355,6 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const turnOverError = turnOverErrors[conversationKey]
   const pendingTurnOver = turnOverConfirmations[conversationKey]
 
-  const appDetail = app ? liveShell.details[app.id] : undefined
   const messages: readonly ChatMessage[] = app
     ? (appDetail?.messages ?? EMPTY_MESSAGES)
     : liveShell.bunny.messages
@@ -437,10 +439,24 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   const refreshSettingsFromCore = useCallback(() => {
     void liveBridge
-      .getSettings()
-      .then(updated => {
-        shellRef.current = { ...shellRef.current, settings: updated }
-        setLiveShell(prev => ({ ...prev, settings: updated }))
+      .getSnapshot()
+      .then(snap => {
+        shellRef.current = {
+          ...shellRef.current,
+          settings: snap.state.settings,
+          bunny: {
+            ...shellRef.current.bunny,
+            ...(snap.state.bunny.projectId ? { projectId: snap.state.bunny.projectId } : { projectId: undefined }),
+          },
+        }
+        setLiveShell(prev => ({
+          ...prev,
+          settings: snap.state.settings,
+          bunny: {
+            ...prev.bunny,
+            ...(snap.state.bunny.projectId ? { projectId: snap.state.bunny.projectId } : { projectId: undefined }),
+          },
+        }))
       })
       .catch(() => undefined)
   }, [liveBridge])
@@ -594,11 +610,17 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             return next
           })
         }
-        const initialProjectId = snapshot.state.settings.files.folders[0]?.folder.id?.trim()
-        void refreshHistory(
-          '',
-          initialProjectId ? { projectId: initialProjectId } : undefined,
-        )
+        if (!historyBootstrappedRef.current) {
+          historyBootstrappedRef.current = true
+          const initialProjectId = snapshot.state.bunny.projectId?.trim()
+          void refreshHistory(
+            '',
+            initialProjectId ? { projectId: initialProjectId } : undefined,
+          )
+        } else {
+          const activeReq = latestHistoryRequestRef.current
+          void refreshHistory(activeReq.query, activeReq.options)
+        }
 
         batcher?.dispose()
         batcher = createCoreEventBatcher({
@@ -636,6 +658,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             })
             const activeReq = latestHistoryRequestRef.current
             void refreshHistory(activeReq.query, activeReq.options)
+            refreshSettingsFromCore()
           }
         })
       } catch {
@@ -855,10 +878,18 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, [toast])
 
   useEffect(() => {
+    scrolledFocusedIdRef.current = null
     if (!focusedMessageId) return
     const timer = window.setTimeout(() => {
       setFocusedMessageId(prev => (prev === focusedMessageId ? null : prev))
     }, 2600)
+    return () => {
+      window.clearTimeout(timer)
+    }
+  }, [focusedMessageId, conversationKey])
+
+  useEffect(() => {
+    if (!focusedMessageId || scrolledFocusedIdRef.current === focusedMessageId) return
     const raf = window.requestAnimationFrame(() => {
       const container = feed.current
       if (!container) return
@@ -867,10 +898,12 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           ? CSS.escape(focusedMessageId)
           : focusedMessageId.replace(/["\\]/gu, '\\$&')
       const targetEl = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
-      targetEl?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      if (targetEl) {
+        scrolledFocusedIdRef.current = focusedMessageId
+        targetEl.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      }
     })
     return () => {
-      window.clearTimeout(timer)
       window.cancelAnimationFrame(raf)
     }
   }, [focusedMessageId, conversationKey, messages])

@@ -5565,7 +5565,7 @@ export async function runM1ServerVerify(options: {
           segmentId: 'seg-w3-s',
           role: 'assistant',
           phase: 'final',
-          text: '<think>A<tool_call path="a/>b">CROSSED_TOOL_SECRET</think>STILL_SECRET</tool_call>VISIBLE_CROSSED_OK',
+          text: '<think>A<tool_call path="a/>b">CROSSED_TOOL_SECRET</think>STILL_SECRET</tool_call><tool_call path=foo/>UNQUOTED_SLASH_SECRET</tool_call>VISIBLE_CROSSED_OK',
           artifacts: [
             { id: 'art-clean-1', title: '<think>HIDDEN_ART_THINK</think>清洗后成果标题' },
             { id: 'art-drop-only-xml', title: '<tool_call>ONLY_XML_ART</tool_call>' },
@@ -5578,7 +5578,7 @@ export async function runM1ServerVerify(options: {
           source: { kind: 'bunny' },
           segmentId: 'seg-w3-s',
           role: 'user',
-          text: '<system-reminder>SYS_HIDE</system-reminder>讨论未闭合 <think> 标签和 `<tool_call>` 语法后半段保留',
+          text: '<system-reminder>SYS_HIDE</system-reminder>讨论未闭合 <think> 标签和 `<tool_call>` 语法后半段保留\n  ~~~\n  <system-reminder>CODE_EXAMPLE_KEPT\n  ~~~\n尾部原话保留',
           artifacts: [],
         },
       ]);
@@ -5589,12 +5589,13 @@ export async function runM1ServerVerify(options: {
       ]);
       assert.equal(
         advancedSanitized[1]?.text,
-        '讨论未闭合 <think> 标签和 `<tool_call>` 语法后半段保留',
-        'User prose discussing literal <think> or `<tool_call>` tags must be preserved while stripping internal control XML',
+        '讨论未闭合 <think> 标签和 `<tool_call>` 语法后半段保留\n  ~~~\n  <system-reminder>CODE_EXAMPLE_KEPT\n  ~~~\n尾部原话保留',
+        'User prose discussing literal <think>, inline `<tool_call>`, or indented ~~~ fenced code blocks must be preserved while stripping external internal control XML',
       );
       const rawDiskAfterAdvanced = readFileSync(w3Server.engine.history.filePath, 'utf8');
       assert.ok(!rawDiskAfterAdvanced.includes('CROSSED_TOOL_SECRET'));
       assert.ok(!rawDiskAfterAdvanced.includes('STILL_SECRET'));
+      assert.ok(!rawDiskAfterAdvanced.includes('UNQUOTED_SLASH_SECRET'));
       assert.ok(!rawDiskAfterAdvanced.includes('HIDDEN_ART_THINK'));
       assert.ok(!rawDiskAfterAdvanced.includes('ONLY_XML_ART'));
       assert.ok(!rawDiskAfterAdvanced.includes('SYS_HIDE'));
@@ -5866,6 +5867,24 @@ export async function runM1ServerVerify(options: {
       });
       assert.equal(badNoTzDateRes.status, 400, 'Timezone-less timestamp must be rejected with 400');
 
+      // Add a second MiniApp (`other-notes`) sharing the same keyword so `source=miniapp:notes`
+      // genuinely proves appId discrimination, plus a positive `source=bunny` check.
+      const otherMiniAppTurnRes = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Aother-notes/messages',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        body: JSON.stringify({
+          requestId: 'w3-other-miniapp-src-1',
+          deliveryMode: 'send',
+          text: '请整理 MiniApp 随手写版本说明（另一个小程序）',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(otherMiniAppTurnRes.status, 200);
+      await w3Server.engine.waitForIdle();
+
       const sourceNotesQuery = (
         await rawHttpRequest({
           port: w3Server.port,
@@ -5881,7 +5900,20 @@ export async function runM1ServerVerify(options: {
       );
       assert.ok(
         sourceNotesQuery.items.every((e) => e.source.kind === 'miniapp' && e.source.appId === 'notes'),
-        'source=miniapp:notes must filter exclusively to that MiniApp conversation',
+        'source=miniapp:notes must exclude other MiniApps matching the same keyword',
+      );
+      const sourceBunnyQuery = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?source=bunny&q=' + encodeURIComponent('跨终端 审批 #42'),
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.ok(
+        sourceBunnyQuery.items.length >= 1 &&
+          sourceBunnyQuery.items.every((e) => e.source.kind === 'bunny'),
+        'source=bunny must return Bunny entries while excluding MiniApp entries',
       );
       const sourceConflictQuery = (
         await rawHttpRequest({
@@ -6293,6 +6325,164 @@ export async function runM1ServerVerify(options: {
         0,
         'Deleted active-segment entry must remain absent after Core shutdown & restart',
       );
+
+      // (h) Genuine no-defaultWorkspaceDir segment projectId pinning regression (`f39283207bb8` & `8a1d04ce607a`):
+      //     1. Segment starting in isolated default workspace pins `null` -> granting a folder mid-segment
+      //        must NOT hijack that segment into the newly granted project.
+      //     2. After turn-over, the new segment pins `f-proj-a` -> revoking `f-proj-a` and granting `f-proj-b`
+      //        mid-segment must keep `f-proj-a` pinned for the entire segment.
+      const pinTestDir = path.join(dataDir, 'w3-pin-project-check');
+      const projADir = path.join(pinTestDir, 'proj-a');
+      const projBDir = path.join(pinTestDir, 'proj-b');
+      mkdirSync(projADir, { recursive: true });
+      mkdirSync(projBDir, { recursive: true });
+      const pinServer = await startCoreServer({
+        dataDir: pinTestDir,
+        runtimeMode: 'offline',
+        writeIpcFile: false,
+      });
+      try {
+        // Segment 1: isolated default workspace (no grants, no defaultWorkspaceDir) -> projectId === undefined
+        const isoTurn1 = await rawHttpRequest({
+          port: pinServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          body: JSON.stringify({
+            requestId: 'pin-iso-1',
+            deliveryMode: 'send',
+            text: 'PIN_ISO_TURN_1',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        assert.equal(isoTurn1.status, 200);
+        await pinServer.engine.waitForIdle();
+        // Grant proj-a MID-SEGMENT while segment 1 is still active -> segment 1 stays pinned to isolated workspace!
+        const grantARes = await rawHttpRequest({
+          port: pinServer.port,
+          method: 'POST',
+          path: '/v1/folders/grants',
+          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          body: JSON.stringify({
+            folder: { id: 'f-proj-a', name: 'ProjA', kind: 'repository' },
+            path: projADir,
+            access: 'read-write',
+          }),
+        });
+        assert.equal(grantARes.status, 200);
+        const isoTurn2 = await rawHttpRequest({
+          port: pinServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          body: JSON.stringify({
+            requestId: 'pin-iso-2',
+            deliveryMode: 'send',
+            text: 'PIN_ISO_TURN_2_MUST_STAY_UNATTACHED',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        assert.equal(isoTurn2.status, 200);
+        await pinServer.engine.waitForIdle();
+        const isoTurn2Hist = (
+          await rawHttpRequest({
+            port: pinServer.port,
+            method: 'GET',
+            path: '/v1/history/query?q=PIN_ISO_TURN_2_MUST_STAY_UNATTACHED&role=user',
+            headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          })
+        ).json<HistorySearchPage>();
+        assert.equal(
+          isoTurn2Hist.items[0]?.projectId,
+          undefined,
+          'Segment pinned to isolated default workspace must NOT be hijacked by a later folder grant',
+        );
+
+        // Turn over -> Segment 2 starts with f-proj-a granted -> pins f-proj-a!
+        const pinTurnOver = await rawHttpRequest({
+          port: pinServer.port,
+          method: 'POST',
+          path: '/v1/turn-over',
+          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+        });
+        assert.equal(pinTurnOver.status, 204);
+        assert.equal(
+          pinServer.engine.getSnapshot().state.bunny.projectId,
+          'f-proj-a',
+          'Snapshot must expose the active workspace projectId after turn-over',
+        );
+        const seg2Turn1 = await rawHttpRequest({
+          port: pinServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          body: JSON.stringify({
+            requestId: 'pin-seg2-1',
+            deliveryMode: 'send',
+            text: 'PIN_SEG2_TURN_1_PROJA',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        assert.equal(seg2Turn1.status, 200);
+        await pinServer.engine.waitForIdle();
+        // Revoke f-proj-a and grant f-proj-b mid-segment -> Segment 2 MUST stay pinned to f-proj-a!
+        await rawHttpRequest({
+          port: pinServer.port,
+          method: 'DELETE',
+          path: '/v1/folders/grants/f-proj-a',
+          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+        });
+        await rawHttpRequest({
+          port: pinServer.port,
+          method: 'POST',
+          path: '/v1/folders/grants',
+          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          body: JSON.stringify({
+            folder: { id: 'f-proj-b', name: 'ProjB', kind: 'repository' },
+            path: projBDir,
+            access: 'read-write',
+          }),
+        });
+        assert.equal(
+          pinServer.engine.getSnapshot().state.bunny.projectId,
+          'f-proj-a',
+          'Snapshot must continue exposing the pinned segment projectId even after folder grants change',
+        );
+        const seg2Turn2 = await rawHttpRequest({
+          port: pinServer.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          body: JSON.stringify({
+            requestId: 'pin-seg2-2',
+            deliveryMode: 'send',
+            text: 'PIN_SEG2_TURN_2_STAYS_PROJA',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        assert.equal(seg2Turn2.status, 200);
+        await pinServer.engine.waitForIdle();
+        const seg2Turn2Hist = (
+          await rawHttpRequest({
+            port: pinServer.port,
+            method: 'GET',
+            path: '/v1/history/query?q=PIN_SEG2_TURN_2_STAYS_PROJA&role=user',
+            headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          })
+        ).json<HistorySearchPage>();
+        assert.equal(
+          seg2Turn2Hist.items[0]?.projectId,
+          'f-proj-a',
+          'Revoking first folder and granting another mid-segment must keep the segment pinned to f-proj-a',
+        );
+      } finally {
+        await pinServer.close().catch(() => undefined);
+      }
+
       pass('W3 Pure History auto-archiving (turns/aborts/retry/crash-backfill, sentinel stripping) & HTTP /v1/history/query/context/delete (#39, #42) verified');
     } finally {
       await w3Server.close().catch(() => undefined);

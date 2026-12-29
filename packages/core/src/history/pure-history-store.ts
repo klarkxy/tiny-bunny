@@ -385,27 +385,38 @@ function findQuoteAwareTagEnd(
   startIdx: number,
 ): { readonly end: number; readonly selfClosing: boolean } | undefined {
   let quote: '"' | "'" | null = null;
-  let lastNonWs = '';
+  let afterDelimiter = true;
+  let selfClosingCandidate = false;
   for (let j = startIdx; j < text.length; j += 1) {
     const ch = text[j]!;
     if (quote) {
       if (ch === quote) {
         quote = null;
-        lastNonWs = ch;
+        afterDelimiter = true;
+        selfClosingCandidate = false;
       }
       continue;
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
-      lastNonWs = ch;
+      afterDelimiter = false;
+      selfClosingCandidate = false;
       continue;
     }
     if (ch === '>') {
-      return { end: j, selfClosing: lastNonWs === '/' };
+      return { end: j, selfClosing: selfClosingCandidate };
     }
-    if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') {
-      lastNonWs = ch;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      afterDelimiter = true;
+      continue;
     }
+    if (ch === '/') {
+      selfClosingCandidate = afterDelimiter;
+      afterDelimiter = false;
+      continue;
+    }
+    afterDelimiter = false;
+    selfClosingCandidate = false;
   }
   return undefined;
 }
@@ -443,14 +454,49 @@ function stripForbiddenTagsLinear(
   const parts: string[] = [];
   let emitStart = 0;
   let i = 0;
+  // Monotonically cached next delimiter positions so skipping literal `<think>` in user mode
+  // NEVER rescans to EOF when backticks/tildes are absent (strict O(N) worst-case time).
+  let cachedNextLt = raw.indexOf('<');
+  let cachedNextTick = preserveMarkdownCode ? raw.indexOf('`') : -1;
+  let cachedNextTilde = preserveMarkdownCode ? raw.indexOf('~') : -1;
+
+  const advanceCached = (pos: number): number => {
+    if (cachedNextLt >= 0 && cachedNextLt <= pos) {
+      cachedNextLt = raw.indexOf('<', pos + 1);
+    }
+    if (!preserveMarkdownCode || totalOpen > 0) {
+      return cachedNextLt >= 0 ? cachedNextLt : raw.length;
+    }
+    if (cachedNextTick >= 0 && cachedNextTick <= pos) {
+      cachedNextTick = raw.indexOf('`', pos + 1);
+    }
+    if (cachedNextTilde >= 0 && cachedNextTilde <= pos) {
+      cachedNextTilde = raw.indexOf('~', pos + 1);
+    }
+    let next = raw.length;
+    if (cachedNextLt >= 0 && cachedNextLt < next) next = cachedNextLt;
+    if (cachedNextTick >= 0 && cachedNextTick < next) next = cachedNextTick;
+    if (cachedNextTilde >= 0 && cachedNextTilde < next) next = cachedNextTilde;
+    return next;
+  };
+
+  const isStartOfCommonMarkFence = (pos: number): boolean => {
+    let spaces = 0;
+    let p = pos - 1;
+    while (p >= 0 && raw[p] === ' ' && spaces < 3) {
+      spaces += 1;
+      p -= 1;
+    }
+    return p < 0 || raw[p] === '\n';
+  };
 
   while (i < raw.length) {
     const ch = raw[i]!;
 
     // When preserving user Markdown code examples (only outside an already-open forbidden block),
-    // skip fenced blocks (``` / ~~~) and matching inline backtick spans verbatim.
+    // skip fenced blocks (``` / ~~~ with 0–3 leading spaces) and matching inline backtick spans verbatim.
     if (preserveMarkdownCode && totalOpen === 0) {
-      if ((ch === '`' || ch === '~') && (i === 0 || raw[i - 1] === '\n')) {
+      if ((ch === '`' || ch === '~') && isStartOfCommonMarkFence(i)) {
         let fenceLen = 0;
         while (i + fenceLen < raw.length && raw[i + fenceLen] === ch) {
           fenceLen += 1;
@@ -465,8 +511,10 @@ function stripForbiddenTagsLinear(
           let scan = firstNl + 1;
           while (scan < raw.length) {
             let linePos = scan;
-            while (linePos < raw.length && (raw[linePos] === ' ' || raw[linePos] === '\t')) {
+            let leadingSpaces = 0;
+            while (linePos < raw.length && raw[linePos] === ' ' && leadingSpaces < 3) {
               linePos += 1;
+              leadingSpaces += 1;
             }
             let closeLen = 0;
             while (linePos + closeLen < raw.length && raw[linePos + closeLen] === fenceChar) {
@@ -514,18 +562,7 @@ function stripForbiddenTagsLinear(
     }
 
     if (ch !== '<') {
-      const nextLt = raw.indexOf('<', i + 1);
-      if (preserveMarkdownCode && totalOpen === 0) {
-        const nextTick = raw.indexOf('`', i + 1);
-        const nextTilde = raw.indexOf('~', i + 1);
-        let next = raw.length;
-        if (nextLt >= 0 && nextLt < next) next = nextLt;
-        if (nextTick >= 0 && nextTick < next) next = nextTick;
-        if (nextTilde >= 0 && nextTilde < next) next = nextTilde;
-        i = next;
-      } else {
-        i = nextLt >= 0 ? nextLt : raw.length;
-      }
+      i = advanceCached(i);
       continue;
     }
 
@@ -537,14 +574,14 @@ function stripForbiddenTagsLinear(
     }
     const tagName = lower.slice(nameStart, nameEnd);
     if (!tagName || !forbiddenTags.has(tagName) || !isTagBoundaryChar(raw[nameEnd])) {
-      i += 1;
+      i = advanceCached(i);
       continue;
     }
 
     if (isClose) {
       const closeEnd = findClosingTagEnd(raw, nameEnd);
       if (closeEnd < 0) {
-        i += 1;
+        i = advanceCached(i);
         continue;
       }
       if (totalOpen === 0) {
@@ -911,6 +948,7 @@ export class PureHistoryStore {
   private records: IndexedHistoryRecord[] = [];
   private seenIds = new Set<string>();
   private nextSeq = 0;
+  private tailNeedsRepair = false;
 
   constructor(options: PureHistoryStoreOptions) {
     const historyDir = path.join(options.dataDir, 'history');
@@ -971,6 +1009,7 @@ export class PureHistoryStore {
 
   private readDurableRecordsFromDisk(
     repairTail: boolean,
+    strictRepair = false,
   ): Array<{ readonly entry: HistoryEntry; readonly persistedSeq?: number }> {
     if (!existsSync(this.filePath)) return [];
     const rawBuf = readFileSync(this.filePath);
@@ -1040,8 +1079,12 @@ export class PureHistoryStore {
         } else if (lastLineWasValid && rawBuf[rawBuf.length - 1] !== 0x0a) {
           appendFileSync(this.filePath, '\n', 'utf8');
         }
-      } catch {
-        // Best-effort tail repair on startup.
+        this.tailNeedsRepair = false;
+      } catch (repairErr) {
+        this.tailNeedsRepair = true;
+        if (strictRepair) {
+          throw repairErr;
+        }
       }
     }
 
@@ -1101,6 +1144,12 @@ export class PureHistoryStore {
 
       if (accepted.length === 0) return [];
 
+      // If a prior partial write could not be rolled back, strictly repair the file tail
+      // before appending again so retries never glue onto an incomplete trailing JSON fragment.
+      if (this.tailNeedsRepair && existsSync(this.filePath)) {
+        this.readDurableRecordsFromDisk(true, true);
+      }
+
       // Allocate stable monotonic `_seq` values persisted alongside each JSONL record so
       // same-timestamp cursor pagination stays stable across delete rewrites and Core restarts.
       const staged = accepted.map((entry) => {
@@ -1125,11 +1174,13 @@ export class PureHistoryStore {
               truncateSync(this.filePath, preAppendSize);
             }
           }
+          this.tailNeedsRepair = false;
         } catch {
+          this.tailNeedsRepair = true;
           try {
-            this.readDurableRecordsFromDisk(true);
+            this.readDurableRecordsFromDisk(true, true);
           } catch {
-            // Best-effort tail repair fallback.
+            // Keep `tailNeedsRepair = true` so the next append must repair cleanly before writing.
           }
         }
         throw writeErr;

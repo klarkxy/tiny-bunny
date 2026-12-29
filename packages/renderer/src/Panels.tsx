@@ -205,6 +205,7 @@ export const Board = memo(function Board({
     readonly context: HistoryEntryContext
     readonly appUnavailable: boolean
   } | null>(null)
+  const [highlightedLibraryId, setHighlightedLibraryId] = useState<string | null>(null)
   const locateSeqRef = useRef(0)
   const miniappsById = useMemo(() => {
     const map = new Map<string, MiniApp>()
@@ -226,6 +227,18 @@ export const Board = memo(function Board({
   onQueryHistoryRef.current = onQueryHistory
   const activeProjectIdRef = useRef(activeProjectId)
   activeProjectIdRef.current = activeProjectId
+  const latestHistoryFiltersRef = useRef({
+    query,
+    scope: historyScope,
+    artifactsOnly: historyArtifactsOnly,
+    projectMode: historyProjectMode,
+  })
+  latestHistoryFiltersRef.current = {
+    query,
+    scope: historyScope,
+    artifactsOnly: historyArtifactsOnly,
+    projectMode: historyProjectMode,
+  }
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const lastDispatchedQueryRef = useRef('')
   const lastDispatchedFilterDirtyRef = useRef(false)
@@ -268,6 +281,21 @@ export const Board = memo(function Board({
     }
   }
 
+  const prevActiveProjectIdRef = useRef<string | undefined>(activeProjectId)
+  useEffect(() => {
+    if (prevActiveProjectIdRef.current === activeProjectId) return
+    prevActiveProjectIdRef.current = activeProjectId
+    const latest = latestHistoryFiltersRef.current
+    if (latest.projectMode === 'current' && onQueryHistoryRef.current) {
+      dispatchHistorySearch(
+        latest.query,
+        latest.scope,
+        latest.artifactsOnly,
+        'current',
+      )
+    }
+  }, [activeProjectId])
+
   useEffect(() => {
     return () => {
       const hadPending = searchTimerRef.current !== undefined
@@ -296,6 +324,8 @@ export const Board = memo(function Board({
 
   const handleSearchChange = (value: string) => {
     setQuery(value)
+    locateSeqRef.current += 1
+    setLocateState({ status: 'idle' })
     setArchivedSegmentView(null)
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current)
@@ -310,6 +340,7 @@ export const Board = memo(function Board({
 
   const handleScopeFilterChange = (nextScope: HistorySearchScope) => {
     setHistoryScope(nextScope)
+    locateSeqRef.current += 1
     setLocateState({ status: 'idle' })
     setArchivedSegmentView(null)
     if (searchTimerRef.current !== undefined) {
@@ -321,6 +352,7 @@ export const Board = memo(function Board({
 
   const handleProjectModeChange = (nextMode: 'current' | 'all') => {
     setHistoryProjectMode(nextMode)
+    locateSeqRef.current += 1
     setLocateState({ status: 'idle' })
     setArchivedSegmentView(null)
     if (searchTimerRef.current !== undefined) {
@@ -333,6 +365,7 @@ export const Board = memo(function Board({
   const handleArtifactsFilterToggle = () => {
     const next = !historyArtifactsOnly
     setHistoryArtifactsOnly(next)
+    locateSeqRef.current += 1
     setLocateState({ status: 'idle' })
     setArchivedSegmentView(null)
     if (searchTimerRef.current !== undefined) {
@@ -359,7 +392,13 @@ export const Board = memo(function Board({
       setLocateState({ status: 'ok', entryId, context: result.context })
     } else if (result.status === 'not-found') {
       setLocateState({ status: 'not-found', entryId })
-      dispatchHistorySearch(query, historyScope, historyArtifactsOnly, historyProjectMode)
+      const latest = latestHistoryFiltersRef.current
+      dispatchHistorySearch(
+        latest.query,
+        latest.scope,
+        latest.artifactsOnly,
+        latest.projectMode,
+      )
     } else {
       setLocateState({
         status: 'error',
@@ -415,15 +454,25 @@ export const Board = memo(function Board({
             )
           }
           if (libItem) {
+            const unavailableAppHint = libItem.appId
+              ? `（小程序 ${libItem.appId} 不可用 · 定位抽屉）`
+              : ''
             return (
               <button
                 key={art.id}
                 type="button"
                 className="mini-btn"
-                title={libItem.summary || art.title}
-                onClick={() => show('library')}
+                title={
+                  libItem.appId
+                    ? `关联小程序「${libItem.appId}」当前未启用或不可用，点击在成果抽屉中定位`
+                    : libItem.summary || art.title
+                }
+                onClick={() => {
+                  setHighlightedLibraryId(libItem.id)
+                  show('library')
+                }}
               >
-                <FileText size={12} /> 查看成果「{art.title}」
+                <FileText size={12} /> 查看成果「{art.title}」{unavailableAppHint}
               </button>
             )
           }
@@ -951,23 +1000,32 @@ export const Board = memo(function Board({
                   </div>
                 </>
               )
+              const isHighlighted = highlightedLibraryId === item.id
+              const highlightStyle = isHighlighted
+                ? { outline: '2px solid var(--accent, #2563eb)', outlineOffset: 2, borderRadius: 8 }
+                : undefined
               return app ? (
                 <button
                   type="button"
                   className="row"
                   key={item.id}
-                  onClick={() => enter(app)}
+                  style={highlightStyle}
+                  onClick={() => {
+                    setHighlightedLibraryId(null)
+                    enter(app)
+                  }}
                 >
                   {body}
                   <ChevronRight className="ml-auto" />
                 </button>
               ) : (
-                <details key={item.id}>
-                  <summary className="row">
+                <details key={item.id} open={isHighlighted} style={highlightStyle}>
+                  <summary className="row" onClick={() => isHighlighted && setHighlightedLibraryId(null)}>
                     {body}
                     <ChevronRight className="ml-auto" />
                   </summary>
                   <p className="account-hint" style={{ padding: '6px 4px 12px' }}>
+                    {item.appId ? `关联小程序「${item.appId}」当前不可用 · ` : ''}
                     {item.summary || '暂无详细摘要。'}
                     {' · '}
                     {item.createdAt.slice(0, 16).replace('T', ' ')}
