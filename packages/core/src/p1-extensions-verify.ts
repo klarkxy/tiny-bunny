@@ -2027,15 +2027,26 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
         200,
         `Standalone non-plugin connection must remain toggleable via PUT /v1/settings, got ${standaloneToggle.status}: ${standaloneToggle.body}`,
       );
-      assert.equal(
-        standaloneToggle
-          .json<Settings>()
-          .connections.find((c) => c.id === 'standalone-non-plugin-conn')?.enabled,
-        false,
+      const standaloneConnAfter = standaloneToggle
+        .json<Settings>()
+        .connections.find((c) => c.id === 'standalone-non-plugin-conn');
+      assert.equal(standaloneConnAfter?.enabled, false);
+      assert.notEqual(
+        standaloneConnAfter?.managedBy,
+        'plugin',
+        'Standalone connection must not be tagged as plugin-managed',
       );
     } finally {
       await connOfflineServer.close();
     }
+
+    const projectedOnLive = server2.engine
+      .getSettings()
+      .connections.filter((c) => c.managedBy === 'plugin');
+    assert.ok(
+      projectedOnLive.every((c) => c.managedBy === 'plugin'),
+      'Projected plugin connections in Settings must carry managedBy=plugin ownership hint',
+    );
 
     const extStatePath = path.join(dataDir, 'private-extensions-state.json');
     if (existsSync(extStatePath)) {

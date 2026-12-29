@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import {
+  configIssuesLostFile,
   getConfig,
   minimaxApiModels,
   probeProviderCredential,
@@ -102,9 +103,19 @@ export interface RunnableCliModelCatalog {
   }[];
 }
 
-export interface ModelsOrProvidersChangeEvent {
-  readonly globalDefaultModel?: ModelRef;
-}
+export type ModelsOrProvidersChangeEvent =
+  | {
+      readonly reason: 'global-model-selected';
+      readonly globalDefaultModel: ModelRef;
+    }
+  | {
+      readonly reason: 'session-model-selected';
+      readonly conversationId: string;
+      readonly model: ModelRef;
+    }
+  | {
+      readonly reason: 'providers-changed';
+    };
 
 const DEFAULT_MINIMAX_MODELS: readonly string[] = ['MiniMax-M2.7', 'MiniMax-M2.5', 'MiniMax-M2.1'];
 const IPV4_LOOPBACK_HOST_RE =
@@ -116,35 +127,26 @@ function detectEnvMiniMaxApiKeyName(): 'MINIMAX_API_KEY' | 'MINIMAX_CODING_API_K
   return undefined;
 }
 
-function readExplicitMiniMaxConfigFlags(dataDir: string): {
-  readonly hasDefaultModel: boolean;
-  readonly explicitMiniMaxSource?: MiniMaxModelSource;
-} {
-  const configPath = path.join(dataDir, 'config.yaml');
-  if (!existsSync(configPath)) {
-    return { hasDefaultModel: false };
-  }
-  try {
-    const raw = readFileSync(configPath, 'utf8');
-    const defaultModelMatch = /^['"]?defaultModel['"]?[ \t]*:[ \t]*([^\r\n#]*)/mu.exec(raw);
-    const defaultModelVal = defaultModelMatch?.[1]?.trim().replace(/^['"]|['"]$/gu, '') ?? '';
-    const hasDefaultModel =
-      defaultModelVal.length > 0 && defaultModelVal !== 'null' && defaultModelVal !== '~';
-    const sourceMatch =
-      /^['"]?minimaxModelSource['"]?[ \t]*:[ \t]*['"]?(token_plan|minimax_api_key)['"]?(?:[ \t]*(?:#.*)?)$/mu.exec(
-        raw,
-      );
-    const explicitMiniMaxSource =
-      sourceMatch?.[1] === 'token_plan' || sourceMatch?.[1] === 'minimax_api_key'
-        ? sourceMatch[1]
-        : undefined;
-    return {
-      hasDefaultModel,
-      ...(explicitMiniMaxSource ? { explicitMiniMaxSource } : {}),
-    };
-  } catch {
-    return { hasDefaultModel: false };
-  }
+function normalizeMiniMaxProviderAlias(providerId: string): string {
+  const trimmed = providerId.trim();
+  return trimmed === MINIMAX_API_PROVIDER_ID ? 'minimax' : trimmed;
+}
+
+interface ResolvedMiniMaxCredentialPolicy {
+  readonly configUnreadable: boolean;
+  readonly explicitSource?: MiniMaxModelSource;
+  readonly minimaxSource: MiniMaxModelSource;
+  readonly minimaxReady: boolean;
+  readonly apiKeySource: 'none' | 'saved' | 'environment';
+  readonly shouldInjectEnvKey: boolean;
+  readonly envFallbackVarName?: 'MINIMAX_API_KEY' | 'MINIMAX_CODING_API_KEY';
+}
+
+function isRuntimeConfigUnreadable(cfg?: LocalRuntimeConfig): boolean {
+  if (!cfg) return true;
+  const issues = (cfg as { readonly configIssues?: Parameters<typeof configIssuesLostFile>[0] })
+    .configIssues;
+  return Array.isArray(issues) && configIssuesLostFile(issues);
 }
 
 function isLoopbackEndpointUrl(rawUrl: string): boolean {
@@ -876,22 +878,138 @@ export class CliAccountService {
   }
 
   /**
+   * Single unified source-of-truth resolver for MiniMax credential availability, source priority,
+   * and in-memory BYOK env projection. Consumed uniformly by `applyRuntimeEnvCredentials()`,
+   * `getRunnableCliModelCatalog()`, and `getStatus()` so all three agree identically across
+   * block/inline YAML, explicit `token_plan`, OAuth+env coexistence, and unresolved `${ENV_VAR}` refs.
+   */
+  private resolveMiniMaxCredentialPolicy(
+    cfg: LocalRuntimeConfig | undefined,
+    options?: { readonly oauthReadyOverride?: boolean },
+  ): ResolvedMiniMaxCredentialPolicy {
+    const configUnreadable = isRuntimeConfigUnreadable(cfg);
+    const rawSource = cfg?.minimaxModelSource;
+    const explicitSource: MiniMaxModelSource | undefined =
+      !configUnreadable && (rawSource === 'token_plan' || rawSource === 'minimax_api_key')
+        ? rawSource
+        : undefined;
+    const oauthReady =
+      options?.oauthReadyOverride !== undefined
+        ? options.oauthReadyOverride
+        : Boolean(this.sharedAuthLease?.lease.accessToken?.trim());
+
+    const rawConfigApiKey =
+      typeof cfg?.minimax_api?.apiKey === 'string' ? cfg.minimax_api.apiKey.trim() : '';
+    const hasExplicitApiKeyField = rawConfigApiKey.length > 0;
+
+    let apiKeyReady = false;
+    let apiKeySource: 'none' | 'saved' | 'environment' = 'none';
+    let envFallbackVarName: 'MINIMAX_API_KEY' | 'MINIMAX_CODING_API_KEY' | undefined;
+
+    if (hasExplicitApiKeyField) {
+      const probe = probeProviderCredential({
+        field: 'minimax_api.apiKey',
+        provider: MINIMAX_API_PROVIDER_ID,
+        value: rawConfigApiKey,
+      });
+      if (probe.source === 'env') {
+        apiKeyReady = Boolean(probe.secret);
+        apiKeySource = probe.secret ? 'environment' : 'none';
+      } else if (probe.configured && probe.secret) {
+        apiKeyReady = true;
+        apiKeySource = 'saved';
+      }
+      // When `minimax_api.apiKey` is explicitly configured (e.g. an unset `${CUSTOM_KEY}`),
+      // never silently fall back to ambient default `MINIMAX_API_KEY`.
+    } else if (!configUnreadable) {
+      const envName = detectEnvMiniMaxApiKeyName();
+      if (envName) {
+        envFallbackVarName = envName;
+        apiKeyReady = true;
+        apiKeySource = 'environment';
+      }
+    }
+
+    if (configUnreadable) {
+      return {
+        configUnreadable: true,
+        minimaxSource: 'token_plan',
+        minimaxReady: oauthReady,
+        apiKeySource,
+        shouldInjectEnvKey: false,
+      };
+    }
+
+    if (explicitSource === 'token_plan') {
+      return {
+        configUnreadable: false,
+        explicitSource,
+        minimaxSource: 'token_plan',
+        minimaxReady: oauthReady,
+        apiKeySource,
+        shouldInjectEnvKey: false,
+      };
+    }
+
+    if (explicitSource === 'minimax_api_key') {
+      return {
+        configUnreadable: false,
+        explicitSource,
+        minimaxSource: 'minimax_api_key',
+        minimaxReady: apiKeyReady,
+        apiKeySource,
+        shouldInjectEnvKey: !hasExplicitApiKeyField && Boolean(envFallbackVarName),
+        ...(envFallbackVarName ? { envFallbackVarName } : {}),
+      };
+    }
+
+    if (oauthReady) {
+      return {
+        configUnreadable: false,
+        minimaxSource: 'token_plan',
+        minimaxReady: true,
+        apiKeySource,
+        shouldInjectEnvKey: false,
+      };
+    }
+
+    if (apiKeyReady) {
+      return {
+        configUnreadable: false,
+        minimaxSource: 'minimax_api_key',
+        minimaxReady: true,
+        apiKeySource,
+        shouldInjectEnvKey: !hasExplicitApiKeyField && Boolean(envFallbackVarName),
+        ...(envFallbackVarName ? { envFallbackVarName } : {}),
+      };
+    }
+
+    return {
+      configUnreadable: false,
+      minimaxSource: 'token_plan',
+      minimaxReady: false,
+      apiKeySource,
+      shouldInjectEnvKey: false,
+    };
+  }
+
+  /**
    * Projects environment BYOK MiniMax credentials (`${MINIMAX_API_KEY}` / `${MINIMAX_CODING_API_KEY}`)
-   * into the in-memory runtime config when `config.yaml` has neither a saved MiniMax key nor an
-   * explicit `minimaxModelSource: token_plan` override. Never writes secrets to disk.
+   * into the in-memory runtime config when allowed by the unified MiniMax credential policy.
+   * Never writes secrets to disk, and never overrides OAuth, explicit `token_plan`, explicit
+   * `minimax_api.apiKey` references, or unreadable `config.yaml`.
    */
   applyRuntimeEnvCredentials<T extends LocalRuntimeConfig>(config: T): T {
-    if (config.minimax_api?.apiKey?.trim()) return config;
-    const explicitFlags = readExplicitMiniMaxConfigFlags(this.deps.dataDir);
-    if (explicitFlags.explicitMiniMaxSource === 'token_plan') return config;
-    const envKeyName = detectEnvMiniMaxApiKeyName();
-    if (!envKeyName) return config;
+    const policy = this.resolveMiniMaxCredentialPolicy(config);
+    if (!policy.shouldInjectEnvKey || !policy.envFallbackVarName) {
+      return config;
+    }
     return {
       ...config,
       minimaxModelSource: 'minimax_api_key',
       minimax_api: {
         ...(config.minimax_api ?? {}),
-        apiKey: `\${${envKeyName}}`,
+        apiKey: `\${${policy.envFallbackVarName}}`,
       },
     };
   }
@@ -924,39 +1042,9 @@ export class CliAccountService {
    */
   getRunnableCliModelCatalog(): RunnableCliModelCatalog {
     const cfg = this.readIsolatedRuntimeConfig();
-    const explicitFlags = readExplicitMiniMaxConfigFlags(this.deps.dataDir);
-    const envMinimaxKey = Boolean(detectEnvMiniMaxApiKeyName());
-    const configMinimaxKey = Boolean(
-      cfg?.minimax_api?.apiKey?.trim() &&
-        probeProviderCredential({
-          field: 'minimax_api.apiKey',
-          provider: MINIMAX_API_PROVIDER_ID,
-          value: cfg.minimax_api.apiKey,
-        }).secret,
-    );
-    const oauthReady = Boolean(this.sharedAuthLease?.lease.accessToken?.trim());
-
-    let minimaxSource: MiniMaxModelSource;
-    let minimaxReady: boolean;
-    if (explicitFlags.explicitMiniMaxSource === 'token_plan') {
-      // Explicit `token_plan`: runnable ONLY when a valid MiniMax OAuth lease exists.
-      minimaxSource = 'token_plan';
-      minimaxReady = oauthReady;
-    } else if (explicitFlags.explicitMiniMaxSource === 'minimax_api_key') {
-      // Explicit `minimax_api_key`: runnable ONLY when a saved or env MiniMax key resolves.
-      minimaxSource = 'minimax_api_key';
-      minimaxReady = configMinimaxKey || envMinimaxKey;
-    } else if (oauthReady) {
-      minimaxSource = 'token_plan';
-      minimaxReady = true;
-    } else if (configMinimaxKey || envMinimaxKey) {
-      minimaxSource = 'minimax_api_key';
-      minimaxReady = true;
-    } else {
-      minimaxSource = 'token_plan';
-      minimaxReady = false;
-    }
-
+    const policy = this.resolveMiniMaxCredentialPolicy(cfg);
+    const minimaxSource = policy.minimaxSource;
+    const minimaxReady = policy.minimaxReady;
     const minimaxModels = this.resolveMinimaxCatalogModels(cfg);
 
     const providers: Array<{
@@ -1018,7 +1106,8 @@ export class CliAccountService {
           defaultModel = { providerId: rawProviderId, modelId };
         } else if (
           (rawProviderId === 'minimax' || rawProviderId === MINIMAX_API_PROVIDER_ID) &&
-          minimaxReady
+          minimaxReady &&
+          minimaxModels.includes(modelId)
         ) {
           defaultModel = { providerId: 'minimax', modelId };
         }
@@ -1030,8 +1119,8 @@ export class CliAccountService {
         modelId: providers[0]!.models[0]!,
       };
     }
-    if (!defaultModel && minimaxReady) {
-      defaultModel = { providerId: 'minimax', modelId: minimaxModels[0] ?? 'MiniMax-M2.5' };
+    if (!defaultModel && minimaxReady && minimaxModels.length > 0) {
+      defaultModel = { providerId: 'minimax', modelId: minimaxModels[0]! };
     }
 
     return {
@@ -1105,26 +1194,6 @@ export class CliAccountService {
       );
     }
     return host;
-  }
-
-  private detectMiniMaxApiKeySource(): 'none' | 'saved' | 'environment' {
-    const cfg = this.readIsolatedRuntimeConfig();
-    const rawKey = cfg?.minimax_api?.apiKey;
-    if (typeof rawKey === 'string' && rawKey.trim().length > 0) {
-      const probe = probeProviderCredential({
-        field: 'minimax_api.apiKey',
-        provider: MINIMAX_API_PROVIDER_ID,
-        value: rawKey,
-      });
-      if (probe.source === 'env') {
-        return probe.secret ? 'environment' : 'none';
-      }
-      if (probe.configured) return 'saved';
-    }
-    if (detectEnvMiniMaxApiKeyName()) {
-      return 'environment';
-    }
-    return 'none';
   }
 
   private async readMiniMaxOAuthState(): Promise<CliOAuthState> {
@@ -1202,29 +1271,24 @@ export class CliAccountService {
       this.readMiniMaxOAuthState(),
       this.readCodexOAuthState(host),
     ]);
-    const apiKeySource = this.detectMiniMaxApiKeySource();
-    const explicitFlags = readExplicitMiniMaxConfigFlags(this.deps.dataDir);
+    const cfg = this.readIsolatedRuntimeConfig();
+    const policy = this.resolveMiniMaxCredentialPolicy(cfg, {
+      oauthReadyOverride: miniMaxOAuth.state === 'signed-in',
+    });
+    const apiKeySource = policy.apiKeySource;
     let source: MiniMaxModelSource;
-    if (explicitFlags.explicitMiniMaxSource) {
-      source = explicitFlags.explicitMiniMaxSource;
+    if (policy.explicitSource) {
+      source = policy.explicitSource;
+    } else if (miniMaxOAuth.state === 'signed-in') {
+      source = 'token_plan';
     } else if (host) {
       try {
         source = await host.cliService.getMiniMaxModelSource();
       } catch {
-        source =
-          miniMaxOAuth.state === 'signed-in'
-            ? 'token_plan'
-            : apiKeySource !== 'none'
-              ? 'minimax_api_key'
-              : 'token_plan';
+        source = policy.minimaxSource;
       }
     } else {
-      source =
-        miniMaxOAuth.state === 'signed-in'
-          ? 'token_plan'
-          : apiKeySource !== 'none'
-            ? 'minimax_api_key'
-            : 'token_plan';
+      source = policy.minimaxSource;
     }
     return {
       minimax: {
@@ -2172,15 +2236,24 @@ export class CliAccountService {
         ? selectedRaw.contextWindow
         : contextLimit;
 
+    const canonicalProviderId = normalizeMiniMaxProviderAlias(effectiveProviderId);
     await this.deps.onModelsOrProvidersChanged?.(
       !input.conversationId
         ? {
+            reason: 'global-model-selected',
             globalDefaultModel: {
-              providerId: effectiveProviderId,
+              providerId: canonicalProviderId,
               modelId: effectiveModelId,
             },
           }
-        : undefined,
+        : {
+            reason: 'session-model-selected',
+            conversationId: input.conversationId,
+            model: {
+              providerId: canonicalProviderId,
+              modelId: effectiveModelId,
+            },
+          },
     );
 
     return {

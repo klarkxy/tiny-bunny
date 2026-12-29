@@ -376,10 +376,17 @@ export function CliSecurityPanel({
     }
   }, [cliBridges])
 
+  const hasLoadedOnceRef = useRef(false)
+
   useEffect(() => {
     if (!visible) return
-    sandboxDirtyRef.current = false
-    void refreshAll({ preserveSandboxDraft: false })
+    if (!hasLoadedOnceRef.current) {
+      hasLoadedOnceRef.current = true
+      sandboxDirtyRef.current = false
+      void refreshAll({ preserveSandboxDraft: false })
+    } else {
+      void refreshAll({ preserveSandboxDraft: true })
+    }
   }, [visible, refreshAll])
 
   // Sync rules and prune revoked folders from sandbox draft whenever authorized folders change.

@@ -2097,8 +2097,22 @@ export class CliExtensionsService {
    * is the single source of truth.
    */
   private cachedPluginConnections: Connection[] = [];
+  private pluginProjectionEpoch = 0;
+  private pluginProjectionReadSeq = 0;
+  private lastCommittedPluginProjectionSeq = 0;
 
-  private updatePluginConnectionsProjection(plugins: readonly CliInstalledPlugin[]): void {
+  private commitPluginConnectionsProjection(
+    plugins: readonly CliInstalledPlugin[],
+    startEpoch: number,
+    readSeq: number,
+  ): void {
+    if (
+      this.pluginProjectionEpoch !== startEpoch ||
+      readSeq < this.lastCommittedPluginProjectionSeq
+    ) {
+      return;
+    }
+    this.lastCommittedPluginProjectionSeq = readSeq;
     this.cachedPluginConnections = plugins.map((plugin) => ({
       id: plugin.id,
       kind: plugin.hasMiniApp ? 'miniapp' : 'plugin',
@@ -2110,7 +2124,30 @@ export class CliExtensionsService {
           : plugin.state === 'enabled'
             ? 'connected'
             : 'disconnected',
+      managedBy: 'plugin',
     }));
+  }
+
+  private removeFromPluginConnectionsProjection(pluginId: string): void {
+    this.pluginProjectionEpoch += 1;
+    this.cachedPluginConnections = this.cachedPluginConnections.filter(
+      (item) => item.id !== pluginId,
+    );
+  }
+
+  private hasInstalledMiniAppManifestOnDisk(id: string): boolean {
+    const pluginsRoot = path.join(this.deps.dataDir, 'plugins');
+    if (!existsSync(pluginsRoot)) return false;
+    try {
+      for (const entry of readdirSync(pluginsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        const meta = readLocalPluginManifest(path.join(pluginsRoot, entry.name));
+        if (meta && meta.name === id) return true;
+      }
+    } catch {
+      // ignore scan errors
+    }
+    return false;
   }
 
   getProjectedPluginConnections(): readonly Connection[] {
@@ -2147,10 +2184,12 @@ export class CliExtensionsService {
 
   async listInstalledPlugins(): Promise<readonly CliInstalledPlugin[]> {
     const host = await this.requireLiveHost();
+    const startEpoch = this.pluginProjectionEpoch;
+    const readSeq = ++this.pluginProjectionReadSeq;
     try {
       const resp = await host.cliService.listInstalledPlugins({ limit: 200 });
       const mapped = await this.mapInstalledPlugins(host, resp.plugins ?? []);
-      this.updatePluginConnectionsProjection(mapped);
+      this.commitPluginConnectionsProjection(mapped, startEpoch, readSeq);
       return mapped;
     } catch (error) {
       throw mapRuntimeError(error, '读取已安装插件列表失败。');
@@ -2174,6 +2213,7 @@ export class CliExtensionsService {
         } catch (error) {
           throw mapRuntimeError(error, `安装市场插件 "${listingId}" 失败。`);
         }
+        this.pluginProjectionEpoch += 1;
         await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
         const installed = await this.listInstalledPlugins();
         const found = installed.find((p) => p.id === listingId && p.source === 'marketplace');
@@ -2197,6 +2237,7 @@ export class CliExtensionsService {
         } catch (error) {
           throw mapRuntimeError(error, `启用本地插件 "${listingId}" 失败。`);
         }
+        this.pluginProjectionEpoch += 1;
         await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
         const installed = await this.listInstalledPlugins();
         const found = installed.find((p) => p.id === listingId && p.source === 'local');
@@ -2309,14 +2350,13 @@ export class CliExtensionsService {
         } catch {
           // ignore cleanup failure
         }
-        this.cachedPluginConnections = this.cachedPluginConnections.filter(
-          (item) => item.id !== manifest.name,
-        );
+        this.removeFromPluginConnectionsProjection(manifest.name);
         await host.cliService.refreshPlugins().catch(() => undefined);
         await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
       };
 
       try {
+        this.pluginProjectionEpoch += 1;
         await host.cliService.refreshPlugins();
         const afterRefresh = await this.listInstalledPlugins();
         const discoveredLocal = afterRefresh.find(
@@ -2335,6 +2375,7 @@ export class CliExtensionsService {
             pluginName: manifest.name,
             source: InstalledPluginSource.LOCAL,
           });
+          this.pluginProjectionEpoch += 1;
         }
         const installed = await this.listInstalledPlugins();
         const found = installed.find((p) => p.id === manifest.name && p.source === 'local');
@@ -2393,6 +2434,7 @@ export class CliExtensionsService {
         throw mapRuntimeError(error, `${enabled ? '启用' : '停用'}插件 "${trimmedId}" 失败。`);
       }
 
+      this.pluginProjectionEpoch += 1;
       if (!enabled) {
         this.deps.removeMiniAppFromBoard(trimmedId);
       }
@@ -2419,9 +2461,11 @@ export class CliExtensionsService {
     const trimmedId = id.trim();
     const isCachedPlugin = this.cachedPluginConnections.some((c) => c.id === trimmedId);
     const hasPluginDirOnDisk =
-      SAFE_PLUGIN_NAME_RE.test(trimmedId) &&
-      existsSync(path.join(this.deps.dataDir, 'plugins', trimmedId));
-    const isPluginKind = existingConnection?.kind === 'plugin';
+      (SAFE_PLUGIN_NAME_RE.test(trimmedId) &&
+        existsSync(path.join(this.deps.dataDir, 'plugins', trimmedId))) ||
+      this.hasInstalledMiniAppManifestOnDisk(trimmedId);
+    const isPluginKind =
+      existingConnection?.kind === 'plugin' || existingConnection?.managedBy === 'plugin';
     const suspectedPlugin = isCachedPlugin || hasPluginDirOnDisk || isPluginKind;
 
     if (suspectedPlugin) {
@@ -2445,6 +2489,11 @@ export class CliExtensionsService {
     try {
       rawInstalled = await host.cliService.listInstalledPlugins({ limit: 200 });
     } catch (error) {
+      // Allow toggling a confirmed standalone connection already persisted in `settings.json`
+      // when it is not a plugin on disk or in projection cache; fail closed for unknown IDs.
+      if (existingConnection && !suspectedPlugin) {
+        return;
+      }
       throw mapRuntimeError(error, `读取已安装插件列表失败，无法确认连接 "${trimmedId}" 归属。`);
     }
 
@@ -2480,9 +2529,7 @@ export class CliExtensionsService {
       }
 
       this.deps.removeMiniAppFromBoard(trimmedId);
-      this.cachedPluginConnections = this.cachedPluginConnections.filter(
-        (item) => item.id !== trimmedId,
-      );
+      this.removeFromPluginConnectionsProjection(trimmedId);
       await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
       this.deps.onSkillsChanged?.();
     });
@@ -2496,6 +2543,7 @@ export class CliExtensionsService {
       } catch (error) {
         throw mapRuntimeError(error, '刷新插件目录失败。');
       }
+      this.pluginProjectionEpoch += 1;
       await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
       const installed = await this.listInstalledPlugins();
       this.deps.onSkillsChanged?.();
@@ -2506,9 +2554,11 @@ export class CliExtensionsService {
   async refreshPluginConnectionsProjection(): Promise<void> {
     const host = this.deps.getLiveRuntimeHost();
     if (!host) return;
+    const startEpoch = this.pluginProjectionEpoch;
+    const readSeq = ++this.pluginProjectionReadSeq;
     const resp = await host.cliService.listInstalledPlugins({ limit: 200 });
     const installed = await this.mapInstalledPlugins(host, resp.plugins ?? []);
-    this.updatePluginConnectionsProjection(installed);
+    this.commitPluginConnectionsProjection(installed, startEpoch, readSeq);
   }
 
   // ---------------------------------------------------------------------------

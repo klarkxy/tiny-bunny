@@ -29,12 +29,35 @@ function getOwnNonEmptyString(
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function normalizeModelProviderId(providerId: string): string {
+  const trimmed = providerId.trim();
+  return trimmed === 'minimax_api' ? 'minimax' : trimmed;
+}
+
+function normalizeModelRef(ref: ModelRef): ModelRef {
+  return {
+    providerId: normalizeModelProviderId(ref.providerId),
+    modelId: ref.modelId.trim(),
+  };
+}
+
+function normalizeModelRoles(roles: ModelSettings): ModelSettings {
+  return {
+    bunny: normalizeModelRef(roles.bunny),
+    planner: normalizeModelRef(roles.planner),
+    worker: normalizeModelRef(roles.worker),
+    detail: roles.detail.inheritWorker
+      ? { inheritWorker: true }
+      : { inheritWorker: false, model: normalizeModelRef(roles.detail.model) },
+  };
+}
+
 function sanitizeStoredModelRef(raw: unknown, fallback: ModelRef): ModelRef {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...fallback };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return normalizeModelRef(fallback);
   const rec = raw as { providerId?: unknown; modelId?: unknown };
-  const providerId = typeof rec.providerId === 'string' ? rec.providerId.trim() : '';
+  const providerId = typeof rec.providerId === 'string' ? normalizeModelProviderId(rec.providerId) : '';
   const modelId = typeof rec.modelId === 'string' ? rec.modelId.trim() : '';
-  if (!providerId || !modelId) return { ...fallback };
+  if (!providerId || !modelId) return normalizeModelRef(fallback);
   return { providerId, modelId };
 }
 
@@ -358,20 +381,47 @@ export class SettingsStore {
     };
   }
 
+  /**
+   * Ensures `settings.json` was loaded cleanly before overwriting persisted folder grants,
+   * standalone connections, and preferences. If initial load failed transiently, safely retries
+   * loading from disk first; if still unreadable, fails closed without overwriting disk.
+   */
+  private ensureConfirmedSnapshotBeforeWrite(): void {
+    if (!this.settingsLoadFailed) return;
+    const reloaded = this.loadSettings();
+    if (this.settingsLoadFailed) {
+      throw new HttpError(
+        503,
+        'SETTINGS_UNAVAILABLE',
+        'Settings file could not be loaded safely; refusing to overwrite persisted folder grants and preferences.',
+      );
+    }
+    this.stored = reloaded;
+  }
+
   /** Updates the persisted Bunny role model when the user selects a new global default model. */
   setBunnyRoleModel(model: ModelRef): boolean {
-    const providerId = model.providerId.trim();
-    const modelId = model.modelId.trim();
-    if (!providerId || !modelId) return false;
+    const normalized = normalizeModelRef(model);
+    if (!normalized.providerId || !normalized.modelId) return false;
+    this.ensureConfirmedSnapshotBeforeWrite();
     const current = this.stored.models.roles.bunny;
-    if (current.providerId === providerId && current.modelId === modelId) {
+    if (
+      current.providerId === normalized.providerId &&
+      current.modelId === normalized.modelId
+    ) {
       return false;
     }
+    const prevRoles = this.stored.models.roles;
     this.stored.models.roles = {
-      ...this.stored.models.roles,
-      bunny: { providerId, modelId },
+      ...prevRoles,
+      bunny: normalized,
     };
-    this.persistSettings();
+    try {
+      this.persistSettings();
+    } catch (error) {
+      this.stored.models.roles = prevRoles;
+      throw error;
+    }
     return true;
   }
 
@@ -434,15 +484,15 @@ export class SettingsStore {
   applyChange(change: SettingsChange): Settings {
     switch (change.kind) {
       case 'models': {
-        this.stored.models.roles = {
-          bunny: { ...change.roles.bunny },
-          planner: { ...change.roles.planner },
-          worker: { ...change.roles.worker },
-          detail: change.roles.detail.inheritWorker
-            ? { inheritWorker: true }
-            : { inheritWorker: false, model: { ...change.roles.detail.model } },
-        };
-        this.persistSettings();
+        this.ensureConfirmedSnapshotBeforeWrite();
+        const prevRoles = this.stored.models.roles;
+        this.stored.models.roles = normalizeModelRoles(change.roles);
+        try {
+          this.persistSettings();
+        } catch (error) {
+          this.stored.models.roles = prevRoles;
+          throw error;
+        }
         return this.getSettings();
       }
       case 'connection': {

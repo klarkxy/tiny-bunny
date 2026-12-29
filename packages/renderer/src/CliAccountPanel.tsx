@@ -194,6 +194,7 @@ export interface CliAccountPanelProps {
   readonly visible: boolean
   readonly activeConversationId?: string
   readonly showAdvisor?: boolean
+  readonly modelsRefreshSeq?: number
   readonly onNotify?: (message: string) => void
   readonly onAccountUpdated?: () => void
 }
@@ -203,6 +204,7 @@ export function CliAccountPanel({
   visible,
   activeConversationId,
   showAdvisor = false,
+  modelsRefreshSeq = 0,
   onNotify,
   onAccountUpdated,
 }: CliAccountPanelProps) {
@@ -409,6 +411,19 @@ export function CliAccountPanel({
       conversationIdOverride: activeConversationId,
     })
   }, [visible, modelScope, activeConversationId, loadModelsForScope])
+
+  const lastModelsRefreshSeqRef = useRef(modelsRefreshSeq)
+
+  // Refresh the visible model catalog when Bunny's role model changes in Settings below.
+  useEffect(() => {
+    if (!visible) return
+    if (modelsRefreshSeq === lastModelsRefreshSeqRef.current) return
+    lastModelsRefreshSeqRef.current = modelsRefreshSeq
+    void loadModelsForScope(modelScope, {
+      preserveDraft: true,
+      conversationIdOverride: activeConversationId,
+    })
+  }, [visible, modelsRefreshSeq, modelScope, activeConversationId, loadModelsForScope])
 
   // Poll gently while either authorization flow is actively waiting.
   const isAuthorizing =

@@ -24,6 +24,8 @@ export interface Connection {
   name: string
   enabled: boolean
   state: 'connected' | 'disconnected' | 'needs-attention'
+  /** Optional ownership hint: `'plugin'` entries are read-only projections managed by CliExtensionsService. */
+  managedBy?: 'plugin' | 'standalone'
 }
 export interface FolderGrant {
   folder: FolderRef

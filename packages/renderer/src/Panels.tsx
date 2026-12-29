@@ -25,6 +25,7 @@ import type {
   CliBridgesBridge,
   CliDiffFile,
   CliExtensionsBridge,
+  CliInstalledPlugin,
   CliSecurityBridge,
   CliSessionDiff,
   FolderGrant,
@@ -32,6 +33,7 @@ import type {
   InlineCard,
   MiniApp,
   ModelRef,
+  ModelSettings,
   Settings as SettingsData,
   SettingsChange,
   Task,
@@ -831,7 +833,7 @@ export interface SettingsProps {
   ) => Promise<boolean> | void
   readonly onRevokeFolder?: (folderId: string) => Promise<void> | void
   readonly onNotify?: (message: string) => void
-  readonly onAccountUpdated?: () => void
+  readonly onAccountUpdated?: () => Promise<SettingsData | void> | void
   readonly onExtensionsUpdated?: () => void
   readonly onSkillsChanged?: () => void
   readonly onOpenMiniApp?: (pluginId: string) => void
@@ -874,12 +876,27 @@ export function Settings({
   const [folderBusy, setFolderBusy] = useState(false)
   const [confirmUpgradeFolderId, setConfirmUpgradeFolderId] = useState<string | null>(null)
   const [installedPluginIds, setInstalledPluginIds] = useState<readonly string[]>([])
+  const [installedPlugins, setInstalledPlugins] = useState<readonly CliInstalledPlugin[]>([])
   const [installedPluginsLoaded, setInstalledPluginsLoaded] = useState(false)
   const [installedExtensionsSeq, setInstalledExtensionsSeq] = useState(0)
   const [advancedExtensionsSeq, setAdvancedExtensionsSeq] = useState(0)
+  const [accountModelsRefreshSeq, setAccountModelsRefreshSeq] = useState(0)
+  const [optimisticRoles, setOptimisticRoles] = useState<ModelSettings | null>(null)
+  const latestRolesRef = useRef<ModelSettings>(settings.models.roles)
+  const pendingRoleOpsRef = useRef(0)
+  const rolesCommitChainRef = useRef<Promise<void>>(Promise.resolve())
+
+  useEffect(() => {
+    if (pendingRoleOpsRef.current === 0) {
+      latestRolesRef.current = settings.models.roles
+      setOptimisticRoles(null)
+    }
+  }, [settings.models.roles])
+
+  const effectiveRoles = optimisticRoles ?? settings.models.roles
 
   // Advanced section is collapsed by default; sub-tabs mount lazily on first view and stay
-  // hidden (not unmounted) while Advanced stays open so unsaved drafts are never lost.
+  // hidden (not unmounted) while Settings & Advanced stay open so unsaved drafts are never lost.
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [advancedTab, setAdvancedTab] = useState<'security' | 'extensions' | 'discover'>(
     cliSecurity ? 'security' : 'extensions',
@@ -896,18 +913,21 @@ export function Settings({
     readonly discover: boolean
   }>({ security: false, extensions: false, discover: false })
 
-  const workerModel = settings.models.roles.worker.modelId
+  const workerModel = effectiveRoles.worker.modelId
   const folders = settings.files.folders
 
   const standaloneConnections = useMemo(() => {
-    if (!cliExtensions) return settings.connections
-    if (!installedPluginsLoaded) return []
     const pluginIds = new Set(installedPluginIds)
-    return settings.connections.filter(c => c.kind !== 'plugin' && !pluginIds.has(c.id))
-  }, [cliExtensions, installedPluginsLoaded, installedPluginIds, settings.connections])
+    return settings.connections.filter(
+      c => c.managedBy !== 'plugin' && c.kind !== 'plugin' && !pluginIds.has(c.id),
+    )
+  }, [installedPluginIds, settings.connections])
 
   useEffect(() => {
-    if (!visible) return
+    if (!visible) {
+      setMountedAdvancedTabs({ security: false, extensions: false, discover: false })
+      return
+    }
     if (advancedOpen) {
       setMountedAdvancedTabs(prev =>
         prev[effectiveAdvancedTab] ? prev : { ...prev, [effectiveAdvancedTab]: true },
@@ -915,10 +935,76 @@ export function Settings({
     }
   }, [visible, advancedOpen, effectiveAdvancedTab])
 
-  const handleInstalledPluginIdsChange = useCallback((ids: readonly string[], loaded: boolean) => {
-    setInstalledPluginIds(ids)
-    setInstalledPluginsLoaded(loaded)
-  }, [])
+  const handleInstalledPluginIdsChange = useCallback(
+    (
+      ids: readonly string[],
+      loaded: boolean,
+      plugins?: readonly CliInstalledPlugin[],
+    ) => {
+      setInstalledPluginIds(ids)
+      if (plugins) setInstalledPlugins(plugins)
+      setInstalledPluginsLoaded(loaded)
+    },
+    [],
+  )
+
+  const handleAccountUpdated = useCallback(() => {
+    if (!onAccountUpdated) return
+    pendingRoleOpsRef.current += 1
+    rolesCommitChainRef.current = rolesCommitChainRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        const refreshed = await onAccountUpdated()
+        if (refreshed && typeof refreshed === 'object' && 'models' in refreshed) {
+          latestRolesRef.current = refreshed.models.roles
+          setOptimisticRoles(refreshed.models.roles)
+        }
+      })
+      .finally(() => {
+        pendingRoleOpsRef.current = Math.max(0, pendingRoleOpsRef.current - 1)
+        if (pendingRoleOpsRef.current === 0) {
+          setOptimisticRoles(null)
+        }
+      })
+  }, [onAccountUpdated])
+
+  const enqueueRoleModelPatch = useCallback(
+    (
+      roleKey: keyof typeof MODEL_ROLES,
+      patch: (prev: ModelSettings) => ModelSettings,
+    ) => {
+      if (!onChange) return
+      pendingRoleOpsRef.current += 1
+      rolesCommitChainRef.current = rolesCommitChainRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          const prevRoles = latestRolesRef.current
+          const nextRoles = patch(prevRoles)
+          const bunnyChanged =
+            roleKey === 'bunny' &&
+            (prevRoles.bunny.providerId !== nextRoles.bunny.providerId ||
+              prevRoles.bunny.modelId !== nextRoles.bunny.modelId)
+          latestRolesRef.current = nextRoles
+          setOptimisticRoles(nextRoles)
+          const ok = await onChange({ kind: 'models', roles: nextRoles })
+          if (ok === false) {
+            latestRolesRef.current = prevRoles
+            setOptimisticRoles(prevRoles)
+            return
+          }
+          if (bunnyChanged) {
+            setAccountModelsRefreshSeq(seq => seq + 1)
+          }
+        })
+        .finally(() => {
+          pendingRoleOpsRef.current = Math.max(0, pendingRoleOpsRef.current - 1)
+          if (pendingRoleOpsRef.current === 0) {
+            setOptimisticRoles(null)
+          }
+        })
+    },
+    [onChange],
+  )
 
   const handleInstalledExtensionsMutated = useCallback(() => {
     setAdvancedExtensionsSeq(seq => seq + 1)
@@ -982,10 +1068,10 @@ export function Settings({
   function renderRoleModelSelect(k: keyof typeof MODEL_ROLES) {
     const currentRef =
       k === 'detail'
-        ? settings.models.roles.detail.inheritWorker
+        ? effectiveRoles.detail.inheritWorker
           ? undefined
-          : settings.models.roles.detail.model
-        : settings.models.roles[k]
+          : effectiveRoles.detail.model
+        : effectiveRoles[k]
     const currentValue =
       k === 'detail' && !currentRef ? 'inherit' : encodeModelRef(currentRef!)
     const isInvalidRef = Boolean(currentRef && !knownModelKeys.has(currentValue))
@@ -999,30 +1085,24 @@ export function Settings({
               const next = e.target.value
               if (k === 'detail') {
                 if (next === 'inherit') {
-                  void onChange?.({
-                    kind: 'models',
-                    roles: { ...settings.models.roles, detail: { inheritWorker: true } },
-                  })
+                  enqueueRoleModelPatch('detail', prev => ({
+                    ...prev,
+                    detail: { inheritWorker: true },
+                  }))
                 } else {
                   const decoded = decodeModelRef(next)
                   if (decoded) {
-                    void onChange?.({
-                      kind: 'models',
-                      roles: {
-                        ...settings.models.roles,
-                        detail: { inheritWorker: false, model: decoded },
-                      },
-                    })
+                    enqueueRoleModelPatch('detail', prev => ({
+                      ...prev,
+                      detail: { inheritWorker: false, model: decoded },
+                    }))
                   }
                 }
                 return
               }
               const decoded = decodeModelRef(next)
               if (!decoded) return
-              void onChange?.({
-                kind: 'models',
-                roles: { ...settings.models.roles, [k]: decoded },
-              })
+              enqueueRoleModelPatch(k, prev => ({ ...prev, [k]: decoded }))
             }}
           >
             {k === 'detail' && (
@@ -1094,8 +1174,9 @@ export function Settings({
                 visible={visible}
                 activeConversationId={activeConversationId}
                 showAdvisor={false}
+                modelsRefreshSeq={accountModelsRefreshSeq}
                 onNotify={onNotify}
-                onAccountUpdated={onAccountUpdated}
+                onAccountUpdated={handleAccountUpdated}
               />
             </div>
           ) : (
@@ -1410,6 +1491,8 @@ export function Settings({
                       mode="discover"
                       refreshSeq={advancedExtensionsSeq}
                       activeConversationId={activeConversationId}
+                      sharedInstalledPlugins={installedPlugins}
+                      sharedInstalledPluginsReady={installedPluginsLoaded}
                       onNotify={onNotify}
                       onExtensionsUpdated={handleDiscoverExtensionsMutated}
                       onSkillsChanged={onSkillsChanged}

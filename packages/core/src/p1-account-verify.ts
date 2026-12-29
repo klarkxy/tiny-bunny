@@ -26,6 +26,7 @@ import type {
   CliProviderProtocol,
   CliProviderTestResult,
   CliProviderView,
+  Settings,
 } from '@tiny-bunny/shared-contract';
 
 import { assertSafeIsolatedDataDir, resolveIsolatedDataDir } from './data-dir.js';
@@ -1622,6 +1623,260 @@ export async function runP1AccountVerify(
       await roleSyncServer1?.close().catch(() => undefined);
       await roleSyncServer2?.close().catch(() => undefined);
       await roleSyncServer3?.close().catch(() => undefined);
+    }
+
+    // Round-1 regressions:
+    // 1. Margo P1 ac177c2cd6cc: On custom-provider-only profile (default roles.bunny still unconfigured MiniMax),
+    //    selecting a per-session model for `conversationId: 'bunny'` and adding another provider with saveAndUse:false
+    //    must NEVER revert Bunny's active session model back to catalog default.
+    const customSessionDir = path.join(runRoot, 'r1-custom-session-stick');
+    mkdirSync(customSessionDir, { recursive: true });
+    writeFileSync(
+      path.join(customSessionDir, 'config.yaml'),
+      [
+        'custom_provider:',
+        '  session-only-gw:',
+        '    enabled: true',
+        '    name: Session Only GW',
+        '    api: openai-completions',
+        '    options:',
+        `      baseURL: ${stub.baseUrl}/openai-comp`,
+        `      apiKey: ${PROTOCOL_SECRETS['openai-completions']}`,
+        '    models:',
+        '      model-a:',
+        '        name: Model A',
+        '      model-b:',
+        '        name: Model B',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const customSessionServer = await startCoreServer({
+      dataDir: customSessionDir,
+      runtimeMode: 'auto',
+      enableLiveMcp: false,
+      writeIpcFile: false,
+    });
+    try {
+      assert.equal(customSessionServer.engine.isLiveRuntimeActive, true);
+      // Confirm roles.bunny is still default unconfigured MiniMax
+      assert.equal(customSessionServer.engine.getSettings().models.roles.bunny.providerId, 'minimax');
+      const selectSessionB = await rawHttpRequest({
+        port: customSessionServer.port,
+        method: 'POST',
+        path: '/v1/cli/account/models/select',
+        headers: authHeaders(customSessionServer.ownerToken, customSessionServer.port),
+        body: JSON.stringify({
+          conversationId: 'bunny',
+          selection: { providerId: 'custom_provider:session-only-gw', modelId: 'model-b' },
+        }),
+      });
+      assert.equal(selectSessionB.status, 200, selectSessionB.body);
+      const bunnyModelsAfterSelect = (
+        await rawHttpRequest({
+          port: customSessionServer.port,
+          method: 'GET',
+          path: '/v1/cli/account/models?conversationId=bunny',
+          headers: authHeaders(customSessionServer.ownerToken, customSessionServer.port),
+        })
+      ).json<CliModelOption[]>();
+      assert.equal(
+        bunnyModelsAfterSelect.find((m) => m.selected)?.modelId,
+        'model-b',
+        'Per-session Bunny model selection must not be reverted to catalog default when roles.bunny points to unconfigured MiniMax',
+      );
+
+      // Adding a second provider (without switching active model) must also preserve Bunny's active runnable session model.
+      const secondProvRes = await rawHttpRequest({
+        port: customSessionServer.port,
+        method: 'POST',
+        path: '/v1/cli/account/providers',
+        headers: authHeaders(customSessionServer.ownerToken, customSessionServer.port),
+        body: JSON.stringify({
+          name: 'Second Non-Clobber GW',
+          protocol: 'openai-completions',
+          baseUrl: `${stub.baseUrl}/openai-comp`,
+          models: [{ id: 'model-c', displayName: 'Model C' }],
+          enabled: true,
+        }),
+      });
+      assert.equal(secondProvRes.status, 200, secondProvRes.body);
+      const bunnyModelsAfterSecondProv = (
+        await rawHttpRequest({
+          port: customSessionServer.port,
+          method: 'GET',
+          path: '/v1/cli/account/models?conversationId=bunny',
+          headers: authHeaders(customSessionServer.ownerToken, customSessionServer.port),
+        })
+      ).json<CliModelOption[]>();
+      assert.equal(
+        bunnyModelsAfterSecondProv.find((m) => m.selected)?.modelId,
+        'model-b',
+        'Creating another provider with saveAndUse:false must preserve Bunny active runnable session model',
+      );
+    } finally {
+      await customSessionServer.close().catch(() => undefined);
+    }
+
+    // 2. @verifier #108 P1 #1 + P2 #4 + Margo P2 f0e96915c58c / 0f83bf70d80b / 0862e753f12a / 9b9f3ab558b8:
+    //    - minimax_api global select normalizes roles.bunny.providerId to canonical 'minimax'
+    //    - PUT /v1/settings minimax_api role alias normalizes to 'minimax'
+    //    - retired/non-existent MiniMax model in roles.worker falls back to valid catalog model
+    //    - inline flow YAML `{minimaxModelSource: token_plan}` blocks env projection
+    //    - explicit unresolved `${UNSET_TEAM_MM_KEY}` blocks fallback to ambient MINIMAX_API_KEY
+    const mmPolicyDir = path.join(runRoot, 'r1-minimax-alias-and-policy');
+    mkdirSync(mmPolicyDir, { recursive: true });
+    process.env.MINIMAX_API_KEY = 'sk-r1-minimax-env-alias-check-999';
+    let mmPolicyServer: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    let inlineYamlServer: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    let unresolvedRefServer: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    try {
+      mmPolicyServer = await startCoreServer({
+        dataDir: mmPolicyDir,
+        runtimeMode: 'auto',
+        enableLiveMcp: false,
+        writeIpcFile: false,
+      });
+      assert.equal(mmPolicyServer.engine.isLiveRuntimeActive, true);
+      const mmModels = (
+        await rawHttpRequest({
+          port: mmPolicyServer.port,
+          method: 'GET',
+          path: '/v1/cli/account/models',
+          headers: authHeaders(mmPolicyServer.ownerToken, mmPolicyServer.port),
+        })
+      ).json<CliModelOption[]>();
+      const mmCandidate = mmModels.find(
+        (m) => m.providerId === 'minimax_api' || m.providerId === 'minimax',
+      );
+      assert.ok(mmCandidate, 'Expected at least one MiniMax model option under MINIMAX_API_KEY mode');
+      const selectMmRes = await rawHttpRequest({
+        port: mmPolicyServer.port,
+        method: 'POST',
+        path: '/v1/cli/account/models/select',
+        headers: authHeaders(mmPolicyServer.ownerToken, mmPolicyServer.port),
+        body: JSON.stringify({
+          selection: { providerId: mmCandidate.providerId, modelId: mmCandidate.modelId },
+        }),
+      });
+      assert.equal(selectMmRes.status, 200, selectMmRes.body);
+      const settingsAfterMmSelect = mmPolicyServer.engine.getSettings();
+      assert.equal(
+        settingsAfterMmSelect.models.roles.bunny.providerId,
+        'minimax',
+        'Selecting a MiniMax model under minimax_api_key must normalize roles.bunny.providerId to canonical minimax',
+      );
+      assert.ok(
+        settingsAfterMmSelect.models.providers.some(
+          (p) =>
+            p.id === settingsAfterMmSelect.models.roles.bunny.providerId &&
+            p.models.includes(settingsAfterMmSelect.models.roles.bunny.modelId),
+        ),
+        'roles.bunny must match Settings.models.providers without false invalid-ref warning',
+      );
+
+      // PUT /v1/settings with `minimax_api` alias normalizes to `minimax`
+      const aliasPutRes = await rawHttpRequest({
+        port: mmPolicyServer.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(mmPolicyServer.ownerToken, mmPolicyServer.port),
+        body: JSON.stringify({
+          kind: 'models',
+          roles: {
+            ...settingsAfterMmSelect.models.roles,
+            worker: { providerId: 'minimax_api', modelId: mmCandidate.modelId },
+          },
+        }),
+      });
+      assert.equal(aliasPutRes.status, 200, aliasPutRes.body);
+      assert.equal(
+        aliasPutRes.json<Settings>().models.roles.worker.providerId,
+        'minimax',
+        'PUT /v1/settings must normalize minimax_api role alias to canonical minimax',
+      );
+
+      // Retired/unknown MiniMax model ID in worker role must fall back to a valid catalog model
+      const retiredPutRes = await rawHttpRequest({
+        port: mmPolicyServer.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(mmPolicyServer.ownerToken, mmPolicyServer.port),
+        body: JSON.stringify({
+          kind: 'models',
+          roles: {
+            ...mmPolicyServer.engine.getSettings().models.roles,
+            worker: { providerId: 'minimax', modelId: 'retired-nonexistent-minimax-model' },
+          },
+        }),
+      });
+      assert.equal(retiredPutRes.status, 200, retiredPutRes.body);
+      assert.notEqual(
+        mmPolicyServer.engine.capabilityTiers?.roles.workerLite.model,
+        'minimax/retired-nonexistent-minimax-model',
+        'Non-existent MiniMax model ID must not be dispatched as a runnable worker model',
+      );
+      await mmPolicyServer.close();
+      mmPolicyServer = undefined;
+
+      // Inline flow YAML `{minimaxModelSource: token_plan}` must block MINIMAX_API_KEY env fallback
+      const inlineYamlDir = path.join(runRoot, 'r1-inline-yaml-token-plan');
+      mkdirSync(inlineYamlDir, { recursive: true });
+      writeFileSync(
+        path.join(inlineYamlDir, 'config.yaml'),
+        '{minimaxModelSource: token_plan}\n',
+        'utf8',
+      );
+      inlineYamlServer = await startCoreServer({
+        dataDir: inlineYamlDir,
+        runtimeMode: 'auto',
+        enableLiveMcp: false,
+        writeIpcFile: false,
+      });
+      assert.equal(
+        inlineYamlServer.engine.cliAccount.getRunnableCliModelCatalog().minimaxReady,
+        false,
+        'Inline flow YAML {minimaxModelSource: token_plan} must block MINIMAX_API_KEY fallback',
+      );
+      await inlineYamlServer.close();
+      inlineYamlServer = undefined;
+
+      // Explicit unresolved `${UNSET_TEAM_MM_KEY}` must NOT silently fall back to ambient MINIMAX_API_KEY
+      const unresolvedRefDir = path.join(runRoot, 'r1-unresolved-minimax-env-ref');
+      mkdirSync(unresolvedRefDir, { recursive: true });
+      delete process.env.UNSET_TEAM_MM_KEY;
+      writeFileSync(
+        path.join(unresolvedRefDir, 'config.yaml'),
+        [
+          'minimaxModelSource: minimax_api_key',
+          'minimax_api:',
+          '  apiKey: "${UNSET_TEAM_MM_KEY}"',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      unresolvedRefServer = await startCoreServer({
+        dataDir: unresolvedRefDir,
+        runtimeMode: 'auto',
+        enableLiveMcp: false,
+        writeIpcFile: false,
+      });
+      assert.equal(
+        unresolvedRefServer.engine.cliAccount.getRunnableCliModelCatalog().minimaxReady,
+        false,
+        'Explicit unresolved ${UNSET_TEAM_MM_KEY} must keep minimaxReady=false even when ambient MINIMAX_API_KEY is set',
+      );
+      const unresolvedStatus = await unresolvedRefServer.engine.cliAccount.getStatus();
+      assert.equal(
+        unresolvedStatus.minimax.apiKeySource,
+        'none',
+        'Explicit unresolved ${UNSET_TEAM_MM_KEY} must report apiKeySource=none',
+      );
+    } finally {
+      delete process.env.MINIMAX_API_KEY;
+      await mmPolicyServer?.close().catch(() => undefined);
+      await inlineYamlServer?.close().catch(() => undefined);
+      await unresolvedRefServer?.close().catch(() => undefined);
     }
 
     // R2 dfe2a41d42cc: Under token_plan without OAuth, saveAndUse:false MiniMax key MUST NOT

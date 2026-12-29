@@ -374,14 +374,20 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     [],
   )
 
-  const refreshSettingsFromCore = useCallback(() => {
-    void liveBridge
-      .getSettings()
-      .then(updated => {
+  const settingsRequestSeqRef = useRef(0)
+
+  const refreshSettingsFromCore = useCallback(async (): Promise<SettingsData | undefined> => {
+    const seq = ++settingsRequestSeqRef.current
+    try {
+      const updated = await liveBridge.getSettings()
+      if (seq === settingsRequestSeqRef.current) {
         shellRef.current = { ...shellRef.current, settings: updated }
         setLiveShell(prev => ({ ...prev, settings: updated }))
-      })
-      .catch(() => undefined)
+      }
+      return updated
+    } catch {
+      return undefined
+    }
   }, [liveBridge])
 
   const refreshHistory = useCallback(
@@ -570,7 +576,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, [liveBridge])
 
   const handleExtensionsUpdated = useCallback(() => {
-    refreshSettingsFromCore()
+    void refreshSettingsFromCore()
     refreshSnapshotFromCore()
   }, [refreshSettingsFromCore, refreshSnapshotFromCore])
 
@@ -1374,9 +1380,13 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }
 
   async function handleSettingsChange(change: SettingsChange): Promise<boolean> {
+    const seq = ++settingsRequestSeqRef.current
     try {
       const updated = await liveBridge.updateSettings(change)
-      setLiveShell(prev => ({ ...prev, settings: updated }))
+      if (seq === settingsRequestSeqRef.current) {
+        shellRef.current = { ...shellRef.current, settings: updated }
+        setLiveShell(prev => ({ ...prev, settings: updated }))
+      }
       if (change.kind === 'revoke-folder') {
         setPendingFolders(prev => {
           let changed = false
