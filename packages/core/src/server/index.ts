@@ -23,6 +23,20 @@ export {
 } from './event-log.js';
 
 export {
+  NativeQueueProjectionStore,
+  buildCompleteUpstreamReorderIds,
+  collectUserApiQueueItemIdsForTurnOver,
+  extractUpstreamQueueErrorCode,
+  isUserManageableNativeQueueItem,
+  mapUpstreamQueueError,
+  projectNativeQueueMessages,
+  sanitizeFallbackNativeQueueText,
+  type NativeQueueItemMeta,
+  type NativeQueueSyncResult,
+  type PersistedInFlightOperation,
+} from './native-queue.js';
+
+export {
   TinyBunnyCoreEngine,
   type CoreRuntimeMode,
   type RuntimeLifecycleBridge,

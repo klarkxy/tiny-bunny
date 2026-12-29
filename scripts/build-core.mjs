@@ -146,6 +146,7 @@ const sharedCoreEntries = {
   "m4-verify": "packages/core/src/m4-verify.ts",
   "w0-reliability-verify": "packages/core/src/w0-reliability-verify.ts",
   "w2-roles-collab-verify": "packages/core/src/w2-roles-collab-verify.ts",
+  "w2-queue-verify": "packages/core/src/w2-queue-verify.ts",
 };
 
 const standaloneWorkerEntries = {

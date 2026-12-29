@@ -2585,21 +2585,26 @@ export async function runM1ServerVerify(options: {
         'Switching detail back to inheritWorker must clear detail override from runtime sync',
       );
 
-      // #1: Enqueue a message in Core queue while live runtime is active and verify GET /queue never wipes it.
+      // #53: In live mode, native upstream queue is the single source of truth with NO silent fallback
+      // to Core's local `state.queues`. Enqueueing without any runnable live model must fail closed (503).
       const liveEnqRes = await rawHttpRequest({
         port: p0LiveServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
         headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
         body: JSON.stringify({
-          requestId: 'req-live-queue-survive',
+          requestId: 'req-live-queue-no-model',
           deliveryMode: 'enqueue',
-          text: 'MustNotBeWipedByUpstreamSync',
+          text: 'MustFailClosedWithoutRunnableModel',
           attachments: [],
           folders: [],
         }),
       });
-      assert.equal(liveEnqRes.status, 200);
+      assert.equal(
+        liveEnqRes.status,
+        503,
+        'Live enqueue without a runnable model must fail closed with 503 instead of writing to a local fallback queue',
+      );
       const liveQueueRead = (
         await rawHttpRequest({
           port: p0LiveServer.port,
@@ -2610,8 +2615,8 @@ export async function runM1ServerVerify(options: {
       ).json<ConversationQueue>();
       assert.equal(
         liveQueueRead.messages.length,
-        1,
-        'Core persisted queue must remain the single source of truth and never be wiped by empty upstream queue',
+        0,
+        'Native queue projection must stay clean after fail-closed 503 enqueue',
       );
 
       await p0LiveServer.close();
@@ -2638,7 +2643,7 @@ export async function runM1ServerVerify(options: {
             headers: authHeaders(p0LiveRestarted.ownerToken, p0LiveRestarted.port),
           })
         ).json<ConversationQueue>();
-        assert.equal(queueAfterLiveRestart.messages.length, 1);
+        assert.equal(queueAfterLiveRestart.messages.length, 0);
       } finally {
         await p0LiveRestarted.close().catch(() => undefined);
       }
