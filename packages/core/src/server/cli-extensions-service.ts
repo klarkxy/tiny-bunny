@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -9,13 +9,13 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 
 import {
   InstalledPluginSource,
@@ -185,23 +185,6 @@ interface StoredSkillPreview {
 interface TrackedMcpAttempt {
   readonly serverId: string;
   readonly createdAtMs: number;
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
-  const dir = path.dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode });
-  try {
-    renameSync(tmpPath, filePath);
-  } catch (error) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup error
-    }
-    throw error;
-  }
 }
 
 function normalizePathForCompare(rawPath: string): string {
@@ -770,7 +753,7 @@ export class CliExtensionsService {
     updater: (current: PersistedExtensionsState) => PersistedExtensionsState,
   ): PersistedExtensionsState {
     const next = updater(this.state);
-    writeJsonAtomic(this.stateFilePath, next, 0o600);
+    writeJsonAtomic(this.stateFilePath, next, { mode: 0o600 });
     this.state = next;
     return next;
   }
@@ -1595,9 +1578,10 @@ export class CliExtensionsService {
   }
 
   /**
-   * Honest probe: NEVER treats upstream `public-facade.ts`'s placeholder `tools: []` as a passing test.
-   * Only returns `connected` when real live-enumerated tool names exist; otherwise combines real
-   * `testMcpAuthTarget` or honestly reports `unavailable` / `failed` with a clear reason.
+   * Honest probe: NEVER treats upstream `public-facade.ts`'s placeholder `tools: []` or static
+   * `listToolsLive` fallback as a passing test. For user-configured servers, always runs
+   * `desktopBridges.mcpLive.testConfiguredServer` first and only enumerates `listToolsLive`
+   * when that real live connection test succeeds.
    */
   async probeMcpServer(id: string): Promise<CliMcpProbeResult> {
     const host = await this.requireLiveHost();
@@ -1609,17 +1593,91 @@ export class CliExtensionsService {
       };
     }
 
-    if (entry.runtimeTools && entry.runtimeTools.length > 0) {
-      return {
-        state: 'connected',
-        toolNames: [...entry.runtimeTools],
-      };
-    }
-
     if (entry.isOfficialPlugin) {
       return {
         state: 'unavailable',
         reason: '官方插件连接由官方账号托管，暂不支持独立实时工具枚举探测。',
+      };
+    }
+
+    // Live bridge path for user-configured servers (stdio or remote):
+    // Always verify live connection via `testConfiguredServer` BEFORE calling `listToolsLive`,
+    // because upstream `listToolsLive` falls back to static mcp.json config when no pool exists.
+    let userLivePoolUnavailable = false;
+    const mcpLive = host.host.desktopBridges?.mcpLive;
+    if (entry.view.origin === 'user' && mcpLive) {
+      let testResult: Awaited<ReturnType<typeof mcpLive.testConfiguredServer>>;
+      try {
+        testResult = await mcpLive.testConfiguredServer(entry.serverName);
+      } catch (error) {
+        const msg = error instanceof Error && error.message.trim() ? error.message.trim() : '';
+        return {
+          state: 'failed',
+          reason: msg || '连接检查失败，请确认配置、地址与网络状态。',
+        };
+      }
+
+      if (testResult.success) {
+        try {
+          const liveTools = await mcpLive.listToolsLive(entry.serverName);
+          const toolNames = [
+            ...new Set(
+              liveTools
+                .map((tool) => (typeof tool?.name === 'string' ? tool.name.trim() : ''))
+                .filter(Boolean),
+            ),
+          ];
+          return {
+            state: 'connected',
+            toolNames,
+          };
+        } catch (error) {
+          const msg = error instanceof Error && error.message.trim() ? error.message.trim() : '';
+          return {
+            state: 'failed',
+            reason: msg
+              ? `已连通外部工具，但获取实时工具列表失败：${msg}`
+              : '已连通外部工具，但实时获取工具列表失败，请稍后重试。',
+          };
+        }
+      }
+
+      if (testResult.errorCode === 'MCP_SERVER_DISABLED') {
+        return {
+          state: 'unavailable',
+          reason: '该外部工具已停用，请先启用后再检查连接。',
+        };
+      }
+      if (testResult.errorCode === 'MCP_AUTH_REQUIRED') {
+        return {
+          state: 'failed',
+          reason: '该外部工具需要先完成授权后才能连接。',
+        };
+      }
+      if (testResult.errorCode !== 'MCP_CONNECTION_UNAVAILABLE') {
+        return {
+          state: 'failed',
+          reason:
+            testResult.errorMessage?.trim() ||
+            '无法连接到该外部工具，请检查配置、地址、网络或凭据。',
+        };
+      }
+      // When the runtime connection pool is disabled (`MCP_CONNECTION_UNAVAILABLE`),
+      // bypass static `runtimeTools` and allow remote auth-target check below to surface auth failures,
+      // but NEVER fake `connected`.
+      userLivePoolUnavailable = true;
+      if (entry.view.transport === 'stdio') {
+        return {
+          state: 'unavailable',
+          reason: '当前运行时未开启实时 MCP 连接池，暂不支持独立探测本地命令型工具。',
+        };
+      }
+    }
+
+    if (!userLivePoolUnavailable && entry.runtimeTools && entry.runtimeTools.length > 0) {
+      return {
+        state: 'connected',
+        toolNames: [...entry.runtimeTools],
       };
     }
 

@@ -5,11 +5,10 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 
 import type {
   CoreSnapshot,
@@ -137,6 +136,7 @@ import {
   type SendConversationRuntimeExtras,
 } from './cli-chat-service.js';
 import { CliExtensionsService } from './cli-extensions-service.js';
+import { CliBridgesService } from './cli-bridges-service.js';
 import { ConversationQueueEventHub, CoreEventLog } from './event-log.js';
 import { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
@@ -579,41 +579,6 @@ function createInitialPersistedState(): PersistedCoreState {
   };
 }
 
-function writeJsonAtomic(filePath: string, data: unknown): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const payload = `${JSON.stringify(data, null, 2)}\n`;
-  try {
-    writeFileSync(tempPath, payload, 'utf8');
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      try {
-        renameSync(tempPath, filePath);
-        return;
-      } catch (error) {
-        lastError = error;
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (attempt < 5 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
-          const until = Date.now() + 20 * attempt;
-          while (Date.now() < until) {
-            // brief Windows retry
-          }
-          continue;
-        }
-        throw error;
-      }
-    }
-    throw lastError;
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) unlinkSync(tempPath);
-    } catch {
-      // ignore cleanup error
-    }
-    throw error;
-  }
-}
-
 function extractStreamFrameUpdate(frame: SessionStreamFrameView): {
   textDelta?: string;
   finalAssistantText?: string;
@@ -728,6 +693,7 @@ export class TinyBunnyCoreEngine {
   readonly cliSecurity: CliSecurityService;
   readonly cliChat: CliChatService;
   readonly cliExtensions: CliExtensionsService;
+  readonly cliBridges: CliBridgesService;
   readonly events: CoreEventLog;
   readonly queueEvents: ConversationQueueEventHub;
   readonly miniAppGateway: MiniAppGateway;
@@ -1020,6 +986,52 @@ export class TinyBunnyCoreEngine {
       },
       listConnections: () => this.settings.getSettings().connections,
       hasBoardMiniApp: (appId) => this.state.board.miniapps.some((a) => a.id === appId),
+    });
+    this.cliBridges = new CliBridgesService({
+      dataDir: this.dataDir,
+      isOfflineMode: () => this.runtimeMode === 'offline',
+      getLiveRuntimeHost: () => this.runtimeHost,
+      ensureLiveRuntime: () => this.ensureLiveRuntime(),
+      getBunnyAgentName: () => this.bunnyAgentName ?? 'bunny',
+      getBunnyMainSessionId: () => this.bunnyMainSessionId,
+      resolveVisibleConversationSession: (rawConversationId) =>
+        this.resolveVisibleConversationSessionContext(rawConversationId),
+      toVisiblePublicSessionHandle: async (runtimeSessionId) => {
+        const trimmed = runtimeSessionId.trim();
+        if (!trimmed) return undefined;
+        if (this.bunnyMainSessionId && trimmed === this.bunnyMainSessionId) return 'bunny';
+        if (this.retiredMiniAppRuntimeSessions.has(trimmed)) return undefined;
+        for (const binding of this.miniAppRuntimeSessions.values()) {
+          if (binding.runtimeSessionId === trimmed) return undefined;
+        }
+        const host = this.runtimeHost;
+        if (!host) return undefined;
+        try {
+          const info = await host.cliService.getSession({ id: trimmed });
+          if (
+            !info?.session ||
+            !this.cliChat.isVisibleSessionRecord(info.session as unknown as Record<string, unknown>)
+          ) {
+            return undefined;
+          }
+          return this.cliChat.toPublicSessionHandle(trimmed);
+        } catch (error) {
+          if (isConfirmedSessionNotFoundError(error)) {
+            return undefined;
+          }
+          // Never expose raw filesystem/DB exception messages (which may contain host paths) to Shell.
+          throw new HttpError(
+            502,
+            'SESSION_LOOKUP_FAILED',
+            '暂时无法校验目标会话可见性，请稍后重试。',
+          );
+        }
+      },
+      resolveAuthorizedFolderPath: (folderId) => this.resolveAuthorizedFolderPath(folderId),
+      getFolderGrantAccess: (folderId) =>
+        this.settings.getSettings().files.folders.find((g) => g.folder.id === folderId)?.access,
+      getFolderGrantGeneration: (folderId) => this.settings.getFolderGrantGeneration(folderId),
+      toRuntimeProviderId: (providerId) => this.settings.toRuntimeProviderId(providerId),
     });
     this.events = new CoreEventLog(this.dataDir, {
       ...(options.maxRetainedEvents !== undefined
@@ -1779,6 +1791,7 @@ export class TinyBunnyCoreEngine {
 
         this.startRuntimeEventPump(host);
         await this.cliSecurity.syncPersistedModeToLiveHost(host);
+        await this.cliSecurity.syncPersistedSandboxToLiveHost(host);
         await this.cliChat.syncPersistedFlagsToLiveHost(host);
         await this.syncFromLiveRuntime(host);
         await this.cliExtensions.syncConnectionsFromInstalledPlugins().catch(() => undefined);
@@ -1835,6 +1848,7 @@ export class TinyBunnyCoreEngine {
       this.pendingMiniAppSessionCreates.clear();
       this.lastAppDetailsSyncFingerprint = undefined;
       this.cliExtensions.clearActiveMcpAttempts();
+      this.cliSecurity.clearConfirmedSandboxSnapshot();
 
       if (previousHost) {
         await previousHost.close().catch(() => undefined);

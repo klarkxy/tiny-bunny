@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 
 import type { CreateLocalRuntimeHostOptions } from '@mavis/local-runtime-v2/process-local';
 
+import { writeTextAtomic } from '../fs/atomic-write.js';
 import { normalizeAppDetailAgentName } from './app-detail.js';
 import {
   TINY_BUNNY_ROLE_AGENT_NAMES,
@@ -172,23 +172,6 @@ export function buildBunnySystemPromptOverrides(
   };
 }
 
-function writeFileAtomically(filePath: string, content: string): void {
-  const dir = path.dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const tempPath = path.join(dir, `.agents-md-tmp-${process.pid}-${randomUUID().slice(0, 8)}`);
-  try {
-    writeFileSync(tempPath, content, 'utf8');
-    renameSync(tempPath, filePath);
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) rmSync(tempPath, { force: true });
-    } catch {
-      // Ignore cleanup failure; rethrow original write error.
-    }
-    throw error;
-  }
-}
-
 interface FencedLinePair {
   readonly startLine: number;
   readonly endLine: number;
@@ -270,7 +253,7 @@ export function syncBunnyGlobalInstructionsCatalog(
     rmSync(filePath, { force: true });
     return { filePath, updated: true };
   }
-  writeFileAtomically(filePath, normalizedNext);
+  writeTextAtomic(filePath, normalizedNext, { tempPrefix: '.agents-md-tmp-' });
   return { filePath, updated: true };
 }
 
