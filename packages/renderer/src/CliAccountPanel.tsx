@@ -193,6 +193,7 @@ export interface CliAccountPanelProps {
   readonly cliAccount: CliAccountBridge
   readonly visible: boolean
   readonly activeConversationId?: string
+  readonly showAdvisor?: boolean
   readonly onNotify?: (message: string) => void
   readonly onAccountUpdated?: () => void
 }
@@ -201,6 +202,7 @@ export function CliAccountPanel({
   cliAccount,
   visible,
   activeConversationId,
+  showAdvisor = false,
   onNotify,
   onAccountUpdated,
 }: CliAccountPanelProps) {
@@ -333,7 +335,7 @@ export function CliAccountPanel({
         setBanner({ ok: false, text: msg })
       }
     },
-    [cliAccount, applyModelsCatalog, resetModelSelectionDraft],
+    [cliAccount, showAdvisor, applyModelsCatalog, resetModelSelectionDraft],
   )
 
   const refreshAll = useCallback(
@@ -354,7 +356,7 @@ export function CliAccountPanel({
           cliAccount.listProviderPresets(),
           cliAccount.listProviders(),
           cliAccount.listModels(targetConvId),
-          cliAccount.getAdvisor(),
+          showAdvisor ? cliAccount.getAdvisor() : Promise.resolve(null),
         ])
         if (seq !== refreshSeqRef.current) return
         setStatus(nextStatus)
@@ -365,7 +367,7 @@ export function CliAccountPanel({
             preserveDraft: options?.preserveModelDraft ?? false,
           })
         }
-        if (advisorMutationSeqRef.current === startAdvisorSeq) {
+        if (nextAdvisor && advisorMutationSeqRef.current === startAdvisorSeq) {
           setAdvisor(nextAdvisor)
         }
       } catch (err) {
@@ -380,7 +382,7 @@ export function CliAccountPanel({
         if (seq === refreshSeqRef.current) setLoading(false)
       }
     },
-    [cliAccount, applyModelsCatalog, resetModelSelectionDraft],
+    [cliAccount, showAdvisor, applyModelsCatalog, resetModelSelectionDraft],
   )
 
   // Reset scope to global if no conversation is active.
@@ -1820,45 +1822,49 @@ export function CliAccountPanel({
           </>
         )}
 
-        <div className="account-divider" />
+        {showAdvisor && (
+          <>
+            <div className="account-divider" />
 
-        <div className="account-card-head">
-          <strong>
-            <Sparkles size={14} /> 独立顾问模型
-          </strong>
-          <input
-            type="checkbox"
-            aria-label="开启独立顾问模型"
-            className="ml-auto"
-            checked={advisor.enabled}
-            disabled={advisorBusy}
-            onChange={e => void handleToggleAdvisor(e.target.checked)}
-          />
-        </div>
-        <p className="account-hint">独立于主对话模型，负责在复杂任务时提供辅助建议。</p>
-        {models.length > 0 && (
-          <label>
-            顾问模型
-            <select
-              value={currentAdvisorKey}
-              disabled={advisorBusy || !advisor.enabled}
-              onChange={e => void handleSelectAdvisorModel(e.target.value)}
-            >
-              <option value="">选择顾问模型…</option>
-              {groupedModels.map(([providerId, list]) => (
-                <optgroup key={providerId} label={providerId}>
-                  {list.map(m => {
-                    const key = encodeModelKey(m.providerId, m.modelId)
-                    return (
-                      <option key={key} value={key}>
-                        {m.displayName || m.modelId}
-                      </option>
-                    )
-                  })}
-                </optgroup>
-              ))}
-            </select>
-          </label>
+            <div className="account-card-head">
+              <strong>
+                <Sparkles size={14} /> 独立顾问模型
+              </strong>
+              <input
+                type="checkbox"
+                aria-label="开启独立顾问模型"
+                className="ml-auto"
+                checked={advisor.enabled}
+                disabled={advisorBusy}
+                onChange={e => void handleToggleAdvisor(e.target.checked)}
+              />
+            </div>
+            <p className="account-hint">独立于主对话模型，负责在复杂任务时提供辅助建议。</p>
+            {models.length > 0 && (
+              <label>
+                顾问模型
+                <select
+                  value={currentAdvisorKey}
+                  disabled={advisorBusy || !advisor.enabled}
+                  onChange={e => void handleSelectAdvisorModel(e.target.value)}
+                >
+                  <option value="">选择顾问模型…</option>
+                  {groupedModels.map(([providerId, list]) => (
+                    <optgroup key={providerId} label={providerId}>
+                      {list.map(m => {
+                        const key = encodeModelKey(m.providerId, m.modelId)
+                        return (
+                          <option key={key} value={key}>
+                            {m.displayName || m.modelId}
+                          </option>
+                        )
+                      })}
+                    </optgroup>
+                  ))}
+                </select>
+              </label>
+            )}
+          </>
         )}
       </div>
     </div>

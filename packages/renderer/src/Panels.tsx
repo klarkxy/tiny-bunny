@@ -1,107 +1,87 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
-import { BarChart3, Calendar, ChevronRight, Compass, FileText, Flower2, History, Images, Paintbrush, Sheet, X } from 'lucide-react'
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import {
+  ArrowLeft,
+  BarChart3,
+  Calendar,
+  ChevronRight,
+  FileDiff,
+  FileText,
+  FolderPlus,
+  History,
+  Images,
+  MessageSquarePlus,
+  Paintbrush,
+  RefreshCw,
+  Sheet,
+  ShieldAlert,
+  Square,
+  X,
+} from 'lucide-react'
 import type {
   Board as BoardData,
   BoardTab,
+  ChatMessage,
   CliAccountBridge,
   CliBridgesBridge,
-  CliChatBridge,
+  CliDiffFile,
   CliExtensionsBridge,
   CliSecurityBridge,
+  CliSessionDiff,
   FolderGrant,
   FolderRef,
+  InlineCard,
   MiniApp,
   ModelRef,
   Settings as SettingsData,
   SettingsChange,
+  Task,
 } from '@tiny-bunny/shared-contract'
-import { mockBoard, mockSettings } from '@tiny-bunny/shared-contract/mock-data'
-import { Progress } from './Chat'
 import { CliAccountPanel } from './CliAccountPanel'
-import { CliBridgesPanel } from './CliBridgesPanel'
-import { CliChatFlagsSection, type CliChatDrawerTab } from './CliChatPanels'
-import { CliExtensionsPanel, type ExtensionsTab } from './CliExtensionsPanel'
+import type { CliChatDrawerTab } from './CliChatPanels'
+import { CliExtensionsPanel } from './CliExtensionsPanel'
 import { CliSecurityPanel } from './CliSecurityPanel'
 
 const HISTORY_SEARCH_DEBOUNCE_MS = 150
-const tabs = { tasks: '正在做', library: '抽屉', miniapps: '小程序' }
-const icons = [FileText, Sheet, Paintbrush, Calendar, Images]
-export function Board({ tab, show, enter, history, decision, board = mockBoard, onSearch, onOpenCliPanel }: {
-  tab: BoardTab; show: (tab?: BoardTab) => void; enter: (app: MiniApp) => void
-  history: { who: string; text: string }[]; decision?: string
-  board?: BoardData; onSearch?: (query: string) => void
-  onOpenCliPanel?: (drawer: CliChatDrawerTab) => void
-}) {
-  const [query, search] = useState('')
-  const onSearchRef = useRef(onSearch)
-  onSearchRef.current = onSearch
-  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
-  useEffect(() => {
-    return () => {
-      if (searchTimerRef.current !== undefined) {
-        clearTimeout(searchTimerRef.current)
-        searchTimerRef.current = undefined
-      }
-    }
-  }, [])
-
-  const handleSearchChange = (value: string) => {
-    search(value)
-    if (searchTimerRef.current !== undefined) {
-      clearTimeout(searchTimerRef.current)
-      searchTimerRef.current = undefined
-    }
-    if (!onSearchRef.current) return
-    searchTimerRef.current = setTimeout(() => {
-      searchTimerRef.current = undefined
-      onSearchRef.current?.(value)
-    }, HISTORY_SEARCH_DEBOUNCE_MS)
-  }
-
-  const term = query.trim().toLowerCase()
-  const results = onSearch ? history : history.filter(item => item.text.toLowerCase().includes(term))
-  return <aside>
-    <header>{(Object.keys(tabs) as BoardTab[]).map(t => <button key={t} aria-pressed={tab === t} onClick={() => show(t)}>{tabs[t]}</button>)}
-      <button className="ml-auto" title="收起" onClick={() => show()}><X/></button></header>
-    <div className="pages">
-      {tab === 'tasks' && board.tasks.map(task => task.progress ? <Progress key={task.id} task={task}/> :
-        <div className="row" key={task.id}><i data-state={task.id === 'costs' && decision ? 'completed' : task.state}/>
-          <div><strong>{task.title}</strong><p>{task.id === 'costs' && decision ? decision : task.label}</p></div>
-          <small className="ml-auto">{task.updatedAt.slice(11,16)}</small></div>)}
-      {tab === 'library' && board.library.map(item => {
-        const app = board.miniapps.find(a => a.id === item.appId)
-        const body = <>{item.kind === 'table' ? <Sheet/> : <FileText/>}<div><strong>{item.title}</strong><p>{item.summary}</p></div></>
-        return app ? <button className="row" key={item.id} onClick={() => enter(app)}>{body}<ChevronRight className="ml-auto"/></button>
-          : <details key={item.id}><summary className="row">{body}<ChevronRight className="ml-auto"/></summary><p>确认摊位、联系摊主、定物料、核报价、排班、分工、布场、检查入口。</p></details>
-      })}
-      {tab === 'miniapps' && board.miniapps.map((app, index) => {
-        const Icon = icons[index] ?? FileText
-        return <button className="row" key={app.id} onClick={() => enter(app)}><span className="avatar"><Icon/></span>
-          <div><strong>{app.name}</strong><p>{app.errorMessage ?? app.purpose}</p></div><ChevronRight className="ml-auto"/></button>
-      })}
-      <details className="history"><summary><History/>历史<ChevronRight className="ml-auto"/></summary>
-        <input type="search" placeholder="搜索原话和最终答复" value={query} onChange={e => handleSearchChange(e.target.value)}/>
-        {results.length ? results.map((item, i) => <p key={i}><b>{item.who}</b>　{item.text}</p>) : <p>没找到，换个词试试。</p>}
-      </details>
-      {onOpenCliPanel && (
-        <div className="board-cli-shortcuts">
-          <button type="button" className="mini-btn" onClick={() => onOpenCliPanel('usage')}>
-            <BarChart3 size={13} /> 用量统计
-          </button>
-          <button type="button" className="mini-btn" onClick={() => onOpenCliPanel('sessions')}>
-            <History size={13} /> 会话管理
-          </button>
-          <button type="button" className="mini-btn" onClick={() => onOpenCliPanel('workflow')}>
-            <Compass size={13} /> 目标与计划
-          </button>
-        </div>
-      )}
-    </div>
-  </aside>
+const BOARD_TABS: Record<BoardTab, string> = {
+  tasks: '任务',
+  library: '抽屉',
+  miniapps: '小程序',
 }
 
-const roles = { bunny: 'Bunny · 对话', planner: 'Planner · 规划', worker: 'Worker · 执行', detail: '小程序 · 细节' }
+const TASK_STATE_LABELS: Record<Task['state'], string> = {
+  queued: '排队中',
+  running: '进行中',
+  waiting: '等你决定',
+  completed: '已完成',
+  failed: '未完成',
+  stopped: '已停止',
+}
+
+const MINIAPP_STATE_LABELS: Record<MiniApp['state'], string> = {
+  stopped: '未运行',
+  starting: '启动中…',
+  running: '运行中',
+  stopping: '正在停止…',
+  failed: '启动失败',
+}
+
+const DIFF_KIND_LABELS: Record<CliDiffFile['kind'], string> = {
+  added: '新增',
+  modified: '修改',
+  deleted: '删除',
+  renamed: '重命名',
+  unknown: '变更',
+}
+
+const MINIAPP_ICONS = [FileText, Sheet, Paintbrush, Calendar, Images]
+
+const MODEL_ROLES = {
+  bunny: 'Bunny · 对话',
+  planner: 'Planner · 规划',
+  worker: 'Worker · 执行',
+  detail: '小程序 · 细节',
+} as const
 
 function encodeModelRef(ref: ModelRef): string {
   return `${encodeURIComponent(ref.providerId)}:${encodeURIComponent(ref.modelId)}`
@@ -120,21 +100,741 @@ function decodeModelRef(raw: string): ModelRef | undefined {
   }
 }
 
+function isTaskActive(state: Task['state']): boolean {
+  return state === 'queued' || state === 'running' || state === 'waiting'
+}
+
+const VISIBLE_SESSION_HANDLE_RE = /^session:[a-f0-9]{16}$/u
+
+function resolveDiffConversationId(task: Task): {
+  readonly conversationId: string
+  readonly taskScoped: boolean
+} {
+  const sid = task.sessionId?.trim() ?? ''
+  if (sid === 'bunny' || VISIBLE_SESSION_HANDLE_RE.test(sid)) {
+    return { conversationId: sid, taskScoped: sid !== 'bunny' }
+  }
+  return { conversationId: 'bunny', taskScoped: false }
+}
+
+export interface BoardProps {
+  readonly tab: BoardTab
+  readonly show: (tab?: BoardTab) => void
+  readonly enter: (app: MiniApp) => void
+  readonly history: readonly { readonly who: string; readonly text: string }[]
+  readonly board: BoardData
+  readonly pendingCards: readonly InlineCard[]
+  readonly selectedTaskId: string | null
+  readonly onSelectTask: (taskId: string | null) => void
+  readonly onSearch?: (query: string) => void
+  readonly onOpenCliPanel?: (drawer: CliChatDrawerTab) => void
+  readonly onReadTaskMessages?: (sessionId: string) => Promise<readonly ChatMessage[]>
+  readonly cliBridges?: CliBridgesBridge
+  readonly onStopTask?: (taskId: string) => void
+  readonly onFocusPendingCard?: () => void
+  readonly onTellBunny?: (text: string) => void
+}
+
+export function Board({
+  tab,
+  show,
+  enter,
+  history,
+  board,
+  pendingCards,
+  selectedTaskId,
+  onSelectTask,
+  onSearch,
+  onOpenCliPanel,
+  onReadTaskMessages,
+  cliBridges,
+  onStopTask,
+  onFocusPendingCard,
+  onTellBunny,
+}: BoardProps) {
+  const [query, setQuery] = useState('')
+  const onSearchRef = useRef(onSearch)
+  onSearchRef.current = onSearch
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const lastDispatchedQueryRef = useRef('')
+
+  useEffect(() => {
+    return () => {
+      const hadPending = searchTimerRef.current !== undefined
+      if (hadPending) {
+        clearTimeout(searchTimerRef.current)
+        searchTimerRef.current = undefined
+      }
+      if (lastDispatchedQueryRef.current !== '' || hadPending) {
+        lastDispatchedQueryRef.current = ''
+        onSearchRef.current?.('')
+      }
+    }
+  }, [])
+
+  const handleSearchChange = (value: string) => {
+    setQuery(value)
+    if (searchTimerRef.current !== undefined) {
+      clearTimeout(searchTimerRef.current)
+      searchTimerRef.current = undefined
+    }
+    if (!onSearchRef.current) return
+    searchTimerRef.current = setTimeout(() => {
+      searchTimerRef.current = undefined
+      lastDispatchedQueryRef.current = value
+      onSearchRef.current?.(value)
+    }, HISTORY_SEARCH_DEBOUNCE_MS)
+  }
+
+  const selectedTask =
+    tab === 'tasks' && selectedTaskId
+      ? board.tasks.find(t => t.id === selectedTaskId) ?? null
+      : null
+
+  // Task detail async state (isolated per selected task via sequence counters).
+  const [taskMessages, setTaskMessages] = useState<readonly ChatMessage[]>([])
+  const [messagesLoading, setMessagesLoading] = useState(false)
+  const [messagesError, setMessagesError] = useState<string | null>(null)
+  const msgSeqRef = useRef(0)
+
+  const [diffLoaded, setDiffLoaded] = useState(false)
+  const [sessionDiff, setSessionDiff] = useState<CliSessionDiff | null>(null)
+  const [diffLoading, setDiffLoading] = useState(false)
+  const [diffError, setDiffError] = useState<string | null>(null)
+  const diffSeqRef = useRef(0)
+
+  const [followUpNote, setFollowUpNote] = useState('')
+  const onReadTaskMessagesRef = useRef(onReadTaskMessages)
+  onReadTaskMessagesRef.current = onReadTaskMessages
+
+  const loadTaskMessages = useCallback(async (sessionId: string) => {
+    const reader = onReadTaskMessagesRef.current
+    if (!reader) return
+    const seq = ++msgSeqRef.current
+    setMessagesLoading(true)
+    setMessagesError(null)
+    try {
+      const list = await reader(sessionId)
+      if (seq !== msgSeqRef.current) return
+      setTaskMessages(
+        list.filter(
+          m => m.kind === 'user' || m.kind === 'assistant' || m.kind === 'notice',
+        ),
+      )
+    } catch (err) {
+      if (seq !== msgSeqRef.current) return
+      setMessagesError(err instanceof Error ? err.message : '读取任务会话记录失败')
+    } finally {
+      if (seq === msgSeqRef.current) setMessagesLoading(false)
+    }
+  }, [])
+
+  const loadTaskDiff = useCallback(
+    async (sessionId: string) => {
+      if (!cliBridges) return
+      const seq = ++diffSeqRef.current
+      setDiffLoading(true)
+      setDiffError(null)
+      try {
+        const diff = await cliBridges.getSessionDiff(sessionId)
+        if (seq !== diffSeqRef.current) return
+        setSessionDiff(diff)
+        setDiffLoaded(true)
+      } catch (err) {
+        if (seq !== diffSeqRef.current) return
+        setDiffError(err instanceof Error ? err.message : '读取文件变更失败')
+      } finally {
+        if (seq === diffSeqRef.current) setDiffLoading(false)
+      }
+    },
+    [cliBridges],
+  )
+
+  // Reset and lazily load read-only messages only when switching selected task.
+  useEffect(() => {
+    msgSeqRef.current += 1
+    diffSeqRef.current += 1
+    setTaskMessages([])
+    setMessagesLoading(false)
+    setMessagesError(null)
+    setDiffLoaded(false)
+    setSessionDiff(null)
+    setDiffLoading(false)
+    setDiffError(null)
+    setFollowUpNote('')
+
+    if (selectedTask?.sessionId && onReadTaskMessagesRef.current) {
+      void loadTaskMessages(selectedTask.sessionId)
+    }
+  }, [selectedTask?.id, selectedTask?.sessionId, loadTaskMessages])
+
+  const term = query.trim().toLowerCase()
+  const historyResults = onSearch
+    ? history
+    : history.filter(item => item.text.toLowerCase().includes(term))
+
+  function handleSubmitTellBunny(task: Task) {
+    if (!onTellBunny) return
+    const trimmed = followUpNote.trim()
+    const draft = trimmed
+      ? `关于任务「${task.title}」：${trimmed}`
+      : `关于任务「${task.title}」，请帮我跟进一下：`
+    setFollowUpNote('')
+    onTellBunny(draft)
+  }
+
+  // ---------------- LEVEL 2: TASK DETAIL ----------------
+  if (selectedTask) {
+    const taskPendingCards = pendingCards.filter(
+      c => c.source.kind === 'worker' && c.source.taskId === selectedTask.id,
+    )
+    const relevantPendingCards =
+      taskPendingCards.length > 0
+        ? taskPendingCards
+        : selectedTask.state === 'waiting'
+          ? pendingCards.filter(c => c.source.kind === 'bunny')
+          : []
+    const artifactEntries = selectedTask.artifacts.map(ref => {
+      const libItem = board.library.find(item => item.id === ref.id)
+      const linkedApp = libItem?.appId
+        ? board.miniapps.find(a => a.id === libItem.appId)
+        : undefined
+      return { ref, libItem, linkedApp }
+    })
+
+    return (
+      <aside aria-label="任务详情">
+        <header>
+          <button
+            type="button"
+            className="back"
+            onClick={() => onSelectTask(null)}
+          >
+            <ArrowLeft /> 任务
+          </button>
+          <strong className="truncate">{selectedTask.title}</strong>
+          <button
+            type="button"
+            className="ml-auto"
+            title="收起"
+            aria-label="收起看板"
+            onClick={() => show()}
+          >
+            <X />
+          </button>
+        </header>
+
+        <div className="pages task-detail">
+          {/* Q1: 现在做到哪了？ */}
+          <div className="account-card">
+            <div className="account-card-head">
+              <i className="task-dot" data-state={selectedTask.state} aria-hidden="true" />
+              <strong>现在做到哪了</strong>
+              <span className="provider-badge ml-auto">
+                {TASK_STATE_LABELS[selectedTask.state]}
+              </span>
+            </div>
+            <p className="account-hint">{selectedTask.label || '暂无最新进度说明。'}</p>
+            {selectedTask.progress && (
+              <>
+                <small>
+                  进度：{selectedTask.progress.done} / {selectedTask.progress.total}{' '}
+                  {selectedTask.progress.unit}
+                </small>
+                <progress
+                  aria-label={selectedTask.title}
+                  value={selectedTask.progress.done}
+                  max={selectedTask.progress.total}
+                />
+              </>
+            )}
+            <div className="account-actions">
+              <small>更新于 {selectedTask.updatedAt.slice(5, 16).replace('T', ' ')}</small>
+              {isTaskActive(selectedTask.state) && onStopTask && (
+                <button
+                  type="button"
+                  className="mini-btn ml-auto"
+                  onClick={() => onStopTask(selectedTask.id)}
+                >
+                  <Square size={11} /> 停止任务
+                </button>
+              )}
+              {selectedTask.sessionId && onReadTaskMessages && (
+                <button
+                  type="button"
+                  className={`mini-btn ${isTaskActive(selectedTask.state) && onStopTask ? '' : 'ml-auto'}`}
+                  disabled={messagesLoading}
+                  onClick={() => void loadTaskMessages(selectedTask.sessionId!)}
+                >
+                  <RefreshCw size={12} /> {messagesLoading ? '读取中…' : '刷新记录'}
+                </button>
+              )}
+            </div>
+
+            {selectedTask.sessionId ? (
+              messagesLoading && taskMessages.length === 0 ? (
+                <p className="account-hint">正在读取任务记录…</p>
+              ) : messagesError ? (
+                <div className="account-banner" role="alert" data-tone="error">
+                  <span>{messagesError}</span>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={() => void loadTaskMessages(selectedTask.sessionId!)}
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : taskMessages.length > 0 ? (
+                <div className="provider-list">
+                  {taskMessages.map(msg => (
+                    <div key={msg.id} className="provider-item">
+                      <div className="provider-item-head">
+                        <span className="provider-badge">
+                          {msg.kind === 'user' ? '指令' : msg.kind === 'assistant' ? '答复' : '提示'}
+                        </span>
+                        <small className="ml-auto">{msg.at.slice(11, 16)}</small>
+                      </div>
+                      <p className="session-msg-body">
+                        {msg.kind === 'user' || msg.kind === 'assistant' || msg.kind === 'notice'
+                          ? msg.text
+                          : ''}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="account-hint">该任务暂无可回看的对话摘要。</p>
+              )
+            ) : (
+              <p className="account-hint">该任务尚未产生独立执行会话记录。</p>
+            )}
+          </div>
+
+          {/* Q2: 需要我决定什么？ */}
+          <div className="account-card">
+            <div className="account-card-head">
+              <strong>
+                <ShieldAlert size={14} /> 需要我决定什么
+              </strong>
+              {relevantPendingCards.length > 0 && (
+                <span className="provider-badge ml-auto">
+                  {relevantPendingCards.length} 项待处理
+                </span>
+              )}
+            </div>
+            {relevantPendingCards.length === 0 ? (
+              <p className="account-hint">当前没有待你确认或回答的事项。</p>
+            ) : (
+              <div className="provider-list">
+                {relevantPendingCards.map(c => (
+                  <div key={c.id} className="provider-item">
+                    <div className="provider-item-head">
+                      <strong className="truncate">{c.action}</strong>
+                      <small className="ml-auto">{c.requester}</small>
+                    </div>
+                    {c.reason && <small>{c.reason}</small>}
+                    {onFocusPendingCard && (
+                      <div className="account-actions">
+                        <button
+                          type="button"
+                          className="mini-btn primary-soft"
+                          onClick={onFocusPendingCard}
+                        >
+                          回到主对话处理
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Q3: 改了什么（Diff）？ */}
+          {(() => {
+            const diffTarget = resolveDiffConversationId(selectedTask)
+            return (
+              <div className="account-card">
+                <div className="account-card-head">
+                  <strong>
+                    <FileDiff size={14} /> 改了什么（文件变更）
+                  </strong>
+                  {cliBridges && (
+                    <button
+                      type="button"
+                      className="mini-btn ml-auto"
+                      disabled={diffLoading}
+                      onClick={() => void loadTaskDiff(diffTarget.conversationId)}
+                    >
+                      <RefreshCw size={12} />{' '}
+                      {diffLoading
+                        ? '读取中…'
+                        : diffLoaded
+                          ? '刷新变更'
+                          : diffTarget.taskScoped
+                            ? '查看任务变更'
+                            : '查看工作区变更'}
+                    </button>
+                  )}
+                </div>
+                {!cliBridges ? (
+                  <p className="account-hint">当前核心服务未启用文件变更查询能力。</p>
+                ) : diffError ? (
+                  <div className="account-banner" role="alert" data-tone="error">
+                    <span>{diffError}</span>
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => void loadTaskDiff(diffTarget.conversationId)}
+                    >
+                      重试
+                    </button>
+                  </div>
+                ) : !diffLoaded ? (
+                  <p className="account-hint">
+                    {diffTarget.taskScoped
+                      ? '点击右上角「查看任务变更」按需读取该任务修改的文件差异。'
+                      : '后台子任务尚未暴露独立差异句柄；可点击右上角查看当前主对话工作区累计变更。'}
+                  </p>
+                ) : !sessionDiff || sessionDiff.files.length === 0 ? (
+                  <p className="account-hint">
+                    {sessionDiff?.truncated
+                      ? '变更位于受保护或工作区外路径，已按安全策略隐藏。'
+                      : '暂无可展示的工作区文件改动。'}
+                  </p>
+                ) : (
+                  <div className="provider-list">
+                    <small>
+                      {diffTarget.taskScoped ? '任务变更' : '当前主对话工作区累计变更'}：共{' '}
+                      {sessionDiff.files.length} 个文件
+                      {sessionDiff.truncated ? '（部分已截断）' : ''}
+                    </small>
+                    {sessionDiff.files.map(file => (
+                      <div key={`task-diff-${file.relativePath}`} className="diff-file-card">
+                        <div className="account-row">
+                          <span className="provider-badge">{DIFF_KIND_LABELS[file.kind]}</span>
+                          <small style={{ wordBreak: 'break-all' }}>{file.relativePath}</small>
+                          {(file.additions !== undefined || file.deletions !== undefined) && (
+                            <small className="ml-auto">
+                              +{file.additions ?? 0} / -{file.deletions ?? 0}
+                            </small>
+                          )}
+                        </div>
+                        {file.patch && <pre className="diff-patch">{file.patch}</pre>}
+                        {file.truncated && <small>（该文件差异已截断展示）</small>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )
+          })()}
+
+          {/* Q4: 成果在哪，能否用 MiniApp 打开继续改？ */}
+          <div className="account-card">
+            <div className="account-card-head">
+              <strong>成果与后续施工</strong>
+            </div>
+            {artifactEntries.length === 0 ? (
+              <p className="account-hint">该任务暂未产出归档成果。</p>
+            ) : (
+              <div className="provider-list">
+                {artifactEntries.map(({ ref, libItem, linkedApp }) => (
+                  <div key={ref.id} className="provider-item">
+                    <div className="provider-item-head">
+                      <FileText size={14} />
+                      <strong className="truncate">{libItem?.title ?? ref.title}</strong>
+                    </div>
+                    {libItem?.summary && <small>{libItem.summary}</small>}
+                    {linkedApp && (
+                      <div className="account-actions">
+                        <button
+                          type="button"
+                          className="mini-btn primary-soft"
+                          onClick={() => enter(linkedApp)}
+                        >
+                          用 {linkedApp.name} 打开继续改 <ChevronRight size={13} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 告诉 Bunny（只读详情不直接向后台会话发送，生成主对话草稿由用户确认） */}
+          {onTellBunny && (
+            <div className="account-card tell-bunny-card">
+              <div className="account-card-head">
+                <strong>
+                  <MessageSquarePlus size={14} /> 告诉 Bunny
+                </strong>
+              </div>
+              <p className="account-hint">
+                后台任务详情为只读；补充说明将带任务引用填入主对话输入框，由你确认后发送。
+              </p>
+              <div className="inline-panel-row">
+                <input
+                  type="text"
+                  className="composer-input"
+                  aria-label="告诉 Bunny 关于该任务的补充说明"
+                  placeholder="补充要求、调整方向或追问进度…"
+                  value={followUpNote}
+                  onChange={e => setFollowUpNote(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      handleSubmitTellBunny(selectedTask)
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="mini-btn primary-soft"
+                  onClick={() => handleSubmitTellBunny(selectedTask)}
+                >
+                  填入主对话
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </aside>
+    )
+  }
+
+  // ---------------- LEVEL 1: BOARD LIST ----------------
+  return (
+    <aside aria-label="看板">
+      <header>
+        <div className="flex items-center gap-1" role="tablist" aria-label="看板分类">
+          {(Object.keys(BOARD_TABS) as BoardTab[]).map(t => (
+            <button
+              key={t}
+              type="button"
+              role="tab"
+              aria-selected={tab === t}
+              aria-pressed={tab === t}
+              onClick={() => {
+                onSelectTask(null)
+                show(t)
+              }}
+            >
+              {BOARD_TABS[t]}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="ml-auto"
+          title="收起"
+          aria-label="收起看板"
+          onClick={() => show()}
+        >
+          <X />
+        </button>
+      </header>
+
+      <div className="pages">
+        {tab === 'tasks' && (
+          board.tasks.length === 0 ? (
+            <p className="account-hint">
+              当前还没有任务。直接向 Bunny 说出需求，后台执行中的任务与完成记录会展示在这里。
+            </p>
+          ) : (
+            <div className="task-list">
+              {board.tasks.map(task => {
+                const p = task.progress
+                const hasTaskPending = pendingCards.some(
+                  c => c.source.kind === 'worker' && c.source.taskId === task.id,
+                )
+                return (
+                  <button
+                    key={task.id}
+                    type="button"
+                    className="row task-list-row"
+                    onClick={() => onSelectTask(task.id)}
+                  >
+                    <i data-state={task.state} aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <strong className="truncate">{task.title}</strong>
+                        {hasTaskPending && <span className="provider-badge">待决定</span>}
+                      </div>
+                      <p className="truncate">{task.label}</p>
+                      {p && <progress aria-label={task.title} value={p.done} max={p.total} />}
+                      {task.artifacts.length > 0 && (
+                        <small>已产出 {task.artifacts.length} 项成果</small>
+                      )}
+                    </div>
+                    <small className="ml-auto shrink-0">
+                      {p ? `${p.done}/${p.total}` : TASK_STATE_LABELS[task.state]} ·{' '}
+                      {task.updatedAt.slice(11, 16)}
+                    </small>
+                    <ChevronRight />
+                  </button>
+                )
+              })}
+            </div>
+          )
+        )}
+
+        {tab === 'library' && (
+          board.library.length === 0 ? (
+            <p className="account-hint">
+              抽屉里还没有成果。任务产出的文档、表格或可编辑作品会收纳在这里。
+            </p>
+          ) : (
+            board.library.map(item => {
+              const app = item.appId
+                ? board.miniapps.find(a => a.id === item.appId)
+                : undefined
+              const body = (
+                <>
+                  {item.kind === 'table' ? <Sheet /> : <FileText />}
+                  <div className="min-w-0 flex-1">
+                    <strong className="truncate">{item.title}</strong>
+                    <p>{item.summary}</p>
+                  </div>
+                </>
+              )
+              return app ? (
+                <button
+                  type="button"
+                  className="row"
+                  key={item.id}
+                  onClick={() => enter(app)}
+                >
+                  {body}
+                  <ChevronRight className="ml-auto" />
+                </button>
+              ) : (
+                <details key={item.id}>
+                  <summary className="row">
+                    {body}
+                    <ChevronRight className="ml-auto" />
+                  </summary>
+                  <p className="account-hint" style={{ padding: '6px 4px 12px' }}>
+                    {item.summary || '暂无详细摘要。'}
+                    {' · '}
+                    {item.createdAt.slice(0, 16).replace('T', ' ')}
+                  </p>
+                </details>
+              )
+            })
+          )
+        )}
+
+        {tab === 'miniapps' && (
+          board.miniapps.length === 0 ? (
+            <p className="account-hint">
+              还没有可用的小程序，可在「设置 → 小程序与插件」中启用或导入本地插件。
+            </p>
+          ) : (
+            board.miniapps.map((app, index) => {
+              const Icon = MINIAPP_ICONS[index % MINIAPP_ICONS.length] ?? FileText
+              return (
+                <button
+                  type="button"
+                  className="row"
+                  key={app.id}
+                  onClick={() => enter(app)}
+                >
+                  <span className="avatar">
+                    <Icon />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <strong className="truncate">{app.name}</strong>
+                      {app.state !== 'stopped' && (
+                        <span className="provider-badge">{MINIAPP_STATE_LABELS[app.state]}</span>
+                      )}
+                    </div>
+                    <p>{app.errorMessage ?? app.purpose}</p>
+                  </div>
+                  <ChevronRight className="ml-auto" />
+                </button>
+              )
+            })
+          )
+        )}
+
+        {tab !== 'miniapps' && (
+          <details className="history">
+            <summary>
+              <History /> 历史 <ChevronRight className="ml-auto" />
+            </summary>
+            <input
+              type="search"
+              aria-label="搜索原话和最终答复"
+              placeholder="搜索原话和最终答复"
+              value={query}
+              onChange={e => handleSearchChange(e.target.value)}
+            />
+            {historyResults.length ? (
+              historyResults.map((item, i) => (
+                <p key={i}>
+                  <b>{item.who}</b>　{item.text}
+                </p>
+              ))
+            ) : (
+              <p>{query.trim() ? '没找到，换个词试试。' : '还没有已归档的对话历史。'}</p>
+            )}
+          </details>
+        )}
+
+        {onOpenCliPanel && (
+          <div className="board-cli-shortcuts">
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() => onOpenCliPanel('usage')}
+            >
+              <BarChart3 size={13} /> 用量统计
+            </button>
+          </div>
+        )}
+      </div>
+    </aside>
+  )
+}
+
+export interface SettingsProps {
+  readonly visible: boolean
+  readonly close: () => void
+  readonly theme: string
+  readonly settings: SettingsData
+  readonly onChange?: (change: SettingsChange) => Promise<boolean> | void
+  readonly cliAccount?: CliAccountBridge
+  readonly cliSecurity?: CliSecurityBridge
+  readonly cliExtensions?: CliExtensionsBridge
+  readonly cliBridges?: CliBridgesBridge
+  readonly activeConversationId?: string
+  readonly onChooseAndGrantFolder?: () => Promise<void> | void
+  readonly onUpdateFolderAccess?: (
+    folder: FolderRef,
+    access: FolderGrant['access'],
+  ) => Promise<boolean> | void
+  readonly onRevokeFolder?: (folderId: string) => Promise<void> | void
+  readonly onNotify?: (message: string) => void
+  readonly onAccountUpdated?: () => void
+  readonly onExtensionsUpdated?: () => void
+  readonly onSkillsChanged?: () => void
+  readonly onOpenMiniApp?: (pluginId: string) => void
+}
+
 export function Settings({
   visible,
   close,
   theme,
-  setTheme,
-  settings = mockSettings,
+  settings,
   onChange,
-  live = false,
   cliAccount,
   cliSecurity,
-  cliChat,
   cliExtensions,
   cliBridges,
-  extensionsTab = 'mcp',
-  extensionsFocusSeq = 0,
   activeConversationId,
   onChooseAndGrantFolder,
   onUpdateFolderAccess,
@@ -144,32 +844,7 @@ export function Settings({
   onExtensionsUpdated,
   onSkillsChanged,
   onOpenMiniApp,
-}: {
-  visible: boolean
-  close: () => void
-  theme: string
-  setTheme: (theme: string) => void
-  settings?: SettingsData
-  onChange?: (change: SettingsChange) => Promise<boolean> | void
-  live?: boolean
-  cliAccount?: CliAccountBridge
-  cliSecurity?: CliSecurityBridge
-  cliChat?: CliChatBridge
-  cliExtensions?: CliExtensionsBridge
-  cliBridges?: CliBridgesBridge
-  extensionsTab?: ExtensionsTab
-  extensionsFocusSeq?: number
-  activeConversationId?: string
-  onChooseAndGrantFolder?: () => Promise<void> | void
-  onUpdateFolderAccess?: (folder: FolderRef, access: FolderGrant['access']) => Promise<boolean> | void
-  onRevokeFolder?: (folderId: string) => Promise<void> | void
-  onNotify?: (message: string) => void
-  onAccountUpdated?: () => void
-  onExtensionsUpdated?: () => void
-  onSkillsChanged?: () => void
-  onOpenMiniApp?: (pluginId: string) => void
-}) {
-  const [access, grant] = useState(true)
+}: SettingsProps) {
   const providers = settings.models.providers
   const [selectedProviderId, setSelectedProviderId] = useState(providers[0]?.id ?? '')
   const activeProvider = providers.find(p => p.id === selectedProviderId) ?? providers[0]
@@ -181,20 +856,30 @@ export function Settings({
   const [baseUrlDraft, setBaseUrlDraft] = useState(activeProviderBaseUrl)
   const [modelsDraft, setModelsDraft] = useState(activeProviderModelsText)
   const [savingProviderCounts, setSavingProviderCounts] = useState<Record<string, number>>({})
-  const [endpointFeedback, setEndpointFeedback] = useState<{ ok: boolean; text: string } | null>(null)
+  const [endpointFeedback, setEndpointFeedback] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  )
+  const [folderBusy, setFolderBusy] = useState(false)
+  const [confirmUpgradeFolderId, setConfirmUpgradeFolderId] = useState<string | null>(null)
+
+  // Advanced section is collapsed by default; sub-tabs mount lazily on first view and stay
+  // hidden (not unmounted) while Advanced stays open so unsaved drafts are never lost.
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [advancedTab, setAdvancedTab] = useState<'security' | 'extensions'>('security')
+  const [mountedAdvancedTabs, setMountedAdvancedTabs] = useState<{
+    readonly security: boolean
+    readonly extensions: boolean
+  }>({ security: false, extensions: false })
+
   const activeProviderIdRef = useRef(activeProviderId)
   activeProviderIdRef.current = activeProviderId
   const latestSaveSeqByProviderRef = useRef<Record<string, number>>({})
-  const extensionsSectionRef = useRef<HTMLElement>(null)
-  const lastHandledExtensionsFocusSeqRef = useRef(0)
   const savingEndpoint = (savingProviderCounts[activeProviderId] ?? 0) > 0
   const baseUrlInputId = useId()
   const modelsInputId = useId()
-  const [configured, configure] = useState(activeProvider?.keyConfigured ?? false)
-  const [worker, select] = useState(settings.models.roles.worker.modelId)
-  const keyConfigured = live ? (activeProvider?.keyConfigured ?? false) : configured
-  const workerModel = live ? settings.models.roles.worker.modelId : worker
-  const folders = live ? settings.files.folders : (access ? settings.files.folders : [])
+  const keyConfigured = activeProvider?.keyConfigured ?? false
+  const workerModel = settings.models.roles.worker.modelId
+  const folders = settings.files.folders
 
   useEffect(() => {
     setBaseUrlDraft(activeProviderBaseUrl)
@@ -206,10 +891,13 @@ export function Settings({
   }, [activeProviderId])
 
   useEffect(() => {
-    if (!visible || extensionsFocusSeq <= lastHandledExtensionsFocusSeqRef.current) return
-    lastHandledExtensionsFocusSeqRef.current = extensionsFocusSeq
-    extensionsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  }, [visible, extensionsFocusSeq])
+    if (!visible) return
+    if (advancedOpen) {
+      setMountedAdvancedTabs(prev =>
+        prev[advancedTab] ? prev : { ...prev, [advancedTab]: true },
+      )
+    }
+  }, [visible, advancedOpen, advancedTab])
 
   const knownModelKeys = new Set<string>()
   for (const p of providers) {
@@ -220,22 +908,20 @@ export function Settings({
 
   async function submitKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!live || !onChange || !activeProvider) return
+    if (!onChange || !activeProvider) return
     const trimmed = keyDraft.trim()
     if (!trimmed) return
     setSavingKey(true)
     try {
       const ok = await onChange({ kind: 'set-key', providerId: activeProvider.id, value: trimmed })
-      if (ok !== false) {
-        setKeyDraft('')
-      }
+      if (ok !== false) setKeyDraft('')
     } finally {
       setSavingKey(false)
     }
   }
 
   async function removeKey() {
-    if (!live || !onChange || !activeProvider) return
+    if (!onChange || !activeProvider) return
     setSavingKey(true)
     try {
       await onChange({ kind: 'remove-key', providerId: activeProvider.id })
@@ -245,7 +931,7 @@ export function Settings({
   }
 
   async function saveProviderConfig() {
-    if (!live || !onChange || !activeProvider) return
+    if (!onChange || !activeProvider) return
     const targetProviderId = activeProvider.id
     const initialBaseUrl = activeProviderBaseUrl
     const initialModels = activeProvider.models
@@ -313,244 +999,673 @@ export function Settings({
     }
   }
 
-  return <aside hidden={!visible}>
-    <header><strong>设置</strong><small>{live ? '本地生效 · 无遥测' : '仅本次预览有效'}</small><button className="ml-auto" title="关闭设置" onClick={close}><X/></button></header>
-    <div className="pages settings">
-      {live && cliAccount && (
+  async function handleGrantFolder() {
+    if (!onChooseAndGrantFolder || folderBusy) return
+    setFolderBusy(true)
+    try {
+      await onChooseAndGrantFolder()
+    } finally {
+      setFolderBusy(false)
+    }
+  }
+
+  async function handleChangeFolderAccess(
+    grant: FolderGrant,
+    nextAccess: FolderGrant['access'],
+  ) {
+    if (!onUpdateFolderAccess || folderBusy) return
+    setFolderBusy(true)
+    try {
+      const ok = await onUpdateFolderAccess(grant.folder, nextAccess)
+      if (ok !== false) {
+        setConfirmUpgradeFolderId(null)
+        onAccountUpdated?.()
+      }
+    } finally {
+      setFolderBusy(false)
+    }
+  }
+
+  async function handleRevokeFolder(folderId: string) {
+    if (folderBusy) return
+    setFolderBusy(true)
+    try {
+      if (onRevokeFolder) {
+        await onRevokeFolder(folderId)
+      } else if (onChange) {
+        await onChange({ kind: 'revoke-folder', folderId })
+      }
+      setConfirmUpgradeFolderId(prev => (prev === folderId ? null : prev))
+    } finally {
+      setFolderBusy(false)
+    }
+  }
+
+  const hasAdvancedCapabilities = Boolean(cliSecurity || cliExtensions)
+
+  return (
+    <aside hidden={!visible} aria-label="设置">
+      <header>
+        <strong>设置</strong>
+        <small>本地生效 · 无遥测</small>
+        <button
+          type="button"
+          className="ml-auto"
+          title="关闭设置"
+          aria-label="关闭设置"
+          onClick={close}
+        >
+          <X />
+        </button>
+      </header>
+
+      <div className="pages settings">
+        {/* 1. 登录与模型 */}
         <section>
-          <CliAccountPanel
-            cliAccount={cliAccount}
-            visible={visible}
-            activeConversationId={activeConversationId}
-            onNotify={onNotify}
-            onAccountUpdated={onAccountUpdated}
-          />
-        </section>
-      )}
-      <section><h3>{live && cliAccount ? '角色分工模型' : '模型与密钥'}</h3>
-        {activeProvider ? <>
-          {!(live && cliAccount) && <>
-          {live && providers.length > 1 && <label>密钥服务商
-            <select value={activeProvider.id} onChange={e => {
-              const nextId = e.target.value
-              const nextProvider = providers.find(p => p.id === nextId)
-              setSelectedProviderId(nextId)
-              setKeyDraft('')
-              setBaseUrlDraft(nextProvider?.baseUrl ?? '')
-              setModelsDraft(nextProvider ? nextProvider.models.join(', ') : '')
-              setEndpointFeedback(null)
-            }}>
-              {providers.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
-          </label>}
-          <div className="setting-action">
-            {activeProvider.name} · 自备密钥
-            {live ? <>
-              <small>{keyConfigured ? '已配置' : '未配置'}</small>
-              {keyConfigured && <button type="button" className="link ml-auto" disabled={savingKey} onClick={() => void removeKey()}>移除密钥</button>}
-            </> : <button type="button" className="link ml-auto" onClick={() => configure(!configured)}>{configured ? '移除示例密钥' : '使用示例密钥'}</button>}
-          </div>
-          {live && <form className="mt-1 flex items-center gap-2" onSubmit={e => void submitKey(e)}>
-            <input
-              type="password"
-              aria-label={`${activeProvider.name} API 密钥`}
-              autoComplete="off"
-              spellCheck={false}
-              className="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
-              placeholder={keyConfigured ? '输入新密钥以更新（不回显）' : '输入自备 API 密钥（不回显）'}
-              value={keyDraft}
-              disabled={savingKey}
-              onChange={e => setKeyDraft(e.target.value)}
-            />
-            <button type="submit" className="primary shrink-0" disabled={savingKey || !keyDraft.trim()}>保存密钥</button>
-          </form>}
-          {live && activeProvider.supportsCustomEndpoint === true && <div className="mt-2 space-y-2 rounded-lg border border-[var(--line)] bg-[var(--alt)]/40 p-2.5">
-            <div>
-              <label htmlFor={baseUrlInputId} style={{ minHeight: 'auto', marginTop: 0 }}>接口地址</label>
-              <input
-                id={baseUrlInputId}
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
-                placeholder="例如 https://api.example.com/v1"
-                value={baseUrlDraft}
-                disabled={savingEndpoint}
-                onChange={e => {
-                  setBaseUrlDraft(e.target.value)
-                  if (endpointFeedback) setEndpointFeedback(null)
-                }}
+          <h3>登录与模型</h3>
+          {cliAccount && (
+            <div style={{ marginTop: 8 }}>
+              <CliAccountPanel
+                cliAccount={cliAccount}
+                visible={visible}
+                activeConversationId={activeConversationId}
+                showAdvisor={false}
+                onNotify={onNotify}
+                onAccountUpdated={onAccountUpdated}
               />
             </div>
-            <div>
-              <label htmlFor={modelsInputId} style={{ minHeight: 'auto', marginTop: 0 }}>可用模型</label>
-              <input
-                id={modelsInputId}
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
-                placeholder="逗号分隔，例如 model-a, model-b"
-                value={modelsDraft}
-                disabled={savingEndpoint}
-                onChange={e => {
-                  setModelsDraft(e.target.value)
-                  if (endpointFeedback) setEndpointFeedback(null)
-                }}
-              />
-            </div>
-            <div className="setting-action" style={{ marginTop: 0 }}>
-              {endpointFeedback && <small role="status" style={{ color: endpointFeedback.ok ? 'var(--green)' : 'var(--rose)' }}>{endpointFeedback.text}</small>}
-              <button
-                type="button"
-                className="primary ml-auto shrink-0"
-                disabled={savingEndpoint}
-                onClick={() => void saveProviderConfig()}
-              >{savingEndpoint ? '保存中…' : '保存接口配置'}</button>
-            </div>
-          </div>}
-          </>}
-          {(Object.keys(roles) as (keyof typeof roles)[]).map(k => {
-            const currentRef = k === 'detail'
-              ? (settings.models.roles.detail.inheritWorker ? undefined : settings.models.roles.detail.model)
-              : settings.models.roles[k]
-            const currentValue = k === 'detail' && !currentRef ? 'inherit' : encodeModelRef(currentRef!)
-            const hasUnknownCurrent = currentRef && !knownModelKeys.has(currentValue)
-            return <label key={k}>{roles[k]}
-              <select value={currentValue}
-                onChange={e => {
-                  const next = e.target.value
-                  if (k === 'detail') {
-                    if (next === 'inherit') {
-                      void onChange?.({ kind: 'models', roles: { ...settings.models.roles, detail: { inheritWorker: true } } })
-                    } else {
-                      const decoded = decodeModelRef(next)
-                      if (decoded) {
-                        void onChange?.({ kind: 'models', roles: { ...settings.models.roles, detail: { inheritWorker: false, model: decoded } } })
+          )}
+
+          {activeProvider ? (
+            <div style={{ marginTop: cliAccount ? 12 : 6 }}>
+              {!cliAccount && (
+                <>
+                  {providers.length > 1 && (
+                    <label>
+                      密钥服务商
+                      <select
+                        value={activeProvider.id}
+                        onChange={e => {
+                          const nextId = e.target.value
+                          const nextProvider = providers.find(p => p.id === nextId)
+                          setSelectedProviderId(nextId)
+                          setKeyDraft('')
+                          setBaseUrlDraft(nextProvider?.baseUrl ?? '')
+                          setModelsDraft(nextProvider ? nextProvider.models.join(', ') : '')
+                          setEndpointFeedback(null)
+                        }}
+                      >
+                        {providers.map(p => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  <div className="setting-action">
+                    {activeProvider.name} · 自备密钥
+                    <small>{keyConfigured ? '已配置' : '未配置'}</small>
+                    {keyConfigured && (
+                      <button
+                        type="button"
+                        className="link ml-auto"
+                        disabled={savingKey}
+                        onClick={() => void removeKey()}
+                      >
+                        移除密钥
+                      </button>
+                    )}
+                  </div>
+                  <form className="mt-1 flex items-center gap-2" onSubmit={e => void submitKey(e)}>
+                    <input
+                      type="password"
+                      aria-label={`${activeProvider.name} API 密钥`}
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
+                      placeholder={
+                        keyConfigured ? '输入新密钥以更新（不回显）' : '输入自备 API 密钥（不回显）'
                       }
-                    }
-                    return
-                  }
-                  const decoded = decodeModelRef(next)
-                  if (!decoded) return
-                  if (k === 'worker') select(decoded.modelId)
-                  void onChange?.({ kind: 'models', roles: { ...settings.models.roles, [k]: decoded } })
-                }}>
-                {k === 'detail' && <option value="inherit">跟随 Worker（{workerModel}）</option>}
-                {hasUnknownCurrent && currentRef && <option value={currentValue}>{currentRef.modelId}（{currentRef.providerId}）</option>}
-                {(() => {
-                  const nonEmptyProviders = providers.filter(p => p.models.length > 0)
-                  if (nonEmptyProviders.length > 1) {
-                    return nonEmptyProviders.map(p => (
-                      <optgroup key={p.id} label={p.name}>
-                        {p.models.map(modelId => (
+                      value={keyDraft}
+                      disabled={savingKey}
+                      onChange={e => setKeyDraft(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="primary shrink-0"
+                      disabled={savingKey || !keyDraft.trim()}
+                    >
+                      保存密钥
+                    </button>
+                  </form>
+                  {activeProvider.supportsCustomEndpoint === true && (
+                    <div className="mt-2 space-y-2 rounded-lg border border-[var(--line)] bg-[var(--alt)]/40 p-2.5">
+                      <div>
+                        <label htmlFor={baseUrlInputId} style={{ minHeight: 'auto', marginTop: 0 }}>
+                          接口地址
+                        </label>
+                        <input
+                          id={baseUrlInputId}
+                          type="text"
+                          autoComplete="off"
+                          spellCheck={false}
+                          className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
+                          placeholder="例如 https://api.example.com/v1"
+                          value={baseUrlDraft}
+                          disabled={savingEndpoint}
+                          onChange={e => {
+                            setBaseUrlDraft(e.target.value)
+                            if (endpointFeedback) setEndpointFeedback(null)
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor={modelsInputId} style={{ minHeight: 'auto', marginTop: 0 }}>
+                          可用模型
+                        </label>
+                        <input
+                          id={modelsInputId}
+                          type="text"
+                          autoComplete="off"
+                          spellCheck={false}
+                          className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
+                          placeholder="逗号分隔，例如 model-a, model-b"
+                          value={modelsDraft}
+                          disabled={savingEndpoint}
+                          onChange={e => {
+                            setModelsDraft(e.target.value)
+                            if (endpointFeedback) setEndpointFeedback(null)
+                          }}
+                        />
+                      </div>
+                      <div className="setting-action" style={{ marginTop: 0 }}>
+                        {endpointFeedback && (
+                          <small
+                            role="status"
+                            style={{ color: endpointFeedback.ok ? 'var(--green)' : 'var(--rose)' }}
+                          >
+                            {endpointFeedback.text}
+                          </small>
+                        )}
+                        <button
+                          type="button"
+                          className="primary ml-auto shrink-0"
+                          disabled={savingEndpoint}
+                          onClick={() => void saveProviderConfig()}
+                        >
+                          {savingEndpoint ? '保存中…' : '保存接口配置'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              <small style={{ display: 'block', marginTop: 6 }}>角色分工模型</small>
+              {(Object.keys(MODEL_ROLES) as (keyof typeof MODEL_ROLES)[]).map(k => {
+                const currentRef =
+                  k === 'detail'
+                    ? settings.models.roles.detail.inheritWorker
+                      ? undefined
+                      : settings.models.roles.detail.model
+                    : settings.models.roles[k]
+                const currentValue =
+                  k === 'detail' && !currentRef ? 'inherit' : encodeModelRef(currentRef!)
+                const hasUnknownCurrent = currentRef && !knownModelKeys.has(currentValue)
+                return (
+                  <label key={k}>
+                    {MODEL_ROLES[k]}
+                    <select
+                      value={currentValue}
+                      onChange={e => {
+                        const next = e.target.value
+                        if (k === 'detail') {
+                          if (next === 'inherit') {
+                            void onChange?.({
+                              kind: 'models',
+                              roles: { ...settings.models.roles, detail: { inheritWorker: true } },
+                            })
+                          } else {
+                            const decoded = decodeModelRef(next)
+                            if (decoded) {
+                              void onChange?.({
+                                kind: 'models',
+                                roles: {
+                                  ...settings.models.roles,
+                                  detail: { inheritWorker: false, model: decoded },
+                                },
+                              })
+                            }
+                          }
+                          return
+                        }
+                        const decoded = decodeModelRef(next)
+                        if (!decoded) return
+                        void onChange?.({
+                          kind: 'models',
+                          roles: { ...settings.models.roles, [k]: decoded },
+                        })
+                      }}
+                    >
+                      {k === 'detail' && (
+                        <option value="inherit">
+                          跟随 Worker{workerModel ? `（${workerModel}）` : ''}
+                        </option>
+                      )}
+                      {hasUnknownCurrent && currentRef && (
+                        <option value={currentValue}>
+                          {currentRef.modelId}（{currentRef.providerId}）
+                        </option>
+                      )}
+                      {(() => {
+                        const nonEmptyProviders = providers.filter(p => p.models.length > 0)
+                        if (nonEmptyProviders.length > 1) {
+                          return nonEmptyProviders.map(p => (
+                            <optgroup key={p.id} label={p.name}>
+                              {p.models.map(modelId => (
+                                <option
+                                  key={encodeModelRef({ providerId: p.id, modelId })}
+                                  value={encodeModelRef({ providerId: p.id, modelId })}
+                                >
+                                  {modelId}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))
+                        }
+                        const singleProvider = nonEmptyProviders[0] ?? activeProvider
+                        return singleProvider.models.map(modelId => (
                           <option
-                            key={encodeModelRef({ providerId: p.id, modelId })}
-                            value={encodeModelRef({ providerId: p.id, modelId })}
+                            key={encodeModelRef({ providerId: singleProvider.id, modelId })}
+                            value={encodeModelRef({ providerId: singleProvider.id, modelId })}
                           >
                             {modelId}
                           </option>
-                        ))}
-                      </optgroup>
-                    ))
+                        ))
+                      })()}
+                    </select>
+                  </label>
+                )
+              })}
+            </div>
+          ) : !cliAccount ? (
+            <p>尚未配置模型服务</p>
+          ) : null}
+        </section>
+
+        {/* 2. 小程序与插件（唯一权威启停入口） */}
+        <section>
+          <h3>小程序与插件</h3>
+          {cliExtensions ? (
+            <div style={{ marginTop: 8 }}>
+              <CliExtensionsPanel
+                cliExtensions={cliExtensions}
+                visible={visible}
+                mode="plugins"
+                activeConversationId={activeConversationId}
+                connectionsFingerprint={settings.connections
+                  .map(c => `${c.id}:${c.enabled}`)
+                  .join(',')}
+                onNotify={onNotify}
+                onExtensionsUpdated={onExtensionsUpdated ?? onAccountUpdated}
+                onSkillsChanged={onSkillsChanged}
+                onOpenMiniApp={onOpenMiniApp}
+              />
+            </div>
+          ) : settings.connections.length > 0 ? (
+            settings.connections.map(c => (
+              <label key={c.id}>
+                {c.name}
+                <input
+                  className="ml-auto"
+                  type="checkbox"
+                  checked={c.enabled}
+                  onChange={e =>
+                    void onChange?.({ kind: 'connection', id: c.id, enabled: e.target.checked })
                   }
-                  const singleProvider = nonEmptyProviders[0] ?? activeProvider
-                  return singleProvider.models.map(modelId => (
-                    <option
-                      key={encodeModelRef({ providerId: singleProvider.id, modelId })}
-                      value={encodeModelRef({ providerId: singleProvider.id, modelId })}
-                    >
-                      {modelId}
-                    </option>
-                  ))
-                })()}
-              </select></label>
-          })}
-        </> : <p>尚未配置服务</p>}
-      </section>
-      <section><h3>小程序与插件连接</h3>{settings.connections.map(c => <label key={c.id}>{c.name}<input className="ml-auto" type="checkbox"
-        checked={live ? c.enabled : undefined} defaultChecked={live ? undefined : c.enabled}
-        onChange={e => void onChange?.({ kind: 'connection', id: c.id, enabled: e.target.checked })}/></label>)}</section>
-      {live && cliExtensions && (
-        <section ref={extensionsSectionRef}>
-          <CliExtensionsPanel
-            cliExtensions={cliExtensions}
-            visible={visible}
-            initialTab={extensionsTab}
-            focusSeq={extensionsFocusSeq}
-            activeConversationId={activeConversationId}
-            connectionsFingerprint={settings.connections.map(c => `${c.id}:${c.enabled}`).join(',')}
-            onNotify={onNotify}
-            onExtensionsUpdated={onExtensionsUpdated ?? onAccountUpdated}
-            onSkillsChanged={onSkillsChanged}
-            onOpenMiniApp={onOpenMiniApp}
-          />
+                />
+              </label>
+            ))
+          ) : (
+            <p>尚未安装任何插件或小程序。</p>
+          )}
         </section>
-      )}
-      {live && cliSecurity ? (
+
+        {/* 3. 文件夹访问（唯一权威授权管理入口，打开设置零额外探测请求） */}
         <section>
-          <CliSecurityPanel
-            cliSecurity={cliSecurity}
-            cliBridges={cliBridges}
-            visible={visible}
-            activeConversationId={activeConversationId}
-            authorizedFolders={folders}
-            onChooseAndGrantFolder={onChooseAndGrantFolder}
-            onUpdateFolderAccess={onUpdateFolderAccess}
-            onRevokeFolder={onRevokeFolder}
-            onNotify={onNotify}
-            onSecurityUpdated={onAccountUpdated}
-          />
+          <div className="setting-action" style={{ marginTop: 0 }}>
+            <h3>文件夹访问</h3>
+            {onChooseAndGrantFolder && (
+              <button
+                type="button"
+                className="mini-btn primary-soft ml-auto"
+                disabled={folderBusy}
+                onClick={() => void handleGrantFolder()}
+              >
+                <FolderPlus size={13} /> 授权文件夹
+              </button>
+            )}
+          </div>
+          {folders.length === 0 ? (
+            <p className="account-hint" style={{ marginTop: 6 }}>
+              还没有已授权的文件夹，可点击右上角按钮或直接将目录拖入输入框授权。
+            </p>
+          ) : (
+            <div className="provider-list" style={{ marginTop: 8 }}>
+              {folders.map(grant => {
+                const shortTag = grant.folder.id.replace(/^folder-/u, '').slice(0, 6)
+                const confirmingUpgrade = confirmUpgradeFolderId === grant.folder.id
+                return (
+                  <div className="provider-item" key={grant.folder.id}>
+                    <div className="provider-item-head">
+                      <strong className="truncate">
+                        @{grant.folder.name} · {shortTag}
+                      </strong>
+                      <span className="provider-badge">
+                        {grant.access === 'read-write' ? '读写' : '只读'}
+                      </span>
+                      <small className="ml-auto">{grant.grantedAt.slice(0, 10)}</small>
+                    </div>
+                    <div className="account-actions">
+                      {onUpdateFolderAccess &&
+                        (grant.access === 'read' ? (
+                          confirmingUpgrade ? (
+                            <>
+                              <button
+                                type="button"
+                                className="mini-btn primary-soft"
+                                disabled={folderBusy}
+                                onClick={() => void handleChangeFolderAccess(grant, 'read-write')}
+                              >
+                                确认升级读写
+                              </button>
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                disabled={folderBusy}
+                                onClick={() => setConfirmUpgradeFolderId(null)}
+                              >
+                                取消
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              disabled={folderBusy}
+                              onClick={() => setConfirmUpgradeFolderId(grant.folder.id)}
+                            >
+                              升级为读写
+                            </button>
+                          )
+                        ) : (
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            disabled={folderBusy}
+                            onClick={() => void handleChangeFolderAccess(grant, 'read')}
+                          >
+                            改为只读
+                          </button>
+                        ))}
+                      <button
+                        type="button"
+                        className="mini-btn ml-auto"
+                        disabled={folderBusy}
+                        onClick={() => void handleRevokeFolder(grant.folder.id)}
+                      >
+                        撤销
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+          <p className="account-hint" style={{ marginTop: 6 }}>
+            已生效的权限模式与系统级沙箱保护保持运行，如需微调规则请展开下方「高级」。
+          </p>
         </section>
-      ) : (
-        <section><h3>访问中的文件夹</h3>{folders.length ? folders.map(f => <div className="setting-action" key={f.folder.id}>{f.folder.name}<small>{f.grantedAt.slice(0,10)} 授权</small>
-          <button className="link ml-auto" onClick={() => { if (live && onChange) void onChange({ kind: 'revoke-folder', folderId: f.folder.id }); else grant(false) }}>撤销</button></div>) : <p>没有已授权的文件夹。</p>}</section>
-      )}
-      {live && cliBridges && (
+
+        {/* 4. 外观、托盘与数据 */}
         <section>
-          <CliBridgesPanel
-            cliBridges={cliBridges}
-            visible={visible}
-            activeConversationId={activeConversationId}
-            authorizedFolders={folders}
-            providers={providers}
-            onUpdateFolderAccess={onUpdateFolderAccess}
-            onNotify={onNotify}
-          />
+          <h3>外观、托盘与数据</h3>
+          <label>
+            外观
+            <select
+              value={theme}
+              onChange={e => {
+                const nextTheme = e.target.value as SettingsData['preferences']['theme']
+                void onChange?.({
+                  kind: 'preferences',
+                  preferences: {
+                    theme: nextTheme,
+                    keepInTray: settings.preferences.keepInTray,
+                  },
+                })
+              }}
+            >
+              <option value="system">跟随系统</option>
+              <option value="light">暖白</option>
+              <option value="dark">夜梅</option>
+            </select>
+          </label>
+          <label>
+            关窗后常驻托盘
+            <input
+              className="ml-auto"
+              type="checkbox"
+              checked={settings.preferences.keepInTray}
+              onChange={e =>
+                void onChange?.({
+                  kind: 'preferences',
+                  preferences: {
+                    theme: settings.preferences.theme,
+                    keepInTray: e.target.checked,
+                  },
+                })
+              }
+            />
+          </label>
+          <p className="account-hint" style={{ marginTop: 6 }}>
+            无遥测。纯净历史仅保留你的原话与最终答复；项目约定与纯净历史独立生效，不受记忆开关影响（记忆画像与主题管理在当前版本默认关闭并隐藏）。
+          </p>
         </section>
-      )}
-      {live && cliChat && (
-        <section>
-          <CliChatFlagsSection cliChat={cliChat} visible={visible} onNotify={onNotify} />
-        </section>
-      )}
-      <section><h3>外观、运行与数据</h3><label>外观<select value={theme} onChange={e => {
-        const nextTheme = e.target.value as SettingsData['preferences']['theme']
-        if (live && onChange) {
-          void onChange({ kind: 'preferences', preferences: { theme: nextTheme, keepInTray: settings.preferences.keepInTray } })
-        } else {
-          setTheme(nextTheme)
-        }
-      }}><option value="system">跟随系统</option><option value="light">暖白</option><option value="dark">夜梅</option></select></label>
-        <label>关窗后常驻托盘<input className="ml-auto" type="checkbox"
-          checked={live ? settings.preferences.keepInTray : undefined} defaultChecked={live ? undefined : settings.preferences.keepInTray}
-          onChange={e => void onChange?.({ kind: 'preferences', preferences: { theme: settings.preferences.theme, keepInTray: e.target.checked } })}/></label>
-        <p>无遥测。历史只保留你的原话和最终答复。</p></section>
-    </div>
-  </aside>
+
+        {/* 默认折叠的高级区：仅展开后按需加载权限规则、沙箱、MCP 与技能 */}
+        {hasAdvancedCapabilities && (
+          <section>
+            <details
+              className="settings-advanced"
+              open={advancedOpen}
+              onToggle={e => {
+                const isOpen = e.currentTarget.open
+                setAdvancedOpen(isOpen)
+                if (isOpen) {
+                  setMountedAdvancedTabs(prev =>
+                    prev[advancedTab] ? prev : { ...prev, [advancedTab]: true },
+                  )
+                } else {
+                  setMountedAdvancedTabs({ security: false, extensions: false })
+                }
+              }}
+            >
+              <summary>
+                <strong>高级</strong>
+                <small className="ml-auto">权限规则、沙箱、MCP 与技能</small>
+                <ChevronRight />
+              </summary>
+
+              {advancedOpen && (
+                <div className="settings-advanced-body">
+                  {cliSecurity && cliExtensions && (
+                    <div className="delivery-switch" role="tablist" aria-label="高级设置分组">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={advancedTab === 'security'}
+                        aria-pressed={advancedTab === 'security'}
+                        onClick={() => setAdvancedTab('security')}
+                      >
+                        权限与沙箱
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={advancedTab === 'extensions'}
+                        aria-pressed={advancedTab === 'extensions'}
+                        onClick={() => setAdvancedTab('extensions')}
+                      >
+                        MCP 与技能
+                      </button>
+                    </div>
+                  )}
+
+                  {cliSecurity && (mountedAdvancedTabs.security || !cliExtensions) && (
+                    <div hidden={Boolean(cliExtensions && advancedTab !== 'security')}>
+                      <CliSecurityPanel
+                        cliSecurity={cliSecurity}
+                        cliBridges={cliBridges}
+                        visible={visible && advancedOpen}
+                        activeConversationId={activeConversationId}
+                        authorizedFolders={folders}
+                        showFolders={false}
+                        onNotify={onNotify}
+                        onSecurityUpdated={onAccountUpdated}
+                      />
+                    </div>
+                  )}
+
+                  {cliExtensions && (mountedAdvancedTabs.extensions || !cliSecurity) && (
+                    <div hidden={Boolean(cliSecurity && advancedTab !== 'extensions')}>
+                      <CliExtensionsPanel
+                        cliExtensions={cliExtensions}
+                        visible={visible && advancedOpen}
+                        mode="advanced"
+                        initialTab="mcp"
+                        activeConversationId={activeConversationId}
+                        connectionsFingerprint={settings.connections
+                          .map(c => `${c.id}:${c.enabled}`)
+                          .join(',')}
+                        onNotify={onNotify}
+                        onExtensionsUpdated={onExtensionsUpdated ?? onAccountUpdated}
+                        onSkillsChanged={onSkillsChanged}
+                        onOpenMiniApp={onOpenMiniApp}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            </details>
+          </section>
+        )}
+      </div>
+    </aside>
+  )
 }
 
-export function Paper({ app, edits, signature, back, board = mockBoard }: { app: MiniApp; edits: string[]; signature?: string; back: () => void; board?: BoardData }) {
+export interface MiniAppSurfaceProps {
+  readonly app: MiniApp
+  readonly back: () => void
+  readonly onRetryOpen?: (appId: string) => void
+  readonly onTellBunny?: (text: string) => void
+  readonly board: BoardData
+}
+
+/**
+ * Honest MiniApp surface shell shown behind/alongside the native Electron WebContentsView
+ * during starting, failure, stopped, or popped-out states. Never renders hardcoded demos.
+ */
+export function MiniAppSurface({
+  app,
+  back,
+  onRetryOpen,
+  onTellBunny,
+  board,
+}: MiniAppSurfaceProps) {
   const item = board.library.find(i => i.appId === app.id)
-  return <aside className="paper">
-    <header><button className="mobile" onClick={back}>返回对话</button><strong>{item?.title ?? app.name}</strong><small className="ml-auto">预览</small></header>
-    <div className="pages"><article>
-      {app.id === 'notes' ? <><Flower2 size={40}/><h1>春日市集</h1><h2>给摊主的一封邀请函</h2>
-        <p>春天来了，要不要一起摆个摊？</p><p>我们在河边的草坪上留了一排小摊位。带上你的手作、花束，或者刚出炉的面包，和老朋友一起过个慢悠悠的周末吧。</p>
-        <p>请在 3 月 20 日前告诉我们你的摊位名和想带来的东西。</p><p className="text-right">{signature || '春日市集筹备组'}</p></>
-        : app.id === 'sheets' ? <><h2>场地与物料预算表</h2><table><tbody>{[['场地','1,200'],['物料','360'],['实际支出','1,560'],['可退押金','500']].map(([name, cost]) => <tr key={name}><th>{name}</th><td>¥ {cost}</td></tr>)}</tbody></table></>
-        : <><h2>{app.name}</h2><p>{app.purpose}。在对话里写下第一条想法。</p></>}
-      {edits.map((text, index) => <blockquote key={index}>{text}</blockquote>)}
-    </article></div>
-  </aside>
+  return (
+    <aside className="paper" aria-label={app.name}>
+      <header>
+        <button type="button" className="mobile" onClick={back}>
+          返回对话
+        </button>
+        <strong className="truncate">{item?.title ?? app.name}</strong>
+        <small className="ml-auto">{MINIAPP_STATE_LABELS[app.state]}</small>
+      </header>
+      <div className="pages">
+        <div className="account-card miniapp-surface-card">
+          <div className="account-card-head">
+            <strong>{app.name}</strong>
+            <span className="provider-badge ml-auto">{MINIAPP_STATE_LABELS[app.state]}</span>
+          </div>
+          {app.purpose && <p className="account-hint">{app.purpose}</p>}
+
+          {app.state === 'starting' && (
+            <p className="account-hint">正在启动小程序视图，请稍候…</p>
+          )}
+
+          {app.state === 'failed' && (
+            <>
+              <div className="account-banner" role="alert" data-tone="error">
+                <span>{app.errorMessage || '小程序启动失败，请重试。'}</span>
+              </div>
+              {onRetryOpen && (
+                <div className="account-actions">
+                  <button
+                    type="button"
+                    className="mini-btn primary-soft"
+                    onClick={() => onRetryOpen(app.id)}
+                  >
+                    <RefreshCw size={12} /> 重试打开
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+
+          {app.state === 'stopped' && (
+            <>
+              <p className="account-hint">小程序当前未运行。</p>
+              {onRetryOpen && (
+                <div className="account-actions">
+                  <button
+                    type="button"
+                    className="mini-btn primary-soft"
+                    onClick={() => onRetryOpen(app.id)}
+                  >
+                    打开小程序
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+
+          {app.state === 'stopping' && (
+            <p className="account-hint">正在关闭小程序视图…</p>
+          )}
+
+          {app.state === 'running' && (
+            <>
+              <p className="account-hint">
+                小程序视图已就绪；如已弹出至独立窗口，可随时在左侧与细节助手继续协作。
+              </p>
+              {onTellBunny && (
+                <div className="account-actions">
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={() => onTellBunny(`关于小程序「${app.name}」的后续事项：`)}
+                  >
+                    <MessageSquarePlus size={12} /> 交给 Bunny
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </aside>
+  )
 }
