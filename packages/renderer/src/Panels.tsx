@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ArrowLeft,
   BarChart3,
@@ -42,7 +42,6 @@ import { CliExtensionsPanel } from './CliExtensionsPanel'
 import { CliSecurityPanel } from './CliSecurityPanel'
 
 const HISTORY_SEARCH_DEBOUNCE_MS = 150
-
 const BOARD_TABS: Record<BoardTab, string> = {
   tasks: '任务',
   library: '抽屉',
@@ -135,7 +134,7 @@ export interface BoardProps {
   readonly onTellBunny?: (text: string) => void
 }
 
-export function Board({
+export const Board = memo(function Board({
   tab,
   show,
   enter,
@@ -153,6 +152,13 @@ export function Board({
   onTellBunny,
 }: BoardProps) {
   const [query, setQuery] = useState('')
+  const miniappsById = useMemo(() => {
+    const map = new Map<string, MiniApp>()
+    for (const app of board.miniapps) {
+      if (!map.has(app.id)) map.set(app.id, app)
+    }
+    return map
+  }, [board.miniapps])
   const onSearchRef = useRef(onSearch)
   onSearchRef.current = onSearch
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -297,7 +303,7 @@ export function Board({
     const artifactEntries = selectedTask.artifacts.map(ref => {
       const libItem = board.library.find(item => item.id === ref.id)
       const linkedApp = libItem?.appId
-        ? board.miniapps.find(a => a.id === libItem.appId)
+        ? miniappsById.get(libItem.appId)
         : undefined
       return { ref, libItem, linkedApp }
     })
@@ -689,7 +695,7 @@ export function Board({
           ) : (
             board.library.map(item => {
               const app = item.appId
-                ? board.miniapps.find(a => a.id === item.appId)
+                ? miniappsById.get(item.appId)
                 : undefined
               const body = (
                 <>
@@ -799,7 +805,7 @@ export function Board({
       </div>
     </aside>
   )
-}
+})
 
 export interface SettingsProps {
   readonly visible: boolean
@@ -899,12 +905,15 @@ export function Settings({
     }
   }, [visible, advancedOpen, advancedTab])
 
-  const knownModelKeys = new Set<string>()
-  for (const p of providers) {
-    for (const modelId of p.models) {
-      knownModelKeys.add(encodeModelRef({ providerId: p.id, modelId }))
+  const knownModelKeys = useMemo(() => {
+    const keys = new Set<string>()
+    for (const p of providers) {
+      for (const modelId of p.models) {
+        keys.add(encodeModelRef({ providerId: p.id, modelId }))
+      }
     }
-  }
+    return keys
+  }, [providers])
 
   async function submitKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -1577,7 +1586,7 @@ export interface MiniAppSurfaceProps {
  * Honest MiniApp surface shell shown behind/alongside the native Electron WebContentsView
  * during starting, failure, stopped, or popped-out states. Never renders hardcoded demos.
  */
-export function MiniAppSurface({
+export const MiniAppSurface = memo(function MiniAppSurface({
   app,
   back,
   onRetryOpen,
@@ -1668,4 +1677,4 @@ export function MiniAppSurface({
       </div>
     </aside>
   )
-}
+})

@@ -188,6 +188,15 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
   })
   await waitForBunnyIdle(manager)
   const beforeTurnOverSnapshot = await manager.getSnapshot()
+  const preTurnOverSegmentId = beforeTurnOverSnapshot.state.bunny.segmentId
+  const phase1BunnyUserMsgs = beforeTurnOverSnapshot.state.bunny.messages.filter(
+    (m) => m.kind === 'user' && m.text === 'H5-window-1-wish',
+  )
+  if (phase1BunnyUserMsgs.length !== 1) {
+    throw new Error(
+      `REGRESSION (#51): duplicate requestId produced ${phase1BunnyUserMsgs.length} Bunny user messages (expected exactly 1).`,
+    )
+  }
   const leakedMiniAppIntoBunny = beforeTurnOverSnapshot.state.bunny.messages.some(
     (m) => m.kind === 'user' && m.text === 'H5-window-1-miniapp-msg',
   )
@@ -206,37 +215,61 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
   await waitForWindowLoad(win2)
 
   const phase2 = (await win2.webContents.executeJavaScript(`(async () => {
+    const targetSegmentId = ${JSON.stringify(preTurnOverSegmentId)};
     const replayed = [];
+    const hasBackgroundBunnyEvent = () => replayed.some((ev) =>
+      ev &&
+      ev.type === 'message.upsert' &&
+      ev.source?.kind === 'bunny' &&
+      ev.segmentId === targetSegmentId &&
+      ev.message?.kind === 'user' &&
+      ev.message?.text === 'H5-background-while-closed'
+    );
     const unsub = window.tinyBunny.subscribe({ afterCursor: ${JSON.stringify(phase1.lastCursor)} }, (ev) => {
       replayed.push(ev);
     });
     const deadline = Date.now() + 5000;
-    while (replayed.length === 0 && Date.now() < deadline) {
+    while (!hasBackgroundBunnyEvent() && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 50));
     }
     const snap = await window.tinyBunny.getSnapshot();
     const history = await window.tinyBunny.searchHistory('H5-background-while-closed');
+    const historySegmentMatched = history.some((entry) =>
+      entry &&
+      entry.source?.kind === 'bunny' &&
+      entry.segmentId === targetSegmentId &&
+      typeof entry.text === 'string' &&
+      entry.text.includes('H5-background-while-closed')
+    );
     unsub();
     return {
       replayedCount: replayed.length,
       replayedTypes: replayed.map((e) => e.type),
+      replayedBackgroundBunny: hasBackgroundBunnyEvent(),
       resumedCursor: snap.cursor,
       historyMatches: history.length,
+      historySegmentMatched,
     };
   })()`)) as {
     replayedCount: number
     replayedTypes: string[]
+    replayedBackgroundBunny: boolean
     resumedCursor: string
     historyMatches: number
+    historySegmentMatched: boolean
   }
 
   await waitForWindowClosed(win2)
 
-  if (phase2.replayedCount === 0) {
-    throw new Error('H5 FAILED: Reopened Shell window did not replay missed SSE events from afterCursor.')
+  if (phase2.replayedCount === 0 || !phase2.replayedBackgroundBunny) {
+    throw new Error(
+      `H5 FAILED: Reopened Shell window did not replay Bunny background message.upsert for segment ${preTurnOverSegmentId}.`,
+    )
   }
-  if (phase2.historyMatches === 0) {
-    throw new Error('H5 FAILED: Pure history archive did not capture background wish across turn-over.')
+  if (phase2.historyMatches === 0 || !phase2.historySegmentMatched) {
+    throw new Error(
+      `H5 FAILED: Pure history archive did not capture Bunny background wish for segment ${preTurnOverSegmentId}.`,
+    )
   }
 
   // 5. Shut down Core and verify Tray is cleanly destroyed.

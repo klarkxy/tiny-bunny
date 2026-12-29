@@ -1554,6 +1554,19 @@ export class MiniAppViewManager {
         ...(hasEventListener ? { forwardedEvents } : {}),
       }
     } finally {
+      if (hasEventListener && !surface.disposing) {
+        const wc = surface.view.webContents
+        if (wc && !wc.isDestroyed() && isExactHttpNavigationUrl(wc.getURL(), surface.coords.origin)) {
+          try {
+            wc.send(MINIAPP_IPC_CHANNELS.agentStreamEvent, {
+              streamId,
+              done: true,
+            })
+          } catch {
+            // Ignore send errors on closing webContents.
+          }
+        }
+      }
       surface.activeAgentRuns.delete(streamId)
     }
   }

@@ -395,8 +395,9 @@ function installMiniAppClientBridge(): void {
   interface ActiveAgentStreamState {
     readonly listener: (event: MiniAppAgentRunEvent) => void
     receivedCount: number
+    doneReceived: boolean
     targetCount?: number
-    resolveDrain?: () => void
+    resolveDrain?: (completed: boolean) => void
   }
   const activeAgentStreams = new Map<string, ActiveAgentStreamState>()
   const activeAgentRequestIds = new Set<string>()
@@ -404,12 +405,26 @@ function installMiniAppClientBridge(): void {
 
   const onAgentStreamEvent = (
     _event: IpcRendererEvent,
-    payload: { readonly streamId?: string; readonly event?: MiniAppAgentRunEvent },
+    payload: {
+      readonly streamId?: string
+      readonly event?: MiniAppAgentRunEvent
+      readonly done?: boolean
+    },
   ) => {
     if (!isTopLevelSameOrigin(expectedOrigin)) return
-    if (!payload || typeof payload.streamId !== 'string' || !payload.event) return
+    if (!payload || typeof payload.streamId !== 'string') return
     const stream = activeAgentStreams.get(payload.streamId)
     if (!stream) return
+    if (payload.done === true) {
+      stream.doneReceived = true
+      if (stream.targetCount === undefined || stream.receivedCount >= stream.targetCount) {
+        const done = stream.resolveDrain
+        stream.resolveDrain = undefined
+        done?.(true)
+      }
+      return
+    }
+    if (!payload.event) return
     stream.receivedCount += 1
     try {
       stream.listener(payload.event)
@@ -419,7 +434,7 @@ function installMiniAppClientBridge(): void {
     if (stream.targetCount !== undefined && stream.receivedCount >= stream.targetCount) {
       const done = stream.resolveDrain
       stream.resolveDrain = undefined
-      done?.()
+      done?.(true)
     }
   }
   ipcRenderer.on(MINIAPP_IPC_CHANNELS.agentStreamEvent, onAgentStreamEvent)
@@ -429,7 +444,7 @@ function installMiniAppClientBridge(): void {
     for (const stream of activeAgentStreams.values()) {
       const done = stream.resolveDrain
       stream.resolveDrain = undefined
-      done?.()
+      done?.(false)
     }
     activeAgentStreams.clear()
     activeAgentRequestIds.clear()
@@ -504,6 +519,7 @@ function installMiniAppClientBridge(): void {
         ? {
             listener: onEvent as (event: MiniAppAgentRunEvent) => void,
             receivedCount: 0,
+            doneReceived: false,
           }
         : undefined
     if (streamState) {
@@ -525,28 +541,32 @@ function installMiniAppClientBridge(): void {
       }
       // Electron's `ipcRenderer.invoke` reply and `webContents.send` events traverse separate
       // Mojo pipes, so trailing events sent just before returning can arrive right after the
-      // invoke promise settles. Drain all forwarded events before unregistering the listener.
+      // invoke promise settles. Wait for either the exact forwarded event count or the ordered
+      // same-channel `done: true` sentinel before unregistering the listener.
       const expectedEvents =
         typeof response?.forwardedEvents === 'number' && response.forwardedEvents > 0
           ? response.forwardedEvents
           : 0
       if (streamState && streamState.receivedCount < expectedEvents) {
-        await new Promise<void>((resolve) => {
+        const drained = await new Promise<boolean>((resolve) => {
           let settled = false
-          const finish = () => {
+          const finish = (completed: boolean) => {
             if (settled) return
             settled = true
             clearTimeout(timer)
             streamState.resolveDrain = undefined
-            resolve()
+            resolve(completed)
           }
-          const timer = setTimeout(finish, 500)
+          const timer = setTimeout(() => finish(false), 5_000)
           streamState.targetCount = expectedEvents
           streamState.resolveDrain = finish
           if (streamState.receivedCount >= expectedEvents) {
-            finish()
+            finish(true)
           }
         })
+        if (!drained && streamState.receivedCount < expectedEvents) {
+          throw makeBridgeError('result_unknown')
+        }
       }
       return unwrapResult(response, 'result_unknown')
     } finally {
