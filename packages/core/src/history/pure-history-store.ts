@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, truncateSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync } from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -8,11 +8,27 @@ import type {
   Conversation,
   HistoryEntry,
   HistoryEntryContext,
+  HistoryEntryKind,
   HistoryLocationRef,
   HistorySearchOptions,
   HistorySearchPage,
+  HistoryTerminationReason,
 } from '@tiny-bunny/shared-contract';
 import { writeTextAtomic } from '../fs/atomic-write.js';
+
+/**
+ * Storage retention boundaries across Tiny Bunny Core (aligned with #20, #39, #42, #43):
+ * 1. Upstream native runtime (`v2/sqlite`, `v2/sessions`): authoritative execution transcript
+ *    retaining complete tool call/result pairs and checkpoints. Tiny Bunny never physically
+ *    deletes upstream rows, rewrites upstream SQLite tables, or breaks tool pairing.
+ * 2. Event replay cache (`events.jsonl` via `CoreEventLog`): bounded sliding SSE transport
+ *    window (`maxRetainedEvents`, compacted at 2x watermark); evicted cursors return 410.
+ * 3. Pure History (`history/pure-history.jsonl` via `PureHistoryStore`): durable, allowlist-only
+ *    user-visible archive containing user words, final assistant replies, follow-up reports,
+ *    short termination conclusions, artifact refs, and session/project/turn locators. Thinking
+ *    blocks, raw tool inputs/outputs, MCP payloads, streaming deltas, heartbeats, and unexecuted
+ *    drafts are strictly excluded from disk and the in-memory search index.
+ */
 
 export type PureHistorySearchOptions = HistorySearchOptions;
 
@@ -25,6 +41,23 @@ export interface PureHistoryExtractMetadata {
   readonly projectId?: string;
   /** Per-message turnId mapping keyed by ChatMessage.id (never broadcast one turnId across distinct turns). */
   readonly turnIdsByMessageId?: Readonly<Record<string, string>>;
+  /** Per-message taskId mapping keyed by ChatMessage.id. */
+  readonly taskIdsByMessageId?: Readonly<Record<string, string>>;
+  /** Per-message entryKind override keyed by ChatMessage.id (e.g. `'report'`). */
+  readonly entryKindsByMessageId?: Readonly<Record<string, HistoryEntryKind>>;
+}
+
+export interface CreateTerminationHistoryEntryInput {
+  readonly source: Conversation;
+  readonly segmentId: string;
+  readonly anchorId: string;
+  readonly at: string;
+  readonly terminationReason: HistoryTerminationReason;
+  readonly summary: string;
+  readonly sessionId?: string;
+  readonly projectId?: string;
+  readonly turnId?: string;
+  readonly taskId?: string;
 }
 
 interface DecodedHistoryCursor {
@@ -46,6 +79,8 @@ const MAX_LOCATE_CONTEXT_RADIUS = 20;
 const PURE_HISTORY_FILE_QUEUES = new Map<string, Promise<void>>();
 const PURE_HISTORY_FILE_INSTANCES = new Map<string, Set<WeakRef<PureHistoryStore>>>();
 const PURE_HISTORY_FILE_SEQ = new Map<string, number>();
+const PURE_HISTORY_TAIL_NEEDS_REPAIR = new Set<string>();
+const UNSCOPED_PROJECT_FILTER = '__default__';
 
 function registerPureHistoryInstance(canonicalFilePath: string, instance: PureHistoryStore): void {
   let set = PURE_HISTORY_FILE_INSTANCES.get(canonicalFilePath);
@@ -115,8 +150,9 @@ function normalizeArtifacts(artifacts: readonly ArtifactRef[] | undefined): read
   for (const item of artifacts) {
     if (!item || typeof item !== 'object') continue;
     const id = typeof item.id === 'string' ? item.id.trim() : '';
-    const title = typeof item.title === 'string' ? item.title.trim() : '';
-    if (!id || !title) continue;
+    const title =
+      typeof item.title === 'string' ? sanitizePureHistoryText(item.title, { mode: 'strict' }) : '';
+    if (!id || !title || /[<>\r\n]/u.test(id)) continue;
     normalized.push({ id, title });
   }
   return normalized;
@@ -219,8 +255,12 @@ function parseTimestampKey(raw: string): TimestampSortKey {
   return { raw, valid: false, ms: Number.NaN, subMsNanos: 0 };
 }
 
-function isValidIsoTimestamp(value: string): boolean {
+export function isValidStrictHistoryTimestamp(value: string): boolean {
   return parseStrictIsoTimestampKey(value) !== undefined;
+}
+
+function isValidIsoTimestamp(value: string): boolean {
+  return isValidStrictHistoryTimestamp(value);
 }
 
 function encodeHistoryCursor(cursor: DecodedHistoryCursor): string {
@@ -230,18 +270,25 @@ function encodeHistoryCursor(cursor: DecodedHistoryCursor): string {
   ).toString('base64url');
 }
 
+export class InvalidHistoryCursorError extends Error {
+  constructor(message = 'Invalid history search cursor.') {
+    super(message);
+    this.name = 'InvalidHistoryCursorError';
+  }
+}
+
 function decodeHistoryCursor(raw: string): DecodedHistoryCursor {
   if (!STRICT_BASE64URL_RE.test(raw)) {
-    throw new Error('Invalid history search cursor.');
+    throw new InvalidHistoryCursorError();
   }
   try {
     const decodedBuf = Buffer.from(raw, 'base64url');
     if (decodedBuf.toString('base64url') !== raw) {
-      throw new Error('Invalid history search cursor.');
+      throw new InvalidHistoryCursorError();
     }
     const parsed = JSON.parse(decodedBuf.toString('utf8')) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('Invalid history search cursor.');
+      throw new InvalidHistoryCursorError();
     }
     const obj = parsed as Record<string, unknown>;
     const keys = Object.keys(obj);
@@ -262,7 +309,375 @@ function decodeHistoryCursor(raw: string): DecodedHistoryCursor {
   } catch {
     // Fall through to throw below.
   }
-  throw new Error('Invalid history search cursor.');
+  throw new InvalidHistoryCursorError();
+}
+
+const VALID_HISTORY_ENTRY_KINDS = new Set<HistoryEntryKind>([
+  'user',
+  'reply',
+  'report',
+  'termination',
+]);
+const VALID_TERMINATION_REASONS = new Set<HistoryTerminationReason>([
+  'failed',
+  'aborted',
+  'interrupted',
+  'no-reply',
+]);
+const INTERNAL_CONTROL_HISTORY_TAGS = new Set<string>([
+  'task-report',
+  'background-task-report',
+  'wake',
+  'mcode-state',
+  'system-reminder',
+  'task_notification',
+]);
+const MODEL_WRAPPER_HISTORY_TAGS = new Set<string>([
+  'think',
+  'thinking',
+  'tool_call',
+  'tool_result',
+  'function_calls',
+  'minimax:tool_call',
+]);
+const ALL_FORBIDDEN_PURE_HISTORY_TAGS = new Set<string>([
+  ...INTERNAL_CONTROL_HISTORY_TAGS,
+  ...MODEL_WRAPPER_HISTORY_TAGS,
+]);
+
+function normalizeEntryKind(value: unknown): HistoryEntryKind | undefined {
+  if (typeof value !== 'string') return undefined;
+  return VALID_HISTORY_ENTRY_KINDS.has(value as HistoryEntryKind)
+    ? (value as HistoryEntryKind)
+    : undefined;
+}
+
+function normalizeTerminationReason(value: unknown): HistoryTerminationReason | undefined {
+  if (typeof value !== 'string') return undefined;
+  return VALID_TERMINATION_REASONS.has(value as HistoryTerminationReason)
+    ? (value as HistoryTerminationReason)
+    : undefined;
+}
+
+/**
+ * Strict 1:1 ASCII-only lowercasing (never expands multi-unit Unicode like U+0130 `İ`),
+ * guaranteeing every character index matches the original UTF-16 string verbatim.
+ */
+function asciiLower(input: string): string {
+  return input.replace(/[A-Z]/gu, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+
+function isTagNameChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 45 || // -
+    code === 95 || // _
+    code === 58 // :
+  );
+}
+
+function isTagBoundaryChar(ch: string | undefined): boolean {
+  return ch === undefined || ch === '>' || ch === '/' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function findQuoteAwareTagEnd(
+  text: string,
+  startIdx: number,
+): { readonly end: number; readonly selfClosing: boolean } | undefined {
+  let quote: '"' | "'" | null = null;
+  let afterDelimiter = true;
+  let selfClosingCandidate = false;
+  for (let j = startIdx; j < text.length; j += 1) {
+    const ch = text[j]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+        afterDelimiter = true;
+        selfClosingCandidate = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      afterDelimiter = false;
+      selfClosingCandidate = false;
+      continue;
+    }
+    if (ch === '>') {
+      return { end: j, selfClosing: selfClosingCandidate };
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      afterDelimiter = true;
+      continue;
+    }
+    if (ch === '/') {
+      selfClosingCandidate = afterDelimiter;
+      afterDelimiter = false;
+      continue;
+    }
+    afterDelimiter = false;
+    selfClosingCandidate = false;
+  }
+  return undefined;
+}
+
+function findClosingTagEnd(text: string, startIdx: number): number {
+  for (let j = startIdx; j < text.length; j += 1) {
+    const ch = text[j]!;
+    if (ch === '>') return j;
+    if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Single-pass O(N) unified lexical scanner across a forbidden tag set:
+ * - Tracks open counts across ALL forbidden tags simultaneously so crossed tags like
+ *   `<think><tool_call>secret</think>still</tool_call>` stay conservatively suppressed until
+ *   every open forbidden region closes.
+ * - Uses quote-aware attribute scanning so quoted `/>` or `>` values never prematurely close
+ *   an opening tag.
+ * - Removes stray closing tags and unclosed trailing opening blocks without quadratic rescanning.
+ * - In `preserveMarkdownCode` mode (used for user prose), skips fenced code blocks and inline
+ *   code spans so users quoting literal XML tags in examples retain their original words intact.
+ */
+function stripForbiddenTagsLinear(
+  raw: string,
+  forbiddenTags: ReadonlySet<string>,
+  preserveMarkdownCode: boolean,
+): string {
+  const lower = asciiLower(raw);
+  const openCounts = new Map<string, number>();
+  let totalOpen = 0;
+  const parts: string[] = [];
+  let emitStart = 0;
+  let i = 0;
+  // Monotonically cached next delimiter positions so skipping literal `<think>` in user mode
+  // NEVER rescans to EOF when backticks/tildes are absent (strict O(N) worst-case time).
+  let cachedNextLt = raw.indexOf('<');
+  let cachedNextTick = preserveMarkdownCode ? raw.indexOf('`') : -1;
+  let cachedNextTilde = preserveMarkdownCode ? raw.indexOf('~') : -1;
+
+  const advanceCached = (pos: number): number => {
+    if (cachedNextLt >= 0 && cachedNextLt <= pos) {
+      cachedNextLt = raw.indexOf('<', pos + 1);
+    }
+    if (!preserveMarkdownCode || totalOpen > 0) {
+      return cachedNextLt >= 0 ? cachedNextLt : raw.length;
+    }
+    if (cachedNextTick >= 0 && cachedNextTick <= pos) {
+      cachedNextTick = raw.indexOf('`', pos + 1);
+    }
+    if (cachedNextTilde >= 0 && cachedNextTilde <= pos) {
+      cachedNextTilde = raw.indexOf('~', pos + 1);
+    }
+    let next = raw.length;
+    if (cachedNextLt >= 0 && cachedNextLt < next) next = cachedNextLt;
+    if (cachedNextTick >= 0 && cachedNextTick < next) next = cachedNextTick;
+    if (cachedNextTilde >= 0 && cachedNextTilde < next) next = cachedNextTilde;
+    return next;
+  };
+
+  // Lazy O(N) backtick run index by run length so messages containing many distinct
+  // backtick lengths never scan quadratically when matching inline code spans.
+  let backtickNextByPos: Map<number, number> | undefined;
+  const ensureBacktickIndex = (): Map<number, number> => {
+    if (backtickNextByPos) return backtickNextByPos;
+    backtickNextByPos = new Map<number, number>();
+    const openRunStartByLen = new Map<number, number>();
+    let p = 0;
+    while (p < raw.length) {
+      if (raw[p] !== '`') {
+        const nxt = raw.indexOf('`', p + 1);
+        if (nxt < 0) break;
+        p = nxt;
+      }
+      const start = p;
+      while (p < raw.length && raw[p] === '`') p += 1;
+      const len = p - start;
+      const prevStart = openRunStartByLen.get(len);
+      if (prevStart !== undefined) {
+        backtickNextByPos.set(prevStart, p);
+      }
+      openRunStartByLen.set(len, start);
+    }
+    return backtickNextByPos;
+  };
+  const isStartOfCommonMarkFence = (pos: number): boolean => {
+    let spaces = 0;
+    let p = pos - 1;
+    while (p >= 0 && raw[p] === ' ' && spaces < 3) {
+      spaces += 1;
+      p -= 1;
+    }
+    return p < 0 || raw[p] === '\n';
+  };
+
+  while (i < raw.length) {
+    const ch = raw[i]!;
+
+    // When preserving user Markdown code examples (only outside an already-open forbidden block),
+    // skip fenced blocks (``` / ~~~ with 0–3 leading spaces) and matching inline backtick spans verbatim.
+    if (preserveMarkdownCode && totalOpen === 0) {
+      if ((ch === '`' || ch === '~') && isStartOfCommonMarkFence(i)) {
+        let fenceLen = 0;
+        while (i + fenceLen < raw.length && raw[i + fenceLen] === ch) {
+          fenceLen += 1;
+        }
+        if (fenceLen >= 3) {
+          const fenceChar = ch;
+          const firstNl = raw.indexOf('\n', i + fenceLen);
+          if (firstNl < 0) {
+            i = raw.length;
+            continue;
+          }
+          let scan = firstNl + 1;
+          while (scan < raw.length) {
+            let linePos = scan;
+            let leadingSpaces = 0;
+            while (linePos < raw.length && raw[linePos] === ' ' && leadingSpaces < 3) {
+              linePos += 1;
+              leadingSpaces += 1;
+            }
+            let closeLen = 0;
+            while (linePos + closeLen < raw.length && raw[linePos + closeLen] === fenceChar) {
+              closeLen += 1;
+            }
+            const lineNl = raw.indexOf('\n', scan);
+            const lineEnd = lineNl >= 0 ? lineNl : raw.length;
+            if (closeLen >= fenceLen && raw.slice(linePos + closeLen, lineEnd).trim().length === 0) {
+              scan = lineNl >= 0 ? lineNl + 1 : raw.length;
+              break;
+            }
+            scan = lineNl >= 0 ? lineNl + 1 : raw.length;
+          }
+          i = scan;
+          continue;
+        }
+      }
+      if (ch === '`') {
+        let tickLen = 0;
+        while (i + tickLen < raw.length && raw[i + tickLen] === '`') {
+          tickLen += 1;
+        }
+        const closedAt = ensureBacktickIndex().get(i);
+        if (closedAt !== undefined && closedAt > i + tickLen) {
+          i = closedAt;
+          continue;
+        }
+        i += tickLen;
+        continue;
+      }
+    }
+
+    if (ch !== '<') {
+      i = advanceCached(i);
+      continue;
+    }
+
+    const isClose = raw[i + 1] === '/';
+    const nameStart = i + (isClose ? 2 : 1);
+    let nameEnd = nameStart;
+    while (nameEnd < lower.length && isTagNameChar(lower[nameEnd]!)) {
+      nameEnd += 1;
+    }
+    const tagName = lower.slice(nameStart, nameEnd);
+    if (!tagName || !forbiddenTags.has(tagName) || !isTagBoundaryChar(raw[nameEnd])) {
+      i = advanceCached(i);
+      continue;
+    }
+
+    if (isClose) {
+      const closeEnd = findClosingTagEnd(raw, nameEnd);
+      if (closeEnd < 0) {
+        i = advanceCached(i);
+        continue;
+      }
+      if (totalOpen === 0) {
+        if (i > emitStart) parts.push(raw.slice(emitStart, i));
+        i = closeEnd + 1;
+        emitStart = i;
+      } else {
+        const cur = openCounts.get(tagName) ?? 0;
+        if (cur > 0) {
+          if (cur === 1) {
+            openCounts.delete(tagName);
+          } else {
+            openCounts.set(tagName, cur - 1);
+          }
+          totalOpen -= 1;
+        }
+        i = closeEnd + 1;
+        if (totalOpen === 0) {
+          emitStart = i;
+        }
+      }
+      continue;
+    }
+
+    const openParsed = findQuoteAwareTagEnd(raw, nameEnd);
+    if (!openParsed) {
+      // Unclosed forbidden opening tag: drop remainder conservatively.
+      if (totalOpen === 0 && i > emitStart) {
+        parts.push(raw.slice(emitStart, i));
+      }
+      totalOpen += 1;
+      i = raw.length;
+      break;
+    }
+
+    if (totalOpen === 0 && i > emitStart) {
+      parts.push(raw.slice(emitStart, i));
+    }
+    if (openParsed.selfClosing) {
+      i = openParsed.end + 1;
+      if (totalOpen === 0) {
+        emitStart = i;
+      }
+    } else {
+      openCounts.set(tagName, (openCounts.get(tagName) ?? 0) + 1);
+      totalOpen += 1;
+      i = openParsed.end + 1;
+    }
+  }
+
+  if (totalOpen === 0 && emitStart < raw.length) {
+    parts.push(raw.slice(emitStart));
+  }
+
+  return parts.join('').replace(/\n{3,}/gu, '\n\n').trim();
+}
+
+/**
+ * Strips forbidden reasoning (`<think>`, `<thinking>`), internal runtime control XML
+ * (`<task-report>`, `<wake>`, `<mcode-state>`, `<system-reminder>`, `<task_notification>`,
+ * `<background-task-report>`), and raw tool wrappers from candidate Pure History text.
+ * - `mode: 'strict'` (default, for assistant replies/reports/terminations/artifact titles):
+ *   strips all reasoning, tool, and internal control XML tags in a single O(N) unified pass.
+ * - `mode: 'user'` (for human user prompts): strips internal runtime control XML outside
+ *   Markdown code blocks/spans while preserving literal tag syntax discussed by the user.
+ */
+export function sanitizePureHistoryText(
+  raw: string,
+  options?: { readonly mode?: 'strict' | 'user' },
+): string {
+  if (!raw) return '';
+  const tags =
+    options?.mode === 'user' ? INTERNAL_CONTROL_HISTORY_TAGS : ALL_FORBIDDEN_PURE_HISTORY_TAGS;
+  const preserveCode = options?.mode === 'user';
+  // Run to a bounded fixed point so splicing removed fragments (e.g. `<thi<think/>nk>`)
+  // is strictly idempotent across initial append and subsequent disk reload.
+  let current = stripForbiddenTagsLinear(raw, tags, preserveCode);
+  for (let pass = 0; pass < 4 && current.includes('<'); pass += 1) {
+    const next = stripForbiddenTagsLinear(current, tags, preserveCode);
+    if (next === current) break;
+    current = next;
+  }
+  return current;
 }
 
 /**
@@ -276,17 +691,25 @@ export function sanitizeHistoryEntry(raw: unknown): HistoryEntry | undefined {
   const at = typeof rec.at === 'string' ? rec.at.trim() : '';
   const segmentId = typeof rec.segmentId === 'string' ? rec.segmentId.trim() : '';
   const source = normalizeConversation(rec.source);
-  const text = typeof rec.text === 'string' ? rec.text.trim() : '';
+  const sanitizeMode = rec.role === 'user' ? 'user' : 'strict';
+  const text =
+    typeof rec.text === 'string'
+      ? sanitizePureHistoryText(rec.text, { mode: sanitizeMode })
+      : '';
   if (!id || !at || !segmentId || !source || !text) return undefined;
 
   const artifacts = normalizeArtifacts(rec.artifacts as readonly ArtifactRef[] | undefined);
   const sessionId = normalizeOptionalId(rec.sessionId);
   const projectId = normalizeOptionalId(rec.projectId);
   const turnId = normalizeOptionalId(rec.turnId);
+  const taskId = normalizeOptionalId(rec.taskId);
+  const entryKind = normalizeEntryKind(rec.entryKind);
+  const terminationReason = normalizeTerminationReason(rec.terminationReason);
   const optionalLocators = {
     ...(sessionId ? { sessionId } : {}),
     ...(projectId ? { projectId } : {}),
     ...(turnId ? { turnId } : {}),
+    ...(taskId ? { taskId } : {}),
   };
 
   if (rec.role === 'user') {
@@ -299,9 +722,16 @@ export function sanitizeHistoryEntry(raw: unknown): HistoryEntry | undefined {
       text,
       artifacts,
       ...optionalLocators,
+      ...(entryKind === 'user' ? { entryKind } : {}),
     };
   }
   if (rec.role === 'assistant' && rec.phase === 'final') {
+    const resolvedEntryKind =
+      entryKind && entryKind !== 'user'
+        ? entryKind
+        : terminationReason
+          ? 'termination'
+          : undefined;
     return {
       id,
       at,
@@ -312,16 +742,51 @@ export function sanitizeHistoryEntry(raw: unknown): HistoryEntry | undefined {
       text,
       artifacts,
       ...optionalLocators,
+      ...(resolvedEntryKind ? { entryKind: resolvedEntryKind } : {}),
+      ...(terminationReason ? { terminationReason } : {}),
     };
   }
   return undefined;
 }
 
 /**
- * Extracts Pure History entries from a conversation segment being turned over.
+ * Builds a deterministic, allowlisted Pure History termination entry for a turn that ended
+ * without producing a normal final assistant reply (failed, aborted, interrupted, or no-reply).
+ */
+export function createTerminationHistoryEntry(
+  input: CreateTerminationHistoryEntryInput,
+): HistoryEntry | undefined {
+  const normalizedSource: Conversation =
+    input.source.kind === 'bunny'
+      ? { kind: 'bunny' }
+      : { kind: 'miniapp', appId: input.source.appId };
+  const anchorId = normalizeOptionalId(input.anchorId);
+  const segmentId = normalizeOptionalId(input.segmentId);
+  if (!anchorId || !segmentId) return undefined;
+  return sanitizeHistoryEntry({
+    id: `hist-${segmentId}-${anchorId}-term`,
+    at: input.at,
+    source: normalizedSource,
+    segmentId,
+    role: 'assistant',
+    phase: 'final',
+    text: input.summary,
+    artifacts: [],
+    entryKind: 'termination',
+    terminationReason: input.terminationReason,
+    ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    ...(input.projectId ? { projectId: input.projectId } : {}),
+    ...(input.turnId ? { turnId: input.turnId } : {}),
+    ...(input.taskId ? { taskId: input.taskId } : {}),
+  });
+}
+
+/**
+ * Extracts Pure History entries from a conversation segment being archived.
  * Allowlist: user original words + assistant final replies + timestamps + source + segmentId
- * (+ optional sessionId/projectId/turnId locators) + artifact pointers.
- * Everything else (streaming deltas, progress, permission/question cards, notices, turn-over markers, tool noise) is dropped.
+ * (+ optional sessionId/projectId/turnId/taskId locators) + artifact pointers.
+ * Everything else (streaming deltas, progress, permission/question cards, notices, turn-over markers,
+ * reasoning blocks, and tool noise) is dropped.
  */
 export function extractPureHistoryEntries(
   source: Conversation,
@@ -335,6 +800,8 @@ export function extractPureHistoryEntries(
   const sessionId = normalizeOptionalId(metadata?.sessionId);
   const projectId = normalizeOptionalId(metadata?.projectId);
   const turnIdsByMessageId = metadata?.turnIdsByMessageId;
+  const taskIdsByMessageId = metadata?.taskIdsByMessageId;
+  const entryKindsByMessageId = metadata?.entryKindsByMessageId;
   const sharedLocators = {
     ...(sessionId ? { sessionId } : {}),
     ...(projectId ? { projectId } : {}),
@@ -342,12 +809,15 @@ export function extractPureHistoryEntries(
 
   for (const message of messages) {
     const perMessageTurnId = normalizeOptionalId(turnIdsByMessageId?.[message.id]);
+    const perMessageTaskId = normalizeOptionalId(taskIdsByMessageId?.[message.id]);
+    const perMessageKind = normalizeEntryKind(entryKindsByMessageId?.[message.id]);
     const optionalLocators = {
       ...sharedLocators,
       ...(perMessageTurnId ? { turnId: perMessageTurnId } : {}),
+      ...(perMessageTaskId ? { taskId: perMessageTaskId } : {}),
     };
     if (message.kind === 'user') {
-      const text = message.text.trim();
+      const text = sanitizePureHistoryText(message.text, { mode: 'user' });
       if (!text) continue;
       entries.push({
         id: `hist-${segmentId}-${message.id}`,
@@ -355,13 +825,16 @@ export function extractPureHistoryEntries(
         source: normalizedSource,
         segmentId,
         role: 'user',
+        entryKind: 'user',
         text,
         artifacts: [],
         ...optionalLocators,
       });
     } else if (message.kind === 'assistant' && message.phase === 'final') {
-      const text = message.text.trim();
+      const text = sanitizePureHistoryText(message.text, { mode: 'strict' });
       if (!text) continue;
+      const resolvedKind: HistoryEntryKind =
+        perMessageKind && perMessageKind !== 'user' ? perMessageKind : 'reply';
       entries.push({
         id: `hist-${segmentId}-${message.id}`,
         at: message.at,
@@ -369,6 +842,7 @@ export function extractPureHistoryEntries(
         segmentId,
         role: 'assistant',
         phase: 'final',
+        entryKind: resolvedKind,
         text,
         artifacts: normalizeArtifacts(message.artifacts),
         ...optionalLocators,
@@ -413,6 +887,9 @@ function cloneHistoryEntry(entry: HistoryEntry): HistoryEntry {
     ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
     ...(entry.projectId ? { projectId: entry.projectId } : {}),
     ...(entry.turnId ? { turnId: entry.turnId } : {}),
+    ...(entry.taskId ? { taskId: entry.taskId } : {}),
+    ...(entry.entryKind ? { entryKind: entry.entryKind } : {}),
+    ...(entry.terminationReason ? { terminationReason: entry.terminationReason } : {}),
   };
   if (entry.role === 'user') {
     return { ...base, role: 'user', text: entry.text };
@@ -431,6 +908,7 @@ function toLocationRef(entry: HistoryEntry): HistoryLocationRef {
     ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
     ...(entry.projectId ? { projectId: entry.projectId } : {}),
     ...(entry.turnId ? { turnId: entry.turnId } : {}),
+    ...(entry.taskId ? { taskId: entry.taskId } : {}),
     at: entry.at,
   };
 }
@@ -549,12 +1027,15 @@ export class PureHistoryStore {
     this.records.splice(lo, 0, record);
   }
 
-  private readDurableEntriesFromDisk(repairTail: boolean): HistoryEntry[] {
+  private readDurableRecordsFromDisk(
+    repairTail: boolean,
+    strictRepair = false,
+  ): Array<{ readonly entry: HistoryEntry; readonly persistedSeq?: number }> {
     if (!existsSync(this.filePath)) return [];
     const rawBuf = readFileSync(this.filePath);
     if (rawBuf.length === 0) return [];
 
-    const entries: HistoryEntry[] = [];
+    const records: Array<{ readonly entry: HistoryEntry; readonly persistedSeq?: number }> = [];
     const diskSeen = new Set<string>();
     let offset = 0;
     let lastValidLineEnd = 0;
@@ -582,7 +1063,18 @@ export class PureHistoryStore {
         if (sanitized) {
           if (!diskSeen.has(sanitized.id)) {
             diskSeen.add(sanitized.id);
-            entries.push(sanitized);
+            const rawSeq =
+              parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                ? (parsed as Record<string, unknown>)._seq
+                : undefined;
+            const persistedSeq =
+              typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) && rawSeq >= 0
+                ? rawSeq
+                : undefined;
+            records.push({
+              entry: sanitized,
+              ...(persistedSeq !== undefined ? { persistedSeq } : {}),
+            });
           }
           lastValidLineEnd = lineEnd;
           lastLineWasValid = true;
@@ -607,29 +1099,40 @@ export class PureHistoryStore {
         } else if (lastLineWasValid && rawBuf[rawBuf.length - 1] !== 0x0a) {
           appendFileSync(this.filePath, '\n', 'utf8');
         }
-      } catch {
-        // Best-effort tail repair on startup.
+        PURE_HISTORY_TAIL_NEEDS_REPAIR.delete(this.canonicalFilePath);
+      } catch (repairErr) {
+        PURE_HISTORY_TAIL_NEEDS_REPAIR.add(this.canonicalFilePath);
+        if (strictRepair) {
+          throw repairErr;
+        }
       }
     }
 
-    return entries;
+    return records;
   }
 
   private loadFromDisk(): void {
-    const entries = this.readDurableEntriesFromDisk(true);
-    if (entries.length === 0) return;
+    const diskRecords = this.readDurableRecordsFromDisk(true);
+    if (diskRecords.length === 0) return;
 
     const loaded: IndexedHistoryRecord[] = [];
     const seen = new Set<string>();
-    for (const entry of entries) {
-      seen.add(entry.id);
+    let prevAssignedSeq = -1;
+    for (const item of diskRecords) {
+      const seq =
+        item.persistedSeq !== undefined && item.persistedSeq > prevAssignedSeq
+          ? item.persistedSeq
+          : prevAssignedSeq + 1;
+      prevAssignedSeq = seq;
+      seen.add(item.entry.id);
       loaded.push({
-        entry,
-        haystack: buildSearchHaystack(entry),
-        tsKey: parseTimestampKey(entry.at),
-        seq: this.nextSeq++,
+        entry: item.entry,
+        haystack: buildSearchHaystack(item.entry),
+        tsKey: parseTimestampKey(item.entry.at),
+        seq,
       });
     }
+    this.nextSeq = Math.max(this.nextSeq, prevAssignedSeq + 1);
     bumpFileSeqFloor(this.canonicalFilePath, this.nextSeq);
     loaded.sort(compareRecordsNewestFirst);
     this.records = loaded;
@@ -646,6 +1149,7 @@ export class PureHistoryStore {
 
   /**
    * Appends validated Pure History entries to disk first, committing to memory ONLY after disk write succeeds.
+   * Rolls back any partial write tail inside the serialized per-file queue so retries never glue onto half-lines.
    */
   async appendEntries(candidates: readonly HistoryEntry[]): Promise<readonly HistoryEntry[]> {
     return enqueuePureHistoryFileWrite(this.canonicalFilePath, async () => {
@@ -660,23 +1164,55 @@ export class PureHistoryStore {
 
       if (accepted.length === 0) return [];
 
-      const payload = `${accepted.map((entry) => JSON.stringify(entry)).join('\n')}\n`;
-      await mkdir(path.dirname(this.filePath), { recursive: true });
-      await appendFile(this.filePath, payload, 'utf8');
+      // If a prior partial write on any instance targeting this file could not be rolled back,
+      // strictly repair the file tail before appending again so retries never glue onto a half-line.
+      if (PURE_HISTORY_TAIL_NEEDS_REPAIR.has(this.canonicalFilePath) && existsSync(this.filePath)) {
+        this.readDurableRecordsFromDisk(true, true);
+      }
 
-      // Commit to in-memory index (and synchronize live sibling instances) ONLY after durable disk append succeeds.
-      const appendedRecords: IndexedHistoryRecord[] = accepted.map((entry) => {
+      // Allocate stable monotonic `_seq` values persisted alongside each JSONL record so
+      // same-timestamp cursor pagination stays stable across delete rewrites and Core restarts.
+      const staged = accepted.map((entry) => {
         const seq = allocateFileSeq(this.canonicalFilePath, this.nextSeq);
         if (seq >= this.nextSeq) {
           this.nextSeq = seq + 1;
         }
-        return {
-          entry,
-          haystack: buildSearchHaystack(entry),
-          tsKey: parseTimestampKey(entry.at),
-          seq,
-        };
+        return { entry, seq };
       });
+      const payload = `${staged.map(({ entry, seq }) => JSON.stringify({ ...entry, _seq: seq })).join('\n')}\n`;
+
+      await mkdir(path.dirname(this.filePath), { recursive: true });
+      const preAppendSize = existsSync(this.filePath) ? statSync(this.filePath).size : 0;
+      try {
+        await appendFile(this.filePath, payload, 'utf8');
+      } catch (writeErr) {
+        // Safely roll back any partial tail written before the failure inside the serialized queue.
+        try {
+          if (existsSync(this.filePath)) {
+            const currentSize = statSync(this.filePath).size;
+            if (currentSize > preAppendSize) {
+              truncateSync(this.filePath, preAppendSize);
+            }
+          }
+          PURE_HISTORY_TAIL_NEEDS_REPAIR.delete(this.canonicalFilePath);
+        } catch {
+          PURE_HISTORY_TAIL_NEEDS_REPAIR.add(this.canonicalFilePath);
+          try {
+            this.readDurableRecordsFromDisk(true, true);
+          } catch {
+            // Keep file marked for repair so the next append across any instance must repair first.
+          }
+        }
+        throw writeErr;
+      }
+
+      // Commit to in-memory index (and synchronize live sibling instances) ONLY after durable disk append succeeds.
+      const appendedRecords: IndexedHistoryRecord[] = staged.map(({ entry, seq }) => ({
+        entry,
+        haystack: buildSearchHaystack(entry),
+        tsKey: parseTimestampKey(entry.at),
+        seq,
+      }));
 
       const siblings = livePureHistoryInstances(this.canonicalFilePath);
       if (siblings.length === 0) {
@@ -703,23 +1239,13 @@ export class PureHistoryStore {
     if (targetIds.size === 0) return 0;
 
     return enqueuePureHistoryFileWrite(this.canonicalFilePath, async () => {
-      const diskEntries = this.readDurableEntriesFromDisk(false);
-      const remainingEntries = diskEntries.filter((entry) => !targetIds.has(entry.id));
-      const removedCount = diskEntries.length - remainingEntries.length;
+      const diskRecords = this.readDurableRecordsFromDisk(false);
+      const remainingRecords = diskRecords.filter((rec) => !targetIds.has(rec.entry.id));
+      const removedCount = diskRecords.length - remainingRecords.length;
       if (removedCount === 0) return 0;
 
-      const payload =
-        remainingEntries.length > 0
-          ? `${remainingEntries.map((entry) => JSON.stringify(entry)).join('\n')}\n`
-          : '';
-
-      writeTextAtomic(this.filePath, payload, {
-        mode: 0o600,
-        tempPrefix: '.pure-history-',
-      });
-
       // Preserve original monotonic `seq` values strictly in disk arrival order so surviving
-      // entries never invert relative order and in-flight cursors stay consistent.
+      // entries never invert relative order and in-flight cursors stay consistent across restarts.
       const existingSeqById = new Map<string, number>();
       for (let i = 0; i < this.records.length; i += 1) {
         const rec = this.records[i]!;
@@ -728,16 +1254,19 @@ export class PureHistoryStore {
 
       const nextRecords: IndexedHistoryRecord[] = [];
       const nextSeenIds = new Set<string>();
+      const diskLines: string[] = [];
       let prevAssignedSeq = -1;
-      for (let i = 0; i < remainingEntries.length; i += 1) {
-        const entry = remainingEntries[i]!;
-        const existingSeq = existingSeqById.get(entry.id);
+      for (let i = 0; i < remainingRecords.length; i += 1) {
+        const item = remainingRecords[i]!;
+        const entry = item.entry;
+        const candidateSeq = item.persistedSeq ?? existingSeqById.get(entry.id);
         const seq =
-          existingSeq !== undefined && existingSeq > prevAssignedSeq
-            ? existingSeq
+          candidateSeq !== undefined && candidateSeq > prevAssignedSeq
+            ? candidateSeq
             : allocateFileSeq(this.canonicalFilePath, Math.max(this.nextSeq, prevAssignedSeq + 1));
         prevAssignedSeq = seq;
         nextSeenIds.add(entry.id);
+        diskLines.push(JSON.stringify({ ...entry, _seq: seq }));
         nextRecords.push({
           entry,
           haystack: buildSearchHaystack(entry),
@@ -745,6 +1274,13 @@ export class PureHistoryStore {
           seq,
         });
       }
+
+      const payload = diskLines.length > 0 ? `${diskLines.join('\n')}\n` : '';
+      writeTextAtomic(this.filePath, payload, {
+        mode: 0o600,
+        tempPrefix: '.pure-history-',
+      });
+
       const nextFloor = Math.max(this.nextSeq, prevAssignedSeq + 1);
       bumpFileSeqFloor(this.canonicalFilePath, nextFloor);
       nextRecords.sort(compareRecordsNewestFirst);
@@ -799,10 +1335,29 @@ export class PureHistoryStore {
       return false;
     }
     const projectIdFilter = normalizeOptionalId(options.projectId);
-    if (projectIdFilter && entry.projectId !== projectIdFilter) {
+    if (projectIdFilter) {
+      if (projectIdFilter === UNSCOPED_PROJECT_FILTER) {
+        if (entry.projectId !== undefined) return false;
+      } else if (entry.projectId !== projectIdFilter) {
+        return false;
+      }
+    }
+    const taskIdFilter = normalizeOptionalId(options.taskId);
+    if (taskIdFilter && entry.taskId !== taskIdFilter) {
       return false;
     }
     if (options.role && entry.role !== options.role) {
+      return false;
+    }
+    if (options.entryKind) {
+      const effectiveKind: HistoryEntryKind =
+        entry.entryKind ??
+        (entry.role === 'user' ? 'user' : entry.terminationReason ? 'termination' : 'reply');
+      if (effectiveKind !== options.entryKind) {
+        return false;
+      }
+    }
+    if (options.terminationReason && entry.terminationReason !== options.terminationReason) {
       return false;
     }
     const sinceFilter = normalizeOptionalId(options.since);
@@ -868,7 +1423,7 @@ export class PureHistoryStore {
         // fallback so forged/invalid cursors (e.g. `{ at: "zzz", id: "missing" }`) fail closed,
         // while exact cursors emitted for existing legacy non-ISO records still paginate above.
         if (!isValidIsoTimestamp(decodedCursor.at)) {
-          throw new Error('Invalid history search cursor.');
+          throw new InvalidHistoryCursorError();
         }
         // Cursor item was deleted or filtered out: advance to the first item strictly after the
         // cursor in newest-first order (including remaining same-timestamp entries with lower seq).

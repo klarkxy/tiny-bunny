@@ -101,6 +101,9 @@ import type {
   FolderGrant,
   FolderRef,
   HistoryEntry,
+  HistoryEntryContext,
+  HistorySearchOptions,
+  HistorySearchPage,
   LibraryItem,
   MiniApp,
   MiniMaxModelSource,
@@ -863,6 +866,14 @@ const bridge: BunnyBridge = {
 
   searchHistory(q: string): Promise<readonly HistoryEntry[]> {
     return ipcRenderer.invoke(IPC_CHANNELS.searchHistory, q)
+  },
+
+  queryHistory(q: string, options?: HistorySearchOptions): Promise<HistorySearchPage> {
+    return ipcRenderer.invoke(IPC_CHANNELS.queryHistory, q, options)
+  },
+
+  locateHistoryEntry(entryId: string, contextRadius?: number): Promise<HistoryEntryContext | null> {
+    return ipcRenderer.invoke(IPC_CHANNELS.locateHistoryEntry, entryId, contextRadius)
   },
 
   markNoticeRead(noticeId: string): Promise<void> {

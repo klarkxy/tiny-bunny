@@ -1,4 +1,10 @@
-import type { ChatMessage, HistoryEntry } from './conversation.js'
+import type {
+  ChatMessage,
+  HistoryEntry,
+  HistoryEntryContext,
+  HistorySearchOptions,
+  HistorySearchPage,
+} from './conversation.js'
 import type { PermissionResponse, QuestionResponse } from './cards.js'
 import type { CoreEvent, EventSubscription } from './events.js'
 import type { Settings, SettingsChange } from './settings.js'
@@ -31,6 +37,8 @@ export interface BunnyBridge {
     mode?: 'miniapp' | 'system' | 'link',
   ): Promise<ArtifactOpenResult>
   searchHistory(q: string): Promise<readonly HistoryEntry[]>
+  queryHistory?(query: string, options?: HistorySearchOptions): Promise<HistorySearchPage>
+  locateHistoryEntry?(entryId: string, contextRadius?: number): Promise<HistoryEntryContext | null>
   markNoticeRead(noticeId: string): Promise<void>
   readMessages(sessionId: string): Promise<readonly ChatMessage[]>
   listMiniApps(): Promise<readonly MiniApp[]>

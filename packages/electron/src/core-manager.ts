@@ -155,6 +155,9 @@ import type {
   DetailTurnOver,
   EventSubscription,
   HistoryEntry,
+  HistoryEntryContext,
+  HistorySearchOptions,
+  HistorySearchPage,
   LibraryItem,
   MiniApp,
   MiniMaxModelSource,
@@ -1954,6 +1957,107 @@ export class CoreManager {
       'GET',
       `/v1/history/search?q=${encodeURIComponent(q)}`,
     )
+  }
+
+  async queryHistory(q: string, options?: HistorySearchOptions): Promise<HistorySearchPage> {
+    const params = new URLSearchParams()
+    params.set('q', q)
+    if (options?.scope) params.set('scope', options.scope)
+    if (options?.source) {
+      params.set(
+        'source',
+        options.source.kind === 'bunny' ? 'bunny' : `miniapp:${options.source.appId}`,
+      )
+    }
+    if (options?.appId) params.set('appId', options.appId)
+    if (options?.sessionId) params.set('sessionId', options.sessionId)
+    if (options?.segmentId) params.set('segmentId', options.segmentId)
+    if (options?.projectId) params.set('projectId', options.projectId)
+    if (options?.taskId) params.set('taskId', options.taskId)
+    if (options?.role) params.set('role', options.role)
+    if (options?.entryKind) params.set('entryKind', options.entryKind)
+    if (options?.terminationReason) params.set('terminationReason', options.terminationReason)
+    if (options?.since) params.set('since', options.since)
+    if (options?.until) params.set('until', options.until)
+    if (typeof options?.hasArtifacts === 'boolean') {
+      params.set('hasArtifacts', String(options.hasArtifacts))
+    }
+    if (options?.cursor) params.set('cursor', options.cursor)
+    if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) {
+      params.set('limit', String(Math.floor(options.limit)))
+    }
+    try {
+      return await this.request<HistorySearchPage>('GET', `/v1/history/query?${params.toString()}`)
+    } catch (err) {
+      // Graceful backward compatibility when attached to an older Core daemon without `/v1/history/query`.
+      if (err instanceof CoreHttpError && err.statusCode === 404) {
+        const isDefaultWorkspaceOnly = options?.projectId?.trim() === '__default__'
+        const hasAdvancedFilters = Boolean(
+          (options?.scope && options.scope !== 'all') ||
+            options?.source ||
+            options?.appId ||
+            options?.sessionId ||
+            options?.segmentId ||
+            (options?.projectId && !isDefaultWorkspaceOnly) ||
+            options?.taskId ||
+            options?.role ||
+            options?.entryKind ||
+            options?.terminationReason ||
+            options?.since ||
+            options?.until ||
+            options?.hasArtifacts !== undefined ||
+            options?.cursor,
+        )
+        if (!hasAdvancedFilters) {
+          const legacyItems = await this.searchHistory(q)
+          const filtered = isDefaultWorkspaceOnly
+            ? legacyItems.filter((item) => !item.projectId)
+            : legacyItems
+          const limit =
+            typeof options?.limit === 'number' &&
+            Number.isFinite(options.limit) &&
+            options.limit > 0
+              ? Math.floor(options.limit)
+              : undefined
+          const items = limit !== undefined ? filtered.slice(0, limit) : filtered
+          return {
+            items,
+            hasMore: items.length < filtered.length,
+            totalMatched: filtered.length,
+          }
+        }
+        throw new Error(
+          '当前连接的 Core 服务版本较旧，不支持历史范围筛选或分页，请重启应用以更新 Core 服务。',
+        )
+      }
+      throw err
+    }
+  }
+
+  async locateHistoryEntry(
+    entryId: string,
+    contextRadius?: number,
+  ): Promise<HistoryEntryContext | null> {
+    const suffix =
+      typeof contextRadius === 'number' && Number.isFinite(contextRadius)
+        ? `?radius=${encodeURIComponent(String(Math.floor(contextRadius)))}`
+        : ''
+    try {
+      return await this.request<HistoryEntryContext>(
+        'GET',
+        `/v1/history/entries/${encodeURIComponent(entryId)}/context${suffix}`,
+      )
+    } catch (err) {
+      if (err instanceof CoreHttpError && err.statusCode === 404) {
+        if (/^Route not found:\s*GET\s+/iu.test(err.message)) {
+          throw new Error(
+            '当前连接的 Core 服务版本较旧，不支持历史前后文定位，请重启应用以更新 Core 服务。',
+          )
+        }
+        return null
+      }
+      throw err
+    }
   }
 
   markNoticeRead(noticeId: string): Promise<void> {

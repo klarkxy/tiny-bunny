@@ -86,10 +86,17 @@ export {
 } from './smoke-runner.js';
 
 export {
+  InvalidHistoryCursorError,
   PureHistoryStore,
+  createTerminationHistoryEntry,
   ensureHistoryDirSync,
   extractPureHistoryEntries,
+  isValidStrictHistoryTimestamp,
   sanitizeHistoryEntry,
+  sanitizePureHistoryText,
+  tokenizeHistoryQuery,
+  type CreateTerminationHistoryEntryInput,
+  type PureHistoryExtractMetadata,
   type PureHistorySearchOptions,
   type PureHistoryStoreOptions,
 } from './history/index.js';

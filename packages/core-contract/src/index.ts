@@ -1,5 +1,11 @@
 /** Private Electron Main ↔ Core transport contract. Never import from Renderer. */
-import type { ChatMessage, HistoryEntry } from '../../shared-contract/src/conversation.js'
+import type {
+  ChatMessage,
+  HistoryEntry,
+  HistoryEntryContext,
+  HistorySearchOptions,
+  HistorySearchPage,
+} from '../../shared-contract/src/conversation.js'
 import type { PermissionResponse, QuestionResponse } from '../../shared-contract/src/cards.js'
 import type { CoreEvent, EventSubscription } from '../../shared-contract/src/events.js'
 import type { Settings, SettingsChange } from '../../shared-contract/src/settings.js'
@@ -793,7 +799,10 @@ export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknow
       import('@tiny-bunny/shared-contract').ArtifactOpenResult
     >
   >
-  'GET /v1/history/search': Get<readonly HistoryEntry[], { q: string }>
+  'GET /v1/history/search': Get<readonly HistoryEntry[], { q: string } & HistorySearchOptions>
+  'GET /v1/history/query': Get<HistorySearchPage, { q?: string } & HistorySearchOptions>
+  'GET /v1/history/entries/:id/context': ById<Get<HistoryEntryContext, { radius?: number }>>
+  'DELETE /v1/history/entries/:id': ById<Command<undefined, { readonly deleted: number }>>
   'GET /v1/sessions/:id/messages': ById<Get<readonly ChatMessage[]>>
   'POST /v1/miniapps/:id/turn-over': ById<Command<DetailTurnOver>>
   'GET /v1/miniapps': Get<readonly MiniApp[]>

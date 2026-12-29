@@ -70,6 +70,10 @@ import type {
   DetailTurnOver,
   FolderGrant,
   FolderRef,
+  HistoryEntryKind,
+  HistorySearchOptions,
+  HistorySearchScope,
+  HistoryTerminationReason,
   MiniMaxModelSource,
   ModelRef,
   PermissionResponse,
@@ -711,6 +715,127 @@ function assertCliSkillPreviewSource(value: unknown): CoreSkillPreviewInput {
     throw new Error('技能链接仅支持远端 https:// 链接，不支持本地路径或明文 HTTP。')
   }
   return { url: parsed.toString() }
+}
+
+const VALID_HISTORY_SCOPES = new Set<HistorySearchScope>(['all', 'bunny', 'miniapp'])
+const VALID_HISTORY_ENTRY_KINDS = new Set<HistoryEntryKind>([
+  'user',
+  'reply',
+  'report',
+  'termination',
+])
+const VALID_HISTORY_TERMINATION_REASONS = new Set<HistoryTerminationReason>([
+  'failed',
+  'aborted',
+  'interrupted',
+  'no-reply',
+])
+
+function assertHistorySearchOptions(value: unknown): HistorySearchOptions | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid history search options.')
+  }
+  const raw = value as Record<string, unknown>
+  const out: {
+    scope?: HistorySearchScope
+    source?: { kind: 'bunny' } | { kind: 'miniapp'; appId: string }
+    appId?: string
+    sessionId?: string
+    segmentId?: string
+    projectId?: string
+    taskId?: string
+    role?: 'user' | 'assistant'
+    entryKind?: HistoryEntryKind
+    terminationReason?: HistoryTerminationReason
+    since?: string
+    until?: string
+    hasArtifacts?: boolean
+    cursor?: string
+    limit?: number
+  } = {}
+
+  if (raw.scope !== undefined) {
+    if (typeof raw.scope !== 'string' || !VALID_HISTORY_SCOPES.has(raw.scope as HistorySearchScope)) {
+      throw new Error('Invalid history search scope.')
+    }
+    out.scope = raw.scope as HistorySearchScope
+  }
+  if (raw.source !== undefined) {
+    if (!raw.source || typeof raw.source !== 'object' || Array.isArray(raw.source)) {
+      throw new Error('Invalid history search source.')
+    }
+    const src = raw.source as Record<string, unknown>
+    if (src.kind === 'bunny') {
+      out.source = { kind: 'bunny' }
+    } else if (src.kind === 'miniapp' && typeof src.appId === 'string' && src.appId.trim()) {
+      out.source = { kind: 'miniapp', appId: src.appId.trim() }
+    } else {
+      throw new Error('Invalid history search source.')
+    }
+  }
+  const copyOptStr = (
+    key: 'appId' | 'sessionId' | 'segmentId' | 'projectId' | 'taskId' | 'since' | 'until' | 'cursor',
+  ) => {
+    if (raw[key] === undefined) return
+    if (typeof raw[key] !== 'string') {
+      throw new Error(`Invalid history search ${key}.`)
+    }
+    const trimmed = raw[key].trim()
+    if (trimmed) out[key] = trimmed
+  }
+  copyOptStr('appId')
+  copyOptStr('sessionId')
+  copyOptStr('segmentId')
+  copyOptStr('projectId')
+  copyOptStr('taskId')
+  copyOptStr('since')
+  copyOptStr('until')
+  copyOptStr('cursor')
+
+  if (raw.role !== undefined) {
+    if (raw.role !== 'user' && raw.role !== 'assistant') {
+      throw new Error('Invalid history search role.')
+    }
+    out.role = raw.role
+  }
+  if (raw.entryKind !== undefined) {
+    if (
+      typeof raw.entryKind !== 'string' ||
+      !VALID_HISTORY_ENTRY_KINDS.has(raw.entryKind as HistoryEntryKind)
+    ) {
+      throw new Error('Invalid history search entryKind.')
+    }
+    out.entryKind = raw.entryKind as HistoryEntryKind
+  }
+  if (raw.terminationReason !== undefined) {
+    if (
+      typeof raw.terminationReason !== 'string' ||
+      !VALID_HISTORY_TERMINATION_REASONS.has(raw.terminationReason as HistoryTerminationReason)
+    ) {
+      throw new Error('Invalid history search terminationReason.')
+    }
+    out.terminationReason = raw.terminationReason as HistoryTerminationReason
+  }
+  if (raw.hasArtifacts !== undefined) {
+    if (typeof raw.hasArtifacts !== 'boolean') {
+      throw new Error('Invalid history search hasArtifacts.')
+    }
+    out.hasArtifacts = raw.hasArtifacts
+  }
+  if (raw.limit !== undefined) {
+    if (
+      typeof raw.limit !== 'number' ||
+      !Number.isSafeInteger(raw.limit) ||
+      raw.limit < 1 ||
+      raw.limit > 500
+    ) {
+      throw new Error('Invalid history search limit.')
+    }
+    out.limit = raw.limit
+  }
+
+  return out
 }
 
 function assertAttachmentRefs(value: unknown, field: string): AttachmentRef[] {
@@ -1751,6 +1876,35 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           assertTrustedSender(event)
           const query = typeof q === 'string' ? q : ''
           return coreManager.searchHistory(query)
+        },
+      ],
+      [
+        IPC_CHANNELS.queryHistory,
+        (event, q, options) => {
+          assertTrustedSender(event)
+          const query = typeof q === 'string' ? q : ''
+          const validated = assertHistorySearchOptions(options)
+          return coreManager.queryHistory(query, validated)
+        },
+      ],
+      [
+        IPC_CHANNELS.locateHistoryEntry,
+        (event, entryId, contextRadius) => {
+          assertTrustedSender(event)
+          const validEntryId = assertNonEmptyString(entryId, 'entryId')
+          let radius: number | undefined
+          if (contextRadius !== undefined) {
+            if (
+              typeof contextRadius !== 'number' ||
+              !Number.isSafeInteger(contextRadius) ||
+              contextRadius < 0 ||
+              contextRadius > 20
+            ) {
+              throw new Error('Invalid contextRadius: expected integer between 0 and 20.')
+            }
+            radius = contextRadius
+          }
+          return coreManager.locateHistoryEntry(validEntryId, radius)
         },
       ],
       [
