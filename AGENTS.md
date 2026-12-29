@@ -13,12 +13,13 @@ This file documents the local setup, code quality and Git hook guardrails, build
 
 First-party code lives under `packages/` and `scripts/`.
 
-The following paths are excluded from linting and formatting and must not be modified by automated lint/format passes:
+The following paths are excluded from linting and formatting (`biome.json` and `lefthook.yml`) and must not be modified by automated lint/format passes:
 
-- `vendor/minimax-code/` (upstream git submodule)
+- `vendor/` (including the `vendor/minimax-code/` upstream git submodule)
 - `patches/` (upstream patch files)
 - `dist/`, `out/`, `release/` (build outputs)
 - `node_modules/`, `pnpm-lock.yaml`
+- `**/*.md` (Markdown files; excluded in `biome.json` and outside `lefthook.yml`'s code-file glob)
 
 ## Environment Hygiene
 
@@ -54,7 +55,7 @@ Run all commands from the repository root:
 - Run `pnpm run check` and `pnpm run typecheck` before committing or opening a pull request.
 - Do not bypass pre-commit hooks with `--no-verify`.
 - Do not silence lint diagnostics with broad ignore comments or weakened global rules; fix the underlying code issue instead.
-- If a commit is blocked by formatting drift, run `pnpm run format` (or `pnpm exec biome check --write .`), review the diff, re-stage your files, and commit again.
+- If a commit is blocked by formatting drift, run `pnpm run format` (formatting only) — or `pnpm exec biome check --write .` if you also want to apply safe lint fixes and import organization — then review the diff, re-stage your files, and commit again.
 
 ## Stage 1: Setup, Build, and Headless Core Checks
 
