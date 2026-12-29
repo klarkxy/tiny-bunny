@@ -1,9 +1,12 @@
 export {
   PureHistoryStore,
+  createTerminationHistoryEntry,
   ensureHistoryDirSync,
   extractPureHistoryEntries,
   sanitizeHistoryEntry,
+  sanitizePureHistoryText,
   tokenizeHistoryQuery,
+  type CreateTerminationHistoryEntryInput,
   type PureHistoryExtractMetadata,
   type PureHistorySearchOptions,
   type PureHistoryStoreOptions,

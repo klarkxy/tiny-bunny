@@ -24,6 +24,8 @@ import type {
   CoreEvent,
   DetailState,
   HistoryEntry,
+  HistoryEntryContext,
+  HistorySearchPage,
   SendConversationResult,
   Settings,
   TurnOverConfirmation,
@@ -5484,6 +5486,415 @@ export async function runM1ServerVerify(options: {
     assert.equal(noNlReloaded.currentCursor(), 'ev-2');
     assert.equal(noNlReloaded.listAfter('ev-0').length, 2);
     pass('CoreEventLog compaction, tail-only reads, multibyte UTF-8 chunk boundaries, and tail repair verified');
+
+    // 25. #39 & #42: Automatic per-turn/stopped/failed/crash-recovery archiving, sentinel stripping,
+    //     unexecuted-draft exclusion, and HTTP /v1/history/query + /context + DELETE end-to-end.
+    const w3HistDir = path.join(dataDir, 'w3-history-e2e');
+    const w3WorkspaceDir = path.join(dataDir, 'w3-workspace-project');
+    mkdirSync(w3WorkspaceDir, { recursive: true });
+    const w3Server = await startCoreServer({
+      dataDir: w3HistDir,
+      runtimeMode: 'offline',
+      offlineTurnDelayMs: 250,
+      defaultWorkspaceDir: w3WorkspaceDir,
+      writeIpcFile: false,
+    });
+    let w3Restarted: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    try {
+      // (a) Thinking & tool sentinels must never enter Pure History or search index.
+      const sentinelAppended = await w3Server.engine.history.appendEntries([
+        {
+          id: 'w3-sentinel-mixed',
+          at: '2026-04-04T08:00:00.000Z',
+          source: { kind: 'bunny' },
+          segmentId: 'seg-w3-s',
+          role: 'assistant',
+          phase: 'final',
+          text: '<think>THINK_SENTINEL_NEVER_ARCHIVE</think>可见结论：审批 klarkxy/tiny-bunny #42 已通过<tool_call>TOOL_SENTINEL_NEVER_ARCHIVE</tool_call>',
+          artifacts: [{ id: 'art-w3-1', title: '跨终端发布清单' }],
+          projectId: 'proj-w3-a',
+        },
+        {
+          id: 'w3-sentinel-only',
+          at: '2026-04-04T08:00:01.000Z',
+          source: { kind: 'bunny' },
+          segmentId: 'seg-w3-s',
+          role: 'assistant',
+          phase: 'final',
+          text: '<thinking>ONLY_THINKING_SENTINEL</thinking><tool_result>RAW_TOOL_OUTPUT_SENTINEL</tool_result>',
+          artifacts: [],
+        },
+      ]);
+      assert.equal(sentinelAppended.length, 1, 'Purely thinking/tool entry must be dropped completely');
+      assert.equal(
+        sentinelAppended[0]?.text,
+        '可见结论：审批 klarkxy/tiny-bunny #42 已通过',
+        'Forbidden thinking/tool XML blocks must be stripped from persisted Pure History text',
+      );
+      const sentinelSearch = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?q=THINK_SENTINEL_NEVER_ARCHIVE',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(sentinelSearch.totalMatched, 0, 'Thinking sentinel must never be searchable');
+      const toolSentinelSearch = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?q=TOOL_SENTINEL_NEVER_ARCHIVE',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(toolSentinelSearch.totalMatched, 0, 'Tool sentinel must never be searchable');
+      const rawDiskAfterSentinel = readFileSync(w3Server.engine.history.filePath, 'utf8');
+      assert.ok(!rawDiskAfterSentinel.includes('THINK_SENTINEL_NEVER_ARCHIVE'));
+      assert.ok(!rawDiskAfterSentinel.includes('TOOL_SENTINEL_NEVER_ARCHIVE'));
+      assert.ok(!rawDiskAfterSentinel.includes('ONLY_THINKING_SENTINEL'));
+      assert.ok(!rawDiskAfterSentinel.includes('RAW_TOOL_OUTPUT_SENTINEL'));
+
+      // (b) Completed Bunny & MiniApp turns archive immediately WITHOUT manual turn-over,
+      //     and unexecuted MiniApp drafts are NEVER archived.
+      w3Server.engine.miniAppGateway.restoreDraft('notes', 'UNEXECUTED_DRAFT_NEVER_ARCHIVE');
+      const bunnyTurnRes = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        body: JSON.stringify({
+          requestId: 'w3-bunny-auto-1',
+          deliveryMode: 'send',
+          text: '请确认跨终端审批状态 klarkxy/tiny-bunny #42',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(bunnyTurnRes.status, 200);
+      const miniAppTurnRes = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        body: JSON.stringify({
+          requestId: 'w3-miniapp-auto-1',
+          deliveryMode: 'send',
+          text: '请整理 MiniApp 随手写版本说明',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(miniAppTurnRes.status, 200);
+      await w3Server.engine.waitForIdle();
+
+      const autoArchivedBunny = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?q=' + encodeURIComponent('跨终端 审批 #42') + '&scope=bunny',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.ok(
+        autoArchivedBunny.items.some((e) => e.role === 'user' && e.entryKind === 'user' && e.projectId),
+        'Bunny turn must be auto-archived immediately after completion without manual turn-over',
+      );
+      assert.ok(
+        autoArchivedBunny.items.some((e) => e.role === 'assistant' && e.phase === 'final'),
+        'Bunny final reply must be auto-archived immediately after completion',
+      );
+      const autoArchivedMiniApp = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?scope=miniapp&appId=notes&q=' + encodeURIComponent('随手写版本说明'),
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(
+        autoArchivedMiniApp.items.filter((e) => e.role === 'user').length,
+        1,
+        'MiniApp turn must be auto-archived without manual turn-over',
+      );
+      const draftSearch = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?q=UNEXECUTED_DRAFT_NEVER_ARCHIVE',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(draftSearch.totalMatched, 0, 'Unexecuted MiniApp draft must never be archived');
+
+      // (c) Stopped/aborted turn without final reply archives user prompt + terminationReason:'aborted'.
+      const slowAbortSend = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        body: JSON.stringify({
+          requestId: 'w3-bunny-abort-1',
+          deliveryMode: 'send',
+          text: 'W3_ABORTED_TURN_PROMPT',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(slowAbortSend.status, 200);
+      const stopRes = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/stop',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        body: '{}',
+      });
+      assert.equal(stopRes.status, 204);
+      await w3Server.engine.waitForIdle();
+
+      const abortedQuery = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?entryKind=termination&terminationReason=aborted',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(
+        abortedQuery.items.length,
+        1,
+        'Explicitly stopped turn must record a termination history entry with terminationReason=aborted',
+      );
+      const abortedUserQuery = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?q=W3_ABORTED_TURN_PROMPT&role=user',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(
+        abortedUserQuery.items.length,
+        1,
+        'Aborted turn must preserve the original user prompt in Pure History',
+      );
+
+      // (d) Manual turn-over afterward must produce ZERO duplicate entries.
+      const totalBeforeTurnOver = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?q=&limit=500',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>().totalMatched;
+      const w3TurnOver = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'POST',
+        path: '/v1/turn-over',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+      });
+      assert.equal(w3TurnOver.status, 204);
+      const totalAfterTurnOver = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?q=&limit=500',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>().totalMatched;
+      assert.equal(
+        totalAfterTurnOver,
+        totalBeforeTurnOver,
+        'Manual turn-over after automatic per-turn archiving must never duplicate archived entries',
+      );
+
+      // (e) HTTP pagination, validation guards (400), /context locate (200 & 404), and DELETE consistency.
+      const page1 = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?limit=2',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(page1.items.length, 2);
+      assert.equal(page1.hasMore, true);
+      assert.ok(page1.nextCursor);
+      const page2 = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: `/v1/history/query?limit=2&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.ok(page2.items.length >= 1);
+      assert.ok(
+        !page2.items.some((item) => page1.items.some((p1) => p1.id === item.id)),
+        'Cursor pagination page 2 must not repeat page 1 items',
+      );
+
+      const badCursorRes = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'GET',
+        path: '/v1/history/query?cursor=not-valid-cursor!!!',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+      });
+      assert.equal(badCursorRes.status, 400, 'Malformed history cursor must return 400');
+
+      const badScopeRes = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'GET',
+        path: '/v1/history/query?scope=unknown-scope',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+      });
+      assert.equal(badScopeRes.status, 400, 'Unknown history scope must return 400');
+
+      const artifactOnly = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?hasArtifacts=true',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.deepEqual(
+        artifactOnly.items.map((e) => e.id),
+        ['w3-sentinel-mixed'],
+        'hasArtifacts=true must return only entries with artifact refs',
+      );
+
+      const locatedRes = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'GET',
+        path: `/v1/history/entries/${encodeURIComponent(abortedUserQuery.items[0]!.id)}/context?radius=2`,
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+      });
+      assert.equal(locatedRes.status, 200);
+      const locatedCtx = locatedRes.json<HistoryEntryContext>();
+      assert.equal(locatedCtx.location.source.kind, 'bunny');
+      assert.ok(
+        locatedCtx.after.some((e) => e.terminationReason === 'aborted'),
+        'Context around aborted prompt must include the sibling termination entry',
+      );
+
+      const missingCtxRes = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'GET',
+        path: '/v1/history/entries/non-existent-entry-id/context',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+      });
+      assert.equal(missingCtxRes.status, 404);
+
+      const deleteRes = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'DELETE',
+        path: '/v1/history/entries/w3-sentinel-mixed',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+      });
+      assert.equal(deleteRes.status, 200);
+      assert.equal(deleteRes.json<{ deleted: number }>().deleted, 1);
+      const afterDeleteQuery = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?hasArtifacts=true',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(afterDeleteQuery.totalMatched, 0, 'Deleted history entry must vanish from HTTP query immediately');
+
+      // (f) Disk write failure retry + crash-recovery backfill on restart with zero duplicates.
+      const histFilePath = w3Server.engine.history.filePath;
+      const histBackup = readFileSync(histFilePath, 'utf8');
+      rmSync(histFilePath, { force: true });
+      mkdirSync(histFilePath, { recursive: true });
+      try {
+        const failDiskSend = await rawHttpRequest({
+          port: w3Server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+          body: JSON.stringify({
+            requestId: 'w3-disk-fail-retry-1',
+            deliveryMode: 'send',
+            text: 'W3_DISK_RETRY_RECOVERED',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        assert.equal(failDiskSend.status, 200);
+        await w3Server.engine.waitForIdle();
+      } finally {
+        rmSync(histFilePath, { recursive: true, force: true });
+        writeFileSync(histFilePath, histBackup, 'utf8');
+      }
+      // Next close/flush retries pending failed archive entries durably!
+      await w3Server.close();
+
+      // Inject an unarchived persisted message into state.json to simulate pre-archive crash,
+      // then restart Core and verify BOTH retry-recovered and crash-backfilled entries exist once!
+      const rawW3State = JSON.parse(readFileSync(path.join(w3HistDir, 'state.json'), 'utf8')) as {
+        bunny: { segmentId: string; messages: Array<Record<string, unknown>> };
+      };
+      rawW3State.bunny.messages.push({
+        id: 'msg-u-crash-backfill-1',
+        at: '2026-04-04T09:00:00.000Z',
+        kind: 'user',
+        text: 'W3_CRASH_BACKFILL_RECOVERED',
+        attachments: [],
+        folders: [],
+      });
+      writeFileSync(path.join(w3HistDir, 'state.json'), `${JSON.stringify(rawW3State, null, 2)}\n`, 'utf8');
+
+      w3Restarted = await startCoreServer({
+        dataDir: w3HistDir,
+        runtimeMode: 'offline',
+        defaultWorkspaceDir: w3WorkspaceDir,
+        writeIpcFile: false,
+      });
+      await w3Restarted.engine.waitForIdle();
+      const retryRecovered = (
+        await rawHttpRequest({
+          port: w3Restarted.port,
+          method: 'GET',
+          path: '/v1/history/query?q=W3_DISK_RETRY_RECOVERED&role=user',
+          headers: authHeaders(w3Restarted.ownerToken, w3Restarted.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(
+        retryRecovered.items.length,
+        1,
+        'Transient disk archive failure must retry and survive restart without loss or duplication',
+      );
+      const crashBackfilled = (
+        await rawHttpRequest({
+          port: w3Restarted.port,
+          method: 'GET',
+          path: '/v1/history/query?q=W3_CRASH_BACKFILL_RECOVERED&role=user',
+          headers: authHeaders(w3Restarted.ownerToken, w3Restarted.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(
+        crashBackfilled.items.length,
+        1,
+        'Unarchived active-segment messages persisted in state.json must backfill automatically on startup',
+      );
+      const deletedStillGone = (
+        await rawHttpRequest({
+          port: w3Restarted.port,
+          method: 'GET',
+          path: '/v1/history/query?hasArtifacts=true',
+          headers: authHeaders(w3Restarted.ownerToken, w3Restarted.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(deletedStillGone.totalMatched, 0, 'Deleted entry must remain absent after Core restart');
+      pass('W3 Pure History auto-archiving (turns/aborts/retry/crash-backfill, sentinel stripping) & HTTP /v1/history/query/context/delete (#39, #42) verified');
+    } finally {
+      await w3Server.close().catch(() => undefined);
+      await w3Restarted?.close().catch(() => undefined);
+    }
 
     return {
       passed: true,

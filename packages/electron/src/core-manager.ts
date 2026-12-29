@@ -155,6 +155,9 @@ import type {
   DetailTurnOver,
   EventSubscription,
   HistoryEntry,
+  HistoryEntryContext,
+  HistorySearchOptions,
+  HistorySearchPage,
   LibraryItem,
   MiniApp,
   MiniMaxModelSource,
@@ -1910,6 +1913,51 @@ export class CoreManager {
       'GET',
       `/v1/history/search?q=${encodeURIComponent(q)}`,
     )
+  }
+
+  queryHistory(q: string, options?: HistorySearchOptions): Promise<HistorySearchPage> {
+    const params = new URLSearchParams()
+    params.set('q', q)
+    if (options?.scope) params.set('scope', options.scope)
+    if (options?.appId) params.set('appId', options.appId)
+    if (options?.sessionId) params.set('sessionId', options.sessionId)
+    if (options?.segmentId) params.set('segmentId', options.segmentId)
+    if (options?.projectId) params.set('projectId', options.projectId)
+    if (options?.taskId) params.set('taskId', options.taskId)
+    if (options?.role) params.set('role', options.role)
+    if (options?.entryKind) params.set('entryKind', options.entryKind)
+    if (options?.terminationReason) params.set('terminationReason', options.terminationReason)
+    if (options?.since) params.set('since', options.since)
+    if (options?.until) params.set('until', options.until)
+    if (typeof options?.hasArtifacts === 'boolean') {
+      params.set('hasArtifacts', String(options.hasArtifacts))
+    }
+    if (options?.cursor) params.set('cursor', options.cursor)
+    if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) {
+      params.set('limit', String(Math.floor(options.limit)))
+    }
+    return this.request<HistorySearchPage>('GET', `/v1/history/query?${params.toString()}`)
+  }
+
+  async locateHistoryEntry(
+    entryId: string,
+    contextRadius?: number,
+  ): Promise<HistoryEntryContext | null> {
+    const suffix =
+      typeof contextRadius === 'number' && Number.isFinite(contextRadius)
+        ? `?radius=${encodeURIComponent(String(Math.floor(contextRadius)))}`
+        : ''
+    try {
+      return await this.request<HistoryEntryContext>(
+        'GET',
+        `/v1/history/entries/${encodeURIComponent(entryId)}/context${suffix}`,
+      )
+    } catch (err) {
+      if (err instanceof CoreHttpError && err.statusCode === 404) {
+        return null
+      }
+      throw err
+    }
   }
 
   markNoticeRead(noticeId: string): Promise<void> {

@@ -622,4 +622,82 @@ describe('CoreManager probing and reactive retry', () => {
 
     unsub()
   })
+
+  it('queryHistory serializes filter params and locateHistoryEntry returns null on 404', async () => {
+    const dataDir = makeDataDir()
+    const seenUrls: string[] = []
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-hist-1',
+      onRequest: (req, res, url) => {
+        if (req.method === 'GET' && url.pathname === '/v1/history/query') {
+          seenUrls.push(url.pathname + url.search)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              items: [],
+              hasMore: false,
+              totalMatched: 0,
+            }),
+          )
+          return true
+        }
+        if (req.method === 'GET' && url.pathname === '/v1/history/entries/hit-1/context') {
+          seenUrls.push(url.pathname + url.search)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              entry: {
+                id: 'hit-1',
+                at: '2026-04-04T08:00:00.000Z',
+                source: { kind: 'bunny' },
+                segmentId: 'seg-1',
+                role: 'user',
+                text: '审批记录',
+                artifacts: [],
+              },
+              location: {
+                entryId: 'hit-1',
+                source: { kind: 'bunny' },
+                segmentId: 'seg-1',
+                at: '2026-04-04T08:00:00.000Z',
+              },
+              before: [],
+              after: [],
+            }),
+          )
+          return true
+        }
+        if (req.method === 'GET' && url.pathname === '/v1/history/entries/missing-1/context') {
+          res.writeHead(404, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'not found' } }))
+          return true
+        }
+        return false
+      },
+    })
+    cleanupServers.push(srv)
+    writeIpcDescriptor(dataDir, srv.port, 'tok-hist-1')
+
+    const cm = new CoreManager({ dataDir })
+    cleanupManagers.push(cm)
+
+    const page = await cm.queryHistory('跨终端', {
+      scope: 'miniapp',
+      appId: 'notes',
+      hasArtifacts: true,
+      limit: 25,
+    })
+    assert.equal(page.totalMatched, 0)
+    assert.ok(seenUrls[0]?.includes('scope=miniapp'))
+    assert.ok(seenUrls[0]?.includes('appId=notes'))
+    assert.ok(seenUrls[0]?.includes('hasArtifacts=true'))
+    assert.ok(seenUrls[0]?.includes('limit=25'))
+
+    const ctx = await cm.locateHistoryEntry('hit-1', 3)
+    assert.equal(ctx?.entry.id, 'hit-1')
+    assert.equal(seenUrls[1], '/v1/history/entries/hit-1/context?radius=3')
+
+    const missing = await cm.locateHistoryEntry('missing-1')
+    assert.equal(missing, null)
+  })
 })

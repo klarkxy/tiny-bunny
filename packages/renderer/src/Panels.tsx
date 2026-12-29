@@ -29,6 +29,12 @@ import type {
   CliSessionDiff,
   FolderGrant,
   FolderRef,
+  HistoryEntry,
+  HistoryEntryContext,
+  HistoryLocationRef,
+  HistorySearchOptions,
+  HistorySearchPage,
+  HistorySearchScope,
   InlineCard,
   MiniApp,
   ModelRef,
@@ -121,11 +127,17 @@ export interface BoardProps {
   readonly show: (tab?: BoardTab) => void
   readonly enter: (app: MiniApp) => void
   readonly history: readonly { readonly who: string; readonly text: string }[]
+  readonly historyPage?: HistorySearchPage
+  readonly historyLoadingMore?: boolean
   readonly board: BoardData
   readonly pendingCards: readonly InlineCard[]
   readonly selectedTaskId: string | null
   readonly onSelectTask: (taskId: string | null) => void
   readonly onSearch?: (query: string) => void
+  readonly onQueryHistory?: (query: string, options?: HistorySearchOptions) => void
+  readonly onLoadMoreHistory?: () => void
+  readonly onLocateHistory?: (entryId: string) => Promise<HistoryEntryContext | null>
+  readonly onJumpToHistory?: (location: HistoryLocationRef) => void
   readonly onOpenCliPanel?: (drawer: CliChatDrawerTab) => void
   readonly onReadTaskMessages?: (sessionId: string) => Promise<readonly ChatMessage[]>
   readonly cliBridges?: CliBridgesBridge
@@ -139,11 +151,17 @@ export const Board = memo(function Board({
   show,
   enter,
   history,
+  historyPage,
+  historyLoadingMore = false,
   board,
   pendingCards,
   selectedTaskId,
   onSelectTask,
   onSearch,
+  onQueryHistory,
+  onLoadMoreHistory,
+  onLocateHistory,
+  onJumpToHistory,
   onOpenCliPanel,
   onReadTaskMessages,
   cliBridges,
@@ -152,6 +170,12 @@ export const Board = memo(function Board({
   onTellBunny,
 }: BoardProps) {
   const [query, setQuery] = useState('')
+  const [historyScope, setHistoryScope] = useState<HistorySearchScope>('all')
+  const [historyArtifactsOnly, setHistoryArtifactsOnly] = useState(false)
+  const [locatedEntryId, setLocatedEntryId] = useState<string | null>(null)
+  const [locatedContext, setLocatedContext] = useState<HistoryEntryContext | null>(null)
+  const [locatingHistory, setLocatingHistory] = useState(false)
+  const locateSeqRef = useRef(0)
   const miniappsById = useMemo(() => {
     const map = new Map<string, MiniApp>()
     for (const app of board.miniapps) {
@@ -161,8 +185,37 @@ export const Board = memo(function Board({
   }, [board.miniapps])
   const onSearchRef = useRef(onSearch)
   onSearchRef.current = onSearch
+  const onQueryHistoryRef = useRef(onQueryHistory)
+  onQueryHistoryRef.current = onQueryHistory
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const lastDispatchedQueryRef = useRef('')
+  const lastDispatchedFilterDirtyRef = useRef(false)
+
+  const buildHistoryOptions = (
+    scope: HistorySearchScope,
+    artifactsOnly: boolean,
+  ): HistorySearchOptions | undefined => {
+    if (scope === 'all' && !artifactsOnly) return undefined
+    return {
+      ...(scope !== 'all' ? { scope } : {}),
+      ...(artifactsOnly ? { hasArtifacts: true } : {}),
+    }
+  }
+
+  const dispatchHistorySearch = (
+    nextQuery: string,
+    scope: HistorySearchScope,
+    artifactsOnly: boolean,
+  ) => {
+    lastDispatchedQueryRef.current = nextQuery
+    lastDispatchedFilterDirtyRef.current = scope !== 'all' || artifactsOnly
+    const opts = buildHistoryOptions(scope, artifactsOnly)
+    if (onQueryHistoryRef.current) {
+      onQueryHistoryRef.current(nextQuery, opts)
+    } else {
+      onSearchRef.current?.(nextQuery)
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -171,9 +224,18 @@ export const Board = memo(function Board({
         clearTimeout(searchTimerRef.current)
         searchTimerRef.current = undefined
       }
-      if (lastDispatchedQueryRef.current !== '' || hadPending) {
+      if (
+        lastDispatchedQueryRef.current !== '' ||
+        lastDispatchedFilterDirtyRef.current ||
+        hadPending
+      ) {
         lastDispatchedQueryRef.current = ''
-        onSearchRef.current?.('')
+        lastDispatchedFilterDirtyRef.current = false
+        if (onQueryHistoryRef.current) {
+          onQueryHistoryRef.current('', undefined)
+        } else {
+          onSearchRef.current?.('')
+        }
       }
     }
   }, [])
@@ -184,12 +246,66 @@ export const Board = memo(function Board({
       clearTimeout(searchTimerRef.current)
       searchTimerRef.current = undefined
     }
-    if (!onSearchRef.current) return
+    if (!onQueryHistoryRef.current && !onSearchRef.current) return
     searchTimerRef.current = setTimeout(() => {
       searchTimerRef.current = undefined
-      lastDispatchedQueryRef.current = value
-      onSearchRef.current?.(value)
+      dispatchHistorySearch(value, historyScope, historyArtifactsOnly)
     }, HISTORY_SEARCH_DEBOUNCE_MS)
+  }
+
+  const handleScopeFilterChange = (nextScope: HistorySearchScope) => {
+    setHistoryScope(nextScope)
+    setLocatedEntryId(null)
+    setLocatedContext(null)
+    if (searchTimerRef.current !== undefined) {
+      clearTimeout(searchTimerRef.current)
+      searchTimerRef.current = undefined
+    }
+    dispatchHistorySearch(query, nextScope, historyArtifactsOnly)
+  }
+
+  const handleArtifactsFilterToggle = () => {
+    const next = !historyArtifactsOnly
+    setHistoryArtifactsOnly(next)
+    setLocatedEntryId(null)
+    setLocatedContext(null)
+    if (searchTimerRef.current !== undefined) {
+      clearTimeout(searchTimerRef.current)
+      searchTimerRef.current = undefined
+    }
+    dispatchHistorySearch(query, historyScope, next)
+  }
+
+  const handleToggleHistoryContext = async (entry: HistoryEntry) => {
+    if (locatedEntryId === entry.id) {
+      locateSeqRef.current += 1
+      setLocatedEntryId(null)
+      setLocatedContext(null)
+      setLocatingHistory(false)
+      return
+    }
+    const seq = ++locateSeqRef.current
+    setLocatedEntryId(entry.id)
+    setLocatedContext(null)
+    if (!onLocateHistory) return
+    setLocatingHistory(true)
+    try {
+      const ctx = await onLocateHistory(entry.id)
+      if (seq !== locateSeqRef.current) return
+      setLocatedContext(ctx)
+    } finally {
+      if (seq === locateSeqRef.current) {
+        setLocatingHistory(false)
+      }
+    }
+  }
+
+  const formatHistoryAuthor = (entry: HistoryEntry): string => {
+    if (entry.role === 'user') return '我'
+    if (entry.entryKind === 'termination') return '终止'
+    if (entry.entryKind === 'report') return 'Bunny 汇报'
+    if (entry.source.kind === 'bunny') return 'Bunny'
+    return miniappsById.get(entry.source.appId)?.name ?? entry.source.appId
   }
 
   const selectedTask =
@@ -768,18 +884,162 @@ export const Board = memo(function Board({
         )}
 
         {tab !== 'miniapps' && (
-          <details className="history">
+          <details
+            className="history"
+            onToggle={e => {
+              if (e.currentTarget.open && (onQueryHistoryRef.current || onSearchRef.current)) {
+                dispatchHistorySearch(query, historyScope, historyArtifactsOnly)
+              }
+            }}
+          >
             <summary>
               <History /> 历史 <ChevronRight className="ml-auto" />
             </summary>
             <input
               type="search"
               aria-label="搜索原话和最终答复"
-              placeholder="搜索原话和最终答复"
+              placeholder="搜索原话、汇报和最终答复"
               value={query}
               onChange={e => handleSearchChange(e.target.value)}
             />
-            {historyResults.length ? (
+            {onQueryHistory && (
+              <div className="account-actions" style={{ marginTop: 6, marginBottom: 6, flexWrap: 'wrap' }}>
+                {(['all', 'bunny', 'miniapp'] as const).map(scopeOption => (
+                  <button
+                    key={scopeOption}
+                    type="button"
+                    className={`mini-btn${historyScope === scopeOption ? ' primary-soft' : ''}`}
+                    onClick={() => handleScopeFilterChange(scopeOption)}
+                  >
+                    {scopeOption === 'all' ? '全部' : scopeOption === 'bunny' ? 'Bunny' : '小程序'}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={`mini-btn${historyArtifactsOnly ? ' primary-soft' : ''}`}
+                  onClick={handleArtifactsFilterToggle}
+                >
+                  含产物
+                </button>
+              </div>
+            )}
+            {historyPage ? (
+              historyPage.items.length > 0 ? (
+                <div>
+                  {historyPage.items.map(entry => {
+                    const isExpanded = locatedEntryId === entry.id
+                    return (
+                      <div key={entry.id} style={{ padding: '4px 0' }}>
+                        <button
+                          type="button"
+                          className="row"
+                          style={{ width: '100%', textAlign: 'left' }}
+                          onClick={() => void handleToggleHistoryContext(entry)}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <b>{formatHistoryAuthor(entry)}</b>
+                              <small>{entry.at.slice(0, 16).replace('T', ' ')}</small>
+                              {entry.artifacts.length > 0 && (
+                                <span className="provider-badge">
+                                  产物 {entry.artifacts.length}
+                                </span>
+                              )}
+                            </div>
+                            <p>{entry.text}</p>
+                          </div>
+                        </button>
+                        {isExpanded && (
+                          <div className="account-card" style={{ marginTop: 4, marginBottom: 6 }}>
+                            {locatingHistory ? (
+                              <small>正在加载前后文…</small>
+                            ) : (
+                              <>
+                                {locatedContext?.before.map(prev => (
+                                  <p key={prev.id} className="account-hint">
+                                    <b>{formatHistoryAuthor(prev)}</b>　{prev.text}
+                                  </p>
+                                ))}
+                                <p>
+                                  <b>{formatHistoryAuthor(entry)}</b>　{entry.text}
+                                </p>
+                                {locatedContext?.after.map(next => (
+                                  <p key={next.id} className="account-hint">
+                                    <b>{formatHistoryAuthor(next)}</b>　{next.text}
+                                  </p>
+                                ))}
+                                {entry.artifacts.length > 0 && (
+                                  <div className="flex items-center gap-2" style={{ flexWrap: 'wrap', marginTop: 4 }}>
+                                    {entry.artifacts.map(art => (
+                                      <span key={art.id} className="provider-badge">
+                                        {art.title}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                                <div className="account-actions" style={{ marginTop: 6 }}>
+                                  {onJumpToHistory && (
+                                    <button
+                                      type="button"
+                                      className="mini-btn primary-soft"
+                                      onClick={() =>
+                                        onJumpToHistory(
+                                          locatedContext?.location ?? {
+                                            entryId: entry.id,
+                                            source: entry.source,
+                                            segmentId: entry.segmentId,
+                                            ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+                                            ...(entry.projectId ? { projectId: entry.projectId } : {}),
+                                            ...(entry.turnId ? { turnId: entry.turnId } : {}),
+                                            ...(entry.taskId ? { taskId: entry.taskId } : {}),
+                                            at: entry.at,
+                                          },
+                                        )
+                                      }
+                                    >
+                                      跳回原会话
+                                    </button>
+                                  )}
+                                  {onTellBunny && (
+                                    <button
+                                      type="button"
+                                      className="mini-btn"
+                                      onClick={() =>
+                                        onTellBunny(
+                                          `参考历史记录（${formatHistoryAuthor(entry)}）：${entry.text}`,
+                                        )
+                                      }
+                                    >
+                                      引用到输入框
+                                    </button>
+                                  )}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                  {historyPage.hasMore && onLoadMoreHistory && (
+                    <div className="account-actions" style={{ marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={historyLoadingMore}
+                        onClick={() => onLoadMoreHistory()}
+                      >
+                        {historyLoadingMore
+                          ? '正在加载…'
+                          : `加载更多（共 ${historyPage.totalMatched} 条）`}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p>{query.trim() || historyScope !== 'all' || historyArtifactsOnly ? '没找到，换个词或条件试试。' : '还没有已归档的对话历史。'}</p>
+              )
+            ) : historyResults.length ? (
               historyResults.map((item, i) => (
                 <p key={i}>
                   <b>{item.who}</b>　{item.text}

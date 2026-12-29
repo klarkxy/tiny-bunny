@@ -8,11 +8,27 @@ import type {
   Conversation,
   HistoryEntry,
   HistoryEntryContext,
+  HistoryEntryKind,
   HistoryLocationRef,
   HistorySearchOptions,
   HistorySearchPage,
+  HistoryTerminationReason,
 } from '@tiny-bunny/shared-contract';
 import { writeTextAtomic } from '../fs/atomic-write.js';
+
+/**
+ * Storage retention boundaries across Tiny Bunny Core (aligned with #20, #39, #42, #43):
+ * 1. Upstream native runtime (`v2/sqlite`, `v2/sessions`): authoritative execution transcript
+ *    retaining complete tool call/result pairs and checkpoints. Tiny Bunny never physically
+ *    deletes upstream rows, rewrites upstream SQLite tables, or breaks tool pairing.
+ * 2. Event replay cache (`events.jsonl` via `CoreEventLog`): bounded sliding SSE transport
+ *    window (`maxRetainedEvents`, compacted at 2x watermark); evicted cursors return 410.
+ * 3. Pure History (`history/pure-history.jsonl` via `PureHistoryStore`): durable, allowlist-only
+ *    user-visible archive containing user words, final assistant replies, follow-up reports,
+ *    short termination conclusions, artifact refs, and session/project/turn locators. Thinking
+ *    blocks, raw tool inputs/outputs, MCP payloads, streaming deltas, heartbeats, and unexecuted
+ *    drafts are strictly excluded from disk and the in-memory search index.
+ */
 
 export type PureHistorySearchOptions = HistorySearchOptions;
 
@@ -25,6 +41,23 @@ export interface PureHistoryExtractMetadata {
   readonly projectId?: string;
   /** Per-message turnId mapping keyed by ChatMessage.id (never broadcast one turnId across distinct turns). */
   readonly turnIdsByMessageId?: Readonly<Record<string, string>>;
+  /** Per-message taskId mapping keyed by ChatMessage.id. */
+  readonly taskIdsByMessageId?: Readonly<Record<string, string>>;
+  /** Per-message entryKind override keyed by ChatMessage.id (e.g. `'report'`). */
+  readonly entryKindsByMessageId?: Readonly<Record<string, HistoryEntryKind>>;
+}
+
+export interface CreateTerminationHistoryEntryInput {
+  readonly source: Conversation;
+  readonly segmentId: string;
+  readonly anchorId: string;
+  readonly at: string;
+  readonly terminationReason: HistoryTerminationReason;
+  readonly summary: string;
+  readonly sessionId?: string;
+  readonly projectId?: string;
+  readonly turnId?: string;
+  readonly taskId?: string;
 }
 
 interface DecodedHistoryCursor {
@@ -265,6 +298,139 @@ function decodeHistoryCursor(raw: string): DecodedHistoryCursor {
   throw new Error('Invalid history search cursor.');
 }
 
+const VALID_HISTORY_ENTRY_KINDS = new Set<HistoryEntryKind>([
+  'user',
+  'reply',
+  'report',
+  'termination',
+]);
+const VALID_TERMINATION_REASONS = new Set<HistoryTerminationReason>([
+  'failed',
+  'aborted',
+  'interrupted',
+  'no-reply',
+]);
+const FORBIDDEN_PURE_HISTORY_TAGS = [
+  'think',
+  'thinking',
+  'task-report',
+  'background-task-report',
+  'wake',
+  'mcode-state',
+  'system-reminder',
+  'task_notification',
+  'tool_call',
+  'tool_result',
+  'function_calls',
+  'minimax:tool_call',
+] as const;
+
+function normalizeEntryKind(value: unknown): HistoryEntryKind | undefined {
+  if (typeof value !== 'string') return undefined;
+  return VALID_HISTORY_ENTRY_KINDS.has(value as HistoryEntryKind)
+    ? (value as HistoryEntryKind)
+    : undefined;
+}
+
+function normalizeTerminationReason(value: unknown): HistoryTerminationReason | undefined {
+  if (typeof value !== 'string') return undefined;
+  return VALID_TERMINATION_REASONS.has(value as HistoryTerminationReason)
+    ? (value as HistoryTerminationReason)
+    : undefined;
+}
+
+/**
+ * Strips forbidden reasoning (`<think>`, `<thinking>`), internal runtime control XML
+ * (`<task-report>`, `<wake>`, `<mcode-state>`, `<system-reminder>`, `<task_notification>`,
+ * `<background-task-report>`), and raw tool wrappers from candidate Pure History text.
+ * Uses linear scanning per tag name so malformed or nested inputs never backtrack.
+ */
+export function sanitizePureHistoryText(raw: string): string {
+  if (!raw) return '';
+  let text = raw;
+  for (const tag of FORBIDDEN_PURE_HISTORY_TAGS) {
+    let cursor = 0;
+    let output = '';
+    const lowerTag = tag.toLowerCase();
+    const lowerText = text.toLowerCase();
+    const openPrefix = `<${lowerTag}`;
+    const closePrefix = `</${lowerTag}`;
+
+    const isTagBoundary = (ch: string | undefined): boolean =>
+      ch === '>' || ch === '/' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+
+    while (cursor < text.length) {
+      const openIdx = lowerText.indexOf(openPrefix, cursor);
+      if (openIdx < 0) {
+        output += text.slice(cursor);
+        break;
+      }
+      const afterNameIdx = openIdx + openPrefix.length;
+      if (!isTagBoundary(text[afterNameIdx])) {
+        output += text.slice(cursor, afterNameIdx);
+        cursor = afterNameIdx;
+        continue;
+      }
+
+      output += text.slice(cursor, openIdx);
+      const openEnd = text.indexOf('>', afterNameIdx);
+      if (openEnd < 0) {
+        // Unclosed opening control tag: drop remainder safely.
+        break;
+      }
+      const openSlice = text.slice(afterNameIdx, openEnd).trimEnd();
+      if (openSlice.endsWith('/')) {
+        cursor = openEnd + 1;
+        continue;
+      }
+
+      // Scan forward tracking nested same-name tags so `<think>a<think>b</think>c</think>` strips completely.
+      let depth = 1;
+      let scan = openEnd + 1;
+      while (depth > 0 && scan < text.length) {
+        const nextOpen = lowerText.indexOf(openPrefix, scan);
+        const nextClose = lowerText.indexOf(closePrefix, scan);
+        if (nextClose < 0) {
+          // Unclosed reasoning/control block: drop remainder safely.
+          scan = text.length;
+          break;
+        }
+        if (nextOpen >= 0 && nextOpen < nextClose) {
+          const nestedAfter = nextOpen + openPrefix.length;
+          if (isTagBoundary(text[nestedAfter])) {
+            const nestedEnd = text.indexOf('>', nestedAfter);
+            if (nestedEnd < 0) {
+              scan = text.length;
+              break;
+            }
+            if (!text.slice(nestedAfter, nestedEnd).trimEnd().endsWith('/')) {
+              depth += 1;
+            }
+            scan = nestedEnd + 1;
+          } else {
+            scan = nestedAfter;
+          }
+          continue;
+        }
+        const closeAfter = nextClose + closePrefix.length;
+        const closeEnd = text.indexOf('>', closeAfter);
+        if (closeEnd < 0) {
+          scan = text.length;
+          break;
+        }
+        if (text.slice(closeAfter, closeEnd).trim().length === 0) {
+          depth -= 1;
+        }
+        scan = closeEnd + 1;
+      }
+      cursor = scan;
+    }
+    text = output;
+  }
+
+  return text.replace(/\n{3,}/gu, '\n\n').trim();
+}
+
 /**
  * Strictly projects an unknown record through the Pure History allowlist.
  * Drops tool calls, MCP payloads, intermediate reasoning, streaming chunks, and unknown fields.
@@ -276,17 +442,21 @@ export function sanitizeHistoryEntry(raw: unknown): HistoryEntry | undefined {
   const at = typeof rec.at === 'string' ? rec.at.trim() : '';
   const segmentId = typeof rec.segmentId === 'string' ? rec.segmentId.trim() : '';
   const source = normalizeConversation(rec.source);
-  const text = typeof rec.text === 'string' ? rec.text.trim() : '';
+  const text = typeof rec.text === 'string' ? sanitizePureHistoryText(rec.text) : '';
   if (!id || !at || !segmentId || !source || !text) return undefined;
 
   const artifacts = normalizeArtifacts(rec.artifacts as readonly ArtifactRef[] | undefined);
   const sessionId = normalizeOptionalId(rec.sessionId);
   const projectId = normalizeOptionalId(rec.projectId);
   const turnId = normalizeOptionalId(rec.turnId);
+  const taskId = normalizeOptionalId(rec.taskId);
+  const entryKind = normalizeEntryKind(rec.entryKind);
+  const terminationReason = normalizeTerminationReason(rec.terminationReason);
   const optionalLocators = {
     ...(sessionId ? { sessionId } : {}),
     ...(projectId ? { projectId } : {}),
     ...(turnId ? { turnId } : {}),
+    ...(taskId ? { taskId } : {}),
   };
 
   if (rec.role === 'user') {
@@ -299,9 +469,16 @@ export function sanitizeHistoryEntry(raw: unknown): HistoryEntry | undefined {
       text,
       artifacts,
       ...optionalLocators,
+      ...(entryKind === 'user' ? { entryKind } : {}),
     };
   }
   if (rec.role === 'assistant' && rec.phase === 'final') {
+    const resolvedEntryKind =
+      entryKind && entryKind !== 'user'
+        ? entryKind
+        : terminationReason
+          ? 'termination'
+          : undefined;
     return {
       id,
       at,
@@ -312,16 +489,51 @@ export function sanitizeHistoryEntry(raw: unknown): HistoryEntry | undefined {
       text,
       artifacts,
       ...optionalLocators,
+      ...(resolvedEntryKind ? { entryKind: resolvedEntryKind } : {}),
+      ...(terminationReason ? { terminationReason } : {}),
     };
   }
   return undefined;
 }
 
 /**
- * Extracts Pure History entries from a conversation segment being turned over.
+ * Builds a deterministic, allowlisted Pure History termination entry for a turn that ended
+ * without producing a normal final assistant reply (failed, aborted, interrupted, or no-reply).
+ */
+export function createTerminationHistoryEntry(
+  input: CreateTerminationHistoryEntryInput,
+): HistoryEntry | undefined {
+  const normalizedSource: Conversation =
+    input.source.kind === 'bunny'
+      ? { kind: 'bunny' }
+      : { kind: 'miniapp', appId: input.source.appId };
+  const anchorId = normalizeOptionalId(input.anchorId);
+  const segmentId = normalizeOptionalId(input.segmentId);
+  if (!anchorId || !segmentId) return undefined;
+  return sanitizeHistoryEntry({
+    id: `hist-${segmentId}-${anchorId}-term`,
+    at: input.at,
+    source: normalizedSource,
+    segmentId,
+    role: 'assistant',
+    phase: 'final',
+    text: input.summary,
+    artifacts: [],
+    entryKind: 'termination',
+    terminationReason: input.terminationReason,
+    ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    ...(input.projectId ? { projectId: input.projectId } : {}),
+    ...(input.turnId ? { turnId: input.turnId } : {}),
+    ...(input.taskId ? { taskId: input.taskId } : {}),
+  });
+}
+
+/**
+ * Extracts Pure History entries from a conversation segment being archived.
  * Allowlist: user original words + assistant final replies + timestamps + source + segmentId
- * (+ optional sessionId/projectId/turnId locators) + artifact pointers.
- * Everything else (streaming deltas, progress, permission/question cards, notices, turn-over markers, tool noise) is dropped.
+ * (+ optional sessionId/projectId/turnId/taskId locators) + artifact pointers.
+ * Everything else (streaming deltas, progress, permission/question cards, notices, turn-over markers,
+ * reasoning blocks, and tool noise) is dropped.
  */
 export function extractPureHistoryEntries(
   source: Conversation,
@@ -335,6 +547,8 @@ export function extractPureHistoryEntries(
   const sessionId = normalizeOptionalId(metadata?.sessionId);
   const projectId = normalizeOptionalId(metadata?.projectId);
   const turnIdsByMessageId = metadata?.turnIdsByMessageId;
+  const taskIdsByMessageId = metadata?.taskIdsByMessageId;
+  const entryKindsByMessageId = metadata?.entryKindsByMessageId;
   const sharedLocators = {
     ...(sessionId ? { sessionId } : {}),
     ...(projectId ? { projectId } : {}),
@@ -342,12 +556,15 @@ export function extractPureHistoryEntries(
 
   for (const message of messages) {
     const perMessageTurnId = normalizeOptionalId(turnIdsByMessageId?.[message.id]);
+    const perMessageTaskId = normalizeOptionalId(taskIdsByMessageId?.[message.id]);
+    const perMessageKind = normalizeEntryKind(entryKindsByMessageId?.[message.id]);
     const optionalLocators = {
       ...sharedLocators,
       ...(perMessageTurnId ? { turnId: perMessageTurnId } : {}),
+      ...(perMessageTaskId ? { taskId: perMessageTaskId } : {}),
     };
     if (message.kind === 'user') {
-      const text = message.text.trim();
+      const text = sanitizePureHistoryText(message.text);
       if (!text) continue;
       entries.push({
         id: `hist-${segmentId}-${message.id}`,
@@ -355,13 +572,16 @@ export function extractPureHistoryEntries(
         source: normalizedSource,
         segmentId,
         role: 'user',
+        entryKind: 'user',
         text,
         artifacts: [],
         ...optionalLocators,
       });
     } else if (message.kind === 'assistant' && message.phase === 'final') {
-      const text = message.text.trim();
+      const text = sanitizePureHistoryText(message.text);
       if (!text) continue;
+      const resolvedKind: HistoryEntryKind =
+        perMessageKind && perMessageKind !== 'user' ? perMessageKind : 'reply';
       entries.push({
         id: `hist-${segmentId}-${message.id}`,
         at: message.at,
@@ -369,6 +589,7 @@ export function extractPureHistoryEntries(
         segmentId,
         role: 'assistant',
         phase: 'final',
+        entryKind: resolvedKind,
         text,
         artifacts: normalizeArtifacts(message.artifacts),
         ...optionalLocators,
@@ -413,6 +634,9 @@ function cloneHistoryEntry(entry: HistoryEntry): HistoryEntry {
     ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
     ...(entry.projectId ? { projectId: entry.projectId } : {}),
     ...(entry.turnId ? { turnId: entry.turnId } : {}),
+    ...(entry.taskId ? { taskId: entry.taskId } : {}),
+    ...(entry.entryKind ? { entryKind: entry.entryKind } : {}),
+    ...(entry.terminationReason ? { terminationReason: entry.terminationReason } : {}),
   };
   if (entry.role === 'user') {
     return { ...base, role: 'user', text: entry.text };
@@ -431,6 +655,7 @@ function toLocationRef(entry: HistoryEntry): HistoryLocationRef {
     ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
     ...(entry.projectId ? { projectId: entry.projectId } : {}),
     ...(entry.turnId ? { turnId: entry.turnId } : {}),
+    ...(entry.taskId ? { taskId: entry.taskId } : {}),
     at: entry.at,
   };
 }
@@ -802,7 +1027,22 @@ export class PureHistoryStore {
     if (projectIdFilter && entry.projectId !== projectIdFilter) {
       return false;
     }
+    const taskIdFilter = normalizeOptionalId(options.taskId);
+    if (taskIdFilter && entry.taskId !== taskIdFilter) {
+      return false;
+    }
     if (options.role && entry.role !== options.role) {
+      return false;
+    }
+    if (options.entryKind) {
+      const effectiveKind: HistoryEntryKind =
+        entry.entryKind ??
+        (entry.role === 'user' ? 'user' : entry.terminationReason ? 'termination' : 'reply');
+      if (effectiveKind !== options.entryKind) {
+        return false;
+      }
+    }
+    if (options.terminationReason && entry.terminationReason !== options.terminationReason) {
       return false;
     }
     const sinceFilter = normalizeOptionalId(options.since);
