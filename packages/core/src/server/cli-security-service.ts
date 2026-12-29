@@ -1,7 +1,9 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import path from 'node:path';
+
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 
 import {
   PermissionReply as RuntimePermissionReply,
@@ -157,6 +159,82 @@ interface PersistedSecurityFile {
   globalPermissionModeExplicit: boolean;
   globalPermissionModePendingSync: boolean;
   sandbox: CliSandboxConfig;
+  sandboxPendingSync: boolean;
+}
+
+interface ConfirmedSandboxSnapshot {
+  readonly host: TinyBunnyRuntimeHost;
+  readonly configVersion: number;
+  readonly generation: number;
+  readonly config: CliSandboxConfig;
+  readonly denyReadCount: number;
+  readonly runtimeConfigKey: string;
+}
+
+interface PendingSandboxActivation {
+  readonly host: TinyBunnyRuntimeHost;
+  readonly configVersion: number;
+  readonly config: CliSandboxConfig;
+  readonly denyReadCount: number;
+  readonly runtimeConfigKey: string;
+  readonly expectedGeneration: number;
+}
+
+function canonicalSandboxRuntimeKey(candidate: Record<string, unknown>): string {
+  const fsObj = (candidate.filesystem ?? {}) as {
+    policy?: { mode?: unknown };
+    denyRead?: unknown[];
+    denyWrite?: unknown[];
+  };
+  const netObj = (candidate.network ?? {}) as {
+    policy?: { mode?: unknown };
+    deniedDomains?: unknown[];
+  };
+  return JSON.stringify({
+    enabled: candidate.enabled === true,
+    fsMode: typeof fsObj.policy?.mode === 'string' ? fsObj.policy.mode : '',
+    denyRead: Array.isArray(fsObj.denyRead) ? fsObj.denyRead : [],
+    denyWrite: Array.isArray(fsObj.denyWrite) ? fsObj.denyWrite : [],
+    netMode: typeof netObj.policy?.mode === 'string' ? netObj.policy.mode : '',
+    deniedDomains: Array.isArray(netObj.deniedDomains) ? netObj.deniedDomains : [],
+    localAccess: typeof candidate.localAccess === 'string' ? candidate.localAccess : '',
+  });
+}
+
+function doesBackendStatusMatchSubmittedPolicy(
+  st: {
+    readonly state: string;
+    readonly effectiveBackend?: string;
+    readonly filesystemMode?: CliSandboxFilesystemMode;
+    readonly networkMode?: CliSandboxNetworkMode;
+    readonly localAccess?: CliSandboxConfig['localAccess'];
+    readonly deniedDomainRuleCount?: number;
+    readonly denyReadRuleCount?: number;
+  },
+  submitted: CliSandboxConfig,
+  submittedDenyReadCount: number,
+): boolean {
+  if (st.state !== 'ready') return false;
+  if (typeof st.effectiveBackend !== 'string' || !st.effectiveBackend.trim()) return false;
+  if (st.filesystemMode !== undefined && st.filesystemMode !== submitted.filesystem.mode) {
+    return false;
+  }
+  if (st.localAccess !== undefined && st.localAccess !== submitted.localAccess) {
+    return false;
+  }
+  if (st.networkMode !== undefined && st.networkMode !== submitted.network.mode) {
+    return false;
+  }
+  if (
+    st.deniedDomainRuleCount !== undefined &&
+    st.deniedDomainRuleCount !== submitted.network.deniedDomains.length
+  ) {
+    return false;
+  }
+  if (st.denyReadRuleCount !== undefined && st.denyReadRuleCount !== submittedDenyReadCount) {
+    return false;
+  }
+  return true;
 }
 
 interface ResolvedRuleEntry {
@@ -194,41 +272,6 @@ function cloneSandboxConfig(config: CliSandboxConfig): CliSandboxConfig {
     },
     localAccess: config.localAccess,
   };
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const payload = `${JSON.stringify(data, null, 2)}\n`;
-  try {
-    writeFileSync(tempPath, payload, { encoding: 'utf8', ...(mode ? { mode } : {}) });
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      try {
-        renameSync(tempPath, filePath);
-        return;
-      } catch (error) {
-        lastError = error;
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (attempt < 5 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
-          const until = Date.now() + 20 * attempt;
-          while (Date.now() < until) {
-            // brief backoff for Windows file lock
-          }
-          continue;
-        }
-        throw error;
-      }
-    }
-    throw lastError;
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) unlinkSync(tempPath);
-    } catch {
-      // ignore cleanup failure
-    }
-    throw error;
-  }
 }
 
 function normalizePathForCompare(
@@ -441,6 +484,10 @@ export class CliSecurityService {
   private modeMutationChain: Promise<void> = Promise.resolve();
   private ruleMutationChain: Promise<void> = Promise.resolve();
   private sandboxMutationChain: Promise<void> = Promise.resolve();
+  private sandboxUpdating = false;
+  private sandboxConfigVersion = 0;
+  private confirmedAppliedSandbox: ConfirmedSandboxSnapshot | undefined;
+  private pendingActivationSandbox: PendingSandboxActivation | undefined;
   private readonly inFlightPermissionReplies = new Map<string, Promise<void>>();
 
   constructor(deps: CliSecurityServiceDeps) {
@@ -458,6 +505,7 @@ export class CliSecurityService {
       globalPermissionModeExplicit: false,
       globalPermissionModePendingSync: false,
       sandbox: defaultSandboxConfig(),
+      sandboxPendingSync: false,
     };
     if (!existsSync(this.securityFilePath)) {
       return fallback;
@@ -470,12 +518,14 @@ export class CliSecurityService {
       const globalPermissionModeExplicit = parsed.globalPermissionModeExplicit === true;
       const globalPermissionModePendingSync = parsed.globalPermissionModePendingSync === true;
       const sandbox = this.sanitizeLoadedSandbox(parsed.sandbox);
+      const sandboxPendingSync = parsed.sandboxPendingSync === true;
       return {
         version: 1,
         globalPermissionMode,
         globalPermissionModeExplicit,
         globalPermissionModePendingSync,
         sandbox,
+        sandboxPendingSync,
       };
     } catch {
       return fallback;
@@ -543,7 +593,7 @@ export class CliSecurityService {
   }
 
   private commitPersistedSecurity(next: PersistedSecurityFile): void {
-    writeJsonAtomic(this.securityFilePath, next, 0o600);
+    writeJsonAtomic(this.securityFilePath, next, { mode: 0o600 });
     this.persisted = next;
   }
 
@@ -1364,12 +1414,14 @@ export class CliSecurityService {
             denyWriteFolderIds: nextDenyWrite,
           },
         };
-        this.commitPersistedSecurity({
-          ...this.persisted,
-          sandbox: nextSandbox,
-        });
-        if (this.deps.sandboxAdapter) {
-          await this.evaluateSandboxStatus(nextSandbox, true).catch(() => undefined);
+        this.commitSandboxPersistedState(nextSandbox, true);
+        this.sandboxUpdating = true;
+        try {
+          await this.evaluateSandboxStatus(nextSandbox, true);
+        } catch {
+          // Retain `sandboxPendingSync: true` so the next runtime sync retries automatically.
+        } finally {
+          this.sandboxUpdating = false;
         }
       },
     );
@@ -1450,19 +1502,266 @@ export class CliSecurityService {
     };
   }
 
-  private async evaluateSandboxStatus(
-    configured: CliSandboxConfig,
-    applyToAdapter: boolean,
-  ): Promise<CliSandboxStatus> {
-    const platform = this.deps.platform ?? process.platform;
-    const safeConfigured = cloneSandboxConfig(configured);
-    if (!safeConfigured.enabled) {
-      if (applyToAdapter && this.deps.sandboxAdapter) {
-        try {
-          await this.deps.sandboxAdapter.applyConfig(safeConfigured);
-        } catch {
-          // Disabling sandbox must always report disabled honestly.
+  private commitSandboxPersistedState(
+    nextSandbox: CliSandboxConfig,
+    pendingSync: boolean,
+  ): number {
+    this.sandboxConfigVersion += 1;
+    // Invalidate any prior initializing activation immediately so an older config finishing
+    // initialization can never clear `sandboxPendingSync` for this newer config.
+    this.pendingActivationSandbox = undefined;
+    this.commitPersistedSecurity({
+      ...this.persisted,
+      sandbox: nextSandbox,
+      sandboxPendingSync: pendingSync,
+    });
+    return this.sandboxConfigVersion;
+  }
+
+  private getGrantedFolderIdSet(): Set<string> {
+    return new Set(
+      this.deps.settings.getSettings().files.folders.map((grant) => grant.folder.id),
+    );
+  }
+
+  private buildUpstreamSandboxCandidate(configured: CliSandboxConfig): {
+    readonly candidate: Record<string, unknown>;
+    readonly unresolvedGrantedFolderIds: readonly string[];
+  } {
+    const grantsConfirmed = this.deps.settings.isFolderGrantsSnapshotConfirmed();
+    const grantedIds = this.getGrantedFolderIdSet();
+    const denyRead: string[] = [];
+    const denyWrite: string[] = [];
+    const unresolvedGrantedFolderIds: string[] = [];
+
+    for (const folderId of configured.filesystem.denyReadFolderIds) {
+      if (!grantsConfirmed) {
+        // settings.json failed to read/parse: never treat unconfirmed folder IDs as revoked.
+        unresolvedGrantedFolderIds.push(folderId);
+        continue;
+      }
+      if (!grantedIds.has(folderId)) {
+        // Confirmed revoked grant: omit from runtime deny list.
+        continue;
+      }
+      try {
+        denyRead.push(this.deps.resolveAuthorizedFolderPath(folderId));
+      } catch {
+        // Folder is still granted in settings.json, but private path mapping is temporarily unreadable.
+        unresolvedGrantedFolderIds.push(folderId);
+      }
+    }
+    for (const folderId of configured.filesystem.denyWriteFolderIds) {
+      if (!grantsConfirmed) {
+        unresolvedGrantedFolderIds.push(folderId);
+        continue;
+      }
+      if (!grantedIds.has(folderId)) {
+        continue;
+      }
+      try {
+        denyWrite.push(this.deps.resolveAuthorizedFolderPath(folderId));
+      } catch {
+        unresolvedGrantedFolderIds.push(folderId);
+      }
+    }
+    return {
+      candidate: {
+        enabled: configured.enabled,
+        filesystem: {
+          policy: { mode: configured.filesystem.mode },
+          denyRead,
+          denyWrite,
+        },
+        network: {
+          policy: { mode: configured.network.mode },
+          deniedDomains: [...configured.network.deniedDomains],
+        },
+        localAccess: configured.localAccess,
+      },
+      unresolvedGrantedFolderIds,
+    };
+  }
+
+  /**
+   * Called by `CoreEngine.ensureLiveRuntime()` (and after `reloadLiveRuntime()`) so any sandbox
+   * configuration saved before the live runtime booted, OR any enabled sandbox lacking a confirmed
+   * snapshot on this new host (including after Core restart or legacy persisted files), is
+   * reconciled against current folder grants, persisted to `config.yaml`, and applied/verified on
+   * `desktopBridges.sandbox`.
+   */
+  async syncPersistedSandboxToLiveHost(host: TinyBunnyRuntimeHost): Promise<void> {
+    const needsSyncCheck = () =>
+      this.persisted.sandboxPendingSync ||
+      (this.persisted.sandbox.enabled &&
+        (!this.confirmedAppliedSandbox ||
+          this.confirmedAppliedSandbox.host !== host ||
+          this.confirmedAppliedSandbox.configVersion !== this.sandboxConfigVersion));
+    if (!needsSyncCheck()) return;
+    await this.runSerialized(
+      () => this.sandboxMutationChain,
+      (next) => {
+        this.sandboxMutationChain = next;
+      },
+      async () => {
+        if (!needsSyncCheck()) return;
+        const activeHost = this.deps.getLiveRuntimeHost();
+        if (activeHost && activeHost !== host) return;
+
+        const platform = this.deps.platform ?? process.platform;
+        const cur = cloneSandboxConfig(this.persisted.sandbox);
+        const grantsConfirmed = this.deps.settings.isFolderGrantsSnapshotConfirmed();
+        let nextSandbox = cur;
+
+        if (grantsConfirmed) {
+          // Only prune folder IDs that are genuinely revoked from a confirmed settings.json load;
+          // never delete active grants whose private path mapping is merely temporarily unreadable.
+          const grantedIds = this.getGrantedFolderIdSet();
+          const prunedDenyRead = cur.filesystem.denyReadFolderIds.filter((id) => grantedIds.has(id));
+          const prunedDenyWrite = cur.filesystem.denyWriteFolderIds.filter((id) => grantedIds.has(id));
+          nextSandbox = {
+            ...cur,
+            filesystem: {
+              ...cur.filesystem,
+              denyReadFolderIds: prunedDenyRead,
+              denyWriteFolderIds: prunedDenyWrite,
+            },
+          };
+          if (
+            prunedDenyRead.length !== cur.filesystem.denyReadFolderIds.length ||
+            prunedDenyWrite.length !== cur.filesystem.denyWriteFolderIds.length
+          ) {
+            this.commitSandboxPersistedState(nextSandbox, true);
+          }
+        } else if (
+          cur.filesystem.denyReadFolderIds.length > 0 ||
+          cur.filesystem.denyWriteFolderIds.length > 0
+        ) {
+          // settings.json failed to load: preserve folder restrictions & keep pending sync without
+          // mutating private-security.json or submitting a stripped policy to config.yaml.
+          this.confirmedAppliedSandbox = undefined;
+          this.pendingActivationSandbox = undefined;
+          if (!this.persisted.sandboxPendingSync) {
+            this.commitPersistedSecurity({
+              ...this.persisted,
+              sandboxPendingSync: true,
+            });
+          }
+          return;
         }
+        this.sandboxUpdating = true;
+        try {
+          await this.evaluateLiveRuntimeSandboxBridge(nextSandbox, true, platform, host);
+        } catch {
+          // Keep `sandboxPendingSync: true` if sync failed so a future attempt can retry.
+        } finally {
+          this.sandboxUpdating = false;
+        }
+      },
+    );
+  }
+
+  /** Clears cached applied/pending sandbox snapshots when the live runtime host is torn down/reloaded. */
+  clearConfirmedSandboxSnapshot(): void {
+    this.confirmedAppliedSandbox = undefined;
+    this.pendingActivationSandbox = undefined;
+  }
+
+  private async evaluateLiveRuntimeSandboxBridge(
+    configured: CliSandboxConfig,
+    applyToBridge: boolean,
+    platform: NodeJS.Platform,
+    explicitHost?: TinyBunnyRuntimeHost,
+  ): Promise<CliSandboxStatus | undefined> {
+    const host = explicitHost ?? this.deps.getLiveRuntimeHost();
+    const bridge = host?.host.desktopBridges?.sandbox;
+    if (!host || !bridge) return undefined;
+
+    const capturedConfigVersion = this.sandboxConfigVersion;
+    const safeConfigured = cloneSandboxConfig(configured);
+    const { candidate, unresolvedGrantedFolderIds } =
+      this.buildUpstreamSandboxCandidate(safeConfigured);
+
+    if (safeConfigured.enabled && unresolvedGrantedFolderIds.length > 0) {
+      // Never submit a weakened deny list when granted folder paths cannot be resolved.
+      this.confirmedAppliedSandbox = undefined;
+      this.pendingActivationSandbox = undefined;
+      if (!this.persisted.sandboxPendingSync) {
+        this.commitPersistedSecurity({
+          ...this.persisted,
+          sandboxPendingSync: true,
+        });
+      }
+      return {
+        platform,
+        configured: safeConfigured,
+        state: 'unavailable',
+        reason: '部分授权目录路径暂时无法解析，为避免弱化隔离策略，沙箱尚未确认生效，请稍后重试。',
+      };
+    }
+
+    const submittedRuntimeConfigKey = canonicalSandboxRuntimeKey(candidate);
+    const submittedDenyReadCount = Array.isArray(
+      (candidate.filesystem as { denyRead?: unknown } | undefined)?.denyRead,
+    )
+      ? ((candidate.filesystem as { denyRead: unknown[] }).denyRead.length)
+      : 0;
+
+    if (applyToBridge) {
+      // Persist validated sandbox settings to runtime config.yaml via U6 narrow config allowlist.
+      // Never swallow write errors: keep `sandboxPendingSync: true` and propagate failure!
+      try {
+        await host.host.apiHost.updateConfig({ field: 'sandbox', set: candidate });
+      } catch (error) {
+        if (!this.persisted.sandboxPendingSync) {
+          this.commitPersistedSecurity({
+            ...this.persisted,
+            sandboxPendingSync: true,
+          });
+        }
+        throw mapRuntimeError(error, '写入运行时沙箱配置失败。');
+      }
+    }
+
+    if (!safeConfigured.enabled) {
+      if (applyToBridge) {
+        try {
+          await bridge.applyConfig(candidate);
+        } catch (error) {
+          const rec = error as { code?: unknown } | undefined;
+          const errCode = typeof rec?.code === 'string' ? rec.code : undefined;
+          const isUnsupported =
+            platform === 'win32' ||
+            errCode === 'SANDBOX_UNSUPPORTED_PLATFORM' ||
+            errCode === 'UNSUPPORTED_PLATFORM';
+          if (!isUnsupported) {
+            if (!this.persisted.sandboxPendingSync) {
+              this.commitPersistedSecurity({
+                ...this.persisted,
+                sandboxPendingSync: true,
+              });
+            }
+            throw mapRuntimeError(error, '停用运行时沙箱失败。');
+          }
+        }
+        if (this.sandboxConfigVersion === capturedConfigVersion) {
+          this.confirmedAppliedSandbox = undefined;
+          this.pendingActivationSandbox = undefined;
+          if (this.persisted.sandboxPendingSync) {
+            this.commitPersistedSecurity({
+              ...this.persisted,
+              sandboxPendingSync: false,
+            });
+          }
+        }
+      }
+      if (this.persisted.sandboxPendingSync) {
+        return {
+          platform,
+          configured: safeConfigured,
+          state: 'pending',
+          reason: '沙箱停用配置尚未同步到运行时，请稍后重试。',
+        };
       }
       return {
         platform,
@@ -1471,11 +1770,324 @@ export class CliSecurityService {
       };
     }
 
+    // Explicit Windows platform constraint takes precedence over any simulated/real backend state.
+    if (platform === 'win32') {
+      if (applyToBridge) {
+        await bridge.applyConfig(candidate).catch(() => undefined);
+        if (this.sandboxConfigVersion === capturedConfigVersion) {
+          this.confirmedAppliedSandbox = undefined;
+          this.pendingActivationSandbox = undefined;
+          if (this.persisted.sandboxPendingSync) {
+            this.commitPersistedSecurity({
+              ...this.persisted,
+              sandboxPendingSync: false,
+            });
+          }
+        }
+      }
+      return {
+        platform,
+        configured: safeConfigured,
+        state: 'unsupported',
+        reason: unsupportedSandboxReason(platform),
+      };
+    }
+
+    const previousConfirmedOnHost =
+      this.confirmedAppliedSandbox?.host === host ? this.confirmedAppliedSandbox : undefined;
+    const beforeStatus = applyToBridge ? bridge.status() : undefined;
+
+    let applySucceeded = false;
+    let applyFailed = false;
+    let applyErrorCode: string | undefined;
+    let applyErrorMessage: string | undefined;
+    let applyResultObj:
+      | {
+          readonly effectiveGeneration?: unknown;
+          readonly activation?: unknown;
+          readonly changedFields?: unknown;
+        }
+      | undefined;
+    if (applyToBridge) {
+      try {
+        const rawRes = (await bridge.applyConfig(candidate)) as unknown;
+        if (rawRes && typeof rawRes === 'object' && !Array.isArray(rawRes)) {
+          applyResultObj = rawRes as {
+            readonly effectiveGeneration?: unknown;
+            readonly activation?: unknown;
+            readonly changedFields?: unknown;
+          };
+        }
+        applySucceeded = true;
+      } catch (error) {
+        applyFailed = true;
+        const rec = error as { code?: unknown; message?: unknown } | undefined;
+        applyErrorCode = typeof rec?.code === 'string' ? rec.code : undefined;
+        applyErrorMessage =
+          typeof rec?.message === 'string' && rec.message.trim() ? rec.message.trim() : undefined;
+      }
+    }
+
+    const activeHostAfterApply = this.deps.getLiveRuntimeHost();
+    const isHostAndVersionStillCurrent =
+      (!activeHostAfterApply || activeHostAfterApply === host) &&
+      this.sandboxConfigVersion === capturedConfigVersion;
+    const st = bridge.status();
+    const isUnsupported =
+      applyErrorCode === 'SANDBOX_UNSUPPORTED_PLATFORM' ||
+      applyErrorCode === 'UNSUPPORTED_PLATFORM' ||
+      st.lastErrorCode === 'SANDBOX_UNSUPPORTED_PLATFORM' ||
+      !st.desiredBackend;
+
+    if (applyToBridge) {
+      if (applyFailed) {
+        // Any exception (including plain Error without `.code`) must NEVER record a confirmed snapshot.
+        if (this.sandboxConfigVersion === capturedConfigVersion) {
+          this.confirmedAppliedSandbox = undefined;
+          this.pendingActivationSandbox = undefined;
+          if (isUnsupported) {
+            if (this.persisted.sandboxPendingSync) {
+              this.commitPersistedSecurity({
+                ...this.persisted,
+                sandboxPendingSync: false,
+              });
+            }
+          } else if (!this.persisted.sandboxPendingSync) {
+            this.commitPersistedSecurity({
+              ...this.persisted,
+              sandboxPendingSync: true,
+            });
+          }
+        }
+      } else if (applySucceeded && isHostAndVersionStillCurrent) {
+        const resultGen =
+          typeof applyResultObj?.effectiveGeneration === 'number' &&
+          Number.isFinite(applyResultObj.effectiveGeneration)
+            ? applyResultObj.effectiveGeneration
+            : undefined;
+        const resultActivation =
+          typeof applyResultObj?.activation === 'string' ? applyResultObj.activation : undefined;
+        const resultChangedFields = Array.isArray(applyResultObj?.changedFields)
+          ? applyResultObj.changedFields.filter((f): f is string => typeof f === 'string')
+          : undefined;
+
+        const runtimeConfigChanged =
+          previousConfirmedOnHost !== undefined &&
+          previousConfirmedOnHost.runtimeConfigKey !== submittedRuntimeConfigKey;
+        const generationAdvanced =
+          resultGen !== undefined &&
+          beforeStatus !== undefined &&
+          resultGen > beforeStatus.effectiveGeneration;
+        const changedFieldsConfirmed =
+          !runtimeConfigChanged ||
+          (resultChangedFields !== undefined && resultChangedFields.length > 0);
+        const initializingResultConfirmed =
+          resultGen !== undefined &&
+          resultActivation !== 'disabled-retiring' &&
+          generationAdvanced &&
+          changedFieldsConfirmed;
+        const applyResultConfirmed =
+          initializingResultConfirmed && st.effectiveGeneration === resultGen;
+
+        if (
+          applyResultConfirmed &&
+          doesBackendStatusMatchSubmittedPolicy(st, safeConfigured, submittedDenyReadCount)
+        ) {
+          this.confirmedAppliedSandbox = {
+            host,
+            configVersion: capturedConfigVersion,
+            generation: st.effectiveGeneration,
+            config: cloneSandboxConfig(safeConfigured),
+            denyReadCount: submittedDenyReadCount,
+            runtimeConfigKey: submittedRuntimeConfigKey,
+          };
+          this.pendingActivationSandbox = undefined;
+          if (this.persisted.sandboxPendingSync) {
+            this.commitPersistedSecurity({
+              ...this.persisted,
+              sandboxPendingSync: false,
+            });
+          }
+        } else if (st.state === 'initializing' && initializingResultConfirmed) {
+          this.confirmedAppliedSandbox = undefined;
+          this.pendingActivationSandbox = {
+            host,
+            configVersion: capturedConfigVersion,
+            config: cloneSandboxConfig(safeConfigured),
+            denyReadCount: submittedDenyReadCount,
+            runtimeConfigKey: submittedRuntimeConfigKey,
+            expectedGeneration: resultGen,
+          };
+          if (!this.persisted.sandboxPendingSync) {
+            this.commitPersistedSecurity({
+              ...this.persisted,
+              sandboxPendingSync: true,
+            });
+          }
+        } else if (isUnsupported) {
+          this.confirmedAppliedSandbox = undefined;
+          this.pendingActivationSandbox = undefined;
+          if (this.persisted.sandboxPendingSync) {
+            this.commitPersistedSecurity({
+              ...this.persisted,
+              sandboxPendingSync: false,
+            });
+          }
+        } else {
+          // Backend reported `ready` with mismatched/stale policy, missing generation/changedFields
+          // confirmation, or `failed`: never mark as enforced.
+          this.confirmedAppliedSandbox = undefined;
+          this.pendingActivationSandbox = undefined;
+          if (!this.persisted.sandboxPendingSync) {
+            this.commitPersistedSecurity({
+              ...this.persisted,
+              sandboxPendingSync: true,
+            });
+          }
+        }
+      }
+    } else if (
+      isHostAndVersionStillCurrent &&
+      this.pendingActivationSandbox &&
+      this.pendingActivationSandbox.host === host &&
+      this.pendingActivationSandbox.configVersion === this.sandboxConfigVersion &&
+      st.effectiveGeneration === this.pendingActivationSandbox.expectedGeneration &&
+      doesBackendStatusMatchSubmittedPolicy(
+        st,
+        this.pendingActivationSandbox.config,
+        this.pendingActivationSandbox.denyReadCount,
+      )
+    ) {
+      // Backend finished initializing on the same host & config version with matching policy -> promote.
+      this.confirmedAppliedSandbox = {
+        host,
+        configVersion: this.pendingActivationSandbox.configVersion,
+        generation: st.effectiveGeneration,
+        config: cloneSandboxConfig(this.pendingActivationSandbox.config),
+        denyReadCount: this.pendingActivationSandbox.denyReadCount,
+        runtimeConfigKey: this.pendingActivationSandbox.runtimeConfigKey,
+      };
+      this.pendingActivationSandbox = undefined;
+      if (this.persisted.sandboxPendingSync) {
+        this.commitPersistedSecurity({
+          ...this.persisted,
+          sandboxPendingSync: false,
+        });
+      }
+    }
+
+    if (
+      !applyFailed &&
+      !this.persisted.sandboxPendingSync &&
+      this.confirmedAppliedSandbox &&
+      this.confirmedAppliedSandbox.host === host &&
+      this.confirmedAppliedSandbox.configVersion === this.sandboxConfigVersion &&
+      this.confirmedAppliedSandbox.generation === st.effectiveGeneration &&
+      doesBackendStatusMatchSubmittedPolicy(
+        st,
+        this.confirmedAppliedSandbox.config,
+        this.confirmedAppliedSandbox.denyReadCount,
+      )
+    ) {
+      const applied = this.confirmedAppliedSandbox.config;
+      return {
+        platform,
+        configured: safeConfigured,
+        state: 'enforced',
+        backend: st.effectiveBackend!.trim(),
+        effective: {
+          enabled: true,
+          filesystem: {
+            mode: st.filesystemMode ?? applied.filesystem.mode,
+            denyReadFolderIds: [...applied.filesystem.denyReadFolderIds],
+            denyWriteFolderIds: [...applied.filesystem.denyWriteFolderIds],
+          },
+          network: {
+            mode: st.networkMode ?? applied.network.mode,
+            deniedDomains: [...applied.network.deniedDomains],
+          },
+          localAccess: st.localAccess ?? applied.localAccess,
+        },
+      };
+    }
+
+    if (
+      !applyFailed &&
+      st.state !== 'failed' &&
+      (st.state === 'initializing' ||
+        (this.pendingActivationSandbox?.host === host &&
+          this.pendingActivationSandbox.configVersion === this.sandboxConfigVersion) ||
+        (this.persisted.sandboxPendingSync && !applyToBridge))
+    ) {
+      return {
+        platform,
+        configured: safeConfigured,
+        state: 'pending',
+        reason: '沙箱运行时正在同步或初始化，尚未确认强制生效。',
+      };
+    }
+
+    if (isUnsupported) {
+      return {
+        platform,
+        configured: safeConfigured,
+        state: 'unsupported',
+        reason: unsupportedSandboxReason(platform),
+      };
+    }
+
+    return {
+      platform,
+      configured: safeConfigured,
+      state: 'unavailable',
+      reason:
+        applyErrorMessage ||
+        (st.state === 'failed'
+          ? '沙箱后端初始化或运行失败，尚未确认强制生效，请检查运行环境后重试。'
+          : applySucceeded
+            ? '沙箱后端当前报告的策略或代际与已提交配置不一致，尚未确认生效。'
+            : '沙箱后端当前不可用，尚未确认强制生效。'),
+    };
+  }
+
+  private async evaluateSandboxStatus(
+    configured: CliSandboxConfig,
+    applyToAdapter: boolean,
+  ): Promise<CliSandboxStatus> {
+    const platform = this.deps.platform ?? process.platform;
+    const safeConfigured = cloneSandboxConfig(configured);
+
     if (this.deps.sandboxAdapter) {
+      if (!safeConfigured.enabled) {
+        if (applyToAdapter) {
+          try {
+            await this.deps.sandboxAdapter.applyConfig(safeConfigured);
+          } catch {
+            // Disabling sandbox must always report disabled honestly.
+          }
+          if (this.persisted.sandboxPendingSync) {
+            this.commitPersistedSecurity({
+              ...this.persisted,
+              sandboxPendingSync: false,
+            });
+          }
+        }
+        return {
+          platform,
+          configured: safeConfigured,
+          state: 'disabled',
+        };
+      }
       try {
         const adapterStatus = applyToAdapter
           ? await this.deps.sandboxAdapter.applyConfig(safeConfigured)
           : await this.deps.sandboxAdapter.getStatus(safeConfigured);
+        if (applyToAdapter && this.persisted.sandboxPendingSync) {
+          this.commitPersistedSecurity({
+            ...this.persisted,
+            sandboxPendingSync: false,
+          });
+        }
         if (
           adapterStatus.state === 'enforced' &&
           typeof adapterStatus.backend === 'string' &&
@@ -1514,6 +2126,42 @@ export class CliSecurityService {
       }
     }
 
+    const runtimeStatus = await this.evaluateLiveRuntimeSandboxBridge(
+      safeConfigured,
+      applyToAdapter,
+      platform,
+    );
+    if (runtimeStatus) {
+      return runtimeStatus;
+    }
+
+    // Live runtime host is not started yet (e.g. auto mode before first boot or during reload).
+    if (!safeConfigured.enabled) {
+      return {
+        platform,
+        configured: safeConfigured,
+        state: 'disabled',
+      };
+    }
+
+    if (platform === 'win32') {
+      return {
+        platform,
+        configured: safeConfigured,
+        state: 'unsupported',
+        reason: unsupportedSandboxReason(platform),
+      };
+    }
+
+    if (this.persisted.sandboxPendingSync) {
+      return {
+        platform,
+        configured: safeConfigured,
+        state: 'pending',
+        reason: '沙箱配置已保存，将在实时运行时启动后自动同步生效。',
+      };
+    }
+
     // Never fabricate `enforced` on Windows or any host without a verified active backend.
     return {
       platform,
@@ -1524,6 +2172,16 @@ export class CliSecurityService {
   }
 
   async getSandbox(): Promise<CliSandboxStatus> {
+    const platform = this.deps.platform ?? process.platform;
+    // Never report newly saved unconfirmed deny lists as `effective` while an update is in flight.
+    if (this.sandboxUpdating) {
+      return {
+        platform,
+        configured: cloneSandboxConfig(this.persisted.sandbox),
+        state: 'pending',
+        reason: '沙箱配置正在同步应用，尚未确认生效。',
+      };
+    }
     return this.evaluateSandboxStatus(this.persisted.sandbox, false);
   }
 
@@ -1535,11 +2193,13 @@ export class CliSecurityService {
       },
       async () => {
         const validated = this.validateSandboxConfig(config);
-        this.commitPersistedSecurity({
-          ...this.persisted,
-          sandbox: validated,
-        });
-        return this.evaluateSandboxStatus(validated, true);
+        this.sandboxUpdating = true;
+        try {
+          this.commitSandboxPersistedState(validated, true);
+          return await this.evaluateSandboxStatus(validated, true);
+        } finally {
+          this.sandboxUpdating = false;
+        }
       },
     );
   }
