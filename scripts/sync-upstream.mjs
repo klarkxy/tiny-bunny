@@ -168,9 +168,26 @@ console.log(
   `${checkOnly ? "Checking" : "Applying"} ${patchFiles.length} upstream patch(es) from patches/upstream/:`,
 );
 
+function collectPatchedFiles(patchContent) {
+  const files = new Set();
+  for (const line of patchContent.split("\n")) {
+    if (line.startsWith("+++ b/")) {
+      files.add(line.slice(6).trim());
+    } else if (line.startsWith("--- a/")) {
+      files.add(line.slice(6).trim());
+    }
+  }
+  return files;
+}
+
+const allowedPatchedFiles = new Set();
+
 for (const patchName of patchFiles) {
   const patchPath = path.join(patchesDir, patchName);
   const patchContent = readNormalizedPatch(patchPath);
+  for (const relPath of collectPatchedFiles(patchContent)) {
+    allowedPatchedFiles.add(relPath);
+  }
 
   // Already applied cleanly?
   if (tryGit(["apply", "--reverse", "--check", "-"], submoduleDir, { input: patchContent })) {
@@ -192,6 +209,33 @@ for (const patchName of patchFiles) {
 
   runGit(["apply", "--3way", "-"], submoduleDir, { inherit: true, input: patchContent });
   console.log(`  [apply] ${patchName}`);
+}
+
+// Guard against stale tracked modifications left over from older trimmed patch revisions
+// (e.g. an earlier U5 patch that edited files since removed from patches/upstream/).
+const postSyncStatus = readDirtyStatus();
+if (postSyncStatus.length > 0) {
+  const unexpectedDirtyFiles = [];
+  for (const line of postSyncStatus.split(/\r?\n/u)) {
+    if (!line || line.startsWith("?? ")) continue;
+    let relPath = line.slice(3).trim();
+    if (relPath.startsWith('"') && relPath.endsWith('"')) {
+      relPath = relPath.slice(1, -1);
+    }
+    if (relPath.includes(" -> ")) {
+      relPath = relPath.split(" -> ").pop() ?? relPath;
+    }
+    if (relPath && !allowedPatchedFiles.has(relPath)) {
+      unexpectedDirtyFiles.push(relPath);
+    }
+  }
+  if (unexpectedDirtyFiles.length > 0) {
+    throw new Error(
+      `Submodule ${submoduleRelPath} contains modified file(s) outside active patches/upstream/ (for example, stale hunks from an earlier patch revision):\n` +
+        unexpectedDirtyFiles.map((f) => `  - ${f}`).join("\n") +
+        `\nInspect your local changes in ${submoduleRelPath}, or run \`node scripts/sync-upstream.mjs --reset\` to cleanly re-apply active patches (note: \`--reset\` discards uncommitted local modifications in ${submoduleRelPath}).`,
+    );
+  }
 }
 
 console.log(

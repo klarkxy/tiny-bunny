@@ -2,9 +2,9 @@
 
 - **Pinned upstream commit**: `83d6ef829e74471eef2ab0adfac9fad361c71967` (`83d6ef8`)
 - **Sync & verification**:
-  - `pnpm run sync:upstream` (apply idempotently)
-  - `pnpm run sync:upstream -- --reset` (clean reset to pinned commit & re-apply)
-  - `pnpm run sync:upstream:check` (verify pinned commit + patch status)
+  - `pnpm run sync:upstream` (apply active patches idempotently and verify no stale tracked modifications remain outside `patches/upstream/`)
+  - `node scripts/sync-upstream.mjs --reset` (clean reset to pinned commit & re-apply; required when updating an existing workspace that previously applied an older untrimmed patch such as pre-`#48` U5 — **warning**: `--reset` discards uncommitted local changes inside `vendor/minimax-code`)
+  - `pnpm run sync:upstream:check` (verify pinned commit, patch status, and zero stale tracked modifications outside active patches)
 
 ## Patch Inventory (U1–U6)
 
@@ -15,7 +15,7 @@
 | `0003-u3-miniapp-managed-mcp-auth.patch` | Managed MiniApp MCP server publication and loopback credential injection |
 | `0004-u4-miniapp-context-agent.patch` | Node-side `context.agent` host connector IPC bridge inside MiniApp `host-runner` |
 | `0005-u5-agent-model-and-dynamic-mcp.patch` | Per-agent model selection, `bunny.defaultTaskAgent`, and dynamic per-dispatch `mcpServers` allowlist freezing |
-| `0006-u6-runtime-v2-desktop-bridges.patch` | Desktop runtime bridge accessors (`cliService`, `config/update.ts` whitelist for `bunny.memory.enabled`, cron/hooks/memory/sandbox bridges) |
+| `0006-u6-runtime-v2-desktop-bridges.patch` | `DesktopRuntimeBridges` (`cron`, `hookConfig`, `mcpLive`, `diff`, `sandbox`) on `desktopBridges`, plus `bunny.memory.enabled` config-update whitelist in `config/update.ts` |
 
 ## U5 Retained Scope & Trimmed Exports (`#48`)
 

@@ -1331,7 +1331,14 @@ export async function runM1ServerVerify(options: {
           artifacts: [{ id: 'art-42', title: '审查报告' }],
         },
       ],
-      { sessionId: 'sess-alpha-1', projectId: 'proj-alpha', turnId: 'turn-1' },
+      {
+        sessionId: 'sess-alpha-1',
+        projectId: 'proj-alpha',
+        turnIdsByMessageId: {
+          'ext-user-1': 'turn-1',
+          'ext-assistant-1': 'turn-1',
+        },
+      },
     );
     assert.deepEqual(
       extracted.map((e) => e.id),
@@ -1348,6 +1355,32 @@ export async function runM1ServerVerify(options: {
     assert.equal(extracted[0]!.sessionId, 'sess-alpha-1');
     assert.equal(extracted[0]!.projectId, 'proj-alpha');
     assert.equal(extracted[0]!.turnId, 'turn-1');
+    // Multi-turn segment extraction must NEVER stamp a single turnId across unmapped messages
+    const multiTurnExtracted = extractPureHistoryEntries(
+      { kind: 'bunny' },
+      'seg-multi',
+      [
+        {
+          kind: 'user',
+          id: 'mt-1',
+          at: '2026-04-03T07:00:00.000Z',
+          text: '第一轮提问？',
+          attachments: [],
+          folders: [],
+        },
+        {
+          kind: 'user',
+          id: 'mt-2',
+          at: '2026-04-03T07:01:00.000Z',
+          text: '第二轮无轮次标注',
+          attachments: [],
+          folders: [],
+        },
+      ],
+      { sessionId: 'sess-multi', turnIdsByMessageId: { 'mt-1': 'turn-m1' } },
+    );
+    assert.equal(multiTurnExtracted[0]?.turnId, 'turn-m1');
+    assert.equal(multiTurnExtracted[1]?.turnId, undefined);
 
     await w1HistStore.appendEntries([
       ...extracted,
@@ -1547,10 +1580,221 @@ export async function runM1ServerVerify(options: {
     );
     assert.equal(page3.hasMore, false);
     assert.equal(page3.nextCursor, undefined);
-    assert.throws(
-      () => w1HistStore.searchPage('', { cursor: 'not-a-valid-cursor!' }),
-      /Invalid history search cursor/u,
-      'Malformed cursor must fail closed',
+    // Fractional limit < 1 in searchPage must never report hasMore=true without a cursor
+    const zeroLimitPage = w1HistStore.searchPage('', { limit: 0.5 });
+    assert.deepEqual(zeroLimitPage.items, []);
+    assert.equal(zeroLimitPage.hasMore, false);
+    assert.equal(zeroLimitPage.nextCursor, undefined);
+    // Malformed & invalid-timestamp cursors must fail closed
+    for (const badCursor of [
+      'not-a-valid-cursor!',
+      Buffer.from(JSON.stringify({ at: 'zzz', id: 'missing', seq: 0 }), 'utf8').toString('base64url'),
+      Buffer.from(JSON.stringify({ at: '2026-04-03T08:00:00.000Z', id: 'missing' }), 'utf8').toString(
+        'base64url',
+      ),
+    ]) {
+      assert.throws(
+        () => w1HistStore.searchPage('', { cursor: badCursor }),
+        /Invalid history search cursor/u,
+        `Malformed cursor "${badCursor}" must fail closed`,
+      );
+    }
+
+    // 12b-2b: Punctuation-only query must match literal punctuation, never degrade into match-all
+    const punctDir = path.join(dataDir, 'hist-punct-search');
+    const punctStore = new PureHistoryStore({ dataDir: punctDir });
+    await punctStore.appendEntries([
+      {
+        id: 'punct-plain',
+        at: '2026-04-03T10:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-p',
+        role: 'user',
+        text: '审批完成',
+        artifacts: [],
+      },
+      {
+        id: 'punct-question',
+        at: '2026-04-03T10:01:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-p',
+        role: 'user',
+        text: '需要继续吗？',
+        artifacts: [],
+      },
+    ]);
+    assert.deepEqual(
+      punctStore.search('？').map((e) => e.id),
+      ['punct-question'],
+      'Punctuation-only query "？" must match only entries containing "?"/"？"',
+    );
+    assert.deepEqual(
+      punctStore.search('！？'),
+      [],
+      'Non-matching punctuation-only query must return empty array',
+    );
+
+    // 12b-2c: Same-timestamp cursor deletion fallback must NOT skip remaining same-timestamp entries
+    const tieCursorDir = path.join(dataDir, 'hist-tie-cursor');
+    const tieCursorStore = new PureHistoryStore({ dataDir: tieCursorDir });
+    await tieCursorStore.appendEntries([
+      {
+        id: 'tie-A',
+        at: '2026-04-03T08:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-tie',
+        role: 'user',
+        text: 'tie A',
+        artifacts: [],
+      },
+      {
+        id: 'tie-B',
+        at: '2026-04-03T08:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-tie',
+        role: 'user',
+        text: 'tie B',
+        artifacts: [],
+      },
+      {
+        id: 'tie-C',
+        at: '2026-04-03T08:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-tie',
+        role: 'user',
+        text: 'tie C',
+        artifacts: [],
+      },
+    ]);
+    const tiePage1 = tieCursorStore.searchPage('', { limit: 1 });
+    assert.deepEqual(tiePage1.items.map((e) => e.id), ['tie-C']);
+    assert.ok(tiePage1.nextCursor);
+    await tieCursorStore.deleteEntries(['tie-C']);
+    const tiePage2 = tieCursorStore.searchPage('', { limit: 2, cursor: tiePage1.nextCursor });
+    assert.deepEqual(
+      tiePage2.items.map((e) => e.id),
+      ['tie-B', 'tie-A'],
+      'Deleting same-timestamp cursor item must still return remaining same-timestamp entries',
+    );
+
+    // 12b-2d: Transitive timestamp comparator across valid offset timestamps & unparseable timestamps
+    const mixedTsDir = path.join(dataDir, 'hist-mixed-ts');
+    const mixedTsStore = new PureHistoryStore({ dataDir: mixedTsDir });
+    await mixedTsStore.appendEntries([
+      {
+        id: 'ts-B',
+        at: '2026-04-03T09:00:00Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-ts',
+        role: 'user',
+        text: 'ts B',
+        artifacts: [],
+      },
+      {
+        id: 'ts-A',
+        at: '2026-04-03T10:00:00+02:00',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-ts',
+        role: 'user',
+        text: 'ts A',
+        artifacts: [],
+      },
+      {
+        id: 'ts-C-broken',
+        at: '2026-04-03T09:30:broken',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-ts',
+        role: 'user',
+        text: 'ts C broken',
+        artifacts: [],
+      },
+    ]);
+    const inMemMixedOrder = mixedTsStore.listAll().map((e) => e.id);
+    const reloadedMixedOrder = new PureHistoryStore({ dataDir: mixedTsDir })
+      .listAll()
+      .map((e) => e.id);
+    assert.deepEqual(
+      inMemMixedOrder,
+      ['ts-B', 'ts-A', 'ts-C-broken'],
+      'Valid timestamps must sort chronologically ahead of unparseable timestamps',
+    );
+    assert.deepEqual(
+      reloadedMixedOrder,
+      inMemMixedOrder,
+      'In-memory and disk-reloaded order must stay identical for mixed timestamps',
+    );
+
+    // 12b-2e: Symmetric locateEntry scope matching (no cross-session leakage for legacy entries)
+    const symDir = path.join(dataDir, 'hist-sym-locate');
+    const symStore = new PureHistoryStore({ dataDir: symDir });
+    await symStore.appendEntries([
+      {
+        id: 'sym-sess-A',
+        at: '2026-04-03T11:00:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-shared',
+        sessionId: 'sess-A',
+        role: 'user',
+        text: 'session A message',
+        artifacts: [],
+      },
+      {
+        id: 'sym-legacy',
+        at: '2026-04-03T11:01:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-shared',
+        role: 'user',
+        text: 'legacy message without sessionId',
+        artifacts: [],
+      },
+      {
+        id: 'sym-sess-B',
+        at: '2026-04-03T11:02:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-shared',
+        sessionId: 'sess-B',
+        role: 'user',
+        text: 'session B message',
+        artifacts: [],
+      },
+    ]);
+    const locatedLegacy = symStore.locateEntry('sym-legacy', { contextRadius: 2 });
+    assert.deepEqual(locatedLegacy?.before, [], 'Legacy entry must not pull in session A');
+    assert.deepEqual(locatedLegacy?.after, [], 'Legacy entry must not pull in session B');
+    const locatedSessA = symStore.locateEntry('sym-sess-A', { contextRadius: 2 });
+    assert.deepEqual(locatedSessA?.after, [], 'Session A entry must not pull in legacy or session B');
+
+    // 12b-2f: Sibling PureHistoryStore instance deleting old entry must NOT clobber newer sibling append
+    const siblingDir = path.join(dataDir, 'hist-sibling-delete');
+    const storeA = new PureHistoryStore({ dataDir: siblingDir });
+    await storeA.appendEntries([
+      {
+        id: 'sib-a',
+        at: '2026-04-03T12:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-sib',
+        role: 'user',
+        text: 'record a',
+        artifacts: [],
+      },
+    ]);
+    const storeB = new PureHistoryStore({ dataDir: siblingDir });
+    await storeA.appendEntries([
+      {
+        id: 'sib-b',
+        at: '2026-04-03T12:01:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-sib',
+        role: 'user',
+        text: 'record b written by A after B opened',
+        artifacts: [],
+      },
+    ]);
+    assert.equal(await storeB.deleteEntries(['sib-a']), 1);
+    assert.deepEqual(
+      new PureHistoryStore({ dataDir: siblingDir }).listAll().map((e) => e.id),
+      ['sib-b'],
+      'Sibling store delete must reload disk state and preserve records appended by another instance',
     );
 
     // 12b-3: Durable atomic deletion + disk reload consistency

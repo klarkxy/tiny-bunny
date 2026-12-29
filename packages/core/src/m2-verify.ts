@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -142,9 +149,47 @@ const MODEL_WORKER = `${OFFLINE_PROVIDER_ID}/m2-worker-main`;
 const MODEL_GLOBAL_TASK = `${OFFLINE_PROVIDER_ID}/m2-global-task-default`;
 const MODEL_APP_OVERRIDE = `${OFFLINE_PROVIDER_ID}/m2-app-custom-model`;
 
+function normalizeComparablePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 function arraysEqual(left: readonly string[] | undefined, right: readonly string[]): boolean {
   if (!left || left.length !== right.length) return false;
   return left.every((item, idx) => item === right[idx]);
+}
+
+function readAssignmentTaskGoalFromBunnyDb(
+  dataDir: string,
+  sessionId: string,
+): string | undefined {
+  const dbPath = path.join(dataDir, 'bunny', 'data', 'bunny.sqlite');
+  if (!existsSync(dbPath)) {
+    return undefined;
+  }
+  const req = createRequire(import.meta.url);
+  const Database = req('better-sqlite3') as BetterSqlite3Ctor;
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    const row = db
+      .prepare('SELECT goal FROM local_runtime_assignment_tasks WHERE session_id = ?')
+      .get(sessionId) as { goal?: string | null } | undefined;
+    return typeof row?.goal === 'string' ? row.goal : undefined;
+  } finally {
+    db.close();
+  }
+}
+
+function countSubstringOccurrences(haystack: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let offset = 0;
+  while (true) {
+    const idx = haystack.indexOf(needle, offset);
+    if (idx < 0) return count;
+    count += 1;
+    offset = idx + needle.length;
+  }
 }
 
 function readFrozenSessionAgentDefinition(
@@ -516,6 +561,7 @@ async function executeBunnyAssignmentCreate(input: {
   readonly spaceName: string;
   readonly title: string;
   readonly content?: string;
+  readonly project?: string;
   readonly agentName?: string;
   readonly mcpServers?: unknown;
 }): Promise<{ readonly sessionId: string; readonly raw: unknown }> {
@@ -526,6 +572,7 @@ async function executeBunnyAssignmentCreate(input: {
     done_when: ['Verify frozen session definition'],
     space: input.spaceName,
     request_id: `m2-verify-${randomUUID().slice(0, 12)}`,
+    ...(input.project !== undefined ? { project: input.project } : {}),
     ...(input.agentName !== undefined ? { agent_name: input.agentName } : {}),
     ...(input.mcpServers !== undefined ? { mcpServers: input.mcpServers } : {}),
   };
@@ -651,6 +698,7 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
 
   const dispatchedSessionIds: string[] = [];
   let bunnyMainSessionId = '';
+  let workerLiteCheckSessionId = '';
   let assignmentTools: BoundAssignmentToolsLike | undefined;
 
   try {
@@ -676,6 +724,7 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         parentSessionId: bunnyMainSessionId,
         title: 'm2-check-worker-lite',
       });
+      workerLiteCheckSessionId = workerLiteSession.sessionId;
       const workerFullSession = await runtime.host.apiHost.agentRoutes.createSession({
         agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
         workspaceDir,
@@ -1273,8 +1322,8 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         throw new Error('Bunny native tool sources missing one or more bunny_task_space_* tools.');
       }
 
-      const projAlphaDir = path.join(dataDir, 'proj-alpha', 'demo-app');
-      const projBetaDir = path.join(dataDir, 'proj-beta', 'demo-app');
+      const projAlphaDir = path.join(workspaceDir, 'proj-alpha', 'demo-app');
+      const projBetaDir = path.join(workspaceDir, 'proj-beta', 'demo-app');
       mkdirSync(projAlphaDir, { recursive: true });
       mkdirSync(projBetaDir, { recursive: true });
 
@@ -1445,11 +1494,12 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         diskAfterMerge.includes(userDirectEditLine) &&
         diskAfterMerge.includes(bunnyMergedLine);
 
-      // Non-coordinator (worker-lite) MUST be refused from writing Space context.md
+      // Non-coordinator (actual worker-lite session) MUST be refused with explicit caller error
+      // and leave context.md byte-for-byte unchanged.
       const mergedRev = String(mergedWriteResp.revision ?? '');
       const nonCoordWrite = await executeOwnerNativeTool({
         tool: contextWriteTool,
-        sessionId: bunnyMainSessionId,
+        sessionId: workerLiteCheckSessionId || bunnyMainSessionId,
         workspaceDir,
         agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
         role: 'worker',
@@ -1459,59 +1509,105 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
           revision: mergedRev,
         },
       });
+      const nonCoordError = nonCoordWrite.output.error as
+        | { readonly message?: string; readonly kind?: string; readonly code?: string }
+        | undefined;
       const diskAfterNonCoord = readFileSync(alphaContextFile, 'utf8');
       const nonCoordRefused =
-        nonCoordWrite.isError && !diskAfterNonCoord.includes('Unauthorized worker overwrite.');
+        nonCoordWrite.isError &&
+        typeof nonCoordError?.message === 'string' &&
+        /Only bunny sessions can manage worklines/u.test(nonCoordError.message) &&
+        nonCoordError.code !== 'SPACE_CONTEXT_CONFLICT' &&
+        diskAfterNonCoord === diskAfterMerge;
 
-      // Same-basename repo isolation check across w1-space-alpha vs w1-space-beta
-      const readAlphaFinal = await executeOwnerNativeTool({
-        tool: contextReadTool,
-        sessionId: bunnyMainSessionId,
-        workspaceDir,
-        agentName: 'bunny',
-        role: 'coordinator',
-        args: { space_id: spaceAlphaId },
-      });
-      const readBetaFinal = await executeOwnerNativeTool({
-        tool: contextReadTool,
-        sessionId: bunnyMainSessionId,
-        workspaceDir,
-        agentName: 'bunny',
-        role: 'coordinator',
-        args: { space_id: spaceBetaId },
-      });
+      // Same-basename repo isolation check across w1-space-alpha vs w1-space-beta:
+      // verify BOTH project bindings via bunny_task_space_get AND context.md summaries.
+      const [readAlphaFinal, readBetaFinal, alphaGetBeforeHandoff, betaGetFinal] =
+        await Promise.all([
+          executeOwnerNativeTool({
+            tool: contextReadTool,
+            sessionId: bunnyMainSessionId,
+            workspaceDir,
+            agentName: 'bunny',
+            role: 'coordinator',
+            args: { space_id: spaceAlphaId },
+          }),
+          executeOwnerNativeTool({
+            tool: contextReadTool,
+            sessionId: bunnyMainSessionId,
+            workspaceDir,
+            agentName: 'bunny',
+            role: 'coordinator',
+            args: { space_id: spaceBetaId },
+          }),
+          executeOwnerNativeTool({
+            tool: spaceGetTool,
+            sessionId: bunnyMainSessionId,
+            workspaceDir,
+            agentName: 'bunny',
+            role: 'coordinator',
+            args: { space_id: spaceAlphaId },
+          }),
+          executeOwnerNativeTool({
+            tool: spaceGetTool,
+            sessionId: bunnyMainSessionId,
+            workspaceDir,
+            agentName: 'bunny',
+            role: 'coordinator',
+            args: { space_id: spaceBetaId },
+          }),
+        ]);
       const alphaSummary = String(
         ((readAlphaFinal.output.response ?? {}) as Record<string, unknown>).summary ?? '',
       );
       const betaSummary = String(
         ((readBetaFinal.output.response ?? {}) as Record<string, unknown>).summary ?? '',
       );
+      const alphaProjects = (
+        ((alphaGetBeforeHandoff.output.response ?? {}) as { space?: { projects?: string[] } }).space
+          ?.projects ?? []
+      ).map(normalizeComparablePath);
+      const betaProjects = (
+        ((betaGetFinal.output.response ?? {}) as { space?: { projects?: string[] } }).space
+          ?.projects ?? []
+      ).map(normalizeComparablePath);
+      const projectBindingsIsolated =
+        arraysEqual(alphaProjects, [normalizeComparablePath(projAlphaDir)]) &&
+        arraysEqual(betaProjects, [normalizeComparablePath(projBetaDir)]) &&
+        path.basename(projAlphaDir) === path.basename(projBetaDir) &&
+        normalizeComparablePath(projAlphaDir) !== normalizeComparablePath(projBetaDir);
       const spaceIsolationOk =
+        projectBindingsIsolated &&
         alphaDir !== betaDir &&
         alphaSummary.includes(userDirectEditLine) &&
         !alphaSummary.includes(betaConvention) &&
         betaSummary.includes(betaConvention) &&
         !betaSummary.includes(userDirectEditLine);
 
-      // #32 handoff pattern: Bunny passes Space convention explicitly in assignment_create brief
+      // #32 handoff pattern: Bunny passes explicit project + Space convention in assignment_create brief,
+      // and we verify the dispatched Worker session's actual workspaceDir, persisted brief, and Space link.
       const handoffDispatch = await executeBunnyAssignmentCreate({
         tool: assignmentCreateTool,
         bunnyMainSessionId,
-        workspaceDir: projAlphaDir,
+        workspaceDir,
+        project: projAlphaDir,
         spaceName: spaceAlphaId,
         title: 'w1-space-handoff-convention',
         content: `遵循事项约定：\n${alphaConvention}\n${userDirectEditLine}`,
         agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
       });
       dispatchedSessionIds.push(handoffDispatch.sessionId);
-      const alphaDetail = await executeOwnerNativeTool({
-        tool: spaceGetTool,
-        sessionId: bunnyMainSessionId,
-        workspaceDir,
-        agentName: 'bunny',
-        role: 'coordinator',
-        args: { space_id: spaceAlphaId },
-      });
+      const [alphaDetail, handoffSession] = await Promise.all([
+        executeOwnerNativeTool({
+          tool: spaceGetTool,
+          sessionId: bunnyMainSessionId,
+          workspaceDir,
+          agentName: 'bunny',
+          role: 'coordinator',
+          args: { space_id: spaceAlphaId },
+        }),
+        runtime.host.apiHost.getSessionById(handoffDispatch.sessionId),
+      ]);
       const alphaDetailResp = (alphaDetail.output.response ?? {}) as Record<string, unknown>;
       const alphaSessions = Array.isArray(alphaDetailResp.sessions)
         ? (alphaDetailResp.sessions as Array<{ id?: string; sessionId?: string }>)
@@ -1519,6 +1615,15 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       const handoffLinkedToSpace = alphaSessions.some(
         (s) => s.id === handoffDispatch.sessionId || s.sessionId === handoffDispatch.sessionId,
       );
+      const handoffGoal = readAssignmentTaskGoalFromBunnyDb(dataDir, handoffDispatch.sessionId) ?? '';
+      const handoffProjectMatched =
+        typeof handoffSession?.workspaceDir === 'string' &&
+        normalizeComparablePath(handoffSession.workspaceDir) ===
+          normalizeComparablePath(projAlphaDir);
+      const handoffBriefDelivered =
+        countSubstringOccurrences(handoffGoal, alphaConvention) === 1 &&
+        countSubstringOccurrences(handoffGoal, userDirectEditLine) === 1 &&
+        countSubstringOccurrences(handoffGoal, betaConvention) === 0;
       const bunnyMemoryDir = path.join(dataDir, 'bunny', 'memory');
       const bunnyMemoryEntries = existsSync(bunnyMemoryDir) ? readdirSync(bunnyMemoryDir) : [];
       const noImplicitMemoryFiles =
@@ -1532,6 +1637,8 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         nonCoordRefused &&
         spaceIsolationOk &&
         handoffLinkedToSpace &&
+        handoffProjectMatched &&
+        handoffBriefDelivered &&
         noImplicitMemoryFiles;
 
       recordCheck({
@@ -1539,7 +1646,7 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         name: 'W1 (#41): Space context.md revision conflict guard, same-basename isolation, non-coordinator refusal & #32 handoff',
         passed,
         detail: passed
-          ? 'Native bunny_task_space_* tools enforced SPACE_CONTEXT_CONFLICT, preserved user direct edits on retry merge, isolated same-basename repos, blocked non-coordinator writes, and dispatched #32 handoff with memory OFF.'
+          ? 'Native bunny_task_space_* tools enforced SPACE_CONTEXT_CONFLICT, preserved user direct edits on retry merge, isolated same-basename project bindings & summaries, rejected non-coordinator writes with caller error, and delivered exact #32 brief & project to Worker with memory OFF.'
           : 'One or more Space context.md revision/isolation/handoff assertions failed.',
         evidence: {
           spaceAlphaId,
@@ -1547,8 +1654,13 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
           conflictPreservedUserEdit,
           mergePreservedBoth,
           nonCoordRefused,
+          nonCoordErrorMessage: nonCoordError?.message,
+          projectBindingsIsolated,
           spaceIsolationOk,
           handoffLinkedToSpace,
+          handoffProjectMatched,
+          handoffSessionWorkspaceDir: handoffSession?.workspaceDir,
+          handoffBriefDelivered,
           noImplicitMemoryFiles,
           bunnyMemoryEntries,
         },
@@ -1563,22 +1675,21 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     }
 
     // -------------------------------------------------------------------------
-    // Check 9 (#40): Memory defaults strictly OFF on desktop (and CLI below),
-    // zero implicit bunny/memory files, and explicit opt-in toggle works cleanly
+    // Check 9 (#40): Read-only check on main runtime that all memory flags stay OFF
+    // and zero memory files were initialized (toggle test runs in an isolated tmpdir below
+    // so caller-supplied --data-dir settings are never mutated).
     // -------------------------------------------------------------------------
     try {
-      const isAllMemoryOff = (cfg: TinyBunnyRuntimeConfig): boolean =>
-        cfg.bunny?.memory?.enabled === false &&
-        cfg.memory?.enabled === false &&
-        cfg.memory?.proactive === false &&
-        cfg.memory?.dailyDigest?.enabled === false &&
-        cfg.memory?.v2_enabled === false &&
-        cfg.memory?.v2?.enabled === false &&
-        cfg.memory?.v2?.writeEnabled === false &&
-        cfg.memory?.v2?.recallEnabled === false;
-
       const desktopBefore = runtime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
-      const desktopDefaultOff = isAllMemoryOff(desktopBefore);
+      const desktopDefaultOff =
+        desktopBefore.bunny?.memory?.enabled === false &&
+        desktopBefore.memory?.enabled === false &&
+        desktopBefore.memory?.proactive === false &&
+        desktopBefore.memory?.dailyDigest?.enabled === false &&
+        desktopBefore.memory?.v2_enabled === false &&
+        desktopBefore.memory?.v2?.enabled === false &&
+        desktopBefore.memory?.v2?.writeEnabled === false &&
+        desktopBefore.memory?.v2?.recallEnabled === false;
       const desktopBunnyMemDir = path.join(dataDir, 'bunny', 'memory');
       const desktopBunnyMemEntries = existsSync(desktopBunnyMemDir)
         ? readdirSync(desktopBunnyMemDir)
@@ -1586,36 +1697,24 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       const noImplicitMemoryFiles =
         desktopBunnyMemEntries.length === 0 && !existsSync(path.join(dataDir, 'memories'));
 
-      // Explicit user opt-in & turn-back-off roundtrip
-      await runtime.host.apiHost.updateConfig({ 'bunny.memory.enabled': true });
-      const afterEnable = runtime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
-      const optInEffective = afterEnable.bunny?.memory?.enabled === true;
-
-      await runtime.host.apiHost.updateConfig({ 'bunny.memory.enabled': false });
-      const afterDisable = runtime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
-      const optOutEffective = afterDisable.bunny?.memory?.enabled === false;
-
-      const passed =
-        desktopDefaultOff && noImplicitMemoryFiles && optInEffective && optOutEffective;
+      const passed = desktopDefaultOff && noImplicitMemoryFiles;
       recordCheck({
         id: 'w1-memory-default-off-desktop',
-        name: 'W1 (#40): Desktop memory flags default strictly OFF with zero implicit memory files & clean opt-in toggle',
+        name: 'W1 (#40): Desktop memory flags default strictly OFF with zero implicit memory files',
         passed,
         detail: passed
-          ? 'Desktop host initialized with all memory switches strictly false, zero initialized memory files (no memory.md/forgotten.md/daily/memories), and explicit bunny.memory.enabled opt-in/off toggle verified.'
-          : 'Desktop memory default-off or opt-in toggle assertion failed.',
+          ? 'Desktop host initialized with all memory switches strictly false and zero initialized memory files (no memory.md/forgotten.md/daily/memories).'
+          : 'Desktop memory default-off assertion failed.',
         evidence: {
           desktopDefaultOff,
           noImplicitMemoryFiles,
           desktopBunnyMemEntries,
-          optInEffective,
-          optOutEffective,
         },
       });
     } catch (error) {
       recordCheck({
         id: 'w1-memory-default-off-desktop',
-        name: 'W1 (#40): Desktop memory flags default strictly OFF with zero implicit memory dir & clean opt-in toggle',
+        name: 'W1 (#40): Desktop memory flags default strictly OFF with zero implicit memory files',
         passed: false,
         detail: formatError(error),
       });
@@ -1637,40 +1736,98 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
   }
 
   // ---------------------------------------------------------------------------
-  // Check 10 (#40): CLI profile memory flags ALSO default strictly OFF
-  // (run after desktop runtime closes so isolated MINIMAX_DATA_DIR never collides)
+  // Check 10 (#40): Isolated fresh desktop opt-in/off toggle & CLI profile default-OFF
+  // (run in fresh mkdtempSync directories after main runtime closes so caller-supplied
+  // --data-dir config is never overwritten and MINIMAX_DATA_DIR never collides)
   // ---------------------------------------------------------------------------
+  const checkAllMemoryFlagsOff = (cfg: TinyBunnyRuntimeConfig): boolean =>
+    cfg.bunny?.memory?.enabled === false &&
+    cfg.memory?.enabled === false &&
+    cfg.memory?.proactive === false &&
+    cfg.memory?.dailyDigest?.enabled === false &&
+    cfg.memory?.v2_enabled === false &&
+    cfg.memory?.v2?.enabled === false &&
+    cfg.memory?.v2?.writeEnabled === false &&
+    cfg.memory?.v2?.recallEnabled === false;
+
   try {
-    const cliDataDir = path.join(dataDir, 'cli-memory-default-off');
+    const toggleRoot = resolveIsolatedDataDir(undefined, `m2-mem-toggle-${randomUUID().slice(0, 8)}`);
+    mkdirSync(toggleRoot, { recursive: true });
+    const toggleDataDir = mkdtempSync(path.join(toggleRoot, 'run-'));
+    const toggleRuntime = await createTinyBunnyRuntimeHost({
+      dataDir: toggleDataDir,
+      profile: 'desktop',
+      defaultWorkspaceDir: workspaceDir,
+      enableLiveMcp: false,
+      configTransform: withOfflineMockProvider,
+    });
+    try {
+      const beforeCfg = toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      const freshDefaultOff = checkAllMemoryFlagsOff(beforeCfg);
+
+      await toggleRuntime.host.apiHost.updateConfig({ 'bunny.memory.enabled': true });
+      const afterEnable = toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      const optInEffective = afterEnable.bunny?.memory?.enabled === true;
+
+      await toggleRuntime.host.apiHost.updateConfig({ 'bunny.memory.enabled': false });
+      const afterDisable = toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      const optOutEffective = afterDisable.bunny?.memory?.enabled === false;
+
+      const passed = freshDefaultOff && optInEffective && optOutEffective;
+      recordCheck({
+        id: 'w1-memory-opt-in-toggle',
+        name: 'W1 (#40): Isolated desktop fresh default-OFF and explicit opt-in/off toggle roundtrip',
+        passed,
+        detail: passed
+          ? 'Fresh isolated desktop host started strictly OFF and applied explicit bunny.memory.enabled true -> false roundtrip without mutating caller dataDir.'
+          : 'Isolated desktop memory opt-in/off toggle assertion failed.',
+        evidence: {
+          freshDefaultOff,
+          optInEffective,
+          optOutEffective,
+        },
+      });
+    } finally {
+      await toggleRuntime.close().catch(() => undefined);
+    }
+  } catch (error) {
+    recordCheck({
+      id: 'w1-memory-opt-in-toggle',
+      name: 'W1 (#40): Isolated desktop fresh default-OFF and explicit opt-in/off toggle roundtrip',
+      passed: false,
+      detail: formatError(error),
+    });
+  }
+
+  try {
+    const cliRoot = resolveIsolatedDataDir(undefined, `m2-mem-cli-${randomUUID().slice(0, 8)}`);
+    mkdirSync(cliRoot, { recursive: true });
+    const cliDataDir = mkdtempSync(path.join(cliRoot, 'run-'));
     const cliRuntime = await createTinyBunnyRuntimeHost({
       dataDir: cliDataDir,
       profile: 'cli',
       defaultWorkspaceDir: workspaceDir,
       enableLiveMcp: false,
+      configTransform: withOfflineMockProvider,
     });
     try {
       const cliCfg = cliRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
-      const cliAllOff =
-        cliCfg.bunny?.memory?.enabled === false &&
-        cliCfg.memory?.enabled === false &&
-        cliCfg.memory?.proactive === false &&
-        cliCfg.memory?.dailyDigest?.enabled === false &&
-        cliCfg.memory?.v2_enabled === false &&
-        cliCfg.memory?.v2?.enabled === false &&
-        cliCfg.memory?.v2?.writeEnabled === false &&
-        cliCfg.memory?.v2?.recallEnabled === false;
-      const cliNoMemoryDir = !existsSync(path.join(cliDataDir, 'bunny', 'memory'));
-      const passed = cliAllOff && cliNoMemoryDir;
+      const cliAllOff = checkAllMemoryFlagsOff(cliCfg);
+      const cliBunnyMemDir = path.join(cliDataDir, 'bunny', 'memory');
+      const cliBunnyMemEntries = existsSync(cliBunnyMemDir) ? readdirSync(cliBunnyMemDir) : [];
+      const cliNoMemoryFiles =
+        cliBunnyMemEntries.length === 0 && !existsSync(path.join(cliDataDir, 'memories'));
+      const passed = cliAllOff && cliNoMemoryFiles;
       recordCheck({
         id: 'w1-memory-default-off-cli',
-        name: 'W1 (#40): CLI profile memory flags default strictly OFF with zero implicit memory dir',
+        name: 'W1 (#40): CLI profile memory flags default strictly OFF with zero implicit memory files',
         passed,
         detail: passed
-          ? 'CLI profile host initialized with all memory switches strictly false and zero <dataDir>/bunny/memory directory.'
+          ? 'CLI profile host initialized with all memory switches strictly false and zero initialized memory files.'
           : 'CLI profile memory default-off assertion failed.',
         evidence: {
           cliAllOff,
-          cliNoMemoryDir,
+          cliNoMemoryFiles,
           bunnyMemory: cliCfg.bunny?.memory,
           memoryEnabled: cliCfg.memory?.enabled,
           v2Enabled: cliCfg.memory?.v2_enabled,
@@ -1682,7 +1839,7 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
   } catch (error) {
     recordCheck({
       id: 'w1-memory-default-off-cli',
-      name: 'W1 (#40): CLI profile memory flags default strictly OFF with zero implicit memory dir',
+      name: 'W1 (#40): CLI profile memory flags default strictly OFF with zero implicit memory files',
       passed: false,
       detail: formatError(error),
     });
