@@ -7,124 +7,6 @@ export interface ParsedSlashDraft {
   readonly args: string;
 }
 
-export const PREVIEW_SLASH_COMMANDS: readonly CliSlashCommand[] = [
-  {
-    id: 'usage',
-    name: 'usage',
-    aliases: ['cost'],
-    source: 'builtin',
-    description: '查看当前对话用量、输出速度与费用明细',
-    availability: 'available',
-  },
-  {
-    id: 'sessions',
-    name: 'sessions',
-    aliases: ['resume'],
-    source: 'builtin',
-    description: '浏览、搜索、分叉、编辑或预览回退会话',
-    availability: 'available',
-  },
-  {
-    id: 'goal',
-    name: 'goal',
-    aliases: [],
-    source: 'builtin',
-    description: '设置、暂停或调整当前对话目标与预算',
-    availability: 'available',
-  },
-  {
-    id: 'plan',
-    name: 'plan',
-    aliases: [],
-    source: 'builtin',
-    description: '进入或退出计划模式，先梳理方案再执行',
-    availability: 'available',
-  },
-  {
-    id: 'review',
-    name: 'review',
-    aliases: [],
-    source: 'builtin',
-    description: '发起未提交改动、基线分支或指定提交的代码评审',
-    availability: 'available',
-  },
-  {
-    id: 'btw',
-    name: 'btw',
-    aliases: [],
-    source: 'builtin',
-    description: '临时旁问一句，不打断当前任务也不混入主对话',
-    availability: 'available',
-  },
-  {
-    id: 'compact',
-    name: 'compact',
-    aliases: [],
-    source: 'builtin',
-    description: '压缩较早上下文并保留工具执行脉络',
-    availability: 'available',
-  },
-  {
-    id: 'tasks',
-    name: 'tasks',
-    aliases: [],
-    source: 'bunny',
-    description: '打开正在进行的任务看板',
-    availability: 'available',
-  },
-  {
-    id: 'library',
-    name: 'library',
-    aliases: [],
-    source: 'bunny',
-    description: '打开抽屉资料库',
-    availability: 'available',
-  },
-  {
-    id: 'account',
-    name: 'account',
-    aliases: [],
-    source: 'bunny',
-    description: '打开账号与模型设置',
-    availability: 'available',
-  },
-  {
-    id: 'security',
-    name: 'security',
-    aliases: [],
-    source: 'bunny',
-    description: '打开权限模式、规则与系统级沙箱设置',
-    availability: 'available',
-  },
-  {
-    id: 'mcp',
-    name: 'mcp',
-    aliases: [],
-    source: 'builtin',
-    description: '打开扩展中心管理外部工具连接与授权',
-    availability: 'unavailable',
-    unavailableReason: '仅桌面端支持扩展中心管理',
-  },
-  {
-    id: 'plugins',
-    name: 'plugins',
-    aliases: ['plugin'],
-    source: 'builtin',
-    description: '打开扩展中心安装、启停或管理插件与小程序',
-    availability: 'unavailable',
-    unavailableReason: '仅桌面端支持扩展中心管理',
-  },
-  {
-    id: 'skills',
-    name: 'skills',
-    aliases: ['skill'],
-    source: 'builtin',
-    description: '打开扩展中心管理已加载技能与技能库',
-    availability: 'unavailable',
-    unavailableReason: '仅桌面端支持扩展中心管理',
-  },
-];
-
 const SOURCE_LABELS: Record<CliSlashCommand['source'], string> = {
   builtin: '内置',
   skill: '技能',
@@ -139,16 +21,18 @@ export function parseSlashDraft(draft: string): ParsedSlashDraft | null {
   if (!draft.startsWith('/') || draft.includes('\n')) return null;
   const body = draft.slice(1);
   const spaceIndex = body.search(/\s/u);
+  const commandToken = spaceIndex === -1 ? body : body.slice(0, spaceIndex);
+  if (commandToken.includes('/')) return null;
   if (spaceIndex === -1) {
     return {
       mode: 'menu',
-      commandToken: body,
+      commandToken,
       args: '',
     };
   }
   return {
     mode: 'args',
-    commandToken: body.slice(0, spaceIndex),
+    commandToken,
     args: body.slice(spaceIndex + 1).trim(),
   };
 }

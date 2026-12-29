@@ -35,6 +35,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 export type ExtensionsTab = 'mcp' | 'plugins' | 'skills';
+export type ExtensionsPanelMode = 'all' | 'plugins' | 'advanced';
 type PluginSubTab = 'installed' | 'marketplace' | 'local';
 
 const MCP_ORIGIN_LABELS: Record<CliMcpOrigin, string> = {
@@ -82,6 +83,7 @@ function isValidHttpsSkillUrl(raw: string): boolean {
 export interface CliExtensionsPanelProps {
   readonly cliExtensions: CliExtensionsBridge;
   readonly visible: boolean;
+  readonly mode?: ExtensionsPanelMode;
   readonly initialTab?: ExtensionsTab;
   readonly focusSeq?: number;
   readonly activeConversationId?: ConversationId;
@@ -95,7 +97,8 @@ export interface CliExtensionsPanelProps {
 export function CliExtensionsPanel({
   cliExtensions,
   visible,
-  initialTab = 'mcp',
+  mode = 'all',
+  initialTab,
   focusSeq = 0,
   activeConversationId,
   connectionsFingerprint,
@@ -104,10 +107,20 @@ export function CliExtensionsPanel({
   onSkillsChanged,
   onOpenMiniApp,
 }: CliExtensionsPanelProps) {
-  const [tab, setTab] = useState<ExtensionsTab>(initialTab);
+  const defaultTab: ExtensionsTab =
+    mode === 'plugins'
+      ? 'plugins'
+      : mode === 'advanced'
+        ? initialTab === 'skills'
+          ? 'skills'
+          : 'mcp'
+        : (initialTab ?? 'mcp');
+  const [tab, setTab] = useState<ExtensionsTab>(defaultTab);
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
+  const [marketplaceLoaded, setMarketplaceLoaded] = useState(false);
+  const [localPluginsLoaded, setLocalPluginsLoaded] = useState(false);
 
   // --- MCP state ---
   const [mcpServers, setMcpServers] = useState<readonly CliMcpServer[]>([]);
@@ -183,9 +196,15 @@ export function CliExtensionsPanel({
   useEffect(() => {
     if (focusSeq > lastFocusSeqRef.current) {
       lastFocusSeqRef.current = focusSeq;
-      setTab(initialTab);
+      if (mode === 'plugins') {
+        setTab('plugins');
+      } else if (mode === 'advanced') {
+        setTab(initialTab === 'skills' ? 'skills' : 'mcp');
+      } else if (initialTab) {
+        setTab(initialTab);
+      }
     }
-  }, [focusSeq, initialTab]);
+  }, [focusSeq, initialTab, mode]);
 
   const report = useCallback(
     (ok: boolean, text: string) => {
@@ -297,8 +316,11 @@ export function CliExtensionsPanel({
               state: 'authorizing',
               ...(preservedAttemptId ? { attemptId: preservedAttemptId } : {}),
             };
-          } else if (prev[srv.id]?.state === 'authorizing') {
-            next[srv.id] = prev[srv.id];
+          } else {
+            const prevEntry = prev[srv.id];
+            if (prevEntry?.state === 'authorizing') {
+              next[srv.id] = prevEntry;
+            }
           }
         }
         return next;
@@ -327,9 +349,18 @@ export function CliExtensionsPanel({
   }, [cliExtensions]);
 
   const loadPlugins = useCallback(
-    async (forceRefresh = false) => {
+    async (
+      forceRefresh = false,
+      options?: {
+        readonly includeMarketplace?: boolean;
+        readonly includeLocal?: boolean;
+      },
+    ) => {
       const seq = ++pluginsSeqRef.current;
       const startMutationSeq = pluginsMutationSeqRef.current;
+      const wantMarketplace =
+        forceRefresh || options?.includeMarketplace === true;
+      const wantLocal = forceRefresh || options?.includeLocal === true;
       setPluginsLoading(true);
       try {
         const installedPromise = forceRefresh
@@ -337,12 +368,16 @@ export function CliExtensionsPanel({
           : cliExtensions.listInstalledPlugins();
         const [installed, market, local] = await Promise.all([
           installedPromise,
-          cliExtensions
-            .listMarketplacePlugins()
-            .catch(() => [] as readonly CliPluginListing[]),
-          cliExtensions
-            .listLocalPlugins()
-            .catch(() => [] as readonly CliPluginListing[]),
+          wantMarketplace
+            ? cliExtensions
+                .listMarketplacePlugins()
+                .catch(() => [] as readonly CliPluginListing[])
+            : Promise.resolve(null),
+          wantLocal
+            ? cliExtensions
+                .listLocalPlugins()
+                .catch(() => [] as readonly CliPluginListing[])
+            : Promise.resolve(null),
         ]);
         if (forceRefresh) {
           onExtensionsUpdatedRef.current?.();
@@ -355,8 +390,14 @@ export function CliExtensionsPanel({
           return;
         }
         setInstalledPlugins(installed);
-        setMarketplacePlugins(market);
-        setLocalPlugins(local);
+        if (market !== null) {
+          setMarketplacePlugins(market);
+          setMarketplaceLoaded(true);
+        }
+        if (local !== null) {
+          setLocalPlugins(local);
+          setLocalPluginsLoaded(true);
+        }
       } catch (err) {
         if (seq !== pluginsSeqRef.current) return;
         setBanner({
@@ -421,22 +462,25 @@ export function CliExtensionsPanel({
   const prevConnectionsRef = useRef<string | undefined>(connectionsFingerprint);
 
   useEffect(() => {
-    if (!visible) return;
     void activeConversationId;
+    if (!visible) return;
     if (tab === 'mcp') void loadMcp();
-    else if (tab === 'plugins') void loadPlugins(false);
-    else if (tab === 'skills') {
+    else if (tab === 'plugins') {
+      void loadPlugins(false, {
+        includeMarketplace: pluginSubTab === 'marketplace',
+        includeLocal: pluginSubTab === 'local',
+      });
+    } else if (tab === 'skills') {
       void loadSkills();
-      void loadSkillHub();
     }
   }, [
     visible,
     tab,
+    pluginSubTab,
     activeConversationId,
     loadMcp,
     loadPlugins,
     loadSkills,
-    loadSkillHub,
   ]);
 
   useEffect(() => {
@@ -967,37 +1011,43 @@ export function CliExtensionsPanel({
 
   return (
     <div className="account-center">
-      <div className="setting-action" style={{ marginTop: 0 }}>
-        <h3>扩展中心</h3>
-      </div>
-      <div className="account-actions">
-        <div className="delivery-switch" role="tablist" aria-label="扩展分类">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'mcp'}
-            onClick={() => setTab('mcp')}
-          >
-            外部工具
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'plugins'}
-            onClick={() => setTab('plugins')}
-          >
-            插件与小程序
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'skills'}
-            onClick={() => setTab('skills')}
-          >
-            技能与技能库
-          </button>
+      {mode === 'all' && (
+        <div className="setting-action" style={{ marginTop: 0 }}>
+          <h3>扩展中心</h3>
         </div>
-      </div>
+      )}
+      {mode !== 'plugins' && (
+        <div className="account-actions">
+          <div className="delivery-switch" role="tablist" aria-label="扩展分类">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'mcp'}
+              onClick={() => setTab('mcp')}
+            >
+              外部工具（MCP）
+            </button>
+            {mode === 'all' && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'plugins'}
+                onClick={() => setTab('plugins')}
+              >
+                插件与小程序
+              </button>
+            )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'skills'}
+              onClick={() => setTab('skills')}
+            >
+              技能与技能库
+            </button>
+          </div>
+        </div>
+      )}
 
       {banner && (
         <div
@@ -1302,14 +1352,15 @@ export function CliExtensionsPanel({
                 aria-pressed={pluginSubTab === 'marketplace'}
                 onClick={() => setPluginSubTab('marketplace')}
               >
-                插件市场（{marketplacePlugins.length}）
+                插件市场
+                {marketplaceLoaded ? `（${marketplacePlugins.length}）` : ''}
               </button>
               <button
                 type="button"
                 aria-pressed={pluginSubTab === 'local'}
                 onClick={() => setPluginSubTab('local')}
               >
-                本地发现（{localPlugins.length}）
+                本地发现{localPluginsLoaded ? `（${localPlugins.length}）` : ''}
               </button>
             </fieldset>
           </div>
@@ -1587,7 +1638,8 @@ export function CliExtensionsPanel({
                 disabled={hubLoading}
                 onClick={() => void loadSkillHub()}
               >
-                <RefreshCw size={12} /> {hubLoading ? '刷新中…' : '刷新'}
+                <RefreshCw size={12} />{' '}
+                {hubLoading ? '读取中…' : hubCatalog ? '刷新' : '浏览技能库'}
               </button>
             </div>
 
@@ -1613,7 +1665,11 @@ export function CliExtensionsPanel({
               </button>
             </div>
 
-            {hubCatalog && hubCatalog.state !== 'available' ? (
+            {!hubCatalog && !hubLoading ? (
+              <p className="account-hint">
+                按需加载：点击「浏览技能库」或输入关键词搜索远端技能。
+              </p>
+            ) : hubCatalog && hubCatalog.state !== 'available' ? (
               <div className="account-banner" data-tone="error">
                 <span>
                   {hubCatalog.state === 'disabled'

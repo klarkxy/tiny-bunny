@@ -9,12 +9,6 @@ export default defineConfig({
   resolve: {
     alias: [
       {
-        find: '@tiny-bunny/shared-contract/mock-data',
-        replacement: fileURLToPath(
-          new URL('../shared-contract/src/mock-data.ts', import.meta.url),
-        ),
-      },
-      {
         find: '@tiny-bunny/shared-contract',
         replacement: fileURLToPath(
           new URL('../shared-contract/src/index.ts', import.meta.url),

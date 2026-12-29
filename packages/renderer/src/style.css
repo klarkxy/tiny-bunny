@@ -21,10 +21,10 @@ main {
   --bubble: #f5e5eb;
   --line: #e6dce0;
   --ink: #2b2127;
-  --muted: #74636e;
+  --muted: #665661;
   --rose: #a83862;
   --on: white;
-  --green: #2f7d4f;
+  --green: #256f44;
   --amber: #9a5b13;
   position: relative;
   display: grid;
@@ -57,10 +57,10 @@ main {
   --bubble: light-dark(#f5e5eb, #372433);
   --line: light-dark(#e6dce0, #3e333c);
   --ink: light-dark(#2b2127, #f1e9ed);
-  --muted: light-dark(#74636e, #bdaab6);
+  --muted: light-dark(#665661, #bdaab6);
   --rose: light-dark(#a83862, #e58aaa);
   --on: light-dark(white, #3f001c);
-  --green: light-dark(#2f7d4f, #5cb883);
+  --green: light-dark(#256f44, #5cb883);
   --amber: light-dark(#9a5b13, #f0b96b);
 }
 #root:has([data-theme="dark"]) {
@@ -148,6 +148,7 @@ button:disabled {
   cursor: default;
 }
 button[aria-pressed="true"],
+button[aria-selected="true"],
 .avatar,
 .pill {
   background: var(--bubble);
@@ -245,6 +246,78 @@ button.link {
   border: 1px solid var(--line);
   border-radius: 14px;
   padding: 13px 16px;
+}
+.progress-card-btn {
+  display: block;
+  width: 100%;
+  text-align: left;
+  color: var(--ink);
+}
+.progress-card-btn:enabled:hover {
+  background: var(--alt);
+}
+.task-dot {
+  display: inline-block;
+  flex: none;
+  border-radius: 50%;
+  width: 7px;
+  height: 7px;
+  background: var(--muted);
+}
+.task-dot[data-state="running"] {
+  background: var(--rose);
+}
+.task-dot[data-state="waiting"],
+.task-dot[data-state="failed"] {
+  background: var(--amber);
+}
+.task-dot[data-state="completed"] {
+  background: var(--green);
+}
+.task-list {
+  display: flex;
+  flex-direction: column;
+}
+.task-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.tell-bunny-card {
+  border-color: var(--rose);
+}
+.settings-advanced summary {
+  width: 100%;
+  min-height: 36px;
+  padding: 4px 6px;
+  justify-content: flex-start;
+  color: var(--ink);
+}
+.settings-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 10px;
+}
+.bridge-error-shell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 32px 24px;
+  text-align: center;
+  height: 100%;
+}
+.bridge-error-shell p {
+  max-width: 320px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.miniapp-surface-card {
+  max-width: 440px;
+  margin: 24px auto;
 }
 .progress-card summary {
   display: block;
@@ -716,6 +789,9 @@ button:enabled:hover {
 .row i {
   margin: 0;
   color: var(--muted);
+}
+.row i[data-state="running"] {
+  color: var(--rose);
 }
 .row i[data-state="waiting"],
 .row i[data-state="failed"] {

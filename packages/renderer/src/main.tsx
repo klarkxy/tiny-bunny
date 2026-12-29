@@ -1,9 +1,9 @@
 import type {
+  AgentStatus,
   AttachmentRef,
   BoardTab,
   BunnyBridge,
   ChatMessage,
-  CliBtwResult,
   CliSlashCommand,
   CompactionResult,
   ConversationId,
@@ -19,29 +19,25 @@ import type {
   SettingsChange,
   Settings as SettingsData,
   ShellState,
+  Task,
   TurnOverConfirmation,
   TurnOverResult,
 } from '@tiny-bunny/shared-contract';
-import {
-  mockHistory,
-  mockShell,
-  mockStatuses,
-} from '@tiny-bunny/shared-contract/mock-data';
 import {
   ArrowLeft,
   Blocks,
   LayoutGrid,
   PanelRight,
   Rabbit,
+  RefreshCw,
   Settings2,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Composer, Feed, Request, type RequestResolution } from './Chat';
-import { BtwCard, CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels';
-import type { ExtensionsTab } from './CliExtensionsPanel';
-import { Board, Paper, Settings } from './Panels';
-import { normalizeCommandName, PREVIEW_SLASH_COMMANDS } from './SlashMenu';
+import { CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels';
+import { Board, MiniAppSurface, Settings } from './Panels';
+import { normalizeCommandName } from './SlashMenu';
 import './style.css';
 
 type LayoutMode = 'narrow' | 'expanded' | 'desk';
@@ -63,8 +59,7 @@ const bridge: BunnyBridge | undefined =
 const shellHost: BunnyShellHost | undefined =
   typeof window !== 'undefined' ? window.tinyBunnyShell : undefined;
 
-let messageNumber = 0;
-const nextId = () => `local-${++messageNumber}`;
+const IDLE_STATUS: AgentStatus = { state: 'idle', label: '我在' };
 
 let requestNumber = 0;
 const nextRequestId = () =>
@@ -232,7 +227,7 @@ function ensureDetail(state: ShellState, appId: string): DetailState {
     source: { kind: 'miniapp', appId },
     sessionId: `${appId}-chat`,
     segmentId: `${appId}-1`,
-    status: { state: 'idle', label: '我在' },
+    status: IDLE_STATUS,
     messages: [],
     plugins: app
       ? [
@@ -257,7 +252,7 @@ function applyMessageDelta(
   const index = messages.findIndex((m) => m.id === messageId);
   if (index >= 0) {
     const existing = messages[index];
-    if (existing.kind === 'assistant') {
+    if (existing?.kind === 'assistant') {
       const copy = [...messages];
       copy[index] = {
         ...existing,
@@ -423,48 +418,45 @@ function applyCoreEvent(state: ShellState, event: CoreEvent): ShellState {
   }
 }
 
-const initialMockThreads: Record<string, readonly ChatMessage[]> = {
-  bunny: mockShell.bunny.messages,
-};
-const initialMockPlugins: Record<string, readonly PluginSelection[]> = {};
-for (const app of mockShell.board.miniapps) {
-  const detail = mockShell.details[app.id];
-  const key = toConversationKey(app.id);
-  initialMockThreads[key] = detail?.messages ?? [];
-  initialMockPlugins[key] = detail?.plugins ?? [
-    { ...app, own: true, active: true, selected: true },
-  ];
+function BridgeUnavailableView() {
+  return (
+    <main data-theme="system">
+      <section className="bridge-error-shell" role="alert">
+        <span className="avatar">
+          <Rabbit size={23} />
+        </span>
+        <strong className="brand">Tiny Bunny</strong>
+        <p>
+          未检测到桌面运行桥接（<code>window.tinyBunny</code>）。请通过 Tiny
+          Bunny Electron 桌面端启动应用，而非直接在普通浏览器打开静态页面。
+        </p>
+      </section>
+    </main>
+  );
 }
-const mockHistorySeed = projectHistory(mockHistory, mockShell);
 
-function App() {
-  const isElectron = Boolean(bridge);
+function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const [liveShell, setLiveShell] = useState<ShellState>(emptyLiveShell);
+  const [coreDisconnected, setCoreDisconnected] = useState(false);
+  const [reconnectSeq, setReconnectSeq] = useState(0);
   const [appId, setAppId] = useState<string>();
   const [panel, setPanel] = useState<BoardTab | 'settings'>();
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [chatDrawer, setChatDrawer] = useState<CliChatDrawerTab | null>(null);
-  const [extensionsTab, setExtensionsTab] = useState<ExtensionsTab>('mcp');
-  const [extensionsFocusSeq, setExtensionsFocusSeq] = useState(0);
   const [slashCommands, setSlashCommands] = useState<
     readonly CliSlashCommand[]
-  >(isElectron ? [] : PREVIEW_SLASH_COMMANDS);
+  >([]);
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
   const [slashCommandsStatus, setSlashCommandsStatus] = useState<
     'loading' | 'ready' | 'error'
-  >(isElectron ? 'loading' : 'ready');
-  const [activeBtw, setActiveBtw] = useState<{
-    readonly seq: number;
-    readonly conversationId: ConversationId;
-    readonly question: string;
-    readonly pending?: boolean;
-    readonly result: CliBtwResult;
-  } | null>(null);
+  >('loading');
+  const [composerFocusSeq, setComposerFocusSeq] = useState(0);
   const slashLoadSeqRef = useRef(0);
-  const btwSeqRef = useRef(0);
 
   const show = useCallback((next?: BoardTab | 'settings') => {
     setPanel(next);
     if (next) setChatDrawer(null);
+    if (next !== 'tasks') setSelectedTaskId(null);
   }, []);
 
   const openChatDrawer = useCallback((next: CliChatDrawerTab | null) => {
@@ -472,19 +464,6 @@ function App() {
     if (next) setPanel(undefined);
   }, []);
 
-  const openExtensionsTab = useCallback((nextTab: ExtensionsTab) => {
-    setExtensionsTab(nextTab);
-    setExtensionsFocusSeq((seq) => seq + 1);
-    setChatDrawer(null);
-    setPanel('settings');
-  }, []);
-  const [theme, setTheme] = useState<string>(
-    isElectron
-      ? emptyLiveShell.settings.preferences.theme
-      : mockShell.settings.preferences.theme,
-  );
-  const [mockThreads, setMockThreads] = useState(initialMockThreads);
-  const [mockPlugins, setMockPlugins] = useState(initialMockPlugins);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [pendingAttachments, setPendingAttachments] = useState<
     Record<string, readonly AttachmentRef[]>
@@ -502,10 +481,8 @@ function App() {
   const [turnOverConfirmations, setTurnOverConfirmations] = useState<
     Record<string, TurnOverConfirmation>
   >({});
-  const [edits, setEdits] = useState<Record<string, string[]>>({});
-  const [history, setHistory] = useState(isElectron ? [] : mockHistorySeed);
+  const [history, setHistory] = useState<{ who: string; text: string }[]>([]);
   const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [signature, setSignature] = useState<string>();
   const [toast, notify] = useState('');
   const [preview, toggle] = useState(false);
   const [handled, markHandled] = useState<string[]>([]);
@@ -524,25 +501,20 @@ function App() {
   queuesRef.current = queues;
   turnOverConfirmationsRef.current = turnOverConfirmations;
 
-  const hasRealtime = Boolean(bridge?.realtime);
-  const activeShell = isElectron ? liveShell : mockShell;
-  const activeTheme = isElectron ? liveShell.settings.preferences.theme : theme;
+  const hasRealtime = Boolean(liveBridge.realtime);
+  const activeTheme = liveShell.settings.preferences.theme;
   const app = appId
-    ? activeShell.board.miniapps.find((a) => a.id === appId)
+    ? liveShell.board.miniapps.find((a) => a.id === appId)
     : undefined;
   const conversationKey = toConversationKey(app?.id);
-  const conversationId: ConversationId = isElectron
-    ? app
-      ? (liveShell.details[app.id]?.conversationId ?? conversationKey)
-      : (liveShell.bunny.conversationId ?? 'bunny')
-    : conversationKey;
+  const conversationId: ConversationId = app
+    ? (liveShell.details[app.id]?.conversationId ?? conversationKey)
+    : (liveShell.bunny.conversationId ?? 'bunny');
   const conversationIdRef = useRef(conversationId);
   conversationIdRef.current = conversationId;
-  const activeSegmentId = isElectron
-    ? app
-      ? (liveShell.details[app.id]?.segmentId ?? '')
-      : liveShell.bunny.segmentId
-    : 'mock';
+  const activeSegmentId = app
+    ? (liveShell.details[app.id]?.segmentId ?? '')
+    : liveShell.bunny.segmentId;
   const draft = drafts[conversationKey] ?? '';
   const attachments = pendingAttachments[conversationKey] ?? [];
   const folders = pendingFolders[conversationKey] ?? [];
@@ -553,53 +525,32 @@ function App() {
   const turnOverError = turnOverErrors[conversationKey];
   const pendingTurnOver = turnOverConfirmations[conversationKey];
 
-  const messages: readonly ChatMessage[] = isElectron
-    ? app
-      ? (liveShell.details[app.id]?.messages ?? [])
-      : liveShell.bunny.messages
-    : (mockThreads[conversationKey] ?? []);
+  const messages: readonly ChatMessage[] = app
+    ? (liveShell.details[app.id]?.messages ?? [])
+    : liveShell.bunny.messages;
 
-  const activePlugins: readonly PluginSelection[] = isElectron
-    ? app
-      ? (liveShell.details[app.id]?.plugins ?? [
-          { ...app, own: true, active: true, selected: true },
-        ])
-      : []
-    : (mockPlugins[conversationKey] ?? []);
-
-  const appEdits: string[] = app
-    ? isElectron
-      ? messages
-          .filter(
-            (m): m is Extract<ChatMessage, { kind: 'user' }> =>
-              m.kind === 'user' && m.text.trim().length > 0,
-          )
-          .map((m) => m.text)
-      : (edits[conversationKey] ?? [])
+  const activePlugins: readonly PluginSelection[] = app
+    ? (liveShell.details[app.id]?.plugins ?? [
+        { ...app, own: true, active: true, selected: true },
+      ])
     : [];
 
-  const pending = activeShell.cards.filter(
+  const pending = liveShell.cards.filter(
     (c) => c.state === 'pending' && !answers[c.id],
   );
   const card = pending.find((c) =>
     c.source.kind !== 'miniapp' ? !app : !app || c.source.appId === app.id,
   );
-  const status = isElectron
-    ? app
-      ? (liveShell.details[app.id]?.status ?? mockStatuses.idle)
-      : liveShell.bunny.status
-    : card
-      ? mockStatuses.waiting
-      : app
-        ? mockStatuses.idle
-        : mockStatuses.background;
+  const status = app
+    ? (liveShell.details[app.id]?.status ?? IDLE_STATUS)
+    : liveShell.bunny.status;
   const busy = status.state === 'working' || status.state === 'waiting';
-  const runningTasks = activeShell.board.tasks.filter(
+  const runningTasks = liveShell.board.tasks.filter(
     (t) =>
       t.state === 'running' || t.state === 'queued' || t.state === 'waiting',
   );
   const boardOpen = !!panel && panel !== 'settings';
-  const notice = activeShell.notices.find(
+  const notice = liveShell.notices.find(
     (n) =>
       !handled.includes(n.id) &&
       (n.target.kind !== 'request' || !answers[n.target.requestId]),
@@ -632,40 +583,42 @@ function App() {
   );
 
   const refreshSettingsFromCore = useCallback(() => {
-    if (!bridge) return;
-    void bridge
+    void liveBridge
       .getSettings()
       .then((updated) => {
         shellRef.current = { ...shellRef.current, settings: updated };
         setLiveShell((prev) => ({ ...prev, settings: updated }));
       })
       .catch(() => undefined);
-  }, []);
+  }, [liveBridge]);
 
-  const refreshHistory = useCallback(async (query = '') => {
-    if (!bridge) return;
-    const seq = ++historySearchSeq.current;
-    try {
-      const items = await bridge.searchHistory(query);
-      if (seq === historySearchSeq.current) {
-        setHistory(projectHistory(items, shellRef.current));
+  const refreshHistory = useCallback(
+    async (query = '') => {
+      const seq = ++historySearchSeq.current;
+      try {
+        const items = await liveBridge.searchHistory(query);
+        if (seq === historySearchSeq.current) {
+          setHistory(projectHistory(items, shellRef.current));
+        }
+      } catch {
+        // Keep previous history list when Core is offline.
       }
-    } catch {
-      // Keep previous history list when Core is offline.
-    }
-  }, []);
+    },
+    [liveBridge],
+  );
 
   // Electron live bridge bootstrap: fetch initial snapshot + subscribe SSE from snapshot cursor.
   useEffect(() => {
-    if (!bridge) return;
+    void reconnectSeq;
     let cancelled = false;
     let unsubscribe: (() => void) | undefined;
     let retryTimer: number | undefined;
 
     const connect = async () => {
       try {
-        const snapshot = await bridge.getSnapshot();
+        const snapshot = await liveBridge.getSnapshot();
         if (cancelled) return;
+        setCoreDisconnected(false);
         shellRef.current = snapshot.state;
         setLiveShell(snapshot.state);
         const restoredDrafts: Record<string, string> = {};
@@ -684,16 +637,14 @@ function App() {
           setDrafts((prev) => {
             const next = { ...prev };
             for (const [key, draftText] of Object.entries(restoredDrafts)) {
-              if (!next[key]) {
-                next[key] = draftText;
-              }
+              if (!next[key]) next[key] = draftText;
             }
             return next;
           });
         }
         void refreshHistory('');
 
-        unsubscribe = bridge.subscribe(
+        unsubscribe = liveBridge.subscribe(
           { afterCursor: snapshot.cursor },
           (event) => {
             if (cancelled) return;
@@ -728,6 +679,7 @@ function App() {
         );
       } catch {
         if (cancelled) return;
+        setCoreDisconnected(true);
         setLiveShell((prev) => ({
           ...prev,
           bunny: {
@@ -747,18 +699,17 @@ function App() {
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       unsubscribe?.();
     };
-  }, [refreshHistory]);
+  }, [liveBridge, refreshHistory, reconnectSeq]);
 
   // Subscribe to realtime message queue updates before fetching initial snapshot so no event is missed.
   useEffect(() => {
-    const realtime = bridge?.realtime;
+    const realtime = liveBridge.realtime;
     if (!realtime || !conversationId) return;
     let cancelled = false;
 
     const unsubscribe = realtime.subscribeQueue(conversationId, {}, (event) => {
       if (cancelled) return;
       if (event.type === 'queue.changed' && event.queue) {
-        // Synthetic authoritative resync frames emitted on connect/reconnect carry an empty cursor.
         applyQueueSnapshot(event.queue, { force: event.cursor === '' });
       }
     });
@@ -775,7 +726,7 @@ function App() {
       cancelled = true;
       unsubscribe();
     };
-  }, [conversationId, applyQueueSnapshot]);
+  }, [liveBridge, conversationId, applyQueueSnapshot]);
 
   // Inform Electron Main when switching narrow rail / expanded board / MiniApp desk layout.
   useEffect(() => {
@@ -788,29 +739,19 @@ function App() {
   }, [app, panel, chatDrawer]);
 
   const refreshSnapshotFromCore = useCallback(() => {
-    if (!bridge) return;
-    void bridge
+    void liveBridge
       .getSnapshot()
       .then((snap) => {
         shellRef.current = snap.state;
         setLiveShell(snap.state);
       })
       .catch(() => undefined);
-  }, []);
-
-  const previewCommands = useCallback((): readonly CliSlashCommand[] => {
-    if (!bridge?.cliExtensions) return PREVIEW_SLASH_COMMANDS;
-    return PREVIEW_SLASH_COMMANDS.map((cmd) =>
-      cmd.id === 'mcp' || cmd.id === 'plugins' || cmd.id === 'skills'
-        ? { ...cmd, availability: 'available', unavailableReason: undefined }
-        : cmd,
-    );
-  }, []);
+  }, [liveBridge]);
 
   const loadSlashCommands = useCallback(() => {
-    const cliChat = bridge?.cliChat;
+    const cliChat = liveBridge.cliChat;
     if (!cliChat) {
-      setSlashCommands(previewCommands());
+      setSlashCommands([]);
       setSlashCommandsStatus('ready');
       return;
     }
@@ -847,7 +788,7 @@ function App() {
           setSlashCommandsLoading(false);
         }
       });
-  }, [previewCommands]);
+  }, [liveBridge]);
 
   const handleExtensionsUpdated = useCallback(() => {
     refreshSettingsFromCore();
@@ -859,160 +800,8 @@ function App() {
     loadSlashCommands();
   }, [conversationId, loadSlashCommands]);
 
-  const activeBtwSeq = activeBtw?.seq;
-  const activeBtwPending = activeBtw?.pending;
-  const activeBtwConversationId = activeBtw?.conversationId;
-  const activeBtwResultId = activeBtw?.result.id;
-  const activeBtwResultState = activeBtw?.result.state;
-
-  // Poll live /btw side question until terminal state without interrupting main thread.
-  useEffect(() => {
-    if (
-      activeBtwSeq === undefined ||
-      activeBtwPending ||
-      !activeBtwConversationId ||
-      !activeBtwResultId
-    )
-      return;
-    const cliChat = bridge?.cliChat;
-    if (!cliChat) return;
-    if (
-      activeBtwResultState !== 'accepted' &&
-      activeBtwResultState !== 'running'
-    )
-      return;
-    let cancelled = false;
-    let polls = 0;
-    const targetSeq = activeBtwSeq;
-    const targetConvId = activeBtwConversationId;
-    const targetBtwId = activeBtwResultId;
-
-    const tick = () => {
-      if (cancelled || polls >= 60) return;
-      polls += 1;
-      void cliChat
-        .getBtw(targetConvId, targetBtwId)
-        .then((next) => {
-          if (
-            cancelled ||
-            targetSeq !== btwSeqRef.current ||
-            conversationIdRef.current !== targetConvId
-          ) {
-            return;
-          }
-          setActiveBtw((prev) =>
-            prev && prev.seq === targetSeq && prev.result.id === targetBtwId
-              ? { ...prev, result: next }
-              : prev,
-          );
-          if (next.state === 'accepted' || next.state === 'running') {
-            timer = window.setTimeout(tick, 900);
-          }
-        })
-        .catch(() => {
-          if (
-            !cancelled &&
-            polls < 60 &&
-            targetSeq === btwSeqRef.current &&
-            conversationIdRef.current === targetConvId
-          ) {
-            timer = window.setTimeout(tick, 1500);
-          }
-        });
-    };
-
-    let timer = window.setTimeout(tick, 700);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [
-    activeBtwSeq,
-    activeBtwPending,
-    activeBtwConversationId,
-    activeBtwResultId,
-    activeBtwResultState,
-  ]);
-
-  // Invalidate in-flight /btw requests and dismiss stale card when switching conversations.
-  useEffect(() => {
-    btwSeqRef.current += 1;
-    setActiveBtw((prev) =>
-      prev && prev.conversationId !== conversationId ? null : prev,
-    );
-  }, [conversationId]);
-
-  const handleAskBtw = useCallback(async (rawQuestion: string) => {
-    const question = rawQuestion.trim();
-    if (!question) return;
-    const targetConvId = conversationIdRef.current;
-    const seq = ++btwSeqRef.current;
-    const cliChat = bridge?.cliChat;
-    if (!cliChat) {
-      setActiveBtw({
-        seq,
-        conversationId: targetConvId,
-        question,
-        result: {
-          id: `preview-btw-${Date.now()}`,
-          state: 'finished',
-          text: '这是浏览器预览模式的独立旁问结果，不会写入主对话记录，也不会中断当前任务。',
-        },
-      });
-      return;
-    }
-    setActiveBtw({
-      seq,
-      conversationId: targetConvId,
-      question,
-      pending: true,
-      result: { id: `pending-btw-${seq}`, state: 'accepted' },
-    });
-    try {
-      const res = await cliChat.askBtw(targetConvId, {
-        text: question,
-        requestId: nextRequestId(),
-      });
-      if (
-        seq !== btwSeqRef.current ||
-        conversationIdRef.current !== targetConvId
-      ) {
-        return;
-      }
-      setActiveBtw({
-        seq,
-        conversationId: targetConvId,
-        question,
-        pending: false,
-        result: res,
-      });
-    } catch (err) {
-      if (
-        seq !== btwSeqRef.current ||
-        conversationIdRef.current !== targetConvId
-      ) {
-        return;
-      }
-      setActiveBtw((prev) => (prev && prev.seq === seq ? null : prev));
-      notify(
-        err instanceof Error ? err.message : '发起旁问失败，主对话未受影响',
-      );
-    }
-  }, []);
-
-  async function handleUnmatchedSlashCommand(token: string, args: string) {
-    const targetKey = conversationKey;
+  async function handleUnmatchedSlashCommand(token: string) {
     const name = normalizeCommandName(token);
-    if (name === 'btw' || name === 'side') {
-      if (!args.trim()) {
-        setDrafts((prev) => ({ ...prev, [targetKey]: '/btw ' }));
-        notify('请在 /btw 后写下想顺手问的问题');
-        return;
-      }
-      setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
-      await handleAskBtw(args);
-      return;
-    }
     if (slashCommandsStatus === 'loading' || slashCommandsLoading) {
       notify('命令目录正在加载，已为你保留输入，请稍候再试');
       return;
@@ -1020,7 +809,13 @@ function App() {
     if (slashCommandsStatus === 'error') {
       loadSlashCommands();
       notify('命令目录暂未就绪，正在重试加载，已为你保留输入');
+      return;
     }
+    notify(
+      name
+        ? `未找到可用命令 /${name}，输入 / 查看支持的命令`
+        : '请输入有效的快捷命令',
+    );
   }
 
   async function handleExecuteSlashCommand(
@@ -1040,95 +835,27 @@ function App() {
       return;
     }
 
-    // Clear composer input once accepted; restore if arguments are rejected.
+    const cliChat = liveBridge.cliChat;
+    if (!cliChat) {
+      notify('当前核心服务未提供快捷命令通道');
+      return;
+    }
+
+    const restoredDraft = args ? `/${name} ${args}` : `/${name}`;
+    const restoreDraftIfEmpty = (value = restoredDraft) => {
+      setDrafts((prev) =>
+        prev[targetKey] ? prev : { ...prev, [targetKey]: value },
+      );
+    };
+
+    // Clear composer input once accepted; restore if execution fails or command becomes unavailable.
     setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
 
-    if (name === 'btw') {
-      if (!args.trim()) {
-        setDrafts((prev) => ({ ...prev, [targetKey]: '/btw ' }));
-        return;
-      }
-      await handleAskBtw(args);
-      return;
-    }
-
     if (name === 'compact') {
-      await handleCompact(args || undefined);
-      return;
-    }
-
-    if (name === 'plan') {
-      const cliChat = bridge?.cliChat;
-      const trimmedArgs = args.trim();
-      const lower = trimmedArgs.toLowerCase();
-      if (!cliChat || !trimmedArgs || lower === 'status' || lower === 'view') {
-        openChatDrawer('workflow');
-        return;
+      const compactResult = await handleCompact(args || undefined);
+      if (compactResult?.status === 'failed') {
+        restoreDraftIfEmpty();
       }
-      const kind =
-        lower === 'exit' || lower === 'off' ? 'plan-exit' : 'plan-entry';
-      const text =
-        kind === 'plan-exit'
-          ? '请退出计划模式并开始按确认方案执行。'
-          : lower === 'enter' || lower === 'on' || lower === 'start'
-            ? '请先为当前需求制定一份清晰的实现计划。'
-            : trimmedArgs;
-      try {
-        await cliChat.send(targetConvId, {
-          text,
-          attachments: [],
-          folders: [],
-          requestId: nextRequestId(),
-          clientIntent: { kind },
-        });
-        notify(kind === 'plan-exit' ? '已请求退出计划模式' : '已发起计划模式');
-      } catch (err) {
-        notify(err instanceof Error ? err.message : '发起计划模式失败');
-      }
-      return;
-    }
-
-    if (name === 'review') {
-      const cliChat = bridge?.cliChat;
-      if (!cliChat || !args.trim()) {
-        openChatDrawer('workflow');
-        return;
-      }
-      try {
-        await cliChat.send(targetConvId, {
-          text: args.trim(),
-          attachments: [],
-          folders: [],
-          requestId: nextRequestId(),
-          reviewRequest: { kind: 'custom', instructions: args.trim() },
-        });
-        notify('已发起自定义代码评审');
-      } catch (err) {
-        notify(err instanceof Error ? err.message : '发起代码评审失败');
-      }
-      return;
-    }
-
-    const cliChat = bridge?.cliChat;
-    if (!cliChat) {
-      if (name === 'usage' || name === 'cost') openChatDrawer('usage');
-      else if (name === 'sessions' || name === 'resume')
-        openChatDrawer('sessions');
-      else if (name === 'goal') openChatDrawer('workflow');
-      else if (name === 'tasks' || name === 'space') show('tasks');
-      else if (name === 'library') show('library');
-      else if (name === 'mcp') openExtensionsTab('mcp');
-      else if (name === 'plugins' || name === 'plugin')
-        openExtensionsTab('plugins');
-      else if (name === 'skills' || name === 'skill')
-        openExtensionsTab('skills');
-      else if (name === 'account' || name === 'security') show('settings');
-      else notify(`已触发 /${name}（预览模式）`);
-      return;
-    }
-
-    if (name === 'goal' && !args.trim()) {
-      openChatDrawer('workflow');
       return;
     }
 
@@ -1139,30 +866,22 @@ function App() {
       });
       if (result.status === 'open-panel') {
         if (result.panel === 'usage') openChatDrawer('usage');
-        else if (result.panel === 'sessions') openChatDrawer('sessions');
         else if (result.panel === 'tasks')
           show(name === 'library' ? 'library' : 'tasks');
-        else if (result.panel === 'extensions') {
-          if (name === 'plugins' || name === 'plugin')
-            openExtensionsTab('plugins');
-          else if (name === 'skills' || name === 'skill')
-            openExtensionsTab('skills');
-          else openExtensionsTab('mcp');
-        } else show('settings');
+        else show('settings');
       } else if (result.status === 'handled') {
-        if (name === 'library') show('library');
-        else if (name === 'space') show('tasks');
         refreshSnapshotFromCore();
         notify(`已执行 /${name}`);
       } else if (result.reason === 'invalid-arguments') {
-        setDrafts((prev) => ({
-          ...prev,
-          [targetKey]: `/${name} ${args}`.trimEnd() + ' ',
-        }));
+        restoreDraftIfEmpty(`/${name} ${args}`.trimEnd() + ' ');
         notify('命令参数不完整或格式无效，请补充后重试');
       } else if (result.reason === 'confirmation-required') {
-        notify('该操作需要二次确认，请使用对应确认按钮操作');
+        notify(
+          '该操作需要二次确认，请使用输入栏下方「翻篇」或对应确认按钮操作',
+        );
       } else {
+        restoreDraftIfEmpty();
+        loadSlashCommands();
         notify(
           command.unavailableReason
             ? `暂不可用：${command.unavailableReason}`
@@ -1170,6 +889,7 @@ function App() {
         );
       }
     } catch (err) {
+      restoreDraftIfEmpty();
       notify(err instanceof Error ? err.message : `执行 /${name} 失败`);
     }
   }
@@ -1191,20 +911,24 @@ function App() {
     setAppId(next?.id);
     show(undefined);
     toggle(false);
-    if (bridge && next) {
+    if (next) {
       const targetKey = toConversationKey(next.id);
-      void bridge.openMiniApp(next.id).catch(() => undefined);
-      void bridge
+      void liveBridge.openMiniApp(next.id).catch((err) => {
+        notify(
+          err instanceof Error ? err.message : `打开小程序「${next.name}」失败`,
+        );
+      });
+      void liveBridge
         .getMiniAppDetail(next.id)
         .then((detail) => {
           setLiveShell((prev) => ({
             ...prev,
             details: { ...prev.details, [next.id]: detail },
           }));
-          const detailDraft = detail.draft;
-          if (typeof detailDraft === 'string' && detailDraft.length > 0) {
+          const restoredDraft = detail.draft;
+          if (typeof restoredDraft === 'string' && restoredDraft.length > 0) {
             setDrafts((prev) =>
-              prev[targetKey] ? prev : { ...prev, [targetKey]: detailDraft },
+              prev[targetKey] ? prev : { ...prev, [targetKey]: restoredDraft },
             );
           }
         })
@@ -1212,55 +936,83 @@ function App() {
     }
   }
 
-  function flip() {
-    if (bridge) {
-      const action = app
-        ? bridge.turnOverMiniApp(app.id, {
-            pluginIds: activePlugins.filter((p) => p.selected).map((p) => p.id),
-          })
-        : bridge.turnOver();
-      void action
-        .then(() => {
-          void refreshHistory('');
-          notify(
-            messages.length
-              ? '已归档原话和最终答复，翻到新的一页'
-              : '已翻到新的一页',
-          );
-        })
-        .catch((err) =>
-          notify(err instanceof Error ? err.message : '翻篇失败，请稍后重试'),
+  function handleRetryMiniApp(targetAppId: string) {
+    void liveBridge
+      .openMiniApp(targetAppId)
+      .then(() => liveBridge.listMiniApps())
+      .then((list) => {
+        setLiveShell((prev) => ({
+          ...prev,
+          board: { ...prev.board, miniapps: list },
+        }));
+      })
+      .catch((err) => {
+        notify(
+          err instanceof Error ? err.message : '重新打开小程序失败，请稍后重试',
         );
-      return;
-    }
-
-    const clean = messages.flatMap((m) =>
-      m.kind === 'user' || (m.kind === 'assistant' && m.phase === 'final')
-        ? [
-            {
-              who:
-                m.kind === 'user'
-                  ? '你'
-                  : appNameFromState(mockShell, app?.id ?? 'bunny'),
-              text: m.text,
-            },
-          ]
-        : [],
-    );
-    setHistory([...clean, ...history]);
-    setMockThreads({ ...mockThreads, [conversationKey]: [] });
-    if (app) {
-      setMockPlugins({
-        ...mockPlugins,
-        [conversationKey]: activePlugins.map((p) => ({
-          ...p,
-          active: p.selected,
-        })),
       });
-    }
-    notify(
-      clean.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页',
-    );
+  }
+
+  const handleReadTaskMessages = useCallback(
+    (sessionId: string) => liveBridge.readMessages(sessionId),
+    [liveBridge],
+  );
+
+  const handleSearchHistory = useCallback(
+    (q: string) => {
+      void refreshHistory(q);
+    },
+    [refreshHistory],
+  );
+
+  const handleOpenTaskFromFeed = useCallback(
+    (task: Task) => {
+      setSelectedTaskId(task.id);
+      show('tasks');
+    },
+    [show],
+  );
+
+  function handleTellBunny(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setDrafts((prev) => {
+      const current = prev.bunny?.trim();
+      return { ...prev, bunny: current ? `${current}\n${trimmed}` : trimmed };
+    });
+    setAppId(undefined);
+    toggle(false);
+    setComposerFocusSeq((seq) => seq + 1);
+    notify('已填入 Bunny 输入框，请确认后发送');
+  }
+
+  function handleFocusPendingCard() {
+    setAppId(undefined);
+    toggle(false);
+    show(undefined);
+    window.setTimeout(() => {
+      feed.current?.scrollTo(0, feed.current.scrollHeight);
+    }, 30);
+  }
+
+  function flip() {
+    const action = app
+      ? liveBridge.turnOverMiniApp(app.id, {
+          pluginIds: activePlugins.filter((p) => p.selected).map((p) => p.id),
+        })
+      : liveBridge.turnOver();
+    void action
+      .then(() => {
+        void refreshHistory('');
+        notify(
+          messages.length
+            ? '已归档原话和最终答复，翻到新的一页'
+            : '已翻到新的一页',
+        );
+      })
+      .catch((err) =>
+        notify(err instanceof Error ? err.message : '翻篇失败，请稍后重试'),
+      );
   }
 
   function clearTurnOverConfirmation(targetKey: string) {
@@ -1283,19 +1035,10 @@ function App() {
       delete next[targetKey];
       return next;
     });
-    const realtime = bridge?.realtime;
+    const realtime = liveBridge.realtime;
     if (!realtime) {
-      const mockConfirmation: TurnOverConfirmation = {
-        conversationId: targetConversationId,
-        segmentId: activeSegmentId,
-        confirmationId: `mock-${Date.now()}`,
-        expiresAt: new Date(Date.now() + 300_000).toISOString(),
-      };
-      setTurnOverConfirmations((prev) => ({
-        ...prev,
-        [targetKey]: mockConfirmation,
-      }));
-      return mockConfirmation;
+      flip();
+      return undefined;
     }
     try {
       const confirmation = await realtime.prepareTurnOver(targetConversationId);
@@ -1328,11 +1071,9 @@ function App() {
     });
 
     const stored = turnOverConfirmationsRef.current[targetKey];
-    const currentSegmentId = isElectron
-      ? targetAppId
-        ? (shellRef.current.details[targetAppId]?.segmentId ?? '')
-        : shellRef.current.bunny.segmentId
-      : activeSegmentId;
+    const currentSegmentId = targetAppId
+      ? (shellRef.current.details[targetAppId]?.segmentId ?? '')
+      : shellRef.current.bunny.segmentId;
     const expiresMs = Date.parse(expectedConfirmation.expiresAt);
 
     clearTurnOverConfirmation(targetKey);
@@ -1360,10 +1101,10 @@ function App() {
       return undefined;
     }
 
-    const realtime = bridge?.realtime;
+    const realtime = liveBridge.realtime;
     if (!realtime) {
       flip();
-      return;
+      return undefined;
     }
 
     try {
@@ -1375,8 +1116,8 @@ function App() {
       );
       if (result.status === 'turned-over') {
         void refreshHistory('');
-        if (targetAppId && bridge) {
-          void bridge
+        if (targetAppId) {
+          void liveBridge
             .getMiniAppDetail(targetAppId)
             .then((detail) => {
               setLiveShell((prev) => ({
@@ -1400,9 +1141,8 @@ function App() {
     } catch {
       notify('翻篇响应超时或连接中断，正在核实页面状态…');
       try {
-        if (!bridge) return undefined;
         const [freshSnapshot, freshQueue] = await Promise.all([
-          bridge.getSnapshot(),
+          liveBridge.getSnapshot(),
           realtime.listQueue(targetConversationId).catch(() => undefined),
         ]);
         shellRef.current = freshSnapshot.state;
@@ -1412,7 +1152,7 @@ function App() {
         }
         let verifiedSegmentId = freshSnapshot.state.bunny.segmentId;
         if (targetAppId) {
-          const freshDetail = await bridge
+          const freshDetail = await liveBridge
             .getMiniAppDetail(targetAppId)
             .catch(() => freshSnapshot.state.details[targetAppId]);
           if (freshDetail) {
@@ -1451,14 +1191,10 @@ function App() {
     customInstructions?: string,
   ): Promise<CompactionResult | undefined> {
     const trimmed = customInstructions?.trim() || undefined;
-    const realtime = bridge?.realtime;
+    const realtime = liveBridge.realtime;
     if (!realtime) {
-      notify(
-        trimmed
-          ? `已按「${trimmed}」压缩上下文（预览模式）`
-          : '已压缩上下文（预览模式）',
-      );
-      return { status: 'compacted' };
+      notify('当前核心服务暂不支持手动压缩上下文');
+      return { status: 'failed', code: 'runtime-unavailable' };
     }
     try {
       const result = await realtime.compactConversation(
@@ -1479,7 +1215,7 @@ function App() {
     const text = draft.trim();
     const sendAttachments = pendingAttachments[conversationKey] ?? [];
     const sendFolders = pendingFolders[conversationKey] ?? [];
-    if (bridge && !bridge.realtime) {
+    if (!liveBridge.realtime) {
       if (!text) return;
     } else if (!text && sendAttachments.length === 0) {
       return;
@@ -1487,147 +1223,73 @@ function App() {
 
     const effectiveMode: DeliveryMode =
       requestedMode ?? (busy ? deliveryMode : 'send');
+    const targetKey = conversationKey;
+    const targetConversationId = conversationId;
+    setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
+    setPendingAttachments((prev) => ({ ...prev, [targetKey]: [] }));
+    setPendingFolders((prev) => ({ ...prev, [targetKey]: [] }));
 
-    if (bridge) {
-      const targetKey = conversationKey;
-      const targetConversationId = conversationId;
-      setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
-      setPendingAttachments((prev) => ({ ...prev, [targetKey]: [] }));
-      setPendingFolders((prev) => ({ ...prev, [targetKey]: [] }));
-
-      const restoreOnFailure = (err: unknown) => {
-        if (text) {
-          setDrafts((prev) => ({
-            ...prev,
-            [targetKey]: prev[targetKey] ? `${text}\n${prev[targetKey]}` : text,
-          }));
-        }
-        if (sendAttachments.length > 0) {
-          setPendingAttachments((prev) => ({
-            ...prev,
-            [targetKey]: dedupeById(sendAttachments, prev[targetKey] ?? []),
-          }));
-        }
-        if (sendFolders.length > 0) {
-          setPendingFolders((prev) => ({
-            ...prev,
-            [targetKey]: dedupeById(sendFolders, prev[targetKey] ?? []),
-          }));
-        }
-        notify(err instanceof Error ? err.message : '发送失败，Core 暂不可用');
-      };
-
-      if (bridge.realtime) {
-        const realtime = bridge.realtime;
-        void realtime
-          .send(targetConversationId, {
-            requestId: nextRequestId(),
-            text,
-            attachments: sendAttachments,
-            folders: sendFolders,
-            deliveryMode: effectiveMode,
-          })
-          .then((result) => {
-            if (result.deliveryMode === 'enqueue') {
-              notify('已加入排队，稍后按序发送');
-              void realtime
-                .listQueue(targetConversationId)
-                .then((queue) => applyQueueSnapshot(queue))
-                .catch(() => undefined);
-            } else if (result.deliveryMode === 'steer') {
-              notify('已插话到当前回复');
-            }
-          })
-          .catch(restoreOnFailure);
-        return;
-      }
-
-      const legacyAttachments = sendAttachments.map((a) => ({
-        id: a.id,
-        name: a.name,
-        kind: a.kind === 'image' ? ('image' as const) : ('file' as const),
-      }));
-      const payload = {
-        text,
-        attachments: legacyAttachments,
-        folders: sendFolders,
-      };
-      const call = app
-        ? bridge.chatMiniApp(app.id, payload)
-        : bridge.wish(payload);
-      void call.catch(restoreOnFailure);
-      return;
-    }
-
-    const at = new Date().toISOString();
-    if (effectiveMode === 'enqueue') {
-      const queued: QueuedMessage = {
-        id: nextId(),
-        text,
-        attachments: sendAttachments,
-        folders: sendFolders,
-        enqueuedAt: at,
-      };
-      setQueues((prev) => {
-        const current = prev[conversationId] ?? {
-          conversationId,
-          revision: '0',
-          messages: [],
-        };
-        return {
+    const restoreOnFailure = (err: unknown) => {
+      if (text) {
+        setDrafts((prev) => ({
           ...prev,
-          [conversationId]: {
-            conversationId,
-            revision: String(Number(current.revision) + 1),
-            messages: [...current.messages, queued],
-          },
-        };
-      });
-      setDrafts((prev) => ({ ...prev, [conversationKey]: '' }));
-      setPendingAttachments((prev) => ({ ...prev, [conversationKey]: [] }));
-      setPendingFolders((prev) => ({ ...prev, [conversationKey]: [] }));
-      notify('已加入排队（预览模式）');
+          [targetKey]: prev[targetKey] ? `${text}\n${prev[targetKey]}` : text,
+        }));
+      }
+      if (sendAttachments.length > 0) {
+        setPendingAttachments((prev) => ({
+          ...prev,
+          [targetKey]: dedupeById(sendAttachments, prev[targetKey] ?? []),
+        }));
+      }
+      if (sendFolders.length > 0) {
+        setPendingFolders((prev) => ({
+          ...prev,
+          [targetKey]: dedupeById(sendFolders, prev[targetKey] ?? []),
+        }));
+      }
+      notify(err instanceof Error ? err.message : '发送失败，Core 暂不可用');
+    };
+
+    if (liveBridge.realtime) {
+      const realtime = liveBridge.realtime;
+      void realtime
+        .send(targetConversationId, {
+          requestId: nextRequestId(),
+          text,
+          attachments: sendAttachments,
+          folders: sendFolders,
+          deliveryMode: effectiveMode,
+        })
+        .then((result) => {
+          if (result.deliveryMode === 'enqueue') {
+            notify('已加入排队，稍后按序发送');
+            void realtime
+              .listQueue(targetConversationId)
+              .then((queue) => applyQueueSnapshot(queue))
+              .catch(() => undefined);
+          } else if (result.deliveryMode === 'steer') {
+            notify('已插话到当前回复');
+          }
+        })
+        .catch(restoreOnFailure);
       return;
     }
 
-    if (app && text) {
-      setEdits((prev) => ({
-        ...prev,
-        [conversationKey]: [...(prev[conversationKey] ?? []), text],
-      }));
-    }
-    setMockThreads({
-      ...mockThreads,
-      [conversationKey]: [
-        ...messages,
-        {
-          kind: 'user',
-          text,
-          at,
-          id: nextId(),
-          attachments: sendAttachments.map((a) => ({
-            id: a.id,
-            name: a.name,
-            kind: a.kind === 'image' ? 'image' : 'file',
-          })),
-          attachmentRefs: sendAttachments,
-          folders: sendFolders,
-        },
-        {
-          kind: 'assistant',
-          phase: 'final',
-          at,
-          id: nextId(),
-          artifacts: [],
-          text: app
-            ? '已把这条修改意见记在预览下方。'
-            : '愿望记下了。这是演示版，不会改动你的文件。',
-        },
-      ],
-    });
-    setDrafts({ ...drafts, [conversationKey]: '' });
-    setPendingAttachments((prev) => ({ ...prev, [conversationKey]: [] }));
-    setPendingFolders((prev) => ({ ...prev, [conversationKey]: [] }));
+    const legacyAttachments = sendAttachments.map((a) => ({
+      id: a.id,
+      name: a.name,
+      kind: a.kind === 'image' ? ('image' as const) : ('file' as const),
+    }));
+    const payload = {
+      text,
+      attachments: legacyAttachments,
+      folders: sendFolders,
+    };
+    const call = app
+      ? liveBridge.chatMiniApp(app.id, payload)
+      : liveBridge.wish(payload);
+    void call.catch(restoreOnFailure);
   }
 
   async function ensureLatestQueue(
@@ -1635,7 +1297,7 @@ function App() {
   ): Promise<ConversationQueue | undefined> {
     const existing = queuesRef.current[targetConversationId];
     if (existing) return existing;
-    const realtime = bridge?.realtime;
+    const realtime = liveBridge.realtime;
     if (!realtime) return undefined;
     const fetched = await realtime.listQueue(targetConversationId);
     applyQueueSnapshot(fetched);
@@ -1650,27 +1312,8 @@ function App() {
     if (!trimmed) return false;
     const targetKey = conversationKey;
     const targetConversationId = conversationId;
-    const realtime = bridge?.realtime;
-    if (!realtime) {
-      let found = false;
-      setQueues((prev) => {
-        const current = prev[targetConversationId];
-        if (!current) return prev;
-        if (!current.messages.some((m) => m.id === messageId)) return prev;
-        found = true;
-        return {
-          ...prev,
-          [targetConversationId]: {
-            ...current,
-            revision: String(Number(current.revision) + 1),
-            messages: current.messages.map((m) =>
-              m.id === messageId ? { ...m, text: trimmed } : m,
-            ),
-          },
-        };
-      });
-      return found;
-    }
+    const realtime = liveBridge.realtime;
+    if (!realtime) return false;
     try {
       const current = await ensureLatestQueue(targetConversationId);
       if (!current) return false;
@@ -1726,27 +1369,8 @@ function App() {
     messageIds: readonly string[],
   ): Promise<void> {
     const targetConversationId = conversationId;
-    const realtime = bridge?.realtime;
-    if (!realtime) {
-      setQueues((prev) => {
-        const current = prev[targetConversationId];
-        if (!current) return prev;
-        const byId = new Map(current.messages.map((m) => [m.id, m]));
-        const reordered = messageIds
-          .map((msgId) => byId.get(msgId))
-          .filter((item): item is QueuedMessage => Boolean(item));
-        if (reordered.length !== current.messages.length) return prev;
-        return {
-          ...prev,
-          [targetConversationId]: {
-            ...current,
-            revision: String(Number(current.revision) + 1),
-            messages: reordered,
-          },
-        };
-      });
-      return;
-    }
+    const realtime = liveBridge.realtime;
+    if (!realtime) return;
     try {
       const current = await ensureLatestQueue(targetConversationId);
       if (!current) return;
@@ -1771,22 +1395,8 @@ function App() {
 
   async function handleDeleteQueued(messageId: string): Promise<void> {
     const targetConversationId = conversationId;
-    const realtime = bridge?.realtime;
-    if (!realtime) {
-      setQueues((prev) => {
-        const current = prev[targetConversationId];
-        if (!current) return prev;
-        return {
-          ...prev,
-          [targetConversationId]: {
-            ...current,
-            revision: String(Number(current.revision) + 1),
-            messages: current.messages.filter((m) => m.id !== messageId),
-          },
-        };
-      });
-      return;
-    }
+    const realtime = liveBridge.realtime;
+    if (!realtime) return;
     try {
       const current = await ensureLatestQueue(targetConversationId);
       if (!current) return;
@@ -1810,50 +1420,36 @@ function App() {
   }
 
   function handleStopCurrent() {
-    if (bridge?.realtime) {
-      void bridge.realtime
-        .stopCurrent(conversationId)
-        .then(() => notify('已停止当前回复'))
-        .catch((err) =>
-          notify(err instanceof Error ? err.message : '停止当前回复失败'),
-        );
-      return;
-    }
-    if (!isElectron) {
-      notify('已停止当前回复（预览模式）');
-    }
+    if (!liveBridge.realtime) return;
+    void liveBridge.realtime
+      .stopCurrent(conversationId)
+      .then(() => notify('已停止当前回复'))
+      .catch((err) =>
+        notify(err instanceof Error ? err.message : '停止当前回复失败'),
+      );
   }
 
   function handleStopTask(taskId: string) {
-    if (bridge?.realtime) {
-      void bridge.realtime
-        .stopTask(taskId)
-        .then(() => notify('已停止该后台任务'))
-        .catch((err) =>
-          notify(err instanceof Error ? err.message : '停止后台任务失败'),
-        );
-      return;
-    }
-    if (!isElectron) {
-      notify('已停止该后台任务（预览模式）');
-    }
+    if (!liveBridge.realtime) return;
+    void liveBridge.realtime
+      .stopTask(taskId)
+      .then(() => notify('已停止该后台任务'))
+      .catch((err) =>
+        notify(err instanceof Error ? err.message : '停止后台任务失败'),
+      );
   }
 
   function handleStopAll() {
-    const stopAction = bridge?.realtime?.stopAll ?? bridge?.stopAll;
-    if (stopAction) {
-      void stopAction()
-        .then(() => notify('已停止全部运行中的回复和后台任务'))
-        .catch((err) =>
-          notify(err instanceof Error ? err.message : '全部停止失败'),
-        );
-      return;
-    }
-    notify('已全部停止（预览模式）');
+    const stopAction = liveBridge.realtime?.stopAll ?? liveBridge.stopAll;
+    void stopAction()
+      .then(() => notify('已停止全部运行中的回复和后台任务'))
+      .catch((err) =>
+        notify(err instanceof Error ? err.message : '全部停止失败'),
+      );
   }
 
   function handlePickAttachments() {
-    const realtime = bridge?.realtime;
+    const realtime = liveBridge.realtime;
     if (!realtime) return;
     const targetKey = conversationKey;
     void realtime
@@ -1896,40 +1492,36 @@ function App() {
     const nextList = activePlugins.map((x) =>
       x.id === pluginId ? { ...x, selected: !x.selected } : x,
     );
-    if (bridge) {
-      const targetAppId = app.id;
-      void bridge
-        .updateMiniAppPlugins(
-          targetAppId,
-          nextList.filter((p) => p.selected).map((p) => p.id),
-        )
-        .then(() => {
-          setLiveShell((prev) => {
-            const detail = ensureDetail(prev, targetAppId);
-            return {
-              ...prev,
-              details: {
-                ...prev.details,
-                [targetAppId]: { ...detail, plugins: nextList },
-              },
-            };
-          });
-        })
-        .catch((err) =>
-          notify(err instanceof Error ? err.message : '更新插件选择失败'),
-        );
-    } else {
-      setMockPlugins({ ...mockPlugins, [conversationKey]: nextList });
-    }
+    const targetAppId = app.id;
+    void liveBridge
+      .updateMiniAppPlugins(
+        targetAppId,
+        nextList.filter((p) => p.selected).map((p) => p.id),
+      )
+      .then(() => {
+        setLiveShell((prev) => {
+          const detail = ensureDetail(prev, targetAppId);
+          return {
+            ...prev,
+            details: {
+              ...prev.details,
+              [targetAppId]: { ...detail, plugins: nextList },
+            },
+          };
+        });
+      })
+      .catch((err) =>
+        notify(err instanceof Error ? err.message : '更新插件选择失败'),
+      );
   }
 
-  const permissionCardId = card?.kind === 'permission' ? card.id : undefined;
-
   // Query whether the currently visible pending permission card supports "allowAlways".
+  const pendingPermissionCardId =
+    card?.kind === 'permission' ? card.id : undefined;
   useEffect(() => {
-    const cliSecurity = bridge?.cliSecurity;
-    if (!cliSecurity || !permissionCardId) return;
-    const targetCardId = permissionCardId;
+    const cliSecurity = liveBridge.cliSecurity;
+    if (!cliSecurity || !pendingPermissionCardId) return;
+    const targetCardId = pendingPermissionCardId;
     let cancelled = false;
     void cliSecurity
       .getPermissionOptions(targetCardId)
@@ -1952,66 +1544,54 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [permissionCardId]);
+  }, [liveBridge, pendingPermissionCardId]);
 
-  function handleResolveCard(
-    result: string,
-    name?: string,
-    payload?: RequestResolution,
-  ) {
-    if (!card) return;
-    if (bridge) {
-      if (!payload || submittingCardId === card.id) return;
-      const targetCardId = card.id;
-      setSubmittingCardId(targetCardId);
-      const action =
-        payload.kind === 'permission'
-          ? bridge.cliSecurity
-            ? bridge.cliSecurity.replyPermission(
-                targetCardId,
-                payload.decision ??
-                  (payload.reply === 'deny' ? 'deny' : 'allowOnce'),
-              )
-            : bridge.replyPermission(targetCardId, { reply: payload.reply })
-          : bridge.answerQuestions(targetCardId, { answers: payload.answers });
-      void action
-        .then(() => {
-          if (targetCardId === 'signature' && name) setSignature(name);
-          setAnswers((prev) => ({ ...prev, [targetCardId]: result }));
-          notify(result);
-        })
-        .catch((err) => {
-          if (
-            payload.kind === 'permission' &&
-            payload.decision === 'allowAlways'
-          ) {
-            setAllowAlwaysByCardId((prev) => ({
-              ...prev,
-              [targetCardId]: false,
-            }));
-          }
-          notify(err instanceof Error ? err.message : '提交回复失败');
-        })
-        .finally(() => {
-          setSubmittingCardId((prev) =>
-            prev === targetCardId ? undefined : prev,
-          );
-        });
-      return;
-    }
-
-    if (card.id === 'signature' && name) setSignature(name);
-    setAnswers((prev) => ({ ...prev, [card.id]: result }));
-    notify(result);
+  function handleResolveCard(result: string, payload?: RequestResolution) {
+    if (!card || !payload || submittingCardId === card.id) return;
+    const targetCardId = card.id;
+    setSubmittingCardId(targetCardId);
+    const action =
+      payload.kind === 'permission'
+        ? liveBridge.cliSecurity
+          ? liveBridge.cliSecurity.replyPermission(
+              targetCardId,
+              payload.decision ??
+                (payload.reply === 'deny' ? 'deny' : 'allowOnce'),
+            )
+          : liveBridge.replyPermission(targetCardId, { reply: payload.reply })
+        : liveBridge.answerQuestions(targetCardId, {
+            answers: payload.answers,
+          });
+    void action
+      .then(() => {
+        setAnswers((prev) => ({ ...prev, [targetCardId]: result }));
+        notify(result);
+      })
+      .catch((err) => {
+        if (
+          payload.kind === 'permission' &&
+          payload.decision === 'allowAlways'
+        ) {
+          setAllowAlwaysByCardId((prev) => ({
+            ...prev,
+            [targetCardId]: false,
+          }));
+        }
+        notify(err instanceof Error ? err.message : '提交回复失败');
+      })
+      .finally(() => {
+        setSubmittingCardId((prev) =>
+          prev === targetCardId ? undefined : prev,
+        );
+      });
   }
 
   async function handleChooseAndGrantFolder(): Promise<void> {
-    if (!bridge) return;
     try {
-      const folder = await bridge.chooseFolder();
+      const folder = await liveBridge.chooseFolder();
       if (!folder) return;
-      if (bridge.cliSecurity) {
-        const grants = await bridge.cliSecurity.grantFolder(folder, 'read');
+      if (liveBridge.cliSecurity) {
+        const grants = await liveBridge.cliSecurity.grantFolder(folder, 'read');
         setLiveShell((prev) => {
           const updatedSettings = {
             ...prev.settings,
@@ -2021,7 +1601,7 @@ function App() {
           return { ...prev, settings: updatedSettings };
         });
       } else {
-        const updated = await bridge.updateSettings({
+        const updated = await liveBridge.updateSettings({
           kind: 'grant-folder',
           folder,
           access: 'read',
@@ -2039,10 +1619,9 @@ function App() {
     folder: FolderRef,
     access: 'read' | 'read-write',
   ): Promise<boolean> {
-    if (!bridge) return false;
     try {
-      if (bridge.cliSecurity) {
-        const grants = await bridge.cliSecurity.grantFolder(folder, access);
+      if (liveBridge.cliSecurity) {
+        const grants = await liveBridge.cliSecurity.grantFolder(folder, access);
         setLiveShell((prev) => {
           const updatedSettings = {
             ...prev.settings,
@@ -2052,7 +1631,7 @@ function App() {
           return { ...prev, settings: updatedSettings };
         });
       } else {
-        const updated = await bridge.updateSettings({
+        const updated = await liveBridge.updateSettings({
           kind: 'grant-folder',
           folder,
           access,
@@ -2073,10 +1652,9 @@ function App() {
   }
 
   async function handleRevokeAuthorizedFolder(folderId: string): Promise<void> {
-    if (!bridge) return;
     try {
-      if (bridge.cliSecurity) {
-        const grants = await bridge.cliSecurity.revokeFolder(folderId);
+      if (liveBridge.cliSecurity) {
+        const grants = await liveBridge.cliSecurity.revokeFolder(folderId);
         setLiveShell((prev) => {
           const updatedSettings = {
             ...prev.settings,
@@ -2086,7 +1664,7 @@ function App() {
           return { ...prev, settings: updatedSettings };
         });
       } else {
-        const updated = await bridge.updateSettings({
+        const updated = await liveBridge.updateSettings({
           kind: 'revoke-folder',
           folderId,
         });
@@ -2112,9 +1690,8 @@ function App() {
   async function handleSettingsChange(
     change: SettingsChange,
   ): Promise<boolean> {
-    if (!bridge) return false;
     try {
-      const updated = await bridge.updateSettings(change);
+      const updated = await liveBridge.updateSettings(change);
       setLiveShell((prev) => ({ ...prev, settings: updated }));
       if (change.kind === 'revoke-folder') {
         setPendingFolders((prev) => {
@@ -2138,133 +1715,113 @@ function App() {
   }
 
   function handleDropFiles(files: readonly File[]) {
-    if ((shellHost || bridge?.realtime) && files.length > 0) {
-      const targetKey = conversationKey;
-      const foldersPromise: Promise<{
-        items: readonly FolderRef[];
-        error?: string;
-      }> = shellHost
-        ? shellHost
-            .resolveDroppedFiles(files)
-            .then((items) => ({ items }))
-            .catch((err) => ({
-              items: [] as readonly FolderRef[],
-              error: err instanceof Error ? err.message : '解析文件夹失败',
-            }))
-        : Promise.resolve({ items: [] as readonly FolderRef[] });
+    if ((!shellHost && !liveBridge.realtime) || files.length === 0) return;
+    const targetKey = conversationKey;
+    const foldersPromise: Promise<{
+      items: readonly FolderRef[];
+      error?: string;
+    }> = shellHost
+      ? shellHost
+          .resolveDroppedFiles(files)
+          .then((items) => ({ items }))
+          .catch((err) => ({
+            items: [] as readonly FolderRef[],
+            error: err instanceof Error ? err.message : '解析文件夹失败',
+          }))
+      : Promise.resolve({ items: [] as readonly FolderRef[] });
 
-      const attachmentsPromise: Promise<{
-        items: readonly AttachmentRef[];
-        error?: string;
-      }> = bridge?.realtime
-        ? bridge.realtime
-            .takeDroppedAttachments()
-            .then((items) => ({ items }))
-            .catch((err) => ({
-              items: [] as readonly AttachmentRef[],
-              error: err instanceof Error ? err.message : '添加附件失败',
-            }))
-        : Promise.resolve({ items: [] as readonly AttachmentRef[] });
+    const attachmentsPromise: Promise<{
+      items: readonly AttachmentRef[];
+      error?: string;
+    }> = liveBridge.realtime
+      ? liveBridge.realtime
+          .takeDroppedAttachments()
+          .then((items) => ({ items }))
+          .catch((err) => ({
+            items: [] as readonly AttachmentRef[],
+            error: err instanceof Error ? err.message : '添加附件失败',
+          }))
+      : Promise.resolve({ items: [] as readonly AttachmentRef[] });
 
-      void Promise.all([foldersPromise, attachmentsPromise]).then(
-        async ([folderOutcome, attachmentOutcome]) => {
-          const authorizedFolders: FolderRef[] = [];
-          const folderErrors: string[] = [];
-          if (folderOutcome.error) folderErrors.push(folderOutcome.error);
+    void Promise.all([foldersPromise, attachmentsPromise]).then(
+      async ([folderOutcome, attachmentOutcome]) => {
+        const authorizedFolders: FolderRef[] = [];
+        const folderErrors: string[] = [];
+        if (folderOutcome.error) folderErrors.push(folderOutcome.error);
 
-          if (folderOutcome.items.length > 0) {
-            if (bridge) {
-              const knownGrantedIds = new Set(
-                shellRef.current.settings.files.folders.map(
-                  (entry) => entry.folder.id,
-                ),
+        if (folderOutcome.items.length > 0) {
+          const knownGrantedIds = new Set(
+            shellRef.current.settings.files.folders.map(
+              (entry) => entry.folder.id,
+            ),
+          );
+          for (const folder of folderOutcome.items) {
+            if (knownGrantedIds.has(folder.id)) {
+              authorizedFolders.push(folder);
+              continue;
+            }
+            try {
+              const updated = await liveBridge.updateSettings({
+                kind: 'grant-folder',
+                folder,
+                access: 'read',
+              });
+              shellRef.current = { ...shellRef.current, settings: updated };
+              setLiveShell((prev) => ({ ...prev, settings: updated }));
+              knownGrantedIds.add(folder.id);
+              authorizedFolders.push(folder);
+            } catch (err) {
+              folderErrors.push(
+                `文件夹「${folder.name}」授权失败：${err instanceof Error ? err.message : '请稍后重试'}`,
               );
-              for (const folder of folderOutcome.items) {
-                if (knownGrantedIds.has(folder.id)) {
-                  authorizedFolders.push(folder);
-                  continue;
-                }
-                try {
-                  const updated = await bridge.updateSettings({
-                    kind: 'grant-folder',
-                    folder,
-                    access: 'read',
-                  });
-                  shellRef.current = { ...shellRef.current, settings: updated };
-                  setLiveShell((prev) => ({ ...prev, settings: updated }));
-                  knownGrantedIds.add(folder.id);
-                  authorizedFolders.push(folder);
-                } catch (err) {
-                  folderErrors.push(
-                    `文件夹「${folder.name}」授权失败：${err instanceof Error ? err.message : '请稍后重试'}`,
-                  );
-                }
-              }
-            } else {
-              authorizedFolders.push(...folderOutcome.items);
             }
           }
+        }
 
-          if (authorizedFolders.length > 0) {
-            setPendingFolders((prev) => ({
-              ...prev,
-              [targetKey]: dedupeById(prev[targetKey] ?? [], authorizedFolders),
-            }));
-          }
-          const droppedAttachments = attachmentOutcome.items;
-          if (droppedAttachments.length > 0) {
-            setPendingAttachments((prev) => ({
-              ...prev,
-              [targetKey]: dedupeById(
-                prev[targetKey] ?? [],
-                droppedAttachments,
-              ),
-            }));
-          }
+        if (authorizedFolders.length > 0) {
+          setPendingFolders((prev) => ({
+            ...prev,
+            [targetKey]: dedupeById(prev[targetKey] ?? [], authorizedFolders),
+          }));
+        }
+        const droppedAttachments = attachmentOutcome.items;
+        if (droppedAttachments.length > 0) {
+          setPendingAttachments((prev) => ({
+            ...prev,
+            [targetKey]: dedupeById(prev[targetKey] ?? [], droppedAttachments),
+          }));
+        }
 
-          const successParts: string[] = [];
-          if (droppedAttachments.length > 0) {
-            successParts.push(
-              `附件 ${droppedAttachments.map((item) => item.name).join('、')}`,
-            );
-          }
-          if (authorizedFolders.length > 0) {
-            successParts.push(
-              `已授权文件夹 ${authorizedFolders.map((item) => item.name).join('、')}`,
-            );
-          }
+        const successParts: string[] = [];
+        if (droppedAttachments.length > 0) {
+          successParts.push(
+            `附件 ${droppedAttachments.map((item) => item.name).join('、')}`,
+          );
+        }
+        if (authorizedFolders.length > 0) {
+          successParts.push(
+            `已授权文件夹 ${authorizedFolders.map((item) => item.name).join('、')}`,
+          );
+        }
 
-          const errorParts: string[] = [];
-          if (attachmentOutcome.error)
-            errorParts.push(`附件：${attachmentOutcome.error}`);
-          if (folderErrors.length > 0) errorParts.push(folderErrors.join('；'));
+        const errorParts: string[] = [];
+        if (attachmentOutcome.error)
+          errorParts.push(`附件：${attachmentOutcome.error}`);
+        if (folderErrors.length > 0) errorParts.push(folderErrors.join('；'));
 
-          if (successParts.length > 0 && errorParts.length > 0) {
-            notify(
-              `已添加${successParts.join('，')}；部分失败（${errorParts.join('；')}）`,
-            );
-          } else if (successParts.length > 0) {
-            notify(`已添加${successParts.join('，')}`);
-          } else if (errorParts.length > 0) {
-            notify(errorParts.join('；'));
-          } else {
-            notify('未识别到可附加的文件或文件夹');
-          }
-        },
-      );
-      return;
-    }
-    const names = files
-      .map((f) => f.webkitRelativePath || f.name)
-      .filter(Boolean);
-    if (names.length) {
-      setDrafts((prev) => ({
-        ...prev,
-        [conversationKey]: [prev[conversationKey] ?? '', ...names]
-          .filter(Boolean)
-          .join(' '),
-      }));
-    }
+        if (successParts.length > 0 && errorParts.length > 0) {
+          notify(
+            `已添加${successParts.join('，')}；部分失败（${errorParts.join('；')}）`,
+          );
+        } else if (successParts.length > 0) {
+          notify(`已添加${successParts.join('，')}`);
+        } else if (errorParts.length > 0) {
+          notify(errorParts.join('；'));
+        } else {
+          notify('未识别到可附加的文件或文件夹');
+        }
+      },
+    );
   }
 
   return (
@@ -2316,10 +1873,11 @@ function App() {
               </span>
               <strong className="brand">Bunny</strong>
               <span className="pill">{status.label}</span>
-              <nav className="ml-auto flex">
+              <nav className="ml-auto flex" aria-label="主导航">
                 <button
                   type="button"
                   title={boardOpen ? '收起看板' : '展开看板'}
+                  aria-label={boardOpen ? '收起看板' : '展开看板'}
                   aria-pressed={boardOpen}
                   onClick={() => show(boardOpen ? undefined : 'tasks')}
                 >
@@ -2328,6 +1886,7 @@ function App() {
                 <button
                   type="button"
                   title="小程序"
+                  aria-label="小程序"
                   aria-pressed={panel === 'miniapps'}
                   onClick={() => show('miniapps')}
                 >
@@ -2336,6 +1895,7 @@ function App() {
                 <button
                   type="button"
                   title="设置"
+                  aria-label="设置"
                   aria-pressed={panel === 'settings'}
                   onClick={() => show('settings')}
                 >
@@ -2345,22 +1905,32 @@ function App() {
             </>
           )}
         </header>
+
+        {coreDisconnected && (
+          <div className="notice" role="alert">
+            <span>核心服务暂未连接，正在自动重连…</span>
+            <button
+              type="button"
+              className="mini-btn ml-auto"
+              onClick={() => setReconnectSeq((seq) => seq + 1)}
+            >
+              <RefreshCw size={12} /> 立即重连
+            </button>
+          </div>
+        )}
+
         {app && notice && (
           <button
             type="button"
             className="notice"
             onClick={() => {
-              if (bridge) {
-                const targetNoticeId = notice.id;
-                void bridge
-                  .markNoticeRead(targetNoticeId)
-                  .then(() => {
-                    markHandled((previous) => [...previous, targetNoticeId]);
-                  })
-                  .catch(() => undefined);
-              } else {
-                markHandled((previous) => [...previous, notice.id]);
-              }
+              const targetNoticeId = notice.id;
+              void liveBridge
+                .markNoticeRead(targetNoticeId)
+                .then(() => {
+                  markHandled((previous) => [...previous, targetNoticeId]);
+                })
+                .catch(() => undefined);
               enter();
             }}
           >
@@ -2368,14 +1938,16 @@ function App() {
             <span className="ml-auto">返回 Bunny</span>
           </button>
         )}
+
         <div className="feed" key={`feed-${conversationKey}`} ref={feed}>
           <Feed
             detail={!!app}
             messages={messages}
             enter={enter}
             answers={answers}
-            board={activeShell.board}
-            cards={activeShell.cards}
+            board={liveShell.board}
+            cards={liveShell.cards}
+            onSelectTask={!app ? handleOpenTaskFromFeed : undefined}
           />
           {card && (
             <Request
@@ -2391,16 +1963,7 @@ function App() {
             />
           )}
         </div>
-        {activeBtw && activeBtw.conversationId === conversationId && (
-          <BtwCard
-            question={activeBtw.question}
-            result={activeBtw.result}
-            onClose={() => {
-              btwSeqRef.current += 1;
-              setActiveBtw(null);
-            }}
-          />
-        )}
+
         <Composer
           key={`composer-${conversationKey}`}
           value={draft}
@@ -2410,39 +1973,31 @@ function App() {
           send={send}
           flip={flip}
           detail={!!app}
-          onDropFiles={isElectron ? handleDropFiles : undefined}
-          allowAttachmentOnlySend={!isElectron || hasRealtime}
+          onDropFiles={handleDropFiles}
+          allowAttachmentOnlySend={hasRealtime}
           busy={busy}
           deliveryMode={deliveryMode}
           onDeliveryModeChange={(mode: 'steer' | 'enqueue') =>
             setDeliveryModes((prev) => ({ ...prev, [conversationKey]: mode }))
           }
           queue={queueMessages}
-          onEditQueued={handleEditQueued}
-          onReorderQueued={handleReorderQueued}
-          onDeleteQueued={handleDeleteQueued}
+          onEditQueued={hasRealtime ? handleEditQueued : undefined}
+          onReorderQueued={hasRealtime ? handleReorderQueued : undefined}
+          onDeleteQueued={hasRealtime ? handleDeleteQueued : undefined}
           attachments={attachments}
           folders={folders}
-          onPickAttachments={
-            isElectron && hasRealtime ? handlePickAttachments : undefined
-          }
+          onPickAttachments={hasRealtime ? handlePickAttachments : undefined}
           onRemoveAttachment={handleRemoveAttachment}
           onRemoveFolder={handleRemoveFolder}
           runningTasks={runningTasks}
-          onStopCurrent={
-            !isElectron || hasRealtime ? handleStopCurrent : undefined
-          }
-          onStopTask={!isElectron || hasRealtime ? handleStopTask : undefined}
+          onStopCurrent={hasRealtime ? handleStopCurrent : undefined}
+          onStopTask={hasRealtime ? handleStopTask : undefined}
           onStopAll={handleStopAll}
-          onCompact={!isElectron || hasRealtime ? handleCompact : undefined}
+          onCompact={hasRealtime ? handleCompact : undefined}
           activeSegmentId={activeSegmentId}
           turnOverConfirmation={pendingTurnOver}
-          onPrepareTurnOver={
-            !isElectron || hasRealtime ? handlePrepareTurnOver : undefined
-          }
-          onConfirmTurnOver={
-            !isElectron || hasRealtime ? handleConfirmTurnOver : undefined
-          }
+          onPrepareTurnOver={hasRealtime ? handlePrepareTurnOver : undefined}
+          onConfirmTurnOver={hasRealtime ? handleConfirmTurnOver : undefined}
           onCancelTurnOver={() => clearTurnOverConfirmation(conversationKey)}
           turnOverError={turnOverError}
           onDismissTurnOverError={() =>
@@ -2458,100 +2013,105 @@ function App() {
           slashCommandsReady={slashCommandsStatus === 'ready'}
           onSlashMenuOpen={loadSlashCommands}
           onExecuteSlashCommand={handleExecuteSlashCommand}
-          onUnmatchedSlashCommand={handleUnmatchedSlashCommand}
+          onUnmatchedSlashCommand={(token) =>
+            void handleUnmatchedSlashCommand(token)
+          }
+          inputFocusSeq={composerFocusSeq}
         />
       </section>
+
       {chatDrawer ? (
         <CliChatDrawer
           tab={chatDrawer}
-          onTabChange={setChatDrawer}
           onClose={() => openChatDrawer(null)}
           conversationId={conversationId}
-          cliChat={bridge?.cliChat}
-          cliBridges={bridge?.cliBridges}
+          cliChat={liveBridge.cliChat}
           onNotify={notify}
-          onAskBtw={handleAskBtw}
-          onConversationMutated={refreshSnapshotFromCore}
         />
       ) : app ? (
-        <Paper
+        <MiniAppSurface
           app={app}
-          edits={appEdits}
-          signature={signature}
           back={() => toggle(false)}
-          board={activeShell.board}
+          onRetryOpen={handleRetryMiniApp}
+          onTellBunny={handleTellBunny}
+          board={liveShell.board}
         />
       ) : (
-        <>
-          {panel && panel !== 'settings' && (
-            <Board
-              tab={panel}
-              show={show}
-              enter={enter}
-              history={history}
-              decision={answers.replace}
-              board={activeShell.board}
-              onSearch={isElectron ? (q) => void refreshHistory(q) : undefined}
-              onOpenCliPanel={openChatDrawer}
-            />
-          )}
-        </>
+        panel &&
+        panel !== 'settings' && (
+          <Board
+            tab={panel}
+            show={show}
+            enter={enter}
+            history={history}
+            board={liveShell.board}
+            pendingCards={pending}
+            selectedTaskId={selectedTaskId}
+            onSelectTask={setSelectedTaskId}
+            onSearch={handleSearchHistory}
+            onOpenCliPanel={openChatDrawer}
+            onReadTaskMessages={handleReadTaskMessages}
+            cliBridges={liveBridge.cliBridges}
+            onStopTask={hasRealtime ? handleStopTask : undefined}
+            onFocusPendingCard={handleFocusPendingCard}
+            onTellBunny={handleTellBunny}
+          />
+        )
       )}
+
       <Settings
         visible={panel === 'settings'}
         close={() => show(undefined)}
         theme={activeTheme}
-        setTheme={setTheme}
-        settings={activeShell.settings}
-        onChange={isElectron ? handleSettingsChange : undefined}
-        live={isElectron}
-        cliAccount={bridge?.cliAccount}
-        cliSecurity={bridge?.cliSecurity}
-        cliChat={bridge?.cliChat}
-        cliExtensions={bridge?.cliExtensions}
-        cliBridges={bridge?.cliBridges}
-        extensionsTab={extensionsTab}
-        extensionsFocusSeq={extensionsFocusSeq}
+        settings={liveShell.settings}
+        onChange={handleSettingsChange}
+        cliAccount={liveBridge.cliAccount}
+        cliSecurity={liveBridge.cliSecurity}
+        cliExtensions={liveBridge.cliExtensions}
+        cliBridges={liveBridge.cliBridges}
         activeConversationId={conversationId}
-        onChooseAndGrantFolder={
-          isElectron ? handleChooseAndGrantFolder : undefined
-        }
-        onUpdateFolderAccess={
-          isElectron ? handleUpdateAuthorizedFolderAccess : undefined
-        }
-        onRevokeFolder={isElectron ? handleRevokeAuthorizedFolder : undefined}
+        onChooseAndGrantFolder={handleChooseAndGrantFolder}
+        onUpdateFolderAccess={handleUpdateAuthorizedFolderAccess}
+        onRevokeFolder={handleRevokeAuthorizedFolder}
         onNotify={notify}
         onAccountUpdated={refreshSettingsFromCore}
         onExtensionsUpdated={handleExtensionsUpdated}
         onSkillsChanged={loadSlashCommands}
         onOpenMiniApp={(pluginId) => {
-          const matched = activeShell.board.miniapps.find(
+          const matched = liveShell.board.miniapps.find(
             (a) => a.id === pluginId,
           );
           if (matched) {
             enter(matched);
             return;
           }
-          if (bridge) {
-            void bridge
-              .listMiniApps()
-              .then((list) => {
-                setLiveShell((prev) => ({
-                  ...prev,
-                  board: { ...prev.board, miniapps: list },
-                }));
-                const fresh = list.find((a) => a.id === pluginId);
-                if (fresh) enter(fresh);
-                else notify('该插件对应的小程序尚未就绪，请稍后刷新重试');
-              })
-              .catch(() => notify('打开小程序失败，请稍后重试'));
-          }
+          void liveBridge
+            .listMiniApps()
+            .then((list) => {
+              setLiveShell((prev) => ({
+                ...prev,
+                board: { ...prev.board, miniapps: list },
+              }));
+              const fresh = list.find((a) => a.id === pluginId);
+              if (fresh) enter(fresh);
+              else notify('该插件对应的小程序尚未就绪，请稍后刷新重试');
+            })
+            .catch(() => notify('打开小程序失败，请稍后重试'));
         }}
       />
-      {toast && <output>{toast}</output>}
+
+      {toast && <output aria-live="polite">{toast}</output>}
     </main>
   );
 }
 
-const rootEl = document.getElementById('root');
-if (rootEl) createRoot(rootEl).render(<App />);
+function App() {
+  if (!bridge) return <BridgeUnavailableView />;
+  return <LiveApp liveBridge={bridge} />;
+}
+
+const rootElement = document.getElementById('root');
+if (!rootElement) {
+  throw new Error('Root element #root not found');
+}
+createRoot(rootElement).render(<App />);

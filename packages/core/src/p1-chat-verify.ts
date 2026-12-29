@@ -664,7 +664,7 @@ export async function runP1ChatVerify(
     });
     const rawForkChildId =
       forkedChildSession.sessionId ?? forkedChildSession.session?.sessionId;
-    assert.ok(rawForkChildId, 'expected forked child session id');
+    assert.ok(rawForkChildId, 'Forked child session must have a sessionId');
 
     liveHost.cliService.getMessages = (async (req: { id: string }) => {
       if (req.id === rawVisibleId) {
@@ -866,8 +866,10 @@ export async function runP1ChatVerify(
         }),
       })
     ).json<CliRewindPreview>();
-    assert.equal(mockMessages[2].msgContent.length, 'Second questioX'.length);
-    mockMessages[2].msgContent = 'Second questioX';
+    const secondUserMsg = mockMessages[2];
+    assert.ok(secondUserMsg, 'Second mock message must exist');
+    assert.equal(secondUserMsg.msgContent.length, 'Second questioX'.length);
+    secondUserMsg.msgContent = 'Second questioX';
     const applyEqualLenStale = (
       await rawHttpRequest({
         port: server1.port,
@@ -895,7 +897,7 @@ export async function runP1ChatVerify(
         }),
       })
     ).json<CliRewindPreview>();
-    mockMessages[2].editContent = 'Edited variant';
+    secondUserMsg.editContent = 'Edited variant';
     const applyEditContentStale = (
       await rawHttpRequest({
         port: server1.port,
@@ -1107,7 +1109,7 @@ export async function runP1ChatVerify(
       '/btw side question (idempotency, conflict guard, in-flight LRU protection, readback & zero parent pollution) verified',
     );
 
-    // 6. Slash command catalog (/cost alias, Bunny commands, dynamic skill, internal guard & execution)
+    // 6. Slash command catalog (real-behavior commands only, aliases, busy/restricted guards, dynamic skill & confirmation)
     liveHost.cliService.listRuntimeSkills = (async () => ({
       skills: [
         {
@@ -1132,15 +1134,85 @@ export async function runP1ChatVerify(
       '/usage must declare /cost as alias',
     );
     assert.ok(
+      commands.some(
+        (c) => c.name === 'compact' && c.availability === 'available',
+      ),
+    );
+    assert.ok(
+      commands.some(
+        (c) => c.name === 'steer' && c.availability === 'unavailable',
+      ),
+    );
+    assert.ok(
+      commands.some((c) => c.name === 'plan' && c.availability === 'available'),
+    );
+    assert.ok(
+      commands.some(
+        (c) => c.name === 'tasks' && c.availability === 'available',
+      ),
+    );
+    assert.ok(
+      commands.some((c) => c.name === 'new' && c.aliases.includes('clear')),
+    );
+    assert.ok(
       commands.some((c) => c.name === 'new-bunny' && c.source === 'bunny'),
     );
-    assert.ok(commands.some((c) => c.name === 'space' && c.source === 'bunny'));
     assert.ok(
       commands.some((c) => c.name === 'library' && c.source === 'bunny'),
     );
     assert.ok(
       commands.some((c) => c.name === 'deploy-preview' && c.source === 'skill'),
     );
+
+    // Removed fake jump-only / low-frequency commands must NOT appear in catalog or execute
+    const removedCommands = [
+      'copy',
+      'export',
+      'retry',
+      'rename',
+      'space',
+      'queue',
+      'btw',
+      'side',
+      'goal',
+      'fork',
+      'rewind',
+      'sessions',
+      'resume',
+      'history',
+      'review',
+      'account',
+      'model',
+      'advisor',
+      'mcp',
+      'plugins',
+      'skills',
+      'settings',
+      'suggestions',
+      'nonexistent-unknown',
+    ];
+    for (const removedName of removedCommands) {
+      assert.ok(
+        !commands.some(
+          (c) => c.name === removedName || c.aliases.includes(removedName),
+        ),
+        `Removed/hidden command /${removedName} must NOT appear in slash catalog`,
+      );
+      const rejectedResp = await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: removedName, args: '' }),
+      });
+      const rejectedExec = rejectedResp.json<CliCommandResult>();
+      assert.deepEqual(
+        rejectedExec,
+        { status: 'rejected', reason: 'not-available' },
+        `Removed/unknown command /${removedName} must reject with not-available`,
+      );
+    }
+
     for (const internalName of [
       'archive',
       'config',
@@ -1157,7 +1229,7 @@ export async function runP1ChatVerify(
       );
     }
 
-    // Execute /cost alias -> opens usage panel
+    // Real navigation assertions: /usage (/cost), /tasks, /library
     const costExec = (
       await rawHttpRequest({
         port: server1.port,
@@ -1169,8 +1241,270 @@ export async function runP1ChatVerify(
     ).json<CliCommandResult>();
     assert.deepEqual(costExec, { status: 'open-panel', panel: 'usage' });
 
-    // Destructive & internal commands must require confirmation (never silently bypass)
-    for (const guarded of ['new', 'new-bunny', 'archive', 'stop', 'allow']) {
+    const tasksExec = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: 'tasks', args: '' }),
+      })
+    ).json<CliCommandResult>();
+    assert.deepEqual(tasksExec, { status: 'open-panel', panel: 'tasks' });
+
+    const libraryExec = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: 'library', args: '' }),
+      })
+    ).json<CliCommandResult>();
+    assert.deepEqual(libraryExec, { status: 'open-panel', panel: 'tasks' });
+
+    // Real action assertions: /plan rejects missing/invalid args, executes on/off via typed clientIntent
+    const planEmptyExec = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: 'plan', args: '' }),
+      })
+    ).json<CliCommandResult>();
+    assert.deepEqual(planEmptyExec, {
+      status: 'rejected',
+      reason: 'invalid-arguments',
+    });
+
+    const sentBeforePlan = sentPayloads.length;
+    const planOnExec = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: 'plan', args: 'on' }),
+      })
+    ).json<CliCommandResult>();
+    assert.deepEqual(planOnExec, { status: 'handled' });
+    assert.equal(sentPayloads[sentBeforePlan]?.clientIntent, 'plan-entry');
+
+    // /steer unavailable when idle
+    const steerIdleExec = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: 'steer', args: 'change direction' }),
+      })
+    ).json<CliCommandResult>();
+    assert.deepEqual(steerIdleExec, {
+      status: 'rejected',
+      reason: 'not-available',
+    });
+
+    // /compact executes real compaction when idle (forwards custom instructions)
+    const origRequestCompaction = liveHost.cliService.requestCompaction.bind(
+      liveHost.cliService,
+    );
+    const compactionCalls: Array<{ customInstructions?: string }> = [];
+    liveHost.cliService.requestCompaction = (async (req: {
+      customInstructions?: string;
+    }) => {
+      compactionCalls.push({ customInstructions: req.customInstructions });
+      return { success: true, tokensBefore: 2000, tokensAfter: 800 };
+    }) as unknown as typeof liveHost.cliService.requestCompaction;
+    try {
+      const compactIdleResp = await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({
+          commandId: 'compact',
+          args: 'keep key decisions',
+        }),
+      });
+      const compactIdleExec = compactIdleResp.json<CliCommandResult>();
+      assert.deepEqual(compactIdleExec, { status: 'handled' });
+      assert.equal(
+        compactionCalls.length,
+        1,
+        '/compact must invoke requestCompaction once',
+      );
+      assert.equal(
+        compactionCalls[0]?.customInstructions,
+        'keep key decisions',
+      );
+    } finally {
+      liveHost.cliService.requestCompaction = origRequestCompaction;
+    }
+
+    // Busy-state catalog & execution: /compact & /new become unavailable, /steer becomes available
+    const origSendForBusy = liveHost.cliService.sendMessage;
+    let releaseBusyTurn!: () => void;
+    const busyTurnGate = new Promise<void>((resolve) => {
+      releaseBusyTurn = resolve;
+    });
+    let busyTurnStarted!: () => void;
+    const busyTurnStartedPromise = new Promise<void>((resolve) => {
+      busyTurnStarted = resolve;
+    });
+    const steeredTexts: string[] = [];
+    const origSteer = liveHost.cliService.steer.bind(liveHost.cliService);
+    liveHost.cliService.steer = (async (req: {
+      message?: { content?: string };
+    }) => {
+      steeredTexts.push(req.message?.content ?? '');
+      return { ok: true, mode: 'steered', outcome: 'steered' };
+    }) as unknown as typeof liveHost.cliService.steer;
+    liveHost.cliService.sendMessage = (async () => {
+      busyTurnStarted();
+      return {
+        ok: true as const,
+        source: (async function* () {
+          await busyTurnGate;
+          yield {
+            dataJson: JSON.stringify({
+              type: 'agent_message',
+              agent_message: {
+                role: 'assistant',
+                content: 'Busy turn complete.',
+              },
+            }),
+          };
+          yield { dataJson: '[DONE]' };
+        })(),
+      };
+    }) as unknown as typeof liveHost.cliService.sendMessage;
+
+    const busySendPromise = rawHttpRequest({
+      port: server1.port,
+      method: 'POST',
+      path: '/v1/conversations/bunny/messages',
+      headers: authHeaders(server1.ownerToken, server1.port),
+      body: JSON.stringify({
+        requestId: 'p1c-busy-turn-1',
+        text: 'Hold bunny busy for slash test',
+        attachments: [],
+        folders: [],
+      }),
+    });
+    try {
+      await busyTurnStartedPromise;
+      const busyCmdsResp = await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/cli/chat/conversations/bunny/commands',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      });
+      assert.equal(busyCmdsResp.status, 200);
+      const busyCmds = busyCmdsResp.json<CliSlashCommand[]>();
+      assert.equal(
+        busyCmds.find((c) => c.name === 'compact')?.availability,
+        'unavailable',
+      );
+      assert.equal(
+        busyCmds.find((c) => c.name === 'new')?.availability,
+        'unavailable',
+      );
+      assert.equal(
+        busyCmds.find((c) => c.name === 'new-bunny')?.availability,
+        'unavailable',
+      );
+      assert.equal(
+        busyCmds.find((c) => c.name === 'steer')?.availability,
+        'available',
+      );
+
+      const compactBusyResp = await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: 'compact', args: '' }),
+      });
+      assert.deepEqual(compactBusyResp.json<CliCommandResult>(), {
+        status: 'rejected',
+        reason: 'not-available',
+      });
+
+      const steerEmptyResp = await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: 'steer', args: '' }),
+      });
+      assert.deepEqual(steerEmptyResp.json<CliCommandResult>(), {
+        status: 'rejected',
+        reason: 'invalid-arguments',
+      });
+
+      const steerBusyResp = await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: 'steer', args: 'focus on step 2' }),
+      });
+      assert.deepEqual(steerBusyResp.json<CliCommandResult>(), {
+        status: 'handled',
+      });
+      assert.ok(
+        steeredTexts.some((t) => t.includes('focus on step 2')),
+        '/steer during busy turn must dispatch steer content to live runtime',
+      );
+    } finally {
+      releaseBusyTurn();
+      await busySendPromise.catch(() => undefined);
+      liveHost.cliService.sendMessage = origSendForBusy;
+      liveHost.cliService.steer = origSteer;
+      // Wait briefly for busy turn teardown before subsequent assertions.
+      for (let i = 0; i < 40; i += 1) {
+        if (server1.engine.getSnapshot().state.bunny.status.state !== 'working')
+          break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+
+    // Dynamic skill command executes as a real send
+    const sentBeforeSkill = sentPayloads.length;
+    const skillExec = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({
+          commandId: 'skill:deploy-preview',
+          args: 'staging',
+        }),
+      })
+    ).json<CliCommandResult>();
+    assert.deepEqual(skillExec, { status: 'handled' });
+    assert.equal(
+      sentPayloads[sentBeforeSkill]?.content,
+      '/deploy-preview staging',
+    );
+
+    // Destructive & all 8 internal commands must require confirmation (never silently bypass)
+    for (const guarded of [
+      'new',
+      'clear',
+      'new-bunny',
+      'archive',
+      'config',
+      'decision',
+      'allow',
+      'always',
+      'deny',
+      'permissions',
+      'stop',
+    ]) {
       const guardedResp = await rawHttpRequest({
         port: server1.port,
         method: 'POST',
@@ -1186,19 +1520,59 @@ export async function runP1ChatVerify(
       );
     }
 
-    // /suggestions on flips promptSuggestion flag
-    const suggExec = (
+    // Restricted / detached session guard: unknown session handle returns 404, visible session disables live-only commands
+    const unknownSessCmdsRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/chat/conversations/session%3A0000000000000000/commands',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(unknownSessCmdsRes.status, 404);
+
+    const detachedCmdsRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: `/v1/cli/chat/conversations/${encodeURIComponent(visibleSession.id)}/commands`,
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(detachedCmdsRes.status, 200);
+    const detachedCmds = detachedCmdsRes.json<CliSlashCommand[]>();
+    assert.equal(
+      detachedCmds.find((c) => c.name === 'compact')?.availability,
+      'unavailable',
+      '/compact must be unavailable on detached visible sessions',
+    );
+    assert.equal(
+      detachedCmds.find((c) => c.name === 'plan')?.availability,
+      'unavailable',
+      '/plan must be unavailable on detached visible sessions',
+    );
+    assert.equal(
+      detachedCmds.find((c) => c.name === 'deploy-preview')?.availability,
+      'unavailable',
+      'Dynamic skill commands must be unavailable on detached visible sessions',
+    );
+    const detachedSkillExec = (
       await rawHttpRequest({
         port: server1.port,
         method: 'POST',
-        path: '/v1/cli/chat/conversations/bunny/commands/execute',
+        path: `/v1/cli/chat/conversations/${encodeURIComponent(visibleSession.id)}/commands/execute`,
         headers: authHeaders(server1.ownerToken, server1.port),
-        body: JSON.stringify({ commandId: 'builtin:suggestions', args: 'on' }),
+        body: JSON.stringify({ commandId: 'skill:deploy-preview', args: '' }),
       })
     ).json<CliCommandResult>();
-    assert.deepEqual(suggExec, { status: 'handled' });
+    assert.deepEqual(
+      detachedSkillExec,
+      { status: 'rejected', reason: 'not-available' },
+      'Dynamic skill command must reject on detached visible sessions',
+    );
+    assert.ok(
+      !detachedCmds.some((c) => c.name === 'library' || c.name === 'new-bunny'),
+      'Bunny-only commands must not appear on detached visible sessions',
+    );
+
     pass(
-      'Slash command catalog (/cost alias, Bunny commands, dynamic skill, internal guard & execution) verified',
+      'Slash command catalog (real commands, removed fake jumps, aliases, detached-session & internal confirmation guards) verified',
     );
 
     // 7. Feature flags (ptc / promptSuggestion) persistence across Core restart & ~/.minimax zero-touch
@@ -1213,6 +1587,18 @@ export async function runP1ChatVerify(
     ).json<CliChatFlagState>();
     assert.equal(setPtcRes.configured, false);
     assert.equal(setPtcRes.applies, 'next-context');
+
+    const setSuggRes = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'PUT',
+        path: '/v1/cli/chat/flags/promptSuggestion',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ enabled: true }),
+      })
+    ).json<CliChatFlagState>();
+    assert.equal(setSuggRes.configured, true);
+    assert.equal(setSuggRes.applies, 'now');
 
     const getSuggRes = (
       await rawHttpRequest({
@@ -1393,6 +1779,7 @@ const parsedArgs = parseVerifyArgs(process.argv.slice(2));
 const strippedArgv: string[] = process.argv.slice(0, 2);
 for (let i = 2; i < process.argv.length; i += 1) {
   const arg = process.argv[i];
+  if (arg === undefined) continue;
   if (arg === '--data-dir') {
     i += 1;
     continue;
