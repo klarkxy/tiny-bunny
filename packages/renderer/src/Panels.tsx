@@ -1349,7 +1349,7 @@ export const Board = memo(function Board({
                     : query.trim() ||
                         historyScope !== 'all' ||
                         historyArtifactsOnly ||
-                        (activeProjectId && historyProjectMode === 'current')
+                        historyProjectMode === 'current'
                       ? '没找到，换个词或切换筛选条件试试。'
                       : '还没有已归档的对话历史。'}
                 </p>

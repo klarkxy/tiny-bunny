@@ -721,6 +721,16 @@ describe('CoreManager probing and reactive retry', () => {
                 text: '旧版历史',
                 artifacts: [],
               },
+              {
+                id: 'legacy-proj-1',
+                at: '2026-04-04T08:01:00.000Z',
+                source: { kind: 'bunny' },
+                segmentId: 'seg-2',
+                projectId: 'folder-a',
+                role: 'user',
+                text: '旧版项目历史',
+                artifacts: [],
+              },
             ]),
           )
           return true
@@ -744,9 +754,22 @@ describe('CoreManager probing and reactive retry', () => {
     cleanupManagers.push(cm)
 
     const fallbackPage = await cm.queryHistory('旧版', { limit: 10 })
-    assert.equal(fallbackPage.items.length, 1)
+    assert.equal(fallbackPage.items.length, 2)
     assert.equal(fallbackPage.items[0]?.id, 'legacy-1')
 
+    const defaultWorkspaceFallback = await cm.queryHistory('旧版', {
+      projectId: '__default__',
+      limit: 10,
+    })
+    assert.equal(defaultWorkspaceFallback.items.length, 1)
+    assert.equal(defaultWorkspaceFallback.items[0]?.id, 'legacy-1')
+    assert.equal(defaultWorkspaceFallback.totalMatched, 1)
+    assert.equal(defaultWorkspaceFallback.hasMore, false)
+
+    await assert.rejects(
+      () => cm.queryHistory('旧版', { projectId: 'folder-a' }),
+      /版本较旧/u,
+    )
     await assert.rejects(
       () => cm.queryHistory('旧版', { scope: 'miniapp' }),
       /版本较旧/u,

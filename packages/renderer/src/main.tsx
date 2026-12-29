@@ -1210,7 +1210,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           confirmationId: expectedConfirmation.confirmationId,
         })
         if (result.status === 'turned-over') {
-          void refreshHistory('')
+          const activeReq = latestHistoryRequestRef.current
+          void refreshHistory(activeReq.query, activeReq.options)
           if (targetAppId) {
             void liveBridge
               .getMiniAppDetail(targetAppId)
@@ -1259,7 +1260,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           }
 
           if (verifiedSegmentId && verifiedSegmentId !== expectedConfirmation.segmentId) {
-            void refreshHistory('')
+            const activeReq = latestHistoryRequestRef.current
+            void refreshHistory(activeReq.query, activeReq.options)
             notify('已核实：翻篇已完成并开启新的一页')
           } else {
             const message = '翻篇未完成，已核实原对话仍在当前页，可稍后重试。'

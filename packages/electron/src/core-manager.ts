@@ -1947,13 +1947,14 @@ export class CoreManager {
     } catch (err) {
       // Graceful backward compatibility when attached to an older Core daemon without `/v1/history/query`.
       if (err instanceof CoreHttpError && err.statusCode === 404) {
+        const isDefaultWorkspaceOnly = options?.projectId?.trim() === '__default__'
         const hasAdvancedFilters = Boolean(
           (options?.scope && options.scope !== 'all') ||
             options?.source ||
             options?.appId ||
             options?.sessionId ||
             options?.segmentId ||
-            options?.projectId ||
+            (options?.projectId && !isDefaultWorkspaceOnly) ||
             options?.taskId ||
             options?.role ||
             options?.entryKind ||
@@ -1965,10 +1966,20 @@ export class CoreManager {
         )
         if (!hasAdvancedFilters) {
           const legacyItems = await this.searchHistory(q)
+          const filtered = isDefaultWorkspaceOnly
+            ? legacyItems.filter((item) => !item.projectId)
+            : legacyItems
+          const limit =
+            typeof options?.limit === 'number' &&
+            Number.isFinite(options.limit) &&
+            options.limit > 0
+              ? Math.floor(options.limit)
+              : undefined
+          const items = limit !== undefined ? filtered.slice(0, limit) : filtered
           return {
-            items: legacyItems,
-            hasMore: false,
-            totalMatched: legacyItems.length,
+            items,
+            hasMore: items.length < filtered.length,
+            totalMatched: filtered.length,
           }
         }
         throw new Error(

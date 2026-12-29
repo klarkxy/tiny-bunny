@@ -4244,23 +4244,24 @@ export class TinyBunnyCoreEngine {
 
   async deleteHistoryEntry(entryId: string): Promise<number> {
     const trimmed = entryId.trim();
-    if (trimmed) {
-      let stateChanged = false;
-      if (this.pendingHistoryRetryEntries.delete(trimmed)) {
-        this.state.pendingHistoryEntries = [...this.pendingHistoryRetryEntries.values()];
-        stateChanged = true;
-      }
-      if (!this.deletedHistoryEntryIds.has(trimmed)) {
-        this.deletedHistoryEntryIds.add(trimmed);
-        this.trimDeletedHistoryEntryIdsPreservingActive();
-        this.state.deletedHistoryEntryIds = [...this.deletedHistoryEntryIds];
-        stateChanged = true;
-      }
-      if (stateChanged) {
-        this.persistState();
-      }
+    if (!trimmed) {
+      return 0;
     }
-    return this.history.deleteEntries([entryId]);
+    let stateChanged = false;
+    if (this.pendingHistoryRetryEntries.delete(trimmed)) {
+      this.state.pendingHistoryEntries = [...this.pendingHistoryRetryEntries.values()];
+      stateChanged = true;
+    }
+    if (!this.deletedHistoryEntryIds.has(trimmed)) {
+      this.deletedHistoryEntryIds.add(trimmed);
+      this.trimDeletedHistoryEntryIdsPreservingActive();
+      this.state.deletedHistoryEntryIds = [...this.deletedHistoryEntryIds];
+      stateChanged = true;
+    }
+    if (stateChanged) {
+      this.persistState();
+    }
+    return this.history.deleteEntries([trimmed]);
   }
 
   private canonicalizePathKey(dirPath: string): string {
@@ -9188,8 +9189,15 @@ export class TinyBunnyCoreEngine {
     }
     if (stagedStoppedEntries.length > 0) {
       // Durably persist staged termination records BEFORE any subsequent status/task writes,
-      // and schedule resilient disk append immediately.
-      this.persistState();
+      // and schedule resilient disk append immediately. Isolate persist errors so stopAll still
+      // stops active background tasks cleanly.
+      try {
+        this.persistState();
+      } catch (error) {
+        abortFailures.push(
+          `history-persist (${error instanceof Error ? error.message : String(error)})`,
+        );
+      }
       this.scheduleHistoryArchiveTask(() =>
         this.archiveHistoryEntriesResilient(stagedStoppedEntries),
       );
