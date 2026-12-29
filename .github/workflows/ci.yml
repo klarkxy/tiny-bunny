@@ -59,6 +59,12 @@ jobs:
       - name: Build all packages
         run: pnpm run build:all
 
+      - name: Verify Electron production bundle isolation (static & dependency graph)
+        run: pnpm run verify:electron-isolation -- --static-only
+
+      - name: Run Electron unit tests
+        run: pnpm --filter @tiny-bunny/electron test
+
       - name: Run headless core verification suites
         run: |
           unset MINIMAX_DATA_DIR TINY_BUNNY_DATA_DIR MINIMAX_API_KEY
@@ -69,6 +75,7 @@ jobs:
           pnpm run verify:p1-chat
           pnpm run verify:p1-extensions
           pnpm run verify:m2
+          pnpm run verify:w0-reliability
 
   miniapp-and-shell-checks:
     name: MiniApp & Electron Shell Checks
@@ -132,6 +139,14 @@ jobs:
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+
+      - name: Verify Electron production isolation (static + live CLI & env refusal)
+        run: |
+          unset MINIMAX_DATA_DIR TINY_BUNNY_DATA_DIR MINIMAX_API_KEY
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:electron-isolation -- --require-runtime
+
+      - name: Build Electron verification entrypoints
+        run: pnpm run build:electron:verify
 
       - name: Run Electron H5 shell verification
         env:

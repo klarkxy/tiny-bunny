@@ -31,6 +31,24 @@ function parsePort(raw: string): number {
   return num;
 }
 
+const BLOCKED_PROD_CORE_ENV_FRAGMENTS = [
+  'OFFLINE',
+  'TEST',
+  'MOCK',
+  'SIMULAT',
+  'VERIFY',
+] as const;
+
+function scrubProductionCoreProcessEnv(env: NodeJS.ProcessEnv = process.env): void {
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (!upper.startsWith('TINY_BUNNY_')) continue;
+    if (BLOCKED_PROD_CORE_ENV_FRAGMENTS.some((fragment) => upper.includes(fragment))) {
+      delete env[key];
+    }
+  }
+}
+
 export function parseCoreDaemonArgs(argv: readonly string[]): CoreDaemonCliOptions {
   let dataDir: string | undefined;
   let host = '127.0.0.1';
@@ -54,6 +72,16 @@ export function parseCoreDaemonArgs(argv: readonly string[]): CoreDaemonCliOptio
     } else if (arg.startsWith('--port=')) {
       port = parsePort(requireOptionValue('--port', arg.slice('--port='.length)));
     } else if (arg === '--offline') {
+      if (
+        !(
+          typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+          __TINY_BUNNY_CORE_VERIFY_BUILD__
+        )
+      ) {
+        throw new Error(
+          'Option --offline is only supported in the verification core daemon build.',
+        );
+      }
       runtimeMode = 'offline';
     } else if (arg === '--runtime' || arg === '--live') {
       runtimeMode = 'live';
@@ -68,12 +96,17 @@ export function parseCoreDaemonArgs(argv: readonly string[]): CoreDaemonCliOptio
 }
 
 function printUsage(): void {
+  const isVerifyCore =
+    typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+    __TINY_BUNNY_CORE_VERIFY_BUILD__;
   console.log(
     [
       'Tiny Bunny Core Daemon (HTTP + SSE Sidecar)',
       '',
       'Usage:',
-      '  node scripts/run-electron-node.mjs dist/core/core-daemon.js [--data-dir <dir>] [--port <0|port>] [--offline|--live]',
+      isVerifyCore
+        ? '  node scripts/run-electron-node.mjs dist/core/core-daemon-verify.js [--data-dir <dir>] [--port <0|port>] [--offline|--live]'
+        : '  node scripts/run-electron-node.mjs dist/core/core-daemon.js [--data-dir <dir>] [--port <0|port>] [--live]',
       '',
       'Notes:',
       '  - Listens on 127.0.0.1:0 by default and writes <dataDir>/ipc.json atomically.',
@@ -92,6 +125,14 @@ export async function runCoreDaemon(
     return undefined;
   }
 
+  if (
+    !(
+      typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+      __TINY_BUNNY_CORE_VERIFY_BUILD__
+    )
+  ) {
+    scrubProductionCoreProcessEnv(process.env);
+  }
   enforceZeroTelemetryEnvironment();
   const dataDir = resolveIsolatedDataDir(options.dataDir);
 
@@ -141,6 +182,10 @@ export async function runCoreDaemon(
       },
       onClosed: cleanupSignals,
     });
+    if (shuttingDown) {
+      await running.close();
+      return undefined;
+    }
   } catch (error) {
     cleanupSignals();
     throw error;

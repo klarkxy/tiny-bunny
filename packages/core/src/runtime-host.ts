@@ -42,7 +42,7 @@ export {
 
 export type TinyBunnyRuntimeProfile = 'desktop' | 'cli';
 
-export type TinyBunnyRuntimeConfig = LocalRuntimeConfig & {
+export type TinyBunnyRuntimeConfig = Omit<LocalRuntimeConfig, 'memory'> & {
   bunny?: {
     enabled?: boolean;
     helperAgents?: boolean;
@@ -51,6 +51,17 @@ export type TinyBunnyRuntimeConfig = LocalRuntimeConfig & {
     defaultTaskAgent?: string;
     memory?: {
       enabled?: boolean;
+    };
+  };
+  memory?: LocalRuntimeConfig['memory'] & {
+    v2_enabled?: boolean;
+    dailyDigest?: {
+      enabled?: boolean;
+    };
+    v2?: {
+      enabled?: boolean;
+      writeEnabled?: boolean;
+      recallEnabled?: boolean;
     };
   };
 };
@@ -180,12 +191,21 @@ function buildRuntimeConfig(
   } = {},
 ): TinyBunnyRuntimeConfig {
   const base = getDefaultLocalRuntimeConfig() as TinyBunnyRuntimeConfig;
+  const v2Enabled =
+    typeof base.memory?.v2_enabled === 'boolean'
+      ? base.memory.v2_enabled
+      : base.memory?.v2?.enabled === true;
   const projected: TinyBunnyRuntimeConfig = {
     ...base,
     dataDir,
     bunny: {
       ...base.bunny,
       enabled: enableBunny,
+      // #40: Bunny memory defaults strictly OFF unless explicitly set to `true` in config.yaml.
+      memory: {
+        ...base.bunny?.memory,
+        enabled: base.bunny?.memory?.enabled === true,
+      },
       ...(options.defaultTaskAgent ? { defaultTaskAgent: options.defaultTaskAgent } : {}),
     },
     ...(options.enablePtc !== undefined
@@ -196,14 +216,23 @@ function buildRuntimeConfig(
           },
         }
       : {}),
-    ...(profile === 'cli'
-      ? {
-          memory: {
-            ...base.memory,
-            enabled: false,
-          },
-        }
-      : {}),
+    // #40: Normalize legacy & V2 memory flags strictly OFF when missing/unset across both desktop and CLI.
+    memory: {
+      ...base.memory,
+      enabled: profile === 'cli' ? false : base.memory?.enabled === true,
+      proactive: base.memory?.proactive === true,
+      v2_enabled: v2Enabled,
+      dailyDigest: {
+        ...base.memory?.dailyDigest,
+        enabled: base.memory?.dailyDigest?.enabled === true,
+      },
+      v2: {
+        ...base.memory?.v2,
+        enabled: v2Enabled,
+        writeEnabled: base.memory?.v2?.writeEnabled === true,
+        recallEnabled: base.memory?.v2?.recallEnabled === true,
+      },
+    },
   };
   const transformed = options.configTransform ? options.configTransform(projected) : projected;
   return {

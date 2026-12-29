@@ -195,11 +195,24 @@ export interface CreateCoreHttpServerOptions {
   readonly ownerToken: string;
   readonly getListeningPort: () => number;
   readonly startedAt: string;
+  readonly verifyBuild?: boolean;
+  readonly offlineTestExecutorEnabled?: boolean;
   readonly requestShutdown?: () => void;
 }
 
 export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Server {
-  const { engine, ownerToken, getListeningPort, startedAt, requestShutdown } = options;
+  const defaultVerifyBuild =
+    typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+    __TINY_BUNNY_CORE_VERIFY_BUILD__;
+  const {
+    engine,
+    ownerToken,
+    getListeningPort,
+    startedAt,
+    verifyBuild = defaultVerifyBuild,
+    offlineTestExecutorEnabled = false,
+    requestShutdown,
+  } = options;
 
   return http.createServer((req: IncomingMessage, res: ServerResponse) => {
     void handleRequest(req, res).catch((error) => {
@@ -321,6 +334,8 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
         ok: true,
         pid: process.pid,
         mode: engine.isLiveRuntimeActive ? 'live' : 'offline',
+        verifyBuild,
+        offlineTestExecutorEnabled,
         cursor: engine.events.currentCursor(),
         startedAt,
       });
@@ -825,6 +840,7 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
     offlineTurnDelayMs: options.offlineTurnDelayMs,
     turnOverConfirmationTtlMs: options.turnOverConfirmationTtlMs,
     allowOfflineMiniAppAgentExecutor: options.allowOfflineMiniAppAgentExecutor,
+    allowOfflineConversationExecutor: options.allowOfflineConversationExecutor,
     ...(options.miniMaxOAuthClientFactory
       ? { miniMaxOAuthClientFactory: options.miniMaxOAuthClientFactory }
       : {}),
@@ -843,11 +859,25 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
 
   let closeFn: () => Promise<void> = async () => undefined;
 
+  const verifyBuild =
+    typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+    __TINY_BUNNY_CORE_VERIFY_BUILD__;
+  const offlineTestExecutorEnabled =
+    (typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+      __TINY_BUNNY_CORE_VERIFY_BUILD__) &&
+    (options.runtimeMode === 'offline' ||
+      options.allowOfflineMiniAppAgentExecutor === true ||
+      options.allowOfflineConversationExecutor === true ||
+      process.env.TINY_BUNNY_OFFLINE_TEST_EXECUTOR === '1' ||
+      process.env.TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR === '1');
+
   const server = createCoreHttpServer({
     engine,
     ownerToken,
     getListeningPort: () => listeningPort,
     startedAt,
+    verifyBuild,
+    offlineTestExecutorEnabled,
     requestShutdown: () => {
       options.onShutdownRequested?.();
       void closeFn();

@@ -3,6 +3,7 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -31,8 +32,14 @@ import { PermissionReply as RuntimePermissionReply } from '@mavis/protocol/local
 
 import { resolveIsolatedDataDir } from './data-dir.js';
 import { verifyAtomicWrite } from './fs/atomic-write-verify.js';
-import { PureHistoryStore } from './history/index.js';
 import {
+  PureHistoryStore,
+  extractPureHistoryEntries,
+  sanitizeHistoryEntry,
+} from './history/index.js';
+import { renameWithRetry } from './server/event-log.js';
+import {
+  CoreEventLog,
   getIpcDescriptorPath,
   parseCursorSequence,
   readIpcDescriptor,
@@ -1249,11 +1256,661 @@ export async function runM1ServerVerify(options: {
         ['cjk-1'],
         `${label}: Chinese artifact title must be indexed`,
       );
+      assert.deepEqual(
+        store.search('审批，#42').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: CJK comma-separated tokens must match (#42)`,
+      );
+      assert.deepEqual(
+        store.search('跨终端、审批').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: CJK ideographic comma-separated tokens must match (#42)`,
+      );
+      assert.deepEqual(
+        store.search('＃42　ＰＲ').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: NFKC full-width PR/number query must match (#42)`,
+      );
+      assert.deepEqual(
+        store.search('不存在的关键字').map((e) => e.id),
+        [],
+        `${label}: non-matching query must return empty array (#42)`,
+      );
     };
     assertCjkSearch(cjkStore, 'cjk-in-memory');
     assertCjkSearch(new PureHistoryStore({ dataDir: cjkDir }), 'cjk-reloaded-from-disk');
 
-    pass('PureHistoryStore presorted search index, tie-breaking, source filter, CJK short-word & limit clamping verified');
+    // #42: Tool sentinel stripping, multi-dimensional scope/project/session filters,
+    // stable cursor pagination, same-scope session/turn location, and durable atomic deletion.
+    const w1HistDir = path.join(dataDir, 'hist-w1-search');
+    const w1HistStore = new PureHistoryStore({ dataDir: w1HistDir });
+
+    // 12b-1: Sanitizer & extractor strictly strip tool/reasoning/streaming/notice noise
+    const extracted = extractPureHistoryEntries(
+      { kind: 'bunny' },
+      'seg-alpha',
+      [
+        {
+          kind: 'user',
+          id: 'ext-user-1',
+          at: '2026-04-03T08:00:00.000Z',
+          text: '检查 klarkxy/tiny-bunny PR #42 的 context.md 改动',
+          attachments: [],
+          folders: [],
+          // Inject non-allowlisted fields via cast to verify sanitizer drops them
+          ...({
+            toolCalls: [{ name: 'bash', secret: 'TOOL_SENTINEL_MUST_NOT_INDEX' }],
+            reasoning: 'REASONING_SENTINEL_MUST_NOT_INDEX',
+            mcpPayload: 'MCP_SENTINEL_MUST_NOT_INDEX',
+          } as Record<string, unknown>),
+        },
+        {
+          kind: 'progress',
+          id: 'ext-progress-drop',
+          at: '2026-04-03T08:00:10.000Z',
+          taskId: 'PROGRESS_SENTINEL_MUST_NOT_INDEX',
+        },
+        {
+          kind: 'assistant',
+          id: 'ext-streaming-drop',
+          at: '2026-04-03T08:00:20.000Z',
+          phase: 'streaming',
+          text: 'STREAMING_SENTINEL_MUST_NOT_INDEX',
+          artifacts: [],
+        },
+        {
+          kind: 'notice',
+          id: 'ext-notice-drop',
+          at: '2026-04-03T08:00:30.000Z',
+          text: 'NOTICE_SENTINEL_MUST_NOT_INDEX',
+          tone: 'info',
+        },
+        {
+          kind: 'assistant',
+          id: 'ext-assistant-1',
+          at: '2026-04-03T08:01:00.000Z',
+          phase: 'final',
+          text: '已确认 klarkxy/tiny-bunny PR #42 的 context.md 与 demo-app 索引隔离正常。',
+          artifacts: [{ id: 'art-42', title: '审查报告' }],
+        },
+      ],
+      {
+        sessionId: 'sess-alpha-1',
+        projectId: 'proj-alpha',
+        turnIdsByMessageId: {
+          'ext-user-1': 'turn-1',
+          'ext-assistant-1': 'turn-1',
+        },
+      },
+    );
+    assert.deepEqual(
+      extracted.map((e) => e.id),
+      ['hist-seg-alpha-ext-user-1', 'hist-seg-alpha-ext-assistant-1'],
+      '#42: extractPureHistoryEntries must keep only user + final assistant entries',
+    );
+    const sanitizedDirect = sanitizeHistoryEntry({
+      ...extracted[0]!,
+      ...({ toolOutput: 'RAW_TOOL_OUTPUT_SENTINEL' } as Record<string, unknown>),
+    } as HistoryEntry);
+    assert.equal('toolOutput' in (sanitizedDirect as unknown as Record<string, unknown>), false);
+    assert.equal('toolCalls' in (extracted[0] as unknown as Record<string, unknown>), false);
+    assert.equal('reasoning' in (extracted[0] as unknown as Record<string, unknown>), false);
+    assert.equal(extracted[0]!.sessionId, 'sess-alpha-1');
+    assert.equal(extracted[0]!.projectId, 'proj-alpha');
+    assert.equal(extracted[0]!.turnId, 'turn-1');
+    // Multi-turn segment extraction must NEVER stamp a single turnId across unmapped messages
+    const multiTurnExtracted = extractPureHistoryEntries(
+      { kind: 'bunny' },
+      'seg-multi',
+      [
+        {
+          kind: 'user',
+          id: 'mt-1',
+          at: '2026-04-03T07:00:00.000Z',
+          text: '第一轮提问？',
+          attachments: [],
+          folders: [],
+        },
+        {
+          kind: 'user',
+          id: 'mt-2',
+          at: '2026-04-03T07:01:00.000Z',
+          text: '第二轮无轮次标注',
+          attachments: [],
+          folders: [],
+        },
+      ],
+      { sessionId: 'sess-multi', turnIdsByMessageId: { 'mt-1': 'turn-m1' } },
+    );
+    assert.equal(multiTurnExtracted[0]?.turnId, 'turn-m1');
+    assert.equal(multiTurnExtracted[1]?.turnId, undefined);
+
+    await w1HistStore.appendEntries([
+      ...extracted,
+      {
+        id: 'alpha-turn-2',
+        at: '2026-04-03T08:02:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-alpha',
+        sessionId: 'sess-alpha-1',
+        projectId: 'proj-alpha',
+        turnId: 'turn-2',
+        role: 'user',
+        text: '继续核对 demo-app 在 proj-alpha 下的分页状态',
+        artifacts: [],
+      },
+      {
+        id: 'alpha-turn-3',
+        at: '2026-04-03T08:03:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-alpha',
+        sessionId: 'sess-alpha-1',
+        projectId: 'proj-alpha',
+        turnId: 'turn-3',
+        role: 'assistant',
+        phase: 'final',
+        text: 'demo-app 分页状态已全部通过。',
+        artifacts: [],
+      },
+      {
+        id: 'beta-same-name',
+        at: '2026-04-03T08:04:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-beta',
+        sessionId: 'sess-beta-1',
+        projectId: 'proj-beta',
+        turnId: 'turn-b1',
+        role: 'user',
+        text: '检查同名目录 demo-app 在 proj-beta 下的构建配置',
+        artifacts: [],
+      },
+      {
+        id: 'mini-notes-1',
+        at: '2026-04-03T08:05:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-notes',
+        sessionId: 'sess-notes-1',
+        projectId: 'proj-alpha',
+        turnId: 'turn-n1',
+        role: 'assistant',
+        phase: 'final',
+        text: 'MiniApp notes 记录：demo-app 发布说明',
+        artifacts: [{ id: 'art-note', title: '发布说明' }],
+      },
+    ]);
+
+    const assertW1HistoryFeatures = (store: PureHistoryStore, label: string) => {
+      // Tool/reasoning/progress/streaming/notice sentinels must never be searchable
+      for (const sentinel of [
+        'TOOL_SENTINEL_MUST_NOT_INDEX',
+        'REASONING_SENTINEL_MUST_NOT_INDEX',
+        'MCP_SENTINEL_MUST_NOT_INDEX',
+        'PROGRESS_SENTINEL_MUST_NOT_INDEX',
+        'STREAMING_SENTINEL_MUST_NOT_INDEX',
+        'NOTICE_SENTINEL_MUST_NOT_INDEX',
+      ]) {
+        assert.deepEqual(
+          store.search(sentinel),
+          [],
+          `${label}: sentinel "${sentinel}" must never be indexed`,
+        );
+      }
+
+      // Mixed repo path + PR number + filename matching
+      assert.deepEqual(
+        store.search('klarkxy/tiny-bunny #42 context.md').map((e) => e.id),
+        ['hist-seg-alpha-ext-assistant-1', 'hist-seg-alpha-ext-user-1'],
+        `${label}: repo path + PR number + filename tokens must match newest-first`,
+      );
+
+      // Multi-dimensional filters & same-basename repo isolation via projectId
+      assert.deepEqual(
+        store.search('demo-app', { scope: 'bunny', projectId: 'proj-alpha' }).map((e) => e.id),
+        ['alpha-turn-3', 'alpha-turn-2', 'hist-seg-alpha-ext-assistant-1'],
+        `${label}: scope=bunny + projectId=proj-alpha must exclude proj-beta & miniapp`,
+      );
+      assert.deepEqual(
+        store.search('demo-app', { scope: 'bunny', projectId: 'proj-beta' }).map((e) => e.id),
+        ['beta-same-name'],
+        `${label}: same-basename repo proj-beta must isolate cleanly from proj-alpha`,
+      );
+      assert.deepEqual(
+        store.search('demo-app', { scope: 'miniapp', appId: 'notes' }).map((e) => e.id),
+        ['mini-notes-1'],
+        `${label}: scope=miniapp + appId filter must isolate MiniApp notes`,
+      );
+      assert.deepEqual(
+        store.search('demo-app', { role: 'user', sessionId: 'sess-alpha-1' }).map((e) => e.id),
+        ['alpha-turn-2'],
+        `${label}: role + sessionId filter must match exact turn`,
+      );
+      assert.deepEqual(
+        store.search('', { hasArtifacts: true }).map((e) => e.id),
+        ['mini-notes-1', 'hist-seg-alpha-ext-assistant-1'],
+        `${label}: hasArtifacts=true filter must match only entries with artifacts`,
+      );
+      assert.deepEqual(
+        store
+          .search('', {
+            since: '2026-04-03T08:02:00.000Z',
+            until: '2026-04-03T08:04:00.000Z',
+          })
+          .map((e) => e.id),
+        ['beta-same-name', 'alpha-turn-3', 'alpha-turn-2'],
+        `${label}: since/until inclusive window must filter accurately`,
+      );
+
+      // Same-scope session/turn location & context expansion (must NOT cross session/project/source)
+      const located = store.locateEntry('alpha-turn-2', { contextRadius: 1 });
+      assert.ok(located, `${label}: locateEntry must find existing entry`);
+      assert.equal(located.entry.id, 'alpha-turn-2');
+      assert.deepEqual(located.location, {
+        entryId: 'alpha-turn-2',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-alpha',
+        sessionId: 'sess-alpha-1',
+        projectId: 'proj-alpha',
+        turnId: 'turn-2',
+        at: '2026-04-03T08:02:00.000Z',
+      });
+      assert.deepEqual(
+        located.before.map((e) => e.id),
+        ['hist-seg-alpha-ext-assistant-1'],
+        `${label}: locateEntry before must return chronological preceding turn in same scope`,
+      );
+      assert.deepEqual(
+        located.after.map((e) => e.id),
+        ['alpha-turn-3'],
+        `${label}: locateEntry after must return chronological following turn in same scope`,
+      );
+      const locatedFull = store.locateEntry('alpha-turn-2', { contextRadius: 10 });
+      assert.deepEqual(
+        [
+          ...(locatedFull?.before.map((e) => e.id) ?? []),
+          locatedFull?.entry.id,
+          ...(locatedFull?.after.map((e) => e.id) ?? []),
+        ],
+        [
+          'hist-seg-alpha-ext-user-1',
+          'hist-seg-alpha-ext-assistant-1',
+          'alpha-turn-2',
+          'alpha-turn-3',
+        ],
+        `${label}: locateEntry must never leak other sessions, projects, or MiniApp entries`,
+      );
+      assert.equal(store.locateEntry('non-existent-entry'), undefined);
+    };
+
+    assertW1HistoryFeatures(w1HistStore, 'w1-in-memory');
+    assertW1HistoryFeatures(new PureHistoryStore({ dataDir: w1HistDir }), 'w1-reloaded-from-disk');
+
+    // 12b-2: Stable cursor pagination even when a newer entry arrives between pages
+    const page1 = w1HistStore.searchPage('', { limit: 2 });
+    assert.deepEqual(
+      page1.items.map((e) => e.id),
+      ['mini-notes-1', 'beta-same-name'],
+      'searchPage page 1 must return newest 2 items',
+    );
+    assert.equal(page1.hasMore, true);
+    assert.ok(page1.nextCursor, 'searchPage page 1 must return nextCursor');
+
+    // Insert a brand-new entry while user is paging; page 2 must not duplicate or skip items
+    await w1HistStore.appendEntries([
+      {
+        id: 'newest-during-paging',
+        at: '2026-04-03T09:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-alpha',
+        sessionId: 'sess-alpha-1',
+        projectId: 'proj-alpha',
+        role: 'user',
+        text: '翻页期间新插入的记录',
+        artifacts: [],
+      },
+    ]);
+    const page2 = w1HistStore.searchPage('', { limit: 2, cursor: page1.nextCursor });
+    assert.deepEqual(
+      page2.items.map((e) => e.id),
+      ['alpha-turn-3', 'alpha-turn-2'],
+      'searchPage page 2 must stay anchored to page 1 cursor despite newer writes',
+    );
+    assert.equal(page2.hasMore, true);
+    const page3 = w1HistStore.searchPage('', { limit: 2, cursor: page2.nextCursor });
+    assert.deepEqual(
+      page3.items.map((e) => e.id),
+      ['hist-seg-alpha-ext-assistant-1', 'hist-seg-alpha-ext-user-1'],
+      'searchPage page 3 must return remaining oldest items',
+    );
+    assert.equal(page3.hasMore, false);
+    assert.equal(page3.nextCursor, undefined);
+    // Fractional limit < 1 in searchPage must never report hasMore=true without a cursor
+    const zeroLimitPage = w1HistStore.searchPage('', { limit: 0.5 });
+    assert.deepEqual(zeroLimitPage.items, []);
+    assert.equal(zeroLimitPage.hasMore, false);
+    assert.equal(zeroLimitPage.nextCursor, undefined);
+    // Malformed & invalid-timestamp cursors must fail closed
+    for (const badCursor of [
+      'not-a-valid-cursor!',
+      Buffer.from(JSON.stringify({ at: 'zzz', id: 'missing', seq: 0 }), 'utf8').toString('base64url'),
+      Buffer.from(
+        JSON.stringify({ at: '2026-02-30T00:00:00Z', id: 'missing', seq: 0 }),
+        'utf8',
+      ).toString('base64url'),
+      Buffer.from(JSON.stringify({ at: '2026-04-03T08:00:00.000Z', id: 'missing' }), 'utf8').toString(
+        'base64url',
+      ),
+    ]) {
+      assert.throws(
+        () => w1HistStore.searchPage('', { cursor: badCursor }),
+        /Invalid history search cursor/u,
+        `Malformed cursor "${badCursor}" must fail closed`,
+      );
+    }
+
+    // 12b-2b: Punctuation-only query must match literal punctuation, never degrade into match-all
+    const punctDir = path.join(dataDir, 'hist-punct-search');
+    const punctStore = new PureHistoryStore({ dataDir: punctDir });
+    await punctStore.appendEntries([
+      {
+        id: 'punct-plain',
+        at: '2026-04-03T10:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-p',
+        role: 'user',
+        text: '审批完成',
+        artifacts: [],
+      },
+      {
+        id: 'punct-question',
+        at: '2026-04-03T10:01:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-p',
+        role: 'user',
+        text: '需要继续吗？',
+        artifacts: [],
+      },
+    ]);
+    assert.deepEqual(
+      punctStore.search('？').map((e) => e.id),
+      ['punct-question'],
+      'Punctuation-only query "？" must match only entries containing "?"/"？"',
+    );
+    assert.deepEqual(
+      punctStore.search('！？'),
+      [],
+      'Non-matching punctuation-only query must return empty array',
+    );
+
+    // 12b-2c: Same-timestamp cursor deletion fallback must NOT skip remaining same-timestamp entries
+    const tieCursorDir = path.join(dataDir, 'hist-tie-cursor');
+    const tieCursorStore = new PureHistoryStore({ dataDir: tieCursorDir });
+    await tieCursorStore.appendEntries([
+      {
+        id: 'tie-A',
+        at: '2026-04-03T08:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-tie',
+        role: 'user',
+        text: 'tie A',
+        artifacts: [],
+      },
+      {
+        id: 'tie-B',
+        at: '2026-04-03T08:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-tie',
+        role: 'user',
+        text: 'tie B',
+        artifacts: [],
+      },
+      {
+        id: 'tie-C',
+        at: '2026-04-03T08:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-tie',
+        role: 'user',
+        text: 'tie C',
+        artifacts: [],
+      },
+    ]);
+    const tiePage1 = tieCursorStore.searchPage('', { limit: 1 });
+    assert.deepEqual(tiePage1.items.map((e) => e.id), ['tie-C']);
+    assert.ok(tiePage1.nextCursor);
+    await tieCursorStore.deleteEntries(['tie-C']);
+    const tiePage2 = tieCursorStore.searchPage('', { limit: 2, cursor: tiePage1.nextCursor });
+    assert.deepEqual(
+      tiePage2.items.map((e) => e.id),
+      ['tie-B', 'tie-A'],
+      'Deleting same-timestamp cursor item must still return remaining same-timestamp entries',
+    );
+
+    // 12b-2d: Transitive timestamp comparator across valid offset timestamps & unparseable timestamps
+    const mixedTsDir = path.join(dataDir, 'hist-mixed-ts');
+    const mixedTsStore = new PureHistoryStore({ dataDir: mixedTsDir });
+    await mixedTsStore.appendEntries([
+      {
+        id: 'ts-B',
+        at: '2026-04-03T09:00:00Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-ts',
+        role: 'user',
+        text: 'ts B',
+        artifacts: [],
+      },
+      {
+        id: 'ts-A',
+        at: '2026-04-03T10:00:00+02:00',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-ts',
+        role: 'user',
+        text: 'ts A',
+        artifacts: [],
+      },
+      {
+        id: 'ts-C-broken',
+        at: '2026-04-03T09:30:broken',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-ts',
+        role: 'user',
+        text: 'ts C broken',
+        artifacts: [],
+      },
+    ]);
+    const inMemMixedOrder = mixedTsStore.listAll().map((e) => e.id);
+    const reloadedMixedOrder = new PureHistoryStore({ dataDir: mixedTsDir })
+      .listAll()
+      .map((e) => e.id);
+    assert.deepEqual(
+      inMemMixedOrder,
+      ['ts-B', 'ts-A', 'ts-C-broken'],
+      'Valid timestamps must sort chronologically ahead of unparseable timestamps',
+    );
+    assert.deepEqual(
+      reloadedMixedOrder,
+      inMemMixedOrder,
+      'In-memory and disk-reloaded order must stay identical for mixed timestamps',
+    );
+    // Self-generated cursor landing on a legacy non-ISO entry must still paginate cleanly
+    await mixedTsStore.appendEntries([
+      {
+        id: 'ts-D-broken-older',
+        at: '2026-04-03T09:00:broken',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-ts',
+        role: 'user',
+        text: 'ts D older broken',
+        artifacts: [],
+      },
+    ]);
+    const mixedPage1 = mixedTsStore.searchPage('', { limit: 3 });
+    assert.deepEqual(
+      mixedPage1.items.map((e) => e.id),
+      ['ts-B', 'ts-A', 'ts-C-broken'],
+    );
+    assert.equal(mixedPage1.hasMore, true);
+    assert.ok(mixedPage1.nextCursor);
+    const mixedPage2 = mixedTsStore.searchPage('', { limit: 3, cursor: mixedPage1.nextCursor });
+    assert.deepEqual(
+      mixedPage2.items.map((e) => e.id),
+      ['ts-D-broken-older'],
+      'Self-generated cursor on legacy non-ISO timestamp entry must continue pagination',
+    );
+    assert.equal(mixedPage2.hasMore, false);
+    // Explicit until bound must exclude unparseable timestamps
+    assert.deepEqual(
+      mixedTsStore.search('', { until: '2020-01-01T00:00:00Z' }),
+      [],
+      'Explicit until bound must never return entries with unparseable timestamps',
+    );
+    // Sub-millisecond ISO timestamp filtering precision
+    const subMsDir = path.join(dataDir, 'hist-subms');
+    const subMsStore = new PureHistoryStore({ dataDir: subMsDir });
+    await subMsStore.appendEntries([
+      {
+        id: 'subms-early',
+        at: '2026-04-03T08:00:00.123100Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-subms',
+        role: 'user',
+        text: 'subms early',
+        artifacts: [],
+      },
+      {
+        id: 'subms-late',
+        at: '2026-04-03T08:00:00.123900Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-subms',
+        role: 'user',
+        text: 'subms late',
+        artifacts: [],
+      },
+    ]);
+    assert.deepEqual(
+      subMsStore.search('', { since: '2026-04-03T08:00:00.123500Z' }).map((e) => e.id),
+      ['subms-late'],
+      'Sub-millisecond since filter must exclude earlier sub-millisecond entries',
+    );
+
+    // 12b-2e: Symmetric locateEntry scope matching (no cross-session leakage for legacy entries)
+    const symDir = path.join(dataDir, 'hist-sym-locate');
+    const symStore = new PureHistoryStore({ dataDir: symDir });
+    await symStore.appendEntries([
+      {
+        id: 'sym-sess-A',
+        at: '2026-04-03T11:00:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-shared',
+        sessionId: 'sess-A',
+        role: 'user',
+        text: 'session A message',
+        artifacts: [],
+      },
+      {
+        id: 'sym-legacy',
+        at: '2026-04-03T11:01:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-shared',
+        role: 'user',
+        text: 'legacy message without sessionId',
+        artifacts: [],
+      },
+      {
+        id: 'sym-sess-B',
+        at: '2026-04-03T11:02:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-shared',
+        sessionId: 'sess-B',
+        role: 'user',
+        text: 'session B message',
+        artifacts: [],
+      },
+    ]);
+    const locatedLegacy = symStore.locateEntry('sym-legacy', { contextRadius: 2 });
+    assert.deepEqual(locatedLegacy?.before, [], 'Legacy entry must not pull in session A');
+    assert.deepEqual(locatedLegacy?.after, [], 'Legacy entry must not pull in session B');
+    const locatedSessA = symStore.locateEntry('sym-sess-A', { contextRadius: 2 });
+    assert.deepEqual(locatedSessA?.after, [], 'Session A entry must not pull in legacy or session B');
+
+    // 12b-2f: Sibling PureHistoryStore instance deleting old entry must NOT clobber newer sibling append
+    const siblingDir = path.join(dataDir, 'hist-sibling-delete');
+    const storeA = new PureHistoryStore({ dataDir: siblingDir });
+    await storeA.appendEntries([
+      {
+        id: 'sib-a',
+        at: '2026-04-03T12:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-sib',
+        role: 'user',
+        text: 'record a',
+        artifacts: [],
+      },
+    ]);
+    const storeB = new PureHistoryStore({ dataDir: siblingDir });
+    await storeA.appendEntries([
+      {
+        id: 'sib-b',
+        at: '2026-04-03T12:01:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-sib',
+        role: 'user',
+        text: 'record b written by A after B opened',
+        artifacts: [],
+      },
+    ]);
+    assert.equal(await storeB.deleteEntries(['sib-a']), 1);
+    assert.equal(
+      storeA.locateEntry('sib-a'),
+      undefined,
+      'Sibling storeA must immediately drop sib-a deleted by storeB',
+    );
+    assert.deepEqual(
+      storeA.listAll().map((e) => e.id),
+      ['sib-b'],
+      'Sibling storeA must immediately observe deletion committed by storeB',
+    );
+    const reAppended = await storeA.appendEntries([
+      {
+        id: 'sib-a',
+        at: '2026-04-03T12:02:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-sib',
+        role: 'user',
+        text: 're-archived a',
+        artifacts: [],
+      },
+    ]);
+    assert.equal(reAppended.length, 1, 'Sibling storeA must allow re-archiving deleted id');
+    assert.deepEqual(
+      new PureHistoryStore({ dataDir: siblingDir }).listAll().map((e) => e.id),
+      ['sib-a', 'sib-b'],
+      'Sibling store delete and subsequent re-append must stay consistent across disk reload',
+    );
+
+    // 12b-3: Durable atomic deletion + disk reload consistency
+    const deletedCount = await w1HistStore.deleteEntries([
+      'beta-same-name',
+      'newest-during-paging',
+      'never-existed',
+    ]);
+    assert.equal(deletedCount, 2, 'deleteEntries must report exact deleted count');
+    assert.equal(w1HistStore.locateEntry('beta-same-name'), undefined);
+    assert.deepEqual(w1HistStore.search('proj-beta'), []);
+    const reloadedAfterDelete = new PureHistoryStore({ dataDir: w1HistDir });
+    assert.equal(reloadedAfterDelete.locateEntry('beta-same-name'), undefined);
+    assert.equal(reloadedAfterDelete.locateEntry('newest-during-paging'), undefined);
+    assert.deepEqual(
+      reloadedAfterDelete.listAll().map((e) => e.id),
+      [
+        'mini-notes-1',
+        'alpha-turn-3',
+        'alpha-turn-2',
+        'hist-seg-alpha-ext-assistant-1',
+        'hist-seg-alpha-ext-user-1',
+      ],
+      'Deleted entries must remain absent after reloading from disk',
+    );
+
+    pass('PureHistoryStore presorted index, CJK/NFKC tokenization, multi-dimensional filters, stable cursor pagination, locateEntry & atomic delete (#42) verified');
 
     // 13. P2: Event log cursor out-of-window (410) / ahead-of-head (409) & realpath ~/.minimax guard
     const winDir = path.join(dataDir, 'window-check');
@@ -3810,6 +4467,286 @@ export async function runM1ServerVerify(options: {
     } finally {
       await p0R2AttServer.close().catch(() => undefined);
     }
+
+    // Event log compaction, backward chunk tail-reads, UTF-8 boundary safety, and tail repair
+    const eventLogDir = path.join(dataDir, 'event-log-compaction-check');
+    const maxRetained = 50;
+    const totalEmitted = maxRetained * 2 + 30; // 130 > 2 * maxRetained
+    const utf8Filler = '你好世界🚀TinyBunny边界测试'.repeat(80); // ~2.5 KiB per event -> >300 KiB total across 64 KiB chunks
+    const eventLog1 = new CoreEventLog(eventLogDir, { maxRetainedEvents: maxRetained });
+    for (let i = 1; i <= totalEmitted; i += 1) {
+      eventLog1.emit({
+        type: 'message.delta',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-compact',
+        messageId: `msg-${i}`,
+        text: `chunk-${i}-${utf8Filler}`,
+      });
+    }
+    await eventLog1.flush();
+
+    const compactedRaw = readFileSync(eventLog1.filePath, 'utf8');
+    assert.ok(
+      Buffer.byteLength(compactedRaw, 'utf8') > 128 * 1024,
+      'Compacted UTF-8 fixture must exceed 128 KiB so backward tail read crosses multiple 64 KiB chunk boundaries',
+    );
+    const compactedLines = compactedRaw
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    assert.ok(
+      compactedLines.length <= maxRetained,
+      `Expected events.jsonl to compact to <= ${maxRetained} lines, got ${compactedLines.length}`,
+    );
+    assert.equal(
+      readdirSync(eventLogDir).filter((name) => name.endsWith('.tmp')).length,
+      0,
+      'Compaction must not leave stale .tmp files behind',
+    );
+
+    // Append trailing partial JSON corruption and verify reload repairs tail and restores exact retained window.
+    appendFileSync(eventLog1.filePath, '{"cursor":"ev-999999","type":"notice.read"', 'utf8');
+    const eventLog2 = new CoreEventLog(eventLogDir, { maxRetainedEvents: maxRetained });
+    assert.equal(eventLog2.currentCursor(), `ev-${totalEmitted}`);
+    const earliestResumable = `ev-${totalEmitted - maxRetained}`;
+    const replayed = eventLog2.listAfter(earliestResumable);
+    assert.equal(replayed.length, maxRetained);
+    for (let idx = 0; idx < replayed.length; idx += 1) {
+      const expectedSeq = totalEmitted - maxRetained + 1 + idx;
+      const ev = replayed[idx];
+      assert.equal(ev?.cursor, `ev-${expectedSeq}`);
+      assert.equal(
+        ev?.type === 'message.delta' ? ev.text : '',
+        `chunk-${expectedSeq}-${utf8Filler}`,
+        `Multibyte UTF-8 payload at ev-${expectedSeq} across 64 KiB chunk boundaries must decode intact`,
+      );
+    }
+    const repairedTailRaw = readFileSync(eventLog2.filePath, 'utf8');
+    assert.ok(repairedTailRaw.endsWith('\n'), 'Repaired events.jsonl must end with newline');
+    assert.equal(
+      repairedTailRaw.trim().split('\n').length,
+      maxRetained,
+      'Trailing partial JSON corruption must be truncated on reload',
+    );
+
+    // Legacy oversized file exceeding 2 * maxRetainedEvents with missing trailing newline + corruption.
+    const legacyDir = path.join(dataDir, 'event-log-legacy-compact');
+    mkdirSync(legacyDir, { recursive: true });
+    const legacyCount = maxRetained * 2 + 25;
+    const legacyLines: string[] = [];
+    for (let i = 1; i <= legacyCount; i += 1) {
+      legacyLines.push(
+        JSON.stringify({
+          cursor: `ev-${i}`,
+          at: '2026-01-01T00:00:00.000Z',
+          type: 'message.delta',
+          source: { kind: 'bunny' },
+          segmentId: 'seg-legacy',
+          messageId: `legacy-${i}`,
+          text: `legacy-${i}-${utf8Filler}`,
+        }),
+      );
+    }
+    writeFileSync(
+      path.join(legacyDir, 'events.jsonl'),
+      `${legacyLines.join('\n')}\n{"cursor":"ev-broken"`,
+      'utf8',
+    );
+    const legacyLog = new CoreEventLog(legacyDir, { maxRetainedEvents: maxRetained });
+    assert.equal(legacyLog.currentCursor(), `ev-${legacyCount}`);
+    await legacyLog.flush();
+    const legacyCompactedLines = readFileSync(legacyLog.filePath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    assert.equal(
+      legacyCompactedLines.length,
+      maxRetained,
+      `Legacy oversized events.jsonl must compact on startup to ${maxRetained} lines`,
+    );
+    const legacyReloaded = new CoreEventLog(legacyDir, { maxRetainedEvents: maxRetained });
+    assert.equal(legacyReloaded.currentCursor(), `ev-${legacyCount}`);
+    assert.equal(legacyReloaded.listAfter(`ev-${legacyCount - maxRetained}`).length, maxRetained);
+
+    // Uneven legacy file (many short early lines + large recent lines): must not underestimate line count and skip compaction.
+    const unevenDir = path.join(dataDir, 'event-log-uneven-legacy');
+    mkdirSync(unevenDir, { recursive: true });
+    const unevenEarlyCount = maxRetained * 4; // 200 short lines (~90 B each)
+    const unevenTotalCount = unevenEarlyCount + maxRetained; // 250 total > 100 watermark
+    const unevenLines: string[] = [];
+    for (let i = 1; i <= unevenEarlyCount; i += 1) {
+      unevenLines.push(
+        JSON.stringify({
+          cursor: `ev-${i}`,
+          at: '2026-01-01T00:00:00.000Z',
+          type: 'notice.read',
+          noticeId: `n-${i}`,
+        }),
+      );
+    }
+    const largeDeltaPayload = 'X'.repeat(4096);
+    for (let i = unevenEarlyCount + 1; i <= unevenTotalCount; i += 1) {
+      unevenLines.push(
+        JSON.stringify({
+          cursor: `ev-${i}`,
+          at: '2026-01-01T00:00:00.000Z',
+          type: 'message.delta',
+          source: { kind: 'bunny' },
+          segmentId: 'seg-uneven',
+          messageId: `uneven-${i}`,
+          text: largeDeltaPayload,
+        }),
+      );
+    }
+    writeFileSync(path.join(unevenDir, 'events.jsonl'), `${unevenLines.join('\n')}\n`, 'utf8');
+    const unevenLog = new CoreEventLog(unevenDir, { maxRetainedEvents: maxRetained });
+    assert.equal(unevenLog.currentCursor(), `ev-${unevenTotalCount}`);
+    await unevenLog.flush();
+    const unevenCompactedLines = readFileSync(unevenLog.filePath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    assert.equal(
+      unevenCompactedLines.length,
+      maxRetained,
+      `Uneven legacy events.jsonl must compact on startup to ${maxRetained} lines`,
+    );
+
+    // Leading empty line (\n at byte 0) with readStart === 0 must be counted accurately toward persistedLineCount.
+    const leadingEmptyDir = path.join(dataDir, 'event-log-leading-empty');
+    mkdirSync(leadingEmptyDir, { recursive: true });
+    const leadingEmptyContent = [
+      '',
+      JSON.stringify({
+        cursor: 'ev-1',
+        at: '2026-01-01T00:00:00.000Z',
+        type: 'notice.read',
+        noticeId: 'lead-1',
+      }),
+      JSON.stringify({
+        cursor: 'ev-2',
+        at: '2026-01-01T00:00:00.000Z',
+        type: 'notice.read',
+        noticeId: 'lead-2',
+      }),
+    ].join('\n') + '\n';
+    writeFileSync(path.join(leadingEmptyDir, 'events.jsonl'), leadingEmptyContent, 'utf8');
+    const leadingEmptyLog = new CoreEventLog(leadingEmptyDir, { maxRetainedEvents: 2 });
+    // File has 3 lines (1 leading empty + 2 events); emitting 2 more reaches 5 > watermark (4) -> must compact to 2.
+    leadingEmptyLog.emit({ type: 'notice.read', noticeId: 'lead-3' });
+    leadingEmptyLog.emit({ type: 'notice.read', noticeId: 'lead-4' });
+    await leadingEmptyLog.flush();
+    const leadingEmptyLinesAfter = readFileSync(leadingEmptyLog.filePath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    assert.equal(
+      leadingEmptyLinesAfter.length,
+      2,
+      'Leading empty line must be included in persistedLineCount so watermark compaction triggers on time',
+    );
+
+    // Transient appendFile failure must preserve failed batch + mid-flight emits, reject flush, and auto-retry once recovered.
+    const appendFailDir = path.join(dataDir, 'event-log-append-retry');
+    const appendFailLog = new CoreEventLog(appendFailDir, { maxRetainedEvents: maxRetained });
+    mkdirSync(appendFailLog.filePath, { recursive: true });
+    for (let i = 1; i <= 5; i += 1) {
+      appendFailLog.emit({ type: 'notice.read', noticeId: `retry-${i}` });
+    }
+    await assert.rejects(
+      () => appendFailLog.flush(),
+      'First flush during appendFile failure must reject',
+    );
+    appendFailLog.emit({ type: 'notice.read', noticeId: 'retry-6' });
+    appendFailLog.emit({ type: 'notice.read', noticeId: 'retry-7' });
+    await assert.rejects(
+      () => appendFailLog.flush(),
+      'Subsequent flush while appendFile still fails must reject instead of silently dropping events',
+    );
+    rmSync(appendFailLog.filePath, { recursive: true, force: true });
+    // Wait for scheduled background retry (or verify flush succeeds) and confirm all 7 events survive.
+    const retryDeadline = Date.now() + 2_000;
+    while (Date.now() < retryDeadline) {
+      if (existsSync(appendFailLog.filePath)) {
+        const persisted = readFileSync(appendFailLog.filePath, 'utf8')
+          .trim()
+          .split('\n')
+          .filter((line) => line.length > 0);
+        if (persisted.length === 7) break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await appendFailLog.flush();
+    const appendRecovered = new CoreEventLog(appendFailDir, { maxRetainedEvents: maxRetained });
+    assert.equal(appendRecovered.currentCursor(), 'ev-7');
+    const recoveredEvents = appendRecovered.listAfter('ev-0');
+    assert.equal(recoveredEvents.length, 7, 'All 7 events (failed batch + mid-flight emits) must be persisted');
+    assert.deepEqual(
+      recoveredEvents.map((e) => e.cursor),
+      ['ev-1', 'ev-2', 'ev-3', 'ev-4', 'ev-5', 'ev-6', 'ev-7'],
+    );
+
+    // Windows transient rename lock retry helper verification (EPERM / EBUSY / EACCES).
+    let transientAttempts = 0;
+    const transientCodes = ['EPERM', 'EBUSY', 'EACCES'] as const;
+    await renameWithRetry('src.tmp', 'events.jsonl', 5, async () => {
+      const code = transientCodes[transientAttempts];
+      transientAttempts += 1;
+      if (code) {
+        const err = new Error(`simulated ${code}`) as NodeJS.ErrnoException;
+        err.code = code;
+        throw err;
+      }
+    });
+    assert.equal(transientAttempts, 4, 'renameWithRetry must retry EPERM/EBUSY/EACCES until success');
+
+    let exhaustedAttempts = 0;
+    await assert.rejects(
+      () =>
+        renameWithRetry('src.tmp', 'events.jsonl', 3, async () => {
+          exhaustedAttempts += 1;
+          const err = new Error('simulated persistent EBUSY') as NodeJS.ErrnoException;
+          err.code = 'EBUSY';
+          throw err;
+        }),
+      { code: 'EBUSY' },
+    );
+    assert.equal(exhaustedAttempts, 3, 'renameWithRetry must stop after maxAttempts');
+
+    let nonRetryableAttempts = 0;
+    await assert.rejects(
+      () =>
+        renameWithRetry('src.tmp', 'events.jsonl', 5, async () => {
+          nonRetryableAttempts += 1;
+          const err = new Error('simulated ENOENT') as NodeJS.ErrnoException;
+          err.code = 'ENOENT';
+          throw err;
+        }),
+      { code: 'ENOENT' },
+    );
+    assert.equal(nonRetryableAttempts, 1, 'renameWithRetry must not retry non-lock errors like ENOENT');
+
+    // Missing trailing newline repair on valid final line.
+    const noNlDir = path.join(dataDir, 'event-log-no-trailing-nl');
+    mkdirSync(noNlDir, { recursive: true });
+    writeFileSync(
+      path.join(noNlDir, 'events.jsonl'),
+      JSON.stringify({
+        cursor: 'ev-1',
+        at: '2026-01-01T00:00:00.000Z',
+        type: 'notice.read',
+        noticeId: 'n-1',
+      }),
+      'utf8',
+    );
+    const noNlLog = new CoreEventLog(noNlDir, { maxRetainedEvents: maxRetained });
+    assert.equal(noNlLog.currentCursor(), 'ev-1');
+    noNlLog.emit({ type: 'notice.read', noticeId: 'n-2' });
+    await noNlLog.flush();
+    const noNlReloaded = new CoreEventLog(noNlDir, { maxRetainedEvents: maxRetained });
+    assert.equal(noNlReloaded.currentCursor(), 'ev-2');
+    assert.equal(noNlReloaded.listAfter('ev-0').length, 2);
+    pass('CoreEventLog compaction, tail-only reads, multibyte UTF-8 chunk boundaries, and tail repair verified');
 
     return {
       passed: true,

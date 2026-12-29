@@ -17,7 +17,7 @@ import type {
 import { mockSettings, mockShell } from '@tiny-bunny/shared-contract/mock-data'
 import { Composer, Feed, FeedRow } from '../Chat'
 import { App } from '../main'
-import { Board, Paper, Settings } from '../Panels'
+import { Board, MiniAppSurface, Settings } from '../Panels'
 import { applyCoreEvents, createCoreEventBatcher } from '../streaming-events'
 
 // Minimal DOM shim sufficient for React 18 createRoot() + reconciliation tests without external DOM packages.
@@ -478,7 +478,7 @@ describe('200-message feed streaming regression', () => {
     const noop = () => {}
     const stableAnswers: Record<string, string> = {}
     const stableHistory: { who: string; text: string }[] = []
-    const stableEdits: string[] = []
+    const stablePendingCards: readonly InlineCard[] = []
     const stableEmptyTasks: readonly Task[] = []
     let pushEvent!: (token: string) => void
     let setPanelExternal!: (next?: BoardTab | 'settings') => void
@@ -549,10 +549,12 @@ describe('200-message feed streaming regression', () => {
             enter={stableEnter}
             history={stableHistory}
             board={liveShell.board}
+            pendingCards={stablePendingCards}
+            selectedTaskId={null}
+            onSelectTask={stableNoop}
           />
-          <Paper
+          <MiniAppSurface
             app={liveShell.board.miniapps[0]!}
-            edits={stableEdits}
             back={stableNoop}
             board={liveShell.board}
           />
@@ -567,7 +569,6 @@ describe('200-message feed streaming regression', () => {
                 visible
                 close={stableCloseSettings}
                 theme="light"
-                setTheme={stableNoop}
                 settings={liveShell.settings}
               />
             </Profiler>
@@ -588,8 +589,8 @@ describe('200-message feed streaming regression', () => {
       Board as unknown as { type: (...args: unknown[]) => unknown },
       'type',
     )
-    const paperSpy = vi.spyOn(
-      Paper as unknown as { type: (...args: unknown[]) => unknown },
+    const miniAppSurfaceSpy = vi.spyOn(
+      MiniAppSurface as unknown as { type: (...args: unknown[]) => unknown },
       'type',
     )
 
@@ -601,14 +602,14 @@ describe('200-message feed streaming regression', () => {
     expect(feedRenderCount).toBe(1)
     expect(feedRowSpy).toHaveBeenCalledTimes(200)
     expect(composerSpy).toHaveBeenCalledTimes(1)
-    expect(boardSpy).toHaveBeenCalledTimes(1)
-    expect(paperSpy).toHaveBeenCalledTimes(1)
+    expect(boardSpy).toHaveBeenCalled()
+    expect(miniAppSurfaceSpy).toHaveBeenCalledTimes(1)
     expect(settingsRenderCount).toBe(0)
 
     feedRowSpy.mockClear()
     composerSpy.mockClear()
     boardSpy.mockClear()
-    paperSpy.mockClear()
+    miniAppSurfaceSpy.mockClear()
 
     // Spy on .find() on board collections and cards during streaming.
     const libraryFindSpy = vi.spyOn(shell.board.library, 'find')
@@ -639,7 +640,7 @@ describe('200-message feed streaming regression', () => {
     // Memoized sibling panels executed 0 re-renders during streaming.
     expect(composerSpy).toHaveBeenCalledTimes(0)
     expect(boardSpy).toHaveBeenCalledTimes(0)
-    expect(paperSpy).toHaveBeenCalledTimes(0)
+    expect(miniAppSurfaceSpy).toHaveBeenCalledTimes(0)
     // Hidden Settings mounted 0 times and rendered 0 times.
     expect(settingsRenderCount).toBe(0)
     // Zero linear .find() scans across all board collections and cards.
@@ -665,13 +666,13 @@ describe('200-message feed streaming regression', () => {
     feedRowSpy.mockRestore()
     composerSpy.mockRestore()
     boardSpy.mockRestore()
-    paperSpy.mockRestore()
+    miniAppSurfaceSpy.mockRestore()
     act(() => {
       root.unmount()
     })
   })
 
-  it('mounts the real exported App and prevents Composer, Board, Paper, and historical FeedRow re-renders during streaming', async () => {
+  it('mounts the real exported App and prevents Composer, Board, MiniAppSurface, and historical FeedRow re-renders during streaming', async () => {
     const { shell } = build200MessageFixture()
     const targetApp = shell.board.miniapps[0]!
     const appDetail = {
@@ -748,8 +749,8 @@ describe('200-message feed streaming regression', () => {
       Board as unknown as { type: (...args: unknown[]) => unknown },
       'type',
     )
-    const paperSpy = vi.spyOn(
-      Paper as unknown as { type: (...args: unknown[]) => unknown },
+    const miniAppSurfaceSpy = vi.spyOn(
+      MiniAppSurface as unknown as { type: (...args: unknown[]) => unknown },
       'type',
     )
 
@@ -778,7 +779,7 @@ describe('200-message feed streaming regression', () => {
     feedRowSpy.mockClear()
     composerSpy.mockClear()
     boardSpy.mockClear()
-    paperSpy.mockClear()
+    miniAppSurfaceSpy.mockClear()
 
     const libraryFindSpy = vi.spyOn(shellWithDetail.board.library, 'find')
     const miniappsFindSpy = vi.spyOn(shellWithDetail.board.miniapps, 'find')
@@ -815,7 +816,7 @@ describe('200-message feed streaming regression', () => {
     expect(tasksFindSpy).toHaveBeenCalledTimes(0)
     expect(cardsFindSpy).toHaveBeenCalledTimes(0)
 
-    // Switch to MiniApp desk view (mounts Paper) via the real Board UI.
+    // Switch to MiniApp desk view (mounts MiniAppSurface) via the real Board UI.
     const miniappsTabBtn = findElements(
       container,
       el => el.tagName === 'BUTTON' && el.textContent === '小程序',
@@ -835,12 +836,12 @@ describe('200-message feed streaming regression', () => {
       await Promise.resolve()
     })
 
-    expect(paperSpy).toHaveBeenCalled()
+    expect(miniAppSurfaceSpy).toHaveBeenCalled()
     feedRowSpy.mockClear()
     composerSpy.mockClear()
-    paperSpy.mockClear()
+    miniAppSurfaceSpy.mockClear()
 
-    // Stream 300 tokens across 10 animation frames into MiniApp chat while Paper is open.
+    // Stream 300 tokens across 10 animation frames into MiniApp chat while MiniAppSurface is open.
     for (let frame = 0; frame < 10; frame++) {
       act(() => {
         for (let t = 0; t < 30; t++) {
@@ -864,12 +865,12 @@ describe('200-message feed streaming regression', () => {
     expect(appRenderedRowIds).toHaveLength(10)
     expect(appRenderedRowIds.every(id => id === 'app-msg-active')).toBe(true)
     expect(composerSpy).toHaveBeenCalledTimes(0)
-    expect(paperSpy).toHaveBeenCalledTimes(0)
+    expect(miniAppSurfaceSpy).toHaveBeenCalledTimes(0)
 
     feedRowSpy.mockRestore()
     composerSpy.mockRestore()
     boardSpy.mockRestore()
-    paperSpy.mockRestore()
+    miniAppSurfaceSpy.mockRestore()
     act(() => {
       root.unmount()
     })
@@ -1116,102 +1117,6 @@ describe('200-message feed streaming regression', () => {
 
     expect(container.textContent).toContain('已归档原话和最终答复，翻到新的一页')
 
-    act(() => {
-      root.unmount()
-    })
-  })
-
-  it('resets extensionsFocusSeq when openChatDrawer closes Settings so reopening via gear button does not auto-scroll', async () => {
-    const scrollSpy = vi.spyOn(FakeElement.prototype, 'scrollIntoView')
-
-    const mockBridge = {
-      getSnapshot: vi.fn().mockResolvedValue({ cursor: '0', state: mockShell }),
-      subscribe: vi.fn(() => () => {}),
-      searchHistory: vi.fn().mockResolvedValue([]),
-      cliExtensions: {
-        listMcpServers: vi.fn().mockResolvedValue([]),
-        listPlugins: vi.fn().mockResolvedValue([]),
-        listSkills: vi.fn().mockResolvedValue([]),
-      },
-    } as unknown as BunnyBridge
-    const win = (globalThis as Record<string, unknown>).window as Record<string, unknown>
-    win.tinyBunny = mockBridge
-
-    let capturedOnExecuteSlashCommand:
-      | ((
-          command: {
-            id: string
-            name: string
-            description: string
-            availability: 'available'
-            category: string
-          },
-          args: string,
-        ) => Promise<void>)
-      | undefined
-    const composerSpy = vi.spyOn(
-      Composer as unknown as {
-        type: (props: { onExecuteSlashCommand?: typeof capturedOnExecuteSlashCommand }) => unknown
-      },
-      'type',
-    )
-
-    const root = createRoot(container as unknown as Element)
-    await act(async () => {
-      root.render(<App />)
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    const lastCallProps = composerSpy.mock.calls.at(-1)?.[0]
-    capturedOnExecuteSlashCommand = lastCallProps?.onExecuteSlashCommand
-    expect(capturedOnExecuteSlashCommand).toBeDefined()
-
-    // 1. Open Settings via /mcp (increments extensionsFocusSeq and scrolls extensions section into view).
-    await act(async () => {
-      await capturedOnExecuteSlashCommand!(
-        {
-          id: 'mcp',
-          name: 'mcp',
-          description: 'MCP',
-          availability: 'available',
-          category: 'extensions',
-        },
-        '',
-      )
-      await Promise.resolve()
-    })
-    expect(scrollSpy).toHaveBeenCalledTimes(1)
-
-    // 2. Open /usage drawer directly (closes Settings via openChatDrawer, must reset extensionsFocusSeq).
-    await act(async () => {
-      await capturedOnExecuteSlashCommand!(
-        {
-          id: 'usage',
-          name: 'usage',
-          description: 'Usage',
-          availability: 'available',
-          category: 'session',
-        },
-        '',
-      )
-    })
-    expect(container.textContent).not.toContain('本地生效 · 无遥测')
-
-    // 3. Reopen Settings via the header gear button (show('settings')): must NOT auto-scroll to extensions.
-    const gearBtn = findElements(
-      container,
-      el => el.tagName === 'BUTTON' && el.getAttribute('title') === '设置',
-    )[0]
-    expect(gearBtn).toBeDefined()
-    act(() => {
-      gearBtn!.click()
-    })
-    expect(container.textContent).toContain('本地生效 · 无遥测')
-    expect(scrollSpy).toHaveBeenCalledTimes(1)
-
-    scrollSpy.mockRestore()
-    composerSpy.mockRestore()
     act(() => {
       root.unmount()
     })

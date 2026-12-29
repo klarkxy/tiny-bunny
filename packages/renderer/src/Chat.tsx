@@ -39,7 +39,6 @@ import type {
   TurnOverConfirmation,
   TurnOverResult,
 } from '@tiny-bunny/shared-contract'
-import { mockBoard, mockCards } from '@tiny-bunny/shared-contract/mock-data'
 import {
   SlashMenu,
   filterSlashCommands,
@@ -72,14 +71,42 @@ function AttachmentIcon({ kind }: { kind: AttachmentRef['kind'] }) {
   return <FileText size={14} />
 }
 
-export function Progress({ task }: { task: Task }) {
+const TASK_STATE_LABELS: Record<Task['state'], string> = {
+  queued: '排队中',
+  running: '进行中',
+  waiting: '等你决定',
+  completed: '已完成',
+  failed: '未完成',
+  stopped: '已停止',
+}
+
+export function Progress({ task, onSelect }: { task: Task; onSelect?: (task: Task) => void }) {
   const p = task.progress
-  return <details className="progress-card">
-    <summary><div className="flex items-center gap-2"><strong>{task.title}</strong>
-      {p && <small className="ml-auto">{p.done} / {p.total} {p.unit}</small>}<ChevronRight/></div>
-      <p>{task.label}</p>{p && <progress aria-label={task.title} value={p.done} max={p.total}/>}</summary>
-    <ol><li><Check/> 已读入印刷报价</li><li><Check/> 已统一印量和计价单位</li><li>{task.label}</li></ol>
-  </details>
+  const body = (
+    <>
+      <div className="flex items-center gap-2">
+        <i className="task-dot" data-state={task.state} aria-hidden="true" />
+        <strong className="truncate">{task.title}</strong>
+        <small className="ml-auto shrink-0">
+          {p ? `${p.done} / ${p.total} ${p.unit}` : TASK_STATE_LABELS[task.state]}
+        </small>
+        {onSelect && <ChevronRight />}
+      </div>
+      <p>{task.label}</p>
+      {p && <progress aria-label={task.title} value={p.done} max={p.total} />}
+      {task.artifacts.length > 0 && (
+        <small className="mt-1">已产出 {task.artifacts.length} 项成果</small>
+      )}
+    </>
+  )
+  if (onSelect) {
+    return (
+      <button type="button" className="progress-card progress-card-btn" onClick={() => onSelect(task)}>
+        {body}
+      </button>
+    )
+  }
+  return <div className="progress-card">{body}</div>
 }
 
 function indexById<T extends { id: string }>(items: readonly T[]): ReadonlyMap<string, T> {
@@ -101,6 +128,7 @@ interface FeedRowProps {
   miniappsById: ReadonlyMap<string, MiniApp>
   tasksById: ReadonlyMap<string, Task>
   cardsById: ReadonlyMap<string, InlineCard>
+  onSelectTask?: (task: Task) => void
 }
 
 export const FeedRow = memo(function FeedRow({
@@ -112,6 +140,7 @@ export const FeedRow = memo(function FeedRow({
   miniappsById,
   tasksById,
   cardsById,
+  onSelectTask,
 }: FeedRowProps) {
   switch (m.kind) {
     case 'user': {
@@ -151,15 +180,15 @@ export const FeedRow = memo(function FeedRow({
       {!detail && m.artifacts.map(a => {
         const item = libraryById.get(a.id)
         const app = item?.appId ? miniappsById.get(item.appId) : undefined
-        return app && <button className="link mt-2" key={a.id} onClick={() => enter(app)}><FileText/>用{app.name}继续施工<ChevronRight/></button>
+        return app && <button type="button" className="link mt-2" key={a.id} onClick={() => enter(app)}><FileText/>用{app.name}继续施工<ChevronRight/></button>
       })}</div>
     case 'progress': {
       const task = tasksById.get(m.taskId)
-      return task ? <Progress task={task}/> : null
+      return task ? <Progress task={task} onSelect={onSelectTask}/> : null
     }
     case 'request': {
       const card = cardsById.get(m.requestId)
-      const result = answer ?? (card?.state === 'answered' && card.id === 'audience' ? '邀请对象：摊主' : '')
+      const result = answer ?? (card?.state === 'answered' ? '已处理' : '')
       return result ? <small><Check/>{result}</small> : null
     }
     case 'notice': return <p>{m.text}</p>
@@ -167,9 +196,9 @@ export const FeedRow = memo(function FeedRow({
   }
 })
 
-export const Feed = memo(function Feed({ messages, enter, answers, detail, board = mockBoard, cards = mockCards }: {
+export const Feed = memo(function Feed({ messages, enter, answers, detail, board, cards, onSelectTask }: {
   detail: boolean; messages: readonly ChatMessage[]; enter: (app: MiniApp) => void; answers: Record<string, string>
-  board?: Board; cards?: readonly InlineCard[]
+  board: Board; cards: readonly InlineCard[]; onSelectTask?: (task: Task) => void
 }) {
   const libraryById = useMemo(() => indexById(board.library), [board.library])
   const miniappsById = useMemo(() => indexById(board.miniapps), [board.miniapps])
@@ -188,6 +217,7 @@ export const Feed = memo(function Feed({ messages, enter, answers, detail, board
       miniappsById={miniappsById}
       tasksById={tasksById}
       cardsById={cardsById}
+      onSelectTask={onSelectTask}
     />
   ))
 })
@@ -203,14 +233,11 @@ export function Request({
   submitting = false,
 }: {
   card: InlineCard
-  resolve: (value: string, name?: string, payload?: RequestResolution) => void
+  resolve: (value: string, payload?: RequestResolution) => void
   allowAlwaysSupported?: boolean
   submitting?: boolean
 }) {
   const [error, setError] = useState('')
-  const denyLabel = card.id === 'replace' ? '保留原表' : '拒绝'
-  const denyResult = card.id === 'replace' ? '已保留原表' : '已拒绝本次请求'
-  const allowOnceResult = card.id === 'replace' ? '已同意本次替换' : '已仅允许这次'
   return <article className="request">
     <small><ShieldCheck/>{card.requester} · {card.target}</small><h3>{card.action}</h3>
     {card.reason && <p>{card.reason}</p>}
@@ -219,15 +246,15 @@ export function Request({
         type="button"
         disabled={submitting}
         onClick={() =>
-          resolve(denyResult, undefined, { kind: 'permission', reply: 'deny', decision: 'deny' })
+          resolve('已拒绝本次请求', { kind: 'permission', reply: 'deny', decision: 'deny' })
         }
-      >{denyLabel}</button>
+      >拒绝</button>
       {allowAlwaysSupported && (
         <button
           type="button"
           disabled={submitting}
           onClick={() =>
-            resolve('已设为始终允许', undefined, {
+            resolve('已设为始终允许', {
               kind: 'permission',
               reply: 'allow-once',
               decision: 'allowAlways',
@@ -240,7 +267,7 @@ export function Request({
         className="primary"
         disabled={submitting}
         onClick={() =>
-          resolve(allowOnceResult, undefined, {
+          resolve('已仅允许这次', {
             kind: 'permission',
             reply: 'allow-once',
             decision: 'allowOnce',
@@ -272,7 +299,7 @@ export function Request({
         }
       }
       const values = card.questions.flatMap(q => data.getAll(q.id).map(String).map(s => s.trim()).filter(Boolean))
-      resolve(values.join('、') || '已提交', String(data.get('name') ?? '').trim(), { kind: 'question', answers: structured })
+      resolve(values.join('、') || '已提交', { kind: 'question', answers: structured })
     }}>
       {card.questions.map(q => <fieldset key={q.id}><legend>{q.prompt}{q.required ? '' : '（选填）'}</legend>
         {q.kind === 'text' ? <input name={q.id} placeholder={q.placeholder} required={q.required}/> :
@@ -323,11 +350,12 @@ export interface ComposerProps {
   slashCommandsLoading?: boolean
   slashCommandsReady?: boolean
   onSlashMenuOpen?: () => void
-  onExecuteSlashCommand?: (
+  readonly onExecuteSlashCommand?: (
     command: CliSlashCommand,
     args: string,
   ) => Promise<void> | void
-  onUnmatchedSlashCommand?: (token: string, args: string) => Promise<void> | void
+  readonly onUnmatchedSlashCommand?: (token: string, args: string) => Promise<void> | void
+  readonly inputFocusSeq?: number
 }
 
 export const Composer = memo(function Composer({
@@ -368,6 +396,7 @@ export const Composer = memo(function Composer({
   onSlashMenuOpen,
   onExecuteSlashCommand,
   onUnmatchedSlashCommand,
+  inputFocusSeq = 0,
 }: ComposerProps) {
   const [drag, highlight] = useState(false)
   const [queueOpen, setQueueOpen] = useState(false)
@@ -384,7 +413,16 @@ export const Composer = memo(function Composer({
   const [turningOver, setTurningOver] = useState(false)
 
   const files = useRef<HTMLInputElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
   const stopMenuRef = useRef<HTMLDivElement>(null)
+  const lastFocusSeqRef = useRef(inputFocusSeq)
+
+  useEffect(() => {
+    if (inputFocusSeq > lastFocusSeqRef.current) {
+      lastFocusSeqRef.current = inputFocusSeq
+      textareaRef.current?.focus()
+    }
+  }, [inputFocusSeq])
   const panelOpSeqRef = useRef(0)
   const editingQueueIdRef = useRef<string | undefined>(editingQueueId)
   editingQueueIdRef.current = editingQueueId
@@ -495,11 +533,9 @@ export const Composer = memo(function Composer({
         void onExecuteSlashCommand(exact, parsedSlash.args)
         return
       }
-      const normalizedToken = normalizeCommandName(parsedSlash.commandToken)
-      const isDirectSideCommand = normalizedToken === 'btw' || normalizedToken === 'side'
-      if (isDirectSideCommand || !slashCommandsReady || slashCommandsLoading) {
+      if (onUnmatchedSlashCommand) {
         setSlashDismissed(false)
-        void onUnmatchedSlashCommand?.(parsedSlash.commandToken, parsedSlash.args)
+        void onUnmatchedSlashCommand(parsedSlash.commandToken, parsedSlash.args)
         return
       }
     }
@@ -510,7 +546,7 @@ export const Composer = memo(function Composer({
     setSlashDismissed(false)
     if (!onExecuteSlashCommand) return
     const normalized = normalizeCommandName(cmd.name)
-    if (cmd.availability === 'available' && normalized === 'btw') {
+    if (cmd.availability === 'available' && (normalized === 'steer' || normalized === 'plan')) {
       change(`/${normalized} `)
       return
     }
@@ -938,6 +974,7 @@ export const Composer = memo(function Composer({
         )}
 
         <textarea
+          ref={textareaRef}
           rows={2}
           aria-label="输入消息"
           placeholder={

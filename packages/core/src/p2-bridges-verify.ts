@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -1485,8 +1486,49 @@ async function runP2BridgesVerify(cliOptions: VerifyCliOptions): Promise<void> {
     pass('Sandbox bridge config persistence, U6 whitelist guards (#37), honest platform state & sanitized violations verified');
 
     // -------------------------------------------------------------------------
-    // 6. Layered Memory, Atomic Multi-Field Commit (#16), Honest v2.runtimeStatus, Profiles, Role-Bound Topics & Restart Readback
+    // 6. Layered Memory Default-Off (#40), Atomic Multi-Field Commit (#16), Honest v2.runtimeStatus, Profiles, Role-Bound Topics & Restart Readback
     // -------------------------------------------------------------------------
+    // #40: Fresh install must start with ALL memory layers strictly OFF and zero implicit bunny/memory dir creation.
+    const defaultMemRes = await rawHttpRequest({
+      port: server1.port,
+      method: 'GET',
+      path: '/v1/cli/bridges/memory/config',
+      headers: authHeaders(server1.ownerToken, server1.port),
+    });
+    assert.equal(defaultMemRes.status, 200, defaultMemRes.body);
+    const defaultMemState = defaultMemRes.json<CliMemoryState>();
+    assert.deepEqual(
+      defaultMemState.legacy,
+      { enabled: false, proactive: false },
+      'Fresh install legacy memory switches must default strictly OFF (#40)',
+    );
+    assert.deepEqual(
+      defaultMemState.v2,
+      {
+        enabled: false,
+        writeEnabled: false,
+        recallEnabled: false,
+        runtimeStatus: 'configurable-only',
+      },
+      'Fresh install memory V2 switches must default strictly OFF (#40)',
+    );
+    assert.deepEqual(
+      defaultMemState.bunny,
+      { enabled: false },
+      'Fresh install bunny.memory.enabled must default strictly OFF (#40)',
+    );
+    const bunnyMemoryDir = path.join(dataDir, 'bunny', 'memory');
+    assert.deepEqual(
+      existsSync(bunnyMemoryDir) ? readdirSync(bunnyMemoryDir) : [],
+      [],
+      'Fresh install with memory default-OFF must not initialize Bunny memory files (#40)',
+    );
+    assert.equal(
+      existsSync(path.join(dataDir, 'memories')),
+      false,
+      'Fresh install with memory default-OFF must not implicitly create <dataDir>/memories (#40)',
+    );
+
     // Regression (#16): Updating multiple memory fields in one PUT must execute a SINGLE atomic updateConfig call
     const origMemUpdateCfg = liveHost.host.apiHost.updateConfig.bind(liveHost.host.apiHost);
     let atomicCallCount = 0;
