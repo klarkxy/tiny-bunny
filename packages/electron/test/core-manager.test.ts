@@ -167,7 +167,9 @@ describe('CoreManager probing and reactive retry', () => {
     }
     while (cleanupDirs.length > 0) {
       const dir = cleanupDirs.pop();
-      if (dir) rmSync(dir, { recursive: true, force: true });
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 
@@ -502,8 +504,9 @@ describe('CoreManager probing and reactive retry', () => {
 
   it('non-idempotent writes do not retry on ECONNRESET but invalidate stale descriptor; idempotent writes with requestId retry safely', async () => {
     const dataDir = makeDataDir();
-    let wishCount = 0;
+    let turnOverCount = 0;
     let sendMsgAttempts = 0;
+    let miniAppMsgAttempts = 0;
     let replyAttempts = 0;
     let agentRunCount = 0;
     let dropNextWrite = true;
@@ -511,8 +514,8 @@ describe('CoreManager probing and reactive retry', () => {
     const srv1 = await startMockCoreServer({
       ownerToken: 'tok-w1',
       onRequest: (req, res, url) => {
-        if (req.method === 'POST' && url.pathname === '/v1/wish') {
-          wishCount += 1;
+        if (req.method === 'POST' && url.pathname === '/v1/turn-over') {
+          turnOverCount += 1;
           if (dropNextWrite) {
             dropNextWrite = false;
             req.socket.destroy();
@@ -533,7 +536,28 @@ describe('CoreManager probing and reactive retry', () => {
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
-            JSON.stringify({ mode: 'started', requestId: 'req-idempotent-1' }),
+            JSON.stringify({
+              deliveryMode: 'send',
+              requestId: 'req-idempotent-1',
+            }),
+          );
+          return true;
+        }
+        if (
+          req.method === 'POST' &&
+          url.pathname === '/v1/conversations/miniapp%3Aapp-1/messages'
+        ) {
+          miniAppMsgAttempts += 1;
+          if (miniAppMsgAttempts === 1) {
+            req.socket.destroy();
+            return true;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              deliveryMode: 'send',
+              requestId: 'req-miniapp-1',
+            }),
           );
           return true;
         }
@@ -563,30 +587,25 @@ describe('CoreManager probing and reactive retry', () => {
     cleanupManagers.push(cm);
     await cm.ensureRunning();
 
-    // 1. Non-idempotent POST /v1/wish encountering ECONNRESET MUST NOT auto-retry.
-    await assert.rejects(() =>
-      cm.wish({ text: 'do once', attachments: [], folders: [] } as never),
-    );
+    // 1. Non-idempotent POST /v1/turn-over encountering ECONNRESET MUST NOT auto-retry.
+    await assert.rejects(() => cm.turnOver());
     assert.equal(
-      wishCount,
+      turnOverCount,
       1,
       'non-idempotent POST must not auto-retry after ECONNRESET',
     );
 
     // Descriptor was still invalidated so the next call re-proves /v1/health and succeeds cleanly.
     srv1.requests.length = 0;
-    await cm.wish({
-      text: 'explicit retry',
-      attachments: [],
-      folders: [],
-    } as never);
-    assert.equal(wishCount, 2);
+    await cm.turnOver();
+    assert.equal(turnOverCount, 2);
     assert.deepEqual(
       srv1.requests.map((r) => `${r.method} ${r.path}`),
-      ['GET /v1/health', 'POST /v1/wish'],
+      ['GET /v1/health', 'POST /v1/turn-over'],
     );
 
-    // 2. Idempotent POST /v1/conversations/bunny/messages carrying requestId retries safely on ECONNRESET.
+    // 2. Idempotent POST /v1/conversations/:id/messages carrying requestId retries safely on ECONNRESET
+    //    for both Bunny and MiniApp unified ingress (#51).
     const msgRes = await cm.sendConversationMessage('bunny', {
       text: 'hello',
       attachments: [],
@@ -597,6 +616,18 @@ describe('CoreManager probing and reactive retry', () => {
     assert.equal(
       (msgRes as unknown as { requestId?: string }).requestId,
       'req-idempotent-1',
+    );
+
+    const miniAppRes = await cm.sendConversationMessage('miniapp:app-1', {
+      text: 'hello miniapp',
+      attachments: [],
+      folders: [],
+      requestId: 'req-miniapp-1',
+    } as never);
+    assert.equal(miniAppMsgAttempts, 2);
+    assert.equal(
+      (miniAppRes as unknown as { requestId?: string }).requestId,
+      'req-miniapp-1',
     );
 
     // 3. replyMiniAppAgent carries a permission requestId (NOT a dedup key) and MUST NOT retry on ECONNRESET.

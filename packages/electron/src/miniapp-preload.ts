@@ -56,6 +56,7 @@ interface MiniAppIpcResult<T> {
   readonly errorCode?: MiniAppBridgeErrorCode;
   readonly retryable?: boolean;
   readonly reason?: 'session_busy' | 'queue_full';
+  readonly forwardedEvents?: number;
 }
 
 interface MiniAppBridgeErrorMeta {
@@ -415,10 +416,14 @@ function installMiniAppClientBridge(): void {
 
   // ---- window.mcode.miniapp.agent (M4 full page Agent Gateway + 3.1.4 session.read) ----
   const pageInstanceId = generatePageInstanceId();
-  const activeAgentStreams = new Map<
-    string,
-    (event: MiniAppAgentRunEvent) => void
-  >();
+  interface ActiveAgentStreamState {
+    readonly listener: (event: MiniAppAgentRunEvent) => void;
+    receivedCount: number;
+    doneReceived: boolean;
+    targetCount?: number;
+    resolveDrain?: (completed: boolean) => void;
+  }
+  const activeAgentStreams = new Map<string, ActiveAgentStreamState>();
   const activeAgentRequestIds = new Set<string>();
   let nextAgentStreamSeq = 1;
 
@@ -427,17 +432,39 @@ function installMiniAppClientBridge(): void {
     payload: {
       readonly streamId?: string;
       readonly event?: MiniAppAgentRunEvent;
+      readonly done?: boolean;
     },
   ) => {
     if (!isTopLevelSameOrigin(expectedOrigin)) return;
-    if (!payload || typeof payload.streamId !== 'string' || !payload.event)
+    if (!payload || typeof payload.streamId !== 'string') return;
+    const stream = activeAgentStreams.get(payload.streamId);
+    if (!stream) return;
+    if (payload.done === true) {
+      stream.doneReceived = true;
+      if (
+        stream.targetCount === undefined ||
+        stream.receivedCount >= stream.targetCount
+      ) {
+        const done = stream.resolveDrain;
+        stream.resolveDrain = undefined;
+        done?.(true);
+      }
       return;
-    const listener = activeAgentStreams.get(payload.streamId);
-    if (!listener) return;
+    }
+    if (!payload.event) return;
+    stream.receivedCount += 1;
     try {
-      listener(payload.event);
+      stream.listener(payload.event);
     } catch {
       // Isolate page listener exceptions.
+    }
+    if (
+      stream.targetCount !== undefined &&
+      stream.receivedCount >= stream.targetCount
+    ) {
+      const done = stream.resolveDrain;
+      stream.resolveDrain = undefined;
+      done?.(true);
     }
   };
   ipcRenderer.on(MINIAPP_IPC_CHANNELS.agentStreamEvent, onAgentStreamEvent);
@@ -445,6 +472,11 @@ function installMiniAppClientBridge(): void {
   const cancelAllActiveAgentRuns = () => {
     if (activeAgentRequestIds.size === 0 && activeAgentStreams.size === 0)
       return;
+    for (const stream of activeAgentStreams.values()) {
+      const done = stream.resolveDrain;
+      stream.resolveDrain = undefined;
+      done?.(false);
+    }
     activeAgentStreams.clear();
     activeAgentRequestIds.clear();
     try {
@@ -513,11 +545,16 @@ function installMiniAppClientBridge(): void {
 
     const streamId = `as-${pageInstanceId}-${nextAgentStreamSeq++}`;
     activeAgentRequestIds.add(requestId);
-    if (typeof onEvent === 'function') {
-      activeAgentStreams.set(
-        streamId,
-        onEvent as (event: MiniAppAgentRunEvent) => void,
-      );
+    const streamState: ActiveAgentStreamState | undefined =
+      typeof onEvent === 'function'
+        ? {
+            listener: onEvent as (event: MiniAppAgentRunEvent) => void,
+            receivedCount: 0,
+            doneReceived: false,
+          }
+        : undefined;
+    if (streamState) {
+      activeAgentStreams.set(streamId, streamState);
     }
 
     try {
@@ -535,6 +572,36 @@ function installMiniAppClientBridge(): void {
         )) as MiniAppIpcResult<MiniAppAgentRunResult>;
       } catch {
         throw makeBridgeError('result_unknown');
+      }
+      // Electron's `ipcRenderer.invoke` reply and `webContents.send` events traverse separate
+      // Mojo pipes, so trailing events sent just before returning can arrive right after the
+      // invoke promise settles. Wait for either the exact forwarded event count or the ordered
+      // same-channel `done: true` sentinel before unregistering the listener.
+      const expectedEvents =
+        typeof response?.forwardedEvents === 'number' &&
+        response.forwardedEvents > 0
+          ? response.forwardedEvents
+          : 0;
+      if (streamState && streamState.receivedCount < expectedEvents) {
+        const drained = await new Promise<boolean>((resolve) => {
+          let settled = false;
+          const finish = (completed: boolean) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            streamState.resolveDrain = undefined;
+            resolve(completed);
+          };
+          const timer = setTimeout(() => finish(false), 5_000);
+          streamState.targetCount = expectedEvents;
+          streamState.resolveDrain = finish;
+          if (streamState.receivedCount >= expectedEvents) {
+            finish(true);
+          }
+        });
+        if (!drained && streamState.receivedCount < expectedEvents) {
+          throw makeBridgeError('result_unknown');
+        }
       }
       return unwrapResult(response, 'result_unknown');
     } finally {

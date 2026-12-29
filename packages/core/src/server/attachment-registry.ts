@@ -15,7 +15,7 @@ import path from 'node:path';
 
 import type { AttachmentInput } from '@mavis/protocol/local';
 import type { RegisterAttachmentsInput } from '@tiny-bunny/core-contract';
-import type { Attachment, AttachmentRef } from '@tiny-bunny/shared-contract';
+import type { AttachmentRef } from '@tiny-bunny/shared-contract';
 
 import {
   canonicalizePathWithExistingAncestor,
@@ -279,16 +279,22 @@ function classifyAttachment(filePath: string): {
     return { mimeType: sniffed.mimeType, kind: sniffed.kind };
   }
 
-  const imageMime = IMAGE_MIME_BY_EXT[ext];
-  if (imageMime !== undefined) {
+  const imageMime = Object.hasOwn(IMAGE_MIME_BY_EXT, ext)
+    ? IMAGE_MIME_BY_EXT[ext]
+    : undefined;
+  if (imageMime) {
     return { mimeType: imageMime, kind: 'image' };
   }
-  const videoMime = VIDEO_MIME_BY_EXT[ext];
-  if (videoMime !== undefined) {
+  const videoMime = Object.hasOwn(VIDEO_MIME_BY_EXT, ext)
+    ? VIDEO_MIME_BY_EXT[ext]
+    : undefined;
+  if (videoMime) {
     return { mimeType: videoMime, kind: 'video' };
   }
-  const fileMime = FILE_MIME_BY_EXT[ext];
-  if (fileMime !== undefined) {
+  const fileMime = Object.hasOwn(FILE_MIME_BY_EXT, ext)
+    ? FILE_MIME_BY_EXT[ext]
+    : undefined;
+  if (fileMime) {
     return { mimeType: fileMime, kind: 'file' };
   }
   return { mimeType: 'application/octet-stream', kind: 'file' };
@@ -613,22 +619,6 @@ export class AttachmentRegistry {
           `Attachment "${clientRef.id}" is not registered by Core.`,
         );
       }
-      resolved.push(this.revalidateRegisteredRecord(record));
-    }
-    return resolved;
-  }
-
-  /**
-   * Best-effort resolution for legacy `/v1/wish` & `/v1/miniapps/:id/chat` calls:
-   * registered IDs are revalidated and promoted into native upstream `AttachmentInput`s.
-   */
-  tryResolveLegacy(
-    attachments: readonly Attachment[],
-  ): readonly ResolvedAttachment[] {
-    const resolved: ResolvedAttachment[] = [];
-    for (const item of attachments) {
-      const record = this.records.get(item.id);
-      if (!record) continue;
       resolved.push(this.revalidateRegisteredRecord(record));
     }
     return resolved;

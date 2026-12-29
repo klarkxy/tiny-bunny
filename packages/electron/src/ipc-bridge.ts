@@ -75,7 +75,6 @@ import type {
   Settings,
   SettingsChange,
   UpdateQueuedMessageInput,
-  Wish,
 } from '@tiny-bunny/shared-contract';
 import {
   type BrowserWindow,
@@ -834,27 +833,6 @@ function assertCliSkillPreviewSource(value: unknown): CoreSkillPreviewInput {
     );
   }
   return { url: parsed.toString() };
-}
-
-function assertWish(value: unknown): Wish {
-  if (!value || typeof value !== 'object') {
-    throw new Error('Invalid wish payload.');
-  }
-  const candidate = value as Partial<Wish>;
-  if (typeof candidate.text !== 'string') {
-    throw new Error('Invalid wish.text.');
-  }
-  if (
-    !Array.isArray(candidate.attachments) ||
-    !Array.isArray(candidate.folders)
-  ) {
-    throw new Error('Invalid wish attachments or folders.');
-  }
-  return {
-    text: candidate.text,
-    attachments: candidate.attachments,
-    folders: candidate.folders,
-  };
 }
 
 function assertAttachmentRefs(value: unknown, field: string): AttachmentRef[] {
@@ -1978,13 +1956,6 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       },
     ],
     [
-      IPC_CHANNELS.wish,
-      (event, input) => {
-        assertTrustedSender(event);
-        return coreManager.wish(assertWish(input));
-      },
-    ],
-    [
       IPC_CHANNELS.turnOver,
       (event) => {
         assertTrustedSender(event);
@@ -2106,16 +2077,6 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       },
     ],
     [
-      IPC_CHANNELS.chatMiniApp,
-      (event, appId, input) => {
-        assertTrustedSender(event);
-        return coreManager.chatMiniApp(
-          assertNonEmptyString(appId, 'appId'),
-          assertWish(input),
-        );
-      },
-    ],
-    [
       IPC_CHANNELS.turnOverMiniApp,
       (event, appId, input) => {
         assertTrustedSender(event);
@@ -2133,9 +2094,9 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
         const result = win
           ? await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
           : await dialog.showOpenDialog({ properties: ['openDirectory'] });
-        const chosenPath = result.filePaths[0];
-        if (result.canceled || !chosenPath) return undefined;
-        return registerResolvedFolder(chosenPath);
+        const selectedFolder = result.filePaths[0];
+        if (result.canceled || !selectedFolder) return undefined;
+        return registerResolvedFolder(selectedFolder);
       },
     ],
     [
@@ -3280,10 +3241,10 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
               title: '选择本地插件目录',
               properties: ['openDirectory'],
             });
-        const selectedDir = result.filePaths[0];
-        if (result.canceled || !selectedDir) return undefined;
+        const selectedPluginDir = result.filePaths[0];
+        if (result.canceled || !selectedPluginDir) return undefined;
         return localPluginStore.registerSelectedDirectory(
-          selectedDir,
+          selectedPluginDir,
           coreManager.dataDir,
         );
       },

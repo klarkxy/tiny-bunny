@@ -111,6 +111,7 @@ interface MiniAppIpcResult<T> {
   readonly errorCode?: MiniAppBridgeErrorCode;
   readonly retryable?: boolean;
   readonly reason?: 'session_busy' | 'queue_full';
+  readonly forwardedEvents?: number;
 }
 
 function okResult<T>(value: T): MiniAppIpcResult<T> {
@@ -266,7 +267,7 @@ export function validateLaunchCoordinates(coords: MiniAppLaunchCoordinates): {
     rawPath.includes('@') ||
     rawPath.includes('?') ||
     rawPath.includes('#') ||
-    [...rawPath].some((ch) => {
+    Array.from(rawPath).some((ch) => {
       const code = ch.charCodeAt(0);
       return code <= 0x1f || code === 0x7f;
     })
@@ -1646,6 +1647,7 @@ export class MiniAppViewManager {
     const controller = new AbortController();
     surface.activeAgentRuns.set(streamId, { requestId, controller });
 
+    let forwardedEvents = 0;
     const forwardEvent = (agentEvent: unknown) => {
       if (surface.disposing) return;
       const wc = surface.view.webContents;
@@ -1656,6 +1658,7 @@ export class MiniAppViewManager {
           streamId,
           event: agentEvent,
         });
+        forwardedEvents += 1;
       } catch {
         // Ignore send errors on closing webContents.
       }
@@ -1715,10 +1718,33 @@ export class MiniAppViewManager {
           controller.signal,
         );
       }
-      return okResult(result);
+      return {
+        ...okResult(result),
+        ...(hasEventListener ? { forwardedEvents } : {}),
+      };
     } catch (error) {
-      return errResultFromCoreError(error, 'result_unknown');
+      return {
+        ...errResultFromCoreError(error, 'result_unknown'),
+        ...(hasEventListener ? { forwardedEvents } : {}),
+      };
     } finally {
+      if (hasEventListener && !surface.disposing) {
+        const wc = surface.view.webContents;
+        if (
+          wc &&
+          !wc.isDestroyed() &&
+          isExactHttpNavigationUrl(wc.getURL(), surface.coords.origin)
+        ) {
+          try {
+            wc.send(MINIAPP_IPC_CHANNELS.agentStreamEvent, {
+              streamId,
+              done: true,
+            });
+          } catch {
+            // Ignore send errors on closing webContents.
+          }
+        }
+      }
       surface.activeAgentRuns.delete(streamId);
     }
   };

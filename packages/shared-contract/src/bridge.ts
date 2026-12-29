@@ -1,5 +1,5 @@
 import type { PermissionResponse, QuestionResponse } from './cards.js';
-import type { ChatMessage, HistoryEntry, Wish } from './conversation.js';
+import type { ChatMessage, HistoryEntry } from './conversation.js';
 import type { CoreEvent, EventSubscription } from './events.js';
 import type { Settings, SettingsChange } from './settings.js';
 import type {
@@ -17,8 +17,8 @@ export interface DetailTurnOver {
 
 /** Narrow preload API for the shell. No generic invoke/fetch, arbitrary channels or view handles. */
 export interface BunnyBridge {
-  /** Capability-gated additions; existing preload implementations remain valid. */
-  realtime?: import('./realtime-chat.js').RealtimeChatBridge;
+  /** Unified Realtime send/queue/stop/turn-over bridge shared by Bunny and MiniApp conversations. */
+  realtime: import('./realtime-chat.js').RealtimeChatBridge;
   cliAccount?: import('./cli-account.js').CliAccountBridge;
   cliSecurity?: import('./cli-security.js').CliSecurityBridge;
   cliChat?: import('./cli-chat.js').CliChatBridge;
@@ -30,7 +30,6 @@ export interface BunnyBridge {
     onEvent: (event: CoreEvent) => void,
   ): () => void;
   getSnapshot(): Promise<{ state: ShellState; cursor: string }>;
-  wish(input: Wish): Promise<void>;
   turnOver(): Promise<void>;
   stopAll(): Promise<void>;
   replyPermission(id: string, input: PermissionResponse): Promise<void>;
@@ -51,7 +50,6 @@ export interface BunnyBridge {
   /** Native folder picker stays in Electron Main; OS drag/drop resolution stays in preload. */
   chooseFolder(): Promise<import('./conversation.js').FolderRef | undefined>;
   stopMiniApp(appId: string): Promise<void>;
-  chatMiniApp(appId: string, input: Wish): Promise<void>;
   turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void>;
   getSettings(): Promise<Settings>;
   updateSettings(change: SettingsChange): Promise<Settings>;

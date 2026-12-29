@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   cpSync,
-  type Dirent,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -392,7 +391,9 @@ function resolveBundledHostRunnerPath(): string {
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
-  return candidates[0];
+  return (
+    candidates[0] ?? path.resolve(process.cwd(), 'dist/core/host-runner.js')
+  );
 }
 
 function rawHttpRequest(options: {
@@ -629,7 +630,7 @@ function captureMinimaxSnapshot(): MinimaxDirSnapshot {
         truncated = true;
         return;
       }
-      let entries: Dirent[];
+      let entries: import('node:fs').Dirent[];
       try {
         entries = readdirSync(dir, { withFileTypes: true });
       } catch {
@@ -1422,19 +1423,21 @@ async function verifyM4PageGatewayAndSessionRead(
   });
 
   try {
-    // Seed a user wish so visible sessions have assistant text.
-    const wishRes = await rawHttpRequest({
+    // Seed a user message via unified Realtime ingress so visible sessions have assistant text.
+    const seedRes = await rawHttpRequest({
       port: server.port,
       method: 'POST',
-      path: '/v1/wish',
+      path: '/v1/conversations/bunny/messages',
       headers: authHeaders(),
       body: JSON.stringify({
+        requestId: 'm4-host-seed-1',
+        deliveryMode: 'send',
         text: 'M4 host session check',
         attachments: [],
         folders: [],
       }),
     });
-    assert.equal(wishRes.status, 204);
+    assert.equal(seedRes.status, 200);
     await server.engine.waitForIdle();
 
     // 1. hello-miniapp (no agentAccess) -> 403 not_permitted
@@ -2161,9 +2164,10 @@ async function verifyM4Matrix21OfficialSamples(
           hasWindowDeclaration = Boolean(contribution.surface.window);
           agentAccess = contribution.agentAccess ?? [];
           agentConcurrency = contribution.agentConcurrency;
-          if (contribution.mcpEndpoints.length > 0) {
-            mcpServer = contribution.mcpEndpoints[0].server;
-            mcpPath = contribution.mcpEndpoints[0].path;
+          const firstMcpEndpoint = contribution.mcpEndpoints[0];
+          if (firstMcpEndpoint) {
+            mcpServer = firstMcpEndpoint.server;
+            mcpPath = firstMcpEndpoint.path;
           }
         }
 
@@ -2700,7 +2704,7 @@ export async function runM4Verify(
       },
     });
     console.log(
-      `[${minimaxDiff.touched || suiteTimedOut ? 'FAIL' : 'PASS'}] m4-isolation-minimax-dir: ${checks[checks.length - 1].detail}`,
+      `[${minimaxDiff.touched || suiteTimedOut ? 'FAIL' : 'PASS'}] m4-isolation-minimax-dir: ${checks[checks.length - 1]?.detail ?? ''}`,
     );
 
     const passedCount = checks.filter((c) => c.passed).length;

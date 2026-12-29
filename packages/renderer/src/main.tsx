@@ -793,7 +793,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   useEffect(() => {
     void conversationKey;
     void messages;
-    void card?.id;
+    const activeCardId = card?.id;
+    void activeCardId;
     if (
       typeof window === 'undefined' ||
       typeof window.requestAnimationFrame !== 'function'
@@ -837,12 +838,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               ...prev,
               details: { ...prev.details, [next.id]: detail },
             }));
-            const restoredDraft = detail.draft;
-            if (typeof restoredDraft === 'string' && restoredDraft.length > 0) {
+            const draftText = detail.draft;
+            if (typeof draftText === 'string' && draftText.length > 0) {
               setDrafts((prev) =>
-                prev[targetKey]
-                  ? prev
-                  : { ...prev, [targetKey]: restoredDraft },
+                prev[targetKey] ? prev : { ...prev, [targetKey]: draftText },
               );
             }
           })
@@ -1129,14 +1128,11 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     (requestedMode?: DeliveryMode) => {
       const targetKey = conversationKeyRef.current;
       const targetConversationId = conversationIdRef.current;
-      const currentApp = appRef.current;
       const text = draftRef.current.trim();
       const sendAttachments =
         pendingAttachmentsRef.current[targetKey] ?? EMPTY_ATTACHMENTS;
       const sendFolders = pendingFoldersRef.current[targetKey] ?? EMPTY_FOLDERS;
-      if (!liveBridge.realtime) {
-        if (!text) return;
-      } else if (!text && sendAttachments.length === 0) {
+      if (!text && sendAttachments.length === 0) {
         return;
       }
 
@@ -1168,45 +1164,27 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         notify(err instanceof Error ? err.message : '发送失败，Core 暂不可用');
       };
 
-      if (liveBridge.realtime) {
-        const realtime = liveBridge.realtime;
-        void realtime
-          .send(targetConversationId, {
-            requestId: nextRequestId(),
-            text,
-            attachments: sendAttachments,
-            folders: sendFolders,
-            deliveryMode: effectiveMode,
-          })
-          .then((result) => {
-            if (result.deliveryMode === 'enqueue') {
-              notify('已加入排队，稍后按序发送');
-              void realtime
-                .listQueue(targetConversationId)
-                .then((queue) => applyQueueSnapshot(queue))
-                .catch(() => undefined);
-            } else if (result.deliveryMode === 'steer') {
-              notify('已插话到当前回复');
-            }
-          })
-          .catch(restoreOnFailure);
-        return;
-      }
-
-      const legacyAttachments = sendAttachments.map((a) => ({
-        id: a.id,
-        name: a.name,
-        kind: a.kind === 'image' ? ('image' as const) : ('file' as const),
-      }));
-      const payload = {
-        text,
-        attachments: legacyAttachments,
-        folders: sendFolders,
-      };
-      const call = currentApp
-        ? liveBridge.chatMiniApp(currentApp.id, payload)
-        : liveBridge.wish(payload);
-      void call.catch(restoreOnFailure);
+      const realtime = liveBridge.realtime;
+      void realtime
+        .send(targetConversationId, {
+          requestId: nextRequestId(),
+          text,
+          attachments: sendAttachments,
+          folders: sendFolders,
+          deliveryMode: effectiveMode,
+        })
+        .then((result) => {
+          if (result.deliveryMode === 'enqueue') {
+            notify('已加入排队，稍后按序发送');
+            void realtime
+              .listQueue(targetConversationId)
+              .then((queue) => applyQueueSnapshot(queue))
+              .catch(() => undefined);
+          } else if (result.deliveryMode === 'steer') {
+            notify('已插话到当前回复');
+          }
+        })
+        .catch(restoreOnFailure);
     },
     [liveBridge, applyQueueSnapshot],
   );

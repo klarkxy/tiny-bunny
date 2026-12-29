@@ -115,7 +115,6 @@ import type {
   TurnOverConfirmation,
   TurnOverResult,
   UpdateQueuedMessageInput,
-  Wish,
 } from '@tiny-bunny/shared-contract';
 import {
   contextBridge,
@@ -1088,10 +1087,6 @@ const bridge: BunnyBridge = {
     return ipcRenderer.invoke(IPC_CHANNELS.getSnapshot);
   },
 
-  wish(input: Wish): Promise<void> {
-    return ipcRenderer.invoke(IPC_CHANNELS.wish, input);
-  },
-
   turnOver(): Promise<void> {
     return ipcRenderer.invoke(IPC_CHANNELS.turnOver);
   },
@@ -1157,10 +1152,6 @@ const bridge: BunnyBridge = {
 
   stopMiniApp(appId: string): Promise<void> {
     return ipcRenderer.invoke(IPC_CHANNELS.stopMiniApp, appId);
-  },
-
-  chatMiniApp(appId: string, input: Wish): Promise<void> {
-    return ipcRenderer.invoke(IPC_CHANNELS.chatMiniApp, appId, input);
   },
 
   turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void> {

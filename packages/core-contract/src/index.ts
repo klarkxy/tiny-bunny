@@ -91,7 +91,6 @@ import type {
   FolderRef,
   HistoryEntry,
   Timestamp,
-  Wish,
 } from '../../shared-contract/src/conversation.js';
 import type {
   CoreEvent,
@@ -131,12 +130,12 @@ export interface RegisterAttachmentsInput {
 
 type ByQueueMessage<T> = T & { params: { id: string; messageId: string } };
 
-type Get<T, Q = never> = { response: T } & ([Q] extends [never]
-  ? Record<never, never>
-  : { query: Q });
-type Command<B = never, R = void> = { response: R } & ([B] extends [never]
-  ? Record<never, never>
-  : { body: B });
+type Get<T, Q = never> = [Q] extends [never]
+  ? { response: T }
+  : { response: T; query: Q };
+type Command<B = never, R = void> = [B] extends [never]
+  ? { response: R }
+  : { response: R; body: B };
 type ById<T> = T & { params: { id: string } };
 
 export interface CoreLaunchCoordinates {
@@ -841,7 +840,6 @@ export interface CoreApi<
 > {
   'GET /v1/events': { query: EventSubscription; event: CoreEvent };
   'GET /v1/snapshot': Get<CoreSnapshot>;
-  'POST /v1/wish': Command<Wish>;
   'POST /v1/turn-over': Command;
   'POST /v1/stop': Command;
   'POST /v1/attachments/register': Command<
@@ -882,7 +880,6 @@ export interface CoreApi<
   'GET /v1/library': Get<readonly LibraryItem[]>;
   'GET /v1/history/search': Get<readonly HistoryEntry[], { q: string }>;
   'GET /v1/sessions/:id/messages': ById<Get<readonly ChatMessage[]>>;
-  'POST /v1/miniapps/:id/chat': ById<Command<Wish>>;
   'POST /v1/miniapps/:id/turn-over': ById<Command<DetailTurnOver>>;
   'GET /v1/miniapps': Get<readonly MiniApp[]>;
   'GET /v1/miniapps/:id/detail': ById<Get<DetailState>>;

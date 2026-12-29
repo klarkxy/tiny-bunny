@@ -564,15 +564,17 @@ export async function runM1ServerVerify(
     const appChatRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
-      path: '/v1/miniapps/notes/chat',
+      path: '/v1/conversations/miniapp%3Anotes/messages',
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
+        requestId: 'm1-notes-send-1',
+        deliveryMode: 'send',
         text: 'Polish MiniAppDraft heading',
         attachments: [],
         folders: [],
       }),
     });
-    assert.equal(appChatRes.status, 204);
+    assert.equal(appChatRes.status, 200);
     await server1.engine.waitForIdle();
 
     const appTurnOver = await rawHttpRequest({
@@ -605,19 +607,21 @@ export async function runM1ServerVerify(
       'MiniApp viewToken isolation, staged plugin activation on turn-over, and detail archiving verified',
     );
 
-    // 7. Bunny wish + noise injection + turn-over Pure History + case-insensitive search
+    // 7. Bunny send + noise injection + turn-over Pure History + case-insensitive search
     const wishRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
-      path: '/v1/wish',
+      path: '/v1/conversations/bunny/messages',
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
+        requestId: 'm1-bunny-send-1',
+        deliveryMode: 'send',
         text: 'Draft AlphaReport for Spring Launch',
         attachments: [],
         folders: [{ id: 'f1', name: 'Workspace', kind: 'repository' }],
       }),
     });
-    assert.equal(wishRes.status, 204);
+    assert.equal(wishRes.status, 200);
     await server1.engine.waitForIdle();
 
     // Publish cards & notices to verify endpoints and ensure non-allowlisted items stay out of Pure History.
@@ -780,15 +784,17 @@ export async function runM1ServerVerify(
     const wishBeforeDisconnect = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
-      path: '/v1/wish',
+      path: '/v1/conversations/bunny/messages',
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
+        requestId: 'm1-h5-before-disconnect',
+        deliveryMode: 'send',
         text: 'Before Shell disconnect',
         attachments: [],
         folders: [],
       }),
     });
-    assert.equal(wishBeforeDisconnect.status, 204);
+    assert.equal(wishBeforeDisconnect.status, 200);
     await sse1.waitFor((evts) =>
       evts.some(
         (e) =>
@@ -805,15 +811,17 @@ export async function runM1ServerVerify(
     const wishWhileClosed = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
-      path: '/v1/wish',
+      path: '/v1/conversations/bunny/messages',
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
+        requestId: 'm1-h5-while-closed',
+        deliveryMode: 'send',
         text: 'While Shell closed H5',
         attachments: [],
         folders: [],
       }),
     });
-    assert.equal(wishWhileClosed.status, 204);
+    assert.equal(wishWhileClosed.status, 200);
     await server1.engine.waitForIdle();
 
     const stopMiniAppRes = await rawHttpRequest({
@@ -1009,15 +1017,17 @@ export async function runM1ServerVerify(
       const raceWish = await rawHttpRequest({
         port: raceServer.port,
         method: 'POST',
-        path: '/v1/wish',
+        path: '/v1/conversations/bunny/messages',
         headers: authHeaders(raceServer.ownerToken, raceServer.port),
         body: JSON.stringify({
+          requestId: 'm1-race-send-1',
+          deliveryMode: 'send',
           text: 'RaceWishInFlight',
           attachments: [],
           folders: [],
         }),
       });
-      assert.equal(raceWish.status, 204);
+      assert.equal(raceWish.status, 200);
       // Immediately trigger turn-over without waiting for offline streaming reply to finish.
       const raceTurnOver = await rawHttpRequest({
         port: raceServer.port,
@@ -1567,7 +1577,7 @@ export async function runM1ServerVerify(
       '#42: extractPureHistoryEntries must keep only user + final assistant entries',
     );
     const firstExtracted = extracted[0];
-    assert.ok(firstExtracted, 'Expected at least one extracted history entry');
+    assert.ok(firstExtracted, '#42: expected first extracted history entry');
     const sanitizedDirect = sanitizeHistoryEntry({
       ...firstExtracted,
       ...({ toolOutput: 'RAW_TOOL_OUTPUT_SENTINEL' } as Record<
@@ -1580,11 +1590,11 @@ export async function runM1ServerVerify(
       false,
     );
     assert.equal(
-      'toolCalls' in (firstExtracted as unknown as Record<string, unknown>),
+      'toolCalls' in (extracted[0] as unknown as Record<string, unknown>),
       false,
     );
     assert.equal(
-      'reasoning' in (firstExtracted as unknown as Record<string, unknown>),
+      'reasoning' in (extracted[0] as unknown as Record<string, unknown>),
       false,
     );
     assert.equal(firstExtracted.sessionId, 'sess-alpha-1');
@@ -3295,20 +3305,142 @@ export async function runM1ServerVerify(
         'Messages referencing a revoked folder must be genuinely rejected with 403',
       );
 
-      const legacyWishAfterRevoke = await rawHttpRequest({
+      // #51: Legacy /v1/wish and /v1/miniapps/:id/chat routes must be completely removed (404),
+      // and MiniApp unified /v1/conversations/miniapp%3A<id>/messages must enforce folder/attachment
+      // authorization, requestId idempotency, busy send/steer/enqueue, and Bunny/MiniApp isolation.
+      const removedWishRes = await rawHttpRequest({
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/wish',
         headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
-          text: 'Legacy wish with revoked folder',
+          text: 'Removed legacy wish route',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(
+        removedWishRes.status,
+        404,
+        'Legacy POST /v1/wish must return 404 (#51)',
+      );
+
+      const removedMiniAppChatRes = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/miniapps/notes/chat',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          text: 'Removed legacy miniapp chat route',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(
+        removedMiniAppChatRes.status,
+        404,
+        'Legacy POST /v1/miniapps/:id/chat must return 404 (#51)',
+      );
+
+      const miniAppRevokedRes = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-revoked-folder',
+          deliveryMode: 'send',
+          text: 'Should be rejected for MiniApp',
           attachments: [],
           folders: [{ id: 'f-p0', name: 'GrantedWorkspace', kind: 'folder' }],
         }),
       });
-      assert.equal(legacyWishAfterRevoke.status, 403);
+      assert.equal(
+        miniAppRevokedRes.status,
+        403,
+        'MiniApp unified ingress must reject revoked folder with 403 (#51)',
+      );
+
+      // Verify MiniApp unified send + duplicate requestId dedupe + conflicting reuse 409 + Bunny isolation
+      const miniAppSendBody = JSON.stringify({
+        requestId: 'req-miniapp-unified-1',
+        deliveryMode: 'send',
+        text: 'Unified MiniApp Notes prompt',
+        attachments: [],
+        folders: [],
+      });
+      const miniAppSend1 = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: miniAppSendBody,
+      });
+      assert.equal(miniAppSend1.status, 200, miniAppSend1.body);
+      const miniAppSendDup = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: miniAppSendBody,
+      });
+      assert.equal(miniAppSendDup.status, 200, miniAppSendDup.body);
+      assert.deepEqual(miniAppSendDup.json(), miniAppSend1.json());
+
+      const miniAppSendConflict = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-unified-1',
+          deliveryMode: 'send',
+          text: 'Conflicting payload with reused requestId',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(
+        miniAppSendConflict.status,
+        409,
+        'Conflicting payload with reused requestId on MiniApp must return 409 (#51)',
+      );
+      await p0AttServer.engine.waitForIdle();
+      const notesDetailAfterDup = (
+        await rawHttpRequest({
+          port: p0AttServer.port,
+          method: 'GET',
+          path: '/v1/miniapps/notes/detail',
+          headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        })
+      ).json<DetailState>();
+      const notesUserMsgs = notesDetailAfterDup.messages.filter(
+        (m) => m.kind === 'user',
+      );
+      assert.equal(
+        notesUserMsgs.length,
+        1,
+        'Duplicate requestId on MiniApp unified ingress must NOT execute twice (#51)',
+      );
+      const bunnySnapAfterMiniApp = (
+        await rawHttpRequest({
+          port: p0AttServer.port,
+          method: 'GET',
+          path: '/v1/snapshot',
+          headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        })
+      ).json<CoreSnapshot>();
+      assert.equal(
+        bunnySnapAfterMiniApp.state.bunny.messages.some(
+          (m) =>
+            m.kind === 'user' &&
+            m.text.includes('Unified MiniApp Notes prompt'),
+        ),
+        false,
+        'MiniApp unified messages must remain strictly isolated from Bunny main conversation (#51)',
+      );
       pass(
-        'P0 attachment registration (image/video/file), path isolation & revoke-folder real rejection verified',
+        'P0 attachment registration (image/video/file), path isolation, revoke-folder rejection & #51 unified Bunny/MiniApp ingress verified',
       );
     } finally {
       await p0AttServer.close().catch(() => undefined);
@@ -3319,7 +3451,7 @@ export async function runM1ServerVerify(
     const p0QueueServer = await startCoreServer({
       dataDir: p0QueueDir,
       runtimeMode: 'offline',
-      offlineTurnDelayMs: 300,
+      offlineTurnDelayMs: 600,
       writeIpcFile: false,
     });
     const queueSseEvents: ConversationQueueEvent[] = [];
@@ -3651,8 +3783,135 @@ export async function runM1ServerVerify(
         queueSseEvents.length >= 5,
         'Queue SSE stream must deliver queue.changed snapshots for mutations and auto-drain',
       );
+
+      // #51: MiniApp unified Realtime ingress must support busy 409, steer, enqueue, idempotency,
+      // failed-send clean state, and strict isolation from Bunny conversation/queue.
+      const bunnyMsgCountBeforeMiniApp =
+        p0QueueServer.engine.getSnapshot().state.bunny.messages.length;
+      const miniAppTurn1 = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-turn-1',
+          deliveryMode: 'send',
+          text: 'MiniAppTurnOneActive',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(miniAppTurn1.status, 200);
+      assert.equal(
+        miniAppTurn1.json<SendConversationResult>().deliveryMode,
+        'send',
+      );
+
+      // Duplicate requestId while running is idempotent.
+      const miniAppTurn1Replay = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-turn-1',
+          deliveryMode: 'send',
+          text: 'MiniAppTurnOneActive',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(miniAppTurn1Replay.status, 200);
+
+      // Plain send while MiniApp is busy must return 409 without killing Turn 1 or mutating messages.
+      const miniAppBusySend = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-busy-fail',
+          deliveryMode: 'send',
+          text: 'MiniAppMustNotKillTurn1',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(miniAppBusySend.status, 409);
+
+      // Steer and enqueue on MiniApp while busy.
+      const miniAppSteer = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-steer-1',
+          deliveryMode: 'steer',
+          text: 'MiniAppSteerHint',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(miniAppSteer.status, 200);
+      assert.equal(
+        miniAppSteer.json<SendConversationResult>().deliveryMode,
+        'steer',
+      );
+
+      const miniAppEnqueue = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-enq-1',
+          deliveryMode: 'enqueue',
+          text: 'MiniAppQueuedFollowUp',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(miniAppEnqueue.status, 200);
+      assert.equal(
+        miniAppEnqueue.json<SendConversationResult>().deliveryMode,
+        'enqueue',
+      );
+
+      await p0QueueServer.engine.waitForIdle();
+      const miniAppDetailAfterQueue =
+        p0QueueServer.engine.getMiniAppDetail('notes');
+      const miniAppAssistantReplies = miniAppDetailAfterQueue.messages
+        .filter((m) => m.kind === 'assistant')
+        .map((m) => (m.kind === 'assistant' ? m.text : ''));
+      assert.equal(
+        miniAppAssistantReplies.length,
+        2,
+        'MiniApp Turn 1 + 1 queued turn must both complete',
+      );
+      assert.ok(
+        miniAppAssistantReplies[0].includes('MiniAppTurnOneActive') &&
+          miniAppAssistantReplies[0].includes('MiniAppSteerHint'),
+        'MiniApp active Turn 1 must finish non-destructively and reflect steered input',
+      );
+      assert.ok(
+        miniAppAssistantReplies[1].includes('MiniAppQueuedFollowUp'),
+        'MiniApp queued message must auto-drain after active turn finishes',
+      );
+      assert.ok(
+        !miniAppDetailAfterQueue.messages.some(
+          (m) => m.kind === 'user' && m.text === 'MiniAppMustNotKillTurn1',
+        ),
+        'Rejected 409 busy send must leave MiniApp conversation history clean',
+      );
+      assert.equal(
+        p0QueueServer.engine.getSnapshot().state.bunny.messages.length,
+        bunnyMsgCountBeforeMiniApp,
+        'MiniApp send/steer/enqueue must never leak into Bunny conversation messages',
+      );
+
       pass(
-        'P0 non-destructive send/steer/enqueue, queue CRUD, revision guards, SSE & auto-drain verified',
+        'P0 non-destructive send/steer/enqueue (Bunny & MiniApp), queue CRUD, revision guards, SSE & auto-drain verified',
       );
     } finally {
       queueSseRes?.destroy();
@@ -4715,8 +4974,10 @@ export async function runM1ServerVerify(
         details: Record<string, DetailState>;
         miniAppSegmentSeq: Record<string, number>;
       };
+      const atomicAppDetail = rawState.details.atomicapp;
+      assert.ok(atomicAppDetail, 'atomicapp detail must exist in raw state');
       rawState.details.atomicapp = {
-        ...rawState.details.atomicapp,
+        ...atomicAppDetail,
         segmentId: 'miniapp-atomicapp-seg-3',
       };
       rawState.miniAppSegmentSeq.atomicapp = 3;
@@ -4891,10 +5152,10 @@ export async function runM1ServerVerify(
       liveHost2.cliService.getSession = (async () => {
         throw new Error('SQLITE_BUSY: transient database lock');
       }) as typeof liveHost2.cliService.getSession;
-      const liveServer2 = p0R2Live2;
-      assert.ok(liveServer2, 'expected p0R2Live2 to be initialized');
+      const live2 = p0R2Live2;
+      assert.ok(live2, 'p0R2Live2 must be started');
       await assert.rejects(
-        () => liveServer2.engine.ensureMiniAppHiddenRuntimeSession('replayapp'),
+        () => live2.engine.ensureMiniAppHiddenRuntimeSession('replayapp'),
         /SQLITE_BUSY/,
       );
       assert.equal(
@@ -5116,6 +5377,7 @@ export async function runM1ServerVerify(
       // Replace registered file (or its parent directory via unprivileged Windows NTFS junction)
       // with a link pointing to another target -> must reject with ATTACHMENT_CHANGED.
       const registeredRef = r2Refs[2];
+      assert.ok(registeredRef, 'expected third registered attachment ref');
       unlinkSync(origSwapPath);
       try {
         symlinkSync(swappedSecretPath, origSwapPath, 'file');
@@ -5321,10 +5583,10 @@ export async function runM1ServerVerify(
         'Unchanged 50-item MiniApp sync must emit 0 miniapp.changed events',
       );
 
-      const app0 = liveMiniApps[0];
-      assert.ok(app0, 'liveMiniApps[0] must exist');
       // Single MiniApp change -> 1 state write, 1 settings write
-      app0.runtime = { status: 'failed', errorCode: 'BOOM' };
+      const liveMiniApp0 = liveMiniApps[0];
+      assert.ok(liveMiniApp0, 'expected liveMiniApps[0]');
+      liveMiniApp0.runtime = { status: 'failed', errorCode: 'BOOM' };
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
       assert.equal(
@@ -5341,9 +5603,10 @@ export async function runM1ServerVerify(
 
       // 10 of 50 MiniApps change -> 1 state write, <= 1 settings write
       for (let i = 0; i < 10; i += 1) {
-        const entry = liveMiniApps[i];
-        assert.ok(entry, `liveMiniApps[${i}] must exist`);
-        entry.displayName = `Renamed App ${i}`;
+        const liveApp = liveMiniApps[i];
+        if (liveApp) {
+          liveApp.displayName = `Renamed App ${i}`;
+        }
       }
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
@@ -5394,7 +5657,7 @@ export async function runM1ServerVerify(
         'plugin.json',
       );
       const app00MiniAppJson = path.join(app00Root, 'miniapp', 'miniapp.json');
-      app0.displayName = undefined;
+      liveMiniApp0.displayName = undefined;
       writeFileSync(
         app00PluginJson,
         JSON.stringify({
@@ -5535,9 +5798,9 @@ export async function runM1ServerVerify(
 
       // Batched flush failure retry: persistState failure must not skip flushSettings,
       // and next 0-change sync must retry persistState until it succeeds.
-      const app4 = liveMiniApps[4];
-      assert.ok(app4, 'liveMiniApps[4] must exist');
-      app4.displayName = 'Retry State App 4';
+      const liveMiniApp4 = liveMiniApps[4];
+      assert.ok(liveMiniApp4, 'expected liveMiniApps[4]');
+      liveMiniApp4.displayName = 'Retry State App 4';
       let failNextStatePersist = true;
       internal.persistState = () => {
         if (failNextStatePersist) {
@@ -5580,9 +5843,9 @@ export async function runM1ServerVerify(
       assert.equal(settingsWrites, 0);
 
       // Batched flush failure retry: persistSettings failure must retry on next 0-change sync.
-      const app5 = liveMiniApps[5];
-      assert.ok(app5, 'liveMiniApps[5] must exist');
-      app5.displayName = 'Retry Settings App 5';
+      const liveMiniApp5 = liveMiniApps[5];
+      assert.ok(liveMiniApp5, 'expected liveMiniApps[5]');
+      liveMiniApp5.displayName = 'Retry Settings App 5';
       let failNextSettingsPersist = true;
       internal.settings.persistSettings = () => {
         if (failNextSettingsPersist) {
@@ -5621,7 +5884,7 @@ export async function runM1ServerVerify(
       assert.equal(settingsWrites, 0);
 
       // Mid-loop exception in syncMiniAppsFromLiveRuntime must still flush partial mutations in finally
-      app0.displayName = 'Partial Flush App 0';
+      liveMiniApp0.displayName = 'Partial Flush App 0';
       const origSyncGrant = internal.miniAppAgentGateway.syncGrant.bind(
         internal.miniAppAgentGateway,
       );
@@ -5678,10 +5941,10 @@ export async function runM1ServerVerify(
       );
 
       // Single task change -> 1 state write, 1 task.changed event
-      const task0 = dispatchedTasks[0];
-      assert.ok(task0, 'dispatchedTasks[0] must exist');
-      task0.assignmentCompletionState = 'completed';
-      task0.updatedAtMs = baseTime + 500_000;
+      const firstDispatchedTask = dispatchedTasks[0];
+      assert.ok(firstDispatchedTask, 'expected dispatchedTasks[0]');
+      firstDispatchedTask.assignmentCompletionState = 'completed';
+      firstDispatchedTask.updatedAtMs = baseTime + 500_000;
       resetCounters();
       await internal.syncTasksFromLiveRuntime(fakeHost);
       assert.equal(
@@ -5698,9 +5961,10 @@ export async function runM1ServerVerify(
       // 5 of 50 tasks change -> 1 state write, 5 task.changed events
       for (let i = 1; i <= 5; i += 1) {
         const task = dispatchedTasks[i];
-        assert.ok(task, `dispatchedTasks[${i}] must exist`);
-        task.title = `Updated Task ${i}`;
-        task.updatedAtMs = baseTime + 600_000 + i * 1000;
+        if (task) {
+          task.title = `Updated Task ${i}`;
+          task.updatedAtMs = baseTime + 600_000 + i * 1000;
+        }
       }
       resetCounters();
       await internal.syncTasksFromLiveRuntime(fakeHost);
@@ -5716,10 +5980,10 @@ export async function runM1ServerVerify(
       );
 
       // Task sync persistState failure must retry on next 0-change sync without duplicating task.changed
-      const task6 = dispatchedTasks[6];
-      assert.ok(task6, 'dispatchedTasks[6] must exist');
-      task6.title = 'Retry Task 6';
-      task6.updatedAtMs = baseTime + 650_000;
+      const retryTask6 = dispatchedTasks[6];
+      assert.ok(retryTask6, 'expected dispatchedTasks[6]');
+      retryTask6.title = 'Retry Task 6';
+      retryTask6.updatedAtMs = baseTime + 650_000;
       let failNextTaskPersist = true;
       internal.persistState = () => {
         if (failNextTaskPersist) {

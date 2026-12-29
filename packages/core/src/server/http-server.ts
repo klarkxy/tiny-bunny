@@ -59,7 +59,6 @@ import {
   validateSendConversationInput,
   validateSettingsChange,
   validateUpdateQueuedMessageInput,
-  validateWish,
   verifyBearerToken,
 } from './validation.js';
 
@@ -398,13 +397,6 @@ export function createCoreHttpServer(
       return;
     }
 
-    if (method === 'POST' && pathname === '/v1/wish') {
-      const body = validateWish(await readJsonBody(req));
-      await engine.submitWish(body);
-      sendNoContent(res);
-      return;
-    }
-
     if (method === 'POST' && pathname === '/v1/turn-over') {
       await engine.turnOverBunny('manual');
       sendNoContent(res);
@@ -620,15 +612,6 @@ export function createCoreHttpServer(
     if (match && method === 'GET') {
       const id = decodeSegment(match[1]);
       sendJson(res, 200, engine.getMiniAppDetail(id));
-      return;
-    }
-
-    match = /^\/v1\/miniapps\/([^/]+)\/chat$/u.exec(pathname);
-    if (match && method === 'POST') {
-      const id = decodeSegment(match[1]);
-      const body = validateWish(await readJsonBody(req));
-      await engine.chatMiniApp(id, body);
-      sendNoContent(res);
       return;
     }
 

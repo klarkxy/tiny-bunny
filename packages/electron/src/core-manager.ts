@@ -172,7 +172,6 @@ import type {
   TurnOverConfirmation,
   TurnOverResult,
   UpdateQueuedMessageInput,
-  Wish,
 } from '@tiny-bunny/shared-contract';
 import { buildCoreChildEnv } from './env-guard.ts';
 
@@ -419,16 +418,17 @@ export function resolveElectronDataDir(
 
 function resolveDefaultCoreEntry(): string {
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));
-  const primaryCandidate = path.resolve(moduleDir, '../core/core-daemon.js');
   const candidates = [
-    primaryCandidate,
+    path.resolve(moduleDir, '../core/core-daemon.js'),
     path.resolve(moduleDir, '../../dist/core/core-daemon.js'),
     path.resolve(process.cwd(), 'dist/core/core-daemon.js'),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
-  return primaryCandidate;
+  return (
+    candidates[0] ?? path.resolve(process.cwd(), 'dist/core/core-daemon.js')
+  );
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -998,10 +998,6 @@ export class CoreManager {
 
   getSnapshot(): Promise<CoreSnapshot> {
     return this.request<CoreSnapshot>('GET', '/v1/snapshot');
-  }
-
-  wish(input: Wish): Promise<void> {
-    return this.request<void>('POST', '/v1/wish', input);
   }
 
   turnOver(): Promise<void> {
@@ -2708,14 +2704,6 @@ export class CoreManager {
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/stop`,
       {},
-    );
-  }
-
-  chatMiniApp(appId: string, input: Wish): Promise<void> {
-    return this.request<void>(
-      'POST',
-      `/v1/miniapps/${encodeURIComponent(appId)}/chat`,
-      input,
     );
   }
 

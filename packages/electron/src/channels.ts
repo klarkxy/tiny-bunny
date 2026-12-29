@@ -9,7 +9,6 @@ export interface BunnyShellBridge {
 
 export const IPC_CHANNELS = {
   getSnapshot: 'tiny-bunny:get-snapshot',
-  wish: 'tiny-bunny:wish',
   turnOver: 'tiny-bunny:turn-over',
   stopAll: 'tiny-bunny:stop-all',
   replyPermission: 'tiny-bunny:reply-permission',
@@ -24,7 +23,6 @@ export const IPC_CHANNELS = {
   updateMiniAppPlugins: 'tiny-bunny:update-miniapp-plugins',
   openMiniApp: 'tiny-bunny:open-miniapp',
   stopMiniApp: 'tiny-bunny:stop-miniapp',
-  chatMiniApp: 'tiny-bunny:chat-miniapp',
   turnOverMiniApp: 'tiny-bunny:turn-over-miniapp',
   chooseFolder: 'tiny-bunny:choose-folder',
   resolveDroppedFiles: 'tiny-bunny:resolve-dropped-files',
