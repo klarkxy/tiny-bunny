@@ -41,6 +41,8 @@ import type { CliChatDrawerTab } from './CliChatPanels'
 import { CliExtensionsPanel } from './CliExtensionsPanel'
 import { CliSecurityPanel } from './CliSecurityPanel'
 
+const HISTORY_SEARCH_DEBOUNCE_MS = 150
+
 const BOARD_TABS: Record<BoardTab, string> = {
   tasks: '任务',
   library: '抽屉',
@@ -151,6 +153,39 @@ export function Board({
   onTellBunny,
 }: BoardProps) {
   const [query, setQuery] = useState('')
+  const onSearchRef = useRef(onSearch)
+  onSearchRef.current = onSearch
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const lastDispatchedQueryRef = useRef('')
+
+  useEffect(() => {
+    return () => {
+      const hadPending = searchTimerRef.current !== undefined
+      if (hadPending) {
+        clearTimeout(searchTimerRef.current)
+        searchTimerRef.current = undefined
+      }
+      if (lastDispatchedQueryRef.current !== '' || hadPending) {
+        lastDispatchedQueryRef.current = ''
+        onSearchRef.current?.('')
+      }
+    }
+  }, [])
+
+  const handleSearchChange = (value: string) => {
+    setQuery(value)
+    if (searchTimerRef.current !== undefined) {
+      clearTimeout(searchTimerRef.current)
+      searchTimerRef.current = undefined
+    }
+    if (!onSearchRef.current) return
+    searchTimerRef.current = setTimeout(() => {
+      searchTimerRef.current = undefined
+      lastDispatchedQueryRef.current = value
+      onSearchRef.current?.(value)
+    }, HISTORY_SEARCH_DEBOUNCE_MS)
+  }
+
   const selectedTask =
     tab === 'tasks' && selectedTaskId
       ? board.tasks.find(t => t.id === selectedTaskId) ?? null
@@ -736,10 +771,7 @@ export function Board({
               aria-label="搜索原话和最终答复"
               placeholder="搜索原话和最终答复"
               value={query}
-              onChange={e => {
-                setQuery(e.target.value)
-                onSearch?.(e.target.value)
-              }}
+              onChange={e => handleSearchChange(e.target.value)}
             />
             {historyResults.length ? (
               historyResults.map((item, i) => (
