@@ -266,6 +266,13 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const turnOverConfirmationsRef =
     useRef<Record<string, TurnOverConfirmation>>(turnOverConfirmations)
   const historySearchSeq = useRef(0)
+  const navigationSeqRef = useRef(0)
+  const tasksVersionRef = useRef(0)
+  const libraryVersionRef = useRef(0)
+  const autoArtifactDraftsRef = useRef<
+    Record<string, { readonly artifactId: string; readonly text: string }>
+  >({})
+  const autoArtifactAttachmentIdsRef = useRef<Record<string, string>>({})
   shellRef.current = liveShell
   queuesRef.current = queues
   turnOverConfirmationsRef.current = turnOverConfirmations
@@ -427,6 +434,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         setCoreDisconnected(false)
         eventBatcherRef.current?.clear()
         shellRef.current = snapshot.state
+        tasksVersionRef.current += 1
+        libraryVersionRef.current += 1
         setLiveShell(snapshot.state)
         const restoredDrafts: Record<string, string> = {}
         for (const [detailAppId, detail] of Object.entries(snapshot.state.details)) {
@@ -449,6 +458,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         batcher = createCoreEventBatcher({
           onApply: batch => {
             if (cancelled) return
+            for (const ev of batch) {
+              if (ev.type === 'task.changed') tasksVersionRef.current += 1
+              else if (ev.type === 'library.added') libraryVersionRef.current += 1
+            }
             setLiveShell(prev => applyCoreEvents(prev, batch))
           },
         })
@@ -719,15 +732,25 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, [conversationKey, messages, card?.id])
 
   const enter = useCallback(
-    (next?: MiniApp) => {
+    (
+      next?: MiniApp,
+      options?: { readonly artifactId?: string; readonly navSeq?: number },
+    ) => {
+      const navSeq = options?.navSeq ?? ++navigationSeqRef.current
       setAppId(next?.id)
       show(undefined)
       toggle(false)
       if (next) {
         const targetKey = toConversationKey(next.id)
-        void liveBridge.openMiniApp(next.id).catch(err => {
-          notify(err instanceof Error ? err.message : `打开小程序「${next.name}」失败`)
-        })
+        void liveBridge
+          .openMiniApp(
+            next.id,
+            options?.artifactId ? { artifactId: options.artifactId } : undefined,
+          )
+          .catch(err => {
+            if (navSeq !== navigationSeqRef.current) return
+            notify(err instanceof Error ? err.message : `打开小程序「${next.name}」失败`)
+          })
         void liveBridge
           .getMiniAppDetail(next.id)
           .then(detail => {
@@ -735,7 +758,11 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               ...prev,
               details: { ...prev.details, [next.id]: detail },
             }))
-            if (typeof detail.draft === 'string' && detail.draft.length > 0) {
+            if (
+              navSeq === navigationSeqRef.current &&
+              typeof detail.draft === 'string' &&
+              detail.draft.length > 0
+            ) {
               setDrafts(prev => (prev[targetKey] ? prev : { ...prev, [targetKey]: detail.draft! }))
             }
           })
@@ -747,8 +774,12 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   const handleRetryMiniApp = useCallback(
     (targetAppId: string) => {
+      const activeArtifactId = shellRef.current.details[targetAppId]?.activeArtifact?.artifactId
       void liveBridge
-        .openMiniApp(targetAppId)
+        .openMiniApp(
+          targetAppId,
+          activeArtifactId ? { artifactId: activeArtifactId } : undefined,
+        )
         .then(() => liveBridge.listMiniApps())
         .then(list => {
           setLiveShell(prev => ({ ...prev, board: { ...prev.board, miniapps: list } }))
@@ -763,6 +794,114 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const handleReadTaskMessages = useCallback(
     (sessionId: string) => liveBridge.readMessages(sessionId),
     [liveBridge],
+  )
+
+  const boardMiniAppsRef = useRef(liveShell.board.miniapps)
+  boardMiniAppsRef.current = liveShell.board.miniapps
+  const draftsRef = useRef(drafts)
+  draftsRef.current = drafts
+
+  const handleOpenArtifact = useCallback(
+    async (artifactId: string, mode?: 'miniapp' | 'system' | 'link') => {
+      if (!liveBridge.openArtifact) {
+        notify('当前运行环境暂不支持打开成果。')
+        return
+      }
+      const navSeq = ++navigationSeqRef.current
+      try {
+        const opened = await liveBridge.openArtifact(artifactId, mode)
+        if (navSeq !== navigationSeqRef.current) return
+        if (opened.mode === 'miniapp') {
+          const targetApp = boardMiniAppsRef.current.find(a => a.id === opened.appId)
+          if (targetApp) {
+            const targetKey = toConversationKey(targetApp.id)
+            const activeArtifact = {
+              artifactId: opened.artifactId,
+              title: opened.title,
+              kind: opened.kind ?? ('file' as const),
+              ...(opened.spaceId ? { spaceId: opened.spaceId } : {}),
+              ...(opened.spaceName ? { spaceName: opened.spaceName } : {}),
+              ...(opened.attachment ? { attachment: opened.attachment } : {}),
+            }
+            setLiveShell(prev => {
+              const existingDetail = prev.details[targetApp.id]
+              if (!existingDetail) return prev
+              return {
+                ...prev,
+                details: {
+                  ...prev.details,
+                  [targetApp.id]: {
+                    ...existingDetail,
+                    activeArtifact,
+                  },
+                },
+              }
+            })
+            if (opened.attachment) {
+              const nextAttachment = opened.attachment
+              const prevAutoAttachmentId = autoArtifactAttachmentIdsRef.current[targetKey]
+              autoArtifactAttachmentIdsRef.current[targetKey] = nextAttachment.id
+              setPendingAttachments(prev => {
+                const kept = (prev[targetKey] ?? []).filter(
+                  item => item.id !== prevAutoAttachmentId && item.id !== nextAttachment.id,
+                )
+                return { ...prev, [targetKey]: [...kept, nextAttachment] }
+              })
+            }
+            const autoDraft = opened.spaceName
+              ? `请帮我基于成果「${opened.title}」（${opened.spaceName}）继续修改：`
+              : `请帮我基于成果「${opened.title}」继续修改：`
+            const currentDraftSnapshot = draftsRef.current[targetKey] ?? ''
+            const prevAuto = autoArtifactDraftsRef.current[targetKey]
+            const shouldReplaceDraft =
+              !currentDraftSnapshot ||
+              (prevAuto !== undefined && currentDraftSnapshot === prevAuto.text)
+            if (shouldReplaceDraft) {
+              autoArtifactDraftsRef.current[targetKey] = {
+                artifactId: opened.artifactId,
+                text: autoDraft,
+              }
+              setDrafts(prev => ({ ...prev, [targetKey]: autoDraft }))
+            }
+            enter(targetApp, { artifactId: opened.artifactId, navSeq })
+            if (!shouldReplaceDraft) {
+              notify(`已将成果「${opened.title}」带入「${targetApp.name}」（保留你已输入的草稿）`)
+            }
+          } else {
+            notify(`未找到可用小程序「${opened.appId}」`)
+          }
+        } else if (opened.mode === 'link') {
+          notify(`已在浏览器打开「${opened.title}」`)
+        } else {
+          notify(`已打开「${opened.title}」`)
+        }
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '打开成果失败')
+        const libVerBeforeRefresh = libraryVersionRef.current
+        const tasksVerBeforeRefresh = tasksVersionRef.current
+        void liveBridge
+          .listLibrary()
+          .then(library => {
+            if (libraryVersionRef.current !== libVerBeforeRefresh) return
+            setLiveShell(prev => ({
+              ...prev,
+              board: { ...prev.board, library },
+            }))
+          })
+          .catch(() => undefined)
+        void liveBridge
+          .listTasks()
+          .then(tasks => {
+            if (tasksVersionRef.current !== tasksVerBeforeRefresh) return
+            setLiveShell(prev => ({
+              ...prev,
+              board: { ...prev.board, tasks },
+            }))
+          })
+          .catch(() => undefined)
+      }
+    },
+    [liveBridge, enter],
   )
 
   const handleSearchHistory = useCallback(
@@ -783,6 +922,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const handleTellBunny = useCallback((text: string) => {
     const trimmed = text.trim()
     if (!trimmed) return
+    navigationSeqRef.current += 1
     setDrafts(prev => {
       const current = prev.bunny?.trim()
       return { ...prev, bunny: current ? `${current}\n${trimmed}` : trimmed }
@@ -794,6 +934,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, [])
 
   const handleFocusPendingCard = useCallback(() => {
+    navigationSeqRef.current += 1
     setAppId(undefined)
     toggle(false)
     show(undefined)
@@ -1567,17 +1708,19 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   const handleOpenMiniAppFromSettings = useCallback(
     (pluginId: string) => {
+      const navSeq = ++navigationSeqRef.current
       const matched = shellRef.current.board.miniapps.find(a => a.id === pluginId)
       if (matched) {
-        enter(matched)
+        enter(matched, { navSeq })
         return
       }
       void liveBridge
         .listMiniApps()
         .then(list => {
           setLiveShell(prev => ({ ...prev, board: { ...prev.board, miniapps: list } }))
+          if (navSeq !== navigationSeqRef.current) return
           const fresh = list.find(a => a.id === pluginId)
-          if (fresh) enter(fresh)
+          if (fresh) enter(fresh, { navSeq })
           else notify('该插件对应的小程序尚未就绪，请稍后刷新重试')
         })
         .catch(() => notify('打开小程序失败，请稍后重试'))
@@ -1777,6 +1920,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           onRetryOpen={handleRetryMiniApp}
           onTellBunny={handleTellBunny}
           board={liveShell.board}
+          activeArtifact={appDetail?.activeArtifact}
         />
       ) : (
         panel &&
@@ -1793,6 +1937,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             onSearch={handleSearchHistory}
             onOpenCliPanel={openChatDrawer}
             onReadTaskMessages={handleReadTaskMessages}
+            onOpenArtifact={liveBridge.openArtifact ? handleOpenArtifact : undefined}
             cliBridges={liveBridge.cliBridges}
             onStopTask={hasRealtime ? handleStopTask : undefined}
             onFocusPendingCard={handleFocusPendingCard}

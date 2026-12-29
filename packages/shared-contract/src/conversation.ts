@@ -26,9 +26,19 @@ export interface Wish {
   folders: readonly FolderRef[]
 }
 
+export type ArtifactKind = 'document' | 'table' | 'image' | 'file' | 'link'
+export type ArtifactRole = 'deliverable' | 'evidence'
+export type ArtifactFileStatus = 'available' | 'missing' | 'unavailable'
+
 export interface ArtifactRef {
   id: string
   title: string
+  kind?: ArtifactKind
+  role?: ArtifactRole
+  fileStatus?: ArtifactFileStatus
+  spaceId?: string
+  sessionId?: string
+  appId?: string
 }
 interface TimedItem {
   id: string
