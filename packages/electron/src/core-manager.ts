@@ -448,6 +448,18 @@ interface ActiveSubscription {
   close(): void
 }
 
+interface SseStreamOptions {
+  buildPath: () => string
+  httpErrorPrefix: string
+  onFrame: (parsed: unknown) => void
+  onError?: (error: Error) => void
+  onDescriptorError?: () => void
+  onBeforeRequest?: (descriptor: CoreIpcDescriptor) => void
+  onHttpErrorStatus?: (statusCode: number | undefined) => void
+  onConnected?: (descriptor: CoreIpcDescriptor, isClosed: () => boolean) => void
+  onDisconnect?: () => void
+}
+
 /**
  * Owns the Core sidecar process lifecycle, ipc.json + ownerToken credentials,
  * MiniApp viewTokens, and authenticated loopback HTTP/SSE communication.
@@ -2124,20 +2136,10 @@ export class CoreManager {
     return this.request<Settings>('POST', '/v1/folders/grants', input)
   }
 
-  /**
-   * Opens an authenticated SSE stream (`GET /v1/events?afterCursor=...`) in Electron Main
-   * and forwards parsed `CoreEvent` records to the caller. Automatically reconnects from
-   * the latest applied cursor if the connection drops while active.
-   */
-  subscribeEvents(
-    options: EventSubscription,
-    onEvent: (event: CoreEvent) => void,
-    onError?: (error: Error) => void,
-  ): () => void {
+  private subscribeSseStream(options: SseStreamOptions): () => void {
     let closed = false
     let currentReq: http.ClientRequest | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
-    let lastCursor = options.afterCursor
     let backoffMs = 400
 
     const scheduleReconnect = () => {
@@ -2156,18 +2158,20 @@ export class CoreManager {
       try {
         descriptor = await this.ensureDescriptor()
       } catch (error) {
-        onError?.(error instanceof Error ? error : new Error(String(error)))
+        options.onDescriptorError?.()
+        options.onError?.(error instanceof Error ? error : new Error(String(error)))
         scheduleReconnect()
         return
       }
       if (closed || this.stopping) return
 
-      const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
+      options.onBeforeRequest?.(descriptor)
+
       const req = http.request(
         {
           hostname: '127.0.0.1',
           port: descriptor.port,
-          path: `/v1/events${query}`,
+          path: options.buildPath(),
           method: 'GET',
           headers: {
             Authorization: `Bearer ${descriptor.ownerToken}`,
@@ -2181,16 +2185,20 @@ export class CoreManager {
             res.resume()
             if (res.statusCode === 401) {
               this.descriptor = undefined
-            } else if (res.statusCode === 409 || res.statusCode === 410) {
-              // Cursor fell outside the Core retention window; resume from live edge on next retry.
-              lastCursor = undefined
             }
-            onError?.(new CoreHttpError(res.statusCode ?? 0, `SSE returned HTTP ${res.statusCode}`))
+            options.onHttpErrorStatus?.(res.statusCode)
+            options.onError?.(
+              new CoreHttpError(
+                res.statusCode ?? 0,
+                `${options.httpErrorPrefix} ${res.statusCode}`,
+              ),
+            )
             scheduleReconnect()
             return
           }
 
           backoffMs = 400
+          options.onConnected?.(descriptor, () => closed)
           let buffer = ''
           let dataLines: string[] = []
 
@@ -2200,11 +2208,8 @@ export class CoreManager {
             dataLines = []
             if (!rawData) return
             try {
-              const parsed = JSON.parse(rawData) as CoreEvent
-              if (parsed && typeof parsed === 'object' && typeof parsed.cursor === 'string') {
-                lastCursor = parsed.cursor
-                onEvent(parsed)
-              }
+              const parsed: unknown = JSON.parse(rawData)
+              options.onFrame(parsed)
             } catch {
               // Ignore malformed frames or heartbeats.
             }
@@ -2230,12 +2235,14 @@ export class CoreManager {
           res.on('end', () => {
             flushFrame()
             if (!closed && !this.stopping) {
+              options.onDisconnect?.()
               scheduleReconnect()
             }
           })
           res.on('error', (error) => {
             if (!closed && !this.stopping) {
-              onError?.(error)
+              options.onDisconnect?.()
+              options.onError?.(error)
               scheduleReconnect()
             }
           })
@@ -2245,7 +2252,8 @@ export class CoreManager {
       currentReq = req
       req.on('error', (error) => {
         if (!closed && !this.stopping) {
-          onError?.(error)
+          options.onDisconnect?.()
+          options.onError?.(error)
           scheduleReconnect()
         }
       })
@@ -2278,6 +2286,41 @@ export class CoreManager {
   }
 
   /**
+   * Opens an authenticated SSE stream (`GET /v1/events?afterCursor=...`) in Electron Main
+   * and forwards parsed `CoreEvent` records to the caller. Automatically reconnects from
+   * the latest applied cursor if the connection drops while active.
+   */
+  subscribeEvents(
+    options: EventSubscription,
+    onEvent: (event: CoreEvent) => void,
+    onError?: (error: Error) => void,
+  ): () => void {
+    let lastCursor = options.afterCursor
+
+    return this.subscribeSseStream({
+      buildPath: () => {
+        const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
+        return `/v1/events${query}`
+      },
+      httpErrorPrefix: 'SSE returned HTTP',
+      onError,
+      onHttpErrorStatus: (statusCode) => {
+        if (statusCode === 409 || statusCode === 410) {
+          // Cursor fell outside the Core retention window; resume from live edge on next retry.
+          lastCursor = undefined
+        }
+      },
+      onFrame: (parsed) => {
+        const event = parsed as CoreEvent
+        if (event && typeof event === 'object' && typeof event.cursor === 'string') {
+          lastCursor = event.cursor
+          onEvent(event)
+        }
+      },
+    })
+  }
+
+  /**
    * Opens an authenticated SSE stream (`GET /v1/conversations/:id/queue/events`) in Electron Main
    * and forwards parsed `ConversationQueueEvent` records to the caller.
    */
@@ -2287,21 +2330,18 @@ export class CoreManager {
     onEvent: (event: ConversationQueueEvent) => void,
     onError?: (error: Error) => void,
   ): () => void {
-    let closed = false
-    let currentReq: http.ClientRequest | undefined
-    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
     let lastCursor = options.afterCursor
     let connectedInstanceKey: string | undefined
     let needsAuthoritativeSync = true
     let syncSeq = 0
     let connectionLiveEventSeq = 0
-    let backoffMs = 400
     const encodedConversationId = encodeURIComponent(conversationId)
 
     const syncAuthoritativeQueue = async (
       descriptor: CoreIpcDescriptor,
       seq: number,
       startLiveEventSeq: number,
+      isClosed: () => boolean,
     ) => {
       try {
         const queue = await this.rawJsonRequest<ConversationQueue>(
@@ -2310,7 +2350,7 @@ export class CoreManager {
           `/v1/conversations/${encodedConversationId}/queue`,
         )
         if (
-          closed ||
+          isClosed() ||
           this.stopping ||
           seq !== syncSeq ||
           connectionLiveEventSeq !== startLiveEventSeq
@@ -2326,179 +2366,66 @@ export class CoreManager {
           })
         }
       } catch (error) {
-        if (!closed && !this.stopping && seq === syncSeq) {
+        if (!isClosed() && !this.stopping && seq === syncSeq) {
           needsAuthoritativeSync = true
           onError?.(error instanceof Error ? error : new Error(String(error)))
         }
       }
     }
 
-    const scheduleReconnect = () => {
-      if (closed || this.stopping || reconnectTimer) return
-      const wait = backoffMs
-      backoffMs = Math.min(backoffMs * 2, 5_000)
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = undefined
-        void connect()
-      }, wait)
-    }
-
-    const connect = async () => {
-      if (closed || this.stopping) return
-      let descriptor: CoreIpcDescriptor
-      try {
-        descriptor = await this.ensureDescriptor()
-      } catch (error) {
-        needsAuthoritativeSync = true
-        onError?.(error instanceof Error ? error : new Error(String(error)))
-        scheduleReconnect()
-        return
-      }
-      if (closed || this.stopping) return
-
-      const instanceKey = `${descriptor.pid}:${descriptor.port}:${descriptor.ownerToken}`
-      if (connectedInstanceKey && connectedInstanceKey !== instanceKey) {
-        // Core restarted or switched instances; discard stale cursor and force full snapshot resync.
-        lastCursor = undefined
-        needsAuthoritativeSync = true
-      }
-      connectedInstanceKey = instanceKey
-
-      const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
-      const req = http.request(
-        {
-          hostname: '127.0.0.1',
-          port: descriptor.port,
-          path: `/v1/conversations/${encodedConversationId}/queue/events${query}`,
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${descriptor.ownerToken}`,
-            Accept: 'text/event-stream',
-            'Cache-Control': 'no-cache',
-            Host: `127.0.0.1:${descriptor.port}`,
-          },
-        },
-        (res) => {
-          if (res.statusCode !== 200) {
-            res.resume()
-            if (res.statusCode === 401) {
-              this.descriptor = undefined
-              needsAuthoritativeSync = true
-            } else if (res.statusCode === 409 || res.statusCode === 410) {
-              lastCursor = undefined
-              needsAuthoritativeSync = true
-            }
-            onError?.(
-              new CoreHttpError(
-                res.statusCode ?? 0,
-                `Queue SSE returned HTTP ${res.statusCode}`,
-              ),
-            )
-            scheduleReconnect()
-            return
-          }
-
-          backoffMs = 400
-          if (needsAuthoritativeSync || !lastCursor) {
-            needsAuthoritativeSync = false
-            const seq = ++syncSeq
-            void syncAuthoritativeQueue(descriptor, seq, connectionLiveEventSeq)
-          }
-          let buffer = ''
-          let dataLines: string[] = []
-
-          const flushFrame = () => {
-            if (dataLines.length === 0) return
-            const rawData = dataLines.join('\n').trim()
-            dataLines = []
-            if (!rawData) return
-            try {
-              const parsed = JSON.parse(rawData) as ConversationQueueEvent
-              if (
-                parsed &&
-                typeof parsed === 'object' &&
-                parsed.type === 'queue.changed' &&
-                typeof parsed.cursor === 'string' &&
-                parsed.queue &&
-                typeof parsed.queue === 'object'
-              ) {
-                connectionLiveEventSeq += 1
-                lastCursor = parsed.cursor
-                onEvent(parsed)
-              }
-            } catch {
-              // Ignore malformed frames or heartbeats.
-            }
-          }
-
-          res.setEncoding('utf8')
-          res.on('data', (chunk: string) => {
-            if (closed) return
-            buffer += chunk.replace(/\r\n/g, '\n')
-            let newlineIdx = buffer.indexOf('\n')
-            while (newlineIdx !== -1) {
-              const line = buffer.slice(0, newlineIdx)
-              buffer = buffer.slice(newlineIdx + 1)
-              if (line === '') {
-                flushFrame()
-              } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trimStart())
-              }
-              newlineIdx = buffer.indexOf('\n')
-            }
-          })
-
-          res.on('end', () => {
-            flushFrame()
-            if (!closed && !this.stopping) {
-              if (!lastCursor) needsAuthoritativeSync = true
-              scheduleReconnect()
-            }
-          })
-          res.on('error', (error) => {
-            if (!closed && !this.stopping) {
-              if (!lastCursor) needsAuthoritativeSync = true
-              onError?.(error)
-              scheduleReconnect()
-            }
-          })
-        },
-      )
-
-      currentReq = req
-      req.on('error', (error) => {
-        if (!closed && !this.stopping) {
-          if (!lastCursor) needsAuthoritativeSync = true
-          onError?.(error)
-          scheduleReconnect()
-        }
-      })
-      req.end()
-    }
-
-    const handle: ActiveSubscription = {
-      close: () => {
-        if (closed) return
-        closed = true
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer)
-          reconnectTimer = undefined
-        }
-        if (currentReq) {
-          try {
-            currentReq.destroy()
-          } catch {
-            // Ignore stream abort errors.
-          }
-          currentReq = undefined
-        }
-        this.activeSubscriptions.delete(handle)
+    return this.subscribeSseStream({
+      buildPath: () => {
+        const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
+        return `/v1/conversations/${encodedConversationId}/queue/events${query}`
       },
-    }
-
-    this.activeSubscriptions.add(handle)
-    void connect()
-    return () => handle.close()
+      httpErrorPrefix: 'Queue SSE returned HTTP',
+      onError,
+      onDescriptorError: () => {
+        needsAuthoritativeSync = true
+      },
+      onBeforeRequest: (descriptor) => {
+        const instanceKey = `${descriptor.pid}:${descriptor.port}:${descriptor.ownerToken}`
+        if (connectedInstanceKey && connectedInstanceKey !== instanceKey) {
+          // Core restarted or switched instances; discard stale cursor and force full snapshot resync.
+          lastCursor = undefined
+          needsAuthoritativeSync = true
+        }
+        connectedInstanceKey = instanceKey
+      },
+      onHttpErrorStatus: (statusCode) => {
+        if (statusCode === 401) {
+          needsAuthoritativeSync = true
+        } else if (statusCode === 409 || statusCode === 410) {
+          lastCursor = undefined
+          needsAuthoritativeSync = true
+        }
+      },
+      onConnected: (descriptor, isClosed) => {
+        if (needsAuthoritativeSync || !lastCursor) {
+          needsAuthoritativeSync = false
+          const seq = ++syncSeq
+          void syncAuthoritativeQueue(descriptor, seq, connectionLiveEventSeq, isClosed)
+        }
+      },
+      onFrame: (parsed) => {
+        const event = parsed as ConversationQueueEvent
+        if (
+          event &&
+          typeof event === 'object' &&
+          event.type === 'queue.changed' &&
+          typeof event.cursor === 'string' &&
+          event.queue &&
+          typeof event.queue === 'object'
+        ) {
+          connectionLiveEventSeq += 1
+          lastCursor = event.cursor
+          onEvent(event)
+        }
+      },
+      onDisconnect: () => {
+        if (!lastCursor) needsAuthoritativeSync = true
+      },
+    })
   }
 
   /**
@@ -2509,151 +2436,22 @@ export class CoreManager {
     onSignal: (signal: MiniAppPresenterSignal) => void,
     onError?: (error: Error) => void,
   ): () => void {
-    let closed = false
-    let currentReq: http.ClientRequest | undefined
-    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
-    let backoffMs = 400
-
-    const scheduleReconnect = () => {
-      if (closed || this.stopping || reconnectTimer) return
-      const wait = backoffMs
-      backoffMs = Math.min(backoffMs * 2, 5_000)
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = undefined
-        void connect()
-      }, wait)
-    }
-
-    const connect = async () => {
-      if (closed || this.stopping) return
-      let descriptor: CoreIpcDescriptor
-      try {
-        descriptor = await this.ensureDescriptor()
-      } catch (error) {
-        onError?.(error instanceof Error ? error : new Error(String(error)))
-        scheduleReconnect()
-        return
-      }
-      if (closed || this.stopping) return
-
-      const req = http.request(
-        {
-          hostname: '127.0.0.1',
-          port: descriptor.port,
-          path: '/v1/miniapps/signals',
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${descriptor.ownerToken}`,
-            Accept: 'text/event-stream',
-            'Cache-Control': 'no-cache',
-            Host: `127.0.0.1:${descriptor.port}`,
-          },
-        },
-        (res) => {
-          if (res.statusCode !== 200) {
-            res.resume()
-            if (res.statusCode === 401) {
-              this.descriptor = undefined
-            }
-            onError?.(
-              new CoreHttpError(
-                res.statusCode ?? 0,
-                `MiniApp signals SSE returned HTTP ${res.statusCode}`,
-              ),
-            )
-            scheduleReconnect()
-            return
-          }
-
-          backoffMs = 400
-          let buffer = ''
-          let dataLines: string[] = []
-
-          const flushFrame = () => {
-            if (dataLines.length === 0) return
-            const rawData = dataLines.join('\n').trim()
-            dataLines = []
-            if (!rawData) return
-            try {
-              const parsed = JSON.parse(rawData) as MiniAppPresenterSignal
-              if (
-                parsed &&
-                typeof parsed === 'object' &&
-                typeof parsed.kind === 'string' &&
-                typeof parsed.appId === 'string'
-              ) {
-                onSignal(parsed)
-              }
-            } catch {
-              // Ignore malformed frames or heartbeats.
-            }
-          }
-
-          res.setEncoding('utf8')
-          res.on('data', (chunk: string) => {
-            if (closed) return
-            buffer += chunk.replace(/\r\n/g, '\n')
-            let newlineIdx = buffer.indexOf('\n')
-            while (newlineIdx !== -1) {
-              const line = buffer.slice(0, newlineIdx)
-              buffer = buffer.slice(newlineIdx + 1)
-              if (line === '') {
-                flushFrame()
-              } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trimStart())
-              }
-              newlineIdx = buffer.indexOf('\n')
-            }
-          })
-
-          res.on('end', () => {
-            flushFrame()
-            if (!closed && !this.stopping) {
-              scheduleReconnect()
-            }
-          })
-          res.on('error', (error) => {
-            if (!closed && !this.stopping) {
-              onError?.(error)
-              scheduleReconnect()
-            }
-          })
-        },
-      )
-
-      currentReq = req
-      req.on('error', (error) => {
-        if (!closed && !this.stopping) {
-          onError?.(error)
-          scheduleReconnect()
+    return this.subscribeSseStream({
+      buildPath: () => '/v1/miniapps/signals',
+      httpErrorPrefix: 'MiniApp signals SSE returned HTTP',
+      onError,
+      onFrame: (parsed) => {
+        const signal = parsed as MiniAppPresenterSignal
+        if (
+          signal &&
+          typeof signal === 'object' &&
+          typeof signal.kind === 'string' &&
+          typeof signal.appId === 'string'
+        ) {
+          onSignal(signal)
         }
-      })
-      req.end()
-    }
-
-    const handle: ActiveSubscription = {
-      close: () => {
-        if (closed) return
-        closed = true
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer)
-          reconnectTimer = undefined
-        }
-        if (currentReq) {
-          try {
-            currentReq.destroy()
-          } catch {
-            // Ignore stream abort errors.
-          }
-          currentReq = undefined
-        }
-        this.activeSubscriptions.delete(handle)
       },
-    }
-
-    this.activeSubscriptions.add(handle)
-    void connect()
-    return () => handle.close()
+    })
   }
 
   /**
