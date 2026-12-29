@@ -195,35 +195,36 @@ function createDefaultStoredSettings(): StoredSettingsFile {
   const hasEnvCustomOpenAiKey = Boolean(
     process.env.TINY_BUNNY_OPENAI_API_KEY?.trim(),
   );
-  const defaultEnvModel = envModels[0];
   const useEnvCustomDefault =
     !hasMiniMaxEnv &&
     envBaseUrl.length > 0 &&
-    defaultEnvModel !== undefined &&
+    envModels.length > 0 &&
     (isLoopbackUrl(envBaseUrl) || hasEnvCustomOpenAiKey);
 
-  const defaultRoles: ModelSettings = useEnvCustomDefault
-    ? {
-        bunny: {
-          providerId: CUSTOM_OPENAI_PROVIDER_ID,
-          modelId: defaultEnvModel,
-        },
-        planner: {
-          providerId: CUSTOM_OPENAI_PROVIDER_ID,
-          modelId: defaultEnvModel,
-        },
-        worker: {
-          providerId: CUSTOM_OPENAI_PROVIDER_ID,
-          modelId: defaultEnvModel,
-        },
-        detail: { inheritWorker: true },
-      }
-    : {
-        bunny: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
-        planner: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
-        worker: { providerId: 'minimax', modelId: 'MiniMax-M2.5' },
-        detail: { inheritWorker: true },
-      };
+  const firstEnvModel = envModels[0];
+  const defaultRoles: ModelSettings =
+    useEnvCustomDefault && firstEnvModel
+      ? {
+          bunny: {
+            providerId: CUSTOM_OPENAI_PROVIDER_ID,
+            modelId: firstEnvModel,
+          },
+          planner: {
+            providerId: CUSTOM_OPENAI_PROVIDER_ID,
+            modelId: firstEnvModel,
+          },
+          worker: {
+            providerId: CUSTOM_OPENAI_PROVIDER_ID,
+            modelId: firstEnvModel,
+          },
+          detail: { inheritWorker: true },
+        }
+      : {
+          bunny: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+          planner: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+          worker: { providerId: 'minimax', modelId: 'MiniMax-M2.5' },
+          detail: { inheritWorker: true },
+        };
 
   return {
     models: {
@@ -253,6 +254,7 @@ export class SettingsStore {
   readonly secretsPath: string;
   private stored: StoredSettingsFile;
   private secrets: PrivateSecretsFile;
+  private pendingPersist = false;
   private settingsLoadFailed = false;
 
   constructor(dataDir: string) {
@@ -477,6 +479,7 @@ export class SettingsStore {
   }
 
   private persistSettings(): void {
+    this.pendingPersist = true;
     // Strip any accidental secret fields defensively; API keys stay exclusively in private-secrets.json.
     const sanitized: StoredSettingsFile = {
       models: {
@@ -497,6 +500,7 @@ export class SettingsStore {
       preferences: this.stored.preferences,
     };
     writeJsonAtomic(this.settingsPath, sanitized);
+    this.pendingPersist = false;
   }
 
   private persistSecrets(): void {
@@ -699,13 +703,15 @@ export class SettingsStore {
     ];
     for (const provider of ordered) {
       if (Object.hasOwn(customProviders, provider.id)) {
-        const firstModel = this.resolveProviderModels(provider)[0];
+        const models = this.resolveProviderModels(provider);
+        const firstModel = models[0];
         if (firstModel !== undefined) {
           return { providerId: provider.id, modelId: firstModel };
         }
       }
       if (provider.id === 'minimax' && this.getApiKey('minimax')) {
-        const firstModel = this.resolveProviderModels(provider)[0];
+        const models = this.resolveProviderModels(provider);
+        const firstModel = models[0];
         if (firstModel !== undefined) {
           return { providerId: provider.id, modelId: firstModel };
         }
@@ -835,20 +841,49 @@ export class SettingsStore {
     };
   }
 
-  syncConnection(connection: Connection): void {
+  syncConnection(
+    connection: Connection,
+    options?: { readonly persist?: boolean },
+  ): boolean {
     const index = this.stored.connections.findIndex(
       (item) => item.id === connection.id,
     );
-    if (index >= 0) {
-      const existing = this.stored.connections[index];
-      this.stored.connections[index] = {
+    let changed = false;
+    const existing = index >= 0 ? this.stored.connections[index] : undefined;
+    if (existing) {
+      const next: Connection = {
         ...connection,
         enabled: existing.enabled,
         state: existing.enabled ? connection.state : 'disconnected',
       };
+      if (
+        existing.id !== next.id ||
+        existing.kind !== next.kind ||
+        existing.name !== next.name ||
+        existing.enabled !== next.enabled ||
+        existing.state !== next.state
+      ) {
+        this.stored.connections[index] = next;
+        changed = true;
+      }
     } else {
       this.stored.connections.push({ ...connection });
+      changed = true;
     }
+    if (changed) {
+      this.pendingPersist = true;
+    }
+    if (options?.persist !== false && (changed || this.pendingPersist)) {
+      this.persistSettings();
+    }
+    return changed || this.pendingPersist;
+  }
+
+  hasPendingPersist(): boolean {
+    return this.pendingPersist;
+  }
+
+  flushSettings(): void {
     this.persistSettings();
   }
 

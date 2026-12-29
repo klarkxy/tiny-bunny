@@ -9,6 +9,7 @@ import type {
   DeliveryMode,
   FolderRef,
   InlineCard,
+  LibraryItem,
   MiniApp,
   PermissionReply,
   QueuedMessage,
@@ -37,7 +38,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   filterSlashCommands,
   findSlashCommandByToken,
@@ -121,7 +122,141 @@ export function Progress({
   return <div className="progress-card">{body}</div>;
 }
 
-export function Feed({
+function indexById<T extends { id: string }>(
+  items: readonly T[],
+): ReadonlyMap<string, T> {
+  const map = new Map<string, T>();
+  for (const item of items) {
+    if (!map.has(item.id)) {
+      map.set(item.id, item);
+    }
+  }
+  return map;
+}
+
+interface FeedRowProps {
+  message: ChatMessage;
+  detail: boolean;
+  enter: (app: MiniApp) => void;
+  answer?: string;
+  libraryById: ReadonlyMap<string, LibraryItem>;
+  miniappsById: ReadonlyMap<string, MiniApp>;
+  tasksById: ReadonlyMap<string, Task>;
+  cardsById: ReadonlyMap<string, InlineCard>;
+  onSelectTask?: (task: Task) => void;
+}
+
+export const FeedRow = memo(function FeedRow({
+  message: m,
+  detail,
+  enter,
+  answer,
+  libraryById,
+  miniappsById,
+  tasksById,
+  cardsById,
+  onSelectTask,
+}: FeedRowProps) {
+  switch (m.kind) {
+    case 'user': {
+      type DisplayAttachment =
+        | AttachmentRef
+        | {
+            id: string;
+            name: string;
+            kind: 'file' | 'image';
+            sizeBytes?: number;
+          };
+      const refById = new Map<string, AttachmentRef>();
+      for (const ref of m.attachmentRefs ?? []) {
+        refById.set(ref.id, ref);
+      }
+      const merged: DisplayAttachment[] = [];
+      const seenIds = new Set<string>();
+      for (const legacy of m.attachments) {
+        seenIds.add(legacy.id);
+        merged.push(refById.get(legacy.id) ?? legacy);
+      }
+      for (const ref of m.attachmentRefs ?? []) {
+        if (!seenIds.has(ref.id)) {
+          seenIds.add(ref.id);
+          merged.push(ref);
+        }
+      }
+      return (
+        <div className="bubble">
+          {m.text}
+          {merged.length + m.folders.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              {merged.map((f) => (
+                <small key={f.id} className="bubble-chip">
+                  <AttachmentIcon kind={f.kind} />
+                  <span className="truncate">{f.name}</span>
+                  {typeof f.sizeBytes === 'number' && (
+                    <span className="chip-meta">
+                      {formatBytes(f.sizeBytes)}
+                    </span>
+                  )}
+                </small>
+              ))}
+              {m.folders.map((f) => (
+                <small key={f.id} className="bubble-chip bubble-chip-folder">
+                  <Folder size={14} />@{f.name}
+                </small>
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    }
+    case 'assistant':
+      return (
+        <div className="reply">
+          {m.text}
+          {!detail &&
+            m.artifacts.map((a) => {
+              const item = libraryById.get(a.id);
+              const app = item?.appId
+                ? miniappsById.get(item.appId)
+                : undefined;
+              return (
+                app && (
+                  <button
+                    type="button"
+                    className="link mt-2"
+                    key={a.id}
+                    onClick={() => enter(app)}
+                  >
+                    <FileText />用{app.name}继续施工
+                    <ChevronRight />
+                  </button>
+                )
+              );
+            })}
+        </div>
+      );
+    case 'progress': {
+      const task = tasksById.get(m.taskId);
+      return task ? <Progress task={task} onSelect={onSelectTask} /> : null;
+    }
+    case 'request': {
+      const card = cardsById.get(m.requestId);
+      const result = answer ?? (card?.state === 'answered' ? '已处理' : '');
+      return result ? (
+        <small>
+          <Check />
+          {result}
+        </small>
+      ) : null;
+    }
+    case 'notice':
+      return <p>{m.text}</p>;
+    case 'turn-over':
+      return null;
+  }
+});
+
+export const Feed = memo(function Feed({
   messages,
   enter,
   answers,
@@ -138,113 +273,31 @@ export function Feed({
   cards: readonly InlineCard[];
   onSelectTask?: (task: Task) => void;
 }) {
+  const libraryById = useMemo(() => indexById(board.library), [board.library]);
+  const miniappsById = useMemo(
+    () => indexById(board.miniapps),
+    [board.miniapps],
+  );
+  const tasksById = useMemo(() => indexById(board.tasks), [board.tasks]);
+  const cardsById = useMemo(() => indexById(cards), [cards]);
+
   if (!messages.length)
     return <p className="empty">新的一页，想从哪里开始？</p>;
-  return messages.map((m) => {
-    switch (m.kind) {
-      case 'user': {
-        type DisplayAttachment =
-          | AttachmentRef
-          | {
-              id: string;
-              name: string;
-              kind: 'file' | 'image';
-              sizeBytes?: number;
-            };
-        const refById = new Map<string, AttachmentRef>();
-        for (const ref of m.attachmentRefs ?? []) {
-          refById.set(ref.id, ref);
-        }
-        const merged: DisplayAttachment[] = [];
-        const seenIds = new Set<string>();
-        for (const legacy of m.attachments) {
-          seenIds.add(legacy.id);
-          merged.push(refById.get(legacy.id) ?? legacy);
-        }
-        for (const ref of m.attachmentRefs ?? []) {
-          if (!seenIds.has(ref.id)) {
-            seenIds.add(ref.id);
-            merged.push(ref);
-          }
-        }
-        return (
-          <div key={m.id} className="bubble">
-            {m.text}
-            {merged.length + m.folders.length > 0 && (
-              <div className="mt-2 flex flex-wrap gap-2">
-                {merged.map((f) => (
-                  <small key={f.id} className="bubble-chip">
-                    <AttachmentIcon kind={f.kind} />
-                    <span className="truncate">{f.name}</span>
-                    {typeof f.sizeBytes === 'number' && (
-                      <span className="chip-meta">
-                        {formatBytes(f.sizeBytes)}
-                      </span>
-                    )}
-                  </small>
-                ))}
-                {m.folders.map((f) => (
-                  <small key={f.id} className="bubble-chip bubble-chip-folder">
-                    <Folder size={14} />@{f.name}
-                  </small>
-                ))}
-              </div>
-            )}
-          </div>
-        );
-      }
-      case 'assistant':
-        return (
-          <div key={m.id} className="reply">
-            {m.text}
-            {!detail &&
-              m.artifacts.map((a) => {
-                const item = board.library.find((i) => i.id === a.id);
-                const app = board.miniapps.find((i) => i.id === item?.appId);
-                return (
-                  app && (
-                    <button
-                      type="button"
-                      className="link mt-2"
-                      key={a.id}
-                      onClick={() => enter(app)}
-                    >
-                      <FileText />用{app.name}继续施工
-                      <ChevronRight />
-                    </button>
-                  )
-                );
-              })}
-          </div>
-        );
-      case 'progress': {
-        const task = board.tasks.find((t) => t.id === m.taskId);
-        return (
-          task && <Progress key={m.id} task={task} onSelect={onSelectTask} />
-        );
-      }
-      case 'request': {
-        const card = cards.find((c) => c.id === m.requestId);
-        const result =
-          answers[m.requestId] ?? (card?.state === 'answered' ? '已处理' : '');
-        return (
-          result && (
-            <small key={m.id}>
-              <Check />
-              {result}
-            </small>
-          )
-        );
-      }
-      case 'notice':
-        return <p key={m.id}>{m.text}</p>;
-      case 'turn-over':
-        return null;
-      default:
-        return null;
-    }
-  });
-}
+  return messages.map((m) => (
+    <FeedRow
+      key={m.id}
+      message={m}
+      detail={detail}
+      enter={enter}
+      answer={m.kind === 'request' ? answers[m.requestId] : undefined}
+      libraryById={libraryById}
+      miniappsById={miniappsById}
+      tasksById={tasksById}
+      cardsById={cardsById}
+      onSelectTask={onSelectTask}
+    />
+  ));
+});
 
 export type RequestResolution =
   | {
@@ -477,7 +530,7 @@ export interface ComposerProps {
   readonly inputFocusSeq?: number;
 }
 
-export function Composer({
+export const Composer = memo(function Composer({
   value,
   change,
   send,
@@ -1410,4 +1463,4 @@ export function Composer({
       </div>
     </footer>
   );
-}
+});
