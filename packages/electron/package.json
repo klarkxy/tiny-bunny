@@ -6,6 +6,7 @@
   "description": "Tiny Bunny Electron desktop shell (Core sidecar manager, IPC proxy, preload bridge, narrow window and tray persistence).",
   "main": "../../dist/electron/main.js",
   "scripts": {
+    "test": "node --test test/core-manager.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
