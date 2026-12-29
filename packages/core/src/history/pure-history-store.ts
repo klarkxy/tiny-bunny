@@ -356,6 +356,7 @@ export class PureHistoryStore {
       typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
         ? Math.min(Math.floor(options.limit), 500)
         : 200;
+    if (limit <= 0) return [];
     const normalizedQuery = query.trim().toLowerCase();
     const tokens = normalizedQuery ? normalizedQuery.split(/\s+/u).filter(Boolean) : [];
     const sourceFilter = options.source;

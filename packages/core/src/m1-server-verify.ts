@@ -1193,6 +1193,7 @@ export async function runM1ServerVerify(options: {
     }
     await clampStore.appendEntries(bulkEntries);
     assert.equal(clampStore.search('', { limit: 999 }).length, 500, 'limit > 500 must clamp to 500');
+    assert.equal(clampStore.search('', { limit: 0.5 }).length, 0, 'fractional limit in (0, 1) must floor to 0 results');
     assert.equal(clampStore.search('', { limit: 0 }).length, 200, 'limit <= 0 must default to 200');
     assert.equal(clampStore.search('', { limit: Number.NaN }).length, 200, 'non-finite limit must default to 200');
     assert.equal(clampStore.listAll().length, 200, 'listAll() default limit must be 200');
