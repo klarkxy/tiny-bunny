@@ -1277,7 +1277,8 @@ export class TinyBunnyCoreEngine {
 
   private runtimeHost?: TinyBunnyRuntimeHost;
   private runtimeInitPromise?: Promise<TinyBunnyRuntimeHost | undefined>;
-  private runtimeReloadChain: Promise<void> = Promise.resolve();
+  private bunnyGlobalSyncPending = false;
+  private modelsSettingsChain: Promise<void> = Promise.resolve();
   private bunnyReplySyncChain: Promise<void> = Promise.resolve();
   private bunnyTurnOverInProgress = false;
   private pendingBunnyTurnOverDeferredSyncs: Array<{
@@ -1322,7 +1323,6 @@ export class TinyBunnyCoreEngine {
     this.attachments = new AttachmentRegistry(this.dataDir);
     this.cliAccount = new CliAccountService({
       dataDir: this.dataDir,
-      settings: this.settings,
       ensureLiveRuntime: () => this.ensureLiveRuntime(),
       getLiveRuntimeHost: () => this.runtimeHost,
       resolveConversationRuntimeSessionId: async (conversationId) => {
@@ -1334,10 +1334,63 @@ export class TinyBunnyCoreEngine {
         const hidden = await this.ensureMiniAppHiddenRuntimeSession(resolved.source.appId);
         return hidden?.runtimeSessionId;
       },
-      onModelsOrProvidersChanged: async () => {
+      onModelsOrProvidersChanged: async (change) => {
+        if (change?.reason === 'global-model-selected') {
+          this.settings.setBunnyRoleModel(change.globalDefaultModel);
+          this.bunnyGlobalSyncPending = false;
+        }
         if (this.runtimeHost) {
-          await this.runtimeHost.syncCapabilityRoles(this.buildFourTierModelConfig()).catch(() => undefined);
-          await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
+          // Only fall back Bunny's main session on provider/credential changes, and ONLY when
+          // the main session's actual active model is no longer runnable — never clobber a
+          // freshly selected per-session model or a still-runnable session override.
+          const isProviderChange =
+            !change || change.reason === 'providers-changed';
+          if (isProviderChange && this.bunnyMainSessionId) {
+            const sessionModels = await this.runtimeHost.cliService
+              .listModels({ sessionId: this.bunnyMainSessionId })
+              .catch(() => null);
+            // Only fall back when listModels succeeded and confirmed the session's active model
+            // is missing or no longer runnable; never overwrite on transient read failures.
+            if (Array.isArray(sessionModels)) {
+              const activeSelected = sessionModels.find(
+                (entry) =>
+                  entry &&
+                  typeof entry === 'object' &&
+                  (entry as Record<string, unknown>).selected === true,
+              ) as Record<string, unknown> | undefined;
+              const activeRef: ModelRef | undefined =
+                activeSelected &&
+                typeof activeSelected.providerId === 'string' &&
+                typeof activeSelected.modelId === 'string'
+                  ? {
+                      providerId: activeSelected.providerId,
+                      modelId: activeSelected.modelId,
+                    }
+                  : undefined;
+              const sessionCurrentlyRunnable = Boolean(
+                activeRef && this.isModelRefDirectlyRunnable(activeRef),
+              );
+              if (!sessionCurrentlyRunnable) {
+                const currentBunnyRole = this.settings.getSettings().models.roles.bunny;
+                const fallback = this.resolveEffectiveRunnableModelRef(currentBunnyRole);
+                if (this.isModelRefDirectlyRunnable(fallback)) {
+                  await this.runtimeHost.cliService
+                    .selectModel({
+                      providerId: fallback.providerId,
+                      modelId: fallback.modelId,
+                      sessionId: this.bunnyMainSessionId,
+                    })
+                    .catch(() => undefined);
+                }
+              }
+            }
+          }
+          if (change?.reason !== 'session-model-selected') {
+            await this.runtimeHost
+              .syncCapabilityRoles(this.buildFourTierModelConfig())
+              .catch(() => undefined);
+            await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
+          }
         }
       },
       ...(options.miniMaxOAuthClientFactory
@@ -1515,14 +1568,6 @@ export class TinyBunnyCoreEngine {
         await this.syncMiniAppsFromLiveRuntime(this.runtimeHost).catch(() => undefined);
         await this.syncAppDetailsWithSettings(this.runtimeHost, { force: true }).catch(() => undefined);
       },
-      syncAuthoritativeConnection: (connection) => {
-        this.settings.upsertAuthoritativeConnection(connection);
-      },
-      removeAuthoritativeConnection: (id) => {
-        this.settings.removeConnection(id);
-      },
-      listConnections: () => this.settings.getSettings().connections,
-      hasBoardMiniApp: (appId) => this.state.board.miniapps.some((a) => a.id === appId),
     });
     this.cliBridges = new CliBridgesService({
       dataDir: this.dataDir,
@@ -1568,7 +1613,7 @@ export class TinyBunnyCoreEngine {
       getFolderGrantAccess: (folderId) =>
         this.settings.getSettings().files.folders.find((g) => g.folder.id === folderId)?.access,
       getFolderGrantGeneration: (folderId) => this.settings.getFolderGrantGeneration(folderId),
-      toRuntimeProviderId: (providerId) => this.settings.toRuntimeProviderId(providerId),
+      toRuntimeProviderId: (providerId) => providerId.trim(),
     });
     this.events = new CoreEventLog(this.dataDir, {
       ...(options.maxRetainedEvents !== undefined
@@ -2147,70 +2192,48 @@ export class TinyBunnyCoreEngine {
   }
 
   private hasAnyRunnableLiveModelSource(): boolean {
-    return (
-      this.settings.hasConfiguredLiveProvider() ||
-      this.cliAccount.hasRunnableRuntimeSource()
-    );
+    return this.cliAccount.hasRunnableRuntimeSource();
+  }
+
+  private isModelRefDirectlyRunnable(ref: ModelRef): boolean {
+    const providerId = ref.providerId.trim();
+    const modelId = ref.modelId.trim();
+    if (!providerId || !modelId) return false;
+    const cliCatalog = this.cliAccount.getRunnableCliModelCatalog();
+    if (providerId === 'minimax' || providerId === 'minimax_api') {
+      return cliCatalog.minimaxReady && cliCatalog.minimaxModels.includes(modelId);
+    }
+    return cliCatalog.providers.some((p) => p.id === providerId && p.models.includes(modelId));
   }
 
   /**
-   * Unified runnable model resolution combining legacy `SettingsStore` providers and
-   * CLI-managed 4-protocol providers / MiniMax API key / MiniMax OAuth.
-   * Keeps `preferred` when directly runnable; otherwise falls back cleanly to a runnable
-   * CLI model (preferring `config.defaultModel`) or legacy provider.
+   * Single-source runnable model resolution backed exclusively by `CliAccountService`
+   * (MiniMax OAuth / MiniMax API key / BYOK env / enabled 4-protocol custom providers / Codex OAuth).
+   * Keeps `preferred` when directly runnable; otherwise falls back cleanly to `cliCatalog.defaultModel`.
    */
   private resolveEffectiveRunnableModelRef(preferred: ModelRef): ModelRef {
     const providerId = preferred.providerId.trim();
     const modelId = preferred.modelId.trim();
     const cliCatalog = this.cliAccount.getRunnableCliModelCatalog();
 
-    // 1. Check if `preferred` is directly runnable in CLI catalog or MiniMax runtime credentials.
     if (providerId && modelId) {
-      if ((providerId === 'minimax' || providerId === 'minimax_api') && cliCatalog.minimaxReady) {
-        return preferred;
+      if (
+        (providerId === 'minimax' || providerId === 'minimax_api') &&
+        cliCatalog.minimaxReady &&
+        cliCatalog.minimaxModels.includes(modelId)
+      ) {
+        return { providerId: 'minimax', modelId };
       }
       const cliMatch = cliCatalog.providers.find(
         (p) => p.id === providerId && p.models.includes(modelId),
       );
       if (cliMatch) {
-        return preferred;
-      }
-      // 2. Check if `preferred` is directly runnable in legacy SettingsStore.
-      // For MiniMax, only allow pre-migration legacy saved keys before config.yaml explicitly
-      // pins `minimaxModelSource` (and before runtimeHost is active); once `token_plan` is
-      // active without OAuth, an unenabled key MUST NOT steal fallback away from a custom source.
-      const legacyCustom = this.settings.getCustomProvidersForRuntime();
-      if (
-        providerId === 'minimax' &&
-        !this.runtimeHost &&
-        !readExplicitConfigYamlFlags(this.dataDir).hasMiniMaxModelSource &&
-        Boolean(this.settings.getSavedApiKey('minimax'))
-      ) {
-        return preferred;
-      }
-      if (
-        Object.prototype.hasOwnProperty.call(legacyCustom, providerId) &&
-        legacyCustom[providerId]?.models &&
-        Object.prototype.hasOwnProperty.call(legacyCustom[providerId]!.models, modelId)
-      ) {
-        return preferred;
-      }
-      if (
-        providerId !== 'minimax' &&
-        !providerId.startsWith('custom_provider:') &&
-        !this.settings.isCustomEndpointProvider(providerId) &&
-        Boolean(this.settings.getApiKey(providerId))
-      ) {
-        return preferred;
+        return { providerId, modelId };
       }
     }
 
-    // 3. Fall back to the active runnable CLI defaultModel / enabled CLI provider first, then legacy.
     if (cliCatalog.defaultModel) {
       return cliCatalog.defaultModel;
-    }
-    if (this.settings.hasConfiguredLiveProvider()) {
-      return this.settings.resolveRunnableModelRef(preferred);
     }
     return preferred;
   }
@@ -2225,32 +2248,33 @@ export class TinyBunnyCoreEngine {
   }
 
   private applyRuntimeProviderConfig(config: TinyBunnyRuntimeConfig): TinyBunnyRuntimeConfig {
-    const customProviders = this.settings.getCustomProvidersForRuntime();
+    const envProjected = this.cliAccount.applyRuntimeEnvCredentials(config);
     const roles = this.settings.getSettings().models.roles;
     const effectiveBunny = this.resolveEffectiveRunnableModelRef(roles.bunny);
-    const runtimeProviderId = this.settings.toRuntimeProviderId(effectiveBunny.providerId);
     const fallbackDefaultModel =
-      runtimeProviderId && effectiveBunny.modelId
-        ? `${runtimeProviderId}/${effectiveBunny.modelId}`
+      this.isModelRefDirectlyRunnable(effectiveBunny) &&
+      effectiveBunny.providerId &&
+      effectiveBunny.modelId
+        ? `${effectiveBunny.providerId}/${effectiveBunny.modelId}`
         : undefined;
     // Preserve any defaultModel persisted in config.yaml via `cliAccount.selectModel`.
-    const defaultModel = config.defaultModel?.trim() || fallbackDefaultModel;
+    const defaultModel = envProjected.defaultModel?.trim() || fallbackDefaultModel;
     // Preserve explicit `permissionMode: acceptEdits` written to config.yaml (which @mavis/config's
     // legacy parser otherwise falls back to 'auto'), so runtime permission evaluation and
     // `syncAcceptEditsSeed()` observe the real persisted mode with zero upstream patches.
     const explicitYamlMode = this.cliSecurity.readExplicitConfigYamlPermissionMode();
     const permissionMode =
-      explicitYamlMode === 'acceptEdits' ? 'acceptEdits' : config.permissionMode;
+      explicitYamlMode === 'acceptEdits' ? 'acceptEdits' : envProjected.permissionMode;
     const explicitPtc = this.cliChat.getPersistedPtcEnabled();
     const explicitPromptSuggestion = this.cliChat.getPersistedPromptSuggestionEnabled();
 
     return {
-      ...config,
+      ...envProjected,
       ...(permissionMode ? { permissionMode } : {}),
       ...(explicitPtc !== undefined
         ? {
             beta: {
-              ...((config.beta ??
+              ...((envProjected.beta ??
                 getDefaultLocalRuntimeConfig().beta ??
                 {}) as NonNullable<TinyBunnyRuntimeConfig['beta']>),
               ptc: explicitPtc,
@@ -2260,17 +2284,13 @@ export class TinyBunnyCoreEngine {
       ...(explicitPromptSuggestion !== undefined
         ? {
             promptSuggestion: {
-              ...((config as { promptSuggestion?: Record<string, unknown> }).promptSuggestion ?? {}),
+              ...((envProjected as { promptSuggestion?: Record<string, unknown> })
+                .promptSuggestion ?? {}),
               enabled: explicitPromptSuggestion,
             },
           }
         : {}),
       ...(defaultModel ? { defaultModel } : {}),
-      custom_provider: {
-        // Real config.yaml 4-protocol user providers take precedence over legacy settings projection.
-        ...customProviders,
-        ...(config.custom_provider ?? {}),
-      },
     };
   }
 
@@ -2287,6 +2307,9 @@ export class TinyBunnyCoreEngine {
   }
 
   private buildFourTierModelConfig(): FourTierModelConfig {
+    if (!this.hasAnyRunnableLiveModelSource()) {
+      return {};
+    }
     const roles = this.settings.getSettings().models.roles;
     const bunny = this.formatRuntimeRoleModelSpec(
       this.resolveEffectiveRunnableModelRef(roles.bunny),
@@ -2334,7 +2357,6 @@ export class TinyBunnyCoreEngine {
         // synthesizes fallback values (and independent of @mavis/config defaults or process.argv).
         const explicitConfigFlags = readExplicitConfigYamlFlags(this.dataDir);
         const rawHadExplicitDefaultModel = explicitConfigFlags.hasDefaultModel;
-        const rawHadExplicitMiniMaxSource = explicitConfigFlags.hasMiniMaxModelSource;
 
         const { createTinyBunnyRuntimeHost } = await import('../runtime-host.js');
         const host = await createTinyBunnyRuntimeHost({
@@ -2356,18 +2378,6 @@ export class TinyBunnyCoreEngine {
           await host.close().catch(() => undefined);
           return undefined;
         }
-        // First-time migration of legacy Tiny saved MiniMax key:
-        // - If config.yaml has NO explicit minimaxModelSource yet, activate `minimax_api_key` so
-        //   upgrading legacy BYOK users do not silently drop back to an unsigned-in Token Plan.
-        // - If config.yaml ALREADY explicitly selected `token_plan`, keep `saveAndUse: false`.
-        const legacySavedMiniMaxKey = this.settings.getSavedApiKey('minimax');
-        const runtimeCfg = host.host.apiHost.configGetter();
-        if (legacySavedMiniMaxKey && !runtimeCfg.minimax_api?.apiKey?.trim()) {
-          await host.cliService.upsertMiniMaxApiKey({
-            apiKey: legacySavedMiniMaxKey,
-            saveAndUse: !rawHadExplicitMiniMaxSource,
-          });
-        }
         const root = await host.cliService.getBunnyRoot();
         if (this.closed) {
           await host.close().catch(() => undefined);
@@ -2377,15 +2387,16 @@ export class TinyBunnyCoreEngine {
         this.bunnyMainSessionId = root.mainSessionId;
         this.bunnyAgentName = root.agentName;
 
-        // Only push legacy Bunny role model when raw config.yaml has no explicit defaultModel yet.
+        // Only push Bunny role model when raw config.yaml has no explicit defaultModel yet
+        // and the resolved model is genuinely runnable.
         if (!rawHadExplicitDefaultModel) {
           const persistedBunnyModel = this.resolveEffectiveRunnableModelRef(
             this.settings.getSettings().models.roles.bunny,
           );
-          if (persistedBunnyModel.providerId && persistedBunnyModel.modelId) {
+          if (this.isModelRefDirectlyRunnable(persistedBunnyModel)) {
             await host.cliService
               .selectModel({
-                providerId: this.settings.toRuntimeProviderId(persistedBunnyModel.providerId),
+                providerId: persistedBunnyModel.providerId,
                 modelId: persistedBunnyModel.modelId,
                 sessionId: root.mainSessionId,
               })
@@ -2398,7 +2409,7 @@ export class TinyBunnyCoreEngine {
         await this.cliSecurity.syncPersistedSandboxToLiveHost(host);
         await this.cliChat.syncPersistedFlagsToLiveHost(host);
         await this.syncFromLiveRuntime(host);
-        await this.cliExtensions.syncConnectionsFromInstalledPlugins().catch(() => undefined);
+        await this.cliExtensions.refreshPluginConnectionsProjection().catch(() => undefined);
         return host;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -2410,63 +2421,6 @@ export class TinyBunnyCoreEngine {
     })();
 
     return this.runtimeInitPromise;
-  }
-
-  /**
-   * Cleanly shuts down the active runtime host (without closing SSE / history / MiniApp gateways)
-   * and restarts it so updated custom_provider endpoints, models, and credentials take effect
-   * immediately without restarting the Core process.
-   */
-  private async reloadLiveRuntime(): Promise<TinyBunnyRuntimeHost | undefined> {
-    if (this.closed || this.runtimeMode === 'offline') return undefined;
-
-    let result: TinyBunnyRuntimeHost | undefined;
-    const run = async (): Promise<void> => {
-      if (this.runtimeInitPromise) {
-        await this.runtimeInitPromise.catch(() => undefined);
-      }
-
-      this.runtimeEventAbort?.abort();
-      if (this.runtimeEventPump) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          await Promise.race([
-            this.runtimeEventPump.catch(() => undefined),
-            new Promise<void>((resolve) => {
-              timer = setTimeout(resolve, 1_500);
-              timer.unref?.();
-            }),
-          ]);
-        } finally {
-          if (timer !== undefined) clearTimeout(timer);
-        }
-        this.runtimeEventPump = undefined;
-      }
-
-      const previousHost = this.runtimeHost;
-      this.runtimeHost = undefined;
-      this.bunnyMainSessionId = undefined;
-      this.bunnyAgentName = undefined;
-      // Preserve persisted miniAppRuntimeSessions across runtime reloads; re-verify against the new host on demand.
-      this.verifiedLiveSessionIds.clear();
-      this.pendingMiniAppSessionCreates.clear();
-      this.lastAppDetailsSyncFingerprint = undefined;
-      this.cliExtensions.clearActiveMcpAttempts();
-      this.cliSecurity.clearConfirmedSandboxSnapshot();
-
-      if (previousHost) {
-        await previousHost.close().catch(() => undefined);
-      }
-
-      if (!this.closed && this.shouldRunLiveRuntime()) {
-        result = await this.ensureLiveRuntime();
-      }
-    };
-
-    const next = this.runtimeReloadChain.then(run, run);
-    this.runtimeReloadChain = next.catch(() => undefined);
-    await next;
-    return result;
   }
 
   private startRuntimeEventPump(host: TinyBunnyRuntimeHost): void {
@@ -2910,7 +2864,6 @@ export class TinyBunnyCoreEngine {
     const listed = await miniAppsApi.list();
     const seenIds = new Set<string>();
     let stateDirty = false;
-    let settingsDirty = false;
     let loopError: unknown;
     let hasLoopError = false;
     let persistError: unknown;
@@ -2960,7 +2913,6 @@ export class TinyBunnyCoreEngine {
         );
         const updated = upsertResult.app;
         if (upsertResult.stateChanged) stateDirty = true;
-        if (upsertResult.settingsChanged) settingsDirty = true;
 
         if (
           !existing ||
@@ -3030,16 +2982,6 @@ export class TinyBunnyCoreEngine {
           hasPersistError = true;
         }
       }
-      if (settingsDirty || this.settings.hasPendingPersist()) {
-        try {
-          this.settings.flushSettings();
-        } catch (error) {
-          if (!hasPersistError) {
-            persistError = error;
-            hasPersistError = true;
-          }
-        }
-      }
     }
 
     if (hasLoopError) {
@@ -3058,7 +3000,7 @@ export class TinyBunnyCoreEngine {
     readonly providerId: string;
     readonly modelId: string;
   }): AgentModelSpec | undefined {
-    const provider = this.settings.toRuntimeProviderId(ref.providerId.trim());
+    const provider = ref.providerId.trim();
     const model = ref.modelId.trim();
     if (!provider || !model) return undefined;
     return formatRoleModelSpec({ providerId: provider, modelId: model });
@@ -3845,7 +3787,6 @@ export class TinyBunnyCoreEngine {
   ): {
     readonly app: MiniApp;
     readonly stateChanged: boolean;
-    readonly settingsChanged: boolean;
   } {
     const idx = this.state.board.miniapps.findIndex((a) => a.id === app.id);
     const existing = idx >= 0 ? this.state.board.miniapps[idx] : undefined;
@@ -3861,17 +3802,6 @@ export class TinyBunnyCoreEngine {
       this.statePersistPending = true;
     }
 
-    const settingsChanged = this.settings.syncConnection(
-      {
-        id: app.id,
-        kind: 'miniapp',
-        name: app.name,
-        enabled: true,
-        state: app.state === 'failed' ? 'needs-attention' : 'connected',
-      },
-      { persist: options?.persist },
-    );
-
     if ((stateChanged || this.statePersistPending) && options?.persist !== false) {
       this.persistState();
     }
@@ -3879,7 +3809,6 @@ export class TinyBunnyCoreEngine {
     return {
       app: stateChanged ? merged : existing!,
       stateChanged,
-      settingsChanged,
     };
   }
 
@@ -3941,10 +3870,10 @@ export class TinyBunnyCoreEngine {
     const roles = this.settings.getSettings().models.roles;
     const detailRoleRef = roles.detail.inheritWorker ? roles.worker : roles.detail.model;
     const effectiveDetailModel = this.resolveEffectiveRunnableModelRef(detailRoleRef);
-    if (effectiveDetailModel.providerId && effectiveDetailModel.modelId) {
+    if (this.isModelRefDirectlyRunnable(effectiveDetailModel)) {
       await host.cliService
         .selectModel({
-          providerId: this.settings.toRuntimeProviderId(effectiveDetailModel.providerId),
+          providerId: effectiveDetailModel.providerId,
           modelId: effectiveDetailModel.modelId,
           sessionId: runtimeSessionId,
         })
@@ -4922,48 +4851,249 @@ export class TinyBunnyCoreEngine {
     throw new HttpError(404, 'NOT_FOUND', `Session "${sessionId}" was not found.`);
   }
 
+  private async withModelsSettingsLock<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.modelsSettingsChain;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.modelsSettingsChain = previous.then(
+      () => gate,
+      () => gate,
+    );
+    await previous.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private async readSelectedRuntimeModel(
+    host: TinyBunnyRuntimeHost,
+    sessionId?: string,
+  ): Promise<ModelRef | undefined> {
+    const models = await host.cliService
+      .listModels(sessionId ? { sessionId } : undefined)
+      .catch(() => null);
+    if (!Array.isArray(models)) return undefined;
+    const selected = models.find(
+      (entry) =>
+        entry && typeof entry === 'object' && (entry as Record<string, unknown>).selected === true,
+    ) as Record<string, unknown> | undefined;
+    if (
+      selected &&
+      typeof selected.providerId === 'string' &&
+      typeof selected.modelId === 'string'
+    ) {
+      return {
+        providerId: selected.providerId.trim(),
+        modelId: selected.modelId.trim(),
+      };
+    }
+    return undefined;
+  }
+
   getSettings(): Settings {
     const base = this.settings.getSettings();
-    const legacyIds = new Set(base.models.providers.map((p) => p.id));
-    const { minimaxReady, extraProviders } = this.cliAccount.getMergedSettingsProviders(legacyIds);
-    const mergedProviders = base.models.providers.map((provider) =>
-      provider.id === 'minimax' && minimaxReady && !provider.keyConfigured
-        ? { ...provider, keyConfigured: true }
-        : provider,
+    const providers = this.cliAccount.getUnifiedProviderStatuses();
+    const projectedPlugins = this.cliExtensions.getProjectedPluginConnections();
+    const projectedPluginIds = new Set(projectedPlugins.map((c) => c.id));
+    const standaloneConnections = base.connections.filter(
+      (c) =>
+        !projectedPluginIds.has(c.id) &&
+        c.kind !== 'plugin' &&
+        c.managedBy !== 'plugin' &&
+        !this.cliExtensions.isKnownPluginId(c.id),
     );
-    if (extraProviders.length === 0 && !minimaxReady) {
-      return base;
-    }
     return {
       ...base,
       models: {
         ...base.models,
-        providers: [...mergedProviders, ...extraProviders],
+        providers,
       },
+      connections: [...standaloneConnections, ...projectedPlugins],
     };
   }
 
   async updateSettings(change: SettingsChange): Promise<Settings> {
     if (change.kind === 'connection') {
-      const handledByPlugin = await this.cliExtensions.trySyncPluginConnectionToggle(
-        change.id,
-        change.enabled,
-      );
-      if (handledByPlugin) {
-        return this.getSettings();
-      }
+      const existingConn = this.settings
+        .getSettings()
+        .connections.find((c) => c.id === change.id.trim());
+      await this.cliExtensions.assertNotPluginManagedConnection(change.id, existingConn);
     }
 
-    const prevBunnyRole = this.settings.getSettings().models.roles.bunny;
+    if (change.kind === 'models') {
+      return this.withModelsSettingsLock(async () => {
+        const prevBunnyRole = this.settings.getSettings().models.roles.bunny;
+        const nextBunnyProviderId =
+          change.roles.bunny.providerId.trim() === 'minimax_api'
+            ? 'minimax'
+            : change.roles.bunny.providerId.trim();
+        const nextBunnyModelId = change.roles.bunny.modelId.trim();
+        const bunnyRoleChanged =
+          prevBunnyRole.providerId !== nextBunnyProviderId ||
+          prevBunnyRole.modelId !== nextBunnyModelId;
+        const normalizedBunnyRef: ModelRef = {
+          providerId: nextBunnyProviderId,
+          modelId: nextBunnyModelId,
+        };
+
+        let switchedGlobalRuntime = false;
+        let switchedSessionRuntime = false;
+        let priorGlobalRuntimeModel: ModelRef | undefined;
+        let priorSessionRuntimeModel: ModelRef | undefined;
+
+        // Confirm runtime Bunny model selection BEFORE committing `settings.json` so failures
+        // propagate honestly and retrying the same Bunny role re-attempts runtime sync.
+        if (
+          this.runtimeHost &&
+          (bunnyRoleChanged || this.bunnyGlobalSyncPending) &&
+          this.isModelRefDirectlyRunnable(normalizedBunnyRef)
+        ) {
+          priorGlobalRuntimeModel = await this.readSelectedRuntimeModel(this.runtimeHost);
+          if (this.bunnyMainSessionId) {
+            priorSessionRuntimeModel = await this.readSelectedRuntimeModel(
+              this.runtimeHost,
+              this.bunnyMainSessionId,
+            );
+          }
+
+          const effectiveBunny = this.resolveEffectiveRunnableModelRef(normalizedBunnyRef);
+          let globalOk = false;
+          try {
+            globalOk = await this.runtimeHost.cliService.selectModel({
+              providerId: effectiveBunny.providerId,
+              modelId: effectiveBunny.modelId,
+            });
+          } catch (error) {
+            throw new HttpError(
+              502,
+              'MODEL_SELECT_FAILED',
+              error instanceof Error && error.message
+                ? `Failed to apply Bunny global model: ${error.message}`
+                : 'Failed to apply Bunny global model.',
+            );
+          }
+          if (!globalOk) {
+            throw new HttpError(
+              502,
+              'MODEL_SELECT_FAILED',
+              'Runtime rejected the requested Bunny global model selection.',
+            );
+          }
+          switchedGlobalRuntime = true;
+
+          if (this.bunnyMainSessionId) {
+            let sessionOk = false;
+            let sessionError: unknown;
+            try {
+              sessionOk = await this.runtimeHost.cliService.selectModel({
+                providerId: effectiveBunny.providerId,
+                modelId: effectiveBunny.modelId,
+                sessionId: this.bunnyMainSessionId,
+              });
+            } catch (error) {
+              sessionError = error;
+            }
+            if (!sessionOk) {
+              let rollbackOk = false;
+              const rollbackGlobalTarget =
+                priorGlobalRuntimeModel &&
+                this.isModelRefDirectlyRunnable(priorGlobalRuntimeModel)
+                  ? priorGlobalRuntimeModel
+                  : this.isModelRefDirectlyRunnable(prevBunnyRole)
+                    ? this.resolveEffectiveRunnableModelRef(prevBunnyRole)
+                    : undefined;
+              if (rollbackGlobalTarget) {
+                rollbackOk = await this.runtimeHost.cliService
+                  .selectModel({
+                    providerId: rollbackGlobalTarget.providerId,
+                    modelId: rollbackGlobalTarget.modelId,
+                  })
+                  .catch(() => false);
+              }
+              if (!rollbackOk) {
+                this.bunnyGlobalSyncPending = true;
+              }
+              throw new HttpError(
+                502,
+                'MODEL_SELECT_FAILED',
+                sessionError instanceof Error && sessionError.message
+                  ? `Failed to apply Bunny session model: ${sessionError.message}`
+                  : 'Runtime rejected the requested Bunny session model selection.',
+              );
+            }
+            switchedSessionRuntime = true;
+          }
+          this.bunnyGlobalSyncPending = false;
+        }
+
+        try {
+          this.settings.applyChange(change);
+        } catch (persistError) {
+          // Roll back runtime selections if persisting `settings.json` failed after runtime switch.
+          if (this.runtimeHost && switchedGlobalRuntime) {
+            let rollbackOk = true;
+            const rollbackGlobalTarget =
+              priorGlobalRuntimeModel &&
+              this.isModelRefDirectlyRunnable(priorGlobalRuntimeModel)
+                ? priorGlobalRuntimeModel
+                : this.isModelRefDirectlyRunnable(prevBunnyRole)
+                  ? this.resolveEffectiveRunnableModelRef(prevBunnyRole)
+                  : undefined;
+            if (rollbackGlobalTarget) {
+              const ok = await this.runtimeHost.cliService
+                .selectModel({
+                  providerId: rollbackGlobalTarget.providerId,
+                  modelId: rollbackGlobalTarget.modelId,
+                })
+                .catch(() => false);
+              if (!ok) rollbackOk = false;
+            } else {
+              rollbackOk = false;
+            }
+            if (switchedSessionRuntime && this.bunnyMainSessionId) {
+              const rollbackSessionTarget =
+                priorSessionRuntimeModel &&
+                this.isModelRefDirectlyRunnable(priorSessionRuntimeModel)
+                  ? priorSessionRuntimeModel
+                  : rollbackGlobalTarget;
+              if (rollbackSessionTarget) {
+                const ok = await this.runtimeHost.cliService
+                  .selectModel({
+                    providerId: rollbackSessionTarget.providerId,
+                    modelId: rollbackSessionTarget.modelId,
+                    sessionId: this.bunnyMainSessionId,
+                  })
+                  .catch(() => false);
+                if (!ok) rollbackOk = false;
+              } else {
+                rollbackOk = false;
+              }
+            }
+            if (!rollbackOk) {
+              this.bunnyGlobalSyncPending = true;
+            }
+          }
+          throw persistError;
+        }
+
+        if (this.runtimeHost) {
+          await this.runtimeHost
+            .syncCapabilityRoles(this.buildFourTierModelConfig())
+            .catch(() => undefined);
+          await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
+        } else if (this.runtimeMode !== 'offline' && this.hasAnyRunnableLiveModelSource()) {
+          await this.ensureLiveRuntime();
+        }
+        return this.getSettings();
+      });
+    }
+
     const revokedFolderPath =
       change.kind === 'revoke-folder' ? this.settings.getFolderPath(change.folderId) : undefined;
-    const wasCustomRuntimeProvider =
-      change.kind === 'remove-key'
-        ? Object.prototype.hasOwnProperty.call(
-            this.settings.getCustomProvidersForRuntime(),
-            change.providerId,
-          )
-        : false;
     this.settings.applyChange(change);
 
     if (change.kind === 'revoke-folder') {
@@ -4975,133 +5105,6 @@ export class TinyBunnyCoreEngine {
       const folderPath = this.settings.getFolderPath(change.folder.id);
       await this.cliSecurity.onFolderAccessDowngradedToRead(change.folder.id, folderPath);
       return this.getSettings();
-    }
-
-    if (change.kind === 'configure-provider') {
-      if (this.runtimeMode !== 'offline') {
-        if (this.runtimeHost || this.runtimeInitPromise) {
-          await this.reloadLiveRuntime();
-        } else if (this.hasAnyRunnableLiveModelSource()) {
-          await this.ensureLiveRuntime();
-        }
-      }
-      return this.getSettings();
-    }
-
-    if (change.kind === 'set-key') {
-      if (change.providerId === 'minimax') {
-        if (this.runtimeHost) {
-          await this.runtimeHost.cliService
-            .upsertMiniMaxApiKey({ apiKey: change.value, saveAndUse: true })
-            .catch(() => undefined);
-          if (this.bunnyMainSessionId) {
-            const effectiveBunny = this.resolveEffectiveRunnableModelRef(
-              this.settings.getSettings().models.roles.bunny,
-            );
-            if (effectiveBunny.providerId && effectiveBunny.modelId) {
-              await this.runtimeHost.cliService
-                .selectModel({
-                  providerId: this.settings.toRuntimeProviderId(effectiveBunny.providerId),
-                  modelId: effectiveBunny.modelId,
-                  sessionId: this.bunnyMainSessionId,
-                })
-                .catch(() => undefined);
-            }
-          }
-          await this.runtimeHost
-            .syncCapabilityRoles(this.buildFourTierModelConfig())
-            .catch(() => undefined);
-          await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
-        } else if (this.runtimeMode !== 'offline') {
-          await this.ensureLiveRuntime();
-        }
-      } else if (
-        this.runtimeMode !== 'offline' &&
-        Object.prototype.hasOwnProperty.call(
-          this.settings.getCustomProvidersForRuntime(),
-          change.providerId,
-        )
-      ) {
-        if (this.runtimeHost || this.runtimeInitPromise) {
-          await this.reloadLiveRuntime();
-        } else if (this.hasAnyRunnableLiveModelSource()) {
-          await this.ensureLiveRuntime();
-        }
-      }
-      return this.getSettings();
-    }
-
-    if (change.kind === 'remove-key') {
-      if (this.runtimeMode !== 'offline' && (this.runtimeHost || this.runtimeInitPromise)) {
-        if (wasCustomRuntimeProvider) {
-          await this.reloadLiveRuntime();
-        } else if (change.providerId === 'minimax') {
-          if (this.runtimeInitPromise) {
-            await this.runtimeInitPromise.catch(() => undefined);
-          }
-          if (this.runtimeHost) {
-            // Also clear runtime `minimax_api` credentials so legacy `remove-key` takes effect immediately.
-            await this.runtimeHost.cliService
-              .deleteUserModelProvider({ providerId: 'minimax_api' })
-              .catch(() => undefined);
-          }
-          const latestRoles = this.settings.getSettings().models.roles;
-          if (
-            this.runtimeHost &&
-            this.bunnyMainSessionId &&
-            latestRoles.bunny.providerId === 'minimax' &&
-            this.hasAnyRunnableLiveModelSource()
-          ) {
-            const effectiveBunny = this.resolveEffectiveRunnableModelRef(latestRoles.bunny);
-            if (
-              effectiveBunny.providerId &&
-              effectiveBunny.providerId !== 'minimax' &&
-              effectiveBunny.modelId
-            ) {
-              await this.runtimeHost.cliService
-                .selectModel({
-                  providerId: this.settings.toRuntimeProviderId(effectiveBunny.providerId),
-                  modelId: effectiveBunny.modelId,
-                  sessionId: this.bunnyMainSessionId,
-                })
-                .catch(() => undefined);
-            }
-          }
-          if (this.runtimeHost) {
-            await this.runtimeHost
-              .syncCapabilityRoles(this.buildFourTierModelConfig())
-              .catch(() => undefined);
-            await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
-          }
-        }
-      }
-      return this.getSettings();
-    }
-
-    if (change.kind === 'models') {
-      const bunnyRoleChanged =
-        prevBunnyRole.providerId !== change.roles.bunny.providerId ||
-        prevBunnyRole.modelId !== change.roles.bunny.modelId;
-      if (this.runtimeHost) {
-        // Only overwrite the Bunny root session model when the Bunny role itself actually changed,
-        // preserving any per-session CLI model override when editing Planner/Worker/Detail roles.
-        if (bunnyRoleChanged && this.bunnyMainSessionId) {
-          const effectiveBunny = this.resolveEffectiveRunnableModelRef(change.roles.bunny);
-          await this.runtimeHost.cliService
-            .selectModel({
-              providerId: this.settings.toRuntimeProviderId(effectiveBunny.providerId),
-              modelId: effectiveBunny.modelId,
-              sessionId: this.bunnyMainSessionId,
-            })
-            .catch(() => undefined);
-        }
-        await this.runtimeHost
-          .syncCapabilityRoles(this.buildFourTierModelConfig())
-          .catch(() => undefined);
-        await this.syncAppDetailsWithSettings(this.runtimeHost).catch(() => undefined);
-      } else if (this.runtimeMode !== 'offline' && this.hasAnyRunnableLiveModelSource()) {
-        await this.ensureLiveRuntime();
-      }
     }
 
     return this.getSettings();
@@ -6046,39 +6049,51 @@ export class TinyBunnyCoreEngine {
             ...(authoritativeRefs.length > 0 ? { attachmentRefs: authoritativeRefs } : {}),
             folders: input.folders.map((f) => ({ ...f })),
           };
-          this.appendConversationMessage(source, liveSteerMsg);
           if (bufferedStartupSteer) {
+            // Atomically persist placeholder message + unadmittedStartupSteerMessageIds in ONE write
+            // so a crash before admission can never archive an unadmitted steer on restart.
+            const segId = this.currentSegmentId(source);
+            this.appendConversationMessage(source, liveSteerMsg, { persist: false, emit: false });
             this.unadmittedStartupSteerMessageIds.add(liveSteerMsgId);
             this.state.unadmittedStartupSteerMessageIds = [...this.unadmittedStartupSteerMessageIds];
             this.persistState();
-            turnCtxBeforeSteer?.pendingStartupSteerIds.add(liveSteerMsgId);
-          } else if (
-            turnCtxBeforeSteer &&
-            this.activeTurnArchiveContext.get(turnKey) === turnCtxBeforeSteer &&
-            !turnCtxBeforeSteer.archivedSnapshotTaken
-          ) {
-            turnCtxBeforeSteer.userMessageIds.add(liveSteerMsgId);
-            turnCtxBeforeSteer.userMessages.set(liveSteerMsgId, liveSteerMsg);
-          } else if (turnCtxBeforeSteer) {
-            // Steer receipt arrived after the turn already took its archive snapshot: archive immediately
-            // using the captured turn's segmentId, turnId, sessionId, and pinned projectId.
-            const lateMeta = this.buildHistoryMetadata(source, {
-              folders: turnCtxBeforeSteer.folders,
-              projectIdPinned: true,
-              ...(turnCtxBeforeSteer.projectId ? { projectId: turnCtxBeforeSteer.projectId } : {}),
-              ...(turnCtxBeforeSteer.sessionId ? { sessionId: turnCtxBeforeSteer.sessionId } : {}),
-              ...(turnCtxBeforeSteer.turnId
-                ? { turnIdsByMessageId: { [liveSteerMsgId]: turnCtxBeforeSteer.turnId } }
-                : {}),
-            });
-            const lateEntries = extractPureHistoryEntries(
+            this.events.emit({
+              type: 'message.upsert',
               source,
-              turnCtxBeforeSteer.segmentId,
-              [liveSteerMsg],
-              lateMeta,
-            );
-            this.stagePendingHistoryEntries(lateEntries);
-            this.scheduleHistoryArchiveTask(() => this.archiveHistoryEntriesResilient(lateEntries));
+              segmentId: segId,
+              message: liveSteerMsg,
+            });
+            turnCtxBeforeSteer?.pendingStartupSteerIds.add(liveSteerMsgId);
+          } else {
+            this.appendConversationMessage(source, liveSteerMsg);
+            if (
+              turnCtxBeforeSteer &&
+              this.activeTurnArchiveContext.get(turnKey) === turnCtxBeforeSteer &&
+              !turnCtxBeforeSteer.archivedSnapshotTaken
+            ) {
+              turnCtxBeforeSteer.userMessageIds.add(liveSteerMsgId);
+              turnCtxBeforeSteer.userMessages.set(liveSteerMsgId, liveSteerMsg);
+            } else if (turnCtxBeforeSteer) {
+              // Steer receipt arrived after the turn already took its archive snapshot: archive immediately
+              // using the captured turn's segmentId, turnId, sessionId, and pinned projectId.
+              const lateMeta = this.buildHistoryMetadata(source, {
+                folders: turnCtxBeforeSteer.folders,
+                projectIdPinned: true,
+                ...(turnCtxBeforeSteer.projectId ? { projectId: turnCtxBeforeSteer.projectId } : {}),
+                ...(turnCtxBeforeSteer.sessionId ? { sessionId: turnCtxBeforeSteer.sessionId } : {}),
+                ...(turnCtxBeforeSteer.turnId
+                  ? { turnIdsByMessageId: { [liveSteerMsgId]: turnCtxBeforeSteer.turnId } }
+                  : {}),
+              });
+              const lateEntries = extractPureHistoryEntries(
+                source,
+                turnCtxBeforeSteer.segmentId,
+                [liveSteerMsg],
+                lateMeta,
+              );
+              this.stagePendingHistoryEntries(lateEntries);
+              this.scheduleHistoryArchiveTask(() => this.archiveHistoryEntriesResilient(lateEntries));
+            }
           }
           const result: SendConversationResult = {
             deliveryMode: 'steer',
@@ -7375,11 +7390,16 @@ export class TinyBunnyCoreEngine {
               messages: [],
             };
           }
+          const closedMsgIds = new Set(messagesToArchive.map((m) => m.id));
+          const nextUnadmitted = [...this.unadmittedStartupSteerMessageIds].filter(
+            (id) => !closedMsgIds.has(id),
+          );
           const nextState: PersistedCoreState = {
             ...this.state,
             bunnySegmentSeq: nextSeq,
             bunnySegmentProjectId: undefined,
             pendingHistoryEntries: [...this.pendingHistoryRetryEntries.values()],
+            unadmittedStartupSteerMessageIds: nextUnadmitted,
             queues: nextQueues,
             bunny: {
               conversationId: BUNNY_CONVERSATION_ID,
@@ -7391,6 +7411,9 @@ export class TinyBunnyCoreEngine {
           };
           writeJsonAtomic(this.statePath, nextState);
           this.state = nextState;
+          for (const id of closedMsgIds) {
+            this.unadmittedStartupSteerMessageIds.delete(id);
+          }
           if (hadQueued) {
             this.emitQueueChanged(BUNNY_CONVERSATION_ID);
           }
@@ -7534,12 +7557,17 @@ export class TinyBunnyCoreEngine {
             messages: [],
           };
         }
+        const closedMsgIds = new Set(detail.messages.map((m) => m.id));
+        const nextUnadmitted = [...this.unadmittedStartupSteerMessageIds].filter(
+          (id) => !closedMsgIds.has(id),
+        );
         const nextMiniAppProjectIds = { ...this.state.miniAppSegmentProjectIds };
         delete nextMiniAppProjectIds[appId];
         const nextState: PersistedCoreState = {
           ...this.state,
           queues: nextQueues,
           pendingHistoryEntries: [...this.pendingHistoryRetryEntries.values()],
+          unadmittedStartupSteerMessageIds: nextUnadmitted,
           miniAppSegmentProjectIds: nextMiniAppProjectIds,
           miniAppSegmentSeq: {
             ...this.state.miniAppSegmentSeq,
@@ -7562,6 +7590,9 @@ export class TinyBunnyCoreEngine {
         // Phase 3: strictly AFTER `state.json` succeeds, switch in-memory state, promote binding,
         // refresh private session file best-effort, then emit queue/segment/status events.
         this.state = nextState;
+        for (const id of closedMsgIds) {
+          this.unadmittedStartupSteerMessageIds.delete(id);
+        }
         this.promoteMiniAppHiddenSessionAfterStateCommit(
           appId,
           candidateHiddenSession,
@@ -7681,11 +7712,16 @@ export class TinyBunnyCoreEngine {
             messages: [],
           };
         }
+        const closedMsgIds = new Set(messagesToArchive.map((m) => m.id));
+        const nextUnadmitted = [...this.unadmittedStartupSteerMessageIds].filter(
+          (id) => !closedMsgIds.has(id),
+        );
         const nextState: PersistedCoreState = {
           ...this.state,
           bunnySegmentSeq: nextSeq,
           bunnySegmentProjectId: undefined,
           pendingHistoryEntries: [...this.pendingHistoryRetryEntries.values()],
+          unadmittedStartupSteerMessageIds: nextUnadmitted,
           queues: nextQueues,
           bunny: {
             conversationId: BUNNY_CONVERSATION_ID,
@@ -7699,6 +7735,9 @@ export class TinyBunnyCoreEngine {
         // Persist durably BEFORE switching in-memory state and emitting segment.changed.
         writeJsonAtomic(this.statePath, nextState);
         this.state = nextState;
+        for (const id of closedMsgIds) {
+          this.unadmittedStartupSteerMessageIds.delete(id);
+        }
         if (hadQueued) {
           this.emitQueueChanged(BUNNY_CONVERSATION_ID);
         }
@@ -7841,12 +7880,17 @@ export class TinyBunnyCoreEngine {
             messages: [],
           };
         }
+        const closedMsgIds = new Set(detail.messages.map((m) => m.id));
+        const nextUnadmitted = [...this.unadmittedStartupSteerMessageIds].filter(
+          (id) => !closedMsgIds.has(id),
+        );
         const nextMiniAppProjectIds = { ...this.state.miniAppSegmentProjectIds };
         delete nextMiniAppProjectIds[appId];
         const nextState: PersistedCoreState = {
           ...this.state,
           queues: nextQueues,
           pendingHistoryEntries: [...this.pendingHistoryRetryEntries.values()],
+          unadmittedStartupSteerMessageIds: nextUnadmitted,
           miniAppSegmentProjectIds: nextMiniAppProjectIds,
           miniAppSegmentSeq: {
             ...this.state.miniAppSegmentSeq,
@@ -7868,6 +7912,9 @@ export class TinyBunnyCoreEngine {
         writeJsonAtomic(this.statePath, nextState);
         // Phase 3: promote binding after durable `state.json` commit, then emit events.
         this.state = nextState;
+        for (const id of closedMsgIds) {
+          this.unadmittedStartupSteerMessageIds.delete(id);
+        }
         this.promoteMiniAppHiddenSessionAfterStateCommit(
           appId,
           candidateHiddenSession,
@@ -8490,9 +8537,19 @@ export class TinyBunnyCoreEngine {
         const runtimeSessionId: string = activeRuntimeSessionId;
 
         const effectiveModel = this.resolveEffectiveRunnableModelRef(input.model);
+        if (!this.isModelRefDirectlyRunnable(effectiveModel)) {
+          return {
+            status: 'error',
+            error: {
+              code: 'NO_RUNNABLE_MODEL',
+              message: 'No runnable model is configured for MiniApp agent execution.',
+            },
+            runtimeSessionId,
+          };
+        }
         await host.cliService
           .selectModel({
-            providerId: this.settings.toRuntimeProviderId(effectiveModel.providerId),
+            providerId: effectiveModel.providerId,
             modelId: effectiveModel.modelId,
             sessionId: runtimeSessionId,
           })
@@ -9385,12 +9442,11 @@ export class TinyBunnyCoreEngine {
       }).catch(() => undefined);
     }
 
-    // Wait for any in-flight runtime reload/init to settle before tearing down the event pump
-    // and gateways so a finishing reload cannot restart the pump after shutdown.
-    await Promise.allSettled([
-      this.runtimeReloadChain,
-      ...(this.runtimeInitPromise ? [this.runtimeInitPromise] : []),
-    ]);
+    // Wait for any in-flight runtime init to settle before tearing down the event pump
+    // and gateways so a finishing init cannot restart the pump after shutdown.
+    if (this.runtimeInitPromise) {
+      await Promise.allSettled([this.runtimeInitPromise]);
+    }
 
     this.runtimeEventAbort?.abort();
     if (this.runtimeEventPump) {

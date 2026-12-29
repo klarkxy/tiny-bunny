@@ -437,29 +437,68 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     [],
   )
 
-  const refreshSettingsFromCore = useCallback(() => {
+  const settingsReadSeqRef = useRef(0)
+  const settingsWriteSeqRef = useRef(0)
+  const inFlightSettingsWritesRef = useRef(0)
+  const settingsNeedsReconcileRef = useRef(false)
+  const segmentProjectSyncSeqRef = useRef(0)
+
+  const refreshSegmentProjectIdsFromCore = useCallback(() => {
+    const syncSeq = ++segmentProjectSyncSeqRef.current
     void liveBridge
       .getSnapshot()
       .then(snap => {
-        shellRef.current = {
-          ...shellRef.current,
-          settings: snap.state.settings,
-          bunny: {
-            ...shellRef.current.bunny,
-            ...(snap.state.bunny.projectId ? { projectId: snap.state.bunny.projectId } : { projectId: undefined }),
-          },
+        if (syncSeq !== segmentProjectSyncSeqRef.current) return
+        const applyProjectIds = (prev: ShellState): ShellState => {
+          const nextDetails: Record<string, (typeof prev.details)[string]> = { ...prev.details }
+          for (const [appKey, snapDetail] of Object.entries(snap.state.details)) {
+            if (!snapDetail) continue
+            const existing = nextDetails[appKey]
+            if (existing) {
+              nextDetails[appKey] = {
+                ...existing,
+                ...(snapDetail.projectId
+                  ? { projectId: snapDetail.projectId }
+                  : { projectId: undefined }),
+              }
+            }
+          }
+          return {
+            ...prev,
+            bunny: {
+              ...prev.bunny,
+              ...(snap.state.bunny.projectId
+                ? { projectId: snap.state.bunny.projectId }
+                : { projectId: undefined }),
+            },
+            details: nextDetails,
+          }
         }
-        setLiveShell(prev => ({
-          ...prev,
-          settings: snap.state.settings,
-          bunny: {
-            ...prev.bunny,
-            ...(snap.state.bunny.projectId ? { projectId: snap.state.bunny.projectId } : { projectId: undefined }),
-          },
-        }))
+        shellRef.current = applyProjectIds(shellRef.current)
+        setLiveShell(applyProjectIds)
       })
       .catch(() => undefined)
   }, [liveBridge])
+
+  const refreshSettingsFromCore = useCallback(async (): Promise<SettingsData | undefined> => {
+    const readSeq = ++settingsReadSeqRef.current
+    const startWriteSeq = settingsWriteSeqRef.current
+    try {
+      const updated = await liveBridge.getSettings()
+      if (
+        readSeq === settingsReadSeqRef.current &&
+        settingsWriteSeqRef.current === startWriteSeq &&
+        inFlightSettingsWritesRef.current === 0
+      ) {
+        shellRef.current = { ...shellRef.current, settings: updated }
+        setLiveShell(prev => ({ ...prev, settings: updated }))
+      }
+      refreshSegmentProjectIdsFromCore()
+      return updated
+    } catch {
+      return undefined
+    }
+  }, [liveBridge, refreshSegmentProjectIdsFromCore])
 
   const refreshHistory = useCallback(
     async (query = '', options?: HistorySearchOptions) => {
@@ -658,7 +697,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             })
             const activeReq = latestHistoryRequestRef.current
             void refreshHistory(activeReq.query, activeReq.options)
-            refreshSettingsFromCore()
+            refreshSegmentProjectIdsFromCore()
           }
         })
       } catch {
@@ -763,7 +802,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, [liveBridge])
 
   const handleExtensionsUpdated = useCallback(() => {
-    refreshSettingsFromCore()
+    void refreshSettingsFromCore()
     refreshSnapshotFromCore()
   }, [refreshSettingsFromCore, refreshSnapshotFromCore])
 
@@ -1567,6 +1606,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         shellRef.current = { ...shellRef.current, settings: updated }
         setLiveShell(prev => ({ ...prev, settings: updated }))
       }
+      refreshSegmentProjectIdsFromCore()
       notify(`已授权文件夹：@${folder.name}`)
     } catch (err) {
       notify(err instanceof Error ? err.message : '授权文件夹失败')
@@ -1636,6 +1676,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         }
         return changed ? next : prev
       })
+      refreshSegmentProjectIdsFromCore()
       notify('已撤销文件夹授权')
     } catch (err) {
       notify(err instanceof Error ? err.message : '撤销文件夹授权失败')
@@ -1643,9 +1684,18 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }
 
   async function handleSettingsChange(change: SettingsChange): Promise<boolean> {
+    const writeSeq = ++settingsWriteSeqRef.current
+    settingsReadSeqRef.current += 1
+    inFlightSettingsWritesRef.current += 1
     try {
       const updated = await liveBridge.updateSettings(change)
-      setLiveShell(prev => ({ ...prev, settings: updated }))
+      if (writeSeq === settingsWriteSeqRef.current) {
+        settingsReadSeqRef.current += 1
+        shellRef.current = { ...shellRef.current, settings: updated }
+        setLiveShell(prev => ({ ...prev, settings: updated }))
+      } else {
+        settingsNeedsReconcileRef.current = true
+      }
       if (change.kind === 'revoke-folder') {
         setPendingFolders(prev => {
           let changed = false
@@ -1658,12 +1708,18 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           return changed ? next : prev
         })
       }
-      if (change.kind === 'set-key') notify('密钥已保存')
-      else if (change.kind === 'remove-key') notify('密钥已移除')
       return true
     } catch (err) {
+      settingsNeedsReconcileRef.current = true
       notify(err instanceof Error ? err.message : '保存设置失败')
       return false
+    } finally {
+      inFlightSettingsWritesRef.current = Math.max(0, inFlightSettingsWritesRef.current - 1)
+      if (settingsNeedsReconcileRef.current && inFlightSettingsWritesRef.current === 0) {
+        settingsNeedsReconcileRef.current = false
+        // Reconcile authoritative state once overlapping or failed writes settle.
+        void refreshSettingsFromCore()
+      }
     }
   }
 

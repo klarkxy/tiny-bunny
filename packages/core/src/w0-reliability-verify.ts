@@ -1864,21 +1864,22 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'Pre-send rejection must preserve MiniApp draft',
       );
 
-      // 3B. Fix provider config -> retry SAME requestId with attachment & folder succeeds ONCE,
-      // and duplicate replay of the admitted requestId does NOT re-execute!
+      // 3B. Fix provider config via native CliAccountService -> retry SAME requestId with attachment & folder
+      // succeeds ONCE, and duplicate replay of the admitted requestId does NOT re-execute!
       const configRes = await rawHttpRequest({
         port: g3Server.port,
-        method: 'PUT',
-        path: '/v1/settings',
+        method: 'POST',
+        path: '/v1/cli/account/providers',
         headers: authHeaders(g3Server.ownerToken, g3Server.port),
         body: JSON.stringify({
-          kind: 'configure-provider',
-          providerId: 'custom-openai',
+          name: 'W0 Mock Local Provider',
+          protocol: 'openai-completions',
           baseUrl: mockLlm.baseUrl,
-          models: ['w0-bunny-model'],
+          models: [{ id: 'w0-bunny-model' }],
+          enabled: true,
         }),
       });
-      assert.equal(configRes.status, 200);
+      assert.equal(configRes.status, 200, configRes.body);
 
       const liveHost3 = g3Server.engine.getLiveRuntimeHost();
       assert.ok(liveHost3, 'Configuring provider in auto mode must activate live runtime');
