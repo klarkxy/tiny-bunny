@@ -40,10 +40,43 @@ const CURSOR_REGEX = /^ev-(\d+)$/u;
 const DEFAULT_MAX_RETAINED_EVENTS = 2_000;
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const TAIL_READ_CHUNK_BYTES = 64 * 1024;
+const MIN_ESTIMATED_EVENT_LINE_BYTES = 64;
 const FLUSH_BATCH_DELAY_MS = 10;
+const WRITE_RETRY_MAX_DELAY_MS = 1_000;
 const MAX_BATCH_LINES = 256;
+const RENAME_MAX_ATTEMPTS = 5;
+const RENAME_RETRY_BASE_DELAY_MS = 20;
 
 let compactionTempSeq = 0;
+
+export async function renameWithRetry(
+  src: string,
+  dest: string,
+  maxAttempts = RENAME_MAX_ATTEMPTS,
+  renameFn: (from: string, to: string) => Promise<void> = rename,
+): Promise<void> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await renameFn(src, dest);
+      return;
+    } catch (error) {
+      lastError = error;
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (
+        attempt < maxAttempts &&
+        (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
+      ) {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, RENAME_RETRY_BASE_DELAY_MS * attempt);
+        });
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
+}
 
 export interface CoreEventLogOptions {
   readonly maxRetainedEvents?: number;
@@ -96,6 +129,7 @@ export class CoreEventLog {
   private seq = 0;
   private writeQueue: Promise<void> = Promise.resolve();
   private lastWriteError: Error | undefined;
+  private consecutiveWriteErrors = 0;
   private dirEnsured = false;
   private pendingLines: string[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -282,8 +316,8 @@ export class CoreEventLog {
             earliestScannedOffset = readStart + nlIdx + 1;
             if (readStart === 0) {
               // Count remaining lines in the already-read prefix for exact line count.
-              const remainingLines =
-                segmentEnd > 0 ? countNewlinesInBuffer(chunkBuf, segmentEnd) + 1 : 0;
+              // nlIdx >= 0 always terminates a preceding line (including when nlIdx === 0 for a leading empty line).
+              const remainingLines = countNewlinesInBuffer(chunkBuf, segmentEnd) + 1;
               scannedLines += remainingLines;
               earliestScannedOffset = 0;
               stoppedEarly = false;
@@ -326,10 +360,18 @@ export class CoreEventLog {
 
     if (stoppedEarly && earliestScannedOffset > 0) {
       const tailBytesRead = Math.max(1, fileSize - earliestScannedOffset);
-      this.persistedLineCount = Math.max(
-        scannedLines + 1,
-        Math.ceil((scannedLines * fileSize) / tailBytesRead),
+      const avgTailLineBytes = tailBytesRead / Math.max(1, scannedLines);
+      // Use a conservative bytes-per-line floor so uneven legacy files (short older events + long
+      // recent events) never underestimate persistedLineCount and skip startup compaction.
+      const conservativeBytesPerLine = Math.max(
+        1,
+        Math.min(avgTailLineBytes, MIN_ESTIMATED_EVENT_LINE_BYTES),
       );
+      const estimatedUnreadLines = Math.max(
+        1,
+        Math.ceil(earliestScannedOffset / conservativeBytesPerLine),
+      );
+      this.persistedLineCount = scannedLines + estimatedUnreadLines;
     } else {
       this.persistedLineCount = hadTrailingCorruption ? Math.max(0, scannedLines - 1) : scannedLines;
     }
@@ -346,12 +388,12 @@ export class CoreEventLog {
     this.dirEnsured = true;
   }
 
-  private scheduleFlush(): void {
+  private scheduleFlush(delayMs = FLUSH_BATCH_DELAY_MS): void {
     if (this.drainScheduled || this.flushTimer) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = undefined;
       this.enqueueDrain();
-    }, FLUSH_BATCH_DELAY_MS);
+    }, delayMs);
     this.flushTimer.unref?.();
   }
 
@@ -363,19 +405,26 @@ export class CoreEventLog {
     if (this.drainScheduled) return;
     this.drainScheduled = true;
     const runDrain = async (): Promise<void> => {
+      let hadError = false;
       try {
-        await this.drainPendingWrites();
+        hadError = !(await this.drainPendingWrites());
       } finally {
         this.drainScheduled = false;
-        if (this.pendingLines.length > 0 && !this.lastWriteError) {
-          this.scheduleFlush();
+        if (this.pendingLines.length > 0 || this.needsCompaction) {
+          const delayMs = hadError
+            ? Math.min(
+                WRITE_RETRY_MAX_DELAY_MS,
+                FLUSH_BATCH_DELAY_MS * 2 ** Math.min(this.consecutiveWriteErrors, 7),
+              )
+            : FLUSH_BATCH_DELAY_MS;
+          this.scheduleFlush(delayMs);
         }
       }
     };
     this.writeQueue = this.writeQueue.then(runDrain, runDrain);
   }
 
-  private async drainPendingWrites(): Promise<void> {
+  private async drainPendingWrites(): Promise<boolean> {
     const shouldCompact =
       this.needsCompaction ||
       this.persistedLineCount + this.pendingLines.length > this.compactionWatermark;
@@ -390,18 +439,22 @@ export class CoreEventLog {
       try {
         await this.ensureDir();
         await writeFile(tmpPath, content, 'utf8');
-        await rename(tmpPath, this.filePath);
+        await renameWithRetry(tmpPath, this.filePath);
         this.persistedLineCount = count;
         this.needsCompaction = false;
+        this.lastWriteError = undefined;
+        this.consecutiveWriteErrors = 0;
+        return true;
       } catch (error) {
         await unlink(tmpPath).catch(() => undefined);
         this.needsCompaction = true;
+        this.consecutiveWriteErrors += 1;
         this.lastWriteError = error instanceof Error ? error : new Error(String(error));
+        return false;
       }
-      return;
     }
 
-    if (this.pendingLines.length === 0) return;
+    if (this.pendingLines.length === 0) return true;
 
     const batch = this.pendingLines.splice(0);
     const payload = batch.join('');
@@ -409,8 +462,16 @@ export class CoreEventLog {
       await this.ensureDir();
       await appendFile(this.filePath, payload, 'utf8');
       this.persistedLineCount += batch.length;
+      this.lastWriteError = undefined;
+      this.consecutiveWriteErrors = 0;
+      return true;
     } catch (error) {
+      // Restore the failed batch at the head of pendingLines so events are never lost
+      // and remain in chronological order ahead of any lines emitted during the failed write.
+      this.pendingLines = batch.concat(this.pendingLines);
+      this.consecutiveWriteErrors += 1;
       this.lastWriteError = error instanceof Error ? error : new Error(String(error));
+      return false;
     }
   }
 
