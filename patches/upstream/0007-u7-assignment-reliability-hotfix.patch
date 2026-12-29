@@ -1,0 +1,226 @@
+diff --git a/packages/local-runtime-v2/src/local/cli-contract.ts b/packages/local-runtime-v2/src/local/cli-contract.ts
+index af38baef..b29acf87 100644
+--- a/packages/local-runtime-v2/src/local/cli-contract.ts
++++ b/packages/local-runtime-v2/src/local/cli-contract.ts
+@@ -152,12 +152,31 @@ export interface CliBunnyAssignmentPort {
+     limit?: number,
+   ): Promise<
+     readonly {
+-      session: { sessionId: string; title?: string | null };
+-      assignment?: { completion?: unknown };
++      session: {
++        sessionId: string;
++        title?: string | null;
++        createdAtMs?: number;
++        updatedAtMs?: number;
++        errorMessage?: string;
++      };
++      assignment?: {
++        assignerSessionId?: string;
++        completion?: { readonly state?: string };
++        pendingStart?: unknown;
++      };
+       state: CliBunnyAssignmentState;
++      errorMessage?: string;
++      waitingDetail?: string;
+       worklineId?: string;
+     }[]
+   >;
++  setCompletion?(input: {
++    sessionId: string;
++    state: 'completed' | 'cancelled';
++    by: 'assigner' | 'user';
++    callerSessionId?: string;
++    summary?: string;
++  }): Promise<CliBunnyAssignmentStatusRecord>;
+   /** The coordinator Session that dispatched this one, or undefined when it runs no task. */
+   assignerSessionOf(sessionId: string): Promise<string | undefined>;
+   /** Tasks these assigner Sessions dispatched, open first, newest assigned first. */
+@@ -217,3 +236,36 @@ export interface CliDispatchedTaskSession {
+   readonly status: string;
+   readonly errorMessage?: string;
+ }
++
++export interface CliBunnyAssignmentStatusRecord {
++  readonly session: {
++    readonly sessionId: string;
++    readonly title?: string | null;
++    readonly createdAtMs?: number;
++    readonly updatedAtMs?: number;
++    readonly errorMessage?: string;
++  };
++  readonly assignment?: {
++    readonly assignerSessionId?: string;
++    readonly completion?: { readonly state?: string };
++    readonly pendingStart?: unknown;
++  };
++  readonly state: CliBunnyAssignmentState;
++  readonly errorMessage?: string;
++  readonly waitingDetail?: string;
++  readonly worklineId?: string;
++}
++
++export interface CliBunnyAssignmentStatus {
++  readonly sessionId: string;
++  readonly title: string;
++  readonly state: CliBunnyAssignmentState;
++  readonly updatedAtMs: number;
++  readonly createdAtMs: number;
++  readonly pendingStart: boolean;
++  readonly completionState?: string;
++  readonly errorMessage?: string;
++  readonly waitingDetail?: string;
++  readonly spaceId?: string;
++  readonly assignerSessionId?: string;
++}
+diff --git a/packages/local-runtime-v2/src/local/cli-service.ts b/packages/local-runtime-v2/src/local/cli-service.ts
+index 3f7f412f..928fcf1e 100644
+--- a/packages/local-runtime-v2/src/local/cli-service.ts
++++ b/packages/local-runtime-v2/src/local/cli-service.ts
+@@ -132,6 +132,11 @@ import type {
+   McpAuthTarget,
+   McpAuthTestResult,
+ } from "../application/session/process-local-application-contract.js";
++import type {
++  CliBunnyAssignmentStatus,
++  CliBunnyAssignmentStatusRecord,
++} from "./cli-contract.js";
++export type { CliBunnyAssignmentStatus } from "./cli-contract.js";
+ 
+ export interface CliBunnyViewState {
+   readonly panelOpen: boolean;
+@@ -1122,6 +1127,32 @@ export class CliService {
+     );
+   }
+ 
++  async listBunnyAssignmentStatuses(
++    agentName: string,
++    limit = 50,
++  ): Promise<CliBunnyAssignmentStatus[]> {
++    const assignments = this.options.assignments;
++    if (!assignments) throw new Error("Runtime does not expose Bunny assignments.");
++    return (await assignments.list(agentName, limit)).map(toCliBunnyAssignmentStatus);
++  }
++
++  async cancelBunnyAssignment(input: {
++    readonly sessionId: string;
++    readonly reason?: string;
++  }): Promise<CliBunnyAssignmentStatus> {
++    const assignments = this.options.assignments;
++    if (!assignments?.setCompletion) {
++      throw new Error("Runtime does not expose Bunny assignment cancellation.");
++    }
++    const updated = await assignments.setCompletion({
++      sessionId: input.sessionId,
++      state: "cancelled",
++      by: "user",
++      ...(input.reason ? { summary: input.reason } : {}),
++    });
++    return toCliBunnyAssignmentStatus(updated);
++  }
++
+   async listArtifacts(query: CliArtifactQuery = {}): Promise<CliArtifactPage> {
+     const catalog = this.options.sessionSystem?.artifactCatalog;
+     if (!catalog) throw new Error("Runtime does not expose the artifact catalog.");
+@@ -1171,6 +1202,28 @@ export class CliService {
+   }
+ }
+ 
++function toCliBunnyAssignmentStatus(
++  status: CliBunnyAssignmentStatusRecord,
++): CliBunnyAssignmentStatus {
++  const errorMessage = status.errorMessage ?? status.session.errorMessage;
++  const completionState = status.assignment?.completion?.state;
++  return {
++    sessionId: status.session.sessionId,
++    title: status.session.title?.trim() || status.session.sessionId,
++    state: status.state,
++    updatedAtMs: status.session.updatedAtMs ?? 0,
++    createdAtMs: status.session.createdAtMs ?? 0,
++    pendingStart: Boolean(status.assignment?.pendingStart),
++    ...(completionState ? { completionState } : {}),
++    ...(errorMessage ? { errorMessage } : {}),
++    ...(status.waitingDetail ? { waitingDetail: status.waitingDetail } : {}),
++    ...(status.worklineId ? { spaceId: status.worklineId } : {}),
++    ...(status.assignment?.assignerSessionId
++      ? { assignerSessionId: status.assignment.assignerSessionId }
++      : {}),
++  };
++}
++
+ function toPermissionDecision(
+   reply: ReplyPermissionReq["reply"],
+ ): "allowAlways" | "allowOnce" | "deny" {
+diff --git a/packages/local-runtime-v2/src/local/index.ts b/packages/local-runtime-v2/src/local/index.ts
+index e843651f..38b98317 100644
+--- a/packages/local-runtime-v2/src/local/index.ts
++++ b/packages/local-runtime-v2/src/local/index.ts
+@@ -3,6 +3,7 @@ export {
+   type CliArtifactPage,
+   type CliArtifactQuery,
+   type CliBunnyAssignment,
++  type CliBunnyAssignmentStatus,
+   type CliBunnySpace,
+   type CliBunnyViewState,
+   type CliDispatchedTaskSession,
+diff --git a/packages/local-runtime-v2/src/service/assignment/orchestration/status.service.ts b/packages/local-runtime-v2/src/service/assignment/orchestration/status.service.ts
+index c03c2be4..e54b6896 100644
+--- a/packages/local-runtime-v2/src/service/assignment/orchestration/status.service.ts
++++ b/packages/local-runtime-v2/src/service/assignment/orchestration/status.service.ts
+@@ -31,7 +31,7 @@ export interface AssignmentStatusOptions {
+       ownerSessionId: string;
+       statuses: 'running'[];
+       limit: number;
+-    }): Promise<{ items: readonly BackgroundTaskItem[] }>;
++    }): Promise<readonly BackgroundTaskItem[] | { items: readonly BackgroundTaskItem[] }>;
+   };
+ }
+ 
+@@ -174,11 +174,16 @@ async function hasBackgroundWork(
+   background: NonNullable<AssignmentStatusOptions['backgroundTasks']>,
+   sessionId: string,
+ ): Promise<boolean> {
+-  const { items } = await background.list({
++  const result = await background.list({
+     ownerSessionId: sessionId,
+     statuses: ['running'],
+     limit: BACKGROUND_SCAN_LIMIT,
+   });
++  const items: readonly BackgroundTaskItem[] = Array.isArray(result)
++    ? result
++    : result && 'items' in result && Array.isArray(result.items)
++      ? result.items
++      : [];
+   return items.some(
+     (task) => !(task.kind === 'bash' && task.metadata?.executionMode === 'managed_foreground'),
+   );
+diff --git a/packages/local-runtime-v2/src/service/v1-conversation-compat/v1-conversation-compat.ts b/packages/local-runtime-v2/src/service/v1-conversation-compat/v1-conversation-compat.ts
+index c81fa856..7298f65b 100644
+--- a/packages/local-runtime-v2/src/service/v1-conversation-compat/v1-conversation-compat.ts
++++ b/packages/local-runtime-v2/src/service/v1-conversation-compat/v1-conversation-compat.ts
+@@ -148,7 +148,24 @@ export class V1ConversationCompatibilityService implements RuntimeConversation {
+       await this.wake(sessionId, itemId);
+       return toQueuedItem(updated);
+     },
+-    interruptTurn: async () => ({ status: 'not-running' as const }),
++    interruptTurn: async (input) => {
++      const result = await this.options.turns.abort({
++        sessionId: input.sessionId,
++        reason: input.reason,
++        ...(input.turnId ? { turnId: input.turnId } : {}),
++        ...(input.initiator ? { initiator: input.initiator } : {}),
++      });
++      if (result.status === 'aborted' || result.status === 'released') {
++        return { status: 'aborted' as const, turnId: result.turnId };
++      }
++      if (result.status === 'abort-timeout') {
++        return { status: 'abort-timeout' as const, turnId: result.turnId };
++      }
++      if (result.status === 'turn-mismatch') {
++        return { status: 'turn-mismatch' as const };
++      }
++      return { status: 'not-running' as const };
++    },
+     promoteQueuedSource: async (sessionId, itemId, source) => {
+       if (source === 'miniapp') return 'not_editable';
+       const updated = await this.options.sessions.queue.promote(sessionId, itemId, source);
