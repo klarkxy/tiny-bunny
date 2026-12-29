@@ -257,14 +257,6 @@ export function validateLaunchCoordinates(coords: MiniAppLaunchCoordinates): {
       `Refusing MiniApp launch without valid loopback credential header.`,
     );
   }
-  function hasControlChars(text: string): boolean {
-    for (let i = 0; i < text.length; i += 1) {
-      const code = text.charCodeAt(i);
-      if (code <= 0x1f || code === 0x7f) return true;
-    }
-    return false;
-  }
-
   const rawPath =
     typeof coords.surfacePath === 'string' ? coords.surfacePath.trim() : '';
   if (
@@ -274,7 +266,10 @@ export function validateLaunchCoordinates(coords: MiniAppLaunchCoordinates): {
     rawPath.includes('@') ||
     rawPath.includes('?') ||
     rawPath.includes('#') ||
-    hasControlChars(rawPath)
+    [...rawPath].some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code <= 0x1f || code === 0x7f;
+    })
   ) {
     throw new Error(
       `Refusing unsafe MiniApp surface path: ${coords.surfacePath}`,
@@ -441,10 +436,17 @@ export class MiniAppViewManager {
     this.coreManager = options.coreManager;
     this.getMainWindow = options.getMainWindow;
     this.miniAppPreloadPath = options.miniAppPreloadPath;
-    this.showPopoutWindows = options.showPopoutWindows ?? true;
+    this.showPopoutWindows =
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+        ? (options.showPopoutWindows ?? true)
+        : true;
     this.confirmMessageAppend =
-      options.confirmMessageAppend ??
-      ((request) => this.showNativeAppendConfirmation(request));
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+      options.confirmMessageAppend
+        ? options.confirmMessageAppend
+        : (request) => this.showNativeAppendConfirmation(request);
 
     this.registerIpcHandlers();
   }

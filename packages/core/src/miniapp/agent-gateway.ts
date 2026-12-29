@@ -702,7 +702,7 @@ export class MiniAppAgentGateway {
   readonly sessionsPath: string;
 
   private readonly callbacks: MiniAppAgentGatewayHostCallbacks;
-  private readonly offlineExecutor: MiniAppAgentTurnExecutor;
+  private readonly offlineExecutor: MiniAppAgentTurnExecutor | undefined;
   private readonly allowOfflineTestExecutor: boolean;
 
   private readonly persistedGrants: PersistedGrantsFile;
@@ -739,9 +739,16 @@ export class MiniAppAgentGateway {
     this.sessionsPath = path.join(this.dataDir, 'miniapp-agent-sessions.json');
     this.callbacks = options.callbacks;
     this.offlineExecutor =
-      options.offlineExecutor ?? new DeterministicOfflineMiniAppAgentExecutor();
+      typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+      __TINY_BUNNY_CORE_VERIFY_BUILD__
+        ? (options.offlineExecutor ??
+          new DeterministicOfflineMiniAppAgentExecutor())
+        : undefined;
     this.allowOfflineTestExecutor =
-      options.allowOfflineTestExecutor ?? options.offlineExecutor !== undefined;
+      (typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+        __TINY_BUNNY_CORE_VERIFY_BUILD__) &&
+      (options.allowOfflineTestExecutor ??
+        options.offlineExecutor !== undefined);
     this.persistedGrants = this.loadGrants();
     this.loadSessions();
   }
@@ -1777,7 +1784,11 @@ export class MiniAppAgentGateway {
 
       const executor =
         this.callbacks.getLiveExecutor?.() ??
-        (this.allowOfflineTestExecutor ? this.offlineExecutor : undefined);
+        ((typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+          __TINY_BUNNY_CORE_VERIFY_BUILD__) &&
+        this.allowOfflineTestExecutor
+          ? this.offlineExecutor
+          : undefined);
       if (!executor) {
         throw new MiniAppAgentGatewayError(
           'AGENT_UNAVAILABLE',

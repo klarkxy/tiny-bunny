@@ -128,10 +128,14 @@ const standaloneBanner =
   'const require = __tb_cR(import.meta.url); ' +
   'const __dirname = __tb_dirname(__tb_fileURLToPath(import.meta.url));';
 
+const productionCoreEntries = {
+  'core-daemon': 'packages/core/src/core-daemon.ts',
+};
+
 const sharedCoreEntries = {
   index: 'packages/core/src/index.ts',
   'headless-smoke': 'packages/core/src/headless-smoke.ts',
-  'core-daemon': 'packages/core/src/core-daemon.ts',
+  'core-daemon-verify': 'packages/core/src/core-daemon-verify.ts',
   'm1-server-verify': 'packages/core/src/m1-server-verify.ts',
   'p1-account-verify': 'packages/core/src/p1-account-verify.ts',
   'p1-security-verify': 'packages/core/src/p1-security-verify.ts',
@@ -151,7 +155,11 @@ const standaloneWorkerEntries = {
     'vendor/minimax-code/packages/local-runtime-v2/src/service/miniapp/process/node-runtime/host-runner.ts',
 };
 
-const allEntries = { ...sharedCoreEntries, ...standaloneWorkerEntries };
+const allEntries = {
+  ...productionCoreEntries,
+  ...sharedCoreEntries,
+  ...standaloneWorkerEntries,
+};
 
 for (const [name, relPath] of Object.entries(allEntries)) {
   const fullPath = path.join(root, relPath);
@@ -182,7 +190,7 @@ const commonDefines = {
   __TUI_NPM_DIST_TAG__: '"latest"',
 };
 
-const [sharedResult, ...workerResults] = await Promise.all([
+const [sharedResult, productionCoreResults, workerResults] = await Promise.all([
   build({
     absWorkingDir: root,
     entryPoints: sharedCoreEntries,
@@ -200,28 +208,59 @@ const [sharedResult, ...workerResults] = await Promise.all([
     metafile: true,
     define: {
       'import.meta.url': '__tb_bundleEntryUrl',
+      __TINY_BUNNY_CORE_VERIFY_BUILD__: 'true',
       ...commonDefines,
     },
     logLevel: 'info',
   }),
-  ...Object.entries(standaloneWorkerEntries).map(([name, relPath]) =>
-    build({
-      absWorkingDir: root,
-      entryPoints: { [name]: relPath },
-      external: externalModules,
-      outdir,
-      bundle: true,
-      splitting: false,
-      format: 'esm',
-      platform: 'node',
-      target: 'node24',
-      sourcemap: true,
-      banner: { js: standaloneBanner },
-      plugins: [sourcePlugin],
-      metafile: true,
-      define: commonDefines,
-      logLevel: 'info',
-    }),
+  Promise.all(
+    Object.entries(productionCoreEntries).map(([name, relPath]) =>
+      build({
+        absWorkingDir: root,
+        entryPoints: { [name]: relPath },
+        external: externalModules,
+        outdir,
+        bundle: true,
+        splitting: false,
+        minifySyntax: true,
+        format: 'esm',
+        platform: 'node',
+        target: 'node24',
+        sourcemap: true,
+        banner: { js: standaloneBanner },
+        plugins: [sourcePlugin],
+        metafile: true,
+        define: {
+          __TINY_BUNNY_CORE_VERIFY_BUILD__: 'false',
+          ...commonDefines,
+        },
+        logLevel: 'info',
+      }),
+    ),
+  ),
+  Promise.all(
+    Object.entries(standaloneWorkerEntries).map(([name, relPath]) =>
+      build({
+        absWorkingDir: root,
+        entryPoints: { [name]: relPath },
+        external: externalModules,
+        outdir,
+        bundle: true,
+        splitting: false,
+        format: 'esm',
+        platform: 'node',
+        target: 'node24',
+        sourcemap: true,
+        banner: { js: standaloneBanner },
+        plugins: [sourcePlugin],
+        metafile: true,
+        define: {
+          __TINY_BUNNY_CORE_VERIFY_BUILD__: 'false',
+          ...commonDefines,
+        },
+        logLevel: 'info',
+      }),
+    ),
   ),
 ]);
 
@@ -229,11 +268,13 @@ const mergedMetafile = {
   inputs: Object.assign(
     {},
     sharedResult.metafile.inputs,
+    ...productionCoreResults.map((item) => item.metafile.inputs),
     ...workerResults.map((item) => item.metafile.inputs),
   ),
   outputs: Object.assign(
     {},
     sharedResult.metafile.outputs,
+    ...productionCoreResults.map((item) => item.metafile.outputs),
     ...workerResults.map((item) => item.metafile.outputs),
   ),
 };
