@@ -130,12 +130,12 @@ export interface RegisterAttachmentsInput {
 
 type ByQueueMessage<T> = T & { params: { id: string; messageId: string } };
 
-type Get<T, Q = never> = [Q] extends [never]
-  ? { response: T }
-  : { response: T; query: Q };
-type Command<B = never, R = void> = [B] extends [never]
-  ? { response: R }
-  : { response: R; body: B };
+type Get<T, Q = never> = { response: T } & ([Q] extends [never]
+  ? Record<never, never>
+  : { query: Q });
+type Command<B = never, R = void> = { response: R } & ([B] extends [never]
+  ? Record<never, never>
+  : { body: B });
 type ById<T> = T & { params: { id: string } };
 
 export interface CoreLaunchCoordinates {
@@ -834,6 +834,25 @@ export interface CoreWriteMemoryProfileInput {
   readonly content: string;
 }
 
+export interface CoreArtifactListQuery {
+  readonly spaceId?: string;
+  readonly sessionId?: string;
+  readonly role?: import('@tiny-bunny/shared-contract').ArtifactRole;
+}
+
+export interface CoreArtifactListResult {
+  readonly items: readonly LibraryItem[];
+  readonly supported: boolean;
+  readonly incomplete: boolean;
+  readonly indexing: boolean;
+  readonly indexErrorCount: number;
+  readonly unsupportedReason?: string;
+}
+
+export interface CoreArtifactOpenInput {
+  readonly mode?: 'miniapp' | 'system' | 'link';
+}
+
 export interface CoreApi<
   Call extends MiniAppCall = MiniAppCall,
   Result = unknown,
@@ -878,6 +897,13 @@ export interface CoreApi<
   'POST /v1/questions/:id': ById<Command<QuestionResponse>>;
   'GET /v1/tasks': Get<readonly Task[]>;
   'GET /v1/library': Get<readonly LibraryItem[]>;
+  'GET /v1/artifacts': Get<CoreArtifactListResult, CoreArtifactListQuery>;
+  'POST /v1/artifacts/:id/open': ById<
+    Command<
+      CoreArtifactOpenInput,
+      import('@tiny-bunny/shared-contract').ArtifactOpenResult
+    >
+  >;
   'GET /v1/history/search': Get<readonly HistoryEntry[], { q: string }>;
   'GET /v1/sessions/:id/messages': ById<Get<readonly ChatMessage[]>>;
   'POST /v1/miniapps/:id/turn-over': ById<Command<DetailTurnOver>>;

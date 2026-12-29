@@ -3,6 +3,7 @@ import type { ChatMessage, HistoryEntry } from './conversation.js';
 import type { CoreEvent, EventSubscription } from './events.js';
 import type { Settings, SettingsChange } from './settings.js';
 import type {
+  ArtifactOpenResult,
   DetailState,
   LibraryItem,
   MiniApp,
@@ -36,6 +37,10 @@ export interface BunnyBridge {
   answerQuestions(id: string, input: QuestionResponse): Promise<void>;
   listTasks(): Promise<readonly Task[]>;
   listLibrary(): Promise<readonly LibraryItem[]>;
+  openArtifact?(
+    artifactId: string,
+    mode?: 'miniapp' | 'system' | 'link',
+  ): Promise<ArtifactOpenResult>;
   searchHistory(q: string): Promise<readonly HistoryEntry[]>;
   markNoticeRead(noticeId: string): Promise<void>;
   readMessages(sessionId: string): Promise<readonly ChatMessage[]>;
@@ -46,7 +51,10 @@ export interface BunnyBridge {
     appId: string,
     pluginIds: readonly string[],
   ): Promise<void>;
-  openMiniApp(appId: string): Promise<void>;
+  openMiniApp(
+    appId: string,
+    options?: { readonly artifactId?: string },
+  ): Promise<void>;
   /** Native folder picker stays in Electron Main; OS drag/drop resolution stays in preload. */
   chooseFolder(): Promise<import('./conversation.js').FolderRef | undefined>;
   stopMiniApp(appId: string): Promise<void>;

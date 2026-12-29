@@ -82,6 +82,7 @@ import {
   type IpcMainEvent,
   type IpcMainInvokeEvent,
   ipcMain,
+  shell,
 } from 'electron';
 
 import { IPC_CHANNELS, type ShellLayoutMode } from './channels.js';
@@ -2003,6 +2004,80 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       },
     ],
     [
+      IPC_CHANNELS.openArtifact,
+      async (event, artifactId, rawMode) => {
+        assertTrustedSender(event);
+        const validId = assertNonEmptyString(artifactId, 'artifactId');
+        let mode: 'miniapp' | 'system' | 'link' | undefined;
+        if (rawMode !== undefined) {
+          if (
+            rawMode !== 'miniapp' &&
+            rawMode !== 'system' &&
+            rawMode !== 'link'
+          ) {
+            throw new Error('mode must be "miniapp", "system", or "link".');
+          }
+          mode = rawMode;
+        }
+        const opened = await coreManager.openArtifact(validId, mode);
+        if (mode !== undefined && opened.mode !== mode) {
+          throw new Error(
+            `成果打开模式不匹配：请求 "${mode}"，返回 "${opened.mode}"。`,
+          );
+        }
+        if (opened.mode === 'link') {
+          let parsed: URL;
+          try {
+            parsed = new URL(opened.url);
+          } catch {
+            throw new Error('Unsupported artifact URL.');
+          }
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw new Error('Unsupported artifact URL protocol.');
+          }
+          await shell.openExternal(parsed.toString());
+          return {
+            mode: 'link' as const,
+            artifactId: opened.artifactId,
+            url: opened.url,
+            title: opened.title,
+          };
+        }
+        if (opened.mode === 'system') {
+          // Host path stays strictly in Electron Main and is NEVER returned to Renderer.
+          // Preserve the exact Core-verified realpath without `.trim()` (POSIX filenames may end in whitespace).
+          const hostPath = opened.hostPath;
+          if (
+            typeof hostPath !== 'string' ||
+            hostPath.trim().length === 0 ||
+            !path.isAbsolute(hostPath)
+          ) {
+            throw new Error('无法定位已授权的本地文件路径。');
+          }
+          const err = await shell.openPath(hostPath);
+          if (err) {
+            throw new Error(`系统打开文件失败：${err}`);
+          }
+          return {
+            mode: 'system' as const,
+            artifactId: opened.artifactId,
+            title: opened.title,
+            authorized: true as const,
+          };
+        }
+        return {
+          mode: 'miniapp' as const,
+          artifactId: opened.artifactId,
+          appId: opened.appId,
+          title: opened.title,
+          ...(opened.kind ? { kind: opened.kind } : {}),
+          ...(opened.spaceId ? { spaceId: opened.spaceId } : {}),
+          ...(opened.spaceName ? { spaceName: opened.spaceName } : {}),
+          ...(opened.attachment ? { attachment: opened.attachment } : {}),
+        };
+      },
+    ],
+    [
       IPC_CHANNELS.searchHistory,
       (event, q) => {
         assertTrustedSender(event);
@@ -2056,14 +2131,30 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     ],
     [
       IPC_CHANNELS.openMiniApp,
-      async (event, appId): Promise<void> => {
+      async (event, appId, rawOptions): Promise<void> => {
         assertTrustedSender(event);
         const validAppId = assertNonEmptyString(appId, 'appId');
+        let options: { readonly artifactId?: string } | undefined;
+        if (rawOptions !== undefined) {
+          if (
+            typeof rawOptions !== 'object' ||
+            rawOptions === null ||
+            Array.isArray(rawOptions)
+          ) {
+            throw new Error('openMiniApp options must be an object.');
+          }
+          const rec = rawOptions as Record<string, unknown>;
+          if (rec.artifactId !== undefined) {
+            options = {
+              artifactId: assertNonEmptyString(rec.artifactId, 'artifactId'),
+            };
+          }
+        }
         // Launch coordinates, viewToken, and loopback credentials remain strictly in Main.
         if (miniAppViewManager) {
-          await miniAppViewManager.openMiniApp(validAppId);
+          await miniAppViewManager.openMiniApp(validAppId, options);
         } else {
-          await coreManager.openMiniApp(validAppId);
+          await coreManager.openMiniApp(validAppId, options);
         }
       },
     ],
@@ -2094,9 +2185,9 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
         const result = win
           ? await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
           : await dialog.showOpenDialog({ properties: ['openDirectory'] });
-        const selectedFolder = result.filePaths[0];
-        if (result.canceled || !selectedFolder) return undefined;
-        return registerResolvedFolder(selectedFolder);
+        const selectedPath = result.filePaths[0];
+        if (result.canceled || !selectedPath) return undefined;
+        return registerResolvedFolder(selectedPath);
       },
     ],
     [
@@ -3241,10 +3332,10 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
               title: '选择本地插件目录',
               properties: ['openDirectory'],
             });
-        const selectedPluginDir = result.filePaths[0];
-        if (result.canceled || !selectedPluginDir) return undefined;
+        const selectedDir = result.filePaths[0];
+        if (result.canceled || !selectedDir) return undefined;
         return localPluginStore.registerSelectedDirectory(
-          selectedPluginDir,
+          selectedDir,
           coreManager.dataDir,
         );
       },

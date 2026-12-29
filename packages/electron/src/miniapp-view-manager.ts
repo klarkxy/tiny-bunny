@@ -267,7 +267,7 @@ export function validateLaunchCoordinates(coords: MiniAppLaunchCoordinates): {
     rawPath.includes('@') ||
     rawPath.includes('?') ||
     rawPath.includes('#') ||
-    Array.from(rawPath).some((ch) => {
+    [...rawPath].some((ch) => {
       const code = ch.charCodeAt(0);
       return code <= 0x1f || code === 0x7f;
     })
@@ -517,10 +517,13 @@ export class MiniAppViewManager {
     return !this.disposed && this.openSequenceByApp.get(appId) === seq;
   }
 
-  async openMiniApp(appId: string): Promise<void> {
+  async openMiniApp(
+    appId: string,
+    options?: { readonly artifactId?: string },
+  ): Promise<void> {
     if (this.disposed) return;
     const seq = this.nextOpenSeq(appId);
-    const viewToken = await this.coreManager.openMiniApp(appId);
+    const viewToken = await this.coreManager.openMiniApp(appId, options);
     if (!this.isOpenSeqCurrent(appId, seq)) return;
     if (!viewToken) {
       throw new Error(

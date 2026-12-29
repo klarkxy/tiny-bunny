@@ -252,7 +252,11 @@ function parseCoreHttpErrorBody(
               message?: string;
               retryable?: unknown;
               reason?: unknown;
-              details?: { retryable?: unknown; reason?: unknown };
+              details?: {
+                retryable?: unknown;
+                reason?: unknown;
+                terminalNotice?: unknown;
+              };
             };
         message?: string;
       };
@@ -264,6 +268,16 @@ function parseCoreHttpErrorBody(
         }
         if (typeof parsed.error.message === 'string' && parsed.error.message) {
           detail = parsed.error.message;
+        }
+        if (
+          errorCode === 'HISTORY_UNAVAILABLE' &&
+          typeof parsed.error.details?.terminalNotice === 'string' &&
+          parsed.error.details.terminalNotice.trim().length > 0
+        ) {
+          const notice = parsed.error.details.terminalNotice.trim();
+          if (!detail.includes(notice)) {
+            detail = `${detail} ${notice}`;
+          }
         }
         const rawRetryable =
           parsed.error.retryable ?? parsed.error.details?.retryable;
@@ -418,17 +432,16 @@ export function resolveElectronDataDir(
 
 function resolveDefaultCoreEntry(): string {
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const fallback = path.resolve(moduleDir, '../core/core-daemon.js');
   const candidates = [
-    path.resolve(moduleDir, '../core/core-daemon.js'),
+    fallback,
     path.resolve(moduleDir, '../../dist/core/core-daemon.js'),
     path.resolve(process.cwd(), 'dist/core/core-daemon.js'),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
-  return (
-    candidates[0] ?? path.resolve(process.cwd(), 'dist/core/core-daemon.js')
-  );
+  return fallback;
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -2206,6 +2219,45 @@ export class CoreManager {
     return this.request<readonly LibraryItem[]>('GET', '/v1/library');
   }
 
+  openArtifact(
+    artifactId: string,
+    mode?: 'miniapp' | 'system' | 'link',
+  ): Promise<
+    | {
+        readonly mode: 'miniapp';
+        readonly artifactId: string;
+        readonly appId: string;
+        readonly title: string;
+        readonly kind?: import('@tiny-bunny/shared-contract').ArtifactKind;
+        readonly spaceId?: string;
+        readonly spaceName?: string;
+        readonly attachment?: AttachmentRef;
+      }
+    | {
+        readonly mode: 'link';
+        readonly artifactId: string;
+        readonly url: string;
+        readonly title: string;
+      }
+    | {
+        readonly mode: 'system';
+        readonly artifactId: string;
+        readonly title: string;
+        readonly authorized: true;
+        readonly hostPath?: string;
+      }
+  > {
+    const shouldResolveSystemPath = mode === undefined || mode === 'system';
+    return this.request(
+      'POST',
+      `/v1/artifacts/${encodeURIComponent(artifactId)}/open`,
+      {
+        ...(mode ? { mode } : {}),
+        ...(shouldResolveSystemPath ? { resolveSystemPath: true } : {}),
+      },
+    );
+  }
+
   searchHistory(q: string): Promise<readonly HistoryEntry[]> {
     return this.request<readonly HistoryEntry[]>(
       'GET',
@@ -2250,11 +2302,17 @@ export class CoreManager {
     );
   }
 
-  async openMiniApp(appId: string): Promise<string> {
+  async openMiniApp(
+    appId: string,
+    options?: { readonly artifactId?: string },
+  ): Promise<string> {
+    const body = options?.artifactId?.trim()
+      ? { artifactId: options.artifactId.trim() }
+      : {};
     const result = await this.request<MiniAppOpenResponse>(
       'POST',
       `/v1/miniapps/${encodeURIComponent(appId)}/open`,
-      {},
+      body,
     );
     const token = result?.viewToken?.trim() ?? '';
     if (token) {
