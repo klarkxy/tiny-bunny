@@ -633,6 +633,15 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
   const workspaceDir = path.join(dataDir, 'workspace');
   mkdirSync(workspaceDir, { recursive: true });
 
+  // Snapshot pre-existing memory artifacts before booting runtime so reusing a caller-supplied
+  // --data-dir verifies zero implicit memory writes without false-failing on pre-existing files.
+  const initialBunnyMemoryDir = path.join(dataDir, 'bunny', 'memory');
+  const initialBunnyMemoryEntries = new Set(
+    existsSync(initialBunnyMemoryDir) ? readdirSync(initialBunnyMemoryDir) : [],
+  );
+  const initialMemoriesExisted = existsSync(path.join(dataDir, 'memories'));
+  const hasExplicitCallerDataDir = Boolean(options.dataDir?.trim());
+
   // Seed user-authored AGENTS.md content beforehand to verify fenced catalog sync preserves it.
   const userSentinelLine = 'User custom global instruction sentinel: keep-me-intact.';
   writeFileSync(path.join(dataDir, 'AGENTS.md'), `${userSentinelLine}\n`, 'utf8');
@@ -1422,13 +1431,13 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       const alphaContextFile = path.join(alphaDir, 'context.md');
       const userDirectEditLine = '- User direct edit: never write to T:\\ drive.';
       const beforeUserEdit = readFileSync(alphaContextFile, 'utf8');
-      writeFileSync(
-        alphaContextFile,
-        beforeUserEdit.replace(alphaConvention, `${alphaConvention}\n${userDirectEditLine}`),
-        'utf8',
+      const afterUserEdit = beforeUserEdit.replace(
+        alphaConvention,
+        `${alphaConvention}\n${userDirectEditLine}`,
       );
+      writeFileSync(alphaContextFile, afterUserEdit, 'utf8');
 
-      // Stale revision write MUST fail with SPACE_CONTEXT_CONFLICT and leave user's edit untouched
+      // Stale revision write MUST fail with SPACE_CONTEXT_CONFLICT and leave context.md byte-for-byte unchanged
       const staleWrite = await executeOwnerNativeTool({
         tool: contextWriteTool,
         sessionId: bunnyMainSessionId,
@@ -1464,8 +1473,7 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         staleError.details?.provided_revision === alphaRev1 &&
         Boolean(conflictRevision) &&
         conflictRevision !== alphaRev1 &&
-        diskAfterStale.includes(userDirectEditLine) &&
-        !diskAfterStale.includes('Bunny stale overwrite attempt.');
+        diskAfterStale === afterUserEdit;
 
       // Merge user's direct edit + Bunny's new convention and retry with current_revision
       const bunnyMergedLine = '- Bunny follow-up: confirm zero vendor/minimax-code diff.';
@@ -1491,6 +1499,7 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       const mergePreservedBoth =
         !mergedWrite.isError &&
         mergedWriteResp.changed === true &&
+        diskAfterMerge.includes(alphaConvention) &&
         diskAfterMerge.includes(userDirectEditLine) &&
         diskAfterMerge.includes(bunnyMergedLine);
 
@@ -1626,8 +1635,11 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         countSubstringOccurrences(handoffGoal, betaConvention) === 0;
       const bunnyMemoryDir = path.join(dataDir, 'bunny', 'memory');
       const bunnyMemoryEntries = existsSync(bunnyMemoryDir) ? readdirSync(bunnyMemoryDir) : [];
-      const noImplicitMemoryFiles =
-        bunnyMemoryEntries.length === 0 && !existsSync(path.join(dataDir, 'memories'));
+      const addedBunnyMemoryEntries = bunnyMemoryEntries.filter(
+        (entry) => !initialBunnyMemoryEntries.has(entry),
+      );
+      const addedMemoriesDir = !initialMemoriesExisted && existsSync(path.join(dataDir, 'memories'));
+      const noImplicitMemoryFiles = addedBunnyMemoryEntries.length === 0 && !addedMemoriesDir;
 
       const passed =
         !writeAlpha1.isError &&
@@ -1682,20 +1694,26 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     try {
       const desktopBefore = runtime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
       const desktopDefaultOff =
-        desktopBefore.bunny?.memory?.enabled === false &&
-        desktopBefore.memory?.enabled === false &&
-        desktopBefore.memory?.proactive === false &&
-        desktopBefore.memory?.dailyDigest?.enabled === false &&
-        desktopBefore.memory?.v2_enabled === false &&
-        desktopBefore.memory?.v2?.enabled === false &&
-        desktopBefore.memory?.v2?.writeEnabled === false &&
-        desktopBefore.memory?.v2?.recallEnabled === false;
+        hasExplicitCallerDataDir ||
+        (desktopBefore.bunny?.memory?.enabled === false &&
+          desktopBefore.memory?.enabled === false &&
+          desktopBefore.memory?.proactive === false &&
+          desktopBefore.memory?.dailyDigest?.enabled === false &&
+          desktopBefore.memory?.v2_enabled === false &&
+          desktopBefore.memory?.v2?.enabled === false &&
+          desktopBefore.memory?.v2?.writeEnabled === false &&
+          desktopBefore.memory?.v2?.recallEnabled === false);
       const desktopBunnyMemDir = path.join(dataDir, 'bunny', 'memory');
       const desktopBunnyMemEntries = existsSync(desktopBunnyMemDir)
         ? readdirSync(desktopBunnyMemDir)
         : [];
+      const addedDesktopBunnyMemEntries = desktopBunnyMemEntries.filter(
+        (entry) => !initialBunnyMemoryEntries.has(entry),
+      );
+      const addedDesktopMemoriesDir =
+        !initialMemoriesExisted && existsSync(path.join(dataDir, 'memories'));
       const noImplicitMemoryFiles =
-        desktopBunnyMemEntries.length === 0 && !existsSync(path.join(dataDir, 'memories'));
+        addedDesktopBunnyMemEntries.length === 0 && !addedDesktopMemoriesDir;
 
       const passed = desktopDefaultOff && noImplicitMemoryFiles;
       recordCheck({
@@ -1764,6 +1782,12 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     try {
       const beforeCfg = toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
       const freshDefaultOff = checkAllMemoryFlagsOff(beforeCfg);
+      const toggleBunnyMemDir = path.join(toggleDataDir, 'bunny', 'memory');
+      const toggleBunnyMemEntries = existsSync(toggleBunnyMemDir)
+        ? readdirSync(toggleBunnyMemDir)
+        : [];
+      const toggleNoMemoryFiles =
+        toggleBunnyMemEntries.length === 0 && !existsSync(path.join(toggleDataDir, 'memories'));
 
       await toggleRuntime.host.apiHost.updateConfig({ 'bunny.memory.enabled': true });
       const afterEnable = toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
@@ -1773,16 +1797,17 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       const afterDisable = toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
       const optOutEffective = afterDisable.bunny?.memory?.enabled === false;
 
-      const passed = freshDefaultOff && optInEffective && optOutEffective;
+      const passed = freshDefaultOff && toggleNoMemoryFiles && optInEffective && optOutEffective;
       recordCheck({
         id: 'w1-memory-opt-in-toggle',
         name: 'W1 (#40): Isolated desktop fresh default-OFF and explicit opt-in/off toggle roundtrip',
         passed,
         detail: passed
-          ? 'Fresh isolated desktop host started strictly OFF and applied explicit bunny.memory.enabled true -> false roundtrip without mutating caller dataDir.'
+          ? 'Fresh isolated desktop host started strictly OFF with zero initialized memory files and applied explicit bunny.memory.enabled true -> false roundtrip without mutating caller dataDir.'
           : 'Isolated desktop memory opt-in/off toggle assertion failed.',
         evidence: {
           freshDefaultOff,
+          toggleNoMemoryFiles,
           optInEffective,
           optOutEffective,
         },

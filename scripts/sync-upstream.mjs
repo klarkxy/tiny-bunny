@@ -213,17 +213,25 @@ for (const patchName of patchFiles) {
 
 // Guard against stale tracked modifications left over from older trimmed patch revisions
 // (e.g. an earlier U5 patch that edited files since removed from patches/upstream/).
-// Use `git diff --name-only HEAD` with `core.quotepath=false` so leading porcelain spaces or
-// quoted filenames can never be mangled.
-const trackedDirtyOutput = runGit(
-  ["-c", "core.quotepath=false", "diff", "--name-only", "HEAD"],
-  submoduleDir,
-).trim();
-if (trackedDirtyOutput.length > 0) {
-  const unexpectedDirtyFiles = trackedDirtyOutput
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter((relPath) => relPath.length > 0 && !allowedPatchedFiles.has(relPath));
+// Inspect the union of staged (`diff --cached HEAD`) and unstaged (`diff`) tracked changes
+// with `core.quotepath=false` so neither leading porcelain spaces nor reverted-in-worktree
+// staged modifications (`MM`) can ever slip past.
+const trackedDirtyFiles = new Set();
+for (const args of [
+  ["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "HEAD"],
+  ["-c", "core.quotepath=false", "diff", "--name-only"],
+]) {
+  const out = runGit(args, submoduleDir).trim();
+  if (!out) continue;
+  for (const line of out.split(/\r?\n/u)) {
+    const relPath = line.trim();
+    if (relPath) trackedDirtyFiles.add(relPath);
+  }
+}
+if (trackedDirtyFiles.size > 0) {
+  const unexpectedDirtyFiles = [...trackedDirtyFiles].filter(
+    (relPath) => !allowedPatchedFiles.has(relPath),
+  );
   if (unexpectedDirtyFiles.length > 0) {
     throw new Error(
       `Submodule ${submoduleRelPath} contains modified file(s) outside active patches/upstream/ (for example, stale hunks from an earlier patch revision):\n` +

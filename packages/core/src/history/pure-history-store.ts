@@ -37,12 +37,55 @@ interface DecodedHistoryCursor {
 // repo slugs (`owner/repo`), hyphens (`tiny-bunny`), file names (`context.md`), and PR numbers (`#42`).
 const QUERY_SEPARATOR_RE = /[\s,，。、；;：:！？!?（）()【】[\]「」『』《》〈〉"'“”‘’]+/u;
 const STRICT_BASE64URL_RE = /^[A-Za-z0-9_-]+$/u;
-const STRICT_ISO_TIMESTAMP_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
+const STRICT_ISO_TIMESTAMP_PARTS_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/u;
 const MAX_LOCATE_CONTEXT_RADIUS = 20;
 
-// Serialize all disk mutations targeting the same canonical pure-history.jsonl across instances in-process.
+// Serialize all disk mutations targeting the same canonical pure-history.jsonl across instances in-process,
+// and keep sibling in-process PureHistoryStore instances synchronized on append/delete.
 const PURE_HISTORY_FILE_QUEUES = new Map<string, Promise<void>>();
+const PURE_HISTORY_FILE_INSTANCES = new Map<string, Set<WeakRef<PureHistoryStore>>>();
+const PURE_HISTORY_FILE_SEQ = new Map<string, number>();
+
+function registerPureHistoryInstance(canonicalFilePath: string, instance: PureHistoryStore): void {
+  let set = PURE_HISTORY_FILE_INSTANCES.get(canonicalFilePath);
+  if (!set) {
+    set = new Set();
+    PURE_HISTORY_FILE_INSTANCES.set(canonicalFilePath, set);
+  }
+  set.add(new WeakRef(instance));
+}
+
+function livePureHistoryInstances(canonicalFilePath: string): PureHistoryStore[] {
+  const set = PURE_HISTORY_FILE_INSTANCES.get(canonicalFilePath);
+  if (!set) return [];
+  const alive: PureHistoryStore[] = [];
+  for (const ref of set) {
+    const inst = ref.deref();
+    if (inst) {
+      alive.push(inst);
+    } else {
+      set.delete(ref);
+    }
+  }
+  if (set.size === 0) {
+    PURE_HISTORY_FILE_INSTANCES.delete(canonicalFilePath);
+  }
+  return alive;
+}
+
+function allocateFileSeq(canonicalFilePath: string, floor: number): number {
+  const current = Math.max(PURE_HISTORY_FILE_SEQ.get(canonicalFilePath) ?? 0, floor);
+  PURE_HISTORY_FILE_SEQ.set(canonicalFilePath, current + 1);
+  return current;
+}
+
+function bumpFileSeqFloor(canonicalFilePath: string, floor: number): void {
+  const current = PURE_HISTORY_FILE_SEQ.get(canonicalFilePath) ?? 0;
+  if (floor > current) {
+    PURE_HISTORY_FILE_SEQ.set(canonicalFilePath, floor);
+  }
+}
 
 function enqueuePureHistoryFileWrite<T>(canonicalFilePath: string, task: () => Promise<T>): Promise<T> {
   const previous = PURE_HISTORY_FILE_QUEUES.get(canonicalFilePath) ?? Promise.resolve();
@@ -104,8 +147,80 @@ export function tokenizeHistoryQuery(query: string): readonly string[] {
   return tokens.length > 0 ? tokens : [normalized];
 }
 
+interface TimestampSortKey {
+  readonly raw: string;
+  readonly valid: boolean;
+  readonly ms: number;
+  readonly subMsNanos: number;
+}
+
+/**
+ * Parses a strict calendar-valid ISO 8601 timestamp with timezone offset (`Z` or `±HH:MM`)
+ * preserving full sub-millisecond nanosecond precision (rejecting rolled dates like `2026-02-30`).
+ */
+function parseStrictIsoTimestampKey(raw: string): TimestampSortKey | undefined {
+  const match = STRICT_ISO_TIMESTAMP_PARTS_RE.exec(raw);
+  if (!match) return undefined;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracRaw = match[7] ?? '';
+  const tz = match[8]!;
+  const tzSign = match[9];
+  const tzHour = match[10] ? Number(match[10]) : 0;
+  const tzMinute = match[11] ? Number(match[11]) : 0;
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    tzHour > 23 ||
+    tzMinute > 59
+  ) {
+    return undefined;
+  }
+
+  const checkDate = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+
+  const fracPadded = fracRaw.padEnd(9, '0');
+  const millis = Number(fracPadded.slice(0, 3));
+  const subMsNanos = Number(fracPadded.slice(3, 9));
+  let offsetMs = 0;
+  if (tz !== 'Z') {
+    const absOffsetMs = (tzHour * 60 + tzMinute) * 60_000;
+    offsetMs = tzSign === '+' ? absOffsetMs : -absOffsetMs;
+  }
+  const ms = Date.UTC(year, month - 1, day, hour, minute, second, millis) - offsetMs;
+  if (!Number.isFinite(ms)) return undefined;
+  return { raw, valid: true, ms, subMsNanos };
+}
+
+function parseTimestampKey(raw: string): TimestampSortKey {
+  const strict = parseStrictIsoTimestampKey(raw);
+  if (strict) return strict;
+  const fallbackMs = Date.parse(raw);
+  if (Number.isFinite(fallbackMs)) {
+    return { raw, valid: true, ms: fallbackMs, subMsNanos: 0 };
+  }
+  return { raw, valid: false, ms: Number.NaN, subMsNanos: 0 };
+}
+
 function isValidIsoTimestamp(value: string): boolean {
-  return STRICT_ISO_TIMESTAMP_RE.test(value) && Number.isFinite(Date.parse(value));
+  return parseStrictIsoTimestampKey(value) !== undefined;
 }
 
 function encodeHistoryCursor(cursor: DecodedHistoryCursor): string {
@@ -323,34 +438,30 @@ function toLocationRef(entry: HistoryEntry): HistoryLocationRef {
 interface IndexedHistoryRecord {
   readonly entry: HistoryEntry;
   readonly haystack: string;
-  readonly atMs: number;
+  readonly tsKey: TimestampSortKey;
   readonly seq: number;
-}
-
-function parseTimestampMs(raw: string): number {
-  return Date.parse(raw);
 }
 
 /**
  * Transitive total-order comparison for history timestamps:
- * - Valid finite timestamps always compare chronologically by epoch ms and sort newer than
+ * - Valid timestamps compare chronologically with nanosecond precision and always sort newer than
  *   unparseable timestamps.
  * - Unparseable timestamps sit in a separate deterministic bucket ordered lexicographically.
  */
-function compareTimestampKeys(aAt: string, aMs: number, bAt: string, bMs: number): number {
-  const aValid = Number.isFinite(aMs);
-  const bValid = Number.isFinite(bMs);
-  if (aValid && bValid) {
-    return aMs < bMs ? -1 : aMs > bMs ? 1 : 0;
+function compareTimestampKeys(a: TimestampSortKey, b: TimestampSortKey): number {
+  if (a.valid && b.valid) {
+    if (a.ms !== b.ms) return a.ms < b.ms ? -1 : 1;
+    if (a.subMsNanos !== b.subMsNanos) return a.subMsNanos < b.subMsNanos ? -1 : 1;
+    return 0;
   }
-  if (aValid !== bValid) {
-    return aValid ? 1 : -1;
+  if (a.valid !== b.valid) {
+    return a.valid ? 1 : -1;
   }
-  return aAt < bAt ? -1 : aAt > bAt ? 1 : 0;
+  return a.raw < b.raw ? -1 : a.raw > b.raw ? 1 : 0;
 }
 
 function compareRecordsNewestFirst(a: IndexedHistoryRecord, b: IndexedHistoryRecord): number {
-  const cmp = compareTimestampKeys(a.entry.at, a.atMs, b.entry.at, b.atMs);
+  const cmp = compareTimestampKeys(a.tsKey, b.tsKey);
   if (cmp !== 0) {
     return -cmp;
   }
@@ -358,7 +469,7 @@ function compareRecordsNewestFirst(a: IndexedHistoryRecord, b: IndexedHistoryRec
 }
 
 function compareRecordsOldestFirst(a: IndexedHistoryRecord, b: IndexedHistoryRecord): number {
-  const cmp = compareTimestampKeys(a.entry.at, a.atMs, b.entry.at, b.atMs);
+  const cmp = compareTimestampKeys(a.tsKey, b.tsKey);
   if (cmp !== 0) {
     return cmp;
   }
@@ -388,6 +499,31 @@ export class PureHistoryStore {
     this.canonicalFilePath =
       process.platform === 'win32' ? resolvedFilePath.toLowerCase() : resolvedFilePath;
     this.loadFromDisk();
+    registerPureHistoryInstance(this.canonicalFilePath, this);
+  }
+
+  private applyAppendedRecords(appended: readonly IndexedHistoryRecord[]): void {
+    for (let i = 0; i < appended.length; i += 1) {
+      const record = appended[i]!;
+      if (this.seenIds.has(record.entry.id)) continue;
+      this.seenIds.add(record.entry.id);
+      this.insertRecordSorted(record);
+      if (record.seq >= this.nextSeq) {
+        this.nextSeq = record.seq + 1;
+      }
+    }
+  }
+
+  private replaceIndexSnapshot(
+    nextRecords: readonly IndexedHistoryRecord[],
+    nextSeenIds: ReadonlySet<string>,
+    minNextSeq: number,
+  ): void {
+    this.records = [...nextRecords];
+    this.seenIds = new Set(nextSeenIds);
+    if (minNextSeq > this.nextSeq) {
+      this.nextSeq = minNextSeq;
+    }
   }
 
   private insertRecordSorted(record: IndexedHistoryRecord): void {
@@ -490,10 +626,11 @@ export class PureHistoryStore {
       loaded.push({
         entry,
         haystack: buildSearchHaystack(entry),
-        atMs: parseTimestampMs(entry.at),
+        tsKey: parseTimestampKey(entry.at),
         seq: this.nextSeq++,
       });
     }
+    bumpFileSeqFloor(this.canonicalFilePath, this.nextSeq);
     loaded.sort(compareRecordsNewestFirst);
     this.records = loaded;
     this.seenIds = seen;
@@ -527,15 +664,27 @@ export class PureHistoryStore {
       await mkdir(path.dirname(this.filePath), { recursive: true });
       await appendFile(this.filePath, payload, 'utf8');
 
-      // Commit to in-memory index ONLY after durable disk append succeeds.
-      for (const entry of accepted) {
-        this.seenIds.add(entry.id);
-        this.insertRecordSorted({
+      // Commit to in-memory index (and synchronize live sibling instances) ONLY after durable disk append succeeds.
+      const appendedRecords: IndexedHistoryRecord[] = accepted.map((entry) => {
+        const seq = allocateFileSeq(this.canonicalFilePath, this.nextSeq);
+        if (seq >= this.nextSeq) {
+          this.nextSeq = seq + 1;
+        }
+        return {
           entry,
           haystack: buildSearchHaystack(entry),
-          atMs: parseTimestampMs(entry.at),
-          seq: this.nextSeq++,
-        });
+          tsKey: parseTimestampKey(entry.at),
+          seq,
+        };
+      });
+
+      const siblings = livePureHistoryInstances(this.canonicalFilePath);
+      if (siblings.length === 0) {
+        this.applyAppendedRecords(appendedRecords);
+      } else {
+        for (const inst of siblings) {
+          inst.applyAppendedRecords(appendedRecords);
+        }
       }
 
       return accepted.map(cloneHistoryEntry);
@@ -544,9 +693,8 @@ export class PureHistoryStore {
 
   /**
    * Durably removes matching history entries by reloading the latest on-disk state inside the
-   * per-file write queue, committing an atomic rewrite via `writeTextAtomic`, and swapping the
-   * in-memory index cleanly (never losing entries appended by sibling instances and never using
-   * stack-bounded variadic `push(...remaining)`).
+   * per-file write queue, committing an atomic rewrite via `writeTextAtomic`, and syncing all
+   * live in-process sibling instances sharing the same canonical history file.
    */
   async deleteEntries(ids: readonly string[]): Promise<number> {
     const targetIds = new Set(
@@ -570,9 +718,8 @@ export class PureHistoryStore {
         tempPrefix: '.pure-history-',
       });
 
-      // Preserve existing in-memory `seq` values for surviving entries so in-flight cursors stay
-      // monotonic when the cursor anchor itself was deleted, while assigning fresh `seq` values
-      // for any entries appended by sibling instances.
+      // Preserve original monotonic `seq` values strictly in disk arrival order so surviving
+      // entries never invert relative order and in-flight cursors stay consistent.
       const existingSeqById = new Map<string, number>();
       for (let i = 0; i < this.records.length; i += 1) {
         const rec = this.records[i]!;
@@ -581,21 +728,35 @@ export class PureHistoryStore {
 
       const nextRecords: IndexedHistoryRecord[] = [];
       const nextSeenIds = new Set<string>();
+      let prevAssignedSeq = -1;
       for (let i = 0; i < remainingEntries.length; i += 1) {
         const entry = remainingEntries[i]!;
-        const seq = existingSeqById.get(entry.id) ?? this.nextSeq++;
+        const existingSeq = existingSeqById.get(entry.id);
+        const seq =
+          existingSeq !== undefined && existingSeq > prevAssignedSeq
+            ? existingSeq
+            : allocateFileSeq(this.canonicalFilePath, Math.max(this.nextSeq, prevAssignedSeq + 1));
+        prevAssignedSeq = seq;
         nextSeenIds.add(entry.id);
         nextRecords.push({
           entry,
           haystack: buildSearchHaystack(entry),
-          atMs: parseTimestampMs(entry.at),
+          tsKey: parseTimestampKey(entry.at),
           seq,
         });
       }
+      const nextFloor = Math.max(this.nextSeq, prevAssignedSeq + 1);
+      bumpFileSeqFloor(this.canonicalFilePath, nextFloor);
       nextRecords.sort(compareRecordsNewestFirst);
 
-      this.records = nextRecords;
-      this.seenIds = nextSeenIds;
+      const siblings = livePureHistoryInstances(this.canonicalFilePath);
+      if (siblings.length === 0) {
+        this.replaceIndexSnapshot(nextRecords, nextSeenIds, nextFloor);
+      } else {
+        for (const inst of siblings) {
+          inst.replaceIndexSnapshot(nextRecords, nextSeenIds, nextFloor);
+        }
+      }
       return removedCount;
     });
   }
@@ -645,18 +806,22 @@ export class PureHistoryStore {
       return false;
     }
     const sinceFilter = normalizeOptionalId(options.since);
-    if (
-      sinceFilter &&
-      compareTimestampKeys(entry.at, record.atMs, sinceFilter, parseTimestampMs(sinceFilter)) < 0
-    ) {
-      return false;
-    }
     const untilFilter = normalizeOptionalId(options.until);
-    if (
-      untilFilter &&
-      compareTimestampKeys(entry.at, record.atMs, untilFilter, parseTimestampMs(untilFilter)) > 0
-    ) {
-      return false;
+    if (sinceFilter || untilFilter) {
+      // Unparseable record timestamps cannot satisfy explicit time-range bounds.
+      if (!record.tsKey.valid) return false;
+      if (sinceFilter) {
+        const sinceKey = parseTimestampKey(sinceFilter);
+        if (!sinceKey.valid || compareTimestampKeys(record.tsKey, sinceKey) < 0) {
+          return false;
+        }
+      }
+      if (untilFilter) {
+        const untilKey = parseTimestampKey(untilFilter);
+        if (!untilKey.valid || compareTimestampKeys(record.tsKey, untilKey) > 0) {
+          return false;
+        }
+      }
     }
     if (options.hasArtifacts === true && entry.artifacts.length === 0) {
       return false;
@@ -707,9 +872,9 @@ export class PureHistoryStore {
         }
         // Cursor item was deleted or filtered out: advance to the first item strictly after the
         // cursor in newest-first order (including remaining same-timestamp entries with lower seq).
-        const cursorAtMs = parseTimestampMs(decodedCursor.at);
+        const cursorTsKey = parseTimestampKey(decodedCursor.at);
         const olderIdx = matched.findIndex((rec) => {
-          const cmp = compareTimestampKeys(rec.entry.at, rec.atMs, decodedCursor.at, cursorAtMs);
+          const cmp = compareTimestampKeys(rec.tsKey, cursorTsKey);
           return cmp < 0 || (cmp === 0 && rec.seq < decodedCursor.seq);
         });
         startIndex = olderIdx >= 0 ? olderIdx : matched.length;

@@ -1592,6 +1592,10 @@ export async function runM1ServerVerify(options: {
     for (const badCursor of [
       'not-a-valid-cursor!',
       Buffer.from(JSON.stringify({ at: 'zzz', id: 'missing', seq: 0 }), 'utf8').toString('base64url'),
+      Buffer.from(
+        JSON.stringify({ at: '2026-02-30T00:00:00Z', id: 'missing', seq: 0 }),
+        'utf8',
+      ).toString('base64url'),
       Buffer.from(JSON.stringify({ at: '2026-04-03T08:00:00.000Z', id: 'missing' }), 'utf8').toString(
         'base64url',
       ),
@@ -1752,6 +1756,40 @@ export async function runM1ServerVerify(options: {
       'Self-generated cursor on legacy non-ISO timestamp entry must continue pagination',
     );
     assert.equal(mixedPage2.hasMore, false);
+    // Explicit until bound must exclude unparseable timestamps
+    assert.deepEqual(
+      mixedTsStore.search('', { until: '2020-01-01T00:00:00Z' }),
+      [],
+      'Explicit until bound must never return entries with unparseable timestamps',
+    );
+    // Sub-millisecond ISO timestamp filtering precision
+    const subMsDir = path.join(dataDir, 'hist-subms');
+    const subMsStore = new PureHistoryStore({ dataDir: subMsDir });
+    await subMsStore.appendEntries([
+      {
+        id: 'subms-early',
+        at: '2026-04-03T08:00:00.123100Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-subms',
+        role: 'user',
+        text: 'subms early',
+        artifacts: [],
+      },
+      {
+        id: 'subms-late',
+        at: '2026-04-03T08:00:00.123900Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-subms',
+        role: 'user',
+        text: 'subms late',
+        artifacts: [],
+      },
+    ]);
+    assert.deepEqual(
+      subMsStore.search('', { since: '2026-04-03T08:00:00.123500Z' }).map((e) => e.id),
+      ['subms-late'],
+      'Sub-millisecond since filter must exclude earlier sub-millisecond entries',
+    );
 
     // 12b-2e: Symmetric locateEntry scope matching (no cross-session leakage for legacy entries)
     const symDir = path.join(dataDir, 'hist-sym-locate');
@@ -1820,10 +1858,32 @@ export async function runM1ServerVerify(options: {
       },
     ]);
     assert.equal(await storeB.deleteEntries(['sib-a']), 1);
+    assert.equal(
+      storeA.locateEntry('sib-a'),
+      undefined,
+      'Sibling storeA must immediately drop sib-a deleted by storeB',
+    );
+    assert.deepEqual(
+      storeA.listAll().map((e) => e.id),
+      ['sib-b'],
+      'Sibling storeA must immediately observe deletion committed by storeB',
+    );
+    const reAppended = await storeA.appendEntries([
+      {
+        id: 'sib-a',
+        at: '2026-04-03T12:02:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-sib',
+        role: 'user',
+        text: 're-archived a',
+        artifacts: [],
+      },
+    ]);
+    assert.equal(reAppended.length, 1, 'Sibling storeA must allow re-archiving deleted id');
     assert.deepEqual(
       new PureHistoryStore({ dataDir: siblingDir }).listAll().map((e) => e.id),
-      ['sib-b'],
-      'Sibling store delete must reload disk state and preserve records appended by another instance',
+      ['sib-a', 'sib-b'],
+      'Sibling store delete and subsequent re-append must stay consistent across disk reload',
     );
 
     // 12b-3: Durable atomic deletion + disk reload consistency
