@@ -29,6 +29,10 @@ import type {
 import { enforceZeroTelemetryEnvironment, resolveIsolatedDataDir } from './data-dir.js';
 import {
   NativeQueueProjectionStore,
+  buildInFlightOpId,
+  computeAttachmentSignatureFromInputs,
+  computeAttachmentSignatureFromUpstream,
+  hasStructuredHostFolderSuffix,
   sanitizeFallbackNativeQueueText,
   startCoreServer,
 } from './server/index.js';
@@ -1374,6 +1378,31 @@ export async function runW2QueueVerification(): Promise<void> {
           return bunnyOrPlainReply(true, 'G3-FALLBACK-OK');
         });
 
+        const g3WatchAbort = new AbortController();
+        const reportParked = createDeferred();
+        let createdAssignSessionId = '';
+        const g3EventWatch = (async () => {
+          try {
+            for await (const ev of host.cliService.watchEvents(g3WatchAbort.signal)) {
+              if (g3WatchAbort.signal.aborted) break;
+              if (ev.type === 'assignment.updated' && ev.payload && typeof ev.payload === 'object') {
+                const assignment = (ev.payload as { assignment?: Record<string, unknown> })
+                  .assignment;
+                const sess = assignment?.session as { sessionId?: string } | undefined;
+                if (
+                  assignment?.reportPending === true &&
+                  (!createdAssignSessionId || sess?.sessionId === createdAssignSessionId)
+                ) {
+                  reportParked.resolve();
+                }
+              }
+            }
+          } catch {
+            // Expected on abort during cleanup.
+          }
+        })();
+
+        try {
         // 1. Start Bunny Turn 1 and hold it open.
         const startT1 = await rawHttpRequest({
           port: server.port,
@@ -1404,6 +1433,7 @@ export async function runW2QueueVerification(): Promise<void> {
           userWords: 'Run G3-BG-TASK',
           doneWhen: ['WORKER-G3-FINISHED-OK'],
         });
+        createdAssignSessionId = createdAssign.sessionId;
         await withTimeout(workerStarted.promise, 'G3 background worker to start');
 
         // 3. Enqueue user message Q1 into native queue AND finish the background worker WHILE Turn 1 is still active
@@ -1424,25 +1454,19 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.equal(q1Res.status, 200);
 
         workerGate.resolve();
-        // Deterministically wait until the background worker assignment has actually finished
-        // (and its report is queued/parked waiting on busy Turn 1) while Q1 is STILL queued!
-        await waitUntil(async () => {
-          const statuses = await host.cliService.listBunnyAssignmentStatuses('bunny', 20);
-          const target = statuses.find(
-            (s) =>
-              s.sessionId === createdAssign.sessionId ||
-              s.title === 'G3-BG-TASK',
-          );
-          if (!target) return false;
-          const stateStr = String(target.state);
-          if (stateStr === 'completed' || stateStr === 'idle') return true;
-          const workerMsgs = await host.cliService
-            .getMessages({ id: target.sessionId, limit: 20 })
-            .catch(() => ({ messages: [] }));
-          return (workerMsgs.messages ?? []).some(
-            (m) => m.role === 'assistant' && (m.msgContent ?? '').includes('WORKER-G3-FINISHED-OK'),
-          );
-        }, 'G3 background worker assignment to reach completed/idle before releasing T1', 15_000);
+        // Deterministically wait until `report.service.ts` has ACTUALLY registered the completed
+        // worker's report (`assignment.updated` with `reportPending === true`) AND parked it
+        // waiting on busy Bunny Turn 1 while Q1 is ALSO still pending (`55f0023e7ac7`)!
+        await withTimeout(
+          reportParked.promise,
+          'G3 background task report to register and park (reportPending=true) while T1 is busy',
+          15_000,
+        );
+        assert.equal(
+          reportWakeExecuted,
+          0,
+          'Background report wake must stay parked while Bunny Turn 1 is still active',
+        );
         const qBeforeRelease = (
           await rawHttpRequest({
             port: server.port,
@@ -1453,7 +1477,7 @@ export async function runW2QueueVerification(): Promise<void> {
         ).json<ConversationQueue>();
         assert.ok(
           qBeforeRelease.messages.some((m) => m.text === 'G3-USER-CONCURRENT-Q1'),
-          'Q1 must still be pending in native queue when T1 releases to race with <task-report>',
+          'Q1 must still be pending in native queue when T1 releases to race with parked <task-report>',
         );
 
         // 4. Release Turn 1 -> both Q1 and `<task-report>` race cleanly on upstream's single TurnRepository lock!
@@ -1521,6 +1545,10 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.equal(userQueuedExecuted, 1, 'Concurrent user Q1 must execute exactly once');
         assert.equal(reportWakeExecuted, 1, 'Concurrent task_report wake must execute exactly once');
         assert.equal(secondUserQueuedExecuted, 1, 'User Q2 enqueued during task_report must execute exactly once');
+        } finally {
+          g3WatchAbort.abort();
+          await g3EventWatch.catch(() => undefined);
+        }
       } finally {
         await server.close();
       }
@@ -2389,12 +2417,12 @@ export async function runW2QueueVerification(): Promise<void> {
           readFileSync(path.join(g6Data, 'private-queue-meta.json'), 'utf8'),
         ) as { inFlight?: Record<string, unknown> };
         assert.ok(
-          metaDuringBoth.inFlight?.['op-req-bunny-g6-shared-req-id'],
-          'Bunny inFlight record must be scoped by conversationId',
+          metaDuringBoth.inFlight?.[buildInFlightOpId('bunny', 'g6-shared-req-id')],
+          'Bunny inFlight record must be scoped by collision-free conversationId key',
         );
         assert.ok(
-          metaDuringBoth.inFlight?.['op-req-miniapp:g6-iso-g6-shared-req-id'],
-          'MiniApp inFlight record must be scoped by conversationId without colliding with Bunny',
+          metaDuringBoth.inFlight?.[buildInFlightOpId('miniapp:g6-iso', 'g6-shared-req-id')],
+          'MiniApp inFlight record must be scoped by collision-free conversationId key without colliding with Bunny',
         );
 
         // P1-2: Live steer throwing upstream 4xx (READ_ONLY_SESSION) must map to 409 (NOT 500)
@@ -2429,7 +2457,7 @@ export async function runW2QueueVerification(): Promise<void> {
             readFileSync(path.join(g6Data, 'private-queue-meta.json'), 'utf8'),
           ) as { inFlight?: Record<string, unknown> };
           assert.equal(
-            metaAfterSteer4xx.inFlight?.['op-req-bunny-g6-steer-4xx-req'],
+            metaAfterSteer4xx.inFlight?.[buildInFlightOpId('bunny', 'g6-steer-4xx-req')],
             undefined,
             'Deterministic 4xx steer rejection must clear inFlightOpId so restart never raises false UNKNOWN',
           );
@@ -2640,27 +2668,87 @@ export async function runW2QueueVerification(): Promise<void> {
           enqRelease.resolve();
         }
 
-        // Margo P2 #11: Bunny turn-over when `deleteQueueItem` fails must return `reset-failed`
-        // preserving old segment (never silently leaking old queued item into new segment).
-        // First enqueue an item while Bunny's queue is paused (after stop above) so SQLite has a pending user item!
-        const enqForCleanupFail = await rawHttpRequest({
+        // Margo Round 2 P0 critical (`0fb57c36176c`) + P2 #11:
+        // Pause Bunny's queue cleanly (hold a turn -> enqueue [A, B] -> POST /stop so upstream
+        // sets `paused: true` with [A, B] queued), then during confirmTurnOver let the 1st
+        // `deleteQueueItem` (A) SUCCEED and fail the 2nd (B) with SQLite busy -> MUST return
+        // `reset-failed`, preserve old segment, AND restore BOTH [A, B] in exact original FIFO order!
+        const pauseHoldStarted = createDeferred();
+        const pauseHoldGate = createDeferred();
+        mockLlm.setHandler(async (req) => {
+          if (lastRole(req.messages) === 'tool') return { text: 'Delivered.' };
+          if (lastUserMessageText(req.messages).includes('G6-P0-HOLD-FOR-PAUSE')) {
+            pauseHoldStarted.resolve();
+            return {
+              ...bunnyOrPlainReply(true, 'G6-P0-HOLD-DONE'),
+              waitBeforeFinish: pauseHoldGate.promise,
+            };
+          }
+          return bunnyOrPlainReply(req.toolNames.includes('send_to_user'), 'G6-OK');
+        });
+        const holdForPauseRes = await rawHttpRequest({
           port: server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
           headers: authHeaders(server.ownerToken, server.port),
           body: JSON.stringify({
-            requestId: 'g6-p2-11-item',
-            deliveryMode: 'enqueue',
-            text: 'G6-P2-11-MUST-FAIL-CLEANUP',
+            requestId: 'g6-p0-hold-for-pause',
+            deliveryMode: 'send',
+            text: 'G6-P0-HOLD-FOR-PAUSE',
             attachments: [],
             folders: [],
           }),
         });
-        assert.equal(enqForCleanupFail.status, 200);
+        assert.equal(holdForPauseRes.status, 200);
+        await withTimeout(pauseHoldStarted.promise, 'G6 P0 hold turn to start');
+        const enqRollbackA = await rawHttpRequest({
+          port: server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(server.ownerToken, server.port),
+          body: JSON.stringify({
+            requestId: 'g6-p0-rollback-a',
+            deliveryMode: 'enqueue',
+            text: 'G6-P0-ROLLBACK-A',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        assert.equal(enqRollbackA.status, 200);
+        const enqRollbackB = await rawHttpRequest({
+          port: server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(server.ownerToken, server.port),
+          body: JSON.stringify({
+            requestId: 'g6-p0-rollback-b',
+            deliveryMode: 'enqueue',
+            text: 'G6-P0-ROLLBACK-B',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        assert.equal(enqRollbackB.status, 200);
+        const stopToPauseRes = await rawHttpRequest({
+          port: server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/stop',
+          headers: authHeaders(server.ownerToken, server.port),
+        });
+        assert.equal(stopToPauseRes.status, 204);
+        pauseHoldGate.resolve();
+        await withTimeout(server.engine.waitForIdle(), 'G6 P0 waitForIdle after pausing queue', 10_000);
+        const pausedSnap = await host.cliService.listQueueMessages({ id: bunnySessionId });
+        assert.equal(pausedSnap.paused, true, 'Bunny queue must be paused with [A, B] pending');
         const origDelQ = host.cliService.deleteQueueItem.bind(host.cliService);
         const segBeforeFailedFlip = server.engine.getSnapshot().state.bunny.segmentId;
-        host.cliService.deleteQueueItem = (async () => {
-          throw new Error('simulated sqlite busy during turn-over cleanup');
+        let delCallCount = 0;
+        host.cliService.deleteQueueItem = (async (req) => {
+          delCallCount += 1;
+          if (delCallCount === 1) {
+            return origDelQ(req);
+          }
+          throw new Error('simulated sqlite busy on 2nd delete during turn-over cleanup');
         }) as typeof host.cliService.deleteQueueItem;
         try {
           const prepFailFlip = (
@@ -2679,18 +2767,112 @@ export async function runW2QueueVerification(): Promise<void> {
             body: JSON.stringify({ confirmationId: prepFailFlip.confirmationId }),
           });
           const failFlipBody = failFlipRes.json<TurnOverResult>();
-          assert.equal(failFlipBody.status, 'failed', 'Incomplete queue cleanup must fail turn-over');
+          assert.equal(failFlipBody.status, 'failed', 'Partial queue cleanup failure must fail turn-over');
           assert.equal(failFlipBody.code, 'reset-failed');
           assert.equal(
             server.engine.getSnapshot().state.bunny.segmentId,
             segBeforeFailedFlip,
-            'Segment must stay preserved when queue cleanup fails',
+            'Segment must stay preserved when queue cleanup fails partially',
           );
+          assert.ok(delCallCount >= 2, 'Test must exercise deleting item A before failing on item B');
         } finally {
           host.cliService.deleteQueueItem = origDelQ;
         }
+        const qAfterPartialFail = (
+          await rawHttpRequest({
+            port: server.port,
+            method: 'GET',
+            path: '/v1/conversations/bunny/queue',
+            headers: authHeaders(server.ownerToken, server.port),
+          })
+        ).json<ConversationQueue>();
+        const rollbackTexts = qAfterPartialFail.messages
+          .filter((m) => m.text.startsWith('G6-P0-ROLLBACK-'))
+          .map((m) => m.text);
+        assert.deepEqual(
+          rollbackTexts,
+          ['G6-P0-ROLLBACK-A', 'G6-P0-ROLLBACK-B'],
+          'Partial turn-over cleanup failure MUST restore deleted item A before surviving item B in exact FIFO order without data loss or duplication (Margo P0 0fb57c36176c)',
+        );
+        // Clean up the two paused test items before the active-turn abort test below.
+        let cleanQ = qAfterPartialFail;
+        for (const m of cleanQ.messages) {
+          const delRes = await rawHttpRequest({
+            port: server.port,
+            method: 'DELETE',
+            path: `/v1/conversations/bunny/queue/${encodeURIComponent(m.id)}`,
+            headers: authHeaders(server.ownerToken, server.port),
+            body: JSON.stringify({ expectedRevision: cleanQ.revision }),
+          });
+          assert.equal(delRes.status, 200);
+          cleanQ = delRes.json<ConversationQueue>();
+        }
 
-        // Margo P2 #13 + P2 #16 + P2 #19 unit/store invariants:
+        // Margo Round 2 P1 (`d3286eb94557`): failed `abortSession` during `turnOverBunny`
+        // (`session_leave`) must reject turn-over AND preserve `inFlight` record + old segment!
+        const abortFailStarted = createDeferred();
+        const abortFailGate = createDeferred();
+        mockLlm.setHandler(async (req) => {
+          if (lastRole(req.messages) === 'tool') return { text: 'Delivered.' };
+          if (lastUserMessageText(req.messages).includes('G6-ABORT-FAIL-TURNOVER')) {
+            abortFailStarted.resolve();
+            return {
+              ...bunnyOrPlainReply(true, 'G6-ABORT-FAIL-DONE'),
+              waitBeforeFinish: abortFailGate.promise,
+            };
+          }
+          return bunnyOrPlainReply(req.toolNames.includes('send_to_user'), 'G6-OK');
+        });
+        const abortFailSend = await rawHttpRequest({
+          port: server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(server.ownerToken, server.port),
+          body: JSON.stringify({
+            requestId: 'g6-abort-fail-req',
+            deliveryMode: 'send',
+            text: 'G6-ABORT-FAIL-TURNOVER',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        assert.equal(abortFailSend.status, 200);
+        await withTimeout(abortFailStarted.promise, 'G6 abort-fail turn to start');
+        const origAbortSess = host.cliService.abortSession.bind(host.cliService);
+        const segBeforeAbortFail = server.engine.getSnapshot().state.bunny.segmentId;
+        host.cliService.abortSession = (async () => ({ success: false })) as typeof host.cliService.abortSession;
+        try {
+          await assert.rejects(
+            () => server.engine.turnOverBunny('manual'),
+            /did not confirm stop|STOP_FAILED/i,
+            'turnOverBunny must refuse to flip segment when abortSession fails to confirm stop',
+          );
+          assert.equal(
+            server.engine.getSnapshot().state.bunny.segmentId,
+            segBeforeAbortFail,
+            'Old segment must remain preserved when abortSession fails during turnOverBunny',
+          );
+          const metaAfterAbortFail = JSON.parse(
+            readFileSync(path.join(g6Data, 'private-queue-meta.json'), 'utf8'),
+          ) as { inFlight?: Record<string, unknown> };
+          assert.ok(
+            metaAfterAbortFail.inFlight?.[buildInFlightOpId('bunny', 'g6-abort-fail-req')],
+            'Failed session_leave abort must preserve inFlight reconciliation record (Margo P1 d3286eb94557)',
+          );
+        } finally {
+          host.cliService.abortSession = origAbortSess;
+          abortFailGate.resolve();
+          await withTimeout(server.engine.waitForIdle(), 'G6 waitForIdle after abort-fail test', 10_000);
+        }
+
+        // Margo Round 2 P2 unit/store invariants:
+        //  - Collision-free buildInFlightOpId (`a5a644fbe469`)
+        assert.notEqual(
+          buildInFlightOpId('miniapp:a-b', 'c'),
+          buildInFlightOpId('miniapp:a', 'b-c'),
+          'Hyphenated conversationId + requestId must never collide in inFlight op IDs (a5a644fbe469)',
+        );
+        //  - Multi-line trailing host suffix stripped (`P2 #13`) while mid-body prose preserved (`9239db8cf840`, `1d578db03687`)
         const sanitizedMultiLine = sanitizeFallbackNativeQueueText(
           '用户正文\n[Folders: 资料\n项目 (folder: /home/alice/private)]\n[Attachments: 报告\n2026 (file)]',
         );
@@ -2699,8 +2881,62 @@ export async function runW2QueueVerification(): Promise<void> {
           '用户正文',
           'Multi-line [Folders: ...] with newline in folder name must NEVER leak host path',
         );
+        const proseWithMarkers = '请解释 [Folders: 示例] 和 [Attachments: 说明] 这两段格式';
+        assert.equal(
+          sanitizeFallbackNativeQueueText(proseWithMarkers),
+          proseWithMarkers,
+          'Mid-body prose mentioning [Folders: or [Attachments: must NEVER be truncated (9239db8cf840 / 1d578db03687)',
+        );
+        assert.equal(
+          hasStructuredHostFolderSuffix(proseWithMarkers),
+          false,
+          'Ordinary prose mentioning [Folders: must NOT trigger unattributed folder revocation (9239db8cf840)',
+        );
+        assert.equal(
+          hasStructuredHostFolderSuffix('正文\n[Folders: docs (folder: /secret/docs)]'),
+          true,
+          'Trailing structured host [Folders: ... (folder: path)] block must be detected',
+        );
+        //  - Verified review prefix stripping (`e322205a25e1`)
+        assert.equal(
+          sanitizeFallbackNativeQueueText('[Code Review Request: local_changes]\n\nCheck diff', {
+            hasReviewRequest: true,
+          }),
+          'Check diff',
+          'Fallback projection must strip host review prefix when item.reviewRequest is present (e322205a25e1)',
+        );
+        assert.equal(
+          sanitizeFallbackNativeQueueText('[Code Review Request: local_changes]\n\nCheck diff', {
+            hasReviewRequest: false,
+          }),
+          '[Code Review Request: local_changes]\n\nCheck diff',
+          'Fallback projection must keep literal text when item.reviewRequest is absent',
+        );
+        //  - Attachment signature parity (`224bd30e4034`)
+        const sigInputA = computeAttachmentSignatureFromInputs([
+          {
+            meta: { attachmentType: 'file', fileName: 'spec.pdf', mimeType: 'application/pdf', sizeBytes: 123 },
+            local: { filePath: '/tmp/dir1/spec.pdf', desktopPath: '/tmp/dir1/spec.pdf' },
+          },
+        ]);
+        const sigUpstreamA = computeAttachmentSignatureFromUpstream([
+          {
+            meta: { attachmentType: 'file', fileName: 'spec.pdf', mimeType: 'application/pdf' },
+            local: { filePath: '/tmp/dir1/spec.pdf' },
+          },
+        ]);
+        const sigUpstreamB = computeAttachmentSignatureFromUpstream([
+          {
+            meta: { attachmentType: 'file', fileName: 'spec.pdf', mimeType: 'application/pdf' },
+            local: { filePath: '/tmp/dir2/spec.pdf' },
+          },
+        ]);
+        assert.equal(sigInputA, sigUpstreamA, 'AttachmentInput and AttachmentView signatures must match 1-to-1');
+        assert.notEqual(sigInputA, sigUpstreamB, 'Different attachment paths with identical name/mime must be distinguished');
 
-        // P2 #19: recordInFlight disk failure must roll back in-memory map cleanly!
+        //  - Store invariants: rollback (`P2 #19`), loadDegraded guard (`208dc6df0ab8`),
+        //    outer-key mismatch rejection (`97576e446bd0`), 500-cap self-eviction guard (`818f7f46912e`),
+        //    per-conversation blockedUnknownRequests (`0f77e10cc5db`), single-bump revision (`a52a9fe121ea`).
         const rollbackDir = path.join(runRoot, 'g6-rollback-store');
         mkdirSync(rollbackDir, { recursive: true });
         const store = new NativeQueueProjectionStore(rollbackDir);
@@ -2726,6 +2962,104 @@ export async function runW2QueueVerification(): Promise<void> {
           'Failed recordInFlight persist must roll back in-memory inFlight map (Margo P2 #19)',
         );
         store.persist = origPersist;
+
+        // `818f7f46912e`: 501st item written via setItemMeta must NEVER self-evict!
+        for (let i = 0; i < 501; i += 1) {
+          store.setItemMeta(
+            {
+              itemId: `cap-item-${i}`,
+              conversationId: 'bunny',
+              sessionId: 's-cap',
+              segmentId: 'seg-cap',
+              requestId: `req-cap-${i}`,
+              enqueuedAt: new Date().toISOString(),
+              text: `item-${i}`,
+              attachments: [],
+              folders: [],
+              folderGrantGenerations: {},
+            },
+            i === 500,
+          );
+        }
+        assert.ok(
+          store.getItemMeta('cap-item-500'),
+          'Newly inserted 501st item must NEVER be self-evicted by 500-entry cap (818f7f46912e)',
+        );
+
+        // `0f77e10cc5db`: per-conversation blockedUnknownRequests survives 250 unknown ops in another conversation!
+        store.markReconciledUnknown(buildInFlightOpId('bunny', 'u-bunny-keep'), {
+          conversationId: 'bunny',
+          requestId: 'u-bunny-keep',
+        });
+        for (let i = 0; i < 250; i += 1) {
+          store.markReconciledUnknown(buildInFlightOpId('miniapp:noisy', `u-noisy-${i}`), {
+            conversationId: 'miniapp:noisy',
+            requestId: `u-noisy-${i}`,
+          });
+        }
+        assert.equal(
+          store.hasBlockedUnknownRequest('bunny', 'u-bunny-keep'),
+          true,
+          'Unknown request in bunny must NOT be evicted by 250 unknown entries in another conversation (0f77e10cc5db)',
+        );
+
+        // `a52a9fe121ea`: forceBumpOnlyIfRevisionStillSeq must NOT double-bump after concurrent refresh!
+        const revStart = store.getRevisionSeq('miniapp:rev-test');
+        const firstSync = store.applyUpstreamSnapshot('miniapp:rev-test', [
+          { itemId: 'r1', sessionId: 'sr', status: 'queued', source: 'api', content: 'A', createdAt: 1000 },
+        ]);
+        assert.equal(firstSync.changed, true);
+        const revAfterEvent = store.getRevisionSeq('miniapp:rev-test');
+        assert.equal(revAfterEvent, revStart + 1);
+        const secondSync = store.applyUpstreamSnapshot(
+          'miniapp:rev-test',
+          [{ itemId: 'r1', sessionId: 'sr', status: 'queued', source: 'api', content: 'A', createdAt: 1000 }],
+          { forceBumpOnlyIfRevisionStillSeq: revStart },
+        );
+        assert.equal(secondSync.changed, false, 'Concurrent event refresh already bumped revision -> no double bump (a52a9fe121ea)');
+        assert.equal(store.getRevisionSeq('miniapp:rev-test'), revAfterEvent);
+
+        // `208dc6df0ab8`: unreadable existing private-queue-meta.json enters loadDegraded guard & refuses overwrite!
+        const degradedDir = path.join(runRoot, 'g6-degraded-store');
+        mkdirSync(degradedDir, { recursive: true });
+        writeFileSync(path.join(degradedDir, 'private-queue-meta.json'), '{corrupted-json', 'utf8');
+        const degradedStore = new NativeQueueProjectionStore(degradedDir);
+        assert.equal(degradedStore.isLoadDegraded(), true, 'Corrupted existing meta file must trigger loadDegraded guard (208dc6df0ab8)');
+        assert.throws(
+          () => degradedStore.persist(),
+          /QUEUE_META_LOAD_DEGRADED/,
+          'loadDegraded store must refuse to overwrite existing private-queue-meta.json',
+        );
+
+        // `97576e446bd0`: outer-key vs inner-id mismatch must be rejected on load!
+        const mismatchDir = path.join(runRoot, 'g6-mismatch-store');
+        mkdirSync(mismatchDir, { recursive: true });
+        writeFileSync(
+          path.join(mismatchDir, 'private-queue-meta.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            revisions: {},
+            items: {},
+            inFlight: {},
+            pendingInvalidCancellations: {
+              'outer-key-a': {
+                itemId: 'inner-other-b',
+                conversationId: 'bunny',
+                sessionId: 's1',
+                invalidFolderNames: ['f1'],
+                at: new Date().toISOString(),
+              },
+            },
+            reconciledUnknownIds: [],
+          }),
+          'utf8',
+        );
+        const mismatchStore = new NativeQueueProjectionStore(mismatchDir);
+        assert.equal(
+          mismatchStore.listPendingInvalidCancellations().length,
+          0,
+          'Mismatched outer-key vs inner itemId cancellation record must be ignored on load (97576e446bd0)',
+        );
       } finally {
         bHoldGate.resolve();
         mHoldGate.resolve();
@@ -2940,8 +3274,8 @@ export async function runW2QueueVerification(): Promise<void> {
           const preCloseMeta = JSON.parse(
             readFileSync(path.join(g6bData, 'private-queue-meta.json'), 'utf8'),
           ) as { inFlight: Record<string, { turnId?: string }> };
-          directCrashTurnId =
-            preCloseMeta.inFlight['op-req-bunny-g6b-direct-close-req']?.turnId ?? '';
+          const directCloseOpId = buildInFlightOpId('bunny', 'g6b-direct-close-req');
+          directCrashTurnId = preCloseMeta.inFlight[directCloseOpId]?.turnId ?? '';
           assert.ok(directCrashTurnId, 'Direct send must persist turnId in inFlight');
 
           await s1.close();
@@ -2953,7 +3287,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Verify AFTER close() (Margo P1 #1 + P1 #3):
         //  (1) `bunnyProjectedRuntimeTurnIds` MUST NOT contain `directCrashTurnId`!
-        //  (2) `private-queue-meta.json` MUST STILL contain `op-req-bunny-g6b-direct-close-req`!
+        //  (2) `private-queue-meta.json` MUST STILL contain `buildInFlightOpId('bunny', 'g6b-direct-close-req')`!
         const stateAfterClose = JSON.parse(
           readFileSync(path.join(g6bData, 'state.json'), 'utf8'),
         ) as {
@@ -2984,7 +3318,7 @@ export async function runW2QueueVerification(): Promise<void> {
           pendingEdits?: Record<string, unknown>;
         };
         assert.ok(
-          metaAfterClose.inFlight['op-req-bunny-g6b-direct-close-req'],
+          metaAfterClose.inFlight[buildInFlightOpId('bunny', 'g6b-direct-close-req')],
           'close() mid-turn must preserve inFlight record for restart reconciliation (Margo P1 #3)',
         );
 
@@ -2997,8 +3331,9 @@ export async function runW2QueueVerification(): Promise<void> {
         const savedItemMeta = metaAfterClose.items[savedCrashFolderItemId];
         assert.ok(savedItemMeta, 'savedCrashFolderItemId meta must exist before crash simulation');
         delete metaAfterClose.items[savedCrashFolderItemId];
-        metaAfterClose.inFlight['op-req-miniapp:g6b-paused-g6b-enq-folder-b'] = {
-          id: 'op-req-miniapp:g6b-paused-g6b-enq-folder-b',
+        const crashFolderOpId = buildInFlightOpId('miniapp:g6b-paused', 'g6b-enq-folder-b');
+        metaAfterClose.inFlight[crashFolderOpId] = {
+          id: crashFolderOpId,
           conversationId: 'miniapp:g6b-paused',
           sessionId: g6bBunnySessionId,
           segmentId: miniSegId,
@@ -3013,8 +3348,9 @@ export async function runW2QueueVerification(): Promise<void> {
           at: savedItemMeta.enqueuedAt,
           phase: 'submitting',
         };
-        metaAfterClose.inFlight['op-req-miniapp:g6b-paused-g6b-duplicate-text-crashed-b'] = {
-          id: 'op-req-miniapp:g6b-paused-g6b-duplicate-text-crashed-b',
+        const dupCrashOpId = buildInFlightOpId('miniapp:g6b-paused', 'g6b-duplicate-text-crashed-b');
+        metaAfterClose.inFlight[dupCrashOpId] = {
+          id: dupCrashOpId,
           conversationId: 'miniapp:g6b-paused',
           sessionId: g6bBunnySessionId,
           segmentId: miniSegId,
@@ -3199,6 +3535,103 @@ export async function runW2QueueVerification(): Promise<void> {
           } finally {
             host2.cliService.listQueueMessages = origList2;
           }
+
+          // 6. Margo Round 2 P1 (`34eaabf42d4f`): transient `listQueueMessages` failure during
+          //    startup reconciliation MUST retain folder-bearing `inFlight` op (never drop/mark unknown),
+          //    and subsequent `GET /queue` MUST recover folder metadata and cancel on revoked folder!
+          const g6bFolder2Dir = path.join(runRoot, 'g6b-folder-2');
+          mkdirSync(g6bFolder2Dir, { recursive: true });
+          const grantF2Res = await rawHttpRequest({
+            port: s2.port,
+            method: 'POST',
+            path: '/v1/folders/grants',
+            headers: authHeaders(s2.ownerToken, s2.port),
+            body: JSON.stringify({
+              folder: { id: 'f-g6b-2', name: 'g6b-folder-2', kind: 'folder' },
+              path: g6bFolder2Dir,
+              access: 'read',
+            }),
+          });
+          assert.equal(grantF2Res.status, 200);
+          const enqF2Res = await rawHttpRequest({
+            port: s2.port,
+            method: 'POST',
+            path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
+            headers: authHeaders(s2.ownerToken, s2.port),
+            body: JSON.stringify({
+              requestId: 'g6b-transient-list-fail-req',
+              deliveryMode: 'enqueue',
+              text: 'G6B-TRANSIENT-LIST-FAIL-FOLDER-ITEM',
+              attachments: [],
+              folders: [{ id: 'f-g6b-2', name: 'g6b-folder-2', kind: 'folder' }],
+            }),
+          });
+          assert.equal(enqF2Res.status, 200);
+          const f2ItemId = (enqF2Res.json<SendConversationResult>() as { message: { id: string } }).message.id;
+          // Simulate crash between enqueueMessage and setItemMeta by removing itemMeta and putting op back in inFlight!
+          const s2EnginePriv = s2.engine as unknown as {
+            nativeQueue: NativeQueueProjectionStore;
+          };
+          const f2Meta = s2EnginePriv.nativeQueue.getItemMeta(f2ItemId);
+          assert.ok(f2Meta, 'f2Meta must exist before transient list fail test');
+          s2EnginePriv.nativeQueue.deleteItemMeta(f2ItemId);
+          const f2OpId = buildInFlightOpId('miniapp:g6b-paused', 'g6b-transient-list-fail-req');
+          s2EnginePriv.nativeQueue.recordInFlight({
+            id: f2OpId,
+            conversationId: 'miniapp:g6b-paused',
+            sessionId: f2Meta.sessionId,
+            segmentId: f2Meta.segmentId,
+            requestId: 'g6b-transient-list-fail-req',
+            deliveryMode: 'enqueue',
+            text: f2Meta.text,
+            promptContent: f2Meta.promptContent,
+            attachments: [],
+            folders: f2Meta.folders,
+            folderGrantGenerations: f2Meta.folderGrantGenerations,
+            priorQueueItemIds: [savedEditItemId],
+            at: f2Meta.enqueuedAt,
+            phase: 'submitting',
+          });
+          // Fail listQueueMessages during reconcileNativeQueuesAndInFlightOperations!
+          host2.cliService.listQueueMessages = (async () => {
+            throw new Error('transient listQueueMessages failure during startup reconcile');
+          }) as typeof host2.cliService.listQueueMessages;
+          try {
+            await s2.engine.reconcileNativeQueuesAndInFlightOperations(host2);
+          } finally {
+            host2.cliService.listQueueMessages = origList2;
+          }
+          // Op MUST STILL BE RETAINED (not dropped / not marked unknown)!
+          assert.ok(
+            s2EnginePriv.nativeQueue.getInFlight(f2OpId),
+            'Transient listQueueMessages failure on startup must retain folder-bearing inFlight op (Margo P1 34eaabf42d4f)',
+          );
+          // Now revoke `f-g6b-2` AND refresh queue -> MUST recover folder metadata from retained op & cancel item!
+          const revokeF2 = await rawHttpRequest({
+            port: s2.port,
+            method: 'PUT',
+            path: '/v1/settings',
+            headers: authHeaders(s2.ownerToken, s2.port),
+            body: JSON.stringify({ kind: 'revoke-folder', folderId: 'f-g6b-2' }),
+          });
+          assert.equal(revokeF2.status, 200);
+          const qAfterF2Recover = (
+            await rawHttpRequest({
+              port: s2.port,
+              method: 'GET',
+              path: '/v1/conversations/miniapp%3Ag6b-paused/queue',
+              headers: authHeaders(s2.ownerToken, s2.port),
+            })
+          ).json<ConversationQueue>();
+          assert.ok(
+            !qAfterF2Recover.messages.some((m) => m.id === f2ItemId),
+            'After transient startup list failure recovers, GET /queue must recover folder auth & cancel revoked item (Margo P1 34eaabf42d4f)',
+          );
+          assert.equal(
+            s2EnginePriv.nativeQueue.getInFlight(f2OpId),
+            undefined,
+            'Retained folder-bearing inFlight op must be cleared once matched & recovered',
+          );
         } finally {
           await s2.close();
         }

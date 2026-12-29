@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-import type { QueuedMessageItemView } from '@mavis/protocol/local';
+import type { AttachmentInput, AttachmentView, QueuedMessageItemView } from '@mavis/protocol/local';
 import type {
   AttachmentRef,
   ConversationId,
@@ -20,6 +21,62 @@ const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
 
 function hasOwn(record: Record<string, unknown>, key: string): boolean {
   return !FORBIDDEN_RECORD_KEYS.has(key) && Object.prototype.hasOwnProperty.call(record, key);
+}
+
+/**
+ * Unambiguously encodes `(conversationId, requestId)` into a collision-free operation ID
+ * regardless of hyphens or colons in MiniApp IDs or request IDs.
+ */
+export function buildInFlightOpId(conversationId: ConversationId, requestId: string): string {
+  return `op-req:${encodeURIComponent(conversationId)}:${encodeURIComponent(requestId)}`;
+}
+
+function hashAttachmentPath(filePath?: string): string | null {
+  if (typeof filePath !== 'string' || !filePath.trim()) return null;
+  return createHash('sha256').update(filePath.trim()).digest('hex').slice(0, 16);
+}
+
+/**
+ * Computes a deterministic structural signature of upstream `AttachmentInput[]` matching
+ * `computeAttachmentSignatureFromUpstream(QueuedMessageItemView.attachments)` 1-to-1
+ * (aligned with upstream `toAttachmentView`: `fileName`, `mimeType`, and hashed `local.filePath`).
+ */
+export function computeAttachmentSignatureFromInputs(
+  attachments: readonly AttachmentInput[],
+): string {
+  return JSON.stringify(
+    attachments.map((a) => ({
+      fileName:
+        a.meta?.fileName && a.meta.fileName.length > 0
+          ? a.meta.fileName
+          : a.local?.filePath
+            ? path.basename(a.local.filePath)
+            : 'attachment',
+      mimeType: a.meta?.mimeType ?? '',
+      pathHash: hashAttachmentPath(a.local?.filePath),
+    })),
+  );
+}
+
+/**
+ * Computes the matching attachment signature from upstream `AttachmentView[]`.
+ */
+export function computeAttachmentSignatureFromUpstream(
+  attachments?: readonly AttachmentView[],
+): string {
+  const list = Array.isArray(attachments) ? attachments : [];
+  return JSON.stringify(
+    list.map((a) => ({
+      fileName:
+        a?.meta?.fileName && a.meta.fileName.length > 0
+          ? a.meta.fileName
+          : a?.local?.filePath
+            ? path.basename(a.local.filePath)
+            : 'attachment',
+      mimeType: a?.meta?.mimeType ?? '',
+      pathHash: hashAttachmentPath(a?.local?.filePath),
+    })),
+  );
 }
 
 /**
@@ -72,27 +129,54 @@ export interface PersistedInFlightOperation {
 
 /**
  * Durable record for a queued-item edit persisted BEFORE calling upstream `updateQueueItem`,
- * so crash recovery reconciles whether upstream committed the new content or kept the old content.
+ * capturing BOTH prompt text AND attachment signatures so crash recovery distinguishes
+ * attachment-only edits from text edits cleanly.
  */
 export interface PendingNativeQueueEdit {
   readonly itemId: string;
   readonly conversationId: ConversationId;
   readonly sessionId: string;
+  readonly previousPromptContent?: string;
+  readonly previousAttachmentSignature?: string;
   readonly nextPromptContent: string;
+  readonly nextAttachmentSignature?: string;
   readonly nextMeta: NativeQueueItemMeta;
   readonly at: Timestamp;
 }
 
 /**
- * Durable record for an invalid-folder queued item whose upstream deletion failed transiently.
- * Retried on subsequent queue updates, turn finishes, refreshes, and startups until confirmed
- * deleted or confirmed claimed/running.
+ * Durable record for an invalid-folder queued item whose upstream deletion failed transiently
+ * or hit a transient `QUEUE_ITEM_NOT_EDITABLE` claim blink. Retried on subsequent queue updates,
+ * turn finishes, refreshes, and startups until confirmed deleted or confirmed actively running.
  */
 export interface PendingInvalidFolderCancellation {
   readonly itemId: string;
   readonly conversationId: ConversationId;
   readonly sessionId: string;
   readonly invalidFolderNames: readonly string[];
+  readonly metaSeqAtMark?: number;
+  readonly at: Timestamp;
+}
+
+/**
+ * Durable journal entry for an item deleted during turn-over queue cleanup so partial cleanup
+ * failures or crashes mid-cleanup can faithfully roll back / restore every deleted user item
+ * (in original order, with attachments & folder authorization metadata) when turn-over fails.
+ */
+export interface JournaledClearedQueueItem {
+  readonly originalItemId: string;
+  readonly originalIndex: number;
+  readonly content: string;
+  readonly attachments: readonly AttachmentInput[];
+  readonly meta?: NativeQueueItemMeta;
+}
+
+export interface PendingTurnOverQueueClear {
+  readonly id: string;
+  readonly conversationId: ConversationId;
+  readonly sessionId: string;
+  readonly segmentId: string;
+  readonly deletedItems: readonly JournaledClearedQueueItem[];
   readonly at: Timestamp;
 }
 
@@ -104,6 +188,8 @@ interface PrivateQueueMetaFile {
   inFlight: Record<string, PersistedInFlightOperation>;
   pendingEdits?: Record<string, PendingNativeQueueEdit>;
   pendingInvalidCancellations?: Record<string, PendingInvalidFolderCancellation>;
+  pendingTurnOverClears?: Record<string, PendingTurnOverQueueClear>;
+  blockedUnknownRequests?: Record<string, string[]>;
   reconciledUnknownIds: string[];
 }
 
@@ -114,28 +200,69 @@ export interface NativeQueueSyncResult {
   readonly rawItemCount: number;
 }
 
+const TRAILING_HOST_FOLDERS_SUFFIX_RE =
+  /(?:^|\r?\n)[ \t]*\[Folders:\s[\s\S]*\((?:folder|file|workspace)(?::\s[^\r\n)\]]+)?\)[\s\S]*?\][ \t]*$/u;
+const TRAILING_HOST_ATTACHMENTS_SUFFIX_RE =
+  /(?:^|\r?\n)[ \t]*\[Attachments:\s[\s\S]*\((?:image|video|file)\)[\s\S]*?\][ \t]*$/u;
+const TRAILING_HOST_FOLDERS_WITH_PATH_RE =
+  /(?:^|\r?\n)[ \t]*\[Folders:\s[\s\S]*\((?:folder|file|workspace):\s[^\r\n)\]]+\)[\s\S]*?\][ \t]*$/u;
+const LEADING_HOST_REVIEW_PREFIX_RE = /^\[Code Review Request: [^\r\n]+\](?:\r?\n\r?\n|$)/u;
+
 /**
- * Returns true if raw upstream queue content contains host-injected `[Folders: ...]` or
- * `[Attachments: ...]` metadata blocks produced by `formatWishPrompt`.
+ * Returns true strictly when `raw` ends with a host-generated `[Folders: ... (folder|file|workspace: path)]`
+ * suffix block produced by `formatWishPrompt`. Ordinary user prose mentioning `[Folders: ` in the
+ * middle of a sentence returns false.
  */
-export function hasRawHostPromptMarkers(raw: string): boolean {
+export function hasStructuredHostFolderSuffix(raw: string): boolean {
   if (!raw) return false;
-  return /\[Folders:\s/u.test(raw) || /\[Attachments:\s/u.test(raw);
+  let tail = raw.trimEnd();
+  // Strip any trailing `[Attachments: ...]` suffix in case order ever varied, then check `[Folders: ...]`.
+  if (TRAILING_HOST_FOLDERS_WITH_PATH_RE.test(tail)) return true;
+  if (TRAILING_HOST_ATTACHMENTS_SUFFIX_RE.test(tail)) {
+    tail = tail.replace(TRAILING_HOST_ATTACHMENTS_SUFFIX_RE, '').trimEnd();
+    return TRAILING_HOST_FOLDERS_WITH_PATH_RE.test(tail);
+  }
+  return false;
 }
 
 /**
- * Strips any host-path-bearing `[Folders: ...]` / `[Attachments: ...]` suffix blocks
- * (including multi-line blocks when a folder or attachment name contains newlines)
- * produced by `formatWishPrompt` when falling back to raw upstream queue content.
+ * Returns true when `raw` carries a host-generated trailing `[Folders: ...]` or `[Attachments: ...]`
+ * block produced by `formatWishPrompt`.
  */
-export function sanitizeFallbackNativeQueueText(raw: string): string {
+export function hasRawHostPromptMarkers(raw: string): boolean {
+  if (!raw) return false;
+  const tail = raw.trimEnd();
+  return (
+    TRAILING_HOST_FOLDERS_SUFFIX_RE.test(tail) || TRAILING_HOST_ATTACHMENTS_SUFFIX_RE.test(tail)
+  );
+}
+
+/**
+ * Strips ONLY trailing host-generated `[Folders: ...]` / `[Attachments: ...]` suffix blocks
+ * (including multi-line blocks when a folder or attachment name contains newlines) and, when
+ * `hasReviewRequest` is verified from upstream metadata, the leading host-generated review prefix.
+ * Preserves ordinary user prose containing `[Folders:` or `[Attachments:` mid-message intact.
+ */
+export function sanitizeFallbackNativeQueueText(
+  raw: string,
+  options: { readonly hasReviewRequest?: boolean } = {},
+): string {
   if (!raw) return '';
-  let sanitized = raw;
-  // Remove complete (possibly multi-line) `[Folders: ...]` and `[Attachments: ...]` blocks.
-  sanitized = sanitized.replace(/(?:^|\r?\n)[ \t]*\[Folders:\s[\s\S]*?\][ \t]*(?=\r?\n|$)/gu, '');
-  sanitized = sanitized.replace(/(?:^|\r?\n)[ \t]*\[Attachments:\s[\s\S]*?\][ \t]*(?=\r?\n|$)/gu, '');
-  // Also strip any unclosed trailing `[Folders:` / `[Attachments:` block to prevent partial path leaks.
-  sanitized = sanitized.replace(/(?:^|\r?\n)[ \t]*\[(?:Folders|Attachments):\s[\s\S]*$/u, '');
+  let sanitized = raw.trimEnd();
+  for (let pass = 0; pass < 4; pass += 1) {
+    if (TRAILING_HOST_FOLDERS_SUFFIX_RE.test(sanitized)) {
+      sanitized = sanitized.replace(TRAILING_HOST_FOLDERS_SUFFIX_RE, '').trimEnd();
+      continue;
+    }
+    if (TRAILING_HOST_ATTACHMENTS_SUFFIX_RE.test(sanitized)) {
+      sanitized = sanitized.replace(TRAILING_HOST_ATTACHMENTS_SUFFIX_RE, '').trimEnd();
+      continue;
+    }
+    break;
+  }
+  if (options.hasReviewRequest) {
+    sanitized = sanitized.replace(LEADING_HOST_REVIEW_PREFIX_RE, '');
+  }
   return sanitized.trim();
 }
 
@@ -183,7 +310,9 @@ export function projectNativeQueueMessages(
       projected.push({
         id: item.itemId,
         enqueuedAt,
-        text: sanitizeFallbackNativeQueueText(item.content ?? ''),
+        text: sanitizeFallbackNativeQueueText(item.content ?? '', {
+          hasReviewRequest: Boolean(item.reviewRequest),
+        }),
         attachments: [],
         folders: [],
       });
@@ -336,7 +465,12 @@ function parseGenerations(raw: unknown): Record<string, number> {
   const gens: Record<string, number> = {};
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-      if (!FORBIDDEN_RECORD_KEYS.has(k) && typeof v === 'number' && Number.isFinite(v)) {
+      if (
+        !FORBIDDEN_RECORD_KEYS.has(k) &&
+        typeof v === 'number' &&
+        Number.isInteger(v) &&
+        v >= 1
+      ) {
         gens[k] = v;
       }
     }
@@ -454,11 +588,35 @@ function parsePendingEditRecord(raw: unknown): PendingNativeQueueEdit | undefine
   ) {
     return undefined;
   }
+  const itemId = rec.itemId.trim();
+  const conversationId = rec.conversationId.trim();
+  const sessionId = rec.sessionId.trim();
+  // Enforce structural integrity between outer record and embedded nextMeta.
+  if (
+    nextMeta.itemId !== itemId ||
+    nextMeta.conversationId !== conversationId ||
+    nextMeta.sessionId !== sessionId
+  ) {
+    return undefined;
+  }
+  const nextAttachmentSignature =
+    typeof rec.nextAttachmentSignature === 'string'
+      ? rec.nextAttachmentSignature
+      : nextMeta.attachments.length === 0
+        ? '[]'
+        : undefined;
   return {
-    itemId: rec.itemId.trim(),
-    conversationId: rec.conversationId.trim(),
-    sessionId: rec.sessionId.trim(),
+    itemId,
+    conversationId,
+    sessionId,
+    ...(typeof rec.previousPromptContent === 'string'
+      ? { previousPromptContent: rec.previousPromptContent }
+      : {}),
+    ...(typeof rec.previousAttachmentSignature === 'string'
+      ? { previousAttachmentSignature: rec.previousAttachmentSignature }
+      : {}),
     nextPromptContent: rec.nextPromptContent,
+    ...(nextAttachmentSignature !== undefined ? { nextAttachmentSignature } : {}),
     nextMeta,
     at: rec.at,
   };
@@ -488,6 +646,59 @@ function parsePendingInvalidCancellationRecord(
     invalidFolderNames: rec.invalidFolderNames.filter(
       (n): n is string => typeof n === 'string' && n.trim().length > 0,
     ),
+    ...(typeof rec.metaSeqAtMark === 'number' && Number.isFinite(rec.metaSeqAtMark)
+      ? { metaSeqAtMark: rec.metaSeqAtMark }
+      : {}),
+    at: rec.at,
+  };
+}
+
+function parsePendingTurnOverClearRecord(raw: unknown): PendingTurnOverQueueClear | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.id !== 'string' ||
+    !rec.id.trim() ||
+    typeof rec.conversationId !== 'string' ||
+    !rec.conversationId.trim() ||
+    typeof rec.sessionId !== 'string' ||
+    !rec.sessionId.trim() ||
+    typeof rec.segmentId !== 'string' ||
+    !rec.segmentId.trim() ||
+    typeof rec.at !== 'string' ||
+    !Array.isArray(rec.deletedItems)
+  ) {
+    return undefined;
+  }
+  const deletedItems: JournaledClearedQueueItem[] = [];
+  for (const rawItem of rec.deletedItems) {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
+    const itemRec = rawItem as Record<string, unknown>;
+    if (
+      typeof itemRec.originalItemId !== 'string' ||
+      !itemRec.originalItemId.trim() ||
+      typeof itemRec.originalIndex !== 'number' ||
+      !Number.isInteger(itemRec.originalIndex) ||
+      typeof itemRec.content !== 'string' ||
+      !Array.isArray(itemRec.attachments)
+    ) {
+      continue;
+    }
+    const parsedMeta = itemRec.meta !== undefined ? parseMetaRecord(itemRec.meta) : undefined;
+    deletedItems.push({
+      originalItemId: itemRec.originalItemId.trim(),
+      originalIndex: itemRec.originalIndex,
+      content: itemRec.content,
+      attachments: (itemRec.attachments as AttachmentInput[]).map((a) => ({ ...a })),
+      ...(parsedMeta ? { meta: parsedMeta } : {}),
+    });
+  }
+  return {
+    id: rec.id.trim(),
+    conversationId: rec.conversationId.trim(),
+    sessionId: rec.sessionId.trim(),
+    segmentId: rec.segmentId.trim(),
+    deletedItems,
     at: rec.at,
   };
 }
@@ -513,6 +724,17 @@ function cloneInFlight(op: PersistedInFlightOperation): PersistedInFlightOperati
   };
 }
 
+function cloneTurnOverClear(entry: PendingTurnOverQueueClear): PendingTurnOverQueueClear {
+  return {
+    ...entry,
+    deletedItems: entry.deletedItems.map((item) => ({
+      ...item,
+      attachments: item.attachments.map((a) => ({ ...a })),
+      ...(item.meta ? { meta: cloneMeta(item.meta) } : {}),
+    })),
+  };
+}
+
 /**
  * Manages host-side projection metadata, monotonic optimistic revisions, and durable
  * in-flight operation reconciliation for the native upstream message queue.
@@ -529,98 +751,185 @@ export class NativeQueueProjectionStore {
     string,
     PendingInvalidFolderCancellation
   >();
+  private readonly pendingTurnOverClears = new Map<string, PendingTurnOverQueueClear>();
+  private readonly blockedUnknownRequests = new Map<ConversationId, Set<string>>();
   private readonly reconciledUnknownIds = new Set<string>();
   private readonly projectedMessages = new Map<ConversationId, QueuedMessage[]>();
   private readonly projectedFingerprints = new Map<ConversationId, string>();
   private readonly liveQueuedItemIdsByConversation = new Map<ConversationId, Set<string>>();
   private readonly pausedByConversation = new Map<ConversationId, boolean>();
+  private loadDegraded = false;
+  private loadDegradedReason?: string;
 
   constructor(dataDir: string) {
     this.filePath = path.join(dataDir, 'private-queue-meta.json');
     this.loadFromDisk();
   }
 
+  isLoadDegraded(): boolean {
+    return this.loadDegraded;
+  }
+
+  getLoadDegradedReason(): string | undefined {
+    return this.loadDegradedReason;
+  }
+
   private loadFromDisk(): void {
-    if (!existsSync(this.filePath)) return;
-    try {
-      const raw = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<PrivateQueueMetaFile>;
-      if (raw.revisions && typeof raw.revisions === 'object' && !Array.isArray(raw.revisions)) {
-        for (const [convId, rev] of Object.entries(raw.revisions)) {
-          if (
-            !FORBIDDEN_RECORD_KEYS.has(convId) &&
-            typeof rev === 'number' &&
-            Number.isFinite(rev) &&
-            rev >= 0
-          ) {
-            this.revisions.set(convId, Math.floor(rev));
+    if (!existsSync(this.filePath)) {
+      this.loadDegraded = false;
+      this.loadDegradedReason = undefined;
+      return;
+    }
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const text = readFileSync(this.filePath, 'utf8');
+        const raw = JSON.parse(text) as Partial<PrivateQueueMetaFile>;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new Error('Root private-queue-meta.json value must be an object.');
+        }
+        if (raw.revisions && typeof raw.revisions === 'object' && !Array.isArray(raw.revisions)) {
+          for (const [convId, rev] of Object.entries(raw.revisions)) {
+            if (
+              !FORBIDDEN_RECORD_KEYS.has(convId) &&
+              typeof rev === 'number' &&
+              Number.isFinite(rev) &&
+              rev >= 0
+            ) {
+              this.revisions.set(convId, Math.floor(rev));
+            }
           }
         }
-      }
-      if (
-        raw.projectedFingerprints &&
-        typeof raw.projectedFingerprints === 'object' &&
-        !Array.isArray(raw.projectedFingerprints)
-      ) {
-        for (const [convId, fp] of Object.entries(raw.projectedFingerprints)) {
-          if (!FORBIDDEN_RECORD_KEYS.has(convId) && typeof fp === 'string') {
-            this.projectedFingerprints.set(convId, fp);
+        if (
+          raw.projectedFingerprints &&
+          typeof raw.projectedFingerprints === 'object' &&
+          !Array.isArray(raw.projectedFingerprints)
+        ) {
+          for (const [convId, fp] of Object.entries(raw.projectedFingerprints)) {
+            if (!FORBIDDEN_RECORD_KEYS.has(convId) && typeof fp === 'string') {
+              this.projectedFingerprints.set(convId, fp);
+            }
           }
         }
-      }
-      if (raw.items && typeof raw.items === 'object' && !Array.isArray(raw.items)) {
-        for (const [key, entry] of Object.entries(raw.items)) {
-          if (!hasOwn(raw.items as Record<string, unknown>, key)) continue;
-          const parsed = parseMetaRecord(entry);
-          if (parsed) {
+        if (raw.items && typeof raw.items === 'object' && !Array.isArray(raw.items)) {
+          for (const [key, entry] of Object.entries(raw.items)) {
+            if (!hasOwn(raw.items as Record<string, unknown>, key)) continue;
+            const parsed = parseMetaRecord(entry);
+            if (!parsed || parsed.itemId !== key.trim()) {
+              console.warn(
+                `[tiny-bunny-core] Ignored corrupted native queue item meta key/id mismatch: "${key}"`,
+              );
+              continue;
+            }
             this.metaSeqCounter += 1;
             this.itemMetaSeq.set(parsed.itemId, this.metaSeqCounter);
             this.items.set(parsed.itemId, parsed);
           }
         }
-      }
-      if (raw.inFlight && typeof raw.inFlight === 'object' && !Array.isArray(raw.inFlight)) {
-        for (const [key, entry] of Object.entries(raw.inFlight)) {
-          if (!hasOwn(raw.inFlight as Record<string, unknown>, key)) continue;
-          const parsed = parseInFlightRecord(entry);
-          if (parsed) this.inFlight.set(parsed.id, parsed);
-        }
-      }
-      if (
-        raw.pendingEdits &&
-        typeof raw.pendingEdits === 'object' &&
-        !Array.isArray(raw.pendingEdits)
-      ) {
-        for (const [key, entry] of Object.entries(raw.pendingEdits)) {
-          if (!hasOwn(raw.pendingEdits as Record<string, unknown>, key)) continue;
-          const parsed = parsePendingEditRecord(entry);
-          if (parsed) this.pendingEdits.set(parsed.itemId, parsed);
-        }
-      }
-      if (
-        raw.pendingInvalidCancellations &&
-        typeof raw.pendingInvalidCancellations === 'object' &&
-        !Array.isArray(raw.pendingInvalidCancellations)
-      ) {
-        for (const [key, entry] of Object.entries(raw.pendingInvalidCancellations)) {
-          if (!hasOwn(raw.pendingInvalidCancellations as Record<string, unknown>, key)) continue;
-          const parsed = parsePendingInvalidCancellationRecord(entry);
-          if (parsed) this.pendingInvalidCancellations.set(parsed.itemId, parsed);
-        }
-      }
-      if (Array.isArray(raw.reconciledUnknownIds)) {
-        for (const id of raw.reconciledUnknownIds) {
-          if (typeof id === 'string' && id.trim()) {
-            this.reconciledUnknownIds.add(id.trim());
+        if (raw.inFlight && typeof raw.inFlight === 'object' && !Array.isArray(raw.inFlight)) {
+          for (const [key, entry] of Object.entries(raw.inFlight)) {
+            if (!hasOwn(raw.inFlight as Record<string, unknown>, key)) continue;
+            const parsed = parseInFlightRecord(entry);
+            if (!parsed || parsed.id !== key.trim()) {
+              console.warn(
+                `[tiny-bunny-core] Ignored corrupted native queue inFlight key/id mismatch: "${key}"`,
+              );
+              continue;
+            }
+            this.inFlight.set(parsed.id, parsed);
           }
         }
+        if (
+          raw.pendingEdits &&
+          typeof raw.pendingEdits === 'object' &&
+          !Array.isArray(raw.pendingEdits)
+        ) {
+          for (const [key, entry] of Object.entries(raw.pendingEdits)) {
+            if (!hasOwn(raw.pendingEdits as Record<string, unknown>, key)) continue;
+            const parsed = parsePendingEditRecord(entry);
+            if (!parsed || parsed.itemId !== key.trim()) {
+              console.warn(
+                `[tiny-bunny-core] Ignored corrupted native queue pendingEdit key/id mismatch: "${key}"`,
+              );
+              continue;
+            }
+            this.pendingEdits.set(parsed.itemId, parsed);
+          }
+        }
+        if (
+          raw.pendingInvalidCancellations &&
+          typeof raw.pendingInvalidCancellations === 'object' &&
+          !Array.isArray(raw.pendingInvalidCancellations)
+        ) {
+          for (const [key, entry] of Object.entries(raw.pendingInvalidCancellations)) {
+            if (!hasOwn(raw.pendingInvalidCancellations as Record<string, unknown>, key)) continue;
+            const parsed = parsePendingInvalidCancellationRecord(entry);
+            if (!parsed || parsed.itemId !== key.trim()) {
+              console.warn(
+                `[tiny-bunny-core] Ignored corrupted pendingInvalidCancellation key/id mismatch: "${key}"`,
+              );
+              continue;
+            }
+            this.pendingInvalidCancellations.set(parsed.itemId, parsed);
+          }
+        }
+        if (
+          raw.pendingTurnOverClears &&
+          typeof raw.pendingTurnOverClears === 'object' &&
+          !Array.isArray(raw.pendingTurnOverClears)
+        ) {
+          for (const [key, entry] of Object.entries(raw.pendingTurnOverClears)) {
+            if (!hasOwn(raw.pendingTurnOverClears as Record<string, unknown>, key)) continue;
+            const parsed = parsePendingTurnOverClearRecord(entry);
+            if (!parsed || parsed.id !== key.trim()) {
+              console.warn(
+                `[tiny-bunny-core] Ignored corrupted pendingTurnOverClear key/id mismatch: "${key}"`,
+              );
+              continue;
+            }
+            this.pendingTurnOverClears.set(parsed.id, parsed);
+          }
+        }
+        if (
+          raw.blockedUnknownRequests &&
+          typeof raw.blockedUnknownRequests === 'object' &&
+          !Array.isArray(raw.blockedUnknownRequests)
+        ) {
+          for (const [convId, reqIds] of Object.entries(raw.blockedUnknownRequests)) {
+            if (FORBIDDEN_RECORD_KEYS.has(convId) || !Array.isArray(reqIds)) continue;
+            const set = new Set<string>();
+            for (const reqId of reqIds) {
+              if (typeof reqId === 'string' && reqId.trim()) set.add(reqId.trim());
+            }
+            if (set.size > 0) this.blockedUnknownRequests.set(convId, set);
+          }
+        }
+        if (Array.isArray(raw.reconciledUnknownIds)) {
+          for (const id of raw.reconciledUnknownIds) {
+            if (typeof id === 'string' && id.trim()) {
+              this.reconciledUnknownIds.add(id.trim());
+            }
+          }
+        }
+        this.loadDegraded = false;
+        this.loadDegradedReason = undefined;
+        return;
+      } catch (error) {
+        lastError = error;
       }
-    } catch {
-      // Ignore corrupt private queue metadata cache; upstream SQLite remains authoritative.
     }
+
+    // Refuse to silently treat an unreadable existing file as empty, which would overwrite
+    // unreconciled inFlight/authorization records on the next write!
+    this.loadDegraded = true;
+    this.loadDegradedReason = lastError instanceof Error ? lastError.message : String(lastError);
+    console.warn(
+      `[tiny-bunny-core] Failed to load existing private-queue-meta.json; entering read-only recovery guard: ${this.loadDegradedReason}`,
+    );
   }
 
-  private collectProtectedItemIds(): Set<string> {
-    const protectedIds = new Set<string>();
+  private collectProtectedItemIds(extraProtectedIds?: ReadonlySet<string>): Set<string> {
+    const protectedIds = new Set<string>(extraProtectedIds ?? []);
     for (const liveSet of this.liveQueuedItemIdsByConversation.values()) {
       for (const id of liveSet) protectedIds.add(id);
     }
@@ -633,16 +942,21 @@ export class NativeQueueProjectionStore {
     for (const itemId of this.pendingInvalidCancellations.keys()) {
       protectedIds.add(itemId);
     }
+    for (const clear of this.pendingTurnOverClears.values()) {
+      for (const item of clear.deletedItems) {
+        protectedIds.add(item.originalItemId);
+      }
+    }
     return protectedIds;
   }
 
-  private buildPersistPayload(): {
+  private buildPersistPayload(extraProtectedIds?: ReadonlySet<string>): {
     readonly payload: PrivateQueueMetaFile;
     readonly evictableIds: string[];
   } {
     const evictableIds: string[] = [];
     if (this.items.size > MAX_QUEUED_ITEM_META) {
-      const protectedIds = this.collectProtectedItemIds();
+      const protectedIds = this.collectProtectedItemIds(extraProtectedIds);
       let remaining = this.items.size;
       for (const key of this.items.keys()) {
         if (remaining <= MAX_QUEUED_ITEM_META) break;
@@ -656,6 +970,10 @@ export class NativeQueueProjectionStore {
     for (const [k, v] of this.items.entries()) {
       if (!evictSet.has(k)) itemsObj[k] = v;
     }
+    const blockedObj: Record<string, string[]> = {};
+    for (const [convId, set] of this.blockedUnknownRequests.entries()) {
+      if (set.size > 0) blockedObj[convId] = [...set];
+    }
     const reconciledList = [...this.reconciledUnknownIds].slice(-MAX_RECONCILED_UNKNOWN_IDS);
     return {
       payload: {
@@ -668,14 +986,21 @@ export class NativeQueueProjectionStore {
         pendingInvalidCancellations: Object.fromEntries(
           this.pendingInvalidCancellations.entries(),
         ),
+        pendingTurnOverClears: Object.fromEntries(this.pendingTurnOverClears.entries()),
+        blockedUnknownRequests: blockedObj,
         reconciledUnknownIds: reconciledList,
       },
       evictableIds,
     };
   }
 
-  persist(): void {
-    const { payload, evictableIds } = this.buildPersistPayload();
+  persist(extraProtectedIds?: ReadonlySet<string>): void {
+    if (this.loadDegraded) {
+      throw new Error(
+        `QUEUE_META_LOAD_DEGRADED: refusing to overwrite unreadable private-queue-meta.json (${this.loadDegradedReason ?? 'unknown error'})`,
+      );
+    }
+    const { payload, evictableIds } = this.buildPersistPayload(extraProtectedIds);
     // Enforce private 0o600 permissions directly on temp file creation before atomic rename.
     writeJsonAtomic(this.filePath, payload, { mode: 0o600 });
     for (const evicted of evictableIds) {
@@ -731,6 +1056,10 @@ export class NativeQueueProjectionStore {
     return this.items.get(itemId);
   }
 
+  getItemMetaSeq(itemId: string): number | undefined {
+    return this.itemMetaSeq.get(itemId);
+  }
+
   findItemMetaByRequestId(
     conversationId: ConversationId,
     requestId: string,
@@ -763,18 +1092,29 @@ export class NativeQueueProjectionStore {
     const prevMeta = this.items.get(meta.itemId);
     const prevSeq = this.itemMetaSeq.get(meta.itemId);
     const prevCounter = this.metaSeqCounter;
+    let liveSet = this.liveQueuedItemIdsByConversation.get(meta.conversationId);
+    const hadLiveSet = liveSet !== undefined;
+    const hadLiveId = liveSet?.has(meta.itemId) === true;
+    if (!liveSet) {
+      liveSet = new Set();
+      this.liveQueuedItemIdsByConversation.set(meta.conversationId, liveSet);
+    }
+    liveSet.add(meta.itemId);
+
     this.metaSeqCounter += 1;
     this.itemMetaSeq.set(meta.itemId, this.metaSeqCounter);
     this.items.set(meta.itemId, cloneMeta(meta));
     if (!persistNow) return;
     try {
-      this.persist();
+      this.persist(new Set([meta.itemId]));
     } catch (error) {
       this.metaSeqCounter = prevCounter;
       if (prevMeta) this.items.set(meta.itemId, prevMeta);
       else this.items.delete(meta.itemId);
       if (prevSeq !== undefined) this.itemMetaSeq.set(meta.itemId, prevSeq);
       else this.itemMetaSeq.delete(meta.itemId);
+      if (!hadLiveSet) this.liveQueuedItemIdsByConversation.delete(meta.conversationId);
+      else if (!hadLiveId) liveSet.delete(meta.itemId);
       throw error;
     }
   }
@@ -800,6 +1140,10 @@ export class NativeQueueProjectionStore {
     return this.items;
   }
 
+  getPendingEdit(itemId: string): PendingNativeQueueEdit | undefined {
+    return this.pendingEdits.get(itemId);
+  }
+
   setPendingEdit(edit: PendingNativeQueueEdit): void {
     const prev = this.pendingEdits.get(edit.itemId);
     this.pendingEdits.set(edit.itemId, {
@@ -807,7 +1151,7 @@ export class NativeQueueProjectionStore {
       nextMeta: cloneMeta(edit.nextMeta),
     });
     try {
-      this.persist();
+      this.persist(new Set([edit.itemId]));
     } catch (error) {
       if (prev) this.pendingEdits.set(edit.itemId, prev);
       else this.pendingEdits.delete(edit.itemId);
@@ -825,7 +1169,7 @@ export class NativeQueueProjectionStore {
     this.itemMetaSeq.set(itemId, this.metaSeqCounter);
     this.items.set(itemId, cloneMeta(nextMeta));
     try {
-      this.persist();
+      this.persist(new Set([itemId]));
     } catch (error) {
       this.metaSeqCounter = prevCounter;
       if (prevEdit) this.pendingEdits.set(itemId, prevEdit);
@@ -858,14 +1202,20 @@ export class NativeQueueProjectionStore {
     return matches;
   }
 
+  hasPendingInvalidCancellation(itemId: string): boolean {
+    return this.pendingInvalidCancellations.has(itemId);
+  }
+
   markPendingInvalidCancellation(entry: PendingInvalidFolderCancellation): void {
     const prev = this.pendingInvalidCancellations.get(entry.itemId);
+    const metaSeqAtMark = entry.metaSeqAtMark ?? this.itemMetaSeq.get(entry.itemId);
     this.pendingInvalidCancellations.set(entry.itemId, {
       ...entry,
       invalidFolderNames: [...entry.invalidFolderNames],
+      ...(metaSeqAtMark !== undefined ? { metaSeqAtMark } : {}),
     });
     try {
-      this.persist();
+      this.persist(new Set([entry.itemId]));
     } catch (error) {
       if (prev) this.pendingInvalidCancellations.set(entry.itemId, prev);
       else this.pendingInvalidCancellations.delete(entry.itemId);
@@ -901,15 +1251,85 @@ export class NativeQueueProjectionStore {
     return false;
   }
 
+  setPendingTurnOverClear(entry: PendingTurnOverQueueClear): void {
+    const prev = this.pendingTurnOverClears.get(entry.id);
+    this.pendingTurnOverClears.set(entry.id, cloneTurnOverClear(entry));
+    try {
+      this.persist();
+    } catch (error) {
+      if (prev) this.pendingTurnOverClears.set(entry.id, prev);
+      else this.pendingTurnOverClears.delete(entry.id);
+      throw error;
+    }
+  }
+
+  clearPendingTurnOverClear(id: string, alsoDeleteItemMetaIds: readonly string[] = []): void {
+    const prevClear = this.pendingTurnOverClears.get(id);
+    const removedMeta: Array<[string, NativeQueueItemMeta, number | undefined]> = [];
+    const removedCancels: Array<[string, PendingInvalidFolderCancellation]> = [];
+    const removedEdits: Array<[string, PendingNativeQueueEdit]> = [];
+    this.pendingTurnOverClears.delete(id);
+    for (const itemId of alsoDeleteItemMetaIds) {
+      const m = this.items.get(itemId);
+      if (m) {
+        removedMeta.push([itemId, m, this.itemMetaSeq.get(itemId)]);
+        this.items.delete(itemId);
+        this.itemMetaSeq.delete(itemId);
+      }
+      const c = this.pendingInvalidCancellations.get(itemId);
+      if (c) {
+        removedCancels.push([itemId, c]);
+        this.pendingInvalidCancellations.delete(itemId);
+      }
+      const e = this.pendingEdits.get(itemId);
+      if (e) {
+        removedEdits.push([itemId, e]);
+        this.pendingEdits.delete(itemId);
+      }
+    }
+    if (!prevClear && removedMeta.length === 0 && removedCancels.length === 0 && removedEdits.length === 0) {
+      return;
+    }
+    try {
+      this.persist();
+    } catch (error) {
+      if (prevClear) this.pendingTurnOverClears.set(id, prevClear);
+      for (const [itemId, m, seq] of removedMeta) {
+        this.items.set(itemId, m);
+        if (seq !== undefined) this.itemMetaSeq.set(itemId, seq);
+      }
+      for (const [itemId, c] of removedCancels) {
+        this.pendingInvalidCancellations.set(itemId, c);
+      }
+      for (const [itemId, e] of removedEdits) {
+        this.pendingEdits.set(itemId, e);
+      }
+      throw error;
+    }
+  }
+
+  listPendingTurnOverClearsForSession(sessionId: string): PendingTurnOverQueueClear[] {
+    const matches: PendingTurnOverQueueClear[] = [];
+    for (const entry of this.pendingTurnOverClears.values()) {
+      if (entry.sessionId === sessionId) matches.push(cloneTurnOverClear(entry));
+    }
+    return matches;
+  }
+
   /**
    * Updates the projected queue snapshot for `conversationId` from upstream's authoritative
    * `listQueueMessages` result. Bumps `revisionSeq` strictly when the projected user-visible
-   * item list changes (or `forceBumpRevision` is set after an explicit user mutation).
+   * item list changes, or when `forceBumpOnlyIfRevisionStillSeq` matches the current revision
+   * (avoiding double revision bumps when a concurrent event refresh already published the change).
    */
   applyUpstreamSnapshot(
     conversationId: ConversationId,
     upstreamItems: readonly QueuedMessageItemView[],
-    options: { readonly paused?: boolean; readonly forceBumpRevision?: boolean } = {},
+    options: {
+      readonly paused?: boolean;
+      readonly forceBumpRevision?: boolean;
+      readonly forceBumpOnlyIfRevisionStillSeq?: number;
+    } = {},
   ): NativeQueueSyncResult {
     const prevProjected = this.projectedMessages.get(conversationId);
     const prevLiveIds = this.liveQueuedItemIdsByConversation.get(conversationId);
@@ -938,9 +1358,15 @@ export class NativeQueueProjectionStore {
     this.projectedMessages.set(conversationId, projected);
     this.projectedFingerprints.set(conversationId, nextFingerprint);
 
+    const currentRevSeq = this.getRevisionSeq(conversationId);
+    const shouldForceBump =
+      options.forceBumpRevision === true ||
+      (options.forceBumpOnlyIfRevisionStillSeq !== undefined &&
+        currentRevSeq === options.forceBumpOnlyIfRevisionStillSeq);
+
     let changed = false;
-    if (contentChanged || options.forceBumpRevision) {
-      const nextSeq = this.getRevisionSeq(conversationId) + 1;
+    if (contentChanged || shouldForceBump) {
+      const nextSeq = currentRevSeq + 1;
       this.revisions.set(conversationId, nextSeq);
       try {
         this.persist();
@@ -1054,7 +1480,7 @@ export class NativeQueueProjectionStore {
     const prev = this.inFlight.get(op.id);
     this.inFlight.set(op.id, cloneInFlight(op));
     try {
-      this.persist();
+      this.persist(op.queueItemId ? new Set([op.queueItemId]) : undefined);
     } catch (error) {
       if (prev) this.inFlight.set(op.id, prev);
       else this.inFlight.delete(op.id);
@@ -1068,9 +1494,10 @@ export class NativeQueueProjectionStore {
   ): void {
     const existing = this.inFlight.get(id);
     if (!existing) return;
-    this.inFlight.set(id, { ...existing, ...patch });
+    const next = { ...existing, ...patch };
+    this.inFlight.set(id, next);
     try {
-      this.persist();
+      this.persist(next.queueItemId ? new Set([next.queueItemId]) : undefined);
     } catch (error) {
       this.inFlight.set(id, existing);
       throw error;
@@ -1162,14 +1589,34 @@ export class NativeQueueProjectionStore {
     return this.reconciledUnknownIds.has(opId);
   }
 
-  markReconciledUnknown(opId: string): void {
+  hasBlockedUnknownRequest(conversationId: ConversationId, requestId: string): boolean {
+    return this.blockedUnknownRequests.get(conversationId)?.has(requestId) === true;
+  }
+
+  markReconciledUnknown(
+    opId: string,
+    blockedTarget?: { readonly conversationId: ConversationId; readonly requestId: string },
+  ): void {
     const prevInFlight = this.inFlight.get(opId);
     const prevReconciled = [...this.reconciledUnknownIds];
+    const targetConv = blockedTarget?.conversationId ?? prevInFlight?.conversationId;
+    const targetReq = blockedTarget?.requestId ?? prevInFlight?.requestId;
+    const prevBlockedSet = targetConv ? this.blockedUnknownRequests.get(targetConv) : undefined;
+    const hadBlockedReq = targetReq ? prevBlockedSet?.has(targetReq) === true : false;
+
     this.reconciledUnknownIds.add(opId);
     while (this.reconciledUnknownIds.size > MAX_RECONCILED_UNKNOWN_IDS) {
       const oldest = this.reconciledUnknownIds.values().next().value;
       if (oldest === undefined) break;
       this.reconciledUnknownIds.delete(oldest);
+    }
+    if (targetConv && targetReq) {
+      let set = this.blockedUnknownRequests.get(targetConv);
+      if (!set) {
+        set = new Set();
+        this.blockedUnknownRequests.set(targetConv, set);
+      }
+      set.add(targetReq);
     }
     this.inFlight.delete(opId);
     try {
@@ -1177,6 +1624,11 @@ export class NativeQueueProjectionStore {
     } catch (error) {
       this.reconciledUnknownIds.clear();
       for (const id of prevReconciled) this.reconciledUnknownIds.add(id);
+      if (targetConv && targetReq && !hadBlockedReq) {
+        const set = this.blockedUnknownRequests.get(targetConv);
+        set?.delete(targetReq);
+        if (set && set.size === 0) this.blockedUnknownRequests.delete(targetConv);
+      }
       if (prevInFlight) this.inFlight.set(opId, prevInFlight);
       throw error;
     }
