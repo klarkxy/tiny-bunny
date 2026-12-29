@@ -713,11 +713,19 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       return
     }
 
-    // Clear composer input once accepted; restore if arguments are rejected.
+    const restoredDraft = args ? `/${name} ${args}` : `/${name}`
+    const restoreDraftIfEmpty = (value = restoredDraft) => {
+      setDrafts(prev => (prev[targetKey] ? prev : { ...prev, [targetKey]: value }))
+    }
+
+    // Clear composer input once accepted; restore if execution fails or command becomes unavailable.
     setDrafts(prev => ({ ...prev, [targetKey]: '' }))
 
     if (name === 'compact') {
-      await handleCompact(args || undefined)
+      const compactResult = await handleCompact(args || undefined)
+      if (compactResult?.status === 'failed') {
+        restoreDraftIfEmpty()
+      }
       return
     }
 
@@ -734,15 +742,17 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         refreshSnapshotFromCore()
         notify(`已执行 /${name}`)
       } else if (result.reason === 'invalid-arguments') {
-        setDrafts(prev => ({ ...prev, [targetKey]: `/${name} ${args}`.trimEnd() + ' ' }))
+        restoreDraftIfEmpty(`/${name} ${args}`.trimEnd() + ' ')
         notify('命令参数不完整或格式无效，请补充后重试')
       } else if (result.reason === 'confirmation-required') {
         notify('该操作需要二次确认，请使用输入栏下方「翻篇」或对应确认按钮操作')
       } else {
+        restoreDraftIfEmpty()
+        loadSlashCommands()
         notify(command.unavailableReason ? `暂不可用：${command.unavailableReason}` : '该命令当前暂不可用')
       }
     } catch (err) {
-      setDrafts(prev => ({ ...prev, [targetKey]: args ? `/${name} ${args}` : `/${name}` }))
+      restoreDraftIfEmpty()
       notify(err instanceof Error ? err.message : `执行 /${name} 失败`)
     }
   }
