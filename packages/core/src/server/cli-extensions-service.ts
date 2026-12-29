@@ -10,7 +10,6 @@ import {
   renameSync,
   rmSync,
 } from 'node:fs';
-import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -82,7 +81,35 @@ import type {
   ConversationId,
 } from '@tiny-bunny/shared-contract';
 import type { TinyBunnyRuntimeHost } from '../runtime-host.js';
+import {
+  createSafeRemoteSkillFetch,
+  mapWrappedRemoteSkillUrlError,
+  type RemoteSkillDnsLookup,
+  validateRemoteSkillUrl,
+} from './remote-skill-url.js';
 import { HttpError } from './validation.js';
+
+export {
+  type CreateSafeRemoteSkillFetchOptions,
+  createPinnedSkillLookup,
+  createSafeRemoteSkillFetch,
+  defaultRemoteSkillDnsLookup,
+  isLoopbackHost,
+  isPrivateIpv4,
+  isPrivateOrDisallowedHost,
+  isPrivateOrDisallowedIpv6,
+  mapWrappedRemoteSkillUrlError,
+  parseIpv6ToHextets,
+  REMOTE_SKILL_URL_MESSAGES,
+  type RemoteSkillDnsLookup,
+  type ResolvedSkillHostAddress,
+  type SafeRemoteSkillHopRequest,
+  type SafeRemoteSkillHopResponse,
+  type SafeRemoteSkillHopTransport,
+  type ValidatedRemoteSkillUrl,
+  type ValidateRemoteSkillUrlOptions,
+  validateRemoteSkillUrl,
+} from './remote-skill-url.js';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const RESERVED_ORIGIN_PREFIXES = [
@@ -152,6 +179,7 @@ export interface CliExtensionsServiceDeps {
   readonly listConnections: () => readonly Connection[];
   readonly hasBoardMiniApp: (appId: string) => boolean;
   readonly onSkillsChanged?: () => void;
+  readonly remoteSkillDnsLookup?: RemoteSkillDnsLookup;
 }
 
 interface PersistedExtensionsState {
@@ -262,6 +290,10 @@ function mapRuntimeError(error: unknown, fallbackMessage: string): HttpError {
   }
   if (code === 'LOCAL_PLUGIN_INSTALL_UNSUPPORTED') {
     return new HttpError(400, code, message);
+  }
+  const mappedRemoteUrlError = mapWrappedRemoteSkillUrlError(error);
+  if (mappedRemoteUrlError) {
+    return mappedRemoteUrlError;
   }
   if (status) {
     return new HttpError(status, code ?? 'RUNTIME_ERROR', message);
@@ -523,134 +555,6 @@ function validateCallbackUrl(rawUrl: string): string {
   return trimmed;
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/gu, '');
-  if (lower === 'localhost' || lower === '::1') return true;
-  if (isIP(lower) === 4 && lower.startsWith('127.')) return true;
-  return false;
-}
-
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split('.').map((p) => Number(p));
-  if (
-    parts.length !== 4 ||
-    parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
-  ) {
-    return true;
-  }
-  const [a, b] = parts as [number, number, number, number];
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  return false;
-}
-
-function isPrivateOrDisallowedHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/gu, '');
-  if (!lower) return true;
-  const ipVersion = isIP(lower);
-  if (ipVersion === 0) {
-    // Domain name rules only: never reject public domains such as `fcode.example.org`.
-    if (lower === 'localhost' || lower.endsWith('.localhost')) return true;
-    if (lower.endsWith('.local') || lower.endsWith('.internal')) return true;
-    return false;
-  }
-  if (ipVersion === 4) {
-    return isPrivateIpv4(lower);
-  }
-  // IPv6 literal checks
-  const zoneStripped = lower.split('%')[0] ?? lower;
-  if (
-    zoneStripped === '::1' ||
-    zoneStripped === '::' ||
-    zoneStripped === '0:0:0:0:0:0:0:1'
-  ) {
-    return true;
-  }
-  const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/u.exec(zoneStripped);
-  if (mappedV4?.[1]) {
-    return isPrivateIpv4(mappedV4[1]);
-  }
-  const firstHextet = zoneStripped.split(':')[0] ?? '';
-  if (firstHextet.length > 0 && /^[0-9a-f]+$/u.test(firstHextet)) {
-    const val = Number.parseInt(firstHextet, 16);
-    // fc00::/7 (ULA: fc00..fdff) and fe80::/10 (link-local: fe80..febf)
-    if ((val & 0xfe00) === 0xfc00 || (val & 0xffc0) === 0xfe80) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function validateRemoteSkillUrl(rawUrl: string): {
-  readonly url: string;
-  readonly sourceLabel: string;
-} {
-  const trimmed = rawUrl.trim();
-  if (!trimmed || hasControlChar(trimmed) || /\s/u.test(trimmed)) {
-    throw new HttpError(
-      400,
-      'INVALID_SKILL_URL',
-      '技能链接无效，不能包含空白或控制字符。',
-    );
-  }
-  if (
-    /^[a-zA-Z]:[\\/]/u.test(trimmed) ||
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('\\') ||
-    trimmed.toLowerCase().startsWith('file:')
-  ) {
-    throw new HttpError(
-      400,
-      'INVALID_SKILL_URL',
-      '技能预览仅支持远端 HTTPS 链接，不支持本地文件路径。',
-    );
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new HttpError(
-      400,
-      'INVALID_SKILL_URL',
-      '技能链接不是合法的远端地址。',
-    );
-  }
-  if (parsed.username || parsed.password) {
-    throw new HttpError(400, 'INVALID_SKILL_URL', '技能链接不允许内嵌凭据。');
-  }
-
-  const allowLocalTest =
-    process.env.TINY_BUNNY_ALLOW_LOCAL_SKILL_TEST_URL === '1';
-  if (parsed.protocol === 'https:') {
-    if (!allowLocalTest && isPrivateOrDisallowedHost(parsed.hostname)) {
-      throw new HttpError(
-        400,
-        'INVALID_SKILL_URL',
-        '不允许从本机或内网地址导入技能。',
-      );
-    }
-  } else if (
-    parsed.protocol === 'http:' &&
-    allowLocalTest &&
-    isLoopbackHost(parsed.hostname)
-  ) {
-    // Allowed strictly under explicit test environment variable for offline verification stubs.
-  } else {
-    throw new HttpError(
-      400,
-      'INVALID_SKILL_URL',
-      '技能预览仅支持安全的 HTTPS 链接。',
-    );
-  }
-
-  const safeLabel =
-    `${parsed.origin}${parsed.pathname}`.replace(/\/+$/u, '') || parsed.origin;
-  return { url: trimmed, sourceLabel: safeLabel };
-}
-
 function readJsonObjectSafe(
   filePath: string,
 ): Record<string, unknown> | undefined {
@@ -872,14 +776,58 @@ export class CliExtensionsService {
   private readonly skillRecordsById = new Map<string, InternalSkillRecord>();
   private readonly skillHubCacheById = new Map<string, CachedSkillHubItem>();
   private readonly skillPreviews = new Map<string, StoredSkillPreview>();
+  private readonly wrappedSkillHubStores = new WeakSet<object>();
+  private remoteSkillDnsLookup?: RemoteSkillDnsLookup;
 
   constructor(deps: CliExtensionsServiceDeps) {
     this.deps = deps;
+    this.remoteSkillDnsLookup = deps.remoteSkillDnsLookup;
     this.stateFilePath = path.join(
       deps.dataDir,
       'private-extensions-state.json',
     );
     this.state = this.loadPersistedState();
+  }
+
+  setRemoteSkillDnsLookup(lookup?: RemoteSkillDnsLookup): void {
+    this.remoteSkillDnsLookup = lookup;
+  }
+
+  private ensureSafeSkillHubFetch(host: TinyBunnyRuntimeHost): void {
+    const store = host.host.apiHost.skillHubStore as unknown as
+      | { options?: { fetch?: typeof fetch } }
+      | undefined;
+    if (
+      store &&
+      typeof store === 'object' &&
+      this.wrappedSkillHubStores.has(store)
+    ) {
+      return;
+    }
+    if (
+      !store ||
+      typeof store !== 'object' ||
+      !store.options ||
+      typeof store.options !== 'object'
+    ) {
+      console.error(
+        '[tiny-bunny] skillHubStore.options is unavailable; cannot install SSRF-safe fetch guard.',
+      );
+      if (process.env.TINY_BUNNY_ALLOW_LOCAL_SKILL_TEST_URL === '1') {
+        return;
+      }
+      throw new HttpError(
+        500,
+        'SKILL_FETCH_GUARD_UNAVAILABLE',
+        '无法启用远端技能安全下载保护，已中止操作。',
+      );
+    }
+    const originalFetch = store.options.fetch;
+    store.options.fetch = createSafeRemoteSkillFetch({
+      getDnsLookup: () => this.remoteSkillDnsLookup,
+      ...(originalFetch ? { fallbackFetch: originalFetch } : {}),
+    });
+    this.wrappedSkillHubStores.add(store);
   }
 
   private loadPersistedState(): PersistedExtensionsState {
@@ -3457,7 +3405,12 @@ export class CliExtensionsService {
       };
     }
 
-    const { url, sourceLabel } = validateRemoteSkillUrl(source.url);
+    const { url, sourceLabel } = await validateRemoteSkillUrl(source.url, {
+      ...(this.remoteSkillDnsLookup
+        ? { dnsLookup: this.remoteSkillDnsLookup }
+        : {}),
+    });
+    this.ensureSafeSkillHubFetch(host);
     try {
       const previewResp = await host.host.apiHost.skillService.previewSkill({
         url,
@@ -3546,6 +3499,15 @@ export class CliExtensionsService {
           '技能预览已过期，请重新预览后再安装。',
         );
       }
+
+      if (entry.sourceType === 'url' || /^https?:/i.test(entry.url.trim())) {
+        await validateRemoteSkillUrl(entry.url, {
+          ...(this.remoteSkillDnsLookup
+            ? { dnsLookup: this.remoteSkillDnsLookup }
+            : {}),
+        });
+      }
+      this.ensureSafeSkillHubFetch(host);
 
       const preInstallIds = new Set<string>(
         [...this.skillRecordsById.values()]
