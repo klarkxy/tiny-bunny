@@ -423,22 +423,34 @@ export async function runM1ServerVerify(options: {
     assert.equal(updatedPrefs.preferences.theme, 'dark');
     assert.equal(updatedPrefs.preferences.telemetry, false);
 
-    const secretKeyValue = 'sk-verify-secret-never-echo-998877';
-    const okKey = await rawHttpRequest({
-      port: server1.port,
-      method: 'PUT',
-      path: '/v1/settings',
-      headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({
-        kind: 'set-key',
-        providerId: 'openai',
-        value: secretKeyValue,
-      }),
-    });
-    assert.equal(okKey.status, 200);
-    assert.ok(!okKey.body.includes(secretKeyValue), 'BYOK key must never be echoed in settings');
-    const openaiProvider = okKey.json<Settings>().models.providers.find((p) => p.id === 'openai');
-    assert.equal(openaiProvider?.keyConfigured, true);
+    // Legacy BYOK / custom-provider settings writes must be rejected now that CliAccountService owns all credentials.
+    for (const legacyPayload of [
+      { kind: 'set-key', providerId: 'openai', value: 'sk-verify-secret-never-echo-998877' },
+      { kind: 'remove-key', providerId: 'openai' },
+      {
+        kind: 'configure-provider',
+        providerId: 'custom-openai',
+        baseUrl: 'http://127.0.0.1:18080/v1',
+        models: ['legacy/model'],
+      },
+    ]) {
+      const rejectedLegacy = await rawHttpRequest({
+        port: server1.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify(legacyPayload),
+      });
+      assert.equal(
+        rejectedLegacy.status,
+        400,
+        `Legacy SettingsChange kind "${legacyPayload.kind}" must be rejected with 400`,
+      );
+      assert.ok(
+        !rejectedLegacy.body.includes('sk-verify-secret-never-echo-998877'),
+        'Rejected legacy secret payload must never be echoed in error responses',
+      );
+    }
 
     const okGrant = await rawHttpRequest({
       port: server1.port,
@@ -455,7 +467,7 @@ export async function runM1ServerVerify(options: {
     assert.ok(!okGrant.body.includes(dataDir), 'Canonical host path must stay private in Core');
     const granted = okGrant.json<Settings>().files.folders.find((g) => g.folder.id === 'f1');
     assert.ok(granted && !Number.isNaN(Date.parse(granted.grantedAt)), 'Core must assign grantedAt');
-    pass('Settings & folder-grant runtime validation enforced (telemetry:false, write-only BYOK, Core grantedAt)');
+    pass('Settings & folder-grant runtime validation enforced (telemetry:false, legacy BYOK rejected, Core grantedAt)');
 
     // 6. MiniApp open (viewToken isolation), plugins staging, chat, turn-over
     const openRes = await rawHttpRequest({
@@ -1990,9 +2002,10 @@ export async function runM1ServerVerify(options: {
     }
 
     // 14. Custom BYOK provider endpoint/models configuration, strict URL validation & persistence
-    const byokDir = path.join(dataDir, 'custom-provider-check');
+    const byokDir = path.join(dataDir, 'single-model-catalog-check');
     const savedEnv: Record<string, string | undefined> = {
       MINIMAX_API_KEY: process.env.MINIMAX_API_KEY,
+      MINIMAX_CODING_API_KEY: process.env.MINIMAX_CODING_API_KEY,
       OPENAI_API_KEY: process.env.OPENAI_API_KEY,
       OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
       TINY_BUNNY_OPENAI_API_KEY: process.env.TINY_BUNNY_OPENAI_API_KEY,
@@ -2002,6 +2015,26 @@ export async function runM1ServerVerify(options: {
     for (const key of Object.keys(savedEnv)) {
       delete process.env[key];
     }
+
+    // Seed stale legacy apiKeys in private-secrets.json to prove SettingsStore never resurrects them.
+    mkdirSync(byokDir, { recursive: true });
+    writeFileSync(
+      path.join(byokDir, 'private-secrets.json'),
+      `${JSON.stringify(
+        {
+          apiKeys: {
+            minimax: 'sk-legacy-never-resurrect',
+            openai: 'sk-legacy-openai-never-resurrect',
+          },
+          removedEnvProviders: [],
+          folderPaths: {},
+          folderGrantGenerations: {},
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
 
     const byokServer1 = await startCoreServer({
       dataDir: byokDir,
@@ -2018,288 +2051,73 @@ export async function runM1ServerVerify(options: {
           headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
         })
       ).json<Settings>();
-      const customDefault = initialSettings.models.providers.find((p) => p.id === 'custom-openai');
-      const openaiDefault = initialSettings.models.providers.find((p) => p.id === 'openai');
-      assert.ok(customDefault, 'Default providers must include custom-openai');
-      assert.equal(customDefault.supportsCustomEndpoint, true);
-      assert.equal(openaiDefault?.supportsCustomEndpoint, true);
-
-      // Invalid URLs and unexpected secret fields must be rejected with 400.
-      for (const badUrl of [
-        'ftp://127.0.0.1:8080/v1',
-        'javascript:alert(1)',
-        'not-a-valid-url',
-        'http://user:pass@127.0.0.1:8080/v1',
-      ]) {
-        const badRes = await rawHttpRequest({
-          port: byokServer1.port,
-          method: 'PUT',
-          path: '/v1/settings',
-          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
-          body: JSON.stringify({
-            kind: 'configure-provider',
-            providerId: 'custom-openai',
-            baseUrl: badUrl,
-          }),
-        });
-        assert.equal(badRes.status, 400, `Invalid baseUrl "${badUrl}" must return 400`);
-      }
-
-      const badExtraSecretField = await rawHttpRequest({
-        port: byokServer1.port,
-        method: 'PUT',
-        path: '/v1/settings',
-        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
-        body: JSON.stringify({
-          kind: 'configure-provider',
-          providerId: 'custom-openai',
-          baseUrl: 'http://127.0.0.1:18080/v1',
-          apiKey: 'sk-must-be-rejected',
-        }),
-      });
-      assert.equal(
-        badExtraSecretField.status,
-        400,
-        'configure-provider must reject unexpected apiKey field',
-      );
-
-      // Prototype-pollution keys, unknown providers, and non-custom-endpoint providers must be rejected with 400.
-      for (const badProviderId of [
-        'constructor',
-        '__proto__',
-        'prototype',
-        'unknown-provider',
-        'minimax',
-        'anthropic',
-      ]) {
-        const badProviderRes = await rawHttpRequest({
-          port: byokServer1.port,
-          method: 'PUT',
-          path: '/v1/settings',
-          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
-          body: JSON.stringify({
-            kind: 'configure-provider',
-            providerId: badProviderId,
-            models: ['bad/model'],
-          }),
-        });
-        assert.equal(
-          badProviderRes.status,
-          400,
-          `configure-provider must reject providerId "${badProviderId}" with 400`,
-        );
-      }
-
-      // Unknown providers and prototype keys must also be rejected for set-key / remove-key.
-      for (const badKeyProviderId of ['unknown-provider', 'constructor', '__proto__', 'prototype']) {
-        const badSetKeyRes = await rawHttpRequest({
-          port: byokServer1.port,
-          method: 'PUT',
-          path: '/v1/settings',
-          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
-          body: JSON.stringify({
-            kind: 'set-key',
-            providerId: badKeyProviderId,
-            value: 'sk-should-be-rejected',
-          }),
-        });
-        assert.equal(
-          badSetKeyRes.status,
-          400,
-          `set-key must reject unknown/forbidden providerId "${badKeyProviderId}" with 400`,
-        );
-
-        const badRemoveKeyRes = await rawHttpRequest({
-          port: byokServer1.port,
-          method: 'PUT',
-          path: '/v1/settings',
-          headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
-          body: JSON.stringify({
-            kind: 'remove-key',
-            providerId: badKeyProviderId,
-          }),
-        });
-        assert.equal(
-          badRemoveKeyRes.status,
-          400,
-          `remove-key must reject unknown/forbidden providerId "${badKeyProviderId}" with 400`,
-        );
-      }
-
-      // Non-loopback custom endpoint without an API key must NOT be emitted into custom_provider or mapped,
-      // and custom-openai must NEVER borrow OPENAI_API_KEY from the environment.
-      process.env.OPENAI_API_KEY = 'sk-env-openai-must-not-leak-to-custom';
-      const remoteNoKeyRes = await rawHttpRequest({
-        port: byokServer1.port,
-        method: 'PUT',
-        path: '/v1/settings',
-        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
-        body: JSON.stringify({
-          kind: 'configure-provider',
-          providerId: 'custom-openai',
-          baseUrl: 'https://api.example.com/v1',
-          models: ['remote/flash'],
-        }),
-      });
-      assert.equal(remoteNoKeyRes.status, 200);
-      assert.equal(
-        byokServer1.engine.settings.getApiKey('custom-openai'),
-        undefined,
-        'custom-openai must never borrow OPENAI_API_KEY from environment',
-      );
-      const envOpenAiRuntimeMap = byokServer1.engine.settings.getCustomProvidersForRuntime();
-      assert.equal(
-        envOpenAiRuntimeMap['custom-openai'],
-        undefined,
-        'Non-loopback provider without API key must not produce a custom_provider runtime entry',
-      );
-      assert.equal(
-        byokServer1.engine.settings.toRuntimeProviderId('custom-openai'),
-        'custom-openai',
-        'Non-loopback provider without API key must not prematurely map to custom_provider:*',
-      );
-      // Official openai with API key and empty baseUrl must enter custom_provider with default official baseURL
-      // and serve as fallback when minimax has no key.
-      assert.equal(
-        envOpenAiRuntimeMap.openai?.api,
-        'openai-completions',
-        'Official openai with API key must enter custom_provider runtime map',
-      );
-      assert.equal(
-        envOpenAiRuntimeMap.openai?.options?.baseURL,
-        'https://api.openai.com/v1',
-        'Official openai without custom baseUrl must default to https://api.openai.com/v1',
-      );
-      assert.equal(
-        envOpenAiRuntimeMap.openai?.options?.apiKey,
-        'sk-env-openai-must-not-leak-to-custom',
-      );
-      assert.equal(
-        byokServer1.engine.settings.toRuntimeProviderId('openai'),
-        'custom_provider:openai',
-      );
-      assert.equal(
-        byokServer1.engine.settings.hasConfiguredLiveProvider(),
-        true,
-        'Official openai with API key and empty baseUrl must count as a configured live provider',
-      );
       assert.deepEqual(
-        byokServer1.engine.settings.resolveRunnableModelRef({
-          providerId: 'minimax',
-          modelId: 'MiniMax-M2.7',
-        }),
-        { providerId: 'openai', modelId: 'gpt-5' },
-        'When only official openai key is configured, unconfigured minimax must fall back to openai',
-      );
-      delete process.env.OPENAI_API_KEY;
-      assert.equal(
-        byokServer1.engine.settings.getCustomProvidersForRuntime().openai,
-        undefined,
+        initialSettings.models.providers.map((p) => p.id),
+        ['minimax'],
+        'Unified provider catalog on fresh install must expose only canonical minimax without legacy providers',
       );
       assert.equal(
-        byokServer1.engine.settings.hasConfiguredLiveProvider(),
+        initialSettings.models.providers[0]?.keyConfigured,
         false,
-        'Non-loopback provider without API key must not count as a configured live provider',
-      );
-
-      // Valid configure-provider persists baseUrl + deduplicated trimmed models.
-      const okConfigure = await rawHttpRequest({
-        port: byokServer1.port,
-        method: 'PUT',
-        path: '/v1/settings',
-        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
-        body: JSON.stringify({
-          kind: 'configure-provider',
-          providerId: 'custom-openai',
-          baseUrl: 'http://127.0.0.1:18080/v1',
-          models: ['  gateway/flash  ', 'gateway/pro', 'gateway/flash', '   '],
-        }),
-      });
-      assert.equal(okConfigure.status, 200);
-      const configured = okConfigure
-        .json<Settings>()
-        .models.providers.find((p) => p.id === 'custom-openai');
-      assert.equal(configured?.baseUrl, 'http://127.0.0.1:18080/v1');
-      assert.deepEqual(configured?.models, ['gateway/flash', 'gateway/pro']);
-      assert.equal(
-        byokServer1.engine.settings.toRuntimeProviderId('custom-openai'),
-        'custom_provider:custom-openai',
-      );
-      assert.equal(byokServer1.engine.settings.hasConfiguredLiveProvider(), true);
-      const runtimeMap = byokServer1.engine.settings.getCustomProvidersForRuntime();
-      assert.equal(runtimeMap['custom-openai']?.api, 'openai-completions');
-      assert.equal(runtimeMap['custom-openai']?.options?.baseURL, 'http://127.0.0.1:18080/v1');
-      assert.equal(runtimeMap['custom-openai']?.options?.apiKey, 'local-byok');
-
-      // Official OpenAI with API key and empty baseUrl enters custom_provider with official default URL
-      // and keeps its own model instead of falling back to custom-openai.
-      const setOpenAiKey = await rawHttpRequest({
-        port: byokServer1.port,
-        method: 'PUT',
-        path: '/v1/settings',
-        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
-        body: JSON.stringify({
-          kind: 'set-key',
-          providerId: 'openai',
-          value: 'sk-openai-official-key-check',
-        }),
-      });
-      assert.equal(setOpenAiKey.status, 200);
-      const unifiedOpenAiMap = byokServer1.engine.settings.getCustomProvidersForRuntime();
-      assert.equal(
-        unifiedOpenAiMap.openai?.options?.baseURL,
-        'https://api.openai.com/v1',
-        'Official openai saved key with empty baseUrl must inject default official endpoint',
-      );
-      assert.equal(
-        unifiedOpenAiMap.openai?.options?.apiKey,
-        'sk-openai-official-key-check',
+        'Legacy private-secrets.json apiKeys must never mark minimax configured',
       );
       assert.deepEqual(
-        byokServer1.engine.settings.resolveRunnableModelRef({
-          providerId: 'openai',
-          modelId: 'gpt-5',
-        }),
-        { providerId: 'openai', modelId: 'gpt-5' },
-        'Official openai with API key and no baseUrl must not fall back to custom-openai',
+        initialSettings.models.providers[0]?.models,
+        [],
+        'Unconfigured minimax must expose no runnable models',
       );
       assert.equal(
-        byokServer1.engine.settings.toRuntimeProviderId('openai'),
-        'custom_provider:openai',
-        'Official openai with API key must map through unified custom_provider:openai route',
+        byokServer1.engine.cliAccount.hasRunnableRuntimeSource(),
+        false,
+        'Stale legacy private-secrets.json keys must not produce a runnable live model source',
       );
 
-      // Storing an API key stays in private-secrets.json and never enters settings.json.
-      const customSecret = 'sk-custom-byok-never-in-settings-json';
-      const setCustomKey = await rawHttpRequest({
+      // Environment MINIMAX_API_KEY activates MiniMax in memory without writing secrets to disk.
+      const envSecret = 'sk-env-minimax-secret-never-on-disk';
+      process.env.MINIMAX_API_KEY = envSecret;
+      const envSettingsRes = await rawHttpRequest({
+        port: byokServer1.port,
+        method: 'GET',
+        path: '/v1/settings',
+        headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
+      });
+      assert.equal(envSettingsRes.status, 200);
+      assert.ok(!envSettingsRes.body.includes(envSecret), 'Env secret must never leak into GET /v1/settings');
+      const envMinimax = envSettingsRes.json<Settings>().models.providers.find((p) => p.id === 'minimax');
+      assert.equal(envMinimax?.keyConfigured, true);
+      assert.ok((envMinimax?.models.length ?? 0) > 0, 'Configured env MiniMax must expose official catalog models');
+      assert.equal(byokServer1.engine.cliAccount.hasRunnableRuntimeSource(), true);
+
+      // Update role model binding and verify persistence across restart with zero secret leakage.
+      const roleUpdateRes = await rawHttpRequest({
         port: byokServer1.port,
         method: 'PUT',
         path: '/v1/settings',
         headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
         body: JSON.stringify({
-          kind: 'set-key',
-          providerId: 'custom-openai',
-          value: customSecret,
+          kind: 'models',
+          roles: {
+            bunny: { providerId: 'minimax', modelId: 'MiniMax-M2.5' },
+            planner: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+            worker: { providerId: 'minimax', modelId: 'MiniMax-M2.5' },
+            detail: { inheritWorker: true },
+          },
         }),
       });
-      assert.equal(setCustomKey.status, 200);
+      assert.equal(roleUpdateRes.status, 200);
       const settingsJsonText = readFileSync(byokServer1.engine.settings.settingsPath, 'utf8');
-      assert.ok(
-        !settingsJsonText.includes(customSecret),
-        'API key must never be persisted into settings.json',
-      );
+      assert.ok(!settingsJsonText.includes(envSecret), 'Env secret must never be written to settings.json');
+      assert.ok(!settingsJsonText.includes('"providers"'), 'settings.json must not duplicate provider catalogs');
 
       await byokServer1.close();
+      delete process.env.MINIMAX_API_KEY;
 
-      // Restart and verify persisted baseUrl + models survive, and explicit empty baseUrl suppresses env fallback.
-      process.env.TINY_BUNNY_OPENAI_BASE_URL = 'http://127.0.0.1:19999/v1';
-      process.env.TINY_BUNNY_OPENAI_MODEL = 'env/fallback-model';
       byokServer2 = await startCoreServer({
         dataDir: byokDir,
         runtimeMode: 'offline',
         writeIpcFile: false,
       });
-      const persistedSettings = (
+      const restartedSettings = (
         await rawHttpRequest({
           port: byokServer2.port,
           method: 'GET',
@@ -2307,33 +2125,13 @@ export async function runM1ServerVerify(options: {
           headers: authHeaders(byokServer2.ownerToken, byokServer2.port),
         })
       ).json<Settings>();
-      const persistedCustom = persistedSettings.models.providers.find(
-        (p) => p.id === 'custom-openai',
-      );
-      assert.equal(persistedCustom?.baseUrl, 'http://127.0.0.1:18080/v1');
-      assert.deepEqual(persistedCustom?.models, ['gateway/flash', 'gateway/pro']);
-
-      const clearedRes = await rawHttpRequest({
-        port: byokServer2.port,
-        method: 'PUT',
-        path: '/v1/settings',
-        headers: authHeaders(byokServer2.ownerToken, byokServer2.port),
-        body: JSON.stringify({
-          kind: 'configure-provider',
-          providerId: 'custom-openai',
-          baseUrl: '',
-        }),
-      });
-      assert.equal(clearedRes.status, 200);
-      const clearedCustom = clearedRes
-        .json<Settings>()
-        .models.providers.find((p) => p.id === 'custom-openai');
+      assert.equal(restartedSettings.models.roles.bunny.modelId, 'MiniMax-M2.5');
       assert.equal(
-        clearedCustom?.baseUrl,
-        '',
-        'Explicitly clearing baseUrl must suppress environment variable fallback',
+        restartedSettings.models.providers.find((p) => p.id === 'minimax')?.keyConfigured,
+        false,
+        'Removing MINIMAX_API_KEY before restart must honestly show minimax unconfigured',
       );
-      pass('Custom provider configure-provider persistence, URL validation, secret separation & env fallback suppression verified');
+      pass('Single-source model catalog, zero legacy key resurrection, env BYOK isolation & role persistence verified');
     } finally {
       await byokServer1.close().catch(() => undefined);
       await byokServer2?.close().catch(() => undefined);
@@ -2543,7 +2341,24 @@ export async function runM1ServerVerify(options: {
       ]);
       assert.ok(gamma1 && gamma2 && gamma1.runtimeSessionId === gamma2.runtimeSessionId);
 
-      // #17 & #11: Model changes refresh capabilityTiers.roles and clearing detail override resets fingerprint.
+      // #17 & #11: Model changes against unified CliAccountService provider catalog refresh
+      // capabilityTiers.roles immediately and clearing detail override resets fingerprint.
+      const createRolesProviderRes = await rawHttpRequest({
+        port: p0LiveServer.port,
+        method: 'POST',
+        path: '/v1/cli/account/providers',
+        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        body: JSON.stringify({
+          name: 'Roles Override Local Provider',
+          protocol: 'openai-completions',
+          baseUrl: 'http://127.0.0.1:18089/v1',
+          models: [{ id: 'gpt-5-planner-override' }, { id: 'gpt-5-detail-override' }],
+          enabled: true,
+        }),
+      });
+      assert.equal(createRolesProviderRes.status, 200, createRolesProviderRes.body);
+      const rolesProviderId = createRolesProviderRes.json<{ id: string }>().id;
+
       const currentModels = p0LiveServer.engine.getSettings().models.roles;
       const updateModelsRes = await rawHttpRequest({
         port: p0LiveServer.port,
@@ -2554,8 +2369,11 @@ export async function runM1ServerVerify(options: {
           kind: 'models',
           roles: {
             ...currentModels,
-            planner: { providerId: 'openai', modelId: 'gpt-5-planner-override' },
-            detail: { inheritWorker: false, model: { providerId: 'openai', modelId: 'gpt-5-detail-override' } },
+            planner: { providerId: rolesProviderId, modelId: 'gpt-5-planner-override' },
+            detail: {
+              inheritWorker: false,
+              model: { providerId: rolesProviderId, modelId: 'gpt-5-detail-override' },
+            },
           },
         }),
       });
@@ -4445,22 +4263,23 @@ export async function runM1ServerVerify(options: {
     try {
       const configureReplayProvider = await rawHttpRequest({
         port: p0R2Live1.port,
-        method: 'PUT',
-        path: '/v1/settings',
+        method: 'POST',
+        path: '/v1/cli/account/providers',
         headers: authHeaders(p0R2Live1.ownerToken, p0R2Live1.port),
         body: JSON.stringify({
-          kind: 'configure-provider',
-          providerId: 'custom-openai',
+          name: 'Replay Local Provider',
+          protocol: 'openai-completions',
           baseUrl: 'http://127.0.0.1:18080/v1',
-          models: ['r2-test-model'],
+          models: [{ id: 'r2-test-model' }],
+          enabled: true,
         }),
       });
       assert.equal(
         configureReplayProvider.status,
         200,
-        `Expected 200 configuring custom-openai, got ${configureReplayProvider.status}: ${configureReplayProvider.body}`,
+        `Expected 200 creating replay provider via CliAccountService, got ${configureReplayProvider.status}: ${configureReplayProvider.body}`,
       );
-      assert.equal(p0R2Live1.engine.settings.hasConfiguredLiveProvider(), true);
+      assert.equal(p0R2Live1.engine.cliAccount.hasRunnableRuntimeSource(), true);
       const seededBinding = await p0R2Live1.engine.ensureMiniAppHiddenRuntimeSession('replayapp');
       assert.ok(seededBinding?.runtimeSessionId, 'Initial live hidden session must be created');
       const liveHost1 = p0R2Live1.engine.getLiveRuntimeHost();
@@ -4810,7 +4629,13 @@ export async function runM1ServerVerify(options: {
       const internal = syncEngine as unknown as {
         bunnyMainSessionId?: string;
         persistState: () => void;
-        settings: { persistSettings: () => void; applyChange: (change: unknown) => unknown };
+        settings: {
+          persistSettings: () => void;
+          applyChange: (change: unknown) => unknown;
+          syncConnection: (conn: unknown, options?: { persist?: boolean }) => boolean;
+          hasPendingPersist: () => boolean;
+          flushSettings: () => void;
+        };
         events: { emit: (payload: { type: string; [key: string]: unknown }) => unknown };
         miniAppSurfaceWindows: Map<string, { width?: number; height?: number }>;
         miniAppAgentAccess: Map<string, string[]>;
@@ -4850,11 +4675,11 @@ export async function runM1ServerVerify(options: {
         miniAppEvents = 0;
       };
 
-      // Initial MiniApp sync: 50 new MiniApps -> 1 batched state.json write, 1 batched settings.json write
+      // Initial MiniApp sync: 50 new MiniApps -> 1 batched state.json write, 0 settings.json writes (#49 single source)
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
       assert.equal(stateWrites, 1, 'Initial 50-item MiniApp sync must batch into 1 state.json write');
-      assert.equal(settingsWrites, 1, 'Initial 50-item MiniApp sync must batch into 1 settings.json write');
+      assert.equal(settingsWrites, 0, 'Runtime MiniApp sync must never duplicate-write settings.json');
       assert.equal(miniAppEvents, ITEM_COUNT);
 
       // Second MiniApp sync with 0 changes -> 0 writes, 0 events
@@ -4864,36 +4689,65 @@ export async function runM1ServerVerify(options: {
       assert.equal(settingsWrites, 0, 'Unchanged 50-item MiniApp sync must perform 0 settings.json writes');
       assert.equal(miniAppEvents, 0, 'Unchanged 50-item MiniApp sync must emit 0 miniapp.changed events');
 
-      // Single MiniApp change -> 1 state write, 1 settings write
+      // Single MiniApp change -> 1 state write, 0 settings writes
       liveMiniApps[0]!.runtime = { status: 'failed', errorCode: 'BOOM' };
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
       assert.equal(stateWrites, 1, 'Single-change MiniApp sync must perform 1 state.json write');
-      assert.equal(settingsWrites, 1, 'Single-change MiniApp sync must perform 1 settings.json write');
+      assert.equal(settingsWrites, 0, 'Single-change MiniApp sync must not write settings.json');
       assert.equal(miniAppEvents, 1);
 
-      // 10 of 50 MiniApps change -> 1 state write, <= 1 settings write
+      // 10 of 50 MiniApps change -> 1 state write, 0 settings writes
       for (let i = 0; i < 10; i += 1) {
         liveMiniApps[i]!.displayName = `Renamed App ${i}`;
       }
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
       assert.equal(stateWrites, 1, '10-of-50 changed MiniApp sync must perform exactly 1 state.json write');
-      assert.ok(settingsWrites <= 1, '10-of-50 changed MiniApp sync must perform at most 1 settings.json write');
-      assert.equal(settingsWrites, 1);
+      assert.equal(settingsWrites, 0, '10-of-50 changed MiniApp sync must not write settings.json');
       assert.equal(miniAppEvents, 10);
 
-      // Disabled connection preserved without rewriting settings.json on unchanged sync
+      // Standalone non-plugin SettingsStore connection batching & dirty-checked persistence
       resetCounters();
-      internal.settings.applyChange({ kind: 'connection', id: 'sync-app-01', enabled: false });
+      assert.equal(
+        internal.settings.syncConnection(
+          {
+            id: 'standalone-conn-01',
+            kind: 'miniapp',
+            name: 'Standalone Connection',
+            enabled: true,
+            state: 'connected',
+          },
+          { persist: false },
+        ),
+        true,
+      );
+      assert.equal(internal.settings.hasPendingPersist(), true);
+      internal.settings.flushSettings();
+      assert.equal(settingsWrites, 1, 'Deferred non-plugin connection must flush in 1 settings.json write');
+      assert.equal(internal.settings.hasPendingPersist(), false);
+      resetCounters();
+      internal.settings.applyChange({ kind: 'connection', id: 'standalone-conn-01', enabled: false });
       assert.equal(settingsWrites, 1, 'SettingsStore.applyChange must immediately persist settings.json');
       resetCounters();
-      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 0);
-      assert.equal(settingsWrites, 0, 'Disabled connection must stay clean across unchanged MiniApp sync');
+      assert.equal(
+        internal.settings.syncConnection(
+          {
+            id: 'standalone-conn-01',
+            kind: 'miniapp',
+            name: 'Standalone Connection',
+            enabled: true,
+            state: 'connected',
+          },
+          { persist: true },
+        ),
+        false,
+        'Disabled non-plugin connection must stay clean across unchanged syncConnection',
+      );
+      assert.equal(settingsWrites, 0);
       const disabledConn = syncEngine
         .getSettings()
-        .connections.find((c) => c.id === 'sync-app-01');
+        .connections.find((c) => c.id === 'standalone-conn-01');
       assert.equal(disabledConn?.enabled, false);
       assert.equal(disabledConn?.state, 'disconnected');
 
@@ -4918,7 +4772,7 @@ export async function runM1ServerVerify(options: {
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
       assert.equal(stateWrites, 1);
-      assert.equal(settingsWrites, 1);
+      assert.equal(settingsWrites, 0);
       const reloadedApp = syncEngine
         .getSnapshot()
         .state.board.miniapps.find((a) => a.id === 'sync-app-00');
@@ -5017,8 +4871,7 @@ export async function runM1ServerVerify(options: {
       assert.equal(internal.miniAppAgentConcurrency.get('sync-app-03'), 8);
       assert.deepEqual(internal.miniAppAgentAccess.get('sync-app-03'), ['session.run']);
 
-      // Batched flush failure retry: persistState failure must not skip flushSettings,
-      // and next 0-change sync must retry persistState until it succeeds.
+      // Batched flush failure retry: persistState failure must retry on next 0-change sync.
       liveMiniApps[4]!.displayName = 'Retry State App 4';
       let failNextStatePersist = true;
       internal.persistState = () => {
@@ -5035,22 +4888,17 @@ export async function runM1ServerVerify(options: {
         /simulated state\.json write failure/,
       );
       assert.equal(stateWrites, 0);
-      assert.equal(
-        settingsWrites,
-        1,
-        'persistState failure must not prevent settings.flushSettings() in finally',
-      );
+      assert.equal(settingsWrites, 0);
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
       assert.equal(stateWrites, 1, 'Next 0-change sync must retry pending state.json persist');
-      assert.equal(settingsWrites, 0, 'Already-flushed settings.json must not rewrite on retry');
+      assert.equal(settingsWrites, 0);
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
       assert.equal(stateWrites, 0, 'Subsequent 0-change sync must be clean after retry succeeds');
       assert.equal(settingsWrites, 0);
 
-      // Batched flush failure retry: persistSettings failure must retry on next 0-change sync.
-      liveMiniApps[5]!.displayName = 'Retry Settings App 5';
+      // Batched flush failure retry for SettingsStore standalone connections:
       let failNextSettingsPersist = true;
       internal.settings.persistSettings = () => {
         if (failNextSettingsPersist) {
@@ -5061,22 +4909,27 @@ export async function runM1ServerVerify(options: {
         return origPersistSettings();
       };
       resetCounters();
-      await assert.rejects(
-        () => internal.syncMiniAppsFromLiveRuntime(fakeHost),
+      internal.settings.syncConnection(
+        {
+          id: 'standalone-conn-02',
+          kind: 'miniapp',
+          name: 'Retry Settings Connection',
+          enabled: true,
+          state: 'connected',
+        },
+        { persist: false },
+      );
+      assert.throws(
+        () => internal.settings.flushSettings(),
         /simulated settings\.json write failure/,
       );
-      assert.equal(stateWrites, 1, 'state.json must still persist when settings flush fails');
+      assert.equal(internal.settings.hasPendingPersist(), true);
       assert.equal(settingsWrites, 0);
-      resetCounters();
-      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 0, 'Already-flushed state.json must not rewrite on settings retry');
-      assert.equal(settingsWrites, 1, 'Next 0-change sync must retry pending settings.json persist');
-      resetCounters();
-      await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 0);
-      assert.equal(settingsWrites, 0);
+      internal.settings.flushSettings();
+      assert.equal(settingsWrites, 1, 'Retry flushSettings must persist pending non-plugin connection');
+      assert.equal(internal.settings.hasPendingPersist(), false);
 
-      // Mid-loop exception in syncMiniAppsFromLiveRuntime must still flush partial mutations in finally
+      // Mid-loop exception in syncMiniAppsFromLiveRuntime must still flush partial state.json mutations in finally
       liveMiniApps[0]!.displayName = 'Partial Flush App 0';
       const origSyncGrant = internal.miniAppAgentGateway.syncGrant.bind(internal.miniAppAgentGateway);
       let failOnceOnApp01 = true;
@@ -5097,7 +4950,7 @@ export async function runM1ServerVerify(options: {
         internal.miniAppAgentGateway.syncGrant = origSyncGrant;
       }
       assert.equal(stateWrites, 1, 'Mid-loop exception must still flush partial state.json changes');
-      assert.equal(settingsWrites, 1, 'Mid-loop exception must still flush partial settings.json changes');
+      assert.equal(settingsWrites, 0, 'Mid-loop exception must not write settings.json');
 
       // Initial 50-task sync -> 1 batched state write, 50 task.changed events
       resetCounters();

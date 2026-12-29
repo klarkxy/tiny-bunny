@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   BarChart3,
@@ -25,6 +25,7 @@ import type {
   CliBridgesBridge,
   CliDiffFile,
   CliExtensionsBridge,
+  CliInstalledPlugin,
   CliSecurityBridge,
   CliSessionDiff,
   FolderGrant,
@@ -32,6 +33,7 @@ import type {
   InlineCard,
   MiniApp,
   ModelRef,
+  ModelSettings,
   Settings as SettingsData,
   SettingsChange,
   Task,
@@ -76,11 +78,17 @@ const DIFF_KIND_LABELS: Record<CliDiffFile['kind'], string> = {
 const MINIAPP_ICONS = [FileText, Sheet, Paintbrush, Calendar, Images]
 
 const MODEL_ROLES = {
-  bunny: 'Bunny · 对话',
+  bunny: 'Bunny · 主对话',
+  worker: 'Worker · 后台任务',
+  detail: 'MiniApp · 专属 Agent',
   planner: 'Planner · 规划',
-  worker: 'Worker · 执行',
-  detail: '小程序 · 细节',
 } as const
+
+const PRIMARY_MODEL_ROLES: readonly ('bunny' | 'worker' | 'detail')[] = [
+  'bunny',
+  'worker',
+  'detail',
+]
 
 function encodeModelRef(ref: ModelRef): string {
   return `${encodeURIComponent(ref.providerId)}:${encodeURIComponent(ref.modelId)}`
@@ -825,7 +833,7 @@ export interface SettingsProps {
   ) => Promise<boolean> | void
   readonly onRevokeFolder?: (folderId: string) => Promise<void> | void
   readonly onNotify?: (message: string) => void
-  readonly onAccountUpdated?: () => void
+  readonly onAccountUpdated?: () => Promise<SettingsData | void> | void
   readonly onExtensionsUpdated?: () => void
   readonly onSkillsChanged?: () => void
   readonly onOpenMiniApp?: (pluginId: string) => void
@@ -851,162 +859,206 @@ export function Settings({
   onSkillsChanged,
   onOpenMiniApp,
 }: SettingsProps) {
-  const providers = settings.models.providers
-  const [selectedProviderId, setSelectedProviderId] = useState(providers[0]?.id ?? '')
-  const activeProvider = providers.find(p => p.id === selectedProviderId) ?? providers[0]
-  const activeProviderId = activeProvider?.id ?? ''
-  const activeProviderBaseUrl = activeProvider?.baseUrl ?? ''
-  const activeProviderModelsText = activeProvider ? activeProvider.models.join(', ') : ''
-  const [keyDraft, setKeyDraft] = useState('')
-  const [savingKey, setSavingKey] = useState(false)
-  const [baseUrlDraft, setBaseUrlDraft] = useState(activeProviderBaseUrl)
-  const [modelsDraft, setModelsDraft] = useState(activeProviderModelsText)
-  const [savingProviderCounts, setSavingProviderCounts] = useState<Record<string, number>>({})
-  const [endpointFeedback, setEndpointFeedback] = useState<{ ok: boolean; text: string } | null>(
-    null,
+  const runnableProviders = useMemo(
+    () => settings.models.providers.filter(p => p.keyConfigured && p.models.length > 0),
+    [settings.models.providers],
   )
-  const [folderBusy, setFolderBusy] = useState(false)
-  const [confirmUpgradeFolderId, setConfirmUpgradeFolderId] = useState<string | null>(null)
-
-  // Advanced section is collapsed by default; sub-tabs mount lazily on first view and stay
-  // hidden (not unmounted) while Advanced stays open so unsaved drafts are never lost.
-  const [advancedOpen, setAdvancedOpen] = useState(false)
-  const [advancedTab, setAdvancedTab] = useState<'security' | 'extensions'>('security')
-  const [mountedAdvancedTabs, setMountedAdvancedTabs] = useState<{
-    readonly security: boolean
-    readonly extensions: boolean
-  }>({ security: false, extensions: false })
-
-  const activeProviderIdRef = useRef(activeProviderId)
-  activeProviderIdRef.current = activeProviderId
-  const latestSaveSeqByProviderRef = useRef<Record<string, number>>({})
-  const savingEndpoint = (savingProviderCounts[activeProviderId] ?? 0) > 0
-  const baseUrlInputId = useId()
-  const modelsInputId = useId()
-  const keyConfigured = activeProvider?.keyConfigured ?? false
-  const workerModel = settings.models.roles.worker.modelId
-  const folders = settings.files.folders
-
-  useEffect(() => {
-    setBaseUrlDraft(activeProviderBaseUrl)
-    setModelsDraft(activeProviderModelsText)
-  }, [activeProviderId, activeProviderBaseUrl, activeProviderModelsText])
-
-  useEffect(() => {
-    setEndpointFeedback(null)
-  }, [activeProviderId])
-
-  useEffect(() => {
-    if (!visible) return
-    if (advancedOpen) {
-      setMountedAdvancedTabs(prev =>
-        prev[advancedTab] ? prev : { ...prev, [advancedTab]: true },
-      )
-    }
-  }, [visible, advancedOpen, advancedTab])
-
   const knownModelKeys = useMemo(() => {
     const keys = new Set<string>()
-    for (const p of providers) {
+    for (const p of runnableProviders) {
       for (const modelId of p.models) {
         keys.add(encodeModelRef({ providerId: p.id, modelId }))
       }
     }
     return keys
-  }, [providers])
+  }, [runnableProviders])
 
-  async function submitKey(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (!onChange || !activeProvider) return
-    const trimmed = keyDraft.trim()
-    if (!trimmed) return
-    setSavingKey(true)
-    try {
-      const ok = await onChange({ kind: 'set-key', providerId: activeProvider.id, value: trimmed })
-      if (ok !== false) setKeyDraft('')
-    } finally {
-      setSavingKey(false)
+  const [folderBusy, setFolderBusy] = useState(false)
+  const [confirmUpgradeFolderId, setConfirmUpgradeFolderId] = useState<string | null>(null)
+  const [installedPluginIds, setInstalledPluginIds] = useState<readonly string[]>([])
+  const [installedPlugins, setInstalledPlugins] = useState<readonly CliInstalledPlugin[]>([])
+  const [installedPluginsLoaded, setInstalledPluginsLoaded] = useState(false)
+  const [installedExtensionsSeq, setInstalledExtensionsSeq] = useState(0)
+  const [advancedExtensionsSeq, setAdvancedExtensionsSeq] = useState(0)
+  const [accountModelsRefreshSeq, setAccountModelsRefreshSeq] = useState(0)
+  const [optimisticRoles, setOptimisticRoles] = useState<ModelSettings | null>(null)
+  const latestRolesRef = useRef<ModelSettings>(settings.models.roles)
+  const pendingRoleOpsRef = useRef(0)
+  const rolesCommitChainRef = useRef<Promise<void>>(Promise.resolve())
+  const accountRefreshFailedRef = useRef(false)
+  const mountedEpochRef = useRef(1)
+
+  useEffect(() => {
+    const epoch = ++mountedEpochRef.current
+    if (!visible) {
+      pendingRoleOpsRef.current = 0
+      setOptimisticRoles(null)
     }
-  }
-
-  async function removeKey() {
-    if (!onChange || !activeProvider) return
-    setSavingKey(true)
-    try {
-      await onChange({ kind: 'remove-key', providerId: activeProvider.id })
-    } finally {
-      setSavingKey(false)
+    return () => {
+      if (mountedEpochRef.current === epoch) {
+        mountedEpochRef.current += 1
+      }
     }
-  }
+  }, [visible])
 
-  async function saveProviderConfig() {
-    if (!onChange || !activeProvider) return
-    const targetProviderId = activeProvider.id
-    const initialBaseUrl = activeProviderBaseUrl
-    const initialModels = activeProvider.models
-    const trimmedUrl = baseUrlDraft.trim()
-    const parsedModels = Array.from(
-      new Set(
-        modelsDraft
-          .split(/[,，\n]/u)
-          .map(item => item.trim())
-          .filter(Boolean),
-      ),
+  useEffect(() => {
+    if (pendingRoleOpsRef.current === 0) {
+      latestRolesRef.current = settings.models.roles
+      setOptimisticRoles(null)
+    }
+  }, [settings.models.roles])
+
+  const effectiveRoles = optimisticRoles ?? settings.models.roles
+
+  // Advanced section is collapsed by default; sub-tabs mount lazily on first view and stay
+  // hidden (not unmounted) while Settings & Advanced stay open so unsaved drafts are never lost.
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [advancedTab, setAdvancedTab] = useState<'security' | 'extensions' | 'discover'>(
+    cliSecurity ? 'security' : 'extensions',
+  )
+  const effectiveAdvancedTab: 'security' | 'extensions' | 'discover' =
+    advancedTab === 'security' && !cliSecurity
+      ? 'extensions'
+      : (advancedTab === 'extensions' || advancedTab === 'discover') && !cliExtensions
+        ? 'security'
+        : advancedTab
+  const [mountedAdvancedTabs, setMountedAdvancedTabs] = useState<{
+    readonly security: boolean
+    readonly extensions: boolean
+    readonly discover: boolean
+  }>({ security: false, extensions: false, discover: false })
+
+  const workerModel = effectiveRoles.worker.modelId
+  const folders = settings.files.folders
+
+  const standaloneConnections = useMemo(() => {
+    const pluginIds = new Set(installedPluginIds)
+    return settings.connections.filter(
+      c => c.managedBy !== 'plugin' && c.kind !== 'plugin' && !pluginIds.has(c.id),
     )
-    const baseUrlChanged = trimmedUrl !== initialBaseUrl
-    const modelsChanged =
-      parsedModels.length !== initialModels.length ||
-      parsedModels.some((item, idx) => item !== initialModels[idx])
-    if (!baseUrlChanged && !modelsChanged) {
-      setEndpointFeedback({ ok: true, text: '接口配置未变更' })
+  }, [installedPluginIds, settings.connections])
+
+  useEffect(() => {
+    if (!visible) {
+      setMountedAdvancedTabs({ security: false, extensions: false, discover: false })
       return
     }
-    const saveSeq = (latestSaveSeqByProviderRef.current[targetProviderId] ?? 0) + 1
-    latestSaveSeqByProviderRef.current[targetProviderId] = saveSeq
-    setSavingProviderCounts(prev => ({
-      ...prev,
-      [targetProviderId]: (prev[targetProviderId] ?? 0) + 1,
-    }))
-    setEndpointFeedback(null)
-    try {
-      const ok = await onChange({
-        kind: 'configure-provider',
-        providerId: targetProviderId,
-        ...(baseUrlChanged ? { baseUrl: trimmedUrl } : {}),
-        ...(modelsChanged ? { models: parsedModels } : {}),
-      })
-      if (
-        activeProviderIdRef.current !== targetProviderId ||
-        latestSaveSeqByProviderRef.current[targetProviderId] !== saveSeq
-      ) {
-        return
-      }
-      if (ok !== false) {
-        if (baseUrlChanged) setBaseUrlDraft(trimmedUrl)
-        if (modelsChanged) setModelsDraft(parsedModels.join(', '))
-        setEndpointFeedback({ ok: true, text: '接口配置已保存' })
-      } else {
-        setEndpointFeedback({ ok: false, text: '保存失败，请检查地址和模型名称' })
-      }
-    } catch {
-      if (
-        activeProviderIdRef.current !== targetProviderId ||
-        latestSaveSeqByProviderRef.current[targetProviderId] !== saveSeq
-      ) {
-        return
-      }
-      setEndpointFeedback({ ok: false, text: '保存失败，请检查地址和模型名称' })
-    } finally {
-      setSavingProviderCounts(prev => {
-        const nextCount = (prev[targetProviderId] ?? 1) - 1
-        if (nextCount <= 0) {
-          const { [targetProviderId]: _, ...rest } = prev
-          return rest
-        }
-        return { ...prev, [targetProviderId]: nextCount }
-      })
+    if (advancedOpen) {
+      setMountedAdvancedTabs(prev =>
+        prev[effectiveAdvancedTab] ? prev : { ...prev, [effectiveAdvancedTab]: true },
+      )
     }
-  }
+  }, [visible, advancedOpen, effectiveAdvancedTab])
+
+  const handleInstalledPluginIdsChange = useCallback(
+    (
+      ids: readonly string[],
+      loaded: boolean,
+      plugins?: readonly CliInstalledPlugin[],
+    ) => {
+      setInstalledPluginIds(ids)
+      if (plugins) setInstalledPlugins(plugins)
+      setInstalledPluginsLoaded(loaded)
+    },
+    [],
+  )
+
+  const handleAccountUpdated = useCallback(() => {
+    if (!onAccountUpdated) return
+    const capturedEpoch = mountedEpochRef.current
+    pendingRoleOpsRef.current += 1
+    rolesCommitChainRef.current = rolesCommitChainRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        if (mountedEpochRef.current !== capturedEpoch) return
+        const refreshed = await onAccountUpdated()
+        if (mountedEpochRef.current !== capturedEpoch) return
+        if (refreshed && typeof refreshed === 'object' && 'models' in refreshed) {
+          accountRefreshFailedRef.current = false
+          latestRolesRef.current = refreshed.models.roles
+          setOptimisticRoles(refreshed.models.roles)
+        } else {
+          accountRefreshFailedRef.current = true
+        }
+      })
+      .finally(() => {
+        if (mountedEpochRef.current !== capturedEpoch) return
+        pendingRoleOpsRef.current = Math.max(0, pendingRoleOpsRef.current - 1)
+        if (pendingRoleOpsRef.current === 0) {
+          setOptimisticRoles(null)
+        }
+      })
+  }, [onAccountUpdated])
+
+  const enqueueRoleModelPatch = useCallback(
+    (
+      roleKey: keyof typeof MODEL_ROLES,
+      patch: (prev: ModelSettings) => ModelSettings,
+    ) => {
+      if (!onChange) return
+      const capturedEpoch = mountedEpochRef.current
+      pendingRoleOpsRef.current += 1
+      rolesCommitChainRef.current = rolesCommitChainRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          if (mountedEpochRef.current !== capturedEpoch) return
+          if (accountRefreshFailedRef.current && onAccountUpdated) {
+            const refreshed = await onAccountUpdated()
+            if (mountedEpochRef.current !== capturedEpoch) return
+            if (refreshed && typeof refreshed === 'object' && 'models' in refreshed) {
+              accountRefreshFailedRef.current = false
+              latestRolesRef.current = refreshed.models.roles
+            } else {
+              onNotify?.('未能确认最新全局模型设置，请稍后重试角色修改')
+              return
+            }
+          }
+          const prevRoles = latestRolesRef.current
+          const nextRoles = patch(prevRoles)
+          const bunnyChanged =
+            roleKey === 'bunny' &&
+            (prevRoles.bunny.providerId !== nextRoles.bunny.providerId ||
+              prevRoles.bunny.modelId !== nextRoles.bunny.modelId)
+          latestRolesRef.current = nextRoles
+          setOptimisticRoles(nextRoles)
+          const ok = await onChange({ kind: 'models', roles: nextRoles })
+          if (mountedEpochRef.current !== capturedEpoch) return
+          if (ok === false) {
+            latestRolesRef.current = prevRoles
+            setOptimisticRoles(prevRoles)
+            return
+          }
+          if (bunnyChanged) {
+            setAccountModelsRefreshSeq(seq => seq + 1)
+          }
+        })
+        .finally(() => {
+          if (mountedEpochRef.current !== capturedEpoch) return
+          pendingRoleOpsRef.current = Math.max(0, pendingRoleOpsRef.current - 1)
+          if (pendingRoleOpsRef.current === 0) {
+            setOptimisticRoles(null)
+          }
+        })
+    },
+    [onChange, onAccountUpdated, onNotify],
+  )
+
+  const handleInstalledExtensionsMutated = useCallback(() => {
+    setAdvancedExtensionsSeq(seq => seq + 1)
+    ;(onExtensionsUpdated ?? onAccountUpdated)?.()
+  }, [onExtensionsUpdated, onAccountUpdated])
+
+  const handleDiscoverExtensionsMutated = useCallback(() => {
+    setInstalledExtensionsSeq(seq => seq + 1)
+    setAdvancedExtensionsSeq(seq => seq + 1)
+    ;(onExtensionsUpdated ?? onAccountUpdated)?.()
+  }, [onExtensionsUpdated, onAccountUpdated])
+
+  const handleOpenPluginDiscover = useCallback(() => {
+    setAdvancedOpen(true)
+    setAdvancedTab('discover')
+    setMountedAdvancedTabs(prev => (prev.discover ? prev : { ...prev, discover: true }))
+  }, [])
 
   async function handleGrantFolder() {
     if (!onChooseAndGrantFolder || folderBusy) return
@@ -1050,7 +1102,87 @@ export function Settings({
     }
   }
 
-  const hasAdvancedCapabilities = Boolean(cliSecurity || cliExtensions)
+  function renderRoleModelSelect(k: keyof typeof MODEL_ROLES) {
+    const currentRef =
+      k === 'detail'
+        ? effectiveRoles.detail.inheritWorker
+          ? undefined
+          : effectiveRoles.detail.model
+        : effectiveRoles[k]
+    const currentValue =
+      k === 'detail' && !currentRef ? 'inherit' : encodeModelRef(currentRef!)
+    const isInvalidRef = Boolean(currentRef && !knownModelKeys.has(currentValue))
+    return (
+      <div key={k}>
+        <label>
+          {MODEL_ROLES[k]}
+          <select
+            value={currentValue}
+            onChange={e => {
+              const next = e.target.value
+              if (k === 'detail') {
+                if (next === 'inherit') {
+                  enqueueRoleModelPatch('detail', prev => ({
+                    ...prev,
+                    detail: { inheritWorker: true },
+                  }))
+                } else {
+                  const decoded = decodeModelRef(next)
+                  if (decoded) {
+                    enqueueRoleModelPatch('detail', prev => ({
+                      ...prev,
+                      detail: { inheritWorker: false, model: decoded },
+                    }))
+                  }
+                }
+                return
+              }
+              const decoded = decodeModelRef(next)
+              if (!decoded) return
+              enqueueRoleModelPatch(k, prev => ({ ...prev, [k]: decoded }))
+            }}
+          >
+            {k === 'detail' && (
+              <option value="inherit">
+                跟随 Worker{workerModel ? `（${workerModel}）` : ''}
+              </option>
+            )}
+            {isInvalidRef && currentRef && (
+              <option value={currentValue}>
+                已失效：{currentRef.modelId}（{currentRef.providerId}）
+              </option>
+            )}
+            {runnableProviders.length > 1
+              ? runnableProviders.map(p => (
+                  <optgroup key={p.id} label={p.name}>
+                    {p.models.map(modelId => (
+                      <option
+                        key={encodeModelRef({ providerId: p.id, modelId })}
+                        value={encodeModelRef({ providerId: p.id, modelId })}
+                      >
+                        {modelId}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))
+              : runnableProviders[0]?.models.map(modelId => (
+                  <option
+                    key={encodeModelRef({ providerId: runnableProviders[0]!.id, modelId })}
+                    value={encodeModelRef({ providerId: runnableProviders[0]!.id, modelId })}
+                  >
+                    {modelId}
+                  </option>
+                ))}
+          </select>
+        </label>
+        {isInvalidRef && (
+          <small style={{ display: 'block', color: 'var(--rose)', marginTop: 2 }}>
+            当前模型不可用或来源已移除，请重新选择可用模型。
+          </small>
+        )}
+      </div>
+    )
+  }
 
   return (
     <aside hidden={!visible} aria-label="设置">
@@ -1072,238 +1204,39 @@ export function Settings({
         {/* 1. 登录与模型 */}
         <section>
           <h3>登录与模型</h3>
-          {cliAccount && (
+          {cliAccount ? (
             <div style={{ marginTop: 8 }}>
               <CliAccountPanel
                 cliAccount={cliAccount}
                 visible={visible}
                 activeConversationId={activeConversationId}
                 showAdvisor={false}
+                modelsRefreshSeq={accountModelsRefreshSeq}
                 onNotify={onNotify}
-                onAccountUpdated={onAccountUpdated}
+                onAccountUpdated={handleAccountUpdated}
               />
             </div>
+          ) : (
+            <p className="account-hint" style={{ marginTop: 6 }}>
+              账号与模型来源服务暂不可用，请确认 Core 处于在线运行状态。
+            </p>
           )}
 
-          {activeProvider ? (
-            <div style={{ marginTop: cliAccount ? 12 : 6 }}>
-              {!cliAccount && (
-                <>
-                  {providers.length > 1 && (
-                    <label>
-                      密钥服务商
-                      <select
-                        value={activeProvider.id}
-                        onChange={e => {
-                          const nextId = e.target.value
-                          const nextProvider = providers.find(p => p.id === nextId)
-                          setSelectedProviderId(nextId)
-                          setKeyDraft('')
-                          setBaseUrlDraft(nextProvider?.baseUrl ?? '')
-                          setModelsDraft(nextProvider ? nextProvider.models.join(', ') : '')
-                          setEndpointFeedback(null)
-                        }}
-                      >
-                        {providers.map(p => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                  <div className="setting-action">
-                    {activeProvider.name} · 自备密钥
-                    <small>{keyConfigured ? '已配置' : '未配置'}</small>
-                    {keyConfigured && (
-                      <button
-                        type="button"
-                        className="link ml-auto"
-                        disabled={savingKey}
-                        onClick={() => void removeKey()}
-                      >
-                        移除密钥
-                      </button>
-                    )}
-                  </div>
-                  <form className="mt-1 flex items-center gap-2" onSubmit={e => void submitKey(e)}>
-                    <input
-                      type="password"
-                      aria-label={`${activeProvider.name} API 密钥`}
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
-                      placeholder={
-                        keyConfigured ? '输入新密钥以更新（不回显）' : '输入自备 API 密钥（不回显）'
-                      }
-                      value={keyDraft}
-                      disabled={savingKey}
-                      onChange={e => setKeyDraft(e.target.value)}
-                    />
-                    <button
-                      type="submit"
-                      className="primary shrink-0"
-                      disabled={savingKey || !keyDraft.trim()}
-                    >
-                      保存密钥
-                    </button>
-                  </form>
-                  {activeProvider.supportsCustomEndpoint === true && (
-                    <div className="mt-2 space-y-2 rounded-lg border border-[var(--line)] bg-[var(--alt)]/40 p-2.5">
-                      <div>
-                        <label htmlFor={baseUrlInputId} style={{ minHeight: 'auto', marginTop: 0 }}>
-                          接口地址
-                        </label>
-                        <input
-                          id={baseUrlInputId}
-                          type="text"
-                          autoComplete="off"
-                          spellCheck={false}
-                          className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
-                          placeholder="例如 https://api.example.com/v1"
-                          value={baseUrlDraft}
-                          disabled={savingEndpoint}
-                          onChange={e => {
-                            setBaseUrlDraft(e.target.value)
-                            if (endpointFeedback) setEndpointFeedback(null)
-                          }}
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor={modelsInputId} style={{ minHeight: 'auto', marginTop: 0 }}>
-                          可用模型
-                        </label>
-                        <input
-                          id={modelsInputId}
-                          type="text"
-                          autoComplete="off"
-                          spellCheck={false}
-                          className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] text-[var(--ink)]"
-                          placeholder="逗号分隔，例如 model-a, model-b"
-                          value={modelsDraft}
-                          disabled={savingEndpoint}
-                          onChange={e => {
-                            setModelsDraft(e.target.value)
-                            if (endpointFeedback) setEndpointFeedback(null)
-                          }}
-                        />
-                      </div>
-                      <div className="setting-action" style={{ marginTop: 0 }}>
-                        {endpointFeedback && (
-                          <small
-                            role="status"
-                            style={{ color: endpointFeedback.ok ? 'var(--green)' : 'var(--rose)' }}
-                          >
-                            {endpointFeedback.text}
-                          </small>
-                        )}
-                        <button
-                          type="button"
-                          className="primary ml-auto shrink-0"
-                          disabled={savingEndpoint}
-                          onClick={() => void saveProviderConfig()}
-                        >
-                          {savingEndpoint ? '保存中…' : '保存接口配置'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
-
-              <small style={{ display: 'block', marginTop: 6 }}>角色分工模型</small>
-              {(Object.keys(MODEL_ROLES) as (keyof typeof MODEL_ROLES)[]).map(k => {
-                const currentRef =
-                  k === 'detail'
-                    ? settings.models.roles.detail.inheritWorker
-                      ? undefined
-                      : settings.models.roles.detail.model
-                    : settings.models.roles[k]
-                const currentValue =
-                  k === 'detail' && !currentRef ? 'inherit' : encodeModelRef(currentRef!)
-                const hasUnknownCurrent = currentRef && !knownModelKeys.has(currentValue)
-                return (
-                  <label key={k}>
-                    {MODEL_ROLES[k]}
-                    <select
-                      value={currentValue}
-                      onChange={e => {
-                        const next = e.target.value
-                        if (k === 'detail') {
-                          if (next === 'inherit') {
-                            void onChange?.({
-                              kind: 'models',
-                              roles: { ...settings.models.roles, detail: { inheritWorker: true } },
-                            })
-                          } else {
-                            const decoded = decodeModelRef(next)
-                            if (decoded) {
-                              void onChange?.({
-                                kind: 'models',
-                                roles: {
-                                  ...settings.models.roles,
-                                  detail: { inheritWorker: false, model: decoded },
-                                },
-                              })
-                            }
-                          }
-                          return
-                        }
-                        const decoded = decodeModelRef(next)
-                        if (!decoded) return
-                        void onChange?.({
-                          kind: 'models',
-                          roles: { ...settings.models.roles, [k]: decoded },
-                        })
-                      }}
-                    >
-                      {k === 'detail' && (
-                        <option value="inherit">
-                          跟随 Worker{workerModel ? `（${workerModel}）` : ''}
-                        </option>
-                      )}
-                      {hasUnknownCurrent && currentRef && (
-                        <option value={currentValue}>
-                          {currentRef.modelId}（{currentRef.providerId}）
-                        </option>
-                      )}
-                      {(() => {
-                        const nonEmptyProviders = providers.filter(p => p.models.length > 0)
-                        if (nonEmptyProviders.length > 1) {
-                          return nonEmptyProviders.map(p => (
-                            <optgroup key={p.id} label={p.name}>
-                              {p.models.map(modelId => (
-                                <option
-                                  key={encodeModelRef({ providerId: p.id, modelId })}
-                                  value={encodeModelRef({ providerId: p.id, modelId })}
-                                >
-                                  {modelId}
-                                </option>
-                              ))}
-                            </optgroup>
-                          ))
-                        }
-                        const singleProvider = nonEmptyProviders[0] ?? activeProvider
-                        return singleProvider.models.map(modelId => (
-                          <option
-                            key={encodeModelRef({ providerId: singleProvider.id, modelId })}
-                            value={encodeModelRef({ providerId: singleProvider.id, modelId })}
-                          >
-                            {modelId}
-                          </option>
-                        ))
-                      })()}
-                    </select>
-                  </label>
-                )
-              })}
-            </div>
-          ) : !cliAccount ? (
-            <p>尚未配置模型服务</p>
-          ) : null}
+          <div style={{ marginTop: cliAccount ? 12 : 6 }}>
+            <small style={{ display: 'block', marginTop: 6 }}>角色分工模型</small>
+            {runnableProviders.length === 0 && (
+              <p className="account-hint" style={{ marginTop: 4 }}>
+                当前尚无可用模型来源，请先在上方登录 MiniMax/Codex、填入 API 密钥或添加自定义端点。
+              </p>
+            )}
+            {PRIMARY_MODEL_ROLES.map(role => renderRoleModelSelect(role))}
+            <p className="account-hint" style={{ marginTop: 6 }}>
+              规划模型（Planner）位于下方「高级」；独立顾问在当前版本隐藏。
+            </p>
+          </div>
         </section>
 
-        {/* 2. 小程序与插件（唯一权威启停入口） */}
+        {/* 2. 小程序与插件（唯一权威启停入口，不重复写 settings.connections） */}
         <section>
           <h3>小程序与插件</h3>
           {cliExtensions ? (
@@ -1311,33 +1244,38 @@ export function Settings({
               <CliExtensionsPanel
                 cliExtensions={cliExtensions}
                 visible={visible}
-                mode="plugins"
+                mode="installed"
+                refreshSeq={installedExtensionsSeq}
                 activeConversationId={activeConversationId}
-                connectionsFingerprint={settings.connections
-                  .map(c => `${c.id}:${c.enabled}`)
-                  .join(',')}
                 onNotify={onNotify}
-                onExtensionsUpdated={onExtensionsUpdated ?? onAccountUpdated}
+                onExtensionsUpdated={handleInstalledExtensionsMutated}
                 onSkillsChanged={onSkillsChanged}
                 onOpenMiniApp={onOpenMiniApp}
+                onOpenPluginDiscover={handleOpenPluginDiscover}
+                onInstalledPluginIdsChange={handleInstalledPluginIdsChange}
               />
             </div>
-          ) : settings.connections.length > 0 ? (
-            settings.connections.map(c => (
-              <label key={c.id}>
-                {c.name}
-                <input
-                  className="ml-auto"
-                  type="checkbox"
-                  checked={c.enabled}
-                  onChange={e =>
-                    void onChange?.({ kind: 'connection', id: c.id, enabled: e.target.checked })
-                  }
-                />
-              </label>
-            ))
-          ) : (
+          ) : standaloneConnections.length === 0 ? (
             <p>尚未安装任何插件或小程序。</p>
+          ) : null}
+
+          {standaloneConnections.length > 0 && (
+            <div style={{ marginTop: 10 }}>
+              <small style={{ display: 'block', marginBottom: 4 }}>独立连接</small>
+              {standaloneConnections.map(c => (
+                <label key={c.id}>
+                  {c.name}
+                  <input
+                    className="ml-auto"
+                    type="checkbox"
+                    checked={c.enabled}
+                    onChange={e =>
+                      void onChange?.({ kind: 'connection', id: c.id, enabled: e.target.checked })
+                    }
+                  />
+                </label>
+              ))}
+            </div>
           )}
         </section>
 
@@ -1482,93 +1420,128 @@ export function Settings({
           </p>
         </section>
 
-        {/* 默认折叠的高级区：仅展开后按需加载权限规则、沙箱、MCP 与技能 */}
-        {hasAdvancedCapabilities && (
-          <section>
-            <details
-              className="settings-advanced"
-              open={advancedOpen}
-              onToggle={e => {
-                const isOpen = e.currentTarget.open
-                setAdvancedOpen(isOpen)
-                if (isOpen) {
-                  setMountedAdvancedTabs(prev =>
-                    prev[advancedTab] ? prev : { ...prev, [advancedTab]: true },
-                  )
-                } else {
-                  setMountedAdvancedTabs({ security: false, extensions: false })
-                }
-              }}
-            >
-              <summary>
-                <strong>高级</strong>
-                <small className="ml-auto">权限规则、沙箱、MCP 与技能</small>
-                <ChevronRight />
-              </summary>
+        {/* 默认折叠的高级区：规划模型、权限规则/沙箱、MCP 与技能、插件市场与本地导入 */}
+        <section>
+          <details
+            className="settings-advanced"
+            open={advancedOpen}
+            onToggle={e => {
+              const isOpen = e.currentTarget.open
+              setAdvancedOpen(isOpen)
+              if (isOpen) {
+                setMountedAdvancedTabs(prev =>
+                  prev[effectiveAdvancedTab] ? prev : { ...prev, [effectiveAdvancedTab]: true },
+                )
+              } else {
+                setMountedAdvancedTabs({ security: false, extensions: false, discover: false })
+              }
+            }}
+          >
+            <summary>
+              <strong>高级</strong>
+              <small className="ml-auto">规划模型、权限沙箱、MCP/技能与插件市场</small>
+              <ChevronRight />
+            </summary>
 
-              {advancedOpen && (
-                <div className="settings-advanced-body">
-                  {cliSecurity && cliExtensions && (
-                    <div className="delivery-switch" role="tablist" aria-label="高级设置分组">
+            {advancedOpen && (
+              <div className="settings-advanced-body">
+                <div className="account-card" style={{ marginBottom: 10 }}>
+                  <small style={{ display: 'block', marginBottom: 4 }}>进阶角色模型</small>
+                  {renderRoleModelSelect('planner')}
+                </div>
+
+                {(cliSecurity || cliExtensions) && (
+                  <div className="delivery-switch" role="tablist" aria-label="高级设置分组">
+                    {cliSecurity && (
                       <button
                         type="button"
                         role="tab"
-                        aria-selected={advancedTab === 'security'}
-                        aria-pressed={advancedTab === 'security'}
+                        aria-selected={effectiveAdvancedTab === 'security'}
+                        aria-pressed={effectiveAdvancedTab === 'security'}
                         onClick={() => setAdvancedTab('security')}
                       >
                         权限与沙箱
                       </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={advancedTab === 'extensions'}
-                        aria-pressed={advancedTab === 'extensions'}
-                        onClick={() => setAdvancedTab('extensions')}
-                      >
-                        MCP 与技能
-                      </button>
-                    </div>
-                  )}
+                    )}
+                    {cliExtensions && (
+                      <>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={effectiveAdvancedTab === 'extensions'}
+                          aria-pressed={effectiveAdvancedTab === 'extensions'}
+                          onClick={() => setAdvancedTab('extensions')}
+                        >
+                          MCP 与技能
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={effectiveAdvancedTab === 'discover'}
+                          aria-pressed={effectiveAdvancedTab === 'discover'}
+                          onClick={() => setAdvancedTab('discover')}
+                        >
+                          插件市场
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
 
-                  {cliSecurity && (mountedAdvancedTabs.security || !cliExtensions) && (
-                    <div hidden={Boolean(cliExtensions && advancedTab !== 'security')}>
-                      <CliSecurityPanel
-                        cliSecurity={cliSecurity}
-                        cliBridges={cliBridges}
-                        visible={visible && advancedOpen}
-                        activeConversationId={activeConversationId}
-                        authorizedFolders={folders}
-                        showFolders={false}
-                        onNotify={onNotify}
-                        onSecurityUpdated={onAccountUpdated}
-                      />
-                    </div>
-                  )}
+                {cliSecurity && mountedAdvancedTabs.security && (
+                  <div hidden={effectiveAdvancedTab !== 'security'}>
+                    <CliSecurityPanel
+                      cliSecurity={cliSecurity}
+                      cliBridges={cliBridges}
+                      visible={visible && advancedOpen && effectiveAdvancedTab === 'security'}
+                      activeConversationId={activeConversationId}
+                      authorizedFolders={folders}
+                      showFolders={false}
+                      onNotify={onNotify}
+                      onSecurityUpdated={onAccountUpdated}
+                    />
+                  </div>
+                )}
 
-                  {cliExtensions && (mountedAdvancedTabs.extensions || !cliSecurity) && (
-                    <div hidden={Boolean(cliSecurity && advancedTab !== 'extensions')}>
-                      <CliExtensionsPanel
-                        cliExtensions={cliExtensions}
-                        visible={visible && advancedOpen}
-                        mode="advanced"
-                        initialTab="mcp"
-                        activeConversationId={activeConversationId}
-                        connectionsFingerprint={settings.connections
-                          .map(c => `${c.id}:${c.enabled}`)
-                          .join(',')}
-                        onNotify={onNotify}
-                        onExtensionsUpdated={onExtensionsUpdated ?? onAccountUpdated}
-                        onSkillsChanged={onSkillsChanged}
-                        onOpenMiniApp={onOpenMiniApp}
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
-            </details>
-          </section>
-        )}
+                {cliExtensions && mountedAdvancedTabs.extensions && (
+                  <div hidden={effectiveAdvancedTab !== 'extensions'}>
+                    <CliExtensionsPanel
+                      cliExtensions={cliExtensions}
+                      visible={visible && advancedOpen && effectiveAdvancedTab === 'extensions'}
+                      mode="advanced"
+                      initialTab="mcp"
+                      refreshSeq={advancedExtensionsSeq}
+                      activeConversationId={activeConversationId}
+                      onNotify={onNotify}
+                      onExtensionsUpdated={handleInstalledExtensionsMutated}
+                      onSkillsChanged={onSkillsChanged}
+                      onOpenMiniApp={onOpenMiniApp}
+                    />
+                  </div>
+                )}
+
+                {cliExtensions && mountedAdvancedTabs.discover && (
+                  <div hidden={effectiveAdvancedTab !== 'discover'}>
+                    <CliExtensionsPanel
+                      cliExtensions={cliExtensions}
+                      visible={visible && advancedOpen && effectiveAdvancedTab === 'discover'}
+                      mode="discover"
+                      refreshSeq={advancedExtensionsSeq}
+                      activeConversationId={activeConversationId}
+                      sharedInstalledPlugins={installedPlugins}
+                      sharedInstalledPluginsReady={installedPluginsLoaded}
+                      onNotify={onNotify}
+                      onExtensionsUpdated={handleDiscoverExtensionsMutated}
+                      onSkillsChanged={onSkillsChanged}
+                      onOpenMiniApp={onOpenMiniApp}
+                      onInstalledPluginIdsChange={handleInstalledPluginIdsChange}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </details>
+        </section>
       </div>
     </aside>
   )

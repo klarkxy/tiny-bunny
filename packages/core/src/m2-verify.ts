@@ -31,8 +31,7 @@ import {
   type TinyBunnyRuntimeConfig,
   type TinyBunnyRuntimeHost,
 } from './runtime-host.js';
-import { isLoopbackUrl } from './server/settings-store.js';
-import { validateProviderBaseUrl } from './server/validation.js';
+import { isLoopbackUrl, validateProviderBaseUrl } from './server/validation.js';
 
 export interface M2VerifyCheckResult {
   readonly id: string;
