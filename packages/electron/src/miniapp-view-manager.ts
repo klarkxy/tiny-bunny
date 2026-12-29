@@ -378,9 +378,17 @@ export class MiniAppViewManager {
     this.coreManager = options.coreManager
     this.getMainWindow = options.getMainWindow
     this.miniAppPreloadPath = options.miniAppPreloadPath
-    this.showPopoutWindows = options.showPopoutWindows ?? true
+    this.showPopoutWindows =
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+        ? (options.showPopoutWindows ?? true)
+        : true
     this.confirmMessageAppend =
-      options.confirmMessageAppend ?? ((request) => this.showNativeAppendConfirmation(request))
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+      options.confirmMessageAppend
+        ? options.confirmMessageAppend
+        : (request) => this.showNativeAppendConfirmation(request)
 
     this.registerIpcHandlers()
   }

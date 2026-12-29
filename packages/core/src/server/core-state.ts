@@ -936,7 +936,9 @@ export class TinyBunnyCoreEngine {
 
     this.runtimeMode = options.runtimeMode ?? 'auto';
     this.allowOfflineConversationExecutor =
-      this.runtimeMode === 'offline' || options.allowOfflineConversationExecutor === true;
+      (typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+        __TINY_BUNNY_CORE_VERIFY_BUILD__) &&
+      (this.runtimeMode === 'offline' || options.allowOfflineConversationExecutor === true);
     this.enableLiveMcp = options.enableLiveMcp !== false;
     this.defaultWorkspaceDir = options.defaultWorkspaceDir;
     this.runtimeReplyBridgeOverride = options.runtimeReplyBridge;
@@ -4988,8 +4990,14 @@ export class TinyBunnyCoreEngine {
       }
     }
 
-    // Explicit test-only offline simulator (never reachable in production `auto` or `live` mode).
-    if (!this.allowOfflineConversationExecutor) {
+    // Explicit test-only offline simulator (completely stripped from production `dist/core/core-daemon.js`).
+    if (
+      !(
+        typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+        __TINY_BUNNY_CORE_VERIFY_BUILD__
+      ) ||
+      !this.allowOfflineConversationExecutor
+    ) {
       throw new Error('离线模拟执行器仅限测试模式使用。');
     }
     const assistantId = `msg-a-${randomUUID().slice(0, 8)}`;
