@@ -60,6 +60,7 @@ export interface SyncArtifactCatalogInput {
   readonly miniAppSessionToAppId: ReadonlyMap<string, string>;
   readonly miniapps: readonly MiniApp[];
   readonly authorizedFolderPaths: readonly string[];
+  readonly existingLibraryById?: ReadonlyMap<string, LibraryItem>;
 }
 
 export interface SyncArtifactCatalogResult {
@@ -121,7 +122,7 @@ function isPathInsideRoot(candidatePath: string, rootDir: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
-function verifyLocalFileBoundary(
+export function verifyLocalFileBoundary(
   rawFilePath: string,
   workspaceDir: string | undefined,
   authorizedFolderPaths: readonly string[],
@@ -150,10 +151,9 @@ function verifyLocalFileBoundary(
     };
   }
 
+  // `workspaceDir` is only used above to resolve relative paths; authorization roots MUST come
+  // strictly from Core's active authorized folder set so revoked/untrusted directories cannot bypass.
   const allowedRoots: string[] = [];
-  if (workspaceDir && path.isAbsolute(workspaceDir)) {
-    allowedRoots.push(workspaceDir);
-  }
   for (const folder of authorizedFolderPaths) {
     if (folder && path.isAbsolute(folder)) {
       allowedRoots.push(folder);
@@ -402,6 +402,7 @@ export async function syncArtifactCatalogFromRuntime(
     let resolvedHostPath: string | undefined;
     let url: string | undefined;
     let dedupeTarget: string;
+    let matchedAppId: string | undefined;
 
     if (kind === 'link') {
       if (isHttpLink(rawPath)) {
@@ -436,7 +437,7 @@ export async function syncArtifactCatalogFromRuntime(
         unavailableReason = verified.unavailableReason;
       }
 
-      const matchedAppId =
+      matchedAppId =
         fileStatus === 'available'
           ? matchMiniAppForArtifact(kind, extension, originAppId, input.miniapps)
           : originAppId;
@@ -459,13 +460,6 @@ export async function syncArtifactCatalogFromRuntime(
     }
     dedupeKeys.add(dedupeKey);
 
-    const matchedAppId =
-      kind === 'link'
-        ? undefined
-        : fileStatus === 'available'
-          ? matchMiniAppForArtifact(kind, extension, originAppId, input.miniapps)
-          : originAppId;
-
     const source: Source = originAppId
       ? { kind: 'miniapp', appId: originAppId }
       : mappedTaskId
@@ -480,17 +474,19 @@ export async function syncArtifactCatalogFromRuntime(
     if (fileStatus === 'missing') summaryParts.push('文件已失效');
     else if (fileStatus === 'unavailable') summaryParts.push('不可访问');
 
+    const existingItem = input.existingLibraryById?.get(id);
+    const createdAt =
+      typeof row.deliveredAtMs === 'number' && Number.isFinite(row.deliveredAtMs) && row.deliveredAtMs > 0
+        ? new Date(row.deliveredAtMs).toISOString()
+        : existingItem?.createdAt ?? '1970-01-01T00:00:00.000Z';
+
     const item: LibraryItem = {
       id,
       title,
       kind,
       source,
       summary: summaryParts.join(' · ') || (kind === 'link' ? '在线链接' : '已核验交付物'),
-      createdAt: new Date(
-        typeof row.deliveredAtMs === 'number' && row.deliveredAtMs > 0
-          ? row.deliveredAtMs
-          : Date.now(),
-      ).toISOString(),
+      createdAt,
       ...(matchedAppId ? { appId: matchedAppId } : {}),
       role,
       fileStatus,
@@ -645,25 +641,11 @@ export function resolveAuthorizedArtifactOpen(input: {
   }
 
   // Re-verify file existence & folder/workspace boundary at open time (prevents stale TOCTOU).
+  // Never bypass local file verification for non-link items when private host path is missing.
   const hostPath = input.record?.resolvedHostPath;
   if (!hostPath) {
     if (item.fileStatus === 'missing') {
       throw new HttpError(410, 'ARTIFACT_MISSING', item.unavailableReason ?? '文件已失效或被删除。');
-    }
-    if (item.fileStatus === 'unavailable') {
-      throw new HttpError(
-        403,
-        'ARTIFACT_UNAUTHORIZED',
-        item.unavailableReason ?? '该文件位于未授权目录之外，无法打开。',
-      );
-    }
-    if (item.appId && input.miniapps.some((app) => app.id === item.appId)) {
-      return {
-        mode: 'miniapp',
-        artifactId: item.id,
-        appId: item.appId,
-        title: item.title,
-      };
     }
     throw new HttpError(
       403,

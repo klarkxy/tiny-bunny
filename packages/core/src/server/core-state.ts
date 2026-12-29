@@ -134,6 +134,7 @@ import {
   isLibraryItemEqual,
   resolveAuthorizedArtifactOpen,
   syncArtifactCatalogFromRuntime,
+  verifyLocalFileBoundary,
   type AuthorizedArtifactOpenResult,
   type CoreArtifactRecord,
 } from './artifact-catalog.js';
@@ -1195,6 +1196,7 @@ export class TinyBunnyCoreEngine {
   /** Tracks which persisted hidden session IDs have been verified against the active runtime host. */
   private readonly verifiedLiveSessionIds = new Set<string>();
   private readonly runtimeSessionsFilePath: string;
+  private readonly privateArtifactsFilePath: string;
   private readonly registeredAgentHostBridge: MiniAppAgentHostBridge;
   /** Dedupes redundant `syncAppDetails` writes when MiniApp metadata/models/plugins are unchanged. */
   private lastAppDetailsSyncFingerprint?: string;
@@ -1266,6 +1268,7 @@ export class TinyBunnyCoreEngine {
 
     this.statePath = path.join(this.dataDir, 'state.json');
     this.runtimeSessionsFilePath = path.join(this.dataDir, 'private-runtime-sessions.json');
+    this.privateArtifactsFilePath = path.join(this.dataDir, 'private-artifacts.json');
     this.history = new PureHistoryStore({ dataDir: this.dataDir });
     this.settings = new SettingsStore(this.dataDir);
     this.attachments = new AttachmentRegistry(this.dataDir);
@@ -1595,6 +1598,7 @@ export class TinyBunnyCoreEngine {
 
     this.state = this.loadState();
     this.hydrateBoardIndicesFromState();
+    this.loadPrivateArtifactIndex();
     this.hydrateRequestDedupeFromState();
     this.loadRuntimeSessionBindings();
     for (const [appId, draft] of Object.entries(this.state.miniAppDrafts)) {
@@ -3349,6 +3353,160 @@ export class TinyBunnyCoreEngine {
     }
   }
 
+  private loadPrivateArtifactIndex(): void {
+    this.artifactRecordsById.clear();
+    this.catalogManagedArtifactIds.clear();
+    if (!existsSync(this.privateArtifactsFilePath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.privateArtifactsFilePath, 'utf8')) as {
+        readonly version?: number;
+        readonly records?: Record<
+          string,
+          {
+            readonly resolvedHostPath?: string;
+            readonly workspaceDir?: string;
+            readonly managedByCatalog?: boolean;
+          }
+        >;
+      };
+      if (!parsed || typeof parsed !== 'object' || !parsed.records || typeof parsed.records !== 'object') {
+        return;
+      }
+      const libraryById = new Map<string, LibraryItem>();
+      for (const item of this.state.board.library) {
+        libraryById.set(item.id, item);
+      }
+      for (const [id, entry] of Object.entries(parsed.records)) {
+        if (FORBIDDEN_APP_KEYS.has(id) || !entry || typeof entry !== 'object') continue;
+        const item = libraryById.get(id);
+        if (!item) continue;
+        const resolvedHostPath =
+          typeof entry.resolvedHostPath === 'string' && entry.resolvedHostPath.trim()
+            ? entry.resolvedHostPath.trim()
+            : undefined;
+        const workspaceDir =
+          typeof entry.workspaceDir === 'string' && entry.workspaceDir.trim()
+            ? entry.workspaceDir.trim()
+            : undefined;
+        this.artifactRecordsById.set(id, {
+          item,
+          ...(resolvedHostPath ? { resolvedHostPath } : {}),
+          ...(workspaceDir ? { workspaceDir } : {}),
+        });
+        if (entry.managedByCatalog === true) {
+          this.catalogManagedArtifactIds.add(id);
+        }
+      }
+    } catch {
+      // Ignore corrupt private artifact index; next catalog sync refreshes it cleanly.
+    }
+  }
+
+  private persistPrivateArtifactIndex(): void {
+    const records: Record<
+      string,
+      {
+        readonly resolvedHostPath?: string;
+        readonly workspaceDir?: string;
+        readonly managedByCatalog: boolean;
+      }
+    > = {};
+    for (const [id, record] of this.artifactRecordsById.entries()) {
+      if (FORBIDDEN_APP_KEYS.has(id)) continue;
+      records[id] = {
+        ...(record.resolvedHostPath ? { resolvedHostPath: record.resolvedHostPath } : {}),
+        ...(record.workspaceDir ? { workspaceDir: record.workspaceDir } : {}),
+        managedByCatalog: this.catalogManagedArtifactIds.has(id),
+      };
+    }
+    writeJsonAtomic(this.privateArtifactsFilePath, { version: 1, records }, { mode: 0o600 });
+  }
+
+  private updateArtifactStatusInState(
+    artifactId: string,
+    nextStatus: 'missing' | 'unavailable',
+    reason: string,
+    options?: { readonly persist?: boolean },
+  ): boolean {
+    let changed = false;
+    const libIdx = this.state.board.library.findIndex((item) => item.id === artifactId);
+    if (libIdx >= 0) {
+      const prev = this.state.board.library[libIdx]!;
+      if (
+        prev.fileStatus !== nextStatus ||
+        prev.openable !== 'unavailable' ||
+        prev.unavailableReason !== reason
+      ) {
+        const nextItem: LibraryItem = {
+          ...prev,
+          fileStatus: nextStatus,
+          openable: 'unavailable',
+          unavailableReason: reason,
+        };
+        this.state.board.library[libIdx] = nextItem;
+        const existingRecord = this.artifactRecordsById.get(artifactId);
+        if (existingRecord) {
+          this.artifactRecordsById.set(artifactId, {
+            ...existingRecord,
+            item: nextItem,
+          });
+        }
+        this.events.emit({ type: 'library.added', item: nextItem });
+        changed = true;
+      }
+    }
+
+    for (let i = 0; i < this.state.board.tasks.length; i += 1) {
+      const task = this.state.board.tasks[i]!;
+      let taskUpdated = false;
+      const nextArtifacts = task.artifacts.map((ref) => {
+        if (ref.id !== artifactId || ref.fileStatus === nextStatus) return ref;
+        taskUpdated = true;
+        return { ...ref, fileStatus: nextStatus };
+      });
+      if (taskUpdated) {
+        const updatedTask: Task = { ...task, artifacts: nextArtifacts };
+        this.state.board.tasks[i] = updatedTask;
+        this.events.emit({ type: 'task.changed', task: updatedTask });
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.statePersistPending = true;
+      if (options?.persist !== false) {
+        this.persistState();
+      }
+    }
+    return changed;
+  }
+
+  private revalidateArtifactsAfterFolderRevoke(): void {
+    const authorizedPaths = this.getAuthorizedFolderPaths();
+    let anyChanged = false;
+    for (const [id, record] of this.artifactRecordsById.entries()) {
+      if (record.item.kind === 'link' || !record.resolvedHostPath) continue;
+      const recheck = verifyLocalFileBoundary(
+        record.resolvedHostPath,
+        record.workspaceDir,
+        authorizedPaths,
+      );
+      if (recheck.fileStatus === 'missing' || recheck.fileStatus === 'unavailable') {
+        const reason =
+          recheck.unavailableReason ??
+          (recheck.fileStatus === 'missing'
+            ? '文件已移动、重命名或删除。'
+            : '目录授权已撤销，文件已无法访问。');
+        if (this.updateArtifactStatusInState(id, recheck.fileStatus, reason, { persist: false })) {
+          anyChanged = true;
+        }
+      }
+    }
+    if (anyChanged || this.statePersistPending) {
+      this.persistState();
+    }
+  }
+
   private recordKnownBunnyRootSessionId(sessionId: string | undefined): boolean {
     const trimmed = sessionId?.trim();
     if (!trimmed) return false;
@@ -3471,6 +3629,11 @@ export class TinyBunnyCoreEngine {
         if (detail.sessionId) miniAppSessionToAppId.set(detail.sessionId, appId);
       }
 
+      const existingLibraryById = new Map<string, LibraryItem>();
+      for (const item of this.state.board.library) {
+        existingLibraryById.set(item.id, item);
+      }
+
       const artifactResult = await syncArtifactCatalogFromRuntime({
         cliService: host.cliService,
         spaceNamesById: this.spaceNamesById,
@@ -3479,6 +3642,7 @@ export class TinyBunnyCoreEngine {
         miniAppSessionToAppId,
         miniapps: this.state.board.miniapps,
         authorizedFolderPaths: this.getAuthorizedFolderPaths(),
+        existingLibraryById,
       });
       this.artifactCatalogStatus = {
         supported: artifactResult.supported,
@@ -3491,20 +3655,26 @@ export class TinyBunnyCoreEngine {
 
       if (artifactResult.supported) {
         const previousManagedIds = new Set(this.catalogManagedArtifactIds);
+        let privateIndexChanged = false;
         for (const oldId of previousManagedIds) {
           if (!artifactResult.recordsById.has(oldId)) {
             this.artifactRecordsById.delete(oldId);
+            privateIndexChanged = true;
           }
         }
         this.catalogManagedArtifactIds.clear();
         for (const [id, record] of artifactResult.recordsById.entries()) {
+          const prevRec = this.artifactRecordsById.get(id);
+          if (
+            !prevRec ||
+            prevRec.resolvedHostPath !== record.resolvedHostPath ||
+            prevRec.workspaceDir !== record.workspaceDir ||
+            !previousManagedIds.has(id)
+          ) {
+            privateIndexChanged = true;
+          }
           this.artifactRecordsById.set(id, record);
           this.catalogManagedArtifactIds.add(id);
-        }
-
-        const existingLibraryById = new Map<string, LibraryItem>();
-        for (const item of this.state.board.library) {
-          existingLibraryById.set(item.id, item);
         }
 
         const nextLibrary: LibraryItem[] = [];
@@ -3538,6 +3708,9 @@ export class TinyBunnyCoreEngine {
           for (const changed of emittedItems) {
             this.events.emit({ type: 'library.added', item: changed });
           }
+        }
+        if (privateIndexChanged || libraryChanged) {
+          this.persistPrivateArtifactIndex();
         }
       }
 
@@ -4130,16 +4303,10 @@ export class TinyBunnyCoreEngine {
       if (
         error instanceof HttpError &&
         (error.code === 'ARTIFACT_MISSING' || error.code === 'ARTIFACT_UNAUTHORIZED') &&
-        fallbackLibraryItem &&
-        fallbackLibraryItem.fileStatus !== (error.code === 'ARTIFACT_MISSING' ? 'missing' : 'unavailable')
+        fallbackLibraryItem
       ) {
-        const nextItem: LibraryItem = {
-          ...fallbackLibraryItem,
-          fileStatus: error.code === 'ARTIFACT_MISSING' ? 'missing' : 'unavailable',
-          openable: 'unavailable',
-          unavailableReason: error.message,
-        };
-        this.addLibraryItem(nextItem);
+        const nextStatus = error.code === 'ARTIFACT_MISSING' ? 'missing' : 'unavailable';
+        this.updateArtifactStatusInState(trimmed, nextStatus, error.message);
       }
       throw error;
     }
@@ -4162,6 +4329,8 @@ export class TinyBunnyCoreEngine {
       authorizedFolderPaths: this.getAuthorizedFolderPaths(),
     });
     this.artifactRecordsById.set(record.item.id, record);
+    this.catalogManagedArtifactIds.delete(record.item.id);
+    this.persistPrivateArtifactIndex();
     this.addLibraryItem(record.item);
     return record.item;
   }
@@ -4221,11 +4390,21 @@ export class TinyBunnyCoreEngine {
     }
     if (decision.category === 'miniapp-detail') {
       const appId = decision.appId;
-      const detail = appId ? this.state.details[appId] : undefined;
-      if (detail) {
-        return [...detail.messages];
+      const isKnownMiniApp = Boolean(
+        appId &&
+          (Object.prototype.hasOwnProperty.call(this.state.details, appId) ||
+            this.state.board.miniapps.some((app) => app.id === appId) ||
+            this.miniAppRuntimeSessions.has(appId)),
+      );
+      if (!isKnownMiniApp) {
+        throw new HttpError(
+          404,
+          'SESSION_NOT_FOUND',
+          `MiniApp session "${sessionId}" was not found.`,
+        );
       }
-      return [];
+      const detail = appId ? this.state.details[appId] : undefined;
+      return detail ? [...detail.messages] : [];
     }
     if (decision.category === 'visible-cli') {
       return this.cliChat.readSession(trimmed);
@@ -4350,6 +4529,7 @@ export class TinyBunnyCoreEngine {
 
     if (change.kind === 'revoke-folder') {
       await this.cliSecurity.onFolderRevoked(change.folderId, revokedFolderPath);
+      this.revalidateArtifactsAfterFolderRevoke();
       return this.getSettings();
     }
 
@@ -7893,6 +8073,7 @@ export class TinyBunnyCoreEngine {
         ...currentTask,
         state: 'stopped',
         label: '已按你的要求停下',
+        canStop: false,
         updatedAt: new Date().toISOString(),
       };
       this.state.board.tasks[currentIdx] = stopped;
@@ -7967,7 +8148,11 @@ export class TinyBunnyCoreEngine {
     }
 
     const activeTaskIds = this.state.board.tasks
-      .filter((t) => t.state === 'running' || t.state === 'queued' || t.state === 'waiting')
+      .filter(
+        (t) =>
+          !t.stateUnknown &&
+          (t.state === 'running' || t.state === 'queued' || t.state === 'waiting'),
+      )
       .map((t) => t.id);
 
     const now = new Date().toISOString();
@@ -8005,6 +8190,7 @@ export class TinyBunnyCoreEngine {
         ...currentTask,
         state: 'stopped',
         label: '已按你的要求停下',
+        canStop: false,
         updatedAt: now,
       };
       this.state.board.tasks[currentIdx] = stopped;

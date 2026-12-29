@@ -200,13 +200,15 @@ export function formatTaskStateLabel(
   }
 }
 
+const STABLE_UNKNOWN_TIMESTAMP: Timestamp = '1970-01-01T00:00:00.000Z';
+
 function toTimestampMs(value: number | undefined): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-function toIsoTimestamp(ms: number | undefined): Timestamp {
+function toIsoTimestamp(ms: number | undefined, fallback?: Timestamp): Timestamp {
   const safeMs = toTimestampMs(ms);
-  return new Date(safeMs > 0 ? safeMs : Date.now()).toISOString();
+  return safeMs > 0 ? new Date(safeMs).toISOString() : fallback ?? STABLE_UNKNOWN_TIMESTAMP;
 }
 
 function isJsonLikeEqual(a: unknown, b: unknown): boolean {
@@ -349,6 +351,7 @@ async function fetchPaginatedSessionTree(
 function buildChildSessionsIndex(
   treeNodes: readonly RawTreeNode[],
   primaryTaskIds: ReadonlySet<string>,
+  existingById: ReadonlyMap<string, Task>,
 ): {
   readonly childrenByTaskId: Map<string, TaskChildSession[]>;
   readonly childToTaskId: Map<string, string>;
@@ -369,6 +372,11 @@ function buildChildSessionsIndex(
   const childToTaskId = new Map<string, string>();
 
   for (const taskId of primaryTaskIds) {
+    const existingParent = existingById.get(taskId);
+    const existingChildrenById = new Map<string, TaskChildSession>();
+    for (const c of existingParent?.childSessions ?? []) {
+      existingChildrenById.set(c.sessionId, c);
+    }
     const queue = [...(childrenByParent.get(taskId) ?? [])];
     const visited = new Set<string>([taskId]);
     const descendants: TaskChildSession[] = [];
@@ -382,12 +390,16 @@ function buildChildSessionsIndex(
       if (primaryTaskIds.has(current.sessionId)) continue;
 
       childToTaskId.set(current.sessionId, taskId);
+      const existingChild = existingChildrenById.get(current.sessionId);
       descendants.push({
         sessionId: current.sessionId,
         title: current.title || current.agentName || current.sessionId,
         ...(current.agentName ? { agentName: current.agentName } : {}),
         state: mapChildSessionState(current.status),
-        updatedAt: toIsoTimestamp(current.updatedAtMs),
+        updatedAt: toIsoTimestamp(
+          current.updatedAtMs,
+          existingChild?.updatedAt ?? existingParent?.updatedAt,
+        ),
         ...(current.archived ? { archived: true } : {}),
         readOnly: true,
       });
@@ -511,16 +523,17 @@ export async function projectBoardTasksFromRuntime(
     }
   }
 
-  const { childrenByTaskId, childToTaskId } = buildChildSessionsIndex(
-    [...treeNodesById.values()],
-    primaryIdSet,
-  );
-
   // 5. Build two-level `Task` records preserving existing metadata when unaffected.
   const existingById = new Map<string, Task>();
   for (const existing of input.existingTasks) {
     existingById.set(existing.id, existing);
   }
+
+  const { childrenByTaskId, childToTaskId } = buildChildSessionsIndex(
+    [...treeNodesById.values()],
+    primaryIdSet,
+    existingById,
+  );
 
   let hasOpenTasks = false;
   const tasks: Task[] = [];
@@ -552,9 +565,9 @@ export async function projectBoardTasksFromRuntime(
     const errorMessage = liveStatus?.errorMessage || dispatched?.errorMessage;
     const waitingDetail = liveStatus?.waitingDetail;
     const updatedAtMs = toTimestampMs(liveStatus?.updatedAtMs ?? dispatched?.updatedAtMs);
-    const updatedAt =
-      updatedAtMs > 0 ? new Date(updatedAtMs).toISOString() : existing?.updatedAt ?? new Date().toISOString();
-    const archived = dispatched?.archived === true || existing?.archived === true;
+    const updatedAt = toIsoTimestamp(updatedAtMs, existing?.updatedAt);
+    const archived =
+      dispatched?.archived !== undefined ? dispatched.archived === true : existing?.archived === true;
     const childSessions = childrenByTaskId.get(sessionId);
     const artifacts = input.artifactsByTaskId?.get(sessionId) ?? existing?.artifacts ?? [];
     const canStop =

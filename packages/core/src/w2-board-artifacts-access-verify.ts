@@ -73,12 +73,14 @@ async function run(): Promise<void> {
   const tempRoot = mkdtempSync(path.join(tmpdir(), 'tiny-bunny-w2-board-'));
   const dataDir = path.join(tempRoot, 'data');
   const workspaceDir = path.join(tempRoot, 'workspace');
+  const grantedFolderDir = path.join(tempRoot, 'granted-folder');
   const outsideDir = path.join(tempRoot, 'outside-secret-dir');
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(workspaceDir, { recursive: true });
+  mkdirSync(grantedFolderDir, { recursive: true });
   mkdirSync(outsideDir, { recursive: true });
 
-  // Create real fixture files inside authorized workspace + 1 outside-boundary file.
+  // Create real fixture files inside authorized workspace, a revocable granted folder, + 1 outside-boundary file.
   const reportFile = path.join(workspaceDir, 'final-report.md');
   const tableFile = path.join(workspaceDir, 'metrics.csv');
   const evidenceFile = path.join(workspaceDir, 'verify-trace.log');
@@ -87,6 +89,7 @@ async function run(): Promise<void> {
   const sameNameAlphaFile = path.join(workspaceDir, 'alpha-summary.md');
   const sameNameBetaFile = path.join(workspaceDir, 'beta-summary.md');
   const miniAppFile = path.join(workspaceDir, 'miniapp-doc.md');
+  const grantedDocFile = path.join(grantedFolderDir, 'revocable-brief.md');
   const deletedFile = path.join(workspaceDir, 'already-deleted.md');
   const outsideFile = path.join(outsideDir, 'secret-outside.txt');
 
@@ -98,6 +101,7 @@ async function run(): Promise<void> {
   writeFileSync(sameNameAlphaFile, '# Alpha Summary\n', 'utf8');
   writeFileSync(sameNameBetaFile, '# Beta Summary\n', 'utf8');
   writeFileSync(miniAppFile, '# MiniApp Deliverable\n', 'utf8');
+  writeFileSync(grantedDocFile, '# Revocable Folder Deliverable\n', 'utf8');
   writeFileSync(outsideFile, 'TOP SECRET OUTSIDE WORKSPACE\n', 'utf8');
 
   // Create 55 paginated deliverable files so artifact catalog spans > 50 items across 2 pages.
@@ -860,14 +864,53 @@ async function run(): Promise<void> {
     assert.equal((await httpReq(server, 'POST', '/v1/artifacts/art-link-xss/open', {})).status, 403);
     assert.equal((await httpReq(server, 'POST', '/v1/artifacts/no-such-artifact/open', {})).status, 404);
 
-    // TOCTOU deletion check: delete file AFTER sync, then open -> 410 AND library status updated to `missing`!
+    // TOCTOU deletion check: delete file AFTER sync, then open -> 410 AND both library + task.artifacts updated to `missing`!
     unlinkSync(ephemeralFile);
     const openDeletedAfterSyncRes = await httpReq(server, 'POST', '/v1/artifacts/art-ephemeral/open', {});
     assert.equal(openDeletedAfterSyncRes.status, 410, 'Deleting a synced file must be caught on open with 410');
     const updatedEphemeral = (await httpReq(server, 'GET', '/v1/library')).json<LibraryItem[]>().find((i) => i.id === 'art-ephemeral');
     assert.equal(updatedEphemeral?.fileStatus, 'missing');
+    const task001AfterToctou = (await httpReq(server, 'GET', '/v1/tasks')).json<Task[]>().find((t) => t.id === 'task-001');
+    assert.equal(
+      task001AfterToctou?.artifacts.find((a) => a.id === 'art-ephemeral')?.fileStatus,
+      'missing',
+      'TOCTOU deletion must propagate fileStatus=missing to task.artifacts as well',
+    );
 
-    // MiniApp deliverable enters the SAME shared drawer (`board.library`), while missing/outside inputs are rejected!
+    // Folder grant -> open succeeds (200) -> revoke-folder -> open immediately blocked (403) & library updated!
+    const grantRes = await httpReq(server, 'POST', '/v1/folders/grants', {
+      folder: { id: 'folder-revocable', name: 'granted-folder', kind: 'directory' },
+      path: grantedFolderDir,
+      access: 'read',
+    });
+    assert.equal(grantRes.status, 200);
+    server.engine.registerMiniAppArtifact({
+      id: 'art-revocable-folder',
+      appId: 'demo-miniapp',
+      title: 'revocable-brief.md',
+      pathOrUrl: grantedDocFile,
+      workspaceDir: grantedFolderDir,
+    });
+    assert.equal(
+      (await httpReq(server, 'POST', '/v1/artifacts/art-revocable-folder/open', {})).status,
+      200,
+    );
+    const revokeRes = await httpReq(server, 'PUT', '/v1/settings', {
+      kind: 'revoke-folder',
+      folderId: 'folder-revocable',
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.equal(
+      (await httpReq(server, 'POST', '/v1/artifacts/art-revocable-folder/open', {})).status,
+      403,
+      'Revoking a granted folder must immediately block artifact open even with record.workspaceDir set',
+    );
+    const revokedLibItem = (await httpReq(server, 'GET', '/v1/library'))
+      .json<LibraryItem[]>()
+      .find((i) => i.id === 'art-revocable-folder');
+    assert.equal(revokedLibItem?.fileStatus, 'unavailable');
+
+    // MiniApp deliverable enters the SAME shared drawer (`board.library`), while missing/outside inputs (even with forged workspaceDir!) are rejected!
     const miniAppLibItem = server.engine.registerMiniAppArtifact({
       id: 'art-from-miniapp',
       appId: 'demo-miniapp',
@@ -900,9 +943,9 @@ async function run(): Promise<void> {
           appId: 'demo-miniapp',
           title: '越界文件.txt',
           pathOrUrl: outsideFile,
-          workspaceDir,
+          workspaceDir: outsideDir,
         }),
-      /边界|授权|ARTIFACT_UNAUTHORIZED/u,
+      /边界|授权|拒绝|ARTIFACT_UNAUTHORIZED/u,
     );
 
     pass('Group 2 (#50): Artifact Catalog (>50 pagination, dedupe, evidence, boundary, missing TOCTOU, MiniApp shared drawer, zero path leak)');
@@ -983,9 +1026,12 @@ async function run(): Promise<void> {
     assert.equal(visibleSessionsRes.status, 200);
     assert.equal(visibleSessionsRes.json<{ sessions: unknown[] }>().sessions.length, 0);
 
-    // 3c. Fail-closed for unknown / forged / Cron / arbitrary hidden session IDs
+    // 3c. Fail-closed for unknown / forged / Cron / unregistered miniapp / invalid limit query
     assert.equal((await httpReq(server, 'GET', '/v1/sessions/unknown-session-xyz/messages')).status, 404);
     assert.equal((await httpReq(server, 'GET', '/v1/sessions/session:0123456789abcdef/messages')).status, 404);
+    assert.equal((await httpReq(server, 'GET', '/v1/sessions/miniapp:unregistered-app/messages')).status, 404);
+    assert.equal((await httpReq(server, 'GET', '/v1/sessions/task-001/messages?limit=10abc')).status, 400);
+    assert.equal((await httpReq(server, 'GET', '/v1/sessions/task-001/messages?limit=-5')).status, 400);
     assert.equal((await httpReq(server, 'POST', '/v1/conversations/unknown-session-xyz/messages', sendBody)).status, 404);
     assert.equal((await httpReq(server, 'PATCH', '/v1/cli/chat/sessions/session:0123456789abcdef', { title: 'forged' })).status, 404);
 
@@ -1008,6 +1054,11 @@ async function run(): Promise<void> {
     const stopRunningRes = await httpReq(server, 'POST', '/v1/tasks/task-001/stop');
     assert.equal(stopRunningRes.status, 204);
     assert.deepEqual(abortedSessions, ['task-001']);
+    const stoppedTask001 = (await httpReq(server, 'GET', '/v1/tasks'))
+      .json<Task[]>()
+      .find((t) => t.id === 'task-001');
+    assert.equal(stoppedTask001?.state, 'stopped');
+    assert.equal(stoppedTask001?.canStop, false, 'Stopped task must immediately clear canStop to false');
 
     // 3f. Bunny main & active MiniApp conversations remain 100% writable and isolated
     const bunnyWriteRes = await httpReq(server, 'POST', '/v1/conversations/bunny/messages', {
@@ -1052,7 +1103,50 @@ async function run(): Promise<void> {
     assert.equal(restartedTask001?.childSessions?.length, 2);
 
     const restartedLibrary = (await httpReq(restartedServer, 'GET', '/v1/library')).json<LibraryItem[]>();
-    assert.equal(restartedLibrary.length, 67, 'All 66 catalog items + 1 MiniApp deliverable must survive Core restart');
+    assert.equal(restartedLibrary.length, 68, 'All 66 catalog items + 2 MiniApp deliverables must survive Core restart');
+
+    // Persisted private artifact index allows system-open AND TOCTOU re-checks immediately after restart!
+    assert.equal(
+      (await httpReq(restartedServer, 'POST', '/v1/artifacts/art-table/open', { mode: 'system' })).status,
+      200,
+      'System-openable artifact must remain openable immediately after Core restart',
+    );
+    assert.equal(
+      (await httpReq(restartedServer, 'POST', '/v1/artifacts/art-from-miniapp/open', {})).status,
+      200,
+    );
+    unlinkSync(miniAppFile);
+    assert.equal(
+      (await httpReq(restartedServer, 'POST', '/v1/artifacts/art-from-miniapp/open', {})).status,
+      410,
+      'Deleting a MiniApp deliverable after Core restart must still be caught with 410 (no !hostPath bypass)',
+    );
+
+    // After restart, a live catalog sync that drops previously catalog-managed items must prune them while keeping manual/MiniApp items!
+    const restartedInternal = restartedServer.engine as unknown as {
+      bunnyMainSessionId?: string;
+      bunnyAgentName?: string;
+      syncTasksFromLiveRuntime: (host: unknown) => Promise<{ synced: boolean; hasOpenTasks: boolean }>;
+    };
+    restartedInternal.bunnyMainSessionId = 'bunny-root-2';
+    restartedInternal.bunnyAgentName = 'bunny';
+    await restartedInternal.syncTasksFromLiveRuntime({
+      cliService: {
+        listBunnySpaces: async () => [{ id: 'space-alpha', name: 'demo-app' }],
+        listBunnyAssignmentStatuses: async () => [liveStatuses[0]!],
+        listArtifacts: async () => ({
+          artifacts: [artifactPage1[0]!],
+          hasMore: false,
+          indexing: false,
+          indexErrorCount: 0,
+          spaces: [{ id: 'space-alpha', name: 'demo-app', count: 1 }],
+        }),
+      },
+    });
+    const prunedLibrary = (await httpReq(restartedServer, 'GET', '/v1/library')).json<LibraryItem[]>();
+    assert.ok(prunedLibrary.some((i) => i.id === 'art-report'), 'Active catalog item must stay');
+    assert.ok(!prunedLibrary.some((i) => i.id === 'art-table'), 'Removed catalog item must be pruned after restart');
+    assert.ok(prunedLibrary.some((i) => i.id === 'art-from-miniapp'), 'Non-catalog MiniApp deliverable must survive catalog prune');
 
     // Even immediately after restart (before any live sync), persisted background task & child sessions remain write-protected (403)
     const writeAfterRestartRes = await httpReq(restartedServer, 'POST', '/v1/conversations/child-a/messages', {

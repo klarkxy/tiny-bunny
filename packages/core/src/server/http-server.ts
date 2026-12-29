@@ -621,13 +621,30 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     match = /^\/v1\/sessions\/([^/]+)\/messages$/u.exec(pathname);
     if (match && method === 'GET') {
       const id = decodeSegment(match[1]);
-      const rawLimit = parsedUrl.searchParams.get('limit')?.trim();
-      const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+      const rawLimit = parsedUrl.searchParams.get('limit');
+      let limit: number | undefined;
+      if (rawLimit !== null) {
+        const trimmedLimit = rawLimit.trim();
+        if (!/^\d+$/u.test(trimmedLimit)) {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'limit query parameter must be an integer between 1 and 200.',
+          );
+        }
+        const parsedLimit = Number.parseInt(trimmedLimit, 10);
+        if (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'limit query parameter must be an integer between 1 and 200.',
+          );
+        }
+        limit = parsedLimit;
+      }
       const messages = await engine.readSessionMessages(
         id,
-        parsedLimit !== undefined && Number.isFinite(parsedLimit)
-          ? { limit: parsedLimit }
-          : undefined,
+        limit !== undefined ? { limit } : undefined,
       );
       sendJson(res, 200, messages);
       return;

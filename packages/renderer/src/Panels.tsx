@@ -108,9 +108,8 @@ function getTaskStateLabel(task: Task): string {
 }
 
 function canStopTask(task: Task): boolean {
-  if (task.stateUnknown) return false
-  if (typeof task.canStop === 'boolean') return task.canStop
-  return isTaskActive(task.state)
+  if (task.stateUnknown || !isTaskActive(task.state)) return false
+  return task.canStop !== false
 }
 
 const VISIBLE_SESSION_HANDLE_RE = /^session:[a-f0-9]{16}$/u
