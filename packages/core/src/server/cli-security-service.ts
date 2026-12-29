@@ -1,15 +1,7 @@
-import { createHash, randomBytes } from 'node:crypto';
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import path from 'node:path';
-
 import {
   type ReplyPermissionInput,
   type ReplyPermissionResult,
@@ -42,6 +34,7 @@ import type {
   LocalPermissionRuleValue,
 } from '../../../../vendor/minimax-code/packages/local-runtime-v2/src/service/permission/rules/rule-model.js';
 import { LocalPermissionRuleStore } from '../../../../vendor/minimax-code/packages/local-runtime-v2/src/service/permission/rules/rules.js';
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 import type { TinyBunnyRuntimeHost } from '../runtime-host.js';
 import type { SettingsStore } from './settings-store.js';
 import { HttpError } from './validation.js';
@@ -285,47 +278,6 @@ function cloneSandboxConfig(config: CliSandboxConfig): CliSandboxConfig {
     },
     localAccess: config.localAccess,
   };
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const payload = `${JSON.stringify(data, null, 2)}\n`;
-  try {
-    writeFileSync(tempPath, payload, {
-      encoding: 'utf8',
-      ...(mode ? { mode } : {}),
-    });
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      try {
-        renameSync(tempPath, filePath);
-        return;
-      } catch (error) {
-        lastError = error;
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (
-          attempt < 5 &&
-          (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
-        ) {
-          const until = Date.now() + 20 * attempt;
-          while (Date.now() < until) {
-            // brief backoff for Windows file lock
-          }
-          continue;
-        }
-        throw error;
-      }
-    }
-    throw lastError;
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) unlinkSync(tempPath);
-    } catch {
-      // ignore cleanup failure
-    }
-    throw error;
-  }
 }
 
 function normalizePathForCompare(
@@ -714,7 +666,7 @@ export class CliSecurityService {
   }
 
   private commitPersistedSecurity(next: PersistedSecurityFile): void {
-    writeJsonAtomic(this.securityFilePath, next, 0o600);
+    writeJsonAtomic(this.securityFilePath, next, { mode: 0o600 });
     this.persisted = next;
   }
 
@@ -2287,20 +2239,11 @@ export class CliSecurityService {
       )
     ) {
       const applied = this.confirmedAppliedSandbox.config;
-      const effectiveBackend = st.effectiveBackend?.trim();
-      if (!effectiveBackend) {
-        return {
-          platform,
-          configured: safeConfigured,
-          state: 'unavailable',
-          reason: 'Sandbox backend reported active without backend identifier.',
-        };
-      }
       return {
         platform,
         configured: safeConfigured,
         state: 'enforced',
-        backend: effectiveBackend,
+        backend: st.effectiveBackend?.trim() ?? '',
         effective: {
           enabled: true,
           filesystem: {

@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -9,8 +9,6 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { isIP } from 'node:net';
 import os from 'node:os';
@@ -22,12 +20,14 @@ import type {
   McpAuthStateView,
   McpAuthTarget,
 } from '@mavis/local-runtime-v2/cli-service';
+
 import {
   InstalledPluginSource,
   type InstalledPluginSummary,
   type PluginMarketplaceSummary,
   type SkillInfo,
 } from '@mavis/protocol/local';
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 
 type LocalMcpSessionServer = Parameters<
   TinyBunnyRuntimeHost['cliService']['configureSessionMcpServers']
@@ -95,16 +95,20 @@ const SAFE_SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/u;
 const SAFE_PLUGIN_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/u;
-function hasControlChars(text: string): boolean {
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
     if (code <= 0x1f || code === 0x7f) return true;
   }
   return false;
 }
 
-function hasForbiddenHeaderValueChar(text: string): boolean {
-  return text.includes('\r') || text.includes('\n') || text.includes('\0');
+function hasForbiddenHeaderValueChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0x0d || code === 0x0a || code === 0x00) return true;
+  }
+  return false;
 }
 
 const MIN_TIMEOUT_MS = 1_000;
@@ -206,26 +210,6 @@ interface StoredSkillPreview {
 interface TrackedMcpAttempt {
   readonly serverId: string;
   readonly createdAtMs: number;
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
-  const dir = path.dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, {
-    encoding: 'utf8',
-    mode,
-  });
-  try {
-    renameSync(tmpPath, filePath);
-  } catch (error) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup error
-    }
-    throw error;
-  }
 }
 
 function normalizePathForCompare(rawPath: string): string {
@@ -391,7 +375,7 @@ function validateTimeoutMs(
 
 function validateRemoteMcpUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
-  if (!trimmed || hasControlChars(trimmed) || /\s/u.test(trimmed)) {
+  if (!trimmed || hasControlChar(trimmed) || /\s/u.test(trimmed)) {
     throw new HttpError(
       400,
       'VALIDATION_ERROR',
@@ -420,7 +404,7 @@ function validateRemoteMcpUrl(rawUrl: string): string {
 
 function validateStdioCommand(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed || hasControlChars(trimmed)) {
+  if (!trimmed || hasControlChar(trimmed)) {
     throw new HttpError(
       400,
       'VALIDATION_ERROR',
@@ -520,7 +504,7 @@ function validateHeadersRecord(
 
 function validateCallbackUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
-  if (!trimmed || hasControlChars(trimmed)) {
+  if (!trimmed || hasControlChar(trimmed)) {
     throw new HttpError(400, 'VALIDATION_ERROR', '授权回调链接无效。');
   }
   let parsed: URL;
@@ -586,7 +570,7 @@ function isPrivateOrDisallowedHost(hostname: string): boolean {
     return true;
   }
   const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/u.exec(zoneStripped);
-  if (mappedV4) {
+  if (mappedV4?.[1]) {
     return isPrivateIpv4(mappedV4[1]);
   }
   const firstHextet = zoneStripped.split(':')[0] ?? '';
@@ -605,7 +589,7 @@ function validateRemoteSkillUrl(rawUrl: string): {
   readonly sourceLabel: string;
 } {
   const trimmed = rawUrl.trim();
-  if (!trimmed || hasControlChars(trimmed) || /\s/u.test(trimmed)) {
+  if (!trimmed || hasControlChar(trimmed) || /\s/u.test(trimmed)) {
     throw new HttpError(
       400,
       'INVALID_SKILL_URL',
@@ -963,7 +947,7 @@ export class CliExtensionsService {
     updater: (current: PersistedExtensionsState) => PersistedExtensionsState,
   ): PersistedExtensionsState {
     const next = updater(this.state);
-    writeJsonAtomic(this.stateFilePath, next, 0o600);
+    writeJsonAtomic(this.stateFilePath, next, { mode: 0o600 });
     this.state = next;
     return next;
   }
@@ -2774,7 +2758,7 @@ export class CliExtensionsService {
 
       // Controlled local directory import — preserve verbatim OS path without calling `.trim()`.
       const rawDir = input.localDirectoryPath;
-      if (!rawDir?.trim() || hasControlChars(rawDir)) {
+      if (!rawDir?.trim() || hasControlChar(rawDir)) {
         throw new HttpError(
           400,
           'INVALID_PLUGIN_DIR',
@@ -3494,6 +3478,13 @@ export class CliExtensionsService {
         );
       }
       const candidate = candidates[0];
+      if (!candidate) {
+        throw new HttpError(
+          404,
+          'SKILL_PREVIEW_EMPTY',
+          '该链接中未发现可安装的技能定义。',
+        );
+      }
       const rawSkillName =
         candidate.name?.trim() ||
         path.basename(candidate.sub_path || url) ||
@@ -3652,14 +3643,14 @@ export class CliExtensionsService {
         const nameMatches = userSkills.filter(
           (s) => this.skillRecordsById.get(s.id)?.name === installedName,
         );
-        if (nameMatches.length === 1) {
+        if (nameMatches.length === 1 && nameMatches[0]) {
           return nameMatches[0];
         }
         if (nameMatches.length > 1) {
           const newlyAdded = nameMatches.filter(
             (s) => !preInstallIds.has(s.id),
           );
-          if (newlyAdded.length === 1) return newlyAdded[0];
+          if (newlyAdded.length === 1 && newlyAdded[0]) return newlyAdded[0];
         }
       }
 

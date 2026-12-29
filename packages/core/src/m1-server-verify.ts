@@ -29,6 +29,7 @@ import type {
 } from '@tiny-bunny/shared-contract';
 
 import { resolveIsolatedDataDir } from './data-dir.js';
+import { verifyAtomicWrite } from './fs/atomic-write-verify.js';
 import { PureHistoryStore } from './history/index.js';
 import {
   getIpcDescriptorPath,
@@ -249,6 +250,11 @@ export async function runM1ServerVerify(
     });
 
     // 1. ipc.json atomic write & structure
+    verifyAtomicWrite(dataDir);
+    pass(
+      'Shared atomic text/JSON writer (parent mkdir, 0o600 mode, EPERM/EBUSY/EACCES retry, failure .tmp cleanup) verified',
+    );
+
     const ipc = readIpcDescriptor(dataDir);
     assert.ok(ipc, 'ipc.json must exist after server startup');
     assert.equal(ipc.schemaVersion, 1);

@@ -1,17 +1,11 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import type {
   MiniAppAgentCallerContext,
   MiniAppAgentHostBridge,
 } from '@mavis/local-runtime-v2';
+
 import type {
   MiniAppAgentAccessScope,
   MiniAppAgentAgentOption,
@@ -32,8 +26,8 @@ import type {
   MiniAppAgentSessionInfo,
   MiniAppAgentSessionsResult,
 } from '@tiny-bunny/core-contract';
-
 import { normalizeAppDetailAgentName } from '../agents/app-detail.js';
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 
 export const MAX_AGENT_RUN_TEXT_LENGTH = 100_000;
 export const DEFAULT_AGENT_CONCURRENCY = 4;
@@ -393,44 +387,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
     return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
-}
-
-function writeJsonAtomic(filePath: string, data: unknown): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const payload = `${JSON.stringify(data, null, 2)}\n`;
-  try {
-    writeFileSync(tempPath, payload, 'utf8');
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      try {
-        renameSync(tempPath, filePath);
-        return;
-      } catch (error) {
-        lastError = error;
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (
-          attempt < 5 &&
-          (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
-        ) {
-          const until = Date.now() + 20 * attempt;
-          while (Date.now() < until) {
-            // brief Windows rename backoff
-          }
-          continue;
-        }
-        throw error;
-      }
-    }
-    throw lastError;
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) unlinkSync(tempPath);
-    } catch {
-      // ignore
-    }
-    throw error;
-  }
 }
 
 function cloneModelSelection(

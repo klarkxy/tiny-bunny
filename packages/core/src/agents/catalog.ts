@@ -1,16 +1,9 @@
-import { randomUUID } from 'node:crypto';
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 
 import type { CreateLocalRuntimeHostOptions } from '@mavis/local-runtime-v2/process-local';
 
+import { writeTextAtomic } from '../fs/atomic-write.js';
 import { normalizeAppDetailAgentName } from './app-detail.js';
 import {
   normalizeUniqueStringList,
@@ -87,11 +80,11 @@ function stripHtmlCommentDelimiters(raw: string): string {
  * and control characters so untrusted plugin metadata cannot break catalog framing or inject
  * prompt/Markdown structures.
  */
-function replaceControlChars(text: string): string {
+function replaceControlCharsWithSpace(input: string): string {
   let out = '';
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    out += code <= 0x1f || code === 0x7f ? ' ' : text[i];
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    out += code <= 0x1f || code === 0x7f ? ' ' : input[i];
   }
   return out;
 }
@@ -101,7 +94,7 @@ function sanitizeCatalogInlineText(
   maxChars: number,
   fallback: string,
 ): string {
-  const cleaned = replaceControlChars(stripHtmlCommentDelimiters(raw))
+  const cleaned = replaceControlCharsWithSpace(stripHtmlCommentDelimiters(raw))
     .replace(/[`*_~[\]#>|\\]/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim();
@@ -206,26 +199,6 @@ export function buildBunnySystemPromptOverrides(
   };
 }
 
-function writeFileAtomically(filePath: string, content: string): void {
-  const dir = path.dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const tempPath = path.join(
-    dir,
-    `.agents-md-tmp-${process.pid}-${randomUUID().slice(0, 8)}`,
-  );
-  try {
-    writeFileSync(tempPath, content, 'utf8');
-    renameSync(tempPath, filePath);
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) rmSync(tempPath, { force: true });
-    } catch {
-      // Ignore cleanup failure; rethrow original write error.
-    }
-    throw error;
-  }
-}
-
 interface FencedLinePair {
   readonly startLine: number;
   readonly endLine: number;
@@ -242,7 +215,7 @@ function findValidManagedFencePairs(
   const pairs: FencedLinePair[] = [];
   let openStartLine = -1;
   for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
+    const trimmed = lines[i]?.trim() ?? '';
     if (trimmed === CAPABILITY_CATALOG_BLOCK_START) {
       openStartLine = i;
     } else if (
@@ -288,6 +261,7 @@ export function syncBunnyGlobalInstructionsCatalog(
     let cursor = 0;
     for (let idx = 0; idx < pairs.length; idx += 1) {
       const pair = pairs[idx];
+      if (!pair) continue;
       const userChunk = lines.slice(cursor, pair.startLine).join('\n').trim();
       if (userChunk) segments.push(userChunk);
       if (idx === lastPairIndex && managedBlock) {
@@ -314,7 +288,7 @@ export function syncBunnyGlobalInstructionsCatalog(
     rmSync(filePath, { force: true });
     return { filePath, updated: true };
   }
-  writeFileAtomically(filePath, normalizedNext);
+  writeTextAtomic(filePath, normalizedNext, { tempPrefix: '.agents-md-tmp-' });
   return { filePath, updated: true };
 }
 

@@ -1,19 +1,14 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   accessSync,
-  chmodSync,
   closeSync,
   existsSync,
   constants as fsConstants,
-  mkdirSync,
   openSync,
   readFileSync,
   readSync,
   realpathSync,
-  renameSync,
   statSync,
-  unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -26,6 +21,7 @@ import {
   canonicalizePathWithExistingAncestor,
   isSameOrSubpath,
 } from '../data-dir.js';
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 import { HttpError } from './validation.js';
 
 export const MAX_ATTACHMENT_COUNT = 20;
@@ -283,14 +279,17 @@ function classifyAttachment(filePath: string): {
     return { mimeType: sniffed.mimeType, kind: sniffed.kind };
   }
 
-  if (Object.hasOwn(IMAGE_MIME_BY_EXT, ext)) {
-    return { mimeType: IMAGE_MIME_BY_EXT[ext], kind: 'image' };
+  const imageMime = IMAGE_MIME_BY_EXT[ext];
+  if (imageMime !== undefined) {
+    return { mimeType: imageMime, kind: 'image' };
   }
-  if (Object.hasOwn(VIDEO_MIME_BY_EXT, ext)) {
-    return { mimeType: VIDEO_MIME_BY_EXT[ext], kind: 'video' };
+  const videoMime = VIDEO_MIME_BY_EXT[ext];
+  if (videoMime !== undefined) {
+    return { mimeType: videoMime, kind: 'video' };
   }
-  if (Object.hasOwn(FILE_MIME_BY_EXT, ext)) {
-    return { mimeType: FILE_MIME_BY_EXT[ext], kind: 'file' };
+  const fileMime = FILE_MIME_BY_EXT[ext];
+  if (fileMime !== undefined) {
+    return { mimeType: fileMime, kind: 'file' };
   }
   return { mimeType: 'application/octet-stream', kind: 'file' };
 }
@@ -318,49 +317,6 @@ function sameResolvedPath(
     normalizeStoredRealPath(currentRealPath) ===
     normalizeStoredRealPath(storedRealPath)
   );
-}
-
-function writeJsonAtomic(filePath: string, data: unknown): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const payload = `${JSON.stringify(data, null, 2)}\n`;
-  try {
-    writeFileSync(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
-    try {
-      chmodSync(tempPath, 0o600);
-    } catch {
-      // Best-effort on Windows.
-    }
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      try {
-        renameSync(tempPath, filePath);
-        return;
-      } catch (error) {
-        lastError = error;
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (
-          attempt < 5 &&
-          (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
-        ) {
-          const until = Date.now() + 20 * attempt;
-          while (Date.now() < until) {
-            // brief Windows retry
-          }
-          continue;
-        }
-        throw error;
-      }
-    }
-    throw lastError;
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) unlinkSync(tempPath);
-    } catch {
-      // ignore
-    }
-    throw error;
-  }
 }
 
 function toUpstreamAttachment(
@@ -457,7 +413,7 @@ export class AttachmentRegistry {
       schemaVersion: 1,
       records: Object.fromEntries(this.records.entries()),
     };
-    writeJsonAtomic(this.filePath, file);
+    writeJsonAtomic(this.filePath, file, { mode: 0o600 });
   }
 
   private validateAndInspectFile(rawPath: string): {

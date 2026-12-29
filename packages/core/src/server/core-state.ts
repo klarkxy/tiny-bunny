@@ -1,13 +1,11 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
+  type Dirent,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -103,6 +101,7 @@ import type {
   UpdateQueuedMessageInput,
   Wish,
 } from '@tiny-bunny/shared-contract';
+
 import {
   type AgentModelSpec,
   type FourTierModelConfig,
@@ -114,6 +113,7 @@ import {
   assertSafeIsolatedDataDir,
   enforceZeroTelemetryEnvironment,
 } from '../data-dir.js';
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 import { PureHistoryStore } from '../history/pure-history-store.js';
 import {
   MiniAppAgentGateway,
@@ -261,7 +261,7 @@ function readLocalMiniAppManifestMetadata(
   const pluginsRoot = path.join(dataDir, 'plugins');
   if (!existsSync(pluginsRoot)) return result;
 
-  let entries: import('node:fs').Dirent[];
+  let entries: Dirent[];
   try {
     entries = readdirSync(pluginsRoot, { withFileTypes: true });
   } catch {
@@ -628,44 +628,6 @@ function createInitialPersistedState(): PersistedCoreState {
     notices: [],
     sessionMessages: {},
   };
-}
-
-function writeJsonAtomic(filePath: string, data: unknown): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const payload = `${JSON.stringify(data, null, 2)}\n`;
-  try {
-    writeFileSync(tempPath, payload, 'utf8');
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      try {
-        renameSync(tempPath, filePath);
-        return;
-      } catch (error) {
-        lastError = error;
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (
-          attempt < 5 &&
-          (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')
-        ) {
-          const until = Date.now() + 20 * attempt;
-          while (Date.now() < until) {
-            // brief Windows retry
-          }
-          continue;
-        }
-        throw error;
-      }
-    }
-    throw lastError;
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) unlinkSync(tempPath);
-    } catch {
-      // ignore cleanup error
-    }
-    throw error;
-  }
 }
 
 function extractStreamFrameUpdate(frame: SessionStreamFrameView): {
@@ -2972,16 +2934,13 @@ export class TinyBunnyCoreEngine {
 
   private upsertMiniAppRecord(app: MiniApp): MiniApp {
     const idx = this.state.board.miniapps.findIndex((a) => a.id === app.id);
-    let savedApp: MiniApp;
     if (idx >= 0) {
-      savedApp = {
+      this.state.board.miniapps[idx] = {
         ...this.state.board.miniapps[idx],
         ...app,
       };
-      this.state.board.miniapps[idx] = savedApp;
     } else {
-      savedApp = { ...app };
-      this.state.board.miniapps.push(savedApp);
+      this.state.board.miniapps.push({ ...app });
     }
     this.settings.syncConnection({
       id: app.id,
@@ -2991,7 +2950,15 @@ export class TinyBunnyCoreEngine {
       state: app.state === 'failed' ? 'needs-attention' : 'connected',
     });
     this.persistState();
-    return savedApp;
+    const updated = this.state.board.miniapps.find((a) => a.id === app.id);
+    if (!updated) {
+      throw new HttpError(
+        500,
+        'INTERNAL_ERROR',
+        `MiniApp "${app.id}" missing after board update.`,
+      );
+    }
+    return updated;
   }
 
   private async ensureMiniAppDetailAgentRegistered(
@@ -4738,17 +4705,16 @@ export class TinyBunnyCoreEngine {
         );
       }
 
-      const reorderedMessages = input.messageIds.flatMap((id) => {
-        const msg = byId.get(id);
-        return msg ? [msg] : [];
-      });
       const nextState: PersistedCoreState = {
         ...this.state,
         queues: {
           ...this.state.queues,
           [conversationId]: {
             revisionSeq: currentQueue.revisionSeq + 1,
-            messages: reorderedMessages,
+            messages: input.messageIds.flatMap((id) => {
+              const found = byId.get(id);
+              return found ? [found] : [];
+            }),
           },
         },
       };
@@ -5410,10 +5376,10 @@ export class TinyBunnyCoreEngine {
         const hadQueued =
           (this.state.queues[BUNNY_CONVERSATION_ID]?.messages.length ?? 0) > 0;
         const nextQueues = { ...this.state.queues };
-        const prevBunnyQueue = nextQueues[BUNNY_CONVERSATION_ID];
-        if (hadQueued && prevBunnyQueue) {
+        const prevQueue = nextQueues[BUNNY_CONVERSATION_ID];
+        if (hadQueued && prevQueue) {
           nextQueues[BUNNY_CONVERSATION_ID] = {
-            revisionSeq: prevBunnyQueue.revisionSeq + 1,
+            revisionSeq: prevQueue.revisionSeq + 1,
             messages: [],
           };
         }
@@ -5515,16 +5481,24 @@ export class TinyBunnyCoreEngine {
             preservedSegmentId,
           };
         }
-      } else if (this.runtimeLifecycleBridgeOverride?.createHiddenSession) {
+      } else if (hasSessionBridge) {
         try {
           const agentName = normalizeAppDetailAgentName(appId);
           const { workspaceDir } = this.resolveEffectiveChatWorkspace();
-          const created =
-            await this.runtimeLifecycleBridgeOverride.createHiddenSession({
-              appId,
-              agentName,
-              workspaceDir,
-            });
+          const createHiddenSession =
+            this.runtimeLifecycleBridgeOverride?.createHiddenSession;
+          if (!createHiddenSession) {
+            return {
+              status: 'failed',
+              code: 'reset-failed',
+              preservedSegmentId,
+            };
+          }
+          const created = await createHiddenSession({
+            appId,
+            agentName,
+            workspaceDir,
+          });
           if (!created.sessionId?.trim()) {
             return {
               status: 'failed',
@@ -5579,10 +5553,10 @@ export class TinyBunnyCoreEngine {
         hadQueued =
           (getOwn(this.state.queues, conversationId)?.messages.length ?? 0) > 0;
         const nextQueues = { ...this.state.queues };
-        const prevMiniAppQueue = nextQueues[conversationId];
-        if (hadQueued && prevMiniAppQueue) {
+        const prevQueue = nextQueues[conversationId];
+        if (hadQueued && prevQueue) {
           nextQueues[conversationId] = {
-            revisionSeq: prevMiniAppQueue.revisionSeq + 1,
+            revisionSeq: prevQueue.revisionSeq + 1,
             messages: [],
           };
         }
@@ -5721,10 +5695,10 @@ export class TinyBunnyCoreEngine {
       const hadQueued =
         (this.state.queues[BUNNY_CONVERSATION_ID]?.messages.length ?? 0) > 0;
       const nextQueues = { ...this.state.queues };
-      const prevBunnyQueue = nextQueues[BUNNY_CONVERSATION_ID];
-      if (hadQueued && prevBunnyQueue) {
+      const prevQueue = nextQueues[BUNNY_CONVERSATION_ID];
+      if (hadQueued && prevQueue) {
         nextQueues[BUNNY_CONVERSATION_ID] = {
-          revisionSeq: prevBunnyQueue.revisionSeq + 1,
+          revisionSeq: prevQueue.revisionSeq + 1,
           messages: [],
         };
       }
@@ -5883,10 +5857,10 @@ export class TinyBunnyCoreEngine {
         hadQueued =
           (getOwn(this.state.queues, conversationId)?.messages.length ?? 0) > 0;
         const nextQueues = { ...this.state.queues };
-        const prevMiniAppTurnOverQueue = nextQueues[conversationId];
-        if (hadQueued && prevMiniAppTurnOverQueue) {
+        const prevQueue = nextQueues[conversationId];
+        if (hadQueued && prevQueue) {
           nextQueues[conversationId] = {
-            revisionSeq: prevMiniAppTurnOverQueue.revisionSeq + 1,
+            revisionSeq: prevQueue.revisionSeq + 1,
             messages: [],
           };
         }
@@ -6570,9 +6544,9 @@ export class TinyBunnyCoreEngine {
   }): MiniAppAgentSessionInfo | undefined {
     if (input.inChat !== true) return undefined;
     const all = this.listVisibleUserSessions();
-    const trimmedHostSessionId = input.hostSessionId?.trim();
-    if (trimmedHostSessionId) {
-      const exact = all.find((s) => s.sessionId === trimmedHostSessionId);
+    const requestedHostSessionId = input.hostSessionId?.trim();
+    if (requestedHostSessionId) {
+      const exact = all.find((s) => s.sessionId === requestedHostSessionId);
       if (exact) return exact;
     }
     const detail = getOwn(this.state.details, input.appId);

@@ -1,15 +1,9 @@
-import { randomUUID } from 'node:crypto';
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import type { CreatedLocalRuntimeHost } from '@mavis/local-runtime-v2/process-local';
+
+import { writeTextAtomic } from '../fs/atomic-write.js';
 
 export const TINY_BUNNY_ROLE_AGENT_NAMES = {
   planner: 'planner',
@@ -332,26 +326,6 @@ export function serializeCanonicalAgentMarkdown(
     : `${lines.join('\n')}\n`;
 }
 
-function writeFileAtomically(filePath: string, content: string): void {
-  const dir = path.dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const tempPath = path.join(
-    dir,
-    `.agent-md-tmp-${process.pid}-${randomUUID().slice(0, 8)}`,
-  );
-  try {
-    writeFileSync(tempPath, content, 'utf8');
-    renameSync(tempPath, filePath);
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) rmSync(tempPath, { force: true });
-    } catch {
-      // Ignore cleanup failure; rethrow original write error.
-    }
-    throw error;
-  }
-}
-
 /**
  * Idempotently creates or updates a Custom Agent via its canonical `<dataDir>/agents/<name>/agent.md`.
  *
@@ -381,10 +355,14 @@ export async function upsertCanonicalLocalAgent(
 
   let action: AgentSyncAction;
   if (!existed) {
-    writeFileAtomically(agentFilePath, serialized);
+    writeTextAtomic(agentFilePath, serialized, {
+      tempPrefix: '.agent-md-tmp-',
+    });
     action = 'created';
   } else if (currentContent !== serialized) {
-    writeFileAtomically(agentFilePath, serialized);
+    writeTextAtomic(agentFilePath, serialized, {
+      tempPrefix: '.agent-md-tmp-',
+    });
     action = 'updated';
   } else {
     action = 'unchanged';
