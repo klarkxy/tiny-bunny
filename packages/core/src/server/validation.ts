@@ -511,7 +511,7 @@ function validateModelSettings(raw: unknown): ModelSettings {
   );
 }
 
-function hasControlChars(value: string): boolean {
+function hasControlCharacters(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
     if (code <= 0x1f || code === 0x7f) {
@@ -520,21 +520,36 @@ function hasControlChars(value: string): boolean {
   }
   return false;
 }
-const FORBIDDEN_OBJECT_KEYS = new Set([
-  '__proto__',
-  'prototype',
-  'constructor',
-]);
-const KNOWN_PROVIDER_IDS = new Set([
-  'minimax',
-  'openai',
-  'anthropic',
-  'custom-openai',
-]);
-const CONFIGURABLE_ENDPOINT_PROVIDER_IDS = new Set(['openai', 'custom-openai']);
+const IPV4_LOOPBACK_RE =
+  /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/u;
 
 /**
- * Validates an optional custom provider endpoint base URL.
+ * Returns true if `rawUrl` is a valid `http://` or `https://` URL pointing to a loopback host
+ * (`localhost`, `127.0.0.0/8`, or `::1`).
+ */
+export function isLoopbackUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, '');
+  return (
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '0:0:0:0:0:0:0:1' ||
+    IPV4_LOOPBACK_RE.test(host)
+  );
+}
+
+/**
+ * Validates an optional provider endpoint base URL.
  * Empty string is allowed (explicitly clears the endpoint); non-empty values must be valid
  * `http://` or `https://` URLs without embedded credentials.
  */
@@ -554,7 +569,7 @@ export function validateProviderBaseUrl(
       `${field} exceeds maximum length (2048).`,
     );
   }
-  if (hasControlChars(trimmed)) {
+  if (hasControlCharacters(trimmed)) {
     throw new HttpError(
       400,
       'VALIDATION_ERROR',
@@ -596,62 +611,6 @@ export function validateProviderBaseUrl(
 }
 
 /**
- * Validates, trims, and deduplicates a provider model ID list.
- */
-export function validateProviderModels(
-  raw: unknown,
-  field = 'models',
-): readonly string[] {
-  if (!Array.isArray(raw)) {
-    throw new HttpError(
-      400,
-      'VALIDATION_ERROR',
-      `${field} must be an array of strings.`,
-    );
-  }
-  if (raw.length > 200) {
-    throw new HttpError(
-      400,
-      'VALIDATION_ERROR',
-      `${field} exceeds maximum count (200).`,
-    );
-  }
-  const seen = new Set<string>();
-  const cleaned: string[] = [];
-  for (let idx = 0; idx < raw.length; idx += 1) {
-    const item = raw[idx];
-    if (typeof item !== 'string') {
-      throw new HttpError(
-        400,
-        'VALIDATION_ERROR',
-        `${field}[${idx}] must be a string.`,
-      );
-    }
-    if (hasControlChars(item)) {
-      throw new HttpError(
-        400,
-        'VALIDATION_ERROR',
-        `${field}[${idx}] must not contain control characters.`,
-      );
-    }
-    const trimmed = item.trim();
-    if (!trimmed) continue;
-    if (trimmed.length > 256) {
-      throw new HttpError(
-        400,
-        'VALIDATION_ERROR',
-        `${field}[${idx}] exceeds maximum length (256).`,
-      );
-    }
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
-      cleaned.push(trimmed);
-    }
-  }
-  return cleaned;
-}
-
-/**
  * Runtime schema validation for `PUT /v1/settings`.
  * Enforces zero-telemetry invariant (`telemetry: false` cannot be overridden) and rejects unknown/sensitive overrides.
  */
@@ -675,81 +634,6 @@ export function validateSettingsChange(raw: unknown): SettingsChange {
     case 'models': {
       assertOnlyKeys(raw, ['kind', 'roles'], 'settings(models)');
       return { kind: 'models', roles: validateModelSettings(raw.roles) };
-    }
-    case 'set-key': {
-      assertOnlyKeys(raw, ['kind', 'providerId', 'value'], 'settings(set-key)');
-      const providerId = requireNonEmptyString(
-        raw.providerId,
-        'providerId',
-        128,
-      );
-      if (
-        FORBIDDEN_OBJECT_KEYS.has(providerId) ||
-        !KNOWN_PROVIDER_IDS.has(providerId)
-      ) {
-        throw new HttpError(
-          400,
-          'VALIDATION_ERROR',
-          `Unknown providerId "${providerId}".`,
-        );
-      }
-      const value = requireNonEmptyString(raw.value, 'value', 4096);
-      return { kind: 'set-key', providerId, value };
-    }
-    case 'remove-key': {
-      assertOnlyKeys(raw, ['kind', 'providerId'], 'settings(remove-key)');
-      const providerId = requireNonEmptyString(
-        raw.providerId,
-        'providerId',
-        128,
-      );
-      if (
-        FORBIDDEN_OBJECT_KEYS.has(providerId) ||
-        !KNOWN_PROVIDER_IDS.has(providerId)
-      ) {
-        throw new HttpError(
-          400,
-          'VALIDATION_ERROR',
-          `Unknown providerId "${providerId}".`,
-        );
-      }
-      return { kind: 'remove-key', providerId };
-    }
-    case 'configure-provider': {
-      assertOnlyKeys(
-        raw,
-        ['kind', 'providerId', 'baseUrl', 'models'],
-        'settings(configure-provider)',
-      );
-      const providerId = requireNonEmptyString(
-        raw.providerId,
-        'providerId',
-        128,
-      );
-      if (
-        FORBIDDEN_OBJECT_KEYS.has(providerId) ||
-        !CONFIGURABLE_ENDPOINT_PROVIDER_IDS.has(providerId)
-      ) {
-        throw new HttpError(
-          400,
-          'VALIDATION_ERROR',
-          `Provider "${providerId}" is not a supported custom-endpoint provider.`,
-        );
-      }
-      const baseUrl =
-        raw.baseUrl !== undefined
-          ? validateProviderBaseUrl(raw.baseUrl, 'baseUrl')
-          : undefined;
-      const models =
-        raw.models !== undefined
-          ? validateProviderModels(raw.models, 'models')
-          : undefined;
-      return {
-        kind: 'configure-provider',
-        providerId,
-        ...(baseUrl !== undefined ? { baseUrl } : {}),
-        ...(models !== undefined ? { models } : {}),
-      };
     }
     case 'connection': {
       assertOnlyKeys(raw, ['kind', 'id', 'enabled'], 'settings(connection)');

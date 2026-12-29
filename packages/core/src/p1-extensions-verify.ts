@@ -1127,13 +1127,9 @@ async function runP1ExtensionsVerify(
         .some((p) => p.id === 'p1d-demo-plugin'),
     );
 
-    // Regression (#2): if listInstalledPlugins fails during Settings connection toggle, MUST fail instead of faking local settings write
-    const origListInstalledForToggle =
-      liveHost.cliService.listInstalledPlugins.bind(liveHost.cliService);
-    liveHost.cliService.listInstalledPlugins = (async () => {
-      throw new Error('simulated runtime plugin list error');
-    }) as typeof liveHost.cliService.listInstalledPlugins;
-    const failedConnToggleRes = await rawHttpRequest({
+    // #49 Single authoritative switch: PUT /v1/settings { kind: 'connection' } MUST reject plugin IDs with 409
+    // instead of duplicating toggles or double-writing settings.json.
+    const rejectedConnToggleRes = await rawHttpRequest({
       port: server1.port,
       method: 'PUT',
       path: '/v1/settings',
@@ -1144,31 +1140,59 @@ async function runP1ExtensionsVerify(
         enabled: false,
       }),
     });
-    assert.ok(
-      failedConnToggleRes.status >= 500,
-      'Settings connection toggle must propagate error when runtime plugin listing fails',
+    assert.equal(
+      rejectedConnToggleRes.status,
+      409,
+      `Settings connection toggle for runtime plugin must be rejected with 409, got ${rejectedConnToggleRes.status}: ${rejectedConnToggleRes.body}`,
     );
-    liveHost.cliService.listInstalledPlugins = origListInstalledForToggle;
 
-    // Toggle plugin via Settings `connection` change -> must genuinely disable runtime plugin!
-    const settingsDisableRes = await rawHttpRequest({
+    // Disable via the SINGLE authoritative Extensions API -> verify runtime plugin disabled,
+    // read-only Settings projection updated, and settings.json on disk NOT written with plugin state!
+    const disableRes = await rawHttpRequest({
       port: server1.port,
       method: 'PUT',
-      path: '/v1/settings',
+      path: '/v1/cli/extensions/plugins/p1d-demo-plugin/enabled',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({
-        kind: 'connection',
-        id: 'p1d-demo-plugin',
-        enabled: false,
-      }),
+      body: JSON.stringify({ enabled: false }),
     });
-    assert.equal(settingsDisableRes.status, 200, settingsDisableRes.body);
-    const settingsAfterDisable = settingsDisableRes.json<Settings>();
+    assert.equal(disableRes.status, 200, disableRes.body);
+    assert.equal(disableRes.json<CliInstalledPlugin>().state, 'disabled');
+
+    const settingsAfterDisable = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'GET',
+        path: '/v1/settings',
+        headers: authHeaders(server1.ownerToken, server1.port),
+      })
+    ).json<Settings>();
     const connDisabled = settingsAfterDisable.connections.find(
       (c) => c.id === 'p1d-demo-plugin',
     );
-    assert.equal(connDisabled?.enabled, false);
-    assert.equal(connDisabled?.state, 'disconnected');
+    assert.ok(
+      connDisabled,
+      'Installed plugin must appear in read-only Settings connections projection',
+    );
+    assert.equal(connDisabled.enabled, false);
+    assert.equal(connDisabled.state, 'disconnected');
+    assert.equal(
+      connDisabled.managedBy,
+      'plugin',
+      'Projected plugin connection must carry managedBy=plugin ownership hint',
+    );
+
+    if (existsSync(server1.engine.settings.settingsPath)) {
+      const persistedSettingsJson = JSON.parse(
+        readFileSync(server1.engine.settings.settingsPath, 'utf8'),
+      ) as { connections?: Array<{ id?: string }> };
+      assert.equal(
+        (persistedSettingsJson.connections ?? []).some(
+          (c) => c.id === 'p1d-demo-plugin',
+        ),
+        false,
+        'Plugin toggle must never double-write plugin entries into settings.json',
+      );
+    }
 
     const installedAfterDisable = (
       await rawHttpRequest({
@@ -1181,10 +1205,10 @@ async function runP1ExtensionsVerify(
     assert.equal(
       installedAfterDisable.find((p) => p.id === 'p1d-demo-plugin')?.state,
       'disabled',
-      'Settings connection toggle must genuinely disable the runtime plugin',
+      'Extensions API toggle must genuinely disable the runtime plugin',
     );
 
-    // Re-enable via Extensions API & sync back to Settings connections
+    // Re-enable via Extensions API & confirm read-only projection updates cleanly
     const enableRes = await rawHttpRequest({
       port: server1.port,
       method: 'PUT',
@@ -2300,26 +2324,36 @@ async function runP1ExtensionsVerify(
       'Restarted skills list must include installed hub skill',
     );
 
-    // Regression (479a0400e4eb + 1a3c01c9fd3b): legacy state missing `managedPluginConnectionIds`
-    // MUST refuse offline toggle with 503 (never fake-write 200) and prune stale connections on first live sync.
-    const legacyDataDir = path.join(runRoot, 'legacy-conn-data');
-    mkdirSync(legacyDataDir, { recursive: true });
+    // #49: Standalone non-plugin connections stay toggleable via PUT /v1/settings { kind: 'connection' },
+    // while plugin-kind or plugin-directory connections are rejected with 409 in both offline and online modes,
+    // and private-extensions-state.json never duplicates plugin connection IDs.
+    const connSplitDataDir = path.join(runRoot, 'conn-split-data');
+    mkdirSync(path.join(connSplitDataDir, 'plugins', 'disk-plugin-conn'), {
+      recursive: true,
+    });
     writeFileSync(
-      path.join(legacyDataDir, 'settings.json'),
+      path.join(connSplitDataDir, 'settings.json'),
       JSON.stringify(
         {
           connections: [
             {
-              id: 'legacy-removed-plugin',
+              id: 'plugin-kind-entry',
               kind: 'plugin',
-              name: 'Legacy Removed Plugin',
+              name: 'Plugin Kind Entry',
               enabled: true,
               state: 'connected',
             },
             {
-              id: 'legacy-removed-miniapp',
+              id: 'disk-plugin-conn',
               kind: 'miniapp',
-              name: 'Legacy Removed MiniApp',
+              name: 'Disk Plugin MiniApp',
+              enabled: true,
+              state: 'connected',
+            },
+            {
+              id: 'standalone-non-plugin-conn',
+              kind: 'miniapp',
+              name: 'Standalone Non-Plugin Connection',
               enabled: true,
               state: 'connected',
             },
@@ -2330,136 +2364,103 @@ async function runP1ExtensionsVerify(
       ),
       'utf8',
     );
-    writeFileSync(
-      path.join(legacyDataDir, 'private-extensions-state.json'),
-      JSON.stringify({ version: 1, sessionMcpOverrides: {} }, null, 2),
-      'utf8',
-    );
 
-    const legacyOfflineServer = await startCoreServer({
-      dataDir: legacyDataDir,
+    const connOfflineServer = await startCoreServer({
+      dataDir: connSplitDataDir,
       runtimeMode: 'offline',
       enableLiveMcp: false,
       writeIpcFile: false,
     });
     try {
-      const legacyPluginToggle = await rawHttpRequest({
-        port: legacyOfflineServer.port,
+      const pluginKindToggle = await rawHttpRequest({
+        port: connOfflineServer.port,
         method: 'PUT',
         path: '/v1/settings',
         headers: authHeaders(
-          legacyOfflineServer.ownerToken,
-          legacyOfflineServer.port,
+          connOfflineServer.ownerToken,
+          connOfflineServer.port,
         ),
         body: JSON.stringify({
           kind: 'connection',
-          id: 'legacy-removed-plugin',
+          id: 'plugin-kind-entry',
           enabled: false,
         }),
       });
       assert.equal(
-        legacyPluginToggle.status,
-        503,
-        'Offline toggle of legacy plugin connection without managedPluginConnectionIds must return 503',
+        pluginKindToggle.status,
+        409,
+        'PUT /v1/settings connection toggle for plugin-kind entry must return 409',
       );
-      const legacyMiniAppToggle = await rawHttpRequest({
-        port: legacyOfflineServer.port,
+      const diskPluginToggle = await rawHttpRequest({
+        port: connOfflineServer.port,
         method: 'PUT',
         path: '/v1/settings',
         headers: authHeaders(
-          legacyOfflineServer.ownerToken,
-          legacyOfflineServer.port,
+          connOfflineServer.ownerToken,
+          connOfflineServer.port,
         ),
         body: JSON.stringify({
           kind: 'connection',
-          id: 'legacy-removed-miniapp',
+          id: 'disk-plugin-conn',
           enabled: false,
         }),
       });
       assert.equal(
-        legacyMiniAppToggle.status,
-        503,
-        'Offline toggle of unreconciled legacy miniapp connection must return 503',
+        diskPluginToggle.status,
+        409,
+        'PUT /v1/settings connection toggle for on-disk plugin directory must return 409',
       );
-      const legacySettingsStillIntact = (
-        await rawHttpRequest({
-          port: legacyOfflineServer.port,
-          method: 'GET',
-          path: '/v1/settings',
-          headers: authHeaders(
-            legacyOfflineServer.ownerToken,
-            legacyOfflineServer.port,
-          ),
-        })
-      ).json<Settings>();
+      const standaloneToggle = await rawHttpRequest({
+        port: connOfflineServer.port,
+        method: 'PUT',
+        path: '/v1/settings',
+        headers: authHeaders(
+          connOfflineServer.ownerToken,
+          connOfflineServer.port,
+        ),
+        body: JSON.stringify({
+          kind: 'connection',
+          id: 'standalone-non-plugin-conn',
+          enabled: false,
+        }),
+      });
       assert.equal(
-        legacySettingsStillIntact.connections.find(
-          (c) => c.id === 'legacy-removed-plugin',
-        )?.enabled,
-        true,
-        'Rejected offline plugin toggle must leave Settings connection state unchanged',
+        standaloneToggle.status,
+        200,
+        `Standalone non-plugin connection must remain toggleable via PUT /v1/settings, got ${standaloneToggle.status}: ${standaloneToggle.body}`,
       );
-      assert.equal(
-        legacySettingsStillIntact.connections.find(
-          (c) => c.id === 'legacy-removed-miniapp',
-        )?.enabled,
-        true,
-        'Rejected offline miniapp toggle must leave Settings connection state unchanged',
+      const standaloneConnAfter = standaloneToggle
+        .json<Settings>()
+        .connections.find((c) => c.id === 'standalone-non-plugin-conn');
+      assert.equal(standaloneConnAfter?.enabled, false);
+      assert.notEqual(
+        standaloneConnAfter?.managedBy,
+        'plugin',
+        'Standalone connection must not be tagged as plugin-managed',
       );
     } finally {
-      await legacyOfflineServer.close();
+      await connOfflineServer.close();
     }
 
-    const legacyLiveServer = await startCoreServer({
-      dataDir: legacyDataDir,
-      runtimeMode: 'live',
-      enableLiveMcp: false,
-      writeIpcFile: false,
-    });
-    try {
-      const reconciledRefreshRes = await rawHttpRequest({
-        port: legacyLiveServer.port,
-        method: 'POST',
-        path: '/v1/cli/extensions/plugins/refresh',
-        headers: authHeaders(
-          legacyLiveServer.ownerToken,
-          legacyLiveServer.port,
-        ),
-      });
-      assert.equal(reconciledRefreshRes.status, 200);
-      const settingsAfterLegacySync = (
-        await rawHttpRequest({
-          port: legacyLiveServer.port,
-          method: 'GET',
-          path: '/v1/settings',
-          headers: authHeaders(
-            legacyLiveServer.ownerToken,
-            legacyLiveServer.port,
-          ),
-        })
-      ).json<Settings>();
-      assert.equal(
-        settingsAfterLegacySync.connections.some(
-          (c) =>
-            c.id === 'legacy-removed-plugin' ||
-            c.id === 'legacy-removed-miniapp',
-        ),
-        false,
-        'First authoritative live sync (even empty list) must prune stale legacy plugin connections',
+    const installedOnLive =
+      await server2.engine.cliExtensions.listInstalledPlugins();
+    const liveSettingsConnections = server2.engine.getSettings().connections;
+    const projectedOnLive = liveSettingsConnections.filter(
+      (c) => c.managedBy === 'plugin',
+    );
+    assert.equal(
+      projectedOnLive.length,
+      installedOnLive.length,
+      `Projected plugin count must match installed plugins after restart (installed=${installedOnLive.length}, projected=${projectedOnLive.length})`,
+    );
+
+    const extStatePath = path.join(dataDir, 'private-extensions-state.json');
+    if (existsSync(extStatePath)) {
+      const rawExtState = readFileSync(extStatePath, 'utf8');
+      assert.ok(
+        !rawExtState.includes('managedPluginConnectionIds'),
+        'private-extensions-state.json must not duplicate plugin connection tracking lists',
       );
-      const persistedExtState = JSON.parse(
-        readFileSync(
-          path.join(legacyDataDir, 'private-extensions-state.json'),
-          'utf8',
-        ),
-      ) as { managedPluginConnectionIdsInitialized?: boolean };
-      assert.equal(
-        persistedExtState.managedPluginConnectionIdsInitialized,
-        true,
-        'First authoritative live sync must persist managedPluginConnectionIdsInitialized=true',
-      );
-    } finally {
-      await legacyLiveServer.close();
     }
 
     const homeMinimaxAfter = existsSync(homeMinimaxDir)
@@ -2471,7 +2472,7 @@ async function runP1ExtensionsVerify(
       '~/.minimax must remain completely untouched by P1-D verification',
     );
     pass(
-      'MCP/Skills restart readback, legacy plugin connection guard/reconciliation & ~/.minimax zero-touch isolation verified',
+      'MCP/Skills restart readback, single-authority plugin switch & standalone non-plugin connection guard verified',
     );
 
     console.log(
@@ -2499,6 +2500,7 @@ const parsedArgs = parseVerifyArgs(process.argv.slice(2));
 const strippedArgv: string[] = process.argv.slice(0, 2);
 for (let i = 2; i < process.argv.length; i += 1) {
   const arg = process.argv[i];
+  if (arg === undefined) continue;
   if (arg === '--data-dir') {
     i += 1;
     continue;

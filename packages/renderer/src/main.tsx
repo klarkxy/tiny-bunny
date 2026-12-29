@@ -416,14 +416,30 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     [],
   );
 
-  const refreshSettingsFromCore = useCallback(() => {
-    void liveBridge
-      .getSettings()
-      .then((updated) => {
+  const settingsReadSeqRef = useRef(0);
+  const settingsWriteSeqRef = useRef(0);
+  const inFlightSettingsWritesRef = useRef(0);
+  const settingsNeedsReconcileRef = useRef(false);
+
+  const refreshSettingsFromCore = useCallback(async (): Promise<
+    SettingsData | undefined
+  > => {
+    const readSeq = ++settingsReadSeqRef.current;
+    const startWriteSeq = settingsWriteSeqRef.current;
+    try {
+      const updated = await liveBridge.getSettings();
+      if (
+        readSeq === settingsReadSeqRef.current &&
+        settingsWriteSeqRef.current === startWriteSeq &&
+        inFlightSettingsWritesRef.current === 0
+      ) {
         shellRef.current = { ...shellRef.current, settings: updated };
         setLiveShell((prev) => ({ ...prev, settings: updated }));
-      })
-      .catch(() => undefined);
+      }
+      return updated;
+    } catch {
+      return undefined;
+    }
   }, [liveBridge]);
 
   const refreshHistory = useCallback(
@@ -641,7 +657,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, [liveBridge]);
 
   const handleExtensionsUpdated = useCallback(() => {
-    refreshSettingsFromCore();
+    void refreshSettingsFromCore();
     refreshSnapshotFromCore();
   }, [refreshSettingsFromCore, refreshSnapshotFromCore]);
 
@@ -793,8 +809,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   useEffect(() => {
     void conversationKey;
     void messages;
-    const activeCardId = card?.id;
-    void activeCardId;
+    void card?.id;
     if (
       typeof window === 'undefined' ||
       typeof window.requestAnimationFrame !== 'function'
@@ -838,10 +853,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               ...prev,
               details: { ...prev.details, [next.id]: detail },
             }));
-            const draftText = detail.draft;
-            if (typeof draftText === 'string' && draftText.length > 0) {
+            const detailDraft = detail.draft;
+            if (typeof detailDraft === 'string' && detailDraft.length > 0) {
               setDrafts((prev) =>
-                prev[targetKey] ? prev : { ...prev, [targetKey]: draftText },
+                prev[targetKey] ? prev : { ...prev, [targetKey]: detailDraft },
               );
             }
           })
@@ -1429,12 +1444,14 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }
 
   // Query whether the currently visible pending permission card supports "allowAlways".
-  const pendingPermissionCardId =
-    card?.kind === 'permission' ? card.id : undefined;
+  const pendingCardId = card?.id;
+  const pendingCardKind = card?.kind;
   useEffect(() => {
     const cliSecurity = liveBridge.cliSecurity;
-    if (!cliSecurity || !pendingPermissionCardId) return;
-    const targetCardId = pendingPermissionCardId;
+    if (!cliSecurity || !pendingCardId || pendingCardKind !== 'permission') {
+      return;
+    }
+    const targetCardId = pendingCardId;
     let cancelled = false;
     void cliSecurity
       .getPermissionOptions(targetCardId)
@@ -1457,7 +1474,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     return () => {
       cancelled = true;
     };
-  }, [liveBridge, pendingPermissionCardId]);
+  }, [liveBridge, pendingCardId, pendingCardKind]);
 
   function handleResolveCard(result: string, payload?: RequestResolution) {
     if (!card || !payload || submittingCardId === card.id) return;
@@ -1603,9 +1620,18 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   async function handleSettingsChange(
     change: SettingsChange,
   ): Promise<boolean> {
+    const writeSeq = ++settingsWriteSeqRef.current;
+    settingsReadSeqRef.current += 1;
+    inFlightSettingsWritesRef.current += 1;
     try {
       const updated = await liveBridge.updateSettings(change);
-      setLiveShell((prev) => ({ ...prev, settings: updated }));
+      if (writeSeq === settingsWriteSeqRef.current) {
+        settingsReadSeqRef.current += 1;
+        shellRef.current = { ...shellRef.current, settings: updated };
+        setLiveShell((prev) => ({ ...prev, settings: updated }));
+      } else {
+        settingsNeedsReconcileRef.current = true;
+      }
       if (change.kind === 'revoke-folder') {
         setPendingFolders((prev) => {
           let changed = false;
@@ -1618,12 +1644,24 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           return changed ? next : prev;
         });
       }
-      if (change.kind === 'set-key') notify('密钥已保存');
-      else if (change.kind === 'remove-key') notify('密钥已移除');
       return true;
     } catch (err) {
+      settingsNeedsReconcileRef.current = true;
       notify(err instanceof Error ? err.message : '保存设置失败');
       return false;
+    } finally {
+      inFlightSettingsWritesRef.current = Math.max(
+        0,
+        inFlightSettingsWritesRef.current - 1,
+      );
+      if (
+        settingsNeedsReconcileRef.current &&
+        inFlightSettingsWritesRef.current === 0
+      ) {
+        settingsNeedsReconcileRef.current = false;
+        // Reconcile authoritative state once overlapping or failed writes settle.
+        void refreshSettingsFromCore();
+      }
     }
   }
 

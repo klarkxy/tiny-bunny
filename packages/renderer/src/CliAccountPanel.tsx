@@ -215,6 +215,7 @@ export interface CliAccountPanelProps {
   readonly visible: boolean;
   readonly activeConversationId?: string;
   readonly showAdvisor?: boolean;
+  readonly modelsRefreshSeq?: number;
   readonly onNotify?: (message: string) => void;
   readonly onAccountUpdated?: () => void;
 }
@@ -224,6 +225,7 @@ export function CliAccountPanel({
   visible,
   activeConversationId,
   showAdvisor = false,
+  modelsRefreshSeq = 0,
   onNotify,
   onAccountUpdated,
 }: CliAccountPanelProps) {
@@ -477,6 +479,44 @@ export function CliAccountPanel({
       conversationIdOverride: activeConversationId,
     });
   }, [visible, modelScope, activeConversationId, loadModelsForScope]);
+
+  const lastModelsRefreshSeqRef = useRef(modelsRefreshSeq);
+
+  // Refresh the visible model catalog when Bunny's role model changes in Settings below.
+  // Clear dirty draft flag only when the user has not edited away from the currently active model
+  // (or when Bunny's global default was intentionally switched right below on the same page).
+  useEffect(() => {
+    if (!visible) return;
+    if (modelsRefreshSeq === lastModelsRefreshSeqRef.current) return;
+    lastModelsRefreshSeqRef.current = modelsRefreshSeq;
+    const currentActive = models.find((m) => m.selected);
+    const activeKey = currentActive
+      ? encodeModelKey(currentActive.providerId, currentActive.modelId)
+      : '';
+    const activeDerived = deriveDraftFromModelOption(currentActive);
+    const matchesActiveModel =
+      selectedModelKeyRef.current === activeKey &&
+      variantChoice === activeDerived.variant &&
+      effortChoice === activeDerived.effort &&
+      contextLimitDraft === activeDerived.contextLimit;
+    if (matchesActiveModel) {
+      modelDraftDirtyRef.current = false;
+    }
+    void loadModelsForScope(modelScope, {
+      preserveDraft: true,
+      conversationIdOverride: activeConversationId,
+    });
+  }, [
+    visible,
+    modelsRefreshSeq,
+    modelScope,
+    activeConversationId,
+    loadModelsForScope,
+    models,
+    variantChoice,
+    effortChoice,
+    contextLimitDraft,
+  ]);
 
   // Poll gently while either authorization flow is actively waiting.
   const isAuthorizing =
@@ -1125,6 +1165,9 @@ export function CliAccountPanel({
           : {}),
       };
       const applied = await cliAccount.selectModel(selection, capturedConvId);
+      // Notify parent immediately after selectModel commits so Settings queues the refresh
+      // barrier BEFORE any sibling role dropdown edit can submit stale Bunny roles.
+      onAccountUpdated?.();
       if (activeScopeKeyRef.current === capturedScopeKey) {
         modelDraftDirtyRef.current = false;
         await loadModelsForScope(capturedScope, {
@@ -1132,7 +1175,6 @@ export function CliAccountPanel({
           conversationIdOverride: capturedConvId,
         });
       }
-      onAccountUpdated?.();
       report(
         true,
         capturedConvId

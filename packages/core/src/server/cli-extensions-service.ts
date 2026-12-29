@@ -130,7 +130,7 @@ function hasControlChar(value: string): boolean {
   return false;
 }
 
-function hasForbiddenHeaderValueChar(value: string): boolean {
+function hasForbiddenHeaderChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
     if (code === 0x0d || code === 0x0a || code === 0x00) return true;
@@ -174,10 +174,6 @@ export interface CliExtensionsServiceDeps {
   readonly stopMiniAppIfRunning: (appId: string) => Promise<void>;
   readonly removeMiniAppFromBoard: (appId: string) => void;
   readonly refreshRuntimeCapabilities: () => Promise<void>;
-  readonly syncAuthoritativeConnection: (connection: Connection) => void;
-  readonly removeAuthoritativeConnection: (id: string) => void;
-  readonly listConnections: () => readonly Connection[];
-  readonly hasBoardMiniApp: (appId: string) => boolean;
   readonly onSkillsChanged?: () => void;
   readonly remoteSkillDnsLookup?: RemoteSkillDnsLookup;
 }
@@ -185,8 +181,6 @@ export interface CliExtensionsServiceDeps {
 interface PersistedExtensionsState {
   readonly version: 1;
   readonly sessionMcpOverrides: Record<string, readonly string[]>;
-  readonly managedPluginConnectionIds: readonly string[];
-  readonly managedPluginConnectionIdsInitialized: boolean;
 }
 
 interface InternalMcpEntry {
@@ -522,7 +516,7 @@ function validateHeadersRecord(
         `请求头名称 "${key}" 不合法。`,
       );
     }
-    if (typeof value !== 'string' || hasForbiddenHeaderValueChar(value)) {
+    if (typeof value !== 'string' || hasForbiddenHeaderChar(value)) {
       throw new HttpError(
         400,
         'VALIDATION_ERROR',
@@ -834,8 +828,6 @@ export class CliExtensionsService {
     const fallback: PersistedExtensionsState = {
       version: 1,
       sessionMcpOverrides: {},
-      managedPluginConnectionIds: [],
-      managedPluginConnectionIdsInitialized: false,
     };
     if (!existsSync(this.stateFilePath)) return fallback;
     try {
@@ -864,22 +856,9 @@ export class CliExtensionsService {
           overrides[convId] = cleaned;
         }
       }
-      const managedIds = Array.isArray(parsed.managedPluginConnectionIds)
-        ? [
-            ...new Set(
-              parsed.managedPluginConnectionIds.filter(
-                (x): x is string =>
-                  typeof x === 'string' && x.trim().length > 0,
-              ),
-            ),
-          ]
-        : [];
       return {
         version: 1,
         sessionMcpOverrides: { ...overrides },
-        managedPluginConnectionIds: managedIds,
-        managedPluginConnectionIdsInitialized:
-          parsed.managedPluginConnectionIdsInitialized === true,
       };
     } catch {
       return fallback;
@@ -2525,65 +2504,105 @@ export class CliExtensionsService {
   }
 
   /**
-   * Reconciles plugin-managed Settings connections against a COMPLETE authoritative plugin list
-   * (including when `plugins` is empty), removing connections whose plugins disappeared externally
-   * while leaving non-plugin connections untouched.
+   * Read-only in-memory display projection of installed runtime plugins.
+   * Never persisted to `settings.json` or `private-extensions-state.json` — runtime plugin state
+   * is the single source of truth.
    */
-  private syncInstalledPluginsToSettingsConnections(
+  private cachedPluginConnections: Connection[] = [];
+  private pluginProjectionEpoch = 0;
+  private pluginProjectionReadSeq = 0;
+  private lastCommittedPluginProjectionSeq = 0;
+
+  private commitPluginConnectionsProjection(
     plugins: readonly CliInstalledPlugin[],
+    startEpoch: number,
+    readSeq: number,
   ): void {
-    const currentIds = new Set(plugins.map((p) => p.id));
-    for (const prevManagedId of this.state.managedPluginConnectionIds) {
-      if (!currentIds.has(prevManagedId)) {
-        this.deps.removeAuthoritativeConnection(prevManagedId);
+    if (
+      this.pluginProjectionEpoch !== startEpoch ||
+      readSeq < this.lastCommittedPluginProjectionSeq
+    ) {
+      return;
+    }
+    this.lastCommittedPluginProjectionSeq = readSeq;
+    this.cachedPluginConnections = plugins.map((plugin) => ({
+      id: plugin.id,
+      kind: plugin.hasMiniApp ? 'miniapp' : 'plugin',
+      name: plugin.name,
+      enabled: plugin.state === 'enabled',
+      state:
+        plugin.state === 'needs-attention'
+          ? 'needs-attention'
+          : plugin.state === 'enabled'
+            ? 'connected'
+            : 'disconnected',
+      managedBy: 'plugin',
+    }));
+  }
+
+  private removeFromPluginConnectionsProjection(pluginId: string): void {
+    this.pluginProjectionEpoch += 1;
+    this.cachedPluginConnections = this.cachedPluginConnections.filter(
+      (item) => item.id !== pluginId,
+    );
+  }
+
+  private hasInstalledMiniAppManifestOnDisk(id: string): boolean {
+    const pluginsRoot = path.join(this.deps.dataDir, 'plugins');
+    if (!existsSync(pluginsRoot)) return false;
+    try {
+      for (const entry of readdirSync(pluginsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        const meta = readLocalPluginManifest(
+          path.join(pluginsRoot, entry.name),
+        );
+        if (meta && meta.name === id) return true;
       }
+    } catch {
+      // ignore scan errors
     }
-    // On first authoritative reconciliation (including empty plugin list) after upgrade from
-    // legacy state lacking `managedPluginConnectionIdsInitialized`, prune any stale legacy
-    // plugin-origin connections that were removed outside the app.
-    if (!this.state.managedPluginConnectionIdsInitialized) {
-      for (const existingConn of this.deps.listConnections()) {
-        if (currentIds.has(existingConn.id)) continue;
-        if (
-          existingConn.kind === 'plugin' ||
-          (existingConn.kind === 'miniapp' &&
-            !this.deps.hasBoardMiniApp(existingConn.id))
-        ) {
-          this.deps.removeAuthoritativeConnection(existingConn.id);
-        }
-      }
+    return false;
+  }
+
+  private hasPluginDirectoryOnDisk(id: string): boolean {
+    if (!SAFE_PLUGIN_NAME_RE.test(id)) return false;
+    const candidate = path.join(this.deps.dataDir, 'plugins', id);
+    try {
+      return lstatSync(candidate).isDirectory();
+    } catch {
+      return false;
     }
-    for (const plugin of plugins) {
-      this.deps.syncAuthoritativeConnection({
-        id: plugin.id,
-        kind: plugin.hasMiniApp ? 'miniapp' : 'plugin',
-        name: plugin.name,
-        enabled: plugin.state === 'enabled',
-        state:
-          plugin.state === 'needs-attention'
-            ? 'needs-attention'
-            : plugin.state === 'enabled'
-              ? 'connected'
-              : 'disconnected',
-      });
+  }
+
+  isKnownPluginId(id: string): boolean {
+    const trimmedId = id.trim();
+    if (!trimmedId) return false;
+    if (this.cachedPluginConnections.some((c) => c.id === trimmedId))
+      return true;
+    if (this.hasPluginDirectoryOnDisk(trimmedId)) {
+      return true;
     }
-    const nextManagedIds = [...currentIds].sort();
-    const prevSorted = [...this.state.managedPluginConnectionIds].sort();
-    const changed =
-      !this.state.managedPluginConnectionIdsInitialized ||
-      nextManagedIds.length !== prevSorted.length ||
-      nextManagedIds.some((id, idx) => id !== prevSorted[idx]);
-    if (changed) {
-      try {
-        this.updateState((current) => ({
-          ...current,
-          managedPluginConnectionIds: nextManagedIds,
-          managedPluginConnectionIdsInitialized: true,
-        }));
-      } catch {
-        // Best-effort tracking write.
-      }
-    }
+    return this.hasInstalledMiniAppManifestOnDisk(trimmedId);
+  }
+
+  private patchCachedPluginConnectionEnabled(
+    pluginId: string,
+    enabled: boolean,
+  ): void {
+    this.pluginProjectionEpoch += 1;
+    this.cachedPluginConnections = this.cachedPluginConnections.map((item) =>
+      item.id === pluginId
+        ? {
+            ...item,
+            enabled,
+            state: enabled ? 'connected' : 'disconnected',
+          }
+        : item,
+    );
+  }
+
+  getProjectedPluginConnections(): readonly Connection[] {
+    return this.cachedPluginConnections.map((c) => ({ ...c }));
   }
 
   async listMarketplacePlugins(
@@ -2622,9 +2641,13 @@ export class CliExtensionsService {
 
   async listInstalledPlugins(): Promise<readonly CliInstalledPlugin[]> {
     const host = await this.requireLiveHost();
+    const startEpoch = this.pluginProjectionEpoch;
+    const readSeq = ++this.pluginProjectionReadSeq;
     try {
       const resp = await host.cliService.listInstalledPlugins({ limit: 200 });
-      return await this.mapInstalledPlugins(host, resp.plugins ?? []);
+      const mapped = await this.mapInstalledPlugins(host, resp.plugins ?? []);
+      this.commitPluginConnectionsProjection(mapped, startEpoch, readSeq);
+      return mapped;
     } catch (error) {
       throw mapRuntimeError(error, '读取已安装插件列表失败。');
     }
@@ -2653,9 +2676,9 @@ export class CliExtensionsService {
         } catch (error) {
           throw mapRuntimeError(error, `安装市场插件 "${listingId}" 失败。`);
         }
+        this.pluginProjectionEpoch += 1;
         await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
         const installed = await this.listInstalledPlugins();
-        this.syncInstalledPluginsToSettingsConnections(installed);
         const found = installed.find(
           (p) => p.id === listingId && p.source === 'marketplace',
         );
@@ -2687,9 +2710,9 @@ export class CliExtensionsService {
         } catch (error) {
           throw mapRuntimeError(error, `启用本地插件 "${listingId}" 失败。`);
         }
+        this.pluginProjectionEpoch += 1;
         await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
         const installed = await this.listInstalledPlugins();
-        this.syncInstalledPluginsToSettingsConnections(installed);
         const found = installed.find(
           (p) => p.id === listingId && p.source === 'local',
         );
@@ -2827,16 +2850,14 @@ export class CliExtensionsService {
         } catch {
           // ignore cleanup failure
         }
-        try {
-          this.deps.removeAuthoritativeConnection(manifest.name);
-        } catch {
-          // ignore cleanup failure
-        }
+        this.removeFromPluginConnectionsProjection(manifest.name);
         await host.cliService.refreshPlugins().catch(() => undefined);
         await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
+        await this.refreshPluginConnectionsProjection().catch(() => undefined);
       };
 
       try {
+        this.pluginProjectionEpoch += 1;
         await host.cliService.refreshPlugins();
         const afterRefresh = await this.listInstalledPlugins();
         const discoveredLocal = afterRefresh.find(
@@ -2855,6 +2876,7 @@ export class CliExtensionsService {
             pluginName: manifest.name,
             source: InstalledPluginSource.LOCAL,
           });
+          this.pluginProjectionEpoch += 1;
         }
         const installed = await this.listInstalledPlugins();
         const found = installed.find(
@@ -2869,8 +2891,7 @@ export class CliExtensionsService {
           );
         }
         await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
-        this.syncInstalledPluginsToSettingsConnections(installed);
-        // Only clear rollback guard after durable connection sync succeeds so retries never hit 409.
+        // Clear rollback guard once install & runtime refresh succeed so retries never hit 409.
         createdTargetDir = undefined;
         try {
           this.deps.onSkillsChanged?.();
@@ -2933,12 +2954,14 @@ export class CliExtensionsService {
         );
       }
 
+      // Immediately reflect the committed toggle in the in-memory projection so even if the
+      // subsequent `listInstalledPlugins()` readback fails, `GET /v1/settings` never stays stale.
+      this.patchCachedPluginConnectionEnabled(trimmedId, enabled);
       if (!enabled) {
         this.deps.removeMiniAppFromBoard(trimmedId);
       }
       await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
       const installed = await this.listInstalledPlugins();
-      this.syncInstalledPluginsToSettingsConnections(installed);
       this.deps.onSkillsChanged?.();
       const updated = installed.find((p) => p.id === trimmedId);
       if (!updated) {
@@ -2953,75 +2976,66 @@ export class CliExtensionsService {
   }
 
   /**
-   * Called by `TinyBunnyCoreEngine.updateSettings({ kind: 'connection', id, enabled })` so toggling a
-   * plugin connection genuinely enables/disables the runtime plugin instead of falling back to local
-   * settings metadata when runtime is unavailable or fails to query.
+   * Guards `PUT /v1/settings { kind: 'connection', id, enabled }` so plugin-backed connections
+   * cannot be toggled or double-written through `settings.json`. Only standalone non-plugin
+   * connections may pass through to `SettingsStore`.
    */
-  async trySyncPluginConnectionToggle(
+  async assertNotPluginManagedConnection(
     id: string,
-    enabled: boolean,
-  ): Promise<boolean> {
+    existingConnection?: Connection,
+  ): Promise<void> {
     const trimmedId = id.trim();
-    const existingConn = this.deps
-      .listConnections()
-      .find((c) => c.id === trimmedId);
-    const isKnownManagedPlugin =
-      this.state.managedPluginConnectionIds.includes(trimmedId);
+    const isCachedPlugin = this.cachedPluginConnections.some(
+      (c) => c.id === trimmedId,
+    );
     const hasPluginDirOnDisk =
-      SAFE_PLUGIN_NAME_RE.test(trimmedId) &&
-      existsSync(path.join(this.deps.dataDir, 'plugins', trimmedId));
-    // Before the first authoritative plugin sync completes, any pre-existing Settings connection
-    // could belong to a legacy pre-upgrade plugin and must never fall back to a fake local toggle.
-    const isLegacyUnreconciledConnection =
-      !this.state.managedPluginConnectionIdsInitialized &&
-      Boolean(existingConn);
-    const isPluginBackedConnection =
-      isKnownManagedPlugin ||
-      existingConn?.kind === 'plugin' ||
-      isLegacyUnreconciledConnection ||
-      hasPluginDirOnDisk;
+      this.hasPluginDirectoryOnDisk(trimmedId) ||
+      this.hasInstalledMiniAppManifestOnDisk(trimmedId);
+    const isPluginKind =
+      existingConnection?.kind === 'plugin' ||
+      existingConnection?.managedBy === 'plugin';
+    const suspectedPlugin =
+      isCachedPlugin || hasPluginDirOnDisk || isPluginKind;
+
+    if (suspectedPlugin) {
+      throw new HttpError(
+        409,
+        'PLUGIN_MANAGED_BY_EXTENSIONS',
+        `插件 "${trimmedId}" 的启停仅允许通过扩展管理接口（/v1/cli/extensions/plugins/${trimmedId}/enabled）操作。`,
+      );
+    }
 
     if (this.deps.isOfflineMode()) {
-      if (isPluginBackedConnection) {
-        throw new HttpError(
-          503,
-          'RUNTIME_UNAVAILABLE',
-          '离线模式下无法启停运行时插件，请先启动运行时。',
-        );
-      }
-      return false;
+      return;
+    }
+
+    const host = this.deps.getLiveRuntimeHost();
+    if (!host) {
+      return;
     }
 
     let rawInstalled: { readonly plugins?: readonly InstalledPluginSummary[] };
     try {
-      const host = await this.requireLiveHost();
       rawInstalled = await host.cliService.listInstalledPlugins({ limit: 200 });
     } catch (error) {
-      if (isPluginBackedConnection) {
-        throw mapRuntimeError(
-          error,
-          `读取已安装插件列表失败，无法确认连接 "${trimmedId}" 归属。`,
-        );
+      // Allow toggling a confirmed standalone connection already persisted in `settings.json`
+      // when it is not a plugin on disk or in projection cache; fail closed for unknown IDs.
+      if (existingConnection && !suspectedPlugin) {
+        return;
       }
-      // Confirmed non-plugin connections (or unknown IDs that will 404 in settings) are not blocked.
-      return false;
-    }
-
-    const exists = (rawInstalled.plugins ?? []).some(
-      (p) => p.name === trimmedId,
-    );
-    if (exists) {
-      await this.setPluginEnabled(trimmedId, enabled);
-      return true;
-    }
-    if (isKnownManagedPlugin || existingConn?.kind === 'plugin') {
-      throw new HttpError(
-        404,
-        'PLUGIN_NOT_FOUND',
-        `插件 "${trimmedId}" 已不在已安装列表中，请刷新插件列表后重试。`,
+      throw mapRuntimeError(
+        error,
+        `读取已安装插件列表失败，无法确认连接 "${trimmedId}" 归属。`,
       );
     }
-    return false;
+
+    if ((rawInstalled.plugins ?? []).some((p) => p.name === trimmedId)) {
+      throw new HttpError(
+        409,
+        'PLUGIN_MANAGED_BY_EXTENSIONS',
+        `插件 "${trimmedId}" 的启停仅允许通过扩展管理接口（/v1/cli/extensions/plugins/${trimmedId}/enabled）操作。`,
+      );
+    }
   }
 
   async uninstallPlugin(id: string): Promise<void> {
@@ -3055,24 +3069,10 @@ export class CliExtensionsService {
       }
 
       this.deps.removeMiniAppFromBoard(trimmedId);
-      this.deps.removeAuthoritativeConnection(trimmedId);
-      const nextManaged = this.state.managedPluginConnectionIds.filter(
-        (item) => item !== trimmedId,
-      );
-      if (nextManaged.length !== this.state.managedPluginConnectionIds.length) {
-        try {
-          this.updateState((current) => ({
-            ...current,
-            managedPluginConnectionIds:
-              current.managedPluginConnectionIds.filter(
-                (item) => item !== trimmedId,
-              ),
-          }));
-        } catch {
-          // Best-effort tracking update.
-        }
-      }
+      this.removeFromPluginConnectionsProjection(trimmedId);
       await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
+      // Re-sync the full projection under the new epoch so no concurrent plugin toggle is lost.
+      await this.refreshPluginConnectionsProjection().catch(() => undefined);
       this.deps.onSkillsChanged?.();
     });
   }
@@ -3085,20 +3085,22 @@ export class CliExtensionsService {
       } catch (error) {
         throw mapRuntimeError(error, '刷新插件目录失败。');
       }
+      this.pluginProjectionEpoch += 1;
       await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
       const installed = await this.listInstalledPlugins();
-      this.syncInstalledPluginsToSettingsConnections(installed);
       this.deps.onSkillsChanged?.();
       return installed;
     });
   }
 
-  async syncConnectionsFromInstalledPlugins(): Promise<void> {
+  async refreshPluginConnectionsProjection(): Promise<void> {
     const host = this.deps.getLiveRuntimeHost();
     if (!host) return;
+    const startEpoch = this.pluginProjectionEpoch;
+    const readSeq = ++this.pluginProjectionReadSeq;
     const resp = await host.cliService.listInstalledPlugins({ limit: 200 });
     const installed = await this.mapInstalledPlugins(host, resp.plugins ?? []);
-    this.syncInstalledPluginsToSettingsConnections(installed);
+    this.commitPluginConnectionsProjection(installed, startEpoch, readSeq);
   }
 
   // ---------------------------------------------------------------------------
