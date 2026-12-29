@@ -2150,14 +2150,21 @@ export class CliExtensionsService {
     return false;
   }
 
+  private hasPluginDirectoryOnDisk(id: string): boolean {
+    if (!SAFE_PLUGIN_NAME_RE.test(id)) return false;
+    const candidate = path.join(this.deps.dataDir, 'plugins', id);
+    try {
+      return lstatSync(candidate).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
   isKnownPluginId(id: string): boolean {
     const trimmedId = id.trim();
     if (!trimmedId) return false;
     if (this.cachedPluginConnections.some((c) => c.id === trimmedId)) return true;
-    if (
-      SAFE_PLUGIN_NAME_RE.test(trimmedId) &&
-      existsSync(path.join(this.deps.dataDir, 'plugins', trimmedId))
-    ) {
+    if (this.hasPluginDirectoryOnDisk(trimmedId)) {
       return true;
     }
     return this.hasInstalledMiniAppManifestOnDisk(trimmedId);
@@ -2490,8 +2497,7 @@ export class CliExtensionsService {
     const trimmedId = id.trim();
     const isCachedPlugin = this.cachedPluginConnections.some((c) => c.id === trimmedId);
     const hasPluginDirOnDisk =
-      (SAFE_PLUGIN_NAME_RE.test(trimmedId) &&
-        existsSync(path.join(this.deps.dataDir, 'plugins', trimmedId))) ||
+      this.hasPluginDirectoryOnDisk(trimmedId) ||
       this.hasInstalledMiniAppManifestOnDisk(trimmedId);
     const isPluginKind =
       existingConnection?.kind === 'plugin' || existingConnection?.managedBy === 'plugin';

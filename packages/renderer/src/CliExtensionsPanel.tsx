@@ -143,6 +143,7 @@ export function CliExtensionsPanel({
   const [sessionDraftMode, setSessionDraftMode] = useState<'inherit' | 'replace'>('inherit')
   const [sessionDraftIds, setSessionDraftIds] = useState<readonly string[]>([])
   const [sessionDraftReady, setSessionDraftReady] = useState(false)
+  const [sessionDraftLoadFailed, setSessionDraftLoadFailed] = useState(false)
   const [sessionSaving, setSessionSaving] = useState(false)
   const mcpSeqRef = useRef(0)
   const sessionMcpReadSeqRef = useRef(0)
@@ -242,10 +243,18 @@ export function CliExtensionsPanel({
       const startSaveSeq = sessionMcpSaveSeqRef.current
       setMcpLoading(true)
       try {
-        const [servers, override] = await Promise.all([
+        const [servers, overrideResult] = await Promise.all([
           cliExtensions.listMcpServers(),
-          convId ? cliExtensions.getSessionMcp(convId).catch(() => null) : Promise.resolve(null),
+          convId
+            ? cliExtensions
+                .getSessionMcp(convId)
+                .then(
+                  value => ({ ok: true as const, value }),
+                  err => ({ ok: false as const, error: err }),
+                )
+            : Promise.resolve({ ok: true as const, value: null }),
         ])
+        const override = overrideResult.ok ? overrideResult.value : null
         if (seq !== mcpSeqRef.current || mcpMutationSeqRef.current !== startMutationSeq) return
 
         const authorizingServers = servers.filter(s => s.auth === 'authorizing')
@@ -356,6 +365,22 @@ export function CliExtensionsPanel({
             sessionDraftConvRef.current = convId
           }
           setSessionDraftReady(true)
+          setSessionDraftLoadFailed(false)
+        } else if (
+          convId &&
+          !overrideResult.ok &&
+          readSeq === sessionMcpReadSeqRef.current &&
+          !sessionDraftInitializedRef.current &&
+          activeConversationIdRef.current === convId
+        ) {
+          setSessionDraftLoadFailed(true)
+          setBanner({
+            ok: false,
+            text:
+              overrideResult.error instanceof Error
+                ? overrideResult.error.message
+                : '读取当前对话外部工具范围失败，请点击刷新重试',
+          })
         }
       } catch (err) {
         if (seq !== mcpSeqRef.current) return
@@ -503,6 +528,7 @@ export function CliExtensionsPanel({
       sessionDraftInitializedRef.current = false
       sessionDraftDirtyRef.current = false
       setSessionDraftReady(false)
+      setSessionDraftLoadFailed(false)
     }
   }, [activeConversationId])
 
@@ -1350,10 +1376,22 @@ export function CliExtensionsPanel({
                   type="button"
                   className="mini-btn primary-soft ml-auto"
                   disabled={sessionSaving || !sessionDraftReady}
-                  title={!sessionDraftReady ? '正在读取当前对话工具范围…' : undefined}
+                  title={
+                    sessionDraftLoadFailed
+                      ? '当前对话工具范围读取失败，请点击右上角刷新重试'
+                      : !sessionDraftReady
+                        ? '正在读取当前对话工具范围…'
+                        : undefined
+                  }
                   onClick={() => void handleSaveSessionMcp()}
                 >
-                  {sessionSaving ? '保存中…' : !sessionDraftReady ? '读取中…' : '保存范围'}
+                  {sessionSaving
+                    ? '保存中…'
+                    : sessionDraftLoadFailed
+                      ? '读取失败'
+                      : !sessionDraftReady
+                        ? '读取中…'
+                        : '保存范围'}
                 </button>
               </div>
               {sessionDraftMode === 'replace' && (

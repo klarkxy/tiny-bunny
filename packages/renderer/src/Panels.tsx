@@ -1534,6 +1534,7 @@ export function Settings({
                       onExtensionsUpdated={handleDiscoverExtensionsMutated}
                       onSkillsChanged={onSkillsChanged}
                       onOpenMiniApp={onOpenMiniApp}
+                      onInstalledPluginIdsChange={handleInstalledPluginIdsChange}
                     />
                   </div>
                 )}

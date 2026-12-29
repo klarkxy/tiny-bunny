@@ -377,6 +377,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const settingsReadSeqRef = useRef(0)
   const settingsWriteSeqRef = useRef(0)
   const inFlightSettingsWritesRef = useRef(0)
+  const settingsNeedsReconcileRef = useRef(false)
 
   const refreshSettingsFromCore = useCallback(async (): Promise<SettingsData | undefined> => {
     const readSeq = ++settingsReadSeqRef.current
@@ -1388,14 +1389,16 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   async function handleSettingsChange(change: SettingsChange): Promise<boolean> {
     const writeSeq = ++settingsWriteSeqRef.current
+    settingsReadSeqRef.current += 1
     inFlightSettingsWritesRef.current += 1
-    let overlapped = false
     try {
       const updated = await liveBridge.updateSettings(change)
-      overlapped = writeSeq !== settingsWriteSeqRef.current
-      if (!overlapped) {
+      if (writeSeq === settingsWriteSeqRef.current) {
+        settingsReadSeqRef.current += 1
         shellRef.current = { ...shellRef.current, settings: updated }
         setLiveShell(prev => ({ ...prev, settings: updated }))
+      } else {
+        settingsNeedsReconcileRef.current = true
       }
       if (change.kind === 'revoke-folder') {
         setPendingFolders(prev => {
@@ -1411,12 +1414,14 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       }
       return true
     } catch (err) {
+      settingsNeedsReconcileRef.current = true
       notify(err instanceof Error ? err.message : '保存设置失败')
       return false
     } finally {
       inFlightSettingsWritesRef.current = Math.max(0, inFlightSettingsWritesRef.current - 1)
-      if (overlapped && inFlightSettingsWritesRef.current === 0) {
-        // Reconcile authoritative state once overlapping writes (e.g. models + connection) settle.
+      if (settingsNeedsReconcileRef.current && inFlightSettingsWritesRef.current === 0) {
+        settingsNeedsReconcileRef.current = false
+        // Reconcile authoritative state once overlapping or failed writes settle.
         void refreshSettingsFromCore()
       }
     }
