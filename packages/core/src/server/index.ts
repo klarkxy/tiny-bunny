@@ -27,12 +27,15 @@ export {
   buildCompleteUpstreamReorderIds,
   collectUserApiQueueItemIdsForTurnOver,
   extractUpstreamQueueErrorCode,
+  hasRawHostPromptMarkers,
   isUserManageableNativeQueueItem,
   mapUpstreamQueueError,
   projectNativeQueueMessages,
   sanitizeFallbackNativeQueueText,
   type NativeQueueItemMeta,
   type NativeQueueSyncResult,
+  type PendingInvalidFolderCancellation,
+  type PendingNativeQueueEdit,
   type PersistedInFlightOperation,
 } from './native-queue.js';
 

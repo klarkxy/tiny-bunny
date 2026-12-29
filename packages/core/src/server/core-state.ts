@@ -147,6 +147,7 @@ import {
   buildCompleteUpstreamReorderIds,
   collectUserApiQueueItemIdsForTurnOver,
   extractUpstreamQueueErrorCode,
+  hasRawHostPromptMarkers,
   isUserManageableNativeQueueItem,
   mapUpstreamQueueError,
   sanitizeFallbackNativeQueueText,
@@ -1114,6 +1115,10 @@ function extractStreamFrameUpdate(frame: SessionStreamFrameView): {
   return eventTurnId ? { turnId: eventTurnId } : {};
 }
 
+function sanitizeInlinePromptLabel(value: string): string {
+  return value.replace(/[\r\n]+/gu, ' ').trim();
+}
+
 function formatWishPrompt(
   text: string,
   folders: readonly FolderRef[],
@@ -1126,15 +1131,20 @@ function formatWishPrompt(
   }
   if (legacyUnresolvedAttachments.length > 0) {
     lines.push(
-      `[Attachments: ${legacyUnresolvedAttachments.map((a) => `${a.name} (${a.kind})`).join(', ')}]`,
+      `[Attachments: ${legacyUnresolvedAttachments
+        .map((a) => `${sanitizeInlinePromptLabel(a.name)} (${a.kind})`)
+        .join(', ')}]`,
     );
   }
   if (folders.length > 0) {
     lines.push(
       `[Folders: ${folders
         .map((f) => {
+          const safeName = sanitizeInlinePromptLabel(f.name);
           const resolved = resolveFolderPath(f.id);
-          return resolved ? `${f.name} (${f.kind}: ${resolved})` : `${f.name} (${f.kind})`;
+          return resolved
+            ? `${safeName} (${f.kind}: ${sanitizeInlinePromptLabel(resolved)})`
+            : `${safeName} (${f.kind})`;
         })
         .join(', ')}]`,
     );
@@ -1227,7 +1237,15 @@ export class TinyBunnyCoreEngine {
   private readonly runtimeCardMeta = new Map<string, RuntimeCardMeta>();
   private readonly conversationLocks = new Map<string, Promise<void>>();
   private readonly activeTurnControllers = new Map<string, AbortController>();
+  private readonly activeObserverControllersByKey = new Map<string, Set<AbortController>>();
   private readonly activeTurnPromisesByKey = new Map<string, Promise<void>>();
+  private readonly activeObserverPromisesByKey = new Map<string, Set<Promise<void>>>();
+  private readonly pendingQueueMetaCommits = new Map<string, Promise<void>>();
+  private readonly turnOverInProgressByKey = new Map<string, Promise<void>>();
+  private readonly abortReasons = new WeakMap<
+    AbortController,
+    'close' | 'stop-pending' | 'stop-confirmed' | 'turn-over'
+  >();
   private readonly activeTurnExecutionKind = new Map<string, 'live' | 'offline'>();
   private readonly activeTurnPromises = new Set<Promise<void>>();
   private readonly pendingDrainPromises = new Set<Promise<void>>();
@@ -2527,6 +2545,11 @@ export class TinyBunnyCoreEngine {
         }
         const resolved = this.resolveConversationByRuntimeSessionId(sessionId);
         if (resolved && this.usesNativeRuntimeQueue() && this.runtimeHost) {
+          if (this.nativeQueue.listPendingInvalidCancellations(sessionId).length > 0) {
+            void this.cancelNativeQueuedItemsForInvalidFolders(this.runtimeHost).catch(
+              () => undefined,
+            );
+          }
           void this.refreshNativeQueueProjection(
             resolved.conversationId,
             this.runtimeHost,
@@ -2578,7 +2601,17 @@ export class TinyBunnyCoreEngine {
         !this.observedQueueItemIds.has(itemId) &&
         (reason === 'cancelled' || reason === 'expired' || reason === 'rejected')
       ) {
-        this.nativeQueue.deleteItemMeta(itemId);
+        try {
+          this.nativeQueue.deleteItemMeta(itemId);
+          this.nativeQueue.clearPendingInvalidCancellation(itemId);
+        } catch {
+          // Best-effort cleanup on terminal event.
+        }
+      }
+      if (this.nativeQueue.listPendingInvalidCancellations(sessionId).length > 0) {
+        await this.cancelNativeQueuedItemsForInvalidFolders(this.runtimeHost).catch(
+          () => undefined,
+        );
       }
       await this.refreshNativeQueueProjection(
         resolved.conversationId,
@@ -4270,7 +4303,11 @@ export class TinyBunnyCoreEngine {
     if (change.kind === 'revoke-folder') {
       await this.cliSecurity.onFolderRevoked(change.folderId, revokedFolderPath);
       if (this.usesNativeRuntimeQueue() && this.runtimeHost) {
-        await this.cancelNativeQueuedItemsForInvalidFolders(this.runtimeHost, [change.folderId]);
+        await this.cancelNativeQueuedItemsForInvalidFolders(
+          this.runtimeHost,
+          [change.folderId],
+          { throwOnFailure: true },
+        );
       }
       return this.getSettings();
     }
@@ -4281,7 +4318,11 @@ export class TinyBunnyCoreEngine {
         await this.cliSecurity.onFolderAccessDowngradedToRead(change.folder.id, folderPath);
       }
       if (this.usesNativeRuntimeQueue() && this.runtimeHost) {
-        await this.cancelNativeQueuedItemsForInvalidFolders(this.runtimeHost, [change.folder.id]);
+        await this.cancelNativeQueuedItemsForInvalidFolders(
+          this.runtimeHost,
+          [change.folder.id],
+          { throwOnFailure: true },
+        );
       }
       return this.getSettings();
     }
@@ -4310,9 +4351,11 @@ export class TinyBunnyCoreEngine {
       await this.cliSecurity.onFolderAccessDowngradedToRead(input.folder.id, input.path);
     }
     if (this.usesNativeRuntimeQueue() && this.runtimeHost) {
-      await this.cancelNativeQueuedItemsForInvalidFolders(this.runtimeHost, [
-        input.folder.id,
-      ]).catch(() => undefined);
+      await this.cancelNativeQueuedItemsForInvalidFolders(
+        this.runtimeHost,
+        [input.folder.id],
+        { throwOnFailure: true },
+      );
     }
     return this.getSettings();
   }
@@ -4485,6 +4528,129 @@ export class TinyBunnyCoreEngine {
     return generations;
   }
 
+  /**
+   * Synchronously validates all folders and captures their canonical host paths AND
+   * grant generations from a single settings snapshot BEFORE any async upstream call,
+   * eliminating TOCTOU re-grant windows between prompt construction and metadata persistence.
+   */
+  private captureAuthorizedFolderSnapshot(folders: readonly FolderRef[]): {
+    readonly pathsById: ReadonlyMap<string, string>;
+    readonly generations: Readonly<Record<string, number>>;
+  } {
+    const pathsById = new Map<string, string>();
+    const generations: Record<string, number> = {};
+    for (const folder of folders) {
+      const authorizedPath = this.resolveAuthorizedFolderPath(folder.id);
+      pathsById.set(folder.id, authorizedPath);
+      const gen = this.settings.getFolderGrantGeneration(folder.id);
+      if (typeof gen === 'number') {
+        generations[folder.id] = gen;
+      }
+    }
+    return { pathsById, generations };
+  }
+
+  private registerPendingQueueMetaCommit(turnKey: string): () => void {
+    const previous = this.pendingQueueMetaCommits.get(turnKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(
+      () => gate,
+      () => gate,
+    );
+    this.pendingQueueMetaCommits.set(turnKey, tail);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      release();
+      if (this.pendingQueueMetaCommits.get(turnKey) === tail) {
+        this.pendingQueueMetaCommits.delete(turnKey);
+      }
+    };
+  }
+
+  private registerTurnOverGate(turnKey: string): () => void {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.turnOverInProgressByKey.set(turnKey, gate);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      release();
+      if (this.turnOverInProgressByKey.get(turnKey) === gate) {
+        this.turnOverInProgressByKey.delete(turnKey);
+      }
+    };
+  }
+
+  private async waitWithAbort(promise: Promise<unknown>, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        promise.then(
+          () => undefined,
+          () => undefined,
+        ),
+        new Promise<void>((resolve) => {
+          onAbort = () => resolve();
+          signal.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    }
+  }
+
+  private registerObserverHandle(
+    turnKey: string,
+    controller: AbortController,
+    promise: Promise<void>,
+  ): void {
+    let controllers = this.activeObserverControllersByKey.get(turnKey);
+    if (!controllers) {
+      controllers = new Set();
+      this.activeObserverControllersByKey.set(turnKey, controllers);
+    }
+    controllers.add(controller);
+
+    let promises = this.activeObserverPromisesByKey.get(turnKey);
+    if (!promises) {
+      promises = new Set();
+      this.activeObserverPromisesByKey.set(turnKey, promises);
+    }
+    promises.add(promise);
+  }
+
+  private unregisterObserverHandle(
+    turnKey: string,
+    controller: AbortController,
+    promise: Promise<void>,
+  ): void {
+    const controllers = this.activeObserverControllersByKey.get(turnKey);
+    if (controllers) {
+      controllers.delete(controller);
+      if (controllers.size === 0) {
+        this.activeObserverControllersByKey.delete(turnKey);
+      }
+    }
+    const promises = this.activeObserverPromisesByKey.get(turnKey);
+    if (promises) {
+      promises.delete(promise);
+      if (promises.size === 0) {
+        this.activeObserverPromisesByKey.delete(turnKey);
+      }
+    }
+  }
+
   private isQueuedItemFolderAuthValid(meta: NativeQueueItemMeta): {
     readonly valid: boolean;
     readonly invalidFolderNames: readonly string[];
@@ -4525,6 +4691,11 @@ export class TinyBunnyCoreEngine {
         if (this.closed || this.runtimeHost !== host) {
           return this.nativeQueue.getProjectedQueue(conversationId);
         }
+        if (this.nativeQueue.listPendingInvalidCancellations(sessionId).length > 0) {
+          await this.cancelNativeQueuedItemsForInvalidFolders(host, undefined, {
+            skipProjectionRefresh: true,
+          }).catch(() => undefined);
+        }
         const listed = await host.cliService.listQueueMessages({ id: sessionId });
         const rawItems = Array.isArray(listed.items) ? listed.items : [];
         // Never prune `NativeQueueItemMeta` solely from a `listQueueMessages` snapshot:
@@ -4550,78 +4721,184 @@ export class TinyBunnyCoreEngine {
     return tracked;
   }
 
+  private appendNoticeOnce(
+    source: Conversation,
+    notice: { readonly id: string; readonly tone: 'info' | 'error'; readonly text: string },
+  ): void {
+    const existing =
+      source.kind === 'bunny'
+        ? this.state.bunny.messages
+        : this.ensureMiniAppDetail(source.appId).messages;
+    if (existing.some((m) => m.id === notice.id)) return;
+    this.appendConversationMessage(source, {
+      id: notice.id,
+      at: new Date().toISOString(),
+      kind: 'notice',
+      tone: notice.tone,
+      text: notice.text,
+    });
+  }
+
   private async cancelNativeQueuedItemsForInvalidFolders(
     host: TinyBunnyRuntimeHost,
     changedFolderIds?: readonly string[],
+    options: { readonly throwOnFailure?: boolean; readonly skipProjectionRefresh?: boolean } = {},
   ): Promise<void> {
     const filterSet =
       changedFolderIds && changedFolderIds.length > 0 ? new Set(changedFolderIds) : undefined;
-    const candidates = this.nativeQueue.listAllItemMeta().filter((meta) => {
-      if (meta.folders.length === 0) return false;
-      if (filterSet && !meta.folders.some((f) => filterSet.has(f.id))) return false;
-      return !this.isQueuedItemFolderAuthValid(meta).valid;
-    });
-    if (candidates.length === 0) return;
+    const candidateMap = new Map<
+      string,
+      {
+        readonly itemId: string;
+        readonly sessionId: string;
+        readonly invalidFolderNames: readonly string[];
+      }
+    >();
+    for (const meta of this.nativeQueue.listAllItemMeta()) {
+      if (meta.folders.length === 0) continue;
+      if (filterSet && !meta.folders.some((f) => filterSet.has(f.id))) continue;
+      const check = this.isQueuedItemFolderAuthValid(meta);
+      if (!check.valid) {
+        candidateMap.set(meta.itemId, {
+          itemId: meta.itemId,
+          sessionId: meta.sessionId,
+          invalidFolderNames: check.invalidFolderNames,
+        });
+      }
+    }
+    for (const pending of this.nativeQueue.listPendingInvalidCancellations()) {
+      if (candidateMap.has(pending.itemId)) continue;
+      candidateMap.set(pending.itemId, {
+        itemId: pending.itemId,
+        sessionId: pending.sessionId,
+        invalidFolderNames: pending.invalidFolderNames,
+      });
+    }
+    if (candidateMap.size === 0) return;
 
     const touchedConversations = new Map<ConversationId, { readonly sessionId: string }>();
-    for (const meta of candidates) {
-      const resolved = this.resolveConversationByRuntimeSessionId(meta.sessionId);
+    const unresolvedFailures: string[] = [];
+
+    for (const candidate of candidateMap.values()) {
+      const resolved = this.resolveConversationByRuntimeSessionId(candidate.sessionId);
       if (!resolved) {
-        this.nativeQueue.deleteItemMeta(meta.itemId);
+        try {
+          this.nativeQueue.deleteItemMeta(candidate.itemId);
+          this.nativeQueue.clearPendingInvalidCancellation(candidate.itemId);
+        } catch {
+          // Best-effort cleanup for retired session metadata.
+        }
         continue;
       }
-      const { invalidFolderNames } = this.isQueuedItemFolderAuthValid(meta);
+      const folderLabel =
+        candidate.invalidFolderNames.length > 0
+          ? candidate.invalidFolderNames.join('、')
+          : '已变更目录';
       try {
-        await host.cliService.deleteQueueItem({ id: meta.sessionId, itemId: meta.itemId });
-        this.nativeQueue.deleteItemMeta(meta.itemId);
-        touchedConversations.set(resolved.conversationId, { sessionId: meta.sessionId });
-        this.appendConversationMessage(resolved.source, {
-          id: `msg-n-auth-${meta.itemId}`,
-          at: new Date().toISOString(),
-          kind: 'notice',
+        await host.cliService.deleteQueueItem({
+          id: candidate.sessionId,
+          itemId: candidate.itemId,
+        });
+        try {
+          this.nativeQueue.deleteItemMeta(candidate.itemId);
+          this.nativeQueue.clearPendingInvalidCancellation(candidate.itemId);
+        } catch {
+          // Upstream deletion already succeeded.
+        }
+        touchedConversations.set(resolved.conversationId, { sessionId: candidate.sessionId });
+        this.appendNoticeOnce(resolved.source, {
+          id: `msg-n-auth-${candidate.itemId}`,
           tone: 'error',
-          text: `排队消息已撤销：关联文件夹授权已失效（${invalidFolderNames.join('、')}）。`,
+          text: `排队消息已撤销：关联文件夹授权已失效（${folderLabel}）。`,
         });
       } catch (error) {
         const code = extractUpstreamQueueErrorCode(error).toLowerCase();
         if (code === 'queue_item_not_found' || code === 'not_found') {
-          this.nativeQueue.deleteItemMeta(meta.itemId);
-          touchedConversations.set(resolved.conversationId, { sessionId: meta.sessionId });
+          try {
+            this.nativeQueue.deleteItemMeta(candidate.itemId);
+            this.nativeQueue.clearPendingInvalidCancellation(candidate.itemId);
+          } catch {
+            // Best-effort cleanup.
+          }
+          touchedConversations.set(resolved.conversationId, { sessionId: candidate.sessionId });
         } else if (code === 'queue_item_not_editable' || code === 'not_editable') {
-          touchedConversations.set(resolved.conversationId, { sessionId: meta.sessionId });
-          this.appendConversationMessage(resolved.source, {
-            id: `msg-n-auth-claimed-${meta.itemId}`,
-            at: new Date().toISOString(),
-            kind: 'notice',
+          try {
+            this.nativeQueue.clearPendingInvalidCancellation(candidate.itemId);
+          } catch {
+            // Best-effort cleanup.
+          }
+          touchedConversations.set(resolved.conversationId, { sessionId: candidate.sessionId });
+          this.appendNoticeOnce(resolved.source, {
+            id: `msg-n-auth-claimed-${candidate.itemId}`,
             tone: 'error',
-            text: `文件夹授权已变更（${invalidFolderNames.join('、')}），但排队消息已进入执行阶段未能撤回，请核对当前状态。`,
+            text: `文件夹授权已变更（${folderLabel}），但排队消息已进入执行阶段未能撤回，请核对当前状态。`,
           });
         } else {
           const message = error instanceof Error ? error.message : String(error);
-          this.appendConversationMessage(resolved.source, {
-            id: `msg-n-auth-err-${randomUUID().slice(0, 8)}`,
-            at: new Date().toISOString(),
-            kind: 'notice',
+          try {
+            this.nativeQueue.markPendingInvalidCancellation({
+              itemId: candidate.itemId,
+              conversationId: resolved.conversationId,
+              sessionId: candidate.sessionId,
+              invalidFolderNames: candidate.invalidFolderNames,
+              at: new Date().toISOString(),
+            });
+          } catch {
+            // Still propagate failure below when requested.
+          }
+          unresolvedFailures.push(`${candidate.itemId}: ${message}`);
+          this.appendNoticeOnce(resolved.source, {
+            id: `msg-n-auth-err-${candidate.itemId}`,
             tone: 'error',
-            text: `尝试撤销关联已失效授权文件夹的排队消息时失败：${message}`,
+            text: `尝试撤销关联已失效授权文件夹的排队消息时失败，将继续重试撤销并阻止恢复派发：${message}`,
           });
         }
       }
     }
 
-    for (const [conversationId, { sessionId }] of touchedConversations.entries()) {
-      await this.refreshNativeQueueProjection(conversationId, host, sessionId).catch(
-        () => undefined,
+    if (!options.skipProjectionRefresh) {
+      for (const [conversationId, { sessionId }] of touchedConversations.entries()) {
+        await this.refreshNativeQueueProjection(conversationId, host, sessionId).catch(
+          () => undefined,
+        );
+      }
+    }
+
+    if (options.throwOnFailure && unresolvedFailures.length > 0) {
+      throw new HttpError(
+        502,
+        'QUEUE_AUTH_CANCEL_FAILED',
+        `Folder authorization changed, but cancelling affected native queued message(s) did not confirm: ${unresolvedFailures.join('; ')}`,
       );
     }
+  }
+
+  private matchesUpstreamQueueAttachments(
+    upstreamItem: QueuedMessageItemView,
+    expectedAttachments?: readonly AttachmentRef[],
+  ): boolean {
+    if (expectedAttachments === undefined) return true;
+    const rawAttachments = Array.isArray(upstreamItem.attachments) ? upstreamItem.attachments : [];
+    if (rawAttachments.length !== expectedAttachments.length) return false;
+    for (let i = 0; i < expectedAttachments.length; i += 1) {
+      const expectedName = expectedAttachments[i]?.name;
+      const actualName = rawAttachments[i]?.meta?.fileName;
+      if (expectedName && actualName && expectedName !== actualName) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
    * Reconciles all active conversations' native queues and persisted in-flight operations
    * after process startup, crash recovery, or runtime reconnect:
-   * - Confirmed queued in SQLite -> retained in `GET /queue`, never lost.
-   * - Still active in upstream -> re-attached for live streaming echo.
-   * - Confirmed completed in upstream history -> backfilled ONCE cleanly without duplicate history.
+   * - Reconciles any interrupted queued-item edit (`pendingEdits`) against SQLite content.
+   * - Restores host metadata (`attachments`, `folders`, `folderGrantGenerations`) when an
+   *   `enqueue`/`steer` crashed between SQLite commit and `setItemMeta`, then enforces folder auth.
+   * - Confirmed queued in SQLite -> retained in `GET /queue` without spurious revision bumps.
+   * - Still active in upstream -> re-attached for live streaming echo (only matching correlated ops).
+   * - Confirmed completed in upstream history -> backfilled ONCE cleanly & restores requestDedupe.
    * - Unconfirmable execution outcome -> explicitly surfaced as unknown (`UNKNOWN_EXECUTION_STATUS`
    *   + warning notice) so the user can inspect before retrying (never silent drop or premature success).
    */
@@ -4652,31 +4929,222 @@ export class TinyBunnyCoreEngine {
       });
     }
 
-    // 1. Cancel any queued items whose folder grants were revoked/rotated before startup.
-    await this.cancelNativeQueuedItemsForInvalidFolders(activeHost).catch(() => undefined);
-
     for (const target of targets) {
       if (this.closed || this.runtimeHost !== activeHost) return;
       const currentSegmentId = this.currentSegmentId(target.source);
 
-      // 2. Hydrate authoritative native queue projection from SQLite.
+      // 1. Read authoritative native queue items from SQLite.
       let listedItems: readonly QueuedMessageItemView[] = [];
+      let queuePaused = false;
       let queueReadable = false;
       try {
         const listed = await activeHost.cliService.listQueueMessages({ id: target.sessionId });
         listedItems = Array.isArray(listed.items) ? listed.items : [];
+        queuePaused = listed.paused === true;
         queueReadable = true;
-        const result = this.nativeQueue.applyUpstreamSnapshot(target.conversationId, listedItems, {
-          paused: listed.paused === true,
-        });
-        if (result.changed) {
-          this.queueEvents.emit(result.queue);
-        }
       } catch {
         // Leave queueReadable = false so any in-flight operation reconciles honestly as unknown.
       }
 
+      // 2. Reconcile any interrupted `PATCH /queue/:id` (`pendingEdits`) against SQLite content.
+      if (queueReadable) {
+        for (const pendingEdit of this.nativeQueue.listPendingEditsForSession(target.sessionId)) {
+          const liveItem = listedItems.find((item) => item.itemId === pendingEdit.itemId);
+          if (!liveItem) {
+            try {
+              this.nativeQueue.clearPendingEdit(pendingEdit.itemId);
+            } catch {
+              // Best-effort cleanup.
+            }
+            continue;
+          }
+          if ((liveItem.content ?? '') === pendingEdit.nextPromptContent) {
+            try {
+              this.nativeQueue.commitPendingEdit(pendingEdit.itemId, pendingEdit.nextMeta);
+            } catch {
+              // Keep pendingEdit on disk for next restart if write failed.
+            }
+          } else {
+            try {
+              this.nativeQueue.clearPendingEdit(pendingEdit.itemId);
+            } catch {
+              // Best-effort cleanup.
+            }
+          }
+        }
+      }
+
       const pendingInFlight = this.nativeQueue.listInFlightForConversation(target.conversationId);
+      const listedIds = new Set(listedItems.map((item) => item.itemId));
+      const matchedFallbackQueueIds = new Set<string>();
+      const remainingInFlight: PersistedInFlightOperation[] = [];
+
+      // 3. Reconcile Case A (confirmed queued in SQLite) FIRST so recovered items restore
+      //    their `NativeQueueItemMeta` (attachments, folders, folderGrantGenerations) before
+      //    folder authorization enforcement and initial projection!
+      for (const op of pendingInFlight) {
+        if (op.segmentId !== currentSegmentId || op.sessionId !== target.sessionId) {
+          try {
+            this.nativeQueue.clearInFlight(op.id);
+          } catch {
+            // Best-effort cleanup for obsolete segment/session.
+          }
+          continue;
+        }
+
+        const matchedMeta =
+          (op.queueItemId ? this.nativeQueue.getItemMeta(op.queueItemId) : undefined) ??
+          (op.requestId
+            ? this.nativeQueue.findItemMetaByRequestId(target.conversationId, op.requestId)
+            : undefined);
+        let queuedItemId =
+          (op.queueItemId && listedIds.has(op.queueItemId) ? op.queueItemId : undefined) ??
+          (matchedMeta && listedIds.has(matchedMeta.itemId) ? matchedMeta.itemId : undefined);
+
+        // Crash window recovery: if Core crashed after SQLite committed `enqueueMessage`/`steer`
+        // but before `setItemMeta` flushed `private-queue-meta.json`, match ONLY a strictly unique,
+        // previously unseen (`!priorQueueItemIds`) unattributed `source === 'api'` item whose exact
+        // prompt content & attachments match `op`, then immediately restore `NativeQueueItemMeta`.
+        if (
+          !queuedItemId &&
+          queueReadable &&
+          (op.deliveryMode === 'enqueue' || op.deliveryMode === 'steer')
+        ) {
+          const priorSet = new Set(op.priorQueueItemIds ?? []);
+          const hasExactPrompt = op.promptContent !== undefined;
+          const normalizedOpText = op.text.trim();
+          if (hasExactPrompt || normalizedOpText) {
+            const candidates = listedItems.filter((item) => {
+              if (item.source !== 'api') return false;
+              if (matchedFallbackQueueIds.has(item.itemId)) return false;
+              if (this.nativeQueue.getItemMeta(item.itemId)) return false;
+              if (priorSet.has(item.itemId)) return false;
+              if (!this.matchesUpstreamQueueAttachments(item, op.attachments)) return false;
+              if (hasExactPrompt) {
+                return (item.content ?? '') === op.promptContent;
+              }
+              return sanitizeFallbackNativeQueueText(item.content ?? '') === normalizedOpText;
+            });
+            if (candidates.length === 1) {
+              const matchedItem = candidates[0]!;
+              matchedFallbackQueueIds.add(matchedItem.itemId);
+              queuedItemId = matchedItem.itemId;
+            }
+          }
+        }
+
+        if (queueReadable && queuedItemId) {
+          const liveItem = listedItems.find((i) => i.itemId === queuedItemId);
+          let restoredMeta = this.nativeQueue.getItemMeta(queuedItemId);
+          if (!restoredMeta) {
+            const enqueuedAt =
+              liveItem && typeof liveItem.createdAt === 'number' && Number.isFinite(liveItem.createdAt)
+                ? new Date(liveItem.createdAt).toISOString()
+                : op.at;
+            restoredMeta = {
+              itemId: queuedItemId,
+              conversationId: target.conversationId,
+              sessionId: target.sessionId,
+              segmentId: currentSegmentId,
+              requestId: op.requestId ?? `recovered-${queuedItemId}`,
+              enqueuedAt,
+              text: op.text,
+              ...(op.promptContent !== undefined ? { promptContent: op.promptContent } : {}),
+              attachments: (op.attachments ?? []).map((a) => ({ ...a })),
+              folders: (op.folders ?? []).map((f) => ({ ...f })),
+              folderGrantGenerations: { ...(op.folderGrantGenerations ?? {}) },
+            };
+            this.nativeQueue.setItemMeta(restoredMeta);
+          }
+          if (op.requestId && op.fingerprint) {
+            this.persistRequestDedupeBestEffortAfterAdmission(target.conversationId, {
+              requestId: op.requestId,
+              fingerprint: op.fingerprint,
+              result: {
+                deliveryMode: 'enqueue',
+                requestId: op.requestId,
+                message: {
+                  id: restoredMeta.itemId,
+                  enqueuedAt: restoredMeta.enqueuedAt,
+                  text: restoredMeta.text,
+                  attachments: restoredMeta.attachments.map((a) => ({ ...a })),
+                  folders: restoredMeta.folders.map((f) => ({ ...f })),
+                },
+              },
+              queuedMessageId: restoredMeta.itemId,
+            });
+          }
+          this.nativeQueue.clearInFlight(op.id);
+          continue;
+        }
+
+        remainingInFlight.push(op);
+      }
+
+      // 4. Safety net: cancel any remaining unattributed `source === 'api'` item that carries
+      //    raw `[Folders:` markers without recoverable `NativeQueueItemMeta` (authorization cannot be verified).
+      if (queueReadable) {
+        for (const item of listedItems) {
+          if (item.source !== 'api') continue;
+          if (this.nativeQueue.getItemMeta(item.itemId)) continue;
+          if (!hasRawHostPromptMarkers(item.content ?? '')) continue;
+          if (!/\[Folders:\s/u.test(item.content ?? '')) continue;
+          try {
+            await activeHost.cliService.deleteQueueItem({
+              id: target.sessionId,
+              itemId: item.itemId,
+            });
+            this.appendNoticeOnce(target.source, {
+              id: `msg-n-auth-unverified-${item.itemId}`,
+              tone: 'error',
+              text: '检测到缺少目录授权元数据的排队消息，为保障目录隔离已自动撤销，请重新提交。',
+            });
+          } catch (error) {
+            const code = extractUpstreamQueueErrorCode(error).toLowerCase();
+            if (code !== 'queue_item_not_found' && code !== 'not_found' && code !== 'queue_item_not_editable' && code !== 'not_editable') {
+              try {
+                this.nativeQueue.markPendingInvalidCancellation({
+                  itemId: item.itemId,
+                  conversationId: target.conversationId,
+                  sessionId: target.sessionId,
+                  invalidFolderNames: ['未验证授权目录'],
+                  at: new Date().toISOString(),
+                });
+              } catch {
+                // Best-effort tracking.
+              }
+            }
+          }
+        }
+      }
+
+      // 5. Enforce folder authorization across all existing + recovered metadata and retry
+      //    any persisted pending invalid cancellations before emitting projection!
+      await this.cancelNativeQueuedItemsForInvalidFolders(activeHost, undefined, {
+        skipProjectionRefresh: true,
+      }).catch(() => undefined);
+
+      // 6. Re-read & apply authoritative queue snapshot after recoveries & auth cancellations.
+      if (queueReadable) {
+        try {
+          const refreshed = await activeHost.cliService.listQueueMessages({ id: target.sessionId });
+          listedItems = Array.isArray(refreshed.items) ? refreshed.items : [];
+          queuePaused = refreshed.paused === true;
+        } catch {
+          // Keep previously listed items if re-list failed transiently.
+        }
+        try {
+          const result = this.nativeQueue.applyUpstreamSnapshot(target.conversationId, listedItems, {
+            paused: queuePaused,
+          });
+          if (result.changed) {
+            this.queueEvents.emit(result.queue);
+          }
+        } catch {
+          // Keep reconciliation moving if projection persistence fails transiently.
+        }
+      }
+
       const activeTurn = await activeHost.cliService
         .getActiveTurn(target.sessionId)
         .catch(() => undefined);
@@ -4684,27 +5152,7 @@ export class TinyBunnyCoreEngine {
         this.activeRuntimeTurnBySession.set(target.sessionId, { turnId: activeTurn.turnId });
       }
 
-      if (pendingInFlight.length === 0) {
-        // Even with no tracked in-flight record, re-attach if an upstream turn is still live.
-        if (
-          activeTurn?.turnId &&
-          !this.activeOwnedLiveTurnIds.has(activeTurn.turnId) &&
-          !this.observedRuntimeTurnIds.has(activeTurn.turnId)
-        ) {
-          this.launchNativeRuntimeTurnObserver({
-            host: activeHost,
-            conversationId: target.conversationId,
-            source: target.source,
-            turnKey: target.turnKey,
-            sessionId: target.sessionId,
-            turnId: activeTurn.turnId,
-            deliveryMode: 'queued-drain',
-          });
-        }
-        continue;
-      }
-
-      const listedIds = new Set(listedItems.map((item) => item.itemId));
+      let activeTurnAttached = false;
       let historyMessages:
         | readonly NonNullable<
             Awaited<ReturnType<TinyBunnyRuntimeHost['cliService']['getMessages']>>['messages']
@@ -4730,62 +5178,22 @@ export class TinyBunnyCoreEngine {
         target.source.kind === 'bunny'
           ? this.state.bunny.messages
           : this.ensureMiniAppDetail(target.source.appId).messages;
-      const projectedTurnIds = new Set(this.state.bunnyProjectedRuntimeTurnIds);
       const projectedMessageKeys = new Set(this.state.bunnyProjectedRuntimeMessageIds);
-      const matchedFallbackQueueIds = new Set<string>();
 
-      for (const op of pendingInFlight) {
-        if (op.segmentId !== currentSegmentId) {
-          this.nativeQueue.clearInFlight(op.id);
-          continue;
-        }
-        if (op.sessionId !== target.sessionId) {
-          this.nativeQueue.clearInFlight(op.id);
-          continue;
-        }
-
-        // Case A: Confirmed still queued in native SQLite.
-        const matchedMeta =
-          (op.queueItemId ? this.nativeQueue.getItemMeta(op.queueItemId) : undefined) ??
-          (op.requestId
-            ? this.nativeQueue.findItemMetaByRequestId(target.conversationId, op.requestId)
-            : undefined);
-        let queuedItemId =
-          (op.queueItemId && listedIds.has(op.queueItemId) ? op.queueItemId : undefined) ??
-          (matchedMeta && listedIds.has(matchedMeta.itemId) ? matchedMeta.itemId : undefined);
-        // Crash window fallback: if Core crashed after upstream SQLite committed `enqueueMessage`
-        // but before `setItemMeta` flushed `private-queue-meta.json`, match against remaining
-        // unmatched `source === 'api'` items in SQLite by normalized text before declaring unknown.
-        if (
-          !queuedItemId &&
-          queueReadable &&
-          (op.deliveryMode === 'enqueue' || op.deliveryMode === 'steer') &&
-          op.text.trim()
-        ) {
-          const normalizedOpText = op.text.trim();
-          const fallbackMatch = listedItems.find(
-            (item) =>
-              item.source === 'api' &&
-              !matchedFallbackQueueIds.has(item.itemId) &&
-              !this.nativeQueue.getItemMeta(item.itemId) &&
-              sanitizeFallbackNativeQueueText(item.content ?? '') === normalizedOpText,
-          );
-          if (fallbackMatch) {
-            matchedFallbackQueueIds.add(fallbackMatch.itemId);
-            queuedItemId = fallbackMatch.itemId;
+      for (const op of remainingInFlight) {
+        // Case B: Still actively running in upstream runtime -> ONLY re-attach when `op.turnId`
+        // explicitly matches `activeTurn.turnId` (never bind unconfirmed `enqueue`/`steer` ops
+        // without a `turnId` to an unrelated active turn such as a background `<task-report>`!).
+        if (activeTurn?.turnId && op.turnId !== undefined && activeTurn.turnId === op.turnId) {
+          activeTurnAttached = true;
+          try {
+            this.nativeQueue.updateInFlight(op.id, {
+              turnId: activeTurn.turnId,
+              phase: 'running',
+            });
+          } catch {
+            // Best-effort update; op is already on disk with matching turnId.
           }
-        }
-        if (queueReadable && queuedItemId) {
-          this.nativeQueue.clearInFlight(op.id);
-          continue;
-        }
-
-        // Case B: Still actively running in upstream runtime -> re-attach stream observer.
-        if (activeTurn?.turnId && (!op.turnId || activeTurn.turnId === op.turnId)) {
-          this.nativeQueue.updateInFlight(op.id, {
-            turnId: activeTurn.turnId,
-            phase: 'running',
-          });
           if (
             !this.activeOwnedLiveTurnIds.has(activeTurn.turnId) &&
             !this.observedRuntimeTurnIds.has(activeTurn.turnId)
@@ -4805,8 +5213,8 @@ export class TinyBunnyCoreEngine {
                     overrideUserMeta: {
                       id: `msg-rt-u-${activeTurn.turnId}`,
                       text: op.text,
-                      attachments: [],
-                      folders: [],
+                      attachments: op.attachments ?? [],
+                      folders: op.folders ?? [],
                     },
                   }
                 : {}),
@@ -4815,76 +5223,108 @@ export class TinyBunnyCoreEngine {
           continue;
         }
 
-        // Case C: Inspect upstream durable history for a confirmed final reply to `op.turnId`.
-        const messages = await loadHistoryOnce();
-        if (messages && op.turnId) {
-          const alreadyProjected =
-            (target.source.kind === 'bunny' && projectedTurnIds.has(op.turnId)) ||
-            existingMessages.some(
-              (m) => m.id === `msg-rt-a-${op.turnId}` || m.id === `msg-unknown-${op.id}`,
-            );
-          if (alreadyProjected) {
-            this.nativeQueue.clearInFlight(op.id);
-            continue;
-          }
-
-          const occurrenceCounter = new Map<string, number>();
-          const turnAssistantParts: Array<{ readonly text: string; readonly msgKey: string; readonly at: string }> = [];
-          for (const msg of messages) {
-            if (!msg || msg.turnId?.trim() !== op.turnId) continue;
-            const visible = extractVisibleAssistantReportText(msg);
-            if (!visible) continue;
-            const msgKey = buildBunnyRuntimeMessageDedupeKey(msg, visible, occurrenceCounter);
-            turnAssistantParts.push({
-              text: visible,
-              msgKey,
-              at: normalizeRuntimeMessageTimestamp(msg.timestamp),
-            });
-          }
-
-          if (turnAssistantParts.length > 0) {
-            const anyAlreadyProjectedKey =
-              target.source.kind === 'bunny' &&
-              turnAssistantParts.some((part) => projectedMessageKeys.has(part.msgKey));
-            if (!anyAlreadyProjectedKey) {
-              const userMsgId = op.queueItemId ? `msg-q-u-${op.queueItemId}` : `msg-rt-u-${op.turnId}`;
-              const hasUserMsg = existingMessages.some(
-                (m) =>
-                  m.kind === 'user' &&
-                  (m.id === userMsgId || m.text === op.text),
-              );
-              if (!hasUserMsg && op.text.trim()) {
-                this.appendConversationMessage(target.source, {
-                  id: userMsgId,
-                  at: op.at,
-                  kind: 'user',
-                  text: op.text,
-                  attachments: [],
-                  folders: [],
-                });
-              }
-              const combinedText = turnAssistantParts.map((p) => p.text).join('\n\n').trim();
-              if (target.source.kind === 'bunny') {
-                this.recordBunnyProjectedRuntimeIds({
-                  turnIds: [op.turnId],
-                  messageIds: turnAssistantParts.map((p) => p.msgKey),
-                  persist: false,
-                });
-              }
-              this.appendConversationMessage(target.source, {
-                id: `msg-rt-a-${op.turnId}`,
-                at: turnAssistantParts.at(-1)?.at ?? new Date().toISOString(),
-                kind: 'assistant',
-                phase: 'final',
-                text: combinedText,
-                artifacts: [],
+        // Case C: Inspect durable history for a confirmed final reply to `op.turnId`.
+        // NEVER skip backfill / unknown notice solely from `bunnyProjectedRuntimeTurnIds`:
+        // require an actual committed terminal message in `existingMessages` or upstream history!
+        if (op.turnId) {
+          const hasCommittedLocalTerminal = existingMessages.some(
+            (m) => m.id === `msg-rt-a-${op.turnId}` || m.id === `msg-unknown-${op.id}`,
+          );
+          if (hasCommittedLocalTerminal) {
+            if (op.requestId && op.fingerprint) {
+              this.persistRequestDedupeBestEffortAfterAdmission(target.conversationId, {
+                requestId: op.requestId,
+                fingerprint: op.fingerprint,
+                result: {
+                  deliveryMode: op.deliveryMode === 'steer' ? 'steer' : 'send',
+                  requestId: op.requestId,
+                },
               });
-              this.refreshStatusAfterCardChange(target.source);
-            } else if (target.source.kind === 'bunny') {
-              this.recordBunnyProjectedRuntimeIds({ turnIds: [op.turnId], persist: true });
             }
             this.nativeQueue.clearInFlight(op.id);
             continue;
+          }
+
+          const messages = await loadHistoryOnce();
+          if (messages) {
+            const occurrenceCounter = new Map<string, number>();
+            const turnAssistantParts: Array<{
+              readonly text: string;
+              readonly msgKey: string;
+              readonly at: string;
+            }> = [];
+            for (const msg of messages) {
+              if (!msg || msg.turnId?.trim() !== op.turnId) continue;
+              const visible = extractVisibleAssistantReportText(msg);
+              if (!visible) continue;
+              const msgKey = buildBunnyRuntimeMessageDedupeKey(msg, visible, occurrenceCounter);
+              turnAssistantParts.push({
+                text: visible,
+                msgKey,
+                at: normalizeRuntimeMessageTimestamp(msg.timestamp),
+              });
+            }
+
+            if (turnAssistantParts.length > 0) {
+              const anyAlreadyProjectedKey =
+                target.source.kind === 'bunny' &&
+                turnAssistantParts.some((part) => projectedMessageKeys.has(part.msgKey));
+              if (!anyAlreadyProjectedKey) {
+                const userMsgId = op.queueItemId
+                  ? `msg-q-u-${op.queueItemId}`
+                  : `msg-rt-u-${op.turnId}`;
+                const curMsgs =
+                  target.source.kind === 'bunny'
+                    ? this.state.bunny.messages
+                    : this.ensureMiniAppDetail(target.source.appId).messages;
+                const hasUserMsg = curMsgs.some(
+                  (m) => m.kind === 'user' && (m.id === userMsgId || m.text === op.text),
+                );
+                if (!hasUserMsg && (op.text.trim() || (op.attachments?.length ?? 0) > 0)) {
+                  const restoredAtts = (op.attachments ?? []).map((a) => ({ ...a }));
+                  this.appendConversationMessage(target.source, {
+                    id: userMsgId,
+                    at: op.at,
+                    kind: 'user',
+                    text: op.text,
+                    attachments: toLegacyAttachments(restoredAtts),
+                    ...(restoredAtts.length > 0 ? { attachmentRefs: restoredAtts } : {}),
+                    folders: (op.folders ?? []).map((f) => ({ ...f })),
+                  });
+                }
+                const combinedText = turnAssistantParts.map((p) => p.text).join('\n\n').trim();
+                if (target.source.kind === 'bunny') {
+                  this.recordBunnyProjectedRuntimeIds({
+                    turnIds: [op.turnId],
+                    messageIds: turnAssistantParts.map((p) => p.msgKey),
+                    persist: false,
+                  });
+                }
+                this.appendConversationMessage(target.source, {
+                  id: `msg-rt-a-${op.turnId}`,
+                  at: turnAssistantParts.at(-1)?.at ?? new Date().toISOString(),
+                  kind: 'assistant',
+                  phase: 'final',
+                  text: combinedText,
+                  artifacts: [],
+                });
+                this.refreshStatusAfterCardChange(target.source);
+              } else if (target.source.kind === 'bunny') {
+                this.recordBunnyProjectedRuntimeIds({ turnIds: [op.turnId], persist: true });
+              }
+              if (op.requestId && op.fingerprint) {
+                this.persistRequestDedupeBestEffortAfterAdmission(target.conversationId, {
+                  requestId: op.requestId,
+                  fingerprint: op.fingerprint,
+                  result: {
+                    deliveryMode: op.deliveryMode === 'steer' ? 'steer' : 'send',
+                    requestId: op.requestId,
+                  },
+                });
+              }
+              this.nativeQueue.clearInFlight(op.id);
+              continue;
+            }
           }
         }
 
@@ -4892,7 +5332,11 @@ export class TinyBunnyCoreEngine {
         if (!this.nativeQueue.hasReconciledUnknown(op.id)) {
           const preview = op.text.trim().slice(0, 60) || '上一条请求';
           const noticeId = `msg-unknown-${op.id}`;
-          const alreadyHasNotice = existingMessages.some((m) => m.id === noticeId);
+          const curMsgs =
+            target.source.kind === 'bunny'
+              ? this.state.bunny.messages
+              : this.ensureMiniAppDetail(target.source.appId).messages;
+          const alreadyHasNotice = curMsgs.some((m) => m.id === noticeId);
           if (!alreadyHasNotice) {
             this.appendConversationMessage(target.source, {
               id: noticeId,
@@ -4907,6 +5351,24 @@ export class TinyBunnyCoreEngine {
         } else {
           this.nativeQueue.clearInFlight(op.id);
         }
+      }
+
+      // Independently observe any active upstream turn that wasn't already correlated to an in-flight op.
+      if (
+        !activeTurnAttached &&
+        activeTurn?.turnId &&
+        !this.activeOwnedLiveTurnIds.has(activeTurn.turnId) &&
+        !this.observedRuntimeTurnIds.has(activeTurn.turnId)
+      ) {
+        this.launchNativeRuntimeTurnObserver({
+          host: activeHost,
+          conversationId: target.conversationId,
+          source: target.source,
+          turnKey: target.turnKey,
+          sessionId: target.sessionId,
+          turnId: activeTurn.turnId,
+          deliveryMode: 'queued-drain',
+        });
       }
     }
   }
@@ -4951,6 +5413,12 @@ export class TinyBunnyCoreEngine {
     }
 
     const controller = new AbortController();
+    // Capture ONLY an already-in-flight enqueue/steer metadata commit OR active turn-over gate
+    // synchronously at launch time (NEVER reading a later `stop` lock tail!) and race it with
+    // `controller.signal` so concurrent `stopCurrent` / `turnOver` can NEVER deadlock.
+    const pendingMetaCommit =
+      this.pendingQueueMetaCommits.get(input.turnKey) ??
+      this.turnOverInProgressByKey.get(input.turnKey);
     const expectedSegmentId = this.currentSegmentId(input.source);
     const streamTracker = {
       assistantId: `msg-rt-a-${input.turnId}`,
@@ -4963,6 +5431,14 @@ export class TinyBunnyCoreEngine {
     const seenRuntimeMessageIds: string[] = [];
     let resolvedRuntimeTurnId = input.turnId;
     let enteredExecution = false;
+    let terminalOutcome:
+      | 'final'
+      | 'waiting'
+      | 'background'
+      | 'aborted'
+      | 'stream-interrupted'
+      | 'empty'
+      | 'error' = 'aborted';
 
     let observerPromise!: Promise<void>;
     observerPromise = (async (): Promise<void> => {
@@ -4971,19 +5447,21 @@ export class TinyBunnyCoreEngine {
         // `activeNativeTurnObservers` and `activeTurnPromisesByKey` before `finally` can run.
         await Promise.resolve();
 
-        // Wait for any enclosing `sendConversationMessage` lock to finish persisting `NativeQueueItemMeta`
-        // when an idle `enqueue` or `steer` triggers immediate `queued-drain`.
-        const pendingLock = this.conversationLocks.get(input.turnKey);
-        if (pendingLock) {
-          await pendingLock.catch(() => undefined);
+        if (pendingMetaCommit) {
+          await this.waitWithAbort(pendingMetaCommit, controller.signal);
         }
         if (
           this.closed ||
           controller.signal.aborted ||
           this.currentSegmentId(input.source) !== expectedSegmentId
         ) {
-          if (!this.closed) {
-            this.nativeQueue.clearInFlight(opId);
+          const reason = this.abortReasons.get(controller);
+          if (!this.closed && (reason === 'stop-confirmed' || reason === 'turn-over')) {
+            try {
+              this.nativeQueue.clearInFlight(opId);
+            } catch {
+              // Best-effort cleanup.
+            }
           }
           return;
         }
@@ -5001,6 +5479,7 @@ export class TinyBunnyCoreEngine {
           ? this.nativeQueue.getItemMeta(primaryQueueItemId)
           : undefined;
         let combinedUserText = input.overrideUserMeta?.text ?? primaryMeta?.text ?? '';
+        let appendedAnyUserMessage = false;
 
         if (input.overrideUserMeta) {
           const userMsgId = input.overrideUserMeta.id;
@@ -5019,12 +5498,17 @@ export class TinyBunnyCoreEngine {
                 : {}),
               folders: input.overrideUserMeta.folders.map((f) => ({ ...f })),
             });
+            appendedAnyUserMessage = true;
           }
         } else if (queueItemIds.length > 0) {
           const textParts: string[] = [];
+          const missingMetaItemIds: string[] = [];
           for (const itemId of queueItemIds) {
             const meta = this.nativeQueue.getItemMeta(itemId);
-            if (!meta) continue;
+            if (!meta) {
+              missingMetaItemIds.push(itemId);
+              continue;
+            }
             if (meta.text) textParts.push(meta.text);
             const userMsgId = `msg-q-u-${itemId}`;
             const curMsgs =
@@ -5043,26 +5527,73 @@ export class TinyBunnyCoreEngine {
                   : {}),
                 folders: meta.folders.map((f) => ({ ...f })),
               });
+              appendedAnyUserMessage = true;
             }
           }
           if (textParts.length > 0) {
             combinedUserText = textParts.join('\n\n');
           }
+          // Fallback for confirmed user queue items whose host metadata was lost before startup:
+          // recover sanitized user prompt text from upstream session history for this turnId.
+          if (missingMetaItemIds.length > 0 && !appendedAnyUserMessage) {
+            try {
+              const hist = await input.host.cliService.getMessages({
+                id: input.sessionId,
+                limit: 30,
+              });
+              const histMsgs = Array.isArray(hist.messages) ? hist.messages : [];
+              const userPromptParts = histMsgs
+                .filter((m) => m && m.role === 'user' && m.turnId?.trim() === input.turnId)
+                .map((m) => sanitizeFallbackNativeQueueText(m.msgContent ?? ''))
+                .filter((t) => t.length > 0);
+              const recoveredText = userPromptParts.join('\n\n').trim();
+              if (recoveredText) {
+                combinedUserText = recoveredText;
+                const fallbackUserMsgId = primaryQueueItemId
+                  ? `msg-q-u-${primaryQueueItemId}`
+                  : `msg-rt-u-${input.turnId}`;
+                const curMsgs =
+                  input.source.kind === 'bunny'
+                    ? this.state.bunny.messages
+                    : this.ensureMiniAppDetail(input.source.appId).messages;
+                if (!curMsgs.some((m) => m.id === fallbackUserMsgId)) {
+                  this.appendConversationMessage(input.source, {
+                    id: fallbackUserMsgId,
+                    at: new Date().toISOString(),
+                    kind: 'user',
+                    text: recoveredText,
+                    attachments: [],
+                    folders: [],
+                  });
+                }
+              }
+            } catch {
+              // Proceed with stream observation even if upstream history lookup fails.
+            }
+          }
         }
 
-        this.nativeQueue.recordInFlight({
-          id: opId,
-          conversationId: input.conversationId,
-          sessionId: input.sessionId,
-          segmentId: expectedSegmentId,
-          ...(primaryMeta?.requestId ? { requestId: primaryMeta.requestId } : {}),
-          turnId: input.turnId,
-          ...(primaryQueueItemId ? { queueItemId: primaryQueueItemId } : {}),
-          deliveryMode: input.deliveryMode,
-          text: combinedUserText,
-          at: new Date().toISOString(),
-          phase: 'running',
-        });
+        try {
+          this.nativeQueue.recordInFlight({
+            id: opId,
+            conversationId: input.conversationId,
+            sessionId: input.sessionId,
+            segmentId: expectedSegmentId,
+            ...(primaryMeta?.requestId ? { requestId: primaryMeta.requestId } : {}),
+            turnId: input.turnId,
+            ...(primaryQueueItemId ? { queueItemId: primaryQueueItemId } : {}),
+            deliveryMode: input.deliveryMode,
+            text: combinedUserText,
+            ...(primaryMeta?.attachments ? { attachments: primaryMeta.attachments } : {}),
+            ...(primaryMeta?.folders ? { folders: primaryMeta.folders } : {}),
+            at: new Date().toISOString(),
+            phase: 'running',
+          });
+        } catch (persistErr) {
+          console.warn(
+            `[tiny-bunny-core] Failed to persist observer inFlight record (${opId}): ${persistErr instanceof Error ? persistErr.message : String(persistErr)}`,
+          );
+        }
 
         const pendingDirectCardIdsBeforeTurn = this.getDirectPendingCardIdsForConversation(
           input.source,
@@ -5071,9 +5602,6 @@ export class TinyBunnyCoreEngine {
         const resumed = await input.host.cliService.resumeSession({ id: input.sessionId });
         if (!resumed.ok) {
           throw new Error(`${resumed.body.key}: ${resumed.body.message}`);
-        }
-        if (input.source.kind === 'bunny') {
-          this.recordBunnyProjectedRuntimeIds({ turnIds: [input.turnId], persist: false });
         }
 
         const outcome = await this.consumeLiveSessionStream({
@@ -5092,18 +5620,46 @@ export class TinyBunnyCoreEngine {
           ...(input.completionPromise ? { completionPromise: input.completionPromise } : {}),
         });
         resolvedRuntimeTurnId = outcome.resolvedRuntimeTurnId;
-        this.nativeQueue.clearInFlight(opId);
+        terminalOutcome = outcome.terminalOutcome;
+
+        // Preserve `inFlight` on shutdown (`this.closed`) or unconfirmed abort (`stop-pending`)
+        // so restart/reconnect reconciliation can backfill or surface unknown execution status.
+        const abortReason = this.abortReasons.get(controller);
+        const shouldClearInFlight =
+          !this.closed &&
+          (outcome.terminalOutcome === 'final' ||
+            outcome.terminalOutcome === 'waiting' ||
+            outcome.terminalOutcome === 'background' ||
+            outcome.terminalOutcome === 'empty' ||
+            outcome.terminalOutcome === 'stream-interrupted' ||
+            abortReason === 'stop-confirmed' ||
+            abortReason === 'turn-over');
+        if (shouldClearInFlight) {
+          try {
+            this.nativeQueue.clearInFlight(opId);
+          } catch (clearErr) {
+            console.warn(
+              `[tiny-bunny-core] Failed to clear observer inFlight record (${opId}): ${clearErr instanceof Error ? clearErr.message : String(clearErr)}`,
+            );
+          }
+        }
       } catch (error) {
         if (
           this.closed ||
           controller.signal.aborted ||
           this.currentSegmentId(input.source) !== expectedSegmentId
         ) {
-          if (!this.closed) {
-            this.nativeQueue.clearInFlight(opId);
+          const abortReason = this.abortReasons.get(controller);
+          if (!this.closed && (abortReason === 'stop-confirmed' || abortReason === 'turn-over')) {
+            try {
+              this.nativeQueue.clearInFlight(opId);
+            } catch {
+              // Best-effort cleanup.
+            }
           }
           return;
         }
+        terminalOutcome = 'error';
         const message = error instanceof Error ? error.message : String(error);
         const noticeId = streamTracker.emittedDelta
           ? streamTracker.assistantId
@@ -5119,52 +5675,99 @@ export class TinyBunnyCoreEngine {
               : `施工处理遇到问题：${message}`,
         });
         this.setConversationStatus(input.source, FAILED_STATUS);
-        this.nativeQueue.clearInFlight(opId);
+        try {
+          this.nativeQueue.clearInFlight(opId);
+        } catch {
+          // Best-effort cleanup after surfacing error notice.
+        }
       } finally {
-        if (this.activeTurnControllers.get(input.turnKey) === controller) {
-          this.activeTurnControllers.delete(input.turnKey);
-          this.activeTurnExecutionKind.delete(input.turnKey);
-        }
-        if (this.activeTurnPromisesByKey.get(input.turnKey) === observerPromise) {
-          this.activeTurnPromisesByKey.delete(input.turnKey);
-        }
-        const activeTracked = this.activeRuntimeTurnBySession.get(input.sessionId);
-        if (activeTracked?.turnId === input.turnId || activeTracked?.turnId === resolvedRuntimeTurnId) {
-          this.activeRuntimeTurnBySession.delete(input.sessionId);
-        }
-        for (const id of queueItemIds) {
-          this.observedQueueItemIds.delete(id);
-          if (enteredExecution && !this.closed) {
-            this.nativeQueue.deleteItemMeta(id);
+        try {
+          const abortReason = this.abortReasons.get(controller);
+          const committedTerminal =
+            terminalOutcome === 'final' ||
+            terminalOutcome === 'waiting' ||
+            terminalOutcome === 'background';
+          for (const id of queueItemIds) {
+            if (
+              enteredExecution &&
+              !this.closed &&
+              (committedTerminal ||
+                terminalOutcome === 'empty' ||
+                terminalOutcome === 'stream-interrupted' ||
+                terminalOutcome === 'error' ||
+                abortReason === 'stop-confirmed' ||
+                abortReason === 'turn-over')
+            ) {
+              try {
+                this.nativeQueue.deleteItemMeta(id);
+              } catch (delErr) {
+                console.warn(
+                  `[tiny-bunny-core] Failed to delete completed queue item meta (${id}): ${delErr instanceof Error ? delErr.message : String(delErr)}`,
+                );
+              }
+            }
           }
-        }
-        if (input.source.kind === 'bunny') {
-          if (enteredExecution && trackedBunnyTurnIds.size > 0) {
-            this.recordBunnyProjectedRuntimeIds({
-              messageIds: seenRuntimeMessageIds,
-              turnIds: [...trackedBunnyTurnIds, resolvedRuntimeTurnId],
-              persist: true,
-            });
+          if (input.source.kind === 'bunny') {
+            // ONLY persist `bunnyProjectedRuntimeTurnIds` once a confirmed terminal outcome
+            // has been committed — never while aborted/closing/interrupted before a reply!
+            if (enteredExecution && committedTerminal && trackedBunnyTurnIds.size > 0) {
+              try {
+                this.recordBunnyProjectedRuntimeIds({
+                  messageIds: seenRuntimeMessageIds,
+                  turnIds: [...trackedBunnyTurnIds, resolvedRuntimeTurnId],
+                  persist: true,
+                });
+              } catch (projErr) {
+                console.warn(
+                  `[tiny-bunny-core] Failed to persist projected Bunny runtime IDs: ${projErr instanceof Error ? projErr.message : String(projErr)}`,
+                );
+              }
+            }
+            if (enteredExecution && !this.closed && this.runtimeHost === input.host) {
+              void this.syncBunnyBackgroundRepliesFromLiveRuntime(input.host).catch(
+                () => undefined,
+              );
+            }
           }
-          this.activeBunnyUserTurnIds.delete(input.turnId);
-          for (const id of trackedBunnyTurnIds) {
-            this.activeBunnyUserTurnIds.delete(id);
+          if (!this.closed && this.runtimeHost === input.host) {
+            void this.refreshNativeQueueProjection(
+              input.conversationId,
+              input.host,
+              input.sessionId,
+            ).catch(() => undefined);
           }
-          if (enteredExecution && !this.closed && this.runtimeHost === input.host) {
-            void this.syncBunnyBackgroundRepliesFromLiveRuntime(input.host).catch(() => undefined);
+        } finally {
+          // Guaranteed non-throwing in-memory cleanup so `waitForIdle()` can NEVER spin forever.
+          if (this.activeTurnControllers.get(input.turnKey) === controller) {
+            this.activeTurnControllers.delete(input.turnKey);
+            this.activeTurnExecutionKind.delete(input.turnKey);
           }
+          if (this.activeTurnPromisesByKey.get(input.turnKey) === observerPromise) {
+            this.activeTurnPromisesByKey.delete(input.turnKey);
+          }
+          this.unregisterObserverHandle(input.turnKey, controller, observerPromise);
+          const activeTracked = this.activeRuntimeTurnBySession.get(input.sessionId);
+          if (
+            activeTracked?.turnId === input.turnId ||
+            activeTracked?.turnId === resolvedRuntimeTurnId
+          ) {
+            this.activeRuntimeTurnBySession.delete(input.sessionId);
+          }
+          for (const id of queueItemIds) {
+            this.observedQueueItemIds.delete(id);
+          }
+          if (input.source.kind === 'bunny') {
+            this.activeBunnyUserTurnIds.delete(input.turnId);
+            for (const id of trackedBunnyTurnIds) {
+              this.activeBunnyUserTurnIds.delete(id);
+            }
+          }
+          this.activeNativeTurnObservers.delete(observerPromise);
         }
-        if (!this.closed && this.runtimeHost === input.host) {
-          void this.refreshNativeQueueProjection(
-            input.conversationId,
-            input.host,
-            input.sessionId,
-          ).catch(() => undefined);
-        }
-        this.activeNativeTurnObservers.delete(observerPromise);
       }
     })();
 
+    this.registerObserverHandle(input.turnKey, controller, observerPromise);
     this.activeTurnPromisesByKey.set(input.turnKey, observerPromise);
     this.activeNativeTurnObservers.add(observerPromise);
   }
@@ -5183,7 +5786,17 @@ export class TinyBunnyCoreEngine {
     readonly pendingDirectCardIdsBeforeTurn: ReadonlySet<string>;
     readonly allowHistoryFallbackForTurnId?: string;
     readonly completionPromise?: Promise<unknown>;
-  }): Promise<{ readonly completedNaturally: boolean; readonly resolvedRuntimeTurnId: string }> {
+  }): Promise<{
+    readonly completedNaturally: boolean;
+    readonly resolvedRuntimeTurnId: string;
+    readonly terminalOutcome:
+      | 'final'
+      | 'waiting'
+      | 'background'
+      | 'aborted'
+      | 'stream-interrupted'
+      | 'empty';
+  }> {
     const {
       host,
       source,
@@ -5229,7 +5842,6 @@ export class TinyBunnyCoreEngine {
         if (source.kind === 'bunny') {
           trackedBunnyTurnIds.add(update.turnId);
           this.activeBunnyUserTurnIds.add(update.turnId);
-          this.recordBunnyProjectedRuntimeIds({ turnIds: [update.turnId], persist: false });
         }
       }
       if (update.messageId) {
@@ -5335,7 +5947,7 @@ export class TinyBunnyCoreEngine {
     }
 
     if (!isStillCurrent()) {
-      return { completedNaturally: false, resolvedRuntimeTurnId };
+      return { completedNaturally: false, resolvedRuntimeTurnId, terminalOutcome: 'aborted' };
     }
 
     let taskSync: { readonly synced: boolean; readonly hasOpenTasks: boolean } = {
@@ -5343,18 +5955,13 @@ export class TinyBunnyCoreEngine {
       hasOpenTasks: false,
     };
     if (source.kind === 'bunny') {
-      this.recordBunnyProjectedRuntimeIds({
-        messageIds: seenRuntimeMessageIds,
-        turnIds: [requestedTurnId, resolvedRuntimeTurnId],
-        persist: false,
-      });
       taskSync = await this.syncTasksFromLiveRuntime(host).catch(() => ({
         synced: false,
         hasOpenTasks: false,
       }));
     }
     if (!isStillCurrent()) {
-      return { completedNaturally: false, resolvedRuntimeTurnId };
+      return { completedNaturally: false, resolvedRuntimeTurnId, terminalOutcome: 'aborted' };
     }
 
     const settledFinalText = [...finalPartsByMsgId.values()]
@@ -5430,7 +6037,11 @@ export class TinyBunnyCoreEngine {
         source,
         hasPendingCards ? WAITING_STATUS : hasOpenTasks ? BACKGROUND_STATUS : IDLE_STATUS,
       );
-      return { completedNaturally: !hasPendingCards, resolvedRuntimeTurnId };
+      return {
+        completedNaturally: !hasPendingCards,
+        resolvedRuntimeTurnId,
+        terminalOutcome: 'final',
+      };
     }
 
     if (sawDone ? hasPendingCards : hasNewDirectPendingCard) {
@@ -5447,7 +6058,11 @@ export class TinyBunnyCoreEngine {
       }
       this.pausedQueueConversations.add(toPublicConversationId(source));
       this.setConversationStatus(source, WAITING_STATUS);
-      return { completedNaturally: false, resolvedRuntimeTurnId };
+      return {
+        completedNaturally: false,
+        resolvedRuntimeTurnId,
+        terminalOutcome: 'waiting',
+      };
     }
     if (sawDone && hasOpenTasks) {
       if (streamTracker.emittedDelta) {
@@ -5462,7 +6077,11 @@ export class TinyBunnyCoreEngine {
         this.persistState();
       }
       this.setConversationStatus(source, BACKGROUND_STATUS);
-      return { completedNaturally: true, resolvedRuntimeTurnId };
+      return {
+        completedNaturally: true,
+        resolvedRuntimeTurnId,
+        terminalOutcome: 'background',
+      };
     }
 
     const unknownNotice = !sawDone
@@ -5480,7 +6099,11 @@ export class TinyBunnyCoreEngine {
     });
     this.pausedQueueConversations.delete(toPublicConversationId(source));
     this.setConversationStatus(source, FAILED_STATUS);
-    return { completedNaturally: false, resolvedRuntimeTurnId };
+    return {
+      completedNaturally: false,
+      resolvedRuntimeTurnId,
+      terminalOutcome: sawDone ? 'empty' : 'stream-interrupted',
+    };
   }
 
   private toConversationQueue(conversationId: ConversationId): ConversationQueue {
@@ -5586,6 +6209,20 @@ export class TinyBunnyCoreEngine {
     this.recordRequestDedupeInMemory(conversationId, entry, nextEntries);
   }
 
+  private persistRequestDedupeBestEffortAfterAdmission(
+    conversationId: ConversationId,
+    entry: RequestDedupeEntry,
+  ): void {
+    this.recordRequestDedupeInMemory(conversationId, entry);
+    try {
+      this.persistRequestDedupeEntry(conversationId, entry);
+    } catch (error) {
+      console.warn(
+        `[tiny-bunny-core] Failed to persist requestDedupe (${entry.requestId}): ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
   private lookupRequestDedupe(
     conversationId: ConversationId,
     requestId: string,
@@ -5601,6 +6238,57 @@ export class TinyBunnyCoreEngine {
       );
     }
     return existing.result;
+  }
+
+  private lookupNativeInFlightOrUnknownRequest(
+    conversationId: ConversationId,
+    requestId: string,
+    fingerprint: string,
+  ): SendConversationResult | undefined {
+    if (!this.usesNativeRuntimeQueue()) return undefined;
+    const inFlight = this.nativeQueue.findInFlightByRequestId(conversationId, requestId);
+    if (inFlight) {
+      if (inFlight.fingerprint && inFlight.fingerprint !== fingerprint) {
+        throw new HttpError(
+          409,
+          'REQUEST_ID_CONFLICT',
+          `requestId "${requestId}" was already used with a different payload.`,
+        );
+      }
+      if (inFlight.phase === 'running') {
+        if (inFlight.deliveryMode === 'enqueue' && inFlight.queueItemId) {
+          return {
+            deliveryMode: 'enqueue',
+            requestId,
+            message: {
+              id: inFlight.queueItemId,
+              enqueuedAt: inFlight.at,
+              text: inFlight.text,
+              attachments: (inFlight.attachments ?? []).map((a) => ({ ...a })),
+              folders: (inFlight.folders ?? []).map((f) => ({ ...f })),
+            },
+          };
+        }
+        return {
+          deliveryMode: inFlight.deliveryMode === 'steer' ? 'steer' : 'send',
+          requestId,
+        };
+      }
+      throw new HttpError(
+        409,
+        'REQUEST_EXECUTION_UNKNOWN',
+        `requestId "${requestId}" has an unconfirmed prior submission; inspect conversation state before retrying with a new requestId.`,
+      );
+    }
+    const opId = `op-req-${conversationId}-${requestId}`;
+    if (this.nativeQueue.hasReconciledUnknown(opId)) {
+      throw new HttpError(
+        409,
+        'REQUEST_EXECUTION_UNKNOWN',
+        `requestId "${requestId}" previously ended with unknown execution status; verify state and use a new requestId if you intend to resubmit.`,
+      );
+    }
+    return undefined;
   }
 
   private isConversationBusy(turnKey: string): boolean {
@@ -5653,22 +6341,39 @@ export class TinyBunnyCoreEngine {
     } = {},
   ): Promise<{ readonly targetController?: AbortController }> {
     const controller = this.activeTurnControllers.get(turnKey);
-    const activePromise = this.activeTurnPromisesByKey.get(turnKey);
-    if (controller) {
-      controller.abort();
+    const observerControllers = [...(this.activeObserverControllersByKey.get(turnKey) ?? [])];
+    const allControllers = new Set<AbortController>(observerControllers);
+    if (controller) allControllers.add(controller);
+
+    const activePromises = new Set<Promise<void>>(
+      this.activeObserverPromisesByKey.get(turnKey) ?? [],
+    );
+    const primaryPromise = this.activeTurnPromisesByKey.get(turnKey);
+    if (primaryPromise) activePromises.add(primaryPromise);
+
+    const initialReason = options.reason === 'session_leave' ? 'turn-over' : 'stop-pending';
+    for (const ctrl of allControllers) {
+      this.abortReasons.set(ctrl, initialReason);
+      ctrl.abort();
     }
+
+    let upstreamAbortConfirmed = !sessionIdToAbort || !this.runtimeHost;
     if (sessionIdToAbort && this.runtimeHost) {
       try {
         const abortRes = await this.runtimeHost.cliService.abortSession({
           id: sessionIdToAbort,
           reason: options.reason ?? 'user_stop',
         });
-        if (options.propagateRuntimeAbortError && abortRes && abortRes.success === false) {
-          throw new HttpError(
-            502,
-            'STOP_FAILED',
-            `Runtime did not confirm stop for session "${sessionIdToAbort}".`,
-          );
+        if (abortRes && abortRes.success === false) {
+          if (options.propagateRuntimeAbortError) {
+            throw new HttpError(
+              502,
+              'STOP_FAILED',
+              `Runtime did not confirm stop for session "${sessionIdToAbort}".`,
+            );
+          }
+        } else {
+          upstreamAbortConfirmed = true;
         }
       } catch (error) {
         if (options.propagateRuntimeAbortError) {
@@ -5678,11 +6383,31 @@ export class TinyBunnyCoreEngine {
         }
       }
     }
-    if (activePromise) {
-      await activePromise.catch(() => undefined);
+
+    if (upstreamAbortConfirmed) {
+      const confirmedReason = options.reason === 'session_leave' ? 'turn-over' : 'stop-confirmed';
+      for (const ctrl of allControllers) {
+        this.abortReasons.set(ctrl, confirmedReason);
+      }
     }
-    if (sessionIdToAbort) {
+
+    if (activePromises.size > 0) {
+      await Promise.allSettled([...activePromises]);
+    }
+
+    if (sessionIdToAbort && upstreamAbortConfirmed) {
       this.activeRuntimeTurnBySession.delete(sessionIdToAbort);
+      if (this.usesNativeRuntimeQueue()) {
+        for (const op of this.nativeQueue.listAllInFlight()) {
+          if (op.sessionId === sessionIdToAbort && op.phase === 'running') {
+            try {
+              this.nativeQueue.clearInFlight(op.id);
+            } catch {
+              // Best-effort cleanup after confirmed stop.
+            }
+          }
+        }
+      }
     }
     return { targetController: controller };
   }
@@ -5736,10 +6461,12 @@ export class TinyBunnyCoreEngine {
     readonly conversationId: ConversationId;
     readonly source: Conversation;
     readonly text: string;
+    readonly attachmentRefs: readonly AttachmentRef[];
     readonly legacyAttachments: readonly Attachment[];
     readonly resolvedAttachments: readonly ResolvedAttachment[];
     readonly folders: readonly FolderRef[];
     readonly requestId: string;
+    readonly fingerprint: string;
     readonly runtimeExtras?: SendConversationRuntimeExtras;
   }): Promise<
     | { readonly kind: 'busy' }
@@ -5759,10 +6486,12 @@ export class TinyBunnyCoreEngine {
       conversationId,
       source,
       text,
+      attachmentRefs,
       legacyAttachments,
       resolvedAttachments,
       folders,
       requestId,
+      fingerprint,
       runtimeExtras,
     } = input;
 
@@ -5784,13 +6513,14 @@ export class TinyBunnyCoreEngine {
       );
     }
 
+    const folderAuth = this.captureAuthorizedFolderSnapshot(folders);
     const resolvedIds = new Set(resolvedAttachments.map((r) => r.ref.id));
     const unresolvedLegacy = legacyAttachments.filter((a) => !resolvedIds.has(a.id));
     const upstreamAttachments: AttachmentInput[] = resolvedAttachments.map((r) => r.upstream);
     const rawBasePrompt = formatWishPrompt(
       text,
       folders,
-      (id) => this.resolveAuthorizedFolderPath(id),
+      (id) => folderAuth.pathsById.get(id),
       unresolvedLegacy,
     );
     const basePromptContent = runtimeExtras?.promptPrefix
@@ -5812,9 +6542,14 @@ export class TinyBunnyCoreEngine {
       sessionId: targetSessionId,
       segmentId,
       requestId,
+      fingerprint,
       turnId: requestedTurnId,
       deliveryMode: 'send',
       text,
+      promptContent,
+      attachments: attachmentRefs,
+      folders: folders.map((f) => ({ ...f })),
+      folderGrantGenerations: folderAuth.generations,
       at: new Date().toISOString(),
       phase: 'submitting',
     });
@@ -5833,6 +6568,7 @@ export class TinyBunnyCoreEngine {
       turnId: requestedTurnId,
     };
 
+    let upstreamAdmitted = false;
     try {
       let opened = await host.cliService.sendMessage(sendReq);
       if (
@@ -5841,6 +6577,21 @@ export class TinyBunnyCoreEngine {
           opened.body.key === 'local_session_queue_paused' ||
           opened.body.key === 'local_queue_paused')
       ) {
+        if (this.nativeQueue.hasPendingInvalidCancellationsForConversation(conversationId)) {
+          await this.cancelNativeQueuedItemsForInvalidFolders(host).catch(() => undefined);
+          if (this.nativeQueue.hasPendingInvalidCancellationsForConversation(conversationId)) {
+            this.activeOwnedLiveTurnIds.delete(requestedTurnId);
+            if (source.kind === 'bunny') {
+              this.activeBunnyUserTurnIds.delete(requestedTurnId);
+            }
+            this.nativeQueue.clearInFlight(inFlightOpId);
+            throw new HttpError(
+              503,
+              'QUEUE_AUTH_CANCEL_PENDING',
+              '存在关联已失效目录授权且尚未确认撤销的排队消息，已阻止恢复队列派发，请稍后重试。',
+            );
+          }
+        }
         opened = await host.cliService.sendMessage(sendReq, {}, { pausedQueueAction: 'keep' });
       }
       if (!opened.ok) {
@@ -5859,16 +6610,22 @@ export class TinyBunnyCoreEngine {
         );
       }
 
+      // Upstream admission is now IRREVERSIBLE: never abandon the opened stream or return 500
+      // if secondary metadata persistence fails; `submitting` + `requestedTurnId` is already on disk.
+      upstreamAdmitted = true;
       this.activeRuntimeTurnBySession.set(targetSessionId, {
         turnId: requestedTurnId,
         source: 'direct-send',
       });
-      this.nativeQueue.updateInFlight(inFlightOpId, {
-        turnId: requestedTurnId,
-        phase: 'running',
-      });
-      if (source.kind === 'bunny') {
-        this.recordBunnyProjectedRuntimeIds({ turnIds: [requestedTurnId], persist: false });
+      try {
+        this.nativeQueue.updateInFlight(inFlightOpId, {
+          turnId: requestedTurnId,
+          phase: 'running',
+        });
+      } catch (persistErr) {
+        console.warn(
+          `[tiny-bunny-core] Failed to advance inFlight (${inFlightOpId}) to running after admission: ${persistErr instanceof Error ? persistErr.message : String(persistErr)}`,
+        );
       }
       if (source.kind === 'miniapp' && miniAppBinding?.needsContextReplay) {
         this.clearMiniAppContextReplayFlag(source.appId, miniAppBinding.runtimeSessionId);
@@ -5886,12 +6643,18 @@ export class TinyBunnyCoreEngine {
         },
       };
     } catch (error) {
-      this.activeOwnedLiveTurnIds.delete(requestedTurnId);
-      if (source.kind === 'bunny') {
-        this.activeBunnyUserTurnIds.delete(requestedTurnId);
-      }
-      if (error instanceof HttpError) {
-        this.nativeQueue.clearInFlight(inFlightOpId);
+      if (!upstreamAdmitted) {
+        this.activeOwnedLiveTurnIds.delete(requestedTurnId);
+        if (source.kind === 'bunny') {
+          this.activeBunnyUserTurnIds.delete(requestedTurnId);
+        }
+        if (error instanceof HttpError) {
+          try {
+            this.nativeQueue.clearInFlight(inFlightOpId);
+          } catch {
+            // Best-effort cleanup on deterministic rejection.
+          }
+        }
       }
       throw error;
     }
@@ -5972,7 +6735,9 @@ export class TinyBunnyCoreEngine {
 
     let completedNaturally = false;
     const streamTracker = {
-      assistantId: `msg-a-${randomUUID().slice(0, 8)}`,
+      assistantId: preOpenedLiveStream
+        ? `msg-rt-a-${preOpenedLiveStream.requestedTurnId}`
+        : `msg-a-${randomUUID().slice(0, 8)}`,
       emittedDelta: false,
     };
     const runPromise = this.executeConversationTurn({
@@ -5984,6 +6749,7 @@ export class TinyBunnyCoreEngine {
       resolvedAttachments,
       folders,
       expectedSegmentId,
+      controller,
       signal: controller.signal,
       streamTracker,
       ...(runtimeExtras ? { runtimeExtras } : {}),
@@ -6203,7 +6969,9 @@ export class TinyBunnyCoreEngine {
       ...(runtimeExtras?.promptPrefix ? { promptPrefix: runtimeExtras.promptPrefix } : {}),
     });
 
-    const cachedBeforeLock = this.lookupRequestDedupe(conversationId, input.requestId, fingerprint);
+    const cachedBeforeLock =
+      this.lookupRequestDedupe(conversationId, input.requestId, fingerprint) ??
+      this.lookupNativeInFlightOrUnknownRequest(conversationId, input.requestId, fingerprint);
     if (cachedBeforeLock) return cachedBeforeLock;
 
     this.assertFoldersAuthorized(input.folders);
@@ -6212,7 +6980,9 @@ export class TinyBunnyCoreEngine {
     const legacyAttachments = toLegacyAttachments(authoritativeRefs);
 
     return this.withConversationLock(turnKey, async () => {
-      const cached = this.lookupRequestDedupe(conversationId, input.requestId, fingerprint);
+      const cached =
+        this.lookupRequestDedupe(conversationId, input.requestId, fingerprint) ??
+        this.lookupNativeInFlightOrUnknownRequest(conversationId, input.requestId, fingerprint);
       if (cached) return cached;
 
       const busy = this.isConversationBusy(turnKey);
@@ -6243,10 +7013,12 @@ export class TinyBunnyCoreEngine {
             conversationId,
             source,
             text: input.text,
+            attachmentRefs: authoritativeRefs,
             legacyAttachments,
             resolvedAttachments,
             folders: input.folders,
             requestId: input.requestId,
+            fingerprint,
             ...(runtimeExtras ? { runtimeExtras } : {}),
           });
           if (openOutcome.kind === 'busy') {
@@ -6278,11 +7050,19 @@ export class TinyBunnyCoreEngine {
           deliveryMode: 'send',
           requestId: input.requestId,
         };
-        this.persistRequestDedupeEntry(conversationId, {
-          requestId: input.requestId,
-          fingerprint,
-          result,
-        });
+        if (preOpenedLiveStream) {
+          this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
+            requestId: input.requestId,
+            fingerprint,
+            result,
+          });
+        } else {
+          this.persistRequestDedupeEntry(conversationId, {
+            requestId: input.requestId,
+            fingerprint,
+            result,
+          });
+        }
         return result;
       }
 
@@ -6296,10 +7076,12 @@ export class TinyBunnyCoreEngine {
               conversationId,
               source,
               text: input.text,
+              attachmentRefs: authoritativeRefs,
               legacyAttachments,
               resolvedAttachments,
               folders: input.folders,
               requestId: input.requestId,
+              fingerprint,
               ...(runtimeExtras ? { runtimeExtras } : {}),
             });
             if (openOutcome.kind === 'opened') {
@@ -6324,7 +7106,7 @@ export class TinyBunnyCoreEngine {
                 deliveryMode: 'send',
                 requestId: input.requestId,
               };
-              this.persistRequestDedupeEntry(conversationId, {
+              this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
                 requestId: input.requestId,
                 fingerprint,
                 result,
@@ -6351,10 +7133,11 @@ export class TinyBunnyCoreEngine {
             );
           }
 
+          const folderAuth = this.captureAuthorizedFolderSnapshot(input.folders);
           const rawSteerPrompt = formatWishPrompt(
             input.text,
             input.folders,
-            (id) => this.resolveAuthorizedFolderPath(id),
+            (id) => folderAuth.pathsById.get(id),
           );
           const promptContent = runtimeExtras?.promptPrefix
             ? rawSteerPrompt
@@ -6368,6 +7151,10 @@ export class TinyBunnyCoreEngine {
             mimeType: item.ref.mimeType,
             sizeBytes: item.ref.sizeBytes,
           }));
+          const priorQueueItemIds = this.nativeQueue.getKnownItemIdsForConversation(
+            conversationId,
+            targetSessionId,
+          );
           const inFlightOpId = `op-req-${conversationId}-${input.requestId}`;
           this.nativeQueue.recordInFlight({
             id: inFlightOpId,
@@ -6375,12 +7162,19 @@ export class TinyBunnyCoreEngine {
             sessionId: targetSessionId,
             segmentId,
             requestId: input.requestId,
+            fingerprint,
             deliveryMode: 'steer',
             text: input.text,
+            promptContent,
+            attachments: authoritativeRefs,
+            folders: input.folders.map((f) => ({ ...f })),
+            folderGrantGenerations: folderAuth.generations,
+            priorQueueItemIds,
             at: new Date().toISOString(),
             phase: 'submitting',
           });
 
+          const releaseMetaCommit = this.registerPendingQueueMetaCommit(turnKey);
           let steerReceipt;
           try {
             steerReceipt = await host.cliService.steer({
@@ -6395,10 +7189,15 @@ export class TinyBunnyCoreEngine {
               raceFallback: 'queue',
             });
           } catch (error) {
+            releaseMetaCommit();
             const mapped = mapUpstreamQueueError(error, 'steer');
             // Preserve `inFlightOpId` ONLY on ambiguous transport/runtime failures; clear on deterministic 4xx rejections.
             if (mapped.status >= 400 && mapped.status < 500) {
-              this.nativeQueue.clearInFlight(inFlightOpId);
+              try {
+                this.nativeQueue.clearInFlight(inFlightOpId);
+              } catch {
+                // Best-effort cleanup.
+              }
             }
             throw mapped;
           }
@@ -6413,7 +7212,7 @@ export class TinyBunnyCoreEngine {
               attachments: authoritativeRefs,
               folders: input.folders.map((f) => ({ ...f })),
             };
-            this.nativeQueue.setItemMeta({
+            const itemMeta: NativeQueueItemMeta = {
               itemId,
               conversationId,
               sessionId: targetSessionId,
@@ -6421,11 +7220,48 @@ export class TinyBunnyCoreEngine {
               requestId: input.requestId,
               enqueuedAt,
               text: input.text,
+              promptContent,
               attachments: authoritativeRefs,
               folders: input.folders.map((f) => ({ ...f })),
-              folderGrantGenerations: this.captureFolderGrantGenerations(input.folders),
-            });
-            this.nativeQueue.clearInFlight(inFlightOpId);
+              folderGrantGenerations: folderAuth.generations,
+            };
+            let metaPersisted = false;
+            try {
+              this.nativeQueue.setItemMeta(itemMeta);
+              metaPersisted = true;
+            } catch (metaErr) {
+              console.warn(
+                `[tiny-bunny-core] Failed to persist steer queued item meta (${itemId}): ${metaErr instanceof Error ? metaErr.message : String(metaErr)}`,
+              );
+              try {
+                this.nativeQueue.updateInFlight(inFlightOpId, { queueItemId: itemId });
+              } catch {
+                // Original submitting record with full folders/attachments stays on disk.
+              }
+            } finally {
+              releaseMetaCommit();
+            }
+
+            // Re-validate captured folder generations immediately after admission to close TOCTOU re-grants.
+            if (input.folders.length > 0 && !this.isQueuedItemFolderAuthValid(itemMeta).valid) {
+              await this.cancelNativeQueuedItemsForInvalidFolders(
+                host,
+                input.folders.map((f) => f.id),
+              ).catch(() => undefined);
+              if (metaPersisted) {
+                try {
+                  this.nativeQueue.clearInFlight(inFlightOpId);
+                } catch {
+                  // Best-effort cleanup.
+                }
+              }
+              throw new HttpError(
+                403,
+                'FOLDER_NOT_AUTHORIZED',
+                '目录授权在排队提交期间发生变更，已自动撤销该排队消息，请刷新后重新提交。',
+              );
+            }
+
             if (source.kind === 'miniapp') {
               this.ensureMiniAppPresentForChat(source.appId, { clearDraft: true });
             }
@@ -6437,14 +7273,23 @@ export class TinyBunnyCoreEngine {
               requestId: input.requestId,
               message: queuedMsg,
             };
-            this.persistRequestDedupeEntry(conversationId, {
+            this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
               requestId: input.requestId,
               fingerprint,
               result,
               queuedMessageId: itemId,
             });
+            if (metaPersisted) {
+              try {
+                this.nativeQueue.clearInFlight(inFlightOpId);
+              } catch {
+                // Best-effort cleanup.
+              }
+            }
             return result;
           }
+
+          releaseMetaCommit();
 
           if (steerReceipt.mode === 'activated') {
             if (source.kind === 'miniapp') {
@@ -6454,10 +7299,14 @@ export class TinyBunnyCoreEngine {
               turnId: steerReceipt.turnId,
               source: 'steer-activated',
             });
-            this.nativeQueue.updateInFlight(inFlightOpId, {
-              turnId: steerReceipt.turnId,
-              phase: 'running',
-            });
+            try {
+              this.nativeQueue.updateInFlight(inFlightOpId, {
+                turnId: steerReceipt.turnId,
+                phase: 'running',
+              });
+            } catch {
+              // Submitting op already on disk; observer will also track turnId.
+            }
             this.launchNativeRuntimeTurnObserver({
               host,
               conversationId,
@@ -6479,7 +7328,7 @@ export class TinyBunnyCoreEngine {
               deliveryMode: 'send',
               requestId: input.requestId,
             };
-            this.persistRequestDedupeEntry(conversationId, {
+            this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
               requestId: input.requestId,
               fingerprint,
               result,
@@ -6488,7 +7337,6 @@ export class TinyBunnyCoreEngine {
           }
 
           if (steerReceipt.mode === 'duplicate') {
-            this.nativeQueue.clearInFlight(inFlightOpId);
             const existingMeta = this.nativeQueue.findItemMetaByRequestId(
               conversationId,
               input.requestId,
@@ -6511,17 +7359,21 @@ export class TinyBunnyCoreEngine {
                   deliveryMode: 'steer',
                   requestId: input.requestId,
                 };
-            this.persistRequestDedupeEntry(conversationId, {
+            this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
               requestId: input.requestId,
               fingerprint,
               result,
               ...(stillQueued ? { queuedMessageId: stillQueued.id } : {}),
             });
+            try {
+              this.nativeQueue.clearInFlight(inFlightOpId);
+            } catch {
+              // Best-effort cleanup.
+            }
             return result;
           }
 
           // steerReceipt.mode === 'steered'
-          this.nativeQueue.clearInFlight(inFlightOpId);
           if (source.kind === 'miniapp') {
             this.ensureMiniAppPresentForChat(source.appId, { clearDraft: true });
           }
@@ -6545,11 +7397,16 @@ export class TinyBunnyCoreEngine {
             deliveryMode: 'steer',
             requestId: input.requestId,
           };
-          this.persistRequestDedupeEntry(conversationId, {
+          this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
             requestId: input.requestId,
             fingerprint,
             result,
           });
+          try {
+            this.nativeQueue.clearInFlight(inFlightOpId);
+          } catch {
+            // Best-effort cleanup.
+          }
           return result;
         }
 
@@ -6629,10 +7486,11 @@ export class TinyBunnyCoreEngine {
           );
         }
 
+        const folderAuth = this.captureAuthorizedFolderSnapshot(input.folders);
         const rawEnqueuePrompt = formatWishPrompt(
           input.text,
           input.folders,
-          (id) => this.resolveAuthorizedFolderPath(id),
+          (id) => folderAuth.pathsById.get(id),
         );
         const promptContent = runtimeExtras?.promptPrefix
           ? rawEnqueuePrompt
@@ -6640,6 +7498,10 @@ export class TinyBunnyCoreEngine {
             : runtimeExtras.promptPrefix
           : rawEnqueuePrompt;
         const upstreamAttachments: AttachmentInput[] = resolvedAttachments.map((r) => r.upstream);
+        const priorQueueItemIds = this.nativeQueue.getKnownItemIdsForConversation(
+          conversationId,
+          targetSessionId,
+        );
         const inFlightOpId = `op-req-${conversationId}-${input.requestId}`;
         this.nativeQueue.recordInFlight({
           id: inFlightOpId,
@@ -6647,12 +7509,19 @@ export class TinyBunnyCoreEngine {
           sessionId: targetSessionId,
           segmentId,
           requestId: input.requestId,
+          fingerprint,
           deliveryMode: 'enqueue',
           text: input.text,
+          promptContent,
+          attachments: authoritativeRefs,
+          folders: input.folders.map((f) => ({ ...f })),
+          folderGrantGenerations: folderAuth.generations,
+          priorQueueItemIds,
           at: new Date().toISOString(),
           phase: 'submitting',
         });
 
+        const releaseMetaCommit = this.registerPendingQueueMetaCommit(turnKey);
         let enqueued;
         try {
           enqueued = await host.cliService.enqueueMessage({
@@ -6664,15 +7533,21 @@ export class TinyBunnyCoreEngine {
             ...(runtimeExtras?.reviewRequest ? { reviewRequest: runtimeExtras.reviewRequest } : {}),
           });
         } catch (error) {
+          releaseMetaCommit();
           const mapped = mapUpstreamQueueError(error, 'enqueue');
           if (mapped.status >= 400 && mapped.status < 500) {
-            this.nativeQueue.clearInFlight(inFlightOpId);
+            try {
+              this.nativeQueue.clearInFlight(inFlightOpId);
+            } catch {
+              // Best-effort cleanup.
+            }
           }
           throw mapped;
         }
 
         const itemId = enqueued.itemId?.trim();
         if (!itemId) {
+          releaseMetaCommit();
           throw new HttpError(
             502,
             'NATIVE_QUEUE_ERROR',
@@ -6688,7 +7563,7 @@ export class TinyBunnyCoreEngine {
           attachments: authoritativeRefs,
           folders: input.folders.map((f) => ({ ...f })),
         };
-        this.nativeQueue.setItemMeta({
+        const itemMeta: NativeQueueItemMeta = {
           itemId,
           conversationId,
           sessionId: targetSessionId,
@@ -6696,11 +7571,47 @@ export class TinyBunnyCoreEngine {
           requestId: input.requestId,
           enqueuedAt,
           text: input.text,
+          promptContent,
           attachments: authoritativeRefs,
           folders: input.folders.map((f) => ({ ...f })),
-          folderGrantGenerations: this.captureFolderGrantGenerations(input.folders),
-        });
-        this.nativeQueue.clearInFlight(inFlightOpId);
+          folderGrantGenerations: folderAuth.generations,
+        };
+        let metaPersisted = false;
+        try {
+          this.nativeQueue.setItemMeta(itemMeta);
+          metaPersisted = true;
+        } catch (metaErr) {
+          console.warn(
+            `[tiny-bunny-core] Failed to persist enqueued item meta (${itemId}): ${metaErr instanceof Error ? metaErr.message : String(metaErr)}`,
+          );
+          try {
+            this.nativeQueue.updateInFlight(inFlightOpId, { queueItemId: itemId });
+          } catch {
+            // Submitting op with full folders/attachments stays on disk.
+          }
+        } finally {
+          releaseMetaCommit();
+        }
+
+        // Re-validate captured folder generations immediately after admission to close TOCTOU re-grants.
+        if (input.folders.length > 0 && !this.isQueuedItemFolderAuthValid(itemMeta).valid) {
+          await this.cancelNativeQueuedItemsForInvalidFolders(
+            host,
+            input.folders.map((f) => f.id),
+          ).catch(() => undefined);
+          if (metaPersisted) {
+            try {
+              this.nativeQueue.clearInFlight(inFlightOpId);
+            } catch {
+              // Best-effort cleanup.
+            }
+          }
+          throw new HttpError(
+            403,
+            'FOLDER_NOT_AUTHORIZED',
+            '目录授权在排队提交期间发生变更，已自动撤销该排队消息，请刷新后重新提交。',
+          );
+        }
 
         if (source.kind === 'miniapp') {
           this.ensureMiniAppPresentForChat(source.appId, { clearDraft: true });
@@ -6713,12 +7624,19 @@ export class TinyBunnyCoreEngine {
           requestId: input.requestId,
           message: queuedMsg,
         };
-        this.persistRequestDedupeEntry(conversationId, {
+        this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
           requestId: input.requestId,
           fingerprint,
           result,
           queuedMessageId: itemId,
         });
+        if (metaPersisted) {
+          try {
+            this.nativeQueue.clearInFlight(inFlightOpId);
+          } catch {
+            // Best-effort cleanup.
+          }
+        }
         return result;
       }
 
@@ -6826,11 +7744,15 @@ export class TinyBunnyCoreEngine {
           );
         }
 
-        const currentProjection = await this.refreshNativeQueueProjection(
-          conversationId,
-          host,
-          runtimeSession.sessionId,
-        );
+        const listed = await host.cliService.listQueueMessages({ id: runtimeSession.sessionId });
+        const rawItems = Array.isArray(listed.items) ? listed.items : [];
+        const synced = this.nativeQueue.applyUpstreamSnapshot(conversationId, rawItems, {
+          paused: listed.paused === true,
+        });
+        if (synced.changed) {
+          this.queueEvents.emit(synced.queue);
+        }
+        const currentProjection = synced.queue;
         if (input.expectedRevision !== currentProjection.revision) {
           throw new HttpError(
             409,
@@ -6843,12 +7765,55 @@ export class TinyBunnyCoreEngine {
           throw new HttpError(404, 'NOT_FOUND', `Queued message "${messageId}" was not found.`);
         }
 
+        const existingMeta = this.nativeQueue.getItemMeta(messageId);
+        const rawUpstreamItem = rawItems.find((item) => item.itemId === messageId);
+        // Protect against silently wiping hidden native attachments/folders when host metadata
+        // is missing and the client submits empty attachment/folder arrays from fallback projection.
+        if (
+          !existingMeta &&
+          rawUpstreamItem &&
+          ((Array.isArray(rawUpstreamItem.attachments) && rawUpstreamItem.attachments.length > 0) ||
+            hasRawHostPromptMarkers(rawUpstreamItem.content ?? '')) &&
+          input.content.attachments.length === 0 &&
+          input.content.folders.length === 0
+        ) {
+          throw new HttpError(
+            409,
+            'QUEUE_ITEM_METADATA_UNAVAILABLE',
+            '该排队消息缺少宿主附件或目录元数据，为防止覆盖丢失原引用暂不支持直接编辑，请删除后重新提交。',
+          );
+        }
+
+        const folderAuth = this.captureAuthorizedFolderSnapshot(input.content.folders);
         const promptContent = formatWishPrompt(
           input.content.text,
           input.content.folders,
-          (id) => this.resolveAuthorizedFolderPath(id),
+          (id) => folderAuth.pathsById.get(id),
         );
         const upstreamAttachments: AttachmentInput[] = resolvedAttachments.map((r) => r.upstream);
+        const nextMeta: NativeQueueItemMeta = {
+          itemId: messageId,
+          conversationId,
+          sessionId: runtimeSession.sessionId,
+          segmentId: existingMeta?.segmentId ?? this.currentSegmentId(source),
+          requestId: existingMeta?.requestId ?? `edit-${messageId}`,
+          enqueuedAt: existingMeta?.enqueuedAt ?? target.enqueuedAt,
+          text: input.content.text,
+          promptContent,
+          attachments: authoritativeRefs,
+          folders: input.content.folders.map((f) => ({ ...f })),
+          folderGrantGenerations: folderAuth.generations,
+        };
+        // Persist pending edit BEFORE calling upstream so crash recovery reconciles new vs old content.
+        this.nativeQueue.setPendingEdit({
+          itemId: messageId,
+          conversationId,
+          sessionId: runtimeSession.sessionId,
+          nextPromptContent: promptContent,
+          nextMeta,
+          at: new Date().toISOString(),
+        });
+
         try {
           await host.cliService.updateQueueItem({
             id: runtimeSession.sessionId,
@@ -6857,27 +7822,37 @@ export class TinyBunnyCoreEngine {
             attachments: upstreamAttachments,
           });
         } catch (error) {
+          const mapped = mapUpstreamQueueError(error, 'update');
+          if (mapped.status >= 400 && mapped.status < 500) {
+            try {
+              this.nativeQueue.clearPendingEdit(messageId);
+            } catch {
+              // Best-effort cleanup on deterministic rejection.
+            }
+          }
           await this.refreshNativeQueueProjection(
             conversationId,
             host,
             runtimeSession.sessionId,
           ).catch(() => undefined);
-          throw mapUpstreamQueueError(error, 'update');
+          throw mapped;
         }
 
-        const existingMeta = this.nativeQueue.getItemMeta(messageId);
-        this.nativeQueue.setItemMeta({
-          itemId: messageId,
-          conversationId,
-          sessionId: runtimeSession.sessionId,
-          segmentId: existingMeta?.segmentId ?? this.currentSegmentId(source),
-          requestId: existingMeta?.requestId ?? `edit-${messageId}`,
-          enqueuedAt: existingMeta?.enqueuedAt ?? target.enqueuedAt,
-          text: input.content.text,
-          attachments: authoritativeRefs,
-          folders: input.content.folders.map((f) => ({ ...f })),
-          folderGrantGenerations: this.captureFolderGrantGenerations(input.content.folders),
-        });
+        this.nativeQueue.commitPendingEdit(messageId, nextMeta);
+
+        // Re-validate captured folder generations immediately after edit to close TOCTOU re-grants.
+        if (input.content.folders.length > 0 && !this.isQueuedItemFolderAuthValid(nextMeta).valid) {
+          await this.cancelNativeQueuedItemsForInvalidFolders(
+            host,
+            input.content.folders.map((f) => f.id),
+          ).catch(() => undefined);
+          throw new HttpError(
+            403,
+            'FOLDER_NOT_AUTHORIZED',
+            '目录授权在编辑排队消息期间发生变更，已自动撤销该排队消息，请刷新后重新提交。',
+          );
+        }
+
         return this.refreshNativeQueueProjection(
           conversationId,
           host,
@@ -7117,6 +8092,7 @@ export class TinyBunnyCoreEngine {
     readonly resolvedAttachments: readonly ResolvedAttachment[];
     readonly folders: readonly FolderRef[];
     readonly expectedSegmentId: string;
+    readonly controller: AbortController;
     readonly signal: AbortSignal;
     readonly streamTracker: { readonly assistantId: string; emittedDelta: boolean };
     readonly runtimeExtras?: SendConversationRuntimeExtras;
@@ -7138,6 +8114,7 @@ export class TinyBunnyCoreEngine {
       resolvedAttachments,
       folders,
       expectedSegmentId,
+      controller,
       signal,
       streamTracker,
       runtimeExtras,
@@ -7153,7 +8130,14 @@ export class TinyBunnyCoreEngine {
         if (source.kind === 'bunny') {
           this.activeBunnyUserTurnIds.delete(preOpenedLiveStream.requestedTurnId);
         }
-        this.nativeQueue.clearInFlight(preOpenedLiveStream.inFlightOpId);
+        const abortReason = this.abortReasons.get(controller);
+        if (!this.closed && (abortReason === 'stop-confirmed' || abortReason === 'turn-over')) {
+          try {
+            this.nativeQueue.clearInFlight(preOpenedLiveStream.inFlightOpId);
+          } catch {
+            // Best-effort cleanup.
+          }
+        }
       }
       return false;
     }
@@ -7254,9 +8238,6 @@ export class TinyBunnyCoreEngine {
           }
           throw new Error(`${opened.body.key}: ${opened.body.message}`);
         }
-        if (source.kind === 'bunny') {
-          this.recordBunnyProjectedRuntimeIds({ turnIds: [requestedTurnId], persist: false });
-        }
         if (source.kind === 'miniapp' && miniAppBinding?.needsContextReplay) {
           this.clearMiniAppContextReplayFlag(source.appId, miniAppBinding.runtimeSessionId);
         }
@@ -7272,6 +8253,14 @@ export class TinyBunnyCoreEngine {
       );
       const seenRuntimeMessageIds: string[] = [];
       let resolvedRuntimeTurnId = requestedTurnId;
+      let terminalOutcome:
+        | 'final'
+        | 'waiting'
+        | 'background'
+        | 'aborted'
+        | 'stream-interrupted'
+        | 'empty'
+        | 'error' = 'aborted';
       const pendingDirectCardIdsBeforeTurn = this.getDirectPendingCardIdsForConversation(source);
 
       try {
@@ -7289,13 +8278,41 @@ export class TinyBunnyCoreEngine {
           pendingDirectCardIdsBeforeTurn,
         });
         resolvedRuntimeTurnId = outcome.resolvedRuntimeTurnId;
+        terminalOutcome = outcome.terminalOutcome;
         if (inFlightOpId) {
-          this.nativeQueue.clearInFlight(inFlightOpId);
+          const abortReason = this.abortReasons.get(controller);
+          const shouldClearInFlight =
+            !this.closed &&
+            (outcome.terminalOutcome === 'final' ||
+              outcome.terminalOutcome === 'waiting' ||
+              outcome.terminalOutcome === 'background' ||
+              outcome.terminalOutcome === 'empty' ||
+              outcome.terminalOutcome === 'stream-interrupted' ||
+              abortReason === 'stop-confirmed' ||
+              abortReason === 'turn-over');
+          if (shouldClearInFlight) {
+            try {
+              this.nativeQueue.clearInFlight(inFlightOpId);
+            } catch {
+              // Best-effort cleanup after confirmed outcome.
+            }
+          }
         }
         return outcome.completedNaturally;
       } catch (error) {
+        terminalOutcome = 'error';
         if (inFlightOpId) {
-          this.nativeQueue.clearInFlight(inFlightOpId);
+          const abortReason = this.abortReasons.get(controller);
+          if (
+            !this.closed &&
+            (!signal.aborted || abortReason === 'stop-confirmed' || abortReason === 'turn-over')
+          ) {
+            try {
+              this.nativeQueue.clearInFlight(inFlightOpId);
+            } catch {
+              // Best-effort cleanup.
+            }
+          }
         }
         throw error;
       } finally {
@@ -7309,12 +8326,22 @@ export class TinyBunnyCoreEngine {
           this.activeRuntimeTurnBySession.delete(targetSessionId);
         }
         if (source.kind === 'bunny' && trackedBunnyTurnIds.size > 0) {
-          const finishedIds = [...trackedBunnyTurnIds, resolvedRuntimeTurnId];
-          this.recordBunnyProjectedRuntimeIds({
-            messageIds: seenRuntimeMessageIds,
-            turnIds: finishedIds,
-            persist: true,
-          });
+          const committedTerminal =
+            terminalOutcome === 'final' ||
+            terminalOutcome === 'waiting' ||
+            terminalOutcome === 'background';
+          if (committedTerminal) {
+            const finishedIds = [...trackedBunnyTurnIds, resolvedRuntimeTurnId];
+            try {
+              this.recordBunnyProjectedRuntimeIds({
+                messageIds: seenRuntimeMessageIds,
+                turnIds: finishedIds,
+                persist: true,
+              });
+            } catch {
+              // Best-effort projection dedupe persistence.
+            }
+          }
           for (const id of trackedBunnyTurnIds) {
             this.activeBunnyUserTurnIds.delete(id);
           }
@@ -7418,37 +8445,70 @@ export class TinyBunnyCoreEngine {
     // Clear ONLY interactive user (`source === 'api'`) queued items on turn-over so non-user
     // items (`background-task`, `communication`, `task`, `cron`, `miniapp`, `thread-goal`, etc.)
     // are NEVER accidentally deleted when flipping a conversation segment.
-    for (let pass = 0; pass < 3; pass += 1) {
+    // Track both currently listed items AND known host metadata for this session so transiently
+    // claimed items are never silently skipped, and fail explicitly if cleanup cannot be confirmed.
+    let unresolvedNotEditableIds: string[] = [];
+    for (let pass = 0; pass < 4; pass += 1) {
       const listed = await this.runtimeHost.cliService.listQueueMessages({ id: sessionId });
-      const userItemIds = collectUserApiQueueItemIdsForTurnOver(
-        Array.isArray(listed.items) ? listed.items : [],
+      const rawItems = Array.isArray(listed.items) ? listed.items : [];
+      const listedUserItemIds = collectUserApiQueueItemIdsForTurnOver(
+        rawItems,
         this.nativeQueue.getAllItemMetaMap(),
       );
-      if (userItemIds.length === 0) return;
+      const knownMetaIds = this.nativeQueue
+        .listItemMetaForSession(sessionId)
+        .map((m) => m.itemId);
+      const targetIds = [...new Set([...listedUserItemIds, ...knownMetaIds])];
+      if (targetIds.length === 0) return;
 
-      for (const itemId of userItemIds) {
+      unresolvedNotEditableIds = [];
+      for (const itemId of targetIds) {
         try {
           await this.runtimeHost.cliService.deleteQueueItem({
             id: sessionId,
             itemId,
           });
-          this.nativeQueue.deleteItemMeta(itemId);
+          try {
+            this.nativeQueue.deleteItemMeta(itemId);
+            this.nativeQueue.clearPendingInvalidCancellation(itemId);
+          } catch {
+            // Upstream deletion already succeeded.
+          }
         } catch (error) {
           const code = extractUpstreamQueueErrorCode(error).toLowerCase();
-          if (
-            code === 'not_found' ||
-            code === 'queue_item_not_found' ||
-            code === 'not_editable' ||
-            code === 'queue_item_not_editable'
-          ) {
-            if (code === 'not_found' || code === 'queue_item_not_found') {
+          if (code === 'not_found' || code === 'queue_item_not_found') {
+            try {
               this.nativeQueue.deleteItemMeta(itemId);
+              this.nativeQueue.clearPendingInvalidCancellation(itemId);
+            } catch {
+              // Best-effort cleanup.
             }
+            continue;
+          }
+          if (code === 'not_editable' || code === 'queue_item_not_editable') {
+            unresolvedNotEditableIds.push(itemId);
             continue;
           }
           throw error;
         }
       }
+
+      if (unresolvedNotEditableIds.length === 0) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+
+    const verifyListed = await this.runtimeHost.cliService.listQueueMessages({ id: sessionId });
+    const remainingUserIds = collectUserApiQueueItemIdsForTurnOver(
+      Array.isArray(verifyListed.items) ? verifyListed.items : [],
+      this.nativeQueue.getAllItemMetaMap(),
+    );
+    if (remainingUserIds.length > 0 || unresolvedNotEditableIds.length > 0) {
+      const remaining = [...new Set([...remainingUserIds, ...unresolvedNotEditableIds])];
+      throw new Error(
+        `QUEUE_CLEANUP_INCOMPLETE: unable to confirm cancellation of user queued item(s) [${remaining.join(', ')}]`,
+      );
     }
   }
 
@@ -7653,6 +8713,7 @@ export class TinyBunnyCoreEngine {
         }
 
         this.bunnyTurnOverInProgress = true;
+        const releaseTurnOverGate = this.registerTurnOverGate(turnKey);
         try {
           // Serialize with any in-flight background reply sync so no reply projects mid-archive.
           await this.bunnyReplySyncChain.catch(() => undefined);
@@ -7698,8 +8759,13 @@ export class TinyBunnyCoreEngine {
               const message =
                 queueClearError instanceof Error ? queueClearError.message : String(queueClearError);
               console.warn(
-                `[tiny-bunny-core] Failed to clear upstream Bunny queue after context reset: ${message}`,
+                `[tiny-bunny-core] Failed to clear upstream Bunny queue before segment switch: ${message}`,
               );
+              return {
+                status: 'failed',
+                code: 'reset-failed',
+                preservedSegmentId,
+              };
             }
           }
 
@@ -7768,11 +8834,14 @@ export class TinyBunnyCoreEngine {
           };
         } finally {
           this.bunnyTurnOverInProgress = false;
+          releaseTurnOverGate();
           this.replayDeferredBunnyReplySyncsAfterTurnOver();
         }
       }
 
       // MiniApp detail confirmed turn-over
+      const releaseMiniAppTurnOverGate = this.registerTurnOverGate(turnKey);
+      try {
       const appId = source.appId;
       const detail = this.ensureMiniAppDetail(appId);
       const nextSeq = (this.state.miniAppSegmentSeq[appId] ?? 1) + 1;
@@ -7869,7 +8938,36 @@ export class TinyBunnyCoreEngine {
         }
       }
 
-      // Phase 2: archive segment & atomically persist `state.json`.
+      // Phase 2: clear old MiniApp session user queue (before committing state.json), archive segment & persist `state.json`.
+      const previousRuntimeSessionId = this.miniAppRuntimeSessions.get(appId)?.runtimeSessionId;
+      if (
+        this.usesNativeRuntimeQueue() &&
+        this.runtimeHost &&
+        previousRuntimeSessionId &&
+        previousRuntimeSessionId !== candidateHiddenSession?.runtimeSessionId
+      ) {
+        try {
+          await this.clearUpstreamSessionQueue(previousRuntimeSessionId);
+        } catch (queueClearError) {
+          const message =
+            queueClearError instanceof Error ? queueClearError.message : String(queueClearError);
+          console.warn(
+            `[tiny-bunny-core] Failed to clear previous MiniApp queue (${previousRuntimeSessionId}) before turn-over: ${message}`,
+          );
+          if (candidateHiddenSession) {
+            this.unstageCandidateMiniAppHiddenSessionBestEffort(appId, nextSegmentId);
+          }
+          if (syncedStagedPlugins && this.runtimeHost) {
+            await this.rollbackAppDetailsSync(this.runtimeHost, appId);
+          }
+          return {
+            status: 'failed',
+            code: 'reset-failed',
+            preservedSegmentId,
+          };
+        }
+      }
+
       let hadQueued = false;
       try {
         await this.history.archiveSegment(
@@ -7907,25 +9005,14 @@ export class TinyBunnyCoreEngine {
           },
         };
 
-        const previousRuntimeSessionId = this.miniAppRuntimeSessions.get(appId)?.runtimeSessionId;
         writeJsonAtomic(this.statePath, nextState);
-        // Phase 3: strictly AFTER `state.json` succeeds, switch in-memory state, promote binding,
-        // refresh private session file best-effort, then emit queue/segment/status events.
+        // Phase 3: strictly AFTER `state.json` succeeds, switch in-memory state and promote binding.
         this.state = nextState;
         this.promoteMiniAppHiddenSessionAfterStateCommit(
           appId,
           candidateHiddenSession,
           nextSegmentId,
         );
-        if (
-          this.usesNativeRuntimeQueue() &&
-          this.runtimeHost &&
-          previousRuntimeSessionId &&
-          previousRuntimeSessionId !== candidateHiddenSession?.runtimeSessionId
-        ) {
-          await this.clearUpstreamSessionQueue(previousRuntimeSessionId).catch(() => undefined);
-          this.nativeQueue.pruneAllItemMetaForSession(previousRuntimeSessionId);
-        }
       } catch (commitError) {
         if (candidateHiddenSession) {
           this.unstageCandidateMiniAppHiddenSessionBestEffort(appId, nextSegmentId);
@@ -7934,6 +9021,22 @@ export class TinyBunnyCoreEngine {
           await this.rollbackAppDetailsSync(this.runtimeHost, appId);
         }
         throw commitError;
+      }
+
+      // Post-commit best-effort cleanup: NEVER roll back committed state or skip `segment.changed`
+      // if secondary `private-queue-meta.json` cleanup fails transiently.
+      if (
+        this.usesNativeRuntimeQueue() &&
+        previousRuntimeSessionId &&
+        previousRuntimeSessionId !== candidateHiddenSession?.runtimeSessionId
+      ) {
+        try {
+          this.nativeQueue.pruneAllItemMetaForSession(previousRuntimeSessionId);
+        } catch (pruneError) {
+          console.warn(
+            `[tiny-bunny-core] Post-commit queue metadata cleanup failed for retired session ${previousRuntimeSessionId}: ${pruneError instanceof Error ? pruneError.message : String(pruneError)}`,
+          );
+        }
       }
 
       if (this.usesNativeRuntimeQueue() && this.runtimeHost && candidateHiddenSession) {
@@ -7963,6 +9066,9 @@ export class TinyBunnyCoreEngine {
         previousSegmentId: preservedSegmentId,
         segmentId: nextSegmentId,
       };
+      } finally {
+        releaseMiniAppTurnOverGate();
+      }
     });
   }
 
@@ -7974,6 +9080,7 @@ export class TinyBunnyCoreEngine {
       });
 
       this.bunnyTurnOverInProgress = true;
+      const releaseTurnOverGate = this.registerTurnOverGate('bunny');
       try {
         // Serialize with any in-flight background reply sync so no reply projects mid-archive.
         await this.bunnyReplySyncChain.catch(() => undefined);
@@ -8014,8 +9121,10 @@ export class TinyBunnyCoreEngine {
           } catch (queueClearError) {
             const message =
               queueClearError instanceof Error ? queueClearError.message : String(queueClearError);
-            console.warn(
-              `[tiny-bunny-core] Failed to clear upstream Bunny queue after legacy turn-over: ${message}`,
+            throw new HttpError(
+              502,
+              'RESET_FAILED',
+              `Failed to clear upstream Bunny queue before turn-over: ${message}`,
             );
           }
         }
@@ -8082,6 +9191,7 @@ export class TinyBunnyCoreEngine {
         return archived;
       } finally {
         this.bunnyTurnOverInProgress = false;
+        releaseTurnOverGate();
         this.replayDeferredBunnyReplySyncsAfterTurnOver();
       }
     });
@@ -8097,6 +9207,9 @@ export class TinyBunnyCoreEngine {
       await this.abortAndAwaitActiveTurn(`miniapp:${appId}`, existingRuntimeSessionId, {
         reason: 'session_leave',
       });
+
+      const releaseTurnOverGate = this.registerTurnOverGate(`miniapp:${appId}`);
+      try {
 
       const detail = this.ensureMiniAppDetail(appId);
       const previousSegmentId = detail.segmentId;
@@ -8180,7 +9293,33 @@ export class TinyBunnyCoreEngine {
         }
       }
 
-      // Phase 2: archive segment & atomically persist `state.json`.
+      // Phase 2: clear old MiniApp session user queue BEFORE committing `state.json`, archive & persist.
+      const previousRuntimeSessionId = this.miniAppRuntimeSessions.get(appId)?.runtimeSessionId;
+      if (
+        this.usesNativeRuntimeQueue() &&
+        this.runtimeHost &&
+        previousRuntimeSessionId &&
+        previousRuntimeSessionId !== candidateHiddenSession?.runtimeSessionId
+      ) {
+        try {
+          await this.clearUpstreamSessionQueue(previousRuntimeSessionId);
+        } catch (queueClearError) {
+          if (candidateHiddenSession) {
+            this.unstageCandidateMiniAppHiddenSessionBestEffort(appId, nextSegmentId);
+          }
+          if (syncedStagedPlugins && this.runtimeHost) {
+            await this.rollbackAppDetailsSync(this.runtimeHost, appId);
+          }
+          const message =
+            queueClearError instanceof Error ? queueClearError.message : String(queueClearError);
+          throw new HttpError(
+            502,
+            'RESET_FAILED',
+            `Failed to clear previous MiniApp queue before turn-over: ${message}`,
+          );
+        }
+      }
+
       let archived: readonly HistoryEntry[];
       let hadQueued = false;
       try {
@@ -8219,7 +9358,6 @@ export class TinyBunnyCoreEngine {
           },
         };
 
-        const previousRuntimeSessionId = this.miniAppRuntimeSessions.get(appId)?.runtimeSessionId;
         writeJsonAtomic(this.statePath, nextState);
         // Phase 3: promote binding after durable `state.json` commit, then emit events.
         this.state = nextState;
@@ -8228,15 +9366,6 @@ export class TinyBunnyCoreEngine {
           candidateHiddenSession,
           nextSegmentId,
         );
-        if (
-          this.usesNativeRuntimeQueue() &&
-          this.runtimeHost &&
-          previousRuntimeSessionId &&
-          previousRuntimeSessionId !== candidateHiddenSession?.runtimeSessionId
-        ) {
-          await this.clearUpstreamSessionQueue(previousRuntimeSessionId).catch(() => undefined);
-          this.nativeQueue.pruneAllItemMetaForSession(previousRuntimeSessionId);
-        }
       } catch (commitError) {
         if (candidateHiddenSession) {
           this.unstageCandidateMiniAppHiddenSessionBestEffort(appId, nextSegmentId);
@@ -8245,6 +9374,21 @@ export class TinyBunnyCoreEngine {
           await this.rollbackAppDetailsSync(this.runtimeHost, appId);
         }
         throw commitError;
+      }
+
+      // Post-commit best-effort cleanup: NEVER roll back committed state or skip `segment.changed`.
+      if (
+        this.usesNativeRuntimeQueue() &&
+        previousRuntimeSessionId &&
+        previousRuntimeSessionId !== candidateHiddenSession?.runtimeSessionId
+      ) {
+        try {
+          this.nativeQueue.pruneAllItemMetaForSession(previousRuntimeSessionId);
+        } catch (pruneError) {
+          console.warn(
+            `[tiny-bunny-core] Post-commit queue metadata cleanup failed for retired session ${previousRuntimeSessionId}: ${pruneError instanceof Error ? pruneError.message : String(pruneError)}`,
+          );
+        }
       }
 
       if (this.usesNativeRuntimeQueue() && this.runtimeHost && candidateHiddenSession) {
@@ -8270,6 +9414,9 @@ export class TinyBunnyCoreEngine {
       });
 
       return archived;
+      } finally {
+        releaseTurnOverGate();
+      }
     });
   }
 
@@ -9297,11 +10444,39 @@ export class TinyBunnyCoreEngine {
       controller,
       promise: this.activeTurnPromisesByKey.get(key),
     }));
+    const capturedObservers = [...this.activeObserverControllersByKey.entries()].map(
+      ([key, controllers]) => ({
+        key,
+        controllers: [...controllers],
+        promises: [...(this.activeObserverPromisesByKey.get(key) ?? [])],
+      }),
+    );
+    const controllersByKey = new Map<string, Set<AbortController>>();
     for (const entry of capturedTurns) {
+      let set = controllersByKey.get(entry.key);
+      if (!set) {
+        set = new Set();
+        controllersByKey.set(entry.key, set);
+      }
+      set.add(entry.controller);
+      this.abortReasons.set(entry.controller, 'stop-pending');
       entry.controller.abort();
+    }
+    for (const entry of capturedObservers) {
+      let set = controllersByKey.get(entry.key);
+      if (!set) {
+        set = new Set();
+        controllersByKey.set(entry.key, set);
+      }
+      for (const ctrl of entry.controllers) {
+        set.add(ctrl);
+        this.abortReasons.set(ctrl, 'stop-pending');
+        ctrl.abort();
+      }
     }
 
     const abortFailures: string[] = [];
+    const confirmedSessions: Array<{ readonly turnKey: string; readonly sessionId: string }> = [];
     if (this.runtimeHost) {
       if (this.bunnyMainSessionId) {
         try {
@@ -9311,6 +10486,11 @@ export class TinyBunnyCoreEngine {
           });
           if (res && res.success === false) {
             abortFailures.push('bunny');
+          } else {
+            confirmedSessions.push({
+              turnKey: BUNNY_CONVERSATION_ID,
+              sessionId: this.bunnyMainSessionId,
+            });
           }
         } catch (error) {
           abortFailures.push(
@@ -9326,6 +10506,11 @@ export class TinyBunnyCoreEngine {
           });
           if (res && res.success === false) {
             abortFailures.push(`miniapp:${appId}`);
+          } else {
+            confirmedSessions.push({
+              turnKey: `miniapp:${appId}`,
+              sessionId: binding.runtimeSessionId,
+            });
           }
         } catch (error) {
           abortFailures.push(
@@ -9333,11 +10518,44 @@ export class TinyBunnyCoreEngine {
           );
         }
       }
+    } else {
+      for (const ctrls of controllersByKey.values()) {
+        for (const ctrl of ctrls) {
+          this.abortReasons.set(ctrl, 'stop-confirmed');
+        }
+      }
     }
 
-    await Promise.allSettled(
-      capturedTurns.map((entry) => entry.promise).filter((p): p is Promise<void> => Boolean(p)),
-    );
+    for (const confirmed of confirmedSessions) {
+      const ctrls = controllersByKey.get(confirmed.turnKey);
+      if (ctrls) {
+        for (const ctrl of ctrls) {
+          this.abortReasons.set(ctrl, 'stop-confirmed');
+        }
+      }
+    }
+
+    const allPromises = [
+      ...capturedTurns.map((entry) => entry.promise).filter((p): p is Promise<void> => Boolean(p)),
+      ...capturedObservers.flatMap((entry) => entry.promises),
+    ];
+    await Promise.allSettled(allPromises);
+
+    for (const confirmed of confirmedSessions) {
+      this.activeRuntimeTurnBySession.delete(confirmed.sessionId);
+      if (this.usesNativeRuntimeQueue()) {
+        for (const op of this.nativeQueue.listAllInFlight()) {
+          if (op.sessionId === confirmed.sessionId && op.phase === 'running') {
+            try {
+              this.nativeQueue.clearInFlight(op.id);
+            } catch {
+              // Best-effort cleanup after confirmed stop.
+            }
+          }
+        }
+      }
+    }
+
     for (const entry of capturedTurns) {
       if (this.activeTurnControllers.get(entry.key) === entry.controller) {
         this.activeTurnControllers.delete(entry.key);
@@ -9689,9 +10907,17 @@ export class TinyBunnyCoreEngine {
     this.closed = true;
 
     for (const controller of this.activeTurnControllers.values()) {
+      this.abortReasons.set(controller, 'close');
       controller.abort();
     }
     this.activeTurnControllers.clear();
+    for (const controllers of this.activeObserverControllersByKey.values()) {
+      for (const controller of controllers) {
+        this.abortReasons.set(controller, 'close');
+        controller.abort();
+      }
+    }
+    this.activeObserverControllersByKey.clear();
     await Promise.allSettled([
       ...this.activeTurnPromises,
       ...this.pendingDrainPromises,
@@ -9699,6 +10925,9 @@ export class TinyBunnyCoreEngine {
       ...this.nativeQueueRefreshChains.values(),
       this.bunnyReplySyncChain,
     ]);
+    this.activeObserverPromisesByKey.clear();
+    this.pendingQueueMetaCommits.clear();
+    this.turnOverInProgressByKey.clear();
 
     // Wait for any in-flight runtime init to settle before tearing down the event pump
     // and gateways so a finishing init cannot restart the pump after shutdown.

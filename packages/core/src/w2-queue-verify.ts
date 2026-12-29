@@ -27,7 +27,11 @@ import type {
 } from '@tiny-bunny/shared-contract';
 
 import { enforceZeroTelemetryEnvironment, resolveIsolatedDataDir } from './data-dir.js';
-import { startCoreServer } from './server/index.js';
+import {
+  NativeQueueProjectionStore,
+  sanitizeFallbackNativeQueueText,
+  startCoreServer,
+} from './server/index.js';
 
 interface RawHttpResult {
   readonly status: number;
@@ -280,6 +284,7 @@ interface MockLlmTurnPlan {
   readonly chunks?: readonly string[];
   readonly toolCalls?: readonly MockToolCallSpec[];
   readonly waitBeforeFinish?: Promise<void>;
+  readonly waitBetweenChunks?: Promise<void>;
 }
 
 interface RecordedLlmRequest {
@@ -425,6 +430,22 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
       writeChunk({}, 'tool_calls');
     } else if (plan.chunks && plan.chunks.length > 0) {
       writeChunk({ role: 'assistant', content: plan.chunks[0] });
+      if (plan.waitBetweenChunks) {
+        await Promise.race([
+          plan.waitBetweenChunks,
+          new Promise<void>((resolve) => {
+            if (reqAbort.signal.aborted) {
+              resolve();
+              return;
+            }
+            reqAbort.signal.addEventListener('abort', () => resolve(), { once: true });
+          }),
+        ]);
+        if (reqAbort.signal.aborted) {
+          res.end();
+          return;
+        }
+      }
       for (const ch of plan.chunks.slice(1)) {
         await new Promise((r) => setTimeout(r, 15));
         writeChunk({ content: ch });
@@ -684,6 +705,7 @@ export async function runW2QueueVerification(): Promise<void> {
 
         const executedOrderBunny: string[] = [];
         const executedOrderMini: string[] = [];
+        const miniStreamChunkGate = createDeferred();
 
         mockLlm.setHandler(async (req) => {
           const isBunny = req.toolNames.includes('send_to_user');
@@ -709,7 +731,10 @@ export async function runW2QueueVerification(): Promise<void> {
           }
           if (latest.includes('G1-MINI-Q1')) {
             executedOrderMini.push('MINI-Q1');
-            return { chunks: ['MINI-STREAM-A-', 'MINI-STREAM-B-END'] };
+            return {
+              chunks: ['MINI-STREAM-A-', 'MINI-STREAM-B-END'],
+              waitBetweenChunks: miniStreamChunkGate.promise,
+            };
           }
           return bunnyOrPlainReply(isBunny, 'G1-DEFAULT-OK');
         });
@@ -969,6 +994,36 @@ export async function runW2QueueVerification(): Promise<void> {
         bunnyT1Gate.resolve();
         miniT1Gate.resolve();
 
+        // Real-time streaming proof (Margo INFO #1): wait for first chunk `MINI-STREAM-A-`
+        // to arrive over SSE while chunk 2 is STILL gated, asserting NO final reply exists yet!
+        const readMiniDeltas = () =>
+          bunnyEventsSse.events
+            .filter(
+              (e): e is Extract<CoreEvent, { type: 'message.delta' }> =>
+                e.type === 'message.delta' && e.source.kind === 'miniapp' && e.source.appId === 'alpha-queue',
+            )
+            .map((e) => e.text)
+            .join('');
+        try {
+          await waitUntil(
+            () => readMiniDeltas().includes('MINI-STREAM-A-'),
+            'MiniApp first live streaming delta MINI-STREAM-A- before turn completion',
+            15_000,
+          );
+          assert.ok(
+            !readMiniDeltas().includes('MINI-STREAM-B-END'),
+            'Chunk 2 must still be gated when chunk 1 live delta is observed',
+          );
+          assert.ok(
+            !(server.engine.getSnapshot().state.details['alpha-queue']?.messages ?? []).some(
+              (m) => m.kind === 'assistant' && msgText(m).includes('MINI-STREAM-A-'),
+            ),
+            'Final assistant message must NOT be committed yet while chunk 2 is still gated',
+          );
+        } finally {
+          miniStreamChunkGate.resolve();
+        }
+
         await waitUntil(
           () =>
             executedOrderBunny.length === 2 &&
@@ -987,14 +1042,7 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.deepEqual(executedOrderBunny, ['Q2-EDITED', 'Q1']);
         assert.deepEqual(executedOrderMini, ['MINI-Q1']);
 
-        // Verify MiniApp auto-dequeued turn streamed real `message.delta` SSE chunks!
-        const miniDeltas = bunnyEventsSse.events
-          .filter(
-            (e): e is Extract<CoreEvent, { type: 'message.delta' }> =>
-              e.type === 'message.delta' && e.source.kind === 'miniapp' && e.source.appId === 'alpha-queue',
-          )
-          .map((e) => e.text)
-          .join('');
+        const miniDeltas = readMiniDeltas();
         assert.ok(
           miniDeltas.includes('MINI-STREAM-A-') && miniDeltas.includes('MINI-STREAM-B-END'),
           `MiniApp queued-drain turn must emit live streaming message.delta SSE, got: ${JSON.stringify(miniDeltas)}`,
@@ -1348,7 +1396,7 @@ export async function runW2QueueVerification(): Promise<void> {
           callerSessionId: bunnyRoot.mainSessionId,
           name: 'g3-race-space',
         });
-        await bound.createAssignment({
+        const createdAssign = await bound.createAssignment({
           callerSessionId: bunnyRoot.mainSessionId,
           space: space.space.id,
           title: 'G3-BG-TASK',
@@ -1376,8 +1424,37 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.equal(q1Res.status, 200);
 
         workerGate.resolve();
-        // Give the worker a moment to finish and park its report in report.service.ts before releasing Turn 1.
-        await new Promise((r) => setTimeout(r, 250));
+        // Deterministically wait until the background worker assignment has actually finished
+        // (and its report is queued/parked waiting on busy Turn 1) while Q1 is STILL queued!
+        await waitUntil(async () => {
+          const statuses = await host.cliService.listBunnyAssignmentStatuses('bunny', 20);
+          const target = statuses.find(
+            (s) =>
+              s.sessionId === createdAssign.sessionId ||
+              s.title === 'G3-BG-TASK',
+          );
+          if (!target) return false;
+          const stateStr = String(target.state);
+          if (stateStr === 'completed' || stateStr === 'idle') return true;
+          const workerMsgs = await host.cliService
+            .getMessages({ id: target.sessionId, limit: 20 })
+            .catch(() => ({ messages: [] }));
+          return (workerMsgs.messages ?? []).some(
+            (m) => m.role === 'assistant' && (m.msgContent ?? '').includes('WORKER-G3-FINISHED-OK'),
+          );
+        }, 'G3 background worker assignment to reach completed/idle before releasing T1', 15_000);
+        const qBeforeRelease = (
+          await rawHttpRequest({
+            port: server.port,
+            method: 'GET',
+            path: '/v1/conversations/bunny/queue',
+            headers: authHeaders(server.ownerToken, server.port),
+          })
+        ).json<ConversationQueue>();
+        assert.ok(
+          qBeforeRelease.messages.some((m) => m.text === 'G3-USER-CONCURRENT-Q1'),
+          'Q1 must still be pending in native queue when T1 releases to race with <task-report>',
+        );
 
         // 4. Release Turn 1 -> both Q1 and `<task-report>` race cleanly on upstream's single TurnRepository lock!
         t1Gate.resolve();
@@ -1913,6 +1990,7 @@ export async function runW2QueueVerification(): Promise<void> {
       writeMockConfigYaml(g5Data, mockLlm.baseUrl, mockLlm.apiKey);
 
       let savedQueuedId = '';
+      let revisionBeforeRestart = '';
       let completedTurnId = '';
       let bunnySessionId = '';
 
@@ -2016,6 +2094,15 @@ export async function runW2QueueVerification(): Promise<void> {
         await new Promise((r) => setTimeout(r, 200));
 
         assert.equal(surviveRanPrematurely, 0, 'stopCurrent must NOT auto-drain paused queued items');
+        const queueBeforeRestart = (
+          await rawHttpRequest({
+            port: server1.port,
+            method: 'GET',
+            path: '/v1/conversations/bunny/queue',
+            headers: authHeaders(server1.ownerToken, server1.port),
+          })
+        ).json<ConversationQueue>();
+        revisionBeforeRestart = queueBeforeRestart.revision;
       } finally {
         await server1.close();
       }
@@ -2111,6 +2198,26 @@ export async function runW2QueueVerification(): Promise<void> {
           'Native queued item must survive stop + restart intact',
         );
         assert.equal(queueAfterRestart.messages[0]?.text, 'G5-SURVIVE-RESTART-ITEM');
+        assert.equal(
+          queueAfterRestart.revision,
+          revisionBeforeRestart,
+          'Unchanged paused non-empty queue must preserve revision across restart (Margo P2 #18)',
+        );
+        const editWithPreRestartRev = await rawHttpRequest({
+          port: server2.port,
+          method: 'PATCH',
+          path: `/v1/conversations/bunny/queue/${encodeURIComponent(savedQueuedId)}`,
+          headers: authHeaders(server2.ownerToken, server2.port),
+          body: JSON.stringify({
+            expectedRevision: revisionBeforeRestart,
+            content: { text: 'G5-SURVIVE-RESTART-ITEM', attachments: [], folders: [] },
+          }),
+        });
+        assert.equal(
+          editWithPreRestartRev.status,
+          200,
+          `Edit using pre-restart revision must succeed without 409, got ${editWithPreRestartRev.status}: ${editWithPreRestartRev.body}`,
+        );
 
         // 2. Confirmed completed pre-crash turn was backfilled ONCE (zero duplicate history).
         const snap2 = server2.engine.getSnapshot().state.bunny;
@@ -2409,45 +2516,694 @@ export async function runW2QueueVerification(): Promise<void> {
           host.cliService.updateQueueItem = origUpdateQ;
         }
 
-        // P1-1: Early segment-change / abort inside `launchNativeRuntimeTurnObserver` (during `pendingLock`)
-        // must clean up `activeNativeTurnObservers` so `waitForIdle()` resolves immediately without hanging!
-        await server.engine.handleRuntimeGlobalEvent({
-          type: 'session.start',
-          payload: {
-            sessionId: bunnySessionId,
-            turnId: 'g6-early-exit-turn',
-            source: 'queued-drain',
-            queueItemIds: ['g6-early-item-1', 'g6-early-item-2'],
-          },
-        });
-        // Immediately flip Bunny segment before observer finishes -> observer exits early via `finally`!
-        const prepFlip = (
-          await rawHttpRequest({
+        // P1-1 / Margo INFO #3: Gated turn-over holds `turnOverInProgressByKey` BEFORE segment switches.
+        // Inject `session.start` while turn-over is paused, verify `resumeSession` is NOT called,
+        // then complete the segment flip and confirm `resumeSession` was NEVER called and `waitForIdle()` resolves!
+        const origCompaction = host.cliService.requestCompaction.bind(host.cliService);
+        const origResume = host.cliService.resumeSession.bind(host.cliService);
+        const turnOverPaused = createDeferred();
+        const turnOverRelease = createDeferred();
+        let resumeCallsDuringTurnOver = 0;
+        host.cliService.requestCompaction = (async (req) => {
+          turnOverPaused.resolve();
+          await turnOverRelease.promise;
+          return origCompaction(req);
+        }) as typeof host.cliService.requestCompaction;
+        host.cliService.resumeSession = (async (req) => {
+          resumeCallsDuringTurnOver += 1;
+          return origResume(req);
+        }) as typeof host.cliService.resumeSession;
+        try {
+          const prepFlip = (
+            await rawHttpRequest({
+              port: server.port,
+              method: 'POST',
+              path: '/v1/conversations/bunny/turn-over/prepare',
+              headers: authHeaders(server.ownerToken, server.port),
+            })
+          ).json<TurnOverConfirmation>();
+          const flipPromise = rawHttpRequest({
             port: server.port,
             method: 'POST',
-            path: '/v1/conversations/bunny/turn-over/prepare',
+            path: '/v1/conversations/bunny/turn-over',
             headers: authHeaders(server.ownerToken, server.port),
-          })
-        ).json<TurnOverConfirmation>();
-        const flipRes = await rawHttpRequest({
+            body: JSON.stringify({ confirmationId: prepFlip.confirmationId }),
+          });
+          await withTimeout(turnOverPaused.promise, 'G6 turn-over to pause inside requestCompaction');
+          await server.engine.handleRuntimeGlobalEvent({
+            type: 'session.start',
+            payload: {
+              sessionId: bunnySessionId,
+              turnId: 'g6-early-exit-turn',
+              source: 'queued-drain',
+              queueItemIds: ['g6-early-item-1', 'g6-early-item-2'],
+            },
+          });
+          await new Promise((r) => setTimeout(r, 30));
+          assert.equal(
+            resumeCallsDuringTurnOver,
+            0,
+            'Observer waiting on active turn-over gate must NOT call resumeSession before segment switches',
+          );
+          turnOverRelease.resolve();
+          const flipRes = await flipPromise;
+          assert.equal(flipRes.status, 200, `Gated turn-over failed: ${flipRes.body}`);
+          await withTimeout(
+            server.engine.waitForIdle(),
+            'P1-1 waitForIdle must NOT hang after early observer exit on segment change',
+            10_000,
+          );
+          assert.equal(
+            resumeCallsDuringTurnOver,
+            0,
+            'Early-exiting observer after segment flip must NEVER invoke resumeSession',
+          );
+        } finally {
+          host.cliService.requestCompaction = origCompaction;
+          host.cliService.resumeSession = origResume;
+          turnOverRelease.resolve();
+        }
+
+        // Margo P1 #2: Concurrent `POST /stop` while `enqueueMessage` holds the conversation lock
+        // and triggers `session.start` (`queued-drain`) MUST NOT deadlock!
+        const origEnqueue = host.cliService.enqueueMessage.bind(host.cliService);
+        const enqEntered = createDeferred();
+        const enqRelease = createDeferred();
+        host.cliService.enqueueMessage = (async (req) => {
+          enqEntered.resolve();
+          await enqRelease.promise;
+          return origEnqueue(req);
+        }) as typeof host.cliService.enqueueMessage;
+        try {
+          const enqReqPromise = rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/conversations/bunny/messages',
+            headers: authHeaders(server.ownerToken, server.port),
+            body: JSON.stringify({
+              requestId: 'g6-p1-2-enq',
+              deliveryMode: 'enqueue',
+              text: 'G6-P1-2-NO-DEADLOCK',
+              attachments: [],
+              folders: [],
+            }),
+          });
+          await withTimeout(enqEntered.promise, 'P1 #2 enqueueMessage to enter');
+          // Fire `session.start` (`queued-drain`) AND concurrent `POST /stop` while enqueue holds lock!
+          await server.engine.handleRuntimeGlobalEvent({
+            type: 'session.start',
+            payload: {
+              sessionId: bunnySessionId,
+              turnId: 'g6-p1-2-race-turn',
+              source: 'queued-drain',
+              queueItemIds: ['g6-p1-2-item'],
+            },
+          });
+          const stopPromise = rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/conversations/bunny/stop',
+            headers: authHeaders(server.ownerToken, server.port),
+          });
+          await new Promise((r) => setTimeout(r, 30));
+          enqRelease.resolve();
+          const [enqOutcome, stopOutcome] = await withTimeout(
+            Promise.all([enqReqPromise, stopPromise]),
+            'P1 #2 concurrent enqueue + queued-drain observer + stop must complete without deadlock',
+            10_000,
+          );
+          assert.equal(enqOutcome.status, 200, `P1 #2 enqueue failed: ${enqOutcome.body}`);
+          assert.equal(stopOutcome.status, 204, `P1 #2 stop failed: ${stopOutcome.body}`);
+          await withTimeout(server.engine.waitForIdle(), 'P1 #2 waitForIdle after stop', 10_000);
+        } finally {
+          host.cliService.enqueueMessage = origEnqueue;
+          enqRelease.resolve();
+        }
+
+        // Margo P2 #11: Bunny turn-over when `deleteQueueItem` fails must return `reset-failed`
+        // preserving old segment (never silently leaking old queued item into new segment).
+        // First enqueue an item while Bunny's queue is paused (after stop above) so SQLite has a pending user item!
+        const enqForCleanupFail = await rawHttpRequest({
           port: server.port,
           method: 'POST',
-          path: '/v1/conversations/bunny/turn-over',
+          path: '/v1/conversations/bunny/messages',
           headers: authHeaders(server.ownerToken, server.port),
-          body: JSON.stringify({ confirmationId: prepFlip.confirmationId }),
+          body: JSON.stringify({
+            requestId: 'g6-p2-11-item',
+            deliveryMode: 'enqueue',
+            text: 'G6-P2-11-MUST-FAIL-CLEANUP',
+            attachments: [],
+            folders: [],
+          }),
         });
-        assert.equal(flipRes.status, 200);
-        await withTimeout(
-          server.engine.waitForIdle(),
-          'P1-1 waitForIdle must NOT hang after early observer exit on segment change',
-          10_000,
+        assert.equal(enqForCleanupFail.status, 200);
+        const origDelQ = host.cliService.deleteQueueItem.bind(host.cliService);
+        const segBeforeFailedFlip = server.engine.getSnapshot().state.bunny.segmentId;
+        host.cliService.deleteQueueItem = (async () => {
+          throw new Error('simulated sqlite busy during turn-over cleanup');
+        }) as typeof host.cliService.deleteQueueItem;
+        try {
+          const prepFailFlip = (
+            await rawHttpRequest({
+              port: server.port,
+              method: 'POST',
+              path: '/v1/conversations/bunny/turn-over/prepare',
+              headers: authHeaders(server.ownerToken, server.port),
+            })
+          ).json<TurnOverConfirmation>();
+          const failFlipRes = await rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/conversations/bunny/turn-over',
+            headers: authHeaders(server.ownerToken, server.port),
+            body: JSON.stringify({ confirmationId: prepFailFlip.confirmationId }),
+          });
+          const failFlipBody = failFlipRes.json<TurnOverResult>();
+          assert.equal(failFlipBody.status, 'failed', 'Incomplete queue cleanup must fail turn-over');
+          assert.equal(failFlipBody.code, 'reset-failed');
+          assert.equal(
+            server.engine.getSnapshot().state.bunny.segmentId,
+            segBeforeFailedFlip,
+            'Segment must stay preserved when queue cleanup fails',
+          );
+        } finally {
+          host.cliService.deleteQueueItem = origDelQ;
+        }
+
+        // Margo P2 #13 + P2 #16 + P2 #19 unit/store invariants:
+        const sanitizedMultiLine = sanitizeFallbackNativeQueueText(
+          '用户正文\n[Folders: 资料\n项目 (folder: /home/alice/private)]\n[Attachments: 报告\n2026 (file)]',
         );
+        assert.equal(
+          sanitizedMultiLine,
+          '用户正文',
+          'Multi-line [Folders: ...] with newline in folder name must NEVER leak host path',
+        );
+
+        // P2 #19: recordInFlight disk failure must roll back in-memory map cleanly!
+        const rollbackDir = path.join(runRoot, 'g6-rollback-store');
+        mkdirSync(rollbackDir, { recursive: true });
+        const store = new NativeQueueProjectionStore(rollbackDir);
+        const origPersist = store.persist.bind(store);
+        store.persist = () => {
+          throw new Error('simulated ENOSPC');
+        };
+        assert.throws(() => {
+          store.recordInFlight({
+            id: 'op-fail-enospc',
+            conversationId: 'bunny',
+            sessionId: 's1',
+            segmentId: 'seg-1',
+            deliveryMode: 'send',
+            text: 'should rollback',
+            at: new Date().toISOString(),
+            phase: 'submitting',
+          });
+        }, /ENOSPC/);
+        assert.equal(
+          store.getInFlight('op-fail-enospc'),
+          undefined,
+          'Failed recordInFlight persist must roll back in-memory inFlight map (Margo P2 #19)',
+        );
+        store.persist = origPersist;
       } finally {
         bHoldGate.resolve();
         mHoldGate.resolve();
         await server.close();
       }
-      pass('Group 6: Verifier P1/P2 regressions (observer cleanup, steer 4xx mapping, cross-conv inFlight isolation, stable revision) verified');
+
+      // Margo P1 #1 + P1 #3 + P1 #4 + P2 #3 + P2 #10 + P2 #14 + P2 #2 end-to-end crash/recovery suite:
+      {
+        const g6bData = resolveIsolatedDataDir(path.join(runRoot, 'g6b-data'));
+        const g6bWorkspace = path.join(runRoot, 'g6b-workspace');
+        const g6bFolderA = path.join(g6bWorkspace, 'folder-a');
+        const g6bFolderB = path.join(g6bWorkspace, 'folder-b');
+        mkdirSync(g6bFolderA, { recursive: true });
+        mkdirSync(g6bFolderB, { recursive: true });
+        const g6bAttPath = path.join(g6bWorkspace, 'g6b-spec.txt');
+        writeFileSync(g6bAttPath, 'spec payload', 'utf8');
+        writeMockConfigYaml(g6bData, mockLlm.baseUrl, mockLlm.apiKey);
+
+        const s1 = await startCoreServer({
+          dataDir: g6bData,
+          runtimeMode: 'live',
+          enableLiveMcp: false,
+          writeIpcFile: false,
+          defaultWorkspaceDir: g6bWorkspace,
+        });
+        const directCrashStarted = createDeferred();
+        const directCrashGate = createDeferred();
+        let savedCrashFolderItemId = '';
+        let savedEditItemId = '';
+        let directCrashTurnId = '';
+        let g6bBunnySessionId = '';
+        let g6bAttRef!: AttachmentRef;
+        try {
+          const host1 = s1.engine.getLiveRuntimeHost()!;
+          g6bBunnySessionId = (await host1.cliService.getBunnyRoot()).mainSessionId;
+
+          const gRes = await rawHttpRequest({
+            port: s1.port,
+            method: 'POST',
+            path: '/v1/folders/grants',
+            headers: authHeaders(s1.ownerToken, s1.port),
+            body: JSON.stringify({
+              folder: { id: 'f-g6b', name: 'G6BFolder', kind: 'folder' },
+              path: g6bFolderA,
+              access: 'read',
+            }),
+          });
+          assert.equal(gRes.status, 200);
+          const aRes = await rawHttpRequest({
+            port: s1.port,
+            method: 'POST',
+            path: '/v1/attachments/register',
+            headers: authHeaders(s1.ownerToken, s1.port),
+            body: JSON.stringify({ source: 'picker', paths: [g6bAttPath] }),
+          });
+          assert.equal(aRes.status, 200);
+          g6bAttRef = aRes.json<AttachmentRef[]>()[0]!;
+
+          mockLlm.setHandler(async (req) => {
+            const isBunny = req.toolNames.includes('send_to_user');
+            const latest = lastUserMessageText(req.messages);
+            if (latest.includes('G6B-HOLD-PAUSE')) {
+              directCrashStarted.resolve();
+              return { ...bunnyOrPlainReply(isBunny, 'G6B-NEVER-FINISH'), waitBeforeFinish: directCrashGate.promise };
+            }
+            return bunnyOrPlainReply(isBunny, 'G6B-OK');
+          });
+
+          // Hold a MiniApp turn on `miniapp:g6b-paused`, enqueue items, and stop to pause its SQLite queue
+          // independently of Bunny's direct-send mid-turn close check below!
+          const holdRes = await rawHttpRequest({
+            port: s1.port,
+            method: 'POST',
+            path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
+            headers: authHeaders(s1.ownerToken, s1.port),
+            body: JSON.stringify({
+              requestId: 'g6b-hold-1',
+              deliveryMode: 'send',
+              text: 'G6B-HOLD-PAUSE',
+              attachments: [],
+              folders: [],
+            }),
+          });
+          assert.equal(holdRes.status, 200);
+          await withTimeout(directCrashStarted.promise, 'G6B hold turn');
+
+          const g6bMiniSessionId = (
+            await s1.engine.ensureMiniAppHiddenRuntimeSession('g6b-paused')
+          )!.runtimeSessionId;
+          g6bBunnySessionId = g6bMiniSessionId;
+
+          // Enqueue item to test P2 #14 crash-between-updateQueueItem-and-setItemMeta
+          const enqEdit = (
+            await rawHttpRequest({
+              port: s1.port,
+              method: 'POST',
+              path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
+              headers: authHeaders(s1.ownerToken, s1.port),
+              body: JSON.stringify({
+                requestId: 'g6b-enq-edit',
+                deliveryMode: 'enqueue',
+                text: 'G6B-OLD-DRAFT',
+                attachments: [],
+                folders: [],
+              }),
+            })
+          ).json<SendConversationResult>();
+          assert.equal(enqEdit.deliveryMode, 'enqueue');
+          savedEditItemId = enqEdit.message.id;
+
+          // Margo P2 #10: Re-granting folder mid-enqueue cancels stale-path item & returns 403!
+          const origEnq1 = host1.cliService.enqueueMessage.bind(host1.cliService);
+          host1.cliService.enqueueMessage = (async (req) => {
+            const res = await origEnq1(req);
+            // Simulate concurrent folder re-bind to folderB right before enqueue returns!
+            s1.engine.settings.grantHostFolder({
+              folder: { id: 'f-g6b', name: 'G6BFolder', kind: 'folder' },
+              path: g6bFolderB,
+              access: 'read',
+            });
+            return res;
+          }) as typeof host1.cliService.enqueueMessage;
+          try {
+            const raceRes = await rawHttpRequest({
+              port: s1.port,
+              method: 'POST',
+              path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
+              headers: authHeaders(s1.ownerToken, s1.port),
+              body: JSON.stringify({
+                requestId: 'g6b-toctou-enq',
+                deliveryMode: 'enqueue',
+                text: 'G6B-TOCTOU-STALE',
+                attachments: [],
+                folders: [{ id: 'f-g6b', name: 'G6BFolder', kind: 'folder' }],
+              }),
+            });
+            assert.equal(
+              raceRes.status,
+              403,
+              `TOCTOU folder re-grant during enqueue must cancel stale item and return 403, got ${raceRes.status} ${raceRes.body}`,
+            );
+          } finally {
+            host1.cliService.enqueueMessage = origEnq1;
+          }
+
+          // Stop MiniApp turn to durably pause its SQLite queue, then enqueue item under current folderB grant.
+          const stop1 = await rawHttpRequest({
+            port: s1.port,
+            method: 'POST',
+            path: '/v1/conversations/miniapp%3Ag6b-paused/stop',
+            headers: authHeaders(s1.ownerToken, s1.port),
+          });
+          assert.equal(stop1.status, 204);
+          directCrashGate.resolve();
+          await s1.engine.waitForIdle();
+
+          const enqA2 = (
+            await rawHttpRequest({
+              port: s1.port,
+              method: 'POST',
+              path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
+              headers: authHeaders(s1.ownerToken, s1.port),
+              body: JSON.stringify({
+                requestId: 'g6b-enq-folder-b',
+                deliveryMode: 'enqueue',
+                text: 'G6B-SHARED-TEXT',
+                attachments: [g6bAttRef],
+                folders: [{ id: 'f-g6b', name: 'G6BFolder', kind: 'folder' }],
+              }),
+            })
+          ).json<SendConversationResult>();
+          assert.equal(enqA2.deliveryMode, 'enqueue');
+          savedCrashFolderItemId = enqA2.message.id;
+
+          // Update SQLite directly for `savedEditItemId` to simulate crash between updateQueueItem & commitPendingEdit
+          await host1.cliService.updateQueueItem({
+            id: g6bMiniSessionId,
+            itemId: savedEditItemId,
+            content: 'G6B-NEW-PUBLISHED',
+            attachments: [],
+          });
+
+          // Start a fresh direct send on BUNNY and CLOSE server mid-turn BEFORE model responds (Margo P1 #1 + P1 #3!)
+          const midTurnStarted = createDeferred();
+          const midTurnGate = createDeferred();
+          mockLlm.setHandler(async (req) => {
+            const isBunny = req.toolNames.includes('send_to_user');
+            const latest = lastUserMessageText(req.messages);
+            if (latest.includes('G6B-DIRECT-CLOSE-MIDTURN')) {
+              midTurnStarted.resolve();
+              return { ...bunnyOrPlainReply(isBunny, 'G6B-UNREACHABLE'), waitBeforeFinish: midTurnGate.promise };
+            }
+            return bunnyOrPlainReply(isBunny, 'G6B-OK');
+          });
+          const directRes = await rawHttpRequest({
+            port: s1.port,
+            method: 'POST',
+            path: '/v1/conversations/bunny/messages',
+            headers: authHeaders(s1.ownerToken, s1.port),
+            body: JSON.stringify({
+              requestId: 'g6b-direct-close-req',
+              deliveryMode: 'send',
+              text: 'G6B-DIRECT-CLOSE-MIDTURN',
+              attachments: [],
+              folders: [],
+            }),
+          });
+          assert.equal(directRes.status, 200);
+          await withTimeout(midTurnStarted.promise, 'G6B direct mid-turn to hit mock LLM');
+
+          // Close Core WHILE Bunny direct turn is mid-flight (P1 #1 + P1 #3)!
+          const preCloseMeta = JSON.parse(
+            readFileSync(path.join(g6bData, 'private-queue-meta.json'), 'utf8'),
+          ) as { inFlight: Record<string, { turnId?: string }> };
+          directCrashTurnId =
+            preCloseMeta.inFlight['op-req-bunny-g6b-direct-close-req']?.turnId ?? '';
+          assert.ok(directCrashTurnId, 'Direct send must persist turnId in inFlight');
+
+          await s1.close();
+          midTurnGate.resolve();
+        } finally {
+          directCrashGate.resolve();
+          await s1.close().catch(() => undefined);
+        }
+
+        // Verify AFTER close() (Margo P1 #1 + P1 #3):
+        //  (1) `bunnyProjectedRuntimeTurnIds` MUST NOT contain `directCrashTurnId`!
+        //  (2) `private-queue-meta.json` MUST STILL contain `op-req-bunny-g6b-direct-close-req`!
+        const stateAfterClose = JSON.parse(
+          readFileSync(path.join(g6bData, 'state.json'), 'utf8'),
+        ) as {
+          bunny: { segmentId: string };
+          details: Record<string, { segmentId: string }>;
+          bunnyProjectedRuntimeTurnIds?: string[];
+        };
+        assert.ok(
+          !(stateAfterClose.bunnyProjectedRuntimeTurnIds ?? []).includes(directCrashTurnId),
+          'Direct send closed mid-turn must NOT prematurely persist turnId into bunnyProjectedRuntimeTurnIds (Margo P1 #1)',
+        );
+        const metaAfterClosePath = path.join(g6bData, 'private-queue-meta.json');
+        const metaAfterClose = JSON.parse(readFileSync(metaAfterClosePath, 'utf8')) as {
+          items: Record<string, {
+            itemId: string;
+            conversationId: string;
+            sessionId: string;
+            segmentId: string;
+            requestId: string;
+            enqueuedAt: string;
+            text: string;
+            promptContent?: string;
+            attachments: AttachmentRef[];
+            folders: Array<{ id: string; name: string; kind: 'folder' }>;
+            folderGrantGenerations: Record<string, number>;
+          }>;
+          inFlight: Record<string, unknown>;
+          pendingEdits?: Record<string, unknown>;
+        };
+        assert.ok(
+          metaAfterClose.inFlight['op-req-bunny-g6b-direct-close-req'],
+          'close() mid-turn must preserve inFlight record for restart reconciliation (Margo P1 #3)',
+        );
+
+        // Now simulate BOTH:
+        //  (A) P1 #4 crash between `enqueueMessage` and `setItemMeta` on `savedCrashFolderItemId`
+        //  (B) P2 #3 a second crashed request B with identical text `"G6B-SHARED-TEXT"` & NO attachments
+        //      submitted BEFORE calling upstream (must NOT falsely match A's queued item!)
+        //  (C) P2 #14 crash between `updateQueueItem` and `commitPendingEdit` on `savedEditItemId`
+        const miniSegId = stateAfterClose.details['g6b-paused']!.segmentId;
+        const savedItemMeta = metaAfterClose.items[savedCrashFolderItemId];
+        assert.ok(savedItemMeta, 'savedCrashFolderItemId meta must exist before crash simulation');
+        delete metaAfterClose.items[savedCrashFolderItemId];
+        metaAfterClose.inFlight['op-req-miniapp:g6b-paused-g6b-enq-folder-b'] = {
+          id: 'op-req-miniapp:g6b-paused-g6b-enq-folder-b',
+          conversationId: 'miniapp:g6b-paused',
+          sessionId: g6bBunnySessionId,
+          segmentId: miniSegId,
+          requestId: 'g6b-enq-folder-b',
+          deliveryMode: 'enqueue',
+          text: savedItemMeta.text,
+          promptContent: savedItemMeta.promptContent,
+          attachments: savedItemMeta.attachments,
+          folders: savedItemMeta.folders,
+          folderGrantGenerations: savedItemMeta.folderGrantGenerations,
+          priorQueueItemIds: [savedEditItemId],
+          at: savedItemMeta.enqueuedAt,
+          phase: 'submitting',
+        };
+        metaAfterClose.inFlight['op-req-miniapp:g6b-paused-g6b-duplicate-text-crashed-b'] = {
+          id: 'op-req-miniapp:g6b-paused-g6b-duplicate-text-crashed-b',
+          conversationId: 'miniapp:g6b-paused',
+          sessionId: g6bBunnySessionId,
+          segmentId: miniSegId,
+          requestId: 'g6b-duplicate-text-crashed-b',
+          deliveryMode: 'enqueue',
+          text: 'G6B-SHARED-TEXT',
+          promptContent: 'G6B-SHARED-TEXT',
+          attachments: [],
+          folders: [],
+          folderGrantGenerations: {},
+          priorQueueItemIds: [savedEditItemId, savedCrashFolderItemId],
+          at: new Date().toISOString(),
+          phase: 'submitting',
+        };
+        metaAfterClose.pendingEdits = {
+          ...(metaAfterClose.pendingEdits ?? {}),
+          [savedEditItemId]: {
+            itemId: savedEditItemId,
+            conversationId: 'miniapp:g6b-paused',
+            sessionId: g6bBunnySessionId,
+            nextPromptContent: 'G6B-NEW-PUBLISHED',
+            nextMeta: {
+              ...metaAfterClose.items[savedEditItemId]!,
+              text: 'G6B-NEW-PUBLISHED',
+              promptContent: 'G6B-NEW-PUBLISHED',
+            },
+            at: new Date().toISOString(),
+          },
+        };
+        writeFileSync(metaAfterClosePath, JSON.stringify(metaAfterClose, null, 2), 'utf8');
+
+        // Restart Core on `g6bData` and assert ALL crash reconciliations!
+        const s2 = await startCoreServer({
+          dataDir: g6bData,
+          runtimeMode: 'live',
+          enableLiveMcp: false,
+          writeIpcFile: false,
+          defaultWorkspaceDir: g6bWorkspace,
+        });
+        try {
+          const snap2Bunny = s2.engine.getSnapshot().state.bunny;
+          const snap2Mini = s2.engine.getSnapshot().state.details['g6b-paused']!;
+          // 1. P1 #1 + P1 #3: Direct send closed mid-turn surfaced UNKNOWN_EXECUTION_STATUS!
+          assert.ok(
+            snap2Bunny.messages.some(
+              (m) =>
+                m.kind === 'notice' &&
+                m.text.includes('执行结果未知') &&
+                m.text.includes('G6B-DIRECT-CLOSE-MIDTURN'),
+            ),
+            'Direct send closed mid-turn must surface explicit unknown execution notice after restart (Margo P1 #1 + P1 #3)',
+          );
+          // 2. P2 #3: Duplicate-text crashed request B was NOT falsely matched to A -> surfaced UNKNOWN!
+          assert.ok(
+            snap2Mini.messages.some(
+              (m) =>
+                m.kind === 'notice' &&
+                m.text.includes('执行结果未知') &&
+                m.text.includes('G6B-SHARED-TEXT'),
+            ),
+            'Unconfirmed same-text request B must NOT be silently matched to item A (Margo P2 #3)',
+          );
+          // 3. P1 #4 + P2 #14: Queue recovered folder/attachment metadata for A AND reconciled edited text for editItem!
+          const q2 = (
+            await rawHttpRequest({
+              port: s2.port,
+              method: 'GET',
+              path: '/v1/conversations/miniapp%3Ag6b-paused/queue',
+              headers: authHeaders(s2.ownerToken, s2.port),
+            })
+          ).json<ConversationQueue>();
+          const recoveredA = q2.messages.find((m) => m.id === savedCrashFolderItemId);
+          assert.ok(recoveredA, 'Recovered folder item A must remain in queue');
+          assert.equal(recoveredA.attachments[0]?.id, g6bAttRef.id, 'P1 #4 must restore attachment ref');
+          assert.equal(recoveredA.folders[0]?.id, 'f-g6b', 'P1 #4 must restore folder ref');
+          const reconciledEdit = q2.messages.find((m) => m.id === savedEditItemId);
+          assert.equal(
+            reconciledEdit?.text,
+            'G6B-NEW-PUBLISHED',
+            'P2 #14 must reconcile pending edit to new SQLite content instead of stale old text',
+          );
+
+          // 4. P1 #4 + P2 #2: Revoking `f-g6b` MUST find the crash-recovered item A!
+          //    First simulate a transient `deleteQueueItem` failure -> must return 502, persist pending cancellation,
+          //    and then succeed on retry once upstream recovers!
+          const host2 = s2.engine.getLiveRuntimeHost()!;
+          const origDel2 = host2.cliService.deleteQueueItem.bind(host2.cliService);
+          host2.cliService.deleteQueueItem = (async () => {
+            throw new Error('transient delete error');
+          }) as typeof host2.cliService.deleteQueueItem;
+          try {
+            const failRevoke = await rawHttpRequest({
+              port: s2.port,
+              method: 'PUT',
+              path: '/v1/settings',
+              headers: authHeaders(s2.ownerToken, s2.port),
+              body: JSON.stringify({ kind: 'revoke-folder', folderId: 'f-g6b' }),
+            });
+            assert.equal(
+              failRevoke.status,
+              502,
+              `Transient delete failure on revoke-folder must return 502 QUEUE_AUTH_CANCEL_FAILED, got ${failRevoke.status}`,
+            );
+            // While cancellation is unresolved, immediate direct send MUST NOT resume the paused queue!
+            const blockedResume = await rawHttpRequest({
+              port: s2.port,
+              method: 'POST',
+              path: '/v1/conversations/miniapp%3Ag6b-paused/messages',
+              headers: authHeaders(s2.ownerToken, s2.port),
+              body: JSON.stringify({
+                requestId: 'g6b-blocked-resume',
+                deliveryMode: 'send',
+                text: 'G6B-MUST-NOT-RESUME-UNVERIFIED',
+                attachments: [],
+                folders: [],
+              }),
+            });
+            assert.equal(
+              blockedResume.status,
+              503,
+              `Queue resume must stay blocked (503) while invalid-folder cancellation is unresolved, got ${blockedResume.status}: ${blockedResume.body}`,
+            );
+          } finally {
+            host2.cliService.deleteQueueItem = origDel2;
+          }
+          // Now upstream recovered -> next `GET /queue` refresh MUST automatically retry and cancel item A!
+          const qAfterRetry = (
+            await rawHttpRequest({
+              port: s2.port,
+              method: 'GET',
+              path: '/v1/conversations/miniapp%3Ag6b-paused/queue',
+              headers: authHeaders(s2.ownerToken, s2.port),
+            })
+          ).json<ConversationQueue>();
+          assert.ok(
+            !qAfterRetry.messages.some((m) => m.id === savedCrashFolderItemId),
+            'Recovered item A referencing revoked folder must be cancelled on automatic retry (Margo P1 #4 + P2 #2)',
+          );
+
+          // 5. P2 #15: Editing an item whose host metadata is missing while raw upstream carries attachments
+          //    must refuse empty-array overwrite with 409 QUEUE_ITEM_METADATA_UNAVAILABLE!
+          const origList2 = host2.cliService.listQueueMessages.bind(host2.cliService);
+          host2.cliService.listQueueMessages = (async (req) => ({
+            ...(await origList2(req)),
+            items: [
+              {
+                itemId: 'g6b-unattributed-att-item',
+                sessionId: req.id,
+                status: 'queued',
+                source: 'api',
+                content: 'TextWithHiddenAttachments',
+                attachments: [{ meta: { fileName: 'secret.pdf' } }],
+                createdAt: Date.now() - 500,
+              },
+            ],
+            paused: true,
+          })) as typeof host2.cliService.listQueueMessages;
+          try {
+            const qUnattr = (
+              await rawHttpRequest({
+                port: s2.port,
+                method: 'GET',
+                path: '/v1/conversations/miniapp%3Ag6b-paused/queue',
+                headers: authHeaders(s2.ownerToken, s2.port),
+              })
+            ).json<ConversationQueue>();
+            const refuseEdit = await rawHttpRequest({
+              port: s2.port,
+              method: 'PATCH',
+              path: '/v1/conversations/miniapp%3Ag6b-paused/queue/g6b-unattributed-att-item',
+              headers: authHeaders(s2.ownerToken, s2.port),
+              body: JSON.stringify({
+                expectedRevision: qUnattr.revision,
+                content: { text: 'OverwriteDropsAttachment', attachments: [], folders: [] },
+              }),
+            });
+            assert.equal(
+              refuseEdit.status,
+              409,
+              `Editing unattributed item with raw attachments using empty arrays must fail 409, got ${refuseEdit.status}: ${refuseEdit.body}`,
+            );
+          } finally {
+            host2.cliService.listQueueMessages = origList2;
+          }
+        } finally {
+          await s2.close();
+        }
+      }
+      pass('Group 6: Verifier + Margo Round 1 P1/P2 regressions (direct-send crash, observer/stop deadlock, close() inFlight survival, crash-before-meta folder auth, TOCTOU re-grant, pending edit reconciliation, rollback & cleanup) verified');
     }
 
     // =========================================================================

@@ -2142,6 +2142,12 @@ export async function runM1ServerVerify(options: {
     }
 
     // 15. P0: Production capability tiers + dual MiniApp hidden runtime session isolation & rotation
+    const savedP0LiveEnv: Record<string, string | undefined> = {
+      MINIMAX_API_KEY: process.env.MINIMAX_API_KEY,
+      MINIMAX_CODING_API_KEY: process.env.MINIMAX_CODING_API_KEY,
+    };
+    delete process.env.MINIMAX_API_KEY;
+    delete process.env.MINIMAX_CODING_API_KEY;
     const p0LiveDir = path.join(dataDir, 'p0-live-tiers-check');
     let failLiveHiddenSessionRotation = false;
     let liveHiddenSessionSeq = 0;
@@ -2343,6 +2349,11 @@ export async function runM1ServerVerify(options: {
 
       // #53: In live mode, native upstream queue is the single source of truth with NO silent fallback
       // to Core's local `state.queues`. Enqueueing without any runnable live model must fail closed (503).
+      assert.equal(
+        p0LiveServer.engine.cliAccount.hasRunnableRuntimeSource(),
+        false,
+        'Isolated P0 live server must have no runnable runtime source before fail-closed 503 enqueue check',
+      );
       const liveEnqRes = await rawHttpRequest({
         port: p0LiveServer.port,
         method: 'POST',
@@ -2468,6 +2479,10 @@ export async function runM1ServerVerify(options: {
       pass('P0 capability tiers, role/override sync, dual MiniApp hidden session persistence/isolation/rotation/rollback verified');
     } finally {
       await p0LiveServer.close().catch(() => undefined);
+      for (const [key, value] of Object.entries(savedP0LiveEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     }
 
     // 16. P0: Native attachment registration (image/video/file) & folder grant revocation real rejection

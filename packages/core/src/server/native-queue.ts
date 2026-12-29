@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import type { QueuedMessageItemView } from '@mavis/protocol/local';
@@ -39,6 +39,7 @@ export interface NativeQueueItemMeta {
   readonly requestId: string;
   readonly enqueuedAt: Timestamp;
   readonly text: string;
+  readonly promptContent?: string;
   readonly attachments: readonly AttachmentRef[];
   readonly folders: readonly FolderRef[];
   readonly folderGrantGenerations: Readonly<Record<string, number>>;
@@ -55,19 +56,54 @@ export interface PersistedInFlightOperation {
   readonly sessionId: string;
   readonly segmentId: string;
   readonly requestId?: string;
+  readonly fingerprint?: string;
   readonly turnId?: string;
   readonly queueItemId?: string;
   readonly deliveryMode: 'send' | 'steer' | 'enqueue' | 'queued-drain';
   readonly text: string;
+  readonly promptContent?: string;
+  readonly attachments?: readonly AttachmentRef[];
+  readonly folders?: readonly FolderRef[];
+  readonly folderGrantGenerations?: Readonly<Record<string, number>>;
+  readonly priorQueueItemIds?: readonly string[];
   readonly at: Timestamp;
   readonly phase: 'submitting' | 'running';
+}
+
+/**
+ * Durable record for a queued-item edit persisted BEFORE calling upstream `updateQueueItem`,
+ * so crash recovery reconciles whether upstream committed the new content or kept the old content.
+ */
+export interface PendingNativeQueueEdit {
+  readonly itemId: string;
+  readonly conversationId: ConversationId;
+  readonly sessionId: string;
+  readonly nextPromptContent: string;
+  readonly nextMeta: NativeQueueItemMeta;
+  readonly at: Timestamp;
+}
+
+/**
+ * Durable record for an invalid-folder queued item whose upstream deletion failed transiently.
+ * Retried on subsequent queue updates, turn finishes, refreshes, and startups until confirmed
+ * deleted or confirmed claimed/running.
+ */
+export interface PendingInvalidFolderCancellation {
+  readonly itemId: string;
+  readonly conversationId: ConversationId;
+  readonly sessionId: string;
+  readonly invalidFolderNames: readonly string[];
+  readonly at: Timestamp;
 }
 
 interface PrivateQueueMetaFile {
   schemaVersion: 1;
   revisions: Record<string, number>;
+  projectedFingerprints?: Record<string, string>;
   items: Record<string, NativeQueueItemMeta>;
   inFlight: Record<string, PersistedInFlightOperation>;
+  pendingEdits?: Record<string, PendingNativeQueueEdit>;
+  pendingInvalidCancellations?: Record<string, PendingInvalidFolderCancellation>;
   reconciledUnknownIds: string[];
 }
 
@@ -79,19 +115,28 @@ export interface NativeQueueSyncResult {
 }
 
 /**
- * Strips any host-path-bearing `[Folders: ...]` / `[Attachments: ...]` suffix lines
+ * Returns true if raw upstream queue content contains host-injected `[Folders: ...]` or
+ * `[Attachments: ...]` metadata blocks produced by `formatWishPrompt`.
+ */
+export function hasRawHostPromptMarkers(raw: string): boolean {
+  if (!raw) return false;
+  return /\[Folders:\s/u.test(raw) || /\[Attachments:\s/u.test(raw);
+}
+
+/**
+ * Strips any host-path-bearing `[Folders: ...]` / `[Attachments: ...]` suffix blocks
+ * (including multi-line blocks when a folder or attachment name contains newlines)
  * produced by `formatWishPrompt` when falling back to raw upstream queue content.
  */
 export function sanitizeFallbackNativeQueueText(raw: string): string {
   if (!raw) return '';
-  const lines = raw.split(/\r?\n/u);
-  const kept: string[] = [];
-  for (const line of lines) {
-    if (/^\[Folders:\s.*\]$/u.test(line.trim())) continue;
-    if (/^\[Attachments:\s.*\]$/u.test(line.trim())) continue;
-    kept.push(line);
-  }
-  return kept.join('\n').trim();
+  let sanitized = raw;
+  // Remove complete (possibly multi-line) `[Folders: ...]` and `[Attachments: ...]` blocks.
+  sanitized = sanitized.replace(/(?:^|\r?\n)[ \t]*\[Folders:\s[\s\S]*?\][ \t]*(?=\r?\n|$)/gu, '');
+  sanitized = sanitized.replace(/(?:^|\r?\n)[ \t]*\[Attachments:\s[\s\S]*?\][ \t]*(?=\r?\n|$)/gu, '');
+  // Also strip any unclosed trailing `[Folders:` / `[Attachments:` block to prevent partial path leaks.
+  sanitized = sanitized.replace(/(?:^|\r?\n)[ \t]*\[(?:Folders|Attachments):\s[\s\S]*$/u, '');
+  return sanitized.trim();
 }
 
 /**
@@ -273,7 +318,8 @@ export function mapUpstreamQueueError(
   }
   // Preserve any deterministic 4xx HTTP status emitted by upstream AppError/ApplicationError.
   if (error && typeof error === 'object') {
-    const rawStatus = (error as { status?: unknown; statusCode?: unknown }).status ??
+    const rawStatus =
+      (error as { status?: unknown; statusCode?: unknown }).status ??
       (error as { statusCode?: unknown }).statusCode;
     if (typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 500) {
       return new HttpError(rawStatus, rawCode || 'NATIVE_QUEUE_REJECTED', message);
@@ -284,6 +330,18 @@ export function mapUpstreamQueueError(
 
 function fingerprintQueueMessages(messages: readonly QueuedMessage[]): string {
   return JSON.stringify(messages);
+}
+
+function parseGenerations(raw: unknown): Record<string, number> {
+  const gens: Record<string, number> = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (!FORBIDDEN_RECORD_KEYS.has(k) && typeof v === 'number' && Number.isFinite(v)) {
+        gens[k] = v;
+      }
+    }
+  }
+  return gens;
 }
 
 function parseMetaRecord(raw: unknown): NativeQueueItemMeta | undefined {
@@ -306,18 +364,6 @@ function parseMetaRecord(raw: unknown): NativeQueueItemMeta | undefined {
   ) {
     return undefined;
   }
-  const gens: Record<string, number> = {};
-  if (
-    rec.folderGrantGenerations &&
-    typeof rec.folderGrantGenerations === 'object' &&
-    !Array.isArray(rec.folderGrantGenerations)
-  ) {
-    for (const [k, v] of Object.entries(rec.folderGrantGenerations as Record<string, unknown>)) {
-      if (!FORBIDDEN_RECORD_KEYS.has(k) && typeof v === 'number' && Number.isFinite(v)) {
-        gens[k] = v;
-      }
-    }
-  }
   return {
     itemId: rec.itemId.trim(),
     conversationId: rec.conversationId.trim(),
@@ -326,9 +372,10 @@ function parseMetaRecord(raw: unknown): NativeQueueItemMeta | undefined {
     requestId: rec.requestId,
     enqueuedAt: rec.enqueuedAt,
     text: rec.text,
+    ...(typeof rec.promptContent === 'string' ? { promptContent: rec.promptContent } : {}),
     attachments: (rec.attachments as AttachmentRef[]).map((a) => ({ ...a })),
     folders: (rec.folders as FolderRef[]).map((f) => ({ ...f })),
-    folderGrantGenerations: gens,
+    folderGrantGenerations: parseGenerations(rec.folderGrantGenerations),
   };
 }
 
@@ -354,20 +401,115 @@ function parseInFlightRecord(raw: unknown): PersistedInFlightOperation | undefin
   ) {
     return undefined;
   }
+  const priorQueueItemIds = Array.isArray(rec.priorQueueItemIds)
+    ? rec.priorQueueItemIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : undefined;
   return {
     id: rec.id.trim(),
     conversationId: rec.conversationId.trim(),
     sessionId: rec.sessionId.trim(),
     segmentId: rec.segmentId.trim(),
     ...(typeof rec.requestId === 'string' && rec.requestId ? { requestId: rec.requestId } : {}),
+    ...(typeof rec.fingerprint === 'string' && rec.fingerprint
+      ? { fingerprint: rec.fingerprint }
+      : {}),
     ...(typeof rec.turnId === 'string' && rec.turnId ? { turnId: rec.turnId } : {}),
     ...(typeof rec.queueItemId === 'string' && rec.queueItemId
       ? { queueItemId: rec.queueItemId }
       : {}),
     deliveryMode: rec.deliveryMode,
     text: rec.text,
+    ...(typeof rec.promptContent === 'string' ? { promptContent: rec.promptContent } : {}),
+    ...(Array.isArray(rec.attachments)
+      ? { attachments: (rec.attachments as AttachmentRef[]).map((a) => ({ ...a })) }
+      : {}),
+    ...(Array.isArray(rec.folders)
+      ? { folders: (rec.folders as FolderRef[]).map((f) => ({ ...f })) }
+      : {}),
+    ...(rec.folderGrantGenerations &&
+    typeof rec.folderGrantGenerations === 'object' &&
+    !Array.isArray(rec.folderGrantGenerations)
+      ? { folderGrantGenerations: parseGenerations(rec.folderGrantGenerations) }
+      : {}),
+    ...(priorQueueItemIds ? { priorQueueItemIds } : {}),
     at: rec.at,
     phase: rec.phase,
+  };
+}
+
+function parsePendingEditRecord(raw: unknown): PendingNativeQueueEdit | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const nextMeta = parseMetaRecord(rec.nextMeta);
+  if (
+    !nextMeta ||
+    typeof rec.itemId !== 'string' ||
+    !rec.itemId.trim() ||
+    typeof rec.conversationId !== 'string' ||
+    !rec.conversationId.trim() ||
+    typeof rec.sessionId !== 'string' ||
+    !rec.sessionId.trim() ||
+    typeof rec.nextPromptContent !== 'string' ||
+    typeof rec.at !== 'string'
+  ) {
+    return undefined;
+  }
+  return {
+    itemId: rec.itemId.trim(),
+    conversationId: rec.conversationId.trim(),
+    sessionId: rec.sessionId.trim(),
+    nextPromptContent: rec.nextPromptContent,
+    nextMeta,
+    at: rec.at,
+  };
+}
+
+function parsePendingInvalidCancellationRecord(
+  raw: unknown,
+): PendingInvalidFolderCancellation | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.itemId !== 'string' ||
+    !rec.itemId.trim() ||
+    typeof rec.conversationId !== 'string' ||
+    !rec.conversationId.trim() ||
+    typeof rec.sessionId !== 'string' ||
+    !rec.sessionId.trim() ||
+    typeof rec.at !== 'string' ||
+    !Array.isArray(rec.invalidFolderNames)
+  ) {
+    return undefined;
+  }
+  return {
+    itemId: rec.itemId.trim(),
+    conversationId: rec.conversationId.trim(),
+    sessionId: rec.sessionId.trim(),
+    invalidFolderNames: rec.invalidFolderNames.filter(
+      (n): n is string => typeof n === 'string' && n.trim().length > 0,
+    ),
+    at: rec.at,
+  };
+}
+
+function cloneMeta(meta: NativeQueueItemMeta): NativeQueueItemMeta {
+  return {
+    ...meta,
+    attachments: meta.attachments.map((a) => ({ ...a })),
+    folders: meta.folders.map((f) => ({ ...f })),
+    folderGrantGenerations: { ...meta.folderGrantGenerations },
+  };
+}
+
+function cloneInFlight(op: PersistedInFlightOperation): PersistedInFlightOperation {
+  return {
+    ...op,
+    ...(op.attachments ? { attachments: op.attachments.map((a) => ({ ...a })) } : {}),
+    ...(op.folders ? { folders: op.folders.map((f) => ({ ...f })) } : {}),
+    ...(op.folderGrantGenerations
+      ? { folderGrantGenerations: { ...op.folderGrantGenerations } }
+      : {}),
+    ...(op.priorQueueItemIds ? { priorQueueItemIds: [...op.priorQueueItemIds] } : {}),
   };
 }
 
@@ -382,9 +524,15 @@ export class NativeQueueProjectionStore {
   private readonly itemMetaSeq = new Map<string, number>();
   private metaSeqCounter = 0;
   private readonly inFlight = new Map<string, PersistedInFlightOperation>();
+  private readonly pendingEdits = new Map<string, PendingNativeQueueEdit>();
+  private readonly pendingInvalidCancellations = new Map<
+    string,
+    PendingInvalidFolderCancellation
+  >();
   private readonly reconciledUnknownIds = new Set<string>();
   private readonly projectedMessages = new Map<ConversationId, QueuedMessage[]>();
   private readonly projectedFingerprints = new Map<ConversationId, string>();
+  private readonly liveQueuedItemIdsByConversation = new Map<ConversationId, Set<string>>();
   private readonly pausedByConversation = new Map<ConversationId, boolean>();
 
   constructor(dataDir: string) {
@@ -408,11 +556,26 @@ export class NativeQueueProjectionStore {
           }
         }
       }
+      if (
+        raw.projectedFingerprints &&
+        typeof raw.projectedFingerprints === 'object' &&
+        !Array.isArray(raw.projectedFingerprints)
+      ) {
+        for (const [convId, fp] of Object.entries(raw.projectedFingerprints)) {
+          if (!FORBIDDEN_RECORD_KEYS.has(convId) && typeof fp === 'string') {
+            this.projectedFingerprints.set(convId, fp);
+          }
+        }
+      }
       if (raw.items && typeof raw.items === 'object' && !Array.isArray(raw.items)) {
         for (const [key, entry] of Object.entries(raw.items)) {
           if (!hasOwn(raw.items as Record<string, unknown>, key)) continue;
           const parsed = parseMetaRecord(entry);
-          if (parsed) this.items.set(parsed.itemId, parsed);
+          if (parsed) {
+            this.metaSeqCounter += 1;
+            this.itemMetaSeq.set(parsed.itemId, this.metaSeqCounter);
+            this.items.set(parsed.itemId, parsed);
+          }
         }
       }
       if (raw.inFlight && typeof raw.inFlight === 'object' && !Array.isArray(raw.inFlight)) {
@@ -420,6 +583,28 @@ export class NativeQueueProjectionStore {
           if (!hasOwn(raw.inFlight as Record<string, unknown>, key)) continue;
           const parsed = parseInFlightRecord(entry);
           if (parsed) this.inFlight.set(parsed.id, parsed);
+        }
+      }
+      if (
+        raw.pendingEdits &&
+        typeof raw.pendingEdits === 'object' &&
+        !Array.isArray(raw.pendingEdits)
+      ) {
+        for (const [key, entry] of Object.entries(raw.pendingEdits)) {
+          if (!hasOwn(raw.pendingEdits as Record<string, unknown>, key)) continue;
+          const parsed = parsePendingEditRecord(entry);
+          if (parsed) this.pendingEdits.set(parsed.itemId, parsed);
+        }
+      }
+      if (
+        raw.pendingInvalidCancellations &&
+        typeof raw.pendingInvalidCancellations === 'object' &&
+        !Array.isArray(raw.pendingInvalidCancellations)
+      ) {
+        for (const [key, entry] of Object.entries(raw.pendingInvalidCancellations)) {
+          if (!hasOwn(raw.pendingInvalidCancellations as Record<string, unknown>, key)) continue;
+          const parsed = parsePendingInvalidCancellationRecord(entry);
+          if (parsed) this.pendingInvalidCancellations.set(parsed.itemId, parsed);
         }
       }
       if (Array.isArray(raw.reconciledUnknownIds)) {
@@ -434,25 +619,68 @@ export class NativeQueueProjectionStore {
     }
   }
 
-  persist(): void {
-    while (this.items.size > MAX_QUEUED_ITEM_META) {
-      const oldest = this.items.keys().next().value;
-      if (oldest === undefined) break;
-      this.items.delete(oldest);
+  private collectProtectedItemIds(): Set<string> {
+    const protectedIds = new Set<string>();
+    for (const liveSet of this.liveQueuedItemIdsByConversation.values()) {
+      for (const id of liveSet) protectedIds.add(id);
+    }
+    for (const op of this.inFlight.values()) {
+      if (op.queueItemId) protectedIds.add(op.queueItemId);
+    }
+    for (const itemId of this.pendingEdits.keys()) {
+      protectedIds.add(itemId);
+    }
+    for (const itemId of this.pendingInvalidCancellations.keys()) {
+      protectedIds.add(itemId);
+    }
+    return protectedIds;
+  }
+
+  private buildPersistPayload(): {
+    readonly payload: PrivateQueueMetaFile;
+    readonly evictableIds: string[];
+  } {
+    const evictableIds: string[] = [];
+    if (this.items.size > MAX_QUEUED_ITEM_META) {
+      const protectedIds = this.collectProtectedItemIds();
+      let remaining = this.items.size;
+      for (const key of this.items.keys()) {
+        if (remaining <= MAX_QUEUED_ITEM_META) break;
+        if (protectedIds.has(key)) continue;
+        evictableIds.push(key);
+        remaining -= 1;
+      }
+    }
+    const evictSet = new Set(evictableIds);
+    const itemsObj: Record<string, NativeQueueItemMeta> = {};
+    for (const [k, v] of this.items.entries()) {
+      if (!evictSet.has(k)) itemsObj[k] = v;
     }
     const reconciledList = [...this.reconciledUnknownIds].slice(-MAX_RECONCILED_UNKNOWN_IDS);
-    const payload: PrivateQueueMetaFile = {
-      schemaVersion: 1,
-      revisions: Object.fromEntries(this.revisions.entries()),
-      items: Object.fromEntries(this.items.entries()),
-      inFlight: Object.fromEntries(this.inFlight.entries()),
-      reconciledUnknownIds: reconciledList,
+    return {
+      payload: {
+        schemaVersion: 1,
+        revisions: Object.fromEntries(this.revisions.entries()),
+        projectedFingerprints: Object.fromEntries(this.projectedFingerprints.entries()),
+        items: itemsObj,
+        inFlight: Object.fromEntries(this.inFlight.entries()),
+        pendingEdits: Object.fromEntries(this.pendingEdits.entries()),
+        pendingInvalidCancellations: Object.fromEntries(
+          this.pendingInvalidCancellations.entries(),
+        ),
+        reconciledUnknownIds: reconciledList,
+      },
+      evictableIds,
     };
-    writeJsonAtomic(this.filePath, payload);
-    try {
-      chmodSync(this.filePath, 0o600);
-    } catch {
-      // Best-effort on Windows.
+  }
+
+  persist(): void {
+    const { payload, evictableIds } = this.buildPersistPayload();
+    // Enforce private 0o600 permissions directly on temp file creation before atomic rename.
+    writeJsonAtomic(this.filePath, payload, { mode: 0o600 });
+    for (const evicted of evictableIds) {
+      this.items.delete(evicted);
+      this.itemMetaSeq.delete(evicted);
     }
   }
 
@@ -479,6 +707,24 @@ export class NativeQueueProjectionStore {
         folders: m.folders.map((f) => ({ ...f })),
       })),
     };
+  }
+
+  getKnownItemIdsForConversation(conversationId: ConversationId, sessionId?: string): string[] {
+    const ids = new Set<string>();
+    const live = this.liveQueuedItemIdsByConversation.get(conversationId);
+    if (live) {
+      for (const id of live) ids.add(id);
+    }
+    const projected = this.projectedMessages.get(conversationId);
+    if (projected) {
+      for (const msg of projected) ids.add(msg.id);
+    }
+    for (const meta of this.items.values()) {
+      if (meta.conversationId === conversationId && (!sessionId || meta.sessionId === sessionId)) {
+        ids.add(meta.itemId);
+      }
+    }
+    return [...ids];
   }
 
   getItemMeta(itemId: string): NativeQueueItemMeta | undefined {
@@ -514,26 +760,145 @@ export class NativeQueueProjectionStore {
   }
 
   setItemMeta(meta: NativeQueueItemMeta, persistNow = true): void {
+    const prevMeta = this.items.get(meta.itemId);
+    const prevSeq = this.itemMetaSeq.get(meta.itemId);
+    const prevCounter = this.metaSeqCounter;
     this.metaSeqCounter += 1;
     this.itemMetaSeq.set(meta.itemId, this.metaSeqCounter);
-    this.items.set(meta.itemId, {
-      ...meta,
-      attachments: meta.attachments.map((a) => ({ ...a })),
-      folders: meta.folders.map((f) => ({ ...f })),
-      folderGrantGenerations: { ...meta.folderGrantGenerations },
-    });
-    if (persistNow) this.persist();
+    this.items.set(meta.itemId, cloneMeta(meta));
+    if (!persistNow) return;
+    try {
+      this.persist();
+    } catch (error) {
+      this.metaSeqCounter = prevCounter;
+      if (prevMeta) this.items.set(meta.itemId, prevMeta);
+      else this.items.delete(meta.itemId);
+      if (prevSeq !== undefined) this.itemMetaSeq.set(meta.itemId, prevSeq);
+      else this.itemMetaSeq.delete(meta.itemId);
+      throw error;
+    }
   }
 
   deleteItemMeta(itemId: string, persistNow = true): boolean {
+    const prevMeta = this.items.get(itemId);
+    if (!prevMeta) return false;
+    const prevSeq = this.itemMetaSeq.get(itemId);
+    this.items.delete(itemId);
     this.itemMetaSeq.delete(itemId);
-    const deleted = this.items.delete(itemId);
-    if (deleted && persistNow) this.persist();
-    return deleted;
+    if (!persistNow) return true;
+    try {
+      this.persist();
+      return true;
+    } catch (error) {
+      this.items.set(itemId, prevMeta);
+      if (prevSeq !== undefined) this.itemMetaSeq.set(itemId, prevSeq);
+      throw error;
+    }
   }
 
   getAllItemMetaMap(): ReadonlyMap<string, NativeQueueItemMeta> {
     return this.items;
+  }
+
+  setPendingEdit(edit: PendingNativeQueueEdit): void {
+    const prev = this.pendingEdits.get(edit.itemId);
+    this.pendingEdits.set(edit.itemId, {
+      ...edit,
+      nextMeta: cloneMeta(edit.nextMeta),
+    });
+    try {
+      this.persist();
+    } catch (error) {
+      if (prev) this.pendingEdits.set(edit.itemId, prev);
+      else this.pendingEdits.delete(edit.itemId);
+      throw error;
+    }
+  }
+
+  commitPendingEdit(itemId: string, nextMeta: NativeQueueItemMeta): void {
+    const prevEdit = this.pendingEdits.get(itemId);
+    const prevMeta = this.items.get(itemId);
+    const prevSeq = this.itemMetaSeq.get(itemId);
+    const prevCounter = this.metaSeqCounter;
+    this.pendingEdits.delete(itemId);
+    this.metaSeqCounter += 1;
+    this.itemMetaSeq.set(itemId, this.metaSeqCounter);
+    this.items.set(itemId, cloneMeta(nextMeta));
+    try {
+      this.persist();
+    } catch (error) {
+      this.metaSeqCounter = prevCounter;
+      if (prevEdit) this.pendingEdits.set(itemId, prevEdit);
+      if (prevMeta) this.items.set(itemId, prevMeta);
+      else this.items.delete(itemId);
+      if (prevSeq !== undefined) this.itemMetaSeq.set(itemId, prevSeq);
+      else this.itemMetaSeq.delete(itemId);
+      throw error;
+    }
+  }
+
+  clearPendingEdit(itemId: string): boolean {
+    const prev = this.pendingEdits.get(itemId);
+    if (!prev) return false;
+    this.pendingEdits.delete(itemId);
+    try {
+      this.persist();
+      return true;
+    } catch (error) {
+      this.pendingEdits.set(itemId, prev);
+      throw error;
+    }
+  }
+
+  listPendingEditsForSession(sessionId: string): PendingNativeQueueEdit[] {
+    const matches: PendingNativeQueueEdit[] = [];
+    for (const edit of this.pendingEdits.values()) {
+      if (edit.sessionId === sessionId) matches.push(edit);
+    }
+    return matches;
+  }
+
+  markPendingInvalidCancellation(entry: PendingInvalidFolderCancellation): void {
+    const prev = this.pendingInvalidCancellations.get(entry.itemId);
+    this.pendingInvalidCancellations.set(entry.itemId, {
+      ...entry,
+      invalidFolderNames: [...entry.invalidFolderNames],
+    });
+    try {
+      this.persist();
+    } catch (error) {
+      if (prev) this.pendingInvalidCancellations.set(entry.itemId, prev);
+      else this.pendingInvalidCancellations.delete(entry.itemId);
+      throw error;
+    }
+  }
+
+  clearPendingInvalidCancellation(itemId: string): boolean {
+    const prev = this.pendingInvalidCancellations.get(itemId);
+    if (!prev) return false;
+    this.pendingInvalidCancellations.delete(itemId);
+    try {
+      this.persist();
+      return true;
+    } catch (error) {
+      this.pendingInvalidCancellations.set(itemId, prev);
+      throw error;
+    }
+  }
+
+  listPendingInvalidCancellations(sessionId?: string): PendingInvalidFolderCancellation[] {
+    const matches: PendingInvalidFolderCancellation[] = [];
+    for (const entry of this.pendingInvalidCancellations.values()) {
+      if (!sessionId || entry.sessionId === sessionId) matches.push(entry);
+    }
+    return matches;
+  }
+
+  hasPendingInvalidCancellationsForConversation(conversationId: ConversationId): boolean {
+    for (const entry of this.pendingInvalidCancellations.values()) {
+      if (entry.conversationId === conversationId) return true;
+    }
+    return false;
   }
 
   /**
@@ -547,6 +912,9 @@ export class NativeQueueProjectionStore {
     options: { readonly paused?: boolean; readonly forceBumpRevision?: boolean } = {},
   ): NativeQueueSyncResult {
     const prevProjected = this.projectedMessages.get(conversationId);
+    const prevLiveIds = this.liveQueuedItemIdsByConversation.get(conversationId);
+    const prevPaused = this.pausedByConversation.get(conversationId);
+    const prevRev = this.revisions.get(conversationId);
     const previousEnqueuedAtByItemId =
       prevProjected && prevProjected.length > 0
         ? new Map(prevProjected.map((m) => [m.id, m.enqueuedAt] as const))
@@ -559,10 +927,13 @@ export class NativeQueueProjectionStore {
     const nextFingerprint = fingerprintQueueMessages(projected);
     const prevFingerprint = this.projectedFingerprints.get(conversationId);
     const hadPrevious = prevFingerprint !== undefined;
-    const contentChanged = hadPrevious
-      ? prevFingerprint !== nextFingerprint
-      : projected.length > 0;
+    const contentChanged = hadPrevious ? prevFingerprint !== nextFingerprint : projected.length > 0;
     const paused = options.paused === true;
+
+    this.liveQueuedItemIdsByConversation.set(
+      conversationId,
+      new Set(upstreamItems.map((item) => item.itemId)),
+    );
     this.pausedByConversation.set(conversationId, paused);
     this.projectedMessages.set(conversationId, projected);
     this.projectedFingerprints.set(conversationId, nextFingerprint);
@@ -571,7 +942,21 @@ export class NativeQueueProjectionStore {
     if (contentChanged || options.forceBumpRevision) {
       const nextSeq = this.getRevisionSeq(conversationId) + 1;
       this.revisions.set(conversationId, nextSeq);
-      this.persist();
+      try {
+        this.persist();
+      } catch (error) {
+        if (prevRev !== undefined) this.revisions.set(conversationId, prevRev);
+        else this.revisions.delete(conversationId);
+        if (prevFingerprint !== undefined) this.projectedFingerprints.set(conversationId, prevFingerprint);
+        else this.projectedFingerprints.delete(conversationId);
+        if (prevProjected !== undefined) this.projectedMessages.set(conversationId, prevProjected);
+        else this.projectedMessages.delete(conversationId);
+        if (prevLiveIds !== undefined) this.liveQueuedItemIdsByConversation.set(conversationId, prevLiveIds);
+        else this.liveQueuedItemIdsByConversation.delete(conversationId);
+        if (prevPaused !== undefined) this.pausedByConversation.set(conversationId, prevPaused);
+        else this.pausedByConversation.delete(conversationId);
+        throw error;
+      }
       changed = true;
     }
 
@@ -594,7 +979,7 @@ export class NativeQueueProjectionStore {
     protectedItemIds: ReadonlySet<string> = new Set(),
     maxPrunableMetaSeq?: number,
   ): boolean {
-    let changed = false;
+    const removed: Array<[string, NativeQueueItemMeta, number | undefined]> = [];
     for (const [itemId, meta] of [...this.items.entries()]) {
       if (meta.sessionId !== sessionId) continue;
       if (liveQueuedItemIds.has(itemId) || protectedItemIds.has(itemId)) continue;
@@ -604,32 +989,77 @@ export class NativeQueueProjectionStore {
       ) {
         continue;
       }
+      removed.push([itemId, meta, this.itemMetaSeq.get(itemId)]);
       this.items.delete(itemId);
       this.itemMetaSeq.delete(itemId);
-      changed = true;
     }
-    if (changed) this.persist();
-    return changed;
+    if (removed.length === 0) return false;
+    try {
+      this.persist();
+      return true;
+    } catch (error) {
+      for (const [itemId, meta, seq] of removed) {
+        this.items.set(itemId, meta);
+        if (seq !== undefined) this.itemMetaSeq.set(itemId, seq);
+      }
+      throw error;
+    }
   }
 
   /**
    * Deletes all stored `NativeQueueItemMeta` for a retired runtime session (e.g. after MiniApp turn-over).
    */
   pruneAllItemMetaForSession(sessionId: string): boolean {
-    let changed = false;
+    const removed: Array<[string, NativeQueueItemMeta, number | undefined]> = [];
+    const removedEdits: Array<[string, PendingNativeQueueEdit]> = [];
+    const removedCancels: Array<[string, PendingInvalidFolderCancellation]> = [];
     for (const [itemId, meta] of [...this.items.entries()]) {
       if (meta.sessionId !== sessionId) continue;
+      removed.push([itemId, meta, this.itemMetaSeq.get(itemId)]);
       this.items.delete(itemId);
       this.itemMetaSeq.delete(itemId);
-      changed = true;
     }
-    if (changed) this.persist();
-    return changed;
+    for (const [itemId, edit] of [...this.pendingEdits.entries()]) {
+      if (edit.sessionId !== sessionId) continue;
+      removedEdits.push([itemId, edit]);
+      this.pendingEdits.delete(itemId);
+    }
+    for (const [itemId, cancel] of [...this.pendingInvalidCancellations.entries()]) {
+      if (cancel.sessionId !== sessionId) continue;
+      removedCancels.push([itemId, cancel]);
+      this.pendingInvalidCancellations.delete(itemId);
+    }
+    if (removed.length === 0 && removedEdits.length === 0 && removedCancels.length === 0) {
+      return false;
+    }
+    try {
+      this.persist();
+      return true;
+    } catch (error) {
+      for (const [itemId, meta, seq] of removed) {
+        this.items.set(itemId, meta);
+        if (seq !== undefined) this.itemMetaSeq.set(itemId, seq);
+      }
+      for (const [itemId, edit] of removedEdits) {
+        this.pendingEdits.set(itemId, edit);
+      }
+      for (const [itemId, cancel] of removedCancels) {
+        this.pendingInvalidCancellations.set(itemId, cancel);
+      }
+      throw error;
+    }
   }
 
   recordInFlight(op: PersistedInFlightOperation): void {
-    this.inFlight.set(op.id, { ...op });
-    this.persist();
+    const prev = this.inFlight.get(op.id);
+    this.inFlight.set(op.id, cloneInFlight(op));
+    try {
+      this.persist();
+    } catch (error) {
+      if (prev) this.inFlight.set(op.id, prev);
+      else this.inFlight.delete(op.id);
+      throw error;
+    }
   }
 
   updateInFlight(
@@ -639,25 +1069,81 @@ export class NativeQueueProjectionStore {
     const existing = this.inFlight.get(id);
     if (!existing) return;
     this.inFlight.set(id, { ...existing, ...patch });
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      this.inFlight.set(id, existing);
+      throw error;
+    }
   }
 
   clearInFlight(id: string): boolean {
-    const deleted = this.inFlight.delete(id);
-    if (deleted) this.persist();
-    return deleted;
+    const prev = this.inFlight.get(id);
+    if (!prev) return false;
+    this.inFlight.delete(id);
+    try {
+      this.persist();
+      return true;
+    } catch (error) {
+      this.inFlight.set(id, prev);
+      throw error;
+    }
   }
 
   clearInFlightByTurnId(turnId: string): boolean {
-    let changed = false;
+    const removed: Array<[string, PersistedInFlightOperation]> = [];
     for (const [id, op] of [...this.inFlight.entries()]) {
       if (op.turnId === turnId) {
+        removed.push([id, op]);
         this.inFlight.delete(id);
-        changed = true;
       }
     }
-    if (changed) this.persist();
-    return changed;
+    if (removed.length === 0) return false;
+    try {
+      this.persist();
+      return true;
+    } catch (error) {
+      for (const [id, op] of removed) {
+        this.inFlight.set(id, op);
+      }
+      throw error;
+    }
+  }
+
+  clearInFlightForSession(sessionId: string): boolean {
+    const removed: Array<[string, PersistedInFlightOperation]> = [];
+    for (const [id, op] of [...this.inFlight.entries()]) {
+      if (op.sessionId === sessionId) {
+        removed.push([id, op]);
+        this.inFlight.delete(id);
+      }
+    }
+    if (removed.length === 0) return false;
+    try {
+      this.persist();
+      return true;
+    } catch (error) {
+      for (const [id, op] of removed) {
+        this.inFlight.set(id, op);
+      }
+      throw error;
+    }
+  }
+
+  getInFlight(id: string): PersistedInFlightOperation | undefined {
+    return this.inFlight.get(id);
+  }
+
+  findInFlightByRequestId(
+    conversationId: ConversationId,
+    requestId: string,
+  ): PersistedInFlightOperation | undefined {
+    for (const op of this.inFlight.values()) {
+      if (op.conversationId === conversationId && op.requestId === requestId) {
+        return op;
+      }
+    }
+    return undefined;
   }
 
   listInFlightForConversation(conversationId: ConversationId): PersistedInFlightOperation[] {
@@ -677,6 +1163,8 @@ export class NativeQueueProjectionStore {
   }
 
   markReconciledUnknown(opId: string): void {
+    const prevInFlight = this.inFlight.get(opId);
+    const prevReconciled = [...this.reconciledUnknownIds];
     this.reconciledUnknownIds.add(opId);
     while (this.reconciledUnknownIds.size > MAX_RECONCILED_UNKNOWN_IDS) {
       const oldest = this.reconciledUnknownIds.values().next().value;
@@ -684,12 +1172,19 @@ export class NativeQueueProjectionStore {
       this.reconciledUnknownIds.delete(oldest);
     }
     this.inFlight.delete(opId);
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      this.reconciledUnknownIds.clear();
+      for (const id of prevReconciled) this.reconciledUnknownIds.add(id);
+      if (prevInFlight) this.inFlight.set(opId, prevInFlight);
+      throw error;
+    }
   }
 
   clearMemoryCaches(): void {
     this.projectedMessages.clear();
-    this.projectedFingerprints.clear();
+    this.liveQueuedItemIdsByConversation.clear();
     this.pausedByConversation.clear();
   }
 }
