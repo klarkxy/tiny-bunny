@@ -169,7 +169,6 @@ import type {
   TurnOverConfirmation,
   TurnOverResult,
   UpdateQueuedMessageInput,
-  Wish,
 } from '@tiny-bunny/shared-contract'
 
 export interface CoreManagerOptions {
@@ -940,10 +939,6 @@ export class CoreManager {
 
   getSnapshot(): Promise<CoreSnapshot> {
     return this.request<CoreSnapshot>('GET', '/v1/snapshot')
-  }
-
-  wish(input: Wish): Promise<void> {
-    return this.request<void>('POST', '/v1/wish', input)
   }
 
   turnOver(): Promise<void> {
@@ -2349,10 +2344,6 @@ export class CoreManager {
   async stopMiniApp(appId: string): Promise<void> {
     this.miniAppViewTokens.delete(appId)
     await this.request<void>('POST', `/v1/miniapps/${encodeURIComponent(appId)}/stop`, {})
-  }
-
-  chatMiniApp(appId: string, input: Wish): Promise<void> {
-    return this.request<void>('POST', `/v1/miniapps/${encodeURIComponent(appId)}/chat`, input)
   }
 
   turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void> {

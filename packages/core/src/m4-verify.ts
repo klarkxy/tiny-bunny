@@ -1269,15 +1269,21 @@ async function verifyM4PageGatewayAndSessionRead(
   });
 
   try {
-    // Seed a user wish so visible sessions have assistant text.
-    const wishRes = await rawHttpRequest({
+    // Seed a user message via unified Realtime ingress so visible sessions have assistant text.
+    const seedRes = await rawHttpRequest({
       port: server.port,
       method: 'POST',
-      path: '/v1/wish',
+      path: '/v1/conversations/bunny/messages',
       headers: authHeaders(),
-      body: JSON.stringify({ text: 'M4 host session check', attachments: [], folders: [] }),
+      body: JSON.stringify({
+        requestId: 'm4-host-seed-1',
+        deliveryMode: 'send',
+        text: 'M4 host session check',
+        attachments: [],
+        folders: [],
+      }),
     });
-    assert.equal(wishRes.status, 204);
+    assert.equal(seedRes.status, 200);
     await server.engine.waitForIdle();
 
     // 1. hello-miniapp (no agentAccess) -> 403 not_permitted

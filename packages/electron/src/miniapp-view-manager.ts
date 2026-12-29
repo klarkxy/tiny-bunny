@@ -108,6 +108,7 @@ interface MiniAppIpcResult<T> {
   readonly errorCode?: MiniAppBridgeErrorCode
   readonly retryable?: boolean
   readonly reason?: 'session_busy' | 'queue_full'
+  readonly forwardedEvents?: number
 }
 
 function okResult<T>(value: T): MiniAppIpcResult<T> {
@@ -1481,6 +1482,7 @@ export class MiniAppViewManager {
     const controller = new AbortController()
     surface.activeAgentRuns.set(streamId, { requestId, controller })
 
+    let forwardedEvents = 0
     const forwardEvent = (agentEvent: unknown) => {
       if (surface.disposing) return
       const wc = surface.view.webContents
@@ -1491,6 +1493,7 @@ export class MiniAppViewManager {
           streamId,
           event: agentEvent,
         })
+        forwardedEvents += 1
       } catch {
         // Ignore send errors on closing webContents.
       }
@@ -1541,9 +1544,15 @@ export class MiniAppViewManager {
           controller.signal,
         )
       }
-      return okResult(result)
+      return {
+        ...okResult(result),
+        ...(hasEventListener ? { forwardedEvents } : {}),
+      }
     } catch (error) {
-      return errResultFromCoreError(error, 'result_unknown')
+      return {
+        ...errResultFromCoreError(error, 'result_unknown'),
+        ...(hasEventListener ? { forwardedEvents } : {}),
+      }
     } finally {
       surface.activeAgentRuns.delete(streamId)
     }

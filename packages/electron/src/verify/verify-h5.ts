@@ -21,6 +21,21 @@ import {
  * - Reopens Shell window #2 and verifies lossless resume from afterCursor + pure history archive.
  * - Explicitly reports online/network-dependent checks in `untestedChecks`.
  */
+async function waitForBunnyIdle(
+  manager: { getSnapshot(): Promise<{ state: { bunny: { status: { state: string } } } }> },
+  timeoutMs = 5000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const snap = await manager.getSnapshot()
+    if (snap.state.bunny.status.state === 'idle') {
+      return
+    }
+    await new Promise((r) => setTimeout(r, 40))
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for Bunny conversation to become idle.`)
+}
+
 async function runVerifyH5(controller: ElectronShellController): Promise<void> {
   const manager = controller.coreManager
   const ipcRaw = readFileSync(manager.ipcPath, 'utf8')
@@ -64,7 +79,14 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
   await waitForWindowLoad(win1)
 
   const phase1 = (await win1.webContents.executeJavaScript(`(async () => {
-    const hasBridge = Boolean(window.tinyBunny && typeof window.tinyBunny.getSnapshot === 'function');
+    const hasBridge = Boolean(
+      window.tinyBunny &&
+      typeof window.tinyBunny.getSnapshot === 'function' &&
+      typeof window.tinyBunny.realtime?.send === 'function'
+    );
+    const noLegacyIngress =
+      typeof window.tinyBunny?.wish === 'undefined' &&
+      typeof window.tinyBunny?.chatMiniApp === 'undefined';
     const noArbitraryPathResolve = typeof window.tinyBunny?.resolveDroppedPaths === 'undefined';
     const leakedToken = JSON.stringify(Object.keys(window.tinyBunny || {})).includes(${JSON.stringify(ownerToken)})
       || document.documentElement.innerHTML.includes(${JSON.stringify(ownerToken)});
@@ -73,16 +95,51 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
     const unsub = window.tinyBunny.subscribe({ afterCursor: snap.cursor }, (ev) => {
       received.push(ev);
     });
-    await window.tinyBunny.wish({ text: 'H5-window-1-wish', attachments: [], folders: [] });
+    const req = {
+      requestId: 'h5-window-1-req-1',
+      deliveryMode: 'send',
+      text: 'H5-window-1-wish',
+      attachments: [],
+      folders: [],
+    };
+    const firstSend = await window.tinyBunny.realtime.send('bunny', req);
+    const replaySend = await window.tinyBunny.realtime.send('bunny', req);
+    const dedupeMatched =
+      firstSend.requestId === 'h5-window-1-req-1' &&
+      replaySend.requestId === 'h5-window-1-req-1' &&
+      replaySend.deliveryMode === firstSend.deliveryMode;
+    const miniAppSend = await window.tinyBunny.realtime.send('miniapp:h5-demo', {
+      requestId: 'h5-miniapp-req-1',
+      deliveryMode: 'send',
+      text: 'H5-window-1-miniapp-msg',
+      attachments: [],
+      folders: [],
+    });
+    const miniAppUnifiedOk =
+      miniAppSend.requestId === 'h5-miniapp-req-1' &&
+      miniAppSend.deliveryMode === 'send';
     const deadline = Date.now() + 5000;
     while (received.length === 0 && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 50));
     }
     const lastCursor = received.length ? received[received.length - 1].cursor : snap.cursor;
     unsub();
-    return { hasBridge, noArbitraryPathResolve, leakedToken, initialCursor: snap.cursor, eventCount: received.length, lastCursor };
+    return {
+      hasBridge,
+      noLegacyIngress,
+      dedupeMatched,
+      miniAppUnifiedOk,
+      noArbitraryPathResolve,
+      leakedToken,
+      initialCursor: snap.cursor,
+      eventCount: received.length,
+      lastCursor,
+    };
   })()`)) as {
     hasBridge: boolean
+    noLegacyIngress: boolean
+    dedupeMatched: boolean
+    miniAppUnifiedOk: boolean
     noArbitraryPathResolve: boolean
     leakedToken: boolean
     initialCursor: string
@@ -90,7 +147,16 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
     lastCursor: string
   }
 
-  if (!phase1.hasBridge) throw new Error('window.tinyBunny bridge missing in Renderer.')
+  if (!phase1.hasBridge) throw new Error('window.tinyBunny realtime bridge missing in Renderer.')
+  if (!phase1.noLegacyIngress) {
+    throw new Error('REGRESSION (#51): window.tinyBunny must not expose legacy wish or chatMiniApp.')
+  }
+  if (!phase1.dedupeMatched) {
+    throw new Error('REGRESSION (#51): duplicate requestId on realtime.send did not return idempotent result.')
+  }
+  if (!phase1.miniAppUnifiedOk) {
+    throw new Error('REGRESSION (#51): MiniApp unified realtime.send did not return expected result.')
+  }
   if (!phase1.noArbitraryPathResolve) {
     throw new Error('SECURITY FAILURE: window.tinyBunny must not expose arbitrary resolveDroppedPaths.')
   }
@@ -110,8 +176,28 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
     throw new Error('Tray did not remain alive after Shell window closed.')
   }
 
-  // 3. Emit events while Shell window is closed.
-  await manager.wish({ text: 'H5-background-while-closed', attachments: [], folders: [] })
+  // 3. Emit events while Shell window is closed via unified Realtime ingress.
+  //    Wait for Phase 1's non-blocking turn to settle so plain `deliveryMode: 'send'` is deterministic.
+  await waitForBunnyIdle(manager)
+  await manager.sendConversationMessage('bunny', {
+    requestId: 'h5-background-req-1',
+    deliveryMode: 'send',
+    text: 'H5-background-while-closed',
+    attachments: [],
+    folders: [],
+  })
+  await waitForBunnyIdle(manager)
+  const beforeTurnOverSnapshot = await manager.getSnapshot()
+  const leakedMiniAppIntoBunny = beforeTurnOverSnapshot.state.bunny.messages.some(
+    (m) => m.kind === 'user' && m.text === 'H5-window-1-miniapp-msg',
+  )
+  if (leakedMiniAppIntoBunny) {
+    throw new Error('REGRESSION (#51): MiniApp message leaked into Bunny conversation state.')
+  }
+  const miniAppDetail = await manager.getMiniAppDetail('h5-demo')
+  if (!miniAppDetail.messages.some((m) => m.kind === 'user' && m.text === 'H5-window-1-miniapp-msg')) {
+    throw new Error('REGRESSION (#51): MiniApp unified send did not land in MiniApp detail state.')
+  }
   await manager.turnOver()
   const afterCloseSnapshot = await manager.getSnapshot()
 

@@ -57,6 +57,7 @@ interface MiniAppIpcResult<T> {
   readonly errorCode?: MiniAppBridgeErrorCode
   readonly retryable?: boolean
   readonly reason?: 'session_busy' | 'queue_full'
+  readonly forwardedEvents?: number
 }
 
 interface MiniAppBridgeErrorMeta {
@@ -391,7 +392,13 @@ function installMiniAppClientBridge(): void {
 
   // ---- window.mcode.miniapp.agent (M4 full page Agent Gateway + 3.1.4 session.read) ----
   const pageInstanceId = generatePageInstanceId()
-  const activeAgentStreams = new Map<string, (event: MiniAppAgentRunEvent) => void>()
+  interface ActiveAgentStreamState {
+    readonly listener: (event: MiniAppAgentRunEvent) => void
+    receivedCount: number
+    targetCount?: number
+    resolveDrain?: () => void
+  }
+  const activeAgentStreams = new Map<string, ActiveAgentStreamState>()
   const activeAgentRequestIds = new Set<string>()
   let nextAgentStreamSeq = 1
 
@@ -401,18 +408,29 @@ function installMiniAppClientBridge(): void {
   ) => {
     if (!isTopLevelSameOrigin(expectedOrigin)) return
     if (!payload || typeof payload.streamId !== 'string' || !payload.event) return
-    const listener = activeAgentStreams.get(payload.streamId)
-    if (!listener) return
+    const stream = activeAgentStreams.get(payload.streamId)
+    if (!stream) return
+    stream.receivedCount += 1
     try {
-      listener(payload.event)
+      stream.listener(payload.event)
     } catch {
       // Isolate page listener exceptions.
+    }
+    if (stream.targetCount !== undefined && stream.receivedCount >= stream.targetCount) {
+      const done = stream.resolveDrain
+      stream.resolveDrain = undefined
+      done?.()
     }
   }
   ipcRenderer.on(MINIAPP_IPC_CHANNELS.agentStreamEvent, onAgentStreamEvent)
 
   const cancelAllActiveAgentRuns = () => {
     if (activeAgentRequestIds.size === 0 && activeAgentStreams.size === 0) return
+    for (const stream of activeAgentStreams.values()) {
+      const done = stream.resolveDrain
+      stream.resolveDrain = undefined
+      done?.()
+    }
     activeAgentStreams.clear()
     activeAgentRequestIds.clear()
     try {
@@ -481,8 +499,15 @@ function installMiniAppClientBridge(): void {
 
     const streamId = `as-${pageInstanceId}-${nextAgentStreamSeq++}`
     activeAgentRequestIds.add(requestId)
-    if (typeof onEvent === 'function') {
-      activeAgentStreams.set(streamId, onEvent as (event: MiniAppAgentRunEvent) => void)
+    const streamState: ActiveAgentStreamState | undefined =
+      typeof onEvent === 'function'
+        ? {
+            listener: onEvent as (event: MiniAppAgentRunEvent) => void,
+            receivedCount: 0,
+          }
+        : undefined
+    if (streamState) {
+      activeAgentStreams.set(streamId, streamState)
     }
 
     try {
@@ -497,6 +522,31 @@ function installMiniAppClientBridge(): void {
         })) as MiniAppIpcResult<MiniAppAgentRunResult>
       } catch {
         throw makeBridgeError('result_unknown')
+      }
+      // Electron's `ipcRenderer.invoke` reply and `webContents.send` events traverse separate
+      // Mojo pipes, so trailing events sent just before returning can arrive right after the
+      // invoke promise settles. Drain all forwarded events before unregistering the listener.
+      const expectedEvents =
+        typeof response?.forwardedEvents === 'number' && response.forwardedEvents > 0
+          ? response.forwardedEvents
+          : 0
+      if (streamState && streamState.receivedCount < expectedEvents) {
+        await new Promise<void>((resolve) => {
+          let settled = false
+          const finish = () => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            streamState.resolveDrain = undefined
+            resolve()
+          }
+          const timer = setTimeout(finish, 500)
+          streamState.targetCount = expectedEvents
+          streamState.resolveDrain = finish
+          if (streamState.receivedCount >= expectedEvents) {
+            finish()
+          }
+        })
       }
       return unwrapResult(response, 'result_unknown')
     } finally {

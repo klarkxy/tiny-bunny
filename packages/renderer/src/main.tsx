@@ -1031,9 +1031,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     const text = draft.trim()
     const sendAttachments = pendingAttachments[conversationKey] ?? []
     const sendFolders = pendingFolders[conversationKey] ?? []
-    if (!liveBridge.realtime) {
-      if (!text) return
-    } else if (!text && sendAttachments.length === 0) {
+    if (!text && sendAttachments.length === 0) {
       return
     }
 
@@ -1066,39 +1064,27 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       notify(err instanceof Error ? err.message : '发送失败，Core 暂不可用')
     }
 
-    if (liveBridge.realtime) {
-      const realtime = liveBridge.realtime
-      void realtime
-        .send(targetConversationId, {
-          requestId: nextRequestId(),
-          text,
-          attachments: sendAttachments,
-          folders: sendFolders,
-          deliveryMode: effectiveMode,
-        })
-        .then(result => {
-          if (result.deliveryMode === 'enqueue') {
-            notify('已加入排队，稍后按序发送')
-            void realtime
-              .listQueue(targetConversationId)
-              .then(queue => applyQueueSnapshot(queue))
-              .catch(() => undefined)
-          } else if (result.deliveryMode === 'steer') {
-            notify('已插话到当前回复')
-          }
-        })
-        .catch(restoreOnFailure)
-      return
-    }
-
-    const legacyAttachments = sendAttachments.map(a => ({
-      id: a.id,
-      name: a.name,
-      kind: a.kind === 'image' ? ('image' as const) : ('file' as const),
-    }))
-    const payload = { text, attachments: legacyAttachments, folders: sendFolders }
-    const call = app ? liveBridge.chatMiniApp(app.id, payload) : liveBridge.wish(payload)
-    void call.catch(restoreOnFailure)
+    const realtime = liveBridge.realtime
+    void realtime
+      .send(targetConversationId, {
+        requestId: nextRequestId(),
+        text,
+        attachments: sendAttachments,
+        folders: sendFolders,
+        deliveryMode: effectiveMode,
+      })
+      .then(result => {
+        if (result.deliveryMode === 'enqueue') {
+          notify('已加入排队，稍后按序发送')
+          void realtime
+            .listQueue(targetConversationId)
+            .then(queue => applyQueueSnapshot(queue))
+            .catch(() => undefined)
+        } else if (result.deliveryMode === 'steer') {
+          notify('已插话到当前回复')
+        }
+      })
+      .catch(restoreOnFailure)
   }
 
   async function ensureLatestQueue(

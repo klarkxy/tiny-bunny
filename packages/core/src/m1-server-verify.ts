@@ -498,11 +498,17 @@ export async function runM1ServerVerify(options: {
     const appChatRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
-      path: '/v1/miniapps/notes/chat',
+      path: '/v1/conversations/miniapp%3Anotes/messages',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ text: 'Polish MiniAppDraft heading', attachments: [], folders: [] }),
+      body: JSON.stringify({
+        requestId: 'm1-notes-send-1',
+        deliveryMode: 'send',
+        text: 'Polish MiniAppDraft heading',
+        attachments: [],
+        folders: [],
+      }),
     });
-    assert.equal(appChatRes.status, 204);
+    assert.equal(appChatRes.status, 200);
     await server1.engine.waitForIdle();
 
     const appTurnOver = await rawHttpRequest({
@@ -527,19 +533,21 @@ export async function runM1ServerVerify(options: {
     assert.equal(detailAfterTurnOver.messages.length, 0);
     pass('MiniApp viewToken isolation, staged plugin activation on turn-over, and detail archiving verified');
 
-    // 7. Bunny wish + noise injection + turn-over Pure History + case-insensitive search
+    // 7. Bunny send + noise injection + turn-over Pure History + case-insensitive search
     const wishRes = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
-      path: '/v1/wish',
+      path: '/v1/conversations/bunny/messages',
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
+        requestId: 'm1-bunny-send-1',
+        deliveryMode: 'send',
         text: 'Draft AlphaReport for Spring Launch',
         attachments: [],
         folders: [{ id: 'f1', name: 'Workspace', kind: 'repository' }],
       }),
     });
-    assert.equal(wishRes.status, 204);
+    assert.equal(wishRes.status, 200);
     await server1.engine.waitForIdle();
 
     // Publish cards & notices to verify endpoints and ensure non-allowlisted items stay out of Pure History.
@@ -682,11 +690,17 @@ export async function runM1ServerVerify(options: {
     const wishBeforeDisconnect = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
-      path: '/v1/wish',
+      path: '/v1/conversations/bunny/messages',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ text: 'Before Shell disconnect', attachments: [], folders: [] }),
+      body: JSON.stringify({
+        requestId: 'm1-h5-before-disconnect',
+        deliveryMode: 'send',
+        text: 'Before Shell disconnect',
+        attachments: [],
+        folders: [],
+      }),
     });
-    assert.equal(wishBeforeDisconnect.status, 204);
+    assert.equal(wishBeforeDisconnect.status, 200);
     await sse1.waitFor((evts) =>
       evts.some(
         (e) =>
@@ -703,11 +717,17 @@ export async function runM1ServerVerify(options: {
     const wishWhileClosed = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
-      path: '/v1/wish',
+      path: '/v1/conversations/bunny/messages',
       headers: authHeaders(server1.ownerToken, server1.port),
-      body: JSON.stringify({ text: 'While Shell closed H5', attachments: [], folders: [] }),
+      body: JSON.stringify({
+        requestId: 'm1-h5-while-closed',
+        deliveryMode: 'send',
+        text: 'While Shell closed H5',
+        attachments: [],
+        folders: [],
+      }),
     });
-    assert.equal(wishWhileClosed.status, 204);
+    assert.equal(wishWhileClosed.status, 200);
     await server1.engine.waitForIdle();
 
     const stopMiniAppRes = await rawHttpRequest({
@@ -861,11 +881,17 @@ export async function runM1ServerVerify(options: {
       const raceWish = await rawHttpRequest({
         port: raceServer.port,
         method: 'POST',
-        path: '/v1/wish',
+        path: '/v1/conversations/bunny/messages',
         headers: authHeaders(raceServer.ownerToken, raceServer.port),
-        body: JSON.stringify({ text: 'RaceWishInFlight', attachments: [], folders: [] }),
+        body: JSON.stringify({
+          requestId: 'm1-race-send-1',
+          deliveryMode: 'send',
+          text: 'RaceWishInFlight',
+          attachments: [],
+          folders: [],
+        }),
       });
-      assert.equal(raceWish.status, 204);
+      assert.equal(raceWish.status, 200);
       // Immediately trigger turn-over without waiting for offline streaming reply to finish.
       const raceTurnOver = await rawHttpRequest({
         port: raceServer.port,
@@ -2845,19 +2871,133 @@ export async function runM1ServerVerify(options: {
         'Messages referencing a revoked folder must be genuinely rejected with 403',
       );
 
-      const legacyWishAfterRevoke = await rawHttpRequest({
+      // #51: Legacy /v1/wish and /v1/miniapps/:id/chat routes must be completely removed (404),
+      // and MiniApp unified /v1/conversations/miniapp%3A<id>/messages must enforce folder/attachment
+      // authorization, requestId idempotency, busy send/steer/enqueue, and Bunny/MiniApp isolation.
+      const removedWishRes = await rawHttpRequest({
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/wish',
         headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
         body: JSON.stringify({
-          text: 'Legacy wish with revoked folder',
+          text: 'Removed legacy wish route',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(removedWishRes.status, 404, 'Legacy POST /v1/wish must return 404 (#51)');
+
+      const removedMiniAppChatRes = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/miniapps/notes/chat',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          text: 'Removed legacy miniapp chat route',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(
+        removedMiniAppChatRes.status,
+        404,
+        'Legacy POST /v1/miniapps/:id/chat must return 404 (#51)',
+      );
+
+      const miniAppRevokedRes = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-revoked-folder',
+          deliveryMode: 'send',
+          text: 'Should be rejected for MiniApp',
           attachments: [],
           folders: [{ id: 'f-p0', name: 'GrantedWorkspace', kind: 'folder' }],
         }),
       });
-      assert.equal(legacyWishAfterRevoke.status, 403);
-      pass('P0 attachment registration (image/video/file), path isolation & revoke-folder real rejection verified');
+      assert.equal(
+        miniAppRevokedRes.status,
+        403,
+        'MiniApp unified ingress must reject revoked folder with 403 (#51)',
+      );
+
+      // Verify MiniApp unified send + duplicate requestId dedupe + conflicting reuse 409 + Bunny isolation
+      const miniAppSendBody = JSON.stringify({
+        requestId: 'req-miniapp-unified-1',
+        deliveryMode: 'send',
+        text: 'Unified MiniApp Notes prompt',
+        attachments: [],
+        folders: [],
+      });
+      const miniAppSend1 = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: miniAppSendBody,
+      });
+      assert.equal(miniAppSend1.status, 200, miniAppSend1.body);
+      const miniAppSendDup = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: miniAppSendBody,
+      });
+      assert.equal(miniAppSendDup.status, 200, miniAppSendDup.body);
+      assert.deepEqual(miniAppSendDup.json(), miniAppSend1.json());
+
+      const miniAppSendConflict = await rawHttpRequest({
+        port: p0AttServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-unified-1',
+          deliveryMode: 'send',
+          text: 'Conflicting payload with reused requestId',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(
+        miniAppSendConflict.status,
+        409,
+        'Conflicting payload with reused requestId on MiniApp must return 409 (#51)',
+      );
+      await p0AttServer.engine.waitForIdle();
+      const notesDetailAfterDup = (
+        await rawHttpRequest({
+          port: p0AttServer.port,
+          method: 'GET',
+          path: '/v1/miniapps/notes/detail',
+          headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        })
+      ).json<DetailState>();
+      const notesUserMsgs = notesDetailAfterDup.messages.filter((m) => m.kind === 'user');
+      assert.equal(
+        notesUserMsgs.length,
+        1,
+        'Duplicate requestId on MiniApp unified ingress must NOT execute twice (#51)',
+      );
+      const bunnySnapAfterMiniApp = (
+        await rawHttpRequest({
+          port: p0AttServer.port,
+          method: 'GET',
+          path: '/v1/snapshot',
+          headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
+        })
+      ).json<CoreSnapshot>();
+      assert.equal(
+        bunnySnapAfterMiniApp.state.bunny.messages.some(
+          (m) => m.kind === 'user' && m.text.includes('Unified MiniApp Notes prompt'),
+        ),
+        false,
+        'MiniApp unified messages must remain strictly isolated from Bunny main conversation (#51)',
+      );
+      pass('P0 attachment registration (image/video/file), path isolation, revoke-folder rejection & #51 unified Bunny/MiniApp ingress verified');
     } finally {
       await p0AttServer.close().catch(() => undefined);
     }
@@ -3179,7 +3319,119 @@ export async function runM1ServerVerify(options: {
         queueSseEvents.length >= 5,
         'Queue SSE stream must deliver queue.changed snapshots for mutations and auto-drain',
       );
-      pass('P0 non-destructive send/steer/enqueue, queue CRUD, revision guards, SSE & auto-drain verified');
+
+      // #51: MiniApp unified Realtime ingress must support busy 409, steer, enqueue, idempotency,
+      // failed-send clean state, and strict isolation from Bunny conversation/queue.
+      const bunnyMsgCountBeforeMiniApp = p0QueueServer.engine.getSnapshot().state.bunny.messages.length;
+      const miniAppTurn1 = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-turn-1',
+          deliveryMode: 'send',
+          text: 'MiniAppTurnOneActive',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(miniAppTurn1.status, 200);
+      assert.equal(miniAppTurn1.json<SendConversationResult>().deliveryMode, 'send');
+
+      // Duplicate requestId while running is idempotent.
+      const miniAppTurn1Replay = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-turn-1',
+          deliveryMode: 'send',
+          text: 'MiniAppTurnOneActive',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(miniAppTurn1Replay.status, 200);
+
+      // Plain send while MiniApp is busy must return 409 without killing Turn 1 or mutating messages.
+      const miniAppBusySend = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-busy-fail',
+          deliveryMode: 'send',
+          text: 'MiniAppMustNotKillTurn1',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(miniAppBusySend.status, 409);
+
+      // Steer and enqueue on MiniApp while busy.
+      const miniAppSteer = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-steer-1',
+          deliveryMode: 'steer',
+          text: 'MiniAppSteerHint',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(miniAppSteer.status, 200);
+      assert.equal(miniAppSteer.json<SendConversationResult>().deliveryMode, 'steer');
+
+      const miniAppEnqueue = await rawHttpRequest({
+        port: p0QueueServer.port,
+        method: 'POST',
+        path: '/v1/conversations/miniapp%3Anotes/messages',
+        headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
+        body: JSON.stringify({
+          requestId: 'req-miniapp-enq-1',
+          deliveryMode: 'enqueue',
+          text: 'MiniAppQueuedFollowUp',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(miniAppEnqueue.status, 200);
+      assert.equal(miniAppEnqueue.json<SendConversationResult>().deliveryMode, 'enqueue');
+
+      await p0QueueServer.engine.waitForIdle();
+      const miniAppDetailAfterQueue = p0QueueServer.engine.getMiniAppDetail('notes');
+      const miniAppAssistantReplies = miniAppDetailAfterQueue.messages
+        .filter((m) => m.kind === 'assistant')
+        .map((m) => (m.kind === 'assistant' ? m.text : ''));
+      assert.equal(miniAppAssistantReplies.length, 2, 'MiniApp Turn 1 + 1 queued turn must both complete');
+      assert.ok(
+        miniAppAssistantReplies[0].includes('MiniAppTurnOneActive') &&
+          miniAppAssistantReplies[0].includes('MiniAppSteerHint'),
+        'MiniApp active Turn 1 must finish non-destructively and reflect steered input',
+      );
+      assert.ok(
+        miniAppAssistantReplies[1].includes('MiniAppQueuedFollowUp'),
+        'MiniApp queued message must auto-drain after active turn finishes',
+      );
+      assert.ok(
+        !miniAppDetailAfterQueue.messages.some(
+          (m) => m.kind === 'user' && m.text === 'MiniAppMustNotKillTurn1',
+        ),
+        'Rejected 409 busy send must leave MiniApp conversation history clean',
+      );
+      assert.equal(
+        p0QueueServer.engine.getSnapshot().state.bunny.messages.length,
+        bunnyMsgCountBeforeMiniApp,
+        'MiniApp send/steer/enqueue must never leak into Bunny conversation messages',
+      );
+
+      pass('P0 non-destructive send/steer/enqueue (Bunny & MiniApp), queue CRUD, revision guards, SSE & auto-drain verified');
     } finally {
       queueSseRes?.destroy();
       queueSseReq?.destroy();

@@ -15,7 +15,7 @@ import path from 'node:path';
 
 import type { AttachmentInput } from '@mavis/protocol/local';
 import type { RegisterAttachmentsInput } from '@tiny-bunny/core-contract';
-import type { Attachment, AttachmentRef } from '@tiny-bunny/shared-contract';
+import type { AttachmentRef } from '@tiny-bunny/shared-contract';
 
 import { canonicalizePathWithExistingAncestor, isSameOrSubpath } from '../data-dir.js';
 import { writeJsonAtomic } from '../fs/atomic-write.js';
@@ -500,20 +500,6 @@ export class AttachmentRegistry {
           `Attachment "${clientRef.id}" is not registered by Core.`,
         );
       }
-      resolved.push(this.revalidateRegisteredRecord(record));
-    }
-    return resolved;
-  }
-
-  /**
-   * Best-effort resolution for legacy `/v1/wish` & `/v1/miniapps/:id/chat` calls:
-   * registered IDs are revalidated and promoted into native upstream `AttachmentInput`s.
-   */
-  tryResolveLegacy(attachments: readonly Attachment[]): readonly ResolvedAttachment[] {
-    const resolved: ResolvedAttachment[] = [];
-    for (const item of attachments) {
-      const record = this.records.get(item.id);
-      if (!record) continue;
       resolved.push(this.revalidateRegisteredRecord(record));
     }
     return resolved;
