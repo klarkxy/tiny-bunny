@@ -47,17 +47,13 @@ export interface Settings {
   }
 }
 
-/** A new BYOK value is write-only. Do not echo it into settings, events or history. */
+/**
+ * Host-owned settings updates. Model credentials and 4-protocol custom endpoints are managed
+ * exclusively by `CliAccountBridge`; plugin enable/disable is managed exclusively by
+ * `CliExtensionsBridge`.
+ */
 export type SettingsChange =
   | { kind: 'models'; roles: ModelSettings }
-  | { kind: 'set-key'; providerId: string; value: string }
-  | { kind: 'remove-key'; providerId: string }
-  | {
-      kind: 'configure-provider'
-      providerId: string
-      baseUrl?: string
-      models?: readonly string[]
-    }
   | { kind: 'connection'; id: string; enabled: boolean }
   | { kind: 'grant-folder'; folder: FolderRef; access: FolderGrant['access'] }
   | { kind: 'revoke-folder'; folderId: string }

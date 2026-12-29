@@ -53,10 +53,11 @@ export {
   type CoreIpcFile,
 } from './ipc-descriptor.js';
 
-export { SettingsStore, isLoopbackUrl } from './settings-store.js';
+export { SettingsStore } from './settings-store.js';
 
 export {
   HttpError,
+  isLoopbackUrl,
   parseMiniAppAgentContextQuery,
   parseMiniAppAgentSessionQuery,
   readJsonBody,
@@ -80,7 +81,6 @@ export {
   validateOriginHeader,
   validatePermissionResponse,
   validateProviderBaseUrl,
-  validateProviderModels,
   validateQuestionResponse,
   validateRegisterAttachmentsInput,
   validateReorderQueuedMessagesInput,

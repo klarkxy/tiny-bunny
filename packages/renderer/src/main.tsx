@@ -1389,8 +1389,6 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           return changed ? next : prev
         })
       }
-      if (change.kind === 'set-key') notify('密钥已保存')
-      else if (change.kind === 'remove-key') notify('密钥已移除')
       return true
     } catch (err) {
       notify(err instanceof Error ? err.message : '保存设置失败')

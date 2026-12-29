@@ -35,7 +35,7 @@ import type {
 } from '@tiny-bunny/shared-contract'
 
 export type ExtensionsTab = 'mcp' | 'plugins' | 'skills'
-export type ExtensionsPanelMode = 'all' | 'plugins' | 'advanced'
+export type ExtensionsPanelMode = 'all' | 'installed' | 'discover' | 'advanced'
 type PluginSubTab = 'installed' | 'marketplace' | 'local'
 
 const MCP_ORIGIN_LABELS: Record<CliMcpOrigin, string> = {
@@ -86,12 +86,14 @@ export interface CliExtensionsPanelProps {
   readonly mode?: ExtensionsPanelMode
   readonly initialTab?: ExtensionsTab
   readonly focusSeq?: number
+  readonly refreshSeq?: number
   readonly activeConversationId?: ConversationId
-  readonly connectionsFingerprint?: string
   readonly onNotify?: (message: string) => void
   readonly onExtensionsUpdated?: () => void
   readonly onSkillsChanged?: () => void
   readonly onOpenMiniApp?: (pluginId: string) => void
+  readonly onOpenPluginDiscover?: () => void
+  readonly onInstalledPluginIdsChange?: (ids: readonly string[], loaded: boolean) => void
 }
 
 export function CliExtensionsPanel({
@@ -100,15 +102,17 @@ export function CliExtensionsPanel({
   mode = 'all',
   initialTab,
   focusSeq = 0,
+  refreshSeq = 0,
   activeConversationId,
-  connectionsFingerprint,
   onNotify,
   onExtensionsUpdated,
   onSkillsChanged,
   onOpenMiniApp,
+  onOpenPluginDiscover,
+  onInstalledPluginIdsChange,
 }: CliExtensionsPanelProps) {
   const defaultTab: ExtensionsTab =
-    mode === 'plugins'
+    mode === 'installed' || mode === 'discover'
       ? 'plugins'
       : mode === 'advanced'
         ? initialTab === 'skills'
@@ -137,14 +141,19 @@ export function CliExtensionsPanel({
   activeConversationIdRef.current = activeConversationId
 
   // --- Plugins state ---
-  const [pluginSubTab, setPluginSubTab] = useState<PluginSubTab>('installed')
+  const [pluginSubTab, setPluginSubTab] = useState<PluginSubTab>(
+    mode === 'discover' ? 'marketplace' : 'installed',
+  )
   const [installedPlugins, setInstalledPlugins] = useState<readonly CliInstalledPlugin[]>([])
   const [marketplacePlugins, setMarketplacePlugins] = useState<readonly CliPluginListing[]>([])
   const [localPlugins, setLocalPlugins] = useState<readonly CliPluginListing[]>([])
   const [pluginsLoading, setPluginsLoading] = useState(false)
+  const [discoveryLoading, setDiscoveryLoading] = useState(false)
   const [pluginBusyId, setPluginBusyId] = useState<string | null>(null)
   const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(null)
   const pluginsSeqRef = useRef(0)
+  const pluginsDiscoverySeqRef = useRef(0)
+  const lastRefreshSeqRef = useRef(refreshSeq)
 
   // --- Skills & SkillHub state ---
   const [skills, setSkills] = useState<readonly CliSkill[]>([])
@@ -170,11 +179,13 @@ export function CliExtensionsPanel({
   onExtensionsUpdatedRef.current = onExtensionsUpdated
   const onSkillsChangedRef = useRef(onSkillsChanged)
   onSkillsChangedRef.current = onSkillsChanged
+  const onInstalledPluginIdsChangeRef = useRef(onInstalledPluginIdsChange)
+  onInstalledPluginIdsChangeRef.current = onInstalledPluginIdsChange
 
   useEffect(() => {
     if (focusSeq > lastFocusSeqRef.current) {
       lastFocusSeqRef.current = focusSeq
-      if (mode === 'plugins') {
+      if (mode === 'installed' || mode === 'discover') {
         setTab('plugins')
       } else if (mode === 'advanced') {
         setTab(initialTab === 'skills' ? 'skills' : 'mcp')
@@ -201,107 +212,150 @@ export function CliExtensionsPanel({
     })
   }, [])
 
-  const loadMcp = useCallback(async () => {
-    const seq = ++mcpSeqRef.current
-    const startMutationSeq = mcpMutationSeqRef.current
-    const convId = activeConversationIdRef.current
-    const sessionSeq = ++sessionMcpSeqRef.current
-    setMcpLoading(true)
-    try {
-      const [servers, override] = await Promise.all([
-        cliExtensions.listMcpServers(),
-        convId ? cliExtensions.getSessionMcp(convId).catch(() => null) : Promise.resolve(null),
-      ])
-      if (seq !== mcpSeqRef.current || mcpMutationSeqRef.current !== startMutationSeq) return
+  const loadMcp = useCallback(
+    async (options?: { readonly preserveSessionDraft?: boolean }) => {
+      const seq = ++mcpSeqRef.current
+      const startMutationSeq = mcpMutationSeqRef.current
+      const convId = activeConversationIdRef.current
+      const sessionSeq = ++sessionMcpSeqRef.current
+      setMcpLoading(true)
+      try {
+        const [servers, override] = await Promise.all([
+          cliExtensions.listMcpServers(),
+          convId ? cliExtensions.getSessionMcp(convId).catch(() => null) : Promise.resolve(null),
+        ])
+        if (seq !== mcpSeqRef.current || mcpMutationSeqRef.current !== startMutationSeq) return
 
-      const authorizingServers = servers.filter(s => s.auth === 'authorizing')
-      const recoveredAttempts =
-        authorizingServers.length > 0
-          ? await Promise.all(
-              authorizingServers.map(async s => {
-                const attempt = await cliExtensions.getMcpAuth(s.id).catch(() => null)
-                return [s.id, attempt] as const
-              }),
-            )
-          : []
-      if (seq !== mcpSeqRef.current || mcpMutationSeqRef.current !== startMutationSeq) return
+        const authorizingServers = servers.filter(s => s.auth === 'authorizing')
+        const recoveredAttempts =
+          authorizingServers.length > 0
+            ? await Promise.all(
+                authorizingServers.map(async s => {
+                  const attempt = await cliExtensions.getMcpAuth(s.id).catch(() => null)
+                  return [s.id, attempt] as const
+                }),
+              )
+            : []
+        if (seq !== mcpSeqRef.current || mcpMutationSeqRef.current !== startMutationSeq) return
 
-      const recoveredMap = new Map<string, CliMcpAuthAttempt>()
-      for (const [id, attempt] of recoveredAttempts) {
-        if (attempt) recoveredMap.set(id, attempt)
-      }
-
-      const reconciledServers = servers.map(server => {
-        const recovered = recoveredMap.get(server.id)
-        if (recovered && recovered.state !== server.auth) {
-          return { ...server, auth: recovered.state }
+        const recoveredMap = new Map<string, CliMcpAuthAttempt>()
+        for (const [id, attempt] of recoveredAttempts) {
+          if (attempt) recoveredMap.set(id, attempt)
         }
-        return server
-      })
 
-      const prevById = new Map(mcpServersRef.current.map(s => [s.id, s]))
-      const reconciledById = new Map(reconciledServers.map(s => [s.id, s]))
-      setProbeById(prev => {
-        let changed = false
-        const next: Record<string, CliMcpProbeResult> = {}
-        for (const [id, result] of Object.entries(prev)) {
-          const newSrv = reconciledById.get(id)
-          if (!newSrv) {
-            changed = true
-            continue
+        const reconciledServers = servers.map(server => {
+          const recovered = recoveredMap.get(server.id)
+          if (recovered && recovered.state !== server.auth) {
+            return { ...server, auth: recovered.state }
           }
-          const recovered = recoveredMap.get(id)
-          const oldSrv = prevById.get(id)
-          if (
-            (recovered && recovered.state !== 'authorizing') ||
-            (oldSrv &&
-              (oldSrv.auth !== newSrv.auth ||
-                oldSrv.enabled !== newSrv.enabled ||
-                oldSrv.transport !== newSrv.transport))
-          ) {
-            changed = true
-            continue
-          }
-          next[id] = result
-        }
-        return changed ? next : prev
-      })
+          return server
+        })
 
-      setMcpServers(reconciledServers)
-      setAuthAttemptById(prev => {
-        const next: Record<string, CliMcpAuthAttempt> = {}
-        for (const srv of reconciledServers) {
-          if (srv.auth !== 'authorizing') continue
-          const recovered = recoveredMap.get(srv.id)
-          if (recovered && recovered.state === 'authorizing') {
-            const preservedAttemptId = recovered.attemptId ?? prev[srv.id]?.attemptId
-            next[srv.id] = {
-              state: 'authorizing',
-              ...(preservedAttemptId ? { attemptId: preservedAttemptId } : {}),
+        const prevById = new Map(mcpServersRef.current.map(s => [s.id, s]))
+        const reconciledById = new Map(reconciledServers.map(s => [s.id, s]))
+        setProbeById(prev => {
+          let changed = false
+          const next: Record<string, CliMcpProbeResult> = {}
+          for (const [id, result] of Object.entries(prev)) {
+            const newSrv = reconciledById.get(id)
+            if (!newSrv) {
+              changed = true
+              continue
             }
-          } else if (prev[srv.id]?.state === 'authorizing') {
-            next[srv.id] = prev[srv.id]!
+            const recovered = recoveredMap.get(id)
+            const oldSrv = prevById.get(id)
+            if (
+              (recovered && recovered.state !== 'authorizing') ||
+              (oldSrv &&
+                (oldSrv.auth !== newSrv.auth ||
+                  oldSrv.enabled !== newSrv.enabled ||
+                  oldSrv.transport !== newSrv.transport))
+            ) {
+              changed = true
+              continue
+            }
+            next[id] = result
+          }
+          return changed ? next : prev
+        })
+
+        setMcpServers(reconciledServers)
+        setAuthAttemptById(prev => {
+          const next: Record<string, CliMcpAuthAttempt> = {}
+          for (const srv of reconciledServers) {
+            if (srv.auth !== 'authorizing') continue
+            const recovered = recoveredMap.get(srv.id)
+            if (recovered && recovered.state === 'authorizing') {
+              const preservedAttemptId = recovered.attemptId ?? prev[srv.id]?.attemptId
+              next[srv.id] = {
+                state: 'authorizing',
+                ...(preservedAttemptId ? { attemptId: preservedAttemptId } : {}),
+              }
+            } else if (prev[srv.id]?.state === 'authorizing') {
+              next[srv.id] = prev[srv.id]!
+            }
+          }
+          return next
+        })
+
+        if (
+          override &&
+          sessionSeq === sessionMcpSeqRef.current &&
+          activeConversationIdRef.current === convId
+        ) {
+          setSessionOverride(override)
+          if (options?.preserveSessionDraft) {
+            // Preserve unsaved session override draft while pruning removed/disabled server IDs.
+            setSessionDraftIds(prev => prev.filter(id => reconciledById.has(id)))
+          } else {
+            setSessionDraftMode(override.kind)
+            setSessionDraftIds(override.kind === 'replace' ? [...override.serverIds] : [])
           }
         }
-        return next
-      })
-
-      if (
-        override &&
-        sessionSeq === sessionMcpSeqRef.current &&
-        activeConversationIdRef.current === convId
-      ) {
-        setSessionOverride(override)
-        setSessionDraftMode(override.kind)
-        setSessionDraftIds(override.kind === 'replace' ? [...override.serverIds] : [])
+      } catch (err) {
+        if (seq !== mcpSeqRef.current) return
+        setBanner({ ok: false, text: err instanceof Error ? err.message : '读取外部工具列表失败' })
+      } finally {
+        if (seq === mcpSeqRef.current) setMcpLoading(false)
       }
-    } catch (err) {
-      if (seq !== mcpSeqRef.current) return
-      setBanner({ ok: false, text: err instanceof Error ? err.message : '读取外部工具列表失败' })
-    } finally {
-      if (seq === mcpSeqRef.current) setMcpLoading(false)
-    }
-  }, [cliExtensions])
+    },
+    [cliExtensions],
+  )
+
+  const loadPluginDiscovery = useCallback(
+    async (options: { readonly includeMarketplace?: boolean; readonly includeLocal?: boolean }) => {
+      const wantMarketplace = options.includeMarketplace === true
+      const wantLocal = options.includeLocal === true
+      if (!wantMarketplace && !wantLocal) return
+      const seq = ++pluginsDiscoverySeqRef.current
+      setDiscoveryLoading(true)
+      try {
+        const [market, local] = await Promise.all([
+          wantMarketplace
+            ? cliExtensions.listMarketplacePlugins().catch(() => [] as readonly CliPluginListing[])
+            : Promise.resolve(null),
+          wantLocal
+            ? cliExtensions.listLocalPlugins().catch(() => [] as readonly CliPluginListing[])
+            : Promise.resolve(null),
+        ])
+        if (seq !== pluginsDiscoverySeqRef.current) return
+        if (market !== null) {
+          setMarketplacePlugins(market)
+          setMarketplaceLoaded(true)
+        }
+        if (local !== null) {
+          setLocalPlugins(local)
+          setLocalPluginsLoaded(true)
+        }
+      } catch (err) {
+        if (seq !== pluginsDiscoverySeqRef.current) return
+        setBanner({ ok: false, text: err instanceof Error ? err.message : '读取插件来源失败' })
+      } finally {
+        if (seq === pluginsDiscoverySeqRef.current) setDiscoveryLoading(false)
+      }
+    },
+    [cliExtensions],
+  )
 
   const loadPlugins = useCallback(
     async (
@@ -313,19 +367,17 @@ export function CliExtensionsPanel({
       const wantMarketplace = forceRefresh || options?.includeMarketplace === true
       const wantLocal = forceRefresh || options?.includeLocal === true
       setPluginsLoading(true)
+      const discoveryPromise =
+        wantMarketplace || wantLocal
+          ? loadPluginDiscovery({
+              includeMarketplace: wantMarketplace,
+              includeLocal: wantLocal,
+            })
+          : Promise.resolve()
       try {
-        const installedPromise = forceRefresh
-          ? cliExtensions.refreshPlugins()
-          : cliExtensions.listInstalledPlugins()
-        const [installed, market, local] = await Promise.all([
-          installedPromise,
-          wantMarketplace
-            ? cliExtensions.listMarketplacePlugins().catch(() => [] as readonly CliPluginListing[])
-            : Promise.resolve(null),
-          wantLocal
-            ? cliExtensions.listLocalPlugins().catch(() => [] as readonly CliPluginListing[])
-            : Promise.resolve(null),
-        ])
+        const installed = forceRefresh
+          ? await cliExtensions.refreshPlugins()
+          : await cliExtensions.listInstalledPlugins()
         if (forceRefresh) {
           onExtensionsUpdatedRef.current?.()
           onSkillsChangedRef.current?.()
@@ -334,22 +386,19 @@ export function CliExtensionsPanel({
           return
         }
         setInstalledPlugins(installed)
-        if (market !== null) {
-          setMarketplacePlugins(market)
-          setMarketplaceLoaded(true)
-        }
-        if (local !== null) {
-          setLocalPlugins(local)
-          setLocalPluginsLoaded(true)
-        }
+        onInstalledPluginIdsChangeRef.current?.(
+          installed.map(p => p.id),
+          true,
+        )
       } catch (err) {
         if (seq !== pluginsSeqRef.current) return
         setBanner({ ok: false, text: err instanceof Error ? err.message : '读取插件列表失败' })
       } finally {
         if (seq === pluginsSeqRef.current) setPluginsLoading(false)
+        await discoveryPromise
       }
     },
-    [cliExtensions],
+    [cliExtensions, loadPluginDiscovery],
   )
 
   const loadSkills = useCallback(async () => {
@@ -390,32 +439,36 @@ export function CliExtensionsPanel({
     [cliExtensions],
   )
 
-  const prevConnectionsRef = useRef<string | undefined>(connectionsFingerprint)
-
   useEffect(() => {
     if (!visible) return
     if (tab === 'mcp') void loadMcp()
     else if (tab === 'plugins') {
       void loadPlugins(false, {
-        includeMarketplace: pluginSubTab === 'marketplace',
-        includeLocal: pluginSubTab === 'local',
+        includeMarketplace: mode !== 'installed' && pluginSubTab === 'marketplace',
+        includeLocal: mode !== 'installed' && pluginSubTab === 'local',
       })
     } else if (tab === 'skills') {
       void loadSkills()
     }
-  }, [visible, tab, pluginSubTab, activeConversationId, loadMcp, loadPlugins, loadSkills])
+  }, [visible, tab, mode, pluginSubTab, activeConversationId, loadMcp, loadPlugins, loadSkills])
 
+  // Unidirectional cross-panel sync (replaces circular connectionsFingerprint loop):
+  // when another panel mutates plugins, refresh this panel cleanly without dropping unsaved MCP drafts.
   useEffect(() => {
-    if (prevConnectionsRef.current === connectionsFingerprint) return
-    prevConnectionsRef.current = connectionsFingerprint
-    onSkillsChangedRef.current?.()
+    if (refreshSeq === lastRefreshSeqRef.current) return
+    lastRefreshSeqRef.current = refreshSeq
     if (!visible) return
-    if (tab === 'plugins') {
-      void loadPlugins(false)
+    if (tab === 'mcp') {
+      void loadMcp({ preserveSessionDraft: true })
     } else if (tab === 'skills') {
       void loadSkills()
+    } else if (tab === 'plugins') {
+      void loadPlugins(false, {
+        includeMarketplace: mode !== 'installed' && pluginSubTab === 'marketplace',
+        includeLocal: mode !== 'installed' && pluginSubTab === 'local',
+      })
     }
-  }, [visible, tab, connectionsFingerprint, loadPlugins, loadSkills])
+  }, [refreshSeq, visible, tab, mode, pluginSubTab, loadMcp, loadPlugins, loadSkills])
 
   // Poll in-flight MCP OAuth attempts while MCP tab is visible so completion/expiry reflects live.
   const authorizingMcpIdsKey = useMemo(() => {
@@ -749,7 +802,9 @@ export function CliExtensionsPanel({
       await loadPlugins(false)
       onExtensionsUpdated?.()
       onSkillsChanged?.()
-      setPluginSubTab('installed')
+      if (mode !== 'discover') {
+        setPluginSubTab('installed')
+      }
       report(true, `已导入并安装本地插件「${installed.name}」`)
     } catch (err) {
       report(false, err instanceof Error ? err.message : '导入本地插件失败')
@@ -873,7 +928,7 @@ export function CliExtensionsPanel({
           <h3>扩展中心</h3>
         </div>
       )}
-      {mode !== 'plugins' && (
+      {mode !== 'installed' && mode !== 'discover' && (
         <div className="account-actions">
           <div className="delivery-switch" role="tablist" aria-label="扩展分类">
             <button
@@ -1157,138 +1212,176 @@ export function CliExtensionsPanel({
         <div className="account-card">
           <div className="account-card-head">
             <strong>
-              <Blocks size={14} /> 插件与小程序
+              <Blocks size={14} />{' '}
+              {mode === 'discover' ? '插件市场与本地导入' : '已安装的小程序与插件'}
             </strong>
             <button
               type="button"
               className="mini-btn ml-auto"
-              disabled={pluginsLoading || Boolean(pluginBusyId)}
-              onClick={() => void loadPlugins(true)}
+              disabled={pluginsLoading || discoveryLoading || Boolean(pluginBusyId)}
+              onClick={() =>
+                void loadPlugins(true, {
+                  includeMarketplace: mode !== 'installed' && pluginSubTab === 'marketplace',
+                  includeLocal: mode !== 'installed' && pluginSubTab === 'local',
+                })
+              }
             >
-              <RefreshCw size={12} /> {pluginsLoading ? '刷新中…' : '刷新'}
+              <RefreshCw size={12} /> {pluginsLoading || discoveryLoading ? '刷新中…' : '刷新'}
             </button>
-            <button
-              type="button"
-              className="mini-btn primary-soft"
-              disabled={Boolean(pluginBusyId)}
-              onClick={() => void handleImportLocalPlugin()}
-            >
-              <FolderInput size={12} /> 导入本地插件
-            </button>
+            {mode !== 'installed' && (
+              <button
+                type="button"
+                className="mini-btn primary-soft"
+                disabled={Boolean(pluginBusyId)}
+                onClick={() => void handleImportLocalPlugin()}
+              >
+                <FolderInput size={12} /> 导入本地插件
+              </button>
+            )}
           </div>
 
-          <div className="account-actions">
-            <div className="delivery-switch" role="group" aria-label="插件分类">
-              <button
-                type="button"
-                aria-pressed={pluginSubTab === 'installed'}
-                onClick={() => setPluginSubTab('installed')}
-              >
-                已安装（{installedPlugins.length}）
-              </button>
-              <button
-                type="button"
-                aria-pressed={pluginSubTab === 'marketplace'}
-                onClick={() => setPluginSubTab('marketplace')}
-              >
-                插件市场{marketplaceLoaded ? `（${marketplacePlugins.length}）` : ''}
-              </button>
-              <button
-                type="button"
-                aria-pressed={pluginSubTab === 'local'}
-                onClick={() => setPluginSubTab('local')}
-              >
-                本地发现{localPluginsLoaded ? `（${localPlugins.length}）` : ''}
-              </button>
+          {mode !== 'installed' && (
+            <div className="account-actions">
+              <div className="delivery-switch" role="group" aria-label="插件分类">
+                {mode === 'all' && (
+                  <button
+                    type="button"
+                    aria-pressed={pluginSubTab === 'installed'}
+                    onClick={() => setPluginSubTab('installed')}
+                  >
+                    已安装（{installedPlugins.length}）
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-pressed={pluginSubTab === 'marketplace'}
+                  onClick={() => setPluginSubTab('marketplace')}
+                >
+                  插件市场{marketplaceLoaded ? `（${marketplacePlugins.length}）` : ''}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={pluginSubTab === 'local'}
+                  onClick={() => setPluginSubTab('local')}
+                >
+                  本地发现{localPluginsLoaded ? `（${localPlugins.length}）` : ''}
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
-          {pluginSubTab === 'installed' && (
+          {(mode === 'installed' || (mode === 'all' && pluginSubTab === 'installed')) && (
             installedPlugins.length === 0 ? (
-              <p className="account-hint">尚未安装任何插件，可从插件市场安装或导入本地插件目录。</p>
+              <div className="space-y-2">
+                <p className="account-hint">
+                  尚未安装任何小程序或插件。可展开下方「高级 → 插件市场与导入」安装官方市场或本地目录插件。
+                </p>
+                {onOpenPluginDiscover && (
+                  <button
+                    type="button"
+                    className="mini-btn primary-soft"
+                    onClick={onOpenPluginDiscover}
+                  >
+                    <Download size={12} /> 去安装插件或小程序
+                  </button>
+                )}
+              </div>
             ) : (
               <div className="provider-list">
-                {installedPlugins.map(plugin => {
-                  const anyPluginBusy = Boolean(pluginBusyId)
-                  const enabled = plugin.state === 'enabled'
-                  const confirming = confirmUninstallId === plugin.id
-                  return (
-                    <div key={`${plugin.source}:${plugin.id}`} className="provider-item">
-                      <div className="provider-item-head">
-                        <strong className="truncate">{plugin.name}</strong>
-                        {plugin.version && <small>v{plugin.version}</small>}
-                        <span className="provider-badge">
-                          {plugin.source === 'marketplace' ? '市场' : '本地'}
-                        </span>
-                        {plugin.hasMiniApp && <span className="provider-badge">含小程序</span>}
-                      </div>
-                      {plugin.description && <small>{plugin.description}</small>}
-                      <div className="account-actions">
-                        <label className="account-check">
-                          <input
-                            type="checkbox"
-                            checked={enabled}
-                            disabled={anyPluginBusy}
-                            onChange={e => void handleTogglePlugin(plugin, e.target.checked)}
-                          />
-                          <span>
-                            {plugin.state === 'enabled'
-                              ? '已启用'
-                              : plugin.state === 'disabled'
-                                ? '已停用'
-                                : '需留意'}
+                {[...installedPlugins]
+                  .sort((a, b) => Number(b.hasMiniApp) - Number(a.hasMiniApp))
+                  .map(plugin => {
+                    const anyPluginBusy = Boolean(pluginBusyId)
+                    const enabled = plugin.state === 'enabled'
+                    const confirming = confirmUninstallId === plugin.id
+                    return (
+                      <div key={`${plugin.source}:${plugin.id}`} className="provider-item">
+                        <div className="provider-item-head">
+                          <strong className="truncate">{plugin.name}</strong>
+                          {plugin.version && <small>v{plugin.version}</small>}
+                          {plugin.hasMiniApp && <span className="provider-badge">小程序</span>}
+                          <span className="provider-badge">
+                            {plugin.source === 'marketplace' ? '市场' : '本地'}
                           </span>
-                        </label>
-                        {plugin.hasMiniApp && enabled && onOpenMiniApp && (
-                          <button
-                            type="button"
-                            className="mini-btn"
-                            disabled={anyPluginBusy}
-                            onClick={() => onOpenMiniApp(plugin.id)}
-                          >
-                            打开小程序
-                          </button>
-                        )}
-                        <div className="account-actions ml-auto">
-                          {confirming ? (
-                            <>
-                              <button
-                                type="button"
-                                className="mini-btn primary-soft"
-                                disabled={anyPluginBusy}
-                                onClick={() => void handleUninstallPlugin(plugin)}
-                              >
-                                确认卸载
-                              </button>
+                        </div>
+                        {plugin.description && <small>{plugin.description}</small>}
+                        <div className="account-actions">
+                          {plugin.hasMiniApp && enabled && onOpenMiniApp && (
+                            <button
+                              type="button"
+                              className="mini-btn primary-soft"
+                              disabled={anyPluginBusy}
+                              onClick={() => onOpenMiniApp(plugin.id)}
+                            >
+                              打开小程序
+                            </button>
+                          )}
+                          <label className="account-check">
+                            <input
+                              type="checkbox"
+                              checked={enabled}
+                              disabled={anyPluginBusy}
+                              onChange={e => void handleTogglePlugin(plugin, e.target.checked)}
+                            />
+                            <span>
+                              {plugin.state === 'enabled'
+                                ? '已启用'
+                                : plugin.state === 'disabled'
+                                  ? '已停用'
+                                  : '需留意'}
+                            </span>
+                          </label>
+                          <div className="account-actions ml-auto">
+                            {confirming ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="mini-btn primary-soft"
+                                  disabled={anyPluginBusy}
+                                  onClick={() => void handleUninstallPlugin(plugin)}
+                                >
+                                  确认卸载
+                                </button>
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  disabled={anyPluginBusy}
+                                  onClick={() => setConfirmUninstallId(null)}
+                                >
+                                  取消
+                                </button>
+                              </>
+                            ) : (
                               <button
                                 type="button"
                                 className="mini-btn"
                                 disabled={anyPluginBusy}
-                                onClick={() => setConfirmUninstallId(null)}
+                                onClick={() => setConfirmUninstallId(plugin.id)}
                               >
-                                取消
+                                <Trash2 size={12} /> 卸载
                               </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              disabled={anyPluginBusy}
-                              onClick={() => setConfirmUninstallId(plugin.id)}
-                            >
-                              <Trash2 size={12} /> 卸载
-                            </button>
-                          )}
+                            )}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  )
-                })}
+                    )
+                  })}
+                {onOpenPluginDiscover && (
+                  <div className="account-actions">
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={onOpenPluginDiscover}
+                    >
+                      在高级区浏览插件市场或导入本地插件…
+                    </button>
+                  </div>
+                )}
               </div>
             )
           )}
 
-          {pluginSubTab === 'marketplace' && (
+          {mode !== 'installed' && pluginSubTab === 'marketplace' && (
             marketplacePlugins.length === 0 ? (
               <p className="account-hint">插件市场暂无可用条目，可点击右上角刷新重试。</p>
             ) : (
@@ -1337,7 +1430,7 @@ export function CliExtensionsPanel({
             )
           )}
 
-          {pluginSubTab === 'local' && (
+          {mode !== 'installed' && pluginSubTab === 'local' && (
             localPlugins.length === 0 ? (
               <p className="account-hint">暂未发现可安装的本地插件包，可点击「导入本地插件」手动选择目录。</p>
             ) : (
