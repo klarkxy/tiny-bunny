@@ -3,6 +3,7 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -33,7 +34,9 @@ import { PermissionReply as RuntimePermissionReply } from '@mavis/protocol/local
 import { resolveIsolatedDataDir } from './data-dir.js';
 import { verifyAtomicWrite } from './fs/atomic-write-verify.js';
 import { PureHistoryStore } from './history/index.js';
+import { renameWithRetry } from './server/event-log.js';
 import {
+  CoreEventLog,
   TinyBunnyCoreEngine,
   getIpcDescriptorPath,
   parseCursorSequence,
@@ -1051,6 +1054,7 @@ export async function runM1ServerVerify(options: {
     };
     await assert.rejects(() => histStore.appendEntries([testEntry]));
     assert.equal(histStore.count(), 0, 'Failed disk append must not pollute in-memory entries or seenIds');
+    assert.equal(histStore.search('survive').length, 0, 'Failed disk append must not pollute in-memory search index');
     rmSync(histStore.filePath, { recursive: true, force: true });
 
     const retried = await histStore.appendEntries([testEntry]);
@@ -1071,6 +1075,190 @@ export async function runM1ServerVerify(options: {
     const reloadedStore = new PureHistoryStore({ dataDir: histFailDir });
     assert.equal(reloadedStore.count(), 2, 'Repaired JSONL tail must allow subsequent appends to parse cleanly');
     pass('P1 #1 PureHistoryStore commit-after-write rollback and JSONL tail repair verified');
+
+    // 12b. PureHistoryStore presorted index: multi-token search, interleaved timestamps, tie-breaking, source filter & limit clamping
+    const histIndexDir = path.join(dataDir, 'hist-search-index');
+    const idxStore = new PureHistoryStore({ dataDir: histIndexDir });
+    const interleavedEntries: HistoryEntry[] = [
+      {
+        id: 'idx-mid',
+        at: '2026-03-01T10:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-alpha',
+        role: 'user',
+        text: 'Spring Market Budget Overview',
+        artifacts: [{ id: 'art-budget', title: 'Vendor Sheet' }],
+      },
+      {
+        id: 'idx-old',
+        at: '2026-03-01T09:00:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-beta',
+        role: 'assistant',
+        phase: 'final',
+        text: 'Spring market checklist for notes app',
+        artifacts: [],
+      },
+      {
+        id: 'idx-tie-1',
+        at: '2026-03-01T12:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-gamma',
+        role: 'user',
+        text: 'First arrival at noon with identical timestamp',
+        artifacts: [],
+      },
+      {
+        id: 'idx-tie-2',
+        at: '2026-03-01T12:00:00.000Z',
+        source: { kind: 'miniapp', appId: 'sheets' },
+        segmentId: 'seg-gamma',
+        role: 'assistant',
+        phase: 'final',
+        text: 'Second arrival at noon with identical timestamp',
+        artifacts: [{ id: 'art-noon', title: 'Noon Summary' }],
+      },
+      {
+        id: 'idx-interleaved-mid-2',
+        at: '2026-03-01T11:00:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-delta',
+        role: 'user',
+        text: 'Midday spring market update',
+        artifacts: [],
+      },
+    ];
+    await idxStore.appendEntries(interleavedEntries);
+
+    const assertIndexOrdering = (store: PureHistoryStore, label: string) => {
+      // Interleaved timestamps + identical-timestamp tie-breaking (newest arrival wins)
+      const all = store.listAll();
+      assert.deepEqual(
+        all.map((e) => e.id),
+        ['idx-tie-2', 'idx-tie-1', 'idx-interleaved-mid-2', 'idx-mid', 'idx-old'],
+        `${label}: entries must be ordered newest-first with arrival-order tie-breaking`,
+      );
+
+      // Multi-token case-insensitive matching across text, segmentId, source, and artifact fields
+      const multiToken = store.search('SPRING vendor seg-alpha');
+      assert.deepEqual(
+        multiToken.map((e) => e.id),
+        ['idx-mid'],
+        `${label}: multi-token search must match across text, artifact title, and segmentId`,
+      );
+      const miniappToken = store.search('miniapp sheets art-noon');
+      assert.deepEqual(
+        miniappToken.map((e) => e.id),
+        ['idx-tie-2'],
+        `${label}: multi-token search must match source appId and artifact id`,
+      );
+
+      // Source filtering
+      const notesOnly = store.search('spring', { source: { kind: 'miniapp', appId: 'notes' } });
+      assert.deepEqual(
+        notesOnly.map((e) => e.id),
+        ['idx-interleaved-mid-2', 'idx-old'],
+        `${label}: source filter must isolate matching miniapp entries newest-first`,
+      );
+      const bunnyOnly = store.search('', { source: { kind: 'bunny' } });
+      assert.deepEqual(
+        bunnyOnly.map((e) => e.id),
+        ['idx-tie-1', 'idx-mid'],
+        `${label}: source filter must isolate bunny entries newest-first`,
+      );
+
+      // Limit truncation
+      const limited = store.search('', { limit: 2 });
+      assert.deepEqual(
+        limited.map((e) => e.id),
+        ['idx-tie-2', 'idx-tie-1'],
+        `${label}: limit must return only the top N newest entries`,
+      );
+    };
+
+    assertIndexOrdering(idxStore, 'in-memory');
+    const reloadedIdxStore = new PureHistoryStore({ dataDir: histIndexDir });
+    assertIndexOrdering(reloadedIdxStore, 'reloaded-from-disk');
+
+    // Limit clamping (>500 clamped to 500; <=0 or non-finite defaults to 200)
+    const clampDir = path.join(dataDir, 'hist-limit-clamp');
+    const clampStore = new PureHistoryStore({ dataDir: clampDir });
+    const bulkEntries: HistoryEntry[] = [];
+    const bulkBase = Date.parse('2026-04-01T00:00:00.000Z');
+    for (let i = 0; i < 550; i += 1) {
+      bulkEntries.push({
+        id: `bulk-${i}`,
+        at: new Date(bulkBase + i * 1000).toISOString(),
+        source: { kind: 'bunny' },
+        segmentId: 'seg-bulk',
+        role: 'user',
+        text: `Bulk history entry ${i}`,
+        artifacts: [],
+      });
+    }
+    await clampStore.appendEntries(bulkEntries);
+    assert.equal(clampStore.search('', { limit: 999 }).length, 500, 'limit > 500 must clamp to 500');
+    assert.equal(clampStore.search('', { limit: 0.5 }).length, 0, 'fractional limit in (0, 1) must floor to 0 results');
+    assert.equal(clampStore.search('', { limit: 0 }).length, 200, 'limit <= 0 must default to 200');
+    assert.equal(clampStore.search('', { limit: Number.NaN }).length, 200, 'non-finite limit must default to 200');
+    assert.equal(clampStore.listAll().length, 200, 'listAll() default limit must be 200');
+    assert.equal(clampStore.listAll()[0]?.id, 'bulk-549', 'listAll() must return newest entry first');
+
+    // CJK short-word, multi-token mixed CJK/ASCII/PR-number & Chinese artifact title regression
+    const cjkDir = path.join(dataDir, 'hist-cjk-search');
+    const cjkStore = new PureHistoryStore({ dataDir: cjkDir });
+    await cjkStore.appendEntries([
+      {
+        id: 'cjk-1',
+        at: '2026-04-02T09:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-cjk',
+        role: 'user',
+        text: '请处理跨终端审批与 PR #42 的历史定位问题',
+        artifacts: [{ id: 'art-zh-1', title: '审批记录清单' }],
+      },
+      {
+        id: 'cjk-2',
+        at: '2026-04-02T10:00:00.000Z',
+        source: { kind: 'miniapp', appId: 'paper' },
+        segmentId: 'seg-cjk',
+        role: 'assistant',
+        phase: 'final',
+        text: '已完成预算表修订，等待最终审批。',
+        artifacts: [],
+      },
+    ]);
+    const assertCjkSearch = (store: PureHistoryStore, label: string) => {
+      assert.deepEqual(
+        store.search('审批').map((e) => e.id),
+        ['cjk-2', 'cjk-1'],
+        `${label}: two-character CJK short word must match newest-first`,
+      );
+      assert.deepEqual(
+        store.search('跨终端').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: three-character CJK phrase must match`,
+      );
+      assert.deepEqual(
+        store.search('预算').map((e) => e.id),
+        ['cjk-2'],
+        `${label}: CJK substring inside sentence must match`,
+      );
+      assert.deepEqual(
+        store.search('审批 #42 pr').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: mixed CJK + PR number + case-insensitive ASCII tokens must match`,
+      );
+      assert.deepEqual(
+        store.search('记录清单').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: Chinese artifact title must be indexed`,
+      );
+    };
+    assertCjkSearch(cjkStore, 'cjk-in-memory');
+    assertCjkSearch(new PureHistoryStore({ dataDir: cjkDir }), 'cjk-reloaded-from-disk');
+
+    pass('PureHistoryStore presorted search index, tie-breaking, source filter, CJK short-word & limit clamping verified');
 
     // 13. P2: Event log cursor out-of-window (410) / ahead-of-head (409) & realpath ~/.minimax guard
     const winDir = path.join(dataDir, 'window-check');
@@ -4110,6 +4298,286 @@ export async function runM1ServerVerify(options: {
     } finally {
       await syncEngine.close().catch(() => undefined);
     }
+
+    // Event log compaction, backward chunk tail-reads, UTF-8 boundary safety, and tail repair
+    const eventLogDir = path.join(dataDir, 'event-log-compaction-check');
+    const maxRetained = 50;
+    const totalEmitted = maxRetained * 2 + 30; // 130 > 2 * maxRetained
+    const utf8Filler = '你好世界🚀TinyBunny边界测试'.repeat(80); // ~2.5 KiB per event -> >300 KiB total across 64 KiB chunks
+    const eventLog1 = new CoreEventLog(eventLogDir, { maxRetainedEvents: maxRetained });
+    for (let i = 1; i <= totalEmitted; i += 1) {
+      eventLog1.emit({
+        type: 'message.delta',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-compact',
+        messageId: `msg-${i}`,
+        text: `chunk-${i}-${utf8Filler}`,
+      });
+    }
+    await eventLog1.flush();
+
+    const compactedRaw = readFileSync(eventLog1.filePath, 'utf8');
+    assert.ok(
+      Buffer.byteLength(compactedRaw, 'utf8') > 128 * 1024,
+      'Compacted UTF-8 fixture must exceed 128 KiB so backward tail read crosses multiple 64 KiB chunk boundaries',
+    );
+    const compactedLines = compactedRaw
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    assert.ok(
+      compactedLines.length <= maxRetained,
+      `Expected events.jsonl to compact to <= ${maxRetained} lines, got ${compactedLines.length}`,
+    );
+    assert.equal(
+      readdirSync(eventLogDir).filter((name) => name.endsWith('.tmp')).length,
+      0,
+      'Compaction must not leave stale .tmp files behind',
+    );
+
+    // Append trailing partial JSON corruption and verify reload repairs tail and restores exact retained window.
+    appendFileSync(eventLog1.filePath, '{"cursor":"ev-999999","type":"notice.read"', 'utf8');
+    const eventLog2 = new CoreEventLog(eventLogDir, { maxRetainedEvents: maxRetained });
+    assert.equal(eventLog2.currentCursor(), `ev-${totalEmitted}`);
+    const earliestResumable = `ev-${totalEmitted - maxRetained}`;
+    const replayed = eventLog2.listAfter(earliestResumable);
+    assert.equal(replayed.length, maxRetained);
+    for (let idx = 0; idx < replayed.length; idx += 1) {
+      const expectedSeq = totalEmitted - maxRetained + 1 + idx;
+      const ev = replayed[idx];
+      assert.equal(ev?.cursor, `ev-${expectedSeq}`);
+      assert.equal(
+        ev?.type === 'message.delta' ? ev.text : '',
+        `chunk-${expectedSeq}-${utf8Filler}`,
+        `Multibyte UTF-8 payload at ev-${expectedSeq} across 64 KiB chunk boundaries must decode intact`,
+      );
+    }
+    const repairedTailRaw = readFileSync(eventLog2.filePath, 'utf8');
+    assert.ok(repairedTailRaw.endsWith('\n'), 'Repaired events.jsonl must end with newline');
+    assert.equal(
+      repairedTailRaw.trim().split('\n').length,
+      maxRetained,
+      'Trailing partial JSON corruption must be truncated on reload',
+    );
+
+    // Legacy oversized file exceeding 2 * maxRetainedEvents with missing trailing newline + corruption.
+    const legacyDir = path.join(dataDir, 'event-log-legacy-compact');
+    mkdirSync(legacyDir, { recursive: true });
+    const legacyCount = maxRetained * 2 + 25;
+    const legacyLines: string[] = [];
+    for (let i = 1; i <= legacyCount; i += 1) {
+      legacyLines.push(
+        JSON.stringify({
+          cursor: `ev-${i}`,
+          at: '2026-01-01T00:00:00.000Z',
+          type: 'message.delta',
+          source: { kind: 'bunny' },
+          segmentId: 'seg-legacy',
+          messageId: `legacy-${i}`,
+          text: `legacy-${i}-${utf8Filler}`,
+        }),
+      );
+    }
+    writeFileSync(
+      path.join(legacyDir, 'events.jsonl'),
+      `${legacyLines.join('\n')}\n{"cursor":"ev-broken"`,
+      'utf8',
+    );
+    const legacyLog = new CoreEventLog(legacyDir, { maxRetainedEvents: maxRetained });
+    assert.equal(legacyLog.currentCursor(), `ev-${legacyCount}`);
+    await legacyLog.flush();
+    const legacyCompactedLines = readFileSync(legacyLog.filePath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    assert.equal(
+      legacyCompactedLines.length,
+      maxRetained,
+      `Legacy oversized events.jsonl must compact on startup to ${maxRetained} lines`,
+    );
+    const legacyReloaded = new CoreEventLog(legacyDir, { maxRetainedEvents: maxRetained });
+    assert.equal(legacyReloaded.currentCursor(), `ev-${legacyCount}`);
+    assert.equal(legacyReloaded.listAfter(`ev-${legacyCount - maxRetained}`).length, maxRetained);
+
+    // Uneven legacy file (many short early lines + large recent lines): must not underestimate line count and skip compaction.
+    const unevenDir = path.join(dataDir, 'event-log-uneven-legacy');
+    mkdirSync(unevenDir, { recursive: true });
+    const unevenEarlyCount = maxRetained * 4; // 200 short lines (~90 B each)
+    const unevenTotalCount = unevenEarlyCount + maxRetained; // 250 total > 100 watermark
+    const unevenLines: string[] = [];
+    for (let i = 1; i <= unevenEarlyCount; i += 1) {
+      unevenLines.push(
+        JSON.stringify({
+          cursor: `ev-${i}`,
+          at: '2026-01-01T00:00:00.000Z',
+          type: 'notice.read',
+          noticeId: `n-${i}`,
+        }),
+      );
+    }
+    const largeDeltaPayload = 'X'.repeat(4096);
+    for (let i = unevenEarlyCount + 1; i <= unevenTotalCount; i += 1) {
+      unevenLines.push(
+        JSON.stringify({
+          cursor: `ev-${i}`,
+          at: '2026-01-01T00:00:00.000Z',
+          type: 'message.delta',
+          source: { kind: 'bunny' },
+          segmentId: 'seg-uneven',
+          messageId: `uneven-${i}`,
+          text: largeDeltaPayload,
+        }),
+      );
+    }
+    writeFileSync(path.join(unevenDir, 'events.jsonl'), `${unevenLines.join('\n')}\n`, 'utf8');
+    const unevenLog = new CoreEventLog(unevenDir, { maxRetainedEvents: maxRetained });
+    assert.equal(unevenLog.currentCursor(), `ev-${unevenTotalCount}`);
+    await unevenLog.flush();
+    const unevenCompactedLines = readFileSync(unevenLog.filePath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    assert.equal(
+      unevenCompactedLines.length,
+      maxRetained,
+      `Uneven legacy events.jsonl must compact on startup to ${maxRetained} lines`,
+    );
+
+    // Leading empty line (\n at byte 0) with readStart === 0 must be counted accurately toward persistedLineCount.
+    const leadingEmptyDir = path.join(dataDir, 'event-log-leading-empty');
+    mkdirSync(leadingEmptyDir, { recursive: true });
+    const leadingEmptyContent = [
+      '',
+      JSON.stringify({
+        cursor: 'ev-1',
+        at: '2026-01-01T00:00:00.000Z',
+        type: 'notice.read',
+        noticeId: 'lead-1',
+      }),
+      JSON.stringify({
+        cursor: 'ev-2',
+        at: '2026-01-01T00:00:00.000Z',
+        type: 'notice.read',
+        noticeId: 'lead-2',
+      }),
+    ].join('\n') + '\n';
+    writeFileSync(path.join(leadingEmptyDir, 'events.jsonl'), leadingEmptyContent, 'utf8');
+    const leadingEmptyLog = new CoreEventLog(leadingEmptyDir, { maxRetainedEvents: 2 });
+    // File has 3 lines (1 leading empty + 2 events); emitting 2 more reaches 5 > watermark (4) -> must compact to 2.
+    leadingEmptyLog.emit({ type: 'notice.read', noticeId: 'lead-3' });
+    leadingEmptyLog.emit({ type: 'notice.read', noticeId: 'lead-4' });
+    await leadingEmptyLog.flush();
+    const leadingEmptyLinesAfter = readFileSync(leadingEmptyLog.filePath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => line.length > 0);
+    assert.equal(
+      leadingEmptyLinesAfter.length,
+      2,
+      'Leading empty line must be included in persistedLineCount so watermark compaction triggers on time',
+    );
+
+    // Transient appendFile failure must preserve failed batch + mid-flight emits, reject flush, and auto-retry once recovered.
+    const appendFailDir = path.join(dataDir, 'event-log-append-retry');
+    const appendFailLog = new CoreEventLog(appendFailDir, { maxRetainedEvents: maxRetained });
+    mkdirSync(appendFailLog.filePath, { recursive: true });
+    for (let i = 1; i <= 5; i += 1) {
+      appendFailLog.emit({ type: 'notice.read', noticeId: `retry-${i}` });
+    }
+    await assert.rejects(
+      () => appendFailLog.flush(),
+      'First flush during appendFile failure must reject',
+    );
+    appendFailLog.emit({ type: 'notice.read', noticeId: 'retry-6' });
+    appendFailLog.emit({ type: 'notice.read', noticeId: 'retry-7' });
+    await assert.rejects(
+      () => appendFailLog.flush(),
+      'Subsequent flush while appendFile still fails must reject instead of silently dropping events',
+    );
+    rmSync(appendFailLog.filePath, { recursive: true, force: true });
+    // Wait for scheduled background retry (or verify flush succeeds) and confirm all 7 events survive.
+    const retryDeadline = Date.now() + 2_000;
+    while (Date.now() < retryDeadline) {
+      if (existsSync(appendFailLog.filePath)) {
+        const persisted = readFileSync(appendFailLog.filePath, 'utf8')
+          .trim()
+          .split('\n')
+          .filter((line) => line.length > 0);
+        if (persisted.length === 7) break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await appendFailLog.flush();
+    const appendRecovered = new CoreEventLog(appendFailDir, { maxRetainedEvents: maxRetained });
+    assert.equal(appendRecovered.currentCursor(), 'ev-7');
+    const recoveredEvents = appendRecovered.listAfter('ev-0');
+    assert.equal(recoveredEvents.length, 7, 'All 7 events (failed batch + mid-flight emits) must be persisted');
+    assert.deepEqual(
+      recoveredEvents.map((e) => e.cursor),
+      ['ev-1', 'ev-2', 'ev-3', 'ev-4', 'ev-5', 'ev-6', 'ev-7'],
+    );
+
+    // Windows transient rename lock retry helper verification (EPERM / EBUSY / EACCES).
+    let transientAttempts = 0;
+    const transientCodes = ['EPERM', 'EBUSY', 'EACCES'] as const;
+    await renameWithRetry('src.tmp', 'events.jsonl', 5, async () => {
+      const code = transientCodes[transientAttempts];
+      transientAttempts += 1;
+      if (code) {
+        const err = new Error(`simulated ${code}`) as NodeJS.ErrnoException;
+        err.code = code;
+        throw err;
+      }
+    });
+    assert.equal(transientAttempts, 4, 'renameWithRetry must retry EPERM/EBUSY/EACCES until success');
+
+    let exhaustedAttempts = 0;
+    await assert.rejects(
+      () =>
+        renameWithRetry('src.tmp', 'events.jsonl', 3, async () => {
+          exhaustedAttempts += 1;
+          const err = new Error('simulated persistent EBUSY') as NodeJS.ErrnoException;
+          err.code = 'EBUSY';
+          throw err;
+        }),
+      { code: 'EBUSY' },
+    );
+    assert.equal(exhaustedAttempts, 3, 'renameWithRetry must stop after maxAttempts');
+
+    let nonRetryableAttempts = 0;
+    await assert.rejects(
+      () =>
+        renameWithRetry('src.tmp', 'events.jsonl', 5, async () => {
+          nonRetryableAttempts += 1;
+          const err = new Error('simulated ENOENT') as NodeJS.ErrnoException;
+          err.code = 'ENOENT';
+          throw err;
+        }),
+      { code: 'ENOENT' },
+    );
+    assert.equal(nonRetryableAttempts, 1, 'renameWithRetry must not retry non-lock errors like ENOENT');
+
+    // Missing trailing newline repair on valid final line.
+    const noNlDir = path.join(dataDir, 'event-log-no-trailing-nl');
+    mkdirSync(noNlDir, { recursive: true });
+    writeFileSync(
+      path.join(noNlDir, 'events.jsonl'),
+      JSON.stringify({
+        cursor: 'ev-1',
+        at: '2026-01-01T00:00:00.000Z',
+        type: 'notice.read',
+        noticeId: 'n-1',
+      }),
+      'utf8',
+    );
+    const noNlLog = new CoreEventLog(noNlDir, { maxRetainedEvents: maxRetained });
+    assert.equal(noNlLog.currentCursor(), 'ev-1');
+    noNlLog.emit({ type: 'notice.read', noticeId: 'n-2' });
+    await noNlLog.flush();
+    const noNlReloaded = new CoreEventLog(noNlDir, { maxRetainedEvents: maxRetained });
+    assert.equal(noNlReloaded.currentCursor(), 'ev-2');
+    assert.equal(noNlReloaded.listAfter('ev-0').length, 2);
+    pass('CoreEventLog compaction, tail-only reads, multibyte UTF-8 chunk boundaries, and tail repair verified');
 
     return {
       passed: true,

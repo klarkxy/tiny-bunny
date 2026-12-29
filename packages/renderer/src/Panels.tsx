@@ -23,6 +23,7 @@ import { CliChatFlagsSection, type CliChatDrawerTab } from './CliChatPanels'
 import { CliExtensionsPanel, type ExtensionsTab } from './CliExtensionsPanel'
 import { CliSecurityPanel } from './CliSecurityPanel'
 
+const HISTORY_SEARCH_DEBOUNCE_MS = 150
 const tabs = { tasks: '正在做', library: '抽屉', miniapps: '小程序' }
 const icons = [FileText, Sheet, Paintbrush, Calendar, Images]
 export function Board({ tab, show, enter, history, decision, board = mockBoard, onSearch, onOpenCliPanel }: {
@@ -32,6 +33,32 @@ export function Board({ tab, show, enter, history, decision, board = mockBoard, 
   onOpenCliPanel?: (drawer: CliChatDrawerTab) => void
 }) {
   const [query, search] = useState('')
+  const onSearchRef = useRef(onSearch)
+  onSearchRef.current = onSearch
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(() => {
+    return () => {
+      if (searchTimerRef.current !== undefined) {
+        clearTimeout(searchTimerRef.current)
+        searchTimerRef.current = undefined
+      }
+    }
+  }, [])
+
+  const handleSearchChange = (value: string) => {
+    search(value)
+    if (searchTimerRef.current !== undefined) {
+      clearTimeout(searchTimerRef.current)
+      searchTimerRef.current = undefined
+    }
+    if (!onSearchRef.current) return
+    searchTimerRef.current = setTimeout(() => {
+      searchTimerRef.current = undefined
+      onSearchRef.current?.(value)
+    }, HISTORY_SEARCH_DEBOUNCE_MS)
+  }
+
   const term = query.trim().toLowerCase()
   const results = onSearch ? history : history.filter(item => item.text.toLowerCase().includes(term))
   return <aside>
@@ -54,7 +81,7 @@ export function Board({ tab, show, enter, history, decision, board = mockBoard, 
           <div><strong>{app.name}</strong><p>{app.errorMessage ?? app.purpose}</p></div><ChevronRight className="ml-auto"/></button>
       })}
       <details className="history"><summary><History/>历史<ChevronRight className="ml-auto"/></summary>
-        <input type="search" placeholder="搜索原话和最终答复" value={query} onChange={e => { search(e.target.value); onSearch?.(e.target.value) }}/>
+        <input type="search" placeholder="搜索原话和最终答复" value={query} onChange={e => handleSearchChange(e.target.value)}/>
         {results.length ? results.map((item, i) => <p key={i}><b>{item.who}</b>　{item.text}</p>) : <p>没找到，换个词试试。</p>}
       </details>
       {onOpenCliPanel && (

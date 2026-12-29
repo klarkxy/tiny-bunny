@@ -5,6 +5,8 @@ import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { buildCoreChildEnv } from './env-guard.ts'
+
 import type {
   CoreCliGoalState,
   CoreEditMessageInput,
@@ -173,14 +175,16 @@ import type {
 export interface CoreManagerOptions {
   /** Isolated data directory holding ipc.json, history, and runtime data. */
   readonly dataDir?: string
-  /** Path to compiled Core sidecar entrypoint (default: dist/core/core-daemon.js). */
+  /** Path to compiled Core sidecar entrypoint (verify builds only; default: dist/core/core-daemon.js). */
   readonly coreEntryPath?: string
   /** Working directory for the spawned Core process. */
   readonly cwd?: string
-  /** Startup timeout waiting for ipc.json and healthy /v1/snapshot (ms). */
+  /** Startup timeout waiting for ipc.json and healthy /v1/health (ms). */
   readonly startupTimeoutMs?: number
   /** Optional fallback directory when env vars are unset (e.g. Electron userData). */
   readonly fallbackDataDir?: string
+  /** Verify-build-only environment overrides applied after sanitizing inherited env vars. */
+  readonly childEnvOverrides?: Readonly<Record<string, string>>
 }
 
 export interface CoreStatus {
@@ -279,6 +283,26 @@ function parseCoreHttpErrorBody(
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost'])
 const DEFAULT_STARTUP_TIMEOUT_MS = 25_000
 const SHUTDOWN_WAIT_MS = 3_500
+const RETRYABLE_TRANSPORT_ERROR_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'EPIPE'])
+
+function getTransportErrorCode(error: unknown): string | undefined {
+  if (!(error instanceof Error) || !('code' in error)) return undefined
+  const code = (error as NodeJS.ErrnoException).code
+  return typeof code === 'string' ? code : undefined
+}
+
+function isRetryableTransportError(error: unknown): boolean {
+  const code = getTransportErrorCode(error)
+  return code !== undefined && RETRYABLE_TRANSPORT_ERROR_CODES.has(code)
+}
+
+function isConnectionRefusedError(error: unknown): boolean {
+  return getTransportErrorCode(error) === 'ECONNREFUSED'
+}
+
+function isTimeoutError(error: unknown): boolean {
+  return getTransportErrorCode(error) === 'ETIMEDOUT'
+}
 
 function stripWindowsExtendedPrefix(inputPath: string): string {
   if (process.platform !== 'win32') return inputPath
@@ -365,9 +389,6 @@ export function resolveElectronDataDir(explicit?: string, fallback?: string): st
 }
 
 function resolveDefaultCoreEntry(): string {
-  const envEntry = process.env.TINY_BUNNY_CORE_ENTRY?.trim()
-  if (envEntry) return path.resolve(envEntry)
-
   const moduleDir = path.dirname(fileURLToPath(import.meta.url))
   const candidates = [
     path.resolve(moduleDir, '../core/core-daemon.js'),
@@ -444,6 +465,48 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+async function terminateChildAndWait(
+  child: ChildProcess,
+  graceMs = 2_000,
+  killMs = 2_000,
+): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return true
+  return new Promise<boolean>((resolve) => {
+    let settled = false
+    const finish = (exited: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(killTimer)
+      clearTimeout(finalTimer)
+      child.removeListener('exit', onExit)
+      resolve(exited)
+    }
+    const onExit = () => finish(true)
+    child.once('exit', onExit)
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // Child may already be exiting.
+    }
+    const killTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          // Ignore final kill errors.
+        }
+      }
+    }, graceMs)
+    killTimer.unref()
+    const finalTimer = setTimeout(() => {
+      finish(child.exitCode !== null || child.signalCode !== null)
+    }, graceMs + killMs)
+    finalTimer.unref()
+  })
+}
+
+type ProbeDescriptorOutcome = 'ok' | 'unreachable' | 'incompatible'
+
 interface ActiveSubscription {
   close(): void
 }
@@ -459,6 +522,12 @@ interface SseStreamOptions {
   onConnected?: (descriptor: CoreIpcDescriptor, isClosed: () => boolean) => void
   onDisconnect?: () => void
 }
+
+const verifyChildEnvOverridesByManager =
+  typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+  __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+    ? new WeakMap<CoreManager, Readonly<Record<string, string>>>()
+    : undefined
 
 /**
  * Owns the Core sidecar process lifecycle, ipc.json + ownerToken credentials,
@@ -485,11 +554,22 @@ export class CoreManager {
   constructor(options: CoreManagerOptions = {}) {
     this.dataDir = resolveElectronDataDir(options.dataDir, options.fallbackDataDir)
     this.ipcPath = path.join(this.dataDir, 'ipc.json')
-    this.coreEntryPath = options.coreEntryPath
-      ? path.resolve(options.coreEntryPath)
-      : resolveDefaultCoreEntry()
+    this.coreEntryPath =
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+      options.coreEntryPath
+        ? path.resolve(options.coreEntryPath)
+        : resolveDefaultCoreEntry()
     this.cwd = options.cwd ?? path.dirname(path.dirname(this.coreEntryPath))
     this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
+    if (
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+      verifyChildEnvOverridesByManager &&
+      options.childEnvOverrides
+    ) {
+      verifyChildEnvOverridesByManager.set(this, options.childEnvOverrides)
+    }
   }
 
   getStatus(): CoreStatus {
@@ -528,15 +608,40 @@ export class CoreManager {
   }
 
   async ensureRunning(): Promise<void> {
-    await this.ensureDescriptor()
+    await this.ensureDescriptor(true)
   }
 
-  private async ensureDescriptor(): Promise<CoreIpcDescriptor> {
+  private invalidateDescriptor(failed: CoreIpcDescriptor): void {
+    if (this.descriptor === failed) {
+      this.descriptor = undefined
+    }
+  }
+
+  private async ensureDescriptor(verify = false): Promise<CoreIpcDescriptor> {
     if (this.stopping) {
       throw new Error('CoreManager is shutting down.')
     }
-    if (this.descriptor && (await this.probeDescriptor(this.descriptor))) {
-      return this.descriptor
+    const cached = this.descriptor
+    if (cached) {
+      if (!verify) {
+        return cached
+      }
+      const probe = await this.probeDescriptor(cached)
+      if (probe === 'ok') {
+        return cached
+      }
+      this.invalidateDescriptor(cached)
+      if (probe === 'incompatible') {
+        throw new Error(
+          `Refusing to attach production Electron to verification/offline-test Core daemon (pid=${cached.pid}, dataDir=${this.dataDir}). Stop the verification daemon or use a separate data directory.`,
+        )
+      }
+      if (this.stopping) {
+        throw new Error('CoreManager is shutting down.')
+      }
+      if (this.descriptor) {
+        return this.descriptor
+      }
     }
     if (!this.startPromise) {
       this.startPromise = this.attachOrSpawn().finally(() => {
@@ -551,11 +656,21 @@ export class CoreManager {
 
     // 1. Try attaching to an already running healthy Core daemon (supports H5 shell restarts).
     const existing = readDescriptorFile(this.ipcPath)
-    if (existing && isProcessAlive(existing.pid) && (await this.probeDescriptor(existing))) {
-      this.descriptor = existing
-      this.ownedSidecar = false
-      this.emitStatus()
-      return existing
+    if (existing && isProcessAlive(existing.pid)) {
+      const probe = await this.probeDescriptor(existing)
+      if (probe === 'ok') {
+        this.descriptor = existing
+        if (!this.child || existing.pid !== this.child.pid) {
+          this.ownedSidecar = false
+        }
+        this.emitStatus()
+        return existing
+      }
+      if (probe === 'incompatible') {
+        throw new Error(
+          `Refusing to attach production Electron to verification/offline-test Core daemon (pid=${existing.pid}, dataDir=${this.dataDir}). Stop the verification daemon or use a separate data directory.`,
+        )
+      }
     }
 
     // 2. Remove stale ipc.json before spawning so we never read leftover credentials.
@@ -574,16 +689,14 @@ export class CoreManager {
     }
 
     // 3. Spawn Core strictly via Electron executable in Node mode (ELECTRON_RUN_AS_NODE=1).
-    const childEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      MCODE_DISABLE_TELEMETRY: '1',
-      DO_NOT_TRACK: '1',
-      TINY_BUNNY_DATA_DIR: this.dataDir,
-      MINIMAX_DATA_DIR: this.dataDir,
-      MAVIS_DATA_DIR: this.dataDir,
-    }
-    delete childEnv.MINIMAX_PROFILE
+    const childEnv = buildCoreChildEnv(
+      process.env,
+      this.dataDir,
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+        __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+        ? verifyChildEnvOverridesByManager?.get(this)
+        : undefined,
+    )
 
     const child = spawn(process.execPath, [this.coreEntryPath, '--data-dir', this.dataDir], {
       cwd: existsSync(this.cwd) ? this.cwd : process.cwd(),
@@ -636,32 +749,52 @@ export class CoreManager {
 
       const candidate = readDescriptorFile(this.ipcPath)
       if (candidate && (!child.pid || candidate.pid === child.pid)) {
-        if (await this.probeDescriptor(candidate)) {
+        const probe = await this.probeDescriptor(candidate)
+        if (probe === 'ok') {
           this.descriptor = candidate
           this.emitStatus()
           return candidate
+        }
+        if (probe === 'incompatible') {
+          const terminated = await terminateChildAndWait(child)
+          const err = new Error(
+            `Refusing to attach production Electron to verification/offline-test Core daemon (pid=${candidate.pid}, dataDir=${this.dataDir}).`,
+          ) as Error & { coreChildStillRunning?: boolean }
+          if (!terminated) err.coreChildStillRunning = true
+          throw err
         }
       }
       await delay(100)
     }
 
     const stderrTail = stderrChunks.join('').trim()
-    try {
-      child.kill('SIGTERM')
-    } catch {
-      // Ignore cleanup errors.
-    }
-    throw new Error(
+    const terminated = await terminateChildAndWait(child)
+    const timeoutErr = new Error(
       `Timed out waiting for Tiny Bunny Core (${this.ipcPath})${stderrTail ? `: ${stderrTail}` : ''}`,
-    )
+    ) as Error & { coreChildStillRunning?: boolean }
+    if (!terminated) timeoutErr.coreChildStillRunning = true
+    throw timeoutErr
   }
 
-  private async probeDescriptor(descriptor: CoreIpcDescriptor): Promise<boolean> {
+  private async probeDescriptor(descriptor: CoreIpcDescriptor): Promise<ProbeDescriptorOutcome> {
     try {
-      await this.rawJsonRequest(descriptor, 'GET', '/v1/snapshot', undefined, 2_500)
-      return true
+      const health = await this.rawJsonRequest<{
+        readonly ok?: unknown
+        readonly verifyBuild?: unknown
+        readonly offlineTestExecutorEnabled?: unknown
+      }>(descriptor, 'GET', '/v1/health', undefined, 2_500)
+      if (
+        !(
+          typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+          __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+        ) &&
+        (health?.offlineTestExecutorEnabled === true || health?.verifyBuild === true)
+      ) {
+        return 'incompatible'
+      }
+      return 'ok'
     } catch {
-      return false
+      return 'unreachable'
     }
   }
 
@@ -692,6 +825,9 @@ export class CoreManager {
           method,
           headers,
           timeout: timeoutMs,
+          // Avoid stale keep-alive socket reuse on write requests so dead-daemon errors
+          // surface deterministically as ECONNREFUSED rather than ambiguous ECONNRESET.
+          ...(method !== 'GET' ? { agent: false } : {}),
         },
         (res) => {
           const chunks: Buffer[] = []
@@ -733,7 +869,11 @@ export class CoreManager {
       )
 
       req.on('timeout', () => {
-        req.destroy(new Error(`Core request timed out: ${method} ${routePath}`))
+        const timeoutError = new Error(
+          `Core request timed out: ${method} ${routePath}`,
+        ) as NodeJS.ErrnoException
+        timeoutError.code = 'ETIMEDOUT'
+        req.destroy(timeoutError)
       })
       req.on('error', (error) => reject(error))
       if (payload !== undefined) {
@@ -754,17 +894,19 @@ export class CoreManager {
       return await this.rawJsonRequest<T>(descriptor, method, routePath, body)
     } catch (error) {
       const isAuthRetry = error instanceof CoreHttpError && error.statusCode === 401
+      const isTransportError = isRetryableTransportError(error)
+      const isTimeout = isTimeoutError(error)
+      const canRetryAmbiguousDrop = method === 'GET' || options?.retryOnTransportError === true
       const isTransportRetry =
         options?.retryOnTransportError !== false &&
-        error instanceof Error &&
-        'code' in error &&
-        ['ECONNREFUSED', 'ECONNRESET', 'EPIPE'].includes(
-          String((error as NodeJS.ErrnoException).code),
-        )
+        isTransportError &&
+        (isConnectionRefusedError(error) || canRetryAmbiguousDrop)
+      if (isAuthRetry || isTransportError || isTimeout) {
+        this.invalidateDescriptor(descriptor)
+      }
       if ((!isAuthRetry && !isTransportRetry) || this.stopping) {
         throw error
       }
-      this.descriptor = undefined
       descriptor = await this.ensureDescriptor()
       return this.rawJsonRequest<T>(descriptor, method, routePath, body)
     }
@@ -796,10 +938,13 @@ export class CoreManager {
     conversationId: ConversationId,
     input: SendConversationInput,
   ): Promise<SendConversationResult> {
+    const hasDedupRequestId =
+      typeof input.requestId === 'string' && input.requestId.trim().length > 0
     return this.request<SendConversationResult>(
       'POST',
       `/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
       input,
+      hasDedupRequestId ? { retryOnTransportError: true } : undefined,
     )
   }
 
@@ -1842,18 +1987,78 @@ export class CoreManager {
     if (signal?.aborted) {
       throw new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
     }
-    const descriptor = await this.ensureDescriptor()
     const payload = JSON.stringify(body)
+    let descriptor = await this.ensureDescriptor()
+    const first = await this.rawStreamMiniAppAgentPost(
+      descriptor,
+      routePath,
+      payload,
+      onEvent,
+      signal,
+    )
+    if (first.ok) {
+      return first.result
+    }
+    if (first.invalidateDescriptor) {
+      this.invalidateDescriptor(descriptor)
+    }
+    if (!first.retryableStaleDescriptor || this.stopping || signal?.aborted) {
+      throw first.error
+    }
+    descriptor = await this.ensureDescriptor()
+    if (signal?.aborted) {
+      throw new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
+    }
+    const second = await this.rawStreamMiniAppAgentPost(
+      descriptor,
+      routePath,
+      payload,
+      onEvent,
+      signal,
+    )
+    if (second.ok) {
+      return second.result
+    }
+    if (second.invalidateDescriptor) {
+      this.invalidateDescriptor(descriptor)
+    }
+    throw second.error
+  }
 
-    return new Promise<MiniAppAgentRunResult>((resolve, reject) => {
+  private rawStreamMiniAppAgentPost(
+    descriptor: CoreIpcDescriptor,
+    routePath: string,
+    payload: string,
+    onEvent?: (event: MiniAppAgentRunEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly result: MiniAppAgentRunResult }
+    | {
+        readonly ok: false
+        readonly error: Error
+        readonly retryableStaleDescriptor: boolean
+        readonly invalidateDescriptor: boolean
+      }
+  > {
+    return new Promise((resolve) => {
       let settled = false
+      let headersReceived = false
       let terminalReceived = false
-      const finish = (error?: Error, result?: MiniAppAgentRunResult) => {
+      const finishOk = (result: MiniAppAgentRunResult) => {
         if (settled) return
         settled = true
         signal?.removeEventListener('abort', onAbort)
-        if (error) reject(error)
-        else resolve(result!)
+        resolve({ ok: true, result })
+      }
+      const finishError = (
+        error: Error,
+        retryableStaleDescriptor = false,
+        invalidateDescriptor = retryableStaleDescriptor,
+      ) => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
+        resolve({ ok: false, error, retryableStaleDescriptor, invalidateDescriptor })
       }
 
       const req = http.request(
@@ -1862,6 +2067,7 @@ export class CoreManager {
           port: descriptor.port,
           path: routePath,
           method: 'POST',
+          agent: false,
           headers: {
             Authorization: `Bearer ${descriptor.ownerToken}`,
             Accept: 'text/event-stream, application/json',
@@ -1871,6 +2077,7 @@ export class CoreManager {
           },
         },
         (res) => {
+          headersReceived = true
           const status = res.statusCode ?? 0
           const contentType = String(res.headers['content-type'] ?? '').toLowerCase()
 
@@ -1881,10 +2088,10 @@ export class CoreManager {
               const text = Buffer.concat(chunks).toString('utf8').trim()
               if (status >= 200 && status < 300 && text) {
                 try {
-                  finish(undefined, JSON.parse(text) as MiniAppAgentRunResult)
+                  finishOk(JSON.parse(text) as MiniAppAgentRunResult)
                   return
                 } catch {
-                  finish(new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'))
+                  finishError(new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'))
                   return
                 }
               }
@@ -1892,14 +2099,15 @@ export class CoreManager {
                 text,
                 text || res.statusMessage || `HTTP ${status}`,
               )
-              finish(
+              finishError(
                 new CoreHttpError(status, parsedError.detail, parsedError.errorCode, {
                   retryable: parsedError.retryable,
                   reason: parsedError.reason,
                 }),
+                status === 401,
               )
             })
-            res.on('error', (error) => finish(error))
+            res.on('error', (error) => finishError(error))
             return
           }
 
@@ -1928,14 +2136,14 @@ export class CoreManager {
             }
             if (frame.type === 'result') {
               terminalReceived = true
-              finish(undefined, frame.result)
+              finishOk(frame.result)
               return
             }
             if (frame.type === 'error') {
               terminalReceived = true
               const pageCode = frame.error?.code || 'result_unknown'
               const nodeCode = frame.error?.nodeCode
-              finish(
+              finishError(
                 new CoreHttpError(500, pageCode, nodeCode ?? pageCode, {
                   retryable:
                     pageCode === 'result_unknown' ? false : frame.error?.retryable,
@@ -1965,7 +2173,7 @@ export class CoreManager {
           res.on('end', () => {
             flushFrame()
             if (!terminalReceived && !settled) {
-              finish(
+              finishError(
                 signal?.aborted
                   ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
                   : new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'),
@@ -1973,7 +2181,7 @@ export class CoreManager {
             }
           })
           res.on('error', () => {
-            finish(
+            finishError(
               signal?.aborted
                 ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
                 : new CoreHttpError(502, 'result_unknown', 'AGENT_OUTCOME_UNKNOWN'),
@@ -1988,15 +2196,22 @@ export class CoreManager {
         } catch {
           // Ignore destroy error.
         }
-        finish(new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED'))
+        finishError(new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED'))
       }
       signal?.addEventListener('abort', onAbort, { once: true })
 
-      req.on('error', () => {
-        finish(
-          signal?.aborted
-            ? new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
-            : new CoreHttpError(503, 'runtime_unavailable', 'AGENT_UNAVAILABLE'),
+      req.on('error', (reqError) => {
+        if (signal?.aborted) {
+          finishError(new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED'))
+          return
+        }
+        const transportError = isRetryableTransportError(reqError)
+        // Only retry non-idempotent streaming POST on ECONNREFUSED (TCP connection never accepted);
+        // ECONNRESET/EPIPE may occur after Core received the body, so invalidate descriptor without retrying.
+        finishError(
+          new CoreHttpError(503, 'runtime_unavailable', 'AGENT_UNAVAILABLE'),
+          !headersReceived && isConnectionRefusedError(reqError),
+          transportError,
         )
       })
       req.write(payload)
@@ -2142,8 +2357,11 @@ export class CoreManager {
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
     let backoffMs = 400
 
+    let isReconnect = false
+
     const scheduleReconnect = () => {
       if (closed || this.stopping || reconnectTimer) return
+      isReconnect = true
       const wait = backoffMs
       backoffMs = Math.min(backoffMs * 2, 5_000)
       reconnectTimer = setTimeout(() => {
@@ -2156,7 +2374,7 @@ export class CoreManager {
       if (closed || this.stopping) return
       let descriptor: CoreIpcDescriptor
       try {
-        descriptor = await this.ensureDescriptor()
+        descriptor = await this.ensureDescriptor(isReconnect)
       } catch (error) {
         options.onDescriptorError?.()
         options.onError?.(error instanceof Error ? error : new Error(String(error)))
@@ -2173,6 +2391,7 @@ export class CoreManager {
           port: descriptor.port,
           path: options.buildPath(),
           method: 'GET',
+          agent: false,
           headers: {
             Authorization: `Bearer ${descriptor.ownerToken}`,
             Accept: 'text/event-stream',
@@ -2184,7 +2403,7 @@ export class CoreManager {
           if (res.statusCode !== 200) {
             res.resume()
             if (res.statusCode === 401) {
-              this.descriptor = undefined
+              this.invalidateDescriptor(descriptor)
             }
             options.onHttpErrorStatus?.(res.statusCode)
             options.onError?.(
@@ -2241,6 +2460,9 @@ export class CoreManager {
           })
           res.on('error', (error) => {
             if (!closed && !this.stopping) {
+              if (isConnectionRefusedError(error)) {
+                this.invalidateDescriptor(descriptor)
+              }
               options.onDisconnect?.()
               options.onError?.(error)
               scheduleReconnect()
@@ -2252,6 +2474,9 @@ export class CoreManager {
       currentReq = req
       req.on('error', (error) => {
         if (!closed && !this.stopping) {
+          if (isConnectionRefusedError(error)) {
+            this.invalidateDescriptor(descriptor)
+          }
           options.onDisconnect?.()
           options.onError?.(error)
           scheduleReconnect()
@@ -2486,43 +2711,55 @@ export class CoreManager {
       }
     }
 
-    if (!child || child.exitCode !== null || child.killed) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
       return
     }
 
-    await new Promise<void>((resolve) => {
+    const exited = await new Promise<boolean>((resolve) => {
       let settled = false
-      const finish = () => {
+      const finish = (didExit: boolean) => {
         if (settled) return
         settled = true
         clearTimeout(graceTimer)
         clearTimeout(killTimer)
-        resolve()
+        clearTimeout(finalTimer)
+        child.removeListener('exit', onExit)
+        resolve(didExit)
       }
+      const onExit = () => finish(true)
 
-      child.once('exit', finish)
+      child.once('exit', onExit)
 
       // Give graceful /v1/shutdown a brief window before signalling the child process.
       const graceTimer = setTimeout(() => {
-        if (child.exitCode === null) {
+        if (child.exitCode === null && child.signalCode === null) {
           try {
             child.kill('SIGTERM')
           } catch {
-            finish()
+            // Ignore signal errors if already exited.
           }
         }
       }, 1_200)
 
       const killTimer = setTimeout(() => {
-        if (child.exitCode === null) {
+        if (child.exitCode === null && child.signalCode === null) {
           try {
             child.kill('SIGKILL')
           } catch {
             // Ignore final kill errors.
           }
         }
-        finish()
       }, SHUTDOWN_WAIT_MS)
+
+      const finalTimer = setTimeout(() => {
+        finish(child.exitCode !== null || child.signalCode !== null)
+      }, SHUTDOWN_WAIT_MS + 1_500)
     })
+
+    if (!exited) {
+      throw new Error(
+        `Owned Tiny Bunny Core child (pid=${child.pid ?? 'unknown'}) did not exit after SIGKILL.`,
+      )
+    }
   }
 }
