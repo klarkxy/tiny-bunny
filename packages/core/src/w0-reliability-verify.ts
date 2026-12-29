@@ -91,6 +91,63 @@ function rawHttpRequest(options: {
   });
 }
 
+interface W0BoundAssignmentToolsLike {
+  createWorkline?: (input: {
+    readonly callerSessionId: string;
+    readonly name: string;
+    readonly goal?: string;
+  }) => Promise<{ readonly space: { readonly id: string; readonly name: string } }>;
+  createAssignment?: (input: {
+    readonly callerSessionId: string;
+    readonly space?: string;
+    readonly title: string;
+    readonly content: string;
+    readonly userWords: string;
+    readonly doneWhen?: readonly string[];
+    readonly agent?: string;
+  }) => Promise<{ readonly sessionId: string }>;
+}
+
+async function createBunnySpaceForVerify(
+  host: {
+    readonly cliService: { getBunnyRoot(): Promise<{ readonly mainSessionId: string }> };
+    readonly host: { readonly apiHost: unknown };
+  },
+  input: { readonly name: string; readonly goal?: string },
+): Promise<{ readonly id: string; readonly name: string }> {
+  const bound = (host.host.apiHost as { boundAssignmentTools?: W0BoundAssignmentToolsLike })
+    .boundAssignmentTools;
+  assert.ok(bound?.createWorkline, 'Runtime apiHost must expose boundAssignmentTools.createWorkline');
+  const bunnyRoot = await host.cliService.getBunnyRoot();
+  const created = await bound.createWorkline({
+    callerSessionId: bunnyRoot.mainSessionId,
+    name: input.name,
+    ...(input.goal !== undefined ? { goal: input.goal } : {}),
+  });
+  return created.space;
+}
+
+async function createBunnyAssignmentForVerify(
+  host: { readonly host: { readonly apiHost: unknown } },
+  input: {
+    readonly callerSessionId: string;
+    readonly space?: string;
+    readonly title: string;
+    readonly content: string;
+    readonly userWords: string;
+    readonly doneWhen?: readonly string[];
+    readonly agent?: string;
+  },
+): Promise<{ readonly sessionId: string }> {
+  const bound = (host.host.apiHost as { boundAssignmentTools?: W0BoundAssignmentToolsLike })
+    .boundAssignmentTools;
+  assert.ok(
+    bound?.createAssignment,
+    'Runtime apiHost must expose boundAssignmentTools.createAssignment',
+  );
+  return bound.createAssignment(input);
+}
+
 function authHeaders(token: string, port: number): Record<string, string> {
   return {
     Host: `127.0.0.1:${port}`,
@@ -903,7 +960,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
 
       const liveHostBoot1 = g1Server1.engine.getLiveRuntimeHost();
       assert.ok(liveHostBoot1);
-      const g1Space = await liveHostBoot1.cliService.createBunnySpace({
+      const g1Space = await createBunnySpaceForVerify(liveHostBoot1, {
         name: 'W0-G1-Space',
         goal: 'W0 report reflow verification',
       });
@@ -1522,7 +1579,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       assert.ok(host, 'Live host must be active for Group 2');
       const bunnySessionId = g2Server.engine.getBunnyRuntimeSessionId();
       assert.ok(bunnySessionId, 'Bunny sessionId must exist for Group 2');
-      const g2Space = await host.cliService.createBunnySpace({
+      const g2Space = await createBunnySpaceForVerify(host, {
         name: 'W0-G2-Space',
         goal: 'Test #687 interruptTurn and queued stopTask',
       });
@@ -1545,7 +1602,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'Runtime apiHost must expose boundAssignmentTools.stopAssignment',
       );
 
-      const runningAssigned = await host.cliService.createBunnyAssignment({
+      const runningAssigned = await createBunnyAssignmentForVerify(host, {
         callerSessionId: bunnySessionId,
         space: g2Space.id,
         title: 'Running Stop Target (#687)',
@@ -1665,7 +1722,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       host.cliService.cancelBunnyAssignment = origCancel;
       host.cliService.abortSession = origAbort;
 
-      const realAssigned = await host.cliService.createBunnyAssignment({
+      const realAssigned = await createBunnyAssignmentForVerify(host, {
         callerSessionId: bunnySessionId,
         space: g2Space.id,
         title: 'Real Cancel Target',
@@ -2812,7 +2869,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
 
       const g4Host1 = g4Server1.engine.getLiveRuntimeHost();
       assert.ok(g4Host1);
-      const g4Space = await g4Host1.cliService.createBunnySpace({
+      const g4Space = await createBunnySpaceForVerify(g4Host1, {
         name: 'W0-G4-Space',
         goal: 'Issue #28 baseline verification',
       });

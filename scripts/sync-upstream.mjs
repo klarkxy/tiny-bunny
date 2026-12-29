@@ -168,9 +168,26 @@ console.log(
   `${checkOnly ? "Checking" : "Applying"} ${patchFiles.length} upstream patch(es) from patches/upstream/:`,
 );
 
+function collectPatchedFiles(patchContent) {
+  const files = new Set();
+  for (const line of patchContent.split("\n")) {
+    if (line.startsWith("+++ b/")) {
+      files.add(line.slice(6).trim());
+    } else if (line.startsWith("--- a/")) {
+      files.add(line.slice(6).trim());
+    }
+  }
+  return files;
+}
+
+const allowedPatchedFiles = new Set();
+
 for (const patchName of patchFiles) {
   const patchPath = path.join(patchesDir, patchName);
   const patchContent = readNormalizedPatch(patchPath);
+  for (const relPath of collectPatchedFiles(patchContent)) {
+    allowedPatchedFiles.add(relPath);
+  }
 
   // Already applied cleanly?
   if (tryGit(["apply", "--reverse", "--check", "-"], submoduleDir, { input: patchContent })) {
@@ -192,6 +209,36 @@ for (const patchName of patchFiles) {
 
   runGit(["apply", "--3way", "-"], submoduleDir, { inherit: true, input: patchContent });
   console.log(`  [apply] ${patchName}`);
+}
+
+// Guard against stale tracked modifications left over from older trimmed patch revisions
+// (e.g. an earlier U5 patch that edited files since removed from patches/upstream/).
+// Inspect the union of staged (`diff --cached HEAD`) and unstaged (`diff`) tracked changes
+// with `core.quotepath=false` so neither leading porcelain spaces nor reverted-in-worktree
+// staged modifications (`MM`) can ever slip past.
+const trackedDirtyFiles = new Set();
+for (const args of [
+  ["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "HEAD"],
+  ["-c", "core.quotepath=false", "diff", "--name-only"],
+]) {
+  const out = runGit(args, submoduleDir).trim();
+  if (!out) continue;
+  for (const line of out.split(/\r?\n/u)) {
+    const relPath = line.trim();
+    if (relPath) trackedDirtyFiles.add(relPath);
+  }
+}
+if (trackedDirtyFiles.size > 0) {
+  const unexpectedDirtyFiles = [...trackedDirtyFiles].filter(
+    (relPath) => !allowedPatchedFiles.has(relPath),
+  );
+  if (unexpectedDirtyFiles.length > 0) {
+    throw new Error(
+      `Submodule ${submoduleRelPath} contains modified file(s) outside active patches/upstream/ (for example, stale hunks from an earlier patch revision):\n` +
+        unexpectedDirtyFiles.map((f) => `  - ${f}`).join("\n") +
+        `\nInspect your local changes in ${submoduleRelPath}, or run \`node scripts/sync-upstream.mjs --reset\` to cleanly re-apply active patches (note: \`--reset\` discards uncommitted local modifications in ${submoduleRelPath}).`,
+    );
+  }
 }
 
 console.log(
