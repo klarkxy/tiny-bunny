@@ -1,19 +1,14 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   accessSync,
-  chmodSync,
   closeSync,
   constants as fsConstants,
   existsSync,
-  mkdirSync,
   openSync,
   readFileSync,
   readSync,
   realpathSync,
-  renameSync,
   statSync,
-  unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -23,6 +18,7 @@ import type { RegisterAttachmentsInput } from '@tiny-bunny/core-contract';
 import type { Attachment, AttachmentRef } from '@tiny-bunny/shared-contract';
 
 import { canonicalizePathWithExistingAncestor, isSameOrSubpath } from '../data-dir.js';
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 import { HttpError } from './validation.js';
 
 export const MAX_ATTACHMENT_COUNT = 20;
@@ -269,46 +265,6 @@ function sameResolvedPath(currentRealPath: string, storedRealPath: string): bool
   return normalizeStoredRealPath(currentRealPath) === normalizeStoredRealPath(storedRealPath);
 }
 
-function writeJsonAtomic(filePath: string, data: unknown): void {
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const payload = `${JSON.stringify(data, null, 2)}\n`;
-  try {
-    writeFileSync(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
-    try {
-      chmodSync(tempPath, 0o600);
-    } catch {
-      // Best-effort on Windows.
-    }
-    let lastError: unknown;
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      try {
-        renameSync(tempPath, filePath);
-        return;
-      } catch (error) {
-        lastError = error;
-        const code = (error as NodeJS.ErrnoException | undefined)?.code;
-        if (attempt < 5 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
-          const until = Date.now() + 20 * attempt;
-          while (Date.now() < until) {
-            // brief Windows retry
-          }
-          continue;
-        }
-        throw error;
-      }
-    }
-    throw lastError;
-  } catch (error) {
-    try {
-      if (existsSync(tempPath)) unlinkSync(tempPath);
-    } catch {
-      // ignore
-    }
-    throw error;
-  }
-}
-
 function toUpstreamAttachment(ref: AttachmentRef, filePath: string): AttachmentInput {
   return {
     meta: {
@@ -387,7 +343,7 @@ export class AttachmentRegistry {
       schemaVersion: 1,
       records: Object.fromEntries(this.records.entries()),
     };
-    writeJsonAtomic(this.filePath, file);
+    writeJsonAtomic(this.filePath, file, { mode: 0o600 });
   }
 
   private validateAndInspectFile(rawPath: string): {
