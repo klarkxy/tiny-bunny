@@ -18,7 +18,6 @@ import type {
 import { MiniAppAgentGatewayError } from '../miniapp/agent-gateway.js';
 import type {
   Answer,
-  Attachment,
   AttachmentRef,
   CompactionInput,
   ComposerInput,
@@ -36,7 +35,6 @@ import type {
   SendConversationInput,
   SettingsChange,
   UpdateQueuedMessageInput,
-  Wish,
 } from '@tiny-bunny/shared-contract';
 
 import {
@@ -180,23 +178,6 @@ export async function readJsonBody(
   }
 }
 
-function validateAttachment(raw: unknown, index: number): Attachment {
-  if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', `attachments[${index}] must be an object.`);
-  }
-  assertOnlyKeys(raw, ['id', 'name', 'kind'], `attachments[${index}]`);
-  const id = requireNonEmptyString(raw.id, `attachments[${index}].id`, 256);
-  const name = requireNonEmptyString(raw.name, `attachments[${index}].name`, 512);
-  if (raw.kind !== 'file' && raw.kind !== 'image') {
-    throw new HttpError(
-      400,
-      'VALIDATION_ERROR',
-      `attachments[${index}].kind must be "file" or "image".`,
-    );
-  }
-  return { id, name, kind: raw.kind };
-}
-
 export function validateFolderRef(raw: unknown, label = 'folder'): FolderRef {
   if (!isPlainObject(raw)) {
     throw new HttpError(400, 'VALIDATION_ERROR', `${label} must be an object.`);
@@ -212,23 +193,6 @@ export function validateFolderRef(raw: unknown, label = 'folder'): FolderRef {
     );
   }
   return { id, name, kind: raw.kind };
-}
-
-export function validateWish(raw: unknown): Wish {
-  if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Wish body must be an object.');
-  }
-  assertOnlyKeys(raw, ['text', 'attachments', 'folders'], 'wish');
-  const text = requireNonEmptyString(raw.text, 'wish.text', 100_000);
-  if (!Array.isArray(raw.attachments)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'wish.attachments must be an array.');
-  }
-  if (!Array.isArray(raw.folders)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'wish.folders must be an array.');
-  }
-  const attachments = raw.attachments.map((item, idx) => validateAttachment(item, idx));
-  const folders = raw.folders.map((item, idx) => validateFolderRef(item, `folders[${idx}]`));
-  return { text, attachments, folders };
 }
 
 export function validatePermissionResponse(raw: unknown): PermissionResponse {

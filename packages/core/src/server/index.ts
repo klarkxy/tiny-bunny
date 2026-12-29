@@ -87,6 +87,5 @@ export {
   validateSendConversationInput,
   validateSettingsChange,
   validateUpdateQueuedMessageInput,
-  validateWish,
   verifyBearerToken,
 } from './validation.js';

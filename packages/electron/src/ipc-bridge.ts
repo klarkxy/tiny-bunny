@@ -78,7 +78,6 @@ import type {
   Settings,
   SettingsChange,
   UpdateQueuedMessageInput,
-  Wish,
 } from '@tiny-bunny/shared-contract'
 import type {
   CorePluginInstallInput,
@@ -711,24 +710,6 @@ function assertCliSkillPreviewSource(value: unknown): CoreSkillPreviewInput {
     throw new Error('技能链接仅支持远端 https:// 链接，不支持本地路径或明文 HTTP。')
   }
   return { url: parsed.toString() }
-}
-
-function assertWish(value: unknown): Wish {
-  if (!value || typeof value !== 'object') {
-    throw new Error('Invalid wish payload.')
-  }
-  const candidate = value as Partial<Wish>
-  if (typeof candidate.text !== 'string') {
-    throw new Error('Invalid wish.text.')
-  }
-  if (!Array.isArray(candidate.attachments) || !Array.isArray(candidate.folders)) {
-    throw new Error('Invalid wish attachments or folders.')
-  }
-  return {
-    text: candidate.text,
-    attachments: candidate.attachments,
-    folders: candidate.folders,
-  }
 }
 
 function assertAttachmentRefs(value: unknown, field: string): AttachmentRef[] {
@@ -1656,13 +1637,6 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
         },
       ],
       [
-        IPC_CHANNELS.wish,
-        (event, input) => {
-          assertTrustedSender(event)
-          return coreManager.wish(assertWish(input))
-        },
-      ],
-      [
         IPC_CHANNELS.turnOver,
         (event) => {
           assertTrustedSender(event)
@@ -1772,13 +1746,6 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           const validAppId = assertNonEmptyString(appId, 'appId')
           await miniAppViewManager?.closeMiniApp(validAppId)
           await coreManager.stopMiniApp(validAppId)
-        },
-      ],
-      [
-        IPC_CHANNELS.chatMiniApp,
-        (event, appId, input) => {
-          assertTrustedSender(event)
-          return coreManager.chatMiniApp(assertNonEmptyString(appId, 'appId'), assertWish(input))
         },
       ],
       [

@@ -77,7 +77,6 @@ import type {
   TurnOverConfirmation,
   TurnOverResult,
   UpdateQueuedMessageInput,
-  Wish,
 } from '@tiny-bunny/shared-contract';
 import {
   getActiveMiniAppLoopbackCredential,
@@ -4800,71 +4799,6 @@ export class TinyBunnyCoreEngine {
       );
     }
     return host;
-  }
-
-  async submitWish(wish: Wish): Promise<void> {
-    this.assertFoldersAuthorized(wish.folders);
-    const resolvedAttachments = this.attachments.tryResolveLegacy(wish.attachments);
-    const source: Conversation = { kind: 'bunny' };
-    const turnKey = BUNNY_CONVERSATION_ID;
-
-    await this.withConversationLock(turnKey, async () => {
-      if (this.isConversationBusy(turnKey)) {
-        throw new HttpError(
-          409,
-          'CONVERSATION_BUSY',
-          'Bunny is currently running; use steer or enqueue instead of aborting the active turn.',
-        );
-      }
-      if (!this.allowOfflineConversationExecutor) {
-        await this.ensureLiveExecutionReady(source);
-      }
-      this.startConversationTurnLocked({
-        conversationId: BUNNY_CONVERSATION_ID,
-        source,
-        turnKey,
-        text: wish.text,
-        attachmentRefs: resolvedAttachments.map((r) => r.ref),
-        legacyAttachments: wish.attachments,
-        resolvedAttachments,
-        folders: wish.folders,
-      });
-    });
-  }
-
-  async chatMiniApp(appId: string, wish: Wish): Promise<void> {
-    this.assertFoldersAuthorized(wish.folders);
-    const resolvedAttachments = this.attachments.tryResolveLegacy(wish.attachments);
-    const source: Conversation = { kind: 'miniapp', appId };
-    const conversationId = toMiniAppConversationId(appId);
-    const turnKey = `miniapp:${appId}`;
-
-    await this.withConversationLock(turnKey, async () => {
-      if (this.isConversationBusy(turnKey)) {
-        throw new HttpError(
-          409,
-          'CONVERSATION_BUSY',
-          `MiniApp "${appId}" conversation is currently running; use steer or enqueue instead.`,
-        );
-      }
-      const draftSnapshotBeforePreflight = this.miniAppGateway.getDraft(appId);
-      if (!this.allowOfflineConversationExecutor) {
-        await this.ensureLiveExecutionReady(source);
-      }
-      this.startConversationTurnLocked({
-        conversationId,
-        source,
-        turnKey,
-        text: wish.text,
-        attachmentRefs: resolvedAttachments.map((r) => r.ref),
-        legacyAttachments: wish.attachments,
-        resolvedAttachments,
-        folders: wish.folders,
-        ...(draftSnapshotBeforePreflight !== undefined
-          ? { clearMiniAppDraftSnapshot: draftSnapshotBeforePreflight }
-          : {}),
-      });
-    });
   }
 
   async sendConversationMessage(
