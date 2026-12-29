@@ -23,6 +23,29 @@ export {
 } from './event-log.js';
 
 export {
+  NativeQueueProjectionStore,
+  buildCompleteUpstreamReorderIds,
+  buildInFlightOpId,
+  collectUserApiQueueItemIdsForTurnOver,
+  computeAttachmentSignatureFromInputs,
+  computeAttachmentSignatureFromUpstream,
+  extractUpstreamQueueErrorCode,
+  hasRawHostPromptMarkers,
+  hasStructuredHostFolderSuffix,
+  isUserManageableNativeQueueItem,
+  mapUpstreamQueueError,
+  projectNativeQueueMessages,
+  sanitizeFallbackNativeQueueText,
+  type JournaledClearedQueueItem,
+  type NativeQueueItemMeta,
+  type NativeQueueSyncResult,
+  type PendingInvalidFolderCancellation,
+  type PendingNativeQueueEdit,
+  type PendingTurnOverQueueClear,
+  type PersistedInFlightOperation,
+} from './native-queue.js';
+
+export {
   TinyBunnyCoreEngine,
   type CoreRuntimeMode,
   type RuntimeLifecycleBridge,

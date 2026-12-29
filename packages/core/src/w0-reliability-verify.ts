@@ -1875,14 +1875,29 @@ export async function runW0ReliabilityVerify(): Promise<void> {
           name: 'W0 Mock Local Provider',
           protocol: 'openai-completions',
           baseUrl: mockLlm.baseUrl,
+          apiKey: mockLlm.apiKey,
           models: [{ id: 'w0-bunny-model' }],
           enabled: true,
         }),
       });
       assert.equal(configRes.status, 200, configRes.body);
+      const createdProvider = configRes.json<{ id: string }>();
+      assert.ok(createdProvider.id);
+      const selectModelRes = await rawHttpRequest({
+        port: g3Server.port,
+        method: 'POST',
+        path: '/v1/cli/account/models/select',
+        headers: authHeaders(g3Server.ownerToken, g3Server.port),
+        body: JSON.stringify({
+          conversationId: 'bunny',
+          selection: { providerId: createdProvider.id, modelId: 'w0-bunny-model' },
+        }),
+      });
+      assert.equal(selectModelRes.status, 200, selectModelRes.body);
 
       const liveHost3 = g3Server.engine.getLiveRuntimeHost();
       assert.ok(liveHost3, 'Configuring provider in auto mode must activate live runtime');
+      const origSendMessage3 = liveHost3.cliService.sendMessage.bind(liveHost3.cliService);
 
       let g3SendCount = 0;
       let g3Mode:
@@ -2041,8 +2056,39 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       await g3Server.engine.waitForIdle();
       assert.equal(g3SendCount, 1, 'Admitted requestId replay must never execute twice');
 
-      // 3C. Enqueue a pending message, then verify quota-error, empty-done, and truncated streams
-      // NEVER write fake final, NEVER write "已收到你的请求。", and NEVER silently consume the queue!
+      // 3C. Enqueue a pending message behind an active upstream turn and pause the native queue
+      // via `stopCurrent` so `req-45-queue-keep` sits durably pending in upstream SQLite, then verify
+      // quota-error, empty-done, and truncated streams NEVER write fake final, NEVER write
+      // "已收到你的请求。", and NEVER silently consume the preserved native queue!
+      const g3HoldTurnStarted = createDeferred();
+      const g3HoldTurnGate = createDeferred();
+      mockLlm.setHandler(async (req) => {
+        const fullText = flattenMessageText(req.messages);
+        if (fullText.includes('G3-HOLD-FOR-QUEUE-PAUSE')) {
+          g3HoldTurnStarted.resolve();
+          return { text: 'held', waitBeforeFinish: g3HoldTurnGate.promise };
+        }
+        return { text: 'ok' };
+      });
+      const syntheticSendMessage3 = liveHost3.cliService.sendMessage;
+      liveHost3.cliService.sendMessage = origSendMessage3;
+
+      const holdSend = await rawHttpRequest({
+        port: g3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(g3Server.ownerToken, g3Server.port),
+        body: JSON.stringify({
+          requestId: 'req-45-hold-turn',
+          deliveryMode: 'send',
+          text: 'G3-HOLD-FOR-QUEUE-PAUSE',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(holdSend.status, 200);
+      await withTimeout(g3HoldTurnStarted.promise, 'hold turn to start before enqueueing');
+
       const enqHold = await rawHttpRequest({
         port: g3Server.port,
         method: 'POST',
@@ -2057,6 +2103,31 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         }),
       });
       assert.equal(enqHold.status, 200);
+
+      const stopHold = await rawHttpRequest({
+        port: g3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/stop',
+        headers: authHeaders(g3Server.ownerToken, g3Server.port),
+      });
+      assert.equal(stopHold.status, 204);
+      g3HoldTurnGate.resolve();
+      await g3Server.engine.waitForIdle();
+      await waitUntil(
+        async () => {
+          const q = (
+            await rawHttpRequest({
+              port: g3Server.port,
+              method: 'GET',
+              path: '/v1/conversations/bunny/queue',
+              headers: authHeaders(g3Server.ownerToken, g3Server.port),
+            })
+          ).json<ConversationQueue>();
+          return q.messages.length === 1;
+        },
+        'native queue preserves pending item after stopping active turn',
+      );
+      liveHost3.cliService.sendMessage = syntheticSendMessage3;
 
       const g3Sse = await connectSse({
         port: g3Server.port,

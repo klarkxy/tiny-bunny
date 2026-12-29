@@ -2144,6 +2144,12 @@ export async function runM1ServerVerify(options: {
     }
 
     // 15. P0: Production capability tiers + dual MiniApp hidden runtime session isolation & rotation
+    const savedP0LiveEnv: Record<string, string | undefined> = {
+      MINIMAX_API_KEY: process.env.MINIMAX_API_KEY,
+      MINIMAX_CODING_API_KEY: process.env.MINIMAX_CODING_API_KEY,
+    };
+    delete process.env.MINIMAX_API_KEY;
+    delete process.env.MINIMAX_CODING_API_KEY;
     const p0LiveDir = path.join(dataDir, 'p0-live-tiers-check');
     let failLiveHiddenSessionRotation = false;
     let liveHiddenSessionSeq = 0;
@@ -2343,6 +2349,45 @@ export async function runM1ServerVerify(options: {
       ]);
       assert.ok(gamma1 && gamma2 && gamma1.runtimeSessionId === gamma2.runtimeSessionId);
 
+      // #53: In live mode, native upstream queue is the single source of truth with NO silent fallback
+      // to Core's local `state.queues`. Enqueueing without any runnable live model must fail closed (503).
+      assert.equal(
+        p0LiveServer.engine.cliAccount.hasRunnableRuntimeSource(),
+        false,
+        'Isolated P0 live server must have no runnable runtime source before fail-closed 503 enqueue check',
+      );
+      const liveEnqRes = await rawHttpRequest({
+        port: p0LiveServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        body: JSON.stringify({
+          requestId: 'req-live-queue-no-model',
+          deliveryMode: 'enqueue',
+          text: 'MustFailClosedWithoutRunnableModel',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(
+        liveEnqRes.status,
+        503,
+        'Live enqueue without a runnable model must fail closed with 503 instead of writing to a local fallback queue',
+      );
+      const liveQueueRead = (
+        await rawHttpRequest({
+          port: p0LiveServer.port,
+          method: 'GET',
+          path: '/v1/conversations/bunny/queue',
+          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        })
+      ).json<ConversationQueue>();
+      assert.equal(
+        liveQueueRead.messages.length,
+        0,
+        'Native queue projection must stay clean after fail-closed 503 enqueue',
+      );
+
       // #17 & #11: Model changes against unified CliAccountService provider catalog refresh
       // capabilityTiers.roles immediately and clearing detail override resets fingerprint.
       const createRolesProviderRes = await rawHttpRequest({
@@ -2405,35 +2450,6 @@ export async function runM1ServerVerify(options: {
         'Switching detail back to inheritWorker must clear detail override from runtime sync',
       );
 
-      // #1: Enqueue a message in Core queue while live runtime is active and verify GET /queue never wipes it.
-      const liveEnqRes = await rawHttpRequest({
-        port: p0LiveServer.port,
-        method: 'POST',
-        path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
-        body: JSON.stringify({
-          requestId: 'req-live-queue-survive',
-          deliveryMode: 'enqueue',
-          text: 'MustNotBeWipedByUpstreamSync',
-          attachments: [],
-          folders: [],
-        }),
-      });
-      assert.equal(liveEnqRes.status, 200);
-      const liveQueueRead = (
-        await rawHttpRequest({
-          port: p0LiveServer.port,
-          method: 'GET',
-          path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
-        })
-      ).json<ConversationQueue>();
-      assert.equal(
-        liveQueueRead.messages.length,
-        1,
-        'Core persisted queue must remain the single source of truth and never be wiped by empty upstream queue',
-      );
-
       await p0LiveServer.close();
 
       // #2: Restart Core on the same dataDir and verify beta-app reuses its persisted hidden runtime session.
@@ -2458,13 +2474,17 @@ export async function runM1ServerVerify(options: {
             headers: authHeaders(p0LiveRestarted.ownerToken, p0LiveRestarted.port),
           })
         ).json<ConversationQueue>();
-        assert.equal(queueAfterLiveRestart.messages.length, 1);
+        assert.equal(queueAfterLiveRestart.messages.length, 0);
       } finally {
         await p0LiveRestarted.close().catch(() => undefined);
       }
       pass('P0 capability tiers, role/override sync, dual MiniApp hidden session persistence/isolation/rotation/rollback verified');
     } finally {
       await p0LiveServer.close().catch(() => undefined);
+      for (const [key, value] of Object.entries(savedP0LiveEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     }
 
     // 16. P0: Native attachment registration (image/video/file) & folder grant revocation real rejection
