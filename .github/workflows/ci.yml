@@ -77,6 +77,7 @@ jobs:
           pnpm run verify:m2
           pnpm run verify:w0-reliability
           pnpm run verify:w2-roles-collab
+          pnpm run verify:w2-board-artifacts
 
   miniapp-and-shell-checks:
     name: MiniApp & Electron Shell Checks
