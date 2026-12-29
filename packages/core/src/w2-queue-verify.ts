@@ -1337,10 +1337,16 @@ export async function runW2QueueVerification(): Promise<void> {
         const workerGate = createDeferred();
         const reportTurnStarted = createDeferred();
         const reportTurnGate = createDeferred();
+        const idleWorkerStarted = createDeferred();
+        const idleWorkerGate = createDeferred();
+        const idleWakeReportStarted = createDeferred();
+        const idleWakeReportGate = createDeferred();
 
         let userQueuedExecuted = 0;
         let reportWakeExecuted = 0;
         let secondUserQueuedExecuted = 0;
+        let idleWakeReportExecuted = 0;
+        let thirdUserQueuedExecuted = 0;
 
         mockLlm.setHandler(async (req) => {
           const isBunny = req.toolNames.includes('send_to_user');
@@ -1348,7 +1354,11 @@ export async function runW2QueueVerification(): Promise<void> {
           const latest = lastUserMessageText(req.messages);
 
           if (!isBunny) {
-            // Background worker session
+            // Background worker sessions
+            if (latest.includes('G3-IDLE-WAKE-TASK')) {
+              idleWorkerStarted.resolve();
+              return { text: 'WORKER-G3-IDLE-WAKE-OK', waitBeforeFinish: idleWorkerGate.promise };
+            }
             workerStarted.resolve();
             return { text: 'WORKER-G3-FINISHED-OK', waitBeforeFinish: workerGate.promise };
           }
@@ -1367,6 +1377,18 @@ export async function runW2QueueVerification(): Promise<void> {
             secondUserQueuedExecuted += 1;
             return bunnyOrPlainReply(true, 'G3-USER-Q2-AFTER-REPORT-ANSWERED');
           }
+          if (latest.includes('G3-USER-DURING-IDLE-WAKE-Q3')) {
+            thirdUserQueuedExecuted += 1;
+            return bunnyOrPlainReply(true, 'G3-USER-Q3-AFTER-IDLE-WAKE-ANSWERED');
+          }
+          if (latest.includes('WORKER-G3-IDLE-WAKE-OK') || latest.includes('G3-IDLE-WAKE-TASK')) {
+            idleWakeReportExecuted += 1;
+            idleWakeReportStarted.resolve();
+            return {
+              ...bunnyOrPlainReply(true, 'G3-IDLE-WAKE-REPORT-DELIVERED'),
+              waitBeforeFinish: idleWakeReportGate.promise,
+            };
+          }
           if (latest.includes('WORKER-G3-FINISHED-OK') || latest.includes('task-report') || latest.includes('G3-BG-TASK')) {
             reportWakeExecuted += 1;
             reportTurnStarted.resolve();
@@ -1378,6 +1400,11 @@ export async function runW2QueueVerification(): Promise<void> {
           return bunnyOrPlainReply(true, 'G3-FALLBACK-OK');
         });
 
+        const g3Sse = await connectSse<CoreEvent>({
+          port: server.port,
+          token: server.ownerToken,
+          path: '/v1/events',
+        });
         const g3WatchAbort = new AbortController();
         const reportParked = createDeferred();
         let createdAssignSessionId = '';
@@ -1487,8 +1514,25 @@ export async function runW2QueueVerification(): Promise<void> {
         await withTimeout(reportTurnStarted.promise, 'G3 report wake turn to start');
 
         // 5. WHILE `<task-report>` turn is running on Bunny main session:
+        //    - Public `GET /v1/snapshot` MUST report `bunny.status.state === 'working'` so Renderer
+        //      routes concurrent input through `enqueue`/`steer` instead of `send` (Refs #38);
         //    - Plain user `send` MUST be rejected with 409 CONVERSATION_BUSY (never clobbering `<task-report>`);
         //    - User `enqueue` MUST queue cleanly behind `<task-report>` and execute right after!
+        await waitUntil(
+          async () => {
+            const snap = (
+              await rawHttpRequest({
+                port: server.port,
+                method: 'GET',
+                path: '/v1/snapshot',
+                headers: authHeaders(server.ownerToken, server.port),
+              })
+            ).json<{ state: { bunny: { status: { state: string } } } }>();
+            return snap.state.bunny.status.state === 'working';
+          },
+          'GET /v1/snapshot bunny.status.state === working during handoff task_report wake turn',
+          10_000,
+        );
         const busyDuringReport = await rawHttpRequest({
           port: server.port,
           method: 'POST',
@@ -1545,9 +1589,91 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.equal(userQueuedExecuted, 1, 'Concurrent user Q1 must execute exactly once');
         assert.equal(reportWakeExecuted, 1, 'Concurrent task_report wake must execute exactly once');
         assert.equal(secondUserQueuedExecuted, 1, 'User Q2 enqueued during task_report must execute exactly once');
+
+        // 6. Idle-to-wake `<task-report>` regression (exact #38 real-model bug):
+        //    When Bunny is completely idle/background and an upstream background `<task-report>`
+        //    wake turn starts on `bunnyMainSessionId`, Core MUST immediately transition
+        //    `bunny.status.state` to `'working'` AND emit `status.changed` over SSE!
+        await waitUntil(
+          () => server.engine.getSnapshot().state.bunny.status.state === 'idle',
+          'Bunny to settle back to idle before idle-to-wake test',
+          10_000,
+        );
+        const sseCursorBeforeIdleWake = g3Sse.events.length;
+        await bound.createAssignment({
+          callerSessionId: bunnyRoot.mainSessionId,
+          space: space.space.id,
+          title: 'G3-IDLE-WAKE-TASK',
+          content: 'Finish idle-wake work for G3-IDLE-WAKE-TASK',
+          userWords: 'Run G3-IDLE-WAKE-TASK',
+          doneWhen: ['WORKER-G3-IDLE-WAKE-OK'],
+        });
+        await withTimeout(idleWorkerStarted.promise, 'G3 idle-wake worker to start');
+        idleWorkerGate.resolve();
+        await withTimeout(idleWakeReportStarted.promise, 'G3 idle-to-wake report turn to start');
+
+        await waitUntil(
+          async () => {
+            const snap = (
+              await rawHttpRequest({
+                port: server.port,
+                method: 'GET',
+                path: '/v1/snapshot',
+                headers: authHeaders(server.ownerToken, server.port),
+              })
+            ).json<{ state: { bunny: { status: { state: string } } } }>();
+            const sawWorkingSse = g3Sse.events
+              .slice(sseCursorBeforeIdleWake)
+              .some(
+                (ev) =>
+                  ev.type === 'status.changed' &&
+                  ev.source.kind === 'bunny' &&
+                  ev.status.state === 'working',
+              );
+            return snap.state.bunny.status.state === 'working' && sawWorkingSse;
+          },
+          'GET /v1/snapshot working + SSE status.changed(working) during idle-to-wake task_report',
+          10_000,
+        );
+
+        const q3DuringIdleWake = await rawHttpRequest({
+          port: server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(server.ownerToken, server.port),
+          body: JSON.stringify({
+            requestId: 'g3-user-q3-idle-wake',
+            deliveryMode: 'enqueue',
+            text: 'G3-USER-DURING-IDLE-WAKE-Q3',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        assert.equal(q3DuringIdleWake.status, 200);
+
+        idleWakeReportGate.resolve();
+        await waitUntil(
+          () => {
+            const replies = server.engine
+              .getSnapshot()
+              .state.bunny.messages.filter((m) => m.kind === 'assistant')
+              .map(msgText);
+            return (
+              replies.some((t) => t.includes('G3-IDLE-WAKE-REPORT-DELIVERED')) &&
+              replies.some((t) => t.includes('G3-USER-Q3-AFTER-IDLE-WAKE-ANSWERED')) &&
+              server.engine.getSnapshot().state.bunny.status.state === 'idle'
+            );
+          },
+          'idle-to-wake report + Q3 completed and Bunny returned to idle',
+          20_000,
+        );
+        await server.engine.waitForIdle();
+        assert.equal(idleWakeReportExecuted, 1, 'Idle-to-wake report must execute exactly once');
+        assert.equal(thirdUserQueuedExecuted, 1, 'User Q3 enqueued during idle-to-wake must execute once');
         } finally {
           g3WatchAbort.abort();
           await g3EventWatch.catch(() => undefined);
+          await g3Sse.close().catch(() => undefined);
         }
       } finally {
         await server.close();
@@ -3818,6 +3944,208 @@ export async function runW2QueueVerification(): Promise<void> {
         }
       }
       pass('Group 6: Verifier + Margo Round 1 P1/P2 regressions (direct-send crash, observer/stop deadlock, close() inFlight survival, crash-before-meta folder auth, TOCTOU re-grant, pending edit reconciliation, rollback & cleanup) verified');
+    }
+
+    // =========================================================================
+    // CHECK GROUP 6C: External Wake-Turn Busy Status Edge Cases (Refs #38)
+    // =========================================================================
+    {
+      const g6cData = resolveIsolatedDataDir(path.join(runRoot, 'g6c-data'));
+      const g6cWorkspace = path.join(runRoot, 'g6c-workspace');
+      mkdirSync(g6cWorkspace, { recursive: true });
+      writeMockConfigYaml(g6cData, mockLlm.baseUrl, mockLlm.apiKey);
+
+      const s1 = await startCoreServer({
+        dataDir: g6cData,
+        runtimeMode: 'live',
+        enableLiveMcp: false,
+        writeIpcFile: false,
+        defaultWorkspaceDir: g6cWorkspace,
+      });
+      const sse = await connectSse<CoreEvent>({
+        port: s1.port,
+        token: s1.ownerToken,
+        path: '/v1/events',
+      });
+      try {
+        const host = s1.engine.getLiveRuntimeHost();
+        assert.ok(host);
+        const bunnyRoot = await host.cliService.getBunnyRoot();
+        const bunnySid = bunnyRoot.mainSessionId;
+
+        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'idle');
+
+        // 1. Silent external wake finish (`projected === 0`) MUST enter `working` and restore `idle`.
+        const sseBeforeSilent = sse.events.length;
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.start',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-silent-1', source: 'communication' },
+        });
+        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'working');
+        await waitUntil(
+          () =>
+            sse.events
+              .slice(sseBeforeSilent)
+              .some(
+                (ev) =>
+                  ev.type === 'status.changed' &&
+                  ev.source.kind === 'bunny' &&
+                  ev.status.state === 'working',
+              ),
+          'SSE status.changed(working) on silent external wake start',
+          5_000,
+        );
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.finish',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-silent-1', silent: true },
+        });
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'idle',
+          'Silent external wake finish must restore idle instead of sticking in working',
+        );
+
+        // 2. `session.error` and `session.abort` exits MUST cleanly restore `idle`.
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.start',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-err-1' },
+        });
+        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'working');
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.error',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-err-1', error: 'simulated wake error' },
+        });
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'idle',
+          'External wake session.error must restore idle',
+        );
+
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.start',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-abort-1' },
+        });
+        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'working');
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.abort',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-abort-1' },
+        });
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'idle',
+          'External wake session.abort must restore idle',
+        );
+
+        // 3. Prior terminal `stopped` status MUST be preserved across silent/error wake & untracked finish.
+        const stopRes = await rawHttpRequest({
+          port: s1.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/stop',
+          headers: authHeaders(s1.ownerToken, s1.port),
+          body: JSON.stringify({}),
+        });
+        assert.equal(stopRes.status, 204);
+        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'stopped');
+
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.finish',
+          payload: { sessionId: bunnySid, turnId: 'g6c-untracked-finish', silent: true },
+        });
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'stopped',
+          'Untracked session.finish must never clobber stopped status',
+        );
+
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.start',
+          payload: {
+            sessionId: bunnySid,
+            turnId: 'g6c-wake-over-stopped-1',
+            source: 'background-task-delivery',
+          },
+        });
+        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'working');
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.finish',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-over-stopped-1', silent: true },
+        });
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'stopped',
+          'Silent wake over prior stopped status must restore stopped',
+        );
+
+        // 4. Late `session.finish(T1)` after newer `session.start(T2)` MUST NOT drop `working` early.
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.start',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-race-t1' },
+        });
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.start',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-race-t2' },
+        });
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.finish',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-race-t1', silent: true },
+        });
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'working',
+          'Late finish of superseded wake turn T1 must NOT prematurely drop working while T2 is active',
+        );
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.finish',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-race-t2', silent: true },
+        });
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'stopped',
+          'Finishing T2 must restore pre-T1 priorStatus (stopped), not intermediate working',
+        );
+
+        // 5. Graceful `close()` mid-external-wake MUST restore non-working status before persisting `state.json`.
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.start',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-close-1' },
+        });
+        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'working');
+      } finally {
+        await sse.close().catch(() => undefined);
+        await s1.close();
+      }
+
+      const stateJsonPath = path.join(g6cData, 'state.json');
+      const persistedAfterClose = JSON.parse(readFileSync(stateJsonPath, 'utf8')) as {
+        bunny: { status: { state: string; label: string } };
+      };
+      assert.equal(
+        persistedAfterClose.bunny.status.state,
+        'stopped',
+        'Graceful close() mid-external-wake must restore prior status before persisting state.json',
+      );
+
+      // 6. Crash recovery: stale persisted `status.state === 'working'` with no active upstream turn
+      //    MUST normalize cleanly on restart.
+      persistedAfterClose.bunny.status = { state: 'working', label: '正在处理中' };
+      writeFileSync(stateJsonPath, JSON.stringify(persistedAfterClose, null, 2), 'utf8');
+      const s2 = await startCoreServer({
+        dataDir: g6cData,
+        runtimeMode: 'live',
+        enableLiveMcp: false,
+        writeIpcFile: false,
+        defaultWorkspaceDir: g6cWorkspace,
+      });
+      try {
+        assert.equal(
+          s2.engine.getSnapshot().state.bunny.status.state,
+          'idle',
+          'Restart reconciliation must clear stale persisted working status when upstream has no active turn',
+        );
+      } finally {
+        await s2.close();
+      }
+      pass('Group 6C: External wake-turn busy status edge cases (silent/error/abort exit, stopped preservation, superseded T1/T2 race, graceful close & crash recovery) verified');
     }
 
     // =========================================================================
