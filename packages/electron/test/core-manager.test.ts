@@ -460,6 +460,7 @@ describe('CoreManager probing and reactive retry', () => {
     const dataDir = makeDataDir()
     let wishCount = 0
     let sendMsgAttempts = 0
+    let replyAttempts = 0
     let agentRunCount = 0
     let dropNextWrite = true
 
@@ -485,6 +486,11 @@ describe('CoreManager probing and reactive retry', () => {
           }
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ mode: 'started', requestId: 'req-idempotent-1' }))
+          return true
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/miniapps/app-1/agent/reply') {
+          replyAttempts += 1
+          req.socket.destroy()
           return true
         }
         if (req.method === 'POST' && url.pathname === '/v1/miniapps/app-1/agent/run') {
@@ -525,11 +531,74 @@ describe('CoreManager probing and reactive retry', () => {
     assert.equal(sendMsgAttempts, 2)
     assert.equal((msgRes as unknown as { requestId?: string }).requestId, 'req-idempotent-1')
 
-    // 3. Non-idempotent streamMiniAppAgentRun encountering pre-header ECONNRESET MUST NOT auto-retry.
+    // 3. replyMiniAppAgent carries a permission requestId (NOT a dedup key) and MUST NOT retry on ECONNRESET.
+    await assert.rejects(() =>
+      cm.replyMiniAppAgent('app-1', { requestId: 'perm-req-1', decision: 'allowOnce' } as never),
+    )
+    assert.equal(replyAttempts, 1, 'replyMiniAppAgent must not auto-retry on ECONNRESET')
+
+    // 4. Non-idempotent streamMiniAppAgentRun encountering pre-header ECONNRESET MUST NOT auto-retry.
     await assert.rejects(
       () => cm.streamMiniAppAgentRun('app-1', { prompt: 'once only' } as never),
       (err: unknown) => err instanceof CoreHttpError && err.errorCode === 'AGENT_UNAVAILABLE',
     )
     assert.equal(agentRunCount, 1, 'streamMiniAppAgentPost must not auto-retry on ECONNRESET')
+  })
+
+  it('SSE reconnect verifies descriptor after graceful server shutdown without spurious ECONNREFUSED', async () => {
+    const dataDir = makeDataDir()
+    let activeSseRes: http.ServerResponse | undefined
+
+    const srv1 = await startMockCoreServer({
+      ownerToken: 'tok-graceful-1',
+      onRequest: (req, res, url) => {
+        if (req.method === 'GET' && url.pathname === '/v1/events') {
+          activeSseRes = res
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.write(
+            `data: ${JSON.stringify({ type: 'connected', cursor: 'g1', at: new Date().toISOString() })}\n\n`,
+          )
+          return true
+        }
+        return false
+      },
+    })
+    cleanupServers.push(srv1)
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-graceful-1')
+
+    const cm = new CoreManager({ dataDir })
+    cleanupManagers.push(cm)
+
+    const cursors: string[] = []
+    const errors: Error[] = []
+    const unsub = cm.subscribeEvents({}, (ev) => cursors.push(ev.cursor), {
+      onError: (err) => errors.push(err),
+    })
+
+    await waitFor(() => cursors.includes('g1'))
+
+    // Simulate graceful Core shutdown: end SSE stream cleanly, close srv1, start srv2.
+    const srv2 = await startMockCoreServer({
+      ownerToken: 'tok-graceful-2',
+      onRequest: (req, res, url) => {
+        if (req.method === 'GET' && url.pathname === '/v1/events') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.write(
+            `data: ${JSON.stringify({ type: 'connected', cursor: 'g2', at: new Date().toISOString() })}\n\n`,
+          )
+          return true
+        }
+        return false
+      },
+    })
+    cleanupServers.push(srv2)
+    writeIpcDescriptor(dataDir, srv2.port, 'tok-graceful-2')
+    activeSseRes?.end()
+    await srv1.close()
+
+    await waitFor(() => cursors.includes('g2'))
+    assert.equal(errors.length, 0, 'graceful shutdown reconnect should verify descriptor without spurious errors')
+
+    unsub()
   })
 })

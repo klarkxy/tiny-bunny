@@ -296,10 +296,8 @@ function isConnectionRefusedError(error: unknown): boolean {
   return getTransportErrorCode(error) === 'ECONNREFUSED'
 }
 
-function hasIdempotentRequestId(body: unknown): boolean {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return false
-  const requestId = (body as { readonly requestId?: unknown }).requestId
-  return typeof requestId === 'string' && requestId.trim().length > 0
+function isTimeoutError(error: unknown): boolean {
+  return getTransportErrorCode(error) === 'ETIMEDOUT'
 }
 
 function stripWindowsExtendedPrefix(inputPath: string): string {
@@ -594,7 +592,9 @@ export class CoreManager {
     const existing = readDescriptorFile(this.ipcPath)
     if (existing && isProcessAlive(existing.pid) && (await this.probeDescriptor(existing))) {
       this.descriptor = existing
-      this.ownedSidecar = false
+      if (!this.child || existing.pid !== this.child.pid) {
+        this.ownedSidecar = false
+      }
       this.emitStatus()
       return existing
     }
@@ -777,7 +777,11 @@ export class CoreManager {
       )
 
       req.on('timeout', () => {
-        req.destroy(new Error(`Core request timed out: ${method} ${routePath}`))
+        const timeoutError = new Error(
+          `Core request timed out: ${method} ${routePath}`,
+        ) as NodeJS.ErrnoException
+        timeoutError.code = 'ETIMEDOUT'
+        req.destroy(timeoutError)
       })
       req.on('error', (error) => reject(error))
       if (payload !== undefined) {
@@ -799,15 +803,13 @@ export class CoreManager {
     } catch (error) {
       const isAuthRetry = error instanceof CoreHttpError && error.statusCode === 401
       const isTransportError = isRetryableTransportError(error)
-      const canRetryAmbiguousDrop =
-        method === 'GET' ||
-        options?.retryOnTransportError === true ||
-        hasIdempotentRequestId(body)
+      const isTimeout = isTimeoutError(error)
+      const canRetryAmbiguousDrop = method === 'GET' || options?.retryOnTransportError === true
       const isTransportRetry =
         options?.retryOnTransportError !== false &&
         isTransportError &&
         (isConnectionRefusedError(error) || canRetryAmbiguousDrop)
-      if (isAuthRetry || isTransportError) {
+      if (isAuthRetry || isTransportError || isTimeout) {
         this.invalidateDescriptor(descriptor)
       }
       if ((!isAuthRetry && !isTransportRetry) || this.stopping) {
@@ -844,10 +846,13 @@ export class CoreManager {
     conversationId: ConversationId,
     input: SendConversationInput,
   ): Promise<SendConversationResult> {
+    const hasDedupRequestId =
+      typeof input.requestId === 'string' && input.requestId.trim().length > 0
     return this.request<SendConversationResult>(
       'POST',
       `/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
       input,
+      hasDedupRequestId ? { retryOnTransportError: true } : undefined,
     )
   }
 
@@ -2260,8 +2265,11 @@ export class CoreManager {
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
     let backoffMs = 400
 
+    let isReconnect = false
+
     const scheduleReconnect = () => {
       if (closed || this.stopping || reconnectTimer) return
+      isReconnect = true
       const wait = backoffMs
       backoffMs = Math.min(backoffMs * 2, 5_000)
       reconnectTimer = setTimeout(() => {
@@ -2274,7 +2282,7 @@ export class CoreManager {
       if (closed || this.stopping) return
       let descriptor: CoreIpcDescriptor
       try {
-        descriptor = await this.ensureDescriptor()
+        descriptor = await this.ensureDescriptor(isReconnect)
       } catch (error) {
         options.onDescriptorError?.()
         options.onError?.(error instanceof Error ? error : new Error(String(error)))
@@ -2291,6 +2299,7 @@ export class CoreManager {
           port: descriptor.port,
           path: options.buildPath(),
           method: 'GET',
+          agent: false,
           headers: {
             Authorization: `Bearer ${descriptor.ownerToken}`,
             Accept: 'text/event-stream',
@@ -2359,7 +2368,9 @@ export class CoreManager {
           })
           res.on('error', (error) => {
             if (!closed && !this.stopping) {
-              this.invalidateDescriptor(descriptor)
+              if (isConnectionRefusedError(error)) {
+                this.invalidateDescriptor(descriptor)
+              }
               options.onDisconnect?.()
               options.onError?.(error)
               scheduleReconnect()
@@ -2371,7 +2382,9 @@ export class CoreManager {
       currentReq = req
       req.on('error', (error) => {
         if (!closed && !this.stopping) {
-          this.invalidateDescriptor(descriptor)
+          if (isConnectionRefusedError(error)) {
+            this.invalidateDescriptor(descriptor)
+          }
           options.onDisconnect?.()
           options.onError?.(error)
           scheduleReconnect()
