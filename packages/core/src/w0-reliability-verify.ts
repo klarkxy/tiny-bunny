@@ -1101,13 +1101,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
 
       const runningTasks = (
         await rawHttpRequest({
-          port: activeG1Server1.port,
+          port: g1Server1.port,
           method: 'GET',
           path: '/v1/tasks',
-          headers: authHeaders(
-            activeG1Server1.ownerToken,
-            activeG1Server1.port,
-          ),
+          headers: authHeaders(g1Server1.ownerToken, g1Server1.port),
         })
       ).json<Task[]>();
       const activeTask = runningTasks.find((t) => t.state === 'running');
@@ -1130,9 +1127,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'background task report to reflow into Bunny main conversation without any new user message',
         25_000,
       );
-      await activeG1Server1.engine.waitForIdle();
+      await g1Server1.engine.waitForIdle();
 
-      const snapAfterReport = activeG1Server1.engine.getSnapshot();
+      const snapAfterReport = g1Server1.engine.getSnapshot();
       const reportMatches = snapAfterReport.state.bunny.messages.filter(
         (m) => m.kind === 'assistant' && m.text.includes('DELIVERABLE-W0-56'),
       );
@@ -1146,16 +1143,15 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         1,
         `Bunny must be woken exactly once for the completed background task; got ${bunnyReportWakes}`,
       );
-      const activeSse1 = sse1;
       await waitUntil(
         () =>
-          activeSse1.events.some(
+          sse1?.events.some(
             (ev) =>
               ev.type === 'message.upsert' &&
               ev.source.kind === 'bunny' &&
               ev.message.kind === 'assistant' &&
               ev.message.text.includes('DELIVERABLE-W0-56'),
-          ),
+          ) ?? false,
         'SSE stream to deliver message.upsert for the reflowed background report',
         5_000,
       );
@@ -1274,23 +1270,22 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       await g1Server1.engine.waitForIdle();
 
       // Reopen SSE with `afterCursor` to verify UI close/reopen receives missed concurrent report once!
-      const activeSse2 = await connectSse({
+      sse2 = await connectSse({
         port: g1Server1.port,
         token: g1Server1.ownerToken,
         afterCursor: cursorBeforeUiClose,
       });
-      sse2 = activeSse2;
       await waitUntil(
         () =>
-          activeSse2.events.some(
+          sse2?.events.some(
             (ev) =>
               ev.type === 'message.upsert' &&
               ev.source.kind === 'bunny' &&
               msgText(ev.message).includes('CONCURRENT-REPORT-OK'),
-          ),
+          ) ?? false,
         'reconnected SSE client to replay missed report from afterCursor',
       );
-      await activeSse2.close();
+      await sse2.close();
       sse2 = undefined;
 
       const msgsAfterConcurrent =
@@ -1838,7 +1833,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         `interruptTurn on already-stopped task must return not-running; got ${JSON.stringify(notRunningRes)}`,
       );
       const stopAssignment = boundTools.stopAssignment;
-      assert.ok(stopAssignment, 'boundTools.stopAssignment must be defined');
+      assert.ok(stopAssignment, 'stopAssignment tool must be bound');
       await assert.rejects(
         () =>
           stopAssignment({
@@ -2048,16 +2043,36 @@ export async function runW0ReliabilityVerify(): Promise<void> {
           name: 'W0 Mock Local Provider',
           protocol: 'openai-completions',
           baseUrl: mockLlm.baseUrl,
+          apiKey: mockLlm.apiKey,
           models: [{ id: 'w0-bunny-model' }],
           enabled: true,
         }),
       });
       assert.equal(configRes.status, 200, configRes.body);
+      const createdProvider = configRes.json<{ id: string }>();
+      assert.ok(createdProvider.id);
+      const selectModelRes = await rawHttpRequest({
+        port: g3Server.port,
+        method: 'POST',
+        path: '/v1/cli/account/models/select',
+        headers: authHeaders(g3Server.ownerToken, g3Server.port),
+        body: JSON.stringify({
+          conversationId: 'bunny',
+          selection: {
+            providerId: createdProvider.id,
+            modelId: 'w0-bunny-model',
+          },
+        }),
+      });
+      assert.equal(selectModelRes.status, 200, selectModelRes.body);
 
       const liveHost3 = g3Server.engine.getLiveRuntimeHost();
       assert.ok(
         liveHost3,
         'Configuring provider in auto mode must activate live runtime',
+      );
+      const origSendMessage3 = liveHost3.cliService.sendMessage.bind(
+        liveHost3.cliService,
       );
 
       let g3SendCount = 0;
@@ -2236,8 +2251,42 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'Admitted requestId replay must never execute twice',
       );
 
-      // 3C. Enqueue a pending message, then verify quota-error, empty-done, and truncated streams
-      // NEVER write fake final, NEVER write "已收到你的请求。", and NEVER silently consume the queue!
+      // 3C. Enqueue a pending message behind an active upstream turn and pause the native queue
+      // via `stopCurrent` so `req-45-queue-keep` sits durably pending in upstream SQLite, then verify
+      // quota-error, empty-done, and truncated streams NEVER write fake final, NEVER write
+      // "已收到你的请求。", and NEVER silently consume the preserved native queue!
+      const g3HoldTurnStarted = createDeferred();
+      const g3HoldTurnGate = createDeferred();
+      mockLlm.setHandler(async (req) => {
+        const fullText = flattenMessageText(req.messages);
+        if (fullText.includes('G3-HOLD-FOR-QUEUE-PAUSE')) {
+          g3HoldTurnStarted.resolve();
+          return { text: 'held', waitBeforeFinish: g3HoldTurnGate.promise };
+        }
+        return { text: 'ok' };
+      });
+      const syntheticSendMessage3 = liveHost3.cliService.sendMessage;
+      liveHost3.cliService.sendMessage = origSendMessage3;
+
+      const holdSend = await rawHttpRequest({
+        port: g3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(g3Server.ownerToken, g3Server.port),
+        body: JSON.stringify({
+          requestId: 'req-45-hold-turn',
+          deliveryMode: 'send',
+          text: 'G3-HOLD-FOR-QUEUE-PAUSE',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(holdSend.status, 200);
+      await withTimeout(
+        g3HoldTurnStarted.promise,
+        'hold turn to start before enqueueing',
+      );
+
       const enqHold = await rawHttpRequest({
         port: g3Server.port,
         method: 'POST',
@@ -2252,6 +2301,28 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         }),
       });
       assert.equal(enqHold.status, 200);
+
+      const stopHold = await rawHttpRequest({
+        port: g3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/stop',
+        headers: authHeaders(g3Server.ownerToken, g3Server.port),
+      });
+      assert.equal(stopHold.status, 204);
+      g3HoldTurnGate.resolve();
+      await g3Server.engine.waitForIdle();
+      await waitUntil(async () => {
+        const q = (
+          await rawHttpRequest({
+            port: g3Server.port,
+            method: 'GET',
+            path: '/v1/conversations/bunny/queue',
+            headers: authHeaders(g3Server.ownerToken, g3Server.port),
+          })
+        ).json<ConversationQueue>();
+        return q.messages.length === 1;
+      }, 'native queue preserves pending item after stopping active turn');
+      liveHost3.cliService.sendMessage = syntheticSendMessage3;
 
       const g3Sse = await connectSse({
         port: g3Server.port,
@@ -3259,14 +3330,13 @@ export async function runW0ReliabilityVerify(): Promise<void> {
           folders: [],
         }),
       });
-      const activeG4Server1 = g4Server1;
       await waitUntil(
         () =>
-          activeG4Server1.engine
+          g4Server1?.engine
             .getSnapshot()
             .state.bunny.messages.some((m) =>
               msgText(m).includes('NORMAL-R2-FINAL'),
-            ),
+            ) ?? false,
         'normal assignment + rework cycle to complete and report back to Bunny',
         25_000,
       );
@@ -3280,10 +3350,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       // 4B. Native Builtin `mavis` Supervisor Assignment spawning planner + 2 workers + verifier + task_append steered/activated
       // (Runs on g4Server1 as report delivery #3 so we stay within upstream report.service.ts's 3-reports/60s rate limit.)
       await rawHttpRequest({
-        port: activeG4Server1.port,
+        port: g4Server1.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(activeG4Server1.ownerToken, activeG4Server1.port),
+        headers: authHeaders(g4Server1.ownerToken, g4Server1.port),
         body: JSON.stringify({
           requestId: 'req-g4-supervisor',
           deliveryMode: 'send',
@@ -3294,15 +3364,15 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       });
       await waitUntil(
         () =>
-          activeG4Server1.engine
+          g4Server1?.engine
             .getSnapshot()
             .state.bunny.messages.some((m) =>
               msgText(m).includes('SUPERVISOR-ALL-DONE'),
-            ),
+            ) ?? false,
         'native mavis supervisor assignment with planner/workers/verifier + task_append to report back to Bunny',
         35_000,
       );
-      await activeG4Server1.engine.waitForIdle();
+      await g4Server1.engine.waitForIdle();
 
       assert.equal(
         supervisorBunnyWakes,
@@ -3406,12 +3476,12 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       ] as const) {
         const slotSessionId = childSessionIds[slot];
         assert.ok(
-          slotSessionId && childTreeIds.includes(slotSessionId),
+          slotSessionId !== undefined && childTreeIds.includes(slotSessionId),
           `getSessionTree must contain mapped ${slot} session ${slotSessionId}`,
         );
       }
       const archivedChildId = childSessionIds.worker2;
-      assert.ok(archivedChildId, 'worker2 sessionId must be captured');
+      assert.ok(archivedChildId, 'worker2 child session must exist');
       await g4Host1.cliService.archiveSession({ id: archivedChildId });
       const treeAfterArchive = await g4Host1.cliService.getSessionTree({
         name: 'mavis',
@@ -3483,7 +3553,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       ] as const) {
         const slotSessionId = childSessionIds[slot];
         assert.ok(
-          slotSessionId && childTreeIdsAfterRestart.includes(slotSessionId),
+          slotSessionId !== undefined &&
+            childTreeIdsAfterRestart.includes(slotSessionId),
           `Post-restart getSessionTree must still contain mapped ${slot} session ${slotSessionId}`,
         );
       }
@@ -3497,12 +3568,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'Restarted Core getMessages must still read archived child session messages',
       );
       // Verify `continuable`: idle/completed Assignment from before restart can still receive `assignment_send`!
-      const activeG4Server2 = g4Server2;
       const continueAfterRestartRes = await rawHttpRequest({
-        port: activeG4Server2.port,
+        port: g4Server2.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(activeG4Server2.ownerToken, activeG4Server2.port),
+        headers: authHeaders(g4Server2.ownerToken, g4Server2.port),
         body: JSON.stringify({
           requestId: 'req-g4-post-restart-continue',
           deliveryMode: 'send',
@@ -3514,23 +3584,23 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       assert.equal(continueAfterRestartRes.status, 200);
       await waitUntil(
         () =>
-          activeG4Server2.engine
+          g4Server2?.engine
             .getSnapshot()
             .state.bunny.messages.some((m) =>
               msgText(m).includes('POST-RESTART-CONTINUED-OK'),
-            ),
+            ) ?? false,
         'post-restart assignment_send continuation to complete and report back to Bunny',
         25_000,
       );
-      await activeG4Server2.engine.waitForIdle();
+      await g4Server2.engine.waitForIdle();
 
       // 4F. Custom Supervisor Gap Probe (empirical proof of 83d6ef8 `isAuthoritativeMainProfile` boundary;
       // executed on g4Server2 to keep each host instance within upstream's 3-reports/60s window).
       await rawHttpRequest({
-        port: activeG4Server2.port,
+        port: g4Server2.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(activeG4Server2.ownerToken, activeG4Server2.port),
+        headers: authHeaders(g4Server2.ownerToken, g4Server2.port),
         body: JSON.stringify({
           requestId: 'req-g4-custom-supervisor',
           deliveryMode: 'send',
@@ -3541,15 +3611,15 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       });
       await waitUntil(
         () =>
-          activeG4Server2.engine
+          g4Server2?.engine
             .getSnapshot()
             .state.bunny.messages.some((m) =>
               msgText(m).includes('CUSTOM-SUPERVISOR-GAP-RECORDED'),
-            ),
+            ) ?? false,
         'custom supervisor gap probe to report back to Bunny',
         25_000,
       );
-      await activeG4Server2.engine.waitForIdle();
+      await g4Server2.engine.waitForIdle();
       assert.ok(
         !customSupervisorToolsSeen.includes('task') &&
           !customSupervisorToolsSeen.includes('assignment_create'),

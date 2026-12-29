@@ -95,6 +95,7 @@ pnpm run verify:m2
 pnpm run verify:w0-reliability
 pnpm run verify:w2-roles-collab
 pnpm run verify:w2-board-artifacts
+pnpm run verify:w2-queue
 ```
 
 ## Stage 2: MiniApp Fixtures and Electron Shell Checks

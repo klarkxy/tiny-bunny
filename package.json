@@ -36,6 +36,7 @@
     "verify:w0-reliability": "node scripts/run-electron-node.mjs dist/core/w0-reliability-verify.js",
     "verify:w2-roles-collab": "node scripts/run-electron-node.mjs dist/core/w2-roles-collab-verify.js",
     "verify:w2-board-artifacts": "node scripts/run-electron-node.mjs dist/core/w2-board-artifacts-access-verify.js",
+    "verify:w2-queue": "node scripts/run-electron-node.mjs dist/core/w2-queue-verify.js",
     "verify:m3-core": "node scripts/run-electron-node.mjs dist/core/m3-verify.js",
     "verify:m3-shell": "node scripts/build-electron-verify.mjs --only verify-m3-shell && electron dist/electron-verify/verify-m3-shell.js",
     "verify:m4-core": "node scripts/run-electron-node.mjs dist/core/m4-verify.js",

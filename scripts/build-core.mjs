@@ -148,6 +148,7 @@ const sharedCoreEntries = {
   'w2-roles-collab-verify': 'packages/core/src/w2-roles-collab-verify.ts',
   'w2-board-artifacts-access-verify':
     'packages/core/src/w2-board-artifacts-access-verify.ts',
+  'w2-queue-verify': 'packages/core/src/w2-queue-verify.ts',
 };
 
 const standaloneWorkerEntries = {

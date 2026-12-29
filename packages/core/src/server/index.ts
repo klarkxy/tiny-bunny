@@ -32,7 +32,6 @@ export {
   formatCursor,
   parseCursorSequence,
 } from './event-log.js';
-
 export {
   type CreateCoreHttpServerOptions,
   createCoreHttpServer,
@@ -40,7 +39,6 @@ export {
   type StartCoreServerOptions,
   startCoreServer,
 } from './http-server.js';
-
 export {
   type CoreIpcFile,
   generateOwnerToken,
@@ -49,6 +47,28 @@ export {
   removeIpcDescriptorIfOwned,
   writeIpcDescriptorAtomic,
 } from './ipc-descriptor.js';
+export {
+  buildCompleteUpstreamReorderIds,
+  buildInFlightOpId,
+  collectUserApiQueueItemIdsForTurnOver,
+  computeAttachmentSignatureFromInputs,
+  computeAttachmentSignatureFromUpstream,
+  extractUpstreamQueueErrorCode,
+  hasRawHostPromptMarkers,
+  hasStructuredHostFolderSuffix,
+  isUserManageableNativeQueueItem,
+  type JournaledClearedQueueItem,
+  mapUpstreamQueueError,
+  type NativeQueueItemMeta,
+  NativeQueueProjectionStore,
+  type NativeQueueSyncResult,
+  type PendingInvalidFolderCancellation,
+  type PendingNativeQueueEdit,
+  type PendingTurnOverQueueClear,
+  type PersistedInFlightOperation,
+  projectNativeQueueMessages,
+  sanitizeFallbackNativeQueueText,
+} from './native-queue.js';
 
 export { SettingsStore } from './settings-store.js';
 
