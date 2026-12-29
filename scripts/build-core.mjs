@@ -145,6 +145,7 @@ const sharedCoreEntries = {
   "m3-verify": "packages/core/src/m3-verify.ts",
   "m4-verify": "packages/core/src/m4-verify.ts",
   "w0-reliability-verify": "packages/core/src/w0-reliability-verify.ts",
+  "w2-roles-collab-verify": "packages/core/src/w2-roles-collab-verify.ts",
   "w2-board-artifacts-access-verify": "packages/core/src/w2-board-artifacts-access-verify.ts",
 };
 
