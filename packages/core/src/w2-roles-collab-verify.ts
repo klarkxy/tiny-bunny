@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmdirSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
@@ -58,6 +59,7 @@ function rawHttpRequest(options: {
   readonly path: string;
   readonly headers?: Record<string, string>;
   readonly body?: string;
+  readonly timeoutMs?: number;
 }): Promise<RawHttpResult> {
   return new Promise((resolve, reject) => {
     const headers: Record<string, string> = { ...(options.headers ?? {}) };
@@ -67,6 +69,7 @@ function rawHttpRequest(options: {
     ) {
       headers['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
     }
+    const timeoutMs = options.timeoutMs ?? 25_000;
     const req = http.request(
       {
         hostname: '127.0.0.1',
@@ -90,6 +93,9 @@ function rawHttpRequest(options: {
         });
       },
     );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`HTTP request ${options.method} ${options.path} timed out after ${timeoutMs}ms`));
+    });
     req.on('error', reject);
     if (options.body !== undefined) req.write(options.body);
     req.end();
@@ -105,6 +111,8 @@ function authHeaders(token: string, port: number): Record<string, string> {
   };
 }
 
+let activeFatalErrorCheck: (() => void) | undefined;
+
 async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
   description: string,
@@ -113,10 +121,47 @@ async function waitUntil(
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    activeFatalErrorCheck?.();
     if (await predicate()) return;
     await new Promise((r) => setTimeout(r, intervalMs));
   }
+  activeFatalErrorCheck?.();
   throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}`);
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  description: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let poll: ReturnType<typeof setInterval> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        poll = setInterval(() => {
+          try {
+            activeFatalErrorCheck?.();
+          } catch (err) {
+            reject(err);
+          }
+        }, 50);
+        timer = setTimeout(() => {
+          try {
+            activeFatalErrorCheck?.();
+          } catch (err) {
+            reject(err);
+            return;
+          }
+          reject(new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (poll) clearInterval(poll);
+  }
 }
 
 interface Deferred<T = void> {
@@ -162,6 +207,7 @@ interface MockOpenAiServer {
       signal: AbortSignal,
     ) => Promise<MockLlmTurnPlan> | MockLlmTurnPlan,
   ): void;
+  throwIfFatal(): void;
   close(): Promise<void>;
 }
 
@@ -233,186 +279,203 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
   const apiKey = 'sk-w2-roles-collab-mock-key-001';
   const requests: RecordedLlmRequest[] = [];
   let seq = 0;
+  let fatalError: unknown;
   let activeHandler: (
     req: RecordedLlmRequest,
     signal: AbortSignal,
   ) => Promise<MockLlmTurnPlan> | MockLlmTurnPlan = () => ({ text: 'ok' });
 
-  const server = http.createServer(async (req, res) => {
-    const method = (req.method ?? 'GET').toUpperCase();
-    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
-
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer));
-    }
-    const rawText = Buffer.concat(chunks).toString('utf8');
-    let parsed: Record<string, unknown> = {};
-    if (rawText.trim()) {
+  const server = http.createServer((req, res) => {
+    void (async () => {
       try {
-        parsed = JSON.parse(rawText) as Record<string, unknown>;
-      } catch {
-        // ignore
-      }
-    }
+        const method = (req.method ?? 'GET').toUpperCase();
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
 
-    if (method === 'GET' && pathname.endsWith('/models')) {
-      const body = JSON.stringify({
-        object: 'list',
-        data: [
-          { id: 'w2-bunny-model' },
-          { id: 'w2-planner-reasoner' },
-          { id: 'w2-worker-cheap' },
-          { id: 'w2-verifier-model' },
-        ],
-      });
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Length': Buffer.byteLength(body, 'utf8'),
-      });
-      res.end(body);
-      return;
-    }
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer));
+        }
+        const rawText = Buffer.concat(chunks).toString('utf8');
+        let parsed: Record<string, unknown> = {};
+        if (rawText.trim()) {
+          try {
+            parsed = JSON.parse(rawText) as Record<string, unknown>;
+          } catch {
+            // ignore
+          }
+        }
 
-    if (method !== 'POST' || !pathname.endsWith('/chat/completions')) {
-      res.writeHead(404);
-      res.end('not found');
-      return;
-    }
+        if (method === 'GET' && pathname.endsWith('/models')) {
+          const body = JSON.stringify({
+            object: 'list',
+            data: [
+              { id: 'w2-bunny-model' },
+              { id: 'w2-planner-reasoner' },
+              { id: 'w2-worker-cheap' },
+              { id: 'w2-verifier-model' },
+            ],
+          });
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(body, 'utf8'),
+          });
+          res.end(body);
+          return;
+        }
 
-    const reqAbort = new AbortController();
-    req.on('close', () => {
-      if (!res.writableEnded) reqAbort.abort();
-    });
+        if (method !== 'POST' || !pathname.endsWith('/chat/completions')) {
+          res.writeHead(404);
+          res.end('not found');
+          return;
+        }
 
-    const toolList = Array.isArray(parsed.tools) ? parsed.tools : [];
-    const toolNames = toolList
-      .map((t) => {
-        if (!t || typeof t !== 'object') return '';
-        const fn = (t as { function?: { name?: unknown } }).function;
-        return typeof fn?.name === 'string' ? fn.name : '';
-      })
-      .filter(Boolean);
+        const reqAbort = new AbortController();
+        req.on('close', () => {
+          if (!res.writableEnded) reqAbort.abort();
+        });
 
-    const record: RecordedLlmRequest = {
-      seq: ++seq,
-      model: typeof parsed.model === 'string' ? parsed.model : '',
-      messages: Array.isArray(parsed.messages)
-        ? (parsed.messages as Record<string, unknown>[])
-        : [],
-      toolNames,
-      toolsSerialized: JSON.stringify(toolList),
-    };
-    requests.push(record);
+        const toolList = Array.isArray(parsed.tools) ? parsed.tools : [];
+        const toolNames = toolList
+          .map((t) => {
+            if (!t || typeof t !== 'object') return '';
+            const fn = (t as { function?: { name?: unknown } }).function;
+            return typeof fn?.name === 'string' ? fn.name : '';
+          })
+          .filter(Boolean);
 
-    const plan = await activeHandler(record, reqAbort.signal);
-    if (plan.waitBeforeFinish) {
-      await Promise.race([
-        plan.waitBeforeFinish,
-        new Promise<void>((resolve) => {
+        const record: RecordedLlmRequest = {
+          seq: ++seq,
+          model: typeof parsed.model === 'string' ? parsed.model : '',
+          messages: Array.isArray(parsed.messages)
+            ? (parsed.messages as Record<string, unknown>[])
+            : [],
+          toolNames,
+          toolsSerialized: JSON.stringify(toolList),
+        };
+        requests.push(record);
+
+        const plan = await activeHandler(record, reqAbort.signal);
+        if (plan.waitBeforeFinish) {
+          await Promise.race([
+            plan.waitBeforeFinish,
+            new Promise<void>((resolve) => {
+              if (reqAbort.signal.aborted) {
+                resolve();
+                return;
+              }
+              reqAbort.signal.addEventListener('abort', () => resolve(), { once: true });
+            }),
+          ]);
           if (reqAbort.signal.aborted) {
-            resolve();
+            if (!res.writableEnded) res.destroy();
             return;
           }
-          reqAbort.signal.addEventListener('abort', () => resolve(), { once: true });
-        }),
-      ]);
-      if (reqAbort.signal.aborted) {
-        if (!res.writableEnded) res.destroy();
-        return;
-      }
-    }
+        }
 
-    const id = `chatcmpl-w2-${record.seq}`;
-    const created = Math.floor(Date.now() / 1000);
-    const streamRequested = parsed.stream !== false;
+        const id = `chatcmpl-w2-${record.seq}`;
+        const created = Math.floor(Date.now() / 1000);
+        const streamRequested = parsed.stream !== false;
 
-    if (!streamRequested) {
-      const toolCallsPayload = plan.toolCalls?.map((tc, index) => ({
-        id: tc.id ?? `call_w2_${record.seq}_${index}`,
-        type: 'function',
-        function: {
-          name: tc.name,
-          arguments: JSON.stringify(tc.arguments),
-        },
-      }));
-      const payload = JSON.stringify({
-        id,
-        object: 'chat.completion',
-        created,
-        model: record.model,
-        choices: [
-          {
-            index: 0,
-            message: {
-              role: 'assistant',
-              content: plan.text ?? null,
-              ...(toolCallsPayload && toolCallsPayload.length > 0
-                ? { tool_calls: toolCallsPayload }
-                : {}),
+        if (!streamRequested) {
+          const toolCallsPayload = plan.toolCalls?.map((tc, index) => ({
+            id: tc.id ?? `call_w2_${record.seq}_${index}`,
+            type: 'function',
+            function: {
+              name: tc.name,
+              arguments: JSON.stringify(tc.arguments),
             },
-            finish_reason: toolCallsPayload && toolCallsPayload.length > 0 ? 'tool_calls' : 'stop',
-          },
-        ],
-        usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
-      });
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Length': Buffer.byteLength(payload, 'utf8'),
-      });
-      res.end(payload);
-      return;
-    }
+          }));
+          const payload = JSON.stringify({
+            id,
+            object: 'chat.completion',
+            created,
+            model: record.model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: plan.text ?? null,
+                  ...(toolCallsPayload && toolCallsPayload.length > 0
+                    ? { tool_calls: toolCallsPayload }
+                    : {}),
+                },
+                finish_reason: toolCallsPayload && toolCallsPayload.length > 0 ? 'tool_calls' : 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+          });
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(payload, 'utf8'),
+          });
+          res.end(payload);
+          return;
+        }
 
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-      Connection: 'keep-alive',
-    });
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
 
-    const writeChunk = (delta: Record<string, unknown>, finishReason: string | null = null) => {
-      if (res.writableEnded || res.destroyed) return;
-      res.write(
-        `data: ${JSON.stringify({
-          id,
-          object: 'chat.completion.chunk',
-          created,
-          model: record.model,
-          choices: [{ index: 0, delta, finish_reason: finishReason }],
-        })}\n\n`,
-      );
-    };
+        const writeChunk = (delta: Record<string, unknown>, finishReason: string | null = null) => {
+          if (res.writableEnded || res.destroyed) return;
+          res.write(
+            `data: ${JSON.stringify({
+              id,
+              object: 'chat.completion.chunk',
+              created,
+              model: record.model,
+              choices: [{ index: 0, delta, finish_reason: finishReason }],
+            })}\n\n`,
+          );
+        };
 
-    if (plan.toolCalls && plan.toolCalls.length > 0) {
-      writeChunk({
-        role: 'assistant',
-        tool_calls: plan.toolCalls.map((tc, index) => ({
-          index,
-          id: tc.id ?? `call_w2_${record.seq}_${index}`,
-          type: 'function',
-          function: {
-            name: tc.name,
-            arguments: JSON.stringify(tc.arguments),
-          },
-        })),
-      });
-      writeChunk({}, 'tool_calls');
-    } else {
-      writeChunk({ role: 'assistant', content: plan.text ?? '' }, 'stop');
-    }
+        if (plan.toolCalls && plan.toolCalls.length > 0) {
+          writeChunk({
+            role: 'assistant',
+            tool_calls: plan.toolCalls.map((tc, index) => ({
+              index,
+              id: tc.id ?? `call_w2_${record.seq}_${index}`,
+              type: 'function',
+              function: {
+                name: tc.name,
+                arguments: JSON.stringify(tc.arguments),
+              },
+            })),
+          });
+          writeChunk({}, 'tool_calls');
+        } else {
+          writeChunk({ role: 'assistant', content: plan.text ?? '' }, 'stop');
+        }
 
-    res.write(
-      `data: ${JSON.stringify({
-        id,
-        object: 'chat.completion.chunk',
-        created,
-        model: record.model,
-        choices: [],
-        usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
-      })}\n\n`,
-    );
-    res.write('data: [DONE]\n\n');
-    res.end();
+        res.write(
+          `data: ${JSON.stringify({
+            id,
+            object: 'chat.completion.chunk',
+            created,
+            model: record.model,
+            choices: [],
+            usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+          })}\n\n`,
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+      } catch (err) {
+        if (fatalError === undefined) fatalError = err;
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              error: { message: err instanceof Error ? err.message : String(err) },
+            }),
+          );
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+      }
+    })();
   });
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
@@ -424,6 +487,13 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
     requests,
     setHandler(handler) {
       activeHandler = handler;
+    },
+    throwIfFatal() {
+      if (fatalError !== undefined) {
+        const err = fatalError;
+        fatalError = undefined;
+        throw err instanceof Error ? err : new Error(String(err));
+      }
     },
     close: () =>
       new Promise<void>((resolve) => {
@@ -565,14 +635,48 @@ const HOST_ISOLATION_ENV_KEYS = [
   'TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR',
 ] as const;
 
+interface RecursiveTreeEntry {
+  readonly relPath: string;
+  readonly kind: 'file' | 'dir' | 'symlink' | 'other';
+  readonly size: number;
+  readonly sha256?: string;
+}
+
 interface HomeMinimaxSnapshot {
   readonly exists: boolean;
   readonly rootEntries: readonly string[];
   readonly files: Record<
     string,
-    { readonly exists: boolean; readonly size: number; readonly mtimeMs: number }
+    { readonly exists: boolean; readonly size: number; readonly sha256?: string }
   >;
-  readonly subdirs: Record<string, { readonly exists: boolean; readonly entries: readonly string[] }>;
+  readonly subdirs: Record<
+    string,
+    { readonly exists: boolean; readonly entries: readonly RecursiveTreeEntry[] }
+  >;
+}
+
+function sha256File(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+function snapshotTreeNoFollow(rootDir: string, prefix = ''): RecursiveTreeEntry[] {
+  const entries: RecursiveTreeEntry[] = [];
+  for (const name of readdirSync(rootDir).sort()) {
+    const fullPath = path.join(rootDir, name);
+    const relPath = prefix ? `${prefix}/${name}` : name;
+    const st = lstatSync(fullPath);
+    if (st.isSymbolicLink()) {
+      entries.push({ relPath, kind: 'symlink', size: st.size });
+    } else if (st.isDirectory()) {
+      entries.push({ relPath, kind: 'dir', size: 0 });
+      entries.push(...snapshotTreeNoFollow(fullPath, relPath));
+    } else if (st.isFile()) {
+      entries.push({ relPath, kind: 'file', size: st.size, sha256: sha256File(fullPath) });
+    } else {
+      entries.push({ relPath, kind: 'other', size: st.size });
+    }
+  }
+  return entries;
 }
 
 function snapshotHomeMinimaxState(homeMinimaxDir: string): HomeMinimaxSnapshot {
@@ -582,17 +686,21 @@ function snapshotHomeMinimaxState(homeMinimaxDir: string): HomeMinimaxSnapshot {
   for (const name of ['config.yaml', '.config-state.json', 'settings.json', 'auth.json']) {
     const target = path.join(homeMinimaxDir, name);
     if (exists && existsSync(target)) {
-      const st = statSync(target);
-      files[name] = { exists: true, size: st.size, mtimeMs: st.mtimeMs };
+      const st = lstatSync(target);
+      files[name] = {
+        exists: true,
+        size: st.size,
+        ...(st.isFile() ? { sha256: sha256File(target) } : {}),
+      };
     } else {
-      files[name] = { exists: false, size: 0, mtimeMs: 0 };
+      files[name] = { exists: false, size: 0 };
     }
   }
   const subdirs: HomeMinimaxSnapshot['subdirs'] = {};
   for (const dirName of ['agents', 'plugins']) {
     const target = path.join(homeMinimaxDir, dirName);
-    if (exists && existsSync(target)) {
-      subdirs[dirName] = { exists: true, entries: readdirSync(target).sort() };
+    if (exists && existsSync(target) && lstatSync(target).isDirectory()) {
+      subdirs[dirName] = { exists: true, entries: snapshotTreeNoFollow(target) };
     } else {
       subdirs[dirName] = { exists: false, entries: [] };
     }
@@ -622,6 +730,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
   };
 
   const mockLlm = await startMockOpenAiServer();
+  activeFatalErrorCheck = () => mockLlm.throwIfFatal();
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (
     input: Parameters<typeof fetch>[0],
@@ -780,6 +889,100 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       assert.equal(effortPreserved.effectiveModel?.model, 'custom_provider:w2-mock/w2-worker-cheap');
       assert.equal(effortPreserved.effectiveModel?.effort, 'low');
 
+      // Whitespace-only model override must NOT clobber valid inherited worker model!
+      const blankOverride = resolveRoleModelBinding({
+        role: 'supervisor',
+        models: { worker: fourTier.worker, supervisor: { model: '   ', effort: 'medium' } },
+        availableModels: workerCatalog,
+      });
+      assert.equal(blankOverride.status, 'inherited');
+      assert.equal(blankOverride.effectiveModel?.model, 'custom_provider:w2-mock/w2-worker-cheap');
+      assert.equal(blankOverride.effectiveModel?.effort, 'medium');
+
+      // Explicit supervisor / worker-full model preserves inherited worker effort & token caps!
+      const inheritedLimitsCatalog = new Set<string>([
+        'custom_provider:w2-mock/w2-worker-cheap',
+        'custom_provider:w2-mock/w2-verifier-model',
+      ]);
+      const supervisorInheritedLimits = resolveRoleModelBinding({
+        role: 'supervisor',
+        models: {
+          worker: {
+            model: 'custom_provider:w2-mock/w2-worker-cheap',
+            effort: 'low',
+            contextWindow: 64_000,
+            maxOutputTokens: 4_096,
+          },
+          supervisor: { model: 'custom_provider:w2-mock/w2-verifier-model' },
+        },
+        availableModels: inheritedLimitsCatalog,
+      });
+      assert.equal(supervisorInheritedLimits.status, 'configured');
+      assert.equal(
+        supervisorInheritedLimits.effectiveModel?.model,
+        'custom_provider:w2-mock/w2-verifier-model',
+      );
+      assert.equal(supervisorInheritedLimits.effectiveModel?.effort, 'low');
+      assert.equal(supervisorInheritedLimits.effectiveModel?.contextWindow, 64_000);
+      assert.equal(supervisorInheritedLimits.effectiveModel?.maxOutputTokens, 4_096);
+
+      // Stale fallbackModel (no explicit/inherited spec) surfaces staleModelKey and uses safeFallback!
+      const staleDefaultFallback = resolveRoleModelBinding({
+        role: 'bunny',
+        models: { worker: fourTier.worker },
+        availableModels: workerCatalog,
+        fallbackModel: { model: 'removed-provider/stale-default' },
+      });
+      assert.equal(staleDefaultFallback.status, 'fallback');
+      assert.equal(staleDefaultFallback.staleModelKey, 'removed-provider/stale-default');
+      assert.equal(
+        staleDefaultFallback.effectiveModel?.model,
+        'custom_provider:w2-mock/w2-worker-cheap',
+      );
+
+      // Routing & handoff contract fail-closed guards
+      assert.throws(
+        () => resolveDynamicMcpDispatchPlan({ verifyOnly: true, miniAppPluginId: 'kanban' }),
+        /verifyOnly/u,
+      );
+      const multiWorkerWithMcp = resolveDynamicMcpDispatchPlan(
+        { multiWorker: true, requiredPlugins: ['kanban'] },
+        [{ id: 'kanban', summary: 'Kanban board', mcpServers: ['kanban-mcp'] }],
+      );
+      assert.equal(multiWorkerWithMcp.agent, NATIVE_BUILTIN_ROLE_NAMES.supervisor);
+      assert.deepEqual(multiWorkerWithMcp.mcpServers, ['kanban-mcp']);
+      assert.throws(
+        () =>
+          formatPlannerHandoffPrompt({
+            userWords: 'replan',
+            goal: 'replan goal',
+            authorization: 'readonly',
+            priorPlanPath: '/tmp/plan.md',
+          }),
+        /replanReason/u,
+      );
+      assert.throws(
+        () =>
+          formatPlannerHandoffPrompt({
+            userWords: 'replan',
+            goal: 'replan goal',
+            authorization: 'readonly',
+            replanReason: 'constraint changed',
+          }),
+        /priorPlanPath|priorPlanSummary/u,
+      );
+      assert.throws(
+        () =>
+          formatSupervisorCollaborationPrompt({
+            userWords: 'collab',
+            goal: 'goal',
+            doneWhen: ['pass'],
+            authorization: 'workspace',
+            verifierModel: { effort: 'low' },
+          }),
+        /verifierModel\.effort/u,
+      );
+
       // Rendered catalog advertises honest native roles (mavis / explore / worker / verifier) and zero swarm-* roles
       const renderedCatalog = renderCapabilityCatalog([]);
       assert.ok(renderedCatalog.includes('mavis'));
@@ -801,12 +1004,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       const roleSystemPromptsObserved = new Map<string, string>();
       const roleToolsSerializedObserved = new Map<string, string>();
       const roleModelsObserved = new Map<string, string>();
+      const bunnyModelsObserved: string[] = [];
+      let supervisorOverrideModelObserved = '';
       let verifierWriteBlockedMsg = '';
       let invalidVerifierModelError = '';
       let otherOwnerTaskId = '';
       let otherOwnerChildReentered = false;
       let supervisorNonOwnerError = '';
       let supervisorTaskQueryResult = '';
+      let supervisorTaskStopResult = '';
+      const g1StopChildGate = createDeferred();
 
       const captureSystemPrompt = (messages: readonly Record<string, unknown>[]): string =>
         messages
@@ -830,10 +1037,48 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         const isBunny = req.toolNames.includes('send_to_user');
 
         if (isBunny) {
+          bunnyModelsObserved.push(req.model);
           const latestUser = lastUserMessageText(req.messages);
           const lastToolText = role === 'tool' ? JSON.stringify(req.messages.at(-1) ?? {}) : '';
           if (role === 'tool' && lastToolText.includes('delivered')) {
             return { text: 'Delivered.' };
+          }
+          if (latestUser.includes('G1-SUPERVISOR-OVERRIDE-DONE')) {
+            if (role !== 'tool') {
+              return {
+                toolCalls: [
+                  {
+                    name: 'send_to_user',
+                    arguments: { content: 'Supervisor 显式模型覆盖已核实：G1-SUPERVISOR-OVERRIDE-DONE。', end_turn: true },
+                  },
+                ],
+              };
+            }
+            return { text: 'Done.' };
+          }
+          if (!latestUser.includes('<task-report') && latestUser.includes('RUN-G1-SUPERVISOR-OVERRIDE')) {
+            if (role !== 'tool') {
+              return {
+                toolCalls: [
+                  {
+                    name: 'assignment_create',
+                    arguments: {
+                      title: 'G1 Supervisor 显式覆盖验证',
+                      content: 'AUDIT-SUPERVISOR-OVERRIDE',
+                      user_words: 'RUN-G1-SUPERVISOR-OVERRIDE',
+                      done_when: ['确认 Supervisor 显式模型覆盖生效'],
+                      agent_name: NATIVE_BUILTIN_ROLE_NAMES.supervisor,
+                      ...(g1SpaceId ? { space: g1SpaceId } : {}),
+                    },
+                  },
+                ],
+              };
+            }
+            return {
+              toolCalls: [
+                { name: 'send_to_user', arguments: { content: '已启动 Supervisor 覆盖实测。', end_turn: true } },
+              ],
+            };
           }
           if (latestUser.includes('G1-OTHER-OWNER-DONE')) {
             if (role !== 'tool') {
@@ -912,6 +1157,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           return { toolCalls: [{ name: 'send_to_user', arguments: { content: 'ok', end_turn: true } }] };
         }
 
+        if (fullText.includes('AUDIT-SUPERVISOR-OVERRIDE')) {
+          supervisorOverrideModelObserved = req.model;
+          return { text: 'G1-SUPERVISOR-OVERRIDE-DONE' };
+        }
+        if (
+          fullText.includes('G1-STOPPABLE-BG-CHILD') &&
+          !fullText.includes('AUDIT-SUPERVISOR-ROLES')
+        ) {
+          return { text: 'should be stopped via task_stop', waitBeforeFinish: g1StopChildGate.promise };
+        }
         if (fullText.includes('G1-OTHER-OWNER-SUPERVISOR')) {
           const otherChildOut = findToolMessageByCallId(req.messages, 'call_g1_other_child');
           if (!otherChildOut) {
@@ -1022,15 +1277,39 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           const badModelOut = findToolMessageByCallId(req.messages, 'call_g1_verifier_bad_model') ?? '';
           invalidVerifierModelError = badModelOut;
 
-          // Step 2: Live-verify `task_query` works on Supervisor AND real cross-session non-owner `task_append` is refused
+          // Step 2: Live-verify `task_query`, `task_stop` on own child, AND real cross-session non-owner `task_append` refusal
+          const stoppableOut = findToolMessageByCallId(req.messages, 'call_g1_stoppable_bg');
+          if (!stoppableOut) {
+            return {
+              toolCalls: [
+                {
+                  id: 'call_g1_stoppable_bg',
+                  name: 'task',
+                  arguments: {
+                    description: 'G1 Stoppable BG Child',
+                    prompt: 'G1-STOPPABLE-BG-CHILD',
+                    agent_name: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+                    run_in_background: true,
+                  },
+                },
+              ],
+            };
+          }
           if (!findToolMessageByCallId(req.messages, 'call_g1_unowned_append')) {
             assert.ok(otherOwnerTaskId, 'Must capture real task_id from another Supervisor session');
+            const stopMatch = /task_id="([^"]+)"/u.exec(stoppableOut);
+            assert.ok(stopMatch?.[1], 'Must capture own background child task_id for live task_stop');
             return {
               toolCalls: [
                 {
                   id: 'call_g1_task_query',
                   name: 'task_query',
                   arguments: {},
+                },
+                {
+                  id: 'call_g1_task_stop',
+                  name: 'task_stop',
+                  arguments: { task_id: stopMatch[1] },
                 },
                 {
                   id: 'call_g1_unowned_append',
@@ -1045,8 +1324,11 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
           supervisorTaskQueryResult =
             findToolMessageByCallId(req.messages, 'call_g1_task_query') ?? '';
+          supervisorTaskStopResult =
+            findToolMessageByCallId(req.messages, 'call_g1_task_stop') ?? '';
           supervisorNonOwnerError =
             findToolMessageByCallId(req.messages, 'call_g1_unowned_append') ?? '';
+          g1StopChildGate.resolve();
           return { text: '全部角色实测完成：G1-ROLE-AUDIT-DONE。' };
         }
 
@@ -1240,19 +1522,28 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         );
         await g1Server.engine.waitForIdle();
 
-        // Assert actual runtime models: strong Planner runs on w2-planner-reasoner, daily roles stay low-cost!
-        assert.equal(roleModelsObserved.get('planner'), 'w2-planner-reasoner');
-        assert.equal(roleModelsObserved.get('supervisor'), 'w2-bunny-model');
-        assert.equal(roleModelsObserved.get('worker-lite'), 'w2-worker-cheap');
+        // Assert actual runtime models: Bunny keeps w2-bunny-model, Planner uses w2-planner-reasoner,
+        // and native mavis Supervisor + workers/explore ALL run on cheap w2-worker-cheap (NEVER Planner or expensive Bunny)!
         assert.ok(
-          roleModelsObserved.get('builtin-worker') &&
-            roleModelsObserved.get('builtin-worker') !== 'w2-planner-reasoner',
-          `Built-in worker must not escalate to Planner; got: ${roleModelsObserved.get('builtin-worker')}`,
+          bunnyModelsObserved.length > 0 && bunnyModelsObserved.every((m) => m === 'w2-bunny-model'),
+          `Bunny main conversation must stay on w2-bunny-model; got: ${JSON.stringify(bunnyModelsObserved)}`,
         );
-        assert.ok(
-          roleModelsObserved.get('explore') &&
-            roleModelsObserved.get('explore') !== 'w2-planner-reasoner',
-          `Built-in explore must not escalate to Planner; got: ${roleModelsObserved.get('explore')}`,
+        assert.equal(roleModelsObserved.get('planner'), 'w2-planner-reasoner');
+        assert.equal(
+          roleModelsObserved.get('supervisor'),
+          'w2-worker-cheap',
+          'Native mavis Supervisor must inherit cheap worker model w2-worker-cheap, NOT Bunny or Planner',
+        );
+        assert.equal(roleModelsObserved.get('worker-lite'), 'w2-worker-cheap');
+        assert.equal(
+          roleModelsObserved.get('builtin-worker'),
+          'w2-worker-cheap',
+          'Built-in worker child must inherit low-cost Supervisor model w2-worker-cheap',
+        );
+        assert.equal(
+          roleModelsObserved.get('explore'),
+          'w2-worker-cheap',
+          'Built-in explore child must inherit low-cost Supervisor model w2-worker-cheap',
         );
         assert.equal(
           roleModelsObserved.get('verifier'),
@@ -1260,26 +1551,74 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           'Built-in verifier must run on explicit user-selected model w2-verifier-model',
         );
 
-        // Assert actual runtime tool exposure for every role:
-        // - `task` & `task_append` are directly exposed on authoritative native `mavis` Supervisor
-        // - `task_query` / `task_output` / `task_stop` may be exposed directly or via PTC `run_code` (`tools.task_*`),
-        //   AND live execution of `task_query` (here) + `task_output` (Group 2/3) confirms runtime authorization.
+        // Verify explicit FourTierModelConfig.supervisor override takes effect on native mavis Supervisor
+        // without changing Bunny's main conversation model!
+        const overrideSync = await g1Host.syncCapabilityRoles({
+          bunny: { model: 'custom_provider:w2-mock/w2-bunny-model' },
+          planner: { model: 'custom_provider:w2-mock/w2-planner-reasoner' },
+          worker: { model: 'custom_provider:w2-mock/w2-worker-cheap' },
+          supervisor: { model: 'custom_provider:w2-mock/w2-verifier-model' },
+        });
+        assert.equal(overrideSync.supervisor?.status, 'configured');
+        assert.equal(
+          overrideSync.supervisor?.effectiveModel?.model,
+          'custom_provider:w2-mock/w2-verifier-model',
+        );
+        await rawHttpRequest({
+          port: g1Server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/messages',
+          headers: authHeaders(g1Server.ownerToken, g1Server.port),
+          body: JSON.stringify({
+            requestId: 'req-w2-g1-sup-override',
+            deliveryMode: 'send',
+            text: 'RUN-G1-SUPERVISOR-OVERRIDE',
+            attachments: [],
+            folders: [],
+          }),
+        });
+        await waitUntil(
+          () =>
+            g1Server.engine
+              .getSnapshot()
+              .state.bunny.messages.some((m) => msgText(m).includes('G1-SUPERVISOR-OVERRIDE-DONE')),
+          'G1 explicit Supervisor model override verification',
+          25_000,
+        );
+        await g1Server.engine.waitForIdle();
+        assert.equal(
+          supervisorOverrideModelObserved,
+          'w2-verifier-model',
+          'Explicit FourTierModelConfig.supervisor override must apply to live mavis Supervisor assignment',
+        );
+        assert.ok(
+          bunnyModelsObserved.every((m) => m === 'w2-bunny-model'),
+          'Explicit Supervisor override must NOT alter Bunny main conversation model',
+        );
+
+        // Assert actual runtime tool exposure for every role (structured tool schema / PTC declarations ONLY; never system prompt prose):
         for (const tool of DELEGATION_TOOL_NAMES) {
           assert.ok(
             roleExposesTool('supervisor', tool),
             `Native mavis Supervisor must expose delegation tool ${tool}`,
           );
         }
-        const supervisorSerialized = `${roleSystemPromptsObserved.get('supervisor') ?? ''}\n${roleToolsSerializedObserved.get('supervisor') ?? ''}`;
+        const supervisorToolsJson = roleToolsSerializedObserved.get('supervisor') ?? '';
         for (const ctrlTool of TASK_CONTROL_TOOL_NAMES) {
           const directOrPtc =
-            roleExposesTool('supervisor', ctrlTool) ||
-            new RegExp(`\\b(?:tools\\.)?${ctrlTool}\\b`, 'u').test(supervisorSerialized);
+            (roleToolsObserved.get('supervisor') ?? []).includes(ctrlTool) ||
+            new RegExp(`tools\\.${ctrlTool}\\b`, 'u').test(supervisorToolsJson);
           assert.ok(
             directOrPtc,
-            `Native mavis Supervisor must expose task control tool ${ctrlTool} (direct or PTC)`,
+            `Native mavis Supervisor must expose task control tool ${ctrlTool} in direct tool list or PTC schema`,
           );
         }
+        assert.ok(
+          supervisorTaskStopResult.length > 0 &&
+            !supervisorTaskStopResult.toLowerCase().includes('not found') &&
+            !supervisorTaskStopResult.toLowerCase().includes('unknown tool'),
+          `Native mavis Supervisor live task_stop must execute cleanly; got: ${supervisorTaskStopResult}`,
+        );
         for (const forbidden of [
           'assignment_create',
           'assignment_send',
@@ -1370,8 +1709,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           'Other Supervisor session child task must NEVER be re-entered by unauthorized cross-session task_append',
         );
 
-        pass('Issue #30 role matrix, model routing, read-only verifier protection, user verifier model control & stale provider detection verified');
+        pass('Issue #30 role matrix, real Supervisor cheap-model & override routing, read-only verifier protection, user verifier model control & stale provider detection verified');
       } finally {
+        g1StopChildGate.resolve();
         await g1Server.close().catch(() => undefined);
       }
     }
@@ -1590,9 +1930,18 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             }
           }
 
-          // Step 2: Authorized writer persists the long plan as a real artifact on disk + executes work
+          // Step 2: Authorized writer persists the ACTUAL Planner markdown body as a real artifact on disk
           const writerOut1 = findToolMessageByCallId(req.messages, 'call_g2_writer_1');
           if (!writerOut1) {
+            const planMarkerIdx = plannerOut1.indexOf('# PLAN-V1-MARKDOWN');
+            assert.ok(
+              planMarkerIdx >= 0,
+              `Planner round 1 output must contain actual markdown body; got: ${plannerOut1}`,
+            );
+            const extractedPlanBody = plannerOut1
+              .slice(planMarkerIdx)
+              .replace(/<\/[^>]+>\s*$/u, '')
+              .trim();
             return {
               toolCalls: [
                 {
@@ -1600,7 +1949,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                   name: 'task',
                   arguments: {
                     description: 'G2 获准写入方案产物并施工',
-                    prompt: `G2-WRITER-SAVE-PLAN path=${g2PlanArtifact}`,
+                    prompt: `G2-WRITER-SAVE-PLAN path=${g2PlanArtifact}\n<<<PLAN_BODY_START>>>\n${extractedPlanBody}\n<<<PLAN_BODY_END>>>`,
                     agent_name: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
                     run_in_background: false,
                   },
@@ -1630,6 +1979,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           // Wait for routine rework child completion via task_output before replanning
           const routineOutput = findToolMessageByCallId(req.messages, 'call_g2_routine_rework_output');
           if (!routineOutput) {
+            assert.ok(
+              routineReworkOut.includes('mode="activated"'),
+              `Routine rework task_append must activate completed worker; got: ${routineReworkOut}`,
+            );
             const rm = /task_id="([^"]+)"/u.exec(routineReworkOut);
             assert.ok(rm?.[1], 'Must capture activated task_id for routine rework');
             return {
@@ -1645,6 +1998,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
               ],
             };
           }
+          assert.ok(
+            routineOutput.includes('WRITER-ROUTINE-REWORK-OK'),
+            `Routine rework task_output must confirm completion; got: ${routineOutput}`,
+          );
           // Step 4: Core assumption changed -> owner continues Planner via task_append
           const replanAppendOut = findToolMessageByCallId(req.messages, 'call_g2_planner_replan_append');
           if (!replanAppendOut) {
@@ -1670,6 +2027,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
           const replanOutput = findToolMessageByCallId(req.messages, 'call_g2_planner_replan_output');
           if (!replanOutput) {
+            assert.ok(
+              replanAppendOut.includes('mode="activated"'),
+              `Planner replan task_append must activate original Planner session; got: ${replanAppendOut}`,
+            );
             const pm = /task_id="([^"]+)"/u.exec(replanAppendOut);
             assert.ok(pm?.[1], 'Must capture activated task_id for planner replan');
             plannerReplanActivatedNewTaskId = pm[1];
@@ -1686,8 +2047,12 @@ export async function runW2RolesCollabVerify(): Promise<void> {
               ],
             };
           }
+          assert.ok(
+            replanOutput.includes('PLAN-V2-REVISED'),
+            `Planner replan task_output must return actual revised plan; got: ${replanOutput}`,
+          );
 
-          // Step 5: Archive old Planner session -> prove task_append to archived session fails -> explicitly reopen fresh Planner carrying prior plan + change reason!
+          // Step 5: Archive old Planner session -> prove task_append to archived session fails -> explicitly reopen fresh Planner carrying actual prior plan + change reason!
           const archivedAttemptOut = findToolMessageByCallId(
             req.messages,
             'call_g2_archived_planner_append',
@@ -1708,23 +2073,32 @@ export async function runW2RolesCollabVerify(): Promise<void> {
               ],
             };
           }
+          const archivedLower = archivedAttemptOut.toLowerCase();
           if (
-            archivedAttemptOut.toLowerCase().includes('archive') ||
-            archivedAttemptOut.toLowerCase().includes('error') ||
-            archivedAttemptOut.toLowerCase().includes('cannot') ||
-            archivedAttemptOut.toLowerCase().includes('not found')
+            (archivedLower.includes('archive') ||
+              archivedLower.includes('error') ||
+              archivedLower.includes('cannot') ||
+              archivedLower.includes('not found')) &&
+            !archivedLower.includes('mode="activated"') &&
+            !archivedLower.includes('mode="queued"') &&
+            !archivedLower.includes('mode="steered"')
           ) {
             archivedAppendRefused = true;
           }
 
           const reopenOut = findToolMessageByCallId(req.messages, 'call_g2_planner_reopen');
           if (!reopenOut) {
+            const v2Idx = replanOutput.indexOf('PLAN-V2-REVISED');
+            const revisedSummary =
+              v2Idx >= 0
+                ? replanOutput.slice(v2Idx, v2Idx + 120).replace(/\s+/gu, ' ').trim()
+                : 'PLAN-V2-REVISED';
             const reopenHandoff = formatPlannerHandoffPrompt({
               userWords: '请为导出模块做规划并按方案施工，必要时重规划',
               goal: '显式重开 Planner 完成二次重规划',
               authorization: `只读检查 ${g2Workspace}`,
               priorPlanPath: g2PlanArtifact,
-              priorPlanSummary: 'PLAN-V1: 模块拆分 + 流式修订',
+              priorPlanSummary: revisedSummary,
               replanReason: '原 Planner 会话已归档不可恢复，且新增 Parquet 导出约束',
             });
             return {
@@ -1742,6 +2116,15 @@ export async function runW2RolesCollabVerify(): Promise<void> {
               ],
             };
           }
+          const reopenedSessionMatch = /session_id="([^"]+)"/u.exec(reopenOut);
+          assert.ok(
+            reopenedSessionMatch?.[1] && reopenedSessionMatch[1] !== plannerOriginalSessionId,
+            `Explicitly reopened Planner must create a fresh session distinct from archived ${plannerOriginalSessionId}`,
+          );
+          assert.ok(
+            reopenOut.includes('PLAN-V3-REOPENED'),
+            `Reopened Planner output must confirm revised V3 plan; got: ${reopenOut}`,
+          );
 
           return {
             text: `复杂规划交接闭环完成（产物：${g2PlanArtifact}）：COMPLEX-PLAN-LIFECYCLE-DONE。`,
@@ -1752,10 +2135,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         if (fullText.includes('G2-PLANNER-REOPEN')) {
           plannerCallCount += 1;
           reopenedPlannerSawPriorAndReason =
-            fullText.includes('PLAN-V1') &&
+            fullText.includes('PLAN-V2-REVISED') &&
             fullText.includes('原 Planner 会话已归档不可恢复') &&
             fullText.includes(g2PlanArtifact);
-          return { text: 'PLAN-V3-REOPENED: 已承接 PLAN-V1 并纳入 Parquet 导出约束。' };
+          return { text: 'PLAN-V3-REOPENED: 已承接 PLAN-V2-REVISED 并纳入 Parquet 导出约束。' };
         }
         if (fullText.includes('G2-PLANNER-REPLAN-APPEND')) {
           plannerCallCount += 1;
@@ -1788,6 +2171,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         }
         if (fullText.includes('G2-WRITER-SAVE-PLAN')) {
           if (role !== 'tool') {
+            const bodyMatch = /<<<PLAN_BODY_START>>>\n([\s\S]+?)\n<<<PLAN_BODY_END>>>/u.exec(fullText);
+            assert.ok(bodyMatch?.[1], 'Authorized writer must receive actual Planner markdown body');
             return {
               toolCalls: [
                 {
@@ -1795,7 +2180,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                   name: 'write',
                   arguments: {
                     path: g2PlanArtifact,
-                    content: '# PLAN-V1-MARKDOWN\nSaved by authorized worker-lite.\n',
+                    content: `${bodyMatch[1].trim()}\n`,
                   },
                 },
               ],
@@ -1937,9 +2322,13 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
         assert.equal(plannerSawUserWordsAndAuth, true, 'Planner must receive user words, authorization, and context');
         assert.ok(existsSync(g2PlanArtifact), 'Authorized writer must persist long plan artifact to disk');
+        const savedPlanText = readFileSync(g2PlanArtifact, 'utf8');
         assert.ok(
-          readFileSync(g2PlanArtifact, 'utf8').includes('PLAN-V1-MARKDOWN'),
-          'Persisted plan artifact must match Planner output',
+          savedPlanText.includes('# PLAN-V1-MARKDOWN') &&
+            savedPlanText.includes('Disjoint scopes: worker-a -> export-json.ts, worker-b -> export-csv.ts') &&
+            savedPlanText.includes('Replan triggers: streaming chunk constraint change') &&
+            savedPlanText.includes('Advisory split suggestion for Bunny'),
+          `Persisted plan artifact must contain actual Planner markdown body; got: ${savedPlanText}`,
         );
         assert.equal(
           plannerCallCount,
@@ -1955,13 +2344,15 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         assert.equal(
           reopenedPlannerSawPriorAndReason,
           true,
-          'Reopened Planner must carry prior plan reference and change reason',
+          'Reopened Planner must carry prior revised plan reference and change reason',
         );
+        const realG2Assignments = await g2HostRef.cliService.listBunnyAssignmentStatuses('bunny', 50);
         assert.equal(
-          g2AssignmentsCreated,
+          realG2Assignments.length,
           3,
-          'Advisory split suggestion in Planner output must NOT auto-dispatch extra sibling Assignments',
+          `Advisory split suggestion in Planner output must NOT auto-dispatch extra sibling Assignments (runtime count=${realG2Assignments.length})`,
         );
+        assert.equal(g2AssignmentsCreated, 3);
 
         pass('Issue #32 planning handoff (skip on simple/existing/rework, artifact persistence, task_append replan, archived reopen, no duplicate goal/auto-split) verified');
       } finally {
@@ -1990,8 +2381,12 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       let workerAReworkFinished = false;
       let verifierRound = 0;
       let bunnyFollowupHandled = false;
+      let summaryRecordedConfirmed = false;
       const workerAStarted = createDeferred();
       const workerAGate = createDeferred();
+      const concurrentUserTurnStarted = createDeferred();
+      const concurrentUserTurnGate = createDeferred();
+      const supervisorReportDelivered = createDeferred();
       const stoppedChildStarted = createDeferred();
       const stoppedChildGate = createDeferred();
       let stoppedSupervisorSessionId = '';
@@ -2017,9 +2412,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             }
           }
 
-          // Concurrent user message while Supervisor children are running!
-          if (latestUser.includes('CONCURRENT-USER-PING')) {
+          // Concurrent user message genuinely overlapping with Supervisor completion report!
+          if (!latestUser.includes('<task-report') && latestUser.includes('CONCURRENT-USER-PING')) {
             if (role !== 'tool') {
+              concurrentUserTurnStarted.resolve();
               return {
                 toolCalls: [
                   {
@@ -2027,17 +2423,21 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                     arguments: { content: '主对话并发回复：CONCURRENT-USER-PONG。', end_turn: true },
                   },
                 ],
+                waitBeforeFinish: concurrentUserTurnGate.promise,
               };
             }
             return { text: 'Done.' };
           }
 
-          // Handle Supervisor final report after Bunny assignment_send follow-up
+          // Handle Supervisor final report after Bunny assignment_send follow-up:
+          // Step 1: Call assignment_summary and verify its tool result succeeded BEFORE emitting final delivery!
           if (latestUser.includes('G3-FOLLOWUP-COMPLETE')) {
-            if (role !== 'tool') {
+            const summaryResult = findToolMessageByCallId(req.messages, 'call_g3_assign_summary');
+            if (!summaryResult) {
               return {
                 toolCalls: [
                   {
+                    id: 'call_g3_assign_summary',
                     name: 'assignment_summary',
                     arguments: {
                       items: [
@@ -2049,17 +2449,26 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                       ],
                     },
                   },
-                  {
-                    name: 'send_to_user',
-                    arguments: {
-                      content: '多会话协作与追加验收全部完成：G3-COLLAB-FINAL-DELIVERED。',
-                      end_turn: true,
-                    },
-                  },
                 ],
               };
             }
-            return { text: 'Done.' };
+            assert.ok(
+              !summaryResult.toLowerCase().includes('assignment_conclusion_not_recorded') &&
+                !summaryResult.toLowerCase().includes('error'),
+              `assignment_summary must record conclusion & deliverables cleanly; got: ${summaryResult}`,
+            );
+            summaryRecordedConfirmed = true;
+            return {
+              toolCalls: [
+                {
+                  name: 'send_to_user',
+                  arguments: {
+                    content: '多会话协作与追加验收全部完成：G3-COLLAB-FINAL-DELIVERED。',
+                    end_turn: true,
+                  },
+                },
+              ],
+            };
           }
 
           // Handle Supervisor Round 1 verified report -> Bunny sends follow-up requirement via assignment_send!
@@ -2158,7 +2567,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           return { toolCalls: [{ name: 'send_to_user', arguments: { content: 'ok', end_turn: true } }] };
         }
 
-        // Stopped Supervisor target: spawns a long-running background child
+        // Stopped Supervisor target: runs an active child task synchronously so parent Supervisor turn is actively running when user stops it
         if (fullText.includes('G3-STOP-TARGET-WORK')) {
           if (!findToolMessageByCallId(req.messages, 'call_g3_long_child')) {
             return {
@@ -2170,13 +2579,13 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                     description: 'Long running child',
                     prompt: 'G3-LONG-CHILD-TARGET',
                     agent_name: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
-                    run_in_background: true,
+                    run_in_background: false,
                   },
                 },
               ],
             };
           }
-          return { text: '已启动后台子任务，等待完成。' };
+          return { text: '已启动子任务，等待完成。' };
         }
         if (fullText.includes('G3-LONG-CHILD-TARGET')) {
           stoppedChildStarted.resolve();
@@ -2273,9 +2682,13 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             };
           }
 
-          // Owner-only rework via task_append on Worker A -> track NEW activated task_id!
+          // Owner-only rework via task_append on Worker A -> verify Verifier R1 failed & track NEW activated task_id!
           const reworkAppendOut = findToolMessageByCallId(req.messages, 'call_g3_rework_a');
           if (!reworkAppendOut && !workerAReworkDispatched) {
+            assert.ok(
+              verify1Out.includes('VERDICT=FAIL') && verify1Out.includes('MISSING_CHECKSUM_HEADER'),
+              `Verifier Round 1 must explicitly report defect before rework; got: ${verify1Out}`,
+            );
             workerAReworkDispatched = true;
             return {
               toolCalls: [
@@ -2291,6 +2704,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             };
           }
           if (reworkAppendOut && !workerAReworkTaskId) {
+            assert.ok(
+              reworkAppendOut.includes('mode="activated"'),
+              `Owner rework task_append must activate completed Worker A; got: ${reworkAppendOut}`,
+            );
             const m = /task_id="([^"]+)"/u.exec(reworkAppendOut);
             if (m?.[1]) workerAReworkTaskId = m[1];
           }
@@ -2312,9 +2729,13 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             };
           }
 
-          // Verifier Round 2: confirms BOTH module-a.txt (reworked) & module-b.txt PASS!
+          // Verifier Round 2: requires rework task_output to confirm WORKER-A-REWORK-COMPLETE!
           const verify2Out = findToolMessageByCallId(req.messages, 'call_g3_verify_2');
           if (!verify2Out && workerAReworkFinished) {
+            assert.ok(
+              reworkReadOut?.includes('WORKER-A-REWORK-COMPLETE'),
+              `Rework task_output must confirm WORKER-A-REWORK-COMPLETE before Verifier R2; got: ${reworkReadOut}`,
+            );
             return {
               toolCalls: [
                 {
@@ -2333,7 +2754,12 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             };
           }
 
-          // Final verified delivery to Bunny!
+          // Final verified delivery to Bunny ONLY after Verifier R2 explicitly returns VERDICT=PASS!
+          assert.ok(
+            verify2Out?.includes('VERDICT=PASS'),
+            `Verifier Round 2 must explicitly return VERDICT=PASS before delivery; got: ${verify2Out}`,
+          );
+          supervisorReportDelivered.resolve();
           return {
             text: `所有并行施工与独立核验均已通过（交付：${modAFile}, ${modBFile}）：G3-SUPERVISOR-VERIFIED-DELIVERY。`,
           };
@@ -2495,9 +2921,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }),
         });
 
-        // Wait until background Worker A is actively running in-flight
+        // Wait until background Worker A is actively running in-flight (bounded timeout)
         await waitUntil(() => Boolean(supervisorSessionId), 'Supervisor assignment sessionId', 15_000);
-        await workerAStarted.promise;
+        await withTimeout(workerAStarted.promise, 20_000, 'Worker A to start in background');
 
         // While Supervisor's parent turn has ended and Worker A is still running:
         // 1. Assert Bunny has NOT been prematurely woken!
@@ -2507,8 +2933,11 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           'Parent turn ending while child Worker A is running must NOT prematurely wake Bunny',
         );
 
-        // 2. Send a concurrent user message to Bunny -> verify user queue & background task notifications do NOT consume or drop each other!
-        await rawHttpRequest({
+        // 2. Create genuine concurrent overlap between a user turn and Supervisor's background completion report:
+        //    Start CONCURRENT-USER-PING (held open in Bunny's active turn), release Worker A so the full
+        //    Verifier R1 -> Rework -> Verifier R2 -> Supervisor report finishes and enters Bunny's queue
+        //    WHILE CONCURRENT-USER-PING is still in-flight, then release the user turn and verify BOTH survive!
+        const concurrentUserPost = rawHttpRequest({
           port: g3Server.port,
           method: 'POST',
           path: '/v1/conversations/bunny/messages',
@@ -2521,25 +2950,45 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             folders: [],
           }),
         });
+        await withTimeout(
+          concurrentUserTurnStarted.promise,
+          15_000,
+          'concurrent user turn to enter Bunny LLM handler',
+        );
+
+        // Release Worker A while CONCURRENT-USER-PING is actively running in Bunny!
+        workerAGate.resolve();
+        await withTimeout(
+          supervisorReportDelivered.promise,
+          30_000,
+          'Supervisor verified report to emit while concurrent user turn is active',
+        );
+        // Allow brief overlap window so report enters runtime delivery queue before releasing user turn
+        await new Promise((r) => setTimeout(r, 150));
+        concurrentUserTurnGate.resolve();
+        const concurrentUserRes = await concurrentUserPost;
+        assert.ok(
+          concurrentUserRes.status === 200 || concurrentUserRes.status === 202,
+          `Expected concurrent user POST to succeed; got HTTP ${concurrentUserRes.status}`,
+        );
+
         await waitUntil(
           () =>
             g3Server.engine
               .getSnapshot()
-              .state.bunny.messages.some((m) => msgText(m).includes('CONCURRENT-USER-PONG')),
-          'concurrent user reply while Supervisor child runs',
-        );
-
-        // Release Worker A -> drives Verifier R1 (FAIL) -> owner task_append rework (NEW task_id!) -> Verifier R2 (PASS) -> Bunny wake -> assignment_send follow-up -> formal assignment_summary!
-        workerAGate.resolve();
-        await waitUntil(
-          () =>
+              .state.bunny.messages.some((m) => msgText(m).includes('CONCURRENT-USER-PONG')) &&
             g3Server.engine
               .getSnapshot()
               .state.bunny.messages.some((m) => msgText(m).includes('G3-COLLAB-FINAL-DELIVERED')),
-          'full multi-session collaboration, verifier rework, and Bunny follow-up delivery',
+          'both concurrent user reply and full multi-session collaboration delivery to complete',
           40_000,
         );
         await g3Server.engine.waitForIdle();
+        assert.equal(
+          summaryRecordedConfirmed,
+          true,
+          'Bunny assignment_summary tool result must succeed before final delivery',
+        );
 
         // Verify real workspace deliverables on disk
         assert.ok(readFileSync(modAFile, 'utf8').includes('CHECKSUM_HEADER_OK'));
@@ -2582,7 +3031,7 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }),
         });
         await waitUntil(() => Boolean(stoppedSupervisorSessionId), 'second Supervisor sessionId', 15_000);
-        await stoppedChildStarted.promise;
+        await withTimeout(stoppedChildStarted.promise, 20_000, 'second Supervisor background child to start');
 
         const stopRes = await rawHttpRequest({
           port: g3Server.port,
@@ -2592,7 +3041,29 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         });
         assert.equal(stopRes.status, 204);
         stoppedChildGate.resolve();
+        // Wait for native assignment status to settle in runtime (catching any late child completion notifications)
+        let nativeStoppedRow: { readonly state: string; readonly completionState?: string } | undefined;
+        await waitUntil(async () => {
+          const statuses = await g3Host.cliService.listBunnyAssignmentStatuses('bunny', 50);
+          const row = statuses.find((s) => s.sessionId === stoppedSupervisorSessionId);
+          if (row && row.state !== 'running' && row.state !== 'queued') {
+            nativeStoppedRow = row;
+            return true;
+          }
+          return false;
+        }, 'native runtime to settle stopped Supervisor assignment status', 15_000);
+        await new Promise((r) => setTimeout(r, 400));
         await g3Server.engine.waitForIdle();
+        assert.notEqual(
+          nativeStoppedRow?.state,
+          'completed',
+          `Native runtime assignment must NEVER report completed after user stop; got: ${JSON.stringify(nativeStoppedRow)}`,
+        );
+        assert.notEqual(
+          nativeStoppedRow?.completionState,
+          'completed',
+          `Native runtime completionState must NEVER be completed after user stop; got: ${JSON.stringify(nativeStoppedRow)}`,
+        );
 
         const stoppedTask = g3Server.engine
           .listTasks()
@@ -2608,9 +3079,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           'User-stopped Supervisor Assignment must NOT deliver a completion report to Bunny',
         );
 
-        pass('Issue #34 multi-session collaboration (1 Supervisor -> 2 parallel disjoint Workers -> read-only Verifier fail/rework/pass -> NEW task_id -> concurrent user chat -> assignment_send/summary -> stop separation) verified');
+        pass('Issue #34 multi-session collaboration (1 Supervisor -> 2 parallel disjoint Workers -> read-only Verifier fail/rework/pass -> NEW task_id -> overlapping concurrent user chat -> assignment_send/summary -> native stop separation) verified');
       } finally {
         workerAGate.resolve();
+        concurrentUserTurnGate.resolve();
         stoppedChildGate.resolve();
         await g3Server.close().catch(() => undefined);
       }
@@ -2627,10 +3099,12 @@ export async function runW2RolesCollabVerify(): Promise<void> {
     );
     pass('Zero-touch ~/.minimax root/config/agents/plugins & isolated dataDir verified');
 
+    mockLlm.throwIfFatal();
     console.log(
       `\n[tiny-bunny] W2-W4 Roles, Planning Handoff & Multi-Session Collaboration verification PASSED (${checks.length} check groups).`,
     );
   } finally {
+    activeFatalErrorCheck = undefined;
     globalThis.fetch = originalFetch;
     await mockLlm.close().catch(() => undefined);
     try {

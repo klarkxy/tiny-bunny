@@ -249,7 +249,7 @@ export const TINY_BUNNY_ROLE_CAPABILITIES: readonly RoleCapabilityDescriptor[] =
     modelInheritance: 'worker-or-parent',
     summary: 'Native multi-session collaboration Supervisor (`mavis`) using native `task`/`task_append`.',
     runtimeBoundaryNote:
-      'Trusted built-in (`isAuthoritativeMainProfile=true`): exposes native task/task_append/task_query/task_output/task_stop while withholding all coordinator assignment_* tools; policy defaults to cheap worker model and never inherits Planner (today runtime inherits bunnyTaskModel/defaultModel until #46 single-catalog role binding wires per-role selection).',
+      'Trusted built-in (`isAuthoritativeMainProfile=true`): exposes native task/task_append/task_query/task_output/task_stop while withholding all coordinator assignment_* tools; `ensureCapabilityRoleAgents` binds its native Bunny task model to cheap `models.worker` (or explicit `models.supervisor` override), never `models.planner`, while Bunny main conversation keeps `models.bunny`.',
   }),
   Object.freeze({
     role: 'worker',
@@ -344,6 +344,16 @@ export interface EnsureCapabilityRoleAgentsResult {
   readonly planner: SyncedAgentRecord;
   readonly workerLite: SyncedAgentRecord;
   readonly workerFull: SyncedAgentRecord;
+  /** Live resolution & binding status for native built-in `mavis` Supervisor (synced via Bunny task model). */
+  readonly supervisor?: RoleModelBindingResolution;
+  /** Unified single-catalog role model resolutions computed during sync. */
+  readonly roleBindings?: Readonly<{
+    readonly planner: RoleModelBindingResolution;
+    readonly workerLite: RoleModelBindingResolution;
+    readonly workerFull: RoleModelBindingResolution;
+    readonly supervisor: RoleModelBindingResolution;
+    readonly verifier: RoleModelBindingResolution;
+  }>;
 }
 
 /** Minimal runtime handle required by Tiny Bunny agent registries (avoids circular imports). */
@@ -553,13 +563,38 @@ export async function upsertCanonicalLocalAgent(
   };
 }
 
-function modelFields(spec?: AgentModelSpec): Partial<CanonicalAgentSpec> {
-  if (!spec) return {};
+function normalizeAgentModelSpec(spec: AgentModelSpec | undefined): AgentModelSpec | undefined {
+  if (!spec) return undefined;
+  const model = spec.model?.trim() || undefined;
+  const effort = spec.effort?.trim() || undefined;
+  if (
+    model === undefined &&
+    effort === undefined &&
+    spec.contextWindow === undefined &&
+    spec.maxOutputTokens === undefined
+  ) {
+    return undefined;
+  }
   return {
-    ...(spec.model ? { model: spec.model } : {}),
-    ...(spec.effort ? { effort: spec.effort } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
     ...(spec.contextWindow !== undefined ? { contextWindow: spec.contextWindow } : {}),
     ...(spec.maxOutputTokens !== undefined ? { maxOutputTokens: spec.maxOutputTokens } : {}),
+  };
+}
+
+function modelFields(spec?: AgentModelSpec): Partial<CanonicalAgentSpec> {
+  const normalized = normalizeAgentModelSpec(spec);
+  if (!normalized) return {};
+  return {
+    ...(normalized.model ? { model: normalized.model } : {}),
+    ...(normalized.effort ? { effort: normalized.effort } : {}),
+    ...(normalized.contextWindow !== undefined
+      ? { contextWindow: normalized.contextWindow }
+      : {}),
+    ...(normalized.maxOutputTokens !== undefined
+      ? { maxOutputTokens: normalized.maxOutputTokens }
+      : {}),
   };
 }
 
@@ -567,19 +602,27 @@ function mergeModelSpec(
   base: AgentModelSpec | undefined,
   override: AgentModelSpec | undefined,
 ): AgentModelSpec | undefined {
-  if (!base && !override) return undefined;
-  if (!override) return base;
-  if (!base) return override;
+  const normalizedBase = normalizeAgentModelSpec(base);
+  const normalizedOverride = normalizeAgentModelSpec(override);
+  if (!normalizedBase && !normalizedOverride) return undefined;
+  if (!normalizedOverride) return normalizedBase;
+  if (!normalizedBase) return normalizedOverride;
   return {
-    ...(base.model ? { model: base.model } : {}),
-    ...(base.effort ? { effort: base.effort } : {}),
-    ...(base.contextWindow !== undefined ? { contextWindow: base.contextWindow } : {}),
-    ...(base.maxOutputTokens !== undefined ? { maxOutputTokens: base.maxOutputTokens } : {}),
-    ...(override.model ? { model: override.model } : {}),
-    ...(override.effort ? { effort: override.effort } : {}),
-    ...(override.contextWindow !== undefined ? { contextWindow: override.contextWindow } : {}),
-    ...(override.maxOutputTokens !== undefined
-      ? { maxOutputTokens: override.maxOutputTokens }
+    ...(normalizedBase.model ? { model: normalizedBase.model } : {}),
+    ...(normalizedBase.effort ? { effort: normalizedBase.effort } : {}),
+    ...(normalizedBase.contextWindow !== undefined
+      ? { contextWindow: normalizedBase.contextWindow }
+      : {}),
+    ...(normalizedBase.maxOutputTokens !== undefined
+      ? { maxOutputTokens: normalizedBase.maxOutputTokens }
+      : {}),
+    ...(normalizedOverride.model ? { model: normalizedOverride.model } : {}),
+    ...(normalizedOverride.effort ? { effort: normalizedOverride.effort } : {}),
+    ...(normalizedOverride.contextWindow !== undefined
+      ? { contextWindow: normalizedOverride.contextWindow }
+      : {}),
+    ...(normalizedOverride.maxOutputTokens !== undefined
+      ? { maxOutputTokens: normalizedOverride.maxOutputTokens }
       : {}),
   };
 }
@@ -602,8 +645,7 @@ export function resolveSupervisorModelSpec(
 export function resolveVerifierModelSpec(
   models?: FourTierModelConfig,
 ): AgentModelSpec | undefined {
-  if (!models?.verifier) return undefined;
-  return mergeModelSpec(undefined, models.verifier);
+  return normalizeAgentModelSpec(models?.verifier);
 }
 
 function isModelAvailableInCatalog(
@@ -618,7 +660,11 @@ function isModelAvailableInCatalog(
 
 /**
  * Resolves a role's effective model against the single active model catalog (`availableModels`).
- * - Surfaces stale/invalidated model references explicitly after Provider switches (`staleModelKey`).
+ * - Normalizes whitespace-only model/effort fields so blank overrides never clobber valid bases.
+ * - Preserves inherited `effort`/`contextWindow`/`maxOutputTokens` on `supervisor` and `worker-full`
+ *   when overriding only `model`.
+ * - Surfaces stale/invalidated model references explicitly after Provider switches (`staleModelKey`),
+ *   including stale runtime defaults (`fallbackModel`).
  * - Never silently escalates non-planner roles (`worker`, `worker-lite`, `worker-full`, `supervisor`,
  *   `explore`, `verifier`, `bunny`) to the expensive `models.planner` model on failure.
  */
@@ -630,22 +676,29 @@ export function resolveRoleModelBinding(input: {
   /** Safe low-cost runtime default/parent model used when a role inherits or falls back cleanly. */
   readonly fallbackModel?: AgentModelSpec;
 }): RoleModelBindingResolution {
-  const { role, models, availableModels, fallbackModel } = input;
+  const { role, models, availableModels } = input;
+  const normalizedBunny = normalizeAgentModelSpec(models?.bunny);
+  const normalizedPlanner = normalizeAgentModelSpec(models?.planner);
+  const normalizedWorker = normalizeAgentModelSpec(models?.worker);
+  const normalizedWorkerFull = normalizeAgentModelSpec(models?.workerFull);
+  const normalizedSupervisor = normalizeAgentModelSpec(models?.supervisor);
+  const normalizedVerifier = normalizeAgentModelSpec(models?.verifier);
+  const normalizedFallback = normalizeAgentModelSpec(input.fallbackModel);
 
   const explicitSpec: AgentModelSpec | undefined = (() => {
     switch (role) {
       case 'bunny':
-        return models?.bunny;
+        return normalizedBunny;
       case 'planner':
-        return models?.planner;
+        return normalizedPlanner;
       case 'worker-lite':
-        return models?.worker;
+        return normalizedWorker;
       case 'worker-full':
-        return models?.workerFull;
+        return normalizedWorkerFull;
       case 'supervisor':
-        return models?.supervisor;
+        return normalizedSupervisor;
       case 'verifier':
-        return models?.verifier;
+        return normalizedVerifier;
       case 'worker':
       case 'explore':
         return undefined;
@@ -653,16 +706,16 @@ export function resolveRoleModelBinding(input: {
   })();
 
   const dedicatedPlannerModelKey = (() => {
-    const plannerKey = models?.planner?.model?.trim();
+    const plannerKey = normalizedPlanner?.model;
     if (!plannerKey) return undefined;
-    if (plannerKey === models?.worker?.model?.trim() || plannerKey === models?.bunny?.model?.trim()) {
+    if (plannerKey === normalizedWorker?.model || plannerKey === normalizedBunny?.model) {
       return undefined;
     }
     return plannerKey;
   })();
 
   const isForbiddenPlannerEscalation = (candidate: AgentModelSpec | undefined): boolean => {
-    const key = candidate?.model?.trim();
+    const key = candidate?.model;
     return Boolean(role !== 'planner' && dedicatedPlannerModelKey && key === dedicatedPlannerModelKey);
   };
 
@@ -671,14 +724,14 @@ export function resolveRoleModelBinding(input: {
       case 'worker-full':
       case 'supervisor':
         // Explicitly inherit cheap worker model, NEVER planner.
-        return models?.worker;
+        return normalizedWorker;
       case 'worker':
       case 'explore':
       case 'verifier': {
-        const preferredParent = !isForbiddenPlannerEscalation(fallbackModel)
-          ? fallbackModel
+        const preferredParent = !isForbiddenPlannerEscalation(normalizedFallback)
+          ? normalizedFallback
           : undefined;
-        return preferredParent ?? models?.worker;
+        return preferredParent ?? normalizedWorker;
       }
       default:
         return undefined;
@@ -688,12 +741,12 @@ export function resolveRoleModelBinding(input: {
   const safeFallback: AgentModelSpec | undefined = (() => {
     const candidates: Array<AgentModelSpec | undefined> =
       role === 'planner'
-        ? [fallbackModel]
-        : [models?.worker, models?.bunny, fallbackModel];
+        ? [normalizedFallback]
+        : [normalizedWorker, normalizedBunny, normalizedFallback];
     for (const candidate of candidates) {
-      const key = candidate?.model?.trim();
+      const key = candidate?.model;
       if (!key) continue;
-      if (explicitSpec?.model?.trim() && key === explicitSpec.model.trim()) continue;
+      if (explicitSpec?.model && key === explicitSpec.model) continue;
       // Never silently escalate non-planner roles onto a dedicated expensive Planner model.
       if (isForbiddenPlannerEscalation(candidate)) {
         continue;
@@ -705,13 +758,17 @@ export function resolveRoleModelBinding(input: {
     return undefined;
   })();
 
-  if (explicitSpec?.model?.trim()) {
-    const key = explicitSpec.model.trim();
+  if (explicitSpec?.model) {
+    const key = explicitSpec.model;
     if (isModelAvailableInCatalog(explicitSpec, availableModels)) {
+      const effectiveModel =
+        role === 'supervisor' || role === 'worker-full'
+          ? mergeModelSpec(inheritedSpec, explicitSpec)!
+          : explicitSpec;
       return {
         role,
         configuredModel: explicitSpec,
-        effectiveModel: explicitSpec,
+        effectiveModel,
         status: 'configured',
         reason: `Role "${role}" uses configured model ${key}.`,
       };
@@ -735,9 +792,9 @@ export function resolveRoleModelBinding(input: {
     };
   }
 
-  if (inheritedSpec?.model?.trim()) {
+  if (inheritedSpec?.model) {
     const mergedInherited = mergeModelSpec(inheritedSpec, explicitSpec);
-    const key = mergedInherited?.model?.trim() ?? inheritedSpec.model.trim();
+    const key = mergedInherited?.model ?? inheritedSpec.model;
     if (
       !isForbiddenPlannerEscalation(mergedInherited) &&
       isModelAvailableInCatalog(mergedInherited, availableModels)
@@ -752,14 +809,16 @@ export function resolveRoleModelBinding(input: {
     }
     if (safeFallback) {
       const mergedFallback = mergeModelSpec(safeFallback, explicitSpec);
-      return {
-        role,
-        ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
-        effectiveModel: mergedFallback,
-        status: 'fallback',
-        staleModelKey: key,
-        reason: `Inherited model "${key}" for role "${role}" is unavailable in active catalog; falling back to ${safeFallback.model}.`,
-      };
+      if (isModelAvailableInCatalog(mergedFallback, availableModels)) {
+        return {
+          role,
+          ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
+          effectiveModel: mergedFallback,
+          status: 'fallback',
+          staleModelKey: key,
+          reason: `Inherited model "${key}" for role "${role}" is unavailable in active catalog; falling back to ${mergedFallback!.model}.`,
+        };
+      }
     }
     return {
       role,
@@ -770,18 +829,51 @@ export function resolveRoleModelBinding(input: {
     };
   }
 
-  if (
-    !isForbiddenPlannerEscalation(fallbackModel) &&
-    isModelAvailableInCatalog(fallbackModel, availableModels)
-  ) {
-    const mergedDefault = mergeModelSpec(fallbackModel, explicitSpec);
+  if (normalizedFallback?.model && !isForbiddenPlannerEscalation(normalizedFallback)) {
+    const mergedDefault = mergeModelSpec(normalizedFallback, explicitSpec);
+    const key = mergedDefault?.model ?? normalizedFallback.model;
+    if (isModelAvailableInCatalog(mergedDefault, availableModels)) {
+      return {
+        role,
+        ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
+        effectiveModel: mergedDefault,
+        status: 'inherited',
+        reason: `Role "${role}" inherits runtime default model ${key}.`,
+      };
+    }
+    if (safeFallback) {
+      const mergedSafe = mergeModelSpec(safeFallback, explicitSpec);
+      if (isModelAvailableInCatalog(mergedSafe, availableModels)) {
+        return {
+          role,
+          ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
+          effectiveModel: mergedSafe,
+          status: 'fallback',
+          staleModelKey: key,
+          reason: `Runtime default model "${key}" for role "${role}" is unavailable in active catalog; falling back to ${mergedSafe!.model}.`,
+        };
+      }
+    }
     return {
       role,
       ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
-      effectiveModel: mergedDefault,
-      status: 'inherited',
-      reason: `Role "${role}" inherits runtime default model ${mergedDefault!.model}.`,
+      status: 'unavailable',
+      staleModelKey: key,
+      reason: `Runtime default model "${key}" for role "${role}" is unavailable in active catalog and no safe fallback model exists.`,
     };
+  }
+
+  if (safeFallback) {
+    const mergedSafe = mergeModelSpec(safeFallback, explicitSpec);
+    if (isModelAvailableInCatalog(mergedSafe, availableModels)) {
+      return {
+        role,
+        ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
+        effectiveModel: mergedSafe,
+        status: 'fallback',
+        reason: `Role "${role}" falls back to safe model ${mergedSafe!.model}.`,
+      };
+    }
   }
 
   return {
@@ -885,21 +977,139 @@ export function buildCapabilityRoleAgentSpecs(
   ];
 }
 
+interface RuntimeTaskModelAdapterLike {
+  readonly listTaskModels?: (input: { callerSessionId: string }) => Promise<{
+    readonly models?: ReadonlyArray<{ readonly providerId: string; readonly modelId: string }>;
+  }>;
+  readonly setTaskModel?: (input: { callerSessionId: string; model: string }) => Promise<unknown>;
+}
+
 /**
- * Registers or updates the three Tiny Bunny core capability-tier agents:
- * `planner`, `worker-lite`, and `worker-full`.
+ * Registers or updates the three Tiny Bunny core capability-tier agents (`planner`, `worker-lite`,
+ * `worker-full`) AND binds the native built-in `mavis` Supervisor model via Bunny's native task
+ * model (`setTaskModel`) so Supervisor assignments default to cheap `models.worker` (or explicit
+ * `models.supervisor` override) without escalating to `models.planner` or altering Bunny's own
+ * main conversation model.
  */
 export async function ensureCapabilityRoleAgents(
   runtime: AgentRegistryHostHandle,
   options: EnsureCapabilityRoleAgentsOptions = {},
 ): Promise<EnsureCapabilityRoleAgentsResult> {
-  const plannerSpec = buildPlannerAgentSpec(options.models, options.defaultWorkspaceDir);
-  const workerLiteSpec = buildWorkerLiteAgentSpec(options.models, options.defaultWorkspaceDir);
-  const workerFullSpec = buildWorkerFullAgentSpec(options.models, options.defaultWorkspaceDir);
+  let bunnyRootSessionId: string | undefined;
+  let availableModels: ReadonlySet<string> | undefined;
+
+  const apiHostRecord = runtime.host.apiHost as unknown as {
+    readonly boundAssignmentTools?: RuntimeTaskModelAdapterLike;
+  };
+  const taskModelTools = apiHostRecord?.boundAssignmentTools;
+  const getBunnyRoot = runtime.host.cliService?.getBunnyRoot;
+
+  if (getBunnyRoot && taskModelTools?.listTaskModels) {
+    try {
+      const root = await getBunnyRoot.call(runtime.host.cliService);
+      if (root?.mainSessionId) {
+        bunnyRootSessionId = root.mainSessionId;
+        const catalog = await taskModelTools.listTaskModels({ callerSessionId: root.mainSessionId });
+        const keys = (catalog?.models ?? [])
+          .map((entry) => `${entry.providerId}/${entry.modelId}`.trim())
+          .filter(Boolean);
+        if (keys.length > 0) {
+          availableModels = new Set(keys);
+        }
+      }
+    } catch {
+      // Non-Bunny or pre-initialized hosts still sync custom agent files cleanly.
+    }
+  }
+
+  const plannerBinding = resolveRoleModelBinding({
+    role: 'planner',
+    models: options.models,
+    availableModels,
+    fallbackModel: options.models?.bunny,
+  });
+  const workerLiteBinding = resolveRoleModelBinding({
+    role: 'worker-lite',
+    models: options.models,
+    availableModels,
+    fallbackModel: options.models?.bunny,
+  });
+  const workerFullBinding = resolveRoleModelBinding({
+    role: 'worker-full',
+    models: options.models,
+    availableModels,
+    fallbackModel: options.models?.bunny,
+  });
+  const supervisorBinding = resolveRoleModelBinding({
+    role: 'supervisor',
+    models: options.models,
+    availableModels,
+    fallbackModel: options.models?.bunny,
+  });
+  const verifierBinding = resolveRoleModelBinding({
+    role: 'verifier',
+    models: options.models,
+    availableModels,
+    fallbackModel: supervisorBinding.effectiveModel ?? options.models?.worker ?? options.models?.bunny,
+  });
+
+  // When a live model catalog was read, feed the catalog-validated effective bindings into custom
+  // agent specs so stale models after a Provider switch never silently escalate non-planner roles
+  // to Planner; when no catalog is available yet (e.g. cold startup before auth), preserve caller specs.
+  const effectiveModels: FourTierModelConfig | undefined = availableModels
+    ? {
+        ...(options.models ?? {}),
+        ...(plannerBinding.effectiveModel ? { planner: plannerBinding.effectiveModel } : {}),
+        ...(workerLiteBinding.effectiveModel ? { worker: workerLiteBinding.effectiveModel } : {}),
+        ...(workerFullBinding.effectiveModel
+          ? { workerFull: workerFullBinding.effectiveModel }
+          : {}),
+        ...(supervisorBinding.effectiveModel
+          ? { supervisor: supervisorBinding.effectiveModel }
+          : {}),
+        ...(verifierBinding.effectiveModel ? { verifier: verifierBinding.effectiveModel } : {}),
+      }
+    : options.models;
+
+  const plannerSpec = buildPlannerAgentSpec(effectiveModels, options.defaultWorkspaceDir);
+  const workerLiteSpec = buildWorkerLiteAgentSpec(effectiveModels, options.defaultWorkspaceDir);
+  const workerFullSpec = buildWorkerFullAgentSpec(effectiveModels, options.defaultWorkspaceDir);
 
   const planner = await upsertCanonicalLocalAgent(runtime, plannerSpec);
   const workerLite = await upsertCanonicalLocalAgent(runtime, workerLiteSpec);
   const workerFull = await upsertCanonicalLocalAgent(runtime, workerFullSpec);
 
-  return { planner, workerLite, workerFull };
+  // Bind native built-in `mavis` Supervisor model via Bunny's native task model (`setTaskModel`).
+  // Custom agents (`planner`, `worker-lite`, `worker-full`, `app-*`) keep their own declared models
+  // via U5 `resolveTargetAgentModel`, while Bunny's main conversation keeps `config.defaultModel`,
+  // so setting Bunny's native task model binds `assignment_create(agent_name="mavis")` directly to
+  // cheap `models.worker` (or explicit `models.supervisor` override) without escalating to Planner.
+  if (
+    bunnyRootSessionId &&
+    taskModelTools?.setTaskModel &&
+    supervisorBinding.effectiveModel?.model
+  ) {
+    try {
+      await taskModelTools.setTaskModel({
+        callerSessionId: bunnyRootSessionId,
+        model: assertValidQualifiedModel(supervisorBinding.effectiveModel.model),
+      });
+    } catch {
+      // Catalog may be unavailable or require provider login before dispatch; leave task model intact.
+    }
+  }
+
+  return {
+    planner,
+    workerLite,
+    workerFull,
+    supervisor: supervisorBinding,
+    roleBindings: Object.freeze({
+      planner: plannerBinding,
+      workerLite: workerLiteBinding,
+      workerFull: workerFullBinding,
+      supervisor: supervisorBinding,
+      verifier: verifierBinding,
+    }),
+  };
 }

@@ -172,7 +172,7 @@ export function renderCapabilityCatalog(
     '## Planning Handoff & Multi-Session Collaboration Policy',
     `- Skip \`${TINY_BUNNY_ROLE_AGENT_NAMES.planner}\` for simple tasks, routine rework, or whenever the user already supplied a concrete plan (never auto-invoke \`${TINY_BUNNY_ROLE_AGENT_NAMES.planner}\` just because Plan UI opened; keep one user-facing goal).`,
     '- Pass user words, authorization, goal, constraints, and relevant Space/project context explicitly into every Planner or Supervisor handoff.',
-    `- Only replan via owner \`task_append\` when core assumptions change (or reopen a fresh \`${TINY_BUNNY_ROLE_AGENT_NAMES.planner}\` carrying prior plan + change reason if the old session is unrecoverable). Planner split suggestions are advisory only; Bunny decides whether to create sibling tasks.`,
+    `- Only replan when core assumptions change, matching the original dispatch contract: continue a direct Planner Assignment via Bunny \`assignment_send(session_id, reason="supplement" | "rework")\`, or continue a Supervisor-owned Planner child sub-session strictly via owner \`task_append(task_id, content)\` (if the prior session is archived/unrecoverable, explicitly reopen a fresh \`${TINY_BUNNY_ROLE_AGENT_NAMES.planner}\` carrying prior plan reference + change reason). Planner split suggestions are advisory only; Bunny decides whether to create sibling tasks.`,
     `- Multi-worker collaboration keeps disjoint file write scopes (serialize overlapping writes), waits on native completion notifications (no polling/custom queues), tracks the new \`task_id\` returned by \`task_append\` (\`activated\`), runs read-only \`${NATIVE_BUILTIN_ROLE_NAMES.verifier}\` before reporting back, and never reports completion while children are running, awaiting approval, unverified, or failed.`,
     '',
     '## Installed Plugin / MCP Capability Catalog',
@@ -329,6 +329,24 @@ export function validateDynamicMcpServers(mcpServers: unknown): readonly string[
   return normalizeUniqueStringList(mcpServers as readonly string[], 'mcpServers');
 }
 
+function resolveRequestedMcpServers(
+  requested: readonly string[],
+  catalog: readonly CapabilityCatalogPluginEntry[],
+): readonly string[] {
+  const catalogById = new Map(catalog.map((entry) => [entry.id.trim().toLowerCase(), entry]));
+  const resolvedServers: string[] = [];
+  for (const item of normalizeUniqueStringList(requested, 'requiredPlugins')) {
+    const matched = catalogById.get(item.toLowerCase());
+    if (matched) {
+      const servers = matched.mcpServers ?? [matched.id];
+      resolvedServers.push(...servers);
+    } else {
+      resolvedServers.push(item);
+    }
+  }
+  return normalizeUniqueStringList(resolvedServers, 'mcpServers');
+}
+
 /**
  * Helper for resolving a Tiny Bunny capability-tier dispatch plan (agent + on-demand `mcpServers`)
  * from task characteristics and the installed capability catalog.
@@ -337,12 +355,10 @@ export function resolveDynamicMcpDispatchPlan(
   request: DynamicDispatchRequest,
   catalog: readonly CapabilityCatalogPluginEntry[] = [],
 ): DynamicDispatchPlan {
-  if (request.miniAppPluginId?.trim()) {
-    const detailAgent = normalizeAppDetailAgentName(request.miniAppPluginId);
-    return {
-      agent: detailAgent,
-      reason: `Direct MiniApp detail session bound to ${detailAgent}.`,
-    };
+  if (request.verifyOnly && request.miniAppPluginId?.trim()) {
+    throw new Error(
+      'Invalid dispatch request: cannot combine verifyOnly with miniAppPluginId because MiniApp detail agents are writable; dispatch read-only verification via task(agent_name="verifier") without miniAppPluginId.',
+    );
   }
 
   if (request.verifyOnly) {
@@ -354,7 +370,27 @@ export function resolveDynamicMcpDispatchPlan(
     };
   }
 
+  if (request.miniAppPluginId?.trim()) {
+    const detailAgent = normalizeAppDetailAgentName(request.miniAppPluginId);
+    return {
+      agent: detailAgent,
+      reason: `Direct MiniApp detail session bound to ${detailAgent}.`,
+    };
+  }
+
+  const requested = request.requiredPlugins ?? [];
+
   if (request.multiWorker) {
+    if (requested.length > 0) {
+      const uniqueServers = resolveRequestedMcpServers(requested, catalog);
+      return {
+        agent: NATIVE_BUILTIN_ROLE_NAMES.supervisor,
+        mcpServers: uniqueServers,
+        reason: request.hasExistingPlan
+          ? `Multi-worker task with existing plan routed to single native built-in mavis Supervisor Assignment with on-demand mcpServers=${JSON.stringify(uniqueServers)} (skips Planner).`
+          : `Multi-worker complex task routed to single native built-in mavis Supervisor Assignment with on-demand mcpServers=${JSON.stringify(uniqueServers)} (uses native task/task_append).`,
+      };
+    }
     return {
       agent: NATIVE_BUILTIN_ROLE_NAMES.supervisor,
       reason: request.hasExistingPlan
@@ -378,7 +414,6 @@ export function resolveDynamicMcpDispatchPlan(
     };
   }
 
-  const requested = request.requiredPlugins ?? [];
   if (requested.length === 0) {
     const reason = request.hasExistingPlan
       ? 'Existing plan provided; skipping Planner and routing directly to worker-lite with 0 plugins.'
@@ -392,18 +427,7 @@ export function resolveDynamicMcpDispatchPlan(
     };
   }
 
-  const catalogById = new Map(catalog.map((entry) => [entry.id.trim().toLowerCase(), entry]));
-  const resolvedServers: string[] = [];
-  for (const item of normalizeUniqueStringList(requested, 'requiredPlugins')) {
-    const matched = catalogById.get(item.toLowerCase());
-    if (matched) {
-      const servers = matched.mcpServers ?? [matched.id];
-      resolvedServers.push(...servers);
-    } else {
-      resolvedServers.push(item);
-    }
-  }
-  const uniqueServers = normalizeUniqueStringList(resolvedServers, 'mcpServers');
+  const uniqueServers = resolveRequestedMcpServers(requested, catalog);
   return {
     agent: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
     mcpServers: uniqueServers,
@@ -462,11 +486,25 @@ export function formatPlannerHandoffPrompt(brief: PlannerHandoffBrief): string {
   const replanReason = brief.replanReason
     ? sanitizePromptBlock(brief.replanReason, 'replanReason', false)
     : '';
-  if (priorPlanSummary || priorPlanPath || replanReason) {
+  const hasReplanInput =
+    brief.priorPlanSummary !== undefined ||
+    brief.priorPlanPath !== undefined ||
+    brief.replanReason !== undefined;
+  if (hasReplanInput) {
+    if (!replanReason) {
+      throw new Error(
+        'Replan handoff requires a non-empty replanReason explaining which core assumption changed.',
+      );
+    }
+    if (!priorPlanPath && !priorPlanSummary) {
+      throw new Error(
+        'Replan handoff requires at least one of priorPlanPath or priorPlanSummary as baseline context.',
+      );
+    }
     lines.push('', '## Replan Context');
     if (priorPlanPath) lines.push(`- Prior plan artifact: ${priorPlanPath}`);
     if (priorPlanSummary) lines.push(`- Prior plan summary: ${priorPlanSummary}`);
-    if (replanReason) lines.push(`- Changed assumption / reason: ${replanReason}`);
+    lines.push(`- Changed assumption / reason: ${replanReason}`);
   }
 
   const planArtifactPath = brief.planArtifactPath
@@ -517,13 +555,21 @@ export function formatSupervisorCollaborationPrompt(brief: SupervisorCollaborati
     .filter(Boolean);
 
   let verifierDirective = `Run independent read-only verification via \`task(agent_name="${NATIVE_BUILTIN_ROLE_NAMES.verifier}")\` before reporting completion.`;
-  if (brief.verifierModel?.model?.trim()) {
-    const qualified = assertValidQualifiedModel(brief.verifierModel.model.trim());
-    const rawEffort = brief.verifierModel.effort?.trim();
-    if (rawEffort && !/^[a-z0-9_-]+$/iu.test(rawEffort)) {
-      throw new Error(`Invalid verifierModel.effort "${rawEffort}": expected alphanumeric/hyphen/underscore token.`);
-    }
-    const effortPart = rawEffort ? `, effort="${rawEffort}"` : '';
+  const rawVerifierModel = brief.verifierModel?.model?.trim() ?? '';
+  const rawVerifierEffort = brief.verifierModel?.effort?.trim() ?? '';
+  if (rawVerifierEffort && !/^[a-z0-9_-]+$/iu.test(rawVerifierEffort)) {
+    throw new Error(
+      `Invalid verifierModel.effort "${rawVerifierEffort}": expected alphanumeric/hyphen/underscore token.`,
+    );
+  }
+  if (rawVerifierEffort && !rawVerifierModel) {
+    throw new Error(
+      'Invalid verifierModel: specifying verifierModel.effort without verifierModel.model is unsupported because native task(effort) requires an explicit qualified model.',
+    );
+  }
+  if (rawVerifierModel) {
+    const qualified = assertValidQualifiedModel(rawVerifierModel);
+    const effortPart = rawVerifierEffort ? `, effort="${rawVerifierEffort}"` : '';
     verifierDirective = `Run independent read-only verification via \`task(agent_name="${NATIVE_BUILTIN_ROLE_NAMES.verifier}", model="${qualified}"${effortPart})\` before reporting completion; if that model is unavailable, surface the failure instead of silently substituting another model.`;
   }
 
