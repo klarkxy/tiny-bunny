@@ -13,6 +13,7 @@ const moduleDir = path.dirname(fileURLToPath(import.meta.url))
 
 const ONLINE_PROVIDER_ENV_KEYS = new Set([
   'MINIMAX_API_KEY',
+  'MINIMAX_CODING_API_KEY',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
   'GEMINI_API_KEY',
@@ -64,6 +65,13 @@ export function createIsolatedVerifyDataDir(prefix: string): IsolatedVerifyDataD
   const explicit = process.env.TINY_BUNNY_DATA_DIR?.trim()
   if (explicit) {
     const resolved = assertSafeElectronDataDir(explicit)
+    for (const activeMarker of ['ipc.json', 'config.yaml', 'settings.json', 'auth.json']) {
+      if (existsSync(path.join(resolved, activeMarker))) {
+        throw new Error(
+          `Refusing to run offline verification against non-fresh TINY_BUNNY_DATA_DIR (${resolved} already contains ${activeMarker}). Pass a fresh empty directory or unset TINY_BUNNY_DATA_DIR.`,
+        )
+      }
+    }
     return {
       dataDir: resolved,
       autoCreated: false,
@@ -280,8 +288,20 @@ export function runVerifyEntrypoint(options: VerifyEntrypointOptions): void {
     },
   }).catch((error) => {
     console.error(error instanceof Error ? error.stack ?? error.message : String(error))
-    // CoreManager.attachOrSpawn() awaits child termination on timeout before rejecting.
-    isolated.cleanup()
+    const stillRunning =
+      Boolean(
+        error &&
+          typeof error === 'object' &&
+          'coreChildStillRunning' in error &&
+          (error as { coreChildStillRunning?: unknown }).coreChildStillRunning === true,
+      )
+    if (!stillRunning) {
+      isolated.cleanup()
+    } else {
+      console.error(
+        `[tiny-bunny-verify] Core child did not confirm exit on startup failure; preserving ${isolated.dataDir}.`,
+      )
+    }
     app.exit(1)
   })
 }

@@ -756,20 +756,24 @@ export class CoreManager {
           return candidate
         }
         if (probe === 'incompatible') {
-          await terminateChildAndWait(child)
-          throw new Error(
+          const terminated = await terminateChildAndWait(child)
+          const err = new Error(
             `Refusing to attach production Electron to verification/offline-test Core daemon (pid=${candidate.pid}, dataDir=${this.dataDir}).`,
-          )
+          ) as Error & { coreChildStillRunning?: boolean }
+          if (!terminated) err.coreChildStillRunning = true
+          throw err
         }
       }
       await delay(100)
     }
 
     const stderrTail = stderrChunks.join('').trim()
-    await terminateChildAndWait(child)
-    throw new Error(
+    const terminated = await terminateChildAndWait(child)
+    const timeoutErr = new Error(
       `Timed out waiting for Tiny Bunny Core (${this.ipcPath})${stderrTail ? `: ${stderrTail}` : ''}`,
-    )
+    ) as Error & { coreChildStillRunning?: boolean }
+    if (!terminated) timeoutErr.coreChildStillRunning = true
+    throw timeoutErr
   }
 
   private async probeDescriptor(descriptor: CoreIpcDescriptor): Promise<ProbeDescriptorOutcome> {
@@ -2711,19 +2715,20 @@ export class CoreManager {
       return
     }
 
-    await new Promise<void>((resolve) => {
+    const exited = await new Promise<boolean>((resolve) => {
       let settled = false
-      const finish = () => {
+      const finish = (didExit: boolean) => {
         if (settled) return
         settled = true
         clearTimeout(graceTimer)
         clearTimeout(killTimer)
         clearTimeout(finalTimer)
-        child.removeListener('exit', finish)
-        resolve()
+        child.removeListener('exit', onExit)
+        resolve(didExit)
       }
+      const onExit = () => finish(true)
 
-      child.once('exit', finish)
+      child.once('exit', onExit)
 
       // Give graceful /v1/shutdown a brief window before signalling the child process.
       const graceTimer = setTimeout(() => {
@@ -2747,8 +2752,14 @@ export class CoreManager {
       }, SHUTDOWN_WAIT_MS)
 
       const finalTimer = setTimeout(() => {
-        finish()
+        finish(child.exitCode !== null || child.signalCode !== null)
       }, SHUTDOWN_WAIT_MS + 1_500)
     })
+
+    if (!exited) {
+      throw new Error(
+        `Owned Tiny Bunny Core child (pid=${child.pid ?? 'unknown'}) did not exit after SIGKILL.`,
+      )
+    }
   }
 }

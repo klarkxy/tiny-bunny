@@ -27,6 +27,12 @@ const require = createRequire(path.join(root, "package.json"));
 const cliArgs = new Set(process.argv.slice(2));
 const staticOnly = cliArgs.has("--static-only");
 const requireRuntime = cliArgs.has("--require-runtime");
+if (staticOnly && requireRuntime) {
+  console.error(
+    "Invalid arguments: --static-only and --require-runtime are mutually exclusive.",
+  );
+  process.exit(2);
+}
 
 const FORBIDDEN_ELECTRON_BUNDLE_TOKENS = [
   "--verify-h5",
@@ -69,6 +75,7 @@ const FORBIDDEN_CORE_DAEMON_TOKENS = [
   "[M4_TEST:DELAY:",
   "[M4_TEST:PERMISSION]",
   "[M4_TEST:QUESTION]",
+  "core-daemon-verify",
   "__TINY_BUNNY_CORE_VERIFY_BUILD__",
 ];
 
@@ -253,13 +260,31 @@ function checkStaticIsolation() {
     "packages/core/src/core-daemon.ts",
     `Unexpected core-daemon entryPoint: ${coreDaemonOut.entryPoint}`,
   );
-  const coreChunkImports = (coreDaemonOut.imports ?? [])
-    .map((imp) => normalizePath(imp.path ?? ""))
-    .filter((p) => p.includes("/chunks/"));
+  const coreDaemonInputs = Object.keys(coreDaemonOut.inputs ?? {}).map(normalizePath);
+  assert.ok(
+    coreDaemonInputs.includes("packages/core/src/core-daemon.ts") &&
+      coreDaemonInputs.includes("packages/core/src/server/daemon.ts"),
+    "dist/core/metafile.json core-daemon output must record core-daemon.ts and server/daemon.ts inputs.",
+  );
+  const forbiddenCoreInputs = coreDaemonInputs.filter((inputPath) =>
+    /core-daemon-verify\.ts$|[-/]verify\.ts$|headless-smoke\.ts$/i.test(inputPath),
+  );
   assert.deepEqual(
-    coreChunkImports,
+    forbiddenCoreInputs,
     [],
-    `Production dist/core/core-daemon.js must be standalone without shared verify chunks: ${coreChunkImports.join(", ")}`,
+    `Production dist/core/core-daemon.js pulled in verification inputs: ${forbiddenCoreInputs.join(", ")}`,
+  );
+  assert.ok(
+    Array.isArray(coreDaemonOut.imports),
+    "dist/core/metafile.json core-daemon output must contain an imports array.",
+  );
+  const nonExternalCoreImports = coreDaemonOut.imports
+    .filter((imp) => !imp.external)
+    .map((imp) => normalizePath(imp.path ?? ""));
+  assert.deepEqual(
+    nonExternalCoreImports,
+    [],
+    `Production dist/core/core-daemon.js must be standalone without non-external local JS imports: ${nonExternalCoreImports.join(", ")}`,
   );
 
   const coreDaemonContent = readFileSync(prodCoreDaemonPath, "utf8");
@@ -315,6 +340,7 @@ function buildCleanBaseEnv() {
     if (
       upper === "ELECTRON_RUN_AS_NODE" ||
       upper === "MINIMAX_API_KEY" ||
+      upper === "MINIMAX_CODING_API_KEY" ||
       upper === "OPENAI_API_KEY" ||
       upper === "ANTHROPIC_API_KEY" ||
       upper === "GEMINI_API_KEY" ||
@@ -578,41 +604,6 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
-
-async function waitForPidExit(pid, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isPidAlive(pid)) return true;
-    await delay(100);
-  }
-  return !isPidAlive(pid);
-}
-
-async function terminatePidIfAlive(pid) {
-  if (!isPidAlive(pid)) return;
-  try {
-    process.kill(pid, "SIGTERM");
-  } catch {
-    return;
-  }
-  if (await waitForPidExit(pid, 2_500)) return;
-  try {
-    process.kill(pid, "SIGKILL");
-  } catch {
-    return;
-  }
-  await waitForPidExit(pid, 2_000);
-}
-
 async function waitForExit(child, timeoutMs) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise((resolve) => {
@@ -686,7 +677,7 @@ async function runDirectCorePoisonedEnvCheck(electronBinary) {
         );
       }
       const parsed = tryReadIpcDescriptor(ipcPath);
-      if (parsed) {
+      if (parsed && (!child.pid || parsed.pid === child.pid)) {
         discoveredDescriptor = parsed;
         try {
           const health = await rawCoreRequest({
@@ -696,7 +687,7 @@ async function runDirectCorePoisonedEnvCheck(electronBinary) {
             routePath: "/v1/health",
             timeoutMs: 3_000,
           });
-          if (health.status === 200) {
+          if (health.status === 200 && (!child.pid || health.json?.pid === child.pid)) {
             readyHealth = health.json;
             break;
           }
@@ -760,6 +751,7 @@ async function runDirectCorePoisonedEnvCheck(electronBinary) {
         timeoutMs: 3_000,
       }).catch(() => undefined);
     }
+    // Direct Core child is exclusively owned via `child` ChildProcess handle; never signal cached PIDs.
     if (child && child.exitCode === null && child.signalCode === null) {
       try {
         child.kill("SIGTERM");
@@ -775,9 +767,6 @@ async function runDirectCorePoisonedEnvCheck(electronBinary) {
         }
         await waitForExit(child, 2_000);
       }
-    }
-    if (discoveredDescriptor?.pid) {
-      await terminatePidIfAlive(discoveredDescriptor.pid);
     }
     cleanupDir(dataDir);
   }
@@ -810,6 +799,9 @@ async function runLivePoisonedEnvCheck(electronBinary) {
       TINY_BUNNY_CORE_ENTRY: path.join(dataDir, "nonexistent-hijack-core.js"),
     };
 
+    // Spawn in its own process group on POSIX so cleanup terminates the entire
+    // Electron + Core process tree cleanly even if Electron dies before writing ipc.json.
+    const usePosixProcessGroup = process.platform !== "win32";
     child = spawn(
       electronBinary,
       [prodMainPath, `--user-data-dir=${userDataDir}`],
@@ -818,6 +810,7 @@ async function runLivePoisonedEnvCheck(electronBinary) {
         env: poisonedEnv,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
+        detached: usePosixProcessGroup,
       },
     );
 
@@ -914,23 +907,35 @@ async function runLivePoisonedEnvCheck(electronBinary) {
       }).catch(() => undefined);
     }
     if (child && child.exitCode === null && child.signalCode === null) {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      await waitForExit(child, 5_000);
-      if (child.exitCode === null && child.signalCode === null) {
+      const killTree = (sig) => {
+        if (process.platform !== "win32" && child.pid) {
+          try {
+            process.kill(-child.pid, sig);
+            return;
+          } catch {
+            // Fall back to direct child kill.
+          }
+        }
         try {
-          child.kill("SIGKILL");
+          child.kill(sig);
         } catch {
           // ignore
         }
+      };
+      killTree("SIGTERM");
+      await waitForExit(child, 5_000);
+      if (child.exitCode === null && child.signalCode === null) {
+        killTree("SIGKILL");
         await waitForExit(child, 2_000);
       }
     }
-    if (discoveredDescriptor?.pid) {
-      await terminatePidIfAlive(discoveredDescriptor.pid);
+    // On POSIX, also signal the process group even if the leader exited early while Core was initializing.
+    if (process.platform !== "win32" && child?.pid) {
+      try {
+        process.kill(-child.pid, "SIGTERM");
+      } catch {
+        // Process group already empty.
+      }
     }
     cleanupDir(dataDir);
     cleanupDir(userDataDir);

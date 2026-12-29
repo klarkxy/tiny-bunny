@@ -2,7 +2,6 @@ import { build } from "esbuild";
 import {
   existsSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -128,8 +127,9 @@ writeFileSync(
   ) + "\n",
 );
 
-// Persist per-entry metafiles and rebuild merged metafile.json so partial `--only`
-// rebuilds never leave stale metadata describing outdated bundles.
+// Persist per-entry metafiles. On full rebuilds (`cleanOutdir`), also write a
+// consistent merged `metafile.json`; on partial `--only` rebuilds, remove any
+// stale merged `metafile.json` so shared module inputs are never mixed across builds.
 for (const { name, metafile } of results) {
   writeFileSync(
     path.join(outdir, `metafile.${name}.json`),
@@ -137,25 +137,21 @@ for (const { name, metafile } of results) {
   );
 }
 
-const mergedInputs = {};
-const mergedOutputs = {};
-for (const fileName of readdirSync(outdir).sort()) {
-  if (!fileName.startsWith("metafile.") || !fileName.endsWith(".json")) continue;
-  const entryName = fileName.slice("metafile.".length, -".json".length);
-  if (!existsSync(path.join(outdir, `${entryName}.js`))) continue;
-  try {
-    const parsed = JSON.parse(readFileSync(path.join(outdir, fileName), "utf8"));
-    Object.assign(mergedInputs, parsed.inputs ?? {});
-    Object.assign(mergedOutputs, parsed.outputs ?? {});
-  } catch {
-    // Ignore unreadable fragment.
+const mergedMetafilePath = path.join(outdir, "metafile.json");
+if (cleanOutdir) {
+  const mergedInputs = {};
+  const mergedOutputs = {};
+  for (const { metafile } of results) {
+    Object.assign(mergedInputs, metafile.inputs ?? {});
+    Object.assign(mergedOutputs, metafile.outputs ?? {});
   }
+  writeFileSync(
+    mergedMetafilePath,
+    JSON.stringify({ inputs: mergedInputs, outputs: mergedOutputs }, null, 2) + "\n",
+  );
+} else if (existsSync(mergedMetafilePath)) {
+  rmSync(mergedMetafilePath, { force: true });
 }
-
-writeFileSync(
-  path.join(outdir, "metafile.json"),
-  JSON.stringify({ inputs: mergedInputs, outputs: mergedOutputs }, null, 2) + "\n",
-);
 
 console.log(
   `Built Tiny Bunny Electron verify bundle ${version} (${entries.map(([name]) => `${name}.js`).join(", ")}) -> ${path.relative(root, outdir)}`,

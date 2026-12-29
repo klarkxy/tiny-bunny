@@ -96,12 +96,17 @@ export function parseCoreDaemonArgs(argv: readonly string[]): CoreDaemonCliOptio
 }
 
 function printUsage(): void {
+  const isVerifyCore =
+    typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+    __TINY_BUNNY_CORE_VERIFY_BUILD__;
   console.log(
     [
       'Tiny Bunny Core Daemon (HTTP + SSE Sidecar)',
       '',
       'Usage:',
-      '  node scripts/run-electron-node.mjs dist/core/core-daemon.js [--data-dir <dir>] [--port <0|port>] [--offline|--live]',
+      isVerifyCore
+        ? '  node scripts/run-electron-node.mjs dist/core/core-daemon-verify.js [--data-dir <dir>] [--port <0|port>] [--offline|--live]'
+        : '  node scripts/run-electron-node.mjs dist/core/core-daemon.js [--data-dir <dir>] [--port <0|port>] [--live]',
       '',
       'Notes:',
       '  - Listens on 127.0.0.1:0 by default and writes <dataDir>/ipc.json atomically.',

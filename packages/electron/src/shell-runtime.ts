@@ -417,22 +417,25 @@ export async function bootstrapShellRuntime(
   const shutdownCoreOnce = async (): Promise<void> => {
     if (shutdownPromise) return shutdownPromise
     shutdownPromise = (async () => {
-      disposeMiniAppSignals?.()
-      disposeMiniAppSignals = null
-      disposeBridge?.()
-      disposeBridge = null
-      if (miniAppViewManager) {
-        await miniAppViewManager.disposeAll()
-        miniAppViewManager = null
-      }
-      if (tray) {
-        if (!tray.isDestroyed()) {
-          tray.destroy()
+      try {
+        disposeMiniAppSignals?.()
+        disposeMiniAppSignals = null
+        disposeBridge?.()
+        disposeBridge = null
+        if (miniAppViewManager) {
+          await miniAppViewManager.disposeAll()
+          miniAppViewManager = null
         }
-        tray = null
-      }
-      if (coreManager) {
-        await coreManager.stop()
+        if (tray) {
+          if (!tray.isDestroyed()) {
+            tray.destroy()
+          }
+          tray = null
+        }
+      } finally {
+        if (coreManager) {
+          await coreManager.stop()
+        }
       }
     })()
     return shutdownPromise
@@ -446,7 +449,7 @@ export async function bootstrapShellRuntime(
           completed = true
         })
         .catch(() => {
-          completed = true
+          completed = false
         }),
       new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, timeoutMs)

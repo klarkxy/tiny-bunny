@@ -201,12 +201,15 @@ export interface CreateCoreHttpServerOptions {
 }
 
 export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Server {
+  const defaultVerifyBuild =
+    typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
+    __TINY_BUNNY_CORE_VERIFY_BUILD__;
   const {
     engine,
     ownerToken,
     getListeningPort,
     startedAt,
-    verifyBuild = false,
+    verifyBuild = defaultVerifyBuild,
     offlineTestExecutorEnabled = false,
     requestShutdown,
   } = options;
