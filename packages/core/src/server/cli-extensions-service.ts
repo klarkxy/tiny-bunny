@@ -2939,12 +2939,12 @@ export class CliExtensionsService {
         );
       }
 
-      if (entry.sourceType === 'url') {
+      if (entry.sourceType === 'url' || /^https?:/i.test(entry.url.trim())) {
         await validateRemoteSkillUrl(entry.url, {
           ...(this.remoteSkillDnsLookup ? { dnsLookup: this.remoteSkillDnsLookup } : {}),
         });
-        this.ensureSafeSkillHubFetch(host);
       }
+      this.ensureSafeSkillHubFetch(host);
 
       const preInstallIds = new Set<string>(
         [...this.skillRecordsById.values()]

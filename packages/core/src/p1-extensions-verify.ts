@@ -1447,6 +1447,8 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
         'ff02::1',
         '64:ff9b::127.0.0.1',
         '64:ff9b::808:808',
+        '127.0.0.1::',
+        '1.2.3.4::',
         'localhost.',
         'svc.internal.',
       ]) {

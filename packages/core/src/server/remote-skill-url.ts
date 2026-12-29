@@ -8,6 +8,7 @@ import { HttpError } from './validation.js';
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
 const REMOTE_SKILL_DNS_TIMEOUT_MS = 5_000;
+const REMOTE_SKILL_REQUEST_TIMEOUT_MS = 30_000;
 const REMOTE_SKILL_MAX_REDIRECTS = 5;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const NULL_BODY_STATUS_CODES = new Set([204, 205, 304]);
@@ -179,7 +180,8 @@ export function parseIpv6ToHextets(
 
   const leftStr = doubleColonParts[0]!;
   const rightStr = doubleColonParts[1]!;
-  const left = parseSegmentList(leftStr, rightStr.length === 0);
+  // Dotted IPv4 form is only legal at the very end of an IPv6 literal, never left of `::`.
+  const left = parseSegmentList(leftStr, false);
   const right = parseSegmentList(rightStr, true);
   if (!left || !right) return null;
 
@@ -586,6 +588,7 @@ function defaultNodeHttpsTransport(
         method: req.method,
         headers: req.headers,
         lookup: pinnedLookup,
+        timeout: REMOTE_SKILL_REQUEST_TIMEOUT_MS,
         signal: req.signal ?? undefined,
       },
       (res) => {
@@ -612,6 +615,11 @@ function defaultNodeHttpsTransport(
       },
     );
 
+    clientReq.on('timeout', () => {
+      const timeoutErr = new Error('Remote skill download timed out') as NodeJS.ErrnoException;
+      timeoutErr.code = 'ETIMEDOUT';
+      clientReq.destroy(timeoutErr);
+    });
     clientReq.on('error', reject);
     clientReq.end();
   });
@@ -642,6 +650,12 @@ export function createSafeRemoteSkillFetch(
           ? input.toString()
           : input.url;
     let method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const hasRequestBody =
+      (init?.body !== undefined && init.body !== null) ||
+      (input instanceof Request && input.body !== null);
+    if (hasRequestBody) {
+      throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.invalidUrl);
+    }
     const baseHeaders = normalizeHeadersToRecord(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
@@ -697,6 +711,13 @@ export function createSafeRemoteSkillFetch(
             method !== 'HEAD')
         ) {
           method = 'GET';
+          const stripped: Record<string, string> = {};
+          for (const [key, value] of Object.entries(currentHeaders)) {
+            const lower = key.toLowerCase();
+            if (lower === 'content-length' || lower === 'content-type') continue;
+            stripped[key] = value;
+          }
+          currentHeaders = stripped;
         }
         currentUrl = nextUrl.toString();
         continue;
