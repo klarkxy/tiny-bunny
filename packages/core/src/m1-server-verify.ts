@@ -1197,7 +1197,62 @@ export async function runM1ServerVerify(options: {
     assert.equal(clampStore.search('', { limit: Number.NaN }).length, 200, 'non-finite limit must default to 200');
     assert.equal(clampStore.listAll().length, 200, 'listAll() default limit must be 200');
     assert.equal(clampStore.listAll()[0]?.id, 'bulk-549', 'listAll() must return newest entry first');
-    pass('PureHistoryStore presorted search index, tie-breaking, source filter & limit clamping verified');
+
+    // CJK short-word, multi-token mixed CJK/ASCII/PR-number & Chinese artifact title regression
+    const cjkDir = path.join(dataDir, 'hist-cjk-search');
+    const cjkStore = new PureHistoryStore({ dataDir: cjkDir });
+    await cjkStore.appendEntries([
+      {
+        id: 'cjk-1',
+        at: '2026-04-02T09:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-cjk',
+        role: 'user',
+        text: '请处理跨终端审批与 PR #42 的历史定位问题',
+        artifacts: [{ id: 'art-zh-1', title: '审批记录清单' }],
+      },
+      {
+        id: 'cjk-2',
+        at: '2026-04-02T10:00:00.000Z',
+        source: { kind: 'miniapp', appId: 'paper' },
+        segmentId: 'seg-cjk',
+        role: 'assistant',
+        phase: 'final',
+        text: '已完成预算表修订，等待最终审批。',
+        artifacts: [],
+      },
+    ]);
+    const assertCjkSearch = (store: PureHistoryStore, label: string) => {
+      assert.deepEqual(
+        store.search('审批').map((e) => e.id),
+        ['cjk-2', 'cjk-1'],
+        `${label}: two-character CJK short word must match newest-first`,
+      );
+      assert.deepEqual(
+        store.search('跨终端').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: three-character CJK phrase must match`,
+      );
+      assert.deepEqual(
+        store.search('预算').map((e) => e.id),
+        ['cjk-2'],
+        `${label}: CJK substring inside sentence must match`,
+      );
+      assert.deepEqual(
+        store.search('审批 #42 pr').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: mixed CJK + PR number + case-insensitive ASCII tokens must match`,
+      );
+      assert.deepEqual(
+        store.search('记录清单').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: Chinese artifact title must be indexed`,
+      );
+    };
+    assertCjkSearch(cjkStore, 'cjk-in-memory');
+    assertCjkSearch(new PureHistoryStore({ dataDir: cjkDir }), 'cjk-reloaded-from-disk');
+
+    pass('PureHistoryStore presorted search index, tie-breaking, source filter, CJK short-word & limit clamping verified');
 
     // 13. P2: Event log cursor out-of-window (410) / ahead-of-head (409) & realpath ~/.minimax guard
     const winDir = path.join(dataDir, 'window-check');
