@@ -1595,8 +1595,27 @@ export async function runW2QueueVerification(): Promise<void> {
         //    wake turn starts on `bunnyMainSessionId`, Core MUST immediately transition
         //    `bunny.status.state` to `'working'` AND emit `status.changed` over SSE!
         await waitUntil(
-          () => server.engine.getSnapshot().state.bunny.status.state === 'idle',
-          'Bunny to settle back to idle before idle-to-wake test',
+          () => {
+            if (server.engine.getSnapshot().state.bunny.status.state !== 'idle') return false;
+            const sawQ2Final = g3Sse.events.some(
+              (ev) =>
+                ev.type === 'message.upsert' &&
+                ev.source.kind === 'bunny' &&
+                ev.message.kind === 'assistant' &&
+                msgText(ev.message).includes('G3-USER-Q2-AFTER-REPORT-ANSWERED'),
+            );
+            if (!sawQ2Final) return false;
+            const statusEvents = g3Sse.events.filter(
+              (ev) => ev.type === 'status.changed' && ev.source.kind === 'bunny',
+            );
+            const lastStatus = statusEvents[statusEvents.length - 1];
+            return Boolean(
+              lastStatus &&
+                lastStatus.type === 'status.changed' &&
+                lastStatus.status.state === 'idle',
+            );
+          },
+          'Bunny + SSE stream to settle completely to idle after Q2 before idle-to-wake test',
           10_000,
         );
         const sseCursorBeforeIdleWake = g3Sse.events.length;
@@ -4102,6 +4121,56 @@ export async function runW2QueueVerification(): Promise<void> {
           s1.engine.getSnapshot().state.bunny.status.state,
           'stopped',
           'Finishing T2 must restore pre-T1 priorStatus (stopped), not intermediate working',
+        );
+
+        // 4b. Pending worker permission card + `stopped` status during external wake MUST
+        //     transition status to `waiting` (busy === true) instead of staying `stopped` (Margo P2 f656a7ea2f40).
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'permission.ask',
+          payload: {
+            requestId: 'g6c-worker-perm-1',
+            sessionId: 'g6c-worker-session-1',
+            agentName: 'worker',
+            toolName: 'bash',
+            command: 'echo hi',
+          },
+        });
+        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'waiting');
+        const stopWithPendingCard = await rawHttpRequest({
+          port: s1.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/stop',
+          headers: authHeaders(s1.ownerToken, s1.port),
+          body: JSON.stringify({}),
+        });
+        assert.equal(stopWithPendingCard.status, 204);
+        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'stopped');
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.start',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-with-card-1' },
+        });
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'waiting',
+          'External wake while worker approval card is pending must transition stopped -> waiting (busy)',
+        );
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'permission.resolved',
+          payload: { requestId: 'g6c-worker-perm-1', decision: 'deny' },
+        });
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'working',
+          'Resolving pending card while external wake is still running must transition to working',
+        );
+        await s1.engine.handleRuntimeGlobalEvent({
+          type: 'session.finish',
+          payload: { sessionId: bunnySid, turnId: 'g6c-wake-with-card-1', silent: true },
+        });
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'stopped',
+          'Finishing silent wake after card resolved must restore pre-wake stopped status',
         );
 
         // 5. Graceful `close()` mid-external-wake MUST restore non-working status before persisting `state.json`.

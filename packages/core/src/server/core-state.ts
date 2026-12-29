@@ -1350,6 +1350,15 @@ export class TinyBunnyCoreEngine {
     string,
     { readonly turnId: string; readonly segmentId: string; priorStatus: AgentStatus }
   >();
+  private readonly deferredExternalWakeRestoreByTurnKey = new Map<
+    string,
+    {
+      readonly resolved: NonNullable<
+        ReturnType<TinyBunnyCoreEngine['resolveConversationByRuntimeSessionId']>
+      >;
+      readonly wake: { readonly turnId: string; readonly segmentId: string; readonly priorStatus: AgentStatus };
+    }
+  >();
   private readonly activeNativeTurnObservers = new Set<Promise<void>>();
   private readonly nativeQueueRefreshChains = new Map<ConversationId, Promise<ConversationQueue>>();
   private readonly activeSubmittingOpIds = new Set<string>();
@@ -1995,6 +2004,7 @@ export class TinyBunnyCoreEngine {
     this.stagedMiniAppRuntimeSessions.delete(toSegmentBindingKey(appId, nextSegmentId));
     const previous = this.miniAppRuntimeSessions.get(appId);
     if (previous && (!candidate || previous.runtimeSessionId !== candidate.runtimeSessionId)) {
+      this.externalWakeTurnStatusBySession.delete(previous.runtimeSessionId);
       this.retiredMiniAppRuntimeSessions.set(previous.runtimeSessionId, {
         appId,
         segmentId: previous.segmentId,
@@ -2702,6 +2712,7 @@ export class TinyBunnyCoreEngine {
       if (sessionId && turnId) {
         const resolved = this.resolveConversationByRuntimeSessionId(sessionId);
         if (resolved && runSource !== 'thread-goal') {
+          this.deferredExternalWakeRestoreByTurnKey.delete(resolved.turnKey);
           this.activeRuntimeTurnBySession.set(sessionId, {
             turnId,
             ...(runSource ? { source: runSource } : {}),
@@ -2729,9 +2740,9 @@ export class TinyBunnyCoreEngine {
             !this.observedRuntimeTurnIds.has(turnId)
           ) {
             // Upstream-initiated wake turn (e.g. background `<task-report>`, communication,
-            // verdict, or background-task-delivery): transition status to `working` immediately
-            // so snapshot/SSE consumers see `busy === true` and route concurrent input through
-            // `enqueue`/`steer` instead of plain `send` (`409 CONVERSATION_BUSY`).
+            // verdict, or background-task-delivery): transition status to `waiting` (when cards
+            // are pending) or `working` immediately so snapshot/SSE consumers see `busy === true`
+            // and route concurrent input through `enqueue`/`steer` instead of `send` (409).
             const segmentId = this.currentSegmentId(resolved.source);
             const existingWake = this.externalWakeTurnStatusBySession.get(sessionId);
             const currentStatus = this.getConversationStatus(resolved.source);
@@ -2744,11 +2755,11 @@ export class TinyBunnyCoreEngine {
               segmentId,
               priorStatus,
             });
-            if (
-              !this.hasPendingCardsForConversation(resolved.source) &&
-              currentStatus.state !== 'working'
-            ) {
-              this.setConversationStatus(resolved.source, WORKING_STATUS, { persist: false });
+            const targetBusyStatus = this.hasPendingCardsForConversation(resolved.source)
+              ? WAITING_STATUS
+              : WORKING_STATUS;
+            if (currentStatus.state !== targetBusyStatus.state) {
+              this.setConversationStatus(resolved.source, targetBusyStatus, { persist: false });
             }
           } else {
             this.externalWakeTurnStatusBySession.delete(sessionId);
@@ -2778,13 +2789,35 @@ export class TinyBunnyCoreEngine {
         | undefined;
       if (sessionId) {
         const tracked = this.activeRuntimeTurnBySession.get(sessionId);
-        if (tracked && (!turnId || tracked.turnId === turnId)) {
+        const trackedWake = this.externalWakeTurnStatusBySession.get(sessionId);
+        let allowTurnlessClear = true;
+        if (!turnId && (tracked || trackedWake) && this.runtimeHost) {
+          const liveActive = await this.runtimeHost.cliService
+            .getActiveTurn(sessionId)
+            .catch(() => undefined);
+          if (
+            liveActive?.turnId &&
+            (liveActive.turnId === tracked?.turnId || liveActive.turnId === trackedWake?.turnId)
+          ) {
+            allowTurnlessClear = false;
+          }
+        }
+        const currentTracked = this.activeRuntimeTurnBySession.get(sessionId);
+        if (
+          currentTracked &&
+          (turnId ? currentTracked.turnId === turnId : allowTurnlessClear && currentTracked === tracked)
+        ) {
           this.activeRuntimeTurnBySession.delete(sessionId);
         }
-        const trackedWake = this.externalWakeTurnStatusBySession.get(sessionId);
-        if (trackedWake && (!turnId || trackedWake.turnId === turnId)) {
-          matchedExternalWake = trackedWake;
-          this.externalWakeTurnStatusBySession.delete(sessionId);
+        const currentWake = this.externalWakeTurnStatusBySession.get(sessionId);
+        if (
+          currentWake &&
+          (turnId ? currentWake.turnId === turnId : allowTurnlessClear && currentWake === trackedWake)
+        ) {
+          // Keep `matchedExternalWake` in `externalWakeTurnStatusBySession` across async syncs
+          // below so `close()` can still restore `priorStatus` if shutdown races mid-await;
+          // delete strictly by identity after settlement when `!this.closed`.
+          matchedExternalWake = currentWake;
         }
         resolved = this.resolveConversationByRuntimeSessionId(sessionId);
         if (resolved && this.usesNativeRuntimeQueue() && this.runtimeHost) {
@@ -2800,6 +2833,16 @@ export class TinyBunnyCoreEngine {
           ).catch(() => undefined);
         }
       }
+      const clearMatchedExternalWakeIfUnchanged = (): void => {
+        if (
+          !this.closed &&
+          sessionId &&
+          matchedExternalWake &&
+          this.externalWakeTurnStatusBySession.get(sessionId) === matchedExternalWake
+        ) {
+          this.externalWakeTurnStatusBySession.delete(sessionId);
+        }
+      };
       if (event.type === 'session.finish') {
         if (
           this.runtimeHost &&
@@ -2810,6 +2853,7 @@ export class TinyBunnyCoreEngine {
           // Refresh task & artifact projection when a background task or child session finishes,
           // strictly without projecting worker messages into Bunny's main conversation stream.
           await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(() => undefined);
+          clearMatchedExternalWakeIfUnchanged();
           return;
         }
         // Strict isolation: only project background replies from Bunny's own main session,
@@ -2827,6 +2871,7 @@ export class TinyBunnyCoreEngine {
             // (so silent/duplicate finishes never stay stuck in `working` and never clobber
             // `failed` / `stopped`).
             if (projected > 0 && !this.closed && !this.isConversationBusy(BUNNY_CONVERSATION_ID)) {
+              clearMatchedExternalWakeIfUnchanged();
               this.refreshStatusAfterCardChange({ kind: 'bunny' });
               return;
             }
@@ -2840,6 +2885,7 @@ export class TinyBunnyCoreEngine {
       ) {
         await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(() => undefined);
       }
+      clearMatchedExternalWakeIfUnchanged();
       this.restoreStatusAfterExternalWakeExit(resolved, matchedExternalWake);
       return;
     }
@@ -4952,7 +4998,22 @@ export class TinyBunnyCoreEngine {
       | undefined,
   ): void {
     if (this.closed || !resolved || !matchedWake) return;
-    if (this.isConversationBusy(resolved.turnKey)) return;
+    if (this.isConversationBusy(resolved.turnKey)) {
+      const activeRuntimeSessionId = this.getActiveRuntimeSessionForConversation(
+        resolved.source,
+      )?.sessionId;
+      if (
+        this.activeTurnControllers.has(resolved.turnKey) &&
+        !(activeRuntimeSessionId && this.activeRuntimeTurnBySession.has(activeRuntimeSessionId))
+      ) {
+        this.deferredExternalWakeRestoreByTurnKey.set(resolved.turnKey, {
+          resolved,
+          wake: matchedWake,
+        });
+      }
+      return;
+    }
+    this.deferredExternalWakeRestoreByTurnKey.delete(resolved.turnKey);
     if (this.currentSegmentId(resolved.source) !== matchedWake.segmentId) return;
     if (this.getConversationStatus(resolved.source).state !== 'working') return;
     if (this.hasPendingCardsForConversation(resolved.source)) {
@@ -4967,6 +5028,13 @@ export class TinyBunnyCoreEngine {
       return;
     }
     this.refreshStatusAfterCardChange(resolved.source);
+  }
+
+  private flushDeferredExternalWakeRestore(turnKey: string): void {
+    const deferred = this.deferredExternalWakeRestoreByTurnKey.get(turnKey);
+    if (!deferred) return;
+    this.deferredExternalWakeRestoreByTurnKey.delete(turnKey);
+    this.restoreStatusAfterExternalWakeExit(deferred.resolved, deferred.wake);
   }
 
   private setConversationStatus(
@@ -8214,9 +8282,11 @@ export class TinyBunnyCoreEngine {
       }
 
       // Independently observe any active upstream turn that wasn't already correlated to an in-flight op.
+      const currentTrackedTurn = this.activeRuntimeTurnBySession.get(target.sessionId);
       if (
         !activeTurnAttached &&
         activeTurn?.turnId &&
+        (!currentTrackedTurn || currentTrackedTurn.turnId === activeTurn.turnId) &&
         !this.activeOwnedLiveTurnIds.has(activeTurn.turnId) &&
         !this.observedRuntimeTurnIds.has(activeTurn.turnId)
       ) {
@@ -8267,7 +8337,10 @@ export class TinyBunnyCoreEngine {
       return;
     }
     this.observedRuntimeTurnIds.add(input.turnId);
-    this.externalWakeTurnStatusBySession.delete(input.sessionId);
+    const trackedWake = this.externalWakeTurnStatusBySession.get(input.sessionId);
+    if (trackedWake && trackedWake.turnId === input.turnId) {
+      this.externalWakeTurnStatusBySession.delete(input.sessionId);
+    }
     if (this.observedRuntimeTurnIds.size > 500) {
       const oldest = this.observedRuntimeTurnIds.values().next().value;
       if (oldest !== undefined) this.observedRuntimeTurnIds.delete(oldest);
@@ -8683,6 +8756,7 @@ export class TinyBunnyCoreEngine {
           if (this.activeTurnControllers.get(input.turnKey) === controller) {
             this.activeTurnControllers.delete(input.turnKey);
             this.activeTurnExecutionKind.delete(input.turnKey);
+            this.flushDeferredExternalWakeRestore(input.turnKey);
           }
           if (this.activeTurnPromisesByKey.get(input.turnKey) === observerPromise) {
             this.activeTurnPromisesByKey.delete(input.turnKey);
@@ -9611,7 +9685,15 @@ export class TinyBunnyCoreEngine {
       readonly propagateRuntimeAbortError?: boolean;
       readonly reason?: 'user_stop' | 'session_leave';
     } = {},
-  ): Promise<{ readonly targetController?: AbortController }> {
+  ): Promise<{
+    readonly targetController?: AbortController;
+    readonly abortedExternalWake?: {
+      readonly resolved: NonNullable<
+        ReturnType<TinyBunnyCoreEngine['resolveConversationByRuntimeSessionId']>
+      >;
+      readonly wake: { readonly turnId: string; readonly segmentId: string; readonly priorStatus: AgentStatus };
+    };
+  }> {
     const controller = this.activeTurnControllers.get(turnKey);
     const observerControllers = [...(this.activeObserverControllersByKey.get(turnKey) ?? [])];
     const allControllers = new Set<AbortController>(observerControllers);
@@ -9622,6 +9704,10 @@ export class TinyBunnyCoreEngine {
     );
     const primaryPromise = this.activeTurnPromisesByKey.get(turnKey);
     if (primaryPromise) activePromises.add(primaryPromise);
+
+    const preAbortTurnId = sessionIdToAbort
+      ? this.activeRuntimeTurnBySession.get(sessionIdToAbort)?.turnId
+      : undefined;
 
     // ALWAYS mark `'stop-pending'` BEFORE upstream confirms abort (including `session_leave`),
     // so an unconfirmed abort NEVER clears `inFlight` prematurely (`d3286eb94557`).
@@ -9664,6 +9750,23 @@ export class TinyBunnyCoreEngine {
       }
     }
 
+    const confirmedTurnId =
+      upstreamAbortConfirmed && sessionIdToAbort
+        ? (preAbortTurnId ?? this.activeRuntimeTurnBySession.get(sessionIdToAbort)?.turnId)
+        : undefined;
+    let abortedExternalWake:
+      | {
+          readonly resolved: NonNullable<
+            ReturnType<TinyBunnyCoreEngine['resolveConversationByRuntimeSessionId']>
+          >;
+          readonly wake: {
+            readonly turnId: string;
+            readonly segmentId: string;
+            readonly priorStatus: AgentStatus;
+          };
+        }
+      | undefined;
+
     if (upstreamAbortConfirmed) {
       const confirmedReason = options.reason === 'session_leave' ? 'turn-over' : 'stop-confirmed';
       for (const ctrl of allControllers) {
@@ -9680,11 +9783,27 @@ export class TinyBunnyCoreEngine {
     }
 
     if (sessionIdToAbort && upstreamAbortConfirmed) {
-      this.activeRuntimeTurnBySession.delete(sessionIdToAbort);
-      this.externalWakeTurnStatusBySession.delete(sessionIdToAbort);
+      if (confirmedTurnId) {
+        const currentActive = this.activeRuntimeTurnBySession.get(sessionIdToAbort);
+        if (currentActive?.turnId === confirmedTurnId) {
+          this.activeRuntimeTurnBySession.delete(sessionIdToAbort);
+        }
+        const currentWake = this.externalWakeTurnStatusBySession.get(sessionIdToAbort);
+        if (currentWake?.turnId === confirmedTurnId) {
+          const resolved = this.resolveConversationByRuntimeSessionId(sessionIdToAbort);
+          if (resolved) {
+            abortedExternalWake = { resolved, wake: currentWake };
+          }
+          this.externalWakeTurnStatusBySession.delete(sessionIdToAbort);
+        }
+      }
       if (this.usesNativeRuntimeQueue()) {
         for (const op of this.nativeQueue.listAllInFlight()) {
-          if (op.sessionId === sessionIdToAbort && op.phase === 'running') {
+          if (
+            op.sessionId === sessionIdToAbort &&
+            op.phase === 'running' &&
+            (!confirmedTurnId || !op.turnId || op.turnId === confirmedTurnId)
+          ) {
             try {
               this.nativeQueue.clearInFlight(op.id);
             } catch {
@@ -9694,7 +9813,7 @@ export class TinyBunnyCoreEngine {
         }
       }
     }
-    return { targetController: controller };
+    return { targetController: controller, ...(abortedExternalWake ? { abortedExternalWake } : {}) };
   }
 
   private ensureMiniAppPresentForChat(
@@ -10122,12 +10241,15 @@ export class TinyBunnyCoreEngine {
         this.pausedQueueConversations.delete(conversationId);
         this.stagePendingHistoryEntries(stagedEntries, { persist: false });
         const failSessionId =
-          archiveTurnCtx.sessionId ?? this.getActiveRuntimeSessionForConversation(source)?.sessionId;
+          preOpenedLiveStream?.targetSessionId ??
+          this.getActiveRuntimeSessionForConversation(source)?.sessionId;
         const activeRuntimeTurnAtFail = failSessionId
           ? this.activeRuntimeTurnBySession.get(failSessionId)
           : undefined;
         const supersededAtFail = Boolean(
-          activeRuntimeTurnAtFail && activeRuntimeTurnAtFail.turnId !== archiveTurnCtx.turnId,
+          activeRuntimeTurnAtFail &&
+            activeRuntimeTurnAtFail.turnId !== archiveTurnCtx.turnId &&
+            activeRuntimeTurnAtFail.turnId !== preOpenedLiveStream?.requestedTurnId,
         );
         if (supersededAtFail && failSessionId && activeRuntimeTurnAtFail) {
           const wake = this.externalWakeTurnStatusBySession.get(failSessionId);
@@ -10155,6 +10277,7 @@ export class TinyBunnyCoreEngine {
         if (this.activeTurnControllers.get(turnKey) === controller) {
           this.activeTurnControllers.delete(turnKey);
           this.activeTurnExecutionKind.delete(turnKey);
+          this.flushDeferredExternalWakeRestore(turnKey);
         }
         if (this.activeTurnArchiveContext.get(turnKey) === archiveTurnCtx) {
           this.activeTurnArchiveContext.delete(turnKey);
@@ -12556,6 +12679,15 @@ export class TinyBunnyCoreEngine {
                     -MAX_KNOWN_BUNNY_ROOT_IDS,
                   )
                 : this.state.knownBunnyRootSessionIds;
+            const activeWakeDuringConfirmTurnOver = Boolean(
+              this.bunnyMainSessionId &&
+                this.activeRuntimeTurnBySession.has(this.bunnyMainSessionId),
+            );
+            const nextConfirmBunnyStatus: AgentStatus = activeWakeDuringConfirmTurnOver
+              ? this.hasPendingCardsForConversation({ kind: 'bunny' })
+                ? { ...WAITING_STATUS }
+                : { ...WORKING_STATUS }
+              : { ...IDLE_STATUS };
             const nextState: PersistedCoreState = {
               ...this.state,
               bunnySegmentSeq: nextSeq,
@@ -12568,12 +12700,27 @@ export class TinyBunnyCoreEngine {
                 conversationId: BUNNY_CONVERSATION_ID,
                 source: { kind: 'bunny' },
                 segmentId: nextSegmentId,
-                status: { ...IDLE_STATUS },
+                status: nextConfirmBunnyStatus,
                 messages: [],
               },
             };
             writeJsonAtomic(this.statePath, nextState);
             this.state = nextState;
+            this.deferredExternalWakeRestoreByTurnKey.delete(BUNNY_CONVERSATION_ID);
+            if (this.bunnyMainSessionId) {
+              const wake = this.externalWakeTurnStatusBySession.get(this.bunnyMainSessionId);
+              if (wake && wake.segmentId === preservedSegmentId) {
+                if (activeWakeDuringConfirmTurnOver) {
+                  this.externalWakeTurnStatusBySession.set(this.bunnyMainSessionId, {
+                    turnId: wake.turnId,
+                    segmentId: nextSegmentId,
+                    priorStatus: { ...IDLE_STATUS },
+                  });
+                } else {
+                  this.externalWakeTurnStatusBySession.delete(this.bunnyMainSessionId);
+                }
+              }
+            }
             for (const id of closedMsgIds) {
               this.unadmittedStartupSteerMessageIds.delete(id);
             }
@@ -12616,7 +12763,7 @@ export class TinyBunnyCoreEngine {
           this.events.emit({
             type: 'status.changed',
             source: { kind: 'bunny' },
-            status: { ...IDLE_STATUS },
+            status: { ...this.state.bunny.status },
           });
 
           return {
@@ -12934,10 +13081,16 @@ export class TinyBunnyCoreEngine {
           (this.bunnyMainSessionId && this.activeRuntimeTurnBySession.has(this.bunnyMainSessionId)) ||
           liveUpstreamActiveTurn?.turnId,
       );
-      await this.abortAndAwaitActiveTurn('bunny', this.bunnyMainSessionId, {
-        reason: 'session_leave',
-        ...(hasActiveTurn ? { propagateRuntimeAbortError: true } : {}),
-      });
+      const { abortedExternalWake } = await this.abortAndAwaitActiveTurn(
+        'bunny',
+        this.bunnyMainSessionId,
+        {
+          reason: 'session_leave',
+          ...(hasActiveTurn ? { propagateRuntimeAbortError: true } : {}),
+        },
+      );
+      let segmentCommitted = false;
+      try {
       if (interruptedTurn) {
         await this.archiveInterruptedTurnSnapshot(interruptedTurn, {
           reason: 'interrupted',
@@ -13080,6 +13233,15 @@ export class TinyBunnyCoreEngine {
                   -MAX_KNOWN_BUNNY_ROOT_IDS,
                 )
               : this.state.knownBunnyRootSessionIds;
+          const activeWakeDuringTurnOver = Boolean(
+            this.bunnyMainSessionId &&
+              this.activeRuntimeTurnBySession.has(this.bunnyMainSessionId),
+          );
+          const nextBunnyStatus: AgentStatus = activeWakeDuringTurnOver
+            ? this.hasPendingCardsForConversation({ kind: 'bunny' })
+              ? { ...WAITING_STATUS }
+              : { ...WORKING_STATUS }
+            : { ...IDLE_STATUS };
           const nextState: PersistedCoreState = {
             ...this.state,
             bunnySegmentSeq: nextSeq,
@@ -13092,7 +13254,7 @@ export class TinyBunnyCoreEngine {
               conversationId: BUNNY_CONVERSATION_ID,
               source: { kind: 'bunny' },
               segmentId: nextSegmentId,
-              status: { ...IDLE_STATUS },
+              status: nextBunnyStatus,
               messages: [],
             },
           };
@@ -13100,10 +13262,20 @@ export class TinyBunnyCoreEngine {
           // Persist durably BEFORE switching in-memory state and emitting segment.changed.
           writeJsonAtomic(this.statePath, nextState);
           this.state = nextState;
+          segmentCommitted = true;
+          this.deferredExternalWakeRestoreByTurnKey.delete(BUNNY_CONVERSATION_ID);
           if (this.bunnyMainSessionId) {
             const wake = this.externalWakeTurnStatusBySession.get(this.bunnyMainSessionId);
             if (wake && wake.segmentId === previousSegmentId) {
-              this.externalWakeTurnStatusBySession.delete(this.bunnyMainSessionId);
+              if (activeWakeDuringTurnOver) {
+                this.externalWakeTurnStatusBySession.set(this.bunnyMainSessionId, {
+                  turnId: wake.turnId,
+                  segmentId: nextSegmentId,
+                  priorStatus: { ...IDLE_STATUS },
+                });
+              } else {
+                this.externalWakeTurnStatusBySession.delete(this.bunnyMainSessionId);
+              }
             }
           }
           for (const id of closedMsgIds) {
@@ -13146,7 +13318,7 @@ export class TinyBunnyCoreEngine {
         this.events.emit({
           type: 'status.changed',
           source: { kind: 'bunny' },
-          status: { ...IDLE_STATUS },
+          status: { ...this.state.bunny.status },
         });
 
         return archived;
@@ -13154,6 +13326,14 @@ export class TinyBunnyCoreEngine {
         this.bunnyTurnOverInProgress = false;
         releaseTurnOverGate();
         this.replayDeferredBunnyReplySyncsAfterTurnOver();
+      }
+      } finally {
+        if (!segmentCommitted && abortedExternalWake) {
+          this.restoreStatusAfterExternalWakeExit(
+            abortedExternalWake.resolved,
+            abortedExternalWake.wake,
+          );
+        }
       }
     });
   }
@@ -13180,10 +13360,16 @@ export class TinyBunnyCoreEngine {
             this.activeRuntimeTurnBySession.has(existingRuntimeSessionId)) ||
           liveUpstreamActiveTurn?.turnId,
       );
-      await this.abortAndAwaitActiveTurn(`miniapp:${appId}`, existingRuntimeSessionId, {
-        reason: 'session_leave',
-        ...(hasActiveTurn ? { propagateRuntimeAbortError: true } : {}),
-      });
+      const { abortedExternalWake } = await this.abortAndAwaitActiveTurn(
+        `miniapp:${appId}`,
+        existingRuntimeSessionId,
+        {
+          reason: 'session_leave',
+          ...(hasActiveTurn ? { propagateRuntimeAbortError: true } : {}),
+        },
+      );
+      let segmentCommitted = false;
+      try {
       if (interruptedTurn) {
         await this.archiveInterruptedTurnSnapshot(interruptedTurn, {
           reason: 'interrupted',
@@ -13370,6 +13556,8 @@ export class TinyBunnyCoreEngine {
         writeJsonAtomic(this.statePath, nextState);
         // Phase 3: promote binding after durable `state.json` commit, then emit events.
         this.state = nextState;
+        segmentCommitted = true;
+        this.deferredExternalWakeRestoreByTurnKey.delete(`miniapp:${appId}`);
         for (const id of closedMsgIds) {
           this.unadmittedStartupSteerMessageIds.delete(id);
         }
@@ -13447,6 +13635,14 @@ export class TinyBunnyCoreEngine {
       return archived;
       } finally {
         releaseTurnOverGate();
+      }
+      } finally {
+        if (!segmentCommitted && abortedExternalWake) {
+          this.restoreStatusAfterExternalWakeExit(
+            abortedExternalWake.resolved,
+            abortedExternalWake.wake,
+          );
+        }
       }
     });
   }
@@ -14423,7 +14619,11 @@ export class TinyBunnyCoreEngine {
       }
       if (stopConfirmed) {
         const currentController = this.activeTurnControllers.get(turnKey);
-        if (!currentController || currentController === targetController) {
+        if (
+          (!currentController || currentController === targetController) &&
+          !this.isConversationBusy(turnKey)
+        ) {
+          this.deferredExternalWakeRestoreByTurnKey.delete(turnKey);
           this.setConversationStatus(source, STOPPED_STATUS, { persist: false });
           needsPersist = true;
         }
@@ -14622,10 +14822,17 @@ export class TinyBunnyCoreEngine {
     }
 
     const abortFailures: string[] = [];
-    const confirmedSessions: Array<{ readonly turnKey: string; readonly sessionId: string }> = [];
+    const confirmedSessions: Array<{
+      readonly turnKey: string;
+      readonly sessionId: string;
+      readonly turnId?: string;
+    }> = [];
     const unconfirmedKeys = new Set<string>();
     if (this.runtimeHost) {
       if (this.bunnyMainSessionId) {
+        const preAbortBunnyTurnId = this.activeRuntimeTurnBySession.get(
+          this.bunnyMainSessionId,
+        )?.turnId;
         try {
           const res = await this.runtimeHost.cliService.abortSession({
             id: this.bunnyMainSessionId,
@@ -14635,9 +14842,13 @@ export class TinyBunnyCoreEngine {
             abortFailures.push('bunny');
             unconfirmedKeys.add(BUNNY_CONVERSATION_ID);
           } else {
+            const confirmedTurnId =
+              preAbortBunnyTurnId ??
+              this.activeRuntimeTurnBySession.get(this.bunnyMainSessionId)?.turnId;
             confirmedSessions.push({
               turnKey: BUNNY_CONVERSATION_ID,
               sessionId: this.bunnyMainSessionId,
+              ...(confirmedTurnId ? { turnId: confirmedTurnId } : {}),
             });
           }
         } catch (error) {
@@ -14648,6 +14859,9 @@ export class TinyBunnyCoreEngine {
         }
       }
       for (const [appId, binding] of [...this.miniAppRuntimeSessions.entries()]) {
+        const preAbortMiniAppTurnId = this.activeRuntimeTurnBySession.get(
+          binding.runtimeSessionId,
+        )?.turnId;
         try {
           const res = await this.runtimeHost.cliService.abortSession({
             id: binding.runtimeSessionId,
@@ -14657,9 +14871,13 @@ export class TinyBunnyCoreEngine {
             abortFailures.push(`miniapp:${appId}`);
             unconfirmedKeys.add(`miniapp:${appId}`);
           } else {
+            const confirmedTurnId =
+              preAbortMiniAppTurnId ??
+              this.activeRuntimeTurnBySession.get(binding.runtimeSessionId)?.turnId;
             confirmedSessions.push({
               turnKey: `miniapp:${appId}`,
               sessionId: binding.runtimeSessionId,
+              ...(confirmedTurnId ? { turnId: confirmedTurnId } : {}),
             });
           }
         } catch (error) {
@@ -14697,11 +14915,23 @@ export class TinyBunnyCoreEngine {
     await Promise.allSettled(allPromises);
 
     for (const confirmed of confirmedSessions) {
-      this.activeRuntimeTurnBySession.delete(confirmed.sessionId);
-      this.externalWakeTurnStatusBySession.delete(confirmed.sessionId);
+      if (confirmed.turnId) {
+        const currentActive = this.activeRuntimeTurnBySession.get(confirmed.sessionId);
+        if (currentActive?.turnId === confirmed.turnId) {
+          this.activeRuntimeTurnBySession.delete(confirmed.sessionId);
+        }
+        const currentWake = this.externalWakeTurnStatusBySession.get(confirmed.sessionId);
+        if (currentWake?.turnId === confirmed.turnId) {
+          this.externalWakeTurnStatusBySession.delete(confirmed.sessionId);
+        }
+      }
       if (this.usesNativeRuntimeQueue()) {
         for (const op of this.nativeQueue.listAllInFlight()) {
-          if (op.sessionId === confirmed.sessionId && op.phase === 'running') {
+          if (
+            op.sessionId === confirmed.sessionId &&
+            op.phase === 'running' &&
+            (!confirmed.turnId || !op.turnId || op.turnId === confirmed.turnId)
+          ) {
             try {
               this.nativeQueue.clearInFlight(op.id);
             } catch {
@@ -15195,6 +15425,7 @@ export class TinyBunnyCoreEngine {
       }
     }
     this.externalWakeTurnStatusBySession.clear();
+    this.deferredExternalWakeRestoreByTurnKey.clear();
     this.miniAppRuntimeSessions.clear();
     this.stagedMiniAppRuntimeSessions.clear();
     this.retiredMiniAppRuntimeSessions.clear();
