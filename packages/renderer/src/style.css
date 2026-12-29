@@ -133,8 +133,8 @@ textarea::placeholder,input::placeholder { color: var(--muted); }
 .composer-input { flex: 1; min-width: 0; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; font-size: 12px; min-height: 28px; outline: none; }
 .composer-input:focus { border-color: var(--rose); }
 .mini-btn { min-height: 28px; padding: 3px 9px; border-radius: 8px; font-size: 12px; flex: none; }
-.filter-chip { border: 1px solid var(--line); }
-.filter-chip[aria-pressed=true] { border-width: 1.5px; border-color: var(--rose); font-weight: 600; }
+.filter-chip { border: 1.5px solid var(--line); }
+.filter-chip[aria-pressed=true] { border-color: var(--rose); font-weight: 600; }
 .filter-chip-check { flex: none; }
 .mini-btn.primary-soft { background: var(--rose); color: var(--on); border: 1.5px solid var(--rose); font-weight: 600; }
 .mini-btn.primary-soft:enabled:hover { background: var(--rose); color: var(--on); filter: brightness(1.1); }
