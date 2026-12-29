@@ -376,23 +376,30 @@ export function CliSecurityPanel({
     }
   }, [cliBridges])
 
+  const hasLoadedOnceRef = useRef(false)
+
   useEffect(() => {
     if (!visible) return
-    sandboxDirtyRef.current = false
-    void refreshAll({ preserveSandboxDraft: false })
+    if (!hasLoadedOnceRef.current) {
+      hasLoadedOnceRef.current = true
+      sandboxDirtyRef.current = false
+      void refreshAll({ preserveSandboxDraft: false })
+    } else {
+      void refreshAll({ preserveSandboxDraft: true })
+    }
   }, [visible, refreshAll])
 
-  // Sync rules and prune revoked folders from sandbox draft whenever authorized folders change.
+  // Sync rules and prune revoked folders from sandbox draft whenever authorized folders change,
+  // including revocations performed while this mounted Advanced tab was hidden.
   const authorizedFoldersFingerprint = useMemo(
-    () => authorizedFolders.map(f => `${f.folder.id}:${f.access}`).join(','),
+    () =>
+      JSON.stringify(
+        authorizedFolders.map(f => [f.folder.id, f.access, f.grantedAt] as const),
+      ),
     [authorizedFolders],
   )
 
   useEffect(() => {
-    if (!visible) {
-      prevFoldersFingerprintRef.current = null
-      return
-    }
     if (prevFoldersFingerprintRef.current === null) {
       prevFoldersFingerprintRef.current = authorizedFoldersFingerprint
       return
@@ -418,6 +425,7 @@ export function CliSecurityPanel({
         denyWriteFolderIds: nextDenyWrite,
       }
     })
+    if (!visible) return
 
     let cancelled = false
     const startRulesSeq = rulesMutationSeqRef.current
