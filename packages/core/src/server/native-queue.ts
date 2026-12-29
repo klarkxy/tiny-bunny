@@ -116,6 +116,7 @@ export function isUserManageableNativeQueueItem(
 export function projectNativeQueueMessages(
   upstreamItems: readonly QueuedMessageItemView[],
   metaByItemId: ReadonlyMap<string, NativeQueueItemMeta>,
+  previousEnqueuedAtByItemId?: ReadonlyMap<string, Timestamp>,
 ): QueuedMessage[] {
   const projected: QueuedMessage[] = [];
   for (const item of upstreamItems) {
@@ -130,13 +131,13 @@ export function projectNativeQueueMessages(
         folders: meta.folders.map((folder) => ({ ...folder })),
       });
     } else {
-      const createdAtMs =
+      const enqueuedAt =
         typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
-          ? item.createdAt
-          : Date.now();
+          ? new Date(item.createdAt).toISOString()
+          : (previousEnqueuedAtByItemId?.get(item.itemId) ?? new Date(0).toISOString());
       projected.push({
         id: item.itemId,
-        enqueuedAt: new Date(createdAtMs).toISOString(),
+        enqueuedAt,
         text: sanitizeFallbackNativeQueueText(item.content ?? ''),
         attachments: [],
         folders: [],
@@ -223,11 +224,11 @@ export function extractUpstreamQueueErrorCode(error: unknown): string {
 }
 
 /**
- * Maps upstream native queue errors onto Tiny Bunny's public HTTP status & error code contract.
+ * Maps upstream native queue/steer errors onto Tiny Bunny's public HTTP status & error code contract.
  */
 export function mapUpstreamQueueError(
   error: unknown,
-  operation: 'enqueue' | 'update' | 'reorder' | 'delete',
+  operation: 'enqueue' | 'steer' | 'update' | 'reorder' | 'delete',
 ): HttpError {
   if (error instanceof HttpError) return error;
   const rawCode = extractUpstreamQueueErrorCode(error);
@@ -259,11 +260,24 @@ export function mapUpstreamQueueError(
   if (lower === 'session_not_found' || lower === 'local_session_not_found') {
     return new HttpError(404, 'SESSION_NOT_FOUND', message || 'Target runtime session was not found.');
   }
-  if (lower === 'read_only_session' || lower === 'session_busy') {
+  if (lower === 'read_only_session' || lower === 'session_busy' || lower === 'local_session_busy') {
     return new HttpError(409, rawCode || 'CONVERSATION_BUSY', message);
   }
-  if (lower === 'queue_message_required' || lower === 'local_queue_invalid') {
+  if (
+    lower === 'queue_message_required' ||
+    lower === 'local_queue_invalid' ||
+    lower === 'validation_error' ||
+    lower === 'invalid_input'
+  ) {
     return new HttpError(400, 'VALIDATION_ERROR', message);
+  }
+  // Preserve any deterministic 4xx HTTP status emitted by upstream AppError/ApplicationError.
+  if (error && typeof error === 'object') {
+    const rawStatus = (error as { status?: unknown; statusCode?: unknown }).status ??
+      (error as { statusCode?: unknown }).statusCode;
+    if (typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 500) {
+      return new HttpError(rawStatus, rawCode || 'NATIVE_QUEUE_REJECTED', message);
+    }
   }
   return new HttpError(502, 'NATIVE_QUEUE_ERROR', `Upstream queue ${operation} failed: ${message}`);
 }
@@ -532,7 +546,16 @@ export class NativeQueueProjectionStore {
     upstreamItems: readonly QueuedMessageItemView[],
     options: { readonly paused?: boolean; readonly forceBumpRevision?: boolean } = {},
   ): NativeQueueSyncResult {
-    const projected = projectNativeQueueMessages(upstreamItems, this.items);
+    const prevProjected = this.projectedMessages.get(conversationId);
+    const previousEnqueuedAtByItemId =
+      prevProjected && prevProjected.length > 0
+        ? new Map(prevProjected.map((m) => [m.id, m.enqueuedAt] as const))
+        : undefined;
+    const projected = projectNativeQueueMessages(
+      upstreamItems,
+      this.items,
+      previousEnqueuedAtByItemId,
+    );
     const nextFingerprint = fingerprintQueueMessages(projected);
     const prevFingerprint = this.projectedFingerprints.get(conversationId);
     const hadPrevious = prevFingerprint !== undefined;
@@ -581,6 +604,21 @@ export class NativeQueueProjectionStore {
       ) {
         continue;
       }
+      this.items.delete(itemId);
+      this.itemMetaSeq.delete(itemId);
+      changed = true;
+    }
+    if (changed) this.persist();
+    return changed;
+  }
+
+  /**
+   * Deletes all stored `NativeQueueItemMeta` for a retired runtime session (e.g. after MiniApp turn-over).
+   */
+  pruneAllItemMetaForSession(sessionId: string): boolean {
+    let changed = false;
+    for (const [itemId, meta] of [...this.items.entries()]) {
+      if (meta.sessionId !== sessionId) continue;
       this.items.delete(itemId);
       this.itemMetaSeq.delete(itemId);
       changed = true;
@@ -640,6 +678,11 @@ export class NativeQueueProjectionStore {
 
   markReconciledUnknown(opId: string): void {
     this.reconciledUnknownIds.add(opId);
+    while (this.reconciledUnknownIds.size > MAX_RECONCILED_UNKNOWN_IDS) {
+      const oldest = this.reconciledUnknownIds.values().next().value;
+      if (oldest === undefined) break;
+      this.reconciledUnknownIds.delete(oldest);
+    }
     this.inFlight.delete(opId);
     this.persist();
   }

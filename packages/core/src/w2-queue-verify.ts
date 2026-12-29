@@ -2200,7 +2200,258 @@ export async function runW2QueueVerification(): Promise<void> {
     }
 
     // =========================================================================
-    // CHECK GROUP 6: Zero-Touch ~/.minimax Verification
+    // CHECK GROUP 6: Verifier P1/P2 Regressions (Observer Cleanup, Steer 4xx Mapping,
+    // Cross-Conversation inFlight Isolation, Deterministic Fallback Revision & Enqueue Crash Window)
+    // =========================================================================
+    {
+      const g6Data = resolveIsolatedDataDir(path.join(runRoot, 'g6-data'));
+      const g6Workspace = path.join(runRoot, 'g6-workspace');
+      mkdirSync(g6Workspace, { recursive: true });
+      writeMockConfigYaml(g6Data, mockLlm.baseUrl, mockLlm.apiKey);
+
+      const server = await startCoreServer({
+        dataDir: g6Data,
+        runtimeMode: 'live',
+        enableLiveMcp: false,
+        writeIpcFile: false,
+        defaultWorkspaceDir: g6Workspace,
+      });
+      const bHoldStarted = createDeferred();
+      const bHoldGate = createDeferred();
+      const mHoldStarted = createDeferred();
+      const mHoldGate = createDeferred();
+
+      try {
+        const host = server.engine.getLiveRuntimeHost();
+        assert.ok(host);
+        const bunnySessionId = (await host.cliService.getBunnyRoot()).mainSessionId;
+
+        mockLlm.setHandler(async (req) => {
+          const isBunny = req.toolNames.includes('send_to_user');
+          const role = lastRole(req.messages);
+          const latest = lastUserMessageText(req.messages);
+          if (isBunny && role === 'tool') return { text: 'Delivered.' };
+          if (latest.includes('G6-SHARED-REQ-BUNNY')) {
+            bHoldStarted.resolve();
+            return { ...bunnyOrPlainReply(true, 'G6-BUNNY-DONE'), waitBeforeFinish: bHoldGate.promise };
+          }
+          if (latest.includes('G6-SHARED-REQ-MINI')) {
+            mHoldStarted.resolve();
+            return { text: 'G6-MINI-DONE', waitBeforeFinish: mHoldGate.promise };
+          }
+          return bunnyOrPlainReply(isBunny, 'G6-OK');
+        });
+
+        // P1-3: Same requestId across Bunny and MiniApp concurrently must create distinct inFlightOpIds!
+        const [bRes, mRes] = await Promise.all([
+          rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/conversations/bunny/messages',
+            headers: authHeaders(server.ownerToken, server.port),
+            body: JSON.stringify({
+              requestId: 'g6-shared-req-id',
+              deliveryMode: 'send',
+              text: 'G6-SHARED-REQ-BUNNY',
+              attachments: [],
+              folders: [],
+            }),
+          }),
+          rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/conversations/miniapp%3Ag6-iso/messages',
+            headers: authHeaders(server.ownerToken, server.port),
+            body: JSON.stringify({
+              requestId: 'g6-shared-req-id',
+              deliveryMode: 'send',
+              text: 'G6-SHARED-REQ-MINI',
+              attachments: [],
+              folders: [],
+            }),
+          }),
+        ]);
+        assert.equal(bRes.status, 200);
+        assert.equal(mRes.status, 200);
+        await withTimeout(
+          Promise.all([bHoldStarted.promise, mHoldStarted.promise]),
+          'G6 concurrent Bunny + MiniApp turns with shared requestId',
+        );
+
+        const metaDuringBoth = JSON.parse(
+          readFileSync(path.join(g6Data, 'private-queue-meta.json'), 'utf8'),
+        ) as { inFlight?: Record<string, unknown> };
+        assert.ok(
+          metaDuringBoth.inFlight?.['op-req-bunny-g6-shared-req-id'],
+          'Bunny inFlight record must be scoped by conversationId',
+        );
+        assert.ok(
+          metaDuringBoth.inFlight?.['op-req-miniapp:g6-iso-g6-shared-req-id'],
+          'MiniApp inFlight record must be scoped by conversationId without colliding with Bunny',
+        );
+
+        // P1-2: Live steer throwing upstream 4xx (READ_ONLY_SESSION) must map to 409 (NOT 500)
+        // AND clear its inFlightOpId cleanly!
+        const origSteer = host.cliService.steer.bind(host.cliService);
+        host.cliService.steer = (async () => {
+          const err = new Error('Session is read-only') as Error & { key?: string; status?: number };
+          err.key = 'READ_ONLY_SESSION';
+          err.status = 409;
+          throw err;
+        }) as typeof host.cliService.steer;
+        try {
+          const steer4xx = await rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/conversations/bunny/messages',
+            headers: authHeaders(server.ownerToken, server.port),
+            body: JSON.stringify({
+              requestId: 'g6-steer-4xx-req',
+              deliveryMode: 'steer',
+              text: 'G6-STEER-4XX',
+              attachments: [],
+              folders: [],
+            }),
+          });
+          assert.equal(
+            steer4xx.status,
+            409,
+            `Upstream 4xx steer rejection must map to 409 instead of 500; got ${steer4xx.status} ${steer4xx.body}`,
+          );
+          const metaAfterSteer4xx = JSON.parse(
+            readFileSync(path.join(g6Data, 'private-queue-meta.json'), 'utf8'),
+          ) as { inFlight?: Record<string, unknown> };
+          assert.equal(
+            metaAfterSteer4xx.inFlight?.['op-req-bunny-g6-steer-4xx-req'],
+            undefined,
+            'Deterministic 4xx steer rejection must clear inFlightOpId so restart never raises false UNKNOWN',
+          );
+        } finally {
+          host.cliService.steer = origSteer;
+        }
+
+        // Release both turns cleanly.
+        bHoldGate.resolve();
+        mHoldGate.resolve();
+        await withTimeout(server.engine.waitForIdle(), 'G6 waitForIdle after concurrent turns');
+
+        // P1-4: Missing `createdAt` on an upstream item without metadata must NOT churn revision
+        // or cause 409 QUEUE_REVISION_CONFLICT across repeated GET /queue + PATCH!
+        const origListQ = host.cliService.listQueueMessages.bind(host.cliService);
+        const origUpdateQ = host.cliService.updateQueueItem.bind(host.cliService);
+        const noTimestampItems = [
+          {
+            itemId: 'g6-no-ts-item',
+            sessionId: bunnySessionId,
+            status: 'queued',
+            source: 'api',
+            content: 'G6-NO-CREATED-AT',
+          },
+        ];
+        host.cliService.listQueueMessages = (async (req) => {
+          if (req.id === bunnySessionId) {
+            return {
+              paused: true,
+              pendingCount: noTimestampItems.length,
+              items: noTimestampItems.map((i) => ({ ...i })),
+            };
+          }
+          return origListQ(req);
+        }) as typeof host.cliService.listQueueMessages;
+        host.cliService.updateQueueItem = (async (req) => {
+          if (req.id === bunnySessionId && req.itemId === 'g6-no-ts-item') {
+            noTimestampItems[0]!.content = req.content ?? noTimestampItems[0]!.content;
+            return { item: { ...noTimestampItems[0]! } };
+          }
+          return origUpdateQ(req);
+        }) as typeof host.cliService.updateQueueItem;
+        try {
+          const read1 = (
+            await rawHttpRequest({
+              port: server.port,
+              method: 'GET',
+              path: '/v1/conversations/bunny/queue',
+              headers: authHeaders(server.ownerToken, server.port),
+            })
+          ).json<ConversationQueue>();
+          await new Promise((r) => setTimeout(r, 25));
+          const read2 = (
+            await rawHttpRequest({
+              port: server.port,
+              method: 'GET',
+              path: '/v1/conversations/bunny/queue',
+              headers: authHeaders(server.ownerToken, server.port),
+            })
+          ).json<ConversationQueue>();
+          assert.equal(
+            read2.revision,
+            read1.revision,
+            'Missing createdAt fallback must be deterministic and never churn revision across reads',
+          );
+          assert.equal(read2.messages[0]?.enqueuedAt, read1.messages[0]?.enqueuedAt);
+          const patchNoTs = await rawHttpRequest({
+            port: server.port,
+            method: 'PATCH',
+            path: '/v1/conversations/bunny/queue/g6-no-ts-item',
+            headers: authHeaders(server.ownerToken, server.port),
+            body: JSON.stringify({
+              expectedRevision: read2.revision,
+              content: { text: 'G6-PATCHED-STABLY', attachments: [], folders: [] },
+            }),
+          });
+          assert.equal(
+            patchNoTs.status,
+            200,
+            `PATCH against item without createdAt must succeed without 409 loop; got ${patchNoTs.status} ${patchNoTs.body}`,
+          );
+        } finally {
+          host.cliService.listQueueMessages = origListQ;
+          host.cliService.updateQueueItem = origUpdateQ;
+        }
+
+        // P1-1: Early segment-change / abort inside `launchNativeRuntimeTurnObserver` (during `pendingLock`)
+        // must clean up `activeNativeTurnObservers` so `waitForIdle()` resolves immediately without hanging!
+        await server.engine.handleRuntimeGlobalEvent({
+          type: 'session.start',
+          payload: {
+            sessionId: bunnySessionId,
+            turnId: 'g6-early-exit-turn',
+            source: 'queued-drain',
+            queueItemIds: ['g6-early-item-1', 'g6-early-item-2'],
+          },
+        });
+        // Immediately flip Bunny segment before observer finishes -> observer exits early via `finally`!
+        const prepFlip = (
+          await rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/conversations/bunny/turn-over/prepare',
+            headers: authHeaders(server.ownerToken, server.port),
+          })
+        ).json<TurnOverConfirmation>();
+        const flipRes = await rawHttpRequest({
+          port: server.port,
+          method: 'POST',
+          path: '/v1/conversations/bunny/turn-over',
+          headers: authHeaders(server.ownerToken, server.port),
+          body: JSON.stringify({ confirmationId: prepFlip.confirmationId }),
+        });
+        assert.equal(flipRes.status, 200);
+        await withTimeout(
+          server.engine.waitForIdle(),
+          'P1-1 waitForIdle must NOT hang after early observer exit on segment change',
+          10_000,
+        );
+      } finally {
+        bHoldGate.resolve();
+        mHoldGate.resolve();
+        await server.close();
+      }
+      pass('Group 6: Verifier P1/P2 regressions (observer cleanup, steer 4xx mapping, cross-conv inFlight isolation, stable revision) verified');
+    }
+
+    // =========================================================================
+    // CHECK GROUP 7: Zero-Touch ~/.minimax Verification
     // =========================================================================
     {
       const homeAfter = snapshotHomeMinimax();
@@ -2209,7 +2460,7 @@ export async function runW2QueueVerification(): Promise<void> {
         homeBefore,
         'Offline W2 native queue verification must never touch ~/.minimax',
       );
-      pass('Group 6: Zero-touch ~/.minimax & isolated dataDir verified');
+      pass('Group 7: Zero-touch ~/.minimax & isolated dataDir verified');
     }
 
     console.log(
