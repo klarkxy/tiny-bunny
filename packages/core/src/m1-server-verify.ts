@@ -2341,6 +2341,40 @@ export async function runM1ServerVerify(options: {
       ]);
       assert.ok(gamma1 && gamma2 && gamma1.runtimeSessionId === gamma2.runtimeSessionId);
 
+      // #53: In live mode, native upstream queue is the single source of truth with NO silent fallback
+      // to Core's local `state.queues`. Enqueueing without any runnable live model must fail closed (503).
+      const liveEnqRes = await rawHttpRequest({
+        port: p0LiveServer.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        body: JSON.stringify({
+          requestId: 'req-live-queue-no-model',
+          deliveryMode: 'enqueue',
+          text: 'MustFailClosedWithoutRunnableModel',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(
+        liveEnqRes.status,
+        503,
+        'Live enqueue without a runnable model must fail closed with 503 instead of writing to a local fallback queue',
+      );
+      const liveQueueRead = (
+        await rawHttpRequest({
+          port: p0LiveServer.port,
+          method: 'GET',
+          path: '/v1/conversations/bunny/queue',
+          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
+        })
+      ).json<ConversationQueue>();
+      assert.equal(
+        liveQueueRead.messages.length,
+        0,
+        'Native queue projection must stay clean after fail-closed 503 enqueue',
+      );
+
       // #17 & #11: Model changes against unified CliAccountService provider catalog refresh
       // capabilityTiers.roles immediately and clearing detail override resets fingerprint.
       const createRolesProviderRes = await rawHttpRequest({
@@ -2401,40 +2435,6 @@ export async function runM1ServerVerify(options: {
       assert.ok(
         !p0LiveServer.engine.getLastAppDetailsSyncFingerprint()?.includes('gpt-5-detail-override'),
         'Switching detail back to inheritWorker must clear detail override from runtime sync',
-      );
-
-      // #53: In live mode, native upstream queue is the single source of truth with NO silent fallback
-      // to Core's local `state.queues`. Enqueueing without any runnable live model must fail closed (503).
-      const liveEnqRes = await rawHttpRequest({
-        port: p0LiveServer.port,
-        method: 'POST',
-        path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
-        body: JSON.stringify({
-          requestId: 'req-live-queue-no-model',
-          deliveryMode: 'enqueue',
-          text: 'MustFailClosedWithoutRunnableModel',
-          attachments: [],
-          folders: [],
-        }),
-      });
-      assert.equal(
-        liveEnqRes.status,
-        503,
-        'Live enqueue without a runnable model must fail closed with 503 instead of writing to a local fallback queue',
-      );
-      const liveQueueRead = (
-        await rawHttpRequest({
-          port: p0LiveServer.port,
-          method: 'GET',
-          path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
-        })
-      ).json<ConversationQueue>();
-      assert.equal(
-        liveQueueRead.messages.length,
-        0,
-        'Native queue projection must stay clean after fail-closed 503 enqueue',
       );
 
       await p0LiveServer.close();

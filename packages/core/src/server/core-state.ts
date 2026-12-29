@@ -2478,7 +2478,7 @@ export class TinyBunnyCoreEngine {
         : undefined;
       if (sessionId && turnId) {
         const resolved = this.resolveConversationByRuntimeSessionId(sessionId);
-        if (resolved) {
+        if (resolved && runSource !== 'thread-goal') {
           this.activeRuntimeTurnBySession.set(sessionId, {
             turnId,
             ...(runSource ? { source: runSource } : {}),
@@ -5698,14 +5698,6 @@ export class TinyBunnyCoreEngine {
         'RUNTIME_UNAVAILABLE',
         '目标会话未就绪，消息未发送。请稍后重试。',
       );
-    }
-
-    const activeRuntimeTurn = await host.cliService
-      .getActiveTurn(targetSessionId)
-      .catch(() => undefined);
-    if (activeRuntimeTurn?.turnId) {
-      this.activeRuntimeTurnBySession.set(targetSessionId, { turnId: activeRuntimeTurn.turnId });
-      return { kind: 'busy' };
     }
 
     const resolvedIds = new Set(resolvedAttachments.map((r) => r.ref.id));
