@@ -41,10 +41,57 @@ export type HistoryEntry = TimedItem & {
   source: Conversation;
   segmentId: string;
   artifacts: readonly ArtifactRef[];
+  /** Optional runtime/detail session locator for jumping back to the original session. */
+  sessionId?: string;
+  /** Optional project or Space identifier preventing cross-project mixing for same-name repos. */
+  projectId?: string;
+  /** Optional turn identifier within the originating session. */
+  turnId?: string;
 } & (
     | { role: 'user'; text: string }
     | { role: 'assistant'; phase: 'final'; text: string }
   );
+
+export type HistorySearchScope = 'all' | 'bunny' | 'miniapp';
+
+export interface HistorySearchOptions {
+  readonly scope?: HistorySearchScope;
+  readonly source?: Conversation;
+  readonly appId?: string;
+  readonly sessionId?: string;
+  readonly segmentId?: string;
+  readonly projectId?: string;
+  readonly role?: 'user' | 'assistant';
+  readonly since?: Timestamp;
+  readonly until?: Timestamp;
+  readonly hasArtifacts?: boolean;
+  readonly cursor?: string;
+  readonly limit?: number;
+}
+
+export interface HistoryLocationRef {
+  readonly entryId: string;
+  readonly source: Conversation;
+  readonly segmentId: string;
+  readonly sessionId?: string;
+  readonly projectId?: string;
+  readonly turnId?: string;
+  readonly at: Timestamp;
+}
+
+export interface HistorySearchPage {
+  readonly items: readonly HistoryEntry[];
+  readonly nextCursor?: string;
+  readonly hasMore: boolean;
+  readonly totalMatched: number;
+}
+
+export interface HistoryEntryContext {
+  readonly entry: HistoryEntry;
+  readonly location: HistoryLocationRef;
+  readonly before: readonly HistoryEntry[];
+  readonly after: readonly HistoryEntry[];
+}
 
 export type ChatMessage = TimedItem &
   (

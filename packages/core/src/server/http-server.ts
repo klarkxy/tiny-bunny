@@ -887,6 +887,7 @@ export async function startCoreServer(
     offlineTurnDelayMs: options.offlineTurnDelayMs,
     turnOverConfirmationTtlMs: options.turnOverConfirmationTtlMs,
     allowOfflineMiniAppAgentExecutor: options.allowOfflineMiniAppAgentExecutor,
+    allowOfflineConversationExecutor: options.allowOfflineConversationExecutor,
     ...(options.miniMaxOAuthClientFactory
       ? { miniMaxOAuthClientFactory: options.miniMaxOAuthClientFactory }
       : {}),
@@ -918,6 +919,7 @@ export async function startCoreServer(
       __TINY_BUNNY_CORE_VERIFY_BUILD__) &&
     (options.runtimeMode === 'offline' ||
       options.allowOfflineMiniAppAgentExecutor === true ||
+      options.allowOfflineConversationExecutor === true ||
       process.env.TINY_BUNNY_OFFLINE_TEST_EXECUTOR === '1' ||
       process.env.TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR === '1');
 

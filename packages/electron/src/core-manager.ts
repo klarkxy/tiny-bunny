@@ -189,6 +189,8 @@ export interface CoreManagerOptions {
   readonly fallbackDataDir?: string;
   /** Verify-build-only environment overrides applied after sanitizing inherited env vars. */
   readonly childEnvOverrides?: Readonly<Record<string, string>>;
+  /** Verify-build-only explicit Core daemon runtime mode (e.g. `'offline'` for `verify-h5`). */
+  readonly runtimeMode?: 'auto' | 'offline' | 'live';
 }
 
 export interface CoreStatus {
@@ -569,6 +571,12 @@ const verifyChildEnvOverridesByManager =
     ? new WeakMap<CoreManager, Readonly<Record<string, string>>>()
     : undefined;
 
+const verifyRuntimeModeByManager =
+  typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+  __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+    ? new WeakMap<CoreManager, 'auto' | 'offline' | 'live'>()
+    : undefined;
+
 /**
  * Owns the Core sidecar process lifecycle, ipc.json + ownerToken credentials,
  * MiniApp viewTokens, and authenticated loopback HTTP/SSE communication.
@@ -608,11 +616,14 @@ export class CoreManager {
       options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     if (
       typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
-      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
-      verifyChildEnvOverridesByManager &&
-      options.childEnvOverrides
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
     ) {
-      verifyChildEnvOverridesByManager.set(this, options.childEnvOverrides);
+      if (verifyChildEnvOverridesByManager && options.childEnvOverrides) {
+        verifyChildEnvOverridesByManager.set(this, options.childEnvOverrides);
+      }
+      if (verifyRuntimeModeByManager && options.runtimeMode) {
+        verifyRuntimeModeByManager.set(this, options.runtimeMode);
+      }
     }
   }
 
@@ -744,16 +755,25 @@ export class CoreManager {
         : undefined,
     );
 
-    const child = spawn(
-      process.execPath,
-      [this.coreEntryPath, '--data-dir', this.dataDir],
-      {
-        cwd: existsSync(this.cwd) ? this.cwd : process.cwd(),
-        env: childEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      },
-    );
+    const daemonArgs = [this.coreEntryPath, '--data-dir', this.dataDir];
+    if (
+      typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+    ) {
+      const verifyRuntimeMode = verifyRuntimeModeByManager?.get(this);
+      if (verifyRuntimeMode === 'offline') {
+        daemonArgs.push('--offline');
+      } else if (verifyRuntimeMode === 'live') {
+        daemonArgs.push('--live');
+      }
+    }
+
+    const child = spawn(process.execPath, daemonArgs, {
+      cwd: existsSync(this.cwd) ? this.cwd : process.cwd(),
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
     this.child = child;
     this.ownedSidecar = true;
 
