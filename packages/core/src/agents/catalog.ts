@@ -381,6 +381,14 @@ export function resolveDynamicMcpDispatchPlan(
   const requested = request.requiredPlugins ?? [];
 
   if (request.multiWorker) {
+    if (request.requireAllPlugins) {
+      return {
+        agent: NATIVE_BUILTIN_ROLE_NAMES.supervisor,
+        reason: request.hasExistingPlan
+          ? 'Multi-worker broad-plugin task with existing plan routed to single native built-in mavis Supervisor Assignment with full plugin access (skips Planner).'
+          : 'Multi-worker broad-plugin task routed to single native built-in mavis Supervisor Assignment with full plugin access (uses native task/task_append).',
+      };
+    }
     if (requested.length > 0) {
       const uniqueServers = resolveRequestedMcpServers(requested, catalog);
       return {

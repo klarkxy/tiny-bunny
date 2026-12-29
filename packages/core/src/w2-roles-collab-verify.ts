@@ -635,10 +635,13 @@ const HOST_ISOLATION_ENV_KEYS = [
   'TINY_BUNNY_FORCE_OFFLINE_AGENT_EXECUTOR',
 ] as const;
 
+const MAX_SNAPSHOT_HASH_BYTES = 4 * 1024 * 1024;
+
 interface RecursiveTreeEntry {
   readonly relPath: string;
   readonly kind: 'file' | 'dir' | 'symlink' | 'other';
   readonly size: number;
+  readonly mtimeMs?: number;
   readonly sha256?: string;
 }
 
@@ -647,7 +650,7 @@ interface HomeMinimaxSnapshot {
   readonly rootEntries: readonly string[];
   readonly files: Record<
     string,
-    { readonly exists: boolean; readonly size: number; readonly sha256?: string }
+    { readonly exists: boolean; readonly size: number; readonly mtimeMs?: number; readonly sha256?: string }
   >;
   readonly subdirs: Record<
     string,
@@ -655,23 +658,45 @@ interface HomeMinimaxSnapshot {
   >;
 }
 
-function sha256File(filePath: string): string {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+function trySha256File(filePath: string, size: number): string | undefined {
+  if (size > MAX_SNAPSHOT_HASH_BYTES) return undefined;
+  try {
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  } catch {
+    return undefined;
+  }
 }
 
 function snapshotTreeNoFollow(rootDir: string, prefix = ''): RecursiveTreeEntry[] {
   const entries: RecursiveTreeEntry[] = [];
-  for (const name of readdirSync(rootDir).sort()) {
+  let names: string[];
+  try {
+    names = readdirSync(rootDir).sort();
+  } catch {
+    return entries;
+  }
+  for (const name of names) {
     const fullPath = path.join(rootDir, name);
     const relPath = prefix ? `${prefix}/${name}` : name;
-    const st = lstatSync(fullPath);
+    let st;
+    try {
+      st = lstatSync(fullPath);
+    } catch {
+      continue;
+    }
     if (st.isSymbolicLink()) {
-      entries.push({ relPath, kind: 'symlink', size: st.size });
+      entries.push({ relPath, kind: 'symlink', size: st.size, mtimeMs: st.mtimeMs });
     } else if (st.isDirectory()) {
       entries.push({ relPath, kind: 'dir', size: 0 });
       entries.push(...snapshotTreeNoFollow(fullPath, relPath));
     } else if (st.isFile()) {
-      entries.push({ relPath, kind: 'file', size: st.size, sha256: sha256File(fullPath) });
+      const digest = trySha256File(fullPath, st.size);
+      entries.push({
+        relPath,
+        kind: 'file',
+        size: st.size,
+        ...(digest ? { sha256: digest } : { mtimeMs: st.mtimeMs }),
+      });
     } else {
       entries.push({ relPath, kind: 'other', size: st.size });
     }
@@ -687,10 +712,11 @@ function snapshotHomeMinimaxState(homeMinimaxDir: string): HomeMinimaxSnapshot {
     const target = path.join(homeMinimaxDir, name);
     if (exists && existsSync(target)) {
       const st = lstatSync(target);
+      const digest = st.isFile() ? trySha256File(target, st.size) : undefined;
       files[name] = {
         exists: true,
         size: st.size,
-        ...(st.isFile() ? { sha256: sha256File(target) } : {}),
+        ...(digest ? { sha256: digest } : { mtimeMs: st.mtimeMs }),
       };
     } else {
       files[name] = { exists: false, size: 0 };
@@ -2950,6 +2976,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             folders: [],
           }),
         });
+        // Prevent an early HTTP failure from surfacing as an unhandled rejection before await
+        concurrentUserPost.catch(() => undefined);
         await withTimeout(
           concurrentUserTurnStarted.promise,
           15_000,

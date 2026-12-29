@@ -830,7 +830,8 @@ export function resolveRoleModelBinding(input: {
   }
 
   if (normalizedFallback?.model && !isForbiddenPlannerEscalation(normalizedFallback)) {
-    const mergedDefault = mergeModelSpec(normalizedFallback, explicitSpec);
+    const baseWithInherited = mergeModelSpec(normalizedFallback, inheritedSpec);
+    const mergedDefault = mergeModelSpec(baseWithInherited, explicitSpec);
     const key = mergedDefault?.model ?? normalizedFallback.model;
     if (isModelAvailableInCatalog(mergedDefault, availableModels)) {
       return {
@@ -842,7 +843,7 @@ export function resolveRoleModelBinding(input: {
       };
     }
     if (safeFallback) {
-      const mergedSafe = mergeModelSpec(safeFallback, explicitSpec);
+      const mergedSafe = mergeModelSpec(mergeModelSpec(safeFallback, inheritedSpec), explicitSpec);
       if (isModelAvailableInCatalog(mergedSafe, availableModels)) {
         return {
           role,
@@ -864,7 +865,7 @@ export function resolveRoleModelBinding(input: {
   }
 
   if (safeFallback) {
-    const mergedSafe = mergeModelSpec(safeFallback, explicitSpec);
+    const mergedSafe = mergeModelSpec(mergeModelSpec(safeFallback, inheritedSpec), explicitSpec);
     if (isModelAvailableInCatalog(mergedSafe, availableModels)) {
       return {
         role,
@@ -984,14 +985,42 @@ interface RuntimeTaskModelAdapterLike {
   readonly setTaskModel?: (input: { callerSessionId: string; model: string }) => Promise<unknown>;
 }
 
+const roleSyncQueueByDataDir = new Map<string, Promise<unknown>>();
+
+function enqueueRoleSync<T>(dataDir: string, task: () => Promise<T>): Promise<T> {
+  const key = path.resolve(dataDir);
+  const previous = roleSyncQueueByDataDir.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  const tail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  roleSyncQueueByDataDir.set(key, tail);
+  void tail.finally(() => {
+    if (roleSyncQueueByDataDir.get(key) === tail) {
+      roleSyncQueueByDataDir.delete(key);
+    }
+  });
+  return next;
+}
+
 /**
  * Registers or updates the three Tiny Bunny core capability-tier agents (`planner`, `worker-lite`,
  * `worker-full`) AND binds the native built-in `mavis` Supervisor model via Bunny's native task
  * model (`setTaskModel`) so Supervisor assignments default to cheap `models.worker` (or explicit
  * `models.supervisor` override) without escalating to `models.planner` or altering Bunny's own
- * main conversation model.
+ * main conversation model. Serialized per `dataDir` so concurrent settings saves apply in order.
  */
 export async function ensureCapabilityRoleAgents(
+  runtime: AgentRegistryHostHandle,
+  options: EnsureCapabilityRoleAgentsOptions = {},
+): Promise<EnsureCapabilityRoleAgentsResult> {
+  return enqueueRoleSync(runtime.dataDir, () =>
+    ensureCapabilityRoleAgentsSerialized(runtime, options),
+  );
+}
+
+async function ensureCapabilityRoleAgentsSerialized(
   runtime: AgentRegistryHostHandle,
   options: EnsureCapabilityRoleAgentsOptions = {},
 ): Promise<EnsureCapabilityRoleAgentsResult> {
@@ -1022,35 +1051,42 @@ export async function ensureCapabilityRoleAgents(
     }
   }
 
+  // Only pass Bunny's model key (not Bunny's effort/contextWindow/maxOutputTokens) as safe fallback
+  // so execution roles never silently inherit Bunny-specific reasoning limits.
+  const bunnyModelOnlyFallback: AgentModelSpec | undefined = options.models?.bunny?.model?.trim()
+    ? { model: options.models.bunny.model.trim() }
+    : undefined;
+
   const plannerBinding = resolveRoleModelBinding({
     role: 'planner',
     models: options.models,
     availableModels,
-    fallbackModel: options.models?.bunny,
+    fallbackModel: bunnyModelOnlyFallback,
   });
   const workerLiteBinding = resolveRoleModelBinding({
     role: 'worker-lite',
     models: options.models,
     availableModels,
-    fallbackModel: options.models?.bunny,
+    fallbackModel: bunnyModelOnlyFallback,
   });
   const workerFullBinding = resolveRoleModelBinding({
     role: 'worker-full',
     models: options.models,
     availableModels,
-    fallbackModel: options.models?.bunny,
+    fallbackModel: bunnyModelOnlyFallback,
   });
   const supervisorBinding = resolveRoleModelBinding({
     role: 'supervisor',
     models: options.models,
     availableModels,
-    fallbackModel: options.models?.bunny,
+    fallbackModel: bunnyModelOnlyFallback,
   });
   const verifierBinding = resolveRoleModelBinding({
     role: 'verifier',
     models: options.models,
     availableModels,
-    fallbackModel: supervisorBinding.effectiveModel ?? options.models?.worker ?? options.models?.bunny,
+    fallbackModel:
+      supervisorBinding.effectiveModel ?? options.models?.worker ?? bunnyModelOnlyFallback,
   });
 
   // When a live model catalog was read, feed the catalog-validated effective bindings into custom
