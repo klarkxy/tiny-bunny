@@ -973,8 +973,14 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
       })
     ).json<Settings>();
     const connDisabled = settingsAfterDisable.connections.find((c) => c.id === 'p1d-demo-plugin');
-    assert.equal(connDisabled?.enabled, false);
-    assert.equal(connDisabled?.state, 'disconnected');
+    assert.ok(connDisabled, 'Installed plugin must appear in read-only Settings connections projection');
+    assert.equal(connDisabled.enabled, false);
+    assert.equal(connDisabled.state, 'disconnected');
+    assert.equal(
+      connDisabled.managedBy,
+      'plugin',
+      'Projected plugin connection must carry managedBy=plugin ownership hint',
+    );
 
     if (existsSync(server1.engine.settings.settingsPath)) {
       const persistedSettingsJson = JSON.parse(
@@ -2040,12 +2046,13 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
       await connOfflineServer.close();
     }
 
-    const projectedOnLive = server2.engine
-      .getSettings()
-      .connections.filter((c) => c.managedBy === 'plugin');
-    assert.ok(
-      projectedOnLive.every((c) => c.managedBy === 'plugin'),
-      'Projected plugin connections in Settings must carry managedBy=plugin ownership hint',
+    const installedOnLive = await server2.engine.cliExtensions.listInstalledPlugins();
+    const liveSettingsConnections = server2.engine.getSettings().connections;
+    const projectedOnLive = liveSettingsConnections.filter((c) => c.managedBy === 'plugin');
+    assert.equal(
+      projectedOnLive.length,
+      installedOnLive.length,
+      `Projected plugin count must match installed plugins after restart (installed=${installedOnLive.length}, projected=${projectedOnLive.length})`,
     );
 
     const extStatePath = path.join(dataDir, 'private-extensions-state.json');

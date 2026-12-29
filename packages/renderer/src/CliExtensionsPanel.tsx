@@ -142,6 +142,7 @@ export function CliExtensionsPanel({
   const [sessionOverride, setSessionOverride] = useState<CliMcpSessionOverride>({ kind: 'inherit' })
   const [sessionDraftMode, setSessionDraftMode] = useState<'inherit' | 'replace'>('inherit')
   const [sessionDraftIds, setSessionDraftIds] = useState<readonly string[]>([])
+  const [sessionDraftReady, setSessionDraftReady] = useState(false)
   const [sessionSaving, setSessionSaving] = useState(false)
   const mcpSeqRef = useRef(0)
   const sessionMcpReadSeqRef = useRef(0)
@@ -167,9 +168,12 @@ export function CliExtensionsPanel({
   const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(null)
   const pluginsSeqRef = useRef(0)
   const pluginsDiscoverySeqRef = useRef(0)
+  const pluginMutationInFlightRef = useRef(0)
   const pendingPluginsReloadRef = useRef(false)
   const installedStatusReadyRef = useRef(installedStatusReady)
   installedStatusReadyRef.current = installedStatusReady
+  const installedPluginsRef = useRef(installedPlugins)
+  installedPluginsRef.current = installedPlugins
   const lastRefreshSeqRef = useRef(refreshSeq)
 
   // --- Skills & SkillHub state ---
@@ -351,6 +355,7 @@ export function CliExtensionsPanel({
             sessionDraftDirtyRef.current = false
             sessionDraftConvRef.current = convId
           }
+          setSessionDraftReady(true)
         }
       } catch (err) {
         if (seq !== mcpSeqRef.current) return
@@ -426,9 +431,13 @@ export function CliExtensionsPanel({
           return
         }
         if (pluginsMutationSeqRef.current !== startMutationSeq) {
-          // A concurrent plugin mutation invalidated this full-list snapshot; schedule a reload
-          // once the in-flight mutation completes so newly installed/uninstalled plugins are never missed.
-          pendingPluginsReloadRef.current = true
+          // If a plugin mutation is still in flight, defer reload until it finishes;
+          // if it already settled before this stale snapshot arrived, trigger a fresh read now.
+          if (pluginMutationInFlightRef.current > 0) {
+            pendingPluginsReloadRef.current = true
+          } else {
+            void loadPlugins(false)
+          }
           return
         }
         setInstalledPlugins(installed)
@@ -440,6 +449,7 @@ export function CliExtensionsPanel({
         )
       } catch (err) {
         if (seq !== pluginsSeqRef.current) return
+        setInstalledStatusReady(false)
         setBanner({ ok: false, text: err instanceof Error ? err.message : '读取插件列表失败' })
       } finally {
         if (seq === pluginsSeqRef.current) setPluginsLoading(false)
@@ -492,6 +502,7 @@ export function CliExtensionsPanel({
       sessionDraftConvRef.current = activeConversationId
       sessionDraftInitializedRef.current = false
       sessionDraftDirtyRef.current = false
+      setSessionDraftReady(false)
     }
   }, [activeConversationId])
 
@@ -520,6 +531,10 @@ export function CliExtensionsPanel({
     } else if (tab === 'skills') {
       void loadSkills()
     } else if (tab === 'plugins') {
+      // Yield to fresh `sharedInstalledPlugins` immediately while re-reading authoritative list.
+      if (mode === 'discover') {
+        setInstalledStatusReady(false)
+      }
       void loadPlugins(false, {
         includeMarketplace: mode !== 'installed' && pluginSubTab === 'marketplace',
         includeLocal: mode !== 'installed' && pluginSubTab === 'local',
@@ -792,11 +807,13 @@ export function CliExtensionsPanel({
 
   async function handleSaveSessionMcp() {
     const convId = activeConversationIdRef.current
-    if (!convId || sessionSaving) return
+    if (!convId || sessionSaving || !sessionDraftReady) return
+    const currentServerIds = new Set(mcpServersRef.current.map(s => s.id))
+    const sanitizedDraftIds = sessionDraftIds.filter(id => currentServerIds.has(id))
     const payload: CliMcpSessionOverride =
       sessionDraftMode === 'inherit'
         ? { kind: 'inherit' }
-        : { kind: 'replace', serverIds: sessionDraftIds }
+        : { kind: 'replace', serverIds: sanitizedDraftIds }
     const saveSeq = ++sessionMcpSaveSeqRef.current
     sessionMcpSavingRef.current = true
     setSessionSaving(true)
@@ -805,12 +822,18 @@ export function CliExtensionsPanel({
       // Invalidate any older in-flight `loadMcp` read so it cannot overwrite the saved summary.
       sessionMcpReadSeqRef.current += 1
       if (saveSeq === sessionMcpSaveSeqRef.current && activeConversationIdRef.current === convId) {
+        const latestIds = new Set(mcpServersRef.current.map(s => s.id))
         setSessionOverride(updated)
         setSessionDraftMode(updated.kind)
-        setSessionDraftIds(updated.kind === 'replace' ? [...updated.serverIds] : [])
+        setSessionDraftIds(
+          updated.kind === 'replace'
+            ? updated.serverIds.filter(id => latestIds.has(id))
+            : [],
+        )
         sessionDraftConvRef.current = convId
         sessionDraftInitializedRef.current = true
         sessionDraftDirtyRef.current = false
+        setSessionDraftReady(true)
       }
       report(
         true,
@@ -823,6 +846,9 @@ export function CliExtensionsPanel({
     } finally {
       if (saveSeq === sessionMcpSaveSeqRef.current) {
         sessionMcpSavingRef.current = false
+        // Prune any server IDs deleted concurrently while the save was in flight.
+        const latestIds = new Set(mcpServersRef.current.map(s => s.id))
+        setSessionDraftIds(prev => prev.filter(id => latestIds.has(id)))
       }
       setSessionSaving(false)
     }
@@ -850,6 +876,7 @@ export function CliExtensionsPanel({
   async function handleInstallListing(listing: CliPluginListing) {
     if (pluginBusyId || !effectiveInstalledReady) return
     setPluginBusyId(listing.id)
+    pluginMutationInFlightRef.current += 1
     pluginsMutationSeqRef.current += 1
     let succeeded = false
     try {
@@ -861,6 +888,16 @@ export function CliExtensionsPanel({
       succeeded = true
       pluginsMutationSeqRef.current += 1
       pendingPluginsReloadRef.current = false
+      const merged = [
+        ...installedPluginsRef.current.filter(p => p.id !== installed.id),
+        installed,
+      ]
+      setInstalledPlugins(merged)
+      onInstalledPluginIdsChangeRef.current?.(
+        merged.map(p => p.id),
+        true,
+        merged,
+      )
       await loadPlugins(false)
       onExtensionsUpdated?.()
       onSkillsChanged?.()
@@ -868,6 +905,7 @@ export function CliExtensionsPanel({
     } catch (err) {
       report(false, err instanceof Error ? err.message : '安装插件失败')
     } finally {
+      pluginMutationInFlightRef.current = Math.max(0, pluginMutationInFlightRef.current - 1)
       setPluginBusyId(null)
       if (!succeeded && (pendingPluginsReloadRef.current || !installedStatusReadyRef.current)) {
         pendingPluginsReloadRef.current = false
@@ -879,17 +917,30 @@ export function CliExtensionsPanel({
   async function handleImportLocalPlugin() {
     if (pluginBusyId) return
     setPluginBusyId('__pick_local__')
-    pluginsMutationSeqRef.current += 1
+    let mutated = false
     let reloaded = false
     try {
       const picked = await cliExtensions.pickLocalPlugin()
       if (!picked) return
+      mutated = true
+      pluginMutationInFlightRef.current += 1
+      pluginsMutationSeqRef.current += 1
       const installed = await cliExtensions.installPlugin({
         source: 'local',
         packageSelectionId: picked.packageSelectionId,
       })
       pluginsMutationSeqRef.current += 1
       pendingPluginsReloadRef.current = false
+      const merged = [
+        ...installedPluginsRef.current.filter(p => p.id !== installed.id),
+        installed,
+      ]
+      setInstalledPlugins(merged)
+      onInstalledPluginIdsChangeRef.current?.(
+        merged.map(p => p.id),
+        true,
+        merged,
+      )
       await loadPlugins(false)
       reloaded = true
       onExtensionsUpdated?.()
@@ -901,8 +952,11 @@ export function CliExtensionsPanel({
     } catch (err) {
       report(false, err instanceof Error ? err.message : '导入本地插件失败')
     } finally {
+      if (mutated) {
+        pluginMutationInFlightRef.current = Math.max(0, pluginMutationInFlightRef.current - 1)
+      }
       setPluginBusyId(null)
-      if (!reloaded && (pendingPluginsReloadRef.current || !installedStatusReadyRef.current)) {
+      if (mutated && !reloaded && (pendingPluginsReloadRef.current || !installedStatusReadyRef.current)) {
         pendingPluginsReloadRef.current = false
         void loadPlugins(false)
       }
@@ -912,6 +966,7 @@ export function CliExtensionsPanel({
   async function handleTogglePlugin(plugin: CliInstalledPlugin, enabled: boolean) {
     if (pluginBusyId) return
     setPluginBusyId(plugin.id)
+    pluginMutationInFlightRef.current += 1
     pluginsMutationSeqRef.current += 1
     try {
       const updated = await cliExtensions.setPluginEnabled(plugin.id, enabled)
@@ -923,6 +978,7 @@ export function CliExtensionsPanel({
     } catch (err) {
       report(false, err instanceof Error ? err.message : '切换插件状态失败')
     } finally {
+      pluginMutationInFlightRef.current = Math.max(0, pluginMutationInFlightRef.current - 1)
       setPluginBusyId(null)
       if (pendingPluginsReloadRef.current) {
         pendingPluginsReloadRef.current = false
@@ -934,6 +990,7 @@ export function CliExtensionsPanel({
   async function handleUninstallPlugin(plugin: CliInstalledPlugin) {
     if (pluginBusyId) return
     setPluginBusyId(plugin.id)
+    pluginMutationInFlightRef.current += 1
     pluginsMutationSeqRef.current += 1
     let reloaded = false
     try {
@@ -941,6 +998,13 @@ export function CliExtensionsPanel({
       pluginsMutationSeqRef.current += 1
       setConfirmUninstallId(null)
       pendingPluginsReloadRef.current = false
+      const remaining = installedPluginsRef.current.filter(item => item.id !== plugin.id)
+      setInstalledPlugins(remaining)
+      onInstalledPluginIdsChangeRef.current?.(
+        remaining.map(p => p.id),
+        true,
+        remaining,
+      )
       await loadPlugins(false)
       reloaded = true
       onExtensionsUpdated?.()
@@ -949,6 +1013,7 @@ export function CliExtensionsPanel({
     } catch (err) {
       report(false, err instanceof Error ? err.message : '卸载插件失败')
     } finally {
+      pluginMutationInFlightRef.current = Math.max(0, pluginMutationInFlightRef.current - 1)
       setPluginBusyId(null)
       if (!reloaded && (pendingPluginsReloadRef.current || !installedStatusReadyRef.current)) {
         pendingPluginsReloadRef.current = false
@@ -1284,10 +1349,11 @@ export function CliExtensionsPanel({
                 <button
                   type="button"
                   className="mini-btn primary-soft ml-auto"
-                  disabled={sessionSaving}
+                  disabled={sessionSaving || !sessionDraftReady}
+                  title={!sessionDraftReady ? '正在读取当前对话工具范围…' : undefined}
                   onClick={() => void handleSaveSessionMcp()}
                 >
-                  {sessionSaving ? '保存中…' : '保存范围'}
+                  {sessionSaving ? '保存中…' : !sessionDraftReady ? '读取中…' : '保存范围'}
                 </button>
               </div>
               {sessionDraftMode === 'replace' && (

@@ -374,13 +374,20 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     [],
   )
 
-  const settingsRequestSeqRef = useRef(0)
+  const settingsReadSeqRef = useRef(0)
+  const settingsWriteSeqRef = useRef(0)
+  const inFlightSettingsWritesRef = useRef(0)
 
   const refreshSettingsFromCore = useCallback(async (): Promise<SettingsData | undefined> => {
-    const seq = ++settingsRequestSeqRef.current
+    const readSeq = ++settingsReadSeqRef.current
+    const startWriteSeq = settingsWriteSeqRef.current
     try {
       const updated = await liveBridge.getSettings()
-      if (seq === settingsRequestSeqRef.current) {
+      if (
+        readSeq === settingsReadSeqRef.current &&
+        settingsWriteSeqRef.current === startWriteSeq &&
+        inFlightSettingsWritesRef.current === 0
+      ) {
         shellRef.current = { ...shellRef.current, settings: updated }
         setLiveShell(prev => ({ ...prev, settings: updated }))
       }
@@ -1380,10 +1387,13 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }
 
   async function handleSettingsChange(change: SettingsChange): Promise<boolean> {
-    const seq = ++settingsRequestSeqRef.current
+    const writeSeq = ++settingsWriteSeqRef.current
+    inFlightSettingsWritesRef.current += 1
+    let overlapped = false
     try {
       const updated = await liveBridge.updateSettings(change)
-      if (seq === settingsRequestSeqRef.current) {
+      overlapped = writeSeq !== settingsWriteSeqRef.current
+      if (!overlapped) {
         shellRef.current = { ...shellRef.current, settings: updated }
         setLiveShell(prev => ({ ...prev, settings: updated }))
       }
@@ -1403,6 +1413,12 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     } catch (err) {
       notify(err instanceof Error ? err.message : '保存设置失败')
       return false
+    } finally {
+      inFlightSettingsWritesRef.current = Math.max(0, inFlightSettingsWritesRef.current - 1)
+      if (overlapped && inFlightSettingsWritesRef.current === 0) {
+        // Reconcile authoritative state once overlapping writes (e.g. models + connection) settle.
+        void refreshSettingsFromCore()
+      }
     }
   }
 

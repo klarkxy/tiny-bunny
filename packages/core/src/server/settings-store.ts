@@ -388,6 +388,9 @@ export class SettingsStore {
    */
   private ensureConfirmedSnapshotBeforeWrite(): void {
     if (!this.settingsLoadFailed) return;
+    const pendingInMemoryConnections = this.pendingPersist
+      ? this.stored.connections.map((c) => ({ ...c }))
+      : [];
     const reloaded = this.loadSettings();
     if (this.settingsLoadFailed) {
       throw new HttpError(
@@ -395,6 +398,23 @@ export class SettingsStore {
         'SETTINGS_UNAVAILABLE',
         'Settings file could not be loaded safely; refusing to overwrite persisted folder grants and preferences.',
       );
+    }
+    if (pendingInMemoryConnections.length > 0) {
+      const merged = reloaded.connections.map((c) => ({ ...c }));
+      for (const pending of pendingInMemoryConnections) {
+        const idx = merged.findIndex((c) => c.id === pending.id);
+        if (idx >= 0) {
+          const existing = merged[idx]!;
+          merged[idx] = {
+            ...pending,
+            enabled: existing.enabled,
+            state: existing.enabled ? pending.state : 'disconnected',
+          };
+        } else {
+          merged.push({ ...pending });
+        }
+      }
+      reloaded.connections = merged;
     }
     this.stored = reloaded;
   }

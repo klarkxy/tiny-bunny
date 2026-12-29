@@ -885,6 +885,21 @@ export function Settings({
   const latestRolesRef = useRef<ModelSettings>(settings.models.roles)
   const pendingRoleOpsRef = useRef(0)
   const rolesCommitChainRef = useRef<Promise<void>>(Promise.resolve())
+  const accountRefreshFailedRef = useRef(false)
+  const mountedEpochRef = useRef(1)
+
+  useEffect(() => {
+    const epoch = ++mountedEpochRef.current
+    if (!visible) {
+      pendingRoleOpsRef.current = 0
+      setOptimisticRoles(null)
+    }
+    return () => {
+      if (mountedEpochRef.current === epoch) {
+        mountedEpochRef.current += 1
+      }
+    }
+  }, [visible])
 
   useEffect(() => {
     if (pendingRoleOpsRef.current === 0) {
@@ -950,17 +965,24 @@ export function Settings({
 
   const handleAccountUpdated = useCallback(() => {
     if (!onAccountUpdated) return
+    const capturedEpoch = mountedEpochRef.current
     pendingRoleOpsRef.current += 1
     rolesCommitChainRef.current = rolesCommitChainRef.current
       .catch(() => undefined)
       .then(async () => {
+        if (mountedEpochRef.current !== capturedEpoch) return
         const refreshed = await onAccountUpdated()
+        if (mountedEpochRef.current !== capturedEpoch) return
         if (refreshed && typeof refreshed === 'object' && 'models' in refreshed) {
+          accountRefreshFailedRef.current = false
           latestRolesRef.current = refreshed.models.roles
           setOptimisticRoles(refreshed.models.roles)
+        } else {
+          accountRefreshFailedRef.current = true
         }
       })
       .finally(() => {
+        if (mountedEpochRef.current !== capturedEpoch) return
         pendingRoleOpsRef.current = Math.max(0, pendingRoleOpsRef.current - 1)
         if (pendingRoleOpsRef.current === 0) {
           setOptimisticRoles(null)
@@ -974,10 +996,23 @@ export function Settings({
       patch: (prev: ModelSettings) => ModelSettings,
     ) => {
       if (!onChange) return
+      const capturedEpoch = mountedEpochRef.current
       pendingRoleOpsRef.current += 1
       rolesCommitChainRef.current = rolesCommitChainRef.current
         .catch(() => undefined)
         .then(async () => {
+          if (mountedEpochRef.current !== capturedEpoch) return
+          if (accountRefreshFailedRef.current && onAccountUpdated) {
+            const refreshed = await onAccountUpdated()
+            if (mountedEpochRef.current !== capturedEpoch) return
+            if (refreshed && typeof refreshed === 'object' && 'models' in refreshed) {
+              accountRefreshFailedRef.current = false
+              latestRolesRef.current = refreshed.models.roles
+            } else {
+              onNotify?.('未能确认最新全局模型设置，请稍后重试角色修改')
+              return
+            }
+          }
           const prevRoles = latestRolesRef.current
           const nextRoles = patch(prevRoles)
           const bunnyChanged =
@@ -987,6 +1022,7 @@ export function Settings({
           latestRolesRef.current = nextRoles
           setOptimisticRoles(nextRoles)
           const ok = await onChange({ kind: 'models', roles: nextRoles })
+          if (mountedEpochRef.current !== capturedEpoch) return
           if (ok === false) {
             latestRolesRef.current = prevRoles
             setOptimisticRoles(prevRoles)
@@ -997,13 +1033,14 @@ export function Settings({
           }
         })
         .finally(() => {
+          if (mountedEpochRef.current !== capturedEpoch) return
           pendingRoleOpsRef.current = Math.max(0, pendingRoleOpsRef.current - 1)
           if (pendingRoleOpsRef.current === 0) {
             setOptimisticRoles(null)
           }
         })
     },
-    [onChange],
+    [onChange, onAccountUpdated, onNotify],
   )
 
   const handleInstalledExtensionsMutated = useCallback(() => {

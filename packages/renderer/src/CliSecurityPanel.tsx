@@ -389,17 +389,14 @@ export function CliSecurityPanel({
     }
   }, [visible, refreshAll])
 
-  // Sync rules and prune revoked folders from sandbox draft whenever authorized folders change.
+  // Sync rules and prune revoked or re-granted folders from sandbox draft whenever authorized folders change,
+  // including changes performed in another Advanced tab while this mounted tab was hidden.
   const authorizedFoldersFingerprint = useMemo(
-    () => authorizedFolders.map(f => `${f.folder.id}:${f.access}`).join(','),
+    () => authorizedFolders.map(f => `${f.folder.id}:${f.access}:${f.grantedAt}`).join(','),
     [authorizedFolders],
   )
 
   useEffect(() => {
-    if (!visible) {
-      prevFoldersFingerprintRef.current = null
-      return
-    }
     if (prevFoldersFingerprintRef.current === null) {
       prevFoldersFingerprintRef.current = authorizedFoldersFingerprint
       return
@@ -407,12 +404,31 @@ export function CliSecurityPanel({
     if (prevFoldersFingerprintRef.current === authorizedFoldersFingerprint) {
       return
     }
+    const prevEntries = new Map<string, string>()
+    for (const token of prevFoldersFingerprintRef.current.split(',').filter(Boolean)) {
+      const idx = token.indexOf(':')
+      if (idx > 0) prevEntries.set(token.slice(0, idx), token.slice(idx + 1))
+    }
     prevFoldersFingerprintRef.current = authorizedFoldersFingerprint
 
+    const currentGrantedAtById = new Map(authorizedFolders.map(f => [f.folder.id, `${f.access}:${f.grantedAt}`]))
     setSandboxDraft(prev => {
       if (!prev) return prev
-      const nextDenyRead = prev.denyReadFolderIds.filter(id => authorizedFolderIdSet.has(id))
-      const nextDenyWrite = prev.denyWriteFolderIds.filter(id => authorizedFolderIdSet.has(id))
+      // Prune folders that were revoked OR revoked-and-regranted (different grantedAt) so stale
+      // sandbox deny rules are never resurrected onto a freshly re-authorized folder.
+      const keepFolderId = (id: string) => {
+        if (!authorizedFolderIdSet.has(id)) return false
+        const prevMeta = prevEntries.get(id)
+        const nextMeta = currentGrantedAtById.get(id)
+        if (prevMeta && nextMeta) {
+          const prevGrantedAt = prevMeta.slice(prevMeta.indexOf(':') + 1)
+          const nextGrantedAt = nextMeta.slice(nextMeta.indexOf(':') + 1)
+          if (prevGrantedAt !== nextGrantedAt) return false
+        }
+        return true
+      }
+      const nextDenyRead = prev.denyReadFolderIds.filter(keepFolderId)
+      const nextDenyWrite = prev.denyWriteFolderIds.filter(keepFolderId)
       if (
         nextDenyRead.length === prev.denyReadFolderIds.length &&
         nextDenyWrite.length === prev.denyWriteFolderIds.length
@@ -425,6 +441,7 @@ export function CliSecurityPanel({
         denyWriteFolderIds: nextDenyWrite,
       }
     })
+    if (!visible) return
 
     let cancelled = false
     const startRulesSeq = rulesMutationSeqRef.current

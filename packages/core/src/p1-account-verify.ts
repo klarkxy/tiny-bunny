@@ -1811,10 +1811,19 @@ export async function runP1AccountVerify(
         }),
       });
       assert.equal(retiredPutRes.status, 200, retiredPutRes.body);
+      const workerSpecAfterRetired =
+        mmPolicyServer.engine.capabilityTiers?.roles.workerLite.model ?? '';
+      const runnableMmModels =
+        mmPolicyServer.engine.cliAccount.getRunnableCliModelCatalog().minimaxModels;
       assert.notEqual(
-        mmPolicyServer.engine.capabilityTiers?.roles.workerLite.model,
+        workerSpecAfterRetired,
         'minimax/retired-nonexistent-minimax-model',
         'Non-existent MiniMax model ID must not be dispatched as a runnable worker model',
+      );
+      assert.ok(
+        workerSpecAfterRetired.startsWith('minimax/') &&
+          runnableMmModels.includes(workerSpecAfterRetired.slice('minimax/'.length)),
+        `Worker role must fall back to a valid runnable MiniMax catalog model, got ${workerSpecAfterRetired}`,
       );
       await mmPolicyServer.close();
       mmPolicyServer = undefined;

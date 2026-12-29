@@ -2150,6 +2150,32 @@ export class CliExtensionsService {
     return false;
   }
 
+  isKnownPluginId(id: string): boolean {
+    const trimmedId = id.trim();
+    if (!trimmedId) return false;
+    if (this.cachedPluginConnections.some((c) => c.id === trimmedId)) return true;
+    if (
+      SAFE_PLUGIN_NAME_RE.test(trimmedId) &&
+      existsSync(path.join(this.deps.dataDir, 'plugins', trimmedId))
+    ) {
+      return true;
+    }
+    return this.hasInstalledMiniAppManifestOnDisk(trimmedId);
+  }
+
+  private patchCachedPluginConnectionEnabled(pluginId: string, enabled: boolean): void {
+    this.pluginProjectionEpoch += 1;
+    this.cachedPluginConnections = this.cachedPluginConnections.map((item) =>
+      item.id === pluginId
+        ? {
+            ...item,
+            enabled,
+            state: enabled ? 'connected' : 'disconnected',
+          }
+        : item,
+    );
+  }
+
   getProjectedPluginConnections(): readonly Connection[] {
     return this.cachedPluginConnections.map((c) => ({ ...c }));
   }
@@ -2353,6 +2379,7 @@ export class CliExtensionsService {
         this.removeFromPluginConnectionsProjection(manifest.name);
         await host.cliService.refreshPlugins().catch(() => undefined);
         await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
+        await this.refreshPluginConnectionsProjection().catch(() => undefined);
       };
 
       try {
@@ -2434,7 +2461,9 @@ export class CliExtensionsService {
         throw mapRuntimeError(error, `${enabled ? '启用' : '停用'}插件 "${trimmedId}" 失败。`);
       }
 
-      this.pluginProjectionEpoch += 1;
+      // Immediately reflect the committed toggle in the in-memory projection so even if the
+      // subsequent `listInstalledPlugins()` readback fails, `GET /v1/settings` never stays stale.
+      this.patchCachedPluginConnectionEnabled(trimmedId, enabled);
       if (!enabled) {
         this.deps.removeMiniAppFromBoard(trimmedId);
       }
@@ -2531,6 +2560,8 @@ export class CliExtensionsService {
       this.deps.removeMiniAppFromBoard(trimmedId);
       this.removeFromPluginConnectionsProjection(trimmedId);
       await this.deps.refreshRuntimeCapabilities().catch(() => undefined);
+      // Re-sync the full projection under the new epoch so no concurrent plugin toggle is lost.
+      await this.refreshPluginConnectionsProjection().catch(() => undefined);
       this.deps.onSkillsChanged?.();
     });
   }
