@@ -9,6 +9,12 @@ import type {
   CoreCliGoalState,
   CoreEditMessageInput,
   CoreExecuteCommandInput,
+  CoreHookCreateInput,
+  CoreHookDeleteInput,
+  CoreHookEditMeta,
+  CoreHookScopeToggleInput,
+  CoreHookToggleInput,
+  CoreHookUpdateInput,
   CoreIpcDescriptor,
   CoreMcpAuthCancelInput,
   CoreMcpAuthCompleteInput,
@@ -42,7 +48,10 @@ import type {
   CoreSkillInstallInput,
   CoreSkillPreviewInput,
   CoreSnapshot,
+  CoreTriggerCronRunInput,
+  CoreTurnDiffMutationInput,
   CoreUpdateSessionInput,
+  CoreWriteMemoryProfileInput,
   FolderGrantInput,
   MiniAppAgentAgents,
   MiniAppAgentAnswerGatewayRequest,
@@ -77,14 +86,27 @@ import type {
   CliChatFlagState,
   CliChatSendInput,
   CliCommandResult,
+  CliCronDefinition,
+  CliCronInput,
+  CliCronPage,
+  CliCronPageQuery,
+  CliCronRun,
   CliGoal,
   CliGoalInput,
   CliGoalPatch,
+  CliHookList,
+  CliHookScope,
   CliInstalledPlugin,
   CliMcpAuthAttempt,
   CliMcpProbeResult,
   CliMcpServer,
   CliMcpSessionOverride,
+  CliMemoryChange,
+  CliMemoryProfile,
+  CliMemoryRole,
+  CliMemoryState,
+  CliMemoryTopic,
+  CliMemoryTopicDetail,
   CliModelOption,
   CliModelSelection,
   CliOAuthStartInput,
@@ -103,7 +125,9 @@ import type {
   CliRewindResult,
   CliSandboxConfig,
   CliSandboxStatus,
+  CliSandboxViolation,
   CliSession,
+  CliSessionDiff,
   CliSessionForkInput,
   CliSessionList,
   CliSessionListQuery,
@@ -113,6 +137,9 @@ import type {
   CliSkillHubCatalog,
   CliSkillPreview,
   CliSlashCommand,
+  CliTurnDiff,
+  CliTurnDiffMutationResult,
+  CliTurnDiffSelector,
   CliUsageSummary,
   CompactionInput,
   CompactionResult,
@@ -1443,6 +1470,259 @@ export class CoreManager {
     return this.request<CliSkill>('POST', '/v1/cli/extensions/skills/install', input, {
       retryOnTransportError: false,
     })
+  }
+
+  listCliCronDefinitions(query?: CliCronPageQuery): Promise<CliCronPage<CliCronDefinition>> {
+    const params = new URLSearchParams()
+    if (query?.cursor) params.set('cursor', query.cursor)
+    if (query?.limit !== undefined) params.set('limit', String(query.limit))
+    const qs = params.toString()
+    return this.request<CliCronPage<CliCronDefinition>>(
+      'GET',
+      `/v1/cli/bridges/cron/definitions${qs ? `?${qs}` : ''}`,
+    )
+  }
+
+  getCliCronDefinition(cronId: string): Promise<CliCronDefinition> {
+    return this.request<CliCronDefinition>(
+      'GET',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}`,
+    )
+  }
+
+  createCliCronDefinition(input: CliCronInput): Promise<CliCronDefinition> {
+    return this.request<CliCronDefinition>('POST', '/v1/cli/bridges/cron/definitions', input, {
+      retryOnTransportError: false,
+    })
+  }
+
+  updateCliCronDefinition(
+    cronId: string,
+    input: Partial<CliCronInput>,
+  ): Promise<CliCronDefinition> {
+    return this.request<CliCronDefinition>(
+      'PATCH',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  deleteCliCronDefinition(cronId: string): Promise<void> {
+    return this.request<void>(
+      'DELETE',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}`,
+      undefined,
+      { retryOnTransportError: false },
+    )
+  }
+
+  setCliCronEnabled(cronId: string, input: CoreSetEnabledInput): Promise<CliCronDefinition> {
+    return this.request<CliCronDefinition>(
+      'PUT',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}/enabled`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  triggerCliCronRun(cronId: string, input: CoreTriggerCronRunInput): Promise<CliCronRun> {
+    return this.request<CliCronRun>(
+      'POST',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}/run`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  listCliCronRuns(cronId: string, query?: CliCronPageQuery): Promise<CliCronPage<CliCronRun>> {
+    const params = new URLSearchParams()
+    if (query?.cursor) params.set('cursor', query.cursor)
+    if (query?.limit !== undefined) params.set('limit', String(query.limit))
+    const qs = params.toString()
+    return this.request<CliCronPage<CliCronRun>>(
+      'GET',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}/runs${qs ? `?${qs}` : ''}`,
+    )
+  }
+
+  listCliHooks(query: { readonly scope: CliHookScope; readonly folderId?: string }): Promise<CliHookList> {
+    const params = new URLSearchParams()
+    params.set('scope', query.scope)
+    if (query.folderId) params.set('folderId', query.folderId)
+    return this.request<CliHookList>('GET', `/v1/cli/bridges/hooks?${params.toString()}`)
+  }
+
+  getCliHookEditMeta(query: {
+    readonly scope: CliHookScope
+    readonly folderId?: string
+    readonly hookId?: string
+  }): Promise<CoreHookEditMeta> {
+    const params = new URLSearchParams()
+    params.set('scope', query.scope)
+    if (query.folderId) params.set('folderId', query.folderId)
+    if (query.hookId) params.set('hookId', query.hookId)
+    return this.request<CoreHookEditMeta>(
+      'GET',
+      `/v1/cli/bridges/hooks/edit-meta?${params.toString()}`,
+    )
+  }
+
+  createCliHook(input: CoreHookCreateInput): Promise<CliHookList & { readonly hookId: string }> {
+    return this.request<CliHookList & { readonly hookId: string }>(
+      'POST',
+      '/v1/cli/bridges/hooks',
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  updateCliHook(
+    hookId: string,
+    input: CoreHookUpdateInput,
+  ): Promise<CliHookList & { readonly hookId: string }> {
+    return this.request<CliHookList & { readonly hookId: string }>(
+      'PUT',
+      `/v1/cli/bridges/hooks/${encodeURIComponent(hookId)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  deleteCliHook(hookId: string, input: CoreHookDeleteInput): Promise<CliHookList> {
+    return this.request<CliHookList>(
+      'DELETE',
+      `/v1/cli/bridges/hooks/${encodeURIComponent(hookId)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  setCliHookEnabled(hookId: string, input: CoreHookToggleInput): Promise<CliHookList> {
+    return this.request<CliHookList>(
+      'PUT',
+      `/v1/cli/bridges/hooks/${encodeURIComponent(hookId)}/enabled`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  setCliHookScopeEnabled(input: CoreHookScopeToggleInput): Promise<CliHookList> {
+    return this.request<CliHookList>(
+      'PUT',
+      '/v1/cli/bridges/hooks/scope/enabled',
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  getCliSessionDiff(id: ConversationId, messageId?: string): Promise<CliSessionDiff> {
+    const query = messageId ? `?messageId=${encodeURIComponent(messageId)}` : ''
+    return this.request<CliSessionDiff>(
+      'GET',
+      `/v1/cli/bridges/diff/conversations/${encodeURIComponent(id)}${query}`,
+    )
+  }
+
+  getCliTurnDiff(id: ConversationId, selector: CliTurnDiffSelector): Promise<CliTurnDiff> {
+    return this.request<CliTurnDiff>(
+      'POST',
+      `/v1/cli/bridges/diff/conversations/${encodeURIComponent(id)}/turn`,
+      selector,
+    )
+  }
+
+  revertCliTurnDiff(
+    id: ConversationId,
+    input: CoreTurnDiffMutationInput,
+  ): Promise<CliTurnDiffMutationResult> {
+    return this.request<CliTurnDiffMutationResult>(
+      'POST',
+      `/v1/cli/bridges/diff/conversations/${encodeURIComponent(id)}/revert`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  reapplyCliTurnDiff(
+    id: ConversationId,
+    input: CoreTurnDiffMutationInput,
+  ): Promise<CliTurnDiffMutationResult> {
+    return this.request<CliTurnDiffMutationResult>(
+      'POST',
+      `/v1/cli/bridges/diff/conversations/${encodeURIComponent(id)}/reapply`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  getCliMemoryConfig(): Promise<CliMemoryState> {
+    return this.request<CliMemoryState>('GET', '/v1/cli/bridges/memory/config')
+  }
+
+  updateCliMemoryConfig(change: CliMemoryChange): Promise<CliMemoryState> {
+    return this.request<CliMemoryState>('PUT', '/v1/cli/bridges/memory/config', change, {
+      retryOnTransportError: false,
+    })
+  }
+
+  getCliUserMemory(): Promise<CliMemoryProfile> {
+    return this.request<CliMemoryProfile>('GET', '/v1/cli/bridges/memory/user')
+  }
+
+  writeCliUserMemory(input: CoreWriteMemoryProfileInput): Promise<CliMemoryProfile> {
+    return this.request<CliMemoryProfile>('PUT', '/v1/cli/bridges/memory/user', input, {
+      retryOnTransportError: false,
+    })
+  }
+
+  getCliAgentMemory(role: CliMemoryRole): Promise<CliMemoryProfile> {
+    return this.request<CliMemoryProfile>(
+      'GET',
+      `/v1/cli/bridges/memory/agents/${encodeURIComponent(role)}`,
+    )
+  }
+
+  writeCliAgentMemory(
+    role: CliMemoryRole,
+    input: CoreWriteMemoryProfileInput,
+  ): Promise<CliMemoryProfile> {
+    return this.request<CliMemoryProfile>(
+      'PUT',
+      `/v1/cli/bridges/memory/agents/${encodeURIComponent(role)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  listCliMemoryTopics(role: CliMemoryRole): Promise<readonly CliMemoryTopic[]> {
+    return this.request<readonly CliMemoryTopic[]>(
+      'GET',
+      `/v1/cli/bridges/memory/agents/${encodeURIComponent(role)}/topics`,
+    )
+  }
+
+  getCliMemoryTopic(role: CliMemoryRole, topicId: string): Promise<CliMemoryTopicDetail> {
+    return this.request<CliMemoryTopicDetail>(
+      'GET',
+      `/v1/cli/bridges/memory/agents/${encodeURIComponent(role)}/topics/${encodeURIComponent(topicId)}`,
+    )
+  }
+
+  deleteCliMemoryTopic(role: CliMemoryRole, topicId: string): Promise<void> {
+    return this.request<void>(
+      'DELETE',
+      `/v1/cli/bridges/memory/agents/${encodeURIComponent(role)}/topics/${encodeURIComponent(topicId)}`,
+      undefined,
+      { retryOnTransportError: false },
+    )
+  }
+
+  listCliSandboxViolations(): Promise<readonly CliSandboxViolation[]> {
+    return this.request<readonly CliSandboxViolation[]>(
+      'GET',
+      '/v1/cli/bridges/sandbox/violations',
+    )
   }
 
   replyPermission(id: string, input: PermissionResponse): Promise<void> {

@@ -15,11 +15,26 @@ import type {
   CliBtwInput,
   CliChatFlag,
   CliChatSendInput,
+  CliCronInput,
+  CliCronPageQuery,
+  CliCronSchedule,
+  CliCronSessionTarget,
   CliGoalInput,
   CliGoalPatch,
+  CliHookCreate,
+  CliHookDelete,
+  CliHookEdit,
+  CliHookMutation,
+  CliHookScope,
+  CliHookScopeRef,
+  CliHookScopeToggle,
+  CliHookToggle,
+  CliHookUpdate,
   CliMcpAuthAttempt,
   CliMcpServerEdit,
   CliMcpSessionOverride,
+  CliMemoryChange,
+  CliMemoryRole,
   CliModelSelection,
   CliOAuthProvider,
   CliOAuthStartInput,
@@ -43,6 +58,7 @@ import type {
   CliSessionForkInput,
   CliSessionListQuery,
   CliSessionRewindInput,
+  CliTurnDiffSelector,
   ComposerInput,
   ConfirmTurnOverInput,
   ConversationQueueEvent,
@@ -54,6 +70,7 @@ import type {
   FolderGrant,
   FolderRef,
   MiniMaxModelSource,
+  ModelRef,
   PermissionResponse,
   QuestionResponse,
   ReorderQueuedMessagesInput,
@@ -75,6 +92,10 @@ import {
   MainCredentialManager,
   type CredentialEditTarget,
 } from './credential-prompt.js'
+import {
+  MainHookConfigManager,
+  toCoreHookDefinitionInput,
+} from './hook-config-prompt.js'
 import {
   MainLocalPluginSelectionStore,
   MainMcpConfigManager,
@@ -136,6 +157,8 @@ const VALID_CLI_SANDBOX_LOCAL_ACCESS = new Set<CliSandboxConfig['localAccess']>(
   'restricted',
 ])
 const VALID_CLI_CHAT_FLAGS = new Set<CliChatFlag>(['ptc', 'promptSuggestion'])
+const VALID_CLI_HOOK_SCOPES = new Set<CliHookScope>(['user', 'project'])
+const VALID_CLI_MEMORY_ROLES = new Set<CliMemoryRole>(['bunny', 'planner', 'worker'])
 const VALID_CLI_GOAL_PATCH_STATES = new Set<NonNullable<CliGoalPatch['state']>>([
   'active',
   'paused',
@@ -1018,6 +1041,390 @@ function assertCliModelSelection(value: unknown, field = 'selection'): CliModelS
   }
 }
 
+function assertCliCronPageQuery(value: unknown): CliCronPageQuery | undefined {
+  if (value === undefined) return undefined
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid cron page query.')
+  }
+  const candidate = value as Record<string, unknown>
+  let cursor: string | undefined
+  if (candidate.cursor !== undefined) {
+    cursor = assertNonEmptyString(candidate.cursor, 'query.cursor')
+  }
+  let limit: number | undefined
+  if (candidate.limit !== undefined) {
+    if (
+      typeof candidate.limit !== 'number' ||
+      !Number.isInteger(candidate.limit) ||
+      candidate.limit <= 0 ||
+      candidate.limit > 100
+    ) {
+      throw new Error('Invalid query.limit: expected integer between 1 and 100.')
+    }
+    limit = candidate.limit
+  }
+  return {
+    ...(cursor !== undefined ? { cursor } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  }
+}
+
+function assertCliCronSchedule(value: unknown, field = 'schedule'): CliCronSchedule {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Invalid ${field}.`)
+  }
+  const candidate = value as Record<string, unknown>
+  if (candidate.kind === 'once') {
+    if (
+      typeof candidate.runAtMs !== 'number' ||
+      !Number.isFinite(candidate.runAtMs) ||
+      candidate.runAtMs <= 0
+    ) {
+      throw new Error(`Invalid ${field}.runAtMs: expected positive finite timestamp.`)
+    }
+    return { kind: 'once', runAtMs: Math.round(candidate.runAtMs) }
+  }
+  if (candidate.kind === 'recurring') {
+    const expression = assertNonEmptyString(candidate.expression, `${field}.expression`)
+    const timezone = assertNonEmptyString(candidate.timezone, `${field}.timezone`)
+    let maxRuns: number | undefined
+    if (candidate.maxRuns !== undefined) {
+      if (
+        typeof candidate.maxRuns !== 'number' ||
+        !Number.isInteger(candidate.maxRuns) ||
+        candidate.maxRuns <= 0
+      ) {
+        throw new Error(`Invalid ${field}.maxRuns: expected positive integer.`)
+      }
+      maxRuns = candidate.maxRuns
+    }
+    return {
+      kind: 'recurring',
+      expression,
+      timezone,
+      ...(maxRuns !== undefined ? { maxRuns } : {}),
+    }
+  }
+  throw new Error(`Invalid ${field}.kind.`)
+}
+
+function assertCliCronSessionTarget(
+  value: unknown,
+  field = 'sessionTarget',
+): CliCronSessionTarget {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Invalid ${field}.`)
+  }
+  const candidate = value as Record<string, unknown>
+  if (candidate.mode === 'new') {
+    return { mode: 'new' }
+  }
+  if (candidate.mode === 'sessionId') {
+    return {
+      mode: 'sessionId',
+      sessionId: assertNonEmptyString(candidate.sessionId, `${field}.sessionId`),
+    }
+  }
+  throw new Error(`Invalid ${field}.mode.`)
+}
+
+function assertCliCronModel(value: unknown, field = 'model'): ModelRef | null | undefined {
+  if (value === undefined) return undefined
+  if (value === null) return null
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Invalid ${field}.`)
+  }
+  const candidate = value as Record<string, unknown>
+  return {
+    providerId: assertNonEmptyString(candidate.providerId, `${field}.providerId`),
+    modelId: assertNonEmptyString(candidate.modelId, `${field}.modelId`),
+  }
+}
+
+function assertCliCronInput(value: unknown): CliCronInput {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid cron definition input.')
+  }
+  const candidate = value as Record<string, unknown>
+  const name = assertNonEmptyString(candidate.name, 'name')
+  const prompt = assertNonEmptyString(candidate.prompt, 'prompt')
+  const schedule = assertCliCronSchedule(candidate.schedule, 'schedule')
+  const sessionTarget = assertCliCronSessionTarget(candidate.sessionTarget, 'sessionTarget')
+  const model = assertCliCronModel(candidate.model, 'model')
+  let enabled: boolean | undefined
+  if (candidate.enabled !== undefined) {
+    if (typeof candidate.enabled !== 'boolean') {
+      throw new Error('Invalid enabled: expected boolean.')
+    }
+    enabled = candidate.enabled
+  }
+  return {
+    name,
+    prompt,
+    schedule,
+    sessionTarget,
+    ...(model !== undefined ? { model } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+  }
+}
+
+function assertCliCronPartialInput(value: unknown): Partial<CliCronInput> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid cron definition update input.')
+  }
+  const candidate = value as Record<string, unknown>
+  const out: {
+    name?: string
+    prompt?: string
+    schedule?: CliCronSchedule
+    sessionTarget?: CliCronSessionTarget
+    model?: ModelRef | null
+    enabled?: boolean
+  } = {}
+  let hasAny = false
+
+  if (candidate.name !== undefined) {
+    out.name = assertNonEmptyString(candidate.name, 'name')
+    hasAny = true
+  }
+  if (candidate.prompt !== undefined) {
+    out.prompt = assertNonEmptyString(candidate.prompt, 'prompt')
+    hasAny = true
+  }
+  if (candidate.schedule !== undefined) {
+    out.schedule = assertCliCronSchedule(candidate.schedule, 'schedule')
+    hasAny = true
+  }
+  if (candidate.sessionTarget !== undefined) {
+    out.sessionTarget = assertCliCronSessionTarget(candidate.sessionTarget, 'sessionTarget')
+    hasAny = true
+  }
+  if (candidate.model !== undefined) {
+    out.model = assertCliCronModel(candidate.model, 'model')
+    hasAny = true
+  }
+  if (candidate.enabled !== undefined) {
+    if (typeof candidate.enabled !== 'boolean') {
+      throw new Error('Invalid enabled: expected boolean.')
+    }
+    out.enabled = candidate.enabled
+    hasAny = true
+  }
+  if (!hasAny) {
+    throw new Error('Cron definition update must include at least one field.')
+  }
+  return out
+}
+
+function assertCliHookScope(value: unknown, field = 'scope'): CliHookScope {
+  if (typeof value !== 'string' || !VALID_CLI_HOOK_SCOPES.has(value as CliHookScope)) {
+    throw new Error(`Invalid ${field}: expected user or project.`)
+  }
+  return value as CliHookScope
+}
+
+function assertCliHookScopeRef(value: unknown, field = 'ref'): CliHookScopeRef {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Invalid ${field}.`)
+  }
+  const candidate = value as Record<string, unknown>
+  const scope = assertCliHookScope(candidate.scope, `${field}.scope`)
+  if (scope === 'user') {
+    if (candidate.folderId !== undefined) {
+      throw new Error('用户级钩子不允许指定项目文件夹。')
+    }
+    return { scope: 'user' }
+  }
+  const folderId = assertNonEmptyString(candidate.folderId, `${field}.folderId`)
+  return { scope: 'project', folderId }
+}
+
+function assertCliHookEditHandle(value: unknown, field = 'edit'): CliHookEdit {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Invalid ${field}.`)
+  }
+  const candidate = value as Record<string, unknown>
+  const editId = assertNonEmptyString(candidate.editId, `${field}.editId`)
+  if (
+    typeof candidate.expiresAtMs !== 'number' ||
+    !Number.isFinite(candidate.expiresAtMs) ||
+    candidate.expiresAtMs <= 0
+  ) {
+    throw new Error(`Invalid ${field}.expiresAtMs.`)
+  }
+  return { editId, expiresAtMs: candidate.expiresAtMs }
+}
+
+function assertCliHookMutation(value: unknown, field = 'input'): CliHookMutation {
+  const scopeRef = assertCliHookScopeRef(value, field)
+  const candidate = value as Record<string, unknown>
+  const expectedRevision = assertNonEmptyString(
+    candidate.expectedRevision,
+    `${field}.expectedRevision`,
+  )
+  return { ...scopeRef, expectedRevision }
+}
+
+function assertCliHookCreate(value: unknown): CliHookCreate {
+  const base = assertCliHookMutation(value, 'createHook')
+  const candidate = value as Record<string, unknown>
+  const edit = assertCliHookEditHandle(candidate.edit, 'createHook.edit')
+  return { ...base, edit }
+}
+
+function assertCliHookUpdate(value: unknown): CliHookUpdate {
+  const base = assertCliHookCreate(value)
+  const candidate = value as Record<string, unknown>
+  const hookId = assertNonEmptyString(candidate.hookId, 'updateHook.hookId')
+  return { ...base, hookId }
+}
+
+function assertCliHookDelete(value: unknown): CliHookDelete {
+  const base = assertCliHookMutation(value, 'deleteHook')
+  const candidate = value as Record<string, unknown>
+  const hookId = assertNonEmptyString(candidate.hookId, 'deleteHook.hookId')
+  return { ...base, hookId }
+}
+
+function assertCliHookScopeToggle(value: unknown): CliHookScopeToggle {
+  const base = assertCliHookMutation(value, 'setHookScopeEnabled')
+  const candidate = value as Record<string, unknown>
+  if (typeof candidate.enabled !== 'boolean') {
+    throw new Error('Invalid enabled: expected boolean.')
+  }
+  return { ...base, enabled: candidate.enabled }
+}
+
+function assertCliHookToggle(value: unknown): CliHookToggle {
+  const base = assertCliHookScopeToggle(value)
+  const candidate = value as Record<string, unknown>
+  const hookId = assertNonEmptyString(candidate.hookId, 'setHookEnabled.hookId')
+  return { ...base, hookId }
+}
+
+function assertCliTurnDiffSelector(value: unknown): CliTurnDiffSelector {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid turn diff selector.')
+  }
+  const candidate = value as Record<string, unknown>
+  const hasTurnId = candidate.turnId !== undefined
+  const hasAssistantMessageId = candidate.assistantMessageId !== undefined
+  const hasChangeSetId = candidate.changeSetId !== undefined
+  const count = (hasTurnId ? 1 : 0) + (hasAssistantMessageId ? 1 : 0) + (hasChangeSetId ? 1 : 0)
+  if (count !== 1) {
+    throw new Error('Turn diff selector must specify exactly one of turnId, assistantMessageId, or changeSetId.')
+  }
+  if (hasTurnId) {
+    return { turnId: assertNonEmptyString(candidate.turnId, 'selector.turnId') }
+  }
+  if (hasAssistantMessageId) {
+    return {
+      assistantMessageId: assertNonEmptyString(
+        candidate.assistantMessageId,
+        'selector.assistantMessageId',
+      ),
+    }
+  }
+  return {
+    changeSetId: assertNonEmptyString(candidate.changeSetId, 'selector.changeSetId'),
+  }
+}
+
+function assertCliMemoryRole(value: unknown, field = 'role'): CliMemoryRole {
+  if (typeof value !== 'string' || !VALID_CLI_MEMORY_ROLES.has(value as CliMemoryRole)) {
+    throw new Error(`Invalid ${field}: expected bunny, planner, or worker.`)
+  }
+  return value as CliMemoryRole
+}
+
+function assertCliMemoryChange(value: unknown): CliMemoryChange {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid memory config change.')
+  }
+  const candidate = value as Record<string, unknown>
+  for (const key of Object.keys(candidate)) {
+    if (key !== 'legacy' && key !== 'v2' && key !== 'bunny') {
+      throw new Error(`Unsupported memory config section: ${key}.`)
+    }
+  }
+
+  let legacy: { enabled?: boolean; proactive?: boolean } | undefined
+  if (candidate.legacy !== undefined) {
+    if (!candidate.legacy || typeof candidate.legacy !== 'object' || Array.isArray(candidate.legacy)) {
+      throw new Error('Invalid legacy memory config.')
+    }
+    const raw = candidate.legacy as Record<string, unknown>
+    legacy = {}
+    for (const key of Object.keys(raw)) {
+      if (key !== 'enabled' && key !== 'proactive') {
+        throw new Error(`Unsupported legacy memory field: ${key}.`)
+      }
+      if (raw[key] !== undefined) {
+        if (typeof raw[key] !== 'boolean') {
+          throw new Error(`Invalid legacy.${key}: expected boolean.`)
+        }
+        legacy[key] = raw[key] as boolean
+      }
+    }
+    if (Object.keys(legacy).length === 0) legacy = undefined
+  }
+
+  let v2: { enabled?: boolean; writeEnabled?: boolean; recallEnabled?: boolean } | undefined
+  if (candidate.v2 !== undefined) {
+    if (!candidate.v2 || typeof candidate.v2 !== 'object' || Array.isArray(candidate.v2)) {
+      throw new Error('Invalid v2 memory config.')
+    }
+    const raw = candidate.v2 as Record<string, unknown>
+    v2 = {}
+    for (const key of Object.keys(raw)) {
+      if (key === 'runtimeStatus') {
+        throw new Error('memory.v2.runtimeStatus is read-only.')
+      }
+      if (key !== 'enabled' && key !== 'writeEnabled' && key !== 'recallEnabled') {
+        throw new Error(`Unsupported v2 memory field: ${key}.`)
+      }
+      if (raw[key] !== undefined) {
+        if (typeof raw[key] !== 'boolean') {
+          throw new Error(`Invalid v2.${key}: expected boolean.`)
+        }
+        v2[key] = raw[key] as boolean
+      }
+    }
+    if (Object.keys(v2).length === 0) v2 = undefined
+  }
+
+  let bunny: { enabled?: boolean } | undefined
+  if (candidate.bunny !== undefined) {
+    if (!candidate.bunny || typeof candidate.bunny !== 'object' || Array.isArray(candidate.bunny)) {
+      throw new Error('Invalid bunny memory config.')
+    }
+    const raw = candidate.bunny as Record<string, unknown>
+    bunny = {}
+    for (const key of Object.keys(raw)) {
+      if (key !== 'enabled') {
+        throw new Error(`Unsupported bunny memory field: ${key}.`)
+      }
+      if (raw[key] !== undefined) {
+        if (typeof raw[key] !== 'boolean') {
+          throw new Error('Invalid bunny.enabled: expected boolean.')
+        }
+        bunny.enabled = raw[key] as boolean
+      }
+    }
+    if (Object.keys(bunny).length === 0) bunny = undefined
+  }
+
+  if (!legacy && !v2 && !bunny) {
+    throw new Error('Memory config change must include at least one field.')
+  }
+
+  return {
+    ...(legacy ? { legacy } : {}),
+    ...(v2 ? { v2 } : {}),
+    ...(bunny ? { bunny } : {}),
+  }
+}
+
 function canonicalizeFilePath(rawPath: string): string | undefined {
   // Preserve exact native characters (including trailing spaces on POSIX filesystems).
   if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.includes('\0')) {
@@ -1091,6 +1498,19 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
 
   /** Main-process-only trusted MCP server config editor & OAuth launch manager. */
   const mcpConfigManager = new MainMcpConfigManager({ getParentWindow: getMainWindow })
+
+  /** Main-process-only trusted Hook config editor manager. */
+  const hookConfigManager = new MainHookConfigManager({
+    getParentWindow: getMainWindow,
+    verifyProjectGrantGeneration: async (folderId) => {
+      try {
+        const meta = await coreManager.getCliHookEditMeta({ scope: 'project', folderId })
+        return meta.grantGeneration
+      } catch {
+        return undefined
+      }
+    },
+  })
 
   /** Main-process-only TTL + single-use registry for picked local plugin directories. */
   const localPluginStore = new MainLocalPluginSelectionStore()
@@ -1415,21 +1835,40 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           }
           const change = rawChange as SettingsChange
           if (change.kind === 'grant-folder') {
-            const canonicalPath = resolvedFolders.get(change.folder?.id)
-            if (!canonicalPath) {
-              throw new Error(
-                'Folder must be selected via chooseFolder or a native file drop before granting access.',
+            const folderId = change.folder?.id
+            const canonicalPath = folderId ? resolvedFolders.get(folderId) : undefined
+            let granted: Settings
+            if (canonicalPath) {
+              granted = await coreManager.grantFolder({
+                folder: change.folder,
+                path: canonicalPath,
+                access: change.access,
+              })
+            } else {
+              const currentSettings = await coreManager.getSettings()
+              const existingGrant = currentSettings.files.folders.find(
+                (item) => item.folder.id === folderId,
               )
+              if (!existingGrant) {
+                throw new Error(
+                  'Folder must be selected via chooseFolder or a native file drop before granting access.',
+                )
+              }
+              granted = await coreManager.updateSettings({
+                kind: 'grant-folder',
+                folder: existingGrant.folder,
+                access: change.access,
+              })
             }
-            return coreManager.grantFolder({
-              folder: change.folder,
-              path: canonicalPath,
-              access: change.access,
-            })
+            if (folderId) {
+              hookConfigManager.invalidateFolderGrant(folderId)
+            }
+            return granted
           }
           const updated = await coreManager.updateSettings(change)
           if (change.kind === 'revoke-folder') {
             resolvedFolders.delete(change.folderId)
+            hookConfigManager.invalidateFolderGrant(change.folderId)
           } else if (change.kind === 'connection' && change.enabled === false) {
             await miniAppViewManager?.closeMiniApp(change.id).catch(() => undefined)
           } else if (change.kind === 'preferences') {
@@ -1926,16 +2365,30 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           const folder = assertFolderRef(rawFolder, 'folder')
           const access = assertFolderAccess(rawAccess, 'access')
           const canonicalPath = resolvedFolders.get(folder.id)
-          if (!canonicalPath) {
-            throw new Error(
-              'Folder must be selected via chooseFolder or a native file drop before granting access.',
+          let updated: Settings
+          if (canonicalPath) {
+            updated = await coreManager.grantFolder({
+              folder,
+              path: canonicalPath,
+              access,
+            })
+          } else {
+            const currentSettings = await coreManager.getSettings()
+            const existingGrant = currentSettings.files.folders.find(
+              (item) => item.folder.id === folder.id,
             )
+            if (!existingGrant) {
+              throw new Error(
+                'Folder must be selected via chooseFolder or a native file drop before granting access.',
+              )
+            }
+            updated = await coreManager.updateSettings({
+              kind: 'grant-folder',
+              folder: existingGrant.folder,
+              access,
+            })
           }
-          const updated = await coreManager.grantFolder({
-            folder,
-            path: canonicalPath,
-            access,
-          })
+          hookConfigManager.invalidateFolderGrant(folder.id)
           return updated.files.folders
         },
       ],
@@ -1949,6 +2402,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
             folderId,
           })
           resolvedFolders.delete(folderId)
+          hookConfigManager.invalidateFolderGrant(folderId)
           return updated.files.folders
         },
       ],
@@ -2475,6 +2929,401 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
           })
         },
       ],
+      [
+        IPC_CHANNELS.cliBridgesListCronDefinitions,
+        (event, rawQuery) => {
+          assertTrustedSender(event)
+          return coreManager.listCliCronDefinitions(assertCliCronPageQuery(rawQuery))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesGetCronDefinition,
+        (event, cronId) => {
+          assertTrustedSender(event)
+          return coreManager.getCliCronDefinition(assertNonEmptyString(cronId, 'cronId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesCreateCronDefinition,
+        (event, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.createCliCronDefinition(assertCliCronInput(rawInput))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesUpdateCronDefinition,
+        (event, cronId, rawInput) => {
+          assertTrustedSender(event)
+          return coreManager.updateCliCronDefinition(
+            assertNonEmptyString(cronId, 'cronId'),
+            assertCliCronPartialInput(rawInput),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesDeleteCronDefinition,
+        (event, cronId) => {
+          assertTrustedSender(event)
+          return coreManager.deleteCliCronDefinition(assertNonEmptyString(cronId, 'cronId'))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesSetCronEnabled,
+        (event, cronId, enabled) => {
+          assertTrustedSender(event)
+          if (typeof enabled !== 'boolean') {
+            throw new Error('Invalid enabled: expected boolean.')
+          }
+          return coreManager.setCliCronEnabled(assertNonEmptyString(cronId, 'cronId'), {
+            enabled,
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesTriggerCronRun,
+        (event, cronId, requestId) => {
+          assertTrustedSender(event)
+          return coreManager.triggerCliCronRun(assertNonEmptyString(cronId, 'cronId'), {
+            requestId: assertNonEmptyString(requestId, 'requestId'),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesListCronRuns,
+        (event, cronId, rawQuery) => {
+          assertTrustedSender(event)
+          return coreManager.listCliCronRuns(
+            assertNonEmptyString(cronId, 'cronId'),
+            assertCliCronPageQuery(rawQuery),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesListHooks,
+        (event, rawRef) => {
+          assertTrustedSender(event)
+          const ref = assertCliHookScopeRef(rawRef, 'ref')
+          return coreManager.listCliHooks(ref)
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesBeginHookEdit,
+        async (event, rawScope, rawHookId, rawFolderId) => {
+          assertTrustedSender(event)
+          const scope = assertCliHookScope(rawScope, 'scope')
+          if (scope === 'user' && rawFolderId !== undefined) {
+            throw new Error('用户级钩子不允许指定项目文件夹。')
+          }
+          const folderId =
+            scope === 'project' ? assertNonEmptyString(rawFolderId, 'folderId') : undefined
+          const hookId =
+            rawHookId !== undefined ? assertNonEmptyString(rawHookId, 'hookId') : undefined
+
+          let folderName: string | undefined
+          let grantGeneration: number | undefined
+          if (scope === 'project' && folderId) {
+            const settings = await coreManager.getSettings()
+            const grant = settings.files.folders.find((item) => item.folder.id === folderId)
+            if (!grant) {
+              throw new Error('所选项目文件夹未授权或已撤销，请先重新授权后再配置钩子。')
+            }
+            if (grant.access !== 'read-write') {
+              throw new Error('所选项目文件夹当前为只读授权，请先升级为读写授权后再配置钩子。')
+            }
+            folderName = grant.folder.name
+            grantGeneration = hookConfigManager.getFolderGrantGeneration(folderId)
+          }
+
+          const meta = await coreManager.getCliHookEditMeta({
+            scope,
+            ...(folderId ? { folderId } : {}),
+            ...(hookId ? { hookId } : {}),
+          })
+          if (hookId && !meta.definition) {
+            throw new Error('未找到目标钩子或无法读取其配置，请刷新列表后重试。')
+          }
+
+          return hookConfigManager.beginEdit(event.sender.id, {
+            mode: hookId ? 'update' : 'create',
+            scope,
+            ...(folderId ? { folderId } : {}),
+            ...(folderName ? { folderName } : {}),
+            ...(grantGeneration !== undefined ? { grantGeneration } : {}),
+            ...(meta.grantGeneration !== undefined
+              ? { coreGrantGeneration: meta.grantGeneration }
+              : {}),
+            ...(hookId ? { hookId } : {}),
+            expectedRevision: meta.revision,
+            ...(meta.definition
+              ? {
+                  event: meta.definition.event,
+                  ...(meta.definition.matcher !== undefined
+                    ? { matcher: meta.definition.matcher }
+                    : {}),
+                  command: meta.definition.command,
+                  ...(meta.definition.commandWindows !== undefined
+                    ? { commandWindows: meta.definition.commandWindows }
+                    : {}),
+                  ...(meta.definition.timeoutSeconds !== undefined
+                    ? { timeoutSeconds: meta.definition.timeoutSeconds }
+                    : {}),
+                  ...(meta.definition.name !== undefined ? { name: meta.definition.name } : {}),
+                }
+              : {}),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesCreateHook,
+        async (event, rawInput) => {
+          assertTrustedSender(event)
+          const parsed = assertCliHookCreate(rawInput)
+          const folderId = parsed.scope === 'project' ? parsed.folderId : undefined
+          let grantGeneration: number | undefined
+          if (parsed.scope === 'project' && folderId) {
+            const settings = await coreManager.getSettings()
+            const grant = settings.files.folders.find((item) => item.folder.id === folderId)
+            if (!grant) {
+              throw new Error('所选项目文件夹未授权或已撤销，无法保存钩子。')
+            }
+            if (grant.access !== 'read-write') {
+              throw new Error('所选项目文件夹当前为只读授权，请先升级为读写授权后再保存钩子。')
+            }
+            grantGeneration = hookConfigManager.getFolderGrantGeneration(folderId)
+          }
+          const { draft, coreGrantGeneration } = hookConfigManager.consumeEditRecord(
+            parsed.edit.editId,
+            {
+              senderId: event.sender.id,
+              scope: parsed.scope,
+              ...(folderId ? { folderId } : {}),
+              ...(grantGeneration !== undefined ? { grantGeneration } : {}),
+              mode: 'create',
+              expectedRevision: parsed.expectedRevision,
+            },
+          )
+          return coreManager.createCliHook({
+            ...(parsed.scope === 'project'
+              ? {
+                  scope: 'project',
+                  folderId: parsed.folderId,
+                  ...(coreGrantGeneration !== undefined
+                    ? { expectedGrantGeneration: coreGrantGeneration }
+                    : {}),
+                }
+              : { scope: 'user' }),
+            expectedRevision: parsed.expectedRevision,
+            definition: toCoreHookDefinitionInput(draft),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesUpdateHook,
+        async (event, rawInput) => {
+          assertTrustedSender(event)
+          const parsed = assertCliHookUpdate(rawInput)
+          const folderId = parsed.scope === 'project' ? parsed.folderId : undefined
+          let grantGeneration: number | undefined
+          if (parsed.scope === 'project' && folderId) {
+            const settings = await coreManager.getSettings()
+            const grant = settings.files.folders.find((item) => item.folder.id === folderId)
+            if (!grant) {
+              throw new Error('所选项目文件夹未授权或已撤销，无法更新钩子。')
+            }
+            if (grant.access !== 'read-write') {
+              throw new Error('所选项目文件夹当前为只读授权，请先升级为读写授权后再更新钩子。')
+            }
+            grantGeneration = hookConfigManager.getFolderGrantGeneration(folderId)
+          }
+          const { draft, coreGrantGeneration } = hookConfigManager.consumeEditRecord(
+            parsed.edit.editId,
+            {
+              senderId: event.sender.id,
+              scope: parsed.scope,
+              ...(folderId ? { folderId } : {}),
+              ...(grantGeneration !== undefined ? { grantGeneration } : {}),
+              mode: 'update',
+              hookId: parsed.hookId,
+              expectedRevision: parsed.expectedRevision,
+            },
+          )
+          return coreManager.updateCliHook(parsed.hookId, {
+            ...(parsed.scope === 'project'
+              ? {
+                  scope: 'project',
+                  folderId: parsed.folderId,
+                  ...(coreGrantGeneration !== undefined
+                    ? { expectedGrantGeneration: coreGrantGeneration }
+                    : {}),
+                }
+              : { scope: 'user' }),
+            expectedRevision: parsed.expectedRevision,
+            definition: toCoreHookDefinitionInput(draft),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesDeleteHook,
+        (event, rawInput) => {
+          assertTrustedSender(event)
+          const parsed = assertCliHookDelete(rawInput)
+          return coreManager.deleteCliHook(parsed.hookId, {
+            ...(parsed.scope === 'project'
+              ? { scope: 'project', folderId: parsed.folderId }
+              : { scope: 'user' }),
+            expectedRevision: parsed.expectedRevision,
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesSetHookEnabled,
+        (event, rawInput) => {
+          assertTrustedSender(event)
+          const parsed = assertCliHookToggle(rawInput)
+          return coreManager.setCliHookEnabled(parsed.hookId, {
+            ...(parsed.scope === 'project'
+              ? { scope: 'project', folderId: parsed.folderId }
+              : { scope: 'user' }),
+            expectedRevision: parsed.expectedRevision,
+            enabled: parsed.enabled,
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesSetHookScopeEnabled,
+        (event, rawInput) => {
+          assertTrustedSender(event)
+          const parsed = assertCliHookScopeToggle(rawInput)
+          return coreManager.setCliHookScopeEnabled({
+            ...(parsed.scope === 'project'
+              ? { scope: 'project', folderId: parsed.folderId }
+              : { scope: 'user' }),
+            expectedRevision: parsed.expectedRevision,
+            enabled: parsed.enabled,
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesGetSessionDiff,
+        (event, id, messageId) => {
+          assertTrustedSender(event)
+          const convId = assertNonEmptyString(id, 'conversationId')
+          const validMsgId =
+            messageId !== undefined ? assertNonEmptyString(messageId, 'messageId') : undefined
+          return coreManager.getCliSessionDiff(convId, validMsgId)
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesGetTurnDiff,
+        (event, id, rawSelector) => {
+          assertTrustedSender(event)
+          return coreManager.getCliTurnDiff(
+            assertNonEmptyString(id, 'conversationId'),
+            assertCliTurnDiffSelector(rawSelector),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesRevertTurnDiff,
+        (event, id, changeSetId) => {
+          assertTrustedSender(event)
+          return coreManager.revertCliTurnDiff(assertNonEmptyString(id, 'conversationId'), {
+            changeSetId: assertNonEmptyString(changeSetId, 'changeSetId'),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesReapplyTurnDiff,
+        (event, id, changeSetId) => {
+          assertTrustedSender(event)
+          return coreManager.reapplyCliTurnDiff(assertNonEmptyString(id, 'conversationId'), {
+            changeSetId: assertNonEmptyString(changeSetId, 'changeSetId'),
+          })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesGetMemoryConfig,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.getCliMemoryConfig()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesUpdateMemoryConfig,
+        (event, rawChange) => {
+          assertTrustedSender(event)
+          return coreManager.updateCliMemoryConfig(assertCliMemoryChange(rawChange))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesGetUserMemory,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.getCliUserMemory()
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesWriteUserMemory,
+        (event, content) => {
+          assertTrustedSender(event)
+          if (typeof content !== 'string') {
+            throw new Error('Invalid content: expected string.')
+          }
+          return coreManager.writeCliUserMemory({ content })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesGetAgentMemory,
+        (event, role) => {
+          assertTrustedSender(event)
+          return coreManager.getCliAgentMemory(assertCliMemoryRole(role))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesWriteAgentMemory,
+        (event, role, content) => {
+          assertTrustedSender(event)
+          const validRole = assertCliMemoryRole(role)
+          if (typeof content !== 'string') {
+            throw new Error('Invalid content: expected string.')
+          }
+          return coreManager.writeCliAgentMemory(validRole, { content })
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesListMemoryTopics,
+        (event, role) => {
+          assertTrustedSender(event)
+          return coreManager.listCliMemoryTopics(assertCliMemoryRole(role))
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesGetMemoryTopic,
+        (event, role, topicId) => {
+          assertTrustedSender(event)
+          return coreManager.getCliMemoryTopic(
+            assertCliMemoryRole(role),
+            assertNonEmptyString(topicId, 'topicId'),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesDeleteMemoryTopic,
+        (event, role, topicId) => {
+          assertTrustedSender(event)
+          return coreManager.deleteCliMemoryTopic(
+            assertCliMemoryRole(role),
+            assertNonEmptyString(topicId, 'topicId'),
+          )
+        },
+      ],
+      [
+        IPC_CHANNELS.cliBridgesListSandboxViolations,
+        (event) => {
+          assertTrustedSender(event)
+          return coreManager.listCliSandboxViolations()
+        },
+      ],
     ]
 
   for (const [channel, handler] of invokeHandlers) {
@@ -2631,6 +3480,7 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
     resolvedFolders.clear()
     credentialManager.dispose()
     mcpConfigManager.dispose()
+    hookConfigManager.dispose()
     localPluginStore.dispose()
   }
 }
