@@ -3655,14 +3655,17 @@ export class TinyBunnyCoreEngine {
 
       if (artifactResult.supported) {
         const previousManagedIds = new Set(this.catalogManagedArtifactIds);
+        const allowPrune = !artifactResult.incomplete && !artifactResult.indexing;
         let privateIndexChanged = false;
-        for (const oldId of previousManagedIds) {
-          if (!artifactResult.recordsById.has(oldId)) {
-            this.artifactRecordsById.delete(oldId);
-            privateIndexChanged = true;
+        if (allowPrune) {
+          for (const oldId of previousManagedIds) {
+            if (!artifactResult.recordsById.has(oldId)) {
+              this.artifactRecordsById.delete(oldId);
+              this.catalogManagedArtifactIds.delete(oldId);
+              privateIndexChanged = true;
+            }
           }
         }
-        this.catalogManagedArtifactIds.clear();
         for (const [id, record] of artifactResult.recordsById.entries()) {
           const prevRec = this.artifactRecordsById.get(id);
           if (
@@ -3690,9 +3693,14 @@ export class TinyBunnyCoreEngine {
           }
         }
 
-        // Preserve non-catalog items (e.g., MiniApp deliverables registered directly with Core).
+        // Preserve non-catalog items (e.g., MiniApp deliverables registered directly with Core),
+        // AND when pagination was incomplete/indexing, preserve previously synced catalog items
+        // instead of silently pruning them.
         for (const existing of this.state.board.library) {
-          if (seenNextIds.has(existing.id) || previousManagedIds.has(existing.id)) {
+          if (seenNextIds.has(existing.id)) {
+            continue;
+          }
+          if (allowPrune && previousManagedIds.has(existing.id)) {
             continue;
           }
           seenNextIds.add(existing.id);
@@ -3714,20 +3722,22 @@ export class TinyBunnyCoreEngine {
         }
       }
 
+      const allowTaskArtifactPrune =
+        artifactResult.supported && !artifactResult.incomplete && !artifactResult.indexing;
       for (const projectedTask of projection.tasks) {
         let mergedTask = projectedTask;
         if (artifactResult.supported) {
           const catalogRefs = artifactResult.artifactsByTaskId.get(projectedTask.id) ?? [];
           const existing = this.state.board.tasks.find((t) => t.id === projectedTask.id);
-          const preservedManualRefs = (existing?.artifacts ?? []).filter(
+          const preservedRefs = (existing?.artifacts ?? []).filter(
             (ref) =>
-              !this.catalogManagedArtifactIds.has(ref.id) &&
               !catalogRefs.some((c) => c.id === ref.id) &&
-              this.state.board.library.some((lib) => lib.id === ref.id),
+              this.state.board.library.some((lib) => lib.id === ref.id) &&
+              (!allowTaskArtifactPrune || !this.catalogManagedArtifactIds.has(ref.id)),
           );
           mergedTask = {
             ...projectedTask,
-            artifacts: [...catalogRefs, ...preservedManualRefs],
+            artifacts: [...catalogRefs, ...preservedRefs],
           };
         }
         if (this.upsertTask(mergedTask, { persist: false })) {

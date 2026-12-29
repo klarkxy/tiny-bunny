@@ -1122,7 +1122,6 @@ async function run(): Promise<void> {
       'Deleting a MiniApp deliverable after Core restart must still be caught with 410 (no !hostPath bypass)',
     );
 
-    // After restart, a live catalog sync that drops previously catalog-managed items must prune them while keeping manual/MiniApp items!
     const restartedInternal = restartedServer.engine as unknown as {
       bunnyMainSessionId?: string;
       bunnyAgentName?: string;
@@ -1130,6 +1129,49 @@ async function run(): Promise<void> {
     };
     restartedInternal.bunnyMainSessionId = 'bunny-root-2';
     restartedInternal.bunnyAgentName = 'bunny';
+
+    // Partial pagination failure (page 2 throws) must NEVER silently prune previously synced page-2 items!
+    await restartedInternal.syncTasksFromLiveRuntime({
+      cliService: {
+        listBunnySpaces: async () => [
+          { id: 'space-alpha', name: 'demo-app' },
+          { id: 'space-beta', name: 'demo-app' },
+        ],
+        listBunnyAssignmentStatuses: async () => [liveStatuses[0]!, liveStatuses[1]!],
+        listArtifacts: async (query?: { cursor?: string }) => {
+          if (!query?.cursor) {
+            return {
+              artifacts: [artifactPage1[0]!],
+              hasMore: true,
+              nextCursor: 'page-2-fail',
+              indexing: false,
+              indexErrorCount: 0,
+              spaces: [{ id: 'space-alpha', name: 'demo-app', count: 1 }],
+            };
+          }
+          throw new Error('transient page 2 catalog timeout');
+        },
+      },
+    });
+    const libraryAfterPartialFail = (await httpReq(restartedServer, 'GET', '/v1/library')).json<LibraryItem[]>();
+    assert.ok(
+      libraryAfterPartialFail.some((i) => i.id === 'art-batch-55'),
+      'Page-2 failure must preserve previously synced page-2 deliverables in board.library',
+    );
+    const task002AfterPartialFail = (await httpReq(restartedServer, 'GET', '/v1/tasks'))
+      .json<Task[]>()
+      .find((t) => t.id === 'task-002');
+    assert.ok(
+      task002AfterPartialFail?.artifacts.some((a) => a.id === 'art-batch-55'),
+      'Page-2 failure must preserve previously synced page-2 deliverables in task.artifacts',
+    );
+    assert.equal(
+      (await httpReq(restartedServer, 'POST', '/v1/artifacts/art-batch-55/open', {})).status,
+      200,
+      'Page-2 failure must keep private host path intact so preserved page-2 item stays openable',
+    );
+
+    // After a COMPLETE live catalog sync (hasMore: false) that drops previously catalog-managed items, prune them while keeping manual/MiniApp items!
     await restartedInternal.syncTasksFromLiveRuntime({
       cliService: {
         listBunnySpaces: async () => [{ id: 'space-alpha', name: 'demo-app' }],

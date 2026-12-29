@@ -65,6 +65,7 @@ export interface SyncArtifactCatalogInput {
 
 export interface SyncArtifactCatalogResult {
   readonly supported: boolean;
+  readonly incomplete: boolean;
   readonly indexing: boolean;
   readonly indexErrorCount: number;
   readonly records: readonly CoreArtifactRecord[];
@@ -119,7 +120,7 @@ function isPathInsideRoot(candidatePath: string, rootDir: string): boolean {
   const normalizedRoot = normalizeCanonicalPath(rootDir);
   const normalizedCandidate = normalizeCanonicalPath(candidatePath);
   const rel = path.relative(normalizedRoot, normalizedCandidate);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 export function verifyLocalFileBoundary(
@@ -313,6 +314,7 @@ export async function syncArtifactCatalogFromRuntime(
   if (typeof cliService.listArtifacts !== 'function') {
     return {
       supported: false,
+      incomplete: false,
       indexing: false,
       indexErrorCount: 0,
       records: [],
@@ -329,6 +331,7 @@ export async function syncArtifactCatalogFromRuntime(
   let cursor: string | undefined;
   let indexing = false;
   let indexErrorCount = 0;
+  let incomplete = false;
 
   for (let pageIndex = 0; pageIndex < MAX_ARTIFACT_PAGES; pageIndex += 1) {
     let page: CliArtifactPage;
@@ -341,6 +344,7 @@ export async function syncArtifactCatalogFromRuntime(
       if (pageIndex === 0) {
         return {
           supported: false,
+          incomplete: true,
           indexing: false,
           indexErrorCount: 1,
           records: [],
@@ -350,6 +354,8 @@ export async function syncArtifactCatalogFromRuntime(
           unsupportedReason: 'Native artifact catalog query failed.',
         };
       }
+      incomplete = true;
+      indexErrorCount += 1;
       break;
     }
 
@@ -365,7 +371,11 @@ export async function syncArtifactCatalogFromRuntime(
     }
 
     const nextCursor = typeof page.nextCursor === 'string' ? page.nextCursor.trim() : '';
-    if (!page.hasMore || !nextCursor || seenCursors.has(nextCursor)) {
+    if (!page.hasMore) {
+      break;
+    }
+    if (!nextCursor || seenCursors.has(nextCursor) || pageIndex === MAX_ARTIFACT_PAGES - 1) {
+      incomplete = true;
       break;
     }
     seenCursors.add(nextCursor);
@@ -517,6 +527,7 @@ export async function syncArtifactCatalogFromRuntime(
 
   return {
     supported: true,
+    incomplete,
     indexing,
     indexErrorCount,
     records,
