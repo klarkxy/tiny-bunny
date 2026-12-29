@@ -634,12 +634,14 @@ const HOST_ISOLATION_ENV_KEYS = [
 
 interface HomeMinimaxSnapshot {
   readonly exists: boolean;
+  readonly rootEntries: readonly string[];
   readonly files: Record<string, { readonly exists: boolean; readonly size: number; readonly mtimeMs: number }>;
-  readonly subdirs: Record<string, readonly string[]>;
+  readonly subdirs: Record<string, { readonly exists: boolean; readonly entries: readonly string[] }>;
 }
 
 function snapshotHomeMinimaxState(homeMinimaxDir: string): HomeMinimaxSnapshot {
   const exists = existsSync(homeMinimaxDir);
+  const rootEntries = exists ? readdirSync(homeMinimaxDir).sort() : [];
   const files: HomeMinimaxSnapshot['files'] = {};
   for (const name of ['config.yaml', '.config-state.json', 'settings.json', 'auth.json']) {
     const target = path.join(homeMinimaxDir, name);
@@ -650,16 +652,16 @@ function snapshotHomeMinimaxState(homeMinimaxDir: string): HomeMinimaxSnapshot {
       files[name] = { exists: false, size: 0, mtimeMs: 0 };
     }
   }
-  const subdirs: Record<string, readonly string[]> = {};
+  const subdirs: HomeMinimaxSnapshot['subdirs'] = {};
   for (const dirName of ['agents', 'plugins']) {
     const target = path.join(homeMinimaxDir, dirName);
     if (exists && existsSync(target)) {
-      subdirs[dirName] = readdirSync(target).sort();
+      subdirs[dirName] = { exists: true, entries: readdirSync(target).sort() };
     } else {
-      subdirs[dirName] = [];
+      subdirs[dirName] = { exists: false, entries: [] };
     }
   }
-  return { exists, files, subdirs };
+  return { exists, rootEntries, files, subdirs };
 }
 
 export async function runW0ReliabilityVerify(): Promise<void> {
@@ -1236,7 +1238,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
               turnId: 'wake-backfill-w0-1',
               role: 'assistant',
               msgContent:
-                '前文可见：MIXED-VISIBLE-BEFORE\n<task-report>INTERNAL_MIXED_SECRET</task-report>\n后文可见：MIXED-VISIBLE-AFTER',
+                '前文可见：MIXED-VISIBLE-BEFORE\n<task-report id="1"/>\n<wake>外层<wake>内层İ</wake>外层剩余INTERNAL_MIXED_SECRET</wake>\n后文可见：MIXED-VISIBLE-AFTER',
               timestamp: Date.now(),
               toolCalls: [],
               attachments: [],
@@ -2138,14 +2140,19 @@ export async function runW0ReliabilityVerify(): Promise<void> {
 
       // 3D. Real background task vs real pending card during empty stream -> actual status (NO fake final!)
       g3Mode = 'empty-with-task';
-      g3Server.engine.publishTask({
-        id: 'real-open-bg-task',
-        title: 'Open BG Task',
-        label: '正在处理中',
-        state: 'running',
-        updatedAt: new Date().toISOString(),
-        artifacts: [],
-      });
+      const origListAssignments3 = liveHost3.cliService.listBunnyAssignmentStatuses.bind(
+        liveHost3.cliService,
+      );
+      liveHost3.cliService.listBunnyAssignmentStatuses = (async () => [
+        {
+          sessionId: 'real-open-bg-task',
+          title: 'Open BG Task',
+          state: 'running' as const,
+          updatedAtMs: Date.now(),
+          createdAtMs: Date.now(),
+          pendingStart: false,
+        },
+      ]) as typeof liveHost3.cliService.listBunnyAssignmentStatuses;
       await rawHttpRequest({
         port: g3Server.port,
         method: 'POST',
@@ -2160,6 +2167,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         }),
       });
       await g3Server.engine.waitForIdle();
+      liveHost3.cliService.listBunnyAssignmentStatuses = origListAssignments3;
       assert.equal(
         g3Server.engine.getSnapshot().state.bunny.status.state,
         'background',
@@ -2846,6 +2854,7 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         25_000,
       );
       assert.equal(normalBunnyWakes, 2, 'Normal Assignment + 1 rework must wake Bunny exactly 2 times');
+      const normalBunnyWakesPreRestart = normalBunnyWakes;
 
       // 4B. Native Builtin `mavis` Supervisor Assignment spawning planner + 2 workers + verifier + task_append steered/activated
       // (Runs on g4Server1 as report delivery #3 so we stay within upstream report.service.ts's 3-reports/60s rate limit.)
@@ -2910,6 +2919,26 @@ export async function runW0ReliabilityVerify(): Promise<void> {
           childSessionIds.worker2 &&
           childSessionIds.verifier,
         `All 4 Supervisor child sessions must be mapped by explicit tool_call_id; got ${JSON.stringify(childSessionIds)}`,
+      );
+      assert.equal(
+        new Set([
+          childSessionIds.planner,
+          childSessionIds.worker1,
+          childSessionIds.worker2,
+          childSessionIds.verifier,
+        ]).size,
+        4,
+        `All 4 Supervisor child sessions must be distinct; got ${JSON.stringify(childSessionIds)}`,
+      );
+      assert.equal(
+        new Set([
+          childTaskIds.planner,
+          childTaskIds.worker1,
+          childTaskIds.worker2,
+          childTaskIds.verifier,
+        ]).size,
+        4,
+        `All 4 Supervisor child task IDs must be distinct; got ${JSON.stringify(childTaskIds)}`,
       );
       const plannerFrozen = readFrozenAgentDef(g4Dir, childSessionIds.planner);
       assert.equal(plannerFrozen?.model?.modelId, 'w0-planner-model');
@@ -3003,10 +3032,19 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       const supervisorNodeAfterRestart = (treeAfterRestart.sessions ?? []).find(
         (entry) => entry.session.sessionId === supervisorSessionId,
       );
-      assert.ok(
-        (supervisorNodeAfterRestart?.childSessions?.length ?? 0) >= 4,
-        `getSessionTree must remain queryable across Core restart with all 4 children (including archived); got ${supervisorNodeAfterRestart?.childSessions?.length ?? 0}`,
+      const childTreeIdsAfterRestart = (supervisorNodeAfterRestart?.childSessions ?? []).map(
+        (c) => c.sessionId,
       );
+      assert.ok(
+        childTreeIdsAfterRestart.length >= 4,
+        `getSessionTree must remain queryable across Core restart with all 4 children (including archived); got ${childTreeIdsAfterRestart.length}`,
+      );
+      for (const slot of ['planner', 'worker1', 'worker2', 'verifier'] as const) {
+        assert.ok(
+          childTreeIdsAfterRestart.includes(childSessionIds[slot]!),
+          `Post-restart getSessionTree must still contain mapped ${slot} session ${childSessionIds[slot]}`,
+        );
+      }
       const archivedChildMsgsAfterRestart = await g4Host2.cliService.getMessages({
         id: archivedChildId,
         limit: 50,
@@ -3074,17 +3112,25 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         `Expected Custom Agent task call to fail closed on 83d6ef8; got: ${customSupervisorTaskBlockedError}`,
       );
 
+      const normalBunnyWakesPostRestart = normalBunnyWakes - normalBunnyWakesPreRestart;
+      assert.equal(
+        normalBunnyWakesPostRestart,
+        1,
+        `Post-restart assignment_send continuation must wake Bunny exactly once; got ${normalBunnyWakesPostRestart}`,
+      );
+
       console.log(
         '  [INFO] Issue #28 Baseline Matrix:',
         JSON.stringify({
-          normalBunnyWakes,
+          normalBunnyWakesPreRestart,
+          normalBunnyWakesPostRestart,
           supervisorBunnyWakes,
           supervisorModelSeen,
           childModels: Object.fromEntries(childModelsSeen),
           steeredAppendObserved,
           activatedAppendObserved,
           childTreeCountBeforeArchive: childTreeIds.length,
-          childTreeCountAfterRestart: supervisorNodeAfterRestart?.childSessions?.length ?? 0,
+          childTreeCountAfterRestart: childTreeIdsAfterRestart.length,
           nestedAssignmentUnlocked: supervisorToolsSeen.includes('assignment_create'),
           customAgentDelegationGap: {
             agentName: 'w0-supervisor',
@@ -3110,20 +3156,23 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       await g4Server2?.close().catch(() => undefined);
     }
 
-    // Final ~/.minimax untouched check (key config files + agents/plugins subdirectories)
+    // Final ~/.minimax untouched check (root entries, key config files, and agents/plugins subdirectories)
     const homeMinimaxAfter = snapshotHomeMinimaxState(homeMinimaxDir);
     assert.deepEqual(
       homeMinimaxAfter,
       homeMinimaxBefore,
-      '~/.minimax key config files and agents/plugins entries must remain completely untouched by W0 reliability verification',
+      '~/.minimax root entries, key config files, and agents/plugins entries must remain completely untouched by W0 reliability verification',
     );
-    assert.ok(
-      !(homeMinimaxAfter.subdirs.agents ?? []).some(
-        (name) => name.includes('w0-reliability') || name.includes('w0-supervisor'),
-      ),
-      '~/.minimax/agents must contain zero W0 test agents',
+    const beforeAgents = new Set(homeMinimaxBefore.subdirs.agents?.entries ?? []);
+    const addedAgents = (homeMinimaxAfter.subdirs.agents?.entries ?? []).filter(
+      (name) => !beforeAgents.has(name),
     );
-    pass('Zero-touch ~/.minimax key config/agents/plugins & isolated dataDir verified');
+    assert.equal(
+      addedAgents.length,
+      0,
+      `~/.minimax/agents must have zero newly added entries; found ${JSON.stringify(addedAgents)}`,
+    );
+    pass('Zero-touch ~/.minimax root/config/agents/plugins & isolated dataDir verified');
 
     console.log(
       `\n[tiny-bunny] W0 Assignment Reliability verification PASSED (${checks.length} check groups).`,
