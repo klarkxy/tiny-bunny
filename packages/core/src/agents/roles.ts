@@ -15,12 +15,57 @@ export type TinyBunnyRoleAgentName =
   (typeof TINY_BUNNY_ROLE_AGENT_NAMES)[keyof typeof TINY_BUNNY_ROLE_AGENT_NAMES];
 
 /**
+ * Upstream MiniMax Code (`83d6ef8`) trusted built-in role names reused directly by Tiny Bunny.
+ * - `mavis`: ONLY non-coordinator agent in `83d6ef8` where `isAuthoritativeMainProfile` grants
+ *   native `task`/`task_append`/`task_query`/`task_output`/`task_stop` while withholding all
+ *   `COORDINATOR_ONLY_TOOL_NAMES` (`assignment_*`, `send_to_user`, `bunny_task_space_*`).
+ * - `worker`: bounded execution subagent (`DELEGATION_TOOL_NAMES` stripped by `canonical-tool-policy.ts`).
+ * - `explore`: read-only research/mapping subagent (`write`/`edit`/`website_deploy`/`task*`/Space-write/`computer_*` stripped).
+ * - `verifier`: read-only independent verification subagent (`write`/`edit`/`website_deploy`/`task`/`task_append`/Space-write/`computer_*` stripped).
+ */
+export const NATIVE_BUILTIN_ROLE_NAMES = {
+  supervisor: 'mavis',
+  worker: 'worker',
+  explore: 'explore',
+  verifier: 'verifier',
+} as const;
+
+export type NativeBuiltinRoleName =
+  (typeof NATIVE_BUILTIN_ROLE_NAMES)[keyof typeof NATIVE_BUILTIN_ROLE_NAMES];
+
+export type RoleTierId =
+  | 'bunny'
+  | 'planner'
+  | 'worker-lite'
+  | 'worker-full'
+  | 'supervisor'
+  | 'worker'
+  | 'explore'
+  | 'verifier';
+
+/**
  * Upstream v2 frozen snapshot marker meaning "explicitly 0 MCP servers"
  * (`mcpServers: []` in agent.md freezes as `[":none"]`; omitted freezes as `[]` = unrestricted).
  */
 export const FROZEN_MCP_SERVERS_NONE = ':none';
 
-/** Strict read-only toolset for Planner: research and plan only, never mutate files or run shell. */
+/** Delegation tools gated to authoritative built-in main/coordinator profiles in upstream `83d6ef8`. */
+export const DELEGATION_TOOL_NAMES: readonly string[] = Object.freeze(['task', 'task_append']);
+
+/** Task inspection/control tools paired with delegation for Supervisor orchestration. */
+export const TASK_CONTROL_TOOL_NAMES: readonly string[] = Object.freeze([
+  'task_query',
+  'task_output',
+  'task_stop',
+]);
+
+/** Full native task-family tools available to native built-in Supervisor (`mavis`), NEVER custom agents. */
+export const SUPERVISOR_NATIVE_DELEGATION_TOOLS: readonly string[] = Object.freeze([
+  ...DELEGATION_TOOL_NAMES,
+  ...TASK_CONTROL_TOOL_NAMES,
+]);
+
+/** Strict read-only toolset for Planner: research and plan only, never mutate files, run shell, or delegate. */
 export const PLANNER_READONLY_TOOLS: readonly string[] = Object.freeze([
   'read',
   'grep',
@@ -35,6 +80,8 @@ export const PLANNER_DISALLOWED_TOOLS: readonly string[] = Object.freeze([
   'edit',
   'bash',
   'website_deploy',
+  ...DELEGATION_TOOL_NAMES,
+  ...TASK_CONTROL_TOOL_NAMES,
 ]);
 
 /**
@@ -52,6 +99,36 @@ export const WORKER_LITE_TOOLS: readonly string[] = Object.freeze([
   'web_fetch',
   'skill',
   'save_run_code_script',
+]);
+
+/** Explicit deny list confirming execution workers never gain task delegation tools. */
+export const WORKER_DISALLOWED_TOOLS: readonly string[] = Object.freeze([
+  ...DELEGATION_TOOL_NAMES,
+  ...TASK_CONTROL_TOOL_NAMES,
+]);
+
+/**
+ * Read-only inspection toolset matching upstream built-in `verifier` (`canonical-tool-policy.ts`):
+ * inspect files and run read-only verification commands, never edit project files or delegate tasks.
+ */
+export const VERIFIER_READONLY_TOOLS: readonly string[] = Object.freeze([
+  'read',
+  'grep',
+  'glob',
+  'bash',
+  'skill',
+]);
+
+/** Explicit write/mutation/delegation tools blocked on built-in `verifier` by upstream `canonical-tool-policy.ts`. */
+export const VERIFIER_DISALLOWED_TOOLS: readonly string[] = Object.freeze([
+  'write',
+  'edit',
+  'website_deploy',
+  'ppt_preview',
+  'todowrite',
+  ...DELEGATION_TOOL_NAMES,
+  'memory',
+  'ask_user',
 ]);
 
 const STRICT_AGENT_NAME_PATTERN = /^[a-z][a-z0-9_-]*$/u;
@@ -78,18 +155,153 @@ export interface AgentModelSpec {
 }
 
 /**
- * Four-tier model configuration aligned with Tiny Bunny SSOT section 2.2:
+ * Role model configuration aligned with Tiny Bunny SSOT section 2.2 and W2 Issue #30:
  * 1. Bunny (coordinator main model)
  * 2. Planner (independent strong reasoning model, read-only, 0 plugins)
  * 3. Worker (`worker-lite` default execution model; `worker-full` inherits unless overridden)
  * 4. MiniApp Detail Agents (`app-<pluginId>`, inherit Worker model by default, per-app overrideable)
+ * 5. Supervisor (optional lightweight coordination model; inherits cheap `worker` by default, NEVER `planner`)
+ * 6. Verifier (optional user-controlled model passed to built-in `verifier` via native `task(model, effort)` or subagent rules; NEVER silently escalates to `planner`)
  */
 export interface FourTierModelConfig {
   readonly bunny?: AgentModelSpec;
   readonly planner?: AgentModelSpec;
   readonly worker?: AgentModelSpec;
   readonly workerFull?: AgentModelSpec;
+  readonly supervisor?: AgentModelSpec;
+  readonly verifier?: AgentModelSpec;
   readonly appDetailOverrides?: Readonly<Record<string, AgentModelSpec>>;
+}
+
+export interface RoleCapabilityDescriptor {
+  readonly role: Exclude<RoleTierId, 'bunny'>;
+  readonly agentName: string;
+  readonly origin: 'custom' | 'builtin';
+  readonly readOnly: boolean;
+  readonly canDelegateTask: boolean;
+  readonly canManageAssignments: boolean;
+  readonly mcpPolicy: 'none' | 'on-demand' | 'all' | 'inherited';
+  readonly modelInheritance:
+    | 'planner'
+    | 'worker'
+    | 'worker-or-parent'
+    | 'explicit-or-parent'
+    | 'parent';
+  readonly summary: string;
+  readonly runtimeBoundaryNote: string;
+}
+
+/**
+ * Honest capability matrix reflecting verified upstream `83d6ef8` + `U1–U7` runtime boundaries:
+ * - No `swarm-coordinator`/`swarm-worker`/`swarm-readonly` role family.
+ * - Custom agents (`trustedBuiltin=false`) cannot invoke `task`/`task_append`; multi-worker
+ *   Supervisor orchestration uses trusted built-in `mavis` (`assignment_create(agent_name="mavis")`).
+ * - Built-in `worker`, `explore`, and `verifier` are reused directly with native tool ceilings.
+ */
+export const TINY_BUNNY_ROLE_CAPABILITIES: readonly RoleCapabilityDescriptor[] = Object.freeze([
+  Object.freeze({
+    role: 'planner',
+    agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
+    origin: 'custom',
+    readOnly: true,
+    canDelegateTask: false,
+    canManageAssignments: false,
+    mcpPolicy: 'none',
+    modelInheritance: 'planner',
+    summary: 'Read-only research and task-decomposition specialist (0 plugins, dedicated reasoning model).',
+    runtimeBoundaryNote:
+      'Custom agent: strictly read-only, mcpServers=[":none"], no write/edit/bash/website_deploy/task tools.',
+  }),
+  Object.freeze({
+    role: 'worker-lite',
+    agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+    origin: 'custom',
+    readOnly: false,
+    canDelegateTask: false,
+    canManageAssignments: false,
+    mcpPolicy: 'on-demand',
+    modelInheritance: 'worker',
+    summary: 'Default low-overhead execution worker (0 plugins by default; per-dispatch U5 mcpServers allowlist).',
+    runtimeBoundaryNote:
+      'Custom agent: bounded file/bash/PTC execution; no task delegation or assignment tools.',
+  }),
+  Object.freeze({
+    role: 'worker-full',
+    agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
+    origin: 'custom',
+    readOnly: false,
+    canDelegateTask: false,
+    canManageAssignments: false,
+    mcpPolicy: 'all',
+    modelInheritance: 'worker',
+    summary: 'Multi-plugin fallback worker with unrestricted enabled MCP access.',
+    runtimeBoundaryNote:
+      'Custom agent: full MCP access; explicitly denies task delegation and holds no assignment tools.',
+  }),
+  Object.freeze({
+    role: 'supervisor',
+    agentName: NATIVE_BUILTIN_ROLE_NAMES.supervisor,
+    origin: 'builtin',
+    readOnly: false,
+    canDelegateTask: true,
+    canManageAssignments: false,
+    mcpPolicy: 'inherited',
+    modelInheritance: 'worker-or-parent',
+    summary: 'Native multi-session collaboration Supervisor (`mavis`) using native `task`/`task_append`.',
+    runtimeBoundaryNote:
+      'Trusted built-in (`isAuthoritativeMainProfile=true`): exposes native task/task_append/task_query/task_output/task_stop while withholding all coordinator assignment_* tools; never inherits Planner model.',
+  }),
+  Object.freeze({
+    role: 'worker',
+    agentName: NATIVE_BUILTIN_ROLE_NAMES.worker,
+    origin: 'builtin',
+    readOnly: false,
+    canDelegateTask: false,
+    canManageAssignments: false,
+    mcpPolicy: 'inherited',
+    modelInheritance: 'parent',
+    summary: 'Built-in bounded execution subagent for Supervisor `task` delegation.',
+    runtimeBoundaryNote:
+      'Built-in canonical role (`canonical-tool-policy.ts`): DELEGATION_TOOL_NAMES (`task`/`task_append`) stripped; never promoted to supervisor.',
+  }),
+  Object.freeze({
+    role: 'explore',
+    agentName: NATIVE_BUILTIN_ROLE_NAMES.explore,
+    origin: 'builtin',
+    readOnly: true,
+    canDelegateTask: false,
+    canManageAssignments: false,
+    mcpPolicy: 'inherited',
+    modelInheritance: 'parent',
+    summary: 'Built-in read-only repository investigation and evidence-gathering subagent.',
+    runtimeBoundaryNote:
+      'Built-in canonical role (`canonical-tool-policy.ts`): blocks write/edit/website_deploy/task*/Space-write/computer_*.',
+  }),
+  Object.freeze({
+    role: 'verifier',
+    agentName: NATIVE_BUILTIN_ROLE_NAMES.verifier,
+    origin: 'builtin',
+    readOnly: true,
+    canDelegateTask: false,
+    canManageAssignments: false,
+    mcpPolicy: 'inherited',
+    modelInheritance: 'explicit-or-parent',
+    summary: 'Built-in read-only independent verification subagent (supports explicit user-selected model/effort).',
+    runtimeBoundaryNote:
+      'Built-in canonical role (`canonical-tool-policy.ts`): blocks write/edit/website_deploy/task/task_append/Space-write/computer_*; model controlled via native task(model, effort) or subagentModelRules.',
+  }),
+]);
+
+export type RoleModelBindingStatus = 'configured' | 'inherited' | 'fallback' | 'unavailable';
+
+export interface RoleModelBindingResolution {
+  readonly role: RoleTierId;
+  readonly configuredModel?: AgentModelSpec;
+  readonly effectiveModel?: AgentModelSpec;
+  readonly status: RoleModelBindingStatus;
+  /** Set when a configured or inherited model key is absent from the active single model catalog (e.g. after switching Provider). */
+  readonly staleModelKey?: string;
+  readonly reason: string;
 }
 
 export interface CanonicalAgentSpec {
@@ -372,6 +584,197 @@ function mergeModelSpec(
   };
 }
 
+/**
+ * Resolves the effective model for lightweight Supervisor coordination.
+ * Explicitly inherits cheap `models.worker` by default and NEVER inherits `models.planner`.
+ */
+export function resolveSupervisorModelSpec(
+  models?: FourTierModelConfig,
+): AgentModelSpec | undefined {
+  return mergeModelSpec(models?.worker, models?.supervisor);
+}
+
+/**
+ * Resolves the user-configured independent verification model for built-in `verifier`.
+ * Returns `undefined` when unconfigured so native `verifier` inherits parent/subagent model rules
+ * rather than silently inflating cost to `models.planner`.
+ */
+export function resolveVerifierModelSpec(
+  models?: FourTierModelConfig,
+): AgentModelSpec | undefined {
+  if (!models?.verifier) return undefined;
+  return mergeModelSpec(undefined, models.verifier);
+}
+
+function isModelAvailableInCatalog(
+  spec: AgentModelSpec | undefined,
+  availableModels: ReadonlySet<string> | undefined,
+): boolean {
+  const modelKey = spec?.model?.trim();
+  if (!modelKey) return false;
+  if (!availableModels) return true;
+  return availableModels.has(modelKey);
+}
+
+/**
+ * Resolves a role's effective model against the single active model catalog (`availableModels`).
+ * - Surfaces stale/invalidated model references explicitly after Provider switches (`staleModelKey`).
+ * - Never silently escalates non-planner roles (`worker`, `worker-lite`, `worker-full`, `supervisor`,
+ *   `explore`, `verifier`, `bunny`) to the expensive `models.planner` model on failure.
+ */
+export function resolveRoleModelBinding(input: {
+  readonly role: RoleTierId;
+  readonly models?: FourTierModelConfig;
+  /** Active source-qualified model keys (`<providerId>/<modelId>`) from the single runtime catalog. */
+  readonly availableModels?: ReadonlySet<string>;
+  /** Safe low-cost runtime default/parent model used when a role inherits or falls back cleanly. */
+  readonly fallbackModel?: AgentModelSpec;
+}): RoleModelBindingResolution {
+  const { role, models, availableModels, fallbackModel } = input;
+
+  const explicitSpec: AgentModelSpec | undefined = (() => {
+    switch (role) {
+      case 'bunny':
+        return models?.bunny;
+      case 'planner':
+        return models?.planner;
+      case 'worker-lite':
+        return models?.worker;
+      case 'worker-full':
+        return models?.workerFull;
+      case 'supervisor':
+        return models?.supervisor;
+      case 'verifier':
+        return models?.verifier;
+      case 'worker':
+      case 'explore':
+        return undefined;
+    }
+  })();
+
+  const inheritedSpec: AgentModelSpec | undefined = (() => {
+    switch (role) {
+      case 'worker-full':
+      case 'supervisor':
+        // Explicitly inherit cheap worker model, NEVER planner.
+        return models?.worker;
+      case 'worker':
+      case 'explore':
+      case 'verifier':
+        return fallbackModel ?? models?.worker;
+      default:
+        return undefined;
+    }
+  })();
+
+  const dedicatedPlannerModelKey = (() => {
+    const plannerKey = models?.planner?.model?.trim();
+    if (!plannerKey) return undefined;
+    if (plannerKey === models?.worker?.model?.trim() || plannerKey === models?.bunny?.model?.trim()) {
+      return undefined;
+    }
+    return plannerKey;
+  })();
+
+  const safeFallback: AgentModelSpec | undefined = (() => {
+    const candidates: Array<AgentModelSpec | undefined> =
+      role === 'planner'
+        ? [fallbackModel]
+        : [models?.worker, models?.bunny, fallbackModel];
+    for (const candidate of candidates) {
+      const key = candidate?.model?.trim();
+      if (!key) continue;
+      if (explicitSpec?.model?.trim() && key === explicitSpec.model.trim()) continue;
+      // Never silently escalate non-planner roles onto a dedicated expensive Planner model.
+      if (role !== 'planner' && dedicatedPlannerModelKey && key === dedicatedPlannerModelKey) {
+        continue;
+      }
+      if (isModelAvailableInCatalog(candidate, availableModels)) {
+        return candidate;
+      }
+    }
+    return undefined;
+  })();
+
+  if (explicitSpec?.model?.trim()) {
+    const key = explicitSpec.model.trim();
+    if (isModelAvailableInCatalog(explicitSpec, availableModels)) {
+      return {
+        role,
+        configuredModel: explicitSpec,
+        effectiveModel: explicitSpec,
+        status: 'configured',
+        reason: `Role "${role}" uses configured model ${key}.`,
+      };
+    }
+    if (safeFallback) {
+      return {
+        role,
+        configuredModel: explicitSpec,
+        effectiveModel: safeFallback,
+        status: 'fallback',
+        staleModelKey: key,
+        reason: `Configured model "${key}" for role "${role}" is unavailable in active catalog; falling back to ${safeFallback.model}.`,
+      };
+    }
+    return {
+      role,
+      configuredModel: explicitSpec,
+      status: 'unavailable',
+      staleModelKey: key,
+      reason: `Configured model "${key}" for role "${role}" is unavailable in active catalog and no safe fallback model exists.`,
+    };
+  }
+
+  if (inheritedSpec?.model?.trim()) {
+    const mergedInherited = mergeModelSpec(inheritedSpec, explicitSpec);
+    const key = mergedInherited?.model?.trim() ?? inheritedSpec.model.trim();
+    if (isModelAvailableInCatalog(mergedInherited, availableModels)) {
+      return {
+        role,
+        ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
+        effectiveModel: mergedInherited,
+        status: 'inherited',
+        reason: `Role "${role}" inherits model ${key}.`,
+      };
+    }
+    if (safeFallback) {
+      return {
+        role,
+        ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
+        effectiveModel: safeFallback,
+        status: 'fallback',
+        staleModelKey: key,
+        reason: `Inherited model "${key}" for role "${role}" is unavailable in active catalog; falling back to ${safeFallback.model}.`,
+      };
+    }
+    return {
+      role,
+      ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
+      status: 'unavailable',
+      staleModelKey: key,
+      reason: `Inherited model "${key}" for role "${role}" is unavailable in active catalog and no safe fallback model exists.`,
+    };
+  }
+
+  if (isModelAvailableInCatalog(fallbackModel, availableModels)) {
+    return {
+      role,
+      ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
+      effectiveModel: fallbackModel,
+      status: 'inherited',
+      reason: `Role "${role}" inherits runtime default model ${fallbackModel!.model}.`,
+    };
+  }
+
+  return {
+    role,
+    ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
+    status: 'unavailable',
+    reason: `No runnable model is configured or available in active catalog for role "${role}".`,
+  };
+}
+
 export function buildPlannerAgentSpec(
   models?: FourTierModelConfig,
   defaultWorkspaceDir?: string,
@@ -391,8 +794,14 @@ export function buildPlannerAgentSpec(
       '',
       'Responsibilities:',
       '- Investigate complex, ambiguous, or multi-file tasks strictly using read-only inspection tools.',
-      '- Never modify files, run mutating shell commands, or assume external plugin access.',
-      '- Return a concise, concrete execution plan with exact file paths, risks, recommended worker agent(s), required MCP server names (if any), and verifiable acceptance criteria.',
+      '- Never modify files, run mutating shell commands, invoke task delegation tools, or assume external plugin access.',
+      '- Return a concise, structured human-readable plan containing:',
+      '  1. Goal, constraints, and authorization boundaries (echoing user words and context).',
+      '  2. Concrete work breakdown with exact file paths, disjoint write scopes, dependencies, and recommended agent/MCP allowlist (if any).',
+      '  3. Verifiable acceptance criteria for independent read-only verification (`verifier`).',
+      '  4. Replan triggers (key assumptions that, if violated, require owner `task_append` replanning).',
+      '  5. Optional independent split suggestions (advisory only for Bunny; never auto-expand scope or dispatch sibling tasks).',
+      '- For long plans, return the full markdown in your native result so an authorized writer/owner can persist it as a native artifact if needed.',
     ].join('\n'),
   };
 }
@@ -408,14 +817,16 @@ export function buildWorkerLiteAgentSpec(
       'Default low-overhead execution worker with filesystem, search, bash, and PTC run_code (0 plugins by default; supports per-dispatch mcpServers allowlist).',
     ...modelFields(models?.worker),
     tools: [...WORKER_LITE_TOOLS],
+    disallowedTools: [...WORKER_DISALLOWED_TOOLS],
     mcpServers: [],
     ...(defaultWorkspaceDir ? { defaultWorkspaceDir } : {}),
     systemPrompt: [
       'You are Worker Lite, the default execution specialist for Tiny Bunny.',
       '',
       'Responsibilities:',
-      '- Execute clearly scoped file edits, commands, searches, code changes, and data processing.',
+      '- Execute clearly scoped file edits, commands, searches, code changes, and data processing within your assigned write boundary.',
       '- By default you run with zero plugin MCP overhead; when dispatched with specific mcpServers, use only those mounted servers.',
+      '- You do not hold delegation or assignment tools; never attempt to spawn or append to other tasks.',
       '- Verify your changes before reporting back with concise evidence and deliverable paths.',
     ].join('\n'),
   };
@@ -432,13 +843,16 @@ export function buildWorkerFullAgentSpec(
     description:
       'Full-capability fallback worker with unrestricted plugin MCP access for multi-plugin tasks.',
     ...modelFields(effectiveModel),
-    // tools & mcpServers deliberately omitted so runtime ceiling and all enabled MCP plugins remain available.
+    // tools & mcpServers deliberately omitted so runtime ceiling and all enabled MCP plugins remain available;
+    // task delegation tools remain explicitly denied as defense-in-depth.
+    disallowedTools: [...WORKER_DISALLOWED_TOOLS],
     ...(defaultWorkspaceDir ? { defaultWorkspaceDir } : {}),
     systemPrompt: [
       'You are Worker Full, the full-plugin fallback execution specialist for Tiny Bunny.',
       '',
       'Responsibilities:',
       '- Handle complex tasks that require multiple or exploratory plugin/MCP integrations beyond a narrow on-demand allowlist.',
+      '- You do not hold delegation or assignment tools; respect assigned write boundaries.',
       '- Keep tool usage focused, avoid redundant plugin calls, and verify outputs before reporting back.',
     ].join('\n'),
   };
