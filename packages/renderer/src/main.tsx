@@ -651,11 +651,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         }
         if (!historyBootstrappedRef.current) {
           historyBootstrappedRef.current = true
-          const initialProjectId = snapshot.state.bunny.projectId?.trim()
-          void refreshHistory(
-            '',
-            initialProjectId ? { projectId: initialProjectId } : undefined,
-          )
+          const initialProjectId = snapshot.state.bunny.projectId?.trim() ?? '__default__'
+          void refreshHistory('', { projectId: initialProjectId })
         } else {
           const activeReq = latestHistoryRequestRef.current
           void refreshHistory(activeReq.query, activeReq.options)
@@ -972,6 +969,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   const enter = useCallback(
     (next?: MiniApp) => {
+      setFocusedMessageId(null)
       setAppId(next?.id)
       show(undefined)
       toggle(false)
@@ -1039,11 +1037,12 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       )
       if (location.source.kind === 'bunny') {
         const isActiveSegment = shellRef.current.bunny.segmentId === location.segmentId
-        if (isActiveSegment) {
+        const messagePresent = Boolean(
+          targetMsgId && shellRef.current.bunny.messages.some(m => m.id === targetMsgId),
+        )
+        if (isActiveSegment && messagePresent && targetMsgId) {
           enter(undefined)
-          if (targetMsgId) {
-            setFocusedMessageId(targetMsgId)
-          }
+          setFocusedMessageId(targetMsgId)
           notify('已定位到 Bunny 当前分段中的该轮次')
           return { mode: 'jumped-active' }
         }
@@ -1052,11 +1051,18 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       const targetAppId = location.source.appId
       const targetApp = shellRef.current.board.miniapps.find(a => a.id === targetAppId)
       const currentDetail = shellRef.current.details[targetAppId]
-      if (targetApp && currentDetail && currentDetail.segmentId === location.segmentId) {
+      const messagePresent = Boolean(
+        targetMsgId && currentDetail?.messages.some(m => m.id === targetMsgId),
+      )
+      if (
+        targetApp &&
+        currentDetail &&
+        currentDetail.segmentId === location.segmentId &&
+        messagePresent &&
+        targetMsgId
+      ) {
         enter(targetApp)
-        if (targetMsgId) {
-          setFocusedMessageId(targetMsgId)
-        }
+        setFocusedMessageId(targetMsgId)
         notify(`已定位到小程序「${targetApp.name}」当前分段中的该轮次`)
         return { mode: 'jumped-active' }
       }
@@ -1081,10 +1087,11 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       return { ...prev, bunny: current ? `${current}\n${trimmed}` : trimmed }
     })
     setAppId(undefined)
+    show(undefined)
     toggle(false)
     setComposerFocusSeq(seq => seq + 1)
     notify('已填入 Bunny 输入框，请确认后发送')
-  }, [])
+  }, [show])
 
   const handleFocusPendingCard = useCallback(() => {
     setAppId(undefined)

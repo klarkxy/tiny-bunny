@@ -79,6 +79,8 @@ const MAX_LOCATE_CONTEXT_RADIUS = 20;
 const PURE_HISTORY_FILE_QUEUES = new Map<string, Promise<void>>();
 const PURE_HISTORY_FILE_INSTANCES = new Map<string, Set<WeakRef<PureHistoryStore>>>();
 const PURE_HISTORY_FILE_SEQ = new Map<string, number>();
+const PURE_HISTORY_TAIL_NEEDS_REPAIR = new Set<string>();
+const UNSCOPED_PROJECT_FILTER = '__default__';
 
 function registerPureHistoryInstance(canonicalFilePath: string, instance: PureHistoryStore): void {
   let set = PURE_HISTORY_FILE_INSTANCES.get(canonicalFilePath);
@@ -480,6 +482,31 @@ function stripForbiddenTagsLinear(
     return next;
   };
 
+  // Lazy O(N) backtick run index by run length so messages containing many distinct
+  // backtick lengths never scan quadratically when matching inline code spans.
+  let backtickNextByPos: Map<number, number> | undefined;
+  const ensureBacktickIndex = (): Map<number, number> => {
+    if (backtickNextByPos) return backtickNextByPos;
+    backtickNextByPos = new Map<number, number>();
+    const openRunStartByLen = new Map<number, number>();
+    let p = 0;
+    while (p < raw.length) {
+      if (raw[p] !== '`') {
+        const nxt = raw.indexOf('`', p + 1);
+        if (nxt < 0) break;
+        p = nxt;
+      }
+      const start = p;
+      while (p < raw.length && raw[p] === '`') p += 1;
+      const len = p - start;
+      const prevStart = openRunStartByLen.get(len);
+      if (prevStart !== undefined) {
+        backtickNextByPos.set(prevStart, p);
+      }
+      openRunStartByLen.set(len, start);
+    }
+    return backtickNextByPos;
+  };
   const isStartOfCommonMarkFence = (pos: number): boolean => {
     let spaces = 0;
     let p = pos - 1;
@@ -537,22 +564,8 @@ function stripForbiddenTagsLinear(
         while (i + tickLen < raw.length && raw[i + tickLen] === '`') {
           tickLen += 1;
         }
-        const delimiter = '`'.repeat(tickLen);
-        let searchFrom = i + tickLen;
-        let closedAt = -1;
-        while (searchFrom < raw.length) {
-          const candidate = raw.indexOf(delimiter, searchFrom);
-          if (candidate < 0) break;
-          const beforeOk = candidate === 0 || raw[candidate - 1] !== '`';
-          const afterOk =
-            candidate + tickLen >= raw.length || raw[candidate + tickLen] !== '`';
-          if (beforeOk && afterOk) {
-            closedAt = candidate + tickLen;
-            break;
-          }
-          searchFrom = candidate + 1;
-        }
-        if (closedAt > 0) {
+        const closedAt = ensureBacktickIndex().get(i);
+        if (closedAt !== undefined && closedAt > i + tickLen) {
           i = closedAt;
           continue;
         }
@@ -653,10 +666,18 @@ export function sanitizePureHistoryText(
   options?: { readonly mode?: 'strict' | 'user' },
 ): string {
   if (!raw) return '';
-  if (options?.mode === 'user') {
-    return stripForbiddenTagsLinear(raw, INTERNAL_CONTROL_HISTORY_TAGS, true);
+  const tags =
+    options?.mode === 'user' ? INTERNAL_CONTROL_HISTORY_TAGS : ALL_FORBIDDEN_PURE_HISTORY_TAGS;
+  const preserveCode = options?.mode === 'user';
+  // Run to a bounded fixed point so splicing removed fragments (e.g. `<thi<think/>nk>`)
+  // is strictly idempotent across initial append and subsequent disk reload.
+  let current = stripForbiddenTagsLinear(raw, tags, preserveCode);
+  for (let pass = 0; pass < 4 && current.includes('<'); pass += 1) {
+    const next = stripForbiddenTagsLinear(current, tags, preserveCode);
+    if (next === current) break;
+    current = next;
   }
-  return stripForbiddenTagsLinear(raw, ALL_FORBIDDEN_PURE_HISTORY_TAGS, false);
+  return current;
 }
 
 /**
@@ -948,7 +969,6 @@ export class PureHistoryStore {
   private records: IndexedHistoryRecord[] = [];
   private seenIds = new Set<string>();
   private nextSeq = 0;
-  private tailNeedsRepair = false;
 
   constructor(options: PureHistoryStoreOptions) {
     const historyDir = path.join(options.dataDir, 'history');
@@ -1079,9 +1099,9 @@ export class PureHistoryStore {
         } else if (lastLineWasValid && rawBuf[rawBuf.length - 1] !== 0x0a) {
           appendFileSync(this.filePath, '\n', 'utf8');
         }
-        this.tailNeedsRepair = false;
+        PURE_HISTORY_TAIL_NEEDS_REPAIR.delete(this.canonicalFilePath);
       } catch (repairErr) {
-        this.tailNeedsRepair = true;
+        PURE_HISTORY_TAIL_NEEDS_REPAIR.add(this.canonicalFilePath);
         if (strictRepair) {
           throw repairErr;
         }
@@ -1144,9 +1164,9 @@ export class PureHistoryStore {
 
       if (accepted.length === 0) return [];
 
-      // If a prior partial write could not be rolled back, strictly repair the file tail
-      // before appending again so retries never glue onto an incomplete trailing JSON fragment.
-      if (this.tailNeedsRepair && existsSync(this.filePath)) {
+      // If a prior partial write on any instance targeting this file could not be rolled back,
+      // strictly repair the file tail before appending again so retries never glue onto a half-line.
+      if (PURE_HISTORY_TAIL_NEEDS_REPAIR.has(this.canonicalFilePath) && existsSync(this.filePath)) {
         this.readDurableRecordsFromDisk(true, true);
       }
 
@@ -1174,13 +1194,13 @@ export class PureHistoryStore {
               truncateSync(this.filePath, preAppendSize);
             }
           }
-          this.tailNeedsRepair = false;
+          PURE_HISTORY_TAIL_NEEDS_REPAIR.delete(this.canonicalFilePath);
         } catch {
-          this.tailNeedsRepair = true;
+          PURE_HISTORY_TAIL_NEEDS_REPAIR.add(this.canonicalFilePath);
           try {
             this.readDurableRecordsFromDisk(true, true);
           } catch {
-            // Keep `tailNeedsRepair = true` so the next append must repair cleanly before writing.
+            // Keep file marked for repair so the next append across any instance must repair first.
           }
         }
         throw writeErr;
@@ -1315,8 +1335,12 @@ export class PureHistoryStore {
       return false;
     }
     const projectIdFilter = normalizeOptionalId(options.projectId);
-    if (projectIdFilter && entry.projectId !== projectIdFilter) {
-      return false;
+    if (projectIdFilter) {
+      if (projectIdFilter === UNSCOPED_PROJECT_FILTER) {
+        if (entry.projectId !== undefined) return false;
+      } else if (entry.projectId !== projectIdFilter) {
+        return false;
+      }
     }
     const taskIdFilter = normalizeOptionalId(options.taskId);
     if (taskIdFilter && entry.taskId !== taskIdFilter) {

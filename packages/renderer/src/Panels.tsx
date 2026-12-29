@@ -262,8 +262,12 @@ export const Board = memo(function Board({
     projectMode: 'current' | 'all',
     projectIdOverride?: string,
   ): HistorySearchOptions | undefined => {
+    // Always enforce current-project/workspace scoping by default (`'__default__'` isolates
+    // unattached workspace records from granted projects so history never silently mixes projects).
     const effectiveProjectId =
-      projectMode === 'current' ? (projectIdOverride ?? activeProjectIdRef.current) : undefined
+      projectMode === 'current'
+        ? (projectIdOverride ?? activeProjectIdRef.current ?? '__default__')
+        : undefined
     if (scope === 'all' && !artifactsOnly && !effectiveProjectId) return undefined
     return {
       ...(scope !== 'all' ? { scope } : {}),
@@ -293,6 +297,9 @@ export const Board = memo(function Board({
   useEffect(() => {
     if (prevActiveProjectIdRef.current === activeProjectId) return
     prevActiveProjectIdRef.current = activeProjectId
+    locateSeqRef.current += 1
+    setLocateState({ status: 'idle' })
+    setArchivedSegmentView(null)
     const latest = latestHistoryFiltersRef.current
     if (latest.projectMode === 'current' && onQueryHistoryRef.current) {
       dispatchHistorySearch(
@@ -306,6 +313,7 @@ export const Board = memo(function Board({
 
   useEffect(() => {
     return () => {
+      locateSeqRef.current += 1
       const hadPending = searchTimerRef.current !== undefined
       if (hadPending) {
         clearTimeout(searchTimerRef.current)
@@ -318,9 +326,7 @@ export const Board = memo(function Board({
       ) {
         lastDispatchedQueryRef.current = ''
         lastDispatchedFilterDirtyRef.current = false
-        const defaultOpts = activeProjectIdRef.current
-          ? { projectId: activeProjectIdRef.current }
-          : undefined
+        const defaultOpts = { projectId: activeProjectIdRef.current ?? '__default__' }
         if (onQueryHistoryRef.current) {
           onQueryHistoryRef.current('', defaultOpts)
         } else {
@@ -435,10 +441,8 @@ export const Board = memo(function Board({
   }
 
   const formatHistoryQuoteText = (entry: HistoryEntry): string => {
-    const projectLabel = resolveProjectLabel(entry.projectId)
-    const meta = projectLabel
-      ? `${formatHistoryAuthor(entry)} · 项目：${projectLabel}`
-      : formatHistoryAuthor(entry)
+    const projectLabel = resolveProjectLabel(entry.projectId) ?? '默认工作区'
+    const meta = `${formatHistoryAuthor(entry)} · 项目：${projectLabel}`
     return `参考历史记录（${meta}）：${entry.text}`
   }
 
@@ -1116,24 +1120,20 @@ export const Board = memo(function Board({
                 >
                   含产物
                 </button>
-                {activeProjectId && (
-                  <>
-                    <button
-                      type="button"
-                      className={`mini-btn${historyProjectMode === 'current' ? ' primary-soft' : ''}`}
-                      onClick={() => handleProjectModeChange('current')}
-                    >
-                      当前项目
-                    </button>
-                    <button
-                      type="button"
-                      className={`mini-btn${historyProjectMode === 'all' ? ' primary-soft' : ''}`}
-                      onClick={() => handleProjectModeChange('all')}
-                    >
-                      跨项目
-                    </button>
-                  </>
-                )}
+                <button
+                  type="button"
+                  className={`mini-btn${historyProjectMode === 'current' ? ' primary-soft' : ''}`}
+                  onClick={() => handleProjectModeChange('current')}
+                >
+                  {activeProjectId ? '当前项目' : '当前工作区'}
+                </button>
+                <button
+                  type="button"
+                  className={`mini-btn${historyProjectMode === 'all' ? ' primary-soft' : ''}`}
+                  onClick={() => handleProjectModeChange('all')}
+                >
+                  跨项目
+                </button>
               </div>
             )}
             {historyError && (
@@ -1215,12 +1215,16 @@ export const Board = memo(function Board({
               </div>
             )}
             {onQueryHistory && historyPage ? (
-              historyPage.items.length > 0 ? (
+              historyQueryPending ? (
+                <p>正在搜索历史…</p>
+              ) : historyPage.items.length > 0 ? (
                 <div>
                   {historyPage.items.map(entry => {
                     const isExpanded =
                       locateState.status !== 'idle' && locateState.entryId === entry.id
-                    const entryProjectLabel = resolveProjectLabel(entry.projectId)
+                    const entryProjectLabel =
+                      resolveProjectLabel(entry.projectId) ??
+                      (historyProjectMode === 'all' ? '默认工作区' : undefined)
                     return (
                       <div key={entry.id} style={{ padding: '4px 0' }}>
                         <button

@@ -5418,7 +5418,7 @@ export async function runM1ServerVerify(options: {
           segmentId: 'seg-w3-s',
           role: 'assistant',
           phase: 'final',
-          text: '<think>A<tool_call path="a/>b">CROSSED_TOOL_SECRET</think>STILL_SECRET</tool_call><tool_call path=foo/>UNQUOTED_SLASH_SECRET</tool_call>VISIBLE_CROSSED_OK',
+          text: '<think>A<tool_call path="a/>b">CROSSED_TOOL_SECRET</think>STILL_SECRET</tool_call><tool_call path=foo/>UNQUOTED_SLASH_SECRET</tool_call>VISIBLE_CROSSED_OK<thi<think/>nk>SPLICED_SECRET',
           artifacts: [
             { id: 'art-clean-1', title: '<think>HIDDEN_ART_THINK</think>清洗后成果标题' },
             { id: 'art-drop-only-xml', title: '<tool_call>ONLY_XML_ART</tool_call>' },
@@ -5449,6 +5449,7 @@ export async function runM1ServerVerify(options: {
       assert.ok(!rawDiskAfterAdvanced.includes('CROSSED_TOOL_SECRET'));
       assert.ok(!rawDiskAfterAdvanced.includes('STILL_SECRET'));
       assert.ok(!rawDiskAfterAdvanced.includes('UNQUOTED_SLASH_SECRET'));
+      assert.ok(!rawDiskAfterAdvanced.includes('SPLICED_SECRET'));
       assert.ok(!rawDiskAfterAdvanced.includes('HIDDEN_ART_THINK'));
       assert.ok(!rawDiskAfterAdvanced.includes('ONLY_XML_ART'));
       assert.ok(!rawDiskAfterAdvanced.includes('SYS_HIDE'));
@@ -6248,6 +6249,11 @@ export async function runM1ServerVerify(options: {
           })
         ).json<HistorySearchPage>();
         assert.equal(
+          isoTurn2Hist.items.length,
+          1,
+          'Isolated workspace turn must be archived and queryable',
+        );
+        assert.equal(
           isoTurn2Hist.items[0]?.projectId,
           undefined,
           'Segment pinned to isolated default workspace must NOT be hijacked by a later folder grant',
@@ -6328,9 +6334,32 @@ export async function runM1ServerVerify(options: {
           })
         ).json<HistorySearchPage>();
         assert.equal(
+          seg2Turn2Hist.items.length,
+          1,
+          'Pinned f-proj-a turn must be archived and queryable',
+        );
+        assert.equal(
           seg2Turn2Hist.items[0]?.projectId,
           'f-proj-a',
           'Revoking first folder and granting another mid-segment must keep the segment pinned to f-proj-a',
+        );
+
+        // Verify `__default__` project filter isolates unattached default-workspace entries from granted projects.
+        const defaultOnlyHist = (
+          await rawHttpRequest({
+            port: pinServer.port,
+            method: 'GET',
+            path: '/v1/history/query?projectId=__default__',
+            headers: authHeaders(pinServer.ownerToken, pinServer.port),
+          })
+        ).json<HistorySearchPage>();
+        assert.ok(
+          defaultOnlyHist.items.some((e) => e.text.includes('PIN_ISO_TURN_2_MUST_STAY_UNATTACHED')),
+          'projectId=__default__ must return isolated default-workspace entries',
+        );
+        assert.ok(
+          defaultOnlyHist.items.every((e) => e.projectId === undefined),
+          'projectId=__default__ must strictly exclude granted-project entries',
         );
       } finally {
         await pinServer.close().catch(() => undefined);

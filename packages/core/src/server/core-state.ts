@@ -121,6 +121,7 @@ import {
   createTerminationHistoryEntry,
   extractPureHistoryEntries,
   sanitizeHistoryEntry,
+  sanitizePureHistoryText,
   type PureHistoryExtractMetadata,
 } from '../history/pure-history-store.js';
 import {
@@ -801,6 +802,7 @@ function createInitialPersistedState(): PersistedCoreState {
 
 const MAX_PROJECTED_BUNNY_RUNTIME_IDS = 500;
 const MAX_PENDING_HISTORY_ENTRIES = 2_000;
+const MAX_NON_RECONSTRUCTABLE_PENDING_HISTORY_ENTRIES = 10_000;
 const MAX_DELETED_HISTORY_ENTRY_IDS = 4_000;
 const MSG_TYPE_SYSTEM_EVENT = 3;
 
@@ -1692,7 +1694,7 @@ export class TinyBunnyCoreEngine {
     }
     for (const pendingEntry of this.state.pendingHistoryEntries) {
       if (this.deletedHistoryEntryIds.has(pendingEntry.id)) continue;
-      if (this.pendingHistoryRetryEntries.size >= MAX_PENDING_HISTORY_ENTRIES) break;
+      if (this.pendingHistoryRetryEntries.size >= MAX_NON_RECONSTRUCTABLE_PENDING_HISTORY_ENTRIES) break;
       if (!this.pendingHistoryRetryEntries.has(pendingEntry.id)) {
         this.pendingHistoryRetryEntries.set(pendingEntry.id, pendingEntry);
       }
@@ -2148,12 +2150,12 @@ export class TinyBunnyCoreEngine {
           ? parsed.pendingHistoryEntries
               .map((raw) => sanitizeHistoryEntry(raw))
               .filter((entry): entry is HistoryEntry => Boolean(entry))
-              .slice(-MAX_PENDING_HISTORY_ENTRIES)
+              .slice(-MAX_NON_RECONSTRUCTABLE_PENDING_HISTORY_ENTRIES)
           : [],
         unadmittedStartupSteerMessageIds: Array.isArray(parsed.unadmittedStartupSteerMessageIds)
-          ? parsed.unadmittedStartupSteerMessageIds
-              .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-              .slice(-MAX_PENDING_HISTORY_ENTRIES)
+          ? parsed.unadmittedStartupSteerMessageIds.filter(
+              (id): id is string => typeof id === 'string' && id.trim().length > 0,
+            )
           : [],
         ...(parsed.bunnySegmentProjectId === null
           ? { bunnySegmentProjectId: null }
@@ -3840,9 +3842,12 @@ export class TinyBunnyCoreEngine {
     host: TinyBunnyRuntimeHost,
     appId: string,
     segmentId: string,
-  ): Promise<MiniAppHiddenRuntimeSession> {
+  ): Promise<{ readonly binding: MiniAppHiddenRuntimeSession; readonly pinnedProjectId: string | null }> {
     const agentName = await this.ensureMiniAppDetailAgentRegistered(host, appId);
-    const { workspaceDir } = this.resolveEffectiveChatWorkspace();
+    const { workspaceDir, isDefaultWorkspace } = this.resolveEffectiveChatWorkspace();
+    const pinnedProjectId = isDefaultWorkspace
+      ? null
+      : this.resolveWorkspaceDirToProjectId(workspaceDir);
 
     let runtimeSessionId: string | undefined;
     if (this.runtimeLifecycleBridgeOverride?.createHiddenSession) {
@@ -3881,9 +3886,12 @@ export class TinyBunnyCoreEngine {
     }
 
     return {
-      runtimeSessionId,
-      segmentId,
-      agentName,
+      binding: {
+        runtimeSessionId,
+        segmentId,
+        agentName,
+      },
+      pinnedProjectId,
     };
   }
 
@@ -3928,11 +3936,8 @@ export class TinyBunnyCoreEngine {
     if (inflight) return inflight;
 
     const createPromise = (async () => {
-      const candidateBase = await this.createCandidateMiniAppHiddenSession(
-        host,
-        appId,
-        targetSegmentId,
-      );
+      const { binding: candidateBase, pinnedProjectId } =
+        await this.createCandidateMiniAppHiddenSession(host, appId, targetSegmentId);
       const currentDetail = this.ensureMiniAppDetail(appId);
       const needsReplay =
         currentDetail.segmentId === targetSegmentId &&
@@ -3941,6 +3946,10 @@ export class TinyBunnyCoreEngine {
         ? { ...candidateBase, needsContextReplay: true }
         : candidateBase;
       if (this.currentSegmentId({ kind: 'miniapp', appId }) === targetSegmentId) {
+        if (getOwn(this.state.miniAppSegmentProjectIds, appId) === undefined) {
+          this.state.miniAppSegmentProjectIds[appId] = pinnedProjectId;
+          this.persistState();
+        }
         this.commitMiniAppHiddenSession(appId, candidate);
       }
       return candidate;
@@ -4458,8 +4467,6 @@ export class TinyBunnyCoreEngine {
       staged.push(sanitized);
       if (this.pendingHistoryRetryEntries.has(sanitized.id)) continue;
       if (this.pendingHistoryRetryEntries.size >= MAX_PENDING_HISTORY_ENTRIES) {
-        // When full, evict the oldest reconstructable user/reply entry to retain non-reconstructable
-        // termination/report records durably.
         if (isNonReconstructable(sanitized)) {
           for (const [existingId, existingEntry] of this.pendingHistoryRetryEntries.entries()) {
             if (!isNonReconstructable(existingEntry)) {
@@ -4467,6 +4474,15 @@ export class TinyBunnyCoreEngine {
               break;
             }
           }
+          // Retain non-reconstructable termination/report records even when all 2,000 normal slots
+          // are occupied by prior reports/terminations (bounded at 10,000 total).
+          if (
+            this.pendingHistoryRetryEntries.size < MAX_NON_RECONSTRUCTABLE_PENDING_HISTORY_ENTRIES
+          ) {
+            this.pendingHistoryRetryEntries.set(sanitized.id, sanitized);
+            dirty = true;
+          }
+          continue;
         }
       }
       if (this.pendingHistoryRetryEntries.size < MAX_PENDING_HISTORY_ENTRIES) {
@@ -4542,12 +4558,17 @@ export class TinyBunnyCoreEngine {
         await this.history.deleteEntries(concurrentlyDeletedIds).catch(() => undefined);
       }
     } catch {
-      // Entries remain durably staged in `pendingHistoryRetryEntries` & `state.json`
-      // for automatic retry on the next archive, turn-over, shutdown, or Core restart.
+      // Ensure any non-reconstructable overflow entries from `batch` remain durably staged
+      // across failed writes for automatic retry on the next archive, turn-over, shutdown, or restart.
+      this.stagePendingHistoryEntries(batch);
     }
   }
 
-  private async archiveInterruptedTurnSnapshot(
+  /**
+   * Synchronously constructs and stages allowlisted user + termination entries for an interrupted
+   * or stopped turn so callers can commit status + `pendingHistoryEntries` in ONE atomic `persistState()`.
+   */
+  private prepareAndStageInterruptedTurnEntries(
     ctx: {
       readonly source: Conversation;
       readonly userMessage: ChatMessage;
@@ -4565,9 +4586,10 @@ export class TinyBunnyCoreEngine {
     options: {
       readonly reason: 'aborted' | 'interrupted';
       readonly summary: string;
+      readonly persist?: boolean;
     },
-  ): Promise<void> {
-    if (ctx.terminationArchived) return;
+  ): HistoryEntry[] {
+    if (ctx.terminationArchived) return [];
     const activeSegment =
       ctx.source.kind === 'bunny' ? this.state.bunny : this.state.details[ctx.source.appId];
     if (
@@ -4579,7 +4601,7 @@ export class TinyBunnyCoreEngine {
     ) {
       ctx.terminationArchived = true;
       ctx.archivedSnapshotTaken = true;
-      return;
+      return [];
     }
     ctx.terminationArchived = true;
     ctx.archivedSnapshotTaken = true;
@@ -4613,7 +4635,35 @@ export class TinyBunnyCoreEngine {
       ...(ctx.turnId ? { turnId: ctx.turnId } : {}),
     });
     const entries = terminationEntry ? [...extracted, terminationEntry] : extracted;
-    this.stagePendingHistoryEntries(entries);
+    this.stagePendingHistoryEntries(entries, { persist: options.persist !== false });
+    return entries;
+  }
+
+  private async archiveInterruptedTurnSnapshot(
+    ctx: {
+      readonly source: Conversation;
+      readonly userMessage: ChatMessage;
+      readonly userMessageIds: ReadonlySet<string>;
+      readonly userMessages: ReadonlyMap<string, ChatMessage>;
+      readonly assistantId: string;
+      readonly segmentId: string;
+      readonly folders: readonly FolderRef[];
+      readonly projectId?: string;
+      readonly sessionId?: string;
+      readonly turnId?: string;
+      archivedSnapshotTaken: boolean;
+      terminationArchived: boolean;
+    },
+    options: {
+      readonly reason: 'aborted' | 'interrupted';
+      readonly summary: string;
+    },
+  ): Promise<void> {
+    const entries = this.prepareAndStageInterruptedTurnEntries(ctx, {
+      ...options,
+      persist: true,
+    });
+    if (entries.length === 0) return;
     await this.archiveHistoryEntriesResilient(entries);
   }
 
@@ -6513,9 +6563,7 @@ export class TinyBunnyCoreEngine {
                   })
                   .catch(() => undefined);
                 // Remove the unadmitted placeholder message from the active segment and move it
-                // atomically into Core's queue so dequeuing creates a single history record.
-                this.unadmittedStartupSteerMessageIds.delete(pending.messageId);
-                liveArchiveCtx?.pendingStartupSteerIds.delete(pending.messageId);
+                // atomically into Core's queue; ONLY mutate in-memory unadmitted set AFTER writeJsonAtomic succeeds!
                 const convId = toPublicConversationId(source);
                 const currentQueue = this.getQueueRecordSnapshot(convId);
                 const queuedMsg: QueuedMessage = {
@@ -6546,11 +6594,14 @@ export class TinyBunnyCoreEngine {
                         },
                       }
                     : this.state.details;
+                const nextUnadmitted = [...this.unadmittedStartupSteerMessageIds].filter(
+                  (id) => id !== pending.messageId,
+                );
                 const nextState: PersistedCoreState = {
                   ...this.state,
                   bunny: nextBunny,
                   details: nextDetails,
-                  unadmittedStartupSteerMessageIds: [...this.unadmittedStartupSteerMessageIds],
+                  unadmittedStartupSteerMessageIds: nextUnadmitted,
                   queues: {
                     ...this.state.queues,
                     [convId]: {
@@ -6561,6 +6612,8 @@ export class TinyBunnyCoreEngine {
                 };
                 writeJsonAtomic(this.statePath, nextState);
                 this.state = nextState;
+                this.unadmittedStartupSteerMessageIds.delete(pending.messageId);
+                liveArchiveCtx?.pendingStartupSteerIds.delete(pending.messageId);
                 this.emitQueueChanged(convId);
               } else {
                 // Runtime confirmed admission into this turn -> promote into Pure History.
@@ -6731,8 +6784,10 @@ export class TinyBunnyCoreEngine {
           }
         }
 
-        // Only commit a `final` assistant reply and advance the queue when the stream completed cleanly (`[DONE]`).
-        if (sawDone && resolvedText.length > 0) {
+        // Only commit a `final` assistant reply when the stream completed cleanly AND produced
+        // non-empty user-visible text (not solely `<think>` / `<tool_call>` wrappers).
+        const pureVisibleReply = sanitizePureHistoryText(resolvedText, { mode: 'strict' });
+        if (sawDone && pureVisibleReply.length > 0) {
           const finalReplyMsg: ChatMessage = {
             id: assistantId,
             at: new Date().toISOString(),
@@ -7462,6 +7517,7 @@ export class TinyBunnyCoreEngine {
       }
 
       let candidateHiddenSession: MiniAppHiddenRuntimeSession | undefined;
+      let candidatePinnedProjectId: string | null | undefined;
       let syncedStagedPlugins = false;
       if (this.runtimeHost) {
         try {
@@ -7480,11 +7536,13 @@ export class TinyBunnyCoreEngine {
           };
         }
         try {
-          candidateHiddenSession = await this.createCandidateMiniAppHiddenSession(
+          const created = await this.createCandidateMiniAppHiddenSession(
             this.runtimeHost,
             appId,
             nextSegmentId,
           );
+          candidateHiddenSession = created.binding;
+          candidatePinnedProjectId = created.pinnedProjectId;
         } catch {
           if (syncedStagedPlugins) {
             await this.rollbackAppDetailsSync(this.runtimeHost, appId);
@@ -7498,7 +7556,7 @@ export class TinyBunnyCoreEngine {
       } else if (hasSessionBridge) {
         try {
           const agentName = normalizeAppDetailAgentName(appId);
-          const { workspaceDir } = this.resolveEffectiveChatWorkspace();
+          const { workspaceDir, isDefaultWorkspace } = this.resolveEffectiveChatWorkspace();
           const created = await this.runtimeLifecycleBridgeOverride!.createHiddenSession!({
             appId,
             agentName,
@@ -7512,6 +7570,9 @@ export class TinyBunnyCoreEngine {
             segmentId: nextSegmentId,
             agentName,
           };
+          candidatePinnedProjectId = isDefaultWorkspace
+            ? null
+            : this.resolveWorkspaceDirToProjectId(workspaceDir);
         } catch {
           return {
             status: 'failed',
@@ -7562,7 +7623,13 @@ export class TinyBunnyCoreEngine {
           (id) => !closedMsgIds.has(id),
         );
         const nextMiniAppProjectIds = { ...this.state.miniAppSegmentProjectIds };
-        delete nextMiniAppProjectIds[appId];
+        if (candidateHiddenSession && candidatePinnedProjectId !== undefined) {
+          // Pin the pre-created hidden session's exact workspace projectId immediately so folder-grant
+          // changes before the first turn never diverge from the bound runtime session!
+          nextMiniAppProjectIds[appId] = candidatePinnedProjectId;
+        } else {
+          delete nextMiniAppProjectIds[appId];
+        }
         const nextState: PersistedCoreState = {
           ...this.state,
           queues: nextQueues,
@@ -7811,6 +7878,7 @@ export class TinyBunnyCoreEngine {
 
       const conversationId = toMiniAppConversationId(appId);
       let candidateHiddenSession: MiniAppHiddenRuntimeSession | undefined;
+      let candidatePinnedProjectId: string | null | undefined;
       let syncedStagedPlugins = false;
       if (this.runtimeHost) {
         try {
@@ -7830,11 +7898,13 @@ export class TinyBunnyCoreEngine {
         }
         if (this.miniAppRuntimeSessions.has(appId)) {
           try {
-            candidateHiddenSession = await this.createCandidateMiniAppHiddenSession(
+            const created = await this.createCandidateMiniAppHiddenSession(
               this.runtimeHost,
               appId,
               nextSegmentId,
             );
+            candidateHiddenSession = created.binding;
+            candidatePinnedProjectId = created.pinnedProjectId;
           } catch (sessionError) {
             if (syncedStagedPlugins) {
               await this.rollbackAppDetailsSync(this.runtimeHost, appId);
@@ -7885,7 +7955,11 @@ export class TinyBunnyCoreEngine {
           (id) => !closedMsgIds.has(id),
         );
         const nextMiniAppProjectIds = { ...this.state.miniAppSegmentProjectIds };
-        delete nextMiniAppProjectIds[appId];
+        if (candidateHiddenSession && candidatePinnedProjectId !== undefined) {
+          nextMiniAppProjectIds[appId] = candidatePinnedProjectId;
+        } else {
+          delete nextMiniAppProjectIds[appId];
+        }
         const nextState: PersistedCoreState = {
           ...this.state,
           queues: nextQueues,
@@ -8871,24 +8945,42 @@ export class TinyBunnyCoreEngine {
           await activePromise.catch(() => undefined);
         }
       }
-      if (stopConfirmed) {
-        const currentController = this.activeTurnControllers.get(turnKey);
-        if (!currentController || currentController === targetController) {
-          this.setConversationStatus(source, STOPPED_STATUS);
-        }
-      }
+      let stagedStopEntries: HistoryEntry[] = [];
+      let needsPersist = false;
       if (interruptedTurn) {
         const archiveOptions = stopConfirmed
           ? {
               reason: 'aborted' as const,
               summary: '已按你的要求停止本轮处理。',
+              persist: false,
             }
           : {
               reason: 'interrupted' as const,
               summary: '已请求停止，但运行时未确认停止，执行结果未知。',
+              persist: false,
             };
+        stagedStopEntries = this.prepareAndStageInterruptedTurnEntries(
+          interruptedTurn,
+          archiveOptions,
+        );
+        if (stagedStopEntries.length > 0) {
+          needsPersist = true;
+        }
+      }
+      if (stopConfirmed) {
+        const currentController = this.activeTurnControllers.get(turnKey);
+        if (!currentController || currentController === targetController) {
+          this.setConversationStatus(source, STOPPED_STATUS, { persist: false });
+          needsPersist = true;
+        }
+      }
+      if (needsPersist) {
+        // Atomically persist STOPPED_STATUS + staged termination pendingHistoryEntries in ONE write!
+        this.persistState();
+      }
+      if (stagedStopEntries.length > 0) {
         this.scheduleHistoryArchiveTask(() =>
-          this.archiveInterruptedTurnSnapshot(interruptedTurn, archiveOptions),
+          this.archiveHistoryEntriesResilient(stagedStopEntries),
         );
       }
       if (!stopConfirmed) {
@@ -9074,11 +9166,33 @@ export class TinyBunnyCoreEngine {
     await Promise.allSettled(
       capturedTurns.map((entry) => entry.promise).filter((p): p is Promise<void> => Boolean(p)),
     );
+    const stagedStoppedEntries: HistoryEntry[] = [];
     for (const entry of capturedTurns) {
       if (this.activeTurnControllers.get(entry.key) === entry.controller) {
         this.activeTurnControllers.delete(entry.key);
         this.activeTurnExecutionKind.delete(entry.key);
       }
+      if (entry.archiveCtx) {
+        const confirmed = !unconfirmedKeys.has(entry.key);
+        const staged = this.prepareAndStageInterruptedTurnEntries(entry.archiveCtx, {
+          reason: confirmed ? 'aborted' : 'interrupted',
+          summary: confirmed
+            ? '已按你的要求停止本轮处理。'
+            : '已请求停止，但运行时未确认停止，执行结果未知。',
+          persist: false,
+        });
+        if (staged.length > 0) {
+          stagedStoppedEntries.push(...staged);
+        }
+      }
+    }
+    if (stagedStoppedEntries.length > 0) {
+      // Durably persist staged termination records BEFORE any subsequent status/task writes,
+      // and schedule resilient disk append immediately.
+      this.persistState();
+      this.scheduleHistoryArchiveTask(() =>
+        this.archiveHistoryEntriesResilient(stagedStoppedEntries),
+      );
     }
 
     const activeTaskIds = this.state.board.tasks
