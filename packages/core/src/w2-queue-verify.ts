@@ -2794,8 +2794,89 @@ export async function runW2QueueVerification(): Promise<void> {
           ['G6-P0-ROLLBACK-A', 'G6-P0-ROLLBACK-B'],
           'Partial turn-over cleanup failure MUST restore deleted item A before surviving item B in exact FIFO order without data loss or duplication (Margo P0 0fb57c36176c)',
         );
+
+        // Margo Round 3 P0 (`0fb57c36176c` recheck): an unattributed previously-projected item
+        // transiently omitted from pass-0 `listQueueMessages` MUST be fetched via `getQueueItem`
+        // BEFORE deletion so if a subsequent item's delete fails, it is ALSO faithfully restored!
+        const restoredItemA = qAfterPartialFail.messages.find((m) => m.text === 'G6-P0-ROLLBACK-A');
+        const restoredItemB = qAfterPartialFail.messages.find((m) => m.text === 'G6-P0-ROLLBACK-B');
+        assert.ok(restoredItemA && restoredItemB);
+        const g6NativeQueue = (server.engine as unknown as { nativeQueue: NativeQueueProjectionStore })
+          .nativeQueue;
+        g6NativeQueue.deleteItemMeta(restoredItemA.id);
+        g6NativeQueue.deleteItemMeta(restoredItemB.id);
+        const origListForP0Recheck = host.cliService.listQueueMessages.bind(host.cliService);
+        let p0ListPass = 0;
+        let p0DelCount = 0;
+        host.cliService.listQueueMessages = (async (req) => {
+          const res = await origListForP0Recheck(req);
+          p0ListPass += 1;
+          if (p0ListPass === 1) {
+            // Omit pass-0 listed items so targetIds comes purely from previouslyProjectedIds [A, B],
+            // forcing `getQueueItem(A)` snapshot before `deleteQueueItem(A)` succeeds and `deleteQueueItem(B)` fails!
+            return {
+              ...res,
+              items: [],
+            };
+          }
+          return res;
+        }) as typeof host.cliService.listQueueMessages;
+        host.cliService.deleteQueueItem = (async (req) => {
+          p0DelCount += 1;
+          if (req.itemId === restoredItemA.id) {
+            return origDelQ(req);
+          }
+          throw new Error('simulated sqlite busy after deleting unattributed omitted item A');
+        }) as typeof host.cliService.deleteQueueItem;
+        try {
+          const prepUnattr = (
+            await rawHttpRequest({
+              port: server.port,
+              method: 'POST',
+              path: '/v1/conversations/bunny/turn-over/prepare',
+              headers: authHeaders(server.ownerToken, server.port),
+            })
+          ).json<TurnOverConfirmation>();
+          const failUnattr = (
+            await rawHttpRequest({
+              port: server.port,
+              method: 'POST',
+              path: '/v1/conversations/bunny/turn-over',
+              headers: authHeaders(server.ownerToken, server.port),
+              body: JSON.stringify({ confirmationId: prepUnattr.confirmationId }),
+            })
+          ).json<TurnOverResult>();
+          assert.equal(failUnattr.status, 'failed');
+          assert.equal(failUnattr.code, 'reset-failed');
+          assert.ok(p0DelCount >= 2);
+        } finally {
+          host.cliService.listQueueMessages = origListForP0Recheck;
+          host.cliService.deleteQueueItem = origDelQ;
+        }
+        const qAfterUnattrRollback = (
+          await rawHttpRequest({
+            port: server.port,
+            method: 'GET',
+            path: '/v1/conversations/bunny/queue',
+            headers: authHeaders(server.ownerToken, server.port),
+          })
+        ).json<ConversationQueue>();
+        const unattrRollbackTexts = qAfterUnattrRollback.messages
+          .filter((m) => m.text.startsWith('G6-P0-ROLLBACK-'))
+          .map((m) => m.text);
+        assert.equal(
+          unattrRollbackTexts.length,
+          2,
+          'Unattributed transiently omitted item A MUST be snapshotted via getQueueItem before deletion and restored on partial failure (0fb57c36176c)',
+        );
+        assert.ok(
+          unattrRollbackTexts.includes('G6-P0-ROLLBACK-A') &&
+            unattrRollbackTexts.includes('G6-P0-ROLLBACK-B'),
+          'Both unattributed item A and surviving item B must be preserved after partial failure rollback',
+        );
+
         // Clean up the two paused test items before the active-turn abort test below.
-        let cleanQ = qAfterPartialFail;
+        let cleanQ = qAfterUnattrRollback;
         for (const m of cleanQ.messages) {
           const delRes = await rawHttpRequest({
             port: server.port,
@@ -2865,14 +2946,41 @@ export async function runW2QueueVerification(): Promise<void> {
           await withTimeout(server.engine.waitForIdle(), 'G6 waitForIdle after abort-fail test', 10_000);
         }
 
-        // Margo Round 2 P2 unit/store invariants:
-        //  - Collision-free buildInFlightOpId (`a5a644fbe469`)
+        // Margo Round 2 + Round 3 P1/P2 unit/store invariants:
+        //  - Collision-free buildInFlightOpId (`a5a644fbe469`) + lone UTF-16 surrogate safety (`a0bb20d85d8e`)
         assert.notEqual(
           buildInFlightOpId('miniapp:a-b', 'c'),
           buildInFlightOpId('miniapp:a', 'b-c'),
           'Hyphenated conversationId + requestId must never collide in inFlight op IDs (a5a644fbe469)',
         );
-        //  - Multi-line trailing host suffix stripped (`P2 #13`) while mid-body prose preserved (`9239db8cf840`, `1d578db03687`)
+        assert.ok(
+          buildInFlightOpId('bunny', 'req-\ud800-surrogate').startsWith('op-req:'),
+          'Lone UTF-16 surrogate in requestId must NOT throw URIError (a0bb20d85d8e)',
+        );
+        //  - P1 (`240fd8d218a4`): `repository` kind AND paths containing `]` must be detected & stripped!
+        const repoFolderRaw = '用户正文\n[Folders: my-repo (repository: /home/alice/private-repo)]';
+        assert.equal(
+          hasStructuredHostFolderSuffix(repoFolderRaw),
+          true,
+          'repository folder kind with host path must be detected for revocation (240fd8d218a4)',
+        );
+        assert.equal(
+          sanitizeFallbackNativeQueueText(repoFolderRaw),
+          '用户正文',
+          'repository folder kind host path must be stripped from public fallback projection (240fd8d218a4)',
+        );
+        const bracketPathRaw = '用户正文\n[Folders: docs (folder: /home/alice/project[2026]/docs)]';
+        assert.equal(
+          hasStructuredHostFolderSuffix(bracketPathRaw),
+          true,
+          'Folder path containing `]` must be detected for revocation (240fd8d218a4)',
+        );
+        assert.equal(
+          sanitizeFallbackNativeQueueText(bracketPathRaw),
+          '用户正文',
+          'Folder path containing `]` must be stripped from public fallback projection (240fd8d218a4)',
+        );
+        //  - Multi-line trailing host suffix stripped (`P2 #13`) while multi-paragraph prose preserved (`9239db8cf840`, `1d578db03687`)
         const sanitizedMultiLine = sanitizeFallbackNativeQueueText(
           '用户正文\n[Folders: 资料\n项目 (folder: /home/alice/private)]\n[Attachments: 报告\n2026 (file)]',
         );
@@ -2887,6 +2995,23 @@ export async function runW2QueueVerification(): Promise<void> {
           proseWithMarkers,
           'Mid-body prose mentioning [Folders: or [Attachments: must NEVER be truncated (9239db8cf840 / 1d578db03687)',
         );
+        const proseMultiParaFolders = '说明\n[Folders: 示例]\n请解释 (folder: path)\n[结束]';
+        assert.equal(
+          hasStructuredHostFolderSuffix(proseMultiParaFolders),
+          false,
+          'Multi-paragraph prose with closed [Folders: ...] line must NOT trigger folder revocation (9239db8cf840)',
+        );
+        assert.equal(
+          sanitizeFallbackNativeQueueText(proseMultiParaFolders),
+          proseMultiParaFolders,
+          'Multi-paragraph prose with closed [Folders: ...] line must NOT be truncated (9239db8cf840)',
+        );
+        const proseMultiParaAtts = '说明\n[Attachments: a (file)]\n请比较以下内容\n[示例]';
+        assert.equal(
+          sanitizeFallbackNativeQueueText(proseMultiParaAtts),
+          proseMultiParaAtts,
+          'Multi-paragraph prose with closed [Attachments: ...] line must NOT lose subsequent text (1d578db03687)',
+        );
         assert.equal(
           hasStructuredHostFolderSuffix(proseWithMarkers),
           false,
@@ -2897,13 +3022,20 @@ export async function runW2QueueVerification(): Promise<void> {
           true,
           'Trailing structured host [Folders: ... (folder: path)] block must be detected',
         );
-        //  - Verified review prefix stripping (`e322205a25e1`)
+        //  - Verified review prefix stripping including multi-line custom instructions (`e322205a25e1`)
         assert.equal(
           sanitizeFallbackNativeQueueText('[Code Review Request: local_changes]\n\nCheck diff', {
             hasReviewRequest: true,
           }),
           'Check diff',
           'Fallback projection must strip host review prefix when item.reviewRequest is present (e322205a25e1)',
+        );
+        assert.equal(
+          sanitizeFallbackNativeQueueText('[Code Review Request: line1\nline2]\n\nCheck diff', {
+            hasReviewRequest: true,
+          }),
+          'Check diff',
+          'Fallback projection must strip multi-line custom review prefix when item.reviewRequest is present (e322205a25e1)',
         );
         assert.equal(
           sanitizeFallbackNativeQueueText('[Code Review Request: local_changes]\n\nCheck diff', {
@@ -3019,16 +3151,65 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.equal(secondSync.changed, false, 'Concurrent event refresh already bumped revision -> no double bump (a52a9fe121ea)');
         assert.equal(store.getRevisionSeq('miniapp:rev-test'), revAfterEvent);
 
-        // `208dc6df0ab8`: unreadable existing private-queue-meta.json enters loadDegraded guard & refuses overwrite!
+        // `208dc6df0ab8` + `01ed45b3d0fb` + `db0288a76562`: unreadable existing private-queue-meta.json
+        // enters loadDegraded guard, refuses overwrite WITHOUT leaking raw path/JSON error, AND still
+        // allows read-only sanitized projection on non-empty queue!
         const degradedDir = path.join(runRoot, 'g6-degraded-store');
         mkdirSync(degradedDir, { recursive: true });
-        writeFileSync(path.join(degradedDir, 'private-queue-meta.json'), '{corrupted-json', 'utf8');
+        writeFileSync(path.join(degradedDir, 'private-queue-meta.json'), '{corrupted-secret-json', 'utf8');
         const degradedStore = new NativeQueueProjectionStore(degradedDir);
         assert.equal(degradedStore.isLoadDegraded(), true, 'Corrupted existing meta file must trigger loadDegraded guard (208dc6df0ab8)');
+        const degradedRead = degradedStore.applyUpstreamSnapshot('bunny', [
+          { itemId: 'deg-1', sessionId: 'sd', status: 'queued', source: 'api', content: 'VisibleInDegraded', createdAt: 1000 },
+        ]);
+        assert.equal(
+          degradedRead.queue.messages[0]?.text,
+          'VisibleInDegraded',
+          'Degraded read-only store must still project sanitized non-empty queue without throwing 500 (db0288a76562)',
+        );
         assert.throws(
           () => degradedStore.persist(),
-          /QUEUE_META_LOAD_DEGRADED/,
-          'loadDegraded store must refuse to overwrite existing private-queue-meta.json',
+          (err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            return (
+              !msg.includes('corrupted-secret-json') &&
+              !msg.includes(degradedDir) &&
+              (err as { code?: string; status?: number }).code === 'QUEUE_META_LOAD_DEGRADED' &&
+              (err as { status?: number }).status === 503
+            );
+          },
+          'loadDegraded persist() must throw 503 QUEUE_META_LOAD_DEGRADED without leaking host path or raw JSON snippet (01ed45b3d0fb)',
+        );
+
+        // `799c9731964c`: partially corrupted pendingTurnOverClears must enter loadDegraded instead of dropping items!
+        const corruptJournalDir = path.join(runRoot, 'g6-corrupt-journal-store');
+        mkdirSync(corruptJournalDir, { recursive: true });
+        writeFileSync(
+          path.join(corruptJournalDir, 'private-queue-meta.json'),
+          JSON.stringify({
+            schemaVersion: 1,
+            revisions: {},
+            items: {},
+            inFlight: {},
+            pendingTurnOverClears: {
+              'j-corrupt': {
+                id: 'j-corrupt',
+                conversationId: 'bunny',
+                sessionId: 's1',
+                segmentId: 'seg-1',
+                at: new Date().toISOString(),
+                deletedItems: [{ originalItemId: 'ok-1', originalIndex: 0, content: 'A', attachments: [] }, { broken: true }],
+              },
+            },
+            reconciledUnknownIds: [],
+          }),
+          'utf8',
+        );
+        const corruptJournalStore = new NativeQueueProjectionStore(corruptJournalDir);
+        assert.equal(
+          corruptJournalStore.isLoadDegraded(),
+          true,
+          'Partially corrupted pendingTurnOverClear journal must enter loadDegraded guard (799c9731964c)',
         );
 
         // `97576e446bd0`: outer-key vs inner-id mismatch must be rejected on load!

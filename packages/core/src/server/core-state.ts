@@ -1348,6 +1348,7 @@ export class TinyBunnyCoreEngine {
   >();
   private readonly activeNativeTurnObservers = new Set<Promise<void>>();
   private readonly nativeQueueRefreshChains = new Map<ConversationId, Promise<ConversationQueue>>();
+  private readonly activeSubmittingOpIds = new Set<string>();
   private bunnyMainSessionId?: string;
   private bunnyAgentName?: string;
   private activeOwnerToken?: string;
@@ -6692,43 +6693,87 @@ export class TinyBunnyCoreEngine {
     const currentSegmentId = this.currentSegmentId(source);
     const matchedIds = new Set<string>();
 
-    // 1. Recover any retained `inFlight` enqueue/steer ops (e.g., retained when startup
-    //    `listQueueMessages` failed or when an item was transiently `claimed` during startup).
-    const retainedOps = this.nativeQueue
+    // 1. Protect items currently mid-admission in live `sendConversationMessage` (`activeSubmittingOpIds`)
+    //    WITHOUT clearing their `inFlight` records (`bc6d042ca5b5`), so a concurrent `session.queue.updated`
+    //    event firing between `enqueueMessage` and `setItemMeta` NEVER misclassifies the freshly
+    //    submitted item as unattributed and deletes it!
+    const validatedByRetainedOpIds = new Set<string>();
+    const convInFlightOps = this.nativeQueue
       .listInFlightForConversation(conversationId)
       .filter(
         (op) =>
           op.sessionId === sessionId &&
           op.segmentId === currentSegmentId &&
+          !op.turnId &&
           (op.deliveryMode === 'enqueue' || op.deliveryMode === 'steer'),
       );
+    for (const activeOp of convInFlightOps) {
+      if (!this.activeSubmittingOpIds.has(activeOp.id)) continue;
+      const matched = this.findCrashRecoveredQueueItemForOp(activeOp, rawItems, matchedIds);
+      if (matched) {
+        matchedIds.add(matched.item.itemId);
+        validatedByRetainedOpIds.add(matched.item.itemId);
+      }
+    }
+
+    // Recover any retained crash/reconnect `inFlight` enqueue/steer ops (NOT actively submitting).
+    const retainedOps = convInFlightOps.filter((op) => !this.activeSubmittingOpIds.has(op.id));
     for (const op of retainedOps) {
       const matched = this.findCrashRecoveredQueueItemForOp(op, rawItems, matchedIds);
       if (!matched) continue;
       matchedIds.add(matched.item.itemId);
-      if (!this.nativeQueue.getItemMeta(matched.item.itemId)) {
+      let restoredMeta = this.nativeQueue.getItemMeta(matched.item.itemId);
+      if (!restoredMeta) {
         const enqueuedAt =
           typeof matched.item.createdAt === 'number' && Number.isFinite(matched.item.createdAt)
             ? new Date(matched.item.createdAt).toISOString()
             : op.at;
+        const candidateMeta: NativeQueueItemMeta = {
+          itemId: matched.item.itemId,
+          conversationId,
+          sessionId,
+          segmentId: currentSegmentId,
+          requestId: op.requestId ?? `recovered-${matched.item.itemId}`,
+          enqueuedAt,
+          text: op.text,
+          ...(op.promptContent !== undefined ? { promptContent: op.promptContent } : {}),
+          attachments: (op.attachments ?? []).map((a) => ({ ...a })),
+          folders: (op.folders ?? []).map((f) => ({ ...f })),
+          folderGrantGenerations: { ...(op.folderGrantGenerations ?? {}) },
+        };
         try {
-          this.nativeQueue.setItemMeta({
-            itemId: matched.item.itemId,
-            conversationId,
-            sessionId,
-            segmentId: currentSegmentId,
-            requestId: op.requestId ?? `recovered-${matched.item.itemId}`,
-            enqueuedAt,
-            text: op.text,
-            ...(op.promptContent !== undefined ? { promptContent: op.promptContent } : {}),
-            attachments: (op.attachments ?? []).map((a) => ({ ...a })),
-            folders: (op.folders ?? []).map((f) => ({ ...f })),
-            folderGrantGenerations: { ...(op.folderGrantGenerations ?? {}) },
-          });
+          this.nativeQueue.setItemMeta(candidateMeta);
+          restoredMeta = candidateMeta;
         } catch {
-          // Keep op retained if metadata write fails transiently.
+          // Transient disk failure: validate authorization directly against the retained op's
+          // captured `folderGrantGenerations` (`53f2a0edfcc4`). Keep the item if still valid
+          // (so step 2 does NOT falsely delete a valid queued message!), and keep `op` retained.
+          if (
+            candidateMeta.folders.length === 0 ||
+            this.isQueuedItemFolderAuthValid(candidateMeta).valid
+          ) {
+            validatedByRetainedOpIds.add(matched.item.itemId);
+          }
           continue;
         }
+      }
+      if (matched.strongMatch && op.requestId && op.fingerprint && restoredMeta) {
+        this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
+          requestId: op.requestId,
+          fingerprint: op.fingerprint,
+          result: {
+            deliveryMode: 'enqueue',
+            requestId: op.requestId,
+            message: {
+              id: restoredMeta.itemId,
+              enqueuedAt: restoredMeta.enqueuedAt,
+              text: restoredMeta.text,
+              attachments: restoredMeta.attachments.map((a) => ({ ...a })),
+              folders: restoredMeta.folders.map((f) => ({ ...f })),
+            },
+          },
+          queuedMessageId: restoredMeta.itemId,
+        });
       }
       try {
         this.nativeQueue.clearInFlight(op.id);
@@ -6738,10 +6783,12 @@ export class TinyBunnyCoreEngine {
     }
 
     // 2. Safety net: cancel any remaining unattributed `source === 'api'` item carrying a
-    //    host-generated trailing `[Folders: ... (folder: path)]` block whose authorization cannot be verified.
+    //    host-generated trailing `[Folders: ... (folder|repository|file|workspace: path)]` block
+    //    whose authorization cannot be verified.
     for (const item of rawItems) {
       if (item.source !== 'api') continue;
       if (this.nativeQueue.getItemMeta(item.itemId)) continue;
+      if (validatedByRetainedOpIds.has(item.itemId)) continue;
       if (!hasStructuredHostFolderSuffix(item.content ?? '')) continue;
       try {
         await host.cliService.deleteQueueItem({ id: sessionId, itemId: item.itemId });
@@ -6938,7 +6985,7 @@ export class TinyBunnyCoreEngine {
     if (candidateMap.size === 0) return confirmedDeletedIds;
 
     const touchedConversations = new Map<ConversationId, { readonly sessionId: string }>();
-    const unresolvedFailures: string[] = [];
+    const unresolvedFailuresByItemId = new Map<string, string>();
 
     for (const candidate of candidateMap.values()) {
       const resolved = this.resolveConversationByRuntimeSessionId(candidate.sessionId);
@@ -6961,6 +7008,10 @@ export class TinyBunnyCoreEngine {
           itemId: candidate.itemId,
         });
         confirmedDeletedIds.add(candidate.itemId);
+        this.nativeQueue.clearSeenUnattributedUserItemId(
+          resolved.conversationId,
+          candidate.itemId,
+        );
         try {
           this.nativeQueue.deleteItemMeta(candidate.itemId);
           this.nativeQueue.clearPendingInvalidCancellation(candidate.itemId);
@@ -6977,6 +7028,10 @@ export class TinyBunnyCoreEngine {
         const code = extractUpstreamQueueErrorCode(error).toLowerCase();
         if (code === 'queue_item_not_found' || code === 'not_found') {
           confirmedDeletedIds.add(candidate.itemId);
+          this.nativeQueue.clearSeenUnattributedUserItemId(
+            resolved.conversationId,
+            candidate.itemId,
+          );
           try {
             this.nativeQueue.deleteItemMeta(candidate.itemId);
             this.nativeQueue.clearPendingInvalidCancellation(candidate.itemId);
@@ -7016,7 +7071,10 @@ export class TinyBunnyCoreEngine {
             } catch {
               // Still surface unresolved failure below when requested.
             }
-            unresolvedFailures.push(`${candidate.itemId}: QUEUE_ITEM_NOT_EDITABLE (transient claim)`);
+            unresolvedFailuresByItemId.set(
+              candidate.itemId,
+              `${candidate.itemId}: QUEUE_ITEM_NOT_EDITABLE (transient claim)`,
+            );
           }
         } else {
           const message = error instanceof Error ? error.message : String(error);
@@ -7031,7 +7089,7 @@ export class TinyBunnyCoreEngine {
           } catch {
             // Still propagate failure below when requested.
           }
-          unresolvedFailures.push(`${candidate.itemId}: ${message}`);
+          unresolvedFailuresByItemId.set(candidate.itemId, `${candidate.itemId}: ${message}`);
           this.appendNoticeOnce(resolved.source, {
             id: `msg-n-auth-err-${candidate.itemId}`,
             tone: 'error',
@@ -7047,13 +7105,20 @@ export class TinyBunnyCoreEngine {
           () => undefined,
         );
       }
+      // Merge outcomes resolved during synchronous refresh retry (`d4a9a09d8a96`):
+      // if a transiently claimed item was deleted or entered execution during refresh, clear its error.
+      for (const itemId of [...unresolvedFailuresByItemId.keys()]) {
+        if (!this.nativeQueue.hasPendingInvalidCancellation(itemId)) {
+          unresolvedFailuresByItemId.delete(itemId);
+        }
+      }
     }
 
-    if (options.throwOnFailure && unresolvedFailures.length > 0) {
+    if (options.throwOnFailure && unresolvedFailuresByItemId.size > 0) {
       throw new HttpError(
         502,
         'QUEUE_AUTH_CANCEL_FAILED',
-        `Folder authorization changed, but cancelling affected native queued message(s) did not confirm: ${unresolvedFailures.join('; ')}`,
+        `Folder authorization changed, but cancelling affected native queued message(s) did not confirm: ${[...unresolvedFailuresByItemId.values()].join('; ')}`,
       );
     }
     return confirmedDeletedIds;
@@ -7235,12 +7300,62 @@ export class TinyBunnyCoreEngine {
     return inputs;
   }
 
+  private updateRequestDedupeForRestoredQueueItem(
+    conversationId: ConversationId,
+    requestId: string,
+    oldItemId: string,
+    newItemId: string,
+  ): void {
+    const existingList = getOwn(this.state.requestDedupe, conversationId);
+    if (!existingList || existingList.length === 0) return;
+    let changed = false;
+    const nextList = existingList.map((entry) => {
+      if (entry.requestId !== requestId && entry.queuedMessageId !== oldItemId) {
+        return entry;
+      }
+      changed = true;
+      const nextResult: SendConversationResult =
+        entry.result.deliveryMode === 'enqueue'
+          ? {
+              ...entry.result,
+              message: {
+                ...entry.result.message,
+                id: newItemId,
+              },
+            }
+          : entry.result;
+      return {
+        ...entry,
+        queuedMessageId: newItemId,
+        result: nextResult,
+      };
+    });
+    if (!changed) return;
+    const nextState: PersistedCoreState = {
+      ...this.state,
+      requestDedupe: {
+        ...this.state.requestDedupe,
+        [conversationId]: nextList,
+      },
+    };
+    this.state = nextState;
+    const map = new Map<string, RequestDedupeEntry>();
+    for (const item of nextList) map.set(item.requestId, item);
+    this.requestDedupe.set(conversationId, map);
+    try {
+      writeJsonAtomic(this.statePath, nextState);
+    } catch {
+      // Staged in memory; next state write flushes cleanly.
+    }
+  }
+
   /**
    * Restores every deleted user queue item recorded in `journal` back into upstream SQLite
-   * in its exact original FIFO order (preserving coexisting non-`api` slots, attachments, and
+   * in its exact original FIFO order (preserving coexisting non-`api` relative order, re-validated
+   * owned attachments, structured `clientIntent`/`reviewRequest`, `requestDedupe` receipt IDs, and
    * host `NativeQueueItemMeta`) when turn-over queue cleanup fails partially or crashes mid-way.
-   * Skips any item still present in upstream SQLite and checkpoints progress per restored item
-   * so partial/interrupted rollbacks remain strictly idempotent without duplicating deliveries.
+   * Re-validates owned attachments before re-enqueueing, preserves order on interrupted retries,
+   * and retains the journal if reorder fails so subsequent retry completes order restoration!
    */
   private async restoreJournaledQueueItems(
     host: TinyBunnyRuntimeHost,
@@ -7275,25 +7390,99 @@ export class TinyBunnyCoreEngine {
       (a, b) => a.originalIndex - b.originalIndex,
     );
     const mutableEntries = sortedDeleted.map((entry) => ({ ...entry }));
-    const restoredByIndex: Array<{ readonly originalIndex: number; readonly newItemId: string }> = [];
+    const restoredByIndex: Array<{
+      readonly originalIndex: number;
+      readonly originalItemId: string;
+      readonly newItemId: string;
+    }> = [];
+    const idReplacementMap = new Map<string, string>();
+    const resolvedConv = this.resolveConversationByRuntimeSessionId(journal.sessionId);
 
     for (let i = 0; i < mutableEntries.length; i += 1) {
       const deleted = mutableEntries[i]!;
-      // If upstream still contains this exact item (e.g. crash/error before deletion took effect,
-      // or already restored in a prior partial rollback), skip re-enqueueing so it never duplicates!
-      if (existingItemIds.has(deleted.originalItemId)) {
+      const activeId = deleted.restoredItemId ?? deleted.originalItemId;
+
+      // Already live in upstream (either never deleted before crash/error, or already restored in
+      // an interrupted earlier rollback): include in restoredByIndex/idReplacementMap so full FIFO
+      // ordering is STILL restored on retry (`bb91f6569ed8`)!
+      if (existingItemIds.has(activeId)) {
+        if (deleted.restoredItemId || deleted.state === 'restored') {
+          restoredByIndex.push({
+            originalIndex: deleted.originalIndex,
+            originalItemId: deleted.originalItemId,
+            newItemId: activeId,
+          });
+          idReplacementMap.set(deleted.originalItemId, activeId);
+        }
         continue;
       }
+
+      // Re-validate owned host attachments before re-enqueueing (`f47114fb7e6b`): NEVER bypass
+      // boundary/artifact-authorization validation via raw cached paths when `deleted.meta` has refs!
+      let verifiedAttachments: AttachmentInput[] = [];
+      if (deleted.meta && deleted.meta.attachments.length > 0) {
+        try {
+          verifiedAttachments = this.resolveOwnedAttachments(deleted.meta.attachments).map(
+            (r) => r.upstream,
+          );
+        } catch (attErr) {
+          console.warn(
+            `[tiny-bunny-core] Refusing to re-enqueue rolled-back item (${deleted.originalItemId}) because attachment validation failed: ${attErr instanceof Error ? attErr.message : String(attErr)}`,
+          );
+          if (resolvedConv) {
+            this.appendNoticeOnce(resolvedConv.source, {
+              id: `msg-n-rollback-att-${deleted.originalItemId}`,
+              tone: 'error',
+              text: '翻篇失败恢复排队消息时发现原附件已失效或目录授权变更，已停止自动重投，请核对后重新提交。',
+            });
+          }
+          return false;
+        }
+      } else if (deleted.attachments.length > 0) {
+        // Unattributed item without host attachment refs: verify each local path stays authorized.
+        const authorizedRoots = this.getAuthorizedFolderPaths();
+        for (const att of deleted.attachments) {
+          const fp = att.local?.filePath;
+          if (
+            typeof fp === 'string' &&
+            fp.trim() &&
+            verifyLocalFileBoundary(fp, undefined, authorizedRoots, this.workspaceAliases)
+              .fileStatus === 'available'
+          ) {
+            verifiedAttachments.push(att);
+          } else {
+            if (resolvedConv) {
+              this.appendNoticeOnce(resolvedConv.source, {
+                id: `msg-n-rollback-att-${deleted.originalItemId}`,
+                tone: 'error',
+                text: '翻篇失败恢复排队消息时无法验证原附件访问权限，已停止自动重投，请核对后重新提交。',
+              });
+            }
+            return false;
+          }
+        }
+      }
+
+      const clientIntent = deleted.clientIntent ?? deleted.meta?.clientIntent;
+      const reviewRequest = deleted.reviewRequest ?? deleted.meta?.reviewRequest;
+
       try {
         const reEnqueued = await host.cliService.enqueueMessage({
           id: journal.sessionId,
           content: deleted.content,
-          ...(deleted.attachments.length > 0 ? { attachments: [...deleted.attachments] } : {}),
+          ...(verifiedAttachments.length > 0 ? { attachments: verifiedAttachments } : {}),
+          ...(clientIntent ? { clientIntent } : {}),
+          ...(reviewRequest ? { reviewRequest } : {}),
           clientRequestId: `${journal.id}-restore-${deleted.originalItemId}`,
         });
         const newItemId = reEnqueued.itemId?.trim();
         if (!newItemId) return false;
-        restoredByIndex.push({ originalIndex: deleted.originalIndex, newItemId });
+        restoredByIndex.push({
+          originalIndex: deleted.originalIndex,
+          originalItemId: deleted.originalItemId,
+          newItemId,
+        });
+        idReplacementMap.set(deleted.originalItemId, newItemId);
         existingItemIds.add(newItemId);
         const restoredMeta = deleted.meta
           ? {
@@ -7307,12 +7496,20 @@ export class TinyBunnyCoreEngine {
             this.nativeQueue.deleteItemMeta(deleted.originalItemId);
             this.nativeQueue.clearPendingEdit(deleted.originalItemId);
             this.nativeQueue.clearPendingInvalidCancellation(deleted.originalItemId);
+            this.updateRequestDedupeForRestoredQueueItem(
+              journal.conversationId,
+              restoredMeta.requestId,
+              deleted.originalItemId,
+              newItemId,
+            );
           }
         }
-        // Checkpoint progress in journal immediately so a crash mid-rollback never re-enqueues this item!
+        // Checkpoint progress in journal preserving `originalItemId` & recording `restoredItemId`
+        // so interrupted rollbacks never duplicate AND still restore exact original order (`bb91f6569ed8`)!
         mutableEntries[i] = {
           ...deleted,
-          originalItemId: newItemId,
+          restoredItemId: newItemId,
+          state: 'restored',
           ...(restoredMeta ? { meta: restoredMeta } : {}),
         };
         try {
@@ -7331,43 +7528,79 @@ export class TinyBunnyCoreEngine {
       }
     }
 
-    // Reorder restored + surviving user items back to original FIFO order preserving non-api slots.
-    if (restoredByIndex.length > 0) {
+    // Reorder restored + surviving items back to exact original FIFO order (preserving both user
+    // AND coexisting non-`api` relative order via `originalOrderIds`, `0c2e564e8d2c` / `1c4a944b00c3`).
+    // Treat reorder failure as incomplete rollback (keep journal so retry finishes ordering!).
+    if (restoredByIndex.length > 0 || (journal.originalOrderIds?.length ?? 0) > 1) {
       try {
         const afterRestore = await host.cliService.listQueueMessages({ id: journal.sessionId });
         const rawItems = Array.isArray(afterRestore.items) ? afterRestore.items : [];
-        const restoredIdSet = new Set(restoredByIndex.map((r) => r.newItemId));
-        const survivingOrder = survivingUserIds.filter((id) => !restoredIdSet.has(id));
-        const mergedUserOrder: string[] = [];
-        let survivingCursor = 0;
-        const restoredMap = new Map(restoredByIndex.map((r) => [r.originalIndex, r.newItemId]));
-        const totalUserSlots = restoredByIndex.length + survivingOrder.length;
-        for (let slot = 0; slot < totalUserSlots; slot += 1) {
-          const restoredAtSlot = restoredMap.get(slot);
-          if (restoredAtSlot) {
-            mergedUserOrder.push(restoredAtSlot);
-          } else if (survivingCursor < survivingOrder.length) {
+        const liveRawIdSet = new Set(rawItems.map((i) => i.itemId));
+        let completeOrder: string[];
+        if (journal.originalOrderIds && journal.originalOrderIds.length > 0) {
+          const ordered: string[] = [];
+          const placed = new Set<string>();
+          for (const origId of journal.originalOrderIds) {
+            const mappedId = idReplacementMap.get(origId) ?? origId;
+            if (liveRawIdSet.has(mappedId) && !placed.has(mappedId)) {
+              ordered.push(mappedId);
+              placed.add(mappedId);
+            }
+          }
+          for (const item of rawItems) {
+            if (!placed.has(item.itemId)) {
+              ordered.push(item.itemId);
+              placed.add(item.itemId);
+            }
+          }
+          // Upstream `reorderQueue` accepts visible user items (and preserves system slots); filter
+          // strictly to user-manageable items if upstream only accepts non-system IDs, matching
+          // `buildCompleteUpstreamReorderIds` when non-api items exist.
+          const metaMap = this.nativeQueue.getAllItemMetaMap();
+          const userOrdered = ordered.filter((id) => {
+            const raw = rawItems.find((item) => item.itemId === id);
+            return raw ? isUserManageableNativeQueueItem(raw, metaMap.get(id)) : false;
+          });
+          completeOrder = buildCompleteUpstreamReorderIds(rawItems, userOrdered, metaMap);
+        } else {
+          const restoredIdSet = new Set(restoredByIndex.map((r) => r.newItemId));
+          const survivingOrder = survivingUserIds.filter((id) => !restoredIdSet.has(id));
+          const mergedUserOrder: string[] = [];
+          let survivingCursor = 0;
+          const restoredMap = new Map(restoredByIndex.map((r) => [r.originalIndex, r.newItemId]));
+          const totalUserSlots = restoredByIndex.length + survivingOrder.length;
+          for (let slot = 0; slot < totalUserSlots; slot += 1) {
+            const restoredAtSlot = restoredMap.get(slot);
+            if (restoredAtSlot) {
+              mergedUserOrder.push(restoredAtSlot);
+            } else if (survivingCursor < survivingOrder.length) {
+              mergedUserOrder.push(survivingOrder[survivingCursor++]!);
+            }
+          }
+          for (const r of restoredByIndex) {
+            if (!mergedUserOrder.includes(r.newItemId)) mergedUserOrder.push(r.newItemId);
+          }
+          while (survivingCursor < survivingOrder.length) {
             mergedUserOrder.push(survivingOrder[survivingCursor++]!);
           }
+          completeOrder = buildCompleteUpstreamReorderIds(
+            rawItems,
+            mergedUserOrder,
+            this.nativeQueue.getAllItemMetaMap(),
+          );
         }
-        for (const r of restoredByIndex) {
-          if (!mergedUserOrder.includes(r.newItemId)) mergedUserOrder.push(r.newItemId);
-        }
-        while (survivingCursor < survivingOrder.length) {
-          mergedUserOrder.push(survivingOrder[survivingCursor++]!);
-        }
-        const completeOrder = buildCompleteUpstreamReorderIds(
-          rawItems,
-          mergedUserOrder,
-          this.nativeQueue.getAllItemMetaMap(),
-        );
-        if (completeOrder.length > 1) {
+        const currentOrder = rawItems.map((i) => i.itemId);
+        const needsReorder =
+          completeOrder.length > 1 &&
+          completeOrder.some((id, idx) => currentOrder[idx] !== id);
+        if (needsReorder) {
           await host.cliService.reorderQueue({ id: journal.sessionId, itemIds: completeOrder });
         }
       } catch (reorderErr) {
         console.warn(
-          `[tiny-bunny-core] Failed to restore original FIFO order after turn-over rollback: ${reorderErr instanceof Error ? reorderErr.message : String(reorderErr)}`,
+          `[tiny-bunny-core] Failed to restore original FIFO order after turn-over rollback (retaining journal for retry): ${reorderErr instanceof Error ? reorderErr.message : String(reorderErr)}`,
         );
+        return false;
       }
     }
 
@@ -7423,27 +7656,43 @@ export class TinyBunnyCoreEngine {
       });
     }
 
+    // Global Step 0 (`b2f75eb1310c`): reconcile ALL persisted turn-over journals across active
+    // AND retired MiniApp sessions (e.g., if MiniApp turn-over committed `state.json` and rotated
+    // hidden sessionId before clearing the old session's cleanup journal!).
+    const targetByConvId = new Map(targets.map((t) => [t.conversationId, t] as const));
+    for (const journal of this.nativeQueue.listAllPendingTurnOverClears()) {
+      if (this.closed || this.runtimeHost !== activeHost) return;
+      let currentSeg: string | undefined;
+      try {
+        const resolved = this.resolvePublicConversation(journal.conversationId);
+        currentSeg = this.currentSegmentId(resolved.source);
+      } catch {
+        currentSeg = undefined;
+      }
+      if (!currentSeg || journal.segmentId !== currentSeg) {
+        // Turn-over ALREADY committed (or conversation retired) -> prune leftover journal & metadata!
+        try {
+          this.nativeQueue.clearPendingTurnOverClear(
+            journal.id,
+            journal.deletedItems.flatMap((d) =>
+              d.restoredItemId ? [d.originalItemId, d.restoredItemId] : [d.originalItemId],
+            ),
+          );
+        } catch {
+          // Best-effort cleanup.
+        }
+        continue;
+      }
+      const activeTarget = targetByConvId.get(journal.conversationId);
+      if (activeTarget && activeTarget.sessionId === journal.sessionId) {
+        // Turn-over did NOT commit before crash -> restore all journaled deleted items!
+        await this.restoreJournaledQueueItems(activeHost, journal).catch(() => undefined);
+      }
+    }
+
     for (const target of targets) {
       if (this.closed || this.runtimeHost !== activeHost) return;
       const currentSegmentId = this.currentSegmentId(target.source);
-
-      // 0. Recover any interrupted turn-over queue cleanup journal before reading queue!
-      for (const journal of this.nativeQueue.listPendingTurnOverClearsForSession(target.sessionId)) {
-        if (journal.segmentId === currentSegmentId) {
-          // Turn-over did NOT commit before crash -> restore all journaled deleted items!
-          await this.restoreJournaledQueueItems(activeHost, journal).catch(() => undefined);
-        } else {
-          // Turn-over DID commit before crash -> delete leftover metadata & clear journal.
-          try {
-            this.nativeQueue.clearPendingTurnOverClear(
-              journal.id,
-              journal.deletedItems.map((d) => d.originalItemId),
-            );
-          } catch {
-            // Best-effort cleanup.
-          }
-        }
-      }
 
       // 1. Read authoritative native queue items from SQLite.
       let listedItems: readonly QueuedMessageItemView[] = [];
@@ -7458,27 +7707,31 @@ export class TinyBunnyCoreEngine {
         // Leave queueReadable = false so unconfirmed enqueue/steer ops are retained for later recovery.
       }
 
-      // 2. Reconcile any interrupted `PATCH /queue/:id` (`pendingEdits`) against BOTH content & attachments.
-      if (queueReadable) {
-        for (const pendingEdit of this.nativeQueue.listPendingEditsForSession(target.sessionId)) {
-          const liveItem = listedItems.find((item) => item.itemId === pendingEdit.itemId);
-          if (!liveItem) {
-            try {
-              this.nativeQueue.clearPendingEdit(pendingEdit.itemId);
-            } catch {
-              // Best-effort cleanup.
-            }
-            continue;
-          }
-          this.reconcilePendingEditAgainstUpstreamItem(pendingEdit, liveItem);
-        }
-      }
-
       const activeTurn = await activeHost.cliService
         .getActiveTurn(target.sessionId)
         .catch(() => undefined);
       if (activeTurn?.turnId) {
         this.activeRuntimeTurnBySession.set(target.sessionId, { turnId: activeTurn.turnId });
+      }
+
+      // 2. Reconcile any interrupted `PATCH /queue/:id` (`pendingEdits`) against BOTH content & attachments.
+      //    If an active turn is running and `liveItem` is transiently omitted (e.g. `claimed` head blink),
+      //    KEEP `pendingEdit` instead of prematurely discarding it (`034f85c9545d`)!
+      if (queueReadable) {
+        for (const pendingEdit of this.nativeQueue.listPendingEditsForSession(target.sessionId)) {
+          const liveItem = listedItems.find((item) => item.itemId === pendingEdit.itemId);
+          if (!liveItem) {
+            if (!activeTurn?.turnId) {
+              try {
+                this.nativeQueue.clearPendingEdit(pendingEdit.itemId);
+              } catch {
+                // Best-effort cleanup.
+              }
+            }
+            continue;
+          }
+          this.reconcilePendingEditAgainstUpstreamItem(pendingEdit, liveItem);
+        }
       }
 
       const pendingInFlight = this.nativeQueue.listInFlightForConversation(target.conversationId);
@@ -7556,12 +7809,13 @@ export class TinyBunnyCoreEngine {
           }
         }
 
-        // CRITICAL (`34eaabf42d4f`): If an enqueue/steer op carries folder authorization metadata
-        // and either `listQueueMessages` failed transiently (`!queueReadable`) OR an active turn
-        // could be causing a transient `claimed -> release` blink on the FIFO head, RETAIN `op` in
-        // `inFlight` (never discard its recoverable folderGrantGenerations!) so the next successful
-        // `refreshNativeQueueProjection` recovers & enforces folder authorization!
+        // CRITICAL (`34eaabf42d4f` + `44f0cd9bc4b8`): If an enqueue/steer op WITHOUT a confirmed
+        // `turnId` carries folder authorization metadata and either `listQueueMessages` failed
+        // transiently (`!queueReadable`) OR an active turn could be causing a transient `claimed`
+        // blink on the FIFO head, RETAIN `op` in `inFlight` so the next queue refresh recovers it!
+        // Ops that ALREADY have a confirmed `turnId` (e.g. activated steer) proceed to turn/history checks!
         if (
+          !op.turnId &&
           (op.deliveryMode === 'enqueue' || op.deliveryMode === 'steer') &&
           (op.folders?.length ?? 0) > 0 &&
           (!queueReadable || Boolean(activeTurn?.turnId))
@@ -7859,9 +8113,13 @@ export class TinyBunnyCoreEngine {
           }
           this.setConversationStatus(target.source, UNKNOWN_EXECUTION_STATUS);
           this.nativeQueue.markReconciledUnknown(op.id, blockedTarget);
+          if (blockedTarget) {
+            this.removeRequestDedupeEntry(blockedTarget.conversationId, blockedTarget.requestId);
+          }
         } else {
           if (blockedTarget && !this.nativeQueue.hasBlockedUnknownRequest(blockedTarget.conversationId, blockedTarget.requestId)) {
             this.nativeQueue.markReconciledUnknown(op.id, blockedTarget);
+            this.removeRequestDedupeEntry(blockedTarget.conversationId, blockedTarget.requestId);
           } else {
             this.nativeQueue.clearInFlight(op.id);
           }
@@ -7898,6 +8156,7 @@ export class TinyBunnyCoreEngine {
     readonly queueItemIds?: readonly string[];
     readonly inFlightOpId?: string;
     readonly deliveryMode: 'queued-drain' | 'steer' | 'send';
+    readonly acceptedDeliveryMode?: 'send' | 'steer';
     readonly overrideUserMeta?: {
       readonly id: string;
       readonly text: string;
@@ -8190,6 +8449,7 @@ export class TinyBunnyCoreEngine {
           if (
             preservedRequestId &&
             preservedFingerprint &&
+            !this.requestDedupe.get(input.conversationId)?.has(preservedRequestId) &&
             (outcome.terminalOutcome === 'final' ||
               outcome.terminalOutcome === 'waiting' ||
               outcome.terminalOutcome === 'background')
@@ -8198,7 +8458,9 @@ export class TinyBunnyCoreEngine {
               requestId: preservedRequestId,
               fingerprint: preservedFingerprint,
               result: {
-                deliveryMode: input.deliveryMode === 'steer' ? 'steer' : 'send',
+                deliveryMode:
+                  input.acceptedDeliveryMode ??
+                  (input.deliveryMode === 'steer' ? 'steer' : 'send'),
                 requestId: preservedRequestId,
               },
             });
@@ -8314,10 +8576,14 @@ export class TinyBunnyCoreEngine {
             this.activeTurnPromisesByKey.delete(input.turnKey);
           }
           this.unregisterObserverHandle(input.turnKey, controller, observerPromise);
+          const abortReasonFinally = this.abortReasons.get(controller);
           const activeTracked = this.activeRuntimeTurnBySession.get(input.sessionId);
+          // Do NOT clear `activeRuntimeTurnBySession` when upstream abort was NOT confirmed
+          // (`stop-pending`) so a subsequent turn-over cannot bypass abort confirmation (`47ffb9049c80`).
           if (
-            activeTracked?.turnId === input.turnId ||
-            activeTracked?.turnId === resolvedRuntimeTurnId
+            abortReasonFinally !== 'stop-pending' &&
+            (activeTracked?.turnId === input.turnId ||
+              activeTracked?.turnId === resolvedRuntimeTurnId)
           ) {
             this.activeRuntimeTurnBySession.delete(input.sessionId);
           }
@@ -9024,6 +9290,51 @@ export class TinyBunnyCoreEngine {
     } catch (error) {
       console.warn(
         `[tiny-bunny-core] Failed to persist requestDedupe (${entry.requestId}): ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  private removeRequestDedupeEntry(conversationId: ConversationId, requestId: string): void {
+    const map = this.requestDedupe.get(conversationId);
+    const hadInMem = map?.delete(requestId) === true;
+    const existingList = getOwn(this.state.requestDedupe, conversationId);
+    const filteredList = existingList?.filter((item) => item.requestId !== requestId);
+    const hadInState =
+      existingList !== undefined &&
+      filteredList !== undefined &&
+      filteredList.length !== existingList.length;
+    if (!hadInMem && !hadInState) return;
+    if (hadInState && filteredList) {
+      const nextState: PersistedCoreState = {
+        ...this.state,
+        requestDedupe: {
+          ...this.state.requestDedupe,
+          [conversationId]: filteredList,
+        },
+      };
+      this.state = nextState;
+      try {
+        writeJsonAtomic(this.statePath, nextState);
+      } catch {
+        // Staged in memory; unknown barrier in `blockedUnknownRequests` already enforces rejection.
+      }
+    }
+  }
+
+  private assertNotBlockedUnknownRequest(
+    conversationId: ConversationId,
+    requestId: string,
+  ): void {
+    if (!this.usesNativeRuntimeQueue()) return;
+    const opId = buildInFlightOpId(conversationId, requestId);
+    if (
+      this.nativeQueue.hasBlockedUnknownRequest(conversationId, requestId) ||
+      this.nativeQueue.hasReconciledUnknown(opId)
+    ) {
+      throw new HttpError(
+        409,
+        'REQUEST_EXECUTION_UNKNOWN',
+        `requestId "${requestId}" previously ended with unknown execution status; verify state and use a new requestId if you intend to resubmit.`,
       );
     }
   }
@@ -9859,6 +10170,8 @@ export class TinyBunnyCoreEngine {
       ...(runtimeExtras?.promptPrefix ? { promptPrefix: runtimeExtras.promptPrefix } : {}),
     });
 
+    // Always check persisted unknown-execution barrier BEFORE cached success receipts (`e73d615ce695`).
+    this.assertNotBlockedUnknownRequest(conversationId, input.requestId);
     const cachedBeforeLock =
       this.lookupRequestDedupe(conversationId, input.requestId, fingerprint) ??
       this.lookupNativeInFlightOrUnknownRequest(conversationId, input.requestId, fingerprint);
@@ -9870,6 +10183,7 @@ export class TinyBunnyCoreEngine {
     const legacyAttachments = toLegacyAttachments(authoritativeRefs);
 
     return this.withConversationLock(turnKey, async () => {
+      this.assertNotBlockedUnknownRequest(conversationId, input.requestId);
       const cached =
         this.lookupRequestDedupe(conversationId, input.requestId, fingerprint) ??
         this.lookupNativeInFlightOrUnknownRequest(conversationId, input.requestId, fingerprint);
@@ -10046,6 +10360,8 @@ export class TinyBunnyCoreEngine {
             targetSessionId,
           );
           const inFlightOpId = buildInFlightOpId(conversationId, input.requestId);
+          this.activeSubmittingOpIds.add(inFlightOpId);
+          try {
           this.nativeQueue.recordInFlight({
             id: inFlightOpId,
             conversationId,
@@ -10112,6 +10428,8 @@ export class TinyBunnyCoreEngine {
               enqueuedAt,
               text: input.text,
               promptContent,
+              ...(runtimeExtras?.clientIntent ? { clientIntent: runtimeExtras.clientIntent } : {}),
+              ...(runtimeExtras?.reviewRequest ? { reviewRequest: runtimeExtras.reviewRequest } : {}),
               attachments: authoritativeRefs,
               folders: input.folders.map((f) => ({ ...f })),
               folderGrantGenerations: folderAuth.generations,
@@ -10156,20 +10474,21 @@ export class TinyBunnyCoreEngine {
             if (source.kind === 'miniapp') {
               this.ensureMiniAppPresentForChat(source.appId, { clearDraft: true });
             }
-            await this.refreshNativeQueueProjection(conversationId, host, targetSessionId).catch(
-              () => undefined,
-            );
             const result: SendConversationResult = {
               deliveryMode: 'enqueue',
               requestId: input.requestId,
               message: queuedMsg,
             };
+            // Persist dedupe receipt BEFORE refreshing queue & clearing `inFlightOpId` (`2051503f53a9`).
             this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
               requestId: input.requestId,
               fingerprint,
               result,
               queuedMessageId: itemId,
             });
+            await this.refreshNativeQueueProjection(conversationId, host, targetSessionId).catch(
+              () => undefined,
+            );
             if (metaPersisted) {
               try {
                 this.nativeQueue.clearInFlight(inFlightOpId);
@@ -10198,6 +10517,15 @@ export class TinyBunnyCoreEngine {
             } catch {
               // Submitting op already on disk; observer will also track turnId.
             }
+            const result: SendConversationResult = {
+              deliveryMode: 'send',
+              requestId: input.requestId,
+            };
+            this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
+              requestId: input.requestId,
+              fingerprint,
+              result,
+            });
             this.launchNativeRuntimeTurnObserver({
               host,
               conversationId,
@@ -10207,6 +10535,7 @@ export class TinyBunnyCoreEngine {
               turnId: steerReceipt.turnId,
               inFlightOpId,
               deliveryMode: 'steer',
+              acceptedDeliveryMode: 'send',
               overrideUserMeta: {
                 id: `msg-steer-u-${input.requestId}`,
                 text: input.text,
@@ -10214,15 +10543,6 @@ export class TinyBunnyCoreEngine {
                 folders: input.folders.map((f) => ({ ...f })),
               },
               completionPromise: steerReceipt.completion,
-            });
-            const result: SendConversationResult = {
-              deliveryMode: 'send',
-              requestId: input.requestId,
-            };
-            this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
-              requestId: input.requestId,
-              fingerprint,
-              result,
             });
             return result;
           }
@@ -10326,6 +10646,9 @@ export class TinyBunnyCoreEngine {
             // Best-effort cleanup.
           }
           return result;
+          } finally {
+            this.activeSubmittingOpIds.delete(inFlightOpId);
+          }
         }
 
         // Isolated offline test executor steer path (unreachable in live/production mode).
@@ -10429,6 +10752,8 @@ export class TinyBunnyCoreEngine {
           targetSessionId,
         );
         const inFlightOpId = buildInFlightOpId(conversationId, input.requestId);
+        this.activeSubmittingOpIds.add(inFlightOpId);
+        try {
         this.nativeQueue.recordInFlight({
           id: inFlightOpId,
           conversationId,
@@ -10498,6 +10823,8 @@ export class TinyBunnyCoreEngine {
           enqueuedAt,
           text: input.text,
           promptContent,
+          ...(runtimeExtras?.clientIntent ? { clientIntent: runtimeExtras.clientIntent } : {}),
+          ...(runtimeExtras?.reviewRequest ? { reviewRequest: runtimeExtras.reviewRequest } : {}),
           attachments: authoritativeRefs,
           folders: input.folders.map((f) => ({ ...f })),
           folderGrantGenerations: folderAuth.generations,
@@ -10542,20 +10869,21 @@ export class TinyBunnyCoreEngine {
         if (source.kind === 'miniapp') {
           this.ensureMiniAppPresentForChat(source.appId, { clearDraft: true });
         }
-        await this.refreshNativeQueueProjection(conversationId, host, targetSessionId).catch(
-          () => undefined,
-        );
         const result: SendConversationResult = {
           deliveryMode: 'enqueue',
           requestId: input.requestId,
           message: queuedMsg,
         };
+        // Persist dedupe receipt BEFORE refreshing queue & clearing `inFlightOpId` (`bc6d042ca5b5`).
         this.persistRequestDedupeBestEffortAfterAdmission(conversationId, {
           requestId: input.requestId,
           fingerprint,
           result,
           queuedMessageId: itemId,
         });
+        await this.refreshNativeQueueProjection(conversationId, host, targetSessionId).catch(
+          () => undefined,
+        );
         if (metaPersisted) {
           try {
             this.nativeQueue.clearInFlight(inFlightOpId);
@@ -10564,6 +10892,9 @@ export class TinyBunnyCoreEngine {
           }
         }
         return result;
+        } finally {
+          this.activeSubmittingOpIds.delete(inFlightOpId);
+        }
       }
 
       // Isolated offline test executor enqueue path (unreachable in live/production mode).
@@ -11009,6 +11340,12 @@ export class TinyBunnyCoreEngine {
         this.nativeQueue.deleteItemMeta(messageId);
         this.nativeQueue.clearPendingEdit(messageId);
         this.nativeQueue.clearPendingInvalidCancellation(messageId);
+        this.nativeQueue.clearSeenUnattributedUserItemId(conversationId, messageId);
+        try {
+          this.nativeQueue.removeItemFromPendingTurnOverClears(messageId);
+        } catch {
+          // Best-effort removal from any stale rollback journal (`57214c01dd6f`).
+        }
         return this.refreshNativeQueueProjection(
           conversationId,
           host,
@@ -11457,20 +11794,21 @@ export class TinyBunnyCoreEngine {
     // are NEVER accidentally deleted when flipping a conversation segment.
     // Merge:
     //  (1) currently listed `source === 'api'` items,
-    //  (2) host `NativeQueueItemMeta` for this session, AND
-    //  (3) previously projected user items for this conversation (catching unattributed transiently
-    //      claimed items per `2152c0cf4627`),
-    // AND journal every target item BEFORE calling `deleteQueueItem` WITHOUT deleting host metadata
-    // until after `state.json` commits so ANY partial failure, later turn-over failure, or mid-cleanup
-    // crash faithfully restores ALL deleted user items in original FIFO order (`0fb57c36176c`).
+    //  (2) host `NativeQueueItemMeta` for this session,
+    //  (3) previously projected user items AND sticky `seenUnattributedUserItemIds` (`2152c0cf4627`),
+    // AND ALWAYS snapshot every target item (fetching via `getQueueItem` if absent from the initial
+    // list snapshot!) BEFORE calling `deleteQueueItem` so NO user item can EVER be deleted without a
+    // complete durable rollback record (`0fb57c36176c`)!
     const previouslyProjectedIds = this.nativeQueue
       .getProjectedQueue(conversationId)
       .messages.map((m) => m.id);
+    const seenUnattributedIds = this.nativeQueue.getSeenUnattributedUserItemIds(conversationId);
     const journalId = `turnOverClear-${randomUUID()}`;
     const journalAt = new Date().toISOString();
     const journaledById = new Map<string, JournaledClearedQueueItem>();
     const confirmedClearedIds = new Set<string>();
     const userIndexByItemId = new Map<string, number>();
+    let originalOrderIds: string[] | undefined;
     let nextFallbackIndex = 0;
 
     const buildCurrentJournal = (): PendingTurnOverQueueClear => ({
@@ -11478,9 +11816,16 @@ export class TinyBunnyCoreEngine {
       conversationId,
       sessionId,
       segmentId,
+      ...(originalOrderIds ? { originalOrderIds } : {}),
       deletedItems: [...journaledById.values()],
       at: journalAt,
     });
+
+    const rollbackDeletedSoFar = async (): Promise<void> => {
+      if (journaledById.size > 0) {
+        await this.restoreJournaledQueueItems(host, buildCurrentJournal()).catch(() => undefined);
+      }
+    };
 
     let unresolvedNotEditableIds: string[] = [];
     for (let pass = 0; pass < 4; pass += 1) {
@@ -11492,12 +11837,13 @@ export class TinyBunnyCoreEngine {
         this.nativeQueue.getAllItemMetaMap(),
       );
       if (pass === 0) {
+        originalOrderIds = rawItems.map((i) => i.itemId);
         for (const id of listedUserItemIds) {
           if (!userIndexByItemId.has(id)) {
             userIndexByItemId.set(id, nextFallbackIndex++);
           }
         }
-        for (const id of previouslyProjectedIds) {
+        for (const id of [...previouslyProjectedIds, ...seenUnattributedIds]) {
           if (!userIndexByItemId.has(id)) {
             userIndexByItemId.set(id, nextFallbackIndex++);
           }
@@ -11507,62 +11853,97 @@ export class TinyBunnyCoreEngine {
         .listItemMetaForSession(sessionId)
         .map((m) => m.itemId);
       const targetIds = [
-        ...new Set([...listedUserItemIds, ...knownMetaIds, ...previouslyProjectedIds]),
+        ...new Set([
+          ...listedUserItemIds,
+          ...knownMetaIds,
+          ...previouslyProjectedIds,
+          ...seenUnattributedIds,
+        ]),
       ].filter((id) => !confirmedClearedIds.has(id));
       if (targetIds.length === 0) break;
 
       unresolvedNotEditableIds = [];
       for (const itemId of targetIds) {
-        const rawItem = rawById.get(itemId);
-        const existingMeta = this.nativeQueue.getItemMeta(itemId);
-        const journaledItem: JournaledClearedQueueItem | undefined =
-          rawItem !== undefined
-            ? {
-                originalItemId: itemId,
-                originalIndex: userIndexByItemId.get(itemId) ?? nextFallbackIndex++,
-                content: rawItem.content ?? existingMeta?.promptContent ?? existingMeta?.text ?? '',
-                attachments: this.reconstructAttachmentInputsForRollback(rawItem, existingMeta),
-                ...(existingMeta ? { meta: existingMeta } : {}),
+        let rawItem = rawById.get(itemId);
+        // CRITICAL (`0fb57c36176c`): If `itemId` was omitted from `listQueueMessages` (e.g., an
+        // unattributed item transiently `claimed`), NEVER blindly call `deleteQueueItem` without
+        // first fetching its authoritative snapshot via `getQueueItem`!
+        if (rawItem === undefined) {
+          try {
+            const fetched = await host.cliService.getQueueItem({ id: sessionId, itemId });
+            if (fetched?.item) {
+              if (fetched.item.status !== 'queued') {
+                unresolvedNotEditableIds.push(itemId);
+                continue;
               }
-            : existingMeta !== undefined
-              ? {
-                  originalItemId: itemId,
-                  originalIndex: userIndexByItemId.get(itemId) ?? nextFallbackIndex++,
-                  content: existingMeta.promptContent ?? existingMeta.text,
-                  attachments:
-                    existingMeta.attachments.length > 0
-                      ? (() => {
-                          try {
-                            return this.resolveOwnedAttachments(existingMeta.attachments).map(
-                              (r) => r.upstream,
-                            );
-                          } catch {
-                            return [];
-                          }
-                        })()
-                      : [],
-                  meta: existingMeta,
-                }
-              : undefined;
-
-        // Pre-journal BEFORE `deleteQueueItem` ONLY when `rawItem` is visibly `queued` in SQLite;
-        // if `rawItem` is absent (e.g. transiently `claimed` or already gone), never pre-journal
-        // so a failed delete on a claimed item cannot duplicate an active execution!
-        if (rawItem !== undefined && journaledItem) {
-          journaledById.set(itemId, journaledItem);
-          this.nativeQueue.setPendingTurnOverClear(buildCurrentJournal());
+              rawItem = fetched.item;
+              if (originalOrderIds && !originalOrderIds.includes(itemId)) {
+                originalOrderIds.push(itemId);
+              }
+            } else {
+              confirmedClearedIds.add(itemId);
+              this.nativeQueue.clearSeenUnattributedUserItemId(conversationId, itemId);
+              continue;
+            }
+          } catch (getErr) {
+            const code = extractUpstreamQueueErrorCode(getErr).toLowerCase();
+            if (code === 'not_found' || code === 'queue_item_not_found') {
+              confirmedClearedIds.add(itemId);
+              this.nativeQueue.clearSeenUnattributedUserItemId(conversationId, itemId);
+              continue;
+            }
+            await rollbackDeletedSoFar();
+            throw getErr;
+          }
         }
+
+        // Reconcile any unresolved `pendingEdit` against live `rawItem` BEFORE snapshotting
+        // attachments for rollback (`c15541024d06`)! Refuse to delete if edit state is ambiguous.
+        const pendingEdit = this.nativeQueue.getPendingEdit(itemId);
+        if (pendingEdit) {
+          const editOutcome = this.reconcilePendingEditAgainstUpstreamItem(pendingEdit, rawItem);
+          if (editOutcome === 'ambiguous') {
+            await rollbackDeletedSoFar();
+            throw new Error(
+              `QUEUE_CLEANUP_INCOMPLETE: unresolved pending edit on queued item "${itemId}"`,
+            );
+          }
+        }
+
+        const existingMeta = this.nativeQueue.getItemMeta(itemId);
+        const journaledItem: JournaledClearedQueueItem = {
+          originalItemId: itemId,
+          state: 'deleting',
+          originalIndex: userIndexByItemId.get(itemId) ?? nextFallbackIndex++,
+          content: rawItem.content ?? existingMeta?.promptContent ?? existingMeta?.text ?? '',
+          ...(existingMeta?.clientIntent ? { clientIntent: existingMeta.clientIntent } : {}),
+          ...(existingMeta?.reviewRequest
+            ? { reviewRequest: existingMeta.reviewRequest }
+            : rawItem.reviewRequest
+              ? { reviewRequest: rawItem.reviewRequest }
+              : {}),
+          attachments: this.reconstructAttachmentInputsForRollback(rawItem, existingMeta),
+          ...(existingMeta ? { meta: existingMeta } : {}),
+        };
+
+        // Pre-journal BEFORE `deleteQueueItem` so a crash or partial failure on any subsequent
+        // item ALWAYS has a complete durable rollback record (`0fb57c36176c`).
+        journaledById.set(itemId, journaledItem);
+        this.nativeQueue.setPendingTurnOverClear(buildCurrentJournal());
 
         try {
           await host.cliService.deleteQueueItem({
             id: sessionId,
             itemId,
           });
-          if (rawItem === undefined && journaledItem) {
-            journaledById.set(itemId, journaledItem);
+          journaledById.set(itemId, { ...journaledItem, state: 'deleted' });
+          try {
             this.nativeQueue.setPendingTurnOverClear(buildCurrentJournal());
+          } catch {
+            // Entry already durably journaled prior to deletion.
           }
           confirmedClearedIds.add(itemId);
+          this.nativeQueue.clearSeenUnattributedUserItemId(conversationId, itemId);
         } catch (error) {
           const code = extractUpstreamQueueErrorCode(error).toLowerCase();
           if (code === 'not_found' || code === 'queue_item_not_found') {
@@ -11575,6 +11956,7 @@ export class TinyBunnyCoreEngine {
               }
             }
             confirmedClearedIds.add(itemId);
+            this.nativeQueue.clearSeenUnattributedUserItemId(conversationId, itemId);
             continue;
           }
           if (code === 'not_editable' || code === 'queue_item_not_editable') {
@@ -11589,12 +11971,21 @@ export class TinyBunnyCoreEngine {
             continue;
           }
           // Unexpected error (e.g. SQLITE_BUSY after earlier items succeeded):
-          // IMMEDIATELY roll back every item deleted so far (skipping any still live in SQLite)!
-          if (journaledById.size > 0) {
-            await this.restoreJournaledQueueItems(host, buildCurrentJournal()).catch(
-              () => undefined,
-            );
+          // Prune this un-deleted item if it was NOT confirmed deleted and immediately roll back
+          // every earlier item deleted so far (`0fb57c36176c`, `57214c01dd6f`)!
+          const stillAlive = await host.cliService
+            .getQueueItem({ id: sessionId, itemId })
+            .then((r) => Boolean(r?.item))
+            .catch(() => false);
+          if (stillAlive) {
+            journaledById.delete(itemId);
+            try {
+              this.nativeQueue.setPendingTurnOverClear(buildCurrentJournal());
+            } catch {
+              // Best-effort prune.
+            }
           }
+          await rollbackDeletedSoFar();
           throw error;
         }
       }
@@ -11613,22 +12004,19 @@ export class TinyBunnyCoreEngine {
         this.nativeQueue.getAllItemMetaMap(),
       );
     } catch (verifyError) {
-      if (journaledById.size > 0) {
-        await this.restoreJournaledQueueItems(host, buildCurrentJournal()).catch(() => undefined);
-      }
+      await rollbackDeletedSoFar();
       throw verifyError;
     }
 
     if (remainingUserIds.length > 0 || unresolvedNotEditableIds.length > 0) {
-      if (journaledById.size > 0) {
-        await this.restoreJournaledQueueItems(host, buildCurrentJournal()).catch(() => undefined);
-      }
+      await rollbackDeletedSoFar();
       const remaining = [...new Set([...remainingUserIds, ...unresolvedNotEditableIds])];
       throw new Error(
         `QUEUE_CLEANUP_INCOMPLETE: unable to confirm cancellation of user queued item(s) [${remaining.join(', ')}]`,
       );
     }
 
+    this.nativeQueue.clearSeenUnattributedForConversation(conversationId);
     const finalJournal = buildCurrentJournal();
     if (finalJournal.deletedItems.length === 0 && confirmedClearedIds.size === 0) {
       try {
@@ -12357,11 +12745,18 @@ export class TinyBunnyCoreEngine {
       // Abort and drain any in-flight turn before archiving so Q&A never tears across segments,
       // recording a deterministic interruption conclusion when an active turn was cut short.
       const interruptedTurn = this.activeTurnArchiveContext.get('bunny');
+      const liveUpstreamActiveTurn =
+        this.runtimeHost && this.bunnyMainSessionId
+          ? await this.runtimeHost.cliService
+              .getActiveTurn(this.bunnyMainSessionId)
+              .catch(() => undefined)
+          : undefined;
       const hasActiveTurn = Boolean(
         interruptedTurn ||
           this.activeTurnControllers.has('bunny') ||
           (this.activeObserverControllersByKey.get('bunny')?.size ?? 0) > 0 ||
-          (this.bunnyMainSessionId && this.activeRuntimeTurnBySession.has(this.bunnyMainSessionId)),
+          (this.bunnyMainSessionId && this.activeRuntimeTurnBySession.has(this.bunnyMainSessionId)) ||
+          liveUpstreamActiveTurn?.turnId,
       );
       await this.abortAndAwaitActiveTurn('bunny', this.bunnyMainSessionId, {
         reason: 'session_leave',
@@ -12589,12 +12984,19 @@ export class TinyBunnyCoreEngine {
     return this.withConversationLock(`miniapp:${appId}`, async () => {
       const existingRuntimeSessionId = this.miniAppRuntimeSessions.get(appId)?.runtimeSessionId;
       const interruptedTurn = this.activeTurnArchiveContext.get(`miniapp:${appId}`);
+      const liveUpstreamActiveTurn =
+        this.runtimeHost && existingRuntimeSessionId
+          ? await this.runtimeHost.cliService
+              .getActiveTurn(existingRuntimeSessionId)
+              .catch(() => undefined)
+          : undefined;
       const hasActiveTurn = Boolean(
         interruptedTurn ||
           this.activeTurnControllers.has(`miniapp:${appId}`) ||
           (this.activeObserverControllersByKey.get(`miniapp:${appId}`)?.size ?? 0) > 0 ||
           (existingRuntimeSessionId &&
-            this.activeRuntimeTurnBySession.has(existingRuntimeSessionId)),
+            this.activeRuntimeTurnBySession.has(existingRuntimeSessionId)) ||
+          liveUpstreamActiveTurn?.turnId,
       );
       await this.abortAndAwaitActiveTurn(`miniapp:${appId}`, existingRuntimeSessionId, {
         reason: 'session_leave',

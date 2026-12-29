@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-import type { AttachmentInput, AttachmentView, QueuedMessageItemView } from '@mavis/protocol/local';
+import type {
+  AttachmentInput,
+  AttachmentView,
+  QueuedMessageItemView,
+  ReviewRequest,
+} from '@mavis/protocol/local';
 import type {
   AttachmentRef,
   ConversationId,
@@ -25,10 +30,10 @@ function hasOwn(record: Record<string, unknown>, key: string): boolean {
 
 /**
  * Unambiguously encodes `(conversationId, requestId)` into a collision-free operation ID
- * regardless of hyphens or colons in MiniApp IDs or request IDs.
+ * lossless across all JavaScript strings (including hyphens, colons, and lone UTF-16 surrogates).
  */
 export function buildInFlightOpId(conversationId: ConversationId, requestId: string): string {
-  return `op-req:${encodeURIComponent(conversationId)}:${encodeURIComponent(requestId)}`;
+  return `op-req:${JSON.stringify([conversationId, requestId])}`;
 }
 
 function hashAttachmentPath(filePath?: string): string | null {
@@ -97,6 +102,8 @@ export interface NativeQueueItemMeta {
   readonly enqueuedAt: Timestamp;
   readonly text: string;
   readonly promptContent?: string;
+  readonly clientIntent?: string;
+  readonly reviewRequest?: ReviewRequest;
   readonly attachments: readonly AttachmentRef[];
   readonly folders: readonly FolderRef[];
   readonly folderGrantGenerations: Readonly<Record<string, number>>;
@@ -165,8 +172,12 @@ export interface PendingInvalidFolderCancellation {
  */
 export interface JournaledClearedQueueItem {
   readonly originalItemId: string;
+  readonly restoredItemId?: string;
+  readonly state?: 'deleting' | 'deleted' | 'restored';
   readonly originalIndex: number;
   readonly content: string;
+  readonly clientIntent?: string;
+  readonly reviewRequest?: ReviewRequest;
   readonly attachments: readonly AttachmentInput[];
   readonly meta?: NativeQueueItemMeta;
 }
@@ -176,6 +187,7 @@ export interface PendingTurnOverQueueClear {
   readonly conversationId: ConversationId;
   readonly sessionId: string;
   readonly segmentId: string;
+  readonly originalOrderIds?: readonly string[];
   readonly deletedItems: readonly JournaledClearedQueueItem[];
   readonly at: Timestamp;
 }
@@ -200,27 +212,81 @@ export interface NativeQueueSyncResult {
   readonly rawItemCount: number;
 }
 
-const TRAILING_HOST_FOLDERS_SUFFIX_RE =
-  /(?:^|\r?\n)[ \t]*\[Folders:\s[\s\S]*\((?:folder|file|workspace)(?::\s[^\r\n)\]]+)?\)[\s\S]*?\][ \t]*$/u;
-const TRAILING_HOST_ATTACHMENTS_SUFFIX_RE =
-  /(?:^|\r?\n)[ \t]*\[Attachments:\s[\s\S]*\((?:image|video|file)\)[\s\S]*?\][ \t]*$/u;
-const TRAILING_HOST_FOLDERS_WITH_PATH_RE =
-  /(?:^|\r?\n)[ \t]*\[Folders:\s[\s\S]*\((?:folder|file|workspace):\s[^\r\n)\]]+\)[\s\S]*?\][ \t]*$/u;
-const LEADING_HOST_REVIEW_PREFIX_RE = /^\[Code Review Request: [^\r\n]+\](?:\r?\n\r?\n|$)/u;
+const LEADING_HOST_REVIEW_PREFIX_RE = /^\[Code Review Request: [\s\S]*?\](?:\r?\n\r?\n|$)/u;
+const HOST_FOLDER_KIND_PATH_RE = /\((?:folder|repository|file|workspace):\s*[^\r\n)]+\)/u;
+const HOST_FOLDER_KIND_ANY_RE = /\((?:folder|repository|file|workspace)(?::\s*[^\r\n)]+)?\)/u;
+const HOST_ATTACHMENT_KIND_END_RE = /\((?:image|video|file)\)[ \t]*$/u;
+const LINE_START_FOLDERS_RE = /(?:^|\r?\n)[ \t]*\[Folders:[ \t]/gu;
+const LINE_START_ATTACHMENTS_RE = /(?:^|\r?\n)[ \t]*\[Attachments:[ \t]/gu;
+
+interface TrailingHostSuffixMatch {
+  readonly startIndex: number;
+  readonly hasFolderPath: boolean;
+}
 
 /**
- * Returns true strictly when `raw` ends with a host-generated `[Folders: ... (folder|file|workspace: path)]`
- * suffix block produced by `formatWishPrompt`. Ordinary user prose mentioning `[Folders: ` in the
- * middle of a sentence returns false.
+ * Deterministically locates a trailing host-generated `[Folders: ...]` or `[Attachments: ...]`
+ * block produced by `formatWishPrompt`:
+ * - Matches ONLY the final line-start `[Folders: ` / `[Attachments: ` block ending at `$` with `]`.
+ * - Rejects any block containing `]\r?\n` inside so ordinary user prose mentioning `[Folders: ...]`
+ *   or `[Attachments: ...]` followed by another paragraph NEVER falsely matches (`9239db8cf840`,
+ *   `1d578db03687`).
+ * - Recognizes ALL valid folder kinds (`folder`, `repository`, `file`, `workspace`) AND paths
+ *   containing `]` (e.g. `/home/alice/project[2026]/docs`) so raw host paths NEVER leak or bypass
+ *   unverified-folder authorization revocation (`240fd8d218a4`).
+ */
+function findTrailingHostSuffixBlock(
+  trimmedEnd: string,
+  kind: 'Folders' | 'Attachments',
+): TrailingHostSuffixMatch | undefined {
+  if (!trimmedEnd || !trimmedEnd.endsWith(']')) return undefined;
+  const lineStartRe = kind === 'Folders' ? LINE_START_FOLDERS_RE : LINE_START_ATTACHMENTS_RE;
+  lineStartRe.lastIndex = 0;
+  let lastMatchIndex = -1;
+  let lastInnerStart = -1;
+  let match: RegExpExecArray | null;
+  while ((match = lineStartRe.exec(trimmedEnd)) !== null) {
+    lastMatchIndex = match.index;
+    lastInnerStart = match.index + match[0].length;
+  }
+  if (lastMatchIndex < 0 || lastInnerStart < 0) return undefined;
+  const inner = trimmedEnd.slice(lastInnerStart, trimmedEnd.length - 1);
+  // A closed `]` followed by a newline inside `inner` proves the bracketed line ended earlier and
+  // subsequent prose follows — never treat that as a trailing host-generated block!
+  if (/\]\r?\n/u.test(inner)) return undefined;
+
+  if (kind === 'Folders') {
+    // Every host-generated `[Folders: ...]` entry ends with `(kind)` or `(kind: path)` right before `]`.
+    if (!/\)[ \t]*$/u.test(inner)) return undefined;
+    if (!HOST_FOLDER_KIND_ANY_RE.test(inner)) return undefined;
+    const hasFolderPath = HOST_FOLDER_KIND_PATH_RE.test(inner);
+    return { startIndex: lastMatchIndex, hasFolderPath };
+  }
+
+  if (!HOST_ATTACHMENT_KIND_END_RE.test(inner)) return undefined;
+  return { startIndex: lastMatchIndex, hasFolderPath: false };
+}
+
+/**
+ * Returns true strictly when `raw` ends with a host-generated `[Folders: ... (folder|repository|file|workspace: path)]`
+ * suffix block produced by `formatWishPrompt`. Ordinary user prose mentioning `[Folders: ` returns false.
  */
 export function hasStructuredHostFolderSuffix(raw: string): boolean {
   if (!raw) return false;
   let tail = raw.trimEnd();
-  // Strip any trailing `[Attachments: ...]` suffix in case order ever varied, then check `[Folders: ...]`.
-  if (TRAILING_HOST_FOLDERS_WITH_PATH_RE.test(tail)) return true;
-  if (TRAILING_HOST_ATTACHMENTS_SUFFIX_RE.test(tail)) {
-    tail = tail.replace(TRAILING_HOST_ATTACHMENTS_SUFFIX_RE, '').trimEnd();
-    return TRAILING_HOST_FOLDERS_WITH_PATH_RE.test(tail);
+  for (let pass = 0; pass < 4; pass += 1) {
+    const foldersMatch = findTrailingHostSuffixBlock(tail, 'Folders');
+    if (foldersMatch) {
+      if (foldersMatch.hasFolderPath) return true;
+      tail = tail.slice(0, foldersMatch.startIndex).trimEnd();
+      continue;
+    }
+    const attachmentsMatch = findTrailingHostSuffixBlock(tail, 'Attachments');
+    if (attachmentsMatch) {
+      tail = tail.slice(0, attachmentsMatch.startIndex).trimEnd();
+      continue;
+    }
+    break;
   }
   return false;
 }
@@ -232,16 +298,17 @@ export function hasStructuredHostFolderSuffix(raw: string): boolean {
 export function hasRawHostPromptMarkers(raw: string): boolean {
   if (!raw) return false;
   const tail = raw.trimEnd();
-  return (
-    TRAILING_HOST_FOLDERS_SUFFIX_RE.test(tail) || TRAILING_HOST_ATTACHMENTS_SUFFIX_RE.test(tail)
+  return Boolean(
+    findTrailingHostSuffixBlock(tail, 'Folders') ||
+      findTrailingHostSuffixBlock(tail, 'Attachments'),
   );
 }
 
 /**
  * Strips ONLY trailing host-generated `[Folders: ...]` / `[Attachments: ...]` suffix blocks
- * (including multi-line blocks when a folder or attachment name contains newlines) and, when
- * `hasReviewRequest` is verified from upstream metadata, the leading host-generated review prefix.
- * Preserves ordinary user prose containing `[Folders:` or `[Attachments:` mid-message intact.
+ * (covering `folder`, `repository`, `file`, `workspace`, paths containing `]`, and multi-line labels)
+ * and, when `hasReviewRequest` is verified from upstream metadata, the leading host-generated review
+ * prefix (including multi-line custom review instructions). Preserves ordinary user prose intact.
  */
 export function sanitizeFallbackNativeQueueText(
   raw: string,
@@ -250,12 +317,14 @@ export function sanitizeFallbackNativeQueueText(
   if (!raw) return '';
   let sanitized = raw.trimEnd();
   for (let pass = 0; pass < 4; pass += 1) {
-    if (TRAILING_HOST_FOLDERS_SUFFIX_RE.test(sanitized)) {
-      sanitized = sanitized.replace(TRAILING_HOST_FOLDERS_SUFFIX_RE, '').trimEnd();
+    const foldersMatch = findTrailingHostSuffixBlock(sanitized, 'Folders');
+    if (foldersMatch) {
+      sanitized = sanitized.slice(0, foldersMatch.startIndex).trimEnd();
       continue;
     }
-    if (TRAILING_HOST_ATTACHMENTS_SUFFIX_RE.test(sanitized)) {
-      sanitized = sanitized.replace(TRAILING_HOST_ATTACHMENTS_SUFFIX_RE, '').trimEnd();
+    const attachmentsMatch = findTrailingHostSuffixBlock(sanitized, 'Attachments');
+    if (attachmentsMatch) {
+      sanitized = sanitized.slice(0, attachmentsMatch.startIndex).trimEnd();
       continue;
     }
     break;
@@ -507,6 +576,12 @@ function parseMetaRecord(raw: unknown): NativeQueueItemMeta | undefined {
     enqueuedAt: rec.enqueuedAt,
     text: rec.text,
     ...(typeof rec.promptContent === 'string' ? { promptContent: rec.promptContent } : {}),
+    ...(typeof rec.clientIntent === 'string' && rec.clientIntent
+      ? { clientIntent: rec.clientIntent }
+      : {}),
+    ...(rec.reviewRequest && typeof rec.reviewRequest === 'object' && !Array.isArray(rec.reviewRequest)
+      ? { reviewRequest: { ...(rec.reviewRequest as ReviewRequest) } }
+      : {}),
     attachments: (rec.attachments as AttachmentRef[]).map((a) => ({ ...a })),
     folders: (rec.folders as FolderRef[]).map((f) => ({ ...f })),
     folderGrantGenerations: parseGenerations(rec.folderGrantGenerations),
@@ -653,8 +728,10 @@ function parsePendingInvalidCancellationRecord(
   };
 }
 
-function parsePendingTurnOverClearRecord(raw: unknown): PendingTurnOverQueueClear | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+function parsePendingTurnOverClearRecord(raw: unknown): PendingTurnOverQueueClear {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Corrupted pendingTurnOverClear record');
+  }
   const rec = raw as Record<string, unknown>;
   if (
     typeof rec.id !== 'string' ||
@@ -668,11 +745,16 @@ function parsePendingTurnOverClearRecord(raw: unknown): PendingTurnOverQueueClea
     typeof rec.at !== 'string' ||
     !Array.isArray(rec.deletedItems)
   ) {
-    return undefined;
+    throw new Error('Missing required pendingTurnOverClear fields');
   }
+  const originalOrderIds = Array.isArray(rec.originalOrderIds)
+    ? rec.originalOrderIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : undefined;
   const deletedItems: JournaledClearedQueueItem[] = [];
   for (const rawItem of rec.deletedItems) {
-    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      throw new Error('Corrupted pendingTurnOverClear deletedItems entry');
+    }
     const itemRec = rawItem as Record<string, unknown>;
     if (
       typeof itemRec.originalItemId !== 'string' ||
@@ -682,13 +764,33 @@ function parsePendingTurnOverClearRecord(raw: unknown): PendingTurnOverQueueClea
       typeof itemRec.content !== 'string' ||
       !Array.isArray(itemRec.attachments)
     ) {
-      continue;
+      throw new Error('Missing required deletedItems fields in pendingTurnOverClear');
     }
     const parsedMeta = itemRec.meta !== undefined ? parseMetaRecord(itemRec.meta) : undefined;
+    if (itemRec.meta !== undefined && !parsedMeta) {
+      throw new Error('Corrupted meta inside pendingTurnOverClear deletedItems entry');
+    }
+    const rawState = itemRec.state;
+    const state =
+      rawState === 'deleting' || rawState === 'deleted' || rawState === 'restored'
+        ? rawState
+        : undefined;
     deletedItems.push({
       originalItemId: itemRec.originalItemId.trim(),
+      ...(typeof itemRec.restoredItemId === 'string' && itemRec.restoredItemId.trim()
+        ? { restoredItemId: itemRec.restoredItemId.trim() }
+        : {}),
+      ...(state ? { state } : {}),
       originalIndex: itemRec.originalIndex,
       content: itemRec.content,
+      ...(typeof itemRec.clientIntent === 'string' && itemRec.clientIntent
+        ? { clientIntent: itemRec.clientIntent }
+        : {}),
+      ...(itemRec.reviewRequest &&
+      typeof itemRec.reviewRequest === 'object' &&
+      !Array.isArray(itemRec.reviewRequest)
+        ? { reviewRequest: { ...(itemRec.reviewRequest as ReviewRequest) } }
+        : {}),
       attachments: (itemRec.attachments as AttachmentInput[]).map((a) => ({ ...a })),
       ...(parsedMeta ? { meta: parsedMeta } : {}),
     });
@@ -698,6 +800,7 @@ function parsePendingTurnOverClearRecord(raw: unknown): PendingTurnOverQueueClea
     conversationId: rec.conversationId.trim(),
     sessionId: rec.sessionId.trim(),
     segmentId: rec.segmentId.trim(),
+    ...(originalOrderIds ? { originalOrderIds } : {}),
     deletedItems,
     at: rec.at,
   };
@@ -706,6 +809,7 @@ function parsePendingTurnOverClearRecord(raw: unknown): PendingTurnOverQueueClea
 function cloneMeta(meta: NativeQueueItemMeta): NativeQueueItemMeta {
   return {
     ...meta,
+    ...(meta.reviewRequest ? { reviewRequest: { ...meta.reviewRequest } } : {}),
     attachments: meta.attachments.map((a) => ({ ...a })),
     folders: meta.folders.map((f) => ({ ...f })),
     folderGrantGenerations: { ...meta.folderGrantGenerations },
@@ -727,8 +831,10 @@ function cloneInFlight(op: PersistedInFlightOperation): PersistedInFlightOperati
 function cloneTurnOverClear(entry: PendingTurnOverQueueClear): PendingTurnOverQueueClear {
   return {
     ...entry,
+    ...(entry.originalOrderIds ? { originalOrderIds: [...entry.originalOrderIds] } : {}),
     deletedItems: entry.deletedItems.map((item) => ({
       ...item,
+      ...(item.reviewRequest ? { reviewRequest: { ...item.reviewRequest } } : {}),
       attachments: item.attachments.map((a) => ({ ...a })),
       ...(item.meta ? { meta: cloneMeta(item.meta) } : {}),
     })),
@@ -757,6 +863,10 @@ export class NativeQueueProjectionStore {
   private readonly projectedMessages = new Map<ConversationId, QueuedMessage[]>();
   private readonly projectedFingerprints = new Map<ConversationId, string>();
   private readonly liveQueuedItemIdsByConversation = new Map<ConversationId, Set<string>>();
+  private readonly seenUnattributedUserItemIdsByConversation = new Map<
+    ConversationId,
+    Set<string>
+  >();
   private readonly pausedByConversation = new Map<ConversationId, boolean>();
   private loadDegraded = false;
   private loadDegradedReason?: string;
@@ -824,6 +934,14 @@ export class NativeQueueProjectionStore {
             this.metaSeqCounter += 1;
             this.itemMetaSeq.set(parsed.itemId, this.metaSeqCounter);
             this.items.set(parsed.itemId, parsed);
+            // Seed live item protection on startup load so sequential session reconciliation
+            // cannot evict another paused session's metadata before it is reconciled (`818f7f46912e`).
+            let seeded = this.liveQueuedItemIdsByConversation.get(parsed.conversationId);
+            if (!seeded) {
+              seeded = new Set();
+              this.liveQueuedItemIdsByConversation.set(parsed.conversationId, seeded);
+            }
+            seeded.add(parsed.itemId);
           }
         }
         if (raw.inFlight && typeof raw.inFlight === 'object' && !Array.isArray(raw.inFlight)) {
@@ -880,12 +998,12 @@ export class NativeQueueProjectionStore {
         ) {
           for (const [key, entry] of Object.entries(raw.pendingTurnOverClears)) {
             if (!hasOwn(raw.pendingTurnOverClears as Record<string, unknown>, key)) continue;
+            // Validate every pendingTurnOverClear journal as an atomic recovery unit (`799c9731964c`):
+            // any corrupted deletedItems entry enters read-only loadDegraded guard rather than
+            // silently dropping messages and later clearing the journal!
             const parsed = parsePendingTurnOverClearRecord(entry);
-            if (!parsed || parsed.id !== key.trim()) {
-              console.warn(
-                `[tiny-bunny-core] Ignored corrupted pendingTurnOverClear key/id mismatch: "${key}"`,
-              );
-              continue;
+            if (parsed.id !== key.trim()) {
+              throw new Error(`Corrupted pendingTurnOverClear key/id mismatch: "${key}"`);
             }
             this.pendingTurnOverClears.set(parsed.id, parsed);
           }
@@ -996,8 +1114,12 @@ export class NativeQueueProjectionStore {
 
   persist(extraProtectedIds?: ReadonlySet<string>): void {
     if (this.loadDegraded) {
-      throw new Error(
-        `QUEUE_META_LOAD_DEGRADED: refusing to overwrite unreadable private-queue-meta.json (${this.loadDegradedReason ?? 'unknown error'})`,
+      // Never expose raw host filesystem paths or JSON parse snippets from `loadDegradedReason`
+      // in public HTTP errors (`01ed45b3d0fb`); raw diagnostics are logged locally on load.
+      throw new HttpError(
+        503,
+        'QUEUE_META_LOAD_DEGRADED',
+        'Queue metadata store is in read-only recovery mode; write operations are temporarily rejected.',
       );
     }
     const { payload, evictableIds } = this.buildPersistPayload(extraProtectedIds);
@@ -1316,11 +1438,58 @@ export class NativeQueueProjectionStore {
     return matches;
   }
 
+  listAllPendingTurnOverClears(): PendingTurnOverQueueClear[] {
+    return [...this.pendingTurnOverClears.values()].map(cloneTurnOverClear);
+  }
+
+  removeItemFromPendingTurnOverClears(itemId: string): boolean {
+    let touched = false;
+    const prevMap = new Map<string, PendingTurnOverQueueClear>();
+    for (const [id, clear] of [...this.pendingTurnOverClears.entries()]) {
+      const filtered = clear.deletedItems.filter(
+        (d) => d.originalItemId !== itemId && d.restoredItemId !== itemId,
+      );
+      if (filtered.length === clear.deletedItems.length) continue;
+      prevMap.set(id, clear);
+      touched = true;
+      if (filtered.length === 0) {
+        this.pendingTurnOverClears.delete(id);
+      } else {
+        this.pendingTurnOverClears.set(id, { ...clear, deletedItems: filtered });
+      }
+    }
+    if (!touched) return false;
+    try {
+      this.persist();
+      return true;
+    } catch (error) {
+      for (const [id, prev] of prevMap.entries()) {
+        this.pendingTurnOverClears.set(id, prev);
+      }
+      throw error;
+    }
+  }
+
+  getSeenUnattributedUserItemIds(conversationId: ConversationId): string[] {
+    const set = this.seenUnattributedUserItemIdsByConversation.get(conversationId);
+    return set ? [...set] : [];
+  }
+
+  clearSeenUnattributedUserItemId(conversationId: ConversationId, itemId: string): void {
+    this.seenUnattributedUserItemIdsByConversation.get(conversationId)?.delete(itemId);
+  }
+
+  clearSeenUnattributedForConversation(conversationId: ConversationId): void {
+    this.seenUnattributedUserItemIdsByConversation.delete(conversationId);
+  }
+
   /**
    * Updates the projected queue snapshot for `conversationId` from upstream's authoritative
    * `listQueueMessages` result. Bumps `revisionSeq` strictly when the projected user-visible
    * item list changes, or when `forceBumpOnlyIfRevisionStillSeq` matches the current revision
    * (avoiding double revision bumps when a concurrent event refresh already published the change).
+   * In `loadDegraded` read-only recovery mode, updates sanitized in-memory projection cleanly
+   * without attempting disk writes so `GET /queue` stays readable (`db0288a76562`).
    */
   applyUpstreamSnapshot(
     conversationId: ConversationId,
@@ -1350,6 +1519,19 @@ export class NativeQueueProjectionStore {
     const contentChanged = hadPrevious ? prevFingerprint !== nextFingerprint : projected.length > 0;
     const paused = options.paused === true;
 
+    // Remember unattributed `source === 'api'` items so a transient `claimed` refresh blink
+    // never drops them from turn-over cleanup targets (`2152c0cf4627`).
+    let unattrSet = this.seenUnattributedUserItemIdsByConversation.get(conversationId);
+    for (const item of upstreamItems) {
+      if (item.source === 'api' && !this.items.has(item.itemId)) {
+        if (!unattrSet) {
+          unattrSet = new Set();
+          this.seenUnattributedUserItemIdsByConversation.set(conversationId, unattrSet);
+        }
+        unattrSet.add(item.itemId);
+      }
+    }
+
     this.liveQueuedItemIdsByConversation.set(
       conversationId,
       new Set(upstreamItems.map((item) => item.itemId)),
@@ -1357,6 +1539,17 @@ export class NativeQueueProjectionStore {
     this.pausedByConversation.set(conversationId, paused);
     this.projectedMessages.set(conversationId, projected);
     this.projectedFingerprints.set(conversationId, nextFingerprint);
+
+    // Read-only degraded recovery mode: allow sanitized in-memory queue projection to render
+    // without failing `GET /queue` on disk persistence; mutations still fail closed in `persist()`.
+    if (this.loadDegraded) {
+      return {
+        queue: this.getProjectedQueue(conversationId),
+        changed: false,
+        paused,
+        rawItemCount: upstreamItems.length,
+      };
+    }
 
     const currentRevSeq = this.getRevisionSeq(conversationId);
     const shouldForceBump =
