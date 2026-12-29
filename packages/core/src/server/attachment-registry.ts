@@ -279,17 +279,23 @@ function classifyAttachment(filePath: string): {
     return { mimeType: sniffed.mimeType, kind: sniffed.kind };
   }
 
-  const imageMime = IMAGE_MIME_BY_EXT[ext];
-  if (imageMime !== undefined) {
-    return { mimeType: imageMime, kind: 'image' };
+  if (Object.hasOwn(IMAGE_MIME_BY_EXT, ext)) {
+    const imageMime = IMAGE_MIME_BY_EXT[ext];
+    if (imageMime !== undefined) {
+      return { mimeType: imageMime, kind: 'image' };
+    }
   }
-  const videoMime = VIDEO_MIME_BY_EXT[ext];
-  if (videoMime !== undefined) {
-    return { mimeType: videoMime, kind: 'video' };
+  if (Object.hasOwn(VIDEO_MIME_BY_EXT, ext)) {
+    const videoMime = VIDEO_MIME_BY_EXT[ext];
+    if (videoMime !== undefined) {
+      return { mimeType: videoMime, kind: 'video' };
+    }
   }
-  const fileMime = FILE_MIME_BY_EXT[ext];
-  if (fileMime !== undefined) {
-    return { mimeType: fileMime, kind: 'file' };
+  if (Object.hasOwn(FILE_MIME_BY_EXT, ext)) {
+    const fileMime = FILE_MIME_BY_EXT[ext];
+    if (fileMime !== undefined) {
+      return { mimeType: fileMime, kind: 'file' };
+    }
   }
   return { mimeType: 'application/octet-stream', kind: 'file' };
 }

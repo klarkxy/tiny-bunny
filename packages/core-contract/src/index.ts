@@ -90,6 +90,9 @@ import type {
   ChatMessage,
   FolderRef,
   HistoryEntry,
+  HistoryEntryContext,
+  HistorySearchOptions,
+  HistorySearchPage,
   Timestamp,
 } from '../../shared-contract/src/conversation.js';
 import type {
@@ -904,7 +907,20 @@ export interface CoreApi<
       import('@tiny-bunny/shared-contract').ArtifactOpenResult
     >
   >;
-  'GET /v1/history/search': Get<readonly HistoryEntry[], { q: string }>;
+  'GET /v1/history/search': Get<
+    readonly HistoryEntry[],
+    { q: string } & HistorySearchOptions
+  >;
+  'GET /v1/history/query': Get<
+    HistorySearchPage,
+    { q?: string } & HistorySearchOptions
+  >;
+  'GET /v1/history/entries/:id/context': ById<
+    Get<HistoryEntryContext, { radius?: number }>
+  >;
+  'DELETE /v1/history/entries/:id': ById<
+    Command<undefined, { readonly deleted: number }>
+  >;
   'GET /v1/sessions/:id/messages': ById<Get<readonly ChatMessage[]>>;
   'POST /v1/miniapps/:id/turn-over': ById<Command<DetailTurnOver>>;
   'GET /v1/miniapps': Get<readonly MiniApp[]>;

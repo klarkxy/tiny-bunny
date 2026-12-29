@@ -65,12 +65,19 @@ export {
   WORKER_LITE_TOOLS,
 } from './agents/index.js';
 export {
+  type CreateTerminationHistoryEntryInput,
+  createTerminationHistoryEntry,
   ensureHistoryDirSync,
   extractPureHistoryEntries,
+  InvalidHistoryCursorError,
+  isValidStrictHistoryTimestamp,
+  type PureHistoryExtractMetadata,
   type PureHistorySearchOptions,
   PureHistoryStore,
   type PureHistoryStoreOptions,
   sanitizeHistoryEntry,
+  sanitizePureHistoryText,
+  tokenizeHistoryQuery,
 } from './history/index.js';
 export {
   type M2BenchCaseResult,

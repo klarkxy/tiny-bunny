@@ -1,10 +1,15 @@
 export {
+  type CreateTerminationHistoryEntryInput,
+  createTerminationHistoryEntry,
   ensureHistoryDirSync,
   extractPureHistoryEntries,
+  InvalidHistoryCursorError,
+  isValidStrictHistoryTimestamp,
   type PureHistoryExtractMetadata,
   type PureHistorySearchOptions,
   PureHistoryStore,
   type PureHistoryStoreOptions,
   sanitizeHistoryEntry,
+  sanitizePureHistoryText,
   tokenizeHistoryQuery,
 } from './pure-history-store.js';

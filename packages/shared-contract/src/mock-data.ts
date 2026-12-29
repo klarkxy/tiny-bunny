@@ -248,7 +248,7 @@ export const mockDetails: Record<'notes' | 'sheets', DetailState> = {
       {
         id: 'n1',
         kind: 'turn-over',
-        reason: 'automatic',
+        reason: 'manual',
         previousSegmentId: 'notes-1',
         at: t3,
       },

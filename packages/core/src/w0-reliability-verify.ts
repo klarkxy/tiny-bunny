@@ -23,6 +23,7 @@ import type {
   ConversationQueue,
   CoreEvent,
   HistoryEntry,
+  HistorySearchPage,
   Task,
 } from '@tiny-bunny/shared-contract';
 
@@ -1604,6 +1605,28 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'Second message of a multi-message wake turn must NEVER be swallowed by premature turnId blacklisting',
       );
 
+      // Step 5b (#39): Projected Bunny background report must already be archived into Pure History
+      // BEFORE manual turn-over (with entryKind='report') without waiting for turn-over.
+      const preTurnOverReportHistory = (
+        await rawHttpRequest({
+          port: g1Server2.port,
+          method: 'GET',
+          path:
+            '/v1/history/query?q=DELIVERABLE-W0-56&entryKind=report&taskId=' +
+            encodeURIComponent(dispatchedSessionId),
+          headers: authHeaders(g1Server2.ownerToken, g1Server2.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(
+        preTurnOverReportHistory.items.length,
+        1,
+        'Projected Bunny background report must be auto-archived immediately with entryKind=report and structured taskId',
+      );
+      assert.equal(
+        preTurnOverReportHistory.items[0]?.taskId,
+        dispatchedSessionId,
+      );
+
       // Step 6: Turn over Bunny and verify BOTH previously projected reports AND any unprojected
       // background report pending at turn-over time flush into Pure History without internal XML.
       liveHost2.cliService.getMessages = (async (req) => {
@@ -1643,25 +1666,29 @@ export async function runW0ReliabilityVerify(): Promise<void> {
           headers: authHeaders(g1Server2.ownerToken, g1Server2.port),
         })
       ).json<HistoryEntry[]>();
-      assert.ok(
-        historyReport.some(
+      assert.equal(
+        historyReport.filter(
           (h) => h.role === 'assistant' && h.text.includes('DELIVERABLE-W0-56'),
-        ),
-        'Background report must enter Pure History on turn-over',
+        ).length,
+        1,
+        'Background report must appear exactly once in Pure History after turn-over (zero duplicates)',
       );
       const historyTurnoverFlush = (
         await rawHttpRequest({
           port: g1Server2.port,
           method: 'GET',
-          path: '/v1/history/search?q=TURNOVER-FLUSH-OK',
+          path: '/v1/history/query?q=TURNOVER-FLUSH-OK&entryKind=report',
           headers: authHeaders(g1Server2.ownerToken, g1Server2.port),
         })
-      ).json<HistoryEntry[]>();
+      ).json<HistorySearchPage>();
       assert.ok(
-        historyTurnoverFlush.some(
-          (h) => h.role === 'assistant' && h.text.includes('TURNOVER-FLUSH-OK'),
+        historyTurnoverFlush.items.some(
+          (h) =>
+            h.role === 'assistant' &&
+            h.entryKind === 'report' &&
+            h.text.includes('TURNOVER-FLUSH-OK'),
         ),
-        'Unprojected background report present at turn-over time must flush into Pure History instead of being dropped',
+        'Unprojected background report present at turn-over time must flush into Pure History preserving entryKind=report',
       );
       const historyInternalXml = (
         await rawHttpRequest({

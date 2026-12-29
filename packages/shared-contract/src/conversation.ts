@@ -2,7 +2,8 @@ export type Timestamp = string; // ISO 8601 with offset
 export type Conversation =
   { kind: 'bunny' } | { kind: 'miniapp'; appId: string };
 export type Source = Conversation | { kind: 'worker'; taskId: string };
-export type TurnOverReason = 'manual' | 'automatic';
+/** First-version turn-over is strictly explicit and user-confirmed; automatic context-full rollover is intentionally omitted. */
+export type TurnOverReason = 'manual';
 
 /** Labels are short user-facing descriptions, never tool or model output. */
 export interface AgentStatus {
@@ -46,6 +47,10 @@ interface TimedItem {
   at: Timestamp;
 }
 
+export type HistoryEntryKind = 'user' | 'reply' | 'report' | 'termination';
+export type HistoryTerminationReason =
+  'failed' | 'aborted' | 'interrupted' | 'no-reply';
+
 /** History has its own allowlist, not a subset extracted from the live feed at runtime. */
 export type HistoryEntry = TimedItem & {
   source: Conversation;
@@ -57,6 +62,12 @@ export type HistoryEntry = TimedItem & {
   projectId?: string;
   /** Optional turn identifier within the originating session. */
   turnId?: string;
+  /** Optional background task identifier associated with a report or terminated turn. */
+  taskId?: string;
+  /** Optional allowlist origin kind distinguishing user turns, replies, follow-up reports, and termination summaries. */
+  entryKind?: HistoryEntryKind;
+  /** Optional termination reason recorded when a turn ends without a final assistant reply. */
+  terminationReason?: HistoryTerminationReason;
 } & (
     | { role: 'user'; text: string }
     | { role: 'assistant'; phase: 'final'; text: string }
@@ -71,7 +82,10 @@ export interface HistorySearchOptions {
   readonly sessionId?: string;
   readonly segmentId?: string;
   readonly projectId?: string;
+  readonly taskId?: string;
   readonly role?: 'user' | 'assistant';
+  readonly entryKind?: HistoryEntryKind;
+  readonly terminationReason?: HistoryTerminationReason;
   readonly since?: Timestamp;
   readonly until?: Timestamp;
   readonly hasArtifacts?: boolean;
@@ -86,6 +100,7 @@ export interface HistoryLocationRef {
   readonly sessionId?: string;
   readonly projectId?: string;
   readonly turnId?: string;
+  readonly taskId?: string;
   readonly at: Timestamp;
 }
 
@@ -125,6 +140,8 @@ export interface ChatState {
   /** Public handle for the current Shell conversation; missing on M1–M4 snapshots. */
   conversationId?: import('./realtime-chat.js').ConversationId;
   segmentId: string;
+  /** Optional stable projectId pinned to this segment (aligned with Pure History projectId). */
+  projectId?: string;
   status: AgentStatus;
   messages: readonly ChatMessage[];
 }

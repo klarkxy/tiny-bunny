@@ -14,7 +14,14 @@ import type {
   CliSessionDiff,
   FolderGrant,
   FolderRef,
+  HistoryEntry,
+  HistoryEntryContext,
+  HistoryLocationRef,
+  HistorySearchOptions,
+  HistorySearchPage,
+  HistorySearchScope,
   InlineCard,
+  LibraryItem,
   MiniApp,
   ModelRef,
   ModelSettings,
@@ -161,16 +168,41 @@ function resolveDiffConversationId(task: Task): {
   return { conversationId: 'bunny', taskScoped: false };
 }
 
+export type HistoryLocateResult =
+  | { readonly status: 'ok'; readonly context: HistoryEntryContext }
+  | { readonly status: 'not-found' }
+  | { readonly status: 'error'; readonly message: string };
+
+export type HistoryJumpOutcome =
+  | { readonly mode: 'jumped-active' }
+  | { readonly mode: 'archived-segment'; readonly appUnavailable?: boolean };
+
 export interface BoardProps {
   readonly tab: BoardTab;
   readonly show: (tab?: BoardTab) => void;
-  readonly enter: (app: MiniApp) => void;
+  readonly enter: (app?: MiniApp) => void;
   readonly history: readonly { readonly who: string; readonly text: string }[];
+  readonly historyPage?: HistorySearchPage;
+  readonly historyLoadingMore?: boolean;
+  readonly historyQueryPending?: boolean;
+  readonly historyError?: string | null;
+  readonly activeProjectId?: string;
+  readonly projectLabelsById?: ReadonlyMap<string, string>;
   readonly board: BoardData;
   readonly pendingCards: readonly InlineCard[];
   readonly selectedTaskId: string | null;
   readonly onSelectTask: (taskId: string | null) => void;
   readonly onSearch?: (query: string) => void;
+  readonly onQueryHistory?: (
+    query: string,
+    options?: HistorySearchOptions,
+  ) => void;
+  readonly onLoadMoreHistory?: () => void;
+  readonly onLocateHistory?: (entryId: string) => Promise<HistoryLocateResult>;
+  readonly onJumpToHistory?: (
+    location: HistoryLocationRef,
+    context: HistoryEntryContext,
+  ) => HistoryJumpOutcome;
   readonly onOpenCliPanel?: (drawer: CliChatDrawerTab) => void;
   readonly onReadTaskMessages?: (
     sessionId: string,
@@ -190,11 +222,21 @@ export const Board = memo(function Board({
   show,
   enter,
   history,
+  historyPage,
+  historyLoadingMore = false,
+  historyQueryPending = false,
+  historyError = null,
+  activeProjectId,
+  projectLabelsById,
   board,
   pendingCards,
   selectedTaskId,
   onSelectTask,
   onSearch,
+  onQueryHistory,
+  onLoadMoreHistory,
+  onLocateHistory,
+  onJumpToHistory,
   onOpenCliPanel,
   onReadTaskMessages,
   onOpenArtifact,
@@ -204,7 +246,35 @@ export const Board = memo(function Board({
   onTellBunny,
 }: BoardProps) {
   const [query, setQuery] = useState('');
+  const [historyScope, setHistoryScope] = useState<HistorySearchScope>('all');
+  const [historyArtifactsOnly, setHistoryArtifactsOnly] = useState(false);
+  const [historyProjectMode, setHistoryProjectMode] = useState<
+    'current' | 'all'
+  >('current');
+  const [locateState, setLocateState] = useState<
+    | { readonly status: 'idle' }
+    | { readonly status: 'loading'; readonly entryId: string }
+    | {
+        readonly status: 'ok';
+        readonly entryId: string;
+        readonly context: HistoryEntryContext;
+      }
+    | { readonly status: 'not-found'; readonly entryId: string }
+    | {
+        readonly status: 'error';
+        readonly entryId: string;
+        readonly message: string;
+      }
+  >({ status: 'idle' });
+  const [archivedSegmentView, setArchivedSegmentView] = useState<{
+    readonly context: HistoryEntryContext;
+    readonly appUnavailable: boolean;
+  } | null>(null);
+  const [highlightedLibraryId, setHighlightedLibraryId] = useState<
+    string | null
+  >(null);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
+  const locateSeqRef = useRef(0);
   const miniappsById = useMemo(() => {
     const map = new Map<string, MiniApp>();
     for (const app of board.miniapps) {
@@ -212,6 +282,13 @@ export const Board = memo(function Board({
     }
     return map;
   }, [board.miniapps]);
+  const libraryById = useMemo(() => {
+    const map = new Map<string, LibraryItem>();
+    for (const item of board.library) {
+      if (!map.has(item.id)) map.set(item.id, item);
+    }
+    return map;
+  }, [board.library]);
 
   const spaceFilters = useMemo(() => {
     const nameById = new Map<string, string>();
@@ -247,37 +324,307 @@ export const Board = memo(function Board({
   }, [selectedSpaceId, spaceFilters]);
   const onSearchRef = useRef(onSearch);
   onSearchRef.current = onSearch;
+  const onQueryHistoryRef = useRef(onQueryHistory);
+  onQueryHistoryRef.current = onQueryHistory;
+  const activeProjectIdRef = useRef(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  const latestHistoryFiltersRef = useRef({
+    query,
+    scope: historyScope,
+    artifactsOnly: historyArtifactsOnly,
+    projectMode: historyProjectMode,
+  });
+  latestHistoryFiltersRef.current = {
+    query,
+    scope: historyScope,
+    artifactsOnly: historyArtifactsOnly,
+    projectMode: historyProjectMode,
+  };
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
   const lastDispatchedQueryRef = useRef('');
+  const lastDispatchedFilterDirtyRef = useRef(false);
+
+  const resolveProjectLabel = (
+    projectId: string | undefined,
+  ): string | undefined => {
+    if (!projectId) return undefined;
+    return projectLabelsById?.get(projectId) ?? projectId;
+  };
+
+  const buildHistoryOptions = useCallback(
+    (
+      scope: HistorySearchScope,
+      artifactsOnly: boolean,
+      projectMode: 'current' | 'all',
+      projectIdOverride?: string,
+    ): HistorySearchOptions | undefined => {
+      // Always enforce current-project/workspace scoping by default (`'__default__'` isolates
+      // unattached workspace records from granted projects so history never silently mixes projects).
+      const effectiveProjectId =
+        projectMode === 'current'
+          ? (projectIdOverride ?? activeProjectIdRef.current ?? '__default__')
+          : undefined;
+      if (scope === 'all' && !artifactsOnly && !effectiveProjectId)
+        return undefined;
+      return {
+        ...(scope !== 'all' ? { scope } : {}),
+        ...(artifactsOnly ? { hasArtifacts: true } : {}),
+        ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
+      };
+    },
+    [],
+  );
+
+  const dispatchHistorySearch = useCallback(
+    (
+      nextQuery: string,
+      scope: HistorySearchScope,
+      artifactsOnly: boolean,
+      projectMode: 'current' | 'all' = historyProjectMode,
+    ) => {
+      lastDispatchedQueryRef.current = nextQuery;
+      lastDispatchedFilterDirtyRef.current =
+        scope !== 'all' || artifactsOnly || projectMode !== 'current';
+      const opts = buildHistoryOptions(scope, artifactsOnly, projectMode);
+      if (onQueryHistoryRef.current) {
+        onQueryHistoryRef.current(nextQuery, opts);
+      } else {
+        onSearchRef.current?.(nextQuery);
+      }
+    },
+    [buildHistoryOptions, historyProjectMode],
+  );
+
+  const prevActiveProjectIdRef = useRef<string | undefined>(activeProjectId);
+  useEffect(() => {
+    if (prevActiveProjectIdRef.current === activeProjectId) return;
+    prevActiveProjectIdRef.current = activeProjectId;
+    locateSeqRef.current += 1;
+    setLocateState({ status: 'idle' });
+    setArchivedSegmentView(null);
+    const latest = latestHistoryFiltersRef.current;
+    if (latest.projectMode === 'current' && onQueryHistoryRef.current) {
+      dispatchHistorySearch(
+        latest.query,
+        latest.scope,
+        latest.artifactsOnly,
+        'current',
+      );
+    }
+  }, [activeProjectId, dispatchHistorySearch]);
 
   useEffect(() => {
     return () => {
+      locateSeqRef.current += 1;
       const hadPending = searchTimerRef.current !== undefined;
       if (hadPending) {
         clearTimeout(searchTimerRef.current);
         searchTimerRef.current = undefined;
       }
-      if (lastDispatchedQueryRef.current !== '' || hadPending) {
+      if (
+        lastDispatchedQueryRef.current !== '' ||
+        lastDispatchedFilterDirtyRef.current ||
+        hadPending
+      ) {
         lastDispatchedQueryRef.current = '';
-        onSearchRef.current?.('');
+        lastDispatchedFilterDirtyRef.current = false;
+        const defaultOpts = {
+          projectId: activeProjectIdRef.current ?? '__default__',
+        };
+        if (onQueryHistoryRef.current) {
+          onQueryHistoryRef.current('', defaultOpts);
+        } else {
+          onSearchRef.current?.('');
+        }
       }
     };
   }, []);
 
   const handleSearchChange = (value: string) => {
     setQuery(value);
+    locateSeqRef.current += 1;
+    setLocateState({ status: 'idle' });
+    setArchivedSegmentView(null);
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current);
       searchTimerRef.current = undefined;
     }
-    if (!onSearchRef.current) return;
+    if (!onQueryHistoryRef.current && !onSearchRef.current) return;
     searchTimerRef.current = setTimeout(() => {
       searchTimerRef.current = undefined;
-      lastDispatchedQueryRef.current = value;
-      onSearchRef.current?.(value);
+      dispatchHistorySearch(
+        value,
+        historyScope,
+        historyArtifactsOnly,
+        historyProjectMode,
+      );
     }, HISTORY_SEARCH_DEBOUNCE_MS);
+  };
+
+  const handleScopeFilterChange = (nextScope: HistorySearchScope) => {
+    setHistoryScope(nextScope);
+    locateSeqRef.current += 1;
+    setLocateState({ status: 'idle' });
+    setArchivedSegmentView(null);
+    if (searchTimerRef.current !== undefined) {
+      clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = undefined;
+    }
+    dispatchHistorySearch(
+      query,
+      nextScope,
+      historyArtifactsOnly,
+      historyProjectMode,
+    );
+  };
+
+  const handleProjectModeChange = (nextMode: 'current' | 'all') => {
+    setHistoryProjectMode(nextMode);
+    locateSeqRef.current += 1;
+    setLocateState({ status: 'idle' });
+    setArchivedSegmentView(null);
+    if (searchTimerRef.current !== undefined) {
+      clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = undefined;
+    }
+    dispatchHistorySearch(query, historyScope, historyArtifactsOnly, nextMode);
+  };
+
+  const handleArtifactsFilterToggle = () => {
+    const next = !historyArtifactsOnly;
+    setHistoryArtifactsOnly(next);
+    locateSeqRef.current += 1;
+    setLocateState({ status: 'idle' });
+    setArchivedSegmentView(null);
+    if (searchTimerRef.current !== undefined) {
+      clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = undefined;
+    }
+    dispatchHistorySearch(query, historyScope, next, historyProjectMode);
+  };
+
+  const loadHistoryContext = async (entryId: string) => {
+    const seq = ++locateSeqRef.current;
+    setLocateState({ status: 'loading', entryId });
+    if (!onLocateHistory) {
+      setLocateState({
+        status: 'error',
+        entryId,
+        message: '当前核心服务不支持历史前后文定位。',
+      });
+      return;
+    }
+    const result = await onLocateHistory(entryId);
+    if (seq !== locateSeqRef.current) return;
+    if (result.status === 'ok' && result.context.entry.id === entryId) {
+      setLocateState({ status: 'ok', entryId, context: result.context });
+    } else if (result.status === 'not-found') {
+      setLocateState({ status: 'not-found', entryId });
+      const latest = latestHistoryFiltersRef.current;
+      dispatchHistorySearch(
+        latest.query,
+        latest.scope,
+        latest.artifactsOnly,
+        latest.projectMode,
+      );
+    } else {
+      setLocateState({
+        status: 'error',
+        entryId,
+        message:
+          result.status === 'error'
+            ? result.message
+            : '加载历史前后文失败，请重试。',
+      });
+    }
+  };
+
+  const handleToggleHistoryContext = async (entry: HistoryEntry) => {
+    if (locateState.status !== 'idle' && locateState.entryId === entry.id) {
+      locateSeqRef.current += 1;
+      setLocateState({ status: 'idle' });
+      return;
+    }
+    await loadHistoryContext(entry.id);
+  };
+
+  const formatHistoryAuthor = (entry: HistoryEntry): string => {
+    if (entry.role === 'user') return '我';
+    if (entry.entryKind === 'termination') return '终止';
+    if (entry.entryKind === 'report') return 'Bunny 汇报';
+    if (entry.source.kind === 'bunny') return 'Bunny';
+    return miniappsById.get(entry.source.appId)?.name ?? entry.source.appId;
+  };
+
+  const formatHistoryQuoteText = (entry: HistoryEntry): string => {
+    const projectLabel = resolveProjectLabel(entry.projectId) ?? '默认工作区';
+    const meta = `${formatHistoryAuthor(entry)} · 项目：${projectLabel}`;
+    return `参考历史记录（${meta}）：${entry.text}`;
+  };
+
+  const renderResolvedArtifactActions = (entry: HistoryEntry) => {
+    if (entry.artifacts.length === 0) return null;
+    return (
+      <div
+        className="flex items-center gap-2"
+        style={{ flexWrap: 'wrap', marginTop: 4 }}
+      >
+        {entry.artifacts.map((art) => {
+          const libItem = libraryById.get(art.id);
+          const linkedApp = libItem?.appId
+            ? miniappsById.get(libItem.appId)
+            : undefined;
+          if (linkedApp) {
+            return (
+              <button
+                key={art.id}
+                type="button"
+                className="mini-btn"
+                onClick={() => enter(linkedApp)}
+              >
+                <FileText size={12} /> 打开「{art.title}」（{linkedApp.name}）
+              </button>
+            );
+          }
+          if (libItem) {
+            const unavailableAppHint = libItem.appId
+              ? `（小程序 ${libItem.appId} 不可用 · 定位抽屉）`
+              : '';
+            return (
+              <button
+                key={art.id}
+                type="button"
+                className="mini-btn"
+                title={
+                  libItem.appId
+                    ? `关联小程序「${libItem.appId}」当前未启用或不可用，点击在成果抽屉中定位`
+                    : libItem.summary || art.title
+                }
+                onClick={() => {
+                  setSelectedSpaceId(null);
+                  setHighlightedLibraryId(libItem.id);
+                  show('library');
+                }}
+              >
+                <FileText size={12} /> 查看成果「{art.title}」
+                {unavailableAppHint}
+              </button>
+            );
+          }
+          return (
+            <span
+              key={art.id}
+              className="provider-badge"
+              title="该成果不在当前成果库或关联小程序不可用"
+            >
+              {art.title}（暂不可打开）
+            </span>
+          );
+        })}
+      </div>
+    );
   };
 
   const selectedTask =
@@ -1156,22 +1503,43 @@ export const Board = memo(function Board({
                   </div>
                 </>
               );
+              const isHighlighted = highlightedLibraryId === item.id;
+              const highlightStyle = isHighlighted
+                ? {
+                    outline: '2px solid var(--accent, #2563eb)',
+                    outlineOffset: 2,
+                    borderRadius: 8,
+                  }
+                : undefined;
               return openAction.kind === 'miniapp' ? (
                 <button
                   type="button"
                   className="row"
                   key={item.id}
-                  onClick={() =>
-                    onOpenArtifact
-                      ? void onOpenArtifact(item.id, 'miniapp')
-                      : enter(openAction.app)
-                  }
+                  style={highlightStyle}
+                  onClick={() => {
+                    setHighlightedLibraryId(null);
+                    if (onOpenArtifact) {
+                      void onOpenArtifact(item.id, 'miniapp');
+                    } else {
+                      enter(openAction.app);
+                    }
+                  }}
                 >
                   {body}
                   <ChevronRight className="ml-auto" />
                 </button>
               ) : (
-                <details key={item.id}>
+                <details
+                  key={item.id}
+                  open={isHighlighted}
+                  style={highlightStyle}
+                  onToggle={(e) => {
+                    if (isHighlighted && !e.currentTarget.open) {
+                      setHighlightedLibraryId(null);
+                    }
+                  }}
+                >
                   <summary className="row">
                     {body}
                     <ChevronRight className="ml-auto" />
@@ -1285,18 +1653,346 @@ export const Board = memo(function Board({
           ))}
 
         {tab !== 'miniapps' && (
-          <details className="history">
+          <details
+            className="history"
+            onToggle={(e) => {
+              if (
+                e.currentTarget.open &&
+                (onQueryHistoryRef.current || onSearchRef.current)
+              ) {
+                dispatchHistorySearch(
+                  query,
+                  historyScope,
+                  historyArtifactsOnly,
+                  historyProjectMode,
+                );
+              }
+            }}
+          >
             <summary>
               <History /> 历史 <ChevronRight className="ml-auto" />
             </summary>
             <input
               type="search"
               aria-label="搜索原话和最终答复"
-              placeholder="搜索原话和最终答复"
+              placeholder="搜索原话、汇报和最终答复"
               value={query}
               onChange={(e) => handleSearchChange(e.target.value)}
             />
-            {historyResults.length ? (
+            {onQueryHistory && (
+              <div
+                className="account-actions"
+                style={{ marginTop: 6, marginBottom: 6, flexWrap: 'wrap' }}
+              >
+                {(['all', 'bunny', 'miniapp'] as const).map((scopeOption) => (
+                  <button
+                    key={scopeOption}
+                    type="button"
+                    className={`mini-btn${historyScope === scopeOption ? ' primary-soft' : ''}`}
+                    onClick={() => handleScopeFilterChange(scopeOption)}
+                  >
+                    {scopeOption === 'all'
+                      ? '全部'
+                      : scopeOption === 'bunny'
+                        ? 'Bunny'
+                        : '小程序'}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={`mini-btn${historyArtifactsOnly ? ' primary-soft' : ''}`}
+                  onClick={handleArtifactsFilterToggle}
+                >
+                  含产物
+                </button>
+                <button
+                  type="button"
+                  className={`mini-btn${historyProjectMode === 'current' ? ' primary-soft' : ''}`}
+                  onClick={() => handleProjectModeChange('current')}
+                >
+                  {activeProjectId ? '当前项目' : '当前工作区'}
+                </button>
+                <button
+                  type="button"
+                  className={`mini-btn${historyProjectMode === 'all' ? ' primary-soft' : ''}`}
+                  onClick={() => handleProjectModeChange('all')}
+                >
+                  跨项目
+                </button>
+              </div>
+            )}
+            {historyError && (
+              <p className="account-hint" role="alert" style={{ marginTop: 4 }}>
+                {historyError}
+              </p>
+            )}
+            {archivedSegmentView && (
+              <div
+                className="account-card"
+                style={{ marginTop: 6, marginBottom: 8 }}
+              >
+                <div className="flex items-center gap-2">
+                  <strong>只读归档分段</strong>
+                  <span className="provider-badge">
+                    {archivedSegmentView.context.location.segmentId}
+                  </span>
+                  {archivedSegmentView.context.location.projectId && (
+                    <span className="provider-badge">
+                      {resolveProjectLabel(
+                        archivedSegmentView.context.location.projectId,
+                      )}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="mini-btn ml-auto"
+                    onClick={() => setArchivedSegmentView(null)}
+                  >
+                    返回列表
+                  </button>
+                </div>
+                <p className="account-hint" style={{ marginTop: 4 }}>
+                  {archivedSegmentView.appUnavailable
+                    ? '该记录来自历史分段，且对应小程序当前未启用或不可用；以下为只读归档上下文。'
+                    : '该记录属于已翻篇的历史分段，当前主会话已进入新分段；以下为原始轮次的只读归档上下文。'}
+                </p>
+                <div style={{ marginTop: 6 }}>
+                  {archivedSegmentView.context.before.map((prev) => (
+                    <p key={prev.id} className="account-hint">
+                      <b>{formatHistoryAuthor(prev)}</b>　{prev.text}
+                    </p>
+                  ))}
+                  <p
+                    style={{
+                      padding: '4px 6px',
+                      borderRadius: 6,
+                      background: 'rgba(37, 99, 235, 0.08)',
+                    }}
+                  >
+                    <b>
+                      {formatHistoryAuthor(archivedSegmentView.context.entry)}
+                    </b>
+                    　{archivedSegmentView.context.entry.text}
+                  </p>
+                  {archivedSegmentView.context.after.map((next) => (
+                    <p key={next.id} className="account-hint">
+                      <b>{formatHistoryAuthor(next)}</b>　{next.text}
+                    </p>
+                  ))}
+                  {renderResolvedArtifactActions(
+                    archivedSegmentView.context.entry,
+                  )}
+                </div>
+                <div className="account-actions" style={{ marginTop: 6 }}>
+                  {onTellBunny && (
+                    <button
+                      type="button"
+                      className="mini-btn primary-soft"
+                      onClick={() =>
+                        onTellBunny(
+                          formatHistoryQuoteText(
+                            archivedSegmentView.context.entry,
+                          ),
+                        )
+                      }
+                    >
+                      引用到输入框
+                    </button>
+                  )}
+                  {!archivedSegmentView.appUnavailable && (
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => {
+                        const loc = archivedSegmentView.context.location;
+                        if (loc.source.kind === 'bunny') {
+                          enter(undefined);
+                        } else {
+                          const targetApp = miniappsById.get(loc.source.appId);
+                          if (targetApp) enter(targetApp);
+                        }
+                        setArchivedSegmentView(null);
+                      }}
+                    >
+                      前往当前新分段
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            {onQueryHistory && historyPage ? (
+              historyQueryPending ? (
+                <p>正在搜索历史…</p>
+              ) : historyPage.items.length > 0 ? (
+                <div>
+                  {historyPage.items.map((entry) => {
+                    const isExpanded =
+                      locateState.status !== 'idle' &&
+                      locateState.entryId === entry.id;
+                    const entryProjectLabel =
+                      resolveProjectLabel(entry.projectId) ??
+                      (historyProjectMode === 'all' ? '默认工作区' : undefined);
+                    return (
+                      <div key={entry.id} style={{ padding: '4px 0' }}>
+                        <button
+                          type="button"
+                          className="row"
+                          style={{ width: '100%', textAlign: 'left' }}
+                          onClick={() => void handleToggleHistoryContext(entry)}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div
+                              className="flex items-center gap-2"
+                              style={{ flexWrap: 'wrap' }}
+                            >
+                              <b>{formatHistoryAuthor(entry)}</b>
+                              <small>
+                                {entry.at.slice(0, 16).replace('T', ' ')}
+                              </small>
+                              {entryProjectLabel && (
+                                <span className="provider-badge">
+                                  {entryProjectLabel}
+                                </span>
+                              )}
+                              {entry.artifacts.length > 0 && (
+                                <span className="provider-badge">
+                                  产物 {entry.artifacts.length}
+                                </span>
+                              )}
+                            </div>
+                            <p>{entry.text}</p>
+                          </div>
+                        </button>
+                        {isExpanded && (
+                          <div
+                            className="account-card"
+                            style={{ marginTop: 4, marginBottom: 6 }}
+                          >
+                            {locateState.status === 'loading' ? (
+                              <small>正在加载前后文…</small>
+                            ) : locateState.status === 'not-found' ? (
+                              <p className="account-hint">
+                                该历史记录已被删除或不再存在，已刷新列表。
+                              </p>
+                            ) : locateState.status === 'error' ? (
+                              <div className="account-actions">
+                                <span className="account-hint">
+                                  {locateState.message}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  onClick={() =>
+                                    void loadHistoryContext(entry.id)
+                                  }
+                                >
+                                  重试
+                                </button>
+                              </div>
+                            ) : locateState.status === 'ok' ? (
+                              <>
+                                {locateState.context.before.map((prev) => (
+                                  <p key={prev.id} className="account-hint">
+                                    <b>{formatHistoryAuthor(prev)}</b>　
+                                    {prev.text}
+                                  </p>
+                                ))}
+                                <p>
+                                  <b>
+                                    {formatHistoryAuthor(
+                                      locateState.context.entry,
+                                    )}
+                                  </b>
+                                  　{locateState.context.entry.text}
+                                </p>
+                                {locateState.context.after.map((next) => (
+                                  <p key={next.id} className="account-hint">
+                                    <b>{formatHistoryAuthor(next)}</b>　
+                                    {next.text}
+                                  </p>
+                                ))}
+                                {renderResolvedArtifactActions(
+                                  locateState.context.entry,
+                                )}
+                                <div
+                                  className="account-actions"
+                                  style={{ marginTop: 6 }}
+                                >
+                                  {onJumpToHistory && (
+                                    <button
+                                      type="button"
+                                      className="mini-btn primary-soft"
+                                      onClick={() => {
+                                        const outcome = onJumpToHistory(
+                                          locateState.context.location,
+                                          locateState.context,
+                                        );
+                                        if (
+                                          outcome.mode === 'archived-segment'
+                                        ) {
+                                          setArchivedSegmentView({
+                                            context: locateState.context,
+                                            appUnavailable: Boolean(
+                                              outcome.appUnavailable,
+                                            ),
+                                          });
+                                        }
+                                      }}
+                                    >
+                                      定位原轮次
+                                    </button>
+                                  )}
+                                  {onTellBunny && (
+                                    <button
+                                      type="button"
+                                      className="mini-btn"
+                                      onClick={() =>
+                                        onTellBunny(
+                                          formatHistoryQuoteText(
+                                            locateState.context.entry,
+                                          ),
+                                        )
+                                      }
+                                    >
+                                      引用到输入框
+                                    </button>
+                                  )}
+                                </div>
+                              </>
+                            ) : null}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {historyPage.hasMore && onLoadMoreHistory && (
+                    <div className="account-actions" style={{ marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={historyLoadingMore || historyQueryPending}
+                        onClick={() => onLoadMoreHistory()}
+                      >
+                        {historyLoadingMore || historyQueryPending
+                          ? '正在加载…'
+                          : `加载更多（共 ${historyPage.totalMatched} 条）`}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p>
+                  {historyQueryPending
+                    ? '正在搜索历史…'
+                    : query.trim() ||
+                        historyScope !== 'all' ||
+                        historyArtifactsOnly ||
+                        historyProjectMode === 'current'
+                      ? '没找到，换个词或切换筛选条件试试。'
+                      : '还没有已归档的对话历史。'}
+                </p>
+              )
+            ) : historyResults.length ? (
               historyResults.map((item) => (
                 <p key={`${item.who}:${item.text}`}>
                   <b>{item.who}</b>　{item.text}

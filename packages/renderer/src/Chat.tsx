@@ -139,6 +139,7 @@ interface FeedRowProps {
   detail: boolean;
   enter: (app: MiniApp) => void;
   answer?: string;
+  highlighted?: boolean;
   libraryById: ReadonlyMap<string, LibraryItem>;
   miniappsById: ReadonlyMap<string, MiniApp>;
   tasksById: ReadonlyMap<string, Task>;
@@ -151,12 +152,20 @@ export const FeedRow = memo(function FeedRow({
   detail,
   enter,
   answer,
+  highlighted = false,
   libraryById,
   miniappsById,
   tasksById,
   cardsById,
   onSelectTask,
 }: FeedRowProps) {
+  const highlightStyle = highlighted
+    ? {
+        outline: '2px solid var(--accent, #2563eb)',
+        outlineOffset: 2,
+        borderRadius: 10,
+      }
+    : undefined;
   switch (m.kind) {
     case 'user': {
       type DisplayAttachment =
@@ -184,7 +193,7 @@ export const FeedRow = memo(function FeedRow({
         }
       }
       return (
-        <div className="bubble">
+        <div className="bubble" data-message-id={m.id} style={highlightStyle}>
           {m.text}
           {merged.length + m.folders.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-2">
@@ -211,7 +220,7 @@ export const FeedRow = memo(function FeedRow({
     }
     case 'assistant':
       return (
-        <div className="reply">
+        <div className="reply" data-message-id={m.id} style={highlightStyle}>
           {m.text}
           {!detail &&
             m.artifacts.map((a) => {
@@ -264,6 +273,7 @@ export const Feed = memo(function Feed({
   board,
   cards,
   onSelectTask,
+  highlightedMessageId,
 }: {
   detail: boolean;
   messages: readonly ChatMessage[];
@@ -272,6 +282,7 @@ export const Feed = memo(function Feed({
   board: Board;
   cards: readonly InlineCard[];
   onSelectTask?: (task: Task) => void;
+  highlightedMessageId?: string | null;
 }) {
   const libraryById = useMemo(() => indexById(board.library), [board.library]);
   const miniappsById = useMemo(
@@ -290,6 +301,9 @@ export const Feed = memo(function Feed({
       detail={detail}
       enter={enter}
       answer={m.kind === 'request' ? answers[m.requestId] : undefined}
+      highlighted={Boolean(
+        highlightedMessageId && highlightedMessageId === m.id,
+      )}
       libraryById={libraryById}
       miniappsById={miniappsById}
       tasksById={tasksById}
