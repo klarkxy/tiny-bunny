@@ -169,30 +169,30 @@ export function Board({
   const diffSeqRef = useRef(0)
 
   const [followUpNote, setFollowUpNote] = useState('')
+  const onReadTaskMessagesRef = useRef(onReadTaskMessages)
+  onReadTaskMessagesRef.current = onReadTaskMessages
 
-  const loadTaskMessages = useCallback(
-    async (sessionId: string) => {
-      if (!onReadTaskMessages) return
-      const seq = ++msgSeqRef.current
-      setMessagesLoading(true)
-      setMessagesError(null)
-      try {
-        const list = await onReadTaskMessages(sessionId)
-        if (seq !== msgSeqRef.current) return
-        setTaskMessages(
-          list.filter(
-            m => m.kind === 'user' || m.kind === 'assistant' || m.kind === 'notice',
-          ),
-        )
-      } catch (err) {
-        if (seq !== msgSeqRef.current) return
-        setMessagesError(err instanceof Error ? err.message : '读取任务会话记录失败')
-      } finally {
-        if (seq === msgSeqRef.current) setMessagesLoading(false)
-      }
-    },
-    [onReadTaskMessages],
-  )
+  const loadTaskMessages = useCallback(async (sessionId: string) => {
+    const reader = onReadTaskMessagesRef.current
+    if (!reader) return
+    const seq = ++msgSeqRef.current
+    setMessagesLoading(true)
+    setMessagesError(null)
+    try {
+      const list = await reader(sessionId)
+      if (seq !== msgSeqRef.current) return
+      setTaskMessages(
+        list.filter(
+          m => m.kind === 'user' || m.kind === 'assistant' || m.kind === 'notice',
+        ),
+      )
+    } catch (err) {
+      if (seq !== msgSeqRef.current) return
+      setMessagesError(err instanceof Error ? err.message : '读取任务会话记录失败')
+    } finally {
+      if (seq === msgSeqRef.current) setMessagesLoading(false)
+    }
+  }, [])
 
   const loadTaskDiff = useCallback(
     async (sessionId: string) => {
@@ -215,7 +215,7 @@ export function Board({
     [cliBridges],
   )
 
-  // Reset and lazily load read-only messages when switching selected task.
+  // Reset and lazily load read-only messages only when switching selected task.
   useEffect(() => {
     msgSeqRef.current += 1
     diffSeqRef.current += 1
@@ -228,10 +228,10 @@ export function Board({
     setDiffError(null)
     setFollowUpNote('')
 
-    if (selectedTask?.sessionId && onReadTaskMessages) {
+    if (selectedTask?.sessionId && onReadTaskMessagesRef.current) {
       void loadTaskMessages(selectedTask.sessionId)
     }
-  }, [selectedTask?.id, selectedTask?.sessionId, onReadTaskMessages, loadTaskMessages])
+  }, [selectedTask?.id, selectedTask?.sessionId, loadTaskMessages])
 
   const term = query.trim().toLowerCase()
   const historyResults = onSearch
@@ -257,7 +257,7 @@ export function Board({
       taskPendingCards.length > 0
         ? taskPendingCards
         : selectedTask.state === 'waiting'
-          ? pendingCards
+          ? pendingCards.filter(c => c.source.kind === 'bunny')
           : []
     const artifactEntries = selectedTask.artifacts.map(ref => {
       const libItem = board.library.find(item => item.id === ref.id)

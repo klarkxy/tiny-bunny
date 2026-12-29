@@ -2073,7 +2073,8 @@ export class CliChatService {
             aliases: [],
             source: 'skill',
             description: desc,
-            availability: 'available',
+            availability: isDetachedSession ? 'unavailable' : 'available',
+            ...(isDetachedSession ? { unavailableReason: detachedReason } : {}),
           });
         }
       } catch {

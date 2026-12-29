@@ -793,10 +793,25 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       })
   }
 
-  function handleOpenTaskFromFeed(task: Task) {
-    setSelectedTaskId(task.id)
-    show('tasks')
-  }
+  const handleReadTaskMessages = useCallback(
+    (sessionId: string) => liveBridge.readMessages(sessionId),
+    [liveBridge],
+  )
+
+  const handleSearchHistory = useCallback(
+    (q: string) => {
+      void refreshHistory(q)
+    },
+    [refreshHistory],
+  )
+
+  const handleOpenTaskFromFeed = useCallback(
+    (task: Task) => {
+      setSelectedTaskId(task.id)
+      show('tasks')
+    },
+    [show],
+  )
 
   function handleTellBunny(text: string) {
     const trimmed = text.trim()
@@ -1745,9 +1760,9 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             pendingCards={pending}
             selectedTaskId={selectedTaskId}
             onSelectTask={setSelectedTaskId}
-            onSearch={q => void refreshHistory(q)}
+            onSearch={handleSearchHistory}
             onOpenCliPanel={openChatDrawer}
-            onReadTaskMessages={sid => liveBridge.readMessages(sid)}
+            onReadTaskMessages={handleReadTaskMessages}
             cliBridges={liveBridge.cliBridges}
             onStopTask={hasRealtime ? handleStopTask : undefined}
             onFocusPendingCard={handleFocusPendingCard}

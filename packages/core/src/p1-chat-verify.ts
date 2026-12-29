@@ -1334,6 +1334,25 @@ export async function runP1ChatVerify(
       'unavailable',
       '/plan must be unavailable on detached visible sessions',
     );
+    assert.equal(
+      detachedCmds.find((c) => c.name === 'deploy-preview')?.availability,
+      'unavailable',
+      'Dynamic skill commands must be unavailable on detached visible sessions',
+    );
+    const detachedSkillExec = (
+      await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: `/v1/cli/chat/conversations/${encodeURIComponent(visibleSession.id)}/commands/execute`,
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ commandId: 'skill:deploy-preview', args: '' }),
+      })
+    ).json<CliCommandResult>();
+    assert.deepEqual(
+      detachedSkillExec,
+      { status: 'rejected', reason: 'not-available' },
+      'Dynamic skill command must reject on detached visible sessions',
+    );
     assert.ok(
       !detachedCmds.some((c) => c.name === 'library' || c.name === 'new-bunny'),
       'Bunny-only commands must not appear on detached visible sessions',
