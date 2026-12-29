@@ -140,6 +140,7 @@ const sharedCoreEntries = {
   "p2-bridges-verify": "packages/core/src/p2-bridges-verify.ts",
   "m3-verify": "packages/core/src/m3-verify.ts",
   "m4-verify": "packages/core/src/m4-verify.ts",
+  "w0-reliability-verify": "packages/core/src/w0-reliability-verify.ts",
 };
 
 const standaloneWorkerEntries = {

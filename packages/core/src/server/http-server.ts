@@ -825,6 +825,7 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
     offlineTurnDelayMs: options.offlineTurnDelayMs,
     turnOverConfirmationTtlMs: options.turnOverConfirmationTtlMs,
     allowOfflineMiniAppAgentExecutor: options.allowOfflineMiniAppAgentExecutor,
+    allowOfflineConversationExecutor: options.allowOfflineConversationExecutor,
     ...(options.miniMaxOAuthClientFactory
       ? { miniMaxOAuthClientFactory: options.miniMaxOAuthClientFactory }
       : {}),

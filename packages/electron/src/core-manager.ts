@@ -181,6 +181,8 @@ export interface CoreManagerOptions {
   readonly startupTimeoutMs?: number
   /** Optional fallback directory when env vars are unset (e.g. Electron userData). */
   readonly fallbackDataDir?: string
+  /** Optional explicit daemon runtime mode (test harnesses such as `--verify-h5` may pass `'offline'`). */
+  readonly runtimeMode?: 'auto' | 'offline' | 'live'
 }
 
 export interface CoreStatus {
@@ -492,6 +494,7 @@ export class CoreManager {
   private readonly coreEntryPath: string
   private readonly cwd: string
   private readonly startupTimeoutMs: number
+  private readonly runtimeMode?: 'auto' | 'offline' | 'live'
 
   private descriptor: CoreIpcDescriptor | undefined
   private child: ChildProcess | undefined
@@ -510,6 +513,7 @@ export class CoreManager {
       : resolveDefaultCoreEntry()
     this.cwd = options.cwd ?? path.dirname(path.dirname(this.coreEntryPath))
     this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
+    this.runtimeMode = options.runtimeMode
   }
 
   getStatus(): CoreStatus {
@@ -626,7 +630,14 @@ export class CoreManager {
     }
     delete childEnv.MINIMAX_PROFILE
 
-    const child = spawn(process.execPath, [this.coreEntryPath, '--data-dir', this.dataDir], {
+    const daemonArgs = [this.coreEntryPath, '--data-dir', this.dataDir]
+    if (this.runtimeMode === 'offline') {
+      daemonArgs.push('--offline')
+    } else if (this.runtimeMode === 'live') {
+      daemonArgs.push('--live')
+    }
+
+    const child = spawn(process.execPath, daemonArgs, {
       cwd: existsSync(this.cwd) ? this.cwd : process.cwd(),
       env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],

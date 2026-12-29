@@ -86,7 +86,10 @@ import {
   setMiniAppAgentHostBridge,
   type MiniAppAgentHostBridge,
 } from '@mavis/local-runtime-v2';
-import type { SessionStreamFrameView } from '@mavis/local-runtime-v2/cli-service';
+import type {
+  CliBunnyAssignmentStatus,
+  SessionStreamFrameView,
+} from '@mavis/local-runtime-v2/cli-service';
 import {
   PermissionReply as RuntimePermissionReply,
   type AttachmentInput,
@@ -202,6 +205,12 @@ export interface TinyBunnyCoreEngineOptions {
    * (also enabled in `runtimeMode: 'offline'` or when `TINY_BUNNY_OFFLINE_TEST_EXECUTOR=1`).
    */
   readonly allowOfflineMiniAppAgentExecutor?: boolean;
+  /**
+   * Explicitly enables the deterministic offline conversation simulator for Bunny & MiniApp
+   * detail chats (also enabled in `runtimeMode: 'offline'`). Never enabled by default in
+   * production `auto` or `live` mode.
+   */
+  readonly allowOfflineConversationExecutor?: boolean;
   /** Optional test hook for deterministic offline MiniMax OAuth verification. */
   readonly miniMaxOAuthClientFactory?: (region: 'cn' | 'en') => OAuthClient;
   readonly miniMaxOAuthEndpointEnvironment?: MCodeOAuthEndpointEnvironment;
@@ -538,6 +547,10 @@ interface PersistedCoreState {
   cards: InlineCard[];
   notices: BackgroundNotice[];
   sessionMessages: Record<string, ChatMessage[]>;
+  /** Durably projected upstream Bunny runtime message IDs (dedupe across restarts & turn-overs). */
+  bunnyProjectedRuntimeMessageIds: string[];
+  /** Durably handled upstream Bunny runtime turn IDs (user turns, silent turns, projected wakes). */
+  bunnyProjectedRuntimeTurnIds: string[];
 }
 
 const IDLE_STATUS: AgentStatus = { state: 'idle', label: '我在' };
@@ -576,12 +589,66 @@ function createInitialPersistedState(): PersistedCoreState {
     cards: [],
     notices: [],
     sessionMessages: {},
+    bunnyProjectedRuntimeMessageIds: [],
+    bunnyProjectedRuntimeTurnIds: [],
   };
+}
+
+const MAX_PROJECTED_BUNNY_RUNTIME_IDS = 500;
+const MSG_TYPE_SYSTEM_EVENT = 3;
+
+function isInternalRuntimeWakeOrReportText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  return /^<(?:task-report|wake|mcode-state|system-reminder|task_notification|background-task-report)\b/iu.test(
+    trimmed,
+  );
+}
+
+function isSystemErrorRawJson(rawJson: string | undefined): boolean {
+  if (!rawJson || !rawJson.includes('system_error')) return false;
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    return (
+      parsed.msg_content_source === 'system_error' ||
+      parsed.msgContentSource === 'system_error'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractVisibleAssistantReportText(message: {
+  readonly role?: string;
+  readonly kind?: string;
+  readonly msgType?: number;
+  readonly finishReason?: string;
+  readonly msgContent?: string;
+  readonly rawJson?: string;
+}): string | undefined {
+  if (message.role !== 'assistant') return undefined;
+  if (typeof message.kind === 'string' && message.kind.trim().length > 0) return undefined;
+  if (message.msgType === MSG_TYPE_SYSTEM_EVENT) return undefined;
+  if (message.finishReason === 'error') return undefined;
+  if (isSystemErrorRawJson(message.rawJson)) return undefined;
+  const text = (message.msgContent ?? '').trim();
+  if (!text || isInternalRuntimeWakeOrReportText(text)) return undefined;
+  return text;
+}
+
+function normalizeRuntimeMessageTimestamp(timestamp: number | undefined): string {
+  if (typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0) {
+    const ms = timestamp < 1_000_000_000_000 ? timestamp * 1_000 : timestamp;
+    return new Date(ms).toISOString();
+  }
+  return new Date().toISOString();
 }
 
 function extractStreamFrameUpdate(frame: SessionStreamFrameView): {
   textDelta?: string;
   finalAssistantText?: string;
+  messageId?: string;
+  turnId?: string;
   error?: string;
   done?: boolean;
 } {
@@ -607,14 +674,36 @@ function extractStreamFrameUpdate(frame: SessionStreamFrameView): {
     return { error: msg };
   }
 
+  const eventTurnId =
+    (typeof event.turn_id === 'string' && event.turn_id.trim()) ||
+    (typeof event.turnId === 'string' && event.turnId.trim()) ||
+    undefined;
+
   if (event.type === 6 || event.type === 'agent_message_chunk') {
     const chunk = (event.agent_message_chunk ?? event.agentMessageChunk) as
       | Record<string, unknown>
       | undefined;
     if (chunk && typeof chunk === 'object') {
+      const chunkKind = typeof chunk.kind === 'string' ? chunk.kind.trim() : '';
+      const chunkRole = typeof chunk.role === 'string' ? chunk.role : undefined;
+      if (chunkRole === 'user' || chunkKind.length > 0) {
+        return eventTurnId ? { turnId: eventTurnId } : {};
+      }
+      const chunkTurnId =
+        (typeof chunk.turn_id === 'string' && chunk.turn_id.trim()) ||
+        (typeof chunk.turnId === 'string' && chunk.turnId.trim()) ||
+        eventTurnId;
+      const chunkMsgId =
+        (typeof chunk.msg_id === 'string' && chunk.msg_id.trim()) ||
+        (typeof chunk.msgId === 'string' && chunk.msgId.trim()) ||
+        undefined;
       const content = chunk.msg_content ?? chunk.msgContent ?? chunk.content;
       if (typeof content === 'string' && content.length > 0) {
-        return { textDelta: content };
+        return {
+          textDelta: content,
+          ...(chunkMsgId ? { messageId: chunkMsgId } : {}),
+          ...(chunkTurnId ? { turnId: chunkTurnId } : {}),
+        };
       }
     }
   }
@@ -622,17 +711,57 @@ function extractStreamFrameUpdate(frame: SessionStreamFrameView): {
   if (event.type === 2 || event.type === 'agent_message') {
     const msg = (event.agent_message ?? event.agentMessage) as Record<string, unknown> | undefined;
     if (msg && typeof msg === 'object' && msg.role === 'assistant') {
+      const msgId =
+        (typeof msg.msg_id === 'string' && msg.msg_id.trim()) ||
+        (typeof msg.msgId === 'string' && msg.msgId.trim()) ||
+        undefined;
+      const turnId =
+        (typeof msg.turn_id === 'string' && msg.turn_id.trim()) ||
+        (typeof msg.turnId === 'string' && msg.turnId.trim()) ||
+        eventTurnId;
       const content = msg.msg_content ?? msg.msgContent ?? msg.content;
-      if (msg.finish_reason === 'error' || msg.finishReason === 'error') {
-        return { error: typeof content === 'string' ? content : 'Assistant turn failed' };
+      const contentSource = msg.msg_content_source ?? msg.msgContentSource;
+      if (
+        msg.finish_reason === 'error' ||
+        msg.finishReason === 'error' ||
+        contentSource === 'system_error'
+      ) {
+        return {
+          error:
+            typeof content === 'string' && content.trim()
+              ? content.trim()
+              : 'Assistant turn failed',
+          ...(msgId ? { messageId: msgId } : {}),
+          ...(turnId ? { turnId } : {}),
+        };
       }
-      if (typeof content === 'string' && content.trim()) {
-        return { finalAssistantText: content };
+      const msgKind = typeof msg.kind === 'string' ? msg.kind.trim() : '';
+      const msgType = msg.msg_type ?? msg.msgType;
+      if (msgKind.length > 0 || msgType === MSG_TYPE_SYSTEM_EVENT) {
+        return {
+          ...(msgId ? { messageId: msgId } : {}),
+          ...(turnId ? { turnId } : {}),
+        };
       }
+      if (
+        typeof content === 'string' &&
+        content.trim() &&
+        !isInternalRuntimeWakeOrReportText(content)
+      ) {
+        return {
+          finalAssistantText: content,
+          ...(msgId ? { messageId: msgId } : {}),
+          ...(turnId ? { turnId } : {}),
+        };
+      }
+      return {
+        ...(msgId ? { messageId: msgId } : {}),
+        ...(turnId ? { turnId } : {}),
+      };
     }
   }
 
-  return {};
+  return eventTurnId ? { turnId: eventTurnId } : {};
 }
 
 function formatWishPrompt(
@@ -668,16 +797,22 @@ function mapAssignmentStateToTaskState(rawState: string): Task['state'] {
     case 'queued':
       return 'queued';
     case 'running':
+    case 'started':
       return 'running';
     case 'waiting_approval':
     case 'waiting_answer':
       return 'waiting';
     case 'completed':
+    case 'idle':
       return 'completed';
     case 'stopped':
+    case 'cancelled':
+    case 'aborted':
+    case 'interrupted':
       return 'stopped';
     case 'failed':
     case 'review_failed':
+    case 'error':
     default:
       return 'failed';
   }
@@ -701,6 +836,7 @@ export class TinyBunnyCoreEngine {
   readonly miniAppPresenter: TinyBunnyMiniAppPresenter;
 
   private readonly runtimeMode: CoreRuntimeMode;
+  private readonly allowOfflineConversationExecutor: boolean;
   private readonly enableLiveMcp: boolean;
   private readonly defaultWorkspaceDir?: string;
   private readonly runtimeReplyBridgeOverride?: RuntimeReplyBridge;
@@ -753,6 +889,8 @@ export class TinyBunnyCoreEngine {
   private runtimeHost?: TinyBunnyRuntimeHost;
   private runtimeInitPromise?: Promise<TinyBunnyRuntimeHost | undefined>;
   private runtimeReloadChain: Promise<void> = Promise.resolve();
+  private bunnyReplySyncChain: Promise<void> = Promise.resolve();
+  private readonly activeBunnyUserTurnIds = new Set<string>();
   private bunnyMainSessionId?: string;
   private bunnyAgentName?: string;
   private runtimeEventAbort?: AbortController;
@@ -765,6 +903,8 @@ export class TinyBunnyCoreEngine {
     mkdirSync(this.dataDir, { recursive: true });
 
     this.runtimeMode = options.runtimeMode ?? 'auto';
+    this.allowOfflineConversationExecutor =
+      this.runtimeMode === 'offline' || options.allowOfflineConversationExecutor === true;
     this.enableLiveMcp = options.enableLiveMcp !== false;
     this.defaultWorkspaceDir = options.defaultWorkspaceDir;
     this.runtimeReplyBridgeOverride = options.runtimeReplyBridge;
@@ -1528,6 +1668,16 @@ export class TinyBunnyCoreEngine {
           !Array.isArray(parsed.sessionMessages)
             ? { ...parsed.sessionMessages }
             : {},
+        bunnyProjectedRuntimeMessageIds: Array.isArray(parsed.bunnyProjectedRuntimeMessageIds)
+          ? parsed.bunnyProjectedRuntimeMessageIds
+              .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+              .slice(-MAX_PROJECTED_BUNNY_RUNTIME_IDS)
+          : [],
+        bunnyProjectedRuntimeTurnIds: Array.isArray(parsed.bunnyProjectedRuntimeTurnIds)
+          ? parsed.bunnyProjectedRuntimeTurnIds
+              .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+              .slice(-MAX_PROJECTED_BUNNY_RUNTIME_IDS)
+          : [],
       };
     } catch {
       return createInitialPersistedState();
@@ -1924,7 +2074,9 @@ export class TinyBunnyCoreEngine {
     }
     const hasOpenTasks =
       target.kind === 'bunny' &&
-      this.state.board.tasks.some((t) => t.state === 'running' || t.state === 'queued');
+      this.state.board.tasks.some(
+        (t) => t.state === 'running' || t.state === 'queued' || t.state === 'waiting',
+      );
     this.setConversationStatus(target, hasOpenTasks ? BACKGROUND_STATUS : IDLE_STATUS);
 
     if (this.pausedQueueConversations.delete(conversationId)) {
@@ -1959,6 +2111,34 @@ export class TinyBunnyCoreEngine {
     if (event.type === 'assignment.updated' || event.type === 'workline.updated') {
       if (this.runtimeHost) {
         await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(() => undefined);
+      }
+      return;
+    }
+
+    if (event.type === 'session.finish') {
+      const payload =
+        event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload)
+          ? (event.payload as Record<string, unknown>)
+          : undefined;
+      const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : '';
+      // Strict isolation: only project background replies from Bunny's own main session,
+      // never from MiniApp hidden sessions or worker task sessions.
+      if (this.runtimeHost && this.bunnyMainSessionId && sessionId === this.bunnyMainSessionId) {
+        const turnId =
+          typeof payload?.turnId === 'string' && payload.turnId.trim()
+            ? payload.turnId.trim()
+            : undefined;
+        const silent = payload?.silent === true;
+        if (!turnId || !this.activeBunnyUserTurnIds.has(turnId)) {
+          await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(() => undefined);
+          await this.syncBunnyBackgroundRepliesFromLiveRuntime(this.runtimeHost, {
+            ...(turnId ? { finishedTurnId: turnId } : {}),
+            silent,
+          }).catch(() => undefined);
+          if (!this.isConversationBusy(BUNNY_CONVERSATION_ID)) {
+            this.refreshStatusAfterCardChange({ kind: 'bunny' });
+          }
+        }
       }
       return;
     }
@@ -2227,6 +2407,10 @@ export class TinyBunnyCoreEngine {
     }
 
     await this.syncMiniAppsFromLiveRuntime(host).catch(() => undefined);
+    await this.syncBunnyBackgroundRepliesFromLiveRuntime(host).catch(() => undefined);
+    if (!this.isConversationBusy(BUNNY_CONVERSATION_ID)) {
+      this.refreshStatusAfterCardChange({ kind: 'bunny' });
+    }
   }
 
   private async syncMiniAppsFromLiveRuntime(host: TinyBunnyRuntimeHost): Promise<void> {
@@ -2461,34 +2645,263 @@ export class TinyBunnyCoreEngine {
     this.lastAppDetailsSyncFingerprint = fingerprint;
   }
 
+  private recordBunnyProjectedRuntimeIds(input: {
+    readonly messageIds?: readonly string[];
+    readonly turnIds?: readonly string[];
+    readonly persist?: boolean;
+  }): boolean {
+    let changed = false;
+    if (input.messageIds && input.messageIds.length > 0) {
+      const existing = new Set(this.state.bunnyProjectedRuntimeMessageIds);
+      for (const rawId of input.messageIds) {
+        const id = rawId.trim();
+        if (!id || existing.has(id)) continue;
+        existing.add(id);
+        this.state.bunnyProjectedRuntimeMessageIds.push(id);
+        changed = true;
+      }
+      if (this.state.bunnyProjectedRuntimeMessageIds.length > MAX_PROJECTED_BUNNY_RUNTIME_IDS) {
+        this.state.bunnyProjectedRuntimeMessageIds =
+          this.state.bunnyProjectedRuntimeMessageIds.slice(-MAX_PROJECTED_BUNNY_RUNTIME_IDS);
+      }
+    }
+    if (input.turnIds && input.turnIds.length > 0) {
+      const existing = new Set(this.state.bunnyProjectedRuntimeTurnIds);
+      for (const rawId of input.turnIds) {
+        const id = rawId.trim();
+        if (!id || existing.has(id)) continue;
+        existing.add(id);
+        this.state.bunnyProjectedRuntimeTurnIds.push(id);
+        changed = true;
+      }
+      if (this.state.bunnyProjectedRuntimeTurnIds.length > MAX_PROJECTED_BUNNY_RUNTIME_IDS) {
+        this.state.bunnyProjectedRuntimeTurnIds = this.state.bunnyProjectedRuntimeTurnIds.slice(
+          -MAX_PROJECTED_BUNNY_RUNTIME_IDS,
+        );
+      }
+    }
+    if (changed && input.persist !== false) {
+      this.persistState();
+    }
+    return changed;
+  }
+
+  private async markExistingBunnyRuntimeMessagesProjected(
+    host: TinyBunnyRuntimeHost | undefined,
+  ): Promise<void> {
+    const sessionId = this.bunnyMainSessionId;
+    if (!host || !sessionId) return;
+    try {
+      const resp = await host.cliService.getMessages({ id: sessionId, limit: 200 });
+      const messages = Array.isArray(resp.messages) ? resp.messages : [];
+      const messageIds: string[] = [];
+      const turnIds: string[] = [];
+      for (let idx = 0; idx < messages.length; idx += 1) {
+        const msg = messages[idx];
+        if (!msg) continue;
+        const msgKey =
+          msg.msgId?.trim() || (msg.turnId?.trim() ? `turn:${msg.turnId.trim()}:idx:${idx}` : '');
+        if (msgKey) messageIds.push(msgKey);
+        if (msg.turnId?.trim()) turnIds.push(msg.turnId.trim());
+      }
+      this.recordBunnyProjectedRuntimeIds({ messageIds, turnIds, persist: false });
+    } catch {
+      // Best-effort baseline capture during turn-over.
+    }
+  }
+
+  /**
+   * Projects visible assistant replies produced by non-user-triggered Bunny turns (e.g.
+   * background `<task-report>` wake turns) into Bunny's main conversation, SSE stream, and
+   * durable state with idempotent deduplication across UI reconnects and Core restarts.
+   */
+  private syncBunnyBackgroundRepliesFromLiveRuntime(
+    host: TinyBunnyRuntimeHost,
+    options: { readonly finishedTurnId?: string; readonly silent?: boolean } = {},
+  ): Promise<number> {
+    let projectedCount = 0;
+    const run = async (): Promise<void> => {
+      const sessionId = this.bunnyMainSessionId;
+      if (this.closed || !sessionId || this.runtimeHost !== host) return;
+
+      if (options.silent === true) {
+        if (options.finishedTurnId && !this.activeBunnyUserTurnIds.has(options.finishedTurnId)) {
+          this.recordBunnyProjectedRuntimeIds({
+            turnIds: [options.finishedTurnId],
+            persist: true,
+          });
+        }
+        return;
+      }
+
+      const segmentBefore = this.state.bunny.segmentId;
+      const resp = await host.cliService.getMessages({ id: sessionId, limit: 100 });
+      if (
+        this.closed ||
+        this.runtimeHost !== host ||
+        this.bunnyMainSessionId !== sessionId ||
+        this.state.bunny.segmentId !== segmentBefore
+      ) {
+        return;
+      }
+
+      const messages = Array.isArray(resp.messages) ? resp.messages : [];
+      const handledTurns = new Set(this.state.bunnyProjectedRuntimeTurnIds);
+      const projectedMessages = new Set(this.state.bunnyProjectedRuntimeMessageIds);
+      const newlyProjectedTurnIds = new Set<string>();
+
+      for (let idx = 0; idx < messages.length; idx += 1) {
+        const msg = messages[idx];
+        if (!msg) continue;
+        const turnId = msg.turnId?.trim() || undefined;
+        if (turnId && this.activeBunnyUserTurnIds.has(turnId)) continue;
+        if (turnId && handledTurns.has(turnId)) continue;
+
+        const visibleText = extractVisibleAssistantReportText(msg);
+        if (!visibleText) continue;
+
+        const msgKey =
+          msg.msgId?.trim() ||
+          (turnId
+            ? `turn:${turnId}:idx:${idx}`
+            : `ts:${msg.timestamp ?? 0}:len:${visibleText.length}:idx:${idx}`);
+        if (projectedMessages.has(msgKey)) continue;
+
+        projectedMessages.add(msgKey);
+        this.recordBunnyProjectedRuntimeIds({ messageIds: [msgKey], persist: false });
+        if (turnId) newlyProjectedTurnIds.add(turnId);
+
+        const chatMessage: ChatMessage = {
+          id: msg.msgId?.trim()
+            ? `msg-rt-${msg.msgId.trim()}`
+            : `msg-a-${randomUUID().slice(0, 8)}`,
+          at: normalizeRuntimeMessageTimestamp(msg.timestamp),
+          kind: 'assistant',
+          phase: 'final',
+          text: visibleText,
+          artifacts: [],
+        };
+        // `appendConversationMessage` persists `this.state` (including `bunnyProjectedRuntimeMessageIds`) atomically.
+        this.appendConversationMessage({ kind: 'bunny' }, chatMessage);
+        projectedCount += 1;
+      }
+
+      const turnsToRecord = [...newlyProjectedTurnIds];
+      if (
+        options.finishedTurnId &&
+        !this.activeBunnyUserTurnIds.has(options.finishedTurnId) &&
+        !handledTurns.has(options.finishedTurnId)
+      ) {
+        turnsToRecord.push(options.finishedTurnId);
+      }
+      if (turnsToRecord.length > 0) {
+        this.recordBunnyProjectedRuntimeIds({ turnIds: turnsToRecord, persist: true });
+      }
+    };
+
+    const next = this.bunnyReplySyncChain.then(run, run);
+    this.bunnyReplySyncChain = next.catch(() => undefined);
+    return next.then(() => projectedCount);
+  }
+
   private async syncTasksFromLiveRuntime(host: TinyBunnyRuntimeHost): Promise<void> {
     if (!this.bunnyMainSessionId) return;
-    const dispatched = await host.cliService.listDispatchedTaskSessions([this.bunnyMainSessionId], 50);
-    for (const item of dispatched) {
-      const state = mapAssignmentStateToTaskState(
-        item.assignmentCompletionState ?? item.status,
+
+    const toTaskLabel = (
+      state: Task['state'],
+      details: { readonly errorMessage?: string; readonly waitingDetail?: string },
+    ): string => {
+      switch (state) {
+        case 'completed':
+          return '已完成';
+        case 'running':
+          return '正在处理中';
+        case 'waiting':
+          return details.waitingDetail || '等你决定';
+        case 'stopped':
+          return '已停下';
+        case 'failed':
+          return details.errorMessage || '执行失败';
+        case 'queued':
+        default:
+          return '排队中';
+      }
+    };
+
+    const upsertIfChanged = (task: Task): void => {
+      const existing = this.state.board.tasks.find((t) => t.id === task.id);
+      const merged: Task = existing
+        ? {
+            ...task,
+            artifacts: existing.artifacts,
+          }
+        : task;
+      if (
+        existing &&
+        existing.title === merged.title &&
+        existing.label === merged.label &&
+        existing.state === merged.state &&
+        existing.sessionId === merged.sessionId &&
+        existing.updatedAt === merged.updatedAt
+      ) {
+        return;
+      }
+      this.upsertTask(merged);
+    };
+
+    if (typeof host.cliService.listBunnyAssignmentStatuses === 'function') {
+      const statuses: readonly CliBunnyAssignmentStatus[] =
+        await host.cliService.listBunnyAssignmentStatuses(this.bunnyAgentName || 'bunny', 50);
+      for (const item of statuses) {
+        const state = mapAssignmentStateToTaskState(item.state);
+        upsertIfChanged({
+          id: item.sessionId,
+          title: item.title?.trim() || item.sessionId,
+          label: toTaskLabel(state, {
+            ...(item.errorMessage ? { errorMessage: item.errorMessage } : {}),
+            ...(item.waitingDetail ? { waitingDetail: item.waitingDetail } : {}),
+          }),
+          state,
+          updatedAt: new Date(item.updatedAtMs || Date.now()).toISOString(),
+          sessionId: item.sessionId,
+          artifacts: [],
+        });
+      }
+    } else {
+      const dispatched = await host.cliService.listDispatchedTaskSessions(
+        [this.bunnyMainSessionId],
+        50,
       );
-      const task: Task = {
-        id: item.sessionId,
-        title: item.title?.trim() || item.sessionId,
-        label:
-          state === 'completed'
-            ? '已完成'
-            : state === 'running'
-              ? '正在处理中'
-              : state === 'waiting'
-                ? '等你决定'
-                : state === 'stopped'
-                  ? '已停下'
-                  : state === 'failed'
-                    ? item.errorMessage || '执行失败'
-                    : '排队中',
-        state,
-        updatedAt: new Date(item.updatedAtMs || Date.now()).toISOString(),
-        sessionId: item.sessionId,
-        artifacts: [],
-      };
-      this.upsertTask(task);
+      for (const item of dispatched) {
+        const state = mapAssignmentStateToTaskState(
+          item.assignmentCompletionState ?? item.status,
+        );
+        upsertIfChanged({
+          id: item.sessionId,
+          title: item.title?.trim() || item.sessionId,
+          label: toTaskLabel(state, {
+            ...(item.errorMessage ? { errorMessage: item.errorMessage } : {}),
+          }),
+          state,
+          updatedAt: new Date(item.updatedAtMs || Date.now()).toISOString(),
+          sessionId: item.sessionId,
+          artifacts: [],
+        });
+      }
+    }
+
+    if (
+      !this.isConversationBusy(BUNNY_CONVERSATION_ID) &&
+      !this.hasPendingCardsForConversation({ kind: 'bunny' })
+    ) {
+      const hasOpenTasks = this.state.board.tasks.some(
+        (t) => t.state === 'running' || t.state === 'queued' || t.state === 'waiting',
+      );
+      if (hasOpenTasks && this.state.bunny.status.state === 'idle') {
+        this.setConversationStatus({ kind: 'bunny' }, BACKGROUND_STATUS);
+      } else if (!hasOpenTasks && this.state.bunny.status.state === 'background') {
+        this.setConversationStatus({ kind: 'bunny' }, IDLE_STATUS);
+      }
     }
   }
 
@@ -3559,7 +3972,8 @@ export class TinyBunnyCoreEngine {
 
     const controller = new AbortController();
     const executionKind: 'live' | 'offline' =
-      this.runtimeMode !== 'offline' && this.hasAnyRunnableLiveModelSource()
+      !this.allowOfflineConversationExecutor ||
+      (this.runtimeMode !== 'offline' && this.hasAnyRunnableLiveModelSource())
         ? 'live'
         : 'offline';
     this.activeTurnControllers.set(turnKey, controller);
@@ -3648,6 +4062,26 @@ export class TinyBunnyCoreEngine {
         const currentQueue = this.getQueueRecordSnapshot(conversationId);
         if (currentQueue.messages.length === 0) return;
 
+        // Fail-closed before consuming the queue when production live runtime/model is unavailable:
+        // never silently drop queued messages or fall back to fake simulated replies.
+        if (!this.allowOfflineConversationExecutor) {
+          try {
+            await this.ensureLiveExecutionReady(source);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.pausedQueueConversations.add(conversationId);
+            this.appendConversationMessage(source, {
+              id: `msg-n-${randomUUID().slice(0, 8)}`,
+              at: new Date().toISOString(),
+              kind: 'notice',
+              tone: 'error',
+              text: `排队消息暂未发送：${message}`,
+            });
+            this.setConversationStatus(source, FAILED_STATUS);
+            return;
+          }
+        }
+
         const [next, ...remaining] = currentQueue.messages;
         const nextQueues: Record<string, PersistedConversationQueue> = {
           ...this.state.queues,
@@ -3694,6 +4128,33 @@ export class TinyBunnyCoreEngine {
     });
   }
 
+  private async ensureLiveExecutionReady(source: Conversation): Promise<TinyBunnyRuntimeHost> {
+    await this.cliAccount.ensureRestoredAuthState();
+    if (!this.hasAnyRunnableLiveModelSource()) {
+      throw new HttpError(
+        503,
+        'MODEL_NOT_CONFIGURED',
+        '当前未配置可用的模型或凭据，消息未发送。请先在设置中配置模型后再重试。',
+      );
+    }
+    const host = await this.ensureLiveRuntime();
+    if (!host) {
+      throw new HttpError(
+        503,
+        'RUNTIME_UNAVAILABLE',
+        '本地运行时初始化失败或不可用，消息未发送。请稍后重试。',
+      );
+    }
+    if (source.kind === 'bunny' && !this.bunnyMainSessionId) {
+      throw new HttpError(
+        503,
+        'RUNTIME_UNAVAILABLE',
+        'Bunny 主会话未就绪，消息未发送。请稍后重试。',
+      );
+    }
+    return host;
+  }
+
   async submitWish(wish: Wish): Promise<void> {
     this.assertFoldersAuthorized(wish.folders);
     const resolvedAttachments = this.attachments.tryResolveLegacy(wish.attachments);
@@ -3707,6 +4168,9 @@ export class TinyBunnyCoreEngine {
           'CONVERSATION_BUSY',
           'Bunny is currently running; use steer or enqueue instead of aborting the active turn.',
         );
+      }
+      if (!this.allowOfflineConversationExecutor) {
+        await this.ensureLiveExecutionReady(source);
       }
       this.startConversationTurnLocked({
         conversationId: BUNNY_CONVERSATION_ID,
@@ -3735,6 +4199,9 @@ export class TinyBunnyCoreEngine {
           'CONVERSATION_BUSY',
           `MiniApp "${appId}" conversation is currently running; use steer or enqueue instead.`,
         );
+      }
+      if (!this.allowOfflineConversationExecutor) {
+        await this.ensureLiveExecutionReady(source);
       }
       this.startConversationTurnLocked({
         conversationId,
@@ -3788,6 +4255,9 @@ export class TinyBunnyCoreEngine {
             'Conversation is currently busy; plain send will not abort or silently convert.',
           );
         }
+        if (!this.allowOfflineConversationExecutor) {
+          await this.ensureLiveExecutionReady(source);
+        }
         this.startConversationTurnLocked({
           conversationId,
           source,
@@ -3814,6 +4284,9 @@ export class TinyBunnyCoreEngine {
 
       if (deliveryMode === 'steer') {
         if (!busy) {
+          if (!this.allowOfflineConversationExecutor) {
+            await this.ensureLiveExecutionReady(source);
+          }
           // Idle steer starts a fresh turn; honestly report deliveryMode: 'send'.
           this.startConversationTurnLocked({
             conversationId,
@@ -4238,55 +4711,83 @@ export class TinyBunnyCoreEngine {
     if (this.runtimeMode !== 'offline') {
       await this.cliAccount.ensureRestoredAuthState();
     }
-    if (this.runtimeMode !== 'offline' && this.hasAnyRunnableLiveModelSource()) {
+    const shouldUseLiveRuntime =
+      !this.allowOfflineConversationExecutor ||
+      (this.runtimeMode !== 'offline' && this.hasAnyRunnableLiveModelSource());
+
+    if (shouldUseLiveRuntime) {
+      if (!this.hasAnyRunnableLiveModelSource()) {
+        throw new Error('当前未配置可用的模型或凭据，请先在设置中配置模型后再重试。');
+      }
       const host = await this.ensureLiveRuntime();
+      if (!host) {
+        throw new Error('本地运行时不可用，请核对运行状态后再重试。');
+      }
+      if (!isStillCurrent()) return false;
+
       let targetSessionId: string | undefined;
       let miniAppBinding: MiniAppHiddenRuntimeSession | undefined;
-      if (host && isStillCurrent()) {
-        if (source.kind === 'bunny') {
-          targetSessionId = this.bunnyMainSessionId;
-        } else {
-          miniAppBinding = await this.ensureMiniAppHiddenRuntimeSession(
-            source.appId,
-            segmentId,
-            currentUserMessageId,
-          );
-          targetSessionId = miniAppBinding?.runtimeSessionId;
-        }
+      if (source.kind === 'bunny') {
+        targetSessionId = this.bunnyMainSessionId;
+      } else {
+        miniAppBinding = await this.ensureMiniAppHiddenRuntimeSession(
+          source.appId,
+          segmentId,
+          currentUserMessageId,
+        );
+        targetSessionId = miniAppBinding?.runtimeSessionId;
       }
 
-      if (host && targetSessionId && isStillCurrent()) {
-        const rawBasePrompt = formatWishPrompt(
-          text,
-          folders,
-          (id) => this.resolveAuthorizedFolderPath(id),
-          unresolvedLegacy,
-        );
-        const basePromptContent = runtimeExtras?.promptPrefix
-          ? rawBasePrompt
-            ? `${runtimeExtras.promptPrefix}\n\n${rawBasePrompt}`
-            : runtimeExtras.promptPrefix
-          : rawBasePrompt;
-        const replayPrefix =
-          source.kind === 'miniapp' && miniAppBinding?.needsContextReplay
-            ? buildSegmentContextReplayPrefix(
-                this.ensureMiniAppDetail(source.appId).messages,
-                currentUserMessageId,
-              )
-            : undefined;
-        const promptContent = replayPrefix
-          ? `${replayPrefix}\n\n${basePromptContent}`
-          : basePromptContent;
+      if (!isStillCurrent()) return false;
+      if (!targetSessionId) {
+        throw new Error('目标会话未就绪，请稍后核对后再重试。');
+      }
+
+      const rawBasePrompt = formatWishPrompt(
+        text,
+        folders,
+        (id) => this.resolveAuthorizedFolderPath(id),
+        unresolvedLegacy,
+      );
+      const basePromptContent = runtimeExtras?.promptPrefix
+        ? rawBasePrompt
+          ? `${runtimeExtras.promptPrefix}\n\n${rawBasePrompt}`
+          : runtimeExtras.promptPrefix
+        : rawBasePrompt;
+      const replayPrefix =
+        source.kind === 'miniapp' && miniAppBinding?.needsContextReplay
+          ? buildSegmentContextReplayPrefix(
+              this.ensureMiniAppDetail(source.appId).messages,
+              currentUserMessageId,
+            )
+          : undefined;
+      const promptContent = replayPrefix
+        ? `${replayPrefix}\n\n${basePromptContent}`
+        : basePromptContent;
+      const requestedTurnId = `${source.kind === 'bunny' ? 'wish' : 'miniapp'}-${randomUUID().slice(0, 8)}`;
+
+      const trackedBunnyTurnIds = new Set<string>();
+      if (source.kind === 'bunny') {
+        trackedBunnyTurnIds.add(requestedTurnId);
+        this.activeBunnyUserTurnIds.add(requestedTurnId);
+      }
+
+      const seenRuntimeMessageIds: string[] = [];
+      let resolvedRuntimeTurnId = requestedTurnId;
+      try {
         const opened = await host.cliService.sendMessage({
           id: targetSessionId,
           content: promptContent,
           ...(upstreamAttachments.length > 0 ? { attachments: upstreamAttachments } : {}),
           ...(runtimeExtras?.clientIntent ? { clientIntent: runtimeExtras.clientIntent } : {}),
           ...(runtimeExtras?.reviewRequest ? { reviewRequest: runtimeExtras.reviewRequest } : {}),
-          turnId: `${source.kind === 'bunny' ? 'wish' : 'miniapp'}-${randomUUID().slice(0, 8)}`,
+          turnId: requestedTurnId,
         });
         if (!opened.ok) {
           throw new Error(`${opened.body.key}: ${opened.body.message}`);
+        }
+        if (source.kind === 'bunny') {
+          this.recordBunnyProjectedRuntimeIds({ turnIds: [requestedTurnId], persist: false });
         }
         if (source.kind === 'miniapp' && miniAppBinding?.needsContextReplay) {
           this.clearMiniAppContextReplayFlag(source.appId, miniAppBinding.runtimeSessionId);
@@ -4326,11 +4827,23 @@ export class TinyBunnyCoreEngine {
 
         const assistantId = `msg-a-${randomUUID().slice(0, 8)}`;
         let streamedText = '';
-        let finalText = '';
+        const finalPartsByMsgId = new Map<string, string>();
+        let sawDone = false;
 
         for await (const frame of opened.source) {
           if (!isStillCurrent()) break;
           const update = extractStreamFrameUpdate(frame);
+          if (update.turnId) {
+            resolvedRuntimeTurnId = update.turnId;
+            if (source.kind === 'bunny') {
+              trackedBunnyTurnIds.add(update.turnId);
+              this.activeBunnyUserTurnIds.add(update.turnId);
+              this.recordBunnyProjectedRuntimeIds({ turnIds: [update.turnId], persist: false });
+            }
+          }
+          if (update.messageId) {
+            seenRuntimeMessageIds.push(update.messageId);
+          }
           if (update.error) {
             throw new Error(update.error);
           }
@@ -4345,43 +4858,106 @@ export class TinyBunnyCoreEngine {
             });
           }
           if (update.finalAssistantText) {
-            finalText = update.finalAssistantText;
+            finalPartsByMsgId.set(update.messageId ?? '__default__', update.finalAssistantText);
           }
-          if (update.done) break;
+          if (update.done) {
+            sawDone = true;
+            break;
+          }
         }
 
         if (!isStillCurrent()) return false;
 
-        const resolvedText = (finalText || streamedText).trim() || '已收到你的请求。';
-        this.appendConversationMessage(source, {
-          id: assistantId,
-          at: new Date().toISOString(),
-          kind: 'assistant',
-          phase: 'final',
-          text: resolvedText,
-          artifacts: [],
-        });
-
         if (source.kind === 'bunny') {
+          this.recordBunnyProjectedRuntimeIds({
+            messageIds: seenRuntimeMessageIds,
+            turnIds: [requestedTurnId, resolvedRuntimeTurnId],
+            persist: false,
+          });
           await this.syncTasksFromLiveRuntime(host).catch(() => undefined);
         }
         if (!isStillCurrent()) return false;
+
+        const settledFinalText = [...finalPartsByMsgId.values()]
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .join('\n\n');
+        const resolvedText = (settledFinalText || streamedText).trim();
         const hasOpenTasks =
           source.kind === 'bunny' &&
-          this.state.board.tasks.some((t) => t.state === 'running' || t.state === 'queued');
+          this.state.board.tasks.some(
+            (t) => t.state === 'running' || t.state === 'queued' || t.state === 'waiting',
+          );
         const hasPendingCards = this.hasPendingCardsForConversation(source);
-        if (hasPendingCards) {
-          this.pausedQueueConversations.add(toPublicConversationId(source));
+
+        if (resolvedText.length > 0 && (sawDone || settledFinalText.length > 0)) {
+          this.appendConversationMessage(source, {
+            id: assistantId,
+            at: new Date().toISOString(),
+            kind: 'assistant',
+            phase: 'final',
+            text: resolvedText,
+            artifacts: [],
+          });
+          if (hasPendingCards) {
+            this.pausedQueueConversations.add(toPublicConversationId(source));
+          }
+          this.setConversationStatus(
+            source,
+            hasPendingCards ? WAITING_STATUS : hasOpenTasks ? BACKGROUND_STATUS : IDLE_STATUS,
+          );
+          return !hasPendingCards;
         }
-        this.setConversationStatus(
-          source,
-          hasPendingCards ? WAITING_STATUS : hasOpenTasks ? BACKGROUND_STATUS : IDLE_STATUS,
-        );
-        return !hasPendingCards;
+
+        // Never fabricate fake placeholder replies like "已收到你的请求。".
+        // Distinguish real waiting/background progress from broken or empty streams.
+        if (hasPendingCards) {
+          this.persistState();
+          this.pausedQueueConversations.add(toPublicConversationId(source));
+          this.setConversationStatus(source, WAITING_STATUS);
+          return false;
+        }
+        if (sawDone && hasOpenTasks) {
+          this.persistState();
+          this.setConversationStatus(source, BACKGROUND_STATUS);
+          return true;
+        }
+
+        const unknownNotice =
+          !sawDone
+            ? '请求已提交，但响应流意外中断，执行结果未知。请先核对任务或状态后再决定是否重试。'
+            : '请求已提交，但模型未返回任何可见结果。请检查模型配置或核对状态后再重试。';
+        this.appendConversationMessage(source, {
+          id: `msg-n-${randomUUID().slice(0, 8)}`,
+          at: new Date().toISOString(),
+          kind: 'notice',
+          tone: 'error',
+          text: unknownNotice,
+        });
+        this.setConversationStatus(source, FAILED_STATUS);
+        return false;
+      } finally {
+        if (source.kind === 'bunny' && trackedBunnyTurnIds.size > 0) {
+          const finishedIds = [...trackedBunnyTurnIds, resolvedRuntimeTurnId];
+          this.recordBunnyProjectedRuntimeIds({
+            messageIds: seenRuntimeMessageIds,
+            turnIds: finishedIds,
+            persist: true,
+          });
+          for (const id of trackedBunnyTurnIds) {
+            this.activeBunnyUserTurnIds.delete(id);
+          }
+          if (!this.closed && this.runtimeHost === host) {
+            void this.syncBunnyBackgroundRepliesFromLiveRuntime(host).catch(() => undefined);
+          }
+        }
       }
     }
 
-    // Offline graceful degradation path: streams realistic deltas + final reply with zero network dependency.
+    // Explicit test-only offline simulator (never reachable in production `auto` or `live` mode).
+    if (!this.allowOfflineConversationExecutor) {
+      throw new Error('离线模拟执行器仅限测试模式使用。');
+    }
     const assistantId = `msg-a-${randomUUID().slice(0, 8)}`;
     const attachmentSummary =
       resolvedAttachments.length > 0
@@ -4729,7 +5305,8 @@ export class TinyBunnyCoreEngine {
           }
         }
 
-        // Confirmed: archive pure history and commit next segment atomically.
+        // Confirmed: archive pure history, mark previous Bunny runtime messages projected, and commit next segment atomically.
+        await this.markExistingBunnyRuntimeMessagesProjected(this.runtimeHost);
         const messagesToArchive = [...this.state.bunny.messages];
         await this.history.archiveSegment(
           { kind: 'bunny' },
@@ -5010,6 +5587,7 @@ export class TinyBunnyCoreEngine {
         }
       }
 
+      await this.markExistingBunnyRuntimeMessagesProjected(this.runtimeHost);
       const previousSegmentId = this.state.bunny.segmentId;
       const messagesToArchive = [...this.state.bunny.messages];
       const archived = await this.history.archiveSegment(
@@ -6140,9 +6718,44 @@ export class TinyBunnyCoreEngine {
     });
   }
 
+  private async stopTaskInRuntime(task: Task): Promise<void> {
+    if (!this.runtimeHost || !task.sessionId) return;
+    const canCancelAssignment =
+      typeof this.runtimeHost.cliService.cancelBunnyAssignment === 'function';
+
+    let isQueuedAssignment = task.state === 'queued';
+    if (
+      !isQueuedAssignment &&
+      canCancelAssignment &&
+      typeof this.runtimeHost.cliService.listBunnyAssignmentStatuses === 'function'
+    ) {
+      const liveStatuses = await this.runtimeHost.cliService
+        .listBunnyAssignmentStatuses(this.bunnyAgentName || 'bunny', 50)
+        .catch(() => []);
+      const matched = liveStatuses.find((entry) => entry.sessionId === task.sessionId);
+      if (matched?.pendingStart || matched?.state === 'queued') {
+        isQueuedAssignment = true;
+      }
+    }
+
+    if (isQueuedAssignment && canCancelAssignment) {
+      await this.runtimeHost.cliService.cancelBunnyAssignment({
+        sessionId: task.sessionId,
+        reason: 'Stopped by user',
+      });
+      return;
+    }
+
+    const abortRes = await this.runtimeHost.cliService.abortSession({ id: task.sessionId });
+    if (abortRes && abortRes.success === false) {
+      throw new Error(`Runtime did not confirm stopping task "${task.id}".`);
+    }
+  }
+
   /**
    * Stops ONLY the specified background task.
-   * Propagates live runtime abort failures and re-locates the task by ID after awaiting.
+   * Explicitly cancels `queued` (`pendingStart`) assignments instead of aborting unstarted turns,
+   * propagates live runtime failures, and re-locates the task by ID after awaiting.
    */
   async stopTask(taskId: string): Promise<void> {
     const initialTask = this.state.board.tasks.find((t) => t.id === taskId);
@@ -6155,9 +6768,8 @@ export class TinyBunnyCoreEngine {
       initialTask.state === 'waiting'
     ) {
       if (this.runtimeHost && initialTask.sessionId) {
-        let abortRes;
         try {
-          abortRes = await this.runtimeHost.cliService.abortSession({ id: initialTask.sessionId });
+          await this.stopTaskInRuntime(initialTask);
         } catch (error) {
           await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(() => undefined);
           const message = error instanceof Error ? error.message : String(error);
@@ -6165,14 +6777,6 @@ export class TinyBunnyCoreEngine {
             502,
             'TASK_STOP_FAILED',
             `Failed to stop task "${taskId}" in runtime: ${message}`,
-          );
-        }
-        if (abortRes && abortRes.success === false) {
-          await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(() => undefined);
-          throw new HttpError(
-            502,
-            'TASK_STOP_FAILED',
-            `Runtime did not confirm stopping task "${taskId}".`,
           );
         }
       }
@@ -6282,13 +6886,7 @@ export class TinyBunnyCoreEngine {
       }
       if (this.runtimeHost && taskBefore.sessionId) {
         try {
-          const res = await this.runtimeHost.cliService.abortSession({
-            id: taskBefore.sessionId,
-          });
-          if (res && res.success === false) {
-            abortFailures.push(`task:${taskId}`);
-            continue;
-          }
+          await this.stopTaskInRuntime(taskBefore);
         } catch (error) {
           abortFailures.push(
             `task:${taskId} (${error instanceof Error ? error.message : String(error)})`,
@@ -6592,11 +7190,12 @@ export class TinyBunnyCoreEngine {
     this.events.emit({ type: 'library.added', item });
   }
 
-  /** Waits for any in-flight turns and scheduled queue drains to settle (useful for deterministic tests and graceful drain). */
+  /** Waits for any in-flight turns, background reply syncs, and scheduled queue drains to settle (useful for deterministic tests and graceful drain). */
   async waitForIdle(): Promise<void> {
     while (this.activeTurnPromises.size > 0 || this.pendingDrainPromises.size > 0) {
       await Promise.allSettled([...this.activeTurnPromises, ...this.pendingDrainPromises]);
     }
+    await this.bunnyReplySyncChain.catch(() => undefined);
   }
 
   async close(): Promise<void> {
@@ -6607,7 +7206,11 @@ export class TinyBunnyCoreEngine {
       controller.abort();
     }
     this.activeTurnControllers.clear();
-    await Promise.allSettled([...this.activeTurnPromises, ...this.pendingDrainPromises]);
+    await Promise.allSettled([
+      ...this.activeTurnPromises,
+      ...this.pendingDrainPromises,
+      this.bunnyReplySyncChain,
+    ]);
 
     // Wait for any in-flight runtime reload/init to settle before tearing down the event pump
     // and gateways so a finishing reload cannot restart the pump after shutdown.

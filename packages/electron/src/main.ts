@@ -1457,7 +1457,10 @@ async function bootstrap(): Promise<void> {
       ? path.join('H:\\Temp\\tiny-bunny-dev', verifyShellDataDirPrefix ?? 'desktop')
       : path.join(app.getPath('userData'), verifyShellDataDirPrefix ?? 'core-data')
 
-  coreManager = new CoreManager({ fallbackDataDir })
+  coreManager = new CoreManager({
+    fallbackDataDir,
+    ...(verifyH5Mode ? { runtimeMode: 'offline' as const } : {}),
+  })
   coreManager.onStatusChange((status) => updateTrayMenu(status))
 
   const autoCreatedVerifyShellDataDir =
