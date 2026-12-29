@@ -879,7 +879,7 @@ async function run(): Promise<void> {
 
     // Folder grant -> open succeeds (200) -> revoke-folder -> open immediately blocked (403) & library updated!
     const grantRes = await httpReq(server, 'POST', '/v1/folders/grants', {
-      folder: { id: 'folder-revocable', name: 'granted-folder', kind: 'directory' },
+      folder: { id: 'folder-revocable', name: 'granted-folder', kind: 'folder' },
       path: grantedFolderDir,
       access: 'read',
     });
