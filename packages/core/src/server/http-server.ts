@@ -13,6 +13,7 @@ import type {
   MiniAppAgentRunResult,
   MiniAppAgentStreamFrame,
 } from '@tiny-bunny/core-contract';
+import { InvalidHistoryCursorError } from '../history/pure-history-store.js';
 import {
   MiniAppAgentGatewayError,
   isHostReservedMavisPath,
@@ -540,11 +541,10 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
         sendJson(res, 200, engine.searchHistory(q, options));
       } catch (err) {
         if (err instanceof HttpError) throw err;
-        throw new HttpError(
-          400,
-          'INVALID_REQUEST',
-          err instanceof Error ? err.message : 'Invalid history search parameters.',
-        );
+        if (err instanceof InvalidHistoryCursorError) {
+          throw new HttpError(400, 'INVALID_REQUEST', err.message);
+        }
+        throw err;
       }
       return;
     }
@@ -555,11 +555,10 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
         sendJson(res, 200, engine.queryHistory(q, options));
       } catch (err) {
         if (err instanceof HttpError) throw err;
-        throw new HttpError(
-          400,
-          'INVALID_REQUEST',
-          err instanceof Error ? err.message : 'Invalid history query parameters.',
-        );
+        if (err instanceof InvalidHistoryCursorError) {
+          throw new HttpError(400, 'INVALID_REQUEST', err.message);
+        }
+        throw err;
       }
       return;
     }

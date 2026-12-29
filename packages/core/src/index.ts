@@ -66,6 +66,7 @@ export {
 } from './smoke-runner.js';
 
 export {
+  InvalidHistoryCursorError,
   PureHistoryStore,
   createTerminationHistoryEntry,
   ensureHistoryDirSync,

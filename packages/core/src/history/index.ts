@@ -1,4 +1,5 @@
 export {
+  InvalidHistoryCursorError,
   PureHistoryStore,
   createTerminationHistoryEntry,
   ensureHistoryDirSync,

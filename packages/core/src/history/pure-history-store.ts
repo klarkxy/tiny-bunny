@@ -263,18 +263,25 @@ function encodeHistoryCursor(cursor: DecodedHistoryCursor): string {
   ).toString('base64url');
 }
 
+export class InvalidHistoryCursorError extends Error {
+  constructor(message = 'Invalid history search cursor.') {
+    super(message);
+    this.name = 'InvalidHistoryCursorError';
+  }
+}
+
 function decodeHistoryCursor(raw: string): DecodedHistoryCursor {
   if (!STRICT_BASE64URL_RE.test(raw)) {
-    throw new Error('Invalid history search cursor.');
+    throw new InvalidHistoryCursorError();
   }
   try {
     const decodedBuf = Buffer.from(raw, 'base64url');
     if (decodedBuf.toString('base64url') !== raw) {
-      throw new Error('Invalid history search cursor.');
+      throw new InvalidHistoryCursorError();
     }
     const parsed = JSON.parse(decodedBuf.toString('utf8')) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('Invalid history search cursor.');
+      throw new InvalidHistoryCursorError();
     }
     const obj = parsed as Record<string, unknown>;
     const keys = Object.keys(obj);
@@ -295,7 +302,7 @@ function decodeHistoryCursor(raw: string): DecodedHistoryCursor {
   } catch {
     // Fall through to throw below.
   }
-  throw new Error('Invalid history search cursor.');
+  throw new InvalidHistoryCursorError();
 }
 
 const VALID_HISTORY_ENTRY_KINDS = new Set<HistoryEntryKind>([
@@ -345,6 +352,14 @@ function normalizeTerminationReason(value: unknown): HistoryTerminationReason | 
  * `<background-task-report>`), and raw tool wrappers from candidate Pure History text.
  * Uses linear scanning per tag name so malformed or nested inputs never backtrack.
  */
+/**
+ * Strict 1:1 ASCII-only lowercasing (never expands multi-unit Unicode like U+0130 `İ`),
+ * guaranteeing every character index matches the original UTF-16 string verbatim.
+ */
+function asciiLower(input: string): string {
+  return input.replace(/[A-Z]/gu, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+
 export function sanitizePureHistoryText(raw: string): string {
   if (!raw) return '';
   let text = raw;
@@ -352,7 +367,7 @@ export function sanitizePureHistoryText(raw: string): string {
     let cursor = 0;
     let output = '';
     const lowerTag = tag.toLowerCase();
-    const lowerText = text.toLowerCase();
+    const lowerText = asciiLower(text);
     const openPrefix = `<${lowerTag}`;
     const closePrefix = `</${lowerTag}`;
 
@@ -425,7 +440,28 @@ export function sanitizePureHistoryText(raw: string): string {
       }
       cursor = scan;
     }
-    text = output;
+
+    // Also remove any orphaned/stray closing tags (e.g. truncated `</think>` or `</tool_call>`).
+    let strayCursor = 0;
+    let cleaned = '';
+    const lowerOutput = asciiLower(output);
+    while (strayCursor < output.length) {
+      const closeIdx = lowerOutput.indexOf(closePrefix, strayCursor);
+      if (closeIdx < 0) {
+        cleaned += output.slice(strayCursor);
+        break;
+      }
+      const closeAfter = closeIdx + closePrefix.length;
+      const closeEnd = output.indexOf('>', closeAfter);
+      if (closeEnd >= 0 && output.slice(closeAfter, closeEnd).trim().length === 0) {
+        cleaned += output.slice(strayCursor, closeIdx);
+        strayCursor = closeEnd + 1;
+      } else {
+        cleaned += output.slice(strayCursor, closeAfter);
+        strayCursor = closeAfter;
+      }
+    }
+    text = cleaned;
   }
 
   return text.replace(/\n{3,}/gu, '\n\n').trim();
@@ -1108,7 +1144,7 @@ export class PureHistoryStore {
         // fallback so forged/invalid cursors (e.g. `{ at: "zzz", id: "missing" }`) fail closed,
         // while exact cursors emitted for existing legacy non-ISO records still paginate above.
         if (!isValidIsoTimestamp(decodedCursor.at)) {
-          throw new Error('Invalid history search cursor.');
+          throw new InvalidHistoryCursorError();
         }
         // Cursor item was deleted or filtered out: advance to the first item strictly after the
         // cursor in newest-first order (including remaining same-timestamp entries with lower seq).

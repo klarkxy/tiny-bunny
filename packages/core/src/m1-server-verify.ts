@@ -5510,7 +5510,7 @@ export async function runM1ServerVerify(options: {
           segmentId: 'seg-w3-s',
           role: 'assistant',
           phase: 'final',
-          text: '<think>THINK_SENTINEL_NEVER_ARCHIVE</think>可见结论：审批 klarkxy/tiny-bunny #42 已通过<tool_call>TOOL_SENTINEL_NEVER_ARCHIVE</tool_call>',
+          text: 'İstanbul <think>THINK_SENTINEL_NEVER_ARCHIVE</think>可见结论：审批 klarkxy/tiny-bunny #42 已通过</think><tool_call>TOOL_SENTINEL_NEVER_ARCHIVE</tool_call></tool_call>',
           artifacts: [{ id: 'art-w3-1', title: '跨终端发布清单' }],
           projectId: 'proj-w3-a',
         },
@@ -5528,8 +5528,8 @@ export async function runM1ServerVerify(options: {
       assert.equal(sentinelAppended.length, 1, 'Purely thinking/tool entry must be dropped completely');
       assert.equal(
         sentinelAppended[0]?.text,
-        '可见结论：审批 klarkxy/tiny-bunny #42 已通过',
-        'Forbidden thinking/tool XML blocks must be stripped from persisted Pure History text',
+        'İstanbul 可见结论：审批 klarkxy/tiny-bunny #42 已通过',
+        'Forbidden thinking/tool XML blocks and stray closing tags must be stripped without Unicode index drift',
       );
       const sentinelSearch = (
         await rawHttpRequest({
@@ -5805,6 +5805,92 @@ export async function runM1ServerVerify(options: {
       ).json<HistorySearchPage>();
       assert.equal(afterDeleteQuery.totalMatched, 0, 'Deleted history entry must vanish from HTTP query immediately');
 
+      // (e2) P1 regression: deleting an auto-archived ACTIVE-SEGMENT entry must NEVER resurrect on
+      //      next turn in the same segment, manual turn-over, shutdown, or restart!
+      const activeDelSend = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        body: JSON.stringify({
+          requestId: 'w3-active-delete-1',
+          deliveryMode: 'send',
+          text: 'W3_DELETE_ACTIVE_SEGMENT_NO_RESURRECT',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(activeDelSend.status, 200);
+      await w3Server.engine.waitForIdle();
+      const activeToDelete = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?q=W3_DELETE_ACTIVE_SEGMENT_NO_RESURRECT&role=user',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(activeToDelete.items.length, 1);
+      const deletedActiveEntryId = activeToDelete.items[0]!.id;
+      const deleteActiveRes = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'DELETE',
+        path: `/v1/history/entries/${encodeURIComponent(deletedActiveEntryId)}`,
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+      });
+      assert.equal(deleteActiveRes.status, 200);
+      assert.equal(deleteActiveRes.json<{ deleted: number }>().deleted, 1);
+
+      // Follow-up turn in the SAME active segment + manual turn-over must NOT resurrect the deleted entry.
+      const followUpSameSeg = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'POST',
+        path: '/v1/conversations/bunny/messages',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        body: JSON.stringify({
+          requestId: 'w3-active-delete-followup-1',
+          deliveryMode: 'send',
+          text: 'W3_SAME_SEGMENT_FOLLOWUP_TURN',
+          attachments: [],
+          folders: [],
+        }),
+      });
+      assert.equal(followUpSameSeg.status, 200);
+      await w3Server.engine.waitForIdle();
+      const stillGoneSameSeg = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?q=W3_DELETE_ACTIVE_SEGMENT_NO_RESURRECT&role=user',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(
+        stillGoneSameSeg.totalMatched,
+        0,
+        'Deleted active-segment entry must NOT resurrect after a subsequent turn in the same segment',
+      );
+      const turnOverAfterActiveDelete = await rawHttpRequest({
+        port: w3Server.port,
+        method: 'POST',
+        path: '/v1/turn-over',
+        headers: authHeaders(w3Server.ownerToken, w3Server.port),
+      });
+      assert.equal(turnOverAfterActiveDelete.status, 204);
+      const stillGoneAfterTurnOver = (
+        await rawHttpRequest({
+          port: w3Server.port,
+          method: 'GET',
+          path: '/v1/history/query?q=W3_DELETE_ACTIVE_SEGMENT_NO_RESURRECT&role=user',
+          headers: authHeaders(w3Server.ownerToken, w3Server.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(
+        stillGoneAfterTurnOver.totalMatched,
+        0,
+        'Deleted active-segment entry must NOT resurrect on manual turn-over',
+      );
+
       // (f) Disk write failure retry + crash-recovery backfill on restart with zero duplicates.
       const histFilePath = w3Server.engine.history.filePath;
       const histBackup = readFileSync(histFilePath, 'utf8');
@@ -5890,6 +5976,19 @@ export async function runM1ServerVerify(options: {
         })
       ).json<HistorySearchPage>();
       assert.equal(deletedStillGone.totalMatched, 0, 'Deleted entry must remain absent after Core restart');
+      const deletedActiveStillGone = (
+        await rawHttpRequest({
+          port: w3Restarted.port,
+          method: 'GET',
+          path: '/v1/history/query?q=W3_DELETE_ACTIVE_SEGMENT_NO_RESURRECT&role=user',
+          headers: authHeaders(w3Restarted.ownerToken, w3Restarted.port),
+        })
+      ).json<HistorySearchPage>();
+      assert.equal(
+        deletedActiveStillGone.totalMatched,
+        0,
+        'Deleted active-segment entry must remain absent after Core shutdown & restart',
+      );
       pass('W3 Pure History auto-archiving (turns/aborts/retry/crash-backfill, sentinel stripping) & HTTP /v1/history/query/context/delete (#39, #42) verified');
     } finally {
       await w3Server.close().catch(() => undefined);

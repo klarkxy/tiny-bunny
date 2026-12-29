@@ -400,6 +400,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const refreshHistory = useCallback(
     async (query = '', options?: HistorySearchOptions) => {
       const seq = ++historySearchSeq.current
+      setHistoryLoadingMore(false)
       historyQueryRef.current = { query, ...(options ? { options } : {}) }
       try {
         if (liveBridge.queryHistory) {
