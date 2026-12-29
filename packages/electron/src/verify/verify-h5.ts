@@ -241,6 +241,25 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
       typeof entry.text === 'string' &&
       entry.text.includes('H5-background-while-closed')
     );
+    const queriedPage = typeof window.tinyBunny.queryHistory === 'function'
+      ? await window.tinyBunny.queryHistory('H5-background-while-closed', { scope: 'bunny', limit: 10 })
+      : null;
+    const matchedBgEntry = queriedPage?.items?.find((entry) =>
+      entry &&
+      entry.role === 'user' &&
+      entry.source?.kind === 'bunny' &&
+      entry.segmentId === targetSegmentId
+    );
+    const locatedContext =
+      matchedBgEntry && typeof window.tinyBunny.locateHistoryEntry === 'function'
+        ? await window.tinyBunny.locateHistoryEntry(matchedBgEntry.id, 2)
+        : null;
+    const historyQueryLocateMatched = Boolean(
+      locatedContext &&
+      locatedContext.entry?.id === matchedBgEntry?.id &&
+      locatedContext.location?.source?.kind === 'bunny' &&
+      locatedContext.location?.segmentId === targetSegmentId
+    );
     unsub();
     return {
       replayedCount: replayed.length,
@@ -249,6 +268,7 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
       resumedCursor: snap.cursor,
       historyMatches: history.length,
       historySegmentMatched,
+      historyQueryLocateMatched,
     };
   })()`)) as {
     replayedCount: number
@@ -257,6 +277,7 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
     resumedCursor: string
     historyMatches: number
     historySegmentMatched: boolean
+    historyQueryLocateMatched: boolean
   }
 
   await waitForWindowClosed(win2)
@@ -269,6 +290,11 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
   if (phase2.historyMatches === 0 || !phase2.historySegmentMatched) {
     throw new Error(
       `H5 FAILED: Pure history archive did not capture Bunny background wish for segment ${preTurnOverSegmentId}.`,
+    )
+  }
+  if (!phase2.historyQueryLocateMatched) {
+    throw new Error(
+      `H5 FAILED (#42): window.tinyBunny.queryHistory / locateHistoryEntry did not resolve segment ${preTurnOverSegmentId}.`,
     )
   }
 

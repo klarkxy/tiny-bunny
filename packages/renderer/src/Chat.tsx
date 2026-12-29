@@ -124,6 +124,7 @@ interface FeedRowProps {
   detail: boolean
   enter: (app: MiniApp) => void
   answer?: string
+  highlighted?: boolean
   libraryById: ReadonlyMap<string, LibraryItem>
   miniappsById: ReadonlyMap<string, MiniApp>
   tasksById: ReadonlyMap<string, Task>
@@ -136,12 +137,16 @@ export const FeedRow = memo(function FeedRow({
   detail,
   enter,
   answer,
+  highlighted = false,
   libraryById,
   miniappsById,
   tasksById,
   cardsById,
   onSelectTask,
 }: FeedRowProps) {
+  const highlightStyle = highlighted
+    ? { outline: '2px solid var(--accent, #2563eb)', outlineOffset: 2, borderRadius: 10 }
+    : undefined
   switch (m.kind) {
     case 'user': {
       type DisplayAttachment =
@@ -163,7 +168,7 @@ export const FeedRow = memo(function FeedRow({
           merged.push(ref)
         }
       }
-      return <div className="bubble">{m.text}
+      return <div className="bubble" data-message-id={m.id} style={highlightStyle}>{m.text}
         {(merged.length + m.folders.length > 0) && <div className="mt-2 flex flex-wrap gap-2">
           {merged.map(f => <small key={f.id} className="bubble-chip">
             <AttachmentIcon kind={f.kind}/>
@@ -176,7 +181,7 @@ export const FeedRow = memo(function FeedRow({
         </div>}
       </div>
     }
-    case 'assistant': return <div className="reply">{m.text}
+    case 'assistant': return <div className="reply" data-message-id={m.id} style={highlightStyle}>{m.text}
       {!detail && m.artifacts.map(a => {
         const item = libraryById.get(a.id)
         const app = item?.appId ? miniappsById.get(item.appId) : undefined
@@ -196,9 +201,9 @@ export const FeedRow = memo(function FeedRow({
   }
 })
 
-export const Feed = memo(function Feed({ messages, enter, answers, detail, board, cards, onSelectTask }: {
+export const Feed = memo(function Feed({ messages, enter, answers, detail, board, cards, onSelectTask, highlightedMessageId }: {
   detail: boolean; messages: readonly ChatMessage[]; enter: (app: MiniApp) => void; answers: Record<string, string>
-  board: Board; cards: readonly InlineCard[]; onSelectTask?: (task: Task) => void
+  board: Board; cards: readonly InlineCard[]; onSelectTask?: (task: Task) => void; highlightedMessageId?: string | null
 }) {
   const libraryById = useMemo(() => indexById(board.library), [board.library])
   const miniappsById = useMemo(() => indexById(board.miniapps), [board.miniapps])
@@ -213,6 +218,7 @@ export const Feed = memo(function Feed({ messages, enter, answers, detail, board
       detail={detail}
       enter={enter}
       answer={m.kind === 'request' ? answers[m.requestId] : undefined}
+      highlighted={Boolean(highlightedMessageId && highlightedMessageId === m.id)}
       libraryById={libraryById}
       miniappsById={miniappsById}
       tasksById={tasksById}

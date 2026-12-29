@@ -81,7 +81,7 @@ export const mockDetails: Record<'notes' | 'sheets', DetailState> = {
       { id: 'calendar', name: '查日程', own: false, active: false, selected: false },
     ],
     messages: [
-      { id: 'n1', kind: 'turn-over', reason: 'automatic', previousSegmentId: 'notes-1', at: t3 },
+      { id: 'n1', kind: 'turn-over', reason: 'manual', previousSegmentId: 'notes-1', at: t3 },
       { id: 'n2', kind: 'user', text: '开头别太正式，就像邀请老朋友。', attachments: [], folders: [], at: t4 },
       { id: 'n3', kind: 'assistant', phase: 'final', text: '改好了。第一句是：“春天来了，要不要一起摆个摊？”', artifacts: [draft], at: t5 },
       { id: 'n4', kind: 'request', requestId: 'signature', at: t6 },

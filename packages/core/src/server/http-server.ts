@@ -2,11 +2,22 @@ import http, { type IncomingMessage, type Server, type ServerResponse } from 'no
 import type { AddressInfo, Socket } from 'node:net';
 
 import type {
+  Conversation,
+  HistoryEntryKind,
+  HistorySearchOptions,
+  HistorySearchScope,
+  HistoryTerminationReason,
+} from '@tiny-bunny/shared-contract';
+import type {
   MiniAppAgentPageErrorPayload,
   MiniAppAgentRunEvent,
   MiniAppAgentRunResult,
   MiniAppAgentStreamFrame,
 } from '@tiny-bunny/core-contract';
+import {
+  InvalidHistoryCursorError,
+  isValidStrictHistoryTimestamp,
+} from '../history/pure-history-store.js';
 import {
   MiniAppAgentGatewayError,
   isHostReservedMavisPath,
@@ -57,6 +68,154 @@ import {
   validateUpdateQueuedMessageInput,
   verifyBearerToken,
 } from './validation.js';
+
+const VALID_HISTORY_SCOPES = new Set<HistorySearchScope>(['all', 'bunny', 'miniapp']);
+const VALID_HISTORY_ROLES = new Set<'user' | 'assistant'>(['user', 'assistant']);
+const VALID_HISTORY_ENTRY_KINDS = new Set<HistoryEntryKind>([
+  'user',
+  'reply',
+  'report',
+  'termination',
+]);
+const VALID_HISTORY_TERMINATION_REASONS = new Set<HistoryTerminationReason>([
+  'failed',
+  'aborted',
+  'interrupted',
+  'no-reply',
+]);
+
+function parseHistorySearchQueryParams(searchParams: URLSearchParams): {
+  readonly q: string;
+  readonly options: HistorySearchOptions;
+} {
+  const q = searchParams.get('q') ?? '';
+  const options: {
+    scope?: HistorySearchScope;
+    source?: Conversation;
+    appId?: string;
+    sessionId?: string;
+    segmentId?: string;
+    projectId?: string;
+    taskId?: string;
+    role?: 'user' | 'assistant';
+    entryKind?: HistoryEntryKind;
+    terminationReason?: HistoryTerminationReason;
+    since?: string;
+    until?: string;
+    hasArtifacts?: boolean;
+    cursor?: string;
+    limit?: number;
+  } = {};
+
+  const scope = searchParams.get('scope')?.trim();
+  if (scope) {
+    if (!VALID_HISTORY_SCOPES.has(scope as HistorySearchScope)) {
+      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history scope: ${scope}`);
+    }
+    options.scope = scope as HistorySearchScope;
+  }
+
+  const rawSource = searchParams.get('source')?.trim();
+  if (rawSource) {
+    if (rawSource === 'bunny') {
+      options.source = { kind: 'bunny' };
+    } else if (rawSource.startsWith('miniapp:')) {
+      const sourceAppId = rawSource.slice('miniapp:'.length).trim();
+      if (!sourceAppId) {
+        throw new HttpError(400, 'INVALID_REQUEST', `Invalid history source: ${rawSource}`);
+      }
+      options.source = { kind: 'miniapp', appId: sourceAppId };
+    } else {
+      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history source: ${rawSource}`);
+    }
+  }
+
+  const readOptStr = (key: string): string | undefined => {
+    const raw = searchParams.get(key)?.trim();
+    return raw && raw.length > 0 ? raw : undefined;
+  };
+  const appId = readOptStr('appId');
+  if (appId) options.appId = appId;
+  const sessionId = readOptStr('sessionId');
+  if (sessionId) options.sessionId = sessionId;
+  const segmentId = readOptStr('segmentId');
+  if (segmentId) options.segmentId = segmentId;
+  const projectId = readOptStr('projectId');
+  if (projectId) options.projectId = projectId;
+  const taskId = readOptStr('taskId');
+  if (taskId) options.taskId = taskId;
+  const cursor = readOptStr('cursor');
+  if (cursor) options.cursor = cursor;
+
+  const role = readOptStr('role');
+  if (role) {
+    if (!VALID_HISTORY_ROLES.has(role as 'user' | 'assistant')) {
+      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history role: ${role}`);
+    }
+    options.role = role as 'user' | 'assistant';
+  }
+
+  const entryKind = readOptStr('entryKind');
+  if (entryKind) {
+    if (!VALID_HISTORY_ENTRY_KINDS.has(entryKind as HistoryEntryKind)) {
+      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history entryKind: ${entryKind}`);
+    }
+    options.entryKind = entryKind as HistoryEntryKind;
+  }
+
+  const terminationReason = readOptStr('terminationReason');
+  if (terminationReason) {
+    if (!VALID_HISTORY_TERMINATION_REASONS.has(terminationReason as HistoryTerminationReason)) {
+      throw new HttpError(
+        400,
+        'INVALID_REQUEST',
+        `Invalid history terminationReason: ${terminationReason}`,
+      );
+    }
+    options.terminationReason = terminationReason as HistoryTerminationReason;
+  }
+
+  const since = readOptStr('since');
+  if (since) {
+    if (!isValidStrictHistoryTimestamp(since)) {
+      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history since timestamp: ${since}`);
+    }
+    options.since = since;
+  }
+
+  const until = readOptStr('until');
+  if (until) {
+    if (!isValidStrictHistoryTimestamp(until)) {
+      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history until timestamp: ${until}`);
+    }
+    options.until = until;
+  }
+
+  const hasArtifactsRaw = searchParams.get('hasArtifacts')?.trim().toLowerCase();
+  if (hasArtifactsRaw) {
+    if (hasArtifactsRaw === 'true' || hasArtifactsRaw === '1') {
+      options.hasArtifacts = true;
+    } else if (hasArtifactsRaw === 'false' || hasArtifactsRaw === '0') {
+      options.hasArtifacts = false;
+    } else {
+      throw new HttpError(400, 'INVALID_REQUEST', `Invalid hasArtifacts value: ${hasArtifactsRaw}`);
+    }
+  }
+
+  const limitRaw = searchParams.get('limit')?.trim();
+  if (limitRaw) {
+    if (!/^\d+$/u.test(limitRaw)) {
+      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history limit: ${limitRaw}`);
+    }
+    const parsedLimit = Number(limitRaw);
+    if (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 500) {
+      throw new HttpError(400, 'INVALID_REQUEST', `History limit must be between 1 and 500.`);
+    }
+    options.limit = parsedLimit;
+  }
+
+  return { q, options };
+}
 
 export interface StartCoreServerOptions extends TinyBunnyCoreEngineOptions {
   readonly host?: string;
@@ -429,8 +588,61 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     }
 
     if (method === 'GET' && pathname === '/v1/history/search') {
-      const q = parsedUrl.searchParams.get('q') ?? '';
-      sendJson(res, 200, engine.searchHistory(q));
+      const { q, options } = parseHistorySearchQueryParams(parsedUrl.searchParams);
+      try {
+        sendJson(res, 200, engine.searchHistory(q, options));
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        if (err instanceof InvalidHistoryCursorError) {
+          throw new HttpError(400, 'INVALID_REQUEST', err.message);
+        }
+        throw err;
+      }
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/v1/history/query') {
+      const { q, options } = parseHistorySearchQueryParams(parsedUrl.searchParams);
+      try {
+        sendJson(res, 200, engine.queryHistory(q, options));
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        if (err instanceof InvalidHistoryCursorError) {
+          throw new HttpError(400, 'INVALID_REQUEST', err.message);
+        }
+        throw err;
+      }
+      return;
+    }
+
+    const histCtxMatch = /^\/v1\/history\/entries\/([^/]+)\/context$/u.exec(pathname);
+    if (histCtxMatch && method === 'GET') {
+      const entryId = decodeSegment(histCtxMatch[1]);
+      const radiusRaw = parsedUrl.searchParams.get('radius')?.trim();
+      let radius: number | undefined;
+      if (radiusRaw) {
+        if (!/^\d+$/u.test(radiusRaw)) {
+          throw new HttpError(400, 'INVALID_REQUEST', `Invalid history context radius: ${radiusRaw}`);
+        }
+        const parsedRadius = Number(radiusRaw);
+        if (!Number.isSafeInteger(parsedRadius) || parsedRadius < 0 || parsedRadius > 20) {
+          throw new HttpError(400, 'INVALID_REQUEST', 'History context radius must be between 0 and 20.');
+        }
+        radius = parsedRadius;
+      }
+      const located = engine.locateHistoryEntry(entryId, radius);
+      if (!located) {
+        throw new HttpError(404, 'NOT_FOUND', `History entry not found: ${entryId}`);
+      }
+      sendJson(res, 200, located);
+      return;
+    }
+
+    const histDeleteMatch = /^\/v1\/history\/entries\/([^/]+)$/u.exec(pathname);
+    if (histDeleteMatch && method === 'DELETE') {
+      const entryId = decodeSegment(histDeleteMatch[1]);
+      const deleted = await engine.deleteHistoryEntry(entryId);
+      sendJson(res, 200, { deleted });
       return;
     }
 
