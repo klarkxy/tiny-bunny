@@ -266,6 +266,7 @@ export class SettingsStore {
   readonly secretsPath: string;
   private stored: StoredSettingsFile;
   private secrets: PrivateSecretsFile;
+  private pendingPersist = false;
 
   constructor(dataDir: string) {
     this.settingsPath = path.join(dataDir, 'settings.json');
@@ -417,6 +418,7 @@ export class SettingsStore {
   }
 
   private persistSettings(): void {
+    this.pendingPersist = true;
     // Strip any accidental secret fields defensively; API keys stay exclusively in private-secrets.json.
     const sanitized: StoredSettingsFile = {
       models: {
@@ -435,6 +437,7 @@ export class SettingsStore {
       preferences: this.stored.preferences,
     };
     writeJsonAtomic(this.settingsPath, sanitized);
+    this.pendingPersist = false;
   }
 
   private persistSecrets(): void {
@@ -718,6 +721,7 @@ export class SettingsStore {
     options?: { readonly persist?: boolean },
   ): boolean {
     const index = this.stored.connections.findIndex((item) => item.id === connection.id);
+    let changed = false;
     if (index >= 0) {
       const existing = this.stored.connections[index]!;
       const next: Connection = {
@@ -726,22 +730,30 @@ export class SettingsStore {
         state: existing.enabled ? connection.state : 'disconnected',
       };
       if (
-        existing.id === next.id &&
-        existing.kind === next.kind &&
-        existing.name === next.name &&
-        existing.enabled === next.enabled &&
-        existing.state === next.state
+        existing.id !== next.id ||
+        existing.kind !== next.kind ||
+        existing.name !== next.name ||
+        existing.enabled !== next.enabled ||
+        existing.state !== next.state
       ) {
-        return false;
+        this.stored.connections[index] = next;
+        changed = true;
       }
-      this.stored.connections[index] = next;
     } else {
       this.stored.connections.push({ ...connection });
+      changed = true;
     }
-    if (options?.persist !== false) {
+    if (changed) {
+      this.pendingPersist = true;
+    }
+    if (options?.persist !== false && (changed || this.pendingPersist)) {
       this.persistSettings();
     }
-    return true;
+    return changed || this.pendingPersist;
+  }
+
+  hasPendingPersist(): boolean {
+    return this.pendingPersist;
   }
 
   flushSettings(): void {
