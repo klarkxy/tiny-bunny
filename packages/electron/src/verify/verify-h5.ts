@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 
 import type { ElectronShellController } from '../shell-runtime.js'
 import {
+  resolveVerifyCoreEntry,
   runVerifyEntrypoint,
   waitForWindowClosed,
   waitForWindowLoad,
@@ -10,8 +11,9 @@ import {
 
 /**
  * Dedicated H5 Electron shell verification entrypoint (`pnpm run verify:electron-h5`):
- * - Spawns real production Core sidecar via ELECTRON_RUN_AS_NODE=1 in an isolated dataDir
- *   (with online LLM credentials stripped) and verifies ownerToken never reaches Renderer.
+ * - Spawns verification Core sidecar (`core-daemon-verify.js`) in explicit `--offline` mode via
+ *   ELECTRON_RUN_AS_NODE=1 in an isolated dataDir (with online LLM credentials stripped) and
+ *   verifies ownerToken never reaches Renderer.
  * - Verifies real Tray setup, menu labels, persistence across Shell window close, and teardown.
  * - Opens Shell window #1, receives snapshot + SSE events from a wish.
  * - Destroys Shell window #1 while Core sidecar remains alive.
@@ -181,5 +183,9 @@ async function runVerifyH5(controller: ElectronShellController): Promise<void> {
 
 runVerifyEntrypoint({
   prefix: 'h5-shell',
+  coreManagerOptions: {
+    coreEntryPath: resolveVerifyCoreEntry(),
+    runtimeMode: 'offline',
+  },
   run: runVerifyH5,
 })

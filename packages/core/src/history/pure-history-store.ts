@@ -133,8 +133,8 @@ function decodeHistoryCursor(raw: string): DecodedHistoryCursor {
     if (
       keys.length === 3 &&
       typeof obj.at === 'string' &&
+      obj.at.length > 0 &&
       obj.at === obj.at.trim() &&
-      isValidIsoTimestamp(obj.at) &&
       typeof obj.id === 'string' &&
       obj.id.length > 0 &&
       obj.id === obj.id.trim() &&
@@ -384,7 +384,9 @@ export class PureHistoryStore {
   constructor(options: PureHistoryStoreOptions) {
     const historyDir = path.join(options.dataDir, 'history');
     this.filePath = path.join(historyDir, 'pure-history.jsonl');
-    this.canonicalFilePath = path.resolve(this.filePath);
+    const resolvedFilePath = path.resolve(this.filePath);
+    this.canonicalFilePath =
+      process.platform === 'win32' ? resolvedFilePath.toLowerCase() : resolvedFilePath;
     this.loadFromDisk();
   }
 
@@ -689,14 +691,6 @@ export class PureHistoryStore {
       }
     }
 
-    if (limit <= 0) {
-      return {
-        items: [],
-        hasMore: false,
-        totalMatched: matched.length,
-      };
-    }
-
     let startIndex = 0;
     if (decodedCursor) {
       const exactIdx = matched.findIndex(
@@ -705,6 +699,12 @@ export class PureHistoryStore {
       if (exactIdx >= 0) {
         startIndex = exactIdx + 1;
       } else {
+        // Missing anchor: require a strict ISO-8601 cursor timestamp before applying timestamp
+        // fallback so forged/invalid cursors (e.g. `{ at: "zzz", id: "missing" }`) fail closed,
+        // while exact cursors emitted for existing legacy non-ISO records still paginate above.
+        if (!isValidIsoTimestamp(decodedCursor.at)) {
+          throw new Error('Invalid history search cursor.');
+        }
         // Cursor item was deleted or filtered out: advance to the first item strictly after the
         // cursor in newest-first order (including remaining same-timestamp entries with lower seq).
         const cursorAtMs = parseTimestampMs(decodedCursor.at);
@@ -714,6 +714,14 @@ export class PureHistoryStore {
         });
         startIndex = olderIdx >= 0 ? olderIdx : matched.length;
       }
+    }
+
+    if (limit <= 0) {
+      return {
+        items: [],
+        hasMore: false,
+        totalMatched: matched.length,
+      };
     }
 
     const slice = matched.slice(startIndex, startIndex + limit);
