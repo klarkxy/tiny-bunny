@@ -1465,15 +1465,18 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         await rawHttpRequest({
           port: g1Server2.port,
           method: 'GET',
-          path: '/v1/history/query?q=DELIVERABLE-W0-56&entryKind=report',
+          path:
+            '/v1/history/query?q=DELIVERABLE-W0-56&entryKind=report&taskId=' +
+            encodeURIComponent(dispatchedSessionId),
           headers: authHeaders(g1Server2.ownerToken, g1Server2.port),
         })
       ).json<HistorySearchPage>();
       assert.equal(
         preTurnOverReportHistory.items.length,
         1,
-        'Projected Bunny background report must be auto-archived into Pure History immediately with entryKind=report',
+        'Projected Bunny background report must be auto-archived immediately with entryKind=report and structured taskId',
       );
+      assert.equal(preTurnOverReportHistory.items[0]?.taskId, dispatchedSessionId);
 
       // Step 6: Turn over Bunny and verify BOTH previously projected reports AND any unprojected
       // background report pending at turn-over time flush into Pure History without internal XML.
@@ -1523,13 +1526,18 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         await rawHttpRequest({
           port: g1Server2.port,
           method: 'GET',
-          path: '/v1/history/search?q=TURNOVER-FLUSH-OK',
+          path: '/v1/history/query?q=TURNOVER-FLUSH-OK&entryKind=report',
           headers: authHeaders(g1Server2.ownerToken, g1Server2.port),
         })
-      ).json<HistoryEntry[]>();
+      ).json<HistorySearchPage>();
       assert.ok(
-        historyTurnoverFlush.some((h) => h.role === 'assistant' && h.text.includes('TURNOVER-FLUSH-OK')),
-        'Unprojected background report present at turn-over time must flush into Pure History instead of being dropped',
+        historyTurnoverFlush.items.some(
+          (h) =>
+            h.role === 'assistant' &&
+            h.entryKind === 'report' &&
+            h.text.includes('TURNOVER-FLUSH-OK'),
+        ),
+        'Unprojected background report present at turn-over time must flush into Pure History preserving entryKind=report',
       );
       const historyInternalXml = (
         await rawHttpRequest({

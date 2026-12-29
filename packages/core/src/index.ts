@@ -71,6 +71,7 @@ export {
   createTerminationHistoryEntry,
   ensureHistoryDirSync,
   extractPureHistoryEntries,
+  isValidStrictHistoryTimestamp,
   sanitizeHistoryEntry,
   sanitizePureHistoryText,
   tokenizeHistoryQuery,

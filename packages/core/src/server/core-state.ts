@@ -120,6 +120,7 @@ import {
   PureHistoryStore,
   createTerminationHistoryEntry,
   extractPureHistoryEntries,
+  sanitizeHistoryEntry,
   type PureHistoryExtractMetadata,
 } from '../history/pure-history-store.js';
 import {
@@ -682,6 +683,7 @@ function buildSegmentContextReplayPrefix(
 
 interface PendingStartupSteer {
   readonly requestId: string;
+  readonly messageId: string;
   readonly text: string;
   readonly attachments: readonly ResolvedAttachment[];
   readonly folders: readonly FolderRef[];
@@ -738,6 +740,12 @@ interface PersistedCoreState {
   bunnyProjectedRuntimeTurnIds: string[];
   /** Durably tombstoned Pure History entry IDs so deleted active-segment entries never resurrect. */
   deletedHistoryEntryIds: string[];
+  /** Durably staged allowlisted Pure History entries awaiting commit to `pure-history.jsonl`. */
+  pendingHistoryEntries: HistoryEntry[];
+  /** Pinned projectId for the active Bunny segment so folder-grant changes never split a segment. */
+  bunnySegmentProjectId?: string;
+  /** Pinned projectId per active MiniApp segment keyed by appId. */
+  miniAppSegmentProjectIds: Record<string, string>;
 }
 
 const IDLE_STATUS: AgentStatus = { state: 'idle', label: '我在' };
@@ -779,10 +787,13 @@ function createInitialPersistedState(): PersistedCoreState {
     bunnyProjectedRuntimeMessageIds: [],
     bunnyProjectedRuntimeTurnIds: [],
     deletedHistoryEntryIds: [],
+    pendingHistoryEntries: [],
+    miniAppSegmentProjectIds: {},
   };
 }
 
 const MAX_PROJECTED_BUNNY_RUNTIME_IDS = 500;
+const MAX_PENDING_HISTORY_ENTRIES = 2_000;
 const MAX_DELETED_HISTORY_ENTRY_IDS = 4_000;
 const MSG_TYPE_SYSTEM_EVENT = 3;
 
@@ -1238,12 +1249,19 @@ export class TinyBunnyCoreEngine {
       readonly source: Conversation;
       readonly userMessage: ChatMessage;
       readonly userMessageIds: Set<string>;
+      readonly userMessages: Map<string, ChatMessage>;
+      readonly pendingStartupSteerIds: Set<string>;
       readonly assistantId: string;
       readonly segmentId: string;
       readonly folders: readonly FolderRef[];
+      readonly projectId?: string;
+      readonly sessionId?: string;
       turnId?: string;
+      archivedSnapshotTaken: boolean;
+      terminationArchived: boolean;
     }
   >();
+  private readonly unadmittedStartupSteerMessageIds = new Set<string>();
   private readonly activeTurnSteers = new Map<string, string[]>();
   private readonly pendingStartupSteers = new Map<string, PendingStartupSteer[]>();
   private readonly pausedQueueConversations = new Set<ConversationId>();
@@ -1620,6 +1638,13 @@ export class TinyBunnyCoreEngine {
     for (const deletedId of this.state.deletedHistoryEntryIds) {
       this.deletedHistoryEntryIds.add(deletedId);
     }
+    for (const pendingEntry of this.state.pendingHistoryEntries) {
+      if (this.deletedHistoryEntryIds.has(pendingEntry.id)) continue;
+      if (this.pendingHistoryRetryEntries.size >= MAX_PENDING_HISTORY_ENTRIES) break;
+      if (!this.pendingHistoryRetryEntries.has(pendingEntry.id)) {
+        this.pendingHistoryRetryEntries.set(pendingEntry.id, pendingEntry);
+      }
+    }
     this.hydrateRequestDedupeFromState();
     this.loadRuntimeSessionBindings();
     for (const [appId, draft] of Object.entries(this.state.miniAppDrafts)) {
@@ -1627,8 +1652,9 @@ export class TinyBunnyCoreEngine {
         this.miniAppGateway.restoreDraft(appId, draft);
       }
     }
-    // Crash-recovery backfill: durably archive any persisted active-segment messages that were
-    // not yet committed to pure-history.jsonl (idempotent via deterministic entry IDs).
+    // Crash-recovery backfill: replay durably staged pendingHistoryEntries FIRST (preserving
+    // terminationReason, entryKind:'report', taskId, turnId, and pinned projectId), then
+    // backfill any persisted active-segment messages not yet committed to pure-history.jsonl.
     this.scheduleHistoryArchiveTask(() => this.archiveActiveSegmentsBestEffort());
   }
 
@@ -2061,6 +2087,29 @@ export class TinyBunnyCoreEngine {
               .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
               .slice(-MAX_DELETED_HISTORY_ENTRY_IDS)
           : [],
+        pendingHistoryEntries: Array.isArray(parsed.pendingHistoryEntries)
+          ? parsed.pendingHistoryEntries
+              .map((raw) => sanitizeHistoryEntry(raw))
+              .filter((entry): entry is HistoryEntry => Boolean(entry))
+              .slice(-MAX_PENDING_HISTORY_ENTRIES)
+          : [],
+        ...(typeof parsed.bunnySegmentProjectId === 'string' &&
+        parsed.bunnySegmentProjectId.trim().length > 0
+          ? { bunnySegmentProjectId: parsed.bunnySegmentProjectId.trim() }
+          : {}),
+        miniAppSegmentProjectIds:
+          parsed.miniAppSegmentProjectIds &&
+          typeof parsed.miniAppSegmentProjectIds === 'object' &&
+          !Array.isArray(parsed.miniAppSegmentProjectIds)
+            ? Object.fromEntries(
+                Object.entries(parsed.miniAppSegmentProjectIds).filter(
+                  ([k, v]) =>
+                    !FORBIDDEN_APP_KEYS.has(k) &&
+                    typeof v === 'string' &&
+                    v.trim().length > 0,
+                ),
+              )
+            : {},
       };
     } catch {
       return createInitialPersistedState();
@@ -3152,6 +3201,99 @@ export class TinyBunnyCoreEngine {
   }
 
   /**
+   * Resolves structured background task IDs associated with wake turns returned by
+   * `cliService.getMessages`, scanning `<task-report>` / `<background-task-report>` payloads
+   * and `assignment_*` tool calls against known board tasks and upstream `mvs_*` session IDs.
+   */
+  private extractReportTaskIdsByTurnId(
+    messages: ReadonlyArray<{
+      readonly role?: string;
+      readonly turnId?: string;
+      readonly msgContent?: string;
+      readonly rawJson?: string;
+    }>,
+  ): {
+    readonly byTurnId: Map<string, string>;
+    readonly byMessageIndex: Map<number, string>;
+  } {
+    const taskIdBySessionId = new Map<string, string>();
+    const knownTaskIds = new Set<string>();
+    for (const task of this.state.board.tasks) {
+      knownTaskIds.add(task.id);
+      taskIdBySessionId.set(task.id, task.id);
+      if (task.sessionId?.trim()) {
+        taskIdBySessionId.set(task.sessionId.trim(), task.id);
+      }
+    }
+
+    const extractTaskIdFromBlob = (blob: string): string | undefined => {
+      if (!blob) return undefined;
+      // 1. Prefer explicit mvs_* upstream task session IDs mapped through board tasks.
+      const mvsMatches = blob.match(/\bmvs_[A-Za-z0-9_-]+\b/gu);
+      if (mvsMatches) {
+        for (const candidate of mvsMatches) {
+          const mapped = taskIdBySessionId.get(candidate);
+          if (mapped) return mapped;
+        }
+        return mvsMatches[0];
+      }
+      // 2. Fallback to structured session_id / task_id attributes in XML or JSON tool payloads.
+      const attrRe = /(?:session_id|sessionId|task_id|taskId)["']?\s*[:=]\s*["']?([A-Za-z0-9:_-]+)/gu;
+      let match: RegExpExecArray | null;
+      while ((match = attrRe.exec(blob)) !== null) {
+        const candidate = match[1]?.trim();
+        if (!candidate) continue;
+        const mapped = taskIdBySessionId.get(candidate);
+        if (mapped) return mapped;
+        if (knownTaskIds.has(candidate)) return candidate;
+      }
+      return undefined;
+    };
+
+    const byTurnId = new Map<string, string>();
+    const byMessageIndex = new Map<number, string>();
+    let precedingReportTaskId: string | undefined;
+
+    for (let idx = 0; idx < messages.length; idx += 1) {
+      const msg = messages[idx];
+      if (!msg) continue;
+      const turnId = msg.turnId?.trim() || undefined;
+      const content = msg.msgContent ?? '';
+      const rawJson = msg.rawJson ?? '';
+      const isReportSignal =
+        content.includes('<task-report') ||
+        content.includes('<background-task-report') ||
+        rawJson.includes('task-report') ||
+        rawJson.includes('background-task-report') ||
+        rawJson.includes('assignment_summary');
+
+      if (isReportSignal) {
+        const resolved =
+          extractTaskIdFromBlob(content) ?? extractTaskIdFromBlob(rawJson);
+        if (resolved) {
+          if (turnId && !byTurnId.has(turnId)) {
+            byTurnId.set(turnId, resolved);
+          }
+          if (msg.role !== 'assistant') {
+            precedingReportTaskId = resolved;
+          }
+        }
+      } else if (msg.role === 'user') {
+        precedingReportTaskId = undefined;
+      }
+
+      if (msg.role === 'assistant') {
+        const matched = (turnId ? byTurnId.get(turnId) : undefined) ?? precedingReportTaskId;
+        if (matched) {
+          byMessageIndex.set(idx, matched);
+        }
+      }
+    }
+
+    return { byTurnId, byMessageIndex };
+  }
+
+  /**
    * Flushes any not-yet-projected visible Bunny background replies into the closing segment
    * and baselines all existing runtime message/turn IDs BEFORE archiving and committing
    * a turned-over Bunny segment, preventing report loss across turn-over.
@@ -3168,8 +3310,16 @@ export class TinyBunnyCoreEngine {
       const projectedMessages = new Set(this.state.bunnyProjectedRuntimeMessageIds);
       const messageIds: string[] = [];
       const occurrenceCounter = new Map<string, number>();
+      const reportTaskLookup = this.extractReportTaskIdsByTurnId(messages);
+      const segmentBefore = this.state.bunny.segmentId;
+      const newlyProjectedReports: Array<{
+        readonly message: ChatMessage;
+        readonly turnId?: string;
+        readonly taskId?: string;
+      }> = [];
 
-      for (const msg of messages) {
+      for (let idx = 0; idx < messages.length; idx += 1) {
+        const msg = messages[idx];
         if (!msg) continue;
         const explicitMsgId = msg.msgId?.trim();
         const turnId = msg.turnId?.trim() || undefined;
@@ -3185,21 +3335,48 @@ export class TinyBunnyCoreEngine {
           ) {
             projectedMessages.add(msgKey);
             this.recordBunnyProjectedRuntimeIds({ messageIds: [msgKey], persist: false });
-            this.appendConversationMessage(
-              { kind: 'bunny' },
-              {
-                id: explicitMsgId ? `msg-rt-${explicitMsgId}` : `msg-a-${randomUUID().slice(0, 8)}`,
-                at: normalizeRuntimeMessageTimestamp(msg.timestamp),
-                kind: 'assistant',
-                phase: 'final',
-                text: visibleText,
-                artifacts: [],
-              },
-            );
+            const chatMessage: ChatMessage = {
+              id: explicitMsgId ? `msg-rt-${explicitMsgId}` : `msg-a-${randomUUID().slice(0, 8)}`,
+              at: normalizeRuntimeMessageTimestamp(msg.timestamp),
+              kind: 'assistant',
+              phase: 'final',
+              text: visibleText,
+              artifacts: [],
+            };
+            this.appendConversationMessage({ kind: 'bunny' }, chatMessage);
+            const taskId =
+              (turnId ? reportTaskLookup.byTurnId.get(turnId) : undefined) ??
+              reportTaskLookup.byMessageIndex.get(idx);
+            newlyProjectedReports.push({
+              message: chatMessage,
+              ...(turnId ? { turnId } : {}),
+              ...(taskId ? { taskId } : {}),
+            });
           }
         } else if (explicitMsgId) {
           messageIds.push(explicitMsgId);
         }
+      }
+      if (newlyProjectedReports.length > 0) {
+        const turnIdsByMessageId: Record<string, string> = {};
+        const taskIdsByMessageId: Record<string, string> = {};
+        const entryKindsByMessageId: Record<string, HistoryEntryKind> = {};
+        for (const item of newlyProjectedReports) {
+          entryKindsByMessageId[item.message.id] = 'report';
+          if (item.turnId) turnIdsByMessageId[item.message.id] = item.turnId;
+          if (item.taskId) taskIdsByMessageId[item.message.id] = item.taskId;
+        }
+        const reportEntries = extractPureHistoryEntries(
+          { kind: 'bunny' },
+          segmentBefore,
+          newlyProjectedReports.map((item) => item.message),
+          this.buildHistoryMetadata(
+            { kind: 'bunny' },
+            { turnIdsByMessageId, taskIdsByMessageId, entryKindsByMessageId },
+          ),
+        );
+        // Stage durably so archiveSegmentStrictlyForTurnOver commits entryKind:'report' + taskId + turnId!
+        this.stagePendingHistoryEntries(reportEntries);
       }
       // Baseline ONLY observed message keys (never unconfirmed turnIds) so a multi-message
       // background wake turn still generating during reset never loses its subsequent messages.
@@ -3288,12 +3465,15 @@ export class TinyBunnyCoreEngine {
       const handledTurns = new Set(this.state.bunnyProjectedRuntimeTurnIds);
       const projectedMessages = new Set(this.state.bunnyProjectedRuntimeMessageIds);
       const occurrenceCounter = new Map<string, number>();
+      const reportTaskLookup = this.extractReportTaskIdsByTurnId(messages);
       const newlyProjectedReports: Array<{
         readonly message: ChatMessage;
         readonly turnId?: string;
+        readonly taskId?: string;
       }> = [];
 
-      for (const msg of messages) {
+      for (let idx = 0; idx < messages.length; idx += 1) {
+        const msg = messages[idx];
         if (!msg) continue;
         const turnId = msg.turnId?.trim() || undefined;
         if (turnId && this.activeBunnyUserTurnIds.has(turnId)) continue;
@@ -3320,25 +3500,40 @@ export class TinyBunnyCoreEngine {
         };
         // `appendConversationMessage` persists `this.state` (including `bunnyProjectedRuntimeMessageIds`) atomically.
         this.appendConversationMessage({ kind: 'bunny' }, chatMessage);
-        newlyProjectedReports.push({ message: chatMessage, ...(turnId ? { turnId } : {}) });
+        const taskId =
+          (turnId ? reportTaskLookup.byTurnId.get(turnId) : undefined) ??
+          reportTaskLookup.byMessageIndex.get(idx);
+        newlyProjectedReports.push({
+          message: chatMessage,
+          ...(turnId ? { turnId } : {}),
+          ...(taskId ? { taskId } : {}),
+        });
         projectedCount += 1;
       }
 
       if (newlyProjectedReports.length > 0) {
         const turnIdsByMessageId: Record<string, string> = {};
+        const taskIdsByMessageId: Record<string, string> = {};
         const entryKindsByMessageId: Record<string, HistoryEntryKind> = {};
         for (const item of newlyProjectedReports) {
           entryKindsByMessageId[item.message.id] = 'report';
           if (item.turnId) {
             turnIdsByMessageId[item.message.id] = item.turnId;
           }
+          if (item.taskId) {
+            taskIdsByMessageId[item.message.id] = item.taskId;
+          }
         }
         const reportEntries = extractPureHistoryEntries(
           { kind: 'bunny' },
           segmentBefore,
           newlyProjectedReports.map((item) => item.message),
-          this.buildHistoryMetadata({ kind: 'bunny' }, { turnIdsByMessageId, entryKindsByMessageId }),
+          this.buildHistoryMetadata(
+            { kind: 'bunny' },
+            { turnIdsByMessageId, taskIdsByMessageId, entryKindsByMessageId },
+          ),
         );
+        this.stagePendingHistoryEntries(reportEntries);
         this.scheduleHistoryArchiveTask(() => this.archiveHistoryEntriesResilient(reportEntries));
       }
 
@@ -4001,60 +4196,157 @@ export class TinyBunnyCoreEngine {
     );
   }
 
+  private collectReconstructableHistoryEntryIds(): Set<string> {
+    const ids = new Set<string>();
+    const collectSegment = (segmentId: string, messages: readonly ChatMessage[]) => {
+      for (const msg of messages) {
+        ids.add(`hist-${segmentId}-${msg.id}`);
+        if (msg.kind === 'user') {
+          ids.add(`hist-${segmentId}-${msg.id}-term`);
+        }
+      }
+    };
+    collectSegment(this.state.bunny.segmentId, this.state.bunny.messages);
+    for (const detail of Object.values(this.state.details)) {
+      if (detail) {
+        collectSegment(detail.segmentId, detail.messages);
+      }
+    }
+    for (const pendingId of this.pendingHistoryRetryEntries.keys()) {
+      ids.add(pendingId);
+    }
+    return ids;
+  }
+
+  private trimDeletedHistoryEntryIdsPreservingActive(): void {
+    if (this.deletedHistoryEntryIds.size <= MAX_DELETED_HISTORY_ENTRY_IDS) return;
+    const reconstructable = this.collectReconstructableHistoryEntryIds();
+    for (const id of [...this.deletedHistoryEntryIds]) {
+      if (this.deletedHistoryEntryIds.size <= MAX_DELETED_HISTORY_ENTRY_IDS) break;
+      if (!reconstructable.has(id)) {
+        this.deletedHistoryEntryIds.delete(id);
+      }
+    }
+  }
+
   async deleteHistoryEntry(entryId: string): Promise<number> {
     const trimmed = entryId.trim();
     if (trimmed) {
-      this.pendingHistoryRetryEntries.delete(trimmed);
+      let stateChanged = false;
+      if (this.pendingHistoryRetryEntries.delete(trimmed)) {
+        this.state.pendingHistoryEntries = [...this.pendingHistoryRetryEntries.values()];
+        stateChanged = true;
+      }
       if (!this.deletedHistoryEntryIds.has(trimmed)) {
         this.deletedHistoryEntryIds.add(trimmed);
-        if (this.deletedHistoryEntryIds.size > MAX_DELETED_HISTORY_ENTRY_IDS) {
-          const oldest = this.deletedHistoryEntryIds.values().next().value;
-          if (oldest !== undefined) {
-            this.deletedHistoryEntryIds.delete(oldest);
-          }
-        }
+        this.trimDeletedHistoryEntryIdsPreservingActive();
         this.state.deletedHistoryEntryIds = [...this.deletedHistoryEntryIds];
+        stateChanged = true;
+      }
+      if (stateChanged) {
         this.persistState();
       }
     }
     return this.history.deleteEntries([entryId]);
   }
 
+  private canonicalizePathKey(dirPath: string): string {
+    const resolved = path.resolve(dirPath.trim());
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
+  private resolveWorkspaceDirToProjectId(workspaceDir: string): string {
+    const canonical = this.canonicalizePathKey(workspaceDir);
+    const granted = this.settings.getSettings().files.folders;
+    for (const grant of granted) {
+      const grantPath = this.settings.getFolderPath(grant.folder.id);
+      if (grantPath?.trim() && this.canonicalizePathKey(grantPath) === canonical) {
+        const grantId = grant.folder.id?.trim();
+        if (grantId) return grantId;
+      }
+    }
+    const digest = createHash('sha256').update(canonical).digest('hex').slice(0, 12);
+    return `proj-${digest}`;
+  }
+
+  /**
+   * Resolves the stable projectId aligned strictly with `resolveEffectiveChatWorkspace()`:
+   * explicit turn folders -> `defaultWorkspaceDir` -> first resolvable granted folder ->
+   * `undefined` (for the isolated fallback `<dataDir>/workspace`, never attributing an
+   * unattached session to an unrelated granted folder).
+   */
   private resolveHistoryProjectId(folders?: readonly FolderRef[]): string | undefined {
     if (folders && folders.length > 0) {
       const explicitFolderId = folders[0]?.id?.trim();
       if (explicitFolderId) return explicitFolderId;
     }
-    const granted = this.settings.getSettings().files.folders;
-    for (const grant of granted) {
-      const grantId = grant.folder.id?.trim();
-      if (grantId) return grantId;
+    const { workspaceDir, isDefaultWorkspace } = this.resolveEffectiveChatWorkspace();
+    if (isDefaultWorkspace) {
+      return undefined;
     }
-    if (this.defaultWorkspaceDir?.trim()) {
-      const resolved = path.resolve(this.defaultWorkspaceDir.trim());
-      const normalized = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-      const digest = createHash('sha256').update(normalized).digest('hex').slice(0, 12);
-      return `proj-${digest}`;
+    return this.resolveWorkspaceDirToProjectId(workspaceDir);
+  }
+
+  /**
+   * Returns the segment's pinned projectId, pinning it once on first turn/binding so later
+   * folder-grant edits never split a running conversation segment across different projects.
+   */
+  private getOrPinSegmentProjectId(
+    source: Conversation,
+    options?: { readonly folders?: readonly FolderRef[]; readonly persist?: boolean },
+  ): string | undefined {
+    if (source.kind === 'bunny') {
+      const pinned = this.state.bunnySegmentProjectId?.trim();
+      if (pinned) return pinned;
+      const resolved = this.resolveHistoryProjectId(options?.folders);
+      if (resolved) {
+        this.state.bunnySegmentProjectId = resolved;
+        if (options?.persist) {
+          this.persistState();
+        }
+      }
+      return resolved;
     }
-    return undefined;
+    const pinned = getOwn(this.state.miniAppSegmentProjectIds, source.appId)?.trim();
+    if (pinned) return pinned;
+    const resolved = this.resolveHistoryProjectId(options?.folders);
+    if (resolved) {
+      this.state.miniAppSegmentProjectIds[source.appId] = resolved;
+      if (options?.persist) {
+        this.persistState();
+      }
+    }
+    return resolved;
+  }
+
+  private resolvePublicHistorySessionId(source: Conversation): string | undefined {
+    if (source.kind === 'bunny') {
+      return this.bunnyMainSessionId?.trim() || undefined;
+    }
+    // Security invariant: NEVER leak hidden MiniApp runtime session IDs into Pure History;
+    // always use the public detail sessionId locator.
+    return this.state.details[source.appId]?.sessionId?.trim() || undefined;
   }
 
   private buildHistoryMetadata(
     source: Conversation,
     extras?: {
       readonly folders?: readonly FolderRef[];
+      readonly projectId?: string;
+      readonly sessionId?: string;
       readonly turnIdsByMessageId?: Readonly<Record<string, string>>;
       readonly taskIdsByMessageId?: Readonly<Record<string, string>>;
       readonly entryKindsByMessageId?: Readonly<Record<string, HistoryEntryKind>>;
     },
   ): PureHistoryExtractMetadata {
     const sessionId =
-      source.kind === 'bunny'
-        ? this.bunnyMainSessionId?.trim() || undefined
-        : this.miniAppRuntimeSessions.get(source.appId)?.runtimeSessionId?.trim() ||
-          this.state.details[source.appId]?.sessionId?.trim() ||
-          undefined;
-    const projectId = this.resolveHistoryProjectId(extras?.folders);
+      extras?.sessionId?.trim() || this.resolvePublicHistorySessionId(source);
+    const projectId =
+      extras?.projectId?.trim() ||
+      (source.kind === 'bunny'
+        ? this.state.bunnySegmentProjectId?.trim()
+        : getOwn(this.state.miniAppSegmentProjectIds, source.appId)?.trim()) ||
+      this.resolveHistoryProjectId(extras?.folders);
     return {
       ...(sessionId ? { sessionId } : {}),
       ...(projectId ? { projectId } : {}),
@@ -4064,6 +4356,105 @@ export class TinyBunnyCoreEngine {
         ? { entryKindsByMessageId: extras.entryKindsByMessageId }
         : {}),
     };
+  }
+
+  private buildTurnIdsByMessageId(
+    userMessageIds: Iterable<string>,
+    turnId: string | undefined,
+    extraMessageId?: string,
+  ): Readonly<Record<string, string>> | undefined {
+    const normalized = turnId?.trim();
+    if (!normalized) return undefined;
+    const map: Record<string, string> = {};
+    for (const msgId of userMessageIds) {
+      if (msgId) map[msgId] = normalized;
+    }
+    if (extraMessageId) {
+      map[extraMessageId] = normalized;
+    }
+    return Object.keys(map).length > 0 ? map : undefined;
+  }
+
+  /**
+   * Produces a fixed, allowlisted short Chinese failure summary for Pure History so arbitrary
+   * exception messages, provider HTTP bodies, or tool diagnostics are never persisted to history.
+   */
+  private formatAllowlistedFailureHistorySummary(source: Conversation, error: unknown): string {
+    const code = extractErrorCode(error).toLowerCase();
+    const rawMsg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+    if (
+      rawMsg.includes('未配置可用的模型') ||
+      rawMsg.includes('no_runnable_model') ||
+      code === 'no_runnable_model'
+    ) {
+      return '本轮因未配置可用模型或凭据未能完成。';
+    }
+    if (
+      code === 'unauthorized' ||
+      code === 'forbidden' ||
+      /\b(?:401|403)\b/u.test(rawMsg) ||
+      rawMsg.includes('invalid api key') ||
+      rawMsg.includes('authentication')
+    ) {
+      return '本轮因模型凭据无效或已失效未能完成。';
+    }
+    if (
+      code === 'rate_limit' ||
+      code === 'quota_exceeded' ||
+      /\b429\b/u.test(rawMsg) ||
+      rawMsg.includes('rate limit') ||
+      rawMsg.includes('quota')
+    ) {
+      return '本轮因模型配额不足或触发限流未能完成。';
+    }
+    if (
+      code === 'etimedout' ||
+      code === 'econnrefused' ||
+      code === 'econnreset' ||
+      rawMsg.includes('timeout') ||
+      rawMsg.includes('timed out') ||
+      rawMsg.includes('network') ||
+      rawMsg.includes('fetch failed')
+    ) {
+      return '本轮因网络连接异常或超时未能完成。';
+    }
+    if (
+      rawMsg.includes('本地运行时不可用') ||
+      rawMsg.includes('目标会话未就绪') ||
+      rawMsg.includes('runtime_unavailable')
+    ) {
+      return '本轮因本地运行时暂不可用未能完成。';
+    }
+    return source.kind === 'bunny'
+      ? '本轮处理失败，未能生成最终答复。'
+      : '本轮施工处理失败，未能生成最终答复。';
+  }
+
+  /**
+   * Synchronously stages validated allowlisted Pure History entries into both the in-memory
+   * retry buffer and atomic `state.json` (`pendingHistoryEntries`) BEFORE async disk appends,
+   * guaranteeing crash/exit durability for terminations, reports, taskIds, turnIds, and projectIds.
+   */
+  private stagePendingHistoryEntries(entries: readonly HistoryEntry[]): HistoryEntry[] {
+    const staged: HistoryEntry[] = [];
+    let dirty = false;
+    for (const candidate of entries) {
+      const sanitized = sanitizeHistoryEntry(candidate);
+      if (!sanitized || this.deletedHistoryEntryIds.has(sanitized.id)) continue;
+      staged.push(sanitized);
+      if (
+        !this.pendingHistoryRetryEntries.has(sanitized.id) &&
+        this.pendingHistoryRetryEntries.size < MAX_PENDING_HISTORY_ENTRIES
+      ) {
+        this.pendingHistoryRetryEntries.set(sanitized.id, sanitized);
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      this.state.pendingHistoryEntries = [...this.pendingHistoryRetryEntries.values()];
+      this.persistState();
+    }
+    return staged;
   }
 
   private scheduleHistoryArchiveTask(task: () => Promise<void>): void {
@@ -4077,39 +4468,120 @@ export class TinyBunnyCoreEngine {
   }
 
   private async archiveHistoryEntriesResilient(entries: readonly HistoryEntry[]): Promise<void> {
-    if (entries.length === 0 && this.pendingHistoryRetryEntries.size === 0) return;
+    if (entries.length > 0) {
+      this.stagePendingHistoryEntries(entries);
+    }
+    if (this.pendingHistoryRetryEntries.size === 0) return;
+
     const combinedById = new Map<string, HistoryEntry>();
+    let prunedDeleted = false;
     for (const [id, pending] of this.pendingHistoryRetryEntries.entries()) {
       if (this.deletedHistoryEntryIds.has(id)) {
         this.pendingHistoryRetryEntries.delete(id);
+        prunedDeleted = true;
         continue;
       }
       combinedById.set(id, pending);
     }
-    for (const entry of entries) {
-      if (this.deletedHistoryEntryIds.has(entry.id)) continue;
-      if (!combinedById.has(entry.id)) {
-        combinedById.set(entry.id, entry);
-      }
+    if (prunedDeleted) {
+      this.state.pendingHistoryEntries = [...this.pendingHistoryRetryEntries.values()];
+      this.persistState();
     }
     const batch = [...combinedById.values()];
     if (batch.length === 0) return;
+
     try {
       await this.history.appendEntries(batch);
+      let cleared = false;
+      const concurrentlyDeletedIds: string[] = [];
       for (const entry of batch) {
-        this.pendingHistoryRetryEntries.delete(entry.id);
-      }
-    } catch {
-      // Retain failed entries in memory for automatic retry on the next archive, turn-over, or shutdown,
-      // skipping any entries explicitly deleted concurrently while this write was in flight.
-      for (const entry of batch) {
-        if (this.deletedHistoryEntryIds.has(entry.id)) continue;
-        if (this.pendingHistoryRetryEntries.size >= 2_000) break;
-        if (!this.pendingHistoryRetryEntries.has(entry.id)) {
-          this.pendingHistoryRetryEntries.set(entry.id, entry);
+        if (this.pendingHistoryRetryEntries.delete(entry.id)) {
+          cleared = true;
+        }
+        if (this.deletedHistoryEntryIds.has(entry.id)) {
+          concurrentlyDeletedIds.push(entry.id);
         }
       }
+      if (cleared) {
+        this.state.pendingHistoryEntries = [...this.pendingHistoryRetryEntries.values()];
+        this.persistState();
+      }
+      if (concurrentlyDeletedIds.length > 0) {
+        await this.history.deleteEntries(concurrentlyDeletedIds).catch(() => undefined);
+      }
+    } catch {
+      // Entries remain durably staged in `pendingHistoryRetryEntries` & `state.json`
+      // for automatic retry on the next archive, turn-over, shutdown, or Core restart.
     }
+  }
+
+  private async archiveInterruptedTurnSnapshot(
+    ctx: {
+      readonly source: Conversation;
+      readonly userMessage: ChatMessage;
+      readonly userMessageIds: ReadonlySet<string>;
+      readonly userMessages: ReadonlyMap<string, ChatMessage>;
+      readonly assistantId: string;
+      readonly segmentId: string;
+      readonly folders: readonly FolderRef[];
+      readonly projectId?: string;
+      readonly sessionId?: string;
+      readonly turnId?: string;
+      archivedSnapshotTaken: boolean;
+      terminationArchived: boolean;
+    },
+    options: {
+      readonly reason: 'aborted' | 'interrupted';
+      readonly summary: string;
+    },
+  ): Promise<void> {
+    if (ctx.terminationArchived) return;
+    const activeSegment =
+      ctx.source.kind === 'bunny' ? this.state.bunny : this.state.details[ctx.source.appId];
+    if (
+      activeSegment &&
+      activeSegment.segmentId === ctx.segmentId &&
+      activeSegment.messages.some(
+        (m) => m.id === ctx.assistantId && m.kind === 'assistant' && m.phase === 'final',
+      )
+    ) {
+      ctx.terminationArchived = true;
+      ctx.archivedSnapshotTaken = true;
+      return;
+    }
+    ctx.terminationArchived = true;
+    ctx.archivedSnapshotTaken = true;
+
+    const admittedUsers: ChatMessage[] = [];
+    for (const msgId of ctx.userMessageIds) {
+      const msg = ctx.userMessages.get(msgId);
+      if (msg) admittedUsers.push(msg);
+    }
+    if (admittedUsers.length === 0) {
+      admittedUsers.push(ctx.userMessage);
+    }
+    const turnIdsByMessageId = this.buildTurnIdsByMessageId(ctx.userMessageIds, ctx.turnId);
+    const meta = this.buildHistoryMetadata(ctx.source, {
+      folders: ctx.folders,
+      ...(ctx.projectId ? { projectId: ctx.projectId } : {}),
+      ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+      ...(turnIdsByMessageId ? { turnIdsByMessageId } : {}),
+    });
+    const extracted = extractPureHistoryEntries(ctx.source, ctx.segmentId, admittedUsers, meta);
+    const terminationEntry = createTerminationHistoryEntry({
+      source: ctx.source,
+      segmentId: ctx.segmentId,
+      anchorId: ctx.userMessage.id,
+      at: new Date().toISOString(),
+      terminationReason: options.reason,
+      summary: options.summary,
+      ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
+      ...(meta.projectId ? { projectId: meta.projectId } : {}),
+      ...(ctx.turnId ? { turnId: ctx.turnId } : {}),
+    });
+    const entries = terminationEntry ? [...extracted, terminationEntry] : extracted;
+    this.stagePendingHistoryEntries(entries);
+    await this.archiveHistoryEntriesResilient(entries);
   }
 
   private async archiveConversationSegmentBestEffort(
@@ -4117,6 +4589,8 @@ export class TinyBunnyCoreEngine {
     expectedSegmentId: string,
     options?: {
       readonly folders?: readonly FolderRef[];
+      readonly projectId?: string;
+      readonly sessionId?: string;
       readonly onlyMessageIds?: ReadonlySet<string>;
       readonly turnIdsByMessageId?: Readonly<Record<string, string>>;
       readonly taskIdsByMessageId?: Readonly<Record<string, string>>;
@@ -4134,9 +4608,11 @@ export class TinyBunnyCoreEngine {
       }
       return;
     }
-    const targetMessages = options?.onlyMessageIds
-      ? currentSegment.messages.filter((m) => options.onlyMessageIds!.has(m.id))
-      : currentSegment.messages;
+    const targetMessages = (
+      options?.onlyMessageIds
+        ? currentSegment.messages.filter((m) => options.onlyMessageIds!.has(m.id))
+        : currentSegment.messages
+    ).filter((m) => !this.unadmittedStartupSteerMessageIds.has(m.id));
     const metadata = this.buildHistoryMetadata(source, options);
     const extracted = extractPureHistoryEntries(
       source,
@@ -4158,11 +4634,16 @@ export class TinyBunnyCoreEngine {
   ): Promise<readonly HistoryEntry[]> {
     await Promise.allSettled([...this.pendingHistoryArchives]);
     const metadata = this.buildHistoryMetadata(source);
-    const extracted = extractPureHistoryEntries(source, segmentId, messages, metadata);
+    const eligibleMessages = messages.filter(
+      (m) => !this.unadmittedStartupSteerMessageIds.has(m.id),
+    );
+    const extracted = extractPureHistoryEntries(source, segmentId, eligibleMessages, metadata);
     const combinedById = new Map<string, HistoryEntry>();
+    let prunedDeleted = false;
     for (const [id, pending] of this.pendingHistoryRetryEntries.entries()) {
       if (this.deletedHistoryEntryIds.has(id)) {
         this.pendingHistoryRetryEntries.delete(id);
+        prunedDeleted = true;
         continue;
       }
       combinedById.set(id, pending);
@@ -4173,14 +4654,33 @@ export class TinyBunnyCoreEngine {
         combinedById.set(entry.id, entry);
       }
     }
+    if (prunedDeleted) {
+      this.state.pendingHistoryEntries = [...this.pendingHistoryRetryEntries.values()];
+      this.persistState();
+    }
     const batch = [...combinedById.values()];
     if (batch.length === 0) return [];
     const committed = await this.history.appendEntries(batch);
+    let cleared = false;
+    const concurrentlyDeletedIds: string[] = [];
     for (const entry of batch) {
-      this.pendingHistoryRetryEntries.delete(entry.id);
+      if (this.pendingHistoryRetryEntries.delete(entry.id)) {
+        cleared = true;
+      }
+      if (this.deletedHistoryEntryIds.has(entry.id)) {
+        concurrentlyDeletedIds.push(entry.id);
+      }
+    }
+    if (cleared) {
+      this.state.pendingHistoryEntries = [...this.pendingHistoryRetryEntries.values()];
+      this.persistState();
+    }
+    if (concurrentlyDeletedIds.length > 0) {
+      await this.history.deleteEntries(concurrentlyDeletedIds).catch(() => undefined);
     }
     return committed.filter(
       (entry) =>
+        !this.deletedHistoryEntryIds.has(entry.id) &&
         entry.segmentId === segmentId &&
         entry.source.kind === source.kind &&
         (source.kind === 'bunny' ||
@@ -4195,7 +4695,9 @@ export class TinyBunnyCoreEngine {
         ...extractPureHistoryEntries(
           { kind: 'bunny' },
           this.state.bunny.segmentId,
-          this.state.bunny.messages,
+          this.state.bunny.messages.filter(
+            (m) => !this.unadmittedStartupSteerMessageIds.has(m.id),
+          ),
           this.buildHistoryMetadata({ kind: 'bunny' }),
         ),
       );
@@ -4207,12 +4709,62 @@ export class TinyBunnyCoreEngine {
         ...extractPureHistoryEntries(
           source,
           detail.segmentId,
-          detail.messages,
+          detail.messages.filter((m) => !this.unadmittedStartupSteerMessageIds.has(m.id)),
           this.buildHistoryMetadata(source),
         ),
       );
     }
-    await this.archiveHistoryEntriesResilient(allEntries);
+    // Replay durably staged pendingHistoryEntries FIRST (keeping richer metadata like
+    // terminationReason, entryKind:'report', taskId, turnId, and pinned projectId),
+    // while appending any missing active-segment messages without overwriting staged entries.
+    const mergedById = new Map<string, HistoryEntry>();
+    for (const [id, pending] of this.pendingHistoryRetryEntries.entries()) {
+      if (!this.deletedHistoryEntryIds.has(id)) {
+        mergedById.set(id, pending);
+      }
+    }
+    for (const entry of allEntries) {
+      if (this.deletedHistoryEntryIds.has(entry.id)) continue;
+      if (!mergedById.has(entry.id)) {
+        mergedById.set(entry.id, entry);
+      }
+    }
+    if (mergedById.size === 0) return;
+    const batch = [...mergedById.values()];
+    try {
+      await this.history.appendEntries(batch);
+      let cleared = false;
+      const concurrentlyDeletedIds: string[] = [];
+      for (const entry of batch) {
+        if (this.pendingHistoryRetryEntries.delete(entry.id)) {
+          cleared = true;
+        }
+        if (this.deletedHistoryEntryIds.has(entry.id)) {
+          concurrentlyDeletedIds.push(entry.id);
+        }
+      }
+      if (cleared) {
+        this.state.pendingHistoryEntries = [...this.pendingHistoryRetryEntries.values()];
+        this.persistState();
+      }
+      if (concurrentlyDeletedIds.length > 0) {
+        await this.history.deleteEntries(concurrentlyDeletedIds).catch(() => undefined);
+      }
+    } catch {
+      // Leave staged entries in pendingHistoryRetryEntries for subsequent retry.
+    }
+  }
+
+  private isHiddenMiniAppRuntimeSessionId(sessionId: string): boolean {
+    if (this.retiredMiniAppRuntimeSessions.has(sessionId)) return true;
+    for (const binding of this.miniAppRuntimeSessions.values()) {
+      if (binding.runtimeSessionId === sessionId) return true;
+    }
+    for (const binding of this.stagedMiniAppRuntimeSessions.values()) {
+      if (binding.runtimeSessionId === sessionId) return true;
+    }
+    if (this.miniAppAgentGateway.isHiddenSession(sessionId)) return true;
+    return false;
   }
 
   async readSessionMessages(sessionId: string): Promise<readonly ChatMessage[]> {
@@ -4223,6 +4775,9 @@ export class TinyBunnyCoreEngine {
       if (detail.sessionId === sessionId) {
         return [...detail.messages];
       }
+    }
+    if (this.isHiddenMiniAppRuntimeSessionId(sessionId)) {
+      throw new HttpError(404, 'NOT_FOUND', `Session "${sessionId}" was not found.`);
     }
     if (this.state.sessionMessages[sessionId]) {
       return [...this.state.sessionMessages[sessionId]];
@@ -4854,6 +5409,8 @@ export class TinyBunnyCoreEngine {
       }).segmentId;
     }
 
+    const pinnedProjectId = this.getOrPinSegmentProjectId(source, { folders });
+    const pinnedSessionId = this.resolvePublicHistorySessionId(source);
     const userMsg: ChatMessage = {
       id: `msg-u-${randomUUID().slice(0, 8)}`,
       at: new Date().toISOString(),
@@ -4881,10 +5438,16 @@ export class TinyBunnyCoreEngine {
       source,
       userMessage: userMsg,
       userMessageIds: new Set<string>([userMsg.id]),
+      userMessages: new Map<string, ChatMessage>([[userMsg.id, userMsg]]),
+      pendingStartupSteerIds: new Set<string>(),
       assistantId: streamTracker.assistantId,
       segmentId: expectedSegmentId,
       folders,
+      ...(pinnedProjectId ? { projectId: pinnedProjectId } : {}),
+      ...(pinnedSessionId ? { sessionId: pinnedSessionId } : {}),
       turnId: undefined as string | undefined,
+      archivedSnapshotTaken: false,
+      terminationArchived: false,
     };
     this.activeTurnControllers.set(turnKey, controller);
     this.activeTurnExecutionKind.set(turnKey, executionKind);
@@ -4931,29 +5494,42 @@ export class TinyBunnyCoreEngine {
         });
         this.pausedQueueConversations.delete(conversationId);
         this.setConversationStatus(source, FAILED_STATUS);
-        const failMeta = this.buildHistoryMetadata(source, { folders });
+        archiveTurnCtx.archivedSnapshotTaken = true;
+        archiveTurnCtx.terminationArchived = true;
+        const turnMessageIds = new Set<string>(archiveTurnCtx.userMessageIds);
+        const turnIdsByMessageId = this.buildTurnIdsByMessageId(
+          turnMessageIds,
+          archiveTurnCtx.turnId,
+        );
+        const failMeta = this.buildHistoryMetadata(source, {
+          folders,
+          ...(archiveTurnCtx.projectId ? { projectId: archiveTurnCtx.projectId } : {}),
+          ...(archiveTurnCtx.sessionId ? { sessionId: archiveTurnCtx.sessionId } : {}),
+          ...(turnIdsByMessageId ? { turnIdsByMessageId } : {}),
+        });
+        const historyFailureSummary = this.formatAllowlistedFailureHistorySummary(source, error);
         const terminationEntry = createTerminationHistoryEntry({
           source,
           segmentId: expectedSegmentId,
           anchorId: userMsg.id,
           at: failedAt,
           terminationReason: 'failed',
-          summary: failureSummary,
+          summary: historyFailureSummary,
           ...(failMeta.sessionId ? { sessionId: failMeta.sessionId } : {}),
           ...(failMeta.projectId ? { projectId: failMeta.projectId } : {}),
           ...(archiveTurnCtx.turnId ? { turnId: archiveTurnCtx.turnId } : {}),
         });
-        const turnMessageIds = new Set<string>(archiveTurnCtx.userMessageIds);
-        this.scheduleHistoryArchiveTask(() =>
-          this.archiveConversationSegmentBestEffort(source, expectedSegmentId, {
-            folders,
-            onlyMessageIds: turnMessageIds,
-            ...(archiveTurnCtx.turnId
-              ? { turnIdsByMessageId: { [userMsg.id]: archiveTurnCtx.turnId } }
-              : {}),
-            ...(terminationEntry ? { extraEntries: [terminationEntry] } : {}),
-          }),
-        );
+        const admittedUsers: ChatMessage[] = [];
+        for (const id of turnMessageIds) {
+          const msg = archiveTurnCtx.userMessages.get(id);
+          if (msg) admittedUsers.push(msg);
+        }
+        const stagedEntries = [
+          ...extractPureHistoryEntries(source, expectedSegmentId, admittedUsers, failMeta),
+          ...(terminationEntry ? [terminationEntry] : []),
+        ];
+        this.stagePendingHistoryEntries(stagedEntries);
+        this.scheduleHistoryArchiveTask(() => this.archiveHistoryEntriesResilient(stagedEntries));
       })
       .finally(() => {
         if (this.activeTurnControllers.get(turnKey) === controller) {
@@ -5237,7 +5813,10 @@ export class TinyBunnyCoreEngine {
 
         const isLiveTurn = this.activeTurnExecutionKind.get(turnKey) === 'live';
         if (isLiveTurn) {
+          const turnCtxBeforeSteer = this.activeTurnArchiveContext.get(turnKey);
           const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
+          const liveSteerMsgId = `msg-u-${randomUUID().slice(0, 8)}`;
+          let bufferedStartupSteer = false;
           if (runtimeSession && this.runtimeHost) {
             const promptContent = formatWishPrompt(
               input.text,
@@ -5326,11 +5905,14 @@ export class TinyBunnyCoreEngine {
               return result;
             }
           } else {
-            // Live turn is still initializing its hidden session: buffer startup steer for delivery once ready.
+            // Live turn is still initializing its hidden session: buffer startup steer for delivery
+            // once ready, keeping it out of Pure History until the runtime confirms admission.
+            bufferedStartupSteer = true;
             const pendingList = this.pendingStartupSteers.get(turnKey);
             if (pendingList) {
               pendingList.push({
                 requestId: input.requestId,
+                messageId: liveSteerMsgId,
                 text: input.text,
                 attachments: resolvedAttachments,
                 folders: input.folders.map((f) => ({ ...f })),
@@ -5341,8 +5923,7 @@ export class TinyBunnyCoreEngine {
           if (source.kind === 'miniapp') {
             this.ensureMiniAppPresentForChat(source.appId, { clearDraft: true });
           }
-          const liveSteerMsgId = `msg-u-${randomUUID().slice(0, 8)}`;
-          this.appendConversationMessage(source, {
+          const liveSteerMsg: ChatMessage = {
             id: liveSteerMsgId,
             at: new Date().toISOString(),
             kind: 'user',
@@ -5350,8 +5931,38 @@ export class TinyBunnyCoreEngine {
             attachments: legacyAttachments,
             ...(authoritativeRefs.length > 0 ? { attachmentRefs: authoritativeRefs } : {}),
             folders: input.folders.map((f) => ({ ...f })),
-          });
-          this.activeTurnArchiveContext.get(turnKey)?.userMessageIds.add(liveSteerMsgId);
+          };
+          this.appendConversationMessage(source, liveSteerMsg);
+          if (bufferedStartupSteer) {
+            this.unadmittedStartupSteerMessageIds.add(liveSteerMsgId);
+            turnCtxBeforeSteer?.pendingStartupSteerIds.add(liveSteerMsgId);
+          } else if (
+            turnCtxBeforeSteer &&
+            this.activeTurnArchiveContext.get(turnKey) === turnCtxBeforeSteer &&
+            !turnCtxBeforeSteer.archivedSnapshotTaken
+          ) {
+            turnCtxBeforeSteer.userMessageIds.add(liveSteerMsgId);
+            turnCtxBeforeSteer.userMessages.set(liveSteerMsgId, liveSteerMsg);
+          } else if (turnCtxBeforeSteer) {
+            // Steer receipt arrived after the turn already took its archive snapshot: archive immediately
+            // using the captured turn's segmentId, turnId, sessionId, and pinned projectId.
+            const lateMeta = this.buildHistoryMetadata(source, {
+              folders: turnCtxBeforeSteer.folders,
+              ...(turnCtxBeforeSteer.projectId ? { projectId: turnCtxBeforeSteer.projectId } : {}),
+              ...(turnCtxBeforeSteer.sessionId ? { sessionId: turnCtxBeforeSteer.sessionId } : {}),
+              ...(turnCtxBeforeSteer.turnId
+                ? { turnIdsByMessageId: { [liveSteerMsgId]: turnCtxBeforeSteer.turnId } }
+                : {}),
+            });
+            const lateEntries = extractPureHistoryEntries(
+              source,
+              turnCtxBeforeSteer.segmentId,
+              [liveSteerMsg],
+              lateMeta,
+            );
+            this.stagePendingHistoryEntries(lateEntries);
+            this.scheduleHistoryArchiveTask(() => this.archiveHistoryEntriesResilient(lateEntries));
+          }
           const result: SendConversationResult = {
             deliveryMode: 'steer',
             requestId: input.requestId,
@@ -5369,7 +5980,7 @@ export class TinyBunnyCoreEngine {
           this.ensureMiniAppPresentForChat(source.appId, { clearDraft: true });
         }
         const offlineSteerMsgId = `msg-u-${randomUUID().slice(0, 8)}`;
-        this.appendConversationMessage(source, {
+        const offlineSteerMsg: ChatMessage = {
           id: offlineSteerMsgId,
           at: new Date().toISOString(),
           kind: 'user',
@@ -5377,8 +5988,13 @@ export class TinyBunnyCoreEngine {
           attachments: legacyAttachments,
           ...(authoritativeRefs.length > 0 ? { attachmentRefs: authoritativeRefs } : {}),
           folders: input.folders.map((f) => ({ ...f })),
-        });
-        this.activeTurnArchiveContext.get(turnKey)?.userMessageIds.add(offlineSteerMsgId);
+        };
+        this.appendConversationMessage(source, offlineSteerMsg);
+        const offlineTurnCtx = this.activeTurnArchiveContext.get(turnKey);
+        if (offlineTurnCtx) {
+          offlineTurnCtx.userMessageIds.add(offlineSteerMsgId);
+          offlineTurnCtx.userMessages.set(offlineSteerMsgId, offlineSteerMsg);
+        }
         const pendingSteers = this.activeTurnSteers.get(turnKey);
         if (pendingSteers) {
           pendingSteers.push(input.text);
@@ -5728,6 +6344,7 @@ export class TinyBunnyCoreEngine {
         }
 
         // Flush any steer messages that arrived while the live hidden session was initializing.
+        // Only admit buffered steers into Pure History once the runtime confirms delivery.
         const startupSteers = this.pendingStartupSteers.get(turnKey);
         if (startupSteers && startupSteers.length > 0) {
           const drained = startupSteers.splice(0, startupSteers.length);
@@ -5744,8 +6361,8 @@ export class TinyBunnyCoreEngine {
               mimeType: item.ref.mimeType,
               sizeBytes: item.ref.sizeBytes,
             }));
-            await host.cliService
-              .steer({
+            try {
+              const steerReceipt = await host.cliService.steer({
                 sessionId: targetSessionId,
                 source: 'api',
                 message: {
@@ -5754,8 +6371,58 @@ export class TinyBunnyCoreEngine {
                 },
                 producerId: 'tiny-bunny',
                 idempotencyKey: pending.requestId,
-              })
-              .catch(() => undefined);
+                raceFallback: 'queue',
+              });
+              if (steerReceipt.mode === 'queued') {
+                await host.cliService
+                  .deleteQueueItem({
+                    id: targetSessionId,
+                    itemId: steerReceipt.queue.itemId,
+                  })
+                  .catch(() => undefined);
+                // Keep excluded from this turn's Pure History; queue authoritatively in Core.
+                const convId = toPublicConversationId(source);
+                const currentQueue = this.getQueueRecordSnapshot(convId);
+                const queuedMsg: QueuedMessage = {
+                  id: `q-${randomUUID().slice(0, 8)}`,
+                  enqueuedAt: new Date().toISOString(),
+                  text: pending.text,
+                  attachments: pending.attachments.map((a) => ({ ...a.ref })),
+                  folders: pending.folders.map((f) => ({ ...f })),
+                };
+                const nextState: PersistedCoreState = {
+                  ...this.state,
+                  queues: {
+                    ...this.state.queues,
+                    [convId]: {
+                      revisionSeq: currentQueue.revisionSeq + 1,
+                      messages: [...currentQueue.messages, queuedMsg],
+                    },
+                  },
+                };
+                writeJsonAtomic(this.statePath, nextState);
+                this.state = nextState;
+                this.emitQueueChanged(convId);
+              } else {
+                // Runtime confirmed admission into this turn -> promote into Pure History.
+                this.unadmittedStartupSteerMessageIds.delete(pending.messageId);
+                liveArchiveCtx?.pendingStartupSteerIds.delete(pending.messageId);
+                const segMsgs =
+                  source.kind === 'bunny'
+                    ? this.state.bunny.messages
+                    : (this.state.details[source.appId]?.messages ?? []);
+                const admittedMsg = segMsgs.find((m) => m.id === pending.messageId);
+                if (liveArchiveCtx) {
+                  liveArchiveCtx.userMessageIds.add(pending.messageId);
+                  if (admittedMsg) {
+                    liveArchiveCtx.userMessages.set(pending.messageId, admittedMsg);
+                  }
+                }
+              }
+            } catch {
+              // Delivery failed: keep `pending.messageId` in `unadmittedStartupSteerMessageIds`
+              // so unadmitted buffered steers never enter Pure History.
+            }
           }
         }
 
@@ -5902,27 +6569,50 @@ export class TinyBunnyCoreEngine {
 
         // Only commit a `final` assistant reply and advance the queue when the stream completed cleanly (`[DONE]`).
         if (sawDone && resolvedText.length > 0) {
-          this.appendConversationMessage(source, {
+          const finalReplyMsg: ChatMessage = {
             id: assistantId,
             at: new Date().toISOString(),
             kind: 'assistant',
             phase: 'final',
             text: resolvedText,
             artifacts: [],
-          });
+          };
+          this.appendConversationMessage(source, finalReplyMsg);
+          if (liveArchiveCtx) {
+            liveArchiveCtx.archivedSnapshotTaken = true;
+            liveArchiveCtx.terminationArchived = true;
+          }
           const turnMsgIds = new Set<string>(
             liveArchiveCtx?.userMessageIds ?? [currentUserMessageId],
           );
+          const turnIdsByMessageId = this.buildTurnIdsByMessageId(
+            turnMsgIds,
+            resolvedRuntimeTurnId,
+            assistantId,
+          );
           turnMsgIds.add(assistantId);
+          const segMessages =
+            source.kind === 'bunny'
+              ? this.state.bunny.messages
+              : (this.state.details[source.appId]?.messages ?? []);
+          const targetMessages = segMessages.filter(
+            (m) => turnMsgIds.has(m.id) && !this.unadmittedStartupSteerMessageIds.has(m.id),
+          );
+          const completedMeta = this.buildHistoryMetadata(source, {
+            folders,
+            ...(liveArchiveCtx?.projectId ? { projectId: liveArchiveCtx.projectId } : {}),
+            ...(liveArchiveCtx?.sessionId ? { sessionId: liveArchiveCtx.sessionId } : {}),
+            ...(turnIdsByMessageId ? { turnIdsByMessageId } : {}),
+          });
+          const completedEntries = extractPureHistoryEntries(
+            source,
+            segmentId,
+            targetMessages,
+            completedMeta,
+          );
+          this.stagePendingHistoryEntries(completedEntries);
           this.scheduleHistoryArchiveTask(() =>
-            this.archiveConversationSegmentBestEffort(source, segmentId, {
-              folders,
-              onlyMessageIds: turnMsgIds,
-              turnIdsByMessageId: {
-                [currentUserMessageId]: resolvedRuntimeTurnId,
-                [assistantId]: resolvedRuntimeTurnId,
-              },
-            }),
+            this.archiveHistoryEntriesResilient(completedEntries),
           );
           if (hasPendingCards) {
             this.pausedQueueConversations.add(toPublicConversationId(source));
@@ -5993,7 +6683,20 @@ export class TinyBunnyCoreEngine {
         });
         this.pausedQueueConversations.delete(toPublicConversationId(source));
         this.setConversationStatus(source, FAILED_STATUS);
-        const termMeta = this.buildHistoryMetadata(source, { folders });
+        if (liveArchiveCtx) {
+          liveArchiveCtx.archivedSnapshotTaken = true;
+          liveArchiveCtx.terminationArchived = true;
+        }
+        const termMsgIds = new Set<string>(
+          liveArchiveCtx?.userMessageIds ?? [currentUserMessageId],
+        );
+        const turnIdsByMessageId = this.buildTurnIdsByMessageId(termMsgIds, resolvedRuntimeTurnId);
+        const termMeta = this.buildHistoryMetadata(source, {
+          folders,
+          ...(liveArchiveCtx?.projectId ? { projectId: liveArchiveCtx.projectId } : {}),
+          ...(liveArchiveCtx?.sessionId ? { sessionId: liveArchiveCtx.sessionId } : {}),
+          ...(turnIdsByMessageId ? { turnIdsByMessageId } : {}),
+        });
         const terminationEntry = createTerminationHistoryEntry({
           source,
           segmentId,
@@ -6005,17 +6708,19 @@ export class TinyBunnyCoreEngine {
           ...(termMeta.projectId ? { projectId: termMeta.projectId } : {}),
           turnId: resolvedRuntimeTurnId,
         });
-        const termMsgIds = new Set<string>(
-          liveArchiveCtx?.userMessageIds ?? [currentUserMessageId],
+        const segMessages =
+          source.kind === 'bunny'
+            ? this.state.bunny.messages
+            : (this.state.details[source.appId]?.messages ?? []);
+        const targetMessages = segMessages.filter(
+          (m) => termMsgIds.has(m.id) && !this.unadmittedStartupSteerMessageIds.has(m.id),
         );
-        this.scheduleHistoryArchiveTask(() =>
-          this.archiveConversationSegmentBestEffort(source, segmentId, {
-            folders,
-            onlyMessageIds: termMsgIds,
-            turnIdsByMessageId: { [currentUserMessageId]: resolvedRuntimeTurnId },
-            ...(terminationEntry ? { extraEntries: [terminationEntry] } : {}),
-          }),
-        );
+        const termEntries = [
+          ...extractPureHistoryEntries(source, segmentId, targetMessages, termMeta),
+          ...(terminationEntry ? [terminationEntry] : []),
+        ];
+        this.stagePendingHistoryEntries(termEntries);
+        this.scheduleHistoryArchiveTask(() => this.archiveHistoryEntriesResilient(termEntries));
         return false;
       } finally {
         if (source.kind === 'bunny' && trackedBunnyTurnIds.size > 0) {
@@ -6102,16 +6807,31 @@ export class TinyBunnyCoreEngine {
       artifacts: [],
     });
     const offlineTurnCtx = this.activeTurnArchiveContext.get(turnKey);
+    if (offlineTurnCtx) {
+      offlineTurnCtx.archivedSnapshotTaken = true;
+      offlineTurnCtx.terminationArchived = true;
+    }
     const offlineMsgIds = new Set<string>(
       offlineTurnCtx?.userMessageIds ?? [currentUserMessageId],
     );
     offlineMsgIds.add(assistantId);
-    this.scheduleHistoryArchiveTask(() =>
-      this.archiveConversationSegmentBestEffort(source, segmentId, {
-        folders,
-        onlyMessageIds: offlineMsgIds,
-      }),
+    const offlineSegMessages =
+      source.kind === 'bunny'
+        ? this.state.bunny.messages
+        : (this.state.details[source.appId]?.messages ?? []);
+    const offlineMeta = this.buildHistoryMetadata(source, {
+      folders,
+      ...(offlineTurnCtx?.projectId ? { projectId: offlineTurnCtx.projectId } : {}),
+      ...(offlineTurnCtx?.sessionId ? { sessionId: offlineTurnCtx.sessionId } : {}),
+    });
+    const offlineEntries = extractPureHistoryEntries(
+      source,
+      segmentId,
+      offlineSegMessages.filter((m) => offlineMsgIds.has(m.id)),
+      offlineMeta,
     );
+    this.stagePendingHistoryEntries(offlineEntries);
+    this.scheduleHistoryArchiveTask(() => this.archiveHistoryEntriesResilient(offlineEntries));
 
     const hasPendingCards = this.hasPendingCardsForConversation(source);
     if (hasPendingCards) {
@@ -6435,6 +7155,8 @@ export class TinyBunnyCoreEngine {
           const nextState: PersistedCoreState = {
             ...this.state,
             bunnySegmentSeq: nextSeq,
+            bunnySegmentProjectId: undefined,
+            pendingHistoryEntries: [...this.pendingHistoryRetryEntries.values()],
             queues: nextQueues,
             bunny: {
               conversationId: BUNNY_CONVERSATION_ID,
@@ -6589,9 +7311,13 @@ export class TinyBunnyCoreEngine {
             messages: [],
           };
         }
+        const nextMiniAppProjectIds = { ...this.state.miniAppSegmentProjectIds };
+        delete nextMiniAppProjectIds[appId];
         const nextState: PersistedCoreState = {
           ...this.state,
           queues: nextQueues,
+          pendingHistoryEntries: [...this.pendingHistoryRetryEntries.values()],
+          miniAppSegmentProjectIds: nextMiniAppProjectIds,
           miniAppSegmentSeq: {
             ...this.state.miniAppSegmentSeq,
             [appId]: nextSeq,
@@ -6654,8 +7380,16 @@ export class TinyBunnyCoreEngine {
 
   async turnOverBunny(reason: TurnOverReason = 'manual'): Promise<readonly HistoryEntry[]> {
     return this.withConversationLock('bunny', async () => {
-      // Abort and drain any in-flight turn before archiving so Q&A never tears across segments.
+      // Abort and drain any in-flight turn before archiving so Q&A never tears across segments,
+      // recording a deterministic interruption conclusion when an active turn was cut short.
+      const interruptedTurn = this.activeTurnArchiveContext.get('bunny');
       await this.abortAndAwaitActiveTurn('bunny', this.bunnyMainSessionId);
+      if (interruptedTurn) {
+        await this.archiveInterruptedTurnSnapshot(interruptedTurn, {
+          reason: 'interrupted',
+          summary: '因翻篇开始新对话，本轮处理已中断。',
+        });
+      }
 
       this.bunnyTurnOverInProgress = true;
       try {
@@ -6727,6 +7461,8 @@ export class TinyBunnyCoreEngine {
         const nextState: PersistedCoreState = {
           ...this.state,
           bunnySegmentSeq: nextSeq,
+          bunnySegmentProjectId: undefined,
+          pendingHistoryEntries: [...this.pendingHistoryRetryEntries.values()],
           queues: nextQueues,
           bunny: {
             conversationId: BUNNY_CONVERSATION_ID,
@@ -6772,7 +7508,14 @@ export class TinyBunnyCoreEngine {
   ): Promise<readonly HistoryEntry[]> {
     return this.withConversationLock(`miniapp:${appId}`, async () => {
       const existingRuntimeSessionId = this.miniAppRuntimeSessions.get(appId)?.runtimeSessionId;
+      const interruptedTurn = this.activeTurnArchiveContext.get(`miniapp:${appId}`);
       await this.abortAndAwaitActiveTurn(`miniapp:${appId}`, existingRuntimeSessionId);
+      if (interruptedTurn) {
+        await this.archiveInterruptedTurnSnapshot(interruptedTurn, {
+          reason: 'interrupted',
+          summary: '因翻篇开始新对话，本轮处理已中断。',
+        });
+      }
 
       const detail = this.ensureMiniAppDetail(appId);
       const previousSegmentId = detail.segmentId;
@@ -6875,9 +7618,13 @@ export class TinyBunnyCoreEngine {
             messages: [],
           };
         }
+        const nextMiniAppProjectIds = { ...this.state.miniAppSegmentProjectIds };
+        delete nextMiniAppProjectIds[appId];
         const nextState: PersistedCoreState = {
           ...this.state,
           queues: nextQueues,
+          pendingHistoryEntries: [...this.pendingHistoryRetryEntries.values()],
+          miniAppSegmentProjectIds: nextMiniAppProjectIds,
           miniAppSegmentSeq: {
             ...this.state.miniAppSegmentSeq,
             [appId]: nextSeq,
@@ -7828,51 +8575,44 @@ export class TinyBunnyCoreEngine {
     await this.withConversationLock(turnKey, async () => {
       const runtimeSession = this.getActiveRuntimeSessionForConversation(source);
       const interruptedTurn = this.activeTurnArchiveContext.get(turnKey);
-      const { targetController } = await this.abortAndAwaitActiveTurn(
-        turnKey,
-        runtimeSession?.sessionId,
-        { propagateRuntimeAbortError: true },
-      );
-      const currentController = this.activeTurnControllers.get(turnKey);
-      if (!currentController || currentController === targetController) {
-        this.setConversationStatus(source, STOPPED_STATUS);
-      }
-      if (interruptedTurn && this.currentSegmentId(source) === interruptedTurn.segmentId) {
-        const currentMessages =
-          source.kind === 'bunny'
-            ? this.state.bunny.messages
-            : (this.state.details[source.appId]?.messages ?? []);
-        const alreadyFinalized = currentMessages.some(
-          (m) =>
-            m.id === interruptedTurn.assistantId && m.kind === 'assistant' && m.phase === 'final',
-        );
-        if (!alreadyFinalized) {
-          const stopMeta = this.buildHistoryMetadata(source, { folders: interruptedTurn.folders });
-          const terminationEntry = createTerminationHistoryEntry({
-            source,
-            segmentId: interruptedTurn.segmentId,
-            anchorId: interruptedTurn.userMessage.id,
-            at: new Date().toISOString(),
-            terminationReason: 'aborted',
-            summary: '已按你的要求停止本轮处理。',
-            ...(stopMeta.sessionId ? { sessionId: stopMeta.sessionId } : {}),
-            ...(stopMeta.projectId ? { projectId: stopMeta.projectId } : {}),
-            ...(interruptedTurn.turnId ? { turnId: interruptedTurn.turnId } : {}),
-          });
-          const stopMsgIds = new Set<string>(interruptedTurn.userMessageIds);
-          this.scheduleHistoryArchiveTask(() =>
-            this.archiveConversationSegmentBestEffort(source, interruptedTurn.segmentId, {
-              folders: interruptedTurn.folders,
-              onlyMessageIds: stopMsgIds,
-              ...(interruptedTurn.turnId
-                ? {
-                    turnIdsByMessageId: { [interruptedTurn.userMessage.id]: interruptedTurn.turnId },
-                  }
-                : {}),
-              ...(terminationEntry ? { extraEntries: [terminationEntry] } : {}),
-            }),
-          );
+      const activePromise = this.activeTurnPromisesByKey.get(turnKey);
+      let targetController: AbortController | undefined;
+      let stopError: unknown;
+      let stopConfirmed = true;
+      try {
+        const res = await this.abortAndAwaitActiveTurn(turnKey, runtimeSession?.sessionId, {
+          propagateRuntimeAbortError: true,
+        });
+        targetController = res.targetController;
+      } catch (err) {
+        stopConfirmed = false;
+        stopError = err;
+        if (activePromise) {
+          await activePromise.catch(() => undefined);
         }
+      }
+      if (stopConfirmed) {
+        const currentController = this.activeTurnControllers.get(turnKey);
+        if (!currentController || currentController === targetController) {
+          this.setConversationStatus(source, STOPPED_STATUS);
+        }
+      }
+      if (interruptedTurn) {
+        const archiveOptions = stopConfirmed
+          ? {
+              reason: 'aborted' as const,
+              summary: '已按你的要求停止本轮处理。',
+            }
+          : {
+              reason: 'interrupted' as const,
+              summary: '已请求停止，但运行时未确认停止，执行结果未知。',
+            };
+        this.scheduleHistoryArchiveTask(() =>
+          this.archiveInterruptedTurnSnapshot(interruptedTurn, archiveOptions),
+        );
+      }
+      if (!stopConfirmed) {
+        throw stopError;
       }
     });
   }
@@ -7983,11 +8723,35 @@ export class TinyBunnyCoreEngine {
       promise: this.activeTurnPromisesByKey.get(key),
       archiveCtx: this.activeTurnArchiveContext.get(key),
     }));
+    const stopOutcomeByKey = new Map<string, Promise<boolean>>();
+    const resolveStopOutcomeByKey = new Map<string, (confirmed: boolean) => void>();
     for (const entry of capturedTurns) {
       entry.controller.abort();
+      if (entry.archiveCtx) {
+        const ctx = entry.archiveCtx;
+        const outcomePromise = new Promise<boolean>((resolve) => {
+          resolveStopOutcomeByKey.set(entry.key, resolve);
+        });
+        stopOutcomeByKey.set(entry.key, outcomePromise);
+        // Register per-turn archive task IMMEDIATELY on cancellation so a concurrent turn-over
+        // awaits this turn's captured snapshot instead of losing the termination record.
+        this.scheduleHistoryArchiveTask(async () => {
+          const [confirmed] = await Promise.all([
+            outcomePromise,
+            entry.promise?.catch(() => undefined),
+          ]);
+          await this.archiveInterruptedTurnSnapshot(ctx, {
+            reason: confirmed ? 'aborted' : 'interrupted',
+            summary: confirmed
+              ? '已按你的要求停止本轮处理。'
+              : '已请求停止，但运行时未确认停止，执行结果未知。',
+          });
+        });
+      }
     }
 
     const abortFailures: string[] = [];
+    const unconfirmedKeys = new Set<string>();
     if (this.runtimeHost) {
       if (this.bunnyMainSessionId) {
         try {
@@ -7996,11 +8760,13 @@ export class TinyBunnyCoreEngine {
           });
           if (res && res.success === false) {
             abortFailures.push('bunny');
+            unconfirmedKeys.add(BUNNY_CONVERSATION_ID);
           }
         } catch (error) {
           abortFailures.push(
             `bunny (${error instanceof Error ? error.message : String(error)})`,
           );
+          unconfirmedKeys.add(BUNNY_CONVERSATION_ID);
         }
       }
       for (const [appId, binding] of [...this.miniAppRuntimeSessions.entries()]) {
@@ -8010,13 +8776,19 @@ export class TinyBunnyCoreEngine {
           });
           if (res && res.success === false) {
             abortFailures.push(`miniapp:${appId}`);
+            unconfirmedKeys.add(`miniapp:${appId}`);
           }
         } catch (error) {
           abortFailures.push(
             `miniapp:${appId} (${error instanceof Error ? error.message : String(error)})`,
           );
+          unconfirmedKeys.add(`miniapp:${appId}`);
         }
       }
+    }
+
+    for (const [key, resolveOutcome] of resolveStopOutcomeByKey.entries()) {
+      resolveOutcome(!unconfirmedKeys.has(key));
     }
 
     await Promise.allSettled(
@@ -8026,44 +8798,6 @@ export class TinyBunnyCoreEngine {
       if (this.activeTurnControllers.get(entry.key) === entry.controller) {
         this.activeTurnControllers.delete(entry.key);
         this.activeTurnExecutionKind.delete(entry.key);
-      }
-      if (
-        entry.archiveCtx &&
-        this.currentSegmentId(entry.archiveCtx.source) === entry.archiveCtx.segmentId
-      ) {
-        const ctx = entry.archiveCtx;
-        const currentMessages =
-          ctx.source.kind === 'bunny'
-            ? this.state.bunny.messages
-            : (this.state.details[ctx.source.appId]?.messages ?? []);
-        const alreadyFinalized = currentMessages.some(
-          (m) => m.id === ctx.assistantId && m.kind === 'assistant' && m.phase === 'final',
-        );
-        if (!alreadyFinalized) {
-          const stopMeta = this.buildHistoryMetadata(ctx.source, { folders: ctx.folders });
-          const terminationEntry = createTerminationHistoryEntry({
-            source: ctx.source,
-            segmentId: ctx.segmentId,
-            anchorId: ctx.userMessage.id,
-            at: new Date().toISOString(),
-            terminationReason: 'aborted',
-            summary: '已按你的要求停止本轮处理。',
-            ...(stopMeta.sessionId ? { sessionId: stopMeta.sessionId } : {}),
-            ...(stopMeta.projectId ? { projectId: stopMeta.projectId } : {}),
-            ...(ctx.turnId ? { turnId: ctx.turnId } : {}),
-          });
-          const stopAllMsgIds = new Set<string>(ctx.userMessageIds);
-          this.scheduleHistoryArchiveTask(() =>
-            this.archiveConversationSegmentBestEffort(ctx.source, ctx.segmentId, {
-              folders: ctx.folders,
-              onlyMessageIds: stopAllMsgIds,
-              ...(ctx.turnId
-                ? { turnIdsByMessageId: { [ctx.userMessage.id]: ctx.turnId } }
-                : {}),
-              ...(terminationEntry ? { extraEntries: [terminationEntry] } : {}),
-            }),
-          );
-        }
       }
     }
 
@@ -8411,6 +9145,7 @@ export class TinyBunnyCoreEngine {
     if (this.closed) return;
     this.closed = true;
 
+    const interruptedOnClose = [...this.activeTurnArchiveContext.values()];
     for (const controller of this.activeTurnControllers.values()) {
       controller.abort();
     }
@@ -8420,6 +9155,12 @@ export class TinyBunnyCoreEngine {
       ...this.pendingDrainPromises,
       this.bunnyReplySyncChain,
     ]);
+    for (const ctx of interruptedOnClose) {
+      await this.archiveInterruptedTurnSnapshot(ctx, {
+        reason: 'interrupted',
+        summary: '应用关闭时本轮尚未完成，处理已中断。',
+      }).catch(() => undefined);
+    }
 
     // Wait for any in-flight runtime reload/init to settle before tearing down the event pump
     // and gateways so a finishing reload cannot restart the pump after shutdown.

@@ -30,7 +30,13 @@ import type {
 } from '@tiny-bunny/shared-contract'
 import { Composer, Feed, Request, type RequestResolution } from './Chat'
 import { CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels'
-import { Board, MiniAppSurface, Settings } from './Panels'
+import {
+  Board,
+  MiniAppSurface,
+  Settings,
+  type HistoryJumpOutcome,
+  type HistoryLocateResult,
+} from './Panels'
 import { normalizeCommandName } from './SlashMenu'
 import {
   applyCoreEvents,
@@ -58,6 +64,19 @@ const IDLE_STATUS: AgentStatus = { state: 'idle', label: '我在' }
 const EMPTY_MESSAGES: readonly ChatMessage[] = []
 const EMPTY_ATTACHMENTS: readonly AttachmentRef[] = []
 const EMPTY_FOLDERS: readonly FolderRef[] = []
+
+function extractMessageIdFromHistoryEntryId(
+  entryId: string,
+  segmentId: string,
+): string | undefined {
+  const prefix = `hist-${segmentId}-`
+  if (!entryId.startsWith(prefix)) return undefined
+  let remainder = entryId.slice(prefix.length)
+  if (remainder.endsWith('-term')) {
+    remainder = remainder.slice(0, -'-term'.length)
+  }
+  return remainder.length > 0 ? remainder : undefined
+}
 const EMPTY_QUEUE: readonly QueuedMessage[] = []
 const EMPTY_PLUGINS: readonly PluginSelection[] = []
 
@@ -261,10 +280,22 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     hasMore: false,
     totalMatched: 0,
   })
-  const historyPageRef = useRef<HistorySearchPage>(historyPage)
-  historyPageRef.current = historyPage
+  const committedHistoryRef = useRef<{
+    readonly page: HistorySearchPage
+    readonly query: string
+    readonly options?: HistorySearchOptions
+  } | null>(null)
+  const latestHistoryRequestRef = useRef<{ query: string; options?: HistorySearchOptions }>({
+    query: '',
+  })
   const [historyLoadingMore, setHistoryLoadingMore] = useState(false)
-  const historyQueryRef = useRef<{ query: string; options?: HistorySearchOptions }>({ query: '' })
+  const [historyQueryPending, setHistoryQueryPending] = useState(false)
+  const historyQueryPendingRef = useRef(false)
+  historyQueryPendingRef.current = historyQueryPending
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  const [focusedMessageId, setFocusedMessageId] = useState<string | null>(null)
+  const focusedMessageIdRef = useRef<string | null>(null)
+  focusedMessageIdRef.current = focusedMessageId
   const [answers, setAnswers] = useState<Record<string, string>>({})
   const [toast, notify] = useState('')
   const [preview, toggle] = useState(false)
@@ -284,6 +315,23 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   turnOverConfirmationsRef.current = turnOverConfirmations
 
   const hasRealtime = Boolean(liveBridge.realtime)
+  const hasQueryHistory = Boolean(liveBridge.queryHistory)
+  const hasLocateHistory = Boolean(liveBridge.locateHistoryEntry)
+  const activeProjectId = useMemo(() => {
+    const first = liveShell.settings.files.folders[0]?.folder.id?.trim()
+    return first && first.length > 0 ? first : undefined
+  }, [liveShell.settings.files.folders])
+  const projectLabelsById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const grant of liveShell.settings.files.folders) {
+      const id = grant.folder.id?.trim()
+      const name = grant.folder.name?.trim()
+      if (id && name && !map.has(id)) {
+        map.set(id, name)
+      }
+    }
+    return map
+  }, [liveShell.settings.files.folders])
   const activeTheme = liveShell.settings.preferences.theme
   const app = appId ? liveShell.board.miniapps.find(a => a.id === appId) : undefined
   const conversationKey = toConversationKey(app?.id)
@@ -400,28 +448,47 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const refreshHistory = useCallback(
     async (query = '', options?: HistorySearchOptions) => {
       const seq = ++historySearchSeq.current
+      latestHistoryRequestRef.current = { query, ...(options ? { options } : {}) }
       setHistoryLoadingMore(false)
-      historyQueryRef.current = { query, ...(options ? { options } : {}) }
+      setHistoryQueryPending(true)
+      setHistoryError(null)
       try {
         if (liveBridge.queryHistory) {
           const page = await liveBridge.queryHistory(query, { limit: 30, ...options })
           if (seq === historySearchSeq.current) {
+            committedHistoryRef.current = {
+              page,
+              query,
+              ...(options ? { options } : {}),
+            }
             setHistoryPage(page)
             setHistory(projectHistory(page.items, shellRef.current))
+            setHistoryQueryPending(false)
+            setHistoryError(null)
           }
         } else {
           const items = await liveBridge.searchHistory(query)
           if (seq === historySearchSeq.current) {
-            setHistoryPage({
+            const page: HistorySearchPage = {
               items,
               hasMore: false,
               totalMatched: items.length,
-            })
+            }
+            committedHistoryRef.current = { page, query }
+            setHistoryPage(page)
             setHistory(projectHistory(items, shellRef.current))
+            setHistoryQueryPending(false)
+            setHistoryError(null)
           }
         }
-      } catch {
-        // Keep previous history list when Core is offline.
+      } catch (err) {
+        if (seq === historySearchSeq.current) {
+          committedHistoryRef.current = null
+          setHistoryPage({ items: [], hasMore: false, totalMatched: 0 })
+          setHistory([])
+          setHistoryQueryPending(false)
+          setHistoryError(err instanceof Error ? err.message : '加载历史失败，请稍后重试')
+        }
       }
     },
     [liveBridge],
@@ -429,19 +496,21 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   const handleLoadMoreHistory = useCallback(async () => {
     if (!liveBridge.queryHistory) return
-    const cursor = historyPage.nextCursor
-    if (!cursor || historyLoadingMore) return
+    if (historyQueryPendingRef.current || historyLoadingMore) return
+    const committed = committedHistoryRef.current
+    const cursor = committed?.page.nextCursor
+    if (!committed || !cursor) return
     const seq = ++historySearchSeq.current
-    const active = historyQueryRef.current
     setHistoryLoadingMore(true)
+    setHistoryError(null)
     try {
-      const nextPage = await liveBridge.queryHistory(active.query, {
+      const nextPage = await liveBridge.queryHistory(committed.query, {
         limit: 30,
-        ...active.options,
+        ...committed.options,
         cursor,
       })
       if (seq !== historySearchSeq.current) return
-      const prevItems = historyPageRef.current.items
+      const prevItems = committed.page.items
       const seen = new Set(prevItems.map(item => item.id))
       const merged = [...prevItems]
       for (const item of nextPage.items) {
@@ -456,25 +525,40 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         hasMore: nextPage.hasMore,
         totalMatched: nextPage.totalMatched,
       }
-      historyPageRef.current = combinedPage
+      committedHistoryRef.current = {
+        page: combinedPage,
+        query: committed.query,
+        ...(committed.options ? { options: committed.options } : {}),
+      }
       setHistoryPage(combinedPage)
       setHistory(projectHistory(merged, shellRef.current))
-    } catch {
-      // Keep current page when Core is offline.
+    } catch (err) {
+      if (seq === historySearchSeq.current) {
+        setHistoryError(err instanceof Error ? err.message : '加载更多历史失败，请稍后重试')
+      }
     } finally {
       if (seq === historySearchSeq.current) {
         setHistoryLoadingMore(false)
       }
     }
-  }, [liveBridge, historyPage.nextCursor, historyLoadingMore])
+  }, [liveBridge, historyLoadingMore])
 
   const handleLocateHistory = useCallback(
-    async (entryId: string): Promise<HistoryEntryContext | null> => {
-      if (!liveBridge.locateHistoryEntry) return null
+    async (entryId: string): Promise<HistoryLocateResult> => {
+      if (!liveBridge.locateHistoryEntry) {
+        return { status: 'error', message: '当前核心服务不支持历史前后文定位' }
+      }
       try {
-        return await liveBridge.locateHistoryEntry(entryId, 2)
-      } catch {
-        return null
+        const ctx = await liveBridge.locateHistoryEntry(entryId, 2)
+        if (!ctx || ctx.entry.id !== entryId) {
+          return { status: 'not-found' }
+        }
+        return { status: 'ok', context: ctx }
+      } catch (err) {
+        return {
+          status: 'error',
+          message: err instanceof Error ? err.message : '加载历史前后文失败，请重试',
+        }
       }
     },
     [liveBridge],
@@ -510,7 +594,11 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             return next
           })
         }
-        void refreshHistory('')
+        const initialProjectId = snapshot.state.settings.files.folders[0]?.folder.id?.trim()
+        void refreshHistory(
+          '',
+          initialProjectId ? { projectId: initialProjectId } : undefined,
+        )
 
         batcher?.dispose()
         batcher = createCoreEventBatcher({
@@ -546,7 +634,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               delete next[changedKey]
               return next
             })
-            void refreshHistory('')
+            const activeReq = latestHistoryRequestRef.current
+            void refreshHistory(activeReq.query, activeReq.options)
           }
         })
       } catch {
@@ -766,6 +855,28 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, [toast])
 
   useEffect(() => {
+    if (!focusedMessageId) return
+    const timer = window.setTimeout(() => {
+      setFocusedMessageId(prev => (prev === focusedMessageId ? null : prev))
+    }, 2600)
+    const raf = window.requestAnimationFrame(() => {
+      const container = feed.current
+      if (!container) return
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(focusedMessageId)
+          : focusedMessageId.replace(/["\\]/gu, '\\$&')
+      const targetEl = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+      targetEl?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    })
+    return () => {
+      window.clearTimeout(timer)
+      window.cancelAnimationFrame(raf)
+    }
+  }, [focusedMessageId, conversationKey, messages])
+
+  useEffect(() => {
+    if (focusedMessageIdRef.current) return
     if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
       feed.current?.scrollTo(0, feed.current.scrollHeight)
       return
@@ -775,7 +886,9 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     }
     scrollFrameRef.current = window.requestAnimationFrame(() => {
       scrollFrameRef.current = null
-      feed.current?.scrollTo(0, feed.current.scrollHeight)
+      if (!focusedMessageIdRef.current) {
+        feed.current?.scrollTo(0, feed.current.scrollHeight)
+      }
     })
     return () => {
       if (scrollFrameRef.current !== null) {
@@ -834,7 +947,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   const handleSearchHistory = useCallback(
     (q: string) => {
-      void refreshHistory(q, historyQueryRef.current.options)
+      void refreshHistory(q, latestHistoryRequestRef.current.options)
     },
     [refreshHistory],
   )
@@ -847,18 +960,35 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   )
 
   const handleJumpToHistory = useCallback(
-    (location: HistoryLocationRef) => {
+    (location: HistoryLocationRef, _context: HistoryEntryContext): HistoryJumpOutcome => {
+      const targetMsgId = extractMessageIdFromHistoryEntryId(
+        location.entryId,
+        location.segmentId,
+      )
       if (location.source.kind === 'bunny') {
-        enter(undefined)
-        return
+        const isActiveSegment = shellRef.current.bunny.segmentId === location.segmentId
+        if (isActiveSegment) {
+          enter(undefined)
+          if (targetMsgId) {
+            setFocusedMessageId(targetMsgId)
+          }
+          notify('已定位到 Bunny 当前分段中的该轮次')
+          return { mode: 'jumped-active' }
+        }
+        return { mode: 'archived-segment' }
       }
       const targetAppId = location.source.appId
       const targetApp = shellRef.current.board.miniapps.find(a => a.id === targetAppId)
-      if (targetApp) {
+      const currentDetail = shellRef.current.details[targetAppId]
+      if (targetApp && currentDetail && currentDetail.segmentId === location.segmentId) {
         enter(targetApp)
-      } else {
-        notify(`小程序「${targetAppId}」当前未启用或不可用`)
+        if (targetMsgId) {
+          setFocusedMessageId(targetMsgId)
+        }
+        notify(`已定位到小程序「${targetApp.name}」当前分段中的该轮次`)
+        return { mode: 'jumped-active' }
       }
+      return { mode: 'archived-segment', appUnavailable: !targetApp }
     },
     [enter],
   )
@@ -907,7 +1037,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       : liveBridge.turnOver()
     void action
       .then(() => {
-        void refreshHistory('')
+        const activeReq = latestHistoryRequestRef.current
+        void refreshHistory(activeReq.query, activeReq.options)
         notify(hadMessages ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
       })
       .catch(err => notify(err instanceof Error ? err.message : '翻篇失败，请稍后重试'))
@@ -1780,6 +1911,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             answers={answers}
             board={liveShell.board}
             cards={liveShell.cards}
+            highlightedMessageId={focusedMessageId}
             onSelectTask={!app ? handleOpenTaskFromFeed : undefined}
           />
           {card && (
@@ -1862,17 +1994,21 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             show={show}
             enter={enter}
             history={history}
-            historyPage={historyPage}
+            historyPage={hasQueryHistory ? historyPage : undefined}
             historyLoadingMore={historyLoadingMore}
+            historyQueryPending={historyQueryPending}
+            historyError={historyError}
+            activeProjectId={activeProjectId}
+            projectLabelsById={projectLabelsById}
             board={liveShell.board}
             pendingCards={pending}
             selectedTaskId={selectedTaskId}
             onSelectTask={setSelectedTaskId}
             onSearch={handleSearchHistory}
-            onQueryHistory={handleQueryHistory}
-            onLoadMoreHistory={handleLoadMoreHistory}
-            onLocateHistory={handleLocateHistory}
-            onJumpToHistory={handleJumpToHistory}
+            onQueryHistory={hasQueryHistory ? handleQueryHistory : undefined}
+            onLoadMoreHistory={hasQueryHistory ? handleLoadMoreHistory : undefined}
+            onLocateHistory={hasLocateHistory ? handleLocateHistory : undefined}
+            onJumpToHistory={hasLocateHistory ? handleJumpToHistory : undefined}
             onOpenCliPanel={openChatDrawer}
             onReadTaskMessages={handleReadTaskMessages}
             cliBridges={liveBridge.cliBridges}

@@ -36,6 +36,7 @@ import type {
   HistorySearchPage,
   HistorySearchScope,
   InlineCard,
+  LibraryItem,
   MiniApp,
   ModelRef,
   Settings as SettingsData,
@@ -122,13 +123,26 @@ function resolveDiffConversationId(task: Task): {
   return { conversationId: 'bunny', taskScoped: false }
 }
 
+export type HistoryLocateResult =
+  | { readonly status: 'ok'; readonly context: HistoryEntryContext }
+  | { readonly status: 'not-found' }
+  | { readonly status: 'error'; readonly message: string }
+
+export type HistoryJumpOutcome =
+  | { readonly mode: 'jumped-active' }
+  | { readonly mode: 'archived-segment'; readonly appUnavailable?: boolean }
+
 export interface BoardProps {
   readonly tab: BoardTab
   readonly show: (tab?: BoardTab) => void
-  readonly enter: (app: MiniApp) => void
+  readonly enter: (app?: MiniApp) => void
   readonly history: readonly { readonly who: string; readonly text: string }[]
   readonly historyPage?: HistorySearchPage
   readonly historyLoadingMore?: boolean
+  readonly historyQueryPending?: boolean
+  readonly historyError?: string | null
+  readonly activeProjectId?: string
+  readonly projectLabelsById?: ReadonlyMap<string, string>
   readonly board: BoardData
   readonly pendingCards: readonly InlineCard[]
   readonly selectedTaskId: string | null
@@ -136,8 +150,11 @@ export interface BoardProps {
   readonly onSearch?: (query: string) => void
   readonly onQueryHistory?: (query: string, options?: HistorySearchOptions) => void
   readonly onLoadMoreHistory?: () => void
-  readonly onLocateHistory?: (entryId: string) => Promise<HistoryEntryContext | null>
-  readonly onJumpToHistory?: (location: HistoryLocationRef) => void
+  readonly onLocateHistory?: (entryId: string) => Promise<HistoryLocateResult>
+  readonly onJumpToHistory?: (
+    location: HistoryLocationRef,
+    context: HistoryEntryContext,
+  ) => HistoryJumpOutcome
   readonly onOpenCliPanel?: (drawer: CliChatDrawerTab) => void
   readonly onReadTaskMessages?: (sessionId: string) => Promise<readonly ChatMessage[]>
   readonly cliBridges?: CliBridgesBridge
@@ -153,6 +170,10 @@ export const Board = memo(function Board({
   history,
   historyPage,
   historyLoadingMore = false,
+  historyQueryPending = false,
+  historyError = null,
+  activeProjectId,
+  projectLabelsById,
   board,
   pendingCards,
   selectedTaskId,
@@ -172,9 +193,18 @@ export const Board = memo(function Board({
   const [query, setQuery] = useState('')
   const [historyScope, setHistoryScope] = useState<HistorySearchScope>('all')
   const [historyArtifactsOnly, setHistoryArtifactsOnly] = useState(false)
-  const [locatedEntryId, setLocatedEntryId] = useState<string | null>(null)
-  const [locatedContext, setLocatedContext] = useState<HistoryEntryContext | null>(null)
-  const [locatingHistory, setLocatingHistory] = useState(false)
+  const [historyProjectMode, setHistoryProjectMode] = useState<'current' | 'all'>('current')
+  const [locateState, setLocateState] = useState<
+    | { readonly status: 'idle' }
+    | { readonly status: 'loading'; readonly entryId: string }
+    | { readonly status: 'ok'; readonly entryId: string; readonly context: HistoryEntryContext }
+    | { readonly status: 'not-found'; readonly entryId: string }
+    | { readonly status: 'error'; readonly entryId: string; readonly message: string }
+  >({ status: 'idle' })
+  const [archivedSegmentView, setArchivedSegmentView] = useState<{
+    readonly context: HistoryEntryContext
+    readonly appUnavailable: boolean
+  } | null>(null)
   const locateSeqRef = useRef(0)
   const miniappsById = useMemo(() => {
     const map = new Map<string, MiniApp>()
@@ -183,22 +213,41 @@ export const Board = memo(function Board({
     }
     return map
   }, [board.miniapps])
+  const libraryById = useMemo(() => {
+    const map = new Map<string, LibraryItem>()
+    for (const item of board.library) {
+      if (!map.has(item.id)) map.set(item.id, item)
+    }
+    return map
+  }, [board.library])
   const onSearchRef = useRef(onSearch)
   onSearchRef.current = onSearch
   const onQueryHistoryRef = useRef(onQueryHistory)
   onQueryHistoryRef.current = onQueryHistory
+  const activeProjectIdRef = useRef(activeProjectId)
+  activeProjectIdRef.current = activeProjectId
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const lastDispatchedQueryRef = useRef('')
   const lastDispatchedFilterDirtyRef = useRef(false)
 
+  const resolveProjectLabel = (projectId: string | undefined): string | undefined => {
+    if (!projectId) return undefined
+    return projectLabelsById?.get(projectId) ?? projectId
+  }
+
   const buildHistoryOptions = (
     scope: HistorySearchScope,
     artifactsOnly: boolean,
+    projectMode: 'current' | 'all',
+    projectIdOverride?: string,
   ): HistorySearchOptions | undefined => {
-    if (scope === 'all' && !artifactsOnly) return undefined
+    const effectiveProjectId =
+      projectMode === 'current' ? (projectIdOverride ?? activeProjectIdRef.current) : undefined
+    if (scope === 'all' && !artifactsOnly && !effectiveProjectId) return undefined
     return {
       ...(scope !== 'all' ? { scope } : {}),
       ...(artifactsOnly ? { hasArtifacts: true } : {}),
+      ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
     }
   }
 
@@ -206,10 +255,12 @@ export const Board = memo(function Board({
     nextQuery: string,
     scope: HistorySearchScope,
     artifactsOnly: boolean,
+    projectMode: 'current' | 'all' = historyProjectMode,
   ) => {
     lastDispatchedQueryRef.current = nextQuery
-    lastDispatchedFilterDirtyRef.current = scope !== 'all' || artifactsOnly
-    const opts = buildHistoryOptions(scope, artifactsOnly)
+    lastDispatchedFilterDirtyRef.current =
+      scope !== 'all' || artifactsOnly || projectMode !== 'current'
+    const opts = buildHistoryOptions(scope, artifactsOnly, projectMode)
     if (onQueryHistoryRef.current) {
       onQueryHistoryRef.current(nextQuery, opts)
     } else {
@@ -231,8 +282,11 @@ export const Board = memo(function Board({
       ) {
         lastDispatchedQueryRef.current = ''
         lastDispatchedFilterDirtyRef.current = false
+        const defaultOpts = activeProjectIdRef.current
+          ? { projectId: activeProjectIdRef.current }
+          : undefined
         if (onQueryHistoryRef.current) {
-          onQueryHistoryRef.current('', undefined)
+          onQueryHistoryRef.current('', defaultOpts)
         } else {
           onSearchRef.current?.('')
         }
@@ -242,6 +296,7 @@ export const Board = memo(function Board({
 
   const handleSearchChange = (value: string) => {
     setQuery(value)
+    setArchivedSegmentView(null)
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current)
       searchTimerRef.current = undefined
@@ -249,55 +304,79 @@ export const Board = memo(function Board({
     if (!onQueryHistoryRef.current && !onSearchRef.current) return
     searchTimerRef.current = setTimeout(() => {
       searchTimerRef.current = undefined
-      dispatchHistorySearch(value, historyScope, historyArtifactsOnly)
+      dispatchHistorySearch(value, historyScope, historyArtifactsOnly, historyProjectMode)
     }, HISTORY_SEARCH_DEBOUNCE_MS)
   }
 
   const handleScopeFilterChange = (nextScope: HistorySearchScope) => {
     setHistoryScope(nextScope)
-    setLocatedEntryId(null)
-    setLocatedContext(null)
+    setLocateState({ status: 'idle' })
+    setArchivedSegmentView(null)
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current)
       searchTimerRef.current = undefined
     }
-    dispatchHistorySearch(query, nextScope, historyArtifactsOnly)
+    dispatchHistorySearch(query, nextScope, historyArtifactsOnly, historyProjectMode)
+  }
+
+  const handleProjectModeChange = (nextMode: 'current' | 'all') => {
+    setHistoryProjectMode(nextMode)
+    setLocateState({ status: 'idle' })
+    setArchivedSegmentView(null)
+    if (searchTimerRef.current !== undefined) {
+      clearTimeout(searchTimerRef.current)
+      searchTimerRef.current = undefined
+    }
+    dispatchHistorySearch(query, historyScope, historyArtifactsOnly, nextMode)
   }
 
   const handleArtifactsFilterToggle = () => {
     const next = !historyArtifactsOnly
     setHistoryArtifactsOnly(next)
-    setLocatedEntryId(null)
-    setLocatedContext(null)
+    setLocateState({ status: 'idle' })
+    setArchivedSegmentView(null)
     if (searchTimerRef.current !== undefined) {
       clearTimeout(searchTimerRef.current)
       searchTimerRef.current = undefined
     }
-    dispatchHistorySearch(query, historyScope, next)
+    dispatchHistorySearch(query, historyScope, next, historyProjectMode)
+  }
+
+  const loadHistoryContext = async (entryId: string) => {
+    const seq = ++locateSeqRef.current
+    setLocateState({ status: 'loading', entryId })
+    if (!onLocateHistory) {
+      setLocateState({
+        status: 'error',
+        entryId,
+        message: '当前核心服务不支持历史前后文定位。',
+      })
+      return
+    }
+    const result = await onLocateHistory(entryId)
+    if (seq !== locateSeqRef.current) return
+    if (result.status === 'ok' && result.context.entry.id === entryId) {
+      setLocateState({ status: 'ok', entryId, context: result.context })
+    } else if (result.status === 'not-found') {
+      setLocateState({ status: 'not-found', entryId })
+      dispatchHistorySearch(query, historyScope, historyArtifactsOnly, historyProjectMode)
+    } else {
+      setLocateState({
+        status: 'error',
+        entryId,
+        message:
+          result.status === 'error' ? result.message : '加载历史前后文失败，请重试。',
+      })
+    }
   }
 
   const handleToggleHistoryContext = async (entry: HistoryEntry) => {
-    if (locatedEntryId === entry.id) {
+    if (locateState.status !== 'idle' && locateState.entryId === entry.id) {
       locateSeqRef.current += 1
-      setLocatedEntryId(null)
-      setLocatedContext(null)
-      setLocatingHistory(false)
+      setLocateState({ status: 'idle' })
       return
     }
-    const seq = ++locateSeqRef.current
-    setLocatedEntryId(entry.id)
-    setLocatedContext(null)
-    if (!onLocateHistory) return
-    setLocatingHistory(true)
-    try {
-      const ctx = await onLocateHistory(entry.id)
-      if (seq !== locateSeqRef.current) return
-      setLocatedContext(ctx)
-    } finally {
-      if (seq === locateSeqRef.current) {
-        setLocatingHistory(false)
-      }
-    }
+    await loadHistoryContext(entry.id)
   }
 
   const formatHistoryAuthor = (entry: HistoryEntry): string => {
@@ -306,6 +385,56 @@ export const Board = memo(function Board({
     if (entry.entryKind === 'report') return 'Bunny 汇报'
     if (entry.source.kind === 'bunny') return 'Bunny'
     return miniappsById.get(entry.source.appId)?.name ?? entry.source.appId
+  }
+
+  const formatHistoryQuoteText = (entry: HistoryEntry): string => {
+    const projectLabel = resolveProjectLabel(entry.projectId)
+    const meta = projectLabel
+      ? `${formatHistoryAuthor(entry)} · 项目：${projectLabel}`
+      : formatHistoryAuthor(entry)
+    return `参考历史记录（${meta}）：${entry.text}`
+  }
+
+  const renderResolvedArtifactActions = (entry: HistoryEntry) => {
+    if (entry.artifacts.length === 0) return null
+    return (
+      <div className="flex items-center gap-2" style={{ flexWrap: 'wrap', marginTop: 4 }}>
+        {entry.artifacts.map(art => {
+          const libItem = libraryById.get(art.id)
+          const linkedApp = libItem?.appId ? miniappsById.get(libItem.appId) : undefined
+          if (linkedApp) {
+            return (
+              <button
+                key={art.id}
+                type="button"
+                className="mini-btn"
+                onClick={() => enter(linkedApp)}
+              >
+                <FileText size={12} /> 打开「{art.title}」（{linkedApp.name}）
+              </button>
+            )
+          }
+          if (libItem) {
+            return (
+              <button
+                key={art.id}
+                type="button"
+                className="mini-btn"
+                title={libItem.summary || art.title}
+                onClick={() => show('library')}
+              >
+                <FileText size={12} /> 查看成果「{art.title}」
+              </button>
+            )
+          }
+          return (
+            <span key={art.id} className="provider-badge" title="该成果不在当前成果库或关联小程序不可用">
+              {art.title}（暂不可打开）
+            </span>
+          )
+        })}
+      </div>
+    )
   }
 
   const selectedTask =
@@ -888,7 +1017,7 @@ export const Board = memo(function Board({
             className="history"
             onToggle={e => {
               if (e.currentTarget.open && (onQueryHistoryRef.current || onSearchRef.current)) {
-                dispatchHistorySearch(query, historyScope, historyArtifactsOnly)
+                dispatchHistorySearch(query, historyScope, historyArtifactsOnly, historyProjectMode)
               }
             }}
           >
@@ -921,13 +1050,111 @@ export const Board = memo(function Board({
                 >
                   含产物
                 </button>
+                {activeProjectId && (
+                  <>
+                    <button
+                      type="button"
+                      className={`mini-btn${historyProjectMode === 'current' ? ' primary-soft' : ''}`}
+                      onClick={() => handleProjectModeChange('current')}
+                    >
+                      当前项目
+                    </button>
+                    <button
+                      type="button"
+                      className={`mini-btn${historyProjectMode === 'all' ? ' primary-soft' : ''}`}
+                      onClick={() => handleProjectModeChange('all')}
+                    >
+                      跨项目
+                    </button>
+                  </>
+                )}
               </div>
             )}
-            {historyPage ? (
+            {historyError && (
+              <p className="account-hint" role="alert" style={{ marginTop: 4 }}>
+                {historyError}
+              </p>
+            )}
+            {archivedSegmentView && (
+              <div className="account-card" style={{ marginTop: 6, marginBottom: 8 }}>
+                <div className="flex items-center gap-2">
+                  <strong>只读归档分段</strong>
+                  <span className="provider-badge">{archivedSegmentView.context.location.segmentId}</span>
+                  {archivedSegmentView.context.location.projectId && (
+                    <span className="provider-badge">
+                      {resolveProjectLabel(archivedSegmentView.context.location.projectId)}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="mini-btn ml-auto"
+                    onClick={() => setArchivedSegmentView(null)}
+                  >
+                    返回列表
+                  </button>
+                </div>
+                <p className="account-hint" style={{ marginTop: 4 }}>
+                  {archivedSegmentView.appUnavailable
+                    ? '该记录来自历史分段，且对应小程序当前未启用或不可用；以下为只读归档上下文。'
+                    : '该记录属于已翻篇的历史分段，当前主会话已进入新分段；以下为原始轮次的只读归档上下文。'}
+                </p>
+                <div style={{ marginTop: 6 }}>
+                  {archivedSegmentView.context.before.map(prev => (
+                    <p key={prev.id} className="account-hint">
+                      <b>{formatHistoryAuthor(prev)}</b>　{prev.text}
+                    </p>
+                  ))}
+                  <p style={{ padding: '4px 6px', borderRadius: 6, background: 'rgba(37, 99, 235, 0.08)' }}>
+                    <b>{formatHistoryAuthor(archivedSegmentView.context.entry)}</b>　
+                    {archivedSegmentView.context.entry.text}
+                  </p>
+                  {archivedSegmentView.context.after.map(next => (
+                    <p key={next.id} className="account-hint">
+                      <b>{formatHistoryAuthor(next)}</b>　{next.text}
+                    </p>
+                  ))}
+                  {renderResolvedArtifactActions(archivedSegmentView.context.entry)}
+                </div>
+                <div className="account-actions" style={{ marginTop: 6 }}>
+                  {onTellBunny && (
+                    <button
+                      type="button"
+                      className="mini-btn primary-soft"
+                      onClick={() =>
+                        onTellBunny(formatHistoryQuoteText(archivedSegmentView.context.entry))
+                      }
+                    >
+                      引用到输入框
+                    </button>
+                  )}
+                  {!archivedSegmentView.appUnavailable && (
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => {
+                        const loc = archivedSegmentView.context.location
+                        if (loc.source.kind === 'bunny') {
+                          enter(undefined)
+                        } else {
+                          const targetApp = miniappsById.get(loc.source.appId)
+                          if (targetApp) enter(targetApp)
+                        }
+                        setArchivedSegmentView(null)
+                      }}
+                    >
+                      前往当前新分段
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            {onQueryHistory && historyPage ? (
               historyPage.items.length > 0 ? (
                 <div>
                   {historyPage.items.map(entry => {
-                    const isExpanded = locatedEntryId === entry.id
+                    const isExpanded =
+                      locateState.status !== 'idle' && locateState.entryId === entry.id
+                    const entryProjectLabel = resolveProjectLabel(entry.projectId)
                     return (
                       <div key={entry.id} style={{ padding: '4px 0' }}>
                         <button
@@ -937,9 +1164,12 @@ export const Board = memo(function Board({
                           onClick={() => void handleToggleHistoryContext(entry)}
                         >
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2" style={{ flexWrap: 'wrap' }}>
                               <b>{formatHistoryAuthor(entry)}</b>
                               <small>{entry.at.slice(0, 16).replace('T', ' ')}</small>
+                              {entryProjectLabel && (
+                                <span className="provider-badge">{entryProjectLabel}</span>
+                              )}
                               {entry.artifacts.length > 0 && (
                                 <span className="provider-badge">
                                   产物 {entry.artifacts.length}
@@ -951,53 +1181,59 @@ export const Board = memo(function Board({
                         </button>
                         {isExpanded && (
                           <div className="account-card" style={{ marginTop: 4, marginBottom: 6 }}>
-                            {locatingHistory ? (
+                            {locateState.status === 'loading' ? (
                               <small>正在加载前后文…</small>
-                            ) : (
+                            ) : locateState.status === 'not-found' ? (
+                              <p className="account-hint">
+                                该历史记录已被删除或不再存在，已刷新列表。
+                              </p>
+                            ) : locateState.status === 'error' ? (
+                              <div className="account-actions">
+                                <span className="account-hint">{locateState.message}</span>
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  onClick={() => void loadHistoryContext(entry.id)}
+                                >
+                                  重试
+                                </button>
+                              </div>
+                            ) : locateState.status === 'ok' ? (
                               <>
-                                {locatedContext?.before.map(prev => (
+                                {locateState.context.before.map(prev => (
                                   <p key={prev.id} className="account-hint">
                                     <b>{formatHistoryAuthor(prev)}</b>　{prev.text}
                                   </p>
                                 ))}
                                 <p>
-                                  <b>{formatHistoryAuthor(entry)}</b>　{entry.text}
+                                  <b>{formatHistoryAuthor(locateState.context.entry)}</b>　
+                                  {locateState.context.entry.text}
                                 </p>
-                                {locatedContext?.after.map(next => (
+                                {locateState.context.after.map(next => (
                                   <p key={next.id} className="account-hint">
                                     <b>{formatHistoryAuthor(next)}</b>　{next.text}
                                   </p>
                                 ))}
-                                {entry.artifacts.length > 0 && (
-                                  <div className="flex items-center gap-2" style={{ flexWrap: 'wrap', marginTop: 4 }}>
-                                    {entry.artifacts.map(art => (
-                                      <span key={art.id} className="provider-badge">
-                                        {art.title}
-                                      </span>
-                                    ))}
-                                  </div>
-                                )}
+                                {renderResolvedArtifactActions(locateState.context.entry)}
                                 <div className="account-actions" style={{ marginTop: 6 }}>
                                   {onJumpToHistory && (
                                     <button
                                       type="button"
                                       className="mini-btn primary-soft"
-                                      onClick={() =>
-                                        onJumpToHistory(
-                                          locatedContext?.location ?? {
-                                            entryId: entry.id,
-                                            source: entry.source,
-                                            segmentId: entry.segmentId,
-                                            ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
-                                            ...(entry.projectId ? { projectId: entry.projectId } : {}),
-                                            ...(entry.turnId ? { turnId: entry.turnId } : {}),
-                                            ...(entry.taskId ? { taskId: entry.taskId } : {}),
-                                            at: entry.at,
-                                          },
+                                      onClick={() => {
+                                        const outcome = onJumpToHistory(
+                                          locateState.context.location,
+                                          locateState.context,
                                         )
-                                      }
+                                        if (outcome.mode === 'archived-segment') {
+                                          setArchivedSegmentView({
+                                            context: locateState.context,
+                                            appUnavailable: Boolean(outcome.appUnavailable),
+                                          })
+                                        }
+                                      }}
                                     >
-                                      跳回原会话
+                                      定位原轮次
                                     </button>
                                   )}
                                   {onTellBunny && (
@@ -1006,7 +1242,7 @@ export const Board = memo(function Board({
                                       className="mini-btn"
                                       onClick={() =>
                                         onTellBunny(
-                                          `参考历史记录（${formatHistoryAuthor(entry)}）：${entry.text}`,
+                                          formatHistoryQuoteText(locateState.context.entry),
                                         )
                                       }
                                     >
@@ -1015,7 +1251,7 @@ export const Board = memo(function Board({
                                   )}
                                 </div>
                               </>
-                            )}
+                            ) : null}
                           </div>
                         )}
                       </div>
@@ -1026,10 +1262,10 @@ export const Board = memo(function Board({
                       <button
                         type="button"
                         className="mini-btn"
-                        disabled={historyLoadingMore}
+                        disabled={historyLoadingMore || historyQueryPending}
                         onClick={() => onLoadMoreHistory()}
                       >
-                        {historyLoadingMore
+                        {historyLoadingMore || historyQueryPending
                           ? '正在加载…'
                           : `加载更多（共 ${historyPage.totalMatched} 条）`}
                       </button>
@@ -1037,7 +1273,16 @@ export const Board = memo(function Board({
                   )}
                 </div>
               ) : (
-                <p>{query.trim() || historyScope !== 'all' || historyArtifactsOnly ? '没找到，换个词或条件试试。' : '还没有已归档的对话历史。'}</p>
+                <p>
+                  {historyQueryPending
+                    ? '正在搜索历史…'
+                    : query.trim() ||
+                        historyScope !== 'all' ||
+                        historyArtifactsOnly ||
+                        (activeProjectId && historyProjectMode === 'current')
+                      ? '没找到，换个词或切换筛选条件试试。'
+                      : '还没有已归档的对话历史。'}
+                </p>
               )
             ) : historyResults.length ? (
               historyResults.map((item, i) => (

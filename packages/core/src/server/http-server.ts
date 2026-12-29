@@ -2,6 +2,7 @@ import http, { type IncomingMessage, type Server, type ServerResponse } from 'no
 import type { AddressInfo, Socket } from 'node:net';
 
 import type {
+  Conversation,
   HistoryEntryKind,
   HistorySearchOptions,
   HistorySearchScope,
@@ -13,7 +14,10 @@ import type {
   MiniAppAgentRunResult,
   MiniAppAgentStreamFrame,
 } from '@tiny-bunny/core-contract';
-import { InvalidHistoryCursorError } from '../history/pure-history-store.js';
+import {
+  InvalidHistoryCursorError,
+  isValidStrictHistoryTimestamp,
+} from '../history/pure-history-store.js';
 import {
   MiniAppAgentGatewayError,
   isHostReservedMavisPath,
@@ -87,6 +91,7 @@ function parseHistorySearchQueryParams(searchParams: URLSearchParams): {
   const q = searchParams.get('q') ?? '';
   const options: {
     scope?: HistorySearchScope;
+    source?: Conversation;
     appId?: string;
     sessionId?: string;
     segmentId?: string;
@@ -108,6 +113,21 @@ function parseHistorySearchQueryParams(searchParams: URLSearchParams): {
       throw new HttpError(400, 'INVALID_REQUEST', `Invalid history scope: ${scope}`);
     }
     options.scope = scope as HistorySearchScope;
+  }
+
+  const rawSource = searchParams.get('source')?.trim();
+  if (rawSource) {
+    if (rawSource === 'bunny') {
+      options.source = { kind: 'bunny' };
+    } else if (rawSource.startsWith('miniapp:')) {
+      const sourceAppId = rawSource.slice('miniapp:'.length).trim();
+      if (!sourceAppId) {
+        throw new HttpError(400, 'INVALID_REQUEST', `Invalid history source: ${rawSource}`);
+      }
+      options.source = { kind: 'miniapp', appId: sourceAppId };
+    } else {
+      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history source: ${rawSource}`);
+    }
   }
 
   const readOptStr = (key: string): string | undefined => {
@@ -157,7 +177,7 @@ function parseHistorySearchQueryParams(searchParams: URLSearchParams): {
 
   const since = readOptStr('since');
   if (since) {
-    if (Number.isNaN(Date.parse(since))) {
+    if (!isValidStrictHistoryTimestamp(since)) {
       throw new HttpError(400, 'INVALID_REQUEST', `Invalid history since timestamp: ${since}`);
     }
     options.since = since;
@@ -165,7 +185,7 @@ function parseHistorySearchQueryParams(searchParams: URLSearchParams): {
 
   const until = readOptStr('until');
   if (until) {
-    if (Number.isNaN(Date.parse(until))) {
+    if (!isValidStrictHistoryTimestamp(until)) {
       throw new HttpError(400, 'INVALID_REQUEST', `Invalid history until timestamp: ${until}`);
     }
     options.until = until;

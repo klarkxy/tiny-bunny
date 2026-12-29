@@ -738,6 +738,7 @@ function assertHistorySearchOptions(value: unknown): HistorySearchOptions | unde
   const raw = value as Record<string, unknown>
   const out: {
     scope?: HistorySearchScope
+    source?: { kind: 'bunny' } | { kind: 'miniapp'; appId: string }
     appId?: string
     sessionId?: string
     segmentId?: string
@@ -758,6 +759,19 @@ function assertHistorySearchOptions(value: unknown): HistorySearchOptions | unde
       throw new Error('Invalid history search scope.')
     }
     out.scope = raw.scope as HistorySearchScope
+  }
+  if (raw.source !== undefined) {
+    if (!raw.source || typeof raw.source !== 'object' || Array.isArray(raw.source)) {
+      throw new Error('Invalid history search source.')
+    }
+    const src = raw.source as Record<string, unknown>
+    if (src.kind === 'bunny') {
+      out.source = { kind: 'bunny' }
+    } else if (src.kind === 'miniapp' && typeof src.appId === 'string' && src.appId.trim()) {
+      out.source = { kind: 'miniapp', appId: src.appId.trim() }
+    } else {
+      throw new Error('Invalid history search source.')
+    }
   }
   const copyOptStr = (
     key: 'appId' | 'sessionId' | 'segmentId' | 'projectId' | 'taskId' | 'since' | 'until' | 'cursor',

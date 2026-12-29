@@ -683,12 +683,14 @@ describe('CoreManager probing and reactive retry', () => {
 
     const page = await cm.queryHistory('跨终端', {
       scope: 'miniapp',
+      source: { kind: 'miniapp', appId: 'notes' },
       appId: 'notes',
       hasArtifacts: true,
       limit: 25,
     })
     assert.equal(page.totalMatched, 0)
     assert.ok(seenUrls[0]?.includes('scope=miniapp'))
+    assert.ok(seenUrls[0]?.includes('source=miniapp%3Anotes'))
     assert.ok(seenUrls[0]?.includes('appId=notes'))
     assert.ok(seenUrls[0]?.includes('hasArtifacts=true'))
     assert.ok(seenUrls[0]?.includes('limit=25'))
@@ -699,5 +701,59 @@ describe('CoreManager probing and reactive retry', () => {
 
     const missing = await cm.locateHistoryEntry('missing-1')
     assert.equal(missing, null)
+  })
+
+  it('queryHistory and locateHistoryEntry handle legacy Core without new history routes gracefully', async () => {
+    const dataDir = makeDataDir()
+    const srv = await startMockCoreServer({
+      ownerToken: 'tok-hist-legacy',
+      onRequest: (req, res, url) => {
+        if (req.method === 'GET' && url.pathname === '/v1/history/search') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify([
+              {
+                id: 'legacy-1',
+                at: '2026-04-04T08:00:00.000Z',
+                source: { kind: 'bunny' },
+                segmentId: 'seg-1',
+                role: 'user',
+                text: '旧版历史',
+                artifacts: [],
+              },
+            ]),
+          )
+          return true
+        }
+        if (req.method === 'GET' && url.pathname.startsWith('/v1/history/')) {
+          res.writeHead(404, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              error: { code: 'NOT_FOUND', message: `Route not found: GET ${url.pathname}` },
+            }),
+          )
+          return true
+        }
+        return false
+      },
+    })
+    cleanupServers.push(srv)
+    writeIpcDescriptor(dataDir, srv.port, 'tok-hist-legacy')
+
+    const cm = new CoreManager({ dataDir })
+    cleanupManagers.push(cm)
+
+    const fallbackPage = await cm.queryHistory('旧版', { limit: 10 })
+    assert.equal(fallbackPage.items.length, 1)
+    assert.equal(fallbackPage.items[0]?.id, 'legacy-1')
+
+    await assert.rejects(
+      () => cm.queryHistory('旧版', { scope: 'miniapp' }),
+      /版本较旧/u,
+    )
+    await assert.rejects(
+      () => cm.locateHistoryEntry('legacy-1'),
+      /版本较旧/u,
+    )
   })
 })

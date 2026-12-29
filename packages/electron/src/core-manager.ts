@@ -1915,10 +1915,16 @@ export class CoreManager {
     )
   }
 
-  queryHistory(q: string, options?: HistorySearchOptions): Promise<HistorySearchPage> {
+  async queryHistory(q: string, options?: HistorySearchOptions): Promise<HistorySearchPage> {
     const params = new URLSearchParams()
     params.set('q', q)
     if (options?.scope) params.set('scope', options.scope)
+    if (options?.source) {
+      params.set(
+        'source',
+        options.source.kind === 'bunny' ? 'bunny' : `miniapp:${options.source.appId}`,
+      )
+    }
     if (options?.appId) params.set('appId', options.appId)
     if (options?.sessionId) params.set('sessionId', options.sessionId)
     if (options?.segmentId) params.set('segmentId', options.segmentId)
@@ -1936,7 +1942,46 @@ export class CoreManager {
     if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) {
       params.set('limit', String(Math.floor(options.limit)))
     }
-    return this.request<HistorySearchPage>('GET', `/v1/history/query?${params.toString()}`)
+    try {
+      return await this.request<HistorySearchPage>('GET', `/v1/history/query?${params.toString()}`)
+    } catch (err) {
+      // Graceful backward compatibility when attached to an older Core daemon without `/v1/history/query`.
+      if (err instanceof CoreHttpError && err.statusCode === 404) {
+        const hasAdvancedFilters = Boolean(
+          (options?.scope && options.scope !== 'all') ||
+            options?.source ||
+            options?.appId ||
+            options?.sessionId ||
+            options?.segmentId ||
+            options?.projectId ||
+            options?.taskId ||
+            options?.role ||
+            options?.entryKind ||
+            options?.terminationReason ||
+            options?.since ||
+            options?.until ||
+            options?.hasArtifacts !== undefined ||
+            options?.cursor,
+        )
+        if (!hasAdvancedFilters) {
+          const legacyItems = await this.searchHistory(q)
+          const limit =
+            typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
+              ? Math.floor(options.limit)
+              : undefined
+          const sliced = limit !== undefined ? legacyItems.slice(0, limit) : legacyItems
+          return {
+            items: sliced,
+            hasMore: false,
+            totalMatched: legacyItems.length,
+          }
+        }
+        throw new Error(
+          '当前连接的 Core 服务版本较旧，不支持历史范围筛选或分页，请重启应用以更新 Core 服务。',
+        )
+      }
+      throw err
+    }
   }
 
   async locateHistoryEntry(
@@ -1954,6 +1999,11 @@ export class CoreManager {
       )
     } catch (err) {
       if (err instanceof CoreHttpError && err.statusCode === 404) {
+        if (/route not found/iu.test(err.message)) {
+          throw new Error(
+            '当前连接的 Core 服务版本较旧，不支持历史前后文定位，请重启应用以更新 Core 服务。',
+          )
+        }
         return null
       }
       throw err
