@@ -246,7 +246,10 @@ export function App() {
 
   const openChatDrawer = useCallback((next: CliChatDrawerTab | null) => {
     setChatDrawer(next)
-    if (next) setPanel(undefined)
+    if (next) {
+      setPanel(undefined)
+      setExtensionsFocusSeq(0)
+    }
   }, [])
 
   const openExtensionsTab = useCallback((nextTab: ExtensionsTab) => {
@@ -413,7 +416,7 @@ export function App() {
         setLiveShell(prev => ({ ...prev, settings: updated }))
       })
       .catch(() => undefined)
-  }, [])
+  }, [bridge])
 
   const refreshHistory = useCallback(async (query = '') => {
     if (!bridge) return
@@ -426,7 +429,7 @@ export function App() {
     } catch {
       // Keep previous history list when Core is offline.
     }
-  }, [])
+  }, [bridge])
 
   // Electron live bridge bootstrap: fetch initial snapshot + subscribe SSE from snapshot cursor.
   useEffect(() => {
@@ -520,7 +523,7 @@ export function App() {
       eventBatcherRef.current = null
       unsubscribe?.()
     }
-  }, [refreshHistory])
+  }, [bridge, refreshHistory])
 
   // Subscribe to realtime message queue updates before fetching initial snapshot so no event is missed.
   useEffect(() => {
@@ -548,13 +551,13 @@ export function App() {
       cancelled = true
       unsubscribe()
     }
-  }, [conversationId, applyQueueSnapshot])
+  }, [bridge, conversationId, applyQueueSnapshot])
 
   // Inform Electron Main when switching narrow rail / expanded board / MiniApp desk layout.
   useEffect(() => {
     const mode: LayoutMode = app ? 'desk' : panel || chatDrawer ? 'expanded' : 'narrow'
     shellHost?.setLayoutMode(mode)
-  }, [app, panel, chatDrawer])
+  }, [app, panel, chatDrawer, shellHost])
 
   const refreshSnapshotFromCore = useCallback(() => {
     if (!bridge) return
@@ -575,7 +578,7 @@ export function App() {
         ? { ...cmd, availability: 'available', unavailableReason: undefined }
         : cmd,
     )
-  }, [])
+  }, [bridge])
 
   const loadSlashCommands = useCallback(() => {
     const cliChat = bridge?.cliChat
@@ -604,7 +607,7 @@ export function App() {
           setSlashCommandsLoading(false)
         }
       })
-  }, [previewCommands])
+  }, [bridge, previewCommands])
 
   const handleExtensionsUpdated = useCallback(() => {
     refreshSettingsFromCore()
@@ -667,6 +670,7 @@ export function App() {
       window.clearTimeout(timer)
     }
   }, [
+    bridge,
     activeBtw?.seq,
     activeBtw?.pending,
     activeBtw?.conversationId,
@@ -724,7 +728,7 @@ export function App() {
         notify(err instanceof Error ? err.message : '发起旁问失败，主对话未受影响')
       }
     },
-    [],
+    [bridge],
   )
 
   const handleCompact = useCallback(
@@ -744,7 +748,7 @@ export function App() {
         return { status: 'failed', code: 'compaction-failed' }
       }
     },
-    [conversationId],
+    [bridge, conversationId],
   )
 
   const handleUnmatchedSlashCommand = useCallback(
@@ -903,6 +907,7 @@ export function App() {
       notify(err instanceof Error ? err.message : `执行 /${name} 失败`)
     }
   }, [
+    bridge,
     conversationId,
     conversationKey,
     handleAskBtw,
@@ -960,7 +965,7 @@ export function App() {
           .catch(() => undefined)
       }
     },
-    [show],
+    [bridge, show],
   )
 
   const flip = useCallback(() => {
@@ -1000,7 +1005,7 @@ export function App() {
       }))
     }
     notify(clean.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
-  }, [app, conversationKey, refreshHistory])
+  }, [app, bridge, conversationKey, refreshHistory])
 
   const clearTurnOverConfirmation = useCallback((targetKey: string) => {
     setTurnOverConfirmations(prev => {
@@ -1042,7 +1047,7 @@ export function App() {
       notify('准备翻篇失败，已保留当前内容')
       return undefined
     }
-  }, [activeSegmentId, clearTurnOverConfirmation, conversationId, conversationKey])
+  }, [activeSegmentId, bridge, clearTurnOverConfirmation, conversationId, conversationKey])
 
   const handleConfirmTurnOver = useCallback(
     async (expectedConfirmation: TurnOverConfirmation): Promise<TurnOverResult | void> => {
@@ -1091,6 +1096,7 @@ export function App() {
         return
       }
 
+      const hadMessages = messagesRef.current.length > 0
       try {
         const result = await realtime.turnOver(expectedConfirmation.conversationId, {
           confirmationId: expectedConfirmation.confirmationId,
@@ -1108,9 +1114,7 @@ export function App() {
               })
               .catch(() => undefined)
           }
-          notify(
-            messagesRef.current.length ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页',
-          )
+          notify(hadMessages ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
         } else {
           const message = formatTurnOverFailure(result.code)
           setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
@@ -1166,6 +1170,7 @@ export function App() {
       activeSegmentId,
       app?.id,
       applyQueueSnapshot,
+      bridge,
       clearTurnOverConfirmation,
       conversationId,
       conversationKey,
@@ -1321,6 +1326,7 @@ export function App() {
     [
       app,
       applyQueueSnapshot,
+      bridge,
       busy,
       conversationId,
       conversationKey,
@@ -1341,7 +1347,7 @@ export function App() {
       applyQueueSnapshot(fetched)
       return fetched
     },
-    [applyQueueSnapshot],
+    [applyQueueSnapshot, bridge],
   )
 
   const handleEditQueued = useCallback(
@@ -1411,7 +1417,7 @@ export function App() {
         return false
       }
     },
-    [applyQueueSnapshot, conversationId, conversationKey, ensureLatestQueue],
+    [applyQueueSnapshot, bridge, conversationId, conversationKey, ensureLatestQueue],
   )
 
   const handleReorderQueued = useCallback(
@@ -1454,7 +1460,7 @@ export function App() {
         notify(err instanceof Error ? err.message : '排队顺序刚发生变化，已刷新请重试')
       }
     },
-    [applyQueueSnapshot, conversationId, ensureLatestQueue],
+    [applyQueueSnapshot, bridge, conversationId, ensureLatestQueue],
   )
 
   const handleDeleteQueued = useCallback(
@@ -1491,7 +1497,7 @@ export function App() {
         notify(err instanceof Error ? err.message : '排队列表刚发生变化，已刷新请重试')
       }
     },
-    [applyQueueSnapshot, conversationId, ensureLatestQueue],
+    [applyQueueSnapshot, bridge, conversationId, ensureLatestQueue],
   )
 
   const handleStopCurrent = useCallback(() => {
@@ -1505,7 +1511,7 @@ export function App() {
     if (!isElectron) {
       notify('已停止当前回复（预览模式）')
     }
-  }, [conversationId, isElectron])
+  }, [bridge, conversationId, isElectron])
 
   const handleStopTask = useCallback(
     (taskId: string) => {
@@ -1520,7 +1526,7 @@ export function App() {
         notify('已停止该后台任务（预览模式）')
       }
     },
-    [isElectron],
+    [bridge, isElectron],
   )
 
   const handleStopAll = useCallback(() => {
@@ -1532,7 +1538,7 @@ export function App() {
       return
     }
     notify('已全部停止（预览模式）')
-  }, [])
+  }, [bridge])
 
   const handlePickAttachments = useCallback(() => {
     const realtime = bridge?.realtime
@@ -1549,7 +1555,7 @@ export function App() {
         notify(`已添加附件：${picked.map(item => item.name).join('、')}`)
       })
       .catch(err => notify(err instanceof Error ? err.message : '选择附件失败'))
-  }, [conversationKey])
+  }, [bridge, conversationKey])
 
   const handleRemoveAttachment = useCallback(
     (attachmentId: string) => {
@@ -1625,7 +1631,7 @@ export function App() {
     return () => {
       cancelled = true
     }
-  }, [card?.id, card?.kind])
+  }, [bridge, card?.id, card?.kind])
 
   function handleResolveCard(result: string, name?: string, payload?: RequestResolution) {
     if (!card) return
@@ -1900,7 +1906,7 @@ export function App() {
         [conversationKey]: [prev[conversationKey] ?? '', ...names].filter(Boolean).join(' '),
       }))
     }
-  }, [conversationKey])
+  }, [bridge, conversationKey, shellHost])
 
   const handleDraftChange = useCallback(
     (value: string) => {

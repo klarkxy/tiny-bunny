@@ -1017,4 +1017,203 @@ describe('200-message feed streaming regression', () => {
       root.unmount()
     })
   })
+
+  it('preserves archive toast when segment.changed clears messages before turnOver resolves', async () => {
+    const initialShell: ShellState = {
+      ...mockShell,
+      bunny: {
+        ...mockShell.bunny,
+        segmentId: 'seg-1',
+        messages: [
+          {
+            id: 'msg-1',
+            kind: 'user',
+            text: '需要归档的消息',
+            attachments: [],
+            folders: [],
+            at: '2026-01-01T00:00:00Z',
+          },
+        ],
+      },
+      board: { tasks: [], library: [], miniapps: [] },
+      details: {},
+      cards: [],
+      notices: [],
+      settings: mockSettings,
+    }
+
+    let sseListener: ((event: CoreEvent) => void) | undefined
+    const mockBridge = {
+      getSnapshot: vi.fn().mockResolvedValue({ cursor: '0', state: initialShell }),
+      subscribe: vi.fn((_opts: unknown, listener: (event: CoreEvent) => void) => {
+        sseListener = listener
+        return () => {
+          sseListener = undefined
+        }
+      }),
+      searchHistory: vi.fn().mockResolvedValue([]),
+      realtime: {
+        subscribeQueue: vi.fn(() => () => {}),
+        listQueue: vi.fn().mockResolvedValue({ conversationId: 'bunny', revision: '0', messages: [] }),
+        prepareTurnOver: vi.fn().mockResolvedValue({
+          conversationId: 'bunny',
+          segmentId: 'seg-1',
+          confirmationId: 'conf-race',
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        }),
+        turnOver: vi.fn().mockImplementation(async () => {
+          // Simulate segment.changed arriving and clearing messages before turnOver resolves.
+          sseListener?.({
+            type: 'segment.changed',
+            cursor: '2',
+            at: '2026-01-01T00:00:02Z',
+            source: { kind: 'bunny' },
+            segmentId: 'seg-2',
+            previousSegmentId: 'seg-1',
+            reason: 'manual',
+          })
+          return {
+            status: 'turned-over',
+            conversationId: 'bunny',
+            previousSegmentId: 'seg-1',
+            segmentId: 'seg-2',
+          }
+        }),
+      },
+    } as unknown as BunnyBridge
+    const win = (globalThis as Record<string, unknown>).window as Record<string, unknown>
+    win.tinyBunny = mockBridge
+
+    const root = createRoot(container as unknown as Element)
+    await act(async () => {
+      root.render(<App />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const turnOverBtn = findElements(
+      container,
+      el => el.tagName === 'BUTTON' && el.textContent.includes('翻篇'),
+    )[0]
+    expect(turnOverBtn).toBeDefined()
+    await act(async () => {
+      turnOverBtn!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const confirmBtn = findElements(
+      container,
+      el => el.tagName === 'BUTTON' && el.textContent.includes('确认翻篇'),
+    )[0]
+    expect(confirmBtn).toBeDefined()
+    await act(async () => {
+      confirmBtn!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(container.textContent).toContain('已归档原话和最终答复，翻到新的一页')
+
+    act(() => {
+      root.unmount()
+    })
+  })
+
+  it('resets extensionsFocusSeq when openChatDrawer closes Settings so reopening via gear button does not auto-scroll', async () => {
+    const scrollSpy = vi.spyOn(FakeElement.prototype, 'scrollIntoView')
+
+    const mockBridge = {
+      getSnapshot: vi.fn().mockResolvedValue({ cursor: '0', state: mockShell }),
+      subscribe: vi.fn(() => () => {}),
+      searchHistory: vi.fn().mockResolvedValue([]),
+      cliExtensions: {
+        listMcpServers: vi.fn().mockResolvedValue([]),
+        listPlugins: vi.fn().mockResolvedValue([]),
+        listSkills: vi.fn().mockResolvedValue([]),
+      },
+    } as unknown as BunnyBridge
+    const win = (globalThis as Record<string, unknown>).window as Record<string, unknown>
+    win.tinyBunny = mockBridge
+
+    let capturedOnExecuteSlashCommand:
+      | ((
+          command: {
+            id: string
+            name: string
+            description: string
+            availability: 'available'
+            category: string
+          },
+          args: string,
+        ) => Promise<void>)
+      | undefined
+    const composerSpy = vi.spyOn(
+      Composer as unknown as {
+        type: (props: { onExecuteSlashCommand?: typeof capturedOnExecuteSlashCommand }) => unknown
+      },
+      'type',
+    )
+
+    const root = createRoot(container as unknown as Element)
+    await act(async () => {
+      root.render(<App />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const lastCallProps = composerSpy.mock.calls.at(-1)?.[0]
+    capturedOnExecuteSlashCommand = lastCallProps?.onExecuteSlashCommand
+    expect(capturedOnExecuteSlashCommand).toBeDefined()
+
+    // 1. Open Settings via /mcp (increments extensionsFocusSeq and scrolls extensions section into view).
+    await act(async () => {
+      await capturedOnExecuteSlashCommand!(
+        {
+          id: 'mcp',
+          name: 'mcp',
+          description: 'MCP',
+          availability: 'available',
+          category: 'extensions',
+        },
+        '',
+      )
+      await Promise.resolve()
+    })
+    expect(scrollSpy).toHaveBeenCalledTimes(1)
+
+    // 2. Open /usage drawer directly (closes Settings via openChatDrawer, must reset extensionsFocusSeq).
+    await act(async () => {
+      await capturedOnExecuteSlashCommand!(
+        {
+          id: 'usage',
+          name: 'usage',
+          description: 'Usage',
+          availability: 'available',
+          category: 'session',
+        },
+        '',
+      )
+    })
+    expect(container.textContent).not.toContain('本地生效 · 无遥测')
+
+    // 3. Reopen Settings via the header gear button (show('settings')): must NOT auto-scroll to extensions.
+    const gearBtn = findElements(
+      container,
+      el => el.tagName === 'BUTTON' && el.getAttribute('title') === '设置',
+    )[0]
+    expect(gearBtn).toBeDefined()
+    act(() => {
+      gearBtn!.click()
+    })
+    expect(container.textContent).toContain('本地生效 · 无遥测')
+    expect(scrollSpy).toHaveBeenCalledTimes(1)
+
+    scrollSpy.mockRestore()
+    composerSpy.mockRestore()
+    act(() => {
+      root.unmount()
+    })
+  })
 })
