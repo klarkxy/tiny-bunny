@@ -9,6 +9,12 @@ import type {
   CoreCliGoalState,
   CoreEditMessageInput,
   CoreExecuteCommandInput,
+  CoreHookCreateInput,
+  CoreHookDeleteInput,
+  CoreHookEditMeta,
+  CoreHookScopeToggleInput,
+  CoreHookToggleInput,
+  CoreHookUpdateInput,
   CoreIpcDescriptor,
   CoreMcpAuthCancelInput,
   CoreMcpAuthCompleteInput,
@@ -42,7 +48,10 @@ import type {
   CoreSkillInstallInput,
   CoreSkillPreviewInput,
   CoreSnapshot,
+  CoreTriggerCronRunInput,
+  CoreTurnDiffMutationInput,
   CoreUpdateSessionInput,
+  CoreWriteMemoryProfileInput,
   FolderGrantInput,
   MiniAppAgentAgents,
   MiniAppAgentAnswerGatewayRequest,
@@ -77,14 +86,27 @@ import type {
   CliChatFlagState,
   CliChatSendInput,
   CliCommandResult,
+  CliCronDefinition,
+  CliCronInput,
+  CliCronPage,
+  CliCronPageQuery,
+  CliCronRun,
   CliGoal,
   CliGoalInput,
   CliGoalPatch,
+  CliHookList,
+  CliHookScope,
   CliInstalledPlugin,
   CliMcpAuthAttempt,
   CliMcpProbeResult,
   CliMcpServer,
   CliMcpSessionOverride,
+  CliMemoryChange,
+  CliMemoryProfile,
+  CliMemoryRole,
+  CliMemoryState,
+  CliMemoryTopic,
+  CliMemoryTopicDetail,
   CliModelOption,
   CliModelSelection,
   CliOAuthStartInput,
@@ -103,7 +125,9 @@ import type {
   CliRewindResult,
   CliSandboxConfig,
   CliSandboxStatus,
+  CliSandboxViolation,
   CliSession,
+  CliSessionDiff,
   CliSessionForkInput,
   CliSessionList,
   CliSessionListQuery,
@@ -113,6 +137,9 @@ import type {
   CliSkillHubCatalog,
   CliSkillPreview,
   CliSlashCommand,
+  CliTurnDiff,
+  CliTurnDiffMutationResult,
+  CliTurnDiffSelector,
   CliUsageSummary,
   CompactionInput,
   CompactionResult,
@@ -419,6 +446,18 @@ function delay(ms: number): Promise<void> {
 
 interface ActiveSubscription {
   close(): void
+}
+
+interface SseStreamOptions {
+  buildPath: () => string
+  httpErrorPrefix: string
+  onFrame: (parsed: unknown) => void
+  onError?: (error: Error) => void
+  onDescriptorError?: () => void
+  onBeforeRequest?: (descriptor: CoreIpcDescriptor) => void
+  onHttpErrorStatus?: (statusCode: number | undefined) => void
+  onConnected?: (descriptor: CoreIpcDescriptor, isClosed: () => boolean) => void
+  onDisconnect?: () => void
 }
 
 /**
@@ -1433,6 +1472,259 @@ export class CoreManager {
     })
   }
 
+  listCliCronDefinitions(query?: CliCronPageQuery): Promise<CliCronPage<CliCronDefinition>> {
+    const params = new URLSearchParams()
+    if (query?.cursor) params.set('cursor', query.cursor)
+    if (query?.limit !== undefined) params.set('limit', String(query.limit))
+    const qs = params.toString()
+    return this.request<CliCronPage<CliCronDefinition>>(
+      'GET',
+      `/v1/cli/bridges/cron/definitions${qs ? `?${qs}` : ''}`,
+    )
+  }
+
+  getCliCronDefinition(cronId: string): Promise<CliCronDefinition> {
+    return this.request<CliCronDefinition>(
+      'GET',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}`,
+    )
+  }
+
+  createCliCronDefinition(input: CliCronInput): Promise<CliCronDefinition> {
+    return this.request<CliCronDefinition>('POST', '/v1/cli/bridges/cron/definitions', input, {
+      retryOnTransportError: false,
+    })
+  }
+
+  updateCliCronDefinition(
+    cronId: string,
+    input: Partial<CliCronInput>,
+  ): Promise<CliCronDefinition> {
+    return this.request<CliCronDefinition>(
+      'PATCH',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  deleteCliCronDefinition(cronId: string): Promise<void> {
+    return this.request<void>(
+      'DELETE',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}`,
+      undefined,
+      { retryOnTransportError: false },
+    )
+  }
+
+  setCliCronEnabled(cronId: string, input: CoreSetEnabledInput): Promise<CliCronDefinition> {
+    return this.request<CliCronDefinition>(
+      'PUT',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}/enabled`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  triggerCliCronRun(cronId: string, input: CoreTriggerCronRunInput): Promise<CliCronRun> {
+    return this.request<CliCronRun>(
+      'POST',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}/run`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  listCliCronRuns(cronId: string, query?: CliCronPageQuery): Promise<CliCronPage<CliCronRun>> {
+    const params = new URLSearchParams()
+    if (query?.cursor) params.set('cursor', query.cursor)
+    if (query?.limit !== undefined) params.set('limit', String(query.limit))
+    const qs = params.toString()
+    return this.request<CliCronPage<CliCronRun>>(
+      'GET',
+      `/v1/cli/bridges/cron/definitions/${encodeURIComponent(cronId)}/runs${qs ? `?${qs}` : ''}`,
+    )
+  }
+
+  listCliHooks(query: { readonly scope: CliHookScope; readonly folderId?: string }): Promise<CliHookList> {
+    const params = new URLSearchParams()
+    params.set('scope', query.scope)
+    if (query.folderId) params.set('folderId', query.folderId)
+    return this.request<CliHookList>('GET', `/v1/cli/bridges/hooks?${params.toString()}`)
+  }
+
+  getCliHookEditMeta(query: {
+    readonly scope: CliHookScope
+    readonly folderId?: string
+    readonly hookId?: string
+  }): Promise<CoreHookEditMeta> {
+    const params = new URLSearchParams()
+    params.set('scope', query.scope)
+    if (query.folderId) params.set('folderId', query.folderId)
+    if (query.hookId) params.set('hookId', query.hookId)
+    return this.request<CoreHookEditMeta>(
+      'GET',
+      `/v1/cli/bridges/hooks/edit-meta?${params.toString()}`,
+    )
+  }
+
+  createCliHook(input: CoreHookCreateInput): Promise<CliHookList & { readonly hookId: string }> {
+    return this.request<CliHookList & { readonly hookId: string }>(
+      'POST',
+      '/v1/cli/bridges/hooks',
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  updateCliHook(
+    hookId: string,
+    input: CoreHookUpdateInput,
+  ): Promise<CliHookList & { readonly hookId: string }> {
+    return this.request<CliHookList & { readonly hookId: string }>(
+      'PUT',
+      `/v1/cli/bridges/hooks/${encodeURIComponent(hookId)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  deleteCliHook(hookId: string, input: CoreHookDeleteInput): Promise<CliHookList> {
+    return this.request<CliHookList>(
+      'DELETE',
+      `/v1/cli/bridges/hooks/${encodeURIComponent(hookId)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  setCliHookEnabled(hookId: string, input: CoreHookToggleInput): Promise<CliHookList> {
+    return this.request<CliHookList>(
+      'PUT',
+      `/v1/cli/bridges/hooks/${encodeURIComponent(hookId)}/enabled`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  setCliHookScopeEnabled(input: CoreHookScopeToggleInput): Promise<CliHookList> {
+    return this.request<CliHookList>(
+      'PUT',
+      '/v1/cli/bridges/hooks/scope/enabled',
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  getCliSessionDiff(id: ConversationId, messageId?: string): Promise<CliSessionDiff> {
+    const query = messageId ? `?messageId=${encodeURIComponent(messageId)}` : ''
+    return this.request<CliSessionDiff>(
+      'GET',
+      `/v1/cli/bridges/diff/conversations/${encodeURIComponent(id)}${query}`,
+    )
+  }
+
+  getCliTurnDiff(id: ConversationId, selector: CliTurnDiffSelector): Promise<CliTurnDiff> {
+    return this.request<CliTurnDiff>(
+      'POST',
+      `/v1/cli/bridges/diff/conversations/${encodeURIComponent(id)}/turn`,
+      selector,
+    )
+  }
+
+  revertCliTurnDiff(
+    id: ConversationId,
+    input: CoreTurnDiffMutationInput,
+  ): Promise<CliTurnDiffMutationResult> {
+    return this.request<CliTurnDiffMutationResult>(
+      'POST',
+      `/v1/cli/bridges/diff/conversations/${encodeURIComponent(id)}/revert`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  reapplyCliTurnDiff(
+    id: ConversationId,
+    input: CoreTurnDiffMutationInput,
+  ): Promise<CliTurnDiffMutationResult> {
+    return this.request<CliTurnDiffMutationResult>(
+      'POST',
+      `/v1/cli/bridges/diff/conversations/${encodeURIComponent(id)}/reapply`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  getCliMemoryConfig(): Promise<CliMemoryState> {
+    return this.request<CliMemoryState>('GET', '/v1/cli/bridges/memory/config')
+  }
+
+  updateCliMemoryConfig(change: CliMemoryChange): Promise<CliMemoryState> {
+    return this.request<CliMemoryState>('PUT', '/v1/cli/bridges/memory/config', change, {
+      retryOnTransportError: false,
+    })
+  }
+
+  getCliUserMemory(): Promise<CliMemoryProfile> {
+    return this.request<CliMemoryProfile>('GET', '/v1/cli/bridges/memory/user')
+  }
+
+  writeCliUserMemory(input: CoreWriteMemoryProfileInput): Promise<CliMemoryProfile> {
+    return this.request<CliMemoryProfile>('PUT', '/v1/cli/bridges/memory/user', input, {
+      retryOnTransportError: false,
+    })
+  }
+
+  getCliAgentMemory(role: CliMemoryRole): Promise<CliMemoryProfile> {
+    return this.request<CliMemoryProfile>(
+      'GET',
+      `/v1/cli/bridges/memory/agents/${encodeURIComponent(role)}`,
+    )
+  }
+
+  writeCliAgentMemory(
+    role: CliMemoryRole,
+    input: CoreWriteMemoryProfileInput,
+  ): Promise<CliMemoryProfile> {
+    return this.request<CliMemoryProfile>(
+      'PUT',
+      `/v1/cli/bridges/memory/agents/${encodeURIComponent(role)}`,
+      input,
+      { retryOnTransportError: false },
+    )
+  }
+
+  listCliMemoryTopics(role: CliMemoryRole): Promise<readonly CliMemoryTopic[]> {
+    return this.request<readonly CliMemoryTopic[]>(
+      'GET',
+      `/v1/cli/bridges/memory/agents/${encodeURIComponent(role)}/topics`,
+    )
+  }
+
+  getCliMemoryTopic(role: CliMemoryRole, topicId: string): Promise<CliMemoryTopicDetail> {
+    return this.request<CliMemoryTopicDetail>(
+      'GET',
+      `/v1/cli/bridges/memory/agents/${encodeURIComponent(role)}/topics/${encodeURIComponent(topicId)}`,
+    )
+  }
+
+  deleteCliMemoryTopic(role: CliMemoryRole, topicId: string): Promise<void> {
+    return this.request<void>(
+      'DELETE',
+      `/v1/cli/bridges/memory/agents/${encodeURIComponent(role)}/topics/${encodeURIComponent(topicId)}`,
+      undefined,
+      { retryOnTransportError: false },
+    )
+  }
+
+  listCliSandboxViolations(): Promise<readonly CliSandboxViolation[]> {
+    return this.request<readonly CliSandboxViolation[]>(
+      'GET',
+      '/v1/cli/bridges/sandbox/violations',
+    )
+  }
+
   replyPermission(id: string, input: PermissionResponse): Promise<void> {
     return this.request<void>('POST', `/v1/permissions/${encodeURIComponent(id)}`, input)
   }
@@ -1844,20 +2136,10 @@ export class CoreManager {
     return this.request<Settings>('POST', '/v1/folders/grants', input)
   }
 
-  /**
-   * Opens an authenticated SSE stream (`GET /v1/events?afterCursor=...`) in Electron Main
-   * and forwards parsed `CoreEvent` records to the caller. Automatically reconnects from
-   * the latest applied cursor if the connection drops while active.
-   */
-  subscribeEvents(
-    options: EventSubscription,
-    onEvent: (event: CoreEvent) => void,
-    onError?: (error: Error) => void,
-  ): () => void {
+  private subscribeSseStream(options: SseStreamOptions): () => void {
     let closed = false
     let currentReq: http.ClientRequest | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
-    let lastCursor = options.afterCursor
     let backoffMs = 400
 
     const scheduleReconnect = () => {
@@ -1876,18 +2158,20 @@ export class CoreManager {
       try {
         descriptor = await this.ensureDescriptor()
       } catch (error) {
-        onError?.(error instanceof Error ? error : new Error(String(error)))
+        options.onDescriptorError?.()
+        options.onError?.(error instanceof Error ? error : new Error(String(error)))
         scheduleReconnect()
         return
       }
       if (closed || this.stopping) return
 
-      const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
+      options.onBeforeRequest?.(descriptor)
+
       const req = http.request(
         {
           hostname: '127.0.0.1',
           port: descriptor.port,
-          path: `/v1/events${query}`,
+          path: options.buildPath(),
           method: 'GET',
           headers: {
             Authorization: `Bearer ${descriptor.ownerToken}`,
@@ -1901,16 +2185,20 @@ export class CoreManager {
             res.resume()
             if (res.statusCode === 401) {
               this.descriptor = undefined
-            } else if (res.statusCode === 409 || res.statusCode === 410) {
-              // Cursor fell outside the Core retention window; resume from live edge on next retry.
-              lastCursor = undefined
             }
-            onError?.(new CoreHttpError(res.statusCode ?? 0, `SSE returned HTTP ${res.statusCode}`))
+            options.onHttpErrorStatus?.(res.statusCode)
+            options.onError?.(
+              new CoreHttpError(
+                res.statusCode ?? 0,
+                `${options.httpErrorPrefix} ${res.statusCode}`,
+              ),
+            )
             scheduleReconnect()
             return
           }
 
           backoffMs = 400
+          options.onConnected?.(descriptor, () => closed)
           let buffer = ''
           let dataLines: string[] = []
 
@@ -1920,11 +2208,8 @@ export class CoreManager {
             dataLines = []
             if (!rawData) return
             try {
-              const parsed = JSON.parse(rawData) as CoreEvent
-              if (parsed && typeof parsed === 'object' && typeof parsed.cursor === 'string') {
-                lastCursor = parsed.cursor
-                onEvent(parsed)
-              }
+              const parsed: unknown = JSON.parse(rawData)
+              options.onFrame(parsed)
             } catch {
               // Ignore malformed frames or heartbeats.
             }
@@ -1950,12 +2235,14 @@ export class CoreManager {
           res.on('end', () => {
             flushFrame()
             if (!closed && !this.stopping) {
+              options.onDisconnect?.()
               scheduleReconnect()
             }
           })
           res.on('error', (error) => {
             if (!closed && !this.stopping) {
-              onError?.(error)
+              options.onDisconnect?.()
+              options.onError?.(error)
               scheduleReconnect()
             }
           })
@@ -1965,7 +2252,8 @@ export class CoreManager {
       currentReq = req
       req.on('error', (error) => {
         if (!closed && !this.stopping) {
-          onError?.(error)
+          options.onDisconnect?.()
+          options.onError?.(error)
           scheduleReconnect()
         }
       })
@@ -1998,6 +2286,41 @@ export class CoreManager {
   }
 
   /**
+   * Opens an authenticated SSE stream (`GET /v1/events?afterCursor=...`) in Electron Main
+   * and forwards parsed `CoreEvent` records to the caller. Automatically reconnects from
+   * the latest applied cursor if the connection drops while active.
+   */
+  subscribeEvents(
+    options: EventSubscription,
+    onEvent: (event: CoreEvent) => void,
+    onError?: (error: Error) => void,
+  ): () => void {
+    let lastCursor = options.afterCursor
+
+    return this.subscribeSseStream({
+      buildPath: () => {
+        const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
+        return `/v1/events${query}`
+      },
+      httpErrorPrefix: 'SSE returned HTTP',
+      onError,
+      onHttpErrorStatus: (statusCode) => {
+        if (statusCode === 409 || statusCode === 410) {
+          // Cursor fell outside the Core retention window; resume from live edge on next retry.
+          lastCursor = undefined
+        }
+      },
+      onFrame: (parsed) => {
+        const event = parsed as CoreEvent
+        if (event && typeof event === 'object' && typeof event.cursor === 'string') {
+          lastCursor = event.cursor
+          onEvent(event)
+        }
+      },
+    })
+  }
+
+  /**
    * Opens an authenticated SSE stream (`GET /v1/conversations/:id/queue/events`) in Electron Main
    * and forwards parsed `ConversationQueueEvent` records to the caller.
    */
@@ -2007,21 +2330,18 @@ export class CoreManager {
     onEvent: (event: ConversationQueueEvent) => void,
     onError?: (error: Error) => void,
   ): () => void {
-    let closed = false
-    let currentReq: http.ClientRequest | undefined
-    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
     let lastCursor = options.afterCursor
     let connectedInstanceKey: string | undefined
     let needsAuthoritativeSync = true
     let syncSeq = 0
     let connectionLiveEventSeq = 0
-    let backoffMs = 400
     const encodedConversationId = encodeURIComponent(conversationId)
 
     const syncAuthoritativeQueue = async (
       descriptor: CoreIpcDescriptor,
       seq: number,
       startLiveEventSeq: number,
+      isClosed: () => boolean,
     ) => {
       try {
         const queue = await this.rawJsonRequest<ConversationQueue>(
@@ -2030,7 +2350,7 @@ export class CoreManager {
           `/v1/conversations/${encodedConversationId}/queue`,
         )
         if (
-          closed ||
+          isClosed() ||
           this.stopping ||
           seq !== syncSeq ||
           connectionLiveEventSeq !== startLiveEventSeq
@@ -2046,179 +2366,66 @@ export class CoreManager {
           })
         }
       } catch (error) {
-        if (!closed && !this.stopping && seq === syncSeq) {
+        if (!isClosed() && !this.stopping && seq === syncSeq) {
           needsAuthoritativeSync = true
           onError?.(error instanceof Error ? error : new Error(String(error)))
         }
       }
     }
 
-    const scheduleReconnect = () => {
-      if (closed || this.stopping || reconnectTimer) return
-      const wait = backoffMs
-      backoffMs = Math.min(backoffMs * 2, 5_000)
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = undefined
-        void connect()
-      }, wait)
-    }
-
-    const connect = async () => {
-      if (closed || this.stopping) return
-      let descriptor: CoreIpcDescriptor
-      try {
-        descriptor = await this.ensureDescriptor()
-      } catch (error) {
-        needsAuthoritativeSync = true
-        onError?.(error instanceof Error ? error : new Error(String(error)))
-        scheduleReconnect()
-        return
-      }
-      if (closed || this.stopping) return
-
-      const instanceKey = `${descriptor.pid}:${descriptor.port}:${descriptor.ownerToken}`
-      if (connectedInstanceKey && connectedInstanceKey !== instanceKey) {
-        // Core restarted or switched instances; discard stale cursor and force full snapshot resync.
-        lastCursor = undefined
-        needsAuthoritativeSync = true
-      }
-      connectedInstanceKey = instanceKey
-
-      const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
-      const req = http.request(
-        {
-          hostname: '127.0.0.1',
-          port: descriptor.port,
-          path: `/v1/conversations/${encodedConversationId}/queue/events${query}`,
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${descriptor.ownerToken}`,
-            Accept: 'text/event-stream',
-            'Cache-Control': 'no-cache',
-            Host: `127.0.0.1:${descriptor.port}`,
-          },
-        },
-        (res) => {
-          if (res.statusCode !== 200) {
-            res.resume()
-            if (res.statusCode === 401) {
-              this.descriptor = undefined
-              needsAuthoritativeSync = true
-            } else if (res.statusCode === 409 || res.statusCode === 410) {
-              lastCursor = undefined
-              needsAuthoritativeSync = true
-            }
-            onError?.(
-              new CoreHttpError(
-                res.statusCode ?? 0,
-                `Queue SSE returned HTTP ${res.statusCode}`,
-              ),
-            )
-            scheduleReconnect()
-            return
-          }
-
-          backoffMs = 400
-          if (needsAuthoritativeSync || !lastCursor) {
-            needsAuthoritativeSync = false
-            const seq = ++syncSeq
-            void syncAuthoritativeQueue(descriptor, seq, connectionLiveEventSeq)
-          }
-          let buffer = ''
-          let dataLines: string[] = []
-
-          const flushFrame = () => {
-            if (dataLines.length === 0) return
-            const rawData = dataLines.join('\n').trim()
-            dataLines = []
-            if (!rawData) return
-            try {
-              const parsed = JSON.parse(rawData) as ConversationQueueEvent
-              if (
-                parsed &&
-                typeof parsed === 'object' &&
-                parsed.type === 'queue.changed' &&
-                typeof parsed.cursor === 'string' &&
-                parsed.queue &&
-                typeof parsed.queue === 'object'
-              ) {
-                connectionLiveEventSeq += 1
-                lastCursor = parsed.cursor
-                onEvent(parsed)
-              }
-            } catch {
-              // Ignore malformed frames or heartbeats.
-            }
-          }
-
-          res.setEncoding('utf8')
-          res.on('data', (chunk: string) => {
-            if (closed) return
-            buffer += chunk.replace(/\r\n/g, '\n')
-            let newlineIdx = buffer.indexOf('\n')
-            while (newlineIdx !== -1) {
-              const line = buffer.slice(0, newlineIdx)
-              buffer = buffer.slice(newlineIdx + 1)
-              if (line === '') {
-                flushFrame()
-              } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trimStart())
-              }
-              newlineIdx = buffer.indexOf('\n')
-            }
-          })
-
-          res.on('end', () => {
-            flushFrame()
-            if (!closed && !this.stopping) {
-              if (!lastCursor) needsAuthoritativeSync = true
-              scheduleReconnect()
-            }
-          })
-          res.on('error', (error) => {
-            if (!closed && !this.stopping) {
-              if (!lastCursor) needsAuthoritativeSync = true
-              onError?.(error)
-              scheduleReconnect()
-            }
-          })
-        },
-      )
-
-      currentReq = req
-      req.on('error', (error) => {
-        if (!closed && !this.stopping) {
-          if (!lastCursor) needsAuthoritativeSync = true
-          onError?.(error)
-          scheduleReconnect()
-        }
-      })
-      req.end()
-    }
-
-    const handle: ActiveSubscription = {
-      close: () => {
-        if (closed) return
-        closed = true
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer)
-          reconnectTimer = undefined
-        }
-        if (currentReq) {
-          try {
-            currentReq.destroy()
-          } catch {
-            // Ignore stream abort errors.
-          }
-          currentReq = undefined
-        }
-        this.activeSubscriptions.delete(handle)
+    return this.subscribeSseStream({
+      buildPath: () => {
+        const query = lastCursor ? `?afterCursor=${encodeURIComponent(lastCursor)}` : ''
+        return `/v1/conversations/${encodedConversationId}/queue/events${query}`
       },
-    }
-
-    this.activeSubscriptions.add(handle)
-    void connect()
-    return () => handle.close()
+      httpErrorPrefix: 'Queue SSE returned HTTP',
+      onError,
+      onDescriptorError: () => {
+        needsAuthoritativeSync = true
+      },
+      onBeforeRequest: (descriptor) => {
+        const instanceKey = `${descriptor.pid}:${descriptor.port}:${descriptor.ownerToken}`
+        if (connectedInstanceKey && connectedInstanceKey !== instanceKey) {
+          // Core restarted or switched instances; discard stale cursor and force full snapshot resync.
+          lastCursor = undefined
+          needsAuthoritativeSync = true
+        }
+        connectedInstanceKey = instanceKey
+      },
+      onHttpErrorStatus: (statusCode) => {
+        if (statusCode === 401) {
+          needsAuthoritativeSync = true
+        } else if (statusCode === 409 || statusCode === 410) {
+          lastCursor = undefined
+          needsAuthoritativeSync = true
+        }
+      },
+      onConnected: (descriptor, isClosed) => {
+        if (needsAuthoritativeSync || !lastCursor) {
+          needsAuthoritativeSync = false
+          const seq = ++syncSeq
+          void syncAuthoritativeQueue(descriptor, seq, connectionLiveEventSeq, isClosed)
+        }
+      },
+      onFrame: (parsed) => {
+        const event = parsed as ConversationQueueEvent
+        if (
+          event &&
+          typeof event === 'object' &&
+          event.type === 'queue.changed' &&
+          typeof event.cursor === 'string' &&
+          event.queue &&
+          typeof event.queue === 'object'
+        ) {
+          connectionLiveEventSeq += 1
+          lastCursor = event.cursor
+          onEvent(event)
+        }
+      },
+      onDisconnect: () => {
+        if (!lastCursor) needsAuthoritativeSync = true
+      },
+    })
   }
 
   /**
@@ -2229,151 +2436,22 @@ export class CoreManager {
     onSignal: (signal: MiniAppPresenterSignal) => void,
     onError?: (error: Error) => void,
   ): () => void {
-    let closed = false
-    let currentReq: http.ClientRequest | undefined
-    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
-    let backoffMs = 400
-
-    const scheduleReconnect = () => {
-      if (closed || this.stopping || reconnectTimer) return
-      const wait = backoffMs
-      backoffMs = Math.min(backoffMs * 2, 5_000)
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = undefined
-        void connect()
-      }, wait)
-    }
-
-    const connect = async () => {
-      if (closed || this.stopping) return
-      let descriptor: CoreIpcDescriptor
-      try {
-        descriptor = await this.ensureDescriptor()
-      } catch (error) {
-        onError?.(error instanceof Error ? error : new Error(String(error)))
-        scheduleReconnect()
-        return
-      }
-      if (closed || this.stopping) return
-
-      const req = http.request(
-        {
-          hostname: '127.0.0.1',
-          port: descriptor.port,
-          path: '/v1/miniapps/signals',
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${descriptor.ownerToken}`,
-            Accept: 'text/event-stream',
-            'Cache-Control': 'no-cache',
-            Host: `127.0.0.1:${descriptor.port}`,
-          },
-        },
-        (res) => {
-          if (res.statusCode !== 200) {
-            res.resume()
-            if (res.statusCode === 401) {
-              this.descriptor = undefined
-            }
-            onError?.(
-              new CoreHttpError(
-                res.statusCode ?? 0,
-                `MiniApp signals SSE returned HTTP ${res.statusCode}`,
-              ),
-            )
-            scheduleReconnect()
-            return
-          }
-
-          backoffMs = 400
-          let buffer = ''
-          let dataLines: string[] = []
-
-          const flushFrame = () => {
-            if (dataLines.length === 0) return
-            const rawData = dataLines.join('\n').trim()
-            dataLines = []
-            if (!rawData) return
-            try {
-              const parsed = JSON.parse(rawData) as MiniAppPresenterSignal
-              if (
-                parsed &&
-                typeof parsed === 'object' &&
-                typeof parsed.kind === 'string' &&
-                typeof parsed.appId === 'string'
-              ) {
-                onSignal(parsed)
-              }
-            } catch {
-              // Ignore malformed frames or heartbeats.
-            }
-          }
-
-          res.setEncoding('utf8')
-          res.on('data', (chunk: string) => {
-            if (closed) return
-            buffer += chunk.replace(/\r\n/g, '\n')
-            let newlineIdx = buffer.indexOf('\n')
-            while (newlineIdx !== -1) {
-              const line = buffer.slice(0, newlineIdx)
-              buffer = buffer.slice(newlineIdx + 1)
-              if (line === '') {
-                flushFrame()
-              } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trimStart())
-              }
-              newlineIdx = buffer.indexOf('\n')
-            }
-          })
-
-          res.on('end', () => {
-            flushFrame()
-            if (!closed && !this.stopping) {
-              scheduleReconnect()
-            }
-          })
-          res.on('error', (error) => {
-            if (!closed && !this.stopping) {
-              onError?.(error)
-              scheduleReconnect()
-            }
-          })
-        },
-      )
-
-      currentReq = req
-      req.on('error', (error) => {
-        if (!closed && !this.stopping) {
-          onError?.(error)
-          scheduleReconnect()
+    return this.subscribeSseStream({
+      buildPath: () => '/v1/miniapps/signals',
+      httpErrorPrefix: 'MiniApp signals SSE returned HTTP',
+      onError,
+      onFrame: (parsed) => {
+        const signal = parsed as MiniAppPresenterSignal
+        if (
+          signal &&
+          typeof signal === 'object' &&
+          typeof signal.kind === 'string' &&
+          typeof signal.appId === 'string'
+        ) {
+          onSignal(signal)
         }
-      })
-      req.end()
-    }
-
-    const handle: ActiveSubscription = {
-      close: () => {
-        if (closed) return
-        closed = true
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer)
-          reconnectTimer = undefined
-        }
-        if (currentReq) {
-          try {
-            currentReq.destroy()
-          } catch {
-            // Ignore stream abort errors.
-          }
-          currentReq = undefined
-        }
-        this.activeSubscriptions.delete(handle)
       },
-    }
-
-    this.activeSubscriptions.add(handle)
-    void connect()
-    return () => handle.close()
+    })
   }
 
   /**
