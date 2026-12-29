@@ -5,6 +5,7 @@ import path from 'node:path'
 import {
   dialog,
   ipcMain,
+  shell,
   type BrowserWindow,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
@@ -1678,6 +1679,62 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
         (event) => {
           assertTrustedSender(event)
           return coreManager.listLibrary()
+        },
+      ],
+      [
+        IPC_CHANNELS.openArtifact,
+        async (event, artifactId, rawMode) => {
+          assertTrustedSender(event)
+          const validId = assertNonEmptyString(artifactId, 'artifactId')
+          let mode: 'miniapp' | 'system' | 'link' | undefined
+          if (rawMode !== undefined) {
+            if (rawMode !== 'miniapp' && rawMode !== 'system' && rawMode !== 'link') {
+              throw new Error('mode must be "miniapp", "system", or "link".')
+            }
+            mode = rawMode
+          }
+          const opened = await coreManager.openArtifact(validId, mode)
+          if (opened.mode === 'link') {
+            let parsed: URL
+            try {
+              parsed = new URL(opened.url)
+            } catch {
+              throw new Error('Unsupported artifact URL.')
+            }
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+              throw new Error('Unsupported artifact URL protocol.')
+            }
+            await shell.openExternal(parsed.toString())
+            return {
+              mode: 'link' as const,
+              artifactId: opened.artifactId,
+              url: opened.url,
+              title: opened.title,
+            }
+          }
+          if (opened.mode === 'system') {
+            // Host path stays strictly in Electron Main and is NEVER returned to Renderer.
+            const hostPath = opened.hostPath?.trim()
+            if (!hostPath || !path.isAbsolute(hostPath)) {
+              throw new Error('无法定位已授权的本地文件路径。')
+            }
+            const err = await shell.openPath(hostPath)
+            if (err) {
+              throw new Error(`系统打开文件失败：${err}`)
+            }
+            return {
+              mode: 'system' as const,
+              artifactId: opened.artifactId,
+              title: opened.title,
+              authorized: true as const,
+            }
+          }
+          return {
+            mode: 'miniapp' as const,
+            artifactId: opened.artifactId,
+            appId: opened.appId,
+            title: opened.title,
+          }
         },
       ],
       [

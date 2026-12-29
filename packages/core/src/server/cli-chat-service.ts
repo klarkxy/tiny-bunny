@@ -1322,15 +1322,16 @@ export class CliChatService {
     }
   }
 
-  async readSession(rawSessionId: string): Promise<readonly ChatMessage[]> {
+  async readSession(rawSessionId: string, limit = 200): Promise<readonly ChatMessage[]> {
     const { runtimeSessionId } = this.resolveVisibleSessionHandle(rawSessionId);
     const host = await this.requireLiveHost();
+    const boundedLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     try {
       const info = await host.cliService.getSession({ id: runtimeSessionId });
       if (!info.session || !this.isSessionVisible(info.session as unknown as Record<string, unknown>)) {
         throw new HttpError(404, 'SESSION_NOT_FOUND', `Visible session "${rawSessionId}" was not found.`);
       }
-      const resp = await host.cliService.getMessages({ id: runtimeSessionId, limit: 200 });
+      const resp = await host.cliService.getMessages({ id: runtimeSessionId, limit: boundedLimit });
       return mapUpstreamMessages((resp.messages ?? []) as unknown as Record<string, unknown>[]);
     } catch (error) {
       throw mapRuntimeError(error, 'Failed to read session messages.');

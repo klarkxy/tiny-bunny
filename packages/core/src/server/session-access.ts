@@ -269,19 +269,21 @@ function stripInternalRuntimeXmlBlocks(raw: string): string {
       continue;
     }
 
+    // Consume ONLY the unpaired `<` so an earlier `<` in prose (e.g. `a < b <task-report>...`)
+    // never swallows a subsequent internal control block's opening tag.
     if (stack.length === 0) {
-      out += raw.slice(lt, gt + 1);
+      out += '<';
     }
-    idx = gt + 1;
+    idx = lt + 1;
   }
 
   return out.replace(/\n{3,}/gu, '\n\n').trim();
 }
 
 const SENSITIVE_SECRET_PATTERNS: readonly [RegExp, string][] = [
-  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gu, 'Bearer [REDACTED]'],
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}\b/giu, '$1 [REDACTED]'],
   [/\b(?:sk|pk|api|tok|eyJ)[A-Za-z0-9._-]{16,}\b/gu, '[REDACTED_SECRET]'],
-  [/(["']?(?:api[_-]?key|ownerToken|access[_-]?token|refresh[_-]?token|authorization|secret)["']?\s*[:=]\s*["']?)([^"'\s,;}{]{6,})/giu, '$1[REDACTED]'],
+  [/(["']?(?:api[_-]?key|ownerToken|access[_-]?token|refresh[_-]?token|authorization|secret)["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic)\s+)?([^"'\s,;}{]{6,})/giu, '$1[REDACTED]'],
 ];
 
 /**
@@ -311,29 +313,78 @@ export interface RawRuntimeMessageRecord {
   readonly isSystem?: boolean;
   readonly isInternal?: boolean;
   readonly kind?: string;
+  readonly finishReason?: string;
+  readonly rawJson?: string;
+  readonly turnId?: string;
+}
+
+export interface ReadOnlyTerminalStatus {
+  readonly state: Task['state'] | 'unknown';
+  readonly label?: string;
+  readonly updatedAt: string;
+  readonly stateUnknown?: boolean;
+  readonly subjectLabel?: string;
+}
+
+function isSystemErrorRawJsonRecord(rawJson: string | undefined): boolean {
+  if (!rawJson || !rawJson.includes('system_error')) return false;
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    return (
+      parsed.msg_content_source === 'system_error' ||
+      parsed.msgContentSource === 'system_error' ||
+      parsed.kind === 'system_error' ||
+      parsed.type === 'system_error'
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function formatReadOnlyTerminalNotice(
+  terminal: ReadOnlyTerminalStatus,
+  extraSecrets?: readonly string[],
+): string {
+  const subject = terminal.subjectLabel || '该任务';
+  if (terminal.stateUnknown || terminal.state === 'unknown') {
+    return `${subject}当前原生状态未知，暂无最终答复。`;
+  }
+  if (terminal.state === 'failed') {
+    return `${subject}未产出最终答复（执行失败：${redactSensitiveText(terminal.label || '未知原因', extraSecrets)}）。`;
+  }
+  return `${subject}已停止且未产出最终答复（${redactSensitiveText(terminal.label || '已停下', extraSecrets)}）。`;
 }
 
 /**
  * Projects raw runtime messages into a whitelisted, user-safe read-only list (#33):
- * - Excludes system/developer/tool/internal messages.
+ * - Excludes system/developer/tool/internal messages, non-empty `kind`, `finishReason === 'error'`,
+ *   and `rawJson` `system_error` rows (aligned with Bunny main visibility).
  * - Strips internal runtime XML blocks (`<task-report>`, `<system-reminder>`, etc.).
- * - Redacts tokens & host credentials.
- * - Appends a clear terminal reason notice if the task ended (failed/stopped) without a final reply.
+ * - Redacts tokens & host credentials (case-insensitive Bearer/Basic, API keys, ownerToken).
+ * - Appends a clear terminal reason notice if the latest round ended (failed/stopped/unknown)
+ *   without a visible final assistant reply.
  */
 export function projectReadOnlySessionMessages(input: {
   readonly sessionId: string;
   readonly rawMessages: readonly RawRuntimeMessageRecord[];
   readonly task?: Task;
+  readonly terminalStatus?: ReadOnlyTerminalStatus;
   readonly extraSecrets?: readonly string[];
 }): readonly ChatMessage[] {
   const projected: ChatMessage[] = [];
-  let hasAssistantReply = false;
+  let hasAssistantReplyInLatestRound = false;
+  let lastTurnId: string | undefined;
 
   for (let idx = 0; idx < input.rawMessages.length; idx += 1) {
     const raw = input.rawMessages[idx];
     if (!raw || raw.isSystem === true || raw.isInternal === true || raw.msgType === 3) continue;
     const role = (raw.role ?? '').trim().toLowerCase();
     if (role !== 'user' && role !== 'assistant') continue;
+    if (typeof raw.kind === 'string' && raw.kind.trim().length > 0) continue;
+    if (role === 'assistant') {
+      if (raw.finishReason === 'error') continue;
+      if (isSystemErrorRawJsonRecord(raw.rawJson)) continue;
+    }
 
     const rawText =
       typeof raw.msgContent === 'string'
@@ -349,13 +400,18 @@ export function projectReadOnlySessionMessages(input: {
 
     const at =
       typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp) && raw.timestamp > 0
-        ? new Date(raw.timestamp).toISOString()
+        ? new Date(raw.timestamp < 1_000_000_000_000 ? raw.timestamp * 1_000 : raw.timestamp).toISOString()
         : typeof raw.timestamp === 'string' && raw.timestamp.trim()
           ? raw.timestamp.trim()
           : new Date().toISOString();
     const id = raw.msgId?.trim() ? `rt-${raw.msgId.trim()}` : `rt-${input.sessionId}-${idx}`;
+    const turnId = typeof raw.turnId === 'string' && raw.turnId.trim() ? raw.turnId.trim() : undefined;
 
     if (role === 'user') {
+      // Every new user instruction starts a fresh round whose own final reply must be evaluated
+      // independently so prior successful rounds cannot mask a later failed append round.
+      hasAssistantReplyInLatestRound = false;
+      lastTurnId = turnId;
       projected.push({
         id,
         at,
@@ -365,7 +421,10 @@ export function projectReadOnlySessionMessages(input: {
         folders: [],
       });
     } else {
-      hasAssistantReply = true;
+      if (turnId && lastTurnId && turnId !== lastTurnId) {
+        lastTurnId = turnId;
+      }
+      hasAssistantReplyInLatestRound = true;
       projected.push({
         id,
         at,
@@ -377,25 +436,34 @@ export function projectReadOnlySessionMessages(input: {
     }
   }
 
-  // If a background session ended without a final assistant reply, surface its terminal reason
-  // explicitly so the user still sees known instructions and why it stopped/failed (#33).
-  const task = input.task;
+  // If the latest round of a background task or child session ended without a visible final reply,
+  // surface its terminal reason explicitly so the user sees known instructions and why it stopped/failed (#33).
+  const terminal: ReadOnlyTerminalStatus | undefined =
+    input.terminalStatus ??
+    (input.task
+      ? {
+          state: input.task.state,
+          label: input.task.label,
+          updatedAt: input.task.updatedAt,
+          ...(input.task.stateUnknown ? { stateUnknown: true } : {}),
+          subjectLabel: '该任务',
+        }
+      : undefined);
+
   if (
-    task &&
-    !hasAssistantReply &&
-    (task.state === 'failed' || task.state === 'stopped' || task.stateUnknown)
+    terminal &&
+    !hasAssistantReplyInLatestRound &&
+    (terminal.state === 'failed' ||
+      terminal.state === 'stopped' ||
+      terminal.state === 'unknown' ||
+      terminal.stateUnknown)
   ) {
-    const reasonText = task.stateUnknown
-      ? '该任务当前原生状态未知，暂无最终答复。'
-      : task.state === 'failed'
-        ? `该任务未产出最终答复（执行失败：${redactSensitiveText(task.label || '未知原因', input.extraSecrets)}）。`
-        : `该任务已停止且未产出最终答复（${redactSensitiveText(task.label || '已停下', input.extraSecrets)}）。`;
     projected.push({
       id: `rt-end-${input.sessionId}`,
-      at: task.updatedAt,
+      at: terminal.updatedAt,
       kind: 'notice',
-      tone: task.state === 'failed' ? 'error' : 'info',
-      text: reasonText,
+      tone: terminal.state === 'failed' ? 'error' : 'info',
+      text: formatReadOnlyTerminalNotice(terminal, input.extraSecrets),
     });
   }
 

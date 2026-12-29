@@ -746,6 +746,25 @@ export interface CoreWriteMemoryProfileInput {
   readonly content: string
 }
 
+export interface CoreArtifactListQuery {
+  readonly spaceId?: string
+  readonly sessionId?: string
+  readonly role?: import('@tiny-bunny/shared-contract').ArtifactRole
+}
+
+export interface CoreArtifactListResult {
+  readonly items: readonly LibraryItem[]
+  readonly supported: boolean
+  readonly incomplete: boolean
+  readonly indexing: boolean
+  readonly indexErrorCount: number
+  readonly unsupportedReason?: string
+}
+
+export interface CoreArtifactOpenInput {
+  readonly mode?: 'miniapp' | 'system' | 'link'
+}
+
 export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknown> {
   'GET /v1/events': { query: EventSubscription; event: CoreEvent }
   'GET /v1/snapshot': Get<CoreSnapshot>
@@ -767,6 +786,13 @@ export interface CoreApi<Call extends MiniAppCall = MiniAppCall, Result = unknow
   'POST /v1/questions/:id': ById<Command<QuestionResponse>>
   'GET /v1/tasks': Get<readonly Task[]>
   'GET /v1/library': Get<readonly LibraryItem[]>
+  'GET /v1/artifacts': Get<CoreArtifactListResult, CoreArtifactListQuery>
+  'POST /v1/artifacts/:id/open': ById<
+    Command<
+      CoreArtifactOpenInput,
+      import('@tiny-bunny/shared-contract').ArtifactOpenResult
+    >
+  >
   'GET /v1/history/search': Get<readonly HistoryEntry[], { q: string }>
   'GET /v1/sessions/:id/messages': ById<Get<readonly ChatMessage[]>>
   'POST /v1/miniapps/:id/turn-over': ById<Command<DetailTurnOver>>

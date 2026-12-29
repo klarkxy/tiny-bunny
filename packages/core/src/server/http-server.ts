@@ -598,6 +598,7 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       const id = decodeSegment(match[1]);
       const rawBody = await readJsonBody(req, { optional: true });
       let mode: 'miniapp' | 'system' | 'link' | undefined;
+      let resolveSystemPath = false;
       if (rawBody !== undefined) {
         if (typeof rawBody !== 'object' || rawBody === null || Array.isArray(rawBody)) {
           throw new HttpError(400, 'VALIDATION_ERROR', 'Artifact open body must be an object.');
@@ -613,8 +614,18 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
           }
           mode = rec.mode;
         }
+        if (rec.resolveSystemPath !== undefined) {
+          if (typeof rec.resolveSystemPath !== 'boolean') {
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              'resolveSystemPath must be a boolean.',
+            );
+          }
+          resolveSystemPath = rec.resolveSystemPath;
+        }
       }
-      sendJson(res, 200, engine.openArtifact(id, mode));
+      sendJson(res, 200, engine.openArtifact(id, mode, { resolveSystemPath }));
       return;
     }
 

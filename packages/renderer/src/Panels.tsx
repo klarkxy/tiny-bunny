@@ -145,6 +145,10 @@ export interface BoardProps {
   readonly onSearch?: (query: string) => void
   readonly onOpenCliPanel?: (drawer: CliChatDrawerTab) => void
   readonly onReadTaskMessages?: (sessionId: string) => Promise<readonly ChatMessage[]>
+  readonly onOpenArtifact?: (
+    artifactId: string,
+    mode?: 'miniapp' | 'system' | 'link',
+  ) => Promise<void> | void
   readonly cliBridges?: CliBridgesBridge
   readonly onStopTask?: (taskId: string) => void
   readonly onFocusPendingCard?: () => void
@@ -163,6 +167,7 @@ export const Board = memo(function Board({
   onSearch,
   onOpenCliPanel,
   onReadTaskMessages,
+  onOpenArtifact,
   cliBridges,
   onStopTask,
   onFocusPendingCard,
@@ -304,6 +309,19 @@ export const Board = memo(function Board({
     [cliBridges],
   )
 
+  // Validate that activeSessionId still points to the task's main session or an existing child.
+  const validViewedSessionId = useMemo(() => {
+    if (!selectedTask) return null
+    if (
+      activeSessionId &&
+      (activeSessionId === selectedTask.sessionId ||
+        selectedTask.childSessions?.some(c => c.sessionId === activeSessionId))
+    ) {
+      return activeSessionId
+    }
+    return selectedTask.sessionId ?? null
+  }, [selectedTask, activeSessionId])
+
   // Reset and lazily load read-only messages only when switching selected task.
   useEffect(() => {
     msgSeqRef.current += 1
@@ -322,6 +340,21 @@ export const Board = memo(function Board({
       void loadTaskMessages(selectedTask.sessionId)
     }
   }, [selectedTask?.id, selectedTask?.sessionId, loadTaskMessages])
+
+  // If the currently viewed child session disappears from `selectedTask.childSessions`,
+  // fall back immediately to the main task session and reload its messages cleanly.
+  useEffect(() => {
+    if (!selectedTask) return
+    if (activeSessionId && activeSessionId !== validViewedSessionId) {
+      setActiveSessionId(validViewedSessionId)
+      if (validViewedSessionId && onReadTaskMessagesRef.current) {
+        void loadTaskMessages(validViewedSessionId)
+      } else {
+        setTaskMessages([])
+        setMessagesError(null)
+      }
+    }
+  }, [selectedTask, activeSessionId, validViewedSessionId, loadTaskMessages])
 
   const term = query.trim().toLowerCase()
   const historyResults = onSearch
@@ -359,7 +392,7 @@ export const Board = memo(function Board({
     })
     const deliverableEntries = artifactEntries.filter(entry => entry.role !== 'evidence')
     const evidenceEntries = artifactEntries.filter(entry => entry.role === 'evidence')
-    const viewedSessionId = activeSessionId ?? selectedTask.sessionId ?? null
+    const viewedSessionId = validViewedSessionId
     const viewingChild =
       viewedSessionId && viewedSessionId !== selectedTask.sessionId
         ? selectedTask.childSessions?.find(c => c.sessionId === viewedSessionId) ?? null
@@ -666,11 +699,37 @@ export const Board = memo(function Board({
                               <button
                                 type="button"
                                 className="mini-btn primary-soft"
-                                onClick={() => enter(linkedApp)}
+                                onClick={() =>
+                                  onOpenArtifact
+                                    ? void onOpenArtifact(ref.id, 'miniapp')
+                                    : enter(linkedApp)
+                                }
                               >
                                 用 {linkedApp.name} 打开继续改 <ChevronRight size={13} />
                               </button>
                             )}
+                            {!unavailable && libItem?.kind === 'link' && onOpenArtifact && (
+                              <button
+                                type="button"
+                                className="mini-btn primary-soft"
+                                onClick={() => void onOpenArtifact(ref.id, 'link')}
+                              >
+                                打开链接 <ChevronRight size={13} />
+                              </button>
+                            )}
+                            {!unavailable &&
+                              !linkedApp &&
+                              libItem?.kind !== 'link' &&
+                              libItem?.openable === 'system' &&
+                              onOpenArtifact && (
+                                <button
+                                  type="button"
+                                  className="mini-btn primary-soft"
+                                  onClick={() => void onOpenArtifact(ref.id, 'system')}
+                                >
+                                  打开文件 <ChevronRight size={13} />
+                                </button>
+                              )}
                             {onTellBunny && (
                               <button
                                 type="button"
@@ -907,7 +966,9 @@ export const Board = memo(function Board({
                 type="button"
                 className="row"
                 key={item.id}
-                onClick={() => enter(app)}
+                onClick={() =>
+                  onOpenArtifact ? void onOpenArtifact(item.id, 'miniapp') : enter(app)
+                }
               >
                 {body}
                 <ChevronRight className="ml-auto" />
@@ -926,8 +987,29 @@ export const Board = memo(function Board({
                     {' · '}
                     {item.createdAt.slice(0, 16).replace('T', ' ')}
                   </p>
-                  {onTellBunny && (
-                    <div className="account-actions" style={{ marginTop: 6 }}>
+                  <div className="account-actions" style={{ marginTop: 6 }}>
+                    {!unavailable && item.kind === 'link' && onOpenArtifact && (
+                      <button
+                        type="button"
+                        className="mini-btn primary-soft"
+                        onClick={() => void onOpenArtifact(item.id, 'link')}
+                      >
+                        打开链接
+                      </button>
+                    )}
+                    {!unavailable &&
+                      item.kind !== 'link' &&
+                      item.openable === 'system' &&
+                      onOpenArtifact && (
+                        <button
+                          type="button"
+                          className="mini-btn primary-soft"
+                          onClick={() => void onOpenArtifact(item.id, 'system')}
+                        >
+                          打开文件
+                        </button>
+                      )}
+                    {onTellBunny && (
                       <button
                         type="button"
                         className="mini-btn"
@@ -935,8 +1017,8 @@ export const Board = memo(function Board({
                       >
                         交给 Bunny
                       </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
               </details>
             )

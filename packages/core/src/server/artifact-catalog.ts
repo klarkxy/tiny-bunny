@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 import type {
@@ -16,7 +16,7 @@ import type { CliArtifactPage, CliArtifactQuery } from '@mavis/local-runtime-v2/
 import { HttpError } from './validation.js';
 
 const ARTIFACT_PAGE_LIMIT = 200;
-const MAX_ARTIFACT_PAGES = 5;
+const MAX_ARTIFACT_PAGES = 50;
 
 export interface ArtifactCatalogCliService {
   listArtifacts?(query?: CliArtifactQuery): Promise<CliArtifactPage>;
@@ -93,6 +93,8 @@ export type AuthorizedArtifactOpenResult =
       readonly artifactId: string;
       readonly title: string;
       readonly authorized: true;
+      /** Populated ONLY for trusted Electron Main system-open execution; NEVER sent to Renderer. */
+      readonly hostPath?: string;
     };
 
 function isHttpLink(raw: string): boolean {
@@ -179,9 +181,16 @@ export function verifyLocalFileBoundary(
 
   try {
     const realFile = realpathSync(candidate);
+    // Pin each authorized root to its fixed canonical path; reject roots that were swapped to
+    // symlinks pointing elsewhere so redirecting an authorized directory cannot bypass boundary.
     const realAllowed = allowedRoots.some((root) => {
       try {
-        return isPathInsideRoot(realFile, realpathSync(root));
+        const pinnedRoot = normalizeCanonicalPath(root);
+        const currentRealRoot = normalizeCanonicalPath(realpathSync(root));
+        if (currentRealRoot !== pinnedRoot) {
+          return false;
+        }
+        return isPathInsideRoot(realFile, pinnedRoot);
       } catch {
         return false;
       }
@@ -197,6 +206,14 @@ export function verifyLocalFileBoundary(
       return {
         fileStatus: 'unavailable',
         unavailableReason: '目标路径不是常规文件。',
+      };
+    }
+    try {
+      accessSync(realFile, fsConstants.R_OK);
+    } catch {
+      return {
+        fileStatus: 'unavailable',
+        unavailableReason: '当前进程缺少读取该文件的权限，已拒绝访问。',
       };
     }
     return { fileStatus: 'available', resolvedPath: realFile };
@@ -631,6 +648,7 @@ export function resolveAuthorizedArtifactOpen(input: {
   readonly record?: CoreArtifactRecord;
   readonly fallbackLibraryItem?: LibraryItem;
   readonly preferredMode?: 'miniapp' | 'system' | 'link';
+  readonly resolveSystemPath?: boolean;
   readonly miniapps: readonly MiniApp[];
   readonly authorizedFolderPaths: readonly string[];
 }): AuthorizedArtifactOpenResult {
@@ -702,6 +720,7 @@ export function resolveAuthorizedArtifactOpen(input: {
       artifactId: item.id,
       title: item.title,
       authorized: true,
+      ...(input.resolveSystemPath && recheck.resolvedPath ? { hostPath: recheck.resolvedPath } : {}),
     };
   }
 
@@ -719,5 +738,6 @@ export function resolveAuthorizedArtifactOpen(input: {
     artifactId: item.id,
     title: item.title,
     authorized: true,
+    ...(input.resolveSystemPath && recheck.resolvedPath ? { hostPath: recheck.resolvedPath } : {}),
   };
 }

@@ -496,8 +496,29 @@ async function run(): Promise<void> {
           msgId: 'u-1',
           role: 'user',
           msgContent:
-            '<system-reminder>internal prompt</system-reminder>请帮我重构任务看板，测试 token Bearer super-secret-token-123456',
+            '<system-reminder>internal prompt</system-reminder>请帮我重构任务看板（score < 10 <task-report>UNPAIRED_LT_LEAK</task-report>），测试 token Bearer super-secret-token-123456 以及 authorization: bearer lower-secret-token-9999',
           timestamp: baseTime + 500,
+        },
+        {
+          msgId: 'a-kind-internal',
+          role: 'assistant',
+          kind: 'internal_thought',
+          msgContent: 'INTERNAL_KIND_SHOULD_NOT_LEAK',
+          timestamp: baseTime + 750,
+        },
+        {
+          msgId: 'a-finish-err',
+          role: 'assistant',
+          finishReason: 'error',
+          msgContent: 'FINISH_ERROR_SHOULD_NOT_LEAK',
+          timestamp: baseTime + 800,
+        },
+        {
+          msgId: 'a-sys-err',
+          role: 'assistant',
+          rawJson: JSON.stringify({ msg_content_source: 'system_error' }),
+          msgContent: 'SYSTEM_ERROR_SHOULD_NOT_LEAK',
+          timestamp: baseTime + 850,
         },
         {
           msgId: 'a-1',
@@ -520,19 +541,47 @@ async function run(): Promise<void> {
           timestamp: baseTime + 900,
         },
       ],
+      'child-failed': [
+        {
+          msgId: 'cfu-1',
+          role: 'user',
+          msgContent: '子会话：执行冒烟检查',
+          timestamp: baseTime + 650,
+        },
+      ],
       'task-failed-no-reply': [
+        // Round 1 succeeded, then Round 2 (append) failed with only system_error / internal XML!
+        {
+          msgId: 'fu-0',
+          role: 'user',
+          msgContent: '第一轮预检',
+          timestamp: baseTime + 500,
+        },
+        {
+          msgId: 'fa-0',
+          role: 'assistant',
+          msgContent: '第一轮预检已完成。',
+          timestamp: baseTime + 600,
+        },
         {
           msgId: 'fu-1',
           role: 'user',
           msgContent: '帮我抓取外部站点数据',
           timestamp: baseTime + 700,
         },
-        // Only internal XML assistant row -> no user-visible final assistant reply!
+        // Only internal XML + system_error assistant rows -> Round 2 has NO visible final reply!
         {
           msgId: 'fa-internal',
           role: 'assistant',
           msgContent: '<task-report>internal failure marker</task-report>',
           timestamp: baseTime + 800,
+        },
+        {
+          msgId: 'fa-sys-err',
+          role: 'assistant',
+          finishReason: 'error',
+          msgContent: 'raw error payload',
+          timestamp: baseTime + 850,
         },
       ],
       'task-archived-01': [
@@ -622,6 +671,14 @@ async function run(): Promise<void> {
                     status: { statusType: 1 },
                     updatedAtMs: baseTime + 100_400,
                   },
+                  {
+                    sessionId: 'child-failed',
+                    parentSessionId: 'task-001',
+                    agentName: 'worker-lite',
+                    title: '子执行：失败检查',
+                    status: { statusType: 2 },
+                    updatedAtMs: baseTime + 100_450,
+                  },
                 ],
               },
               {
@@ -670,18 +727,24 @@ async function run(): Promise<void> {
         },
         listSessions: async () => ({
           sessions: [
+            // Normal-looking records (no worker/subagent sessionKind) so this specifically verifies
+            // our new `isBackgroundTaskSessionId` filter rather than pre-existing sessionKind filtering!
             {
               sessionId: 'task-001',
               title: '重构任务看板',
               agentName: 'mavis',
-              sessionKind: 'worker',
               updatedAt: baseTime,
             },
             {
               sessionId: 'child-a',
               title: '子执行：接口设计',
-              agentName: 'worker-lite',
-              sessionKind: 'subagent',
+              agentName: 'mavis',
+              updatedAt: baseTime,
+            },
+            {
+              sessionId: 'visible-control-sess',
+              title: '普通可见会话对照',
+              agentName: 'mavis',
               updatedAt: baseTime,
             },
           ],
@@ -727,9 +790,10 @@ async function run(): Promise<void> {
 
     // Supervisor children nested under task-001; single completed child NEVER closes parent card; unrelated same-title excluded
     assert.equal(task001.state, 'running');
-    assert.equal(task001.childSessions?.length, 2);
+    assert.equal(task001.childSessions?.length, 3);
     assert.ok(task001.childSessions?.some((c) => c.sessionId === 'child-a' && c.state === 'completed' && c.readOnly === true));
     assert.ok(task001.childSessions?.some((c) => c.sessionId === 'child-b' && c.state === 'running' && c.readOnly === true));
+    assert.ok(task001.childSessions?.some((c) => c.sessionId === 'child-failed' && c.state === 'failed' && c.readOnly === true));
     assert.ok(!tasks.some((t) => t.id === 'child-a' || t.id === 'child-b'), 'Child sessions must not appear as top-level task cards');
     assert.ok(!task001.childSessions?.some((c) => c.sessionId === 'unrelated-same-title'), 'Unrelated same-title session must not attach as child');
 
@@ -910,6 +974,60 @@ async function run(): Promise<void> {
       .find((i) => i.id === 'art-revocable-folder');
     assert.equal(revokedLibItem?.fileStatus, 'unavailable');
 
+    // Re-granting the same folder must immediately restore fileStatus='available' and allow open (200)!
+    const regrantRes = await httpReq(server, 'POST', '/v1/folders/grants', {
+      folder: { id: 'folder-revocable', name: 'granted-folder', kind: 'folder' },
+      path: grantedFolderDir,
+      access: 'read',
+    });
+    assert.equal(regrantRes.status, 200);
+    const restoredLibItem = (await httpReq(server, 'GET', '/v1/library'))
+      .json<LibraryItem[]>()
+      .find((i) => i.id === 'art-revocable-folder');
+    assert.equal(restoredLibItem?.fileStatus, 'available', 'Re-granting folder must restore artifact availability');
+    assert.equal(
+      (await httpReq(server, 'POST', '/v1/artifacts/art-revocable-folder/open', {})).status,
+      200,
+    );
+
+    // Fresh Core install with NO `defaultWorkspaceDir` and NO folder grants still allows artifacts
+    // inside Core's own managed `dataDir/workspace` (while blocking sibling files in `dataDir`).
+    const freshDefaultDataDir = path.join(tempRoot, 'fresh-default-ws-data');
+    mkdirSync(freshDefaultDataDir, { recursive: true });
+    const freshDefaultServer = await startCoreServer({
+      dataDir: freshDefaultDataDir,
+      runtimeMode: 'offline',
+    });
+    try {
+      const defaultWsFile = path.join(freshDefaultDataDir, 'workspace', 'default-ws-report.md');
+      writeFileSync(defaultWsFile, '# Default Managed Workspace Report\n', 'utf8');
+      freshDefaultServer.engine.registerMiniAppArtifact({
+        id: 'art-default-ws',
+        appId: 'demo-miniapp',
+        title: 'default-ws-report.md',
+        pathOrUrl: defaultWsFile,
+        workspaceDir: path.join(freshDefaultDataDir, 'workspace'),
+      });
+      assert.equal(
+        (await httpReq(freshDefaultServer, 'POST', '/v1/artifacts/art-default-ws/open', {})).status,
+        200,
+        'Fresh install without external folder grants must allow deliverables in Core-managed dataDir/workspace',
+      );
+      const privateStateFile = path.join(freshDefaultDataDir, 'state.json');
+      assert.throws(
+        () =>
+          freshDefaultServer.engine.registerMiniAppArtifact({
+            id: 'art-private-datadir',
+            appId: 'demo-miniapp',
+            title: 'state.json',
+            pathOrUrl: privateStateFile,
+          }),
+        /边界|授权|拒绝|ARTIFACT_UNAUTHORIZED/u,
+      );
+    } finally {
+      await freshDefaultServer.close();
+    }
+
     // MiniApp deliverable enters the SAME shared drawer (`board.library`), while missing/outside inputs (even with forged workspaceDir!) are rejected!
     const miniAppLibItem = server.engine.registerMiniAppArtifact({
       id: 'art-from-miniapp',
@@ -963,7 +1081,12 @@ async function run(): Promise<void> {
     assert.ok(!combinedTask001Text.includes('raw tool stdout'));
     assert.ok(!combinedTask001Text.includes('<system-reminder>'));
     assert.ok(!combinedTask001Text.includes('<task-report'));
+    assert.ok(!combinedTask001Text.includes('UNPAIRED_LT_LEAK'), 'Unpaired `<` before `<task-report>` must NOT leak control block');
+    assert.ok(!combinedTask001Text.includes('INTERNAL_KIND_SHOULD_NOT_LEAK'), 'Non-empty kind assistant rows must be excluded');
+    assert.ok(!combinedTask001Text.includes('FINISH_ERROR_SHOULD_NOT_LEAK'), 'finishReason=error rows must be excluded');
+    assert.ok(!combinedTask001Text.includes('SYSTEM_ERROR_SHOULD_NOT_LEAK'), 'system_error rawJson rows must be excluded');
     assert.ok(!combinedTask001Text.includes('super-secret-token-123456'), 'Bearer token must be redacted');
+    assert.ok(!combinedTask001Text.includes('lower-secret-token-9999'), 'Lowercase bearer token must be redacted');
     assert.ok(!combinedTask001Text.includes('sk-secretkey1234567890abcdef'), 'API key must be redacted');
     assert.ok(!combinedTask001Text.includes(ownerToken), 'Core ownerToken must be redacted');
     assert.ok(combinedTask001Text.includes('已完成第一阶段拆分'));
@@ -973,6 +1096,15 @@ async function run(): Promise<void> {
     const childMsgs = childMsgsRes.json<ChatMessage[]>();
     assert.equal(childMsgs.length, 2);
     assert.ok(!childMsgs.map((m) => ('text' in m ? m.text : '')).join('\n').includes('<wake>'));
+
+    // Failed child session with no final reply must surface its OWN independent child terminal notice
+    const childFailedMsgsRes = await httpReq(server, 'GET', '/v1/sessions/child-failed/messages');
+    assert.equal(childFailedMsgsRes.status, 200);
+    const childFailedMsgs = childFailedMsgsRes.json<ChatMessage[]>();
+    assert.ok(
+      childFailedMsgs.some((m) => m.kind === 'notice' && m.text.includes('该子会话未产出最终答复')),
+      'Failed child session with no assistant reply must show independent child terminal notice',
+    );
 
     const archivedMsgsRes = await httpReq(server, 'GET', '/v1/sessions/task-archived-01/messages');
     assert.equal(archivedMsgsRes.status, 200);
@@ -1021,10 +1153,12 @@ async function run(): Promise<void> {
       assert.equal(res.json<{ error: { code: string } }>().error.code, 'SESSION_READ_ONLY', `${label} code must be SESSION_READ_ONLY`);
     }
 
-    // Background task & child sessions NEVER leak into visible CLI sessions list
+    // Background task & child sessions NEVER leak into visible CLI sessions list (while control visible session DOES appear!)
     const visibleSessionsRes = await httpReq(server, 'GET', '/v1/cli/chat/sessions');
     assert.equal(visibleSessionsRes.status, 200);
-    assert.equal(visibleSessionsRes.json<{ sessions: unknown[] }>().sessions.length, 0);
+    const visibleSessions = visibleSessionsRes.json<{ sessions: Array<{ title: string }> }>().sessions;
+    assert.equal(visibleSessions.length, 1, 'Only the normal visible control session must appear; task-001 and child-a must be filtered by background-task index');
+    assert.equal(visibleSessions[0]?.title, '普通可见会话对照');
 
     // 3c. Fail-closed for unknown / forged / Cron / unregistered miniapp / invalid limit query
     assert.equal((await httpReq(server, 'GET', '/v1/sessions/unknown-session-xyz/messages')).status, 404);
@@ -1082,6 +1216,12 @@ async function run(): Promise<void> {
     const bunnyAllText = snapFinal.state.bunny.messages.map((m) => ('text' in m ? m.text : '')).join('\n');
     assert.ok(!bunnyAllText.includes('已完成第一阶段拆分'), 'Reading background task session must never leak into Bunny main conversation');
 
+    // Verify `?limit=` is respected on Bunny main and MiniApp conversations as well
+    const bunnyLimited = (await httpReq(server, 'GET', '/v1/sessions/bunny/messages?limit=1')).json<ChatMessage[]>();
+    assert.equal(bunnyLimited.length, 1, '?limit=1 must bound returned Bunny main messages');
+    const miniAppLimited = (await httpReq(server, 'GET', '/v1/sessions/miniapp:demo-miniapp/messages?limit=1')).json<ChatMessage[]>();
+    assert.equal(miniAppLimited.length, 1, '?limit=1 must bound returned MiniApp messages');
+
     pass('Group 3 (#33): Read-only Board inspection (XML/secret redaction, 503 failure), all write paths 403, fail-closed 404, independent approve/stop, writable Bunny & MiniApp');
 
     // =========================================================================
@@ -1096,11 +1236,28 @@ async function run(): Promise<void> {
       defaultWorkspaceDir: workspaceDir,
     });
 
+    // IMMEDIATELY after restart (BEFORE any live sync!), verify persisted background task & child
+    // sessions are already write-protected (403) and offline uncached history returns explicit 503!
+    const writeAfterRestartRes = await httpReq(restartedServer, 'POST', '/v1/conversations/child-a/messages', {
+      requestId: 'req-restart-ro',
+      text: '重启后首次同步前尝试写入子会话',
+      attachments: [],
+      folders: [],
+    });
+    assert.equal(writeAfterRestartRes.status, 403);
+    assert.equal(writeAfterRestartRes.json<{ error: { code: string } }>().error.code, 'SESSION_READ_ONLY');
+    const offlineUncachedHistoryRes = await httpReq(restartedServer, 'GET', '/v1/sessions/task-001/messages');
+    assert.equal(
+      offlineUncachedHistoryRes.status,
+      503,
+      'Offline uncached background task history must return explicit 503 HISTORY_UNAVAILABLE instead of 200 []',
+    );
+
     const restartedTasks = (await httpReq(restartedServer, 'GET', '/v1/tasks')).json<Task[]>();
     assert.equal(restartedTasks.length, 65, 'All 65 tasks must survive Core restart');
     const restartedTask001 = restartedTasks.find((t) => t.id === 'task-001');
     assert.equal(restartedTask001?.spaceId, 'space-alpha');
-    assert.equal(restartedTask001?.childSessions?.length, 2);
+    assert.equal(restartedTask001?.childSessions?.length, 3);
 
     const restartedLibrary = (await httpReq(restartedServer, 'GET', '/v1/library')).json<LibraryItem[]>();
     assert.equal(restartedLibrary.length, 68, 'All 66 catalog items + 2 MiniApp deliverables must survive Core restart');
@@ -1130,7 +1287,8 @@ async function run(): Promise<void> {
     restartedInternal.bunnyMainSessionId = 'bunny-root-2';
     restartedInternal.bunnyAgentName = 'bunny';
 
-    // Partial pagination failure (page 2 throws) must NEVER silently prune previously synced page-2 items!
+    // Partial pagination failure (page 2 throws) + transient getSessionTree throw must NEVER wipe
+    // previously synced page-2 items OR previously synced childSessions!
     await restartedInternal.syncTasksFromLiveRuntime({
       cliService: {
         listBunnySpaces: async () => [
@@ -1138,6 +1296,9 @@ async function run(): Promise<void> {
           { id: 'space-beta', name: 'demo-app' },
         ],
         listBunnyAssignmentStatuses: async () => [liveStatuses[0]!, liveStatuses[1]!],
+        getSessionTree: async () => {
+          throw new Error('transient session tree error');
+        },
         listArtifacts: async (query?: { cursor?: string }) => {
           if (!query?.cursor) {
             return {
@@ -1153,6 +1314,14 @@ async function run(): Promise<void> {
         },
       },
     });
+    const task001AfterTreeErr = (await httpReq(restartedServer, 'GET', '/v1/tasks'))
+      .json<Task[]>()
+      .find((t) => t.id === 'task-001');
+    assert.equal(
+      task001AfterTreeErr?.childSessions?.length,
+      3,
+      'Transient getSessionTree error must preserve existing childSessions',
+    );
     const libraryAfterPartialFail = (await httpReq(restartedServer, 'GET', '/v1/library')).json<LibraryItem[]>();
     assert.ok(
       libraryAfterPartialFail.some((i) => i.id === 'art-batch-55'),
@@ -1171,7 +1340,8 @@ async function run(): Promise<void> {
       'Page-2 failure must keep private host path intact so preserved page-2 item stays openable',
     );
 
-    // After a COMPLETE live catalog sync (hasMore: false) that drops previously catalog-managed items, prune them while keeping manual/MiniApp items!
+    // After a COMPLETE live catalog sync (hasMore: false) that drops previously catalog-managed items,
+    // prune them from BOTH board.library AND unprojected historical tasks (e.g. task-002)!
     await restartedInternal.syncTasksFromLiveRuntime({
       cliService: {
         listBunnySpaces: async () => [{ id: 'space-alpha', name: 'demo-app' }],
@@ -1189,16 +1359,13 @@ async function run(): Promise<void> {
     assert.ok(prunedLibrary.some((i) => i.id === 'art-report'), 'Active catalog item must stay');
     assert.ok(!prunedLibrary.some((i) => i.id === 'art-table'), 'Removed catalog item must be pruned after restart');
     assert.ok(prunedLibrary.some((i) => i.id === 'art-from-miniapp'), 'Non-catalog MiniApp deliverable must survive catalog prune');
-
-    // Even immediately after restart (before any live sync), persisted background task & child sessions remain write-protected (403)
-    const writeAfterRestartRes = await httpReq(restartedServer, 'POST', '/v1/conversations/child-a/messages', {
-      requestId: 'req-restart-ro',
-      text: '重启后尝试写入子会话',
-      attachments: [],
-      folders: [],
-    });
-    assert.equal(writeAfterRestartRes.status, 403);
-    assert.equal(writeAfterRestartRes.json<{ error: { code: string } }>().error.code, 'SESSION_READ_ONLY');
+    const unprojectedTask002 = (await httpReq(restartedServer, 'GET', '/v1/tasks'))
+      .json<Task[]>()
+      .find((t) => t.id === 'task-002');
+    assert.ok(
+      !unprojectedTask002?.artifacts.some((a) => a.id === 'art-table'),
+      'Complete catalog sync must also prune removed refs from unprojected historical tasks',
+    );
 
     pass('Group 4: Tasks, Spaces, child sessions, Artifact Library, and read-only session guards persist across Core restart');
     console.log('ALL W2 BOARD / ARTIFACTS / SESSION-ACCESS CHECKS PASSED');

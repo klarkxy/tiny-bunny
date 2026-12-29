@@ -49,6 +49,25 @@ export interface Task {
   stateUnknown?: boolean
 }
 export type ArtifactOpenMode = 'miniapp' | 'system' | 'link' | 'unavailable'
+export type ArtifactOpenResult =
+  | {
+      readonly mode: 'miniapp'
+      readonly artifactId: string
+      readonly appId: string
+      readonly title: string
+    }
+  | {
+      readonly mode: 'link'
+      readonly artifactId: string
+      readonly url: string
+      readonly title: string
+    }
+  | {
+      readonly mode: 'system'
+      readonly artifactId: string
+      readonly title: string
+      readonly authorized: true
+    }
 export interface LibraryItem extends ArtifactRef {
   kind: ArtifactKind
   source: Source

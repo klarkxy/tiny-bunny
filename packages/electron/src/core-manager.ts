@@ -1905,6 +1905,30 @@ export class CoreManager {
     return this.request<readonly LibraryItem[]>('GET', '/v1/library')
   }
 
+  openArtifact(
+    artifactId: string,
+    mode?: 'miniapp' | 'system' | 'link',
+  ): Promise<
+    | { readonly mode: 'miniapp'; readonly artifactId: string; readonly appId: string; readonly title: string }
+    | { readonly mode: 'link'; readonly artifactId: string; readonly url: string; readonly title: string }
+    | {
+        readonly mode: 'system'
+        readonly artifactId: string
+        readonly title: string
+        readonly authorized: true
+        readonly hostPath?: string
+      }
+  > {
+    return this.request(
+      'POST',
+      `/v1/artifacts/${encodeURIComponent(artifactId)}/open`,
+      {
+        ...(mode ? { mode } : {}),
+        resolveSystemPath: true,
+      },
+    )
+  }
+
   searchHistory(q: string): Promise<readonly HistoryEntry[]> {
     return this.request<readonly HistoryEntry[]>(
       'GET',

@@ -765,6 +765,50 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     [liveBridge],
   )
 
+  const boardMiniAppsRef = useRef(liveShell.board.miniapps)
+  boardMiniAppsRef.current = liveShell.board.miniapps
+
+  const handleOpenArtifact = useCallback(
+    async (artifactId: string, mode?: 'miniapp' | 'system' | 'link') => {
+      if (!liveBridge.openArtifact) {
+        notify('当前运行环境暂不支持打开成果。')
+        return
+      }
+      try {
+        const opened = await liveBridge.openArtifact(artifactId, mode)
+        if (opened.mode === 'miniapp') {
+          const targetApp = boardMiniAppsRef.current.find(a => a.id === opened.appId)
+          if (targetApp) {
+            enter(targetApp)
+            const targetKey = toConversationKey(targetApp.id)
+            setDrafts(prev =>
+              prev[targetKey]
+                ? prev
+                : { ...prev, [targetKey]: `请帮我基于成果「${opened.title}」继续修改：` },
+            )
+          } else {
+            notify(`未找到可用小程序「${opened.appId}」`)
+          }
+        } else if (opened.mode === 'link') {
+          notify(`已在浏览器打开「${opened.title}」`)
+        } else {
+          notify(`已打开「${opened.title}」`)
+        }
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '打开成果失败')
+        void Promise.all([liveBridge.listLibrary(), liveBridge.listTasks()])
+          .then(([library, tasks]) => {
+            setLiveShell(prev => ({
+              ...prev,
+              board: { ...prev.board, library, tasks },
+            }))
+          })
+          .catch(() => undefined)
+      }
+    },
+    [liveBridge, enter],
+  )
+
   const handleSearchHistory = useCallback(
     (q: string) => {
       void refreshHistory(q)
@@ -1793,6 +1837,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             onSearch={handleSearchHistory}
             onOpenCliPanel={openChatDrawer}
             onReadTaskMessages={handleReadTaskMessages}
+            onOpenArtifact={liveBridge.openArtifact ? handleOpenArtifact : undefined}
             cliBridges={liveBridge.cliBridges}
             onStopTask={hasRealtime ? handleStopTask : undefined}
             onFocusPendingCard={handleFocusPendingCard}

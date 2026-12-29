@@ -15,6 +15,7 @@ import type {
  * while still keeping each projection pass bounded and fast.
  */
 export const BOARD_TASK_FETCH_LIMIT = 500;
+const BOARD_TASK_EXPANDED_FETCH_LIMIT = 2000;
 const SESSION_TREE_PAGE_LIMIT = 200;
 const MAX_SESSION_TREE_PAGES = 10;
 
@@ -85,6 +86,7 @@ export interface BoardProjectionResult {
   readonly spaceNamesById: ReadonlyMap<string, string>;
   readonly discoveredRootSessionIds: readonly string[];
   readonly hasOpenTasks: boolean;
+  readonly incomplete: boolean;
 }
 
 const KNOWN_ASSIGNMENT_STATES = new Set([
@@ -278,11 +280,14 @@ interface RawTreeNode {
 async function fetchPaginatedSessionTree(
   cliService: BoardProjectionCliService,
   agentName?: string,
-): Promise<readonly RawTreeNode[]> {
-  if (typeof cliService.getSessionTree !== 'function') return [];
+): Promise<{ readonly nodes: readonly RawTreeNode[]; readonly complete: boolean }> {
+  if (typeof cliService.getSessionTree !== 'function') {
+    return { nodes: [], complete: false };
+  }
   const collected = new Map<string, RawTreeNode>();
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
+  let complete = true;
 
   for (let page = 0; page < MAX_SESSION_TREE_PAGES; page += 1) {
     let resp;
@@ -295,6 +300,7 @@ async function fetchPaginatedSessionTree(
         ...(cursor ? { cursor } : {}),
       });
     } catch {
+      complete = false;
       break;
     }
 
@@ -334,14 +340,18 @@ async function fetchPaginatedSessionTree(
     }
 
     const nextCursor = typeof resp?.nextCursor === 'string' ? resp.nextCursor.trim() : '';
-    if (!resp?.hasMore || !nextCursor || seenCursors.has(nextCursor)) {
+    if (!resp?.hasMore) {
+      break;
+    }
+    if (!nextCursor || seenCursors.has(nextCursor) || page === MAX_SESSION_TREE_PAGES - 1) {
+      complete = false;
       break;
     }
     seenCursors.add(nextCursor);
     cursor = nextCursor;
   }
 
-  return [...collected.values()];
+  return { nodes: [...collected.values()], complete };
 }
 
 /**
@@ -352,6 +362,7 @@ function buildChildSessionsIndex(
   treeNodes: readonly RawTreeNode[],
   primaryTaskIds: ReadonlySet<string>,
   existingById: ReadonlyMap<string, Task>,
+  treeComplete: boolean,
 ): {
   readonly childrenByTaskId: Map<string, TaskChildSession[]>;
   readonly childToTaskId: Map<string, string>;
@@ -379,7 +390,7 @@ function buildChildSessionsIndex(
     }
     const queue = [...(childrenByParent.get(taskId) ?? [])];
     const visited = new Set<string>([taskId]);
-    const descendants: TaskChildSession[] = [];
+    const descendantsById = new Map<string, TaskChildSession>();
 
     while (queue.length > 0) {
       const current = queue.shift()!;
@@ -391,7 +402,7 @@ function buildChildSessionsIndex(
 
       childToTaskId.set(current.sessionId, taskId);
       const existingChild = existingChildrenById.get(current.sessionId);
-      descendants.push({
+      descendantsById.set(current.sessionId, {
         sessionId: current.sessionId,
         title: current.title || current.agentName || current.sessionId,
         ...(current.agentName ? { agentName: current.agentName } : {}),
@@ -410,7 +421,19 @@ function buildChildSessionsIndex(
       }
     }
 
-    if (descendants.length > 0) {
+    // If any session-tree query was incomplete/failed, preserve previously confirmed child
+    // sessions merged with freshly observed nodes so transient failures never wipe Task Detail.
+    if (!treeComplete) {
+      for (const prevChild of existingParent?.childSessions ?? []) {
+        if (!descendantsById.has(prevChild.sessionId) && !primaryTaskIds.has(prevChild.sessionId)) {
+          descendantsById.set(prevChild.sessionId, prevChild);
+          childToTaskId.set(prevChild.sessionId, taskId);
+        }
+      }
+    }
+
+    if (descendantsById.size > 0) {
+      const descendants = [...descendantsById.values()];
       descendants.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
       childrenByTaskId.set(taskId, descendants);
     }
@@ -450,7 +473,9 @@ export async function projectBoardTasksFromRuntime(
     if (trimmed) rootIdSet.add(trimmed);
   }
 
-  const bunnyTreeNodes = await fetchPaginatedSessionTree(cliService, bunnyAgentName);
+  const bunnyTree = await fetchPaginatedSessionTree(cliService, bunnyAgentName);
+  const bunnyTreeNodes = bunnyTree.nodes;
+  let projectionIncomplete = !bunnyTree.complete && typeof cliService.getSessionTree === 'function';
   for (const node of bunnyTreeNodes) {
     if (!node.parentSessionId && node.agentName === bunnyAgentName) {
       rootIdSet.add(node.sessionId);
@@ -458,12 +483,21 @@ export async function projectBoardTasksFromRuntime(
   }
   const allRootIds = [...rootIdSet];
 
-  // 3. Query authoritative Assignment statuses (spans all roots & spaces, limit >= 500)
-  //    AND dispatched task sessions (also covers archived/historical tasks across old roots).
+  // 3. Query authoritative Assignment statuses (spans all roots & spaces, limit >= 500, expanding
+  //    up to 2000 if saturated) AND dispatched task sessions (per-root fallback if saturated).
   const statusBySessionId = new Map<string, CliBunnyAssignmentStatus>();
   const hasAssignmentStatusApi = typeof cliService.listBunnyAssignmentStatuses === 'function';
   if (hasAssignmentStatusApi) {
-    const statuses = await cliService.listBunnyAssignmentStatuses!(bunnyAgentName, fetchLimit);
+    let statuses = await cliService.listBunnyAssignmentStatuses!(bunnyAgentName, fetchLimit);
+    if (statuses.length >= fetchLimit && fetchLimit < BOARD_TASK_EXPANDED_FETCH_LIMIT) {
+      const expanded = await cliService
+        .listBunnyAssignmentStatuses!(bunnyAgentName, BOARD_TASK_EXPANDED_FETCH_LIMIT)
+        .catch(() => statuses);
+      statuses = expanded;
+      if (expanded.length >= BOARD_TASK_EXPANDED_FETCH_LIMIT) {
+        projectionIncomplete = true;
+      }
+    }
     for (const status of statuses) {
       const sid = status.sessionId?.trim();
       if (sid) {
@@ -474,9 +508,42 @@ export async function projectBoardTasksFromRuntime(
 
   const dispatchedBySessionId = new Map<string, CliDispatchedTaskSession>();
   if (typeof cliService.listDispatchedTaskSessions === 'function' && allRootIds.length > 0) {
-    const dispatched = hasAssignmentStatusApi
-      ? await cliService.listDispatchedTaskSessions(allRootIds, fetchLimit).catch(() => [])
+    let dispatchedFailed = false;
+    let dispatched = hasAssignmentStatusApi
+      ? await cliService.listDispatchedTaskSessions(allRootIds, fetchLimit).catch(() => {
+          dispatchedFailed = true;
+          return [];
+        })
       : await cliService.listDispatchedTaskSessions(allRootIds, fetchLimit);
+    if (dispatchedFailed) {
+      projectionIncomplete = true;
+    } else if (dispatched.length >= fetchLimit) {
+      if (allRootIds.length > 1) {
+        const mergedDispatched: CliDispatchedTaskSession[] = [...dispatched];
+        for (const rootId of allRootIds) {
+          const perRoot = await cliService
+            .listDispatchedTaskSessions([rootId], fetchLimit)
+            .catch(() => {
+              projectionIncomplete = true;
+              return [];
+            });
+          if (perRoot.length >= fetchLimit) {
+            projectionIncomplete = true;
+          }
+          mergedDispatched.push(...perRoot);
+        }
+        dispatched = mergedDispatched;
+      } else if (fetchLimit < BOARD_TASK_EXPANDED_FETCH_LIMIT) {
+        dispatched = await cliService
+          .listDispatchedTaskSessions(allRootIds, BOARD_TASK_EXPANDED_FETCH_LIMIT)
+          .catch(() => dispatched);
+        if (dispatched.length >= BOARD_TASK_EXPANDED_FETCH_LIMIT) {
+          projectionIncomplete = true;
+        }
+      } else {
+        projectionIncomplete = true;
+      }
+    }
     for (const item of dispatched) {
       const sid = item.sessionId?.trim();
       if (sid && !dispatchedBySessionId.has(sid)) {
@@ -506,6 +573,7 @@ export async function projectBoardTasksFromRuntime(
   for (const node of bunnyTreeNodes) {
     treeNodesById.set(node.sessionId, node);
   }
+  let childTreeComplete = typeof cliService.getSessionTree === 'function' ? bunnyTree.complete : false;
   if (typeof cliService.getSessionTree === 'function' && primaryIdSet.size > 0) {
     const extraAgents = new Set<string>(['mavis']);
     for (const item of dispatchedBySessionId.values()) {
@@ -514,8 +582,12 @@ export async function projectBoardTasksFromRuntime(
       }
     }
     for (const agent of extraAgents) {
-      const nodes = await fetchPaginatedSessionTree(cliService, agent);
-      for (const node of nodes) {
+      const res = await fetchPaginatedSessionTree(cliService, agent);
+      if (!res.complete) {
+        childTreeComplete = false;
+        projectionIncomplete = true;
+      }
+      for (const node of res.nodes) {
         if (!treeNodesById.has(node.sessionId)) {
           treeNodesById.set(node.sessionId, node);
         }
@@ -533,6 +605,7 @@ export async function projectBoardTasksFromRuntime(
     [...treeNodesById.values()],
     primaryIdSet,
     existingById,
+    childTreeComplete,
   );
 
   let hasOpenTasks = false;
@@ -606,5 +679,6 @@ export async function projectBoardTasksFromRuntime(
     spaceNamesById,
     discoveredRootSessionIds: allRootIds,
     hasOpenTasks,
+    incomplete: projectionIncomplete,
   };
 }
