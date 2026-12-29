@@ -1,0 +1,403 @@
+import type { ChatMessage, Task } from '@tiny-bunny/shared-contract';
+
+import { HttpError } from './validation.js';
+
+export type SessionAccessCategory =
+  | 'bunny-main'
+  | 'miniapp-detail'
+  | 'background-task'
+  | 'background-child'
+  | 'visible-cli'
+  | 'denied';
+
+export interface SessionAccessDecision {
+  readonly category: SessionAccessCategory;
+  readonly canRead: boolean;
+  readonly canWrite: boolean;
+  readonly canStop: boolean;
+  readonly canApprove: boolean;
+  /** Resolved primary task ID when category is `background-task` or `background-child`. */
+  readonly taskId?: string;
+  /** Resolved MiniApp ID when category is `miniapp-detail`. */
+  readonly appId?: string;
+  readonly denyStatus?: number;
+  readonly denyCode?: string;
+  readonly denyMessage?: string;
+}
+
+export interface SessionAccessContext {
+  readonly bunnyMainSessionId?: string;
+  readonly miniAppIds: ReadonlySet<string>;
+  readonly miniAppSessionToAppId: ReadonlyMap<string, string>;
+  readonly retiredMiniAppRuntimeSessions: ReadonlySet<string>;
+  readonly tasksById: ReadonlyMap<string, Task>;
+  readonly knownTaskSessionIds: ReadonlySet<string>;
+  readonly childToTaskId: ReadonlyMap<string, string>;
+  readonly isVisibleCliSession?: (targetId: string) => boolean;
+}
+
+/**
+ * Evaluates independent Read, Write, Stop, and Approval policies for a session or conversation ID (#33):
+ * - Bunny main & active MiniApp conversations are user-writable (MiniApps must remain directly interactive).
+ * - Background task & child sessions are strictly read-only for Board inspection (direct writes -> 403 SESSION_READ_ONLY).
+ * - Unknown, forged, Cron, or retired hidden sessions are denied on both read and write.
+ */
+export function evaluateSessionAccess(
+  rawTargetId: string,
+  context: SessionAccessContext,
+): SessionAccessDecision {
+  const trimmed = rawTargetId.trim();
+  if (!trimmed) {
+    return {
+      category: 'denied',
+      canRead: false,
+      canWrite: false,
+      canStop: false,
+      canApprove: false,
+      denyStatus: 400,
+      denyCode: 'VALIDATION_ERROR',
+      denyMessage: 'Session identifier must not be empty.',
+    };
+  }
+
+  // 1. Primary Bunny conversation.
+  if (trimmed === 'bunny' || (context.bunnyMainSessionId && trimmed === context.bunnyMainSessionId)) {
+    return {
+      category: 'bunny-main',
+      canRead: true,
+      canWrite: true,
+      canStop: true,
+      canApprove: true,
+    };
+  }
+
+  // 2. Retired MiniApp hidden runtime sessions are always denied.
+  if (context.retiredMiniAppRuntimeSessions.has(trimmed)) {
+    return {
+      category: 'denied',
+      canRead: false,
+      canWrite: false,
+      canStop: false,
+      canApprove: false,
+      denyStatus: 404,
+      denyCode: 'SESSION_NOT_FOUND',
+      denyMessage: `Session "${trimmed}" is no longer active.`,
+    };
+  }
+
+  // 3. Active MiniApp conversation (writable per 2026-12-29 positioning).
+  if (trimmed.startsWith('miniapp:')) {
+    const appId = trimmed.slice('miniapp:'.length).trim();
+    // Guard against targeting a background task session via `miniapp:<taskId>` spoofing.
+    if (
+      appId &&
+      (context.knownTaskSessionIds.has(appId) ||
+        context.tasksById.has(appId) ||
+        context.childToTaskId.has(appId)) &&
+      !context.miniAppIds.has(appId)
+    ) {
+      return {
+        category: 'background-task',
+        canRead: false,
+        canWrite: false,
+        canStop: false,
+        canApprove: true,
+        taskId: context.childToTaskId.get(appId) ?? appId,
+        denyStatus: 403,
+        denyCode: 'SESSION_READ_ONLY',
+        denyMessage: '后台任务会话为只读，不能通过小程序入口直接写入。',
+      };
+    }
+    if (appId) {
+      return {
+        category: 'miniapp-detail',
+        canRead: true,
+        canWrite: true,
+        canStop: true,
+        canApprove: true,
+        appId,
+      };
+    }
+  }
+
+  const matchedMiniAppId = context.miniAppSessionToAppId.get(trimmed);
+  if (matchedMiniAppId) {
+    return {
+      category: 'miniapp-detail',
+      canRead: true,
+      canWrite: true,
+      canStop: true,
+      canApprove: true,
+      appId: matchedMiniAppId,
+    };
+  }
+
+  // 4. Primary background Assignment task session (Board read-only, independent stop & approve).
+  const directTask = context.tasksById.get(trimmed);
+  if (directTask || context.knownTaskSessionIds.has(trimmed)) {
+    const isOpen =
+      directTask !== undefined &&
+      !directTask.stateUnknown &&
+      (directTask.state === 'queued' ||
+        directTask.state === 'running' ||
+        directTask.state === 'waiting');
+    return {
+      category: 'background-task',
+      canRead: true,
+      canWrite: false,
+      canStop: directTask?.canStop ?? isOpen,
+      canApprove: true,
+      taskId: directTask?.id ?? trimmed,
+      denyStatus: 403,
+      denyCode: 'SESSION_READ_ONLY',
+      denyMessage: '后台任务会话仅支持看板只读查看，请通过主对话「告诉 Bunny」跟进。',
+    };
+  }
+
+  // 5. Child subagent session under a primary Assignment (Board read-only; no direct write or direct stop).
+  const parentTaskId = context.childToTaskId.get(trimmed);
+  if (parentTaskId) {
+    return {
+      category: 'background-child',
+      canRead: true,
+      canWrite: false,
+      canStop: false,
+      canApprove: true,
+      taskId: parentTaskId,
+      denyStatus: 403,
+      denyCode: 'SESSION_READ_ONLY',
+      denyMessage: '后台子会话仅支持只读查看，不能直接发送消息或修改状态。',
+    };
+  }
+
+  // 6. Visible CLI session handle (`session:<16hex>`).
+  if (context.isVisibleCliSession?.(trimmed)) {
+    return {
+      category: 'visible-cli',
+      canRead: true,
+      canWrite: true,
+      canStop: true,
+      canApprove: true,
+    };
+  }
+
+  // 7. Anything else (forged ID, arbitrary hidden runtime session, Cron target, etc.): fail closed.
+  return {
+    category: 'denied',
+    canRead: false,
+    canWrite: false,
+    canStop: false,
+    canApprove: false,
+    denyStatus: 404,
+    denyCode: 'SESSION_NOT_FOUND',
+    denyMessage: `Session "${trimmed}" was not found or is not accessible.`,
+  };
+}
+
+/**
+ * Throws an `HttpError` (403 `SESSION_READ_ONLY` for background task/child sessions, 404/400 otherwise)
+ * when the target session does not permit direct user writes.
+ */
+export function assertSessionWritable(
+  rawTargetId: string,
+  context: SessionAccessContext,
+): SessionAccessDecision {
+  const decision = evaluateSessionAccess(rawTargetId, context);
+  if (!decision.canWrite) {
+    throw new HttpError(
+      decision.denyStatus ?? 403,
+      decision.denyCode ?? 'SESSION_READ_ONLY',
+      decision.denyMessage ?? '该会话为只读会话，不允许直接写入。',
+    );
+  }
+  return decision;
+}
+
+const INTERNAL_RUNTIME_XML_TAGS = new Set([
+  'task-report',
+  'task-notification',
+  'task_notification',
+  'background-task-report',
+  'wake',
+  'mcode-state',
+  'system-reminder',
+  'assignment-report',
+  'tool-reminder',
+  'internal-context',
+]);
+
+function stripInternalRuntimeXmlBlocks(raw: string): string {
+  if (!raw.includes('<')) return raw.trim();
+  let out = '';
+  let idx = 0;
+  const stack: string[] = [];
+
+  while (idx < raw.length) {
+    const lt = raw.indexOf('<', idx);
+    if (lt < 0) {
+      if (stack.length === 0) out += raw.slice(idx);
+      break;
+    }
+    if (stack.length === 0 && lt > idx) {
+      out += raw.slice(idx, lt);
+    }
+    const gt = raw.indexOf('>', lt + 1);
+    if (gt < 0) {
+      if (stack.length === 0) out += raw.slice(lt);
+      break;
+    }
+    const tagBody = raw.slice(lt + 1, gt).trim();
+    const isClosing = tagBody.startsWith('/');
+    const isSelfClosing = tagBody.endsWith('/');
+    const rawName = (isClosing ? tagBody.slice(1) : tagBody)
+      .replace(/\/$/u, '')
+      .split(/[\s/>]/u)[0]
+      ?.toLowerCase();
+
+    if (rawName && INTERNAL_RUNTIME_XML_TAGS.has(rawName)) {
+      if (isClosing) {
+        for (let i = stack.length - 1; i >= 0; i -= 1) {
+          if (stack[i] === rawName) {
+            stack.length = i;
+            break;
+          }
+        }
+      } else if (!isSelfClosing) {
+        stack.push(rawName);
+      }
+      idx = gt + 1;
+      continue;
+    }
+
+    if (stack.length === 0) {
+      out += raw.slice(lt, gt + 1);
+    }
+    idx = gt + 1;
+  }
+
+  return out.replace(/\n{3,}/gu, '\n\n').trim();
+}
+
+const SENSITIVE_SECRET_PATTERNS: readonly [RegExp, string][] = [
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gu, 'Bearer [REDACTED]'],
+  [/\b(?:sk|pk|api|tok|eyJ)[A-Za-z0-9._-]{16,}\b/gu, '[REDACTED_SECRET]'],
+  [/(["']?(?:api[_-]?key|ownerToken|access[_-]?token|refresh[_-]?token|authorization|secret)["']?\s*[:=]\s*["']?)([^"'\s,;}{]{6,})/giu, '$1[REDACTED]'],
+];
+
+/**
+ * Redacts host credentials, bearer tokens, and API keys before exposing read-only session summaries (#33).
+ */
+export function redactSensitiveText(text: string, extraSecrets: readonly string[] = []): string {
+  let clean = text;
+  for (const secret of extraSecrets) {
+    const trimmed = secret.trim();
+    if (trimmed.length >= 6 && clean.includes(trimmed)) {
+      clean = clean.split(trimmed).join('[REDACTED]');
+    }
+  }
+  for (const [pattern, replacement] of SENSITIVE_SECRET_PATTERNS) {
+    clean = clean.replace(pattern, replacement);
+  }
+  return clean;
+}
+
+export interface RawRuntimeMessageRecord {
+  readonly msgId?: string;
+  readonly msgType?: number;
+  readonly role?: string;
+  readonly msgContent?: string;
+  readonly text?: string;
+  readonly timestamp?: string | number;
+  readonly isSystem?: boolean;
+  readonly isInternal?: boolean;
+  readonly kind?: string;
+}
+
+/**
+ * Projects raw runtime messages into a whitelisted, user-safe read-only list (#33):
+ * - Excludes system/developer/tool/internal messages.
+ * - Strips internal runtime XML blocks (`<task-report>`, `<system-reminder>`, etc.).
+ * - Redacts tokens & host credentials.
+ * - Appends a clear terminal reason notice if the task ended (failed/stopped) without a final reply.
+ */
+export function projectReadOnlySessionMessages(input: {
+  readonly sessionId: string;
+  readonly rawMessages: readonly RawRuntimeMessageRecord[];
+  readonly task?: Task;
+  readonly extraSecrets?: readonly string[];
+}): readonly ChatMessage[] {
+  const projected: ChatMessage[] = [];
+  let hasAssistantReply = false;
+
+  for (let idx = 0; idx < input.rawMessages.length; idx += 1) {
+    const raw = input.rawMessages[idx];
+    if (!raw || raw.isSystem === true || raw.isInternal === true || raw.msgType === 3) continue;
+    const role = (raw.role ?? '').trim().toLowerCase();
+    if (role !== 'user' && role !== 'assistant') continue;
+
+    const rawText =
+      typeof raw.msgContent === 'string'
+        ? raw.msgContent
+        : typeof raw.text === 'string'
+          ? raw.text
+          : '';
+    const cleaned = redactSensitiveText(
+      stripInternalRuntimeXmlBlocks(rawText),
+      input.extraSecrets,
+    );
+    if (!cleaned) continue;
+
+    const at =
+      typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp) && raw.timestamp > 0
+        ? new Date(raw.timestamp).toISOString()
+        : typeof raw.timestamp === 'string' && raw.timestamp.trim()
+          ? raw.timestamp.trim()
+          : new Date().toISOString();
+    const id = raw.msgId?.trim() ? `rt-${raw.msgId.trim()}` : `rt-${input.sessionId}-${idx}`;
+
+    if (role === 'user') {
+      projected.push({
+        id,
+        at,
+        kind: 'user',
+        text: cleaned,
+        attachments: [],
+        folders: [],
+      });
+    } else {
+      hasAssistantReply = true;
+      projected.push({
+        id,
+        at,
+        kind: 'assistant',
+        phase: 'final',
+        text: cleaned,
+        artifacts: [],
+      });
+    }
+  }
+
+  // If a background session ended without a final assistant reply, surface its terminal reason
+  // explicitly so the user still sees known instructions and why it stopped/failed (#33).
+  const task = input.task;
+  if (
+    task &&
+    !hasAssistantReply &&
+    (task.state === 'failed' || task.state === 'stopped' || task.stateUnknown)
+  ) {
+    const reasonText = task.stateUnknown
+      ? '该任务当前原生状态未知，暂无最终答复。'
+      : task.state === 'failed'
+        ? `该任务未产出最终答复（执行失败：${redactSensitiveText(task.label || '未知原因', input.extraSecrets)}）。`
+        : `该任务已停止且未产出最终答复（${redactSensitiveText(task.label || '已停下', input.extraSecrets)}）。`;
+    projected.push({
+      id: `rt-end-${input.sessionId}`,
+      at: task.updatedAt,
+      kind: 'notice',
+      tone: task.state === 'failed' ? 'error' : 'info',
+      text: reasonText,
+    });
+  }
+
+  return projected;
+}

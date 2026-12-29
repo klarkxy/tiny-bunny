@@ -77,6 +77,7 @@ export interface CliChatServiceDeps {
   readonly getBunnyMainSessionId: () => string | undefined;
   readonly getBunnyAgentName: () => string;
   readonly isHiddenRuntimeSessionId: (runtimeSessionId: string) => boolean;
+  readonly isBackgroundTaskSessionId?: (runtimeSessionId: string) => boolean;
   readonly resolveConversationRuntimeSessionId: (
     conversationId: string,
   ) => Promise<{ readonly sessionId: string; readonly agentName: string } | undefined>;
@@ -421,12 +422,35 @@ export class CliChatService {
     return handle;
   }
 
+  private assertNotBackgroundTaskTarget(rawId: string): void {
+    const trimmed = rawId.trim();
+    if (!trimmed) return;
+    if (this.deps.isBackgroundTaskSessionId?.(trimmed)) {
+      throw new HttpError(
+        403,
+        'SESSION_READ_ONLY',
+        '后台任务会话仅支持看板只读查看，不能直接写入或修改。',
+      );
+    }
+    if (SAFE_HANDLE_RE.test(trimmed)) {
+      const runtimeSessionId = this.handleToRuntime.get(trimmed);
+      if (runtimeSessionId && this.deps.isBackgroundTaskSessionId?.(runtimeSessionId)) {
+        throw new HttpError(
+          403,
+          'SESSION_READ_ONLY',
+          '后台任务会话仅支持看板只读查看，不能直接写入或修改。',
+        );
+      }
+    }
+  }
+
   toPublicSessionHandle(runtimeSessionId: string): ConversationId | undefined {
     const trimmed = runtimeSessionId.trim();
     if (!trimmed) return undefined;
     const bunnyId = this.deps.getBunnyMainSessionId();
     if (bunnyId && trimmed === bunnyId) return 'bunny';
     if (this.deps.isHiddenRuntimeSessionId(trimmed)) return undefined;
+    if (this.deps.isBackgroundTaskSessionId?.(trimmed)) return undefined;
     return this.issueHandleForRuntimeSession(trimmed);
   }
 
@@ -437,7 +461,11 @@ export class CliChatService {
     const trimmed = rawHandle.trim();
     if (!SAFE_HANDLE_RE.test(trimmed)) return undefined;
     const runtimeSessionId = this.handleToRuntime.get(trimmed);
-    if (!runtimeSessionId || this.deps.isHiddenRuntimeSessionId(runtimeSessionId)) {
+    if (
+      !runtimeSessionId ||
+      this.deps.isHiddenRuntimeSessionId(runtimeSessionId) ||
+      this.deps.isBackgroundTaskSessionId?.(runtimeSessionId)
+    ) {
       return undefined;
     }
     return { handle: trimmed, runtimeSessionId };
@@ -447,6 +475,7 @@ export class CliChatService {
     readonly handle: ConversationId;
     readonly runtimeSessionId: string;
   } {
+    this.assertNotBackgroundTaskTarget(rawHandle);
     const trimmed = rawHandle.trim();
     if (!SAFE_HANDLE_RE.test(trimmed)) {
       throw new HttpError(
@@ -456,7 +485,11 @@ export class CliChatService {
       );
     }
     const runtimeSessionId = this.handleToRuntime.get(trimmed);
-    if (!runtimeSessionId || this.deps.isHiddenRuntimeSessionId(runtimeSessionId)) {
+    if (
+      !runtimeSessionId ||
+      this.deps.isHiddenRuntimeSessionId(runtimeSessionId) ||
+      this.deps.isBackgroundTaskSessionId?.(runtimeSessionId)
+    ) {
       throw new HttpError(
         404,
         'SESSION_NOT_FOUND',
@@ -474,6 +507,7 @@ export class CliChatService {
     const sessionId = typeof raw.sessionId === 'string' ? raw.sessionId.trim() : '';
     if (!sessionId) return false;
     if (this.deps.isHiddenRuntimeSessionId(sessionId)) return false;
+    if (this.deps.isBackgroundTaskSessionId?.(sessionId)) return false;
     if (raw.visibility === 'hidden') return false;
     const purpose = typeof raw.purpose === 'string' ? raw.purpose : '';
     if (
@@ -710,6 +744,7 @@ export class CliChatService {
   private async resolveTargetRuntimeSession(
     rawConversationId: string,
   ): Promise<{ readonly conversationId: ConversationId; readonly sessionId?: string; readonly agentName: string }> {
+    this.assertNotBackgroundTaskTarget(rawConversationId);
     const conversationId = normalizeP1ConversationId(rawConversationId);
     if (conversationId.startsWith(SESSION_HANDLE_PREFIX)) {
       const { runtimeSessionId } = this.resolveVisibleSessionHandle(conversationId);
@@ -756,6 +791,7 @@ export class CliChatService {
     rawConversationId: string,
     input: CliChatSendInput,
   ): Promise<SendConversationResult> {
+    this.assertNotBackgroundTaskTarget(rawConversationId);
     const conversationId = normalizeP1ConversationId(rawConversationId);
     if (input.clientIntent && input.reviewRequest) {
       throw new HttpError(
@@ -2089,6 +2125,7 @@ export class CliChatService {
     rawConversationId: string,
     input: CoreExecuteCommandInput,
   ): Promise<CliCommandResult> {
+    this.assertNotBackgroundTaskTarget(rawConversationId);
     const conversationId = normalizeP1ConversationId(rawConversationId);
     if (conversationId.startsWith(SESSION_HANDLE_PREFIX)) {
       this.resolveVisibleSessionHandle(conversationId);

@@ -1,6 +1,25 @@
-import type { ArtifactRef, BunnyState, ChatState, Source, Timestamp } from './conversation.js'
+import type {
+  ArtifactFileStatus,
+  ArtifactKind,
+  ArtifactRef,
+  ArtifactRole,
+  BunnyState,
+  ChatState,
+  Source,
+  Timestamp,
+} from './conversation.js'
 import type { InlineCard } from './cards.js'
 import type { Settings } from './settings.js'
+
+export interface TaskChildSession {
+  readonly sessionId: string
+  readonly title: string
+  readonly agentName?: string
+  readonly state: Task['state'] | 'unknown'
+  readonly updatedAt: Timestamp
+  readonly archived?: boolean
+  readonly readOnly: true
+}
 
 export interface Task {
   id: string
@@ -12,13 +31,41 @@ export interface Task {
   updatedAt: Timestamp
   sessionId?: string
   artifacts: readonly ArtifactRef[]
+  /** Space (Project) identifier for disambiguating same-name projects and filtering (#29). */
+  spaceId?: string
+  /** Display name of the Space (Project), kept separate from spaceId. */
+  spaceName?: string
+  /** Originating Bunny root session ID (survives segment turn-over). */
+  assignerSessionId?: string
+  /** Native child sessions under a Supervisor assignment (shown inside Task Detail). */
+  childSessions?: readonly TaskChildSession[]
+  /** Whether native stop/cancel is currently allowed for this task (#29/#33). */
+  canStop?: boolean
+  /** Background task sessions are strictly read-only for direct user input (#33). */
+  readOnly?: true
+  /** Whether the underlying task session has been archived. */
+  archived?: boolean
+  /** Explicitly true when native assignment state is unavailable (never fabricated). */
+  stateUnknown?: boolean
 }
+export type ArtifactOpenMode = 'miniapp' | 'system' | 'link' | 'unavailable'
 export interface LibraryItem extends ArtifactRef {
-  kind: 'document' | 'table' | 'image' | 'file' | 'link'
+  kind: ArtifactKind
   source: Source
   summary: string
   createdAt: Timestamp
   appId?: string
+  role?: ArtifactRole
+  fileStatus?: ArtifactFileStatus
+  spaceId?: string
+  spaceName?: string
+  sessionId?: string
+  taskId?: string
+  /** Populated ONLY for `kind === 'link'` (http/https URLs). Never exposes raw local paths. */
+  url?: string
+  extension?: string
+  openable?: ArtifactOpenMode
+  unavailableReason?: string
 }
 export interface MiniApp {
   id: string

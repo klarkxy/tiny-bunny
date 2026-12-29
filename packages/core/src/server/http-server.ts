@@ -212,6 +212,7 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     offlineTestExecutorEnabled = false,
     requestShutdown,
   } = options;
+  engine.setActiveOwnerToken(ownerToken);
 
   return http.createServer((req: IncomingMessage, res: ServerResponse) => {
     void handleRequest(req, res).catch((error) => {
@@ -396,6 +397,34 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       return;
     }
 
+    if (method === 'GET' && pathname === '/v1/artifacts') {
+      const spaceId = parsedUrl.searchParams.get('spaceId')?.trim() || undefined;
+      const sessionId = parsedUrl.searchParams.get('sessionId')?.trim() || undefined;
+      const rawRole = parsedUrl.searchParams.get('role')?.trim();
+      const role =
+        rawRole === 'deliverable' || rawRole === 'evidence'
+          ? rawRole
+          : rawRole
+            ? (() => {
+                throw new HttpError(
+                  400,
+                  'VALIDATION_ERROR',
+                  'role must be "deliverable" or "evidence".',
+                );
+              })()
+            : undefined;
+      sendJson(
+        res,
+        200,
+        engine.listArtifacts({
+          ...(spaceId ? { spaceId } : {}),
+          ...(sessionId ? { sessionId } : {}),
+          ...(role ? { role } : {}),
+        }),
+      );
+      return;
+    }
+
     if (method === 'GET' && pathname === '/v1/history/search') {
       const q = parsedUrl.searchParams.get('q') ?? '';
       sendJson(res, 200, engine.searchHistory(q));
@@ -564,10 +593,42 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       return;
     }
 
+    match = /^\/v1\/artifacts\/([^/]+)\/open$/u.exec(pathname);
+    if (match && method === 'POST') {
+      const id = decodeSegment(match[1]);
+      const rawBody = await readJsonBody(req, { optional: true });
+      let mode: 'miniapp' | 'system' | 'link' | undefined;
+      if (rawBody !== undefined) {
+        if (typeof rawBody !== 'object' || rawBody === null || Array.isArray(rawBody)) {
+          throw new HttpError(400, 'VALIDATION_ERROR', 'Artifact open body must be an object.');
+        }
+        const rec = rawBody as Record<string, unknown>;
+        if (rec.mode !== undefined) {
+          if (rec.mode !== 'miniapp' && rec.mode !== 'system' && rec.mode !== 'link') {
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              'mode must be "miniapp", "system", or "link".',
+            );
+          }
+          mode = rec.mode;
+        }
+      }
+      sendJson(res, 200, engine.openArtifact(id, mode));
+      return;
+    }
+
     match = /^\/v1\/sessions\/([^/]+)\/messages$/u.exec(pathname);
     if (match && method === 'GET') {
       const id = decodeSegment(match[1]);
-      const messages = await engine.readSessionMessages(id);
+      const rawLimit = parsedUrl.searchParams.get('limit')?.trim();
+      const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+      const messages = await engine.readSessionMessages(
+        id,
+        parsedLimit !== undefined && Number.isFinite(parsedLimit)
+          ? { limit: parsedLimit }
+          : undefined,
+      );
       sendJson(res, 200, messages);
       return;
     }

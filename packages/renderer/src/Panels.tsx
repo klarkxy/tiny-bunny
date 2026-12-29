@@ -103,6 +103,16 @@ function isTaskActive(state: Task['state']): boolean {
   return state === 'queued' || state === 'running' || state === 'waiting'
 }
 
+function getTaskStateLabel(task: Task): string {
+  return task.stateUnknown ? '状态未知' : TASK_STATE_LABELS[task.state]
+}
+
+function canStopTask(task: Task): boolean {
+  if (task.stateUnknown) return false
+  if (typeof task.canStop === 'boolean') return task.canStop
+  return isTaskActive(task.state)
+}
+
 const VISIBLE_SESSION_HANDLE_RE = /^session:[a-f0-9]{16}$/u
 
 function resolveDiffConversationId(task: Task): {
@@ -152,6 +162,7 @@ export const Board = memo(function Board({
   onTellBunny,
 }: BoardProps) {
   const [query, setQuery] = useState('')
+  const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null)
   const miniappsById = useMemo(() => {
     const map = new Map<string, MiniApp>()
     for (const app of board.miniapps) {
@@ -159,6 +170,35 @@ export const Board = memo(function Board({
     }
     return map
   }, [board.miniapps])
+
+  const spaceFilters = useMemo(() => {
+    const nameById = new Map<string, string>()
+    for (const task of board.tasks) {
+      if (task.spaceId && !nameById.has(task.spaceId)) {
+        nameById.set(task.spaceId, task.spaceName?.trim() || task.spaceId)
+      }
+    }
+    for (const item of board.library) {
+      if (item.spaceId && !nameById.has(item.spaceId)) {
+        nameById.set(item.spaceId, item.spaceName?.trim() || item.spaceId)
+      }
+    }
+    const nameCounts = new Map<string, number>()
+    for (const name of nameById.values()) {
+      nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
+    }
+    return [...nameById.entries()].map(([id, name]) => ({
+      id,
+      name,
+      label: (nameCounts.get(name) ?? 0) > 1 ? `${name} (${id.slice(-6)})` : name,
+    }))
+  }, [board.tasks, board.library])
+
+  useEffect(() => {
+    if (selectedSpaceId && !spaceFilters.some(s => s.id === selectedSpaceId)) {
+      setSelectedSpaceId(null)
+    }
+  }, [selectedSpaceId, spaceFilters])
   const onSearchRef = useRef(onSearch)
   onSearchRef.current = onSearch
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -198,6 +238,7 @@ export const Board = memo(function Board({
       : null
 
   // Task detail async state (isolated per selected task via sequence counters).
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
   const [taskMessages, setTaskMessages] = useState<readonly ChatMessage[]>([])
   const [messagesLoading, setMessagesLoading] = useState(false)
   const [messagesError, setMessagesError] = useState<string | null>(null)
@@ -260,6 +301,7 @@ export const Board = memo(function Board({
   useEffect(() => {
     msgSeqRef.current += 1
     diffSeqRef.current += 1
+    setActiveSessionId(selectedTask?.sessionId ?? null)
     setTaskMessages([])
     setMessagesLoading(false)
     setMessagesError(null)
@@ -302,11 +344,20 @@ export const Board = memo(function Board({
           : []
     const artifactEntries = selectedTask.artifacts.map(ref => {
       const libItem = board.library.find(item => item.id === ref.id)
-      const linkedApp = libItem?.appId
-        ? miniappsById.get(libItem.appId)
-        : undefined
-      return { ref, libItem, linkedApp }
+      const resolvedAppId = libItem?.appId ?? ref.appId
+      const linkedApp = resolvedAppId ? miniappsById.get(resolvedAppId) : undefined
+      const role = libItem?.role ?? ref.role ?? 'deliverable'
+      const fileStatus = libItem?.fileStatus ?? ref.fileStatus ?? 'available'
+      return { ref, libItem, linkedApp, role, fileStatus }
     })
+    const deliverableEntries = artifactEntries.filter(entry => entry.role !== 'evidence')
+    const evidenceEntries = artifactEntries.filter(entry => entry.role === 'evidence')
+    const viewedSessionId = activeSessionId ?? selectedTask.sessionId ?? null
+    const viewingChild =
+      viewedSessionId && viewedSessionId !== selectedTask.sessionId
+        ? selectedTask.childSessions?.find(c => c.sessionId === viewedSessionId) ?? null
+        : null
+    const stoppable = canStopTask(selectedTask)
 
     return (
       <aside aria-label="任务详情">
@@ -336,8 +387,11 @@ export const Board = memo(function Board({
             <div className="account-card-head">
               <i className="task-dot" data-state={selectedTask.state} aria-hidden="true" />
               <strong>现在做到哪了</strong>
+              {selectedTask.spaceName && (
+                <span className="provider-badge">{selectedTask.spaceName}</span>
+              )}
               <span className="provider-badge ml-auto">
-                {TASK_STATE_LABELS[selectedTask.state]}
+                {getTaskStateLabel(selectedTask)}
               </span>
             </div>
             <p className="account-hint">{selectedTask.label || '暂无最新进度说明。'}</p>
@@ -356,7 +410,7 @@ export const Board = memo(function Board({
             )}
             <div className="account-actions">
               <small>更新于 {selectedTask.updatedAt.slice(5, 16).replace('T', ' ')}</small>
-              {isTaskActive(selectedTask.state) && onStopTask && (
+              {stoppable && onStopTask && (
                 <button
                   type="button"
                   className="mini-btn ml-auto"
@@ -365,28 +419,58 @@ export const Board = memo(function Board({
                   <Square size={11} /> 停止任务
                 </button>
               )}
-              {selectedTask.sessionId && onReadTaskMessages && (
+              {viewedSessionId && onReadTaskMessages && (
                 <button
                   type="button"
-                  className={`mini-btn ${isTaskActive(selectedTask.state) && onStopTask ? '' : 'ml-auto'}`}
+                  className={`mini-btn ${stoppable && onStopTask ? '' : 'ml-auto'}`}
                   disabled={messagesLoading}
-                  onClick={() => void loadTaskMessages(selectedTask.sessionId!)}
+                  onClick={() => void loadTaskMessages(viewedSessionId)}
                 >
                   <RefreshCw size={12} /> {messagesLoading ? '读取中…' : '刷新记录'}
                 </button>
               )}
             </div>
 
-            {selectedTask.sessionId ? (
+            {selectedTask.childSessions && selectedTask.childSessions.length > 0 && (
+              <div className="account-actions" role="group" aria-label="执行子会话（只读）">
+                {selectedTask.sessionId && (
+                  <button
+                    type="button"
+                    className={`mini-btn ${!viewingChild ? 'primary-soft' : ''}`}
+                    onClick={() => {
+                      setActiveSessionId(selectedTask.sessionId!)
+                      void loadTaskMessages(selectedTask.sessionId!)
+                    }}
+                  >
+                    主任务记录
+                  </button>
+                )}
+                {selectedTask.childSessions.map(child => (
+                  <button
+                    key={child.sessionId}
+                    type="button"
+                    className={`mini-btn ${viewingChild?.sessionId === child.sessionId ? 'primary-soft' : ''}`}
+                    onClick={() => {
+                      setActiveSessionId(child.sessionId)
+                      void loadTaskMessages(child.sessionId)
+                    }}
+                  >
+                    {child.title}（只读）
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {viewedSessionId ? (
               messagesLoading && taskMessages.length === 0 ? (
-                <p className="account-hint">正在读取任务记录…</p>
+                <p className="account-hint">正在读取{viewingChild ? '子会话' : '任务'}记录…</p>
               ) : messagesError ? (
                 <div className="account-banner" role="alert" data-tone="error">
                   <span>{messagesError}</span>
                   <button
                     type="button"
                     className="mini-btn"
-                    onClick={() => void loadTaskMessages(selectedTask.sessionId!)}
+                    onClick={() => void loadTaskMessages(viewedSessionId)}
                   >
                     重试
                   </button>
@@ -410,7 +494,7 @@ export const Board = memo(function Board({
                   ))}
                 </div>
               ) : (
-                <p className="account-hint">该任务暂无可回看的对话摘要。</p>
+                <p className="account-hint">该{viewingChild ? '子会话' : '任务'}暂无可回看的对话摘要。</p>
               )
             ) : (
               <p className="account-hint">该任务尚未产生独立执行会话记录。</p>
@@ -542,31 +626,87 @@ export const Board = memo(function Board({
             <div className="account-card-head">
               <strong>成果与后续施工</strong>
             </div>
-            {artifactEntries.length === 0 ? (
+            {deliverableEntries.length === 0 && evidenceEntries.length === 0 ? (
               <p className="account-hint">该任务暂未产出归档成果。</p>
             ) : (
-              <div className="provider-list">
-                {artifactEntries.map(({ ref, libItem, linkedApp }) => (
-                  <div key={ref.id} className="provider-item">
-                    <div className="provider-item-head">
-                      <FileText size={14} />
-                      <strong className="truncate">{libItem?.title ?? ref.title}</strong>
-                    </div>
-                    {libItem?.summary && <small>{libItem.summary}</small>}
-                    {linkedApp && (
-                      <div className="account-actions">
-                        <button
-                          type="button"
-                          className="mini-btn primary-soft"
-                          onClick={() => enter(linkedApp)}
-                        >
-                          用 {linkedApp.name} 打开继续改 <ChevronRight size={13} />
-                        </button>
-                      </div>
-                    )}
+              <>
+                {deliverableEntries.length === 0 ? (
+                  <p className="account-hint">暂无对外交付物，下方可展开查看验证证据。</p>
+                ) : (
+                  <div className="provider-list">
+                    {deliverableEntries.map(({ ref, libItem, linkedApp, fileStatus }) => {
+                      const title = libItem?.title ?? ref.title
+                      const unavailable = fileStatus === 'missing' || fileStatus === 'unavailable'
+                      return (
+                        <div key={ref.id} className="provider-item">
+                          <div className="provider-item-head">
+                            <FileText size={14} />
+                            <strong className="truncate">{title}</strong>
+                            {fileStatus === 'missing' && (
+                              <span className="provider-badge ml-auto">文件已失效</span>
+                            )}
+                            {fileStatus === 'unavailable' && (
+                              <span className="provider-badge ml-auto">不可访问</span>
+                            )}
+                          </div>
+                          {unavailable ? (
+                            <small>{libItem?.unavailableReason || '文件已移动、删除或超出授权范围。'}</small>
+                          ) : (
+                            libItem?.summary && <small>{libItem.summary}</small>
+                          )}
+                          <div className="account-actions">
+                            {!unavailable && linkedApp && (
+                              <button
+                                type="button"
+                                className="mini-btn primary-soft"
+                                onClick={() => enter(linkedApp)}
+                              >
+                                用 {linkedApp.name} 打开继续改 <ChevronRight size={13} />
+                              </button>
+                            )}
+                            {onTellBunny && (
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                onClick={() =>
+                                  onTellBunny(`请帮我基于成果「${title}」（任务：${selectedTask.title}）继续处理：`)
+                                }
+                              >
+                                交给 Bunny
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
                   </div>
-                ))}
-              </div>
+                )}
+                {evidenceEntries.length > 0 && (
+                  <details style={{ marginTop: 8 }}>
+                    <summary className="account-hint" style={{ cursor: 'pointer' }}>
+                      验证证据（{evidenceEntries.length}）
+                    </summary>
+                    <div className="provider-list" style={{ marginTop: 6 }}>
+                      {evidenceEntries.map(({ ref, libItem, fileStatus }) => (
+                        <div key={ref.id} className="provider-item">
+                          <div className="provider-item-head">
+                            <FileText size={14} />
+                            <strong className="truncate">{libItem?.title ?? ref.title}</strong>
+                            <span className="provider-badge ml-auto">
+                              {fileStatus === 'missing'
+                                ? '已失效'
+                                : fileStatus === 'unavailable'
+                                  ? '不可访问'
+                                  : '证据'}
+                            </span>
+                          </div>
+                          {libItem?.summary && <small>{libItem.summary}</small>}
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
+              </>
             )}
           </div>
 
@@ -644,18 +784,46 @@ export const Board = memo(function Board({
       </header>
 
       <div className="pages">
-        {tab === 'tasks' && (
-          board.tasks.length === 0 ? (
+        {(tab === 'tasks' || tab === 'library') && spaceFilters.length > 0 && (
+          <div className="account-actions" role="group" aria-label="按空间筛选">
+            <button
+              type="button"
+              className={`mini-btn ${selectedSpaceId === null ? 'primary-soft' : ''}`}
+              onClick={() => setSelectedSpaceId(null)}
+            >
+              全部
+            </button>
+            {spaceFilters.map(space => (
+              <button
+                key={space.id}
+                type="button"
+                className={`mini-btn ${selectedSpaceId === space.id ? 'primary-soft' : ''}`}
+                onClick={() => setSelectedSpaceId(space.id)}
+              >
+                {space.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {tab === 'tasks' && (() => {
+          const visibleTasks = selectedSpaceId
+            ? board.tasks.filter(t => t.spaceId === selectedSpaceId)
+            : board.tasks
+          return visibleTasks.length === 0 ? (
             <p className="account-hint">
-              当前还没有任务。直接向 Bunny 说出需求，后台执行中的任务与完成记录会展示在这里。
+              {selectedSpaceId
+                ? '当前空间下还没有任务。'
+                : '当前还没有任务。直接向 Bunny 说出需求，后台执行中的任务与完成记录会展示在这里。'}
             </p>
           ) : (
             <div className="task-list">
-              {board.tasks.map(task => {
+              {visibleTasks.map(task => {
                 const p = task.progress
                 const hasTaskPending = pendingCards.some(
                   c => c.source.kind === 'worker' && c.source.taskId === task.id,
                 )
+                const deliverableCount = task.artifacts.filter(a => a.role !== 'evidence').length
                 return (
                   <button
                     key={task.id}
@@ -667,16 +835,25 @@ export const Board = memo(function Board({
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <strong className="truncate">{task.title}</strong>
+                        {task.spaceName && (
+                          <span className="provider-badge">{task.spaceName}</span>
+                        )}
                         {hasTaskPending && <span className="provider-badge">待决定</span>}
                       </div>
                       <p className="truncate">{task.label}</p>
                       {p && <progress aria-label={task.title} value={p.done} max={p.total} />}
-                      {task.artifacts.length > 0 && (
-                        <small>已产出 {task.artifacts.length} 项成果</small>
+                      {(deliverableCount > 0 || (task.childSessions?.length ?? 0) > 0) && (
+                        <small>
+                          {deliverableCount > 0 ? `已产出 ${deliverableCount} 项成果` : ''}
+                          {deliverableCount > 0 && (task.childSessions?.length ?? 0) > 0 ? ' · ' : ''}
+                          {(task.childSessions?.length ?? 0) > 0
+                            ? `${task.childSessions!.length} 个子会话`
+                            : ''}
+                        </small>
                       )}
                     </div>
                     <small className="ml-auto shrink-0">
-                      {p ? `${p.done}/${p.total}` : TASK_STATE_LABELS[task.state]} ·{' '}
+                      {p ? `${p.done}/${p.total}` : getTaskStateLabel(task)} ·{' '}
                       {task.updatedAt.slice(11, 16)}
                     </small>
                     <ChevronRight />
@@ -685,53 +862,99 @@ export const Board = memo(function Board({
               })}
             </div>
           )
-        )}
+        })()}
 
-        {tab === 'library' && (
-          board.library.length === 0 ? (
-            <p className="account-hint">
-              抽屉里还没有成果。任务产出的文档、表格或可编辑作品会收纳在这里。
-            </p>
-          ) : (
-            board.library.map(item => {
-              const app = item.appId
-                ? miniappsById.get(item.appId)
-                : undefined
-              const body = (
-                <>
-                  {item.kind === 'table' ? <Sheet /> : <FileText />}
-                  <div className="min-w-0 flex-1">
+        {tab === 'library' && (() => {
+          const visibleLibrary = selectedSpaceId
+            ? board.library.filter(item => item.spaceId === selectedSpaceId)
+            : board.library
+          const deliverables = visibleLibrary.filter(item => item.role !== 'evidence')
+          const evidences = visibleLibrary.filter(item => item.role === 'evidence')
+          const renderItem = (item: BoardData['library'][number]) => {
+            const unavailable =
+              item.fileStatus === 'missing' || item.fileStatus === 'unavailable'
+            const app =
+              !unavailable && item.appId ? miniappsById.get(item.appId) : undefined
+            const body = (
+              <>
+                {item.kind === 'table' ? <Sheet /> : <FileText />}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
                     <strong className="truncate">{item.title}</strong>
-                    <p>{item.summary}</p>
+                    {item.spaceName && (
+                      <span className="provider-badge">{item.spaceName}</span>
+                    )}
+                    {item.fileStatus === 'missing' && (
+                      <span className="provider-badge">文件已失效</span>
+                    )}
+                    {item.fileStatus === 'unavailable' && (
+                      <span className="provider-badge">不可访问</span>
+                    )}
                   </div>
-                </>
-              )
-              return app ? (
-                <button
-                  type="button"
-                  className="row"
-                  key={item.id}
-                  onClick={() => enter(app)}
-                >
+                  <p>{unavailable ? item.unavailableReason || item.summary : item.summary}</p>
+                </div>
+              </>
+            )
+            return app ? (
+              <button
+                type="button"
+                className="row"
+                key={item.id}
+                onClick={() => enter(app)}
+              >
+                {body}
+                <ChevronRight className="ml-auto" />
+              </button>
+            ) : (
+              <details key={item.id}>
+                <summary className="row">
                   {body}
                   <ChevronRight className="ml-auto" />
-                </button>
-              ) : (
-                <details key={item.id}>
-                  <summary className="row">
-                    {body}
-                    <ChevronRight className="ml-auto" />
-                  </summary>
-                  <p className="account-hint" style={{ padding: '6px 4px 12px' }}>
-                    {item.summary || '暂无详细摘要。'}
+                </summary>
+                <div style={{ padding: '6px 4px 12px' }}>
+                  <p className="account-hint">
+                    {unavailable
+                      ? item.unavailableReason || '文件已移动、删除或超出已授权目录。'
+                      : item.summary || '暂无详细摘要。'}
                     {' · '}
                     {item.createdAt.slice(0, 16).replace('T', ' ')}
                   </p>
+                  {onTellBunny && (
+                    <div className="account-actions" style={{ marginTop: 6 }}>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => onTellBunny(`请帮我处理抽屉里的成果「${item.title}」：`)}
+                      >
+                        交给 Bunny
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </details>
+            )
+          }
+
+          return visibleLibrary.length === 0 ? (
+            <p className="account-hint">
+              {selectedSpaceId
+                ? '当前空间下还没有成果。'
+                : '抽屉里还没有成果。任务产出的文档、表格或可编辑作品会收纳在这里。'}
+            </p>
+          ) : (
+            <>
+              {deliverables.map(renderItem)}
+              {evidences.length > 0 && (
+                <details style={{ marginTop: 8 }}>
+                  <summary className="account-hint" style={{ cursor: 'pointer', padding: '4px 0' }}>
+                    验证证据（{evidences.length}）
+                  </summary>
+                  {evidences.map(renderItem)}
                 </details>
-              )
-            })
+              )}
+            </>
           )
-        )}
+        })()}
 
         {tab === 'miniapps' && (
           board.miniapps.length === 0 ? (
