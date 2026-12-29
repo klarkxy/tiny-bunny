@@ -30,6 +30,7 @@ import type {
 import { PermissionReply as RuntimePermissionReply } from '@mavis/protocol/local';
 
 import { resolveIsolatedDataDir } from './data-dir.js';
+import { verifyAtomicWrite } from './fs/atomic-write-verify.js';
 import { PureHistoryStore } from './history/index.js';
 import {
   getIpcDescriptorPath,
@@ -235,6 +236,9 @@ export async function runM1ServerVerify(options: {
     });
 
     // 1. ipc.json atomic write & structure
+    verifyAtomicWrite(dataDir);
+    pass('Shared atomic text/JSON writer (parent mkdir, 0o600 mode, EPERM/EBUSY/EACCES retry, failure .tmp cleanup) verified');
+
     const ipc = readIpcDescriptor(dataDir);
     assert.ok(ipc, 'ipc.json must exist after server startup');
     assert.equal(ipc.schemaVersion, 1);
@@ -1045,6 +1049,7 @@ export async function runM1ServerVerify(options: {
     };
     await assert.rejects(() => histStore.appendEntries([testEntry]));
     assert.equal(histStore.count(), 0, 'Failed disk append must not pollute in-memory entries or seenIds');
+    assert.equal(histStore.search('survive').length, 0, 'Failed disk append must not pollute in-memory search index');
     rmSync(histStore.filePath, { recursive: true, force: true });
 
     const retried = await histStore.appendEntries([testEntry]);
@@ -1065,6 +1070,190 @@ export async function runM1ServerVerify(options: {
     const reloadedStore = new PureHistoryStore({ dataDir: histFailDir });
     assert.equal(reloadedStore.count(), 2, 'Repaired JSONL tail must allow subsequent appends to parse cleanly');
     pass('P1 #1 PureHistoryStore commit-after-write rollback and JSONL tail repair verified');
+
+    // 12b. PureHistoryStore presorted index: multi-token search, interleaved timestamps, tie-breaking, source filter & limit clamping
+    const histIndexDir = path.join(dataDir, 'hist-search-index');
+    const idxStore = new PureHistoryStore({ dataDir: histIndexDir });
+    const interleavedEntries: HistoryEntry[] = [
+      {
+        id: 'idx-mid',
+        at: '2026-03-01T10:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-alpha',
+        role: 'user',
+        text: 'Spring Market Budget Overview',
+        artifacts: [{ id: 'art-budget', title: 'Vendor Sheet' }],
+      },
+      {
+        id: 'idx-old',
+        at: '2026-03-01T09:00:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-beta',
+        role: 'assistant',
+        phase: 'final',
+        text: 'Spring market checklist for notes app',
+        artifacts: [],
+      },
+      {
+        id: 'idx-tie-1',
+        at: '2026-03-01T12:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-gamma',
+        role: 'user',
+        text: 'First arrival at noon with identical timestamp',
+        artifacts: [],
+      },
+      {
+        id: 'idx-tie-2',
+        at: '2026-03-01T12:00:00.000Z',
+        source: { kind: 'miniapp', appId: 'sheets' },
+        segmentId: 'seg-gamma',
+        role: 'assistant',
+        phase: 'final',
+        text: 'Second arrival at noon with identical timestamp',
+        artifacts: [{ id: 'art-noon', title: 'Noon Summary' }],
+      },
+      {
+        id: 'idx-interleaved-mid-2',
+        at: '2026-03-01T11:00:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-delta',
+        role: 'user',
+        text: 'Midday spring market update',
+        artifacts: [],
+      },
+    ];
+    await idxStore.appendEntries(interleavedEntries);
+
+    const assertIndexOrdering = (store: PureHistoryStore, label: string) => {
+      // Interleaved timestamps + identical-timestamp tie-breaking (newest arrival wins)
+      const all = store.listAll();
+      assert.deepEqual(
+        all.map((e) => e.id),
+        ['idx-tie-2', 'idx-tie-1', 'idx-interleaved-mid-2', 'idx-mid', 'idx-old'],
+        `${label}: entries must be ordered newest-first with arrival-order tie-breaking`,
+      );
+
+      // Multi-token case-insensitive matching across text, segmentId, source, and artifact fields
+      const multiToken = store.search('SPRING vendor seg-alpha');
+      assert.deepEqual(
+        multiToken.map((e) => e.id),
+        ['idx-mid'],
+        `${label}: multi-token search must match across text, artifact title, and segmentId`,
+      );
+      const miniappToken = store.search('miniapp sheets art-noon');
+      assert.deepEqual(
+        miniappToken.map((e) => e.id),
+        ['idx-tie-2'],
+        `${label}: multi-token search must match source appId and artifact id`,
+      );
+
+      // Source filtering
+      const notesOnly = store.search('spring', { source: { kind: 'miniapp', appId: 'notes' } });
+      assert.deepEqual(
+        notesOnly.map((e) => e.id),
+        ['idx-interleaved-mid-2', 'idx-old'],
+        `${label}: source filter must isolate matching miniapp entries newest-first`,
+      );
+      const bunnyOnly = store.search('', { source: { kind: 'bunny' } });
+      assert.deepEqual(
+        bunnyOnly.map((e) => e.id),
+        ['idx-tie-1', 'idx-mid'],
+        `${label}: source filter must isolate bunny entries newest-first`,
+      );
+
+      // Limit truncation
+      const limited = store.search('', { limit: 2 });
+      assert.deepEqual(
+        limited.map((e) => e.id),
+        ['idx-tie-2', 'idx-tie-1'],
+        `${label}: limit must return only the top N newest entries`,
+      );
+    };
+
+    assertIndexOrdering(idxStore, 'in-memory');
+    const reloadedIdxStore = new PureHistoryStore({ dataDir: histIndexDir });
+    assertIndexOrdering(reloadedIdxStore, 'reloaded-from-disk');
+
+    // Limit clamping (>500 clamped to 500; <=0 or non-finite defaults to 200)
+    const clampDir = path.join(dataDir, 'hist-limit-clamp');
+    const clampStore = new PureHistoryStore({ dataDir: clampDir });
+    const bulkEntries: HistoryEntry[] = [];
+    const bulkBase = Date.parse('2026-04-01T00:00:00.000Z');
+    for (let i = 0; i < 550; i += 1) {
+      bulkEntries.push({
+        id: `bulk-${i}`,
+        at: new Date(bulkBase + i * 1000).toISOString(),
+        source: { kind: 'bunny' },
+        segmentId: 'seg-bulk',
+        role: 'user',
+        text: `Bulk history entry ${i}`,
+        artifacts: [],
+      });
+    }
+    await clampStore.appendEntries(bulkEntries);
+    assert.equal(clampStore.search('', { limit: 999 }).length, 500, 'limit > 500 must clamp to 500');
+    assert.equal(clampStore.search('', { limit: 0.5 }).length, 0, 'fractional limit in (0, 1) must floor to 0 results');
+    assert.equal(clampStore.search('', { limit: 0 }).length, 200, 'limit <= 0 must default to 200');
+    assert.equal(clampStore.search('', { limit: Number.NaN }).length, 200, 'non-finite limit must default to 200');
+    assert.equal(clampStore.listAll().length, 200, 'listAll() default limit must be 200');
+    assert.equal(clampStore.listAll()[0]?.id, 'bulk-549', 'listAll() must return newest entry first');
+
+    // CJK short-word, multi-token mixed CJK/ASCII/PR-number & Chinese artifact title regression
+    const cjkDir = path.join(dataDir, 'hist-cjk-search');
+    const cjkStore = new PureHistoryStore({ dataDir: cjkDir });
+    await cjkStore.appendEntries([
+      {
+        id: 'cjk-1',
+        at: '2026-04-02T09:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-cjk',
+        role: 'user',
+        text: '请处理跨终端审批与 PR #42 的历史定位问题',
+        artifacts: [{ id: 'art-zh-1', title: '审批记录清单' }],
+      },
+      {
+        id: 'cjk-2',
+        at: '2026-04-02T10:00:00.000Z',
+        source: { kind: 'miniapp', appId: 'paper' },
+        segmentId: 'seg-cjk',
+        role: 'assistant',
+        phase: 'final',
+        text: '已完成预算表修订，等待最终审批。',
+        artifacts: [],
+      },
+    ]);
+    const assertCjkSearch = (store: PureHistoryStore, label: string) => {
+      assert.deepEqual(
+        store.search('审批').map((e) => e.id),
+        ['cjk-2', 'cjk-1'],
+        `${label}: two-character CJK short word must match newest-first`,
+      );
+      assert.deepEqual(
+        store.search('跨终端').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: three-character CJK phrase must match`,
+      );
+      assert.deepEqual(
+        store.search('预算').map((e) => e.id),
+        ['cjk-2'],
+        `${label}: CJK substring inside sentence must match`,
+      );
+      assert.deepEqual(
+        store.search('审批 #42 pr').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: mixed CJK + PR number + case-insensitive ASCII tokens must match`,
+      );
+      assert.deepEqual(
+        store.search('记录清单').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: Chinese artifact title must be indexed`,
+      );
+    };
+    assertCjkSearch(cjkStore, 'cjk-in-memory');
+    assertCjkSearch(new PureHistoryStore({ dataDir: cjkDir }), 'cjk-reloaded-from-disk');
+
+    pass('PureHistoryStore presorted search index, tie-breaking, source filter, CJK short-word & limit clamping verified');
 
     // 13. P2: Event log cursor out-of-window (410) / ahead-of-head (409) & realpath ~/.minimax guard
     const winDir = path.join(dataDir, 'window-check');

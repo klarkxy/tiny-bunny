@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -9,13 +9,13 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 
 import {
   InstalledPluginSource,
@@ -185,23 +185,6 @@ interface StoredSkillPreview {
 interface TrackedMcpAttempt {
   readonly serverId: string;
   readonly createdAtMs: number;
-}
-
-function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
-  const dir = path.dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode });
-  try {
-    renameSync(tmpPath, filePath);
-  } catch (error) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup error
-    }
-    throw error;
-  }
 }
 
 function normalizePathForCompare(rawPath: string): string {
@@ -770,7 +753,7 @@ export class CliExtensionsService {
     updater: (current: PersistedExtensionsState) => PersistedExtensionsState,
   ): PersistedExtensionsState {
     const next = updater(this.state);
-    writeJsonAtomic(this.stateFilePath, next, 0o600);
+    writeJsonAtomic(this.stateFilePath, next, { mode: 0o600 });
     this.state = next;
     return next;
   }
