@@ -11,14 +11,11 @@ const rootManifest = JSON.parse(
 );
 const version = rootManifest.version ?? "0.1.0";
 
+// Production Electron bundle maps ONLY runtime contract packages (never mock-data or verify modules).
 const workspacePackages = new Map([
   [
     "@tiny-bunny/shared-contract",
     path.join(root, "packages/shared-contract/src/index.ts"),
-  ],
-  [
-    "@tiny-bunny/shared-contract/mock-data",
-    path.join(root, "packages/shared-contract/src/mock-data.ts"),
   ],
   [
     "@tiny-bunny/core-contract",
@@ -52,7 +49,11 @@ for (const entry of [mainEntry, preloadEntry, miniAppPreloadEntry]) {
 rmSync(outdir, { recursive: true, force: true });
 mkdirSync(outdir, { recursive: true });
 
-await Promise.all([
+const productionDefines = {
+  __TINY_BUNNY_ELECTRON_VERIFY_BUILD__: "false",
+};
+
+const [mainResult, preloadResult, miniAppPreloadResult] = await Promise.all([
   build({
     absWorkingDir: root,
     entryPoints: [mainEntry],
@@ -63,6 +64,9 @@ await Promise.all([
     platform: "node",
     target: "node24",
     sourcemap: true,
+    metafile: true,
+    minifySyntax: true,
+    define: productionDefines,
     plugins: [workspaceSourcePlugin],
     logLevel: "info",
   }),
@@ -77,6 +81,9 @@ await Promise.all([
     platform: "node",
     target: "node24",
     sourcemap: true,
+    metafile: true,
+    minifySyntax: true,
+    define: productionDefines,
     plugins: [workspaceSourcePlugin],
     logLevel: "info",
   }),
@@ -90,10 +97,28 @@ await Promise.all([
     platform: "node",
     target: "node24",
     sourcemap: true,
+    metafile: true,
+    minifySyntax: true,
+    define: productionDefines,
     plugins: [workspaceSourcePlugin],
     logLevel: "info",
   }),
 ]);
+
+const mergedMetafile = {
+  inputs: Object.assign(
+    {},
+    mainResult.metafile.inputs,
+    preloadResult.metafile.inputs,
+    miniAppPreloadResult.metafile.inputs,
+  ),
+  outputs: Object.assign(
+    {},
+    mainResult.metafile.outputs,
+    preloadResult.metafile.outputs,
+    miniAppPreloadResult.metafile.outputs,
+  ),
+};
 
 writeFileSync(
   path.join(outdir, "package.json"),
@@ -109,6 +134,11 @@ writeFileSync(
   ) + "\n",
 );
 
+writeFileSync(
+  path.join(outdir, "metafile.json"),
+  JSON.stringify(mergedMetafile, null, 2) + "\n",
+);
+
 console.log(
-  `Built Tiny Bunny Electron ${version} (main.js + preload.cjs + miniapp-preload.cjs) -> ${path.relative(root, outdir)}`,
+  `Built Tiny Bunny Electron production bundle ${version} (main.js + preload.cjs + miniapp-preload.cjs, ${Object.keys(mergedMetafile.inputs).length} source inputs) -> ${path.relative(root, outdir)}`,
 );

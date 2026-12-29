@@ -5,6 +5,8 @@ import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { buildCoreChildEnv } from './env-guard.js'
+
 import type {
   CoreCliGoalState,
   CoreEditMessageInput,
@@ -173,7 +175,7 @@ import type {
 export interface CoreManagerOptions {
   /** Isolated data directory holding ipc.json, history, and runtime data. */
   readonly dataDir?: string
-  /** Path to compiled Core sidecar entrypoint (default: dist/core/core-daemon.js). */
+  /** Path to compiled Core sidecar entrypoint (verify builds only; default: dist/core/core-daemon.js). */
   readonly coreEntryPath?: string
   /** Working directory for the spawned Core process. */
   readonly cwd?: string
@@ -181,6 +183,8 @@ export interface CoreManagerOptions {
   readonly startupTimeoutMs?: number
   /** Optional fallback directory when env vars are unset (e.g. Electron userData). */
   readonly fallbackDataDir?: string
+  /** Verify-build-only environment overrides applied after sanitizing inherited env vars. */
+  readonly childEnvOverrides?: Readonly<Record<string, string>>
 }
 
 export interface CoreStatus {
@@ -385,9 +389,6 @@ export function resolveElectronDataDir(explicit?: string, fallback?: string): st
 }
 
 function resolveDefaultCoreEntry(): string {
-  const envEntry = process.env.TINY_BUNNY_CORE_ENTRY?.trim()
-  if (envEntry) return path.resolve(envEntry)
-
   const moduleDir = path.dirname(fileURLToPath(import.meta.url))
   const candidates = [
     path.resolve(moduleDir, '../core/core-daemon.js'),
@@ -480,6 +481,10 @@ interface SseStreamOptions {
   onDisconnect?: () => void
 }
 
+const verifyChildEnvOverridesByManager = __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+  ? new WeakMap<CoreManager, Readonly<Record<string, string>>>()
+  : undefined
+
 /**
  * Owns the Core sidecar process lifecycle, ipc.json + ownerToken credentials,
  * MiniApp viewTokens, and authenticated loopback HTTP/SSE communication.
@@ -505,11 +510,19 @@ export class CoreManager {
   constructor(options: CoreManagerOptions = {}) {
     this.dataDir = resolveElectronDataDir(options.dataDir, options.fallbackDataDir)
     this.ipcPath = path.join(this.dataDir, 'ipc.json')
-    this.coreEntryPath = options.coreEntryPath
-      ? path.resolve(options.coreEntryPath)
-      : resolveDefaultCoreEntry()
+    this.coreEntryPath =
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ && options.coreEntryPath
+        ? path.resolve(options.coreEntryPath)
+        : resolveDefaultCoreEntry()
     this.cwd = options.cwd ?? path.dirname(path.dirname(this.coreEntryPath))
     this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS
+    if (
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
+      verifyChildEnvOverridesByManager &&
+      options.childEnvOverrides
+    ) {
+      verifyChildEnvOverridesByManager.set(this, options.childEnvOverrides)
+    }
   }
 
   getStatus(): CoreStatus {
@@ -615,16 +628,13 @@ export class CoreManager {
     }
 
     // 3. Spawn Core strictly via Electron executable in Node mode (ELECTRON_RUN_AS_NODE=1).
-    const childEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      MCODE_DISABLE_TELEMETRY: '1',
-      DO_NOT_TRACK: '1',
-      TINY_BUNNY_DATA_DIR: this.dataDir,
-      MINIMAX_DATA_DIR: this.dataDir,
-      MAVIS_DATA_DIR: this.dataDir,
-    }
-    delete childEnv.MINIMAX_PROFILE
+    const childEnv = buildCoreChildEnv(
+      process.env,
+      this.dataDir,
+      __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
+        ? verifyChildEnvOverridesByManager?.get(this)
+        : undefined,
+    )
 
     const child = spawn(process.execPath, [this.coreEntryPath, '--data-dir', this.dataDir], {
       cwd: existsSync(this.cwd) ? this.cwd : process.cwd(),
