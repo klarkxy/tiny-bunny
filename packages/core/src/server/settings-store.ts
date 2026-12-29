@@ -892,7 +892,7 @@ export class SettingsStore {
           nextFolders.push(nextGrant);
         }
         // Persist private generation counter before committing in-memory folder grant state.
-        writeJsonAtomic(this.secretsPath, nextSecrets, 0o600);
+        writeJsonAtomic(this.secretsPath, nextSecrets, { mode: 0o600 });
         this.secrets = nextSecrets;
         const prevFolders = this.stored.files.folders;
         this.stored.files.folders = nextFolders;
@@ -932,7 +932,7 @@ export class SettingsStore {
           this.stored.files.folders = prevFolders;
           throw error;
         }
-        writeJsonAtomic(this.secretsPath, nextSecrets, 0o600);
+        writeJsonAtomic(this.secretsPath, nextSecrets, { mode: 0o600 });
         this.secrets = nextSecrets;
         return this.getSettings();
       }
@@ -967,7 +967,7 @@ export class SettingsStore {
         [input.folder.id]: nextGen,
       },
     };
-    writeJsonAtomic(this.secretsPath, nextSecrets, 0o600);
+    writeJsonAtomic(this.secretsPath, nextSecrets, { mode: 0o600 });
     this.secrets = nextSecrets;
 
     const now = new Date().toISOString();
