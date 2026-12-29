@@ -1258,6 +1258,7 @@ async function verifyM4PageGatewayAndSessionRead(
     runtimeMode: 'live',
     defaultWorkspaceDir: workspaceDir,
     allowOfflineMiniAppAgentExecutor: true,
+    allowOfflineConversationExecutor: true,
   });
 
   const authHeaders = (extra: Record<string, string> = {}) => ({

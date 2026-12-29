@@ -50,6 +50,7 @@ pnpm run verify:p1-security
 pnpm run verify:p1-chat
 pnpm run verify:p1-extensions
 pnpm run verify:m2
+pnpm run verify:w0-reliability
 ```
 
 ## Stage 2: MiniApp Fixtures and Electron Shell Checks
