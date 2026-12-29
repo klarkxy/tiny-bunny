@@ -31,7 +31,11 @@ import { PermissionReply as RuntimePermissionReply } from '@mavis/protocol/local
 
 import { resolveIsolatedDataDir } from './data-dir.js';
 import { verifyAtomicWrite } from './fs/atomic-write-verify.js';
-import { PureHistoryStore } from './history/index.js';
+import {
+  PureHistoryStore,
+  extractPureHistoryEntries,
+  sanitizeHistoryEntry,
+} from './history/index.js';
 import {
   getIpcDescriptorPath,
   parseCursorSequence,
@@ -1249,11 +1253,331 @@ export async function runM1ServerVerify(options: {
         ['cjk-1'],
         `${label}: Chinese artifact title must be indexed`,
       );
+      assert.deepEqual(
+        store.search('审批，#42').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: CJK comma-separated tokens must match (#42)`,
+      );
+      assert.deepEqual(
+        store.search('跨终端、审批').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: CJK ideographic comma-separated tokens must match (#42)`,
+      );
+      assert.deepEqual(
+        store.search('＃42　ＰＲ').map((e) => e.id),
+        ['cjk-1'],
+        `${label}: NFKC full-width PR/number query must match (#42)`,
+      );
+      assert.deepEqual(
+        store.search('不存在的关键字').map((e) => e.id),
+        [],
+        `${label}: non-matching query must return empty array (#42)`,
+      );
     };
     assertCjkSearch(cjkStore, 'cjk-in-memory');
     assertCjkSearch(new PureHistoryStore({ dataDir: cjkDir }), 'cjk-reloaded-from-disk');
 
-    pass('PureHistoryStore presorted search index, tie-breaking, source filter, CJK short-word & limit clamping verified');
+    // #42: Tool sentinel stripping, multi-dimensional scope/project/session filters,
+    // stable cursor pagination, same-scope session/turn location, and durable atomic deletion.
+    const w1HistDir = path.join(dataDir, 'hist-w1-search');
+    const w1HistStore = new PureHistoryStore({ dataDir: w1HistDir });
+
+    // 12b-1: Sanitizer & extractor strictly strip tool/reasoning/streaming/notice noise
+    const extracted = extractPureHistoryEntries(
+      { kind: 'bunny' },
+      'seg-alpha',
+      [
+        {
+          kind: 'user',
+          id: 'ext-user-1',
+          at: '2026-04-03T08:00:00.000Z',
+          text: '检查 klarkxy/tiny-bunny PR #42 的 context.md 改动',
+          attachments: [],
+          folders: [],
+          // Inject non-allowlisted fields via cast to verify sanitizer drops them
+          ...({
+            toolCalls: [{ name: 'bash', secret: 'TOOL_SENTINEL_MUST_NOT_INDEX' }],
+            reasoning: 'REASONING_SENTINEL_MUST_NOT_INDEX',
+            mcpPayload: 'MCP_SENTINEL_MUST_NOT_INDEX',
+          } as Record<string, unknown>),
+        },
+        {
+          kind: 'progress',
+          id: 'ext-progress-drop',
+          at: '2026-04-03T08:00:10.000Z',
+          taskId: 'PROGRESS_SENTINEL_MUST_NOT_INDEX',
+        },
+        {
+          kind: 'assistant',
+          id: 'ext-streaming-drop',
+          at: '2026-04-03T08:00:20.000Z',
+          phase: 'streaming',
+          text: 'STREAMING_SENTINEL_MUST_NOT_INDEX',
+          artifacts: [],
+        },
+        {
+          kind: 'notice',
+          id: 'ext-notice-drop',
+          at: '2026-04-03T08:00:30.000Z',
+          text: 'NOTICE_SENTINEL_MUST_NOT_INDEX',
+          tone: 'info',
+        },
+        {
+          kind: 'assistant',
+          id: 'ext-assistant-1',
+          at: '2026-04-03T08:01:00.000Z',
+          phase: 'final',
+          text: '已确认 klarkxy/tiny-bunny PR #42 的 context.md 与 demo-app 索引隔离正常。',
+          artifacts: [{ id: 'art-42', title: '审查报告' }],
+        },
+      ],
+      { sessionId: 'sess-alpha-1', projectId: 'proj-alpha', turnId: 'turn-1' },
+    );
+    assert.deepEqual(
+      extracted.map((e) => e.id),
+      ['hist-seg-alpha-ext-user-1', 'hist-seg-alpha-ext-assistant-1'],
+      '#42: extractPureHistoryEntries must keep only user + final assistant entries',
+    );
+    const sanitizedDirect = sanitizeHistoryEntry({
+      ...extracted[0]!,
+      ...({ toolOutput: 'RAW_TOOL_OUTPUT_SENTINEL' } as Record<string, unknown>),
+    } as HistoryEntry);
+    assert.equal('toolOutput' in (sanitizedDirect as unknown as Record<string, unknown>), false);
+    assert.equal('toolCalls' in (extracted[0] as unknown as Record<string, unknown>), false);
+    assert.equal('reasoning' in (extracted[0] as unknown as Record<string, unknown>), false);
+    assert.equal(extracted[0]!.sessionId, 'sess-alpha-1');
+    assert.equal(extracted[0]!.projectId, 'proj-alpha');
+    assert.equal(extracted[0]!.turnId, 'turn-1');
+
+    await w1HistStore.appendEntries([
+      ...extracted,
+      {
+        id: 'alpha-turn-2',
+        at: '2026-04-03T08:02:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-alpha',
+        sessionId: 'sess-alpha-1',
+        projectId: 'proj-alpha',
+        turnId: 'turn-2',
+        role: 'user',
+        text: '继续核对 demo-app 在 proj-alpha 下的分页状态',
+        artifacts: [],
+      },
+      {
+        id: 'alpha-turn-3',
+        at: '2026-04-03T08:03:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-alpha',
+        sessionId: 'sess-alpha-1',
+        projectId: 'proj-alpha',
+        turnId: 'turn-3',
+        role: 'assistant',
+        phase: 'final',
+        text: 'demo-app 分页状态已全部通过。',
+        artifacts: [],
+      },
+      {
+        id: 'beta-same-name',
+        at: '2026-04-03T08:04:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-beta',
+        sessionId: 'sess-beta-1',
+        projectId: 'proj-beta',
+        turnId: 'turn-b1',
+        role: 'user',
+        text: '检查同名目录 demo-app 在 proj-beta 下的构建配置',
+        artifacts: [],
+      },
+      {
+        id: 'mini-notes-1',
+        at: '2026-04-03T08:05:00.000Z',
+        source: { kind: 'miniapp', appId: 'notes' },
+        segmentId: 'seg-notes',
+        sessionId: 'sess-notes-1',
+        projectId: 'proj-alpha',
+        turnId: 'turn-n1',
+        role: 'assistant',
+        phase: 'final',
+        text: 'MiniApp notes 记录：demo-app 发布说明',
+        artifacts: [{ id: 'art-note', title: '发布说明' }],
+      },
+    ]);
+
+    const assertW1HistoryFeatures = (store: PureHistoryStore, label: string) => {
+      // Tool/reasoning/progress/streaming/notice sentinels must never be searchable
+      for (const sentinel of [
+        'TOOL_SENTINEL_MUST_NOT_INDEX',
+        'REASONING_SENTINEL_MUST_NOT_INDEX',
+        'MCP_SENTINEL_MUST_NOT_INDEX',
+        'PROGRESS_SENTINEL_MUST_NOT_INDEX',
+        'STREAMING_SENTINEL_MUST_NOT_INDEX',
+        'NOTICE_SENTINEL_MUST_NOT_INDEX',
+      ]) {
+        assert.deepEqual(
+          store.search(sentinel),
+          [],
+          `${label}: sentinel "${sentinel}" must never be indexed`,
+        );
+      }
+
+      // Mixed repo path + PR number + filename matching
+      assert.deepEqual(
+        store.search('klarkxy/tiny-bunny #42 context.md').map((e) => e.id),
+        ['hist-seg-alpha-ext-assistant-1', 'hist-seg-alpha-ext-user-1'],
+        `${label}: repo path + PR number + filename tokens must match newest-first`,
+      );
+
+      // Multi-dimensional filters & same-basename repo isolation via projectId
+      assert.deepEqual(
+        store.search('demo-app', { scope: 'bunny', projectId: 'proj-alpha' }).map((e) => e.id),
+        ['alpha-turn-3', 'alpha-turn-2', 'hist-seg-alpha-ext-assistant-1'],
+        `${label}: scope=bunny + projectId=proj-alpha must exclude proj-beta & miniapp`,
+      );
+      assert.deepEqual(
+        store.search('demo-app', { scope: 'bunny', projectId: 'proj-beta' }).map((e) => e.id),
+        ['beta-same-name'],
+        `${label}: same-basename repo proj-beta must isolate cleanly from proj-alpha`,
+      );
+      assert.deepEqual(
+        store.search('demo-app', { scope: 'miniapp', appId: 'notes' }).map((e) => e.id),
+        ['mini-notes-1'],
+        `${label}: scope=miniapp + appId filter must isolate MiniApp notes`,
+      );
+      assert.deepEqual(
+        store.search('demo-app', { role: 'user', sessionId: 'sess-alpha-1' }).map((e) => e.id),
+        ['alpha-turn-2'],
+        `${label}: role + sessionId filter must match exact turn`,
+      );
+      assert.deepEqual(
+        store.search('', { hasArtifacts: true }).map((e) => e.id),
+        ['mini-notes-1', 'hist-seg-alpha-ext-assistant-1'],
+        `${label}: hasArtifacts=true filter must match only entries with artifacts`,
+      );
+      assert.deepEqual(
+        store
+          .search('', {
+            since: '2026-04-03T08:02:00.000Z',
+            until: '2026-04-03T08:04:00.000Z',
+          })
+          .map((e) => e.id),
+        ['beta-same-name', 'alpha-turn-3', 'alpha-turn-2'],
+        `${label}: since/until inclusive window must filter accurately`,
+      );
+
+      // Same-scope session/turn location & context expansion (must NOT cross session/project/source)
+      const located = store.locateEntry('alpha-turn-2', { contextRadius: 1 });
+      assert.ok(located, `${label}: locateEntry must find existing entry`);
+      assert.equal(located.entry.id, 'alpha-turn-2');
+      assert.deepEqual(located.location, {
+        entryId: 'alpha-turn-2',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-alpha',
+        sessionId: 'sess-alpha-1',
+        projectId: 'proj-alpha',
+        turnId: 'turn-2',
+        at: '2026-04-03T08:02:00.000Z',
+      });
+      assert.deepEqual(
+        located.before.map((e) => e.id),
+        ['hist-seg-alpha-ext-assistant-1'],
+        `${label}: locateEntry before must return chronological preceding turn in same scope`,
+      );
+      assert.deepEqual(
+        located.after.map((e) => e.id),
+        ['alpha-turn-3'],
+        `${label}: locateEntry after must return chronological following turn in same scope`,
+      );
+      const locatedFull = store.locateEntry('alpha-turn-2', { contextRadius: 10 });
+      assert.deepEqual(
+        [
+          ...(locatedFull?.before.map((e) => e.id) ?? []),
+          locatedFull?.entry.id,
+          ...(locatedFull?.after.map((e) => e.id) ?? []),
+        ],
+        [
+          'hist-seg-alpha-ext-user-1',
+          'hist-seg-alpha-ext-assistant-1',
+          'alpha-turn-2',
+          'alpha-turn-3',
+        ],
+        `${label}: locateEntry must never leak other sessions, projects, or MiniApp entries`,
+      );
+      assert.equal(store.locateEntry('non-existent-entry'), undefined);
+    };
+
+    assertW1HistoryFeatures(w1HistStore, 'w1-in-memory');
+    assertW1HistoryFeatures(new PureHistoryStore({ dataDir: w1HistDir }), 'w1-reloaded-from-disk');
+
+    // 12b-2: Stable cursor pagination even when a newer entry arrives between pages
+    const page1 = w1HistStore.searchPage('', { limit: 2 });
+    assert.deepEqual(
+      page1.items.map((e) => e.id),
+      ['mini-notes-1', 'beta-same-name'],
+      'searchPage page 1 must return newest 2 items',
+    );
+    assert.equal(page1.hasMore, true);
+    assert.ok(page1.nextCursor, 'searchPage page 1 must return nextCursor');
+
+    // Insert a brand-new entry while user is paging; page 2 must not duplicate or skip items
+    await w1HistStore.appendEntries([
+      {
+        id: 'newest-during-paging',
+        at: '2026-04-03T09:00:00.000Z',
+        source: { kind: 'bunny' },
+        segmentId: 'seg-alpha',
+        sessionId: 'sess-alpha-1',
+        projectId: 'proj-alpha',
+        role: 'user',
+        text: '翻页期间新插入的记录',
+        artifacts: [],
+      },
+    ]);
+    const page2 = w1HistStore.searchPage('', { limit: 2, cursor: page1.nextCursor });
+    assert.deepEqual(
+      page2.items.map((e) => e.id),
+      ['alpha-turn-3', 'alpha-turn-2'],
+      'searchPage page 2 must stay anchored to page 1 cursor despite newer writes',
+    );
+    assert.equal(page2.hasMore, true);
+    const page3 = w1HistStore.searchPage('', { limit: 2, cursor: page2.nextCursor });
+    assert.deepEqual(
+      page3.items.map((e) => e.id),
+      ['hist-seg-alpha-ext-assistant-1', 'hist-seg-alpha-ext-user-1'],
+      'searchPage page 3 must return remaining oldest items',
+    );
+    assert.equal(page3.hasMore, false);
+    assert.equal(page3.nextCursor, undefined);
+    assert.throws(
+      () => w1HistStore.searchPage('', { cursor: 'not-a-valid-cursor!' }),
+      /Invalid history search cursor/u,
+      'Malformed cursor must fail closed',
+    );
+
+    // 12b-3: Durable atomic deletion + disk reload consistency
+    const deletedCount = await w1HistStore.deleteEntries([
+      'beta-same-name',
+      'newest-during-paging',
+      'never-existed',
+    ]);
+    assert.equal(deletedCount, 2, 'deleteEntries must report exact deleted count');
+    assert.equal(w1HistStore.locateEntry('beta-same-name'), undefined);
+    assert.deepEqual(w1HistStore.search('proj-beta'), []);
+    const reloadedAfterDelete = new PureHistoryStore({ dataDir: w1HistDir });
+    assert.equal(reloadedAfterDelete.locateEntry('beta-same-name'), undefined);
+    assert.equal(reloadedAfterDelete.locateEntry('newest-during-paging'), undefined);
+    assert.deepEqual(
+      reloadedAfterDelete.listAll().map((e) => e.id),
+      [
+        'mini-notes-1',
+        'alpha-turn-3',
+        'alpha-turn-2',
+        'hist-seg-alpha-ext-assistant-1',
+        'hist-seg-alpha-ext-user-1',
+      ],
+      'Deleted entries must remain absent after reloading from disk',
+    );
+
+    pass('PureHistoryStore presorted index, CJK/NFKC tokenization, multi-dimensional filters, stable cursor pagination, locateEntry & atomic delete (#42) verified');
 
     // 13. P2: Event log cursor out-of-window (410) / ahead-of-head (409) & realpath ~/.minimax guard
     const winDir = path.join(dataDir, 'window-check');

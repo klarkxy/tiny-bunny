@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -374,10 +374,10 @@ function getBoundAssignmentTools(runtime: TinyBunnyRuntimeHost): BoundAssignment
   return tools;
 }
 
-async function resolveBunnyAssignmentCreateTool(
+async function resolveBunnyNativeTools(
   runtime: TinyBunnyRuntimeHost,
   bunnyMainSessionId: string,
-): Promise<OwnerNativeTool> {
+): Promise<ReadonlyMap<string, OwnerNativeTool>> {
   const session = await runtime.host.apiHost.getSessionById(bunnyMainSessionId);
   if (!session) {
     throw new Error(`Bunny main session not found: ${bunnyMainSessionId}`);
@@ -389,11 +389,65 @@ async function resolveBunnyAssignmentCreateTool(
     cuModeActive: false,
     miniappAvailable: true,
   });
-  const tool = sources.nativeTools.find((entry) => entry.def.name === 'assignment_create');
+  return new Map(sources.nativeTools.map((entry) => [entry.def.name, entry]));
+}
+
+async function resolveBunnyAssignmentCreateTool(
+  runtime: TinyBunnyRuntimeHost,
+  bunnyMainSessionId: string,
+): Promise<OwnerNativeTool> {
+  const tools = await resolveBunnyNativeTools(runtime, bunnyMainSessionId);
+  const tool = tools.get('assignment_create');
   if (!tool) {
     throw new Error('Bunny native tool sources did not expose assignment_create.');
   }
   return tool;
+}
+
+async function executeOwnerNativeTool(input: {
+  readonly tool: OwnerNativeTool;
+  readonly sessionId: string;
+  readonly workspaceDir: string;
+  readonly agentName: string;
+  readonly role: 'coordinator' | 'worker';
+  readonly args: Record<string, unknown>;
+}): Promise<{ readonly isError: boolean; readonly output: Record<string, unknown>; readonly raw: unknown }> {
+  const ctx = {
+    sessionId: input.sessionId,
+    workspaceDir: input.workspaceDir,
+    agentName: input.agentName,
+    coordination: { role: input.role },
+    turnId: `m2-verify-turn-${randomUUID().slice(0, 8)}`,
+  };
+  const raw = await (
+    input.tool.impl as unknown as {
+      execute: (
+        context: Record<string, unknown>,
+        params: Record<string, unknown>,
+        signal?: AbortSignal,
+      ) => Promise<unknown>;
+    }
+  ).execute(ctx, input.args, undefined);
+  const rawObj = (raw && typeof raw === 'object' ? raw : {}) as {
+    readonly isError?: unknown;
+    readonly text?: unknown;
+    readonly details?: { readonly output?: unknown };
+  };
+  let output: Record<string, unknown> = {};
+  if (rawObj.details?.output && typeof rawObj.details.output === 'object') {
+    output = rawObj.details.output as Record<string, unknown>;
+  } else if (typeof rawObj.text === 'string') {
+    try {
+      const parsed = JSON.parse(rawObj.text) as unknown;
+      if (parsed && typeof parsed === 'object') {
+        output = parsed as Record<string, unknown>;
+      }
+    } catch {
+      output = { text: rawObj.text };
+    }
+  }
+  const isError = rawObj.isError === true || output.ok === false;
+  return { isError, output, raw };
 }
 
 function readSessionIdFromObject(obj: Record<string, unknown> | undefined): string | undefined {
@@ -461,12 +515,13 @@ async function executeBunnyAssignmentCreate(input: {
   readonly workspaceDir: string;
   readonly spaceName: string;
   readonly title: string;
+  readonly content?: string;
   readonly agentName?: string;
   readonly mcpServers?: unknown;
 }): Promise<{ readonly sessionId: string; readonly raw: unknown }> {
   const args: Record<string, unknown> = {
     title: input.title,
-    content: `M2 offline verification dispatch: ${input.title}`,
+    content: input.content ?? `M2 offline verification dispatch: ${input.title}`,
     user_words: `Verify ${input.title}`,
     done_when: ['Verify frozen session definition'],
     space: input.spaceName,
@@ -1166,6 +1221,405 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         detail: formatError(error),
       });
     }
+
+    // -------------------------------------------------------------------------
+    // Check 7 (#48): Trimmed zero-consumer U5 CliService wrappers must be absent
+    // -------------------------------------------------------------------------
+    try {
+      const cliServiceRecord = runtime.cliService as unknown as Record<string, unknown>;
+      const trimmedMethods = [
+        'createBunnySpace',
+        'createBunnyAssignment',
+        'getBunnyTaskModelState',
+        'setBunnyTaskModel',
+        'getSessionAgentDefinition',
+      ] as const;
+      const unexpectedPresent = trimmedMethods.filter(
+        (name) => cliServiceRecord[name] !== undefined,
+      );
+      const passed = unexpectedPresent.length === 0;
+      recordCheck({
+        id: 'u5-trimmed-cli-surface',
+        name: 'U5 (#48): zero-consumer CliService wrappers removed while core U5 paths stay green',
+        passed,
+        detail: passed
+          ? 'All 5 zero-consumer U5 CliService wrappers are absent while assignment_create / dynamic MCP / independent models work end-to-end.'
+          : `Unexpected trimmed CliService methods still present: ${unexpectedPresent.join(', ')}`,
+        evidence: {
+          checkedMethods: [...trimmedMethods],
+          unexpectedPresent,
+        },
+      });
+    } catch (error) {
+      recordCheck({
+        id: 'u5-trimmed-cli-surface',
+        name: 'U5 (#48): zero-consumer CliService wrappers removed while core U5 paths stay green',
+        passed: false,
+        detail: formatError(error),
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 8 (#41): Native Space context.md revision guard, same-basename isolation,
+    // non-coordinator refusal & #32 handoff pattern (with memory default-OFF)
+    // -------------------------------------------------------------------------
+    try {
+      const bunnyTools = await resolveBunnyNativeTools(runtime, bunnyMainSessionId);
+      const spaceCreateTool = bunnyTools.get('bunny_task_space_create');
+      const spaceGetTool = bunnyTools.get('bunny_task_space_get');
+      const contextReadTool = bunnyTools.get('bunny_task_space_context_read');
+      const contextWriteTool = bunnyTools.get('bunny_task_space_context_write');
+      if (!spaceCreateTool || !spaceGetTool || !contextReadTool || !contextWriteTool) {
+        throw new Error('Bunny native tool sources missing one or more bunny_task_space_* tools.');
+      }
+
+      const projAlphaDir = path.join(dataDir, 'proj-alpha', 'demo-app');
+      const projBetaDir = path.join(dataDir, 'proj-beta', 'demo-app');
+      mkdirSync(projAlphaDir, { recursive: true });
+      mkdirSync(projBetaDir, { recursive: true });
+
+      const createAlpha = await executeOwnerNativeTool({
+        tool: spaceCreateTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: 'bunny',
+        role: 'coordinator',
+        args: {
+          name: 'w1-space-alpha',
+          goal: 'Verify Space context.md conventions for proj-alpha/demo-app',
+          projects: [projAlphaDir],
+        },
+      });
+      const createBeta = await executeOwnerNativeTool({
+        tool: spaceCreateTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: 'bunny',
+        role: 'coordinator',
+        args: {
+          name: 'w1-space-beta',
+          goal: 'Verify Space context.md isolation for proj-beta/demo-app',
+          projects: [projBetaDir],
+        },
+      });
+      const createAlphaResp = (createAlpha.output.response ?? {}) as {
+        readonly space?: { readonly id?: string };
+      };
+      const createBetaResp = (createBeta.output.response ?? {}) as {
+        readonly space?: { readonly id?: string };
+      };
+      const spaceAlphaId = createAlphaResp.space?.id ?? '';
+      const spaceBetaId = createBetaResp.space?.id ?? '';
+      if (createAlpha.isError || createBeta.isError || !spaceAlphaId || !spaceBetaId) {
+        throw new Error(
+          `bunny_task_space_create failed: alpha=${JSON.stringify(createAlpha.output)}, beta=${JSON.stringify(createBeta.output)}`,
+        );
+      }
+
+      // Read initial context.md & write conventions to each Space separately
+      const readAlpha0 = await executeOwnerNativeTool({
+        tool: contextReadTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: 'bunny',
+        role: 'coordinator',
+        args: { space_id: spaceAlphaId },
+      });
+      const readBeta0 = await executeOwnerNativeTool({
+        tool: contextReadTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: 'bunny',
+        role: 'coordinator',
+        args: { space_id: spaceBetaId },
+      });
+      const readAlpha0Resp = (readAlpha0.output.response ?? {}) as Record<string, unknown>;
+      const readBeta0Resp = (readBeta0.output.response ?? {}) as Record<string, unknown>;
+      const alphaRev0 = String(readAlpha0Resp.revision ?? '');
+      const alphaDir = String(readAlpha0Resp.directory ?? '');
+      const betaRev0 = String(readBeta0Resp.revision ?? '');
+      const betaDir = String(readBeta0Resp.directory ?? '');
+
+      const alphaConvention = '- Merge PRs with --merge; run verify:m2 before merge.';
+      const betaConvention = '- Beta repo uses independent staging branch only.';
+      const writeAlpha1 = await executeOwnerNativeTool({
+        tool: contextWriteTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: 'bunny',
+        role: 'coordinator',
+        args: {
+          space_id: spaceAlphaId,
+          sections: [{ heading: '## 约定', content: alphaConvention }],
+          revision: alphaRev0,
+        },
+      });
+      const writeBeta1 = await executeOwnerNativeTool({
+        tool: contextWriteTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: 'bunny',
+        role: 'coordinator',
+        args: {
+          space_id: spaceBetaId,
+          sections: [{ heading: '## 约定', content: betaConvention }],
+          revision: betaRev0,
+        },
+      });
+      const writeAlpha1Resp = (writeAlpha1.output.response ?? {}) as Record<string, unknown>;
+      const alphaRev1 = String(writeAlpha1Resp.revision ?? '');
+
+      // Simulate user directly editing alpha's context.md on disk
+      const alphaContextFile = path.join(alphaDir, 'context.md');
+      const userDirectEditLine = '- User direct edit: never write to T:\\ drive.';
+      const beforeUserEdit = readFileSync(alphaContextFile, 'utf8');
+      writeFileSync(
+        alphaContextFile,
+        beforeUserEdit.replace(alphaConvention, `${alphaConvention}\n${userDirectEditLine}`),
+        'utf8',
+      );
+
+      // Stale revision write MUST fail with SPACE_CONTEXT_CONFLICT and leave user's edit untouched
+      const staleWrite = await executeOwnerNativeTool({
+        tool: contextWriteTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: 'bunny',
+        role: 'coordinator',
+        args: {
+          space_id: spaceAlphaId,
+          sections: [
+            {
+              heading: '## 约定',
+              content: `${alphaConvention}\n- Bunny stale overwrite attempt.`,
+            },
+          ],
+          revision: alphaRev1,
+        },
+      });
+      const staleError = staleWrite.output.error as
+        | {
+            readonly code?: string;
+            readonly details?: {
+              readonly provided_revision?: string;
+              readonly current_revision?: string;
+              readonly current_sections?: readonly { heading?: string; content?: string }[];
+            };
+          }
+        | undefined;
+      const conflictRevision = staleError?.details?.current_revision ?? '';
+      const diskAfterStale = readFileSync(alphaContextFile, 'utf8');
+      const conflictPreservedUserEdit =
+        staleWrite.isError &&
+        staleError?.code === 'SPACE_CONTEXT_CONFLICT' &&
+        staleError.details?.provided_revision === alphaRev1 &&
+        Boolean(conflictRevision) &&
+        conflictRevision !== alphaRev1 &&
+        diskAfterStale.includes(userDirectEditLine) &&
+        !diskAfterStale.includes('Bunny stale overwrite attempt.');
+
+      // Merge user's direct edit + Bunny's new convention and retry with current_revision
+      const bunnyMergedLine = '- Bunny follow-up: confirm zero vendor/minimax-code diff.';
+      const mergedWrite = await executeOwnerNativeTool({
+        tool: contextWriteTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: 'bunny',
+        role: 'coordinator',
+        args: {
+          space_id: spaceAlphaId,
+          sections: [
+            {
+              heading: '## 约定',
+              content: `${alphaConvention}\n${userDirectEditLine}\n${bunnyMergedLine}`,
+            },
+          ],
+          revision: conflictRevision,
+        },
+      });
+      const mergedWriteResp = (mergedWrite.output.response ?? {}) as Record<string, unknown>;
+      const diskAfterMerge = readFileSync(alphaContextFile, 'utf8');
+      const mergePreservedBoth =
+        !mergedWrite.isError &&
+        mergedWriteResp.changed === true &&
+        diskAfterMerge.includes(userDirectEditLine) &&
+        diskAfterMerge.includes(bunnyMergedLine);
+
+      // Non-coordinator (worker-lite) MUST be refused from writing Space context.md
+      const mergedRev = String(mergedWriteResp.revision ?? '');
+      const nonCoordWrite = await executeOwnerNativeTool({
+        tool: contextWriteTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+        role: 'worker',
+        args: {
+          space_id: spaceAlphaId,
+          sections: [{ heading: '## 约定', content: 'Unauthorized worker overwrite.' }],
+          revision: mergedRev,
+        },
+      });
+      const diskAfterNonCoord = readFileSync(alphaContextFile, 'utf8');
+      const nonCoordRefused =
+        nonCoordWrite.isError && !diskAfterNonCoord.includes('Unauthorized worker overwrite.');
+
+      // Same-basename repo isolation check across w1-space-alpha vs w1-space-beta
+      const readAlphaFinal = await executeOwnerNativeTool({
+        tool: contextReadTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: 'bunny',
+        role: 'coordinator',
+        args: { space_id: spaceAlphaId },
+      });
+      const readBetaFinal = await executeOwnerNativeTool({
+        tool: contextReadTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: 'bunny',
+        role: 'coordinator',
+        args: { space_id: spaceBetaId },
+      });
+      const alphaSummary = String(
+        ((readAlphaFinal.output.response ?? {}) as Record<string, unknown>).summary ?? '',
+      );
+      const betaSummary = String(
+        ((readBetaFinal.output.response ?? {}) as Record<string, unknown>).summary ?? '',
+      );
+      const spaceIsolationOk =
+        alphaDir !== betaDir &&
+        alphaSummary.includes(userDirectEditLine) &&
+        !alphaSummary.includes(betaConvention) &&
+        betaSummary.includes(betaConvention) &&
+        !betaSummary.includes(userDirectEditLine);
+
+      // #32 handoff pattern: Bunny passes Space convention explicitly in assignment_create brief
+      const handoffDispatch = await executeBunnyAssignmentCreate({
+        tool: assignmentCreateTool,
+        bunnyMainSessionId,
+        workspaceDir: projAlphaDir,
+        spaceName: spaceAlphaId,
+        title: 'w1-space-handoff-convention',
+        content: `遵循事项约定：\n${alphaConvention}\n${userDirectEditLine}`,
+        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+      });
+      dispatchedSessionIds.push(handoffDispatch.sessionId);
+      const alphaDetail = await executeOwnerNativeTool({
+        tool: spaceGetTool,
+        sessionId: bunnyMainSessionId,
+        workspaceDir,
+        agentName: 'bunny',
+        role: 'coordinator',
+        args: { space_id: spaceAlphaId },
+      });
+      const alphaDetailResp = (alphaDetail.output.response ?? {}) as Record<string, unknown>;
+      const alphaSessions = Array.isArray(alphaDetailResp.sessions)
+        ? (alphaDetailResp.sessions as Array<{ id?: string; sessionId?: string }>)
+        : [];
+      const handoffLinkedToSpace = alphaSessions.some(
+        (s) => s.id === handoffDispatch.sessionId || s.sessionId === handoffDispatch.sessionId,
+      );
+      const bunnyMemoryDir = path.join(dataDir, 'bunny', 'memory');
+      const bunnyMemoryEntries = existsSync(bunnyMemoryDir) ? readdirSync(bunnyMemoryDir) : [];
+      const noImplicitMemoryFiles =
+        bunnyMemoryEntries.length === 0 && !existsSync(path.join(dataDir, 'memories'));
+
+      const passed =
+        !writeAlpha1.isError &&
+        !writeBeta1.isError &&
+        conflictPreservedUserEdit &&
+        mergePreservedBoth &&
+        nonCoordRefused &&
+        spaceIsolationOk &&
+        handoffLinkedToSpace &&
+        noImplicitMemoryFiles;
+
+      recordCheck({
+        id: 'w1-space-context-revision',
+        name: 'W1 (#41): Space context.md revision conflict guard, same-basename isolation, non-coordinator refusal & #32 handoff',
+        passed,
+        detail: passed
+          ? 'Native bunny_task_space_* tools enforced SPACE_CONTEXT_CONFLICT, preserved user direct edits on retry merge, isolated same-basename repos, blocked non-coordinator writes, and dispatched #32 handoff with memory OFF.'
+          : 'One or more Space context.md revision/isolation/handoff assertions failed.',
+        evidence: {
+          spaceAlphaId,
+          spaceBetaId,
+          conflictPreservedUserEdit,
+          mergePreservedBoth,
+          nonCoordRefused,
+          spaceIsolationOk,
+          handoffLinkedToSpace,
+          noImplicitMemoryFiles,
+          bunnyMemoryEntries,
+        },
+      });
+    } catch (error) {
+      recordCheck({
+        id: 'w1-space-context-revision',
+        name: 'W1 (#41): Space context.md revision conflict guard, same-basename isolation, non-coordinator refusal & #32 handoff',
+        passed: false,
+        detail: formatError(error),
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 9 (#40): Memory defaults strictly OFF on desktop (and CLI below),
+    // zero implicit bunny/memory files, and explicit opt-in toggle works cleanly
+    // -------------------------------------------------------------------------
+    try {
+      const isAllMemoryOff = (cfg: TinyBunnyRuntimeConfig): boolean =>
+        cfg.bunny?.memory?.enabled === false &&
+        cfg.memory?.enabled === false &&
+        cfg.memory?.proactive === false &&
+        cfg.memory?.dailyDigest?.enabled === false &&
+        cfg.memory?.v2_enabled === false &&
+        cfg.memory?.v2?.enabled === false &&
+        cfg.memory?.v2?.writeEnabled === false &&
+        cfg.memory?.v2?.recallEnabled === false;
+
+      const desktopBefore = runtime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      const desktopDefaultOff = isAllMemoryOff(desktopBefore);
+      const desktopBunnyMemDir = path.join(dataDir, 'bunny', 'memory');
+      const desktopBunnyMemEntries = existsSync(desktopBunnyMemDir)
+        ? readdirSync(desktopBunnyMemDir)
+        : [];
+      const noImplicitMemoryFiles =
+        desktopBunnyMemEntries.length === 0 && !existsSync(path.join(dataDir, 'memories'));
+
+      // Explicit user opt-in & turn-back-off roundtrip
+      await runtime.host.apiHost.updateConfig({ 'bunny.memory.enabled': true });
+      const afterEnable = runtime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      const optInEffective = afterEnable.bunny?.memory?.enabled === true;
+
+      await runtime.host.apiHost.updateConfig({ 'bunny.memory.enabled': false });
+      const afterDisable = runtime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      const optOutEffective = afterDisable.bunny?.memory?.enabled === false;
+
+      const passed =
+        desktopDefaultOff && noImplicitMemoryFiles && optInEffective && optOutEffective;
+      recordCheck({
+        id: 'w1-memory-default-off-desktop',
+        name: 'W1 (#40): Desktop memory flags default strictly OFF with zero implicit memory files & clean opt-in toggle',
+        passed,
+        detail: passed
+          ? 'Desktop host initialized with all memory switches strictly false, zero initialized memory files (no memory.md/forgotten.md/daily/memories), and explicit bunny.memory.enabled opt-in/off toggle verified.'
+          : 'Desktop memory default-off or opt-in toggle assertion failed.',
+        evidence: {
+          desktopDefaultOff,
+          noImplicitMemoryFiles,
+          desktopBunnyMemEntries,
+          optInEffective,
+          optOutEffective,
+        },
+      });
+    } catch (error) {
+      recordCheck({
+        id: 'w1-memory-default-off-desktop',
+        name: 'W1 (#40): Desktop memory flags default strictly OFF with zero implicit memory dir & clean opt-in toggle',
+        passed: false,
+        detail: formatError(error),
+      });
+    }
   } finally {
     // Cancel any offline-dispatched assignments cleanly before closing host.
     if (assignmentTools && bunnyMainSessionId) {
@@ -1180,6 +1634,58 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       }
     }
     await runtime.close().catch(() => undefined);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Check 10 (#40): CLI profile memory flags ALSO default strictly OFF
+  // (run after desktop runtime closes so isolated MINIMAX_DATA_DIR never collides)
+  // ---------------------------------------------------------------------------
+  try {
+    const cliDataDir = path.join(dataDir, 'cli-memory-default-off');
+    const cliRuntime = await createTinyBunnyRuntimeHost({
+      dataDir: cliDataDir,
+      profile: 'cli',
+      defaultWorkspaceDir: workspaceDir,
+      enableLiveMcp: false,
+    });
+    try {
+      const cliCfg = cliRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      const cliAllOff =
+        cliCfg.bunny?.memory?.enabled === false &&
+        cliCfg.memory?.enabled === false &&
+        cliCfg.memory?.proactive === false &&
+        cliCfg.memory?.dailyDigest?.enabled === false &&
+        cliCfg.memory?.v2_enabled === false &&
+        cliCfg.memory?.v2?.enabled === false &&
+        cliCfg.memory?.v2?.writeEnabled === false &&
+        cliCfg.memory?.v2?.recallEnabled === false;
+      const cliNoMemoryDir = !existsSync(path.join(cliDataDir, 'bunny', 'memory'));
+      const passed = cliAllOff && cliNoMemoryDir;
+      recordCheck({
+        id: 'w1-memory-default-off-cli',
+        name: 'W1 (#40): CLI profile memory flags default strictly OFF with zero implicit memory dir',
+        passed,
+        detail: passed
+          ? 'CLI profile host initialized with all memory switches strictly false and zero <dataDir>/bunny/memory directory.'
+          : 'CLI profile memory default-off assertion failed.',
+        evidence: {
+          cliAllOff,
+          cliNoMemoryDir,
+          bunnyMemory: cliCfg.bunny?.memory,
+          memoryEnabled: cliCfg.memory?.enabled,
+          v2Enabled: cliCfg.memory?.v2_enabled,
+        },
+      });
+    } finally {
+      await cliRuntime.close().catch(() => undefined);
+    }
+  } catch (error) {
+    recordCheck({
+      id: 'w1-memory-default-off-cli',
+      name: 'W1 (#40): CLI profile memory flags default strictly OFF with zero implicit memory dir',
+      passed: false,
+      detail: formatError(error),
+    });
   }
 
   const passedCount = checks.filter((c) => c.passed).length;

@@ -2816,13 +2816,13 @@ export class CliBridgesService {
           : false;
     return {
       legacy: {
-        enabled: Boolean(mem?.enabled),
-        proactive: Boolean(mem?.proactive),
+        enabled: mem?.enabled === true,
+        proactive: mem?.proactive === true,
       },
       v2: {
         enabled: v2Enabled,
-        writeEnabled: Boolean(mem?.v2?.writeEnabled),
-        recallEnabled: Boolean(mem?.v2?.recallEnabled),
+        writeEnabled: mem?.v2?.writeEnabled === true,
+        recallEnabled: mem?.v2?.recallEnabled === true,
         // Honest status: never report `active` without verified end-to-end capture -> merge -> recall.
         runtimeStatus: 'configurable-only',
       },

@@ -1,0 +1,35 @@
+# Upstream Patch Series (`vendor/minimax-code`)
+
+- **Pinned upstream commit**: `83d6ef829e74471eef2ab0adfac9fad361c71967` (`83d6ef8`)
+- **Sync & verification**:
+  - `pnpm run sync:upstream` (apply idempotently)
+  - `pnpm run sync:upstream -- --reset` (clean reset to pinned commit & re-apply)
+  - `pnpm run sync:upstream:check` (verify pinned commit + patch status)
+
+## Patch Inventory (U1–U6)
+
+| Patch | Purpose |
+| --- | --- |
+| `0001-u1-miniapp-manifest-3-1.patch` | MiniApp manifest 3.1 validation, `surface.window`, `agentAccess` / `agentConcurrency` metadata |
+| `0002-u2-miniapp-loopback-auth.patch` | Per-generation loopback header authentication for MiniApp process hosts |
+| `0003-u3-miniapp-managed-mcp-auth.patch` | Managed MiniApp MCP server publication and loopback credential injection |
+| `0004-u4-miniapp-context-agent.patch` | Node-side `context.agent` host connector IPC bridge inside MiniApp `host-runner` |
+| `0005-u5-agent-model-and-dynamic-mcp.patch` | Per-agent model selection, `bunny.defaultTaskAgent`, and dynamic per-dispatch `mcpServers` allowlist freezing |
+| `0006-u6-runtime-v2-desktop-bridges.patch` | Desktop runtime bridge accessors (`cliService`, `config/update.ts` whitelist for `bunny.memory.enabled`, cron/hooks/memory/sandbox bridges) |
+
+## U5 Retained Scope & Trimmed Exports (`#48`)
+
+`0005-u5-agent-model-and-dynamic-mcp.patch` was audited against all active consumers in `packages/` and trimmed from 21 files down to 19 files:
+
+- **Retained (actively consumed)**:
+  - **Dynamic `mcpServers` allowlist on `assignment_create`**: `local-assignment-tools.ts`, `local-mavis-bunny.ts`, `types.ts`, `assignment/contracts.ts`, `assignment.service.ts`, `task-input.ts`, `task-agent-binding-capture.ts`, `record-service-fields.ts`, `record-service.ts`, `drizzle.ts`, `profile-source.ts`, `local-agent-config-builder.ts` (freezes `[]` as `[":none"]`, explicit server names, or inherits target Agent config).
+  - **Per-agent independent model selection & future multi-model routing boundary**: `bunny-composition.ts` (`resolveTargetAgentModel`), `bunny-task-model-selection.ts`, `task-preparation.ts` (`taskAgentName` parameter so `planner`, `worker-lite`, and `app-<id>` retain their own declared models rather than being overwritten by Bunny's global `taskModel`).
+  - **Default task agent**: `bunny-local-config.ts`, `host-contract.ts`, `runtime.ts`, `services.ts` (`bunnyDefaultTaskAgent` / `bunny.defaultTaskAgent`).
+- **Trimmed (zero consumers in repository)**:
+  - Removed the 5 unconsumed `CliService` wrapper methods (`createBunnySpace`, `createBunnyAssignment`, `getBunnyTaskModelState`, `setBunnyTaskModel`, `getSessionAgentDefinition`), their 7 unused DTO interfaces (`CliBunnyTaskModel`, `CliBunnyTaskModelState`, `CliBunnySpaceCreateInput`, `CliBunnyAssignmentCreateInput`, `CliBunnyAssignmentAccepted`, `CliFrozenAgentCapabilities`, `CliSessionAgentDefinition`), and unused optional port fields from `cli-contract.ts` and `cli-service.ts`.
+  - Verification and runtime code use native coordinator tools (`assignment_create`, `bunny_task_space_*`, `bunny_task_model_*`) and `boundAssignmentTools` directly.
+
+## Note on PR `#55` U6/U7 vs. U7/U8 Numbering
+
+- Experimental Swarm PR `#55` (`db69adb`) is **not** adopted in `main` by default; U7 (`forkTrustedAgentConversation`) and U8 (`hostToolContributor`) are intentionally omitted from `patches/upstream/`.
+- For historical reference: PR `#55`'s design doc refers to those capabilities as "U6/U7" in prose while its branch patch files were named `0007-u7-trusted-agent-conversation-fork.patch` and `0008-u8-host-tool-contribution.patch` (because `0006-u6-runtime-v2-desktop-bridges.patch` already occupies U6 on `main`).
