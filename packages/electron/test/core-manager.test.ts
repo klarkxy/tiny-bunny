@@ -455,4 +455,81 @@ describe('CoreManager probing and reactive retry', () => {
       ['GET /v1/tasks'],
     )
   })
+
+  it('non-idempotent writes do not retry on ECONNRESET but invalidate stale descriptor; idempotent writes with requestId retry safely', async () => {
+    const dataDir = makeDataDir()
+    let wishCount = 0
+    let sendMsgAttempts = 0
+    let agentRunCount = 0
+    let dropNextWrite = true
+
+    const srv1 = await startMockCoreServer({
+      ownerToken: 'tok-w1',
+      onRequest: (req, res, url) => {
+        if (req.method === 'POST' && url.pathname === '/v1/wish') {
+          wishCount += 1
+          if (dropNextWrite) {
+            dropNextWrite = false
+            req.socket.destroy()
+            return true
+          }
+          res.writeHead(204)
+          res.end()
+          return true
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/conversations/bunny/messages') {
+          sendMsgAttempts += 1
+          if (sendMsgAttempts === 1) {
+            req.socket.destroy()
+            return true
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ mode: 'started', requestId: 'req-idempotent-1' }))
+          return true
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/miniapps/app-1/agent/run') {
+          agentRunCount += 1
+          req.socket.destroy()
+          return true
+        }
+        return false
+      },
+    })
+    cleanupServers.push(srv1)
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-w1')
+
+    const cm = new CoreManager({ dataDir })
+    cleanupManagers.push(cm)
+    await cm.ensureRunning()
+
+    // 1. Non-idempotent POST /v1/wish encountering ECONNRESET MUST NOT auto-retry.
+    await assert.rejects(() => cm.wish({ text: 'do once', attachments: [], folders: [] } as never))
+    assert.equal(wishCount, 1, 'non-idempotent POST must not auto-retry after ECONNRESET')
+
+    // Descriptor was still invalidated so the next call re-proves /v1/health and succeeds cleanly.
+    srv1.requests.length = 0
+    await cm.wish({ text: 'explicit retry', attachments: [], folders: [] } as never)
+    assert.equal(wishCount, 2)
+    assert.deepEqual(
+      srv1.requests.map((r) => `${r.method} ${r.path}`),
+      ['GET /v1/health', 'POST /v1/wish'],
+    )
+
+    // 2. Idempotent POST /v1/conversations/bunny/messages carrying requestId retries safely on ECONNRESET.
+    const msgRes = await cm.sendConversationMessage('bunny', {
+      text: 'hello',
+      attachments: [],
+      folders: [],
+      requestId: 'req-idempotent-1',
+    } as never)
+    assert.equal(sendMsgAttempts, 2)
+    assert.equal((msgRes as unknown as { requestId?: string }).requestId, 'req-idempotent-1')
+
+    // 3. Non-idempotent streamMiniAppAgentRun encountering pre-header ECONNRESET MUST NOT auto-retry.
+    await assert.rejects(
+      () => cm.streamMiniAppAgentRun('app-1', { prompt: 'once only' } as never),
+      (err: unknown) => err instanceof CoreHttpError && err.errorCode === 'AGENT_UNAVAILABLE',
+    )
+    assert.equal(agentRunCount, 1, 'streamMiniAppAgentPost must not auto-retry on ECONNRESET')
+  })
 })

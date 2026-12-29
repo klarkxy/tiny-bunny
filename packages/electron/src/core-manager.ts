@@ -281,12 +281,25 @@ const DEFAULT_STARTUP_TIMEOUT_MS = 25_000
 const SHUTDOWN_WAIT_MS = 3_500
 const RETRYABLE_TRANSPORT_ERROR_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'EPIPE'])
 
+function getTransportErrorCode(error: unknown): string | undefined {
+  if (!(error instanceof Error) || !('code' in error)) return undefined
+  const code = (error as NodeJS.ErrnoException).code
+  return typeof code === 'string' ? code : undefined
+}
+
 function isRetryableTransportError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    'code' in error &&
-    RETRYABLE_TRANSPORT_ERROR_CODES.has(String((error as NodeJS.ErrnoException).code))
-  )
+  const code = getTransportErrorCode(error)
+  return code !== undefined && RETRYABLE_TRANSPORT_ERROR_CODES.has(code)
+}
+
+function isConnectionRefusedError(error: unknown): boolean {
+  return getTransportErrorCode(error) === 'ECONNREFUSED'
+}
+
+function hasIdempotentRequestId(body: unknown): boolean {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false
+  const requestId = (body as { readonly requestId?: unknown }).requestId
+  return typeof requestId === 'string' && requestId.trim().length > 0
 }
 
 function stripWindowsExtendedPrefix(inputPath: string): string {
@@ -720,6 +733,9 @@ export class CoreManager {
           method,
           headers,
           timeout: timeoutMs,
+          // Avoid stale keep-alive socket reuse on write requests so dead-daemon errors
+          // surface deterministically as ECONNREFUSED rather than ambiguous ECONNRESET.
+          ...(method !== 'GET' ? { agent: false } : {}),
         },
         (res) => {
           const chunks: Buffer[] = []
@@ -783,7 +799,14 @@ export class CoreManager {
     } catch (error) {
       const isAuthRetry = error instanceof CoreHttpError && error.statusCode === 401
       const isTransportError = isRetryableTransportError(error)
-      const isTransportRetry = options?.retryOnTransportError !== false && isTransportError
+      const canRetryAmbiguousDrop =
+        method === 'GET' ||
+        options?.retryOnTransportError === true ||
+        hasIdempotentRequestId(body)
+      const isTransportRetry =
+        options?.retryOnTransportError !== false &&
+        isTransportError &&
+        (isConnectionRefusedError(error) || canRetryAmbiguousDrop)
       if (isAuthRetry || isTransportError) {
         this.invalidateDescriptor(descriptor)
       }
@@ -1879,10 +1902,12 @@ export class CoreManager {
     if (first.ok) {
       return first.result
     }
+    if (first.invalidateDescriptor) {
+      this.invalidateDescriptor(descriptor)
+    }
     if (!first.retryableStaleDescriptor || this.stopping || signal?.aborted) {
       throw first.error
     }
-    this.invalidateDescriptor(descriptor)
     descriptor = await this.ensureDescriptor()
     if (signal?.aborted) {
       throw new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED')
@@ -1897,7 +1922,7 @@ export class CoreManager {
     if (second.ok) {
       return second.result
     }
-    if (second.retryableStaleDescriptor) {
+    if (second.invalidateDescriptor) {
       this.invalidateDescriptor(descriptor)
     }
     throw second.error
@@ -1911,7 +1936,12 @@ export class CoreManager {
     signal?: AbortSignal,
   ): Promise<
     | { readonly ok: true; readonly result: MiniAppAgentRunResult }
-    | { readonly ok: false; readonly error: Error; readonly retryableStaleDescriptor: boolean }
+    | {
+        readonly ok: false
+        readonly error: Error
+        readonly retryableStaleDescriptor: boolean
+        readonly invalidateDescriptor: boolean
+      }
   > {
     return new Promise((resolve) => {
       let settled = false
@@ -1923,11 +1953,15 @@ export class CoreManager {
         signal?.removeEventListener('abort', onAbort)
         resolve({ ok: true, result })
       }
-      const finishError = (error: Error, retryableStaleDescriptor = false) => {
+      const finishError = (
+        error: Error,
+        retryableStaleDescriptor = false,
+        invalidateDescriptor = retryableStaleDescriptor,
+      ) => {
         if (settled) return
         settled = true
         signal?.removeEventListener('abort', onAbort)
-        resolve({ ok: false, error, retryableStaleDescriptor })
+        resolve({ ok: false, error, retryableStaleDescriptor, invalidateDescriptor })
       }
 
       const req = http.request(
@@ -1936,6 +1970,7 @@ export class CoreManager {
           port: descriptor.port,
           path: routePath,
           method: 'POST',
+          agent: false,
           headers: {
             Authorization: `Bearer ${descriptor.ownerToken}`,
             Accept: 'text/event-stream, application/json',
@@ -2073,9 +2108,13 @@ export class CoreManager {
           finishError(new CoreHttpError(409, 'cancelled', 'REQUEST_CANCELLED'))
           return
         }
+        const transportError = isRetryableTransportError(reqError)
+        // Only retry non-idempotent streaming POST on ECONNREFUSED (TCP connection never accepted);
+        // ECONNRESET/EPIPE may occur after Core received the body, so invalidate descriptor without retrying.
         finishError(
           new CoreHttpError(503, 'runtime_unavailable', 'AGENT_UNAVAILABLE'),
-          !headersReceived && isRetryableTransportError(reqError),
+          !headersReceived && isConnectionRefusedError(reqError),
+          transportError,
         )
       })
       req.write(payload)
