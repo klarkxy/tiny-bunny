@@ -12,6 +12,31 @@ const REMOTE_SKILL_MAX_REDIRECTS = 5;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const NULL_BODY_STATUS_CODES = new Set([204, 205, 304]);
 
+export const REMOTE_SKILL_URL_MESSAGES = {
+  invalidCharacters: '技能链接无效，不能包含空白或控制字符。',
+  localFilePath: '技能预览仅支持远端 HTTPS 链接，不支持本地文件路径。',
+  invalidUrl: '技能链接不是合法的远端地址。',
+  embeddedCredentials: '技能链接不允许内嵌凭据。',
+  privateOrDisallowedHost: '不允许从本机或内网地址导入技能。',
+  httpsOnly: '技能预览仅支持安全的 HTTPS 链接。',
+  dnsTimeout: '远端技能链接主机解析超时，请稍后重试。',
+  dnsUnresolvable: '无法解析远端技能链接的主机地址。',
+  tooManyRedirects: '远端技能链接重定向次数过多。',
+  invalidRedirectTarget: '远端技能链接重定向目标无效。',
+} as const;
+
+const INVALID_SKILL_URL_POLICY_MESSAGES: readonly string[] = [
+  REMOTE_SKILL_URL_MESSAGES.invalidCharacters,
+  REMOTE_SKILL_URL_MESSAGES.localFilePath,
+  REMOTE_SKILL_URL_MESSAGES.invalidUrl,
+  REMOTE_SKILL_URL_MESSAGES.embeddedCredentials,
+  REMOTE_SKILL_URL_MESSAGES.privateOrDisallowedHost,
+  REMOTE_SKILL_URL_MESSAGES.httpsOnly,
+  REMOTE_SKILL_URL_MESSAGES.dnsUnresolvable,
+  REMOTE_SKILL_URL_MESSAGES.tooManyRedirects,
+  REMOTE_SKILL_URL_MESSAGES.invalidRedirectTarget,
+];
+
 export interface ResolvedSkillHostAddress {
   readonly address: string;
   readonly family: 4 | 6;
@@ -365,9 +390,42 @@ function classifyDnsError(error: unknown): HttpError {
       ? ((error as { code: string }).code ?? '').toUpperCase()
       : '';
   if (code === 'ETIMEOUT' || code === 'EAI_AGAIN' || code === 'ESERVFAIL') {
-    return new HttpError(502, 'SKILL_URL_DNS_FAILED', '远端技能链接主机解析超时，请稍后重试。');
+    return new HttpError(502, 'SKILL_URL_DNS_FAILED', REMOTE_SKILL_URL_MESSAGES.dnsTimeout);
   }
-  return new HttpError(400, 'INVALID_SKILL_URL', '无法解析远端技能链接的主机地址。');
+  return new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.dnsUnresolvable);
+}
+
+/**
+ * Unwraps an upstream `LOCAL_SKILL_HUB_REMOTE_DOWNLOAD_FAILED` (or `error.cause` chain)
+ * produced when `createSafeRemoteSkillFetch` rejects a redirect hop or DNS lookup.
+ */
+export function mapWrappedRemoteSkillUrlError(error: unknown): HttpError | null {
+  const seen = new Set<unknown>();
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 5 && cursor && typeof cursor === 'object' && !seen.has(cursor); depth += 1) {
+    seen.add(cursor);
+    if (
+      cursor instanceof HttpError &&
+      (cursor.code === 'INVALID_SKILL_URL' || cursor.code === 'SKILL_URL_DNS_FAILED')
+    ) {
+      return cursor;
+    }
+    cursor = (cursor as { cause?: unknown }).cause;
+  }
+
+  const record = error as { code?: unknown; message?: unknown } | undefined;
+  const code = typeof record?.code === 'string' ? record.code.trim() : '';
+  const message = typeof record?.message === 'string' ? record.message.trim() : '';
+  if (code !== 'LOCAL_SKILL_HUB_REMOTE_DOWNLOAD_FAILED' || !message) {
+    return null;
+  }
+  if (message.includes(REMOTE_SKILL_URL_MESSAGES.dnsTimeout)) {
+    return new HttpError(502, 'SKILL_URL_DNS_FAILED', REMOTE_SKILL_URL_MESSAGES.dnsTimeout);
+  }
+  if (INVALID_SKILL_URL_POLICY_MESSAGES.some((policyMsg) => message.includes(policyMsg))) {
+    return new HttpError(400, 'INVALID_SKILL_URL', message);
+  }
+  return null;
 }
 
 export async function validateRemoteSkillUrl(
@@ -376,7 +434,7 @@ export async function validateRemoteSkillUrl(
 ): Promise<ValidatedRemoteSkillUrl> {
   const trimmed = rawUrl.trim();
   if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || /\s/u.test(trimmed)) {
-    throw new HttpError(400, 'INVALID_SKILL_URL', '技能链接无效，不能包含空白或控制字符。');
+    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.invalidCharacters);
   }
   if (
     /^[a-zA-Z]:[\\/]/u.test(trimmed) ||
@@ -384,16 +442,16 @@ export async function validateRemoteSkillUrl(
     trimmed.startsWith('\\') ||
     trimmed.toLowerCase().startsWith('file:')
   ) {
-    throw new HttpError(400, 'INVALID_SKILL_URL', '技能预览仅支持远端 HTTPS 链接，不支持本地文件路径。');
+    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.localFilePath);
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new HttpError(400, 'INVALID_SKILL_URL', '技能链接不是合法的远端地址。');
+    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.invalidUrl);
   }
   if (parsed.username || parsed.password) {
-    throw new HttpError(400, 'INVALID_SKILL_URL', '技能链接不允许内嵌凭据。');
+    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.embeddedCredentials);
   }
 
   const allowLocalTest = process.env.TINY_BUNNY_ALLOW_LOCAL_SKILL_TEST_URL === '1';
@@ -402,7 +460,7 @@ export async function validateRemoteSkillUrl(
   if (parsed.protocol === 'https:') {
     if (!allowLocalTest) {
       if (isPrivateOrDisallowedHost(parsed.hostname)) {
-        throw new HttpError(400, 'INVALID_SKILL_URL', '不允许从本机或内网地址导入技能。');
+        throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.privateOrDisallowedHost);
       }
       const unbracketed = stripZoneIdentifier(stripBrackets(parsed.hostname.trim().toLowerCase()));
       const ipVersion = isIP(unbracketed);
@@ -417,11 +475,11 @@ export async function validateRemoteSkillUrl(
           throw classifyDnsError(error);
         }
         if (!addresses || addresses.length === 0) {
-          throw new HttpError(400, 'INVALID_SKILL_URL', '无法解析远端技能链接的主机地址。');
+          throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.dnsUnresolvable);
         }
         for (const addr of addresses) {
           if (!addr?.address || isPrivateOrDisallowedHost(addr.address)) {
-            throw new HttpError(400, 'INVALID_SKILL_URL', '不允许从本机或内网地址导入技能。');
+            throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.privateOrDisallowedHost);
           }
           resolvedAddresses.push({ address: addr.address, family: addr.family });
         }
@@ -430,7 +488,7 @@ export async function validateRemoteSkillUrl(
   } else if (parsed.protocol === 'http:' && allowLocalTest && isLoopbackHost(parsed.hostname)) {
     // Allowed strictly under explicit test environment variable for offline verification stubs.
   } else {
-    throw new HttpError(400, 'INVALID_SKILL_URL', '技能预览仅支持安全的 HTTPS 链接。');
+    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.httpsOnly);
   }
 
   const safeLabel = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/u, '') || parsed.origin;
@@ -462,6 +520,50 @@ function toWebHeaders(rawHeaders: http.IncomingHttpHeaders): Headers {
   return headers;
 }
 
+export function createPinnedSkillLookup(
+  hostname: string,
+  resolvedAddresses: readonly ResolvedSkillHostAddress[],
+): NonNullable<http.RequestOptions['lookup']> {
+  return (_host, lookupOptions, callback) => {
+    let requestedFamily: 0 | 4 | 6 = 0;
+    if (typeof lookupOptions === 'number') {
+      if (lookupOptions === 4 || lookupOptions === 6) requestedFamily = lookupOptions;
+    } else if (typeof lookupOptions === 'object' && lookupOptions !== null) {
+      if (lookupOptions.family === 4 || lookupOptions.family === 'IPv4') {
+        requestedFamily = 4;
+      } else if (lookupOptions.family === 6 || lookupOptions.family === 'IPv6') {
+        requestedFamily = 6;
+      }
+    }
+
+    const candidates =
+      requestedFamily === 4 || requestedFamily === 6
+        ? resolvedAddresses.filter((a) => a.family === requestedFamily)
+        : resolvedAddresses;
+
+    if (candidates.length === 0) {
+      const notFoundErr = Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), {
+        code: 'ENOTFOUND',
+        errno: -3008,
+        syscall: 'getaddrinfo',
+        hostname,
+      });
+      callback(notFoundErr, '', requestedFamily === 6 ? 6 : 4);
+      return;
+    }
+
+    if (typeof lookupOptions === 'object' && lookupOptions !== null && lookupOptions.all) {
+      callback(
+        null,
+        candidates.map((entry) => ({ address: entry.address, family: entry.family })),
+      );
+    } else {
+      const first = candidates[0]!;
+      callback(null, first.address, first.family);
+    }
+  };
+}
+
 function defaultNodeHttpsTransport(
   req: SafeRemoteSkillHopRequest,
 ): Promise<SafeRemoteSkillHopResponse> {
@@ -472,32 +574,7 @@ function defaultNodeHttpsTransport(
     }
 
     const hostname = stripBrackets(req.url.hostname);
-    const pinnedLookup: NonNullable<http.RequestOptions['lookup']> = (
-      _host,
-      lookupOptions,
-      callback,
-    ) => {
-      const requestedFamily =
-        typeof lookupOptions === 'object' && lookupOptions !== null ? lookupOptions.family : 0;
-      const filtered =
-        requestedFamily === 4 || requestedFamily === 6
-          ? req.resolvedAddresses.filter((a) => a.family === requestedFamily)
-          : req.resolvedAddresses;
-      const candidates = filtered.length > 0 ? filtered : req.resolvedAddresses;
-      if (candidates.length === 0) {
-        callback(new Error('No validated IP addresses available for remote skill host.'), '', 4);
-        return;
-      }
-      if (typeof lookupOptions === 'object' && lookupOptions !== null && lookupOptions.all) {
-        callback(
-          null,
-          candidates.map((entry) => ({ address: entry.address, family: entry.family })),
-        );
-      } else {
-        const first = candidates[0]!;
-        callback(null, first.address, first.family);
-      }
-    };
+    const pinnedLookup = createPinnedSkillLookup(hostname, req.resolvedAddresses);
 
     const transportModule = req.url.protocol === 'http:' ? http : https;
     const clientReq = transportModule.request(
@@ -596,13 +673,13 @@ export function createSafeRemoteSkillFetch(
         }
         hopResponse.cancelBody();
         if (redirectCount >= REMOTE_SKILL_MAX_REDIRECTS) {
-          throw new HttpError(400, 'INVALID_SKILL_URL', '远端技能链接重定向次数过多。');
+          throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.tooManyRedirects);
         }
         let nextUrl: URL;
         try {
           nextUrl = new URL(location, parsedUrl);
         } catch {
-          throw new HttpError(400, 'INVALID_SKILL_URL', '远端技能链接重定向目标无效。');
+          throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.invalidRedirectTarget);
         }
         if (nextUrl.origin !== parsedUrl.origin) {
           const sanitized: Record<string, string> = {};
@@ -632,6 +709,6 @@ export function createSafeRemoteSkillFetch(
       });
     }
 
-    throw new HttpError(400, 'INVALID_SKILL_URL', '远端技能链接重定向次数过多。');
+    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.tooManyRedirects);
   }) as typeof fetch;
 }

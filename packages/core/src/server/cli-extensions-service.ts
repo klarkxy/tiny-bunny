@@ -76,19 +76,23 @@ import type {
 import type { TinyBunnyRuntimeHost } from '../runtime-host.js';
 import {
   createSafeRemoteSkillFetch,
+  mapWrappedRemoteSkillUrlError,
   validateRemoteSkillUrl,
   type RemoteSkillDnsLookup,
 } from './remote-skill-url.js';
 import { HttpError } from './validation.js';
 
 export {
+  createPinnedSkillLookup,
   createSafeRemoteSkillFetch,
   defaultRemoteSkillDnsLookup,
   isLoopbackHost,
   isPrivateIpv4,
   isPrivateOrDisallowedHost,
   isPrivateOrDisallowedIpv6,
+  mapWrappedRemoteSkillUrlError,
   parseIpv6ToHextets,
+  REMOTE_SKILL_URL_MESSAGES,
   validateRemoteSkillUrl,
   type CreateSafeRemoteSkillFetchOptions,
   type RemoteSkillDnsLookup,
@@ -255,14 +259,9 @@ function mapRuntimeError(error: unknown, fallbackMessage: string): HttpError {
   if (code === 'LOCAL_PLUGIN_INSTALL_UNSUPPORTED') {
     return new HttpError(400, code, message);
   }
-  if (
-    code === 'LOCAL_SKILL_HUB_REMOTE_DOWNLOAD_FAILED' &&
-    (message.includes('不允许从本机或内网地址导入技能') ||
-      message.includes('技能预览仅支持安全的 HTTPS 链接') ||
-      message.includes('远端技能链接重定向') ||
-      message.includes('无法解析远端技能链接的主机地址'))
-  ) {
-    return new HttpError(400, 'INVALID_SKILL_URL', message);
+  const mappedRemoteUrlError = mapWrappedRemoteSkillUrlError(error);
+  if (mappedRemoteUrlError) {
+    return mappedRemoteUrlError;
   }
   if (status) {
     return new HttpError(status, code ?? 'RUNTIME_ERROR', message);
@@ -661,17 +660,28 @@ export class CliExtensionsService {
     const store = host.host.apiHost.skillHubStore as unknown as
       | { options?: { fetch?: typeof fetch } }
       | undefined;
-    if (!store || typeof store !== 'object' || this.wrappedSkillHubStores.has(store)) {
+    if (store && typeof store === 'object' && this.wrappedSkillHubStores.has(store)) {
       return;
     }
-    this.wrappedSkillHubStores.add(store);
-    if (store.options && typeof store.options === 'object') {
-      const originalFetch = store.options.fetch;
-      store.options.fetch = createSafeRemoteSkillFetch({
-        getDnsLookup: () => this.remoteSkillDnsLookup,
-        ...(originalFetch ? { fallbackFetch: originalFetch } : {}),
-      });
+    if (!store || typeof store !== 'object' || !store.options || typeof store.options !== 'object') {
+      console.error(
+        '[tiny-bunny] skillHubStore.options is unavailable; cannot install SSRF-safe fetch guard.',
+      );
+      if (process.env.TINY_BUNNY_ALLOW_LOCAL_SKILL_TEST_URL === '1') {
+        return;
+      }
+      throw new HttpError(
+        500,
+        'SKILL_FETCH_GUARD_UNAVAILABLE',
+        '无法启用远端技能安全下载保护，已中止操作。',
+      );
     }
+    const originalFetch = store.options.fetch;
+    store.options.fetch = createSafeRemoteSkillFetch({
+      getDnsLookup: () => this.remoteSkillDnsLookup,
+      ...(originalFetch ? { fallbackFetch: originalFetch } : {}),
+    });
+    this.wrappedSkillHubStores.add(store);
   }
 
   private loadPersistedState(): PersistedExtensionsState {

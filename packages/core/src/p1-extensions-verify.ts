@@ -33,8 +33,11 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { assertSafeIsolatedDataDir } from './data-dir.js';
 import {
+  createPinnedSkillLookup,
   createSafeRemoteSkillFetch,
   isPrivateOrDisallowedHost,
+  mapWrappedRemoteSkillUrlError,
+  REMOTE_SKILL_URL_MESSAGES,
   validateRemoteSkillUrl,
   type ResolvedSkillHostAddress,
 } from './server/cli-extensions-service.js';
@@ -1564,6 +1567,76 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
         { host: 'cdn.example.org', pinnedIp: '93.184.216.34' },
       ]);
 
+      // Unit checks on createPinnedSkillLookup: explicit family mismatch must return ENOTFOUND
+      await new Promise<void>((resolve, reject) => {
+        const v4OnlyLookup = createPinnedSkillLookup('v4-only.example.org', [
+          { address: '93.184.216.34', family: 4 },
+        ]);
+        v4OnlyLookup('v4-only.example.org', { family: 6 }, (err) => {
+          try {
+            assert.ok(err && (err as NodeJS.ErrnoException).code === 'ENOTFOUND', 'Expected ENOTFOUND for family:6 on IPv4-only host');
+            resolve();
+          } catch (e) {
+            reject(e);
+          }
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        const v6OnlyLookup = createPinnedSkillLookup('v6-only.example.org', [
+          { address: '2606:4700:10::ac42:9ded', family: 6 },
+        ]);
+        v6OnlyLookup('v6-only.example.org', { family: 4 }, (err) => {
+          try {
+            assert.ok(err && (err as NodeJS.ErrnoException).code === 'ENOTFOUND', 'Expected ENOTFOUND for family:4 on IPv6-only host');
+            resolve();
+          } catch (e) {
+            reject(e);
+          }
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        const dualLookup = createPinnedSkillLookup('dual.example.org', [
+          { address: '93.184.216.34', family: 4 },
+          { address: '2606:4700:10::ac42:9ded', family: 6 },
+        ]);
+        dualLookup('dual.example.org', { family: 0, all: true }, (err, list) => {
+          try {
+            assert.equal(err, null);
+            assert.ok(Array.isArray(list) && list.length === 2);
+            resolve();
+          } catch (e) {
+            reject(e);
+          }
+        });
+      });
+
+      // Unit checks on mapWrappedRemoteSkillUrlError (error.cause & LOCAL_SKILL_HUB_REMOTE_DOWNLOAD_FAILED)
+      const wrappedTimeout = Object.assign(
+        new Error(`Failed to download remote skill archive: ${REMOTE_SKILL_URL_MESSAGES.dnsTimeout}`),
+        { code: 'LOCAL_SKILL_HUB_REMOTE_DOWNLOAD_FAILED' },
+      );
+      const mappedTimeout = mapWrappedRemoteSkillUrlError(wrappedTimeout);
+      assert.ok(mappedTimeout instanceof HttpError && mappedTimeout.status === 502 && mappedTimeout.code === 'SKILL_URL_DNS_FAILED');
+
+      const causeErr = new Error('wrapper', {
+        cause: new HttpError(502, 'SKILL_URL_DNS_FAILED', REMOTE_SKILL_URL_MESSAGES.dnsTimeout),
+      });
+      const mappedCause = mapWrappedRemoteSkillUrlError(causeErr);
+      assert.ok(mappedCause instanceof HttpError && mappedCause.status === 502 && mappedCause.code === 'SKILL_URL_DNS_FAILED');
+
+      const wrappedPrivate = Object.assign(
+        new Error(`Failed to download remote skill archive: ${REMOTE_SKILL_URL_MESSAGES.privateOrDisallowedHost}`),
+        { code: 'LOCAL_SKILL_HUB_REMOTE_DOWNLOAD_FAILED' },
+      );
+      const mappedPrivate = mapWrappedRemoteSkillUrlError(wrappedPrivate);
+      assert.ok(mappedPrivate instanceof HttpError && mappedPrivate.status === 400 && mappedPrivate.code === 'INVALID_SKILL_URL');
+
+      const unrelatedDownloadErr = Object.assign(
+        new Error('Failed to download remote skill archive: 500'),
+        { code: 'LOCAL_SKILL_HUB_REMOTE_DOWNLOAD_FAILED' },
+      );
+      assert.equal(mapWrappedRemoteSkillUrlError(unrelatedDownloadErr), null);
+
       // HTTP integration checks: POST /v1/cli/extensions/skills/preview MUST return 400 INVALID_SKILL_URL
       // for hex-canonicalized & dotted-quad IPv4-mapped IPv6, reserved IPv6 ranges, and private DNS targets.
       let previewCallsDuringSsrfChecks = 0;
@@ -1691,6 +1764,101 @@ async function runP1ExtensionsVerify(cliOptions: VerifyCliOptions): Promise<void
         400,
         'Multi-candidate skill repository URL must be rejected as ambiguous',
       );
+
+      // End-to-end integration test through real skillSvc.previewSkill + real skillHubStore:
+      // verify ensureSafeSkillHubFetch intercepts outbound fetches inside skillHubStore and maps
+      // both private-IP rebinding (400 INVALID_SKILL_URL) and DNS timeout (502 SKILL_URL_DNS_FAILED).
+      skillSvc.previewSkill = origPreviewSkill;
+      const hubLookupCounts = new Map<string, number>();
+      server1.engine.cliExtensions.setRemoteSkillDnsLookup(async (hostname: string) => {
+        const lower = hostname.toLowerCase();
+        const count = (hubLookupCounts.get(lower) ?? 0) + 1;
+        hubLookupCounts.set(lower, count);
+        if (lower === 'hub-rebind.example.test') {
+          // 1st call (pre-flight in previewSkill) returns public IP; 2nd call (inside skillHubStore.options.fetch) rebinds to loopback.
+          return count === 1
+            ? [{ address: '93.184.216.34', family: 4 }]
+            : [{ address: '127.0.0.1', family: 4 }];
+        }
+        if (lower === 'hub-timeout.example.test') {
+          // 1st call (pre-flight in previewSkill) returns public IP; 2nd call (inside skillHubStore.options.fetch) times out.
+          if (count === 1) return [{ address: '93.184.216.34', family: 4 }];
+          const err = new Error('DNS lookup timed out') as NodeJS.ErrnoException;
+          err.code = 'ETIMEOUT';
+          throw err;
+        }
+        return testDnsLookup(hostname);
+      });
+
+      const hubRebindRes = await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/extensions/skills/preview',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ url: 'https://hub-rebind.example.test/skill.zip' }),
+      });
+      assert.equal(
+        hubRebindRes.status,
+        400,
+        `skillHubStore fetch rebinding to private IP must return 400 INVALID_SKILL_URL (got ${hubRebindRes.status}: ${hubRebindRes.body})`,
+      );
+      assert.equal(
+        hubRebindRes.json<{ error?: { code?: string }; code?: string }>().error?.code ??
+          hubRebindRes.json<{ code?: string }>().code,
+        'INVALID_SKILL_URL',
+      );
+      assert.ok(
+        (hubLookupCounts.get('hub-rebind.example.test') ?? 0) >= 2,
+        'skillHubStore wrapped fetch must have performed the second DNS lookup',
+      );
+
+      const hubTimeoutRes = await rawHttpRequest({
+        port: server1.port,
+        method: 'POST',
+        path: '/v1/cli/extensions/skills/preview',
+        headers: authHeaders(server1.ownerToken, server1.port),
+        body: JSON.stringify({ url: 'https://hub-timeout.example.test/skill.zip' }),
+      });
+      assert.equal(
+        hubTimeoutRes.status,
+        502,
+        `skillHubStore fetch DNS timeout must return 502 SKILL_URL_DNS_FAILED (got ${hubTimeoutRes.status}: ${hubTimeoutRes.body})`,
+      );
+      assert.equal(
+        hubTimeoutRes.json<{ error?: { code?: string }; code?: string }>().error?.code ??
+          hubTimeoutRes.json<{ code?: string }>().code,
+        'SKILL_URL_DNS_FAILED',
+      );
+      assert.ok(
+        (hubLookupCounts.get('hub-timeout.example.test') ?? 0) >= 2,
+        'skillHubStore wrapped fetch must have performed the second DNS lookup before timing out',
+      );
+
+      // Fail-closed check: if upstream skillHubStore loses `options`, ensureSafeSkillHubFetch must abort with 500 SKILL_FETCH_GUARD_UNAVAILABLE
+      const apiHostRecord = liveHost.host.apiHost as unknown as { skillHubStore: unknown };
+      const origSkillHubStore = apiHostRecord.skillHubStore;
+      try {
+        apiHostRecord.skillHubStore = {};
+        const guardMissingRes = await rawHttpRequest({
+          port: server1.port,
+          method: 'POST',
+          path: '/v1/cli/extensions/skills/preview',
+          headers: authHeaders(server1.ownerToken, server1.port),
+          body: JSON.stringify({ url: 'https://fcode.example.org/skills/remote-one' }),
+        });
+        assert.equal(
+          guardMissingRes.status,
+          500,
+          `Missing skillHubStore.options must fail closed with 500 (got ${guardMissingRes.status}: ${guardMissingRes.body})`,
+        );
+        assert.equal(
+          guardMissingRes.json<{ error?: { code?: string }; code?: string }>().error?.code ??
+            guardMissingRes.json<{ code?: string }>().code,
+          'SKILL_FETCH_GUARD_UNAVAILABLE',
+        );
+      } finally {
+        apiHostRecord.skillHubStore = origSkillHubStore;
+      }
     } finally {
       server1.engine.cliExtensions.setRemoteSkillDnsLookup(undefined);
     }
