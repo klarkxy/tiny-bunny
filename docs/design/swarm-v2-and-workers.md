@@ -1,6 +1,6 @@
 # 统一 Workers、外部代理与轻量 Swarm v2 架构参考
 
-本文档基于 `main` 已落地代码整理，作为 [Tiny Bunny 设计方案（SSOT）](tiny-bunny-design.md) 的专项工程参考，覆盖统一 Worker 引擎、外部代理适配器、8 维原子并发调度、轻量 Swarm v2 引擎以及 Electron IPC 与 M-S3 桌面 UI。
+[文档目录](../README.md) · [配置工作器与发起蜂群](../swarm.md) · [产品与架构](tiny-bunny-design.md)
 
 ---
 

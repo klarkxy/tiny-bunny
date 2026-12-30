@@ -1,6 +1,6 @@
 # M0 运行时底牌静态核查与实测报告
 
-- **对应 SSOT**：`docs/design/tiny-bunny-design.md` 第 7 节（M0 实测待确认项）
+- **实验背景**：[产品与架构第 7 节](../design/tiny-bunny-design.md#7-m0-原始问题)
 - **上游基线**：`MiniMax-AI/minimax-code@83d6ef829e74471eef2ab0adfac9fad361c71967`
 - **核查方式**：源码静态核查（已完成） + 隔离空 `dataDir` 无头 `--probe` 实测（Mago 已于 2026-12-26 完成实跑并回填）
 
