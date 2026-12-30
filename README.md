@@ -2,7 +2,7 @@
 
 A lightweight Agent Desktop Environment (ADE) built on the open-source [MiniMax Code](https://github.com/MiniMax-AI/minimax-code) Bunny coordinator. Start with one conversation. Open a MiniApp alongside its own assistant when you need hands-on control.
 
-> **Status:** W0–W6 pre-release verification is complete on `main` (see [W6 · Pre-release verification report](docs/reports/w6-release-verification.md)). All **12 headless Core suites**, **5 MiniApp/Electron shell suites** (`21/21` official samples at `62773d1`), **14 Electron unit tests**, static/runtime **production isolation gates**, and a **real-model dual-mode E2E main-chain run** (OpenAI-compatible BYOK) passed on a single `main` commit. Live cloud OAuth flows, cross-platform OS sandbox backends, and multi-week H1 daily usage observation remain explicitly listed as untested limitations.
+> **Status:** W0–W6 pre-release verification is complete on `main` for the narrowed dual-mode acceptance scope (see [W6 · Pre-release verification report](docs/reports/w6-release-verification.md)). All **12 headless Core suites**, **5 MiniApp/Electron shell suites** (`21/21` official samples at `62773d1`), **14 Electron unit tests**, static/runtime **production isolation gates**, and a **single-endpoint real-model dual-mode E2E run** (OpenAI-compatible BYOK) passed on a single `main` commit. Explicit untested items and scope boundaries (live Drawer-to-MiniApp artifact handoff, comparative multi-role token benchmarks, live cloud OAuth flows, cross-platform OS sandbox backends, and multi-week H1 daily usage observation) are documented in the W6 report.
 >
 > **Disclaimer:** Independent community experiment, not affiliated with or endorsed by MiniMax.
 
@@ -43,15 +43,15 @@ Run after `build:all`. Use a clean test environment without provider keys for of
 | Stage | Command | What it checks |
 | --- | --- | --- |
 | Isolation | `pnpm run verify:electron-isolation -- --require-runtime` | Static & live production bundle isolation, forbidden CLI flags (`--verify*`/`--offline*`) and poisoned env refusal |
-| Electron | `pnpm --filter @tiny-bunny/electron test` | `CoreManager` health/retry/reconnect, history/artifact IPC, and production isolation guards (14 tests) |
+| Electron | `pnpm --filter @tiny-bunny/electron test` | `CoreManager` health/retry/reconnect, `CoreManager` history/artifact HTTP requests, and production isolation guards (14 tests) |
 | M0 | `pnpm run smoke:probe` | Isolated startup, desktop vs CLI host, model precedence and skill discovery |
 | M1 | `pnpm run verify:m1-core` | Core HTTP/SSE, state, cards, rollover, automatic Pure History archiving and `/v1/history/query` + `/context` |
-| P1-A | `pnpm run verify:p1-account` | Dual MiniMax model sources (`token_plan` / `pay_as_you_go`), 4-protocol BYOK and OAuth lifecycle |
+| P1-A | `pnpm run verify:p1-account` | Dual MiniMax model sources (`token_plan` / `minimax_api_key` pay-as-you-go), 4-protocol BYOK and OAuth lifecycle |
 | P1-B | `pnpm run verify:p1-security` | Permission modes, allow/deny rules, sandbox policy and zero-touch `~/.minimax` isolation |
-| P1-C | `pnpm run verify:p1-chat` | Conversation send/queue interactions, supported slash commands and compaction |
+| P1-C | `pnpm run verify:p1-chat` | Conversation send paths, supported slash commands, busy-state guards and compaction request forwarding |
 | P1-D | `pnpm run verify:p1-extensions` | MCP/Skill/Plugin management and single-authority plugin switches |
 | P2-E | `pnpm run verify:p2-bridges` | Narrow desktop bridges (Cron V2, Hooks, Diff, Layered Memory, Sandbox violations) |
-| M2 | `pnpm run verify:m2` | Six offline groups including SQLite capability snapshots, model routing and dynamic MCP selection |
+| M2 | `pnpm run verify:m2` | Eleven offline checks including SQLite capability snapshots, model routing, dynamic MCP selection, Space `context.md` isolation and default-OFF memory guards |
 | W0 | `pnpm run verify:w0-reliability` | Assignment dispatch reliability, recovery and upstream U7 hotfix behavior |
 | W2 | `pnpm run verify:w2-roles-collab` | Role boundaries, planning handoff and multi-session collaboration |
 | W2 | `pnpm run verify:w2-board-artifacts` | `>50` task pagination, Space isolation, unified Deliverable Drawer and read-only Board session guards |

@@ -80,7 +80,9 @@ pnpm run verify:m3-core
 pnpm run verify:m4-core
 ```
 
-3. Run full static + runtime Electron production isolation checks, build Electron verify entrypoints, and run `verify:electron-h5` with `TINY_BUNNY_DATA_DIR` set to a **fresh disposable directory** (on Linux headless environments, wrap Electron commands with `xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"`):
+3. Run full static + runtime Electron production isolation checks, build Electron verify entrypoints, and run `verify:electron-h5` with `TINY_BUNNY_DATA_DIR` set to a **fresh disposable directory** (on Linux headless environments, wrap Electron commands with `xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"`).
+
+   > **Linux / Ubuntu 24.04 sandbox prerequisite:** Electron's Chromium sandbox requires unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=0`). In ephemeral CI runners (`.github/workflows/ci.yml`), CI relaxes this sysctl for the job before launching runtime Electron checks. On restricted local Ubuntu 24.04 hosts, do **not** permanently weaken host security policies; if Electron exits during sandbox initialization before reaching argument validation, run the checks in a dedicated container/VM or grant an AppArmor profile scoped to the Electron binary.
 
 ```sh
 unset MINIMAX_DATA_DIR TINY_BUNNY_DATA_DIR MINIMAX_API_KEY

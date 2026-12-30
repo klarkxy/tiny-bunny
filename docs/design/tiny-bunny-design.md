@@ -10,7 +10,7 @@ Tiny Bunny 是一个轻量桌面 **ADE（Agent Desktop Environment）**，同时
 
 - **双形态边界**：
   - **Bunny 放手态**：单一连续主线（不暴露会话列表、不设主界面新建/分叉会话按钮），负责理解意图、后台派活（Planner 只读调研 / Worker 落地执行）、回收成果到统一交付物抽屉；展开看板为极简两级（`任务 → 详情`，后台子会话默认只读，追问统一「告诉 Bunny」）。
-  - **MiniApp 施工态**：每个 MiniApp 拥有独立连续上下文与专属细节 Agent，过程细碎修改不污染 Bunny 主线，仅在用户显式确认「交给 Bunny」后将结论或草稿交回主线。
+  - **MiniApp 施工态**：每个 MiniApp 拥有独立连续上下文与专属细节 Agent，过程细碎修改不污染 Bunny 主线；点击「交给 Bunny」会在主对话输入框预填包含小程序名称的来源提示，由用户补充结论或草稿并显式确认发送（自动携带细节助手答复或已有草稿属于后续可选优化，非当前已实现行为）。
 - **不做清单（v1 克制边界）**：
   - 不做复杂赛博生命机制（Reflex 引擎、主动超时牵挂、深度做梦/印象系统）；
   - 不做主界面多会话树管理、新建会话/分叉会话与人格/角色/主题记忆管理台；
@@ -40,7 +40,7 @@ Tiny Bunny 是一个轻量桌面 **ADE（Agent Desktop Environment）**，同时
 
 2. **MiniApp 细节施工态（精简两栏）**
    - 只有需要细节施工（磨文档、理看板、看数据、调页面等）时，点顶栏切换入口或直接点开 MiniApp 进入施工态：**右侧展开 MiniApp 正经侧边栏，左侧聊天前台切换为绑定该 MiniApp 的细节 Agent**。
-   - **每个 MiniApp 对应 1 条干净的连续上下文**——不强拆“对象层”、不切文件就强制翻篇、不搞反人类的跨对象禁令；聊长了自然走自动换段 + 纯净归档，想主动清空随时点「翻篇」。
+   - **每个 MiniApp 对应 1 条干净的连续上下文**——不强拆“对象层”、不切文件就强制翻篇、不搞反人类的跨对象禁令；每轮自动执行纯净归档，当前换段由用户主动点「翻篇」触发（上下文满窗自动换段为后续目标）。
    - **零中转直连、不污染 Bunny 主线**：细节 Agent 配置为 `worker-lite + 仅挂载该 MiniApp 自己的 MCP`（用户可在 UI 临时增减插件，换段生效），一跳直连右侧页面；几十轮施工细碎过程不灌入 Bunny 主上下文。
    - **切回 Bunny**：不做繁琐弹窗或复杂结算机；MiniApp 产物归入抽屉，Bunny 仅保留轻感知或按需检索纯净归档。
    - **后台通知不打断**：在施工态时，Bunny 后台完成/失败/审批请求以顶栏轻角标或非阻塞横幅提示，切回 Bunny 集中处理。
@@ -56,11 +56,11 @@ Tiny Bunny 是一个轻量桌面 **ADE（Agent Desktop Environment）**，同时
 
 ### 2.3 自动纯净 History 归档与 `#43` 三层存储边界
 
-- **触发时机**：支持**逐轮自动归档**（正常结束、后台回报、异常/中止简短终态、崩溃补写，不再强依赖手动「翻篇」），同时保留手动「翻篇」与上下文满窗换段。
-- **归档内容**：仅白名单保留用户原话、Bunny/细节 Agent 最终答复、后台汇报、简短终态结论、交付物引用与来源/轮次/项目坐标，严格剔除 `<think>` / `<tool_call>` / `<tool_result>` / `<task-report>` / `<system-reminder>`、原始工具入参出参、MCP 往返、流式分片与未发送草稿。
+- **触发时机**：支持**逐轮自动归档**（正常结束、后台回报、异常/中止简短终态、崩溃补写，不再强依赖手动「翻篇」）；换段当前仅支持用户手动点击「翻篇」触发（上下文满窗自动换段为后续目标，尚未实现）。
+- **归档内容**：仅白名单保留用户原话、Bunny/细节 Agent 最终答复、后台汇报、简短终态结论、交付物引用与来源/轮次/项目坐标。对**助手输出**严格剔除 `<think>` / `<tool_call>` / `<tool_result>` / `<task-report>` / `<system-reminder>`、原始工具入参出参、MCP 往返、流式分片与未发送草稿；**用户原话**按字面完整保留（用户在提问中直接讨论上述标签或贴入代码示例时照常归档）。
 - **三层存储留存边界（`#43`）**：
   1. 上游原生运行时层（`<dataDir>/v2/`）：权威执行记录，保留完整工具配对与检查点，Tiny Bunny 永不物理删除或改写上游表。
-  2. SSE 重播缓存层（`<dataDir>/events.jsonl`）：有界滑动窗口（2 倍水位压缩），过期游标返回 `410` 触发快照重同步。
+  2. SSE 重播缓存层（`<dataDir>/events.jsonl`）：有界滑动窗口（2 倍水位压缩），过期游标返回 `410`，客户端需主动拉取 `/v1/snapshot` 重同步（当前桌面主事件流尚未自动触发快照重同步，列为已知限制）。
   3. 用户纯净历史层（`<dataDir>/history/pure-history.jsonl`）：持久化纯净归档，支持中文分词、多维过滤查询（`/v1/history/query`）、上下文定位（`/v1/history/entries/:id/context`）与单条删除。
 - **使用方式**：前台无常驻会话列表，用户按需在历史检索视图中搜索并定位上下文。
 
@@ -75,7 +75,7 @@ Tiny Bunny 是一个轻量桌面 **ADE（Agent Desktop Environment）**，同时
 ### 2.5 权限、问卷与设置页
 
 - 主线、后台 Worker、MiniApp 三方权限/问卷统一进入内嵌卡片队列（说明“谁、对什么、做什么”），同类短时间合并防刷屏；可重试错误先自动重试再请求人工介入。
-- 设置页极简 4 组：① 登录与模型（MiniMax Token Plan / Pay-as-you-go 双源、OAuth 与 4 协议 BYOK、四级角色模型）② 小程序与插件（单开关权威源）③ 文件夹访问授权 ④ 外观、托盘常驻与数据/历史（明确无遥测）；MCP / Skill / 沙箱等低频工程能力统一折叠至「高级」区。
+- 设置页极简 4 组：① 登录与模型（MiniMax `token_plan` / `minimax_api_key` 按量付费双源、OAuth 与 4 协议 BYOK，以及 Bunny / Worker / MiniApp 细节三级模型）② 小程序与插件（单开关权威源）③ 文件夹访问授权 ④ 外观、托盘常驻与数据/历史（明确无遥测）；MCP / Skill / 沙箱及 Planner 独立模型配置等低频工程能力统一折叠至「高级」区。
 
 ---
 
@@ -130,12 +130,12 @@ flowchart LR
 | 编号 | 位置 | 内容 |
 | --- | --- | --- |
 | U1 | `plugin-system/plugin/package/miniapp/validation.ts` 等 | 对齐 3.1.x manifest 字段（`surface.window`、`agentAccess`、`agentConcurrency`、`lifecycle: background`、新 `permissions`、`/__mavis` 保留校验） |
-| U2 | `service/miniapp/host-runner.ts` 等 | 回环凭据校验与剥离（覆盖 HTTP `request` + WS `upgrade` + `Host` 校验） |
+| U2 | `service/miniapp/process/node-runtime/host-runner.ts` 等 | 回环凭据校验与剥离（覆盖 HTTP `request` + WS `upgrade` + `Host` 校验） |
 | U3 | `plugin-system/plugin/runtime/miniapp/publication.ts` 等 | MCP endpoint 附带鉴权头（临用注入，零落盘） |
 | U4 | `host-runner.ts` + IPC 协议 | Node 侧 `context.agent` 代理通道 |
 | U5 | `bunny-composition.ts` / `assignment.service.ts` / `task-agent-binding-capture.ts` | 支持按 agent 独立模型（Planner/Worker 分离）、默认任务 agent 配置、以及 `assignment_create` 按次动态点菜 `mcpServers` 白名单 |
-| U6 | `local/host-contract.ts` / `local/create-host.ts` 等 | 暴露桌面端窄桥（MCP live probe、Session/Turn Diff、Sandbox 状态与事务化配置提交等），不扩大内部服务暴露面 |
-| U7 | `local/cli-contract.ts` / `assignment.service.ts` 等 | 补齐任务派发查询元信息、`setCompletion` 收口与后台派发可靠性热修 |
+| U6 | `local/host-contract.ts` / `runtime.ts` 等 | 暴露桌面端窄桥（MCP live probe、Session/Turn Diff、Sandbox 状态与事务化配置提交等），不扩大内部服务暴露面 |
+| U7 | `local/cli-contract.ts` / `local/cli-service.ts` / `service/assignment/orchestration/status.service.ts` 等 | 补齐任务派发查询元信息、`setCompletion` 收口与后台派发可靠性热修 |
 
 ---
 
@@ -151,10 +151,11 @@ POST /v1/conversations/:id/stop|compact    中止当前轮次 / 上下文压缩
 POST /v1/conversations/:id/turn-over[/prepare]     两步确认换段与纯净归档
 POST /v1/permissions/:id | /v1/questions/:id       权限与问卷回复
 GET  /v1/tasks | /v1/library | /v1/artifacts       看板任务、产物目录与交付物抽屉
-POST /v1/artifacts/:id/open                校验边界并打开交付物（miniapp / system / link）
+POST /v1/artifacts/:id/open                校验访问边界并返回打开参数（实际打开由 Electron 宿主或 MiniApp 导航流程完成）
 GET  /v1/sessions/:id/messages             只读查看后台任务或 MiniApp 施工会话
 GET  /v1/history/query | /v1/history/search        纯净 History 多维检索（中英文分词、来源/角色/时间过滤）
-GET|DELETE /v1/history/entries/:id[/context]       历史上下文定位与单条删除
+GET  /v1/history/entries/:id/context       历史条目上下文定位
+DELETE /v1/history/entries/:id             删除单条纯净历史记录
 GET  /v1/miniapps | /v1/miniapps/signals           MiniApp 列表状态与信号流
 POST /v1/miniapps/:id/open|launch|stop|turn-over|bridge  隔离视图启动凭据签发/兑换、停机、换段与桥接（仅主进程可调）
 PUT  /v1/miniapps/:id/plugins              调整 MiniApp 细节 Agent 挂载插件（换段生效）
