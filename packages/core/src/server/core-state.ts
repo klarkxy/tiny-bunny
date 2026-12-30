@@ -17447,7 +17447,8 @@ export class TinyBunnyCoreEngine {
       if (
         currentTask.state !== 'running' &&
         currentTask.state !== 'queued' &&
-        currentTask.state !== 'waiting'
+        currentTask.state !== 'waiting' &&
+        currentTask.state !== 'cancelling'
       ) {
         continue;
       }

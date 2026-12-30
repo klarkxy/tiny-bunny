@@ -397,22 +397,33 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     if (next !== 'tasks') setSelectedTaskId(null);
   }, []);
 
-  const refreshSwarmSummaries = useCallback(async () => {
-    if (!liveBridge.listSwarms) return;
-    if (swarmRefreshTimerRef.current !== undefined) {
-      window.clearTimeout(swarmRefreshTimerRef.current);
-      swarmRefreshTimerRef.current = undefined;
-    }
-    const seq = ++swarmSummariesSeqRef.current;
-    try {
-      const list = await liveBridge.listSwarms();
-      if (seq === swarmSummariesSeqRef.current) {
-        setSwarmSummaries(list);
+  const refreshSwarmSummaries = useCallback(
+    async (options?: { readonly propagateError?: boolean }) => {
+      if (!liveBridge.listSwarms) return;
+      if (swarmRefreshTimerRef.current !== undefined) {
+        window.clearTimeout(swarmRefreshTimerRef.current);
+        swarmRefreshTimerRef.current = undefined;
       }
-    } catch {
-      // Keep last known summaries on transient error.
-    }
-  }, [liveBridge]);
+      const seq = ++swarmSummariesSeqRef.current;
+      try {
+        const list = await liveBridge.listSwarms();
+        if (seq === swarmSummariesSeqRef.current) {
+          setSwarmSummaries(list);
+        }
+      } catch (err) {
+        if (options?.propagateError) {
+          throw err;
+        }
+        // Keep last known summaries on transient background error.
+      }
+    },
+    [liveBridge],
+  );
+
+  const handlePanelRefreshSwarmList = useCallback(
+    () => refreshSwarmSummaries({ propagateError: true }),
+    [refreshSwarmSummaries],
+  );
 
   const handleSwarmSummariesMutation = useCallback(
     (next: readonly SwarmSummary[]) => {
@@ -3334,7 +3345,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               liveOccupancy={liveWorkerOccupancy}
               providers={liveShell.settings.models.providers}
               onSwarmsUpdated={handleSwarmSummariesMutation}
-              onRefreshSwarmList={refreshSwarmSummaries}
+              onRefreshSwarmList={handlePanelRefreshSwarmList}
               onClose={handleCloseSwarmPanel}
               onNotify={notify}
             />

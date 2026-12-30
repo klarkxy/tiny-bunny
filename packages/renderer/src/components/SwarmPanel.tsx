@@ -240,6 +240,7 @@ export const SwarmPanel = memo(function SwarmPanel({
   const mountedRef = useRef(true);
   const listSwarmsSeqRef = useRef(0);
   const getSwarmSeqRef = useRef(0);
+  const activeDetailFetchesRef = useRef(0);
   const listMessagesSeqRef = useRef(0);
   const listDecisionsSeqRef = useRef(0);
   const listProfilesSeqRef = useRef(0);
@@ -360,11 +361,17 @@ export const SwarmPanel = memo(function SwarmPanel({
 
   const refreshSwarmList = useCallback(async () => {
     if (onRefreshSwarmList) {
+      const seq = ++listSwarmsSeqRef.current;
       setLoadingList(true);
       try {
         await onRefreshSwarmList();
+      } catch (err) {
+        if (!mountedRef.current || seq !== listSwarmsSeqRef.current) return;
+        setPanelError(err instanceof Error ? err.message : '加载蜂群列表失败');
       } finally {
-        if (mountedRef.current) setLoadingList(false);
+        if (mountedRef.current && seq === listSwarmsSeqRef.current) {
+          setLoadingList(false);
+        }
       }
       return;
     }
@@ -462,6 +469,7 @@ export const SwarmPanel = memo(function SwarmPanel({
     async (swarmId: string) => {
       if (!bridge.getSwarm) return;
       const seq = ++getSwarmSeqRef.current;
+      activeDetailFetchesRef.current += 1;
       // Invalidate any older in-flight message/decision requests from a prior swarm!
       listMessagesSeqRef.current += 1;
       listDecisionsSeqRef.current += 1;
@@ -500,10 +508,14 @@ export const SwarmPanel = memo(function SwarmPanel({
         }
         setPanelError(err instanceof Error ? err.message : '加载蜂群详情失败');
       } finally {
+        activeDetailFetchesRef.current = Math.max(
+          0,
+          activeDetailFetchesRef.current - 1,
+        );
         if (
           mountedRef.current &&
-          seq === getSwarmSeqRef.current &&
-          selectedSwarmIdRef.current === swarmId
+          (seq === getSwarmSeqRef.current ||
+            activeDetailFetchesRef.current === 0)
         ) {
           setLoadingDetail(false);
         }
@@ -519,7 +531,9 @@ export const SwarmPanel = memo(function SwarmPanel({
 
   useEffect(() => {
     if (!selectedSwarmId) {
+      getSwarmSeqRef.current += 1;
       loadedSwarmIdRef.current = null;
+      setLoadingDetail(false);
       setSnapshot(null);
       setMessages([]);
       setDecisions([]);
@@ -557,6 +571,7 @@ export const SwarmPanel = memo(function SwarmPanel({
             loadedSwarmIdRef.current === currentId
           ) {
             getSwarmSeqRef.current += 1;
+            setLoadingDetail(false);
             setSnapshot((prev) =>
               prev && prev.swarm.id === currentId
                 ? { ...prev, swarm: event.swarm }
@@ -574,6 +589,7 @@ export const SwarmPanel = memo(function SwarmPanel({
             listMessagesSeqRef.current += 1;
             listDecisionsSeqRef.current += 1;
             loadedSwarmIdRef.current = null;
+            setLoadingDetail(false);
             setSelectedSwarmId(remaining[0]?.id ?? null);
             setSnapshot(null);
             setMessages([]);
@@ -587,6 +603,7 @@ export const SwarmPanel = memo(function SwarmPanel({
             loadedSwarmIdRef.current === currentId
           ) {
             getSwarmSeqRef.current += 1;
+            setLoadingDetail(false);
             setSnapshot((prev) => {
               if (!prev || prev.swarm.id !== currentId) return prev;
               const exists = prev.members.some(
@@ -666,6 +683,7 @@ export const SwarmPanel = memo(function SwarmPanel({
       listMessagesSeqRef.current += 1;
       listDecisionsSeqRef.current += 1;
       listSwarmsSeqRef.current += 1;
+      setLoadingDetail(false);
       const optimisticSummary = snapshotToSwarmSummary(created);
       onSwarmsUpdated([
         optimisticSummary,
@@ -781,6 +799,7 @@ export const SwarmPanel = memo(function SwarmPanel({
         getSwarmSeqRef.current += 1;
         listDecisionsSeqRef.current += 1;
         loadedSwarmIdRef.current = targetId;
+        setLoadingDetail(false);
         setSnapshot(updated);
         setDecisions(updated.decisions);
       }
@@ -814,6 +833,7 @@ export const SwarmPanel = memo(function SwarmPanel({
     setForceDeleteWorktrees(false);
     if (selectedSwarmIdRef.current === targetId) {
       loadedSwarmIdRef.current = null;
+      setLoadingDetail(false);
       setSelectedSwarmId(remaining[0]?.id ?? null);
       setSnapshot(null);
       setMessages([]);

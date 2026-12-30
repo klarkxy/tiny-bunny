@@ -13,7 +13,7 @@ import type {
   WorkerOccupancySnapshot,
   WorkerProfilesResponse,
 } from '@tiny-bunny/shared-contract';
-import { act } from 'react';
+import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentPlanCard } from '../components/agent/AgentPlanCard';
@@ -943,6 +943,48 @@ function makeSampleAdapters(): readonly ExternalWorkerProbePublic[] {
       checkedAt: '2026-04-12T10:02:00.000Z',
     },
   ];
+}
+
+function StatefulSwarmHarness({
+  initialSwarms,
+  initialSwarmId,
+  bridge,
+  portalLayer,
+  subscribeSwarmEvents,
+  onSwarmsUpdated,
+  onRefreshSwarmList,
+}: {
+  readonly initialSwarms: readonly SwarmSummary[];
+  readonly initialSwarmId: string;
+  readonly bridge: BunnyBridge;
+  readonly portalLayer: TestElement;
+  readonly subscribeSwarmEvents: (cb: (ev: CoreEvent) => void) => () => void;
+  readonly onSwarmsUpdated: (next: readonly SwarmSummary[]) => void;
+  readonly onRefreshSwarmList: () => Promise<void>;
+}) {
+  const [swarmsState, setSwarmsState] =
+    useState<readonly SwarmSummary[]>(initialSwarms);
+  return (
+    <MotionRoot>
+      <PortalContainerProvider
+        container={portalLayer as unknown as HTMLElement}
+      >
+        <SwarmPanel
+          bridge={bridge}
+          swarms={swarmsState}
+          initialSwarmId={initialSwarmId}
+          initialTab="members"
+          subscribeSwarmEvents={subscribeSwarmEvents as never}
+          onSwarmsUpdated={(next) => {
+            onSwarmsUpdated(next);
+            setSwarmsState(next);
+          }}
+          onRefreshSwarmList={onRefreshSwarmList}
+          onClose={() => {}}
+        />
+      </PortalContainerProvider>
+    </MotionRoot>
+  );
 }
 
 describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
@@ -2949,6 +2991,7 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
     const swarmB = makeSampleSummary({ id: 'sw-b', title: 'Swarm B' });
     const deferredA1 = createDeferred<SwarmSnapshot>();
     const deferredA2 = createDeferred<SwarmSnapshot>();
+    const deferredA3 = createDeferred<SwarmSnapshot>();
     const deferredB1 = createDeferred<SwarmSnapshot>();
     let aCalls = 0;
 
@@ -2963,13 +3006,15 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
     const getSwarm = vi.fn((id: string) => {
       if (id === 'sw-a') {
         aCalls += 1;
-        return aCalls === 1 ? deferredA1.promise : deferredA2.promise;
+        if (aCalls === 1) return deferredA1.promise;
+        if (aCalls === 2) return deferredA2.promise;
+        return deferredA3.promise;
       }
       return deferredB1.promise;
     });
     const deleteSwarm = vi.fn().mockResolvedValue({
       deleted: true,
-      swarmId: 'sw-b',
+      swarmId: 'sw-a',
       retainedWorktrees: [],
     });
 
@@ -2985,25 +3030,26 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
     } as unknown as BunnyBridge;
 
     const onSwarmsUpdated = vi.fn();
+    let refreshSwarmListShouldFail = false;
+    const onRefreshSwarmList = vi.fn(async () => {
+      if (refreshSwarmListShouldFail) {
+        throw new Error('list refresh failed');
+      }
+    });
+
     const root = createRoot(container as unknown as Element);
 
     await act(async () => {
       root.render(
-        <MotionRoot>
-          <PortalContainerProvider
-            container={portalLayer as unknown as HTMLElement}
-          >
-            <SwarmPanel
-              bridge={bridge}
-              swarms={[swarmA, swarmB]}
-              initialSwarmId="sw-a"
-              initialTab="members"
-              subscribeSwarmEvents={subscribeSwarmEvents as never}
-              onSwarmsUpdated={onSwarmsUpdated}
-              onClose={() => {}}
-            />
-          </PortalContainerProvider>
-        </MotionRoot>,
+        <StatefulSwarmHarness
+          initialSwarms={[swarmA, swarmB]}
+          initialSwarmId="sw-a"
+          bridge={bridge}
+          portalLayer={portalLayer}
+          subscribeSwarmEvents={subscribeSwarmEvents}
+          onSwarmsUpdated={onSwarmsUpdated}
+          onRefreshSwarmList={onRefreshSwarmList}
+        />,
       );
       await Promise.resolve();
     });
@@ -3060,15 +3106,66 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
     expect(container.textContent).toContain('@newer-refresh-member');
     expect(container.textContent).not.toContain('@older-stale-member');
 
-    // Switch to 'sw-b' -> 'sw-a' member immediately cleared while 'sw-b' loads!
-    const btnB = must(
-      container.querySelector('[data-swarm-id="sw-b"]'),
-      'switchToSwarmB',
+    // Trigger a 3rd in-flight refresh on FIRST swarm ('sw-a') AND verify propagated list refresh error surfaces panelError
+    refreshSwarmListShouldFail = true;
+    await act(async () => {
+      refreshBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(aCalls).toBe(3);
+    expect(container.textContent).toContain('list refresh failed');
+    refreshSwarmListShouldFail = false;
+
+    // Delete the FIRST swarm ('sw-a') while deferredA3 is still in-flight!
+    // Stateful parent drops 'sw-a' immediately, advances cleanly to 'sw-b' with zero re-selection 404 on 'sw-a',
+    // and rejecting the invalidated in-flight deferredA3 does NOT overwrite panelError or restore 'sw-a'.
+    const aCallsBeforeDelete = getSwarm.mock.calls.filter(
+      (call) => call[0] === 'sw-a',
+    ).length;
+    const deleteBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '删除蜂群',
+      )[0],
+      'deleteSwarmABtn',
     );
     act(() => {
-      btnB.click();
+      deleteBtn.click();
     });
+    const dialog = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      )[0],
+      'deleteSwarmADialog',
+    );
+    const confirmDelete = must(
+      findElements(
+        dialog,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('确认删除'),
+      )[0],
+      'confirmDeleteSwarmA',
+    );
+    await act(async () => {
+      confirmDelete.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onSwarmsUpdated).toHaveBeenCalledWith([swarmB]);
     expect(container.textContent).not.toContain('@newer-refresh-member');
+    const aCallsAfterDelete = getSwarm.mock.calls.filter(
+      (call) => call[0] === 'sw-a',
+    ).length;
+    expect(aCallsAfterDelete).toBe(aCallsBeforeDelete);
+
+    // Late 404 rejection of invalidated in-flight getSwarm('sw-a') MUST be ignored
+    await act(async () => {
+      deferredA3.reject(new Error('404 swarm sw-a deleted'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).not.toContain('404 swarm sw-a deleted');
 
     // An SSE member update arriving while initial GET for 'sw-b' is in-flight MUST NOT cancel initial GET!
     act(() => {
@@ -3100,45 +3197,6 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       await Promise.resolve();
     });
     expect(container.textContent).toContain('@member-b-loaded');
-
-    // Delete 'sw-b' -> optimistically removes 'sw-b' via onSwarmsUpdated and never re-fetches deleted 'sw-b'!
-    const bCallsBeforeDelete = getSwarm.mock.calls.filter(
-      (call) => call[0] === 'sw-b',
-    ).length;
-    const deleteBtn = must(
-      findElements(
-        container,
-        (el) => el.getAttribute('aria-label') === '删除蜂群',
-      )[0],
-      'deleteSwarmBBtn',
-    );
-    act(() => {
-      deleteBtn.click();
-    });
-    const dialog = must(
-      findElements(
-        portalLayer,
-        (el) => el.getAttribute('role') === 'alertdialog',
-      )[0],
-      'deleteSwarmBDialog',
-    );
-    const confirmDelete = must(
-      findElements(
-        dialog,
-        (el) => el.tagName === 'BUTTON' && el.textContent.includes('确认删除'),
-      )[0],
-      'confirmDeleteSwarmB',
-    );
-    await act(async () => {
-      confirmDelete.click();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(onSwarmsUpdated).toHaveBeenCalledWith([swarmA]);
-    const bCallsAfterDelete = getSwarm.mock.calls.filter(
-      (call) => call[0] === 'sw-b',
-    ).length;
-    expect(bCallsAfterDelete).toBe(bCallsBeforeDelete);
 
     act(() => root.unmount());
   });

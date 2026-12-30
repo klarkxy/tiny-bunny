@@ -649,7 +649,11 @@ export class CoreEventLog {
    * Rejects ahead-of-head (409) or evicted (410) cursors instead of silently dropping events.
    * When omitted, starts at the live edge.
    */
-  attachSseClient(res: ServerResponse, afterCursor?: Cursor): () => void {
+  attachSseClient(
+    res: ServerResponse,
+    afterCursor?: Cursor,
+    initialEphemeralPayloads?: readonly CoreEventPayload[],
+  ): () => void {
     const replayAfterSeq =
       afterCursor !== undefined
         ? this.validateReplayCursor(afterCursor)
@@ -672,6 +676,24 @@ export class CoreEventLog {
         res.write(formatSseFrame(record.event));
         lastSentSeq = record.seq;
       });
+    }
+
+    if (initialEphemeralPayloads && initialEphemeralPayloads.length > 0) {
+      const now = new Date().toISOString();
+      const cursor = this.currentCursor();
+      for (const payload of initialEphemeralPayloads) {
+        if (res.writableEnded || res.destroyed) break;
+        const event: CoreEvent = {
+          ...payload,
+          cursor,
+          at: now,
+        } as CoreEvent;
+        try {
+          res.write(`data: ${JSON.stringify(event)}\n\n`);
+        } catch {
+          return () => undefined;
+        }
+      }
     }
 
     const heartbeat = setInterval(() => {
