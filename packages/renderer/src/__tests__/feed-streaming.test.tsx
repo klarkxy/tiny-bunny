@@ -478,7 +478,17 @@ function StreamingHarness({
 
   return (
     <div>
-      <Profiler id="feed" onRender={onFeedRender}>
+      <Profiler
+        id="feed"
+        onRender={(_id, phase) => {
+          // Streamdown 2.8.x calls a no-op setState(false) in a layout effect when
+          // streaming children change, which emits React 18 alternating-fiber bailout
+          // `nested-update` commits without re-rendering Feed or any FeedRow.
+          if (phase !== 'nested-update') {
+            onFeedRender();
+          }
+        }}
+      >
         <Feed
           detail={false}
           messages={liveShell.bunny.messages}
@@ -613,6 +623,12 @@ describe('200-message feed streaming regression', () => {
     const setPanelExternal = (next?: BoardTab | 'settings') =>
       controlsRef.setPanelExternal(next);
 
+    const feedSpy = vi.spyOn(
+      Feed as unknown as {
+        type: (...args: unknown[]) => unknown;
+      },
+      'type',
+    );
     const feedRowSpy = vi.spyOn(
       FeedRow as unknown as {
         type: (props: { message: ChatMessage }) => unknown;
@@ -651,12 +667,14 @@ describe('200-message feed streaming regression', () => {
     });
 
     expect(feedRenderCount).toBe(1);
+    expect(feedSpy).toHaveBeenCalledTimes(1);
     expect(feedRowSpy).toHaveBeenCalledTimes(200);
     expect(composerSpy).toHaveBeenCalledTimes(1);
     expect(boardSpy).toHaveBeenCalled();
     expect(miniAppSurfaceSpy).toHaveBeenCalledTimes(1);
     expect(settingsRenderCount).toBe(0);
 
+    feedSpy.mockClear();
     feedRowSpy.mockClear();
     composerSpy.mockClear();
     boardSpy.mockClear();
@@ -682,6 +700,7 @@ describe('200-message feed streaming regression', () => {
 
     // Feed updated once per animation frame (10 updates, not 300).
     expect(feedRenderCount).toBe(1 + 10);
+    expect(feedSpy).toHaveBeenCalledTimes(10);
     // Only the active assistant row rendered (once per animation frame); 0 historical row renders.
     const renderedRowIds = feedRowSpy.mock.calls.map(
       (call) => call[0].message.id,
@@ -704,9 +723,9 @@ describe('200-message feed streaming regression', () => {
     expect(tasksFindSpy).toHaveBeenCalledTimes(0);
     expect(cardsFindSpy).toHaveBeenCalledTimes(0);
 
-    // Verify accumulated text rendered in the active row.
+    // Verify accumulated text rendered in the active row (CommonMark trims final paragraph whitespace).
     expect(container.textContent).toContain('tok-0 ');
-    expect(container.textContent).toContain('tok-299 ');
+    expect(container.textContent).toContain('tok-299');
 
     // Opening Settings mounts it once; closing unmounts it.
     act(() => {
@@ -718,6 +737,7 @@ describe('200-message feed streaming regression', () => {
     });
     expect(settingsRenderCount).toBe(1);
 
+    feedSpy.mockRestore();
     feedRowSpy.mockRestore();
     composerSpy.mockRestore();
     boardSpy.mockRestore();
@@ -808,6 +828,12 @@ describe('200-message feed streaming regression', () => {
     } as unknown as BunnyBridge;
     win.tinyBunny = mockBridge;
 
+    const feedSpy = vi.spyOn(
+      Feed as unknown as {
+        type: (...args: unknown[]) => unknown;
+      },
+      'type',
+    );
     const feedRowSpy = vi.spyOn(
       FeedRow as unknown as {
         type: (props: { message: ChatMessage }) => unknown;
@@ -946,6 +972,7 @@ describe('200-message feed streaming regression', () => {
     expect(composerSpy).toHaveBeenCalledTimes(0);
     expect(miniAppSurfaceSpy).toHaveBeenCalledTimes(0);
 
+    feedSpy.mockRestore();
     feedRowSpy.mockRestore();
     composerSpy.mockRestore();
     boardSpy.mockRestore();

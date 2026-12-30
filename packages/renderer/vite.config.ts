@@ -9,7 +9,11 @@ export default defineConfig({
   resolve: {
     alias: [
       {
-        find: '@tiny-bunny/shared-contract',
+        find: '@',
+        replacement: fileURLToPath(new URL('./src', import.meta.url)),
+      },
+      {
+        find: /^@tiny-bunny\/shared-contract$/,
         replacement: fileURLToPath(
           new URL('../shared-contract/src/index.ts', import.meta.url),
         ),

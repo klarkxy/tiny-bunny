@@ -5,18 +5,32 @@ import type {
 } from '@tiny-bunny/shared-contract';
 import { BarChart3, RefreshCw, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatedNumber, NumberFlowGroup } from './components/AnimatedNumber';
 
 export type CliChatDrawerTab = 'usage';
 
-function formatCount(n: number): string {
-  return Number.isFinite(n) ? n.toLocaleString('zh-CN') : '0';
-}
+const RATE_FORMAT = {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 1,
+} as const;
+
+const COST_FORMAT = {
+  minimumFractionDigits: 4,
+  maximumFractionDigits: 4,
+} as const;
 
 /** Never fabricate $0 when costUsd is omitted. */
-function formatCostUsd(costUsd?: number): string {
+function renderCostUsd(costUsd?: number) {
   if (typeof costUsd !== 'number' || !Number.isFinite(costUsd)) return '未知';
-  if (costUsd === 0) return '$0.0000';
-  return costUsd < 0.0001 ? '< $0.0001' : `$${costUsd.toFixed(4)}`;
+  if (costUsd > 0 && costUsd < 0.0001) return '< $0.0001';
+  return (
+    <AnimatedNumber
+      value={costUsd}
+      locales="en-US"
+      prefix="$"
+      format={COST_FORMAT}
+    />
+  );
 }
 
 export interface CliChatDrawerProps {
@@ -141,39 +155,49 @@ export function CliChatDrawer({
           ) : usageLoading && !usage ? (
             <p className="account-hint">正在读取用量数据…</p>
           ) : usage ? (
-            <>
+            <NumberFlowGroup>
               <div className="usage-grid">
                 <div className="usage-stat">
                   <small>输入用量</small>
-                  <strong>{formatCount(usage.totals.inputTokens)}</strong>
+                  <strong>
+                    <AnimatedNumber value={usage.totals.inputTokens} />
+                  </strong>
                 </div>
                 <div className="usage-stat">
                   <small>输出用量</small>
-                  <strong>{formatCount(usage.totals.outputTokens)}</strong>
+                  <strong>
+                    <AnimatedNumber value={usage.totals.outputTokens} />
+                  </strong>
                 </div>
                 <div className="usage-stat">
                   <small>估算费用</small>
-                  <strong>{formatCostUsd(usage.totals.costUsd)}</strong>
+                  <strong>{renderCostUsd(usage.totals.costUsd)}</strong>
                 </div>
                 {usage.outputTokensPerSecond !== undefined && (
                   <div className="usage-stat">
                     <small>输出速度</small>
                     <strong>
-                      {usage.outputTokensPerSecond.toFixed(1)} / 秒
+                      <AnimatedNumber
+                        value={usage.outputTokensPerSecond}
+                        format={RATE_FORMAT}
+                        suffix=" / 秒"
+                      />
                     </strong>
                   </div>
                 )}
                 {usage.totals.cacheReadTokens !== undefined && (
                   <div className="usage-stat">
                     <small>缓存读取</small>
-                    <strong>{formatCount(usage.totals.cacheReadTokens)}</strong>
+                    <strong>
+                      <AnimatedNumber value={usage.totals.cacheReadTokens} />
+                    </strong>
                   </div>
                 )}
                 {usage.totals.cacheWriteTokens !== undefined && (
                   <div className="usage-stat">
                     <small>缓存写入</small>
                     <strong>
-                      {formatCount(usage.totals.cacheWriteTokens)}
+                      <AnimatedNumber value={usage.totals.cacheWriteTokens} />
                     </strong>
                   </div>
                 )}
@@ -184,7 +208,8 @@ export function CliChatDrawer({
                   <div className="account-card-head">
                     <strong>剩余额度</strong>
                     <span className="ml-auto">
-                      {formatCount(usage.quota.remaining)} {usage.quota.unit}
+                      <AnimatedNumber value={usage.quota.remaining} />{' '}
+                      {usage.quota.unit}
                     </span>
                   </div>
                   {usage.quota.resetsAt && (
@@ -216,19 +241,23 @@ export function CliChatDrawer({
                           </small>
                         </div>
                         <small>
-                          输入 {formatCount(row.inputTokens)} · 输出{' '}
-                          {formatCount(row.outputTokens)}
-                          {row.cacheReadTokens !== undefined
-                            ? ` · 缓存读 ${formatCount(row.cacheReadTokens)}`
-                            : ''}
-                          {' · '}费用 {formatCostUsd(row.costUsd)}
+                          输入 <AnimatedNumber value={row.inputTokens} /> · 输出{' '}
+                          <AnimatedNumber value={row.outputTokens} />
+                          {row.cacheReadTokens !== undefined && (
+                            <>
+                              {' '}
+                              · 缓存读{' '}
+                              <AnimatedNumber value={row.cacheReadTokens} />
+                            </>
+                          )}
+                          {' · '}费用 {renderCostUsd(row.costUsd)}
                         </small>
                       </div>
                     ))}
                   </div>
                 )}
               </div>
-            </>
+            </NumberFlowGroup>
           ) : (
             <p className="account-hint">本段还没有产生用量记录。</p>
           )}

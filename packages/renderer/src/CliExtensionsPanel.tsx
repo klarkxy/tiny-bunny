@@ -32,7 +32,15 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { MotionSwitchPill } from './lib/motion';
 
 export type ExtensionsTab = 'mcp' | 'plugins' | 'skills';
 export type ExtensionsPanelMode = 'all' | 'installed' | 'discover' | 'advanced';
@@ -128,6 +136,9 @@ export function CliExtensionsPanel({
           : 'mcp'
         : (initialTab ?? 'mcp');
   const [tab, setTab] = useState<ExtensionsTab>(defaultTab);
+  const extTabsPillId = useId();
+  const mcpScopePillId = useId();
+  const pluginSubTabPillId = useId();
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
@@ -1325,7 +1336,10 @@ export function CliExtensionsPanel({
               aria-selected={tab === 'mcp'}
               onClick={() => setTab('mcp')}
             >
-              外部工具（MCP）
+              {tab === 'mcp' && (
+                <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
+              )}
+              <span className="motion-switch-label">外部工具（MCP）</span>
             </button>
             {mode === 'all' && (
               <button
@@ -1334,7 +1348,10 @@ export function CliExtensionsPanel({
                 aria-selected={tab === 'plugins'}
                 onClick={() => setTab('plugins')}
               >
-                插件与小程序
+                {tab === 'plugins' && (
+                  <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
+                )}
+                <span className="motion-switch-label">插件与小程序</span>
               </button>
             )}
             <button
@@ -1343,7 +1360,10 @@ export function CliExtensionsPanel({
               aria-selected={tab === 'skills'}
               onClick={() => setTab('skills')}
             >
-              技能与技能库
+              {tab === 'skills' && (
+                <MotionSwitchPill layoutId={`${extTabsPillId}-pill`} />
+              )}
+              <span className="motion-switch-label">技能与技能库</span>
             </button>
           </div>
         </div>
@@ -1567,7 +1587,10 @@ export function CliExtensionsPanel({
                     disabled={sessionSaving}
                     onClick={() => selectSessionDraftMode('inherit')}
                   >
-                    跟随默认
+                    {sessionDraftMode === 'inherit' && (
+                      <MotionSwitchPill layoutId={`${mcpScopePillId}-pill`} />
+                    )}
+                    <span className="motion-switch-label">跟随默认</span>
                   </button>
                   <button
                     type="button"
@@ -1575,7 +1598,10 @@ export function CliExtensionsPanel({
                     disabled={sessionSaving}
                     onClick={() => selectSessionDraftMode('replace')}
                   >
-                    仅用所选
+                    {sessionDraftMode === 'replace' && (
+                      <MotionSwitchPill layoutId={`${mcpScopePillId}-pill`} />
+                    )}
+                    <span className="motion-switch-label">仅用所选</span>
                   </button>
                 </fieldset>
                 <button
@@ -1675,7 +1701,14 @@ export function CliExtensionsPanel({
                     aria-pressed={pluginSubTab === 'installed'}
                     onClick={() => setPluginSubTab('installed')}
                   >
-                    已安装（{installedPlugins.length}）
+                    {pluginSubTab === 'installed' && (
+                      <MotionSwitchPill
+                        layoutId={`${pluginSubTabPillId}-pill`}
+                      />
+                    )}
+                    <span className="motion-switch-label">
+                      已安装（{installedPlugins.length}）
+                    </span>
                   </button>
                 )}
                 <button
@@ -1683,16 +1716,28 @@ export function CliExtensionsPanel({
                   aria-pressed={pluginSubTab === 'marketplace'}
                   onClick={() => setPluginSubTab('marketplace')}
                 >
-                  插件市场
-                  {marketplaceLoaded ? `（${marketplacePlugins.length}）` : ''}
+                  {pluginSubTab === 'marketplace' && (
+                    <MotionSwitchPill layoutId={`${pluginSubTabPillId}-pill`} />
+                  )}
+                  <span className="motion-switch-label">
+                    插件市场
+                    {marketplaceLoaded
+                      ? `（${marketplacePlugins.length}）`
+                      : ''}
+                  </span>
                 </button>
                 <button
                   type="button"
                   aria-pressed={pluginSubTab === 'local'}
                   onClick={() => setPluginSubTab('local')}
                 >
-                  本地发现
-                  {localPluginsLoaded ? `（${localPlugins.length}）` : ''}
+                  {pluginSubTab === 'local' && (
+                    <MotionSwitchPill layoutId={`${pluginSubTabPillId}-pill`} />
+                  )}
+                  <span className="motion-switch-label">
+                    本地发现
+                    {localPluginsLoaded ? `（${localPlugins.length}）` : ''}
+                  </span>
                 </button>
               </fieldset>
             </div>

@@ -29,7 +29,8 @@ import {
   Webhook,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { MotionSwitchPill } from './lib/motion';
 
 export type BridgesTab = 'cron' | 'hooks' | 'memory';
 
@@ -228,6 +229,8 @@ export function CliBridgesPanel({
   onUpdateFolderAccess,
   onNotify,
 }: CliBridgesPanelProps) {
+  const bridgesTabsPillId = useId();
+  const hookScopePillId = useId();
   const [tab, setTab] = useState<BridgesTab>('cron');
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(
     null,
@@ -1547,7 +1550,10 @@ export function CliBridgesPanel({
             aria-selected={tab === 'cron'}
             onClick={() => setTab('cron')}
           >
-            定时任务
+            {tab === 'cron' && (
+              <MotionSwitchPill layoutId={`${bridgesTabsPillId}-pill`} />
+            )}
+            <span className="motion-switch-label">定时任务</span>
           </button>
           <button
             type="button"
@@ -1555,7 +1561,10 @@ export function CliBridgesPanel({
             aria-selected={tab === 'hooks'}
             onClick={() => setTab('hooks')}
           >
-            自动化钩子
+            {tab === 'hooks' && (
+              <MotionSwitchPill layoutId={`${bridgesTabsPillId}-pill`} />
+            )}
+            <span className="motion-switch-label">自动化钩子</span>
           </button>
           <button
             type="button"
@@ -1563,7 +1572,10 @@ export function CliBridgesPanel({
             aria-selected={tab === 'memory'}
             onClick={() => setTab('memory')}
           >
-            资料与记忆
+            {tab === 'memory' && (
+              <MotionSwitchPill layoutId={`${bridgesTabsPillId}-pill`} />
+            )}
+            <span className="motion-switch-label">资料与记忆</span>
           </button>
         </div>
       </div>
@@ -2129,7 +2141,10 @@ export function CliBridgesPanel({
                 disabled={hooksBusy}
                 onClick={() => handleSelectHookScope('user')}
               >
-                个人配置
+                {hookScope === 'user' && (
+                  <MotionSwitchPill layoutId={`${hookScopePillId}-pill`} />
+                )}
+                <span className="motion-switch-label">个人配置</span>
               </button>
               <button
                 type="button"
@@ -2137,7 +2152,10 @@ export function CliBridgesPanel({
                 disabled={hooksBusy}
                 onClick={() => handleSelectHookScope('project')}
               >
-                已授权项目
+                {hookScope === 'project' && (
+                  <MotionSwitchPill layoutId={`${hookScopePillId}-pill`} />
+                )}
+                <span className="motion-switch-label">已授权项目</span>
               </button>
             </fieldset>
             {hookScope === 'project' && authorizedFolders.length > 0 && (

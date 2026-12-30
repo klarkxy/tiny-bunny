@@ -28,7 +28,15 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { MotionSwitchPill } from './lib/motion';
 
 const PROTOCOL_LABELS: Record<CliProviderProtocol, string> = {
   'openai-completions': 'OpenAI 兼容（对话）',
@@ -229,6 +237,8 @@ export function CliAccountPanel({
   onNotify,
   onAccountUpdated,
 }: CliAccountPanelProps) {
+  const minimaxSourcePillId = useId();
+  const modelScopePillId = useId();
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState<CliAccountStatus>();
   const [presets, setPresets] = useState<readonly CliProviderPreset[]>([]);
@@ -1281,7 +1291,10 @@ export function CliAccountPanel({
                 disabled={accountBusy}
                 onClick={() => void handleSwitchMiniMaxSource('token_plan')}
               >
-                套餐登录
+                {status.minimax.source === 'token_plan' && (
+                  <MotionSwitchPill layoutId={`${minimaxSourcePillId}-pill`} />
+                )}
+                <span className="motion-switch-label">套餐登录</span>
               </button>
               <button
                 type="button"
@@ -1291,7 +1304,10 @@ export function CliAccountPanel({
                   void handleSwitchMiniMaxSource('minimax_api_key')
                 }
               >
-                自备密钥
+                {status.minimax.source === 'minimax_api_key' && (
+                  <MotionSwitchPill layoutId={`${minimaxSourcePillId}-pill`} />
+                )}
+                <span className="motion-switch-label">自备密钥</span>
               </button>
             </fieldset>
           )}
@@ -1889,14 +1905,20 @@ export function CliAccountPanel({
                 aria-pressed={modelScope === 'global'}
                 onClick={() => handleSwitchModelScope('global')}
               >
-                全局默认
+                {modelScope === 'global' && (
+                  <MotionSwitchPill layoutId={`${modelScopePillId}-pill`} />
+                )}
+                <span className="motion-switch-label">全局默认</span>
               </button>
               <button
                 type="button"
                 aria-pressed={modelScope === 'conversation'}
                 onClick={() => handleSwitchModelScope('conversation')}
               >
-                仅本页
+                {modelScope === 'conversation' && (
+                  <MotionSwitchPill layoutId={`${modelScopePillId}-pill`} />
+                )}
+                <span className="motion-switch-label">仅本页</span>
               </button>
             </fieldset>
           )}
