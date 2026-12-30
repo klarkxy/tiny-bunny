@@ -2,12 +2,15 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  BunnyBridge,
   CliAccountBridge,
   CliProviderView,
+  CliSecurityBridge,
   CliSlashCommand,
   InlineCard,
   MiniApp,
   QueuedMessage,
+  ShellState,
   Task,
 } from '@tiny-bunny/shared-contract';
 import { act, useState } from 'react';
@@ -15,6 +18,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FeedRow } from '../Chat';
 import { CliAccountPanel } from '../CliAccountPanel';
+import { CliSecurityPanel } from '../CliSecurityPanel';
 import {
   AgentConfirmationCard,
   AgentPlanCard,
@@ -39,6 +43,7 @@ import {
 } from '../components/ui';
 import { LOCAL_BTW_COMMAND, mergeLocalSlashCommands } from '../lib/btw';
 import { MotionRoot } from '../lib/motion';
+import { App } from '../main';
 import { Board } from '../Panels';
 
 class Phase2Node {
@@ -424,8 +429,22 @@ class Phase2Element extends Phase2Node {
   checked = false;
   disabled = false;
   hidden = false;
-  open = false;
+  private _open = false;
   type = '';
+
+  get open(): boolean {
+    return this._open;
+  }
+
+  set open(next: boolean) {
+    const prev = this._open;
+    this._open = Boolean(next);
+    if (this.tagName === 'DETAILS' && prev !== this._open) {
+      queueMicrotask(() => {
+        this.dispatchEvent({ type: 'toggle', bubbles: false });
+      });
+    }
+  }
   name = '';
   form: Phase2Element | null = null;
   offsetParent: Phase2Element | null = null;
@@ -671,6 +690,7 @@ class Phase2Document extends Phase2Node {
     this.documentElement = new Phase2Element('html', this);
     this.head = new Phase2Element('head', this);
     this.body = new Phase2Element('body', this);
+    this.appendChild(this.documentElement);
     this.documentElement.appendChild(this.head);
     this.documentElement.appendChild(this.body);
     this.activeElement = this.body;
@@ -805,12 +825,13 @@ function AsyncConfirmHarness({
 function DialogHarness({
   portalLayer,
   onConfirm,
+  busy = false,
 }: {
   readonly portalLayer: HTMLElement;
   readonly onConfirm: () => void;
+  readonly busy?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
   return (
     <PortalContainerProvider container={portalLayer} isDeskMode>
       <button
@@ -820,12 +841,8 @@ function DialogHarness({
       >
         删除项目
       </button>
-      <button
-        type="button"
-        data-trigger="toggle-busy"
-        onClick={() => setBusy((b) => !b)}
-      >
-        切换忙碌
+      <button type="button" data-trigger="outside-focusable">
+        弹窗外部按钮
       </button>
       <ConfirmAlertDialog
         open={open}
@@ -1112,6 +1129,9 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
 
     const css = readFileSync(resolve(rendererRoot, 'src/style.css'), 'utf8');
     expect(css).toMatch(
+      /main\.desk\s*\{[\s\S]*?width:\s*100vw;[\s\S]*?justify-self:\s*start;/u,
+    );
+    expect(css).toMatch(
       /main\.desk > \.tb-portal-layer\s*\{\s*width:\s*min\(clamp\(320px,\s*40%,\s*420px\),\s*max\(0px,\s*calc\(100% - 200px\)\)\);/u,
     );
     expect(css).not.toMatch(
@@ -1185,6 +1205,22 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       true,
     );
 
+    // Attempting to move focus to an element outside the modal dialog must be
+    // trapped back inside the AlertDialog via Radix FocusScope's document focusin listener.
+    const outsideBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-trigger') === 'outside-focusable',
+      )[0],
+      'outsideBtn',
+    );
+    act(() => {
+      outsideBtn.focus();
+    });
+    expect(doc.activeElement && alertDialog.contains(doc.activeElement)).toBe(
+      true,
+    );
+
     // Escape dismisses without triggering onConfirm.
     act(() => {
       doc.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
@@ -1197,19 +1233,18 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       ),
     ).toHaveLength(0);
 
-    // Re-open, toggle busy=true -> Escape must NOT dismiss while mutation is in flight.
+    // Re-open, switch busy=true via prop -> Escape must NOT dismiss while mutation is in flight.
     act(() => {
       openBtn.click();
     });
-    const busyBtn = must(
-      findElements(
-        container,
-        (el) => el.getAttribute('data-trigger') === 'toggle-busy',
-      )[0],
-      'busyBtn',
-    );
     act(() => {
-      busyBtn.click();
+      root.render(
+        <DialogHarness
+          portalLayer={portalLayer as unknown as HTMLElement}
+          onConfirm={onConfirm}
+          busy
+        />,
+      );
     });
     act(() => {
       doc.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
@@ -1221,9 +1256,15 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       ),
     ).toHaveLength(1);
 
-    // Clear busy and click confirm action -> invokes onConfirm and closes dialog.
+    // Clear busy via prop and click confirm action -> invokes onConfirm and closes dialog.
     act(() => {
-      busyBtn.click();
+      root.render(
+        <DialogHarness
+          portalLayer={portalLayer as unknown as HTMLElement}
+          onConfirm={onConfirm}
+          busy={false}
+        />,
+      );
     });
     const confirmBtn = must(
       findElements(
@@ -1847,14 +1888,44 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       reasoningStreaming: false,
       content: '保留正文 `<think>` 示例',
     });
+
+    // Closing tag whitespace (`</think >`) matches Core parser & preserves 4-space code indentation.
+    expect(
+      parseAssistantReasoning(
+        '<think>分析缩进</think  >\n\n    const indentedCode = 42;\n    return indentedCode;',
+        false,
+      ),
+    ).toEqual({
+      reasoning: '分析缩进',
+      reasoningStreaming: false,
+      content: '    const indentedCode = 42;\n    return indentedCode;',
+    });
+
+    // Completed message with an unclosed `<think>` tag falls back to visible content instead of hiding it.
+    const unclosedFinal = '<think>未闭合的最终回复内容';
+    expect(parseAssistantReasoning(unclosedFinal, false)).toEqual({
+      reasoning: null,
+      reasoningStreaming: false,
+      content: unclosedFinal,
+    });
   });
 
-  it('opens Board History details and focuses search when mounting from closed state with openHistorySeq > 0 without re-opening on normal remount', () => {
+  it('opens Board History details once (no duplicate toggle query), keeps focus when exiting Task Detail, and does not re-open on normal remount', async () => {
     const onQueryHistory = vi.fn();
     const onConsumeOpenHistory = vi.fn();
-    const emptyBoard = { tasks: [], library: [], miniapps: [] };
+    const taskItem: Task = {
+      id: 'task-1',
+      title: '演示任务',
+      label: '进行中',
+      state: 'running',
+      updatedAt: '2026-01-01T00:00:00Z',
+      artifacts: [],
+    };
+    const sampleBoard = { tasks: [taskItem], library: [], miniapps: [] };
 
     const root = createRoot(container as unknown as Element);
+    // Start inside Task Detail view, then exit to History via openHistorySeq=1:
+    // search input must win final focus over useViewFocusRestore.
     act(() => {
       root.render(
         <MotionRoot>
@@ -1863,7 +1934,26 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
             show={() => {}}
             enter={() => {}}
             history={[]}
-            board={emptyBoard}
+            board={sampleBoard}
+            pendingCards={[]}
+            selectedTaskId="task-1"
+            onSelectTask={() => {}}
+            onQueryHistory={onQueryHistory}
+            openHistorySeq={0}
+            onConsumeOpenHistory={onConsumeOpenHistory}
+          />
+        </MotionRoot>,
+      );
+    });
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <Board
+            tab="tasks"
+            show={() => {}}
+            enter={() => {}}
+            history={[]}
+            board={sampleBoard}
             pendingCards={[]}
             selectedTaskId={null}
             onSelectTask={() => {}}
@@ -1873,6 +1963,8 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
           />
         </MotionRoot>,
       );
+      await Promise.resolve();
+      await Promise.resolve();
     });
 
     const historyDetails = must(
@@ -1890,7 +1982,8 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       'historySearchInput',
     );
     expect(historyDetails.open).toBe(true);
-    expect(searchInput.focusSpy).toHaveBeenCalledTimes(1);
+    expect(doc.activeElement).toBe(searchInput);
+    // Even after async `<details>` `toggle` fires, history search ran strictly once.
     expect(onQueryHistory).toHaveBeenCalledTimes(1);
     expect(onConsumeOpenHistory).toHaveBeenCalledWith(1);
 
@@ -1900,7 +1993,7 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       root.unmount();
     });
     const root2 = createRoot(container as unknown as Element);
-    act(() => {
+    await act(async () => {
       root2.render(
         <MotionRoot>
           <Board
@@ -1908,7 +2001,7 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
             show={() => {}}
             enter={() => {}}
             history={[]}
-            board={emptyBoard}
+            board={sampleBoard}
             pendingCards={[]}
             selectedTaskId={null}
             onSelectTask={() => {}}
@@ -1918,6 +2011,7 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
           />
         </MotionRoot>,
       );
+      await Promise.resolve();
     });
     const historyDetails2 = must(
       findElements(
@@ -2005,5 +2099,498 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
     act(() => {
       root.unmount();
     });
+  });
+
+  it('keeps AgentPlanCard progress honest, preserves full target/path visibility in Confirmation & Tool cards, and includes scope/short-id in CliSecurityPanel dialogs', async () => {
+    const portalLayer = doc.createElement('div');
+    doc.body.appendChild(portalLayer);
+
+    // 1. AgentPlanCard with completed childSessions but NO task.progress must NOT render a fake 100% progress bar.
+    const noProgressTask: Task = {
+      id: 'task-no-progress',
+      title: '无显式进度任务',
+      label: '仍在运行',
+      state: 'running',
+      updatedAt: '2026-01-01T00:00:00Z',
+      artifacts: [],
+      childSessions: [
+        {
+          sessionId: 'child-1',
+          title: '子步骤一',
+          state: 'completed',
+          updatedAt: '2026-01-01T00:00:00Z',
+          readOnly: true,
+        },
+      ],
+    };
+    const longTarget =
+      'bash -lc "rm -rf /workspace/very/deeply/nested/build/output/directory/that/must/never/be/ellipsized"';
+    const longPath =
+      'packages/renderer/src/components/agent/very/long/nested/path/file-without-patch.tsx';
+
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <AgentPlanCard task={noProgressTask} onSelect={() => {}} />
+            <AgentConfirmationCard
+              card={{
+                id: 'perm-long',
+                kind: 'permission',
+                state: 'pending',
+                source: { kind: 'bunny' },
+                requester: 'Worker',
+                target: longTarget,
+                action: '执行终端命令',
+                items: [longPath],
+                at: '2026-01-01T00:00:00Z',
+              }}
+              resolve={() => {}}
+            />
+            <AgentToolCard name={longPath} status="completed" wrapName />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+    });
+
+    // No <progress> bar synthesized from child sessions; stable outer <div> + detail <button>.
+    const planRoot = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-slot') === 'agent-plan-card',
+      )[0],
+      'planRoot',
+    );
+    expect(planRoot.tagName).toBe('DIV');
+    expect(
+      findElements(planRoot, (el) => el.tagName === 'PROGRESS'),
+    ).toHaveLength(0);
+    expect(planRoot.textContent).toContain('进行中');
+
+    // Removing childSessions keeps the exact same outer DIV node (no focus loss).
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <AgentPlanCard
+              task={{ ...noProgressTask, childSessions: [] }}
+              onSelect={() => {}}
+            />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+    });
+    const planRootAfter = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-slot') === 'agent-plan-card',
+      )[0],
+      'planRootAfter',
+    );
+    expect(planRootAfter).toBe(planRoot);
+
+    // Re-render Confirmation & Tool cards + CliSecurityPanel to verify full text & scope identifiers.
+    const cliSecurity = {
+      getPermissionMode: vi.fn().mockResolvedValue({
+        mode: 'default',
+        scope: 'global',
+      }),
+      listRules: vi.fn().mockResolvedValue({
+        rules: [
+          {
+            id: 'rule-folder-1',
+            effect: 'allow',
+            source: 'user',
+            editable: true,
+            target: {
+              kind: 'folder',
+              toolName: 'edit',
+              folderId: 'folder-abc123999',
+            },
+          },
+        ],
+        revision: 'r1',
+      }),
+      getSandbox: vi.fn().mockResolvedValue({
+        platform: 'win32',
+        enabled: true,
+        supported: true,
+        degraded: false,
+        violations: [],
+      }),
+      changeRule: vi.fn().mockResolvedValue({
+        rules: [],
+        revision: 'r2',
+      }),
+    } as unknown as CliSecurityBridge;
+
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <AgentConfirmationCard
+              card={{
+                id: 'perm-long',
+                kind: 'permission',
+                state: 'pending',
+                source: { kind: 'bunny' },
+                requester: 'Worker',
+                target: longTarget,
+                action: '执行终端命令',
+                items: [longPath],
+                at: '2026-01-01T00:00:00Z',
+              }}
+              resolve={() => {}}
+            />
+            <AgentToolCard name={longPath} status="completed" wrapName />
+            <CliSecurityPanel
+              cliSecurity={cliSecurity}
+              visible
+              authorizedFolders={[
+                {
+                  folder: {
+                    kind: 'folder',
+                    id: 'folder-abc123999',
+                    name: 'project-docs',
+                  },
+                  access: 'read',
+                  grantedAt: '2026-01-01T00:00:00Z',
+                },
+              ]}
+              onUpdateFolderAccess={vi.fn().mockResolvedValue(true)}
+            />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const targetBox = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-slot') === 'agent-confirmation-target',
+      )[0],
+      'targetBox',
+    );
+    expect(targetBox.className).toContain('break-all');
+    expect(targetBox.className).not.toContain('truncate');
+    expect(targetBox.textContent).toBe(longTarget);
+
+    const toolCard = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-slot') === 'agent-tool-card',
+      )[0],
+      'patchlessToolCard',
+    );
+    expect(toolCard.textContent).toContain(longPath);
+    expect(
+      findElements(
+        toolCard,
+        (el) =>
+          el.className.includes('break-all') && el.textContent === longPath,
+      ),
+    ).toHaveLength(1);
+
+    // Trigger rule delete dialog -> must show rule source AND folder scope with short ID.
+    const ruleDeleteBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('删除'),
+      )[0],
+      'ruleDeleteBtn',
+    );
+    act(() => {
+      ruleDeleteBtn.click();
+    });
+    const ruleDialog = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      )[0],
+      'ruleDialog',
+    );
+    expect(ruleDialog.textContent).toContain('用户规则');
+    expect(ruleDialog.textContent).toContain('@project-docs (#abc123)');
+
+    act(() => {
+      doc.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    });
+
+    // Trigger folder upgrade dialog -> must include short folder ID (#abc123).
+    const upgradeBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('升级为读写'),
+      )[0],
+      'upgradeBtn',
+    );
+    act(() => {
+      upgradeBtn.click();
+    });
+    const upgradeDialog = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      )[0],
+      'upgradeDialog',
+    );
+    expect(upgradeDialog.textContent).toContain('@project-docs (#abc123)');
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('preserves unsent composer drafts on CommandPalette slash actions and switches inline MiniApp desk layout to expanded when opening Usage drawer', async () => {
+    const setLayoutMode = vi.fn();
+    const executeCommand = vi.fn().mockResolvedValue({
+      status: 'open-panel',
+      panel: 'usage',
+    });
+    const openMiniApp = vi.fn().mockResolvedValue(undefined);
+    const snapshotState: ShellState = {
+      mode: { kind: 'bunny' },
+      bunny: {
+        source: { kind: 'bunny' },
+        segmentId: 'seg-1',
+        messages: [],
+        status: { state: 'idle', label: '就绪' },
+      },
+      board: {
+        tasks: [],
+        library: [],
+        miniapps: [
+          {
+            id: 'repo-xray',
+            name: 'Repo X-Ray',
+            purpose: '代码仓透视',
+            category: 'tool',
+            state: 'running',
+          },
+        ],
+      },
+      details: {
+        'repo-xray': {
+          source: { kind: 'miniapp', appId: 'repo-xray' },
+          sessionId: 'session-app-1',
+          segmentId: 'seg-app-1',
+          messages: [],
+          status: { state: 'idle', label: '就绪' },
+          draft: '',
+          plugins: [],
+        },
+      },
+      cards: [],
+      notices: [],
+      settings: {
+        models: {
+          roles: {
+            bunny: { providerId: '', modelId: '' },
+            planner: { providerId: '', modelId: '' },
+            worker: { providerId: '', modelId: '' },
+            detail: { inheritWorker: true },
+          },
+          providers: [],
+        },
+        preferences: {
+          theme: 'light',
+          keepInTray: false,
+          history: { searchable: true, content: 'user-and-final' },
+          telemetry: false,
+        },
+        files: {
+          folders: [],
+          confirmOriginalChanges: true,
+          isolateRepositories: true,
+        },
+        connections: [],
+      },
+    };
+
+    const bridge = {
+      getSnapshot: vi
+        .fn()
+        .mockResolvedValue({ cursor: 0, state: snapshotState }),
+      subscribe: vi.fn().mockReturnValue(() => {}),
+      searchHistory: vi.fn().mockResolvedValue([]),
+      openMiniApp,
+      getMiniAppDetail: vi
+        .fn()
+        .mockResolvedValue(snapshotState.details['repo-xray']),
+      listMiniApps: vi.fn().mockResolvedValue(snapshotState.board.miniapps),
+      getSettings: vi.fn().mockResolvedValue(snapshotState.settings),
+      updateSettings: vi.fn().mockResolvedValue(snapshotState.settings),
+      cliChat: {
+        listCommands: vi.fn().mockResolvedValue([
+          {
+            id: 'builtin:usage',
+            name: 'usage',
+            aliases: [],
+            source: 'builtin',
+            description: '查看用量统计',
+            availability: 'available',
+          },
+        ]),
+        executeCommand,
+        getUsage: vi.fn().mockResolvedValue({
+          scope: 'conversation',
+          totals: {
+            inputTokens: 100,
+            outputTokens: 50,
+            totalTokens: 150,
+            costUsd: 0.01,
+          },
+          byModel: [],
+        }),
+      },
+    } as unknown as BunnyBridge;
+
+    win.tinyBunny = bridge;
+    win.tinyBunnyShell = {
+      setLayoutMode,
+      resolveDroppedFiles: vi.fn().mockResolvedValue([]),
+    };
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(<App />);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Type an unsent draft into Composer.
+    const textarea = must(
+      findElements(container, (el) => el.tagName === 'TEXTAREA')[0],
+      'composerTextarea',
+    );
+    act(() => {
+      setInputValue(textarea, '我写了一半的重要草稿');
+    });
+    expect(textarea.value).toBe('我写了一半的重要草稿');
+
+    // 2. Open CommandPalette (Ctrl+K) and enter MiniApp Repo X-Ray -> layout switches to 'desk'.
+    act(() => {
+      win.dispatchWindowKeyDown('k', { ctrlKey: true });
+    });
+    const palette1 = must(
+      findElements(container, (el) => el.getAttribute('role') === 'dialog')[0],
+      'palette1',
+    );
+    const miniAppItem = must(
+      findElements(
+        palette1,
+        (el) =>
+          el.hasAttribute('cmdk-item') && el.textContent.includes('Repo X-Ray'),
+      )[0],
+      'miniAppItem',
+    );
+    await act(async () => {
+      miniAppItem.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(setLayoutMode).toHaveBeenLastCalledWith('desk');
+
+    // Type a draft inside the MiniApp composer too.
+    const appTextarea = must(
+      findElements(container, (el) => el.tagName === 'TEXTAREA')[0],
+      'appTextarea',
+    );
+    act(() => {
+      setInputValue(appTextarea, '小程序里的未发送草稿');
+    });
+
+    // 3. Execute `/usage` from CommandPalette while inside inline MiniApp:
+    //    - Must NOT clear the unsent draft!
+    //    - Must switch layout mode from 'desk' to 'expanded' so WebContentsView does not cover the Usage drawer!
+    act(() => {
+      win.dispatchWindowKeyDown('k', { ctrlKey: true });
+    });
+    const palette2 = must(
+      findElements(container, (el) => el.getAttribute('role') === 'dialog')[0],
+      'palette2',
+    );
+    const usageSlashItem = must(
+      findElements(
+        palette2,
+        (el) => el.getAttribute('data-command-id') === 'builtin:usage',
+      )[0],
+      'usageSlashItem',
+    );
+    await act(async () => {
+      usageSlashItem.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(executeCommand).toHaveBeenCalledTimes(1);
+    expect(setLayoutMode).toHaveBeenLastCalledWith('expanded');
+    const mainEl = must(
+      findElements(container, (el) => el.tagName === 'MAIN')[0],
+      'mainEl',
+    );
+    expect(mainEl.className).toContain('expanded');
+    expect(mainEl.className).not.toContain('desk');
+    expect(appTextarea.value).toBe('小程序里的未发送草稿');
+
+    // 4. Prefilling `/btw` from CommandPalette when an unsent draft exists must ask before replacing!
+    act(() => {
+      win.dispatchWindowKeyDown('k', { ctrlKey: true });
+    });
+    const palette3 = must(
+      findElements(container, (el) => el.getAttribute('role') === 'dialog')[0],
+      'palette3',
+    );
+    const btwItem = must(
+      findElements(
+        palette3,
+        (el) => el.getAttribute('data-command-id') === 'local:btw',
+      )[0],
+      'btwItem',
+    );
+    act(() => {
+      btwItem.click();
+    });
+    const replaceDialog = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      )[0],
+      'replaceDialog',
+    );
+    expect(replaceDialog.textContent).toContain('替换当前未发送草稿？');
+    expect(replaceDialog.textContent).toContain('小程序里的未发送草稿');
+    // Cancelling keeps the unsent draft untouched!
+    const keepDraftBtn = must(
+      findElements(
+        replaceDialog,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.trim() === '保留原草稿',
+      )[0],
+      'keepDraftBtn',
+    );
+    act(() => {
+      keepDraftBtn.click();
+    });
+    expect(appTextarea.value).toBe('小程序里的未发送草稿');
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    act(() => {
+      root.unmount();
+    });
+    delete win.tinyBunny;
+    delete win.tinyBunnyShell;
   });
 });

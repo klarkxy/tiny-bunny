@@ -8,7 +8,7 @@ import {
   Loader2,
   OctagonX,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AnimatedNumber } from '@/components/AnimatedNumber';
 import { Badge, type BadgeProps } from '@/components/ui/badge';
 import {
@@ -141,6 +141,9 @@ export function AgentPlanCard({
   className,
 }: AgentPlanCardProps) {
   const [stepsOpen, setStepsOpen] = useState(defaultStepsOpen);
+  const selectButtonRef = useRef<HTMLButtonElement | null>(null);
+  const stepsContainerRef = useRef<HTMLDivElement | null>(null);
+  const hadStepsFocusedRef = useRef(false);
 
   const resolvedTitle = title ?? task?.title ?? '执行计划';
   const resolvedLabel = label ?? task?.label ?? '';
@@ -163,16 +166,37 @@ export function AgentPlanCard({
     (s) => s.status === 'completed',
   ).length;
 
-  const resolvedProgress =
-    progress ??
-    task?.progress ??
-    (derivedSteps.length > 0
-      ? {
-          done: completedStepCount,
-          total: derivedSteps.length,
-          unit: '步',
-        }
-      : undefined);
+  // For live `Task` snapshots, only display a determinate progress bar when
+  // explicit `progress` is reported — never synthesize parent task completion
+  // from child session counts (which can be nested or still spawning).
+  const resolvedProgress = progress ?? task?.progress;
+
+  useEffect(() => {
+    const el = stepsContainerRef.current;
+    if (!el || derivedSteps.length === 0) return;
+    const handleFocusIn = () => {
+      hadStepsFocusedRef.current = true;
+    };
+    const handleFocusOut = (event: FocusEvent) => {
+      const next = event.relatedTarget as Node | null;
+      if (!next || !el.contains(next)) {
+        hadStepsFocusedRef.current = false;
+      }
+    };
+    el.addEventListener('focusin', handleFocusIn);
+    el.addEventListener('focusout', handleFocusOut);
+    return () => {
+      el.removeEventListener('focusin', handleFocusIn);
+      el.removeEventListener('focusout', handleFocusOut);
+    };
+  }, [derivedSteps.length]);
+
+  useEffect(() => {
+    if (derivedSteps.length === 0 && hadStepsFocusedRef.current) {
+      hadStepsFocusedRef.current = false;
+      selectButtonRef.current?.focus();
+    }
+  }, [derivedSteps.length]);
 
   const stateMeta = PLAN_STATE_META[resolvedState];
   const isRunning = resolvedState === 'running';
@@ -234,29 +258,21 @@ export function AgentPlanCard({
     </>
   );
 
-  // Interactive task card in Chat feed without nested interactive triggers.
-  if (onSelect && derivedSteps.length === 0) {
-    return (
-      <button
-        type="button"
-        data-slot="agent-plan-card"
-        data-state={resolvedState}
-        className={cn('progress-card progress-card-btn', className)}
-        onClick={onSelect}
-      >
-        {headerContent}
-      </button>
-    );
-  }
-
+  // Always keep a stable outer container + inner detail button so keyboard
+  // focus is never dropped when child sessions appear or disappear dynamically.
   return (
     <div
       data-slot="agent-plan-card"
       data-state={resolvedState}
-      className={cn('progress-card flex flex-col gap-1.5', className)}
+      className={cn(
+        'progress-card flex flex-col gap-1.5',
+        onSelect && 'progress-card-btn',
+        className,
+      )}
     >
       {onSelect ? (
         <button
+          ref={selectButtonRef}
           type="button"
           className="flex w-full flex-col items-stretch rounded-[10px] p-0 text-left text-foreground hover:bg-transparent"
           onClick={onSelect}
@@ -268,57 +284,59 @@ export function AgentPlanCard({
       )}
 
       {derivedSteps.length > 0 && (
-        <Collapsible open={stepsOpen} onOpenChange={setStepsOpen}>
-          <CollapsibleTrigger
-            type="button"
-            className="mt-1 flex h-7 min-h-7 w-full items-center justify-start gap-1.5 rounded-[8px] bg-secondary/60 px-2 py-1 text-xs text-muted-foreground hover:bg-secondary hover:text-foreground"
-          >
-            <ChevronRight
-              className={cn(
-                'size-3.5 shrink-0 transition-transform duration-150',
-                stepsOpen && 'rotate-90',
-              )}
-              aria-hidden="true"
-            />
-            <span>
-              执行步骤（
-              <AnimatedNumber value={completedStepCount} /> /{' '}
-              <AnimatedNumber value={derivedSteps.length} />）
-            </span>
-          </CollapsibleTrigger>
-          <CollapsibleContent>
-            <ol className="mt-1.5 flex flex-col gap-1 border-t border-border/70 pt-2">
-              {derivedSteps.map((step) => {
-                const stepMeta = PLAN_STATE_META[step.status];
-                return (
-                  <li
-                    key={step.id}
-                    data-slot="agent-plan-step"
-                    data-step-status={step.status}
-                    className="flex items-center gap-2 rounded-[7px] px-1.5 py-1 text-xs text-foreground"
-                  >
-                    <PlanStepIcon status={step.status} />
-                    <span className="min-w-0 flex-1 truncate">
-                      {step.status === 'running' ? (
-                        <TextShimmer>{step.title}</TextShimmer>
-                      ) : (
-                        step.title
-                      )}
-                      {step.detail && (
-                        <span className="ml-1.5 text-[11px] text-muted-foreground">
-                          {step.detail}
-                        </span>
-                      )}
-                    </span>
-                    <Badge variant={stepMeta.variant} className="shrink-0">
-                      {stepMeta.label}
-                    </Badge>
-                  </li>
-                );
-              })}
-            </ol>
-          </CollapsibleContent>
-        </Collapsible>
+        <div ref={stepsContainerRef}>
+          <Collapsible open={stepsOpen} onOpenChange={setStepsOpen}>
+            <CollapsibleTrigger
+              type="button"
+              className="mt-1 flex h-7 min-h-7 w-full items-center justify-start gap-1.5 rounded-[8px] bg-secondary/60 px-2 py-1 text-xs text-muted-foreground hover:bg-secondary hover:text-foreground"
+            >
+              <ChevronRight
+                className={cn(
+                  'size-3.5 shrink-0 transition-transform duration-150',
+                  stepsOpen && 'rotate-90',
+                )}
+                aria-hidden="true"
+              />
+              <span>
+                执行步骤（
+                <AnimatedNumber value={completedStepCount} /> /{' '}
+                <AnimatedNumber value={derivedSteps.length} />）
+              </span>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <ol className="mt-1.5 flex flex-col gap-1 border-t border-border/70 pt-2">
+                {derivedSteps.map((step) => {
+                  const stepMeta = PLAN_STATE_META[step.status];
+                  return (
+                    <li
+                      key={step.id}
+                      data-slot="agent-plan-step"
+                      data-step-status={step.status}
+                      className="flex items-center gap-2 rounded-[7px] px-1.5 py-1 text-xs text-foreground"
+                    >
+                      <PlanStepIcon status={step.status} />
+                      <span className="min-w-0 flex-1 truncate">
+                        {step.status === 'running' ? (
+                          <TextShimmer>{step.title}</TextShimmer>
+                        ) : (
+                          step.title
+                        )}
+                        {step.detail && (
+                          <span className="ml-1.5 text-[11px] text-muted-foreground">
+                            {step.detail}
+                          </span>
+                        )}
+                      </span>
+                      <Badge variant={stepMeta.variant} className="shrink-0">
+                        {stepMeta.label}
+                      </Badge>
+                    </li>
+                  );
+                })}
+              </ol>
+            </CollapsibleContent>
+          </Collapsible>
+        </div>
       )}
     </div>
   );

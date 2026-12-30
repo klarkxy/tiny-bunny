@@ -22,6 +22,11 @@ const THINK_OPEN_RE = /^\s*<(think|thinking)>/iu;
  * blocks). Anchored strictly to the start of the message so mentions of
  * `<think>` inside inline backticks, prose, or fenced code blocks are never
  * split out of normal Markdown replies.
+ *
+ * Closing tags allow whitespace before `>` (`</think >`) to match Core's
+ * parser, completed messages with an unclosed tag fall back to visible body
+ * text, and only blank separator lines after the closing tag are removed so
+ * leading Markdown code indentation is preserved.
  */
 export function parseAssistantReasoning(
   text: string,
@@ -37,21 +42,26 @@ export function parseAssistantReasoning(
 
   const tagName = openMatch[1]?.toLowerCase() ?? 'think';
   const bodyStart = openMatch[0].length;
-  const closeTag = `</${tagName}>`;
-  const lowerRest = text.slice(bodyStart).toLowerCase();
-  const closeRel = lowerRest.indexOf(closeTag);
+  const rest = text.slice(bodyStart);
+  const closeRe = new RegExp(`</${tagName}\\s*>`, 'iu');
+  const closeMatch = closeRe.exec(rest);
 
-  if (closeRel === -1) {
-    const reasoning = text.slice(bodyStart).trim();
+  if (!closeMatch || closeMatch.index === undefined) {
+    if (!streaming) {
+      // Completed reply with malformed/unclosed tag: keep content visible instead of folding it away.
+      return { reasoning: null, reasoningStreaming: false, content: text };
+    }
+    const reasoning = rest.trim();
     return {
       reasoning,
-      reasoningStreaming: streaming,
+      reasoningStreaming: true,
       content: '',
     };
   }
 
-  const reasoning = text.slice(bodyStart, bodyStart + closeRel).trim();
-  const content = text.slice(bodyStart + closeRel + closeTag.length).trim();
+  const reasoning = rest.slice(0, closeMatch.index).trim();
+  const afterRaw = rest.slice(closeMatch.index + closeMatch[0].length);
+  const content = afterRaw.replace(/^(?:[ \t]*\r?\n)+/u, '').trimEnd();
   return {
     reasoning: reasoning || null,
     reasoningStreaming: false,

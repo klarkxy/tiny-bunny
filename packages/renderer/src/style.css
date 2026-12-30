@@ -380,8 +380,19 @@
     grid-template-columns: min(460px, 48%) minmax(0, 1fr);
   }
 
+  /* In Electron desk mode, native WebContentsView bounds are always computed
+     from window content origin (x = 0, width = 100vw). Anchor main.desk flush
+     to the window origin across all widths (including >1110px / maximized) so
+     the left rail, .tb-portal-layer, and .tb-toaster-layer never shift under
+     WebContentsView. */
   main.desk {
-    width: min(1110px, 100vw);
+    width: 100vw;
+    height: 100dvh;
+    justify-self: start;
+    border-radius: 0;
+    grid-template-columns:
+      min(clamp(320px, 40%, 420px), max(0px, calc(100% - 200px)))
+      minmax(0, 1fr);
   }
 
   .chat {

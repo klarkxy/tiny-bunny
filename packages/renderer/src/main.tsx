@@ -43,6 +43,7 @@ import { Composer, Feed, Request, type RequestResolution } from './Chat';
 import { CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels';
 import { BtwCard, type BtwCardState } from './components/BtwCard';
 import { CommandPalette } from './components/CommandPalette';
+import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
 import { emitToastNotification, ToasterHost } from './components/ToasterHost';
 import { Badge } from './components/ui/badge';
 import {
@@ -308,7 +309,16 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const [slashCommandsStatus, setSlashCommandsStatus] = useState<
     'loading' | 'ready' | 'error'
   >('loading');
-  const [composerFocusSeq, setComposerFocusSeq] = useState(0);
+  const nextComposerFocusSeqRef = useRef(0);
+  const [composerFocusReq, setComposerFocusReq] = useState<{
+    readonly seq: number;
+    readonly conversationKey: string;
+  } | null>(null);
+  const [pendingDraftReplace, setPendingDraftReplace] = useState<{
+    readonly conversationKey: string;
+    readonly existingDraft: string;
+    readonly nextDraft: string;
+  } | null>(null);
   const [turnOverTriggerSeq, setTurnOverTriggerSeq] = useState(0);
   const nextOpenHistorySeqRef = useRef(0);
   const [openHistorySeq, setOpenHistorySeq] = useState(0);
@@ -317,6 +327,43 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     null,
   );
   const slashLoadSeqRef = useRef(0);
+  const miniAppOpenChainRef = useRef<Promise<void>>(Promise.resolve());
+  const preferencesWriteChainRef = useRef<Promise<boolean>>(
+    Promise.resolve(true),
+  );
+  const lifecycleBusyByConvRef = useRef<Record<string, boolean>>({});
+  const [lifecycleBusyByConv, setLifecycleBusyByConv] = useState<
+    Record<string, boolean>
+  >({});
+
+  const setConversationLifecycleBusy = useCallback(
+    (targetKey: string, nextBusy: boolean) => {
+      if (nextBusy) {
+        lifecycleBusyByConvRef.current[targetKey] = true;
+      } else {
+        delete lifecycleBusyByConvRef.current[targetKey];
+      }
+      setLifecycleBusyByConv((prev) => {
+        if (Boolean(prev[targetKey]) === nextBusy) return prev;
+        const next = { ...prev };
+        if (nextBusy) next[targetKey] = true;
+        else delete next[targetKey];
+        return next;
+      });
+    },
+    [],
+  );
+
+  const requestComposerFocus = useCallback((targetKey: string) => {
+    setComposerFocusReq({
+      seq: ++nextComposerFocusSeqRef.current,
+      conversationKey: targetKey,
+    });
+  }, []);
+
+  const handleConsumeComposerFocus = useCallback((seq: number) => {
+    setComposerFocusReq((prev) => (prev?.seq === seq ? null : prev));
+  }, []);
 
   const show = useCallback((next?: BoardTab | 'settings') => {
     setPanel(next);
@@ -330,6 +377,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, []);
 
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
   const [pendingAttachments, setPendingAttachments] = useState<
     Record<string, readonly AttachmentRef[]>
   >({});
@@ -938,12 +987,17 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, [liveBridge, conversationId, applyQueueSnapshot]);
 
   // Inform Electron Main when switching narrow rail / expanded board / MiniApp desk layout.
+  // `chatDrawer` (e.g. Usage drawer opened inside an inline MiniApp) takes priority over
+  // `desk` so Electron detaches the native `WebContentsView` while keeping `appId` intact.
+  const isDeskLayout = Boolean(app && !chatDrawer);
   useEffect(() => {
-    const mode: LayoutMode = app
-      ? 'desk'
-      : panel || chatDrawer
-        ? 'expanded'
-        : 'narrow';
+    const mode: LayoutMode = chatDrawer
+      ? 'expanded'
+      : app
+        ? 'desk'
+        : panel
+          ? 'expanded'
+          : 'narrow';
     shellHost?.setLayoutMode(mode);
   }, [app, panel, chatDrawer, shellHost]);
 
@@ -1029,15 +1083,22 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     async (
       customInstructions?: string,
     ): Promise<CompactionResult | undefined> => {
+      const targetKey = conversationKeyRef.current;
+      const targetConvId = conversationIdRef.current;
       const trimmed = customInstructions?.trim() || undefined;
       const realtime = liveBridge.realtime;
       if (!realtime) {
         notify('当前核心服务暂不支持手动压缩上下文');
         return { status: 'failed', code: 'runtime-unavailable' };
       }
+      if (lifecycleBusyByConvRef.current[targetKey]) {
+        notify('当前会话已有压缩或翻篇操作在进行，请稍候');
+        return { status: 'failed', code: 'busy' };
+      }
+      setConversationLifecycleBusy(targetKey, true);
       try {
         const result = await realtime.compactConversation(
-          conversationIdRef.current,
+          targetConvId,
           trimmed,
         );
         notify(formatCompactionResult(result));
@@ -1047,9 +1108,11 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           err instanceof Error ? err.message : '压缩上下文失败，原对话已保留',
         );
         return { status: 'failed', code: 'compaction-failed' };
+      } finally {
+        setConversationLifecycleBusy(targetKey, false);
       }
     },
-    [liveBridge, notify],
+    [liveBridge, notify, setConversationLifecycleBusy],
   );
 
   const handleUnmatchedSlashCommand = useCallback(
@@ -1127,8 +1190,68 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     setBtwCard(null);
   }, [conversationKey, activeSegmentId]);
 
+  const handlePrefillSlashFromPalette = useCallback(
+    (nextDraft: string) => {
+      const targetKey = conversationKeyRef.current;
+      show(undefined);
+      openChatDrawer(null);
+      const existingDraft = draftsRef.current[targetKey] ?? '';
+      if (existingDraft.trim().length > 0 && existingDraft !== nextDraft) {
+        setPendingDraftReplace({
+          conversationKey: targetKey,
+          existingDraft,
+          nextDraft,
+        });
+        return;
+      }
+      setDrafts((prev) => ({ ...prev, [targetKey]: nextDraft }));
+      requestComposerFocus(targetKey);
+    },
+    [show, openChatDrawer, requestComposerFocus],
+  );
+
+  const handleOpenBoardFromPalette = useCallback(
+    (nextTab: BoardTab) => {
+      navigationSeqRef.current += 1;
+      setAppId(undefined);
+      toggle(false);
+      show(nextTab);
+    },
+    [show],
+  );
+
+  const handleOpenHistoryFromPalette = useCallback(() => {
+    navigationSeqRef.current += 1;
+    setAppId(undefined);
+    toggle(false);
+    setSelectedTaskId(null);
+    show('tasks');
+    setOpenHistorySeq(++nextOpenHistorySeqRef.current);
+  }, [show]);
+
+  const handleConsumeOpenHistory = useCallback((seq: number) => {
+    setOpenHistorySeq((prev) => (prev === seq ? 0 : prev));
+  }, []);
+
+  const handleOpenSettingsFromPalette = useCallback(() => {
+    navigationSeqRef.current += 1;
+    setAppId(undefined);
+    toggle(false);
+    show('settings');
+  }, [show]);
+
+  const handleOpenUsageFromPalette = useCallback(() => {
+    show(undefined);
+    openChatDrawer('usage');
+  }, [show, openChatDrawer]);
+
   const handleExecuteSlashCommand = useCallback(
-    async (command: CliSlashCommand, args: string) => {
+    async (
+      command: CliSlashCommand,
+      args: string,
+      options?: { readonly source?: 'composer' | 'palette' },
+    ) => {
+      const fromPalette = options?.source === 'palette';
       const targetKey = conversationKeyRef.current;
       const targetConvId = conversationIdRef.current;
       const targetSegmentId = activeSegmentIdRef.current;
@@ -1151,13 +1274,17 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
       const restoredDraft = args ? `/${name} ${args}` : `/${name}`;
       const restoreDraftIfEmpty = (value = restoredDraft) => {
+        if (fromPalette) return;
         setDrafts((prev) =>
           prev[targetKey] ? prev : { ...prev, [targetKey]: value },
         );
       };
 
-      // Clear composer input once accepted; restore if execution fails or command becomes unavailable.
-      setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
+      // Only clear the composer input when the command came from the composer itself;
+      // global CommandPalette executions must never wipe an unsent draft.
+      if (!fromPalette) {
+        setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
+      }
 
       if (command.source === 'builtin' && name === 'compact') {
         const compactResult = await handleCompact(args || undefined);
@@ -1170,7 +1297,11 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       if (isLocalBtwCommand(command)) {
         const question = args.trim();
         if (!question) {
-          restoreDraftIfEmpty('/btw ');
+          if (fromPalette) {
+            handlePrefillSlashFromPalette('/btw ');
+          } else {
+            restoreDraftIfEmpty('/btw ');
+          }
           notify('请在 /btw 后输入想顺手问的问题');
           return;
         }
@@ -1245,16 +1376,22 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           args,
         });
         if (result.status === 'open-panel') {
-          if (result.panel === 'usage') openChatDrawer('usage');
+          if (result.panel === 'usage') handleOpenUsageFromPalette();
           else if (result.panel === 'tasks')
-            show(name === 'library' ? 'library' : 'tasks');
-          else show('settings');
+            handleOpenBoardFromPalette(
+              name === 'library' ? 'library' : 'tasks',
+            );
+          else handleOpenSettingsFromPalette();
         } else if (result.status === 'handled') {
           refreshSnapshotFromCore();
           notify(`已执行 /${name}`);
         } else if (result.reason === 'invalid-arguments') {
           const draftPrefix = `/${name} ${args}`.trimEnd();
-          restoreDraftIfEmpty(`${draftPrefix} `);
+          if (fromPalette) {
+            handlePrefillSlashFromPalette(`${draftPrefix} `);
+          } else {
+            restoreDraftIfEmpty(`${draftPrefix} `);
+          }
           notify('命令参数不完整或格式无效，请补充后重试');
         } else if (result.reason === 'confirmation-required') {
           notify(
@@ -1277,12 +1414,20 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     [
       liveBridge,
       handleCompact,
-      openChatDrawer,
-      show,
+      handlePrefillSlashFromPalette,
+      handleOpenUsageFromPalette,
+      handleOpenBoardFromPalette,
+      handleOpenSettingsFromPalette,
       refreshSnapshotFromCore,
       loadSlashCommands,
       notify,
     ],
+  );
+
+  const handleExecuteSlashCommandFromPalette = useCallback(
+    (command: CliSlashCommand, args: string) =>
+      handleExecuteSlashCommand(command, args, { source: 'palette' }),
+    [handleExecuteSlashCommand],
   );
 
   useEffect(() => {
@@ -1363,20 +1508,25 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       toggle(false);
       if (next) {
         const targetKey = toConversationKey(next.id);
-        void liveBridge
-          .openMiniApp(
-            next.id,
-            options?.artifactId
-              ? { artifactId: options.artifactId }
-              : undefined,
-          )
-          .catch((err) => {
+        miniAppOpenChainRef.current = miniAppOpenChainRef.current
+          .catch(() => undefined)
+          .then(async () => {
             if (navSeq !== navigationSeqRef.current) return;
-            notify(
-              err instanceof Error
-                ? err.message
-                : `打开小程序「${next.name}」失败`,
-            );
+            try {
+              await liveBridge.openMiniApp(
+                next.id,
+                options?.artifactId
+                  ? { artifactId: options.artifactId }
+                  : undefined,
+              );
+            } catch (err) {
+              if (navSeq !== navigationSeqRef.current) return;
+              notify(
+                err instanceof Error
+                  ? err.message
+                  : `打开小程序「${next.name}」失败`,
+              );
+            }
           });
         void liveBridge
           .getMiniAppDetail(next.id)
@@ -1436,8 +1586,6 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   const boardMiniAppsRef = useRef(liveShell.board.miniapps);
   boardMiniAppsRef.current = liveShell.board.miniapps;
-  const draftsRef = useRef(drafts);
-  draftsRef.current = drafts;
 
   const handleOpenArtifact = useCallback(
     async (artifactId: string, mode?: 'miniapp' | 'system' | 'link') => {
@@ -1635,10 +1783,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       setAppId(undefined);
       show(undefined);
       toggle(false);
-      setComposerFocusSeq((seq) => seq + 1);
+      requestComposerFocus('bunny');
       notify('已填入 Bunny 输入框，请确认后发送');
     },
-    [show, notify],
+    [show, requestComposerFocus, notify],
   );
 
   const handleFocusPendingCard = useCallback(() => {
@@ -1703,6 +1851,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       flip();
       return undefined;
     }
+    if (lifecycleBusyByConvRef.current[targetKey]) {
+      return undefined;
+    }
+    setConversationLifecycleBusy(targetKey, true);
     try {
       const confirmation = await realtime.prepareTurnOver(targetConversationId);
       setTurnOverConfirmations((prev) => ({
@@ -1717,8 +1869,16 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
       notify('准备翻篇失败，已保留当前内容');
       return undefined;
+    } finally {
+      setConversationLifecycleBusy(targetKey, false);
     }
-  }, [liveBridge, flip, clearTurnOverConfirmation, notify]);
+  }, [
+    liveBridge,
+    flip,
+    clearTurnOverConfirmation,
+    notify,
+    setConversationLifecycleBusy,
+  ]);
 
   const handleConfirmTurnOver = useCallback(
     async (
@@ -1771,6 +1931,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         flip();
         return undefined;
       }
+      if (lifecycleBusyByConvRef.current[targetKey]) {
+        return undefined;
+      }
+      setConversationLifecycleBusy(targetKey, true);
 
       try {
         const result = await realtime.turnOver(
@@ -1852,6 +2016,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           notify('连接中断，暂无法确认翻篇结果');
         }
         return undefined;
+      } finally {
+        setConversationLifecycleBusy(targetKey, false);
       }
     },
     [
@@ -1861,6 +2027,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       refreshHistory,
       applyQueueSnapshot,
       notify,
+      setConversationLifecycleBusy,
     ],
   );
 
@@ -2545,72 +2712,40 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     openChatDrawer(null);
   }, [openChatDrawer]);
 
-  const handlePrefillSlashFromPalette = useCallback(
-    (nextDraft: string) => {
-      const targetKey = conversationKeyRef.current;
-      show(undefined);
-      openChatDrawer(null);
-      setDrafts((prev) => ({ ...prev, [targetKey]: nextDraft }));
-      setComposerFocusSeq((seq) => seq + 1);
-    },
-    [show, openChatDrawer],
-  );
-
   const handleNavigateChatFromPalette = useCallback(() => {
     enter(undefined);
     openChatDrawer(null);
-    setComposerFocusSeq((seq) => seq + 1);
-  }, [enter, openChatDrawer]);
-
-  const handleOpenBoardFromPalette = useCallback(
-    (nextTab: BoardTab) => {
-      navigationSeqRef.current += 1;
-      setAppId(undefined);
-      toggle(false);
-      show(nextTab);
-    },
-    [show],
-  );
-
-  const handleOpenHistoryFromPalette = useCallback(() => {
-    navigationSeqRef.current += 1;
-    setAppId(undefined);
-    toggle(false);
-    setSelectedTaskId(null);
-    show('tasks');
-    setOpenHistorySeq(++nextOpenHistorySeqRef.current);
-  }, [show]);
-
-  const handleConsumeOpenHistory = useCallback((seq: number) => {
-    setOpenHistorySeq((prev) => (prev === seq ? 0 : prev));
-  }, []);
-
-  const handleOpenSettingsFromPalette = useCallback(() => {
-    navigationSeqRef.current += 1;
-    setAppId(undefined);
-    toggle(false);
-    show('settings');
-  }, [show]);
-
-  const handleOpenUsageFromPalette = useCallback(() => {
-    show(undefined);
-    openChatDrawer('usage');
-  }, [show, openChatDrawer]);
+    requestComposerFocus('bunny');
+  }, [enter, openChatDrawer, requestComposerFocus]);
 
   const handleSettingsChangeRef = useRef(handleSettingsChange);
   handleSettingsChangeRef.current = handleSettingsChange;
 
-  const handleChangeThemeFromPalette = useCallback(
-    (nextTheme: SettingsData['preferences']['theme']) => {
-      void handleSettingsChangeRef.current({
-        kind: 'preferences',
-        preferences: {
-          theme: nextTheme,
-          keepInTray: shellRef.current.settings.preferences.keepInTray,
-        },
-      });
+  const handleUpdatePreferences = useCallback(
+    (patch: Partial<SettingsData['preferences']>): Promise<boolean> => {
+      const next = preferencesWriteChainRef.current
+        .catch(() => false)
+        .then(async () => {
+          const latestPrefs = shellRef.current.settings.preferences;
+          return handleSettingsChangeRef.current({
+            kind: 'preferences',
+            preferences: {
+              ...latestPrefs,
+              ...patch,
+            },
+          });
+        });
+      preferencesWriteChainRef.current = next;
+      return next;
     },
     [],
+  );
+
+  const handleChangeThemeFromPalette = useCallback(
+    (nextTheme: SettingsData['preferences']['theme']) => {
+      void handleUpdatePreferences({ theme: nextTheme });
+    },
+    [handleUpdatePreferences],
   );
 
   const handleTriggerTurnOverFromPalette = useCallback(() => {
@@ -2649,12 +2784,12 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   return (
     <PortalContainerProvider
       container={portalLayerEl}
-      isDeskMode={Boolean(app)}
+      isDeskMode={isDeskLayout}
     >
       <TooltipProvider delayDuration={300}>
         <main
           data-theme={activeTheme}
-          className={`${app ? 'desk' : panel || chatDrawer ? 'expanded' : ''} ${preview ? 'peek' : ''}`}
+          className={`${isDeskLayout ? 'desk' : panel || chatDrawer ? 'expanded' : ''} ${preview ? 'peek' : ''}`}
         >
           <section className="chat">
             <header>
@@ -2718,7 +2853,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
                               >
                                 <label
                                   htmlFor={`plugin-switch-${p.id}`}
-                                  className="min-w-0 flex-1 truncate text-foreground"
+                                  title={p.name}
+                                  className="min-w-0 flex-1 break-words leading-snug text-foreground"
                                 >
                                   {p.name}
                                 </label>
@@ -2973,8 +3109,16 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               onSlashMenuOpen={loadSlashCommands}
               onExecuteSlashCommand={handleExecuteSlashCommand}
               onUnmatchedSlashCommand={handleUnmatchedSlashCommandProp}
-              inputFocusSeq={composerFocusSeq}
+              inputFocusSeq={
+                composerFocusReq?.conversationKey === conversationKey
+                  ? composerFocusReq.seq
+                  : 0
+              }
+              onConsumeInputFocus={handleConsumeComposerFocus}
               turnOverTriggerSeq={turnOverTriggerSeq}
+              lifecycleBusyExternal={Boolean(
+                lifecycleBusyByConv[conversationKey],
+              )}
             />
           </section>
 
@@ -3048,6 +3192,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               theme={activeTheme}
               settings={liveShell.settings}
               onChange={handleSettingsChange}
+              onUpdatePreferences={handleUpdatePreferences}
               cliAccount={liveBridge.cliAccount}
               cliSecurity={liveBridge.cliSecurity}
               cliExtensions={liveBridge.cliExtensions}
@@ -3077,8 +3222,9 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             activeApp={app}
             activeTheme={activeTheme}
             busy={busy}
+            lifecycleBusy={Boolean(lifecycleBusyByConv[conversationKey])}
             hasRunningTasks={runningTasks.length > 0}
-            onExecuteSlashCommand={handleExecuteSlashCommand}
+            onExecuteSlashCommand={handleExecuteSlashCommandFromPalette}
             onPrefillSlashCommand={handlePrefillSlashFromPalette}
             onNavigateChat={handleNavigateChatFromPalette}
             onOpenBoard={handleOpenBoardFromPalette}
@@ -3096,10 +3242,48 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             onOpenRefresh={loadSlashCommands}
           />
 
+          <ConfirmAlertDialog
+            open={Boolean(pendingDraftReplace)}
+            onOpenChange={(open) => {
+              if (!open) {
+                const targetKey = pendingDraftReplace?.conversationKey;
+                setPendingDraftReplace(null);
+                if (targetKey) requestComposerFocus(targetKey);
+              }
+            }}
+            title="替换当前未发送草稿？"
+            description={
+              pendingDraftReplace ? (
+                <span className="flex flex-col gap-1.5">
+                  <span>
+                    输入框中还有未发送的内容，确认替换为「
+                    {pendingDraftReplace.nextDraft.trim()}」吗？
+                  </span>
+                  <span className="max-h-20 overflow-y-auto rounded-[8px] border border-border bg-secondary/70 px-2 py-1 font-mono text-[11px] break-all whitespace-pre-wrap text-foreground">
+                    {pendingDraftReplace.existingDraft}
+                  </span>
+                </span>
+              ) : (
+                ''
+              )
+            }
+            confirmLabel="替换并填入"
+            cancelLabel="保留原草稿"
+            destructive={false}
+            onConfirm={() => {
+              if (!pendingDraftReplace) return;
+              const { conversationKey: targetKey, nextDraft } =
+                pendingDraftReplace;
+              setDrafts((prev) => ({ ...prev, [targetKey]: nextDraft }));
+              setPendingDraftReplace(null);
+              requestComposerFocus(targetKey);
+            }}
+          />
+
           <div
             ref={setPortalLayerEl}
             className="tb-portal-layer"
-            data-portal-scope={app ? 'desk-rail' : 'main'}
+            data-portal-scope={isDeskLayout ? 'desk-rail' : 'main'}
           />
 
           <ToasterHost theme={activeTheme} announcement={toastAnnouncement} />

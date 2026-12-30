@@ -1492,6 +1492,13 @@ export function CliSecurityPanel({
               (f) => f.folder.id === confirmUpgradeFolderId,
             )
           : undefined;
+        const formatShortId = (folderId: string) =>
+          folderId.replace(/^folder-/u, '').slice(0, 6);
+        const ruleScopeDesc = ruleTarget
+          ? ruleTarget.target.kind === 'folder'
+            ? `限定文件夹：@${folderNameById.get(ruleTarget.target.folderId) ?? ruleTarget.target.folderId} (#${formatShortId(ruleTarget.target.folderId)})`
+            : '适用范围：全部位置'
+          : '';
         return (
           <>
             <ConfirmAlertDialog
@@ -1502,7 +1509,7 @@ export function CliSecurityPanel({
               title="确认删除权限规则？"
               description={
                 ruleTarget
-                  ? `将删除针对「${ruleTarget.target.toolName}」的持久化权限规则（${EFFECT_LABELS[ruleTarget.effect]}）。`
+                  ? `将删除针对「${ruleTarget.target.toolName}」的持久化权限规则（${EFFECT_LABELS[ruleTarget.effect]} · 来源：${SOURCE_LABELS[ruleTarget.source]} · ${ruleScopeDesc}）。`
                   : ''
               }
               confirmLabel="确认删除"
@@ -1521,7 +1528,7 @@ export function CliSecurityPanel({
               title="确认升级为读写授权？"
               description={
                 folderTarget
-                  ? `升级后，Bunny 与后台任务将可以在「@${folderTarget.folder.name}」中直接修改文件。`
+                  ? `升级后，Bunny 与后台任务将可以在「@${folderTarget.folder.name} (#${formatShortId(folderTarget.folder.id)})」中直接修改文件。`
                   : ''
               }
               confirmLabel="确认升级读写"

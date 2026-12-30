@@ -398,7 +398,9 @@ export interface ComposerProps {
     args: string,
   ) => Promise<void> | void;
   readonly inputFocusSeq?: number;
+  readonly onConsumeInputFocus?: (seq: number) => void;
   readonly turnOverTriggerSeq?: number;
+  readonly lifecycleBusyExternal?: boolean;
 }
 
 export const Composer = memo(function Composer({
@@ -439,7 +441,9 @@ export const Composer = memo(function Composer({
   onExecuteSlashCommand,
   onUnmatchedSlashCommand,
   inputFocusSeq = 0,
+  onConsumeInputFocus,
   turnOverTriggerSeq = 0,
+  lifecycleBusyExternal = false,
 }: ComposerProps) {
   const [drag, highlight] = useState(false);
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
@@ -458,13 +462,16 @@ export const Composer = memo(function Composer({
   const footerRef = useRef<HTMLElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const compactInputRef = useRef<HTMLInputElement>(null);
-  const lastFocusSeqRef = useRef(inputFocusSeq);
+  const lastFocusSeqRef = useRef(0);
+  const onConsumeInputFocusRef = useRef(onConsumeInputFocus);
+  onConsumeInputFocusRef.current = onConsumeInputFocus;
   const lastTurnOverTriggerSeqRef = useRef(turnOverTriggerSeq);
 
   useEffect(() => {
-    if (inputFocusSeq > lastFocusSeqRef.current) {
+    if (inputFocusSeq > 0 && inputFocusSeq > lastFocusSeqRef.current) {
       lastFocusSeqRef.current = inputFocusSeq;
       textareaRef.current?.focus();
+      onConsumeInputFocusRef.current?.(inputFocusSeq);
     }
   }, [inputFocusSeq]);
   useEffect(() => {
@@ -515,7 +522,8 @@ export const Composer = memo(function Composer({
   const canStop =
     (busy || runningTasks.length > 0) &&
     Boolean(onStopCurrent || onStopTask || onStopAll);
-  const lifecycleBusy = compacting || preparingTurnOver || turningOver;
+  const lifecycleBusy =
+    compacting || preparingTurnOver || turningOver || lifecycleBusyExternal;
 
   const validTurnOverConfirmation =
     turnOverConfirmation &&

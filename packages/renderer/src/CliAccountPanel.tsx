@@ -269,7 +269,11 @@ export function CliAccountPanel({
   const [testFeedback, setTestFeedback] = useState<
     Record<string, { ok: boolean; text: string }>
   >({});
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string>();
+  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<{
+    readonly id: string;
+    readonly revision: string;
+    readonly name: string;
+  }>();
 
   // Model detail selection (scoped to global or activeConversationId)
   const [modelScope, setModelScope] = useState<'global' | 'conversation'>(
@@ -1100,12 +1104,29 @@ export function CliAccountPanel({
     }
   }
 
+  useEffect(() => {
+    if (!confirmDeleteTarget) return;
+    const matched = providers.find((p) => p.id === confirmDeleteTarget.id);
+    if (!matched) {
+      setConfirmDeleteTarget(undefined);
+      report(false, `模型来源「${confirmDeleteTarget.name}」已被移除`);
+      return;
+    }
+    if (matched.revision !== confirmDeleteTarget.revision) {
+      setConfirmDeleteTarget(undefined);
+      report(
+        false,
+        `模型来源「${matched.name}」版本已更新，请核对最新配置后再确认删除`,
+      );
+    }
+  }, [providers, confirmDeleteTarget, report]);
+
   async function handleDeleteProvider(provider: CliProviderView) {
     if (editorBusy) return;
     setEditorBusy(true);
     try {
       await cliAccount.deleteProvider(provider.id, provider.revision);
-      setConfirmDeleteId(undefined);
+      setConfirmDeleteTarget(undefined);
       if (editor?.providerId === provider.id) {
         setEditor(null);
         clearCandidateState();
@@ -1115,6 +1136,7 @@ export function CliAccountPanel({
       report(true, `已删除模型来源「${provider.name}」`);
     } catch (err) {
       if (isRevisionConflictError(err)) {
+        setConfirmDeleteTarget(undefined);
         await refreshAll({ preserveModelDraft: true });
         report(false, '该来源版本已变化，已刷新列表，请再次确认删除');
       } else {
@@ -1568,7 +1590,13 @@ export function CliAccountPanel({
                       type="button"
                       className="mini-btn"
                       disabled={editorBusy}
-                      onClick={() => setConfirmDeleteId(provider.id)}
+                      onClick={() =>
+                        setConfirmDeleteTarget({
+                          id: provider.id,
+                          revision: provider.revision,
+                          name: provider.name,
+                        })
+                      }
                     >
                       删除
                     </button>
@@ -2117,19 +2145,23 @@ export function CliAccountPanel({
       </div>
 
       {(() => {
-        const deleteTarget = confirmDeleteId
-          ? providers.find((p) => p.id === confirmDeleteId)
+        const deleteTarget = confirmDeleteTarget
+          ? providers.find(
+              (p) =>
+                p.id === confirmDeleteTarget.id &&
+                p.revision === confirmDeleteTarget.revision,
+            )
           : undefined;
         return (
           <ConfirmAlertDialog
             open={Boolean(deleteTarget)}
             onOpenChange={(open) => {
-              if (!open) setConfirmDeleteId(undefined);
+              if (!open) setConfirmDeleteTarget(undefined);
             }}
             title="确认删除模型来源？"
             description={
               deleteTarget
-                ? `将移除自定义模型来源「${deleteTarget.name}」及其本地密钥配置，此操作不可撤销。`
+                ? `将移除自定义模型来源「${deleteTarget.name}」（${deleteTarget.baseUrl}）及其本地密钥配置，此操作不可撤销。`
                 : ''
             }
             confirmLabel="确认删除"

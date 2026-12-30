@@ -84,6 +84,7 @@ export interface AgentToolCardProps {
   readonly icon?: ReactNode;
   readonly actions?: ReactNode;
   readonly defaultOpen?: boolean;
+  readonly wrapName?: boolean;
   readonly className?: string;
   readonly children?: ReactNode;
 }
@@ -105,6 +106,7 @@ export function AgentToolCard({
   icon,
   actions,
   defaultOpen = false,
+  wrapName = false,
   className,
   children,
 }: AgentToolCardProps) {
@@ -135,7 +137,13 @@ export function AgentToolCard({
             aria-hidden="true"
           />
         )}
-        <span className="min-w-0 flex-1 truncate font-medium" title={name}>
+        <span
+          className={cn(
+            'min-w-0 flex-1 font-medium',
+            wrapName ? 'break-all whitespace-normal leading-snug' : 'truncate',
+          )}
+          title={name}
+        >
           {status === 'running' ? <TextShimmer>{name}</TextShimmer> : name}
         </span>
         {meta && (

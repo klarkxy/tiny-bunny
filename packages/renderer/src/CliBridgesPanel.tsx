@@ -2719,7 +2719,7 @@ export function CliBridgesPanel({
               title="确认升级为读写授权？"
               description={
                 selectedProjectGrant
-                  ? `升级后，可在「@${selectedProjectGrant.folder.name}」中新建、编辑或启停项目级自动化钩子。`
+                  ? `升级后，可在「@${selectedProjectGrant.folder.name} (#${selectedProjectGrant.folder.id.replace(/^folder-/u, '').slice(0, 6)})」中新建、编辑或启停项目级自动化钩子。`
                   : ''
               }
               confirmLabel="确认升级为读写"

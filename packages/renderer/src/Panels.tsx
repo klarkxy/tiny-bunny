@@ -334,6 +334,7 @@ export const Board = memo(function Board({
   const historyDetailsRef = useRef<HTMLDetailsElement | null>(null);
   const historySearchInputRef = useRef<HTMLInputElement | null>(null);
   const lastOpenHistorySeqRef = useRef(0);
+  const suppressNextHistoryToggleSearchRef = useRef(false);
   const onConsumeOpenHistoryRef = useRef(onConsumeOpenHistory);
   onConsumeOpenHistoryRef.current = onConsumeOpenHistory;
   const taskDetailHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -462,37 +463,6 @@ export const Board = memo(function Board({
   );
 
   const prevActiveProjectIdRef = useRef<string | undefined>(activeProjectId);
-
-  useEffect(() => {
-    if (openHistorySeq > 0 && openHistorySeq > lastOpenHistorySeqRef.current) {
-      if (archivedSegmentView) {
-        setArchivedSegmentView(null);
-        return;
-      }
-      if (selectedTaskId || tab === 'miniapps' || !historyDetailsRef.current) {
-        return;
-      }
-      lastOpenHistorySeqRef.current = openHistorySeq;
-      historyDetailsRef.current.open = true;
-      const latest = latestHistoryFiltersRef.current;
-      if (onQueryHistoryRef.current || onSearchRef.current) {
-        dispatchHistorySearch(
-          latest.query,
-          latest.scope,
-          latest.artifactsOnly,
-          latest.projectMode,
-        );
-      }
-      historySearchInputRef.current?.focus();
-      onConsumeOpenHistoryRef.current?.(openHistorySeq);
-    }
-  }, [
-    openHistorySeq,
-    archivedSegmentView,
-    selectedTaskId,
-    tab,
-    dispatchHistorySearch,
-  ]);
 
   useEffect(() => {
     return () => {
@@ -742,6 +712,46 @@ export const Board = memo(function Board({
     targetRef: archivedHeadingRef,
     fallbackRef: boardAsideRef,
   });
+
+  // Declared after both `useViewFocusRestore` hooks so programmatically opening
+  // Pure History from Task Detail / Archived Segment views wins final focus on
+  // the search input instead of having focus restored back to a task row.
+  useEffect(() => {
+    if (openHistorySeq > 0 && openHistorySeq > lastOpenHistorySeqRef.current) {
+      if (archivedSegmentView) {
+        skipArchivedRestore();
+        setArchivedSegmentView(null);
+        return;
+      }
+      if (selectedTaskId || tab === 'miniapps' || !historyDetailsRef.current) {
+        return;
+      }
+      lastOpenHistorySeqRef.current = openHistorySeq;
+      const wasOpen = historyDetailsRef.current.open;
+      if (!wasOpen) {
+        suppressNextHistoryToggleSearchRef.current = true;
+        historyDetailsRef.current.open = true;
+      }
+      const latest = latestHistoryFiltersRef.current;
+      if (onQueryHistoryRef.current || onSearchRef.current) {
+        dispatchHistorySearch(
+          latest.query,
+          latest.scope,
+          latest.artifactsOnly,
+          latest.projectMode,
+        );
+      }
+      historySearchInputRef.current?.focus();
+      onConsumeOpenHistoryRef.current?.(openHistorySeq);
+    }
+  }, [
+    openHistorySeq,
+    archivedSegmentView,
+    selectedTaskId,
+    tab,
+    dispatchHistorySearch,
+    skipArchivedRestore,
+  ]);
 
   useEffect(() => {
     if (prevActiveProjectIdRef.current === activeProjectId) return;
@@ -1330,6 +1340,7 @@ export const Board = memo(function Board({
                         output={file.patch}
                         outputAsReadonlyTextarea
                         outputAriaLabel={`${file.relativePath} 文件差异`}
+                        wrapName
                         defaultOpen
                       >
                         {file.truncated && (
@@ -1930,10 +1941,15 @@ export const Board = memo(function Board({
             ref={historyDetailsRef}
             className="history"
             onToggle={(e) => {
-              if (
-                e.currentTarget.open &&
-                (onQueryHistoryRef.current || onSearchRef.current)
-              ) {
+              if (!e.currentTarget.open) {
+                suppressNextHistoryToggleSearchRef.current = false;
+                return;
+              }
+              if (suppressNextHistoryToggleSearchRef.current) {
+                suppressNextHistoryToggleSearchRef.current = false;
+                return;
+              }
+              if (onQueryHistoryRef.current || onSearchRef.current) {
                 dispatchHistorySearch(
                   query,
                   historyScope,
@@ -2304,6 +2320,9 @@ export interface SettingsProps {
   readonly theme: string;
   readonly settings: SettingsData;
   readonly onChange?: (change: SettingsChange) => Promise<boolean> | undefined;
+  readonly onUpdatePreferences?: (
+    patch: Partial<SettingsData['preferences']>,
+  ) => Promise<boolean> | undefined;
   readonly cliAccount?: CliAccountBridge;
   readonly cliSecurity?: CliSecurityBridge;
   readonly cliExtensions?: CliExtensionsBridge;
@@ -2330,6 +2349,7 @@ export function Settings({
   theme,
   settings,
   onChange,
+  onUpdatePreferences,
   cliAccount,
   cliSecurity,
   cliExtensions,
@@ -2909,13 +2929,17 @@ export function Settings({
               value={theme}
               onValueChange={(next) => {
                 const nextTheme = next as SettingsData['preferences']['theme'];
-                void onChange?.({
-                  kind: 'preferences',
-                  preferences: {
-                    theme: nextTheme,
-                    keepInTray: settings.preferences.keepInTray,
-                  },
-                });
+                if (onUpdatePreferences) {
+                  void onUpdatePreferences({ theme: nextTheme });
+                } else {
+                  void onChange?.({
+                    kind: 'preferences',
+                    preferences: {
+                      theme: nextTheme,
+                      keepInTray: settings.preferences.keepInTray,
+                    },
+                  });
+                }
               }}
             >
               <SelectTrigger aria-label="外观" className="min-w-[128px]">
@@ -2936,15 +2960,19 @@ export function Settings({
               id="settings-keep-in-tray"
               checked={settings.preferences.keepInTray}
               aria-label="关窗后常驻托盘"
-              onCheckedChange={(checked) =>
-                void onChange?.({
-                  kind: 'preferences',
-                  preferences: {
-                    theme: settings.preferences.theme,
-                    keepInTray: checked,
-                  },
-                })
-              }
+              onCheckedChange={(checked) => {
+                if (onUpdatePreferences) {
+                  void onUpdatePreferences({ keepInTray: checked });
+                } else {
+                  void onChange?.({
+                    kind: 'preferences',
+                    preferences: {
+                      theme: settings.preferences.theme,
+                      keepInTray: checked,
+                    },
+                  });
+                }
+              }}
             />
           </div>
           <p className="account-hint" style={{ marginTop: 6 }}>
@@ -3131,7 +3159,7 @@ export function Settings({
             title="确认升级为读写授权？"
             description={
               upgradeTarget
-                ? `升级后，Bunny 与后台任务将可以在「@${upgradeTarget.folder.name}」中直接修改文件。`
+                ? `升级后，Bunny 与后台任务将可以在「@${upgradeTarget.folder.name} (#${upgradeTarget.folder.id.replace(/^folder-/u, '').slice(0, 6)})」中直接修改文件。`
                 : ''
             }
             confirmLabel="确认升级读写"

@@ -54,6 +54,7 @@ export interface CommandPaletteProps {
   readonly activeApp?: MiniApp;
   readonly activeTheme: ThemeMode;
   readonly busy?: boolean;
+  readonly lifecycleBusy?: boolean;
   readonly hasRunningTasks?: boolean;
   readonly onExecuteSlashCommand?: (
     command: CliSlashCommand,
@@ -92,6 +93,7 @@ export function CommandPalette({
   activeApp,
   activeTheme,
   busy = false,
+  lifecycleBusy = false,
   hasRunningTasks = false,
   onExecuteSlashCommand,
   onPrefillSlashCommand,
@@ -311,16 +313,20 @@ export function CommandPalette({
             <CommandItem
               value="action:compact 压缩上下文 compact"
               keywords={['compact', '压缩', '上下文']}
+              disabled={lifecycleBusy}
               onSelect={() => runAndClose(onCompact)}
             >
               <Minimize2 aria-hidden="true" />
-              <span>压缩当前上下文</span>
+              <span>
+                {lifecycleBusy ? '压缩/翻篇进行中…' : '压缩当前上下文'}
+              </span>
             </CommandItem>
           )}
           {onTurnOver && (
             <CommandItem
               value="action:turnover 翻篇归档 新的一页 turnover"
               keywords={['turnover', '翻篇', '归档', '新页']}
+              disabled={lifecycleBusy}
               onSelect={() => runAndClose(onTurnOver)}
             >
               <BookOpen aria-hidden="true" />
