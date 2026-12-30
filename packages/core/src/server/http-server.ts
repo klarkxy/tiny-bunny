@@ -25,6 +25,7 @@ import {
   isHostReservedMavisPath,
   MiniAppAgentGatewayError,
 } from '../miniapp/index.js';
+import { handleSwarmHttpRoute } from '../swarm/routes.js';
 import { handleWorkersHttpRoute } from '../workers/routes.js';
 import { handleCliAccountHttpRoute } from './cli-account-routes.js';
 import { handleCliBridgesHttpRoute } from './cli-bridges-routes.js';
@@ -583,6 +584,22 @@ export function createCoreHttpServer(
         method,
         pathname,
         workers: engine.workers,
+        sendJson,
+      })
+    ) {
+      return;
+    }
+
+    // M-S1b Lightweight Swarm v2 Engine routes (/v1/swarms/*)
+    if (
+      await handleSwarmHttpRoute({
+        req,
+        res,
+        method,
+        pathname,
+        url: parsedUrl,
+        swarm: engine.swarm,
+        decodeSegment,
         sendJson,
       })
     ) {

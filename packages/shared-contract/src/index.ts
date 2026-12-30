@@ -11,5 +11,6 @@ export type * from './conversation.js';
 export type * from './events.js';
 export type * from './realtime-chat.js';
 export type * from './settings.js';
+export type * from './swarm.js';
 export type * from './workers.js';
 export type * from './workspace.js';

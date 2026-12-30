@@ -39,6 +39,7 @@
     "verify:w2-queue": "node scripts/run-electron-node.mjs dist/core/w2-queue-verify.js",
     "verify:workers": "node scripts/run-electron-node.mjs dist/core/workers-foundation-verify.js",
     "verify:external-workers": "node scripts/run-electron-node.mjs dist/core/external-workers-verify.js",
+    "verify:swarm-v2": "node scripts/run-electron-node.mjs dist/core/swarm-v2-verify.js",
     "verify:m3-core": "node scripts/run-electron-node.mjs dist/core/m3-verify.js",
     "verify:m3-shell": "node scripts/build-electron-verify.mjs --only verify-m3-shell && electron dist/electron-verify/verify-m3-shell.js",
     "verify:m4-core": "node scripts/run-electron-node.mjs dist/core/m4-verify.js",

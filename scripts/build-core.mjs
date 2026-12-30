@@ -151,6 +151,7 @@ const sharedCoreEntries = {
   'w2-queue-verify': 'packages/core/src/w2-queue-verify.ts',
   'workers-foundation-verify': 'packages/core/src/workers-foundation-verify.ts',
   'external-workers-verify': 'packages/core/src/external-workers-verify.ts',
+  'swarm-v2-verify': 'packages/core/src/swarm-v2-verify.ts',
 };
 
 const standaloneWorkerEntries = {

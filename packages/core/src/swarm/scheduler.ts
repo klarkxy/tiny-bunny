@@ -1,0 +1,1093 @@
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import type {
+  ExternalWorkerTargetSpec,
+  SwarmMemberRecord,
+  SwarmRecord,
+  WorkerTargetSpec,
+} from '@tiny-bunny/shared-contract';
+import type {
+  AdapterStreamEvent,
+  ExternalAgentAdapter,
+  ExternalTurnRequest,
+  SlotLease,
+  WorkerDriver,
+  WorkerDriverHooks,
+  WorkerRunHandle,
+  WorkerRunResult,
+  WorkerTurnRequest,
+} from '../workers/contracts.js';
+import type { WorkerService } from '../workers/service.js';
+import {
+  formatDirectWorkerPrompt,
+  formatInboxBatchPrompt,
+  formatTeamInitialBriefPrompt,
+} from './board.js';
+import type { SwarmDecisionInbox } from './decision-inbox.js';
+import {
+  type ClaimedDeliveryBatchItem,
+  type SwarmMemberInternalRecord,
+  type SwarmStore,
+  toPublicSwarmMember,
+} from './store.js';
+
+export type ExternalWorkerDriverResolver = (
+  target: ExternalWorkerTargetSpec,
+) => WorkerDriver | undefined;
+
+export interface SwarmSchedulerHooks {
+  readonly onMemberUpdated?: (member: SwarmMemberRecord) => void;
+  readonly onDirectWorkerFinished?: (input: {
+    readonly swarmId: string;
+    readonly member: SwarmMemberInternalRecord;
+    readonly result: WorkerRunResult;
+  }) => void;
+  readonly onTeamTurnCompleted?: (input: {
+    readonly swarmId: string;
+    readonly member: SwarmMemberInternalRecord;
+    readonly runId: string;
+    readonly result: WorkerRunResult;
+    readonly postedDuringRun: boolean;
+    readonly diffStat?: string;
+  }) => void;
+  readonly isMemberSwitching?: (memberId: string) => boolean;
+  readonly hasUnthrottledPendingDelivery?: (
+    swarmId: string,
+    memberId: string,
+  ) => boolean;
+}
+
+export interface SwarmSchedulerOptions {
+  readonly store: SwarmStore;
+  readonly workerService: WorkerService;
+  readonly decisionInbox: SwarmDecisionInbox;
+  readonly hooks?: SwarmSchedulerHooks;
+  readonly builtinDriverOverride?: WorkerDriver;
+  readonly externalDriver?: WorkerDriver;
+  readonly externalDriverResolver?: ExternalWorkerDriverResolver;
+  readonly shutdownAbortTimeoutMs?: number;
+}
+
+interface ActiveMemberRun {
+  readonly runId: string;
+  readonly swarmId: string;
+  readonly memberId: string;
+  readonly generation: number;
+  readonly controller: AbortController;
+  readonly donePromise: Promise<void>;
+  phase: 'queued' | 'running' | 'finishing';
+  cancelQueuedWaiter?: () => boolean;
+  lease?: SlotLease;
+  handle?: WorkerRunHandle;
+  claimedDeliveryIds: string[];
+  postedDuringRun: boolean;
+  stopKind?: 'manual' | 'killed' | 'shutdown';
+  cancelConfirmed: boolean;
+}
+
+const DEFAULT_SHUTDOWN_ABORT_TIMEOUT_MS = 5_000;
+
+const GIT_ENV_STRIP_KEYS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_PREFIX',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+] as const;
+
+function buildCleanGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of GIT_ENV_STRIP_KEYS) {
+    delete env[key];
+    if (process.platform === 'win32') {
+      const lower = key.toLowerCase();
+      for (const existing of Object.keys(env)) {
+        if (existing.toLowerCase() === lower) {
+          delete env[existing];
+        }
+      }
+    }
+  }
+  return env;
+}
+
+/**
+ * Collects a short, sanitized `git diff --stat` + untracked file count summary for an isolated
+ * worktree so external/leaf workers automatically attach diff evidence when posting to the board.
+ */
+export function collectWorktreeDiffStatSafe(
+  worktreePath: string | undefined,
+): string | undefined {
+  if (!worktreePath) return undefined;
+  try {
+    const env = buildCleanGitEnv();
+    const diffStat = execFileSync('git', ['diff', '--stat', 'HEAD'], {
+      cwd: worktreePath,
+      env,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    }).trim();
+    const status = execFileSync('git', ['status', '--porcelain'], {
+      cwd: worktreePath,
+      env,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    }).trim();
+    if (!diffStat && !status) return undefined;
+    if (diffStat) {
+      const lastLine = diffStat.split(/\r?\n/u).pop()?.trim();
+      if (lastLine) return lastLine.slice(0, 240);
+    }
+    const changedLines = status
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return changedLines.length > 0
+      ? `${changedLines.length} working-tree change(s)`
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function wrapExternalAdapterAsDriver(
+  adapter: ExternalAgentAdapter,
+): WorkerDriver {
+  return {
+    kind: 'external',
+    waitingSlotPolicy: adapter.waitingSlotPolicy,
+    processOwnership: adapter.processOwnership,
+    startTurn(
+      request: WorkerTurnRequest,
+      hooks: WorkerDriverHooks,
+    ): Promise<WorkerRunHandle> {
+      if (request.target.kind !== 'external') {
+        return Promise.reject(
+          new Error(
+            `External adapter "${adapter.backendId}" cannot run builtin target.`,
+          ),
+        );
+      }
+      const extReq: ExternalTurnRequest = {
+        ...request,
+        target: request.target,
+      };
+      return adapter.startTurn(extReq, hooks);
+    },
+    dispose(reason?: string): Promise<void> {
+      return adapter.dispose(reason);
+    },
+  };
+}
+
+function inferRateLimitBucketKey(
+  member: SwarmMemberInternalRecord,
+  bucketHint?: string,
+): string {
+  if (bucketHint?.trim()) return bucketHint.trim();
+  if (member.target.kind === 'builtin') {
+    const authMode = member.target.authMode ?? 'api-key';
+    return `provider:${member.target.providerId}:${authMode}`;
+  }
+  return `adapter:${member.target.backendId}`;
+}
+
+/**
+ * Unified Swarm v2 Turn Scheduler driving BOTH `direct-worker` and `team` modes:
+ * - Resolves drivers across built-in `BuiltinPiWorkerDriver` and pluggable external `WorkerDriver`s
+ *   (fail-closed when unavailable; zero offline simulation).
+ * - Acquires atomic 8-dim `SlotLease` from `WorkerConcurrencyScheduler` with work-conserving
+ *   queueing and backpressure (`queuePosition` / `blockedBy`).
+ * - Releases `SlotLease` strictly AFTER confirmed worker exit.
+ * - Routes every permission gate through `SwarmDecisionInbox` with `waitingSlotPolicy` suspend/resume
+ *   and strict fail-closed `access: 'read'` enforcement.
+ * - Strictly separates `shutdown()` (`dispatched -> pending`, bounded abort timeout, closed-DB guards)
+ *   from `stop()` / `kill()` (`canceled`).
+ */
+export class SwarmScheduler {
+  private readonly store: SwarmStore;
+  private readonly workerService: WorkerService;
+  private readonly decisionInbox: SwarmDecisionInbox;
+  private readonly hooks: SwarmSchedulerHooks;
+  private readonly shutdownAbortTimeoutMs: number;
+
+  private builtinDriverOverride?: WorkerDriver;
+  private externalDriver?: WorkerDriver;
+  private externalDriverResolver?: ExternalWorkerDriverResolver;
+
+  private readonly activeRuns = new Map<string, ActiveMemberRun>();
+  /** Tracks runs whose cancellation was NOT confirmed by the driver (retried by cancel/shutdown; blocks revival & worktree cleanup). */
+  private readonly unconfirmedRuns = new Map<string, ActiveMemberRun>();
+  private readonly memberLastCompletedSeq = new Map<string, number>();
+  private shuttingDown = false;
+
+  constructor(options: SwarmSchedulerOptions) {
+    this.store = options.store;
+    this.workerService = options.workerService;
+    this.decisionInbox = options.decisionInbox;
+    this.hooks = options.hooks ?? {};
+    this.builtinDriverOverride = options.builtinDriverOverride;
+    this.externalDriver = options.externalDriver;
+    this.externalDriverResolver = options.externalDriverResolver;
+    this.shutdownAbortTimeoutMs =
+      options.shutdownAbortTimeoutMs && options.shutdownAbortTimeoutMs > 0
+        ? options.shutdownAbortTimeoutMs
+        : DEFAULT_SHUTDOWN_ABORT_TIMEOUT_MS;
+  }
+
+  setBuiltinDriverOverride(driver: WorkerDriver | undefined): void {
+    this.builtinDriverOverride = driver;
+  }
+
+  setExternalDriver(driver: WorkerDriver | undefined): void {
+    this.externalDriver = driver;
+  }
+
+  setExternalDriverResolver(
+    resolver: ExternalWorkerDriverResolver | undefined,
+  ): void {
+    this.externalDriverResolver = resolver;
+  }
+
+  isMemberActiveOrQueued(memberId: string): boolean {
+    return this.activeRuns.has(memberId) || this.unconfirmedRuns.has(memberId);
+  }
+
+  hasUnconfirmedRun(memberId: string): boolean {
+    return this.unconfirmedRuns.has(memberId);
+  }
+
+  /** Marks that a team member explicitly posted to the board during its active turn. */
+  markMemberPostedDuringActiveRun(memberId: string): void {
+    const active = this.activeRuns.get(memberId);
+    if (active) {
+      active.postedDuringRun = true;
+    }
+  }
+
+  resolveDriver(target: WorkerTargetSpec): WorkerDriver | undefined {
+    if (target.kind === 'builtin') {
+      return this.builtinDriverOverride ?? this.workerService.builtinDriver;
+    }
+    const fromResolver = this.externalDriverResolver?.(target);
+    if (fromResolver) return fromResolver;
+    if (this.externalDriver) return this.externalDriver;
+    const serviceWithExternalDriver = this.workerService as WorkerService & {
+      readonly externalDriver?: WorkerDriver;
+      readonly getDriver?: (
+        kind: 'builtin' | 'external',
+      ) => WorkerDriver | undefined;
+    };
+    const fromWorkerService =
+      serviceWithExternalDriver.getDriver?.('external') ??
+      serviceWithExternalDriver.externalDriver;
+    if (fromWorkerService) return fromWorkerService;
+    const registeredAdapter = this.workerService.getExternalAdapter(
+      target.backendId,
+    );
+    if (registeredAdapter) {
+      return wrapExternalAdapterAsDriver(registeredAdapter);
+    }
+    return undefined;
+  }
+
+  private emitMemberUpdated(member: SwarmMemberInternalRecord): void {
+    try {
+      this.hooks.onMemberUpdated?.(toPublicSwarmMember(member));
+    } catch {
+      // Isolate observer callback failures.
+    }
+  }
+
+  /**
+   * Schedules an eligible member to run its next batch of pending board deliveries.
+   * Non-blocking: enqueues into the 8-dim `WorkerConcurrencyScheduler` when buckets are saturated.
+   */
+  scheduleMember(swarmId: string, memberId: string): void {
+    if (this.shuttingDown || this.store.isClosed()) return;
+    if (this.activeRuns.has(memberId) || this.unconfirmedRuns.has(memberId)) {
+      return;
+    }
+    if (this.hooks.isMemberSwitching?.(memberId)) {
+      return;
+    }
+
+    const swarm = this.store.getSwarm(swarmId);
+    if (swarm?.status !== 'active') return;
+
+    const member = this.store.getMemberInternal(memberId);
+    if (!member || member.swarmId !== swarmId) return;
+    if (member.state === 'killed') return;
+    if (member.state === 'stopped' && member.stopReason === 'manual') return;
+
+    const pendingCounts = this.store.countPendingDeliveriesByMember(swarmId);
+    if ((pendingCounts.get(memberId) ?? 0) === 0) return;
+
+    const runId = `srun-${randomUUID().slice(0, 12)}`;
+    const controller = new AbortController();
+
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const entry: ActiveMemberRun = {
+      runId,
+      swarmId,
+      memberId,
+      generation: member.generation,
+      controller,
+      donePromise,
+      phase: 'queued',
+      claimedDeliveryIds: [],
+      postedDuringRun: false,
+      cancelConfirmed: false,
+    };
+    this.activeRuns.set(memberId, entry);
+
+    void this.executeMemberRun(swarm, member, entry)
+      .catch(() => undefined)
+      .finally(() => {
+        try {
+          if (this.activeRuns.get(memberId) === entry) {
+            this.activeRuns.delete(memberId);
+          }
+        } finally {
+          resolveDone();
+        }
+
+        // If more pending deliveries arrived while this member was running, schedule next batch
+        // (respecting directed ping-pong cooldowns so a throttled pair is never re-woken early).
+        try {
+          if (!this.shuttingDown && !this.store.isClosed() && !entry.stopKind) {
+            const latestSwarm = this.store.getSwarm(swarmId);
+            const latestMember = this.store.getMemberInternal(memberId);
+            if (
+              latestSwarm?.status === 'active' &&
+              latestMember &&
+              latestMember.state !== 'killed' &&
+              !(
+                latestMember.state === 'stopped' &&
+                latestMember.stopReason === 'manual'
+              ) &&
+              !(
+                latestMember.state === 'stopped' &&
+                latestMember.stopReason === 'failure'
+              )
+            ) {
+              const hasEligiblePending = this.hooks
+                .hasUnthrottledPendingDelivery
+                ? this.hooks.hasUnthrottledPendingDelivery(swarmId, memberId)
+                : (this.store
+                    .countPendingDeliveriesByMember(swarmId)
+                    .get(memberId) ?? 0) > 0;
+              if (hasEligiblePending) {
+                queueMicrotask(() => {
+                  this.scheduleMember(swarmId, memberId);
+                });
+              }
+            }
+          }
+        } catch {
+          // Isolate post-run follow-up checks from unhandled promise rejections.
+        }
+      });
+  }
+
+  private async executeMemberRun(
+    initialSwarm: SwarmRecord,
+    initialMember: SwarmMemberInternalRecord,
+    entry: ActiveMemberRun,
+  ): Promise<void> {
+    let member = initialMember;
+    const driver = this.resolveDriver(member.target);
+    if (!driver) {
+      const errorMessage =
+        member.target.kind === 'external'
+          ? `No external WorkerDriver is registered for backend "${member.target.backendId}" (fail-closed).`
+          : 'Builtin WorkerDriver is unavailable (fail-closed).';
+      this.failMemberRunBeforeStart(initialSwarm, member, entry, errorMessage);
+      return;
+    }
+
+    const effectiveWorkspaceDir =
+      member.workspaceKind === 'share' && member.worktreePath
+        ? member.worktreePath
+        : initialSwarm.rootWorkspacePath;
+
+    const profileOverride = this.workerService.registry.getProfile(
+      member.profileId,
+    )?.maxConcurrencyOverride;
+
+    // 1. Atomic 8-dimension concurrency slot acquisition (all-or-nothing, work-conserving).
+    let lease: SlotLease;
+    try {
+      const acquireResult = this.workerService.scheduler.tryAcquireOrEnqueue({
+        runId: entry.runId,
+        profileId: member.profileId,
+        target: member.target,
+        access: member.access,
+        workspaceDir: effectiveWorkspaceDir,
+        isIsolatedGitWorktree:
+          member.workspaceKind === 'share' && Boolean(member.worktreePath),
+        priority: member.priority,
+        waitingSlotPolicy: driver.waitingSlotPolicy,
+        ...(profileOverride !== undefined
+          ? { profileMaxConcurrencyOverride: profileOverride }
+          : {}),
+        signal: entry.controller.signal,
+        onScheduleEvent: (schedEvent) => {
+          if (this.store.isClosed() || entry.stopKind) return;
+          if (schedEvent.type === 'run.queued') {
+            const updated = this.store.updateMember(member.id, {
+              queuePosition: schedEvent.queuePosition,
+              blockedBy: schedEvent.blockedBy,
+            });
+            if (updated) {
+              member = updated;
+              this.emitMemberUpdated(updated);
+            }
+          }
+        },
+      });
+
+      if (acquireResult.acquired) {
+        lease = acquireResult.lease;
+      } else {
+        entry.cancelQueuedWaiter = acquireResult.cancel;
+        if (!this.store.isClosed() && !entry.stopKind) {
+          const queuedUpdated = this.store.updateMember(member.id, {
+            queuePosition: acquireResult.queuePosition,
+            blockedBy: acquireResult.blockedBy,
+          });
+          if (queuedUpdated) {
+            member = queuedUpdated;
+            this.emitMemberUpdated(queuedUpdated);
+          }
+        }
+        lease = await acquireResult.wait;
+      }
+    } catch (error) {
+      // Cancelled while queued, disposed, or aborted before acquiring slot.
+      if (this.shuttingDown || this.store.isClosed() || entry.stopKind) {
+        return;
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      this.failMemberRunBeforeStart(initialSwarm, member, entry, msg);
+      return;
+    }
+
+    entry.lease = lease;
+    entry.cancelQueuedWaiter = undefined;
+
+    // Guard if stopped/killed/shutting down right as the lease arrived.
+    if (this.shuttingDown || this.store.isClosed() || entry.stopKind) {
+      lease.release();
+      return;
+    }
+
+    // Re-read member & swarm state after queueing to verify generation and active status.
+    const latestSwarm = this.store.getSwarm(initialSwarm.id);
+    const latestMember = this.store.getMemberInternal(member.id);
+    if (
+      latestSwarm?.status !== 'active' ||
+      !latestMember ||
+      latestMember.generation !== entry.generation ||
+      latestMember.state === 'killed' ||
+      (latestMember.state === 'stopped' && latestMember.stopReason === 'manual')
+    ) {
+      lease.release();
+      return;
+    }
+    member = latestMember;
+
+    // 2. Atomically claim pending deliveries (`pending -> dispatched`).
+    const claimed = this.store.claimPendingDeliveries(member.id, entry.runId);
+    if (claimed.length === 0) {
+      // Nothing left to deliver; clear queue markers and release slot cleanly.
+      const cleared = this.store.updateMember(member.id, {
+        queuePosition: null,
+        blockedBy: null,
+      });
+      if (cleared) this.emitMemberUpdated(cleared);
+      lease.release();
+      return;
+    }
+
+    entry.claimedDeliveryIds = claimed.map((item) => item.delivery.id);
+    entry.phase = 'running';
+
+    const workingMember = this.store.updateMember(member.id, {
+      state: 'working',
+      stopReason: null,
+      activeRunId: entry.runId,
+      queuePosition: null,
+      blockedBy: null,
+      lastError: null,
+    });
+    if (workingMember) {
+      member = workingMember;
+      this.emitMemberUpdated(workingMember);
+    }
+
+    // 3. Build prompt from claimed deliveries & member mode.
+    const prompt = this.buildTurnPrompt(
+      latestSwarm,
+      member,
+      effectiveWorkspaceDir,
+      claimed,
+    );
+
+    const turnRequest: WorkerTurnRequest = {
+      runId: entry.runId,
+      profileId: member.profileId,
+      prompt,
+      workspaceDir: effectiveWorkspaceDir,
+      access: member.access,
+      target: member.target,
+      ...(member.runtimeSessionId
+        ? { sessionId: member.runtimeSessionId }
+        : {}),
+      title: `Swarm ${latestSwarm.title} — ${member.name}`,
+      signal: entry.controller.signal,
+      metadata: {
+        swarmId: latestSwarm.id,
+        memberId: member.id,
+        memberName: member.name,
+        swarmMode: latestSwarm.mode,
+      },
+    };
+
+    const driverHooks: WorkerDriverHooks = {
+      onStreamEvent: (streamEvent: AdapterStreamEvent) => {
+        if (this.store.isClosed()) return;
+        if (streamEvent.type === 'session.ready' && streamEvent.sessionId) {
+          const bound = this.store.updateMember(member.id, {
+            runtimeSessionId: streamEvent.sessionId,
+            ...(streamEvent.model ? { resolvedModel: streamEvent.model } : {}),
+          });
+          if (bound) {
+            member = bound;
+            this.emitMemberUpdated(bound);
+          }
+        } else if (streamEvent.type === 'rate_limited') {
+          const bucketKey = inferRateLimitBucketKey(
+            member,
+            streamEvent.bucketHint,
+          );
+          this.workerService.scheduler.recordRateLimit(bucketKey, {
+            ...(streamEvent.retryAfterMs !== undefined
+              ? { retryAfterMs: streamEvent.retryAfterMs }
+              : {}),
+          });
+        }
+      },
+      requestPermission: (permReq, permSignal) => {
+        return this.decisionInbox.requestApproval({
+          swarmId: latestSwarm.id,
+          memberId: member.id,
+          memberName: member.name,
+          access: member.access,
+          request: permReq,
+          lease,
+          signal: entry.controller.signal,
+          ...(permSignal && permSignal !== entry.controller.signal
+            ? { requestSignal: permSignal }
+            : {}),
+        });
+      },
+    };
+
+    // 4. Invoke unified WorkerDriver.startTurn (fail-closed on startup throw).
+    let handle: WorkerRunHandle;
+    try {
+      handle = await driver.startTurn(turnRequest, driverHooks);
+    } catch (error) {
+      lease.release();
+      if (this.shuttingDown || entry.stopKind === 'shutdown') {
+        if (!this.store.isClosed()) {
+          this.store.revertDeliveriesToPending(entry.claimedDeliveryIds);
+        }
+        return;
+      }
+      if (entry.stopKind === 'manual' || entry.stopKind === 'killed') {
+        return;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      this.handleFailedTurnOutcome(latestSwarm, member, {
+        runId: entry.runId,
+        status: 'failed',
+        error: message,
+      });
+      return;
+    }
+
+    entry.handle = handle;
+    if (
+      handle.sessionId &&
+      !this.store.isClosed() &&
+      handle.sessionId !== member.runtimeSessionId
+    ) {
+      const bound = this.store.updateMember(member.id, {
+        runtimeSessionId: handle.sessionId,
+      });
+      if (bound) {
+        member = bound;
+        this.emitMemberUpdated(bound);
+      }
+    }
+
+    // If stop/kill/shutdown raced right while `startTurn` was resolving, cancel immediately!
+    if (this.shuttingDown || entry.stopKind) {
+      const cancelRes = await handle
+        .cancel(entry.stopKind ?? 'shutdown')
+        .catch(() => ({ confirmed: false }));
+      if (cancelRes.confirmed) {
+        entry.cancelConfirmed = true;
+        this.unconfirmedRuns.delete(member.id);
+        lease.release();
+      } else {
+        // Strict release-after-confirmed-exit: keep in `unconfirmedRuns` and retain SlotLease
+        // until a retryable cancel()/shutdown() receives `{ confirmed: true }`.
+        this.unconfirmedRuns.set(member.id, entry);
+      }
+      return;
+    }
+
+    // 5. Await turn completion.
+    let result: WorkerRunResult;
+    try {
+      result = await handle.done;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      result = {
+        runId: entry.runId,
+        status: 'failed',
+        error: message,
+        ...(member.runtimeSessionId
+          ? { sessionId: member.runtimeSessionId }
+          : {}),
+      };
+    }
+
+    entry.phase = 'finishing';
+    // Strict release-after-confirmed-exit invariant:
+    // - Normal turn finish (`!entry.stopKind`): release lease.
+    // - Cancelled turn (`entry.stopKind !== undefined`): release lease ONLY if `entry.cancelConfirmed === true`!
+    //   If cancellation was NOT confirmed, retain both `SlotLease` and `unconfirmedRuns` entry so
+    //   revival/worktree-cleanup stay blocked and subsequent cancel()/shutdown() can retry safely.
+    if (!entry.stopKind || entry.cancelConfirmed) {
+      this.unconfirmedRuns.delete(member.id);
+      lease.release();
+    } else {
+      this.unconfirmedRuns.set(member.id, entry);
+    }
+
+    // Never touch a closed store or overwrite newer generations / shutdown / manual stop / terminal swarm state!
+    if (this.shuttingDown || this.store.isClosed()) {
+      return;
+    }
+    if (entry.stopKind === 'shutdown') {
+      return;
+    }
+
+    const postMember = this.store.getMemberInternal(member.id);
+    const postSwarm = this.store.getSwarm(latestSwarm.id);
+    if (!postMember || postSwarm?.status !== 'active') return;
+
+    if (
+      entry.stopKind === 'manual' ||
+      entry.stopKind === 'killed' ||
+      postMember.generation !== entry.generation ||
+      postMember.state === 'killed' ||
+      (postMember.state === 'stopped' && postMember.stopReason === 'manual')
+    ) {
+      return;
+    }
+
+    const resolvedModelStr = result.effectiveModel
+      ? `${result.effectiveModel.providerId}/${result.effectiveModel.modelId}`
+      : postMember.resolvedModel;
+
+    if (result.status === 'completed') {
+      this.store.completeDeliveries(entry.claimedDeliveryIds);
+      const maxSeq = claimed.reduce(
+        (acc, item) => Math.max(acc, item.message.seq),
+        0,
+      );
+      if (maxSeq > 0) {
+        this.memberLastCompletedSeq.set(postMember.id, maxSeq);
+      }
+
+      const nextState =
+        postSwarm.mode === 'direct-worker' ? 'stopped' : 'waiting';
+      const nextStopReason =
+        postSwarm.mode === 'direct-worker' ? 'completed' : null;
+      const updated = this.store.updateMember(postMember.id, {
+        state: nextState,
+        stopReason: nextStopReason,
+        activeRunId: null,
+        queuePosition: null,
+        blockedBy: null,
+        ...(result.sessionId ? { runtimeSessionId: result.sessionId } : {}),
+        ...(resolvedModelStr ? { resolvedModel: resolvedModelStr } : {}),
+        ...(result.text !== undefined ? { lastOutput: result.text } : {}),
+        lastError: null,
+      });
+      const finalMember = updated ?? postMember;
+      if (updated) this.emitMemberUpdated(updated);
+
+      if (postSwarm.mode === 'direct-worker') {
+        try {
+          this.hooks.onDirectWorkerFinished?.({
+            swarmId: postSwarm.id,
+            member: finalMember,
+            result,
+          });
+        } catch {
+          // Isolate completion callback failures from scheduler state machine.
+        }
+      } else {
+        const diffStat =
+          finalMember.workspaceKind === 'share'
+            ? collectWorktreeDiffStatSafe(finalMember.worktreePath)
+            : undefined;
+        try {
+          this.hooks.onTeamTurnCompleted?.({
+            swarmId: postSwarm.id,
+            member: finalMember,
+            runId: entry.runId,
+            result,
+            postedDuringRun: entry.postedDuringRun,
+            ...(diffStat ? { diffStat } : {}),
+          });
+        } catch {
+          // Isolate completion callback failures from scheduler state machine.
+        }
+      }
+      return;
+    }
+
+    if (result.status === 'aborted') {
+      // Aborted without explicit manual stop/kill -> leave deliveries pending if shutting down,
+      // otherwise mark failed/stopped cleanly.
+      const updated = this.store.updateMember(postMember.id, {
+        state: 'stopped',
+        stopReason: 'failure',
+        activeRunId: null,
+        queuePosition: null,
+        blockedBy: null,
+        lastError: result.error ?? 'Worker turn was aborted.',
+      });
+      if (updated) this.emitMemberUpdated(updated);
+      this.store.cancelDeliveriesForMember(postMember.id);
+      if (postSwarm.mode === 'direct-worker') {
+        try {
+          this.hooks.onDirectWorkerFinished?.({
+            swarmId: postSwarm.id,
+            member: updated ?? postMember,
+            result: {
+              ...result,
+              status: 'failed',
+              error: result.error ?? 'Worker turn was aborted.',
+            },
+          });
+        } catch {
+          // Isolate completion callback failures from scheduler state machine.
+        }
+      }
+      return;
+    }
+
+    // status === 'failed'
+    this.handleFailedTurnOutcome(postSwarm, postMember, result);
+  }
+
+  private failMemberRunBeforeStart(
+    swarm: SwarmRecord,
+    member: SwarmMemberInternalRecord,
+    entry: ActiveMemberRun,
+    errorMessage: string,
+  ): void {
+    if (this.store.isClosed()) return;
+    this.store.cancelDeliveriesForMember(member.id);
+    const updated = this.store.updateMember(member.id, {
+      state: 'stopped',
+      stopReason: 'failure',
+      activeRunId: null,
+      queuePosition: null,
+      blockedBy: null,
+      lastError: errorMessage,
+    });
+    const finalMember = updated ?? member;
+    if (updated) this.emitMemberUpdated(updated);
+    if (swarm.mode === 'direct-worker') {
+      try {
+        this.hooks.onDirectWorkerFinished?.({
+          swarmId: swarm.id,
+          member: finalMember,
+          result: {
+            runId: entry.runId,
+            status: 'failed',
+            error: errorMessage,
+          },
+        });
+      } catch {
+        // Isolate completion callback failures from scheduler state machine.
+      }
+    }
+  }
+
+  private handleFailedTurnOutcome(
+    swarm: SwarmRecord,
+    member: SwarmMemberInternalRecord,
+    result: WorkerRunResult,
+  ): void {
+    if (this.store.isClosed()) return;
+    const errorMessage = result.error?.trim() || 'Worker turn failed.';
+    this.store.cancelDeliveriesForMember(member.id);
+    const updated = this.store.updateMember(member.id, {
+      state: 'stopped',
+      stopReason: 'failure',
+      activeRunId: null,
+      queuePosition: null,
+      blockedBy: null,
+      ...(result.sessionId ? { runtimeSessionId: result.sessionId } : {}),
+      lastError: errorMessage,
+    });
+    const finalMember = updated ?? member;
+    if (updated) this.emitMemberUpdated(updated);
+    if (swarm.mode === 'direct-worker') {
+      try {
+        this.hooks.onDirectWorkerFinished?.({
+          swarmId: swarm.id,
+          member: finalMember,
+          result: { ...result, status: 'failed', error: errorMessage },
+        });
+      } catch {
+        // Isolate completion callback failures from scheduler state machine.
+      }
+    }
+  }
+
+  private buildTurnPrompt(
+    swarm: SwarmRecord,
+    member: SwarmMemberInternalRecord,
+    workspacePath: string,
+    claimed: readonly ClaimedDeliveryBatchItem[],
+  ): string {
+    const first = claimed[0];
+    const briefItem = claimed.find((c) => c.message.kind === 'brief');
+    const hasCompletedBefore =
+      this.memberLastCompletedSeq.has(member.id) ||
+      this.store.hasDeliveredDeliveryForMember(member.id);
+    const isInitialBrief = briefItem !== undefined && !hasCompletedBefore;
+
+    if (swarm.mode === 'direct-worker') {
+      return formatDirectWorkerPrompt({
+        title: swarm.title,
+        goal: briefItem?.message.body ?? first?.message.body ?? member.brief,
+        workerName: member.name,
+        workspacePath,
+        workspaceKind: member.workspaceKind,
+        ...(member.branch ? { branch: member.branch } : {}),
+        access: member.access,
+      });
+    }
+
+    if (isInitialBrief && briefItem) {
+      const parentName = member.parentMemberId
+        ? this.store.getMemberInternal(member.parentMemberId)?.name
+        : undefined;
+      const additionalMessages = claimed
+        .filter((c) => c.delivery.id !== briefItem.delivery.id)
+        .map((c) => c.message);
+      return formatTeamInitialBriefPrompt({
+        swarmTitle: swarm.title,
+        swarmGoal: swarm.goal,
+        memberName: member.name,
+        role: member.role,
+        workspacePath,
+        workspaceKind: member.workspaceKind,
+        ...(member.branch ? { branch: member.branch } : {}),
+        access: member.access,
+        brief: member.brief,
+        briefSeq: briefItem.message.seq,
+        ...(parentName ? { parentName } : {}),
+        ...(additionalMessages.length > 0 ? { additionalMessages } : {}),
+      });
+    }
+
+    return formatInboxBatchPrompt({
+      swarmTitle: swarm.title,
+      memberName: member.name,
+      role: member.role,
+      messages: claimed.map((c) => c.message),
+    });
+  }
+
+  /**
+   * Manually stops or kills a single member's active/queued run:
+   * - Cancels queued waiter immediately (releases nothing since no slot was held).
+   * - Fails-closed all pending decisions for that member.
+   * - Invokes `handle.cancel(...)` on active runs and releases `SlotLease` ONLY after confirmed exit!
+   */
+  async cancelMemberRun(
+    memberId: string,
+    kind: 'manual' | 'killed',
+  ): Promise<{ readonly confirmed: boolean }> {
+    this.decisionInbox.cancelPendingForMember(
+      memberId,
+      kind === 'killed' ? 'member_killed' : 'member_stopped',
+    );
+    const active =
+      this.activeRuns.get(memberId) ?? this.unconfirmedRuns.get(memberId);
+    if (!active) {
+      return { confirmed: true };
+    }
+
+    active.stopKind = kind;
+    active.controller.abort();
+
+    if (active.cancelQueuedWaiter) {
+      active.cancelQueuedWaiter();
+      await active.donePromise.catch(() => undefined);
+      this.unconfirmedRuns.delete(memberId);
+      return { confirmed: true };
+    }
+
+    if (active.handle) {
+      const reason = kind === 'killed' ? 'member_killed' : 'manual_stop';
+      const cancelRes = await active.handle
+        .cancel(reason)
+        .catch(() => ({ confirmed: false }));
+      if (cancelRes.confirmed) {
+        active.cancelConfirmed = true;
+        this.unconfirmedRuns.delete(memberId);
+        active.lease?.release();
+        await active.donePromise.catch(() => undefined);
+        return { confirmed: true };
+      }
+      // Driver has NOT confirmed exit: track in `unconfirmedRuns` and NEVER release `active.lease`!
+      this.unconfirmedRuns.set(memberId, active);
+      return { confirmed: false };
+    }
+
+    // Still in brief window between lease acquire and handle return: wait for `donePromise`
+    // and reflect whether cancellation actually confirmed once `startTurn()` settled.
+    await active.donePromise.catch(() => undefined);
+    const confirmed = !active.handle || active.cancelConfirmed;
+    if (!confirmed) {
+      this.unconfirmedRuns.set(memberId, active);
+    }
+    return { confirmed };
+  }
+
+  /**
+   * Graceful Core shutdown (PR #55 E3 fix):
+   * - Never marks active/queued work as `canceled`!
+   * - Fails-closed pending Swarm decisions (`shutdown`).
+   * - Cancels queued waiters and awaits all active AND previously unconfirmed driver
+   *   `cancel('shutdown')` calls inside a single bounded timeout.
+   * - Reverts ALL `dispatched` deliveries back to `pending` and pauses `working` members
+   *   as `stopped(stopReason = 'restart')` BEFORE `SwarmStore.close()`.
+   */
+  async shutdown(timeoutMs?: number): Promise<{
+    readonly revertedDeliveries: number;
+    readonly pausedMembers: number;
+  }> {
+    this.shuttingDown = true;
+    const effectiveTimeout =
+      timeoutMs && timeoutMs > 0 ? timeoutMs : this.shutdownAbortTimeoutMs;
+
+    this.decisionInbox.cancelAllPending('shutdown');
+
+    const seen = new Set<ActiveMemberRun>();
+    const toAbort: ActiveMemberRun[] = [];
+    for (const active of this.activeRuns.values()) {
+      if (!seen.has(active)) {
+        seen.add(active);
+        toAbort.push(active);
+      }
+    }
+    for (const unconfirmed of this.unconfirmedRuns.values()) {
+      if (!seen.has(unconfirmed)) {
+        seen.add(unconfirmed);
+        toAbort.push(unconfirmed);
+      }
+    }
+
+    const abortCalls: Promise<unknown>[] = [];
+
+    for (const active of toAbort) {
+      active.stopKind = 'shutdown';
+      active.controller.abort();
+      if (active.cancelQueuedWaiter) {
+        active.cancelQueuedWaiter();
+        abortCalls.push(active.donePromise.catch(() => undefined));
+      } else if (active.handle) {
+        const handle = active.handle;
+        const lease = active.lease;
+        abortCalls.push(
+          handle
+            .cancel('shutdown')
+            .then((res) => {
+              if (res.confirmed) {
+                active.cancelConfirmed = true;
+                this.unconfirmedRuns.delete(active.memberId);
+                lease?.release();
+              }
+            })
+            .catch(() => undefined),
+        );
+      } else {
+        abortCalls.push(active.donePromise.catch(() => undefined));
+      }
+    }
+
+    if (abortCalls.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(abortCalls),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, effectiveTimeout);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+
+    // Closed-DB guard: persist shutdown resumption state strictly while DB is still open.
+    if (this.store.isClosed()) {
+      return { revertedDeliveries: 0, pausedMembers: 0 };
+    }
+    return this.store.revertDispatchedToPendingForShutdown();
+  }
+
+  /** Waits for all currently active/queued member runs to settle (deterministic test helper). */
+  async waitForIdle(timeoutMs = 10_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.activeRuns.size > 0 && Date.now() < deadline) {
+      const promises = [...this.activeRuns.values()].map((r) => r.donePromise);
+      await Promise.race([
+        Promise.allSettled(promises),
+        new Promise<void>((resolve) => {
+          const remaining = Math.max(10, deadline - Date.now());
+          const t = setTimeout(resolve, remaining);
+          t.unref?.();
+        }),
+      ]);
+      // Allow microtask rescheduling of follow-up deliveries.
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  }
+}
