@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import type {
   ExternalWorkerProbePublic,
@@ -1539,6 +1540,7 @@ async function testShutdownVsStopKillAndWorktreeRetention(
   const stopKillDir = path.join(rootDir, 'suite7-stop-kill');
   const { workerService: wsB } = createTestWorkerService(stopKillDir);
 
+  let allowCancelConfirm = false;
   let unconfirmedDoneResolve: ((res: WorkerRunResult) => void) | undefined;
   let dirtyWorktreeStarted!: () => void;
   const dirtyStartedPromise = new Promise<void>((r) => {
@@ -1563,8 +1565,11 @@ async function testShutdownVsStopKillAndWorktreeRetention(
     },
     {
       onCancel: async () => {
-        // Simulate unconfirmed cancel first -> SlotLease MUST NOT release until done settles!
-        return { confirmed: false };
+        if (!allowCancelConfirm) {
+          return { confirmed: false };
+        }
+        unconfirmedDoneResolve?.({ runId: 'done', status: 'aborted' });
+        return { confirmed: true };
       },
     },
   );
@@ -1615,23 +1620,37 @@ async function testShutdownVsStopKillAndWorktreeRetention(
       'kill() must mark deliveries as canceled',
     );
 
-    // Release-after-exit invariant check!
+    // Release-after-confirmed-exit invariant check (P0 #1):
+    // Even if `done` resolves `'aborted'` while cancel was NOT confirmed, SlotLease MUST stay held
+    // and member MUST remain tracked in `unconfirmedRuns` until a retryable cancel confirms exit!
     assert.equal(
       wsB.getOccupancySnapshot().globalActive,
       1,
       'SlotLease must NOT release before driver confirms exit',
     );
+    assert.equal(swarmB.scheduler.hasUnconfirmedRun(dirtyDev.id), true);
 
-    // Now resolve the underlying turn -> lease MUST release!
     unconfirmedDoneResolve?.({ runId: 'done', status: 'aborted' });
-    const released = await waitForCondition(
-      () => wsB.getOccupancySnapshot().globalActive === 0,
-      3_000,
-    );
+    await new Promise((r) => setTimeout(r, 40));
     assert.equal(
-      released,
-      true,
-      'SlotLease must release once turn exit settles',
+      wsB.getOccupancySnapshot().globalActive,
+      1,
+      'Unconfirmed cancel MUST keep SlotLease held even if done settles aborted',
+    );
+    assert.equal(swarmB.scheduler.hasUnconfirmedRun(dirtyDev.id), true);
+
+    // Retry cancel now that driver confirms exit -> SlotLease releases cleanly!
+    allowCancelConfirm = true;
+    const retryRes = await swarmB.scheduler.cancelMemberRun(
+      dirtyDev.id,
+      'killed',
+    );
+    assert.equal(retryRes.confirmed, true);
+    assert.equal(swarmB.scheduler.hasUnconfirmedRun(dirtyDev.id), false);
+    assert.equal(
+      wsB.getOccupancySnapshot().globalActive,
+      0,
+      'SlotLease must release once retryable cancel confirms exit',
     );
 
     // deleteSwarm without force MUST retain dirty worktree on disk!
@@ -2445,6 +2464,578 @@ async function testSwarmHttpRoutesEndToEnd(rootDir: string): Promise<void> {
   }
 }
 
+// ============================================================================
+// Suite 11: QA Audit P0/P1 Regressions (#349)
+// ============================================================================
+async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
+  const repoDir = createTempGitRepo(rootDir, 'suite11-repo');
+
+  // --- Regression 1 (P0): Unconfirmed cancel blocks revival, blocks deleteSwarm force cleanup,
+  //     retried on shutdown(), AND startTurn-race cancel returns confirmed=false! ---
+  {
+    const dir1 = path.join(rootDir, 'suite11-unconfirmed');
+    const { workerService: ws1 } = createTestWorkerService(dir1);
+    let cancelAttempts = 0;
+    let confirmOnShutdown = false;
+    let workerStarted!: () => void;
+    const workerStartedPromise = new Promise<void>((r) => {
+      workerStarted = r;
+    });
+    const zombieDriver = createMockWorkerDriver(
+      'builtin',
+      async (req) => {
+        if (req.metadata?.memberName === 'zombie') {
+          workerStarted();
+          return new Promise<WorkerRunResult>(() => {
+            // Never resolves on its own until shutdown retries.
+          });
+        }
+        return { runId: req.runId, status: 'completed', text: 'coord ok' };
+      },
+      {
+        onCancel: async (_runId, reason) => {
+          cancelAttempts += 1;
+          if (reason === 'shutdown' && confirmOnShutdown) {
+            return { confirmed: true };
+          }
+          return { confirmed: false };
+        },
+      },
+    );
+
+    const swarm1 = new SwarmService({
+      dataDir: dir1,
+      workerService: ws1,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: zombieDriver,
+      autoStartMonitor: false,
+    });
+
+    let zombieWorktreePath = '';
+    try {
+      const team = swarm1.startSwarm({
+        mode: 'team',
+        title: 'Zombie Cancel Guard',
+        goal: 'Test unconfirmed cancel guards',
+      });
+      await swarm1.waitForIdle(3_000);
+
+      const added = swarm1.addMembers(team.swarm.id, {
+        name: 'zombie',
+        brief: 'Hang forever',
+        workspace: 'share',
+        profileId: 'builtin:worker',
+      });
+      await workerStartedPromise;
+      const zombie = added.members[0];
+      assert.ok(zombie?.worktreePath);
+      zombieWorktreePath = zombie.worktreePath;
+
+      await swarm1.stopMember(team.swarm.id, zombie.id);
+      assert.equal(swarm1.scheduler.hasUnconfirmedRun(zombie.id), true);
+      assert.equal(ws1.getOccupancySnapshot().globalActive, 1);
+
+      // Revival attempt while unconfirmed MUST NOT spawn a second concurrent turn!
+      swarm1.postUserMessage(team.swarm.id, { text: '@zombie revive attempt' });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(ws1.getOccupancySnapshot().globalActive, 1);
+
+      // deleteSwarm(force: true) MUST STILL RETAIN worktree while worker cancel is unconfirmed!
+      const delRes = await swarm1.deleteSwarm(team.swarm.id, { force: true });
+      assert.ok(
+        delRes.retainedWorktrees.includes(zombieWorktreePath),
+        'deleteSwarm(force:true) MUST retain worktree whose worker cancel is unconfirmed',
+      );
+      assert.equal(existsSync(zombieWorktreePath), true);
+
+      // shutdown() MUST retry cancel('shutdown') on the unconfirmed zombie and release its SlotLease!
+      const attemptsBeforeShutdown = cancelAttempts;
+      confirmOnShutdown = true;
+      await swarm1.shutdown(2_000);
+      assert.ok(
+        cancelAttempts > attemptsBeforeShutdown,
+        'shutdown() must retry handle.cancel("shutdown") on unconfirmed zombie runs',
+      );
+      assert.equal(
+        ws1.getOccupancySnapshot().globalActive,
+        0,
+        'SlotLease must release once shutdown retry confirms exit',
+      );
+    } finally {
+      await swarm1.shutdown().catch(() => undefined);
+      if (zombieWorktreePath && existsSync(zombieWorktreePath)) {
+        try {
+          ws1.workspaceManager.cleanupWorktree({
+            kind: 'share',
+            path: zombieWorktreePath,
+            sourcePath: repoDir,
+            lifecycle: 'retained',
+            hasActiveOwner: false,
+            force: true,
+          });
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      await ws1.close();
+    }
+  }
+
+  // --- Regression 2 (P0): workspacePath / workspace_path validation ---
+  {
+    const dir2 = path.join(rootDir, 'suite11-wspath');
+    const { workerService: ws2 } = createTestWorkerService(dir2);
+    const swarm2 = new SwarmService({
+      dataDir: dir2,
+      workerService: ws2,
+      getDefaultWorkspaceDir: () => repoDir,
+      autoStartMonitor: false,
+    });
+    try {
+      // Protected ~/.minimax directory MUST be rejected with 400 INVALID_WORKSPACE_PATH!
+      assert.throws(
+        () =>
+          swarm2.startSwarm({
+            mode: 'direct-worker',
+            goal: 'escape to minimax profile',
+            workspacePath: path.join(homedir(), '.minimax'),
+          }),
+        /INVALID_WORKSPACE_PATH|protected/iu,
+      );
+      // Non-existent path rejected!
+      assert.throws(
+        () =>
+          swarm2.startSwarm({
+            mode: 'direct-worker',
+            goal: 'missing dir',
+            workspacePath: path.join(rootDir, 'does-not-exist-99999'),
+          }),
+        /INVALID_WORKSPACE_PATH|does not exist/iu,
+      );
+      // File path (not directory) rejected!
+      assert.throws(
+        () =>
+          swarm2.startSwarm({
+            mode: 'direct-worker',
+            goal: 'file not dir',
+            workspacePath: path.join(repoDir, 'README.md'),
+          }),
+        /INVALID_WORKSPACE_PATH|must be an existing directory/iu,
+      );
+      // Null byte rejected!
+      assert.throws(
+        () =>
+          swarm2.startSwarm({
+            mode: 'direct-worker',
+            goal: 'null byte',
+            workspacePath: `${repoDir}\0bad`,
+          }),
+        /INVALID_WORKSPACE_PATH|null bytes/iu,
+      );
+    } finally {
+      await swarm2.shutdown();
+      await ws2.close();
+    }
+  }
+
+  // --- Regression 3 (P1): finishSwarm cancels active worker BEFORE worktree snapshot & reflow ---
+  {
+    const dir3 = path.join(rootDir, 'suite11-finish-cancel');
+    const { workerService: ws3 } = createTestWorkerService(dir3);
+    let activeWorkerStarted!: () => void;
+    const activeWorkerStartedPromise = new Promise<void>((r) => {
+      activeWorkerStarted = r;
+    });
+    let activeWorkerCancelled = false;
+    let cancelCompletedBeforeReflow = false;
+    const finishReflows: SwarmCompletionReflowPayload[] = [];
+
+    const finishDriver = createMockWorkerDriver(
+      'builtin',
+      async (req, _hooks, signal) => {
+        if (req.metadata?.memberName === 'long-worker') {
+          activeWorkerStarted();
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) {
+              resolve();
+              return;
+            }
+            signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return { runId: req.runId, status: 'aborted' };
+        }
+        return {
+          runId: req.runId,
+          status: 'completed',
+          sessionId: 'sess-finish-coord',
+          text: 'coord ready',
+        };
+      },
+      {
+        onCancel: async () => {
+          await new Promise((r) => setTimeout(r, 30));
+          activeWorkerCancelled = true;
+          return { confirmed: true };
+        },
+      },
+    );
+
+    const swarm3 = new SwarmService({
+      dataDir: dir3,
+      workerService: ws3,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: finishDriver,
+      autoStartMonitor: false,
+      onCompletionReflow: (payload) => {
+        cancelCompletedBeforeReflow = activeWorkerCancelled;
+        finishReflows.push(payload);
+      },
+    });
+    try {
+      const team3 = swarm3.startSwarm({
+        mode: 'team',
+        title: 'Finish Cancel Test',
+        goal: 'Ensure finish cancels active workers before reflow',
+      });
+      await swarm3.waitForIdle(3_000);
+
+      const added = swarm3.addMembers(team3.swarm.id, {
+        name: 'long-worker',
+        brief: 'Run long task',
+        workspace: 'share',
+        profileId: 'builtin:worker',
+      });
+      await activeWorkerStartedPromise;
+
+      await swarm3.finishSwarm(team3.swarm.id, 'Finished early');
+      assert.equal(activeWorkerCancelled, true);
+      assert.equal(
+        cancelCompletedBeforeReflow,
+        true,
+        'Active worker MUST be cancelled and awaited BEFORE worktree snapshot & reflow',
+      );
+      assert.equal(finishReflows.length, 1);
+
+      const finalWorker = swarm3
+        .getSwarmSnapshot(team3.swarm.id)
+        .members.find((m) => m.id === added.members[0]?.id);
+      assert.equal(finalWorker?.state, 'stopped');
+      assert.equal(finalWorker?.stopReason, 'completed');
+
+      // Regression 6: mutating executeSwarmTool on finished swarm MUST reject 409 SWARM_NOT_ACTIVE!
+      await assert.rejects(
+        swarm3.executeSwarmTool('sess-finish-coord', {
+          action: 'add',
+          name: 'late',
+          brief: 'too late',
+        }),
+        { code: 'SWARM_NOT_ACTIVE', status: 409 },
+      );
+      const statusStillAllowed = await swarm3.executeSwarmTool(
+        'sess-finish-coord',
+        { action: 'status' },
+      );
+      assert.ok(statusStillAllowed.snapshot);
+    } finally {
+      await swarm3.shutdown();
+      await ws3.close();
+    }
+  }
+
+  // --- Regression 4 (P1): switchMemberModel switching lock + cross-external-backend session reset ---
+  {
+    const dir4 = path.join(rootDir, 'suite11-switch-ext');
+    const extClaude: WorkerProfile = {
+      id: 'ext-claude-acp',
+      name: 'Claude ACP',
+      enabled: true,
+      roleHint: 'worker',
+      costTier: 'medium',
+      target: {
+        kind: 'external',
+        backendId: 'acp:claude',
+        authMode: 'api-key',
+        access: 'read-write',
+        sandboxMode: 'workspace-write',
+        approvalPolicy: 'host-interactive',
+      },
+    };
+    const extCodex: WorkerProfile = {
+      id: 'ext-codex-acp',
+      name: 'Codex ACP',
+      enabled: true,
+      roleHint: 'worker',
+      costTier: 'medium',
+      target: {
+        kind: 'external',
+        backendId: 'acp:codex',
+        authMode: 'api-key',
+        access: 'read-write',
+        sandboxMode: 'workspace-write',
+        approvalPolicy: 'host-interactive',
+      },
+    };
+    const settings4: WorkerSettings = {
+      ...createDefaultWorkerSettings(),
+      customProfiles: [extClaude, extCodex],
+    };
+    const { workerService: ws4 } = createTestWorkerService(dir4, {
+      workerSettings: settings4,
+      externalProbes: [
+        {
+          backendId: 'acp:claude',
+          available: true,
+          healthy: true,
+          authStatus: 'ready',
+          supportsDynamicModel: true,
+          supportsEffort: true,
+          checkedAt: new Date().toISOString(),
+        },
+        {
+          backendId: 'acp:codex',
+          available: true,
+          healthy: true,
+          authStatus: 'ready',
+          supportsDynamicModel: true,
+          supportsEffort: true,
+          checkedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    await ws4.probeAdaptersPublic();
+
+    let slowSelectRelease!: () => void;
+    let slowSelectStarted!: () => void;
+    const slowSelectStartedPromise = new Promise<void>((r) => {
+      slowSelectStarted = r;
+    });
+    let currentModel = {
+      providerId: 'minimax',
+      modelId: 'MiniMax-M2.5',
+      selected: true,
+    };
+    const slowCli: BuiltinPiCliServiceLike = {
+      createSession: async () => ({ sessionId: 'sess-slow' }),
+      listModels: async () => [currentModel],
+      selectModel: async (input) => {
+        slowSelectStarted();
+        await new Promise<void>((r) => {
+          slowSelectRelease = r;
+        });
+        currentModel = {
+          providerId: input.providerId,
+          modelId: input.modelId,
+          selected: true,
+        };
+        return true;
+      },
+      sendMessage: async () => ({ ok: true, source: [{ dataJson: '[DONE]' }] }),
+      abortSession: async () => ({ success: true }),
+    };
+
+    const extMockDriver = createMockWorkerDriver('external', async (req) => ({
+      runId: req.runId,
+      status: 'completed',
+      sessionId: `ext-sess-${req.target.kind === 'external' ? req.target.backendId : 'x'}`,
+      text: 'ext ok',
+    }));
+    const builtinMockDriver = createMockWorkerDriver(
+      'builtin',
+      async (req) => ({
+        runId: req.runId,
+        status: 'completed',
+        sessionId: 'sess-slow',
+        text: 'builtin ok',
+      }),
+    );
+
+    const swarm4 = new SwarmService({
+      dataDir: dir4,
+      workerService: ws4,
+      getDefaultWorkspaceDir: () => repoDir,
+      getLiveCliService: () => slowCli,
+      builtinDriverOverride: builtinMockDriver,
+      externalDriver: extMockDriver,
+      autoStartMonitor: false,
+    });
+    try {
+      const team4 = swarm4.startSwarm({
+        mode: 'team',
+        title: 'Switch Race & Ext Reset',
+        goal: 'Test switch lock and acp:claude -> acp:codex session reset',
+      });
+      await swarm4.waitForIdle(3_000);
+
+      // Part 4a: acp:claude -> acp:codex (both external-acp) MUST reset runtimeSessionId!
+      const extAdded = swarm4.addMembers(team4.swarm.id, {
+        name: 'ext-dev',
+        brief: 'Run on claude',
+        profileId: 'ext-claude-acp',
+      });
+      await swarm4.waitForIdle(3_000);
+      const extDevId = extAdded.members[0]?.id;
+      assert.ok(extDevId);
+      assert.equal(
+        swarm4.store.getMemberInternal(extDevId)?.runtimeSessionId,
+        'ext-sess-acp:claude',
+      );
+
+      const switchedExt = await swarm4.switchMemberModel(
+        team4.swarm.id,
+        extDevId,
+        { profileId: 'ext-codex-acp' },
+      );
+      assert.equal(switchedExt.profileId, 'ext-codex-acp');
+      assert.equal(
+        switchedExt.runtimeSessionId,
+        undefined,
+        'Switching acp:claude -> acp:codex MUST clear stale runtimeSessionId',
+      );
+
+      // Part 4b: Concurrent switchMemberModel while slow selectModel is in flight rejects 409 MEMBER_BUSY!
+      const biAdded = swarm4.addMembers(team4.swarm.id, {
+        name: 'bi-dev',
+        brief: 'Run builtin',
+        profileId: 'builtin:worker',
+      });
+      await swarm4.waitForIdle(3_000);
+      const biId = biAdded.members[0]?.id;
+      assert.ok(biId);
+
+      const inFlightSwitch = swarm4.switchMemberModel(team4.swarm.id, biId, {
+        profileId: 'builtin:bunny',
+      });
+      await slowSelectStartedPromise;
+
+      await assert.rejects(
+        swarm4.switchMemberModel(team4.swarm.id, biId, {
+          profileId: 'builtin:worker',
+        }),
+        { code: 'MEMBER_BUSY', status: 409 },
+      );
+
+      slowSelectRelease();
+      const finishedSwitch = await inFlightSwitch;
+      assert.equal(finishedSwitch.profileId, 'builtin:bunny');
+    } finally {
+      await swarm4.shutdown();
+      await ws4.close();
+    }
+  }
+
+  // --- Regression 5 (P1): Concurrent allow-once resolutions coalesce resumeFromWaiting() ---
+  {
+    const dir5 = path.join(rootDir, 'suite11-coalesce-resume');
+    const settings5: WorkerSettings = {
+      ...createDefaultWorkerSettings(),
+      concurrency: {
+        ...createDefaultWorkerSettings().concurrency,
+        globalMaxConcurrent: 1,
+      },
+    };
+    const { workerService: ws5 } = createTestWorkerService(dir5, {
+      workerSettings: settings5,
+    });
+
+    let releaseWorkerB!: () => void;
+    let workerBStarted!: () => void;
+    const workerBStartedPromise = new Promise<void>((r) => {
+      workerBStarted = r;
+    });
+    let repliesA: [string, string] | undefined;
+
+    const coalDriver = createMockWorkerDriver(
+      'builtin',
+      async (req, hooks) => {
+        if (req.metadata?.memberName === 'dual-a') {
+          const [r1, r2] = await Promise.all([
+            hooks.requestPermission(
+              {
+                requestId: 'dual-1',
+                toolName: 'bash',
+                target: 'cmd1',
+                action: 'bash',
+              },
+              req.signal,
+            ),
+            hooks.requestPermission(
+              {
+                requestId: 'dual-2',
+                toolName: 'bash',
+                target: 'cmd2',
+                action: 'bash',
+              },
+              req.signal,
+            ),
+          ]);
+          repliesA = [r1, r2];
+          return { runId: req.runId, status: 'completed', text: `${r1},${r2}` };
+        }
+        workerBStarted();
+        await new Promise<void>((r) => {
+          releaseWorkerB = r;
+        });
+        return { runId: req.runId, status: 'completed', text: 'b done' };
+      },
+      { waitingSlotPolicy: 'release-all' },
+    );
+
+    const swarm5 = new SwarmService({
+      dataDir: dir5,
+      workerService: ws5,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: coalDriver,
+      autoStartMonitor: false,
+    });
+    try {
+      const sA = swarm5.startSwarm({
+        mode: 'direct-worker',
+        goal: 'Dual concurrent approvals',
+        workerName: 'dual-a',
+        profileId: 'builtin:worker',
+      });
+      const bothPending = await waitForCondition(
+        () =>
+          swarm5.listDecisions(sA.swarm.id, { pendingOnly: true }).length === 2,
+        5_000,
+      );
+      assert.equal(bothPending, true);
+
+      // Occupy the single global slot with Worker B so both resumes MUST queue!
+      swarm5.startSwarm({
+        mode: 'direct-worker',
+        goal: 'Hold slot',
+        workerName: 'holder-b',
+        profileId: 'builtin:worker',
+      });
+      await workerBStartedPromise;
+
+      const decs = swarm5.listDecisions(sA.swarm.id, { pendingOnly: true });
+      const d1 = decs[0];
+      const d2 = decs[1];
+      assert.ok(d1 && d2);
+
+      // Resolve BOTH with 'allow-once' simultaneously while slot is saturated!
+      swarm5.resolveDecision(sA.swarm.id, d1.id, 'allow-once');
+      swarm5.resolveDecision(sA.swarm.id, d2.id, 'allow-once');
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Release Worker B -> coalesced resume succeeds for BOTH approvals!
+      releaseWorkerB();
+      await swarm5.waitForIdle(5_000);
+
+      assert.deepEqual(
+        repliesA,
+        ['allow-once', 'allow-once'],
+        'Both concurrent allow-once approvals MUST succeed without resumeFromWaiting collision',
+      );
+    } finally {
+      await swarm5.shutdown();
+      await ws5.close();
+    }
+  }
+}
+
 async function main(): Promise<void> {
   // Strip inherited host data dirs, credentials, and Git repo selectors before running!
   for (const key of HOST_ISOLATION_ENV_KEYS) {
@@ -2505,6 +3096,10 @@ async function main(): Promise<void> {
     {
       name: '10. Core HTTP /v1/swarms/* routes & Bunny main conversation completion reflow E2E',
       fn: () => testSwarmHttpRoutesEndToEnd(rootDir),
+    },
+    {
+      name: '11. QA audit P0/P1 regressions (unconfirmed cancel/shutdown retry, workspacePath guard, finishSwarm cancel order, switch lock + ext session reset, coalesced concurrent resume)',
+      fn: () => testQaAuditP0P1Regressions(rootDir),
     },
   ];
 

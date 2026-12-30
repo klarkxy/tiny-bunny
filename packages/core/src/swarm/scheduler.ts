@@ -50,6 +50,7 @@ export interface SwarmSchedulerHooks {
     readonly postedDuringRun: boolean;
     readonly diffStat?: string;
   }) => void;
+  readonly isMemberSwitching?: (memberId: string) => boolean;
 }
 
 export interface SwarmSchedulerOptions {
@@ -90,12 +91,22 @@ const GIT_ENV_STRIP_KEYS = [
   'GIT_OBJECT_DIRECTORY',
   'GIT_ALTERNATE_OBJECT_DIRECTORIES',
   'GIT_PREFIX',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
 ] as const;
 
 function buildCleanGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of GIT_ENV_STRIP_KEYS) {
     delete env[key];
+    if (process.platform === 'win32') {
+      const lower = key.toLowerCase();
+      for (const existing of Object.keys(env)) {
+        if (existing.toLowerCase() === lower) {
+          delete env[existing];
+        }
+      }
+    }
   }
   return env;
 }
@@ -207,6 +218,8 @@ export class SwarmScheduler {
   private externalDriverResolver?: ExternalWorkerDriverResolver;
 
   private readonly activeRuns = new Map<string, ActiveMemberRun>();
+  /** Tracks runs whose cancellation was NOT confirmed by the driver (retried by cancel/shutdown; blocks revival & worktree cleanup). */
+  private readonly unconfirmedRuns = new Map<string, ActiveMemberRun>();
   private readonly memberLastCompletedSeq = new Map<string, number>();
   private shuttingDown = false;
 
@@ -239,7 +252,11 @@ export class SwarmScheduler {
   }
 
   isMemberActiveOrQueued(memberId: string): boolean {
-    return this.activeRuns.has(memberId);
+    return this.activeRuns.has(memberId) || this.unconfirmedRuns.has(memberId);
+  }
+
+  hasUnconfirmedRun(memberId: string): boolean {
+    return this.unconfirmedRuns.has(memberId);
   }
 
   /** Marks that a team member explicitly posted to the board during its active turn. */
@@ -290,7 +307,12 @@ export class SwarmScheduler {
    */
   scheduleMember(swarmId: string, memberId: string): void {
     if (this.shuttingDown || this.store.isClosed()) return;
-    if (this.activeRuns.has(memberId)) return;
+    if (this.activeRuns.has(memberId) || this.unconfirmedRuns.has(memberId)) {
+      return;
+    }
+    if (this.hooks.isMemberSwitching?.(memberId)) {
+      return;
+    }
 
     const swarm = this.store.getSwarm(swarmId);
     if (swarm?.status !== 'active') return;
@@ -610,16 +632,12 @@ export class SwarmScheduler {
         .catch(() => ({ confirmed: false }));
       if (cancelRes.confirmed) {
         entry.cancelConfirmed = true;
+        this.unconfirmedRuns.delete(member.id);
         lease.release();
       } else {
-        // Release ONLY if the underlying turn later exits cleanly without an unconfirmed failure.
-        void handle.done
-          .then((lateRes) => {
-            if (lateRes.status !== 'failed') {
-              lease.release();
-            }
-          })
-          .catch(() => undefined);
+        // Strict release-after-confirmed-exit: keep in `unconfirmedRuns` and retain SlotLease
+        // until a retryable cancel()/shutdown() receives `{ confirmed: true }`.
+        this.unconfirmedRuns.set(member.id, entry);
       }
       return;
     }
@@ -641,21 +659,19 @@ export class SwarmScheduler {
     }
 
     entry.phase = 'finishing';
-    // Strict release-after-exit invariant:
+    // Strict release-after-confirmed-exit invariant:
     // - Normal turn finish (`!entry.stopKind`): release lease.
-    // - Confirmed cancel (`entry.cancelConfirmed`): release lease.
-    // - Unconfirmed cancel where `done` later genuinely exits (`result.status !== 'failed'`): release lease.
-    // - Unconfirmed cancel where `done` resolved `status: 'failed'` (e.g. runtime refused abort):
-    //   DO NOT release `SlotLease` prematurely while the underlying process may still run!
-    if (
-      !entry.stopKind ||
-      entry.cancelConfirmed ||
-      result.status !== 'failed'
-    ) {
+    // - Cancelled turn (`entry.stopKind !== undefined`): release lease ONLY if `entry.cancelConfirmed === true`!
+    //   If cancellation was NOT confirmed, retain both `SlotLease` and `unconfirmedRuns` entry so
+    //   revival/worktree-cleanup stay blocked and subsequent cancel()/shutdown() can retry safely.
+    if (!entry.stopKind || entry.cancelConfirmed) {
+      this.unconfirmedRuns.delete(member.id);
       lease.release();
+    } else {
+      this.unconfirmedRuns.set(member.id, entry);
     }
 
-    // Never touch a closed store or overwrite newer generations / shutdown / manual stop state!
+    // Never touch a closed store or overwrite newer generations / shutdown / manual stop / terminal swarm state!
     if (this.shuttingDown || this.store.isClosed()) {
       return;
     }
@@ -665,7 +681,7 @@ export class SwarmScheduler {
 
     const postMember = this.store.getMemberInternal(member.id);
     const postSwarm = this.store.getSwarm(latestSwarm.id);
-    if (!postMember || !postSwarm) return;
+    if (!postMember || postSwarm?.status !== 'active') return;
 
     if (
       entry.stopKind === 'manual' ||
@@ -887,7 +903,8 @@ export class SwarmScheduler {
       memberId,
       kind === 'killed' ? 'member_killed' : 'member_stopped',
     );
-    const active = this.activeRuns.get(memberId);
+    const active =
+      this.activeRuns.get(memberId) ?? this.unconfirmedRuns.get(memberId);
     if (!active) {
       return { confirmed: true };
     }
@@ -898,6 +915,7 @@ export class SwarmScheduler {
     if (active.cancelQueuedWaiter) {
       active.cancelQueuedWaiter();
       await active.donePromise.catch(() => undefined);
+      this.unconfirmedRuns.delete(memberId);
       return { confirmed: true };
     }
 
@@ -908,25 +926,32 @@ export class SwarmScheduler {
         .catch(() => ({ confirmed: false }));
       if (cancelRes.confirmed) {
         active.cancelConfirmed = true;
+        this.unconfirmedRuns.delete(memberId);
         active.lease?.release();
         await active.donePromise.catch(() => undefined);
         return { confirmed: true };
       }
-      // Driver has NOT confirmed exit: do NOT release `active.lease` prematurely!
+      // Driver has NOT confirmed exit: track in `unconfirmedRuns` and NEVER release `active.lease`!
+      this.unconfirmedRuns.set(memberId, active);
       return { confirmed: false };
     }
 
-    // Still in brief window between lease acquire and handle return: wait for `donePromise`.
+    // Still in brief window between lease acquire and handle return: wait for `donePromise`
+    // and reflect whether cancellation actually confirmed once `startTurn()` settled.
     await active.donePromise.catch(() => undefined);
-    return { confirmed: true };
+    const confirmed = !active.handle || active.cancelConfirmed;
+    if (!confirmed) {
+      this.unconfirmedRuns.set(memberId, active);
+    }
+    return { confirmed };
   }
 
   /**
    * Graceful Core shutdown (PR #55 E3 fix):
    * - Never marks active/queued work as `canceled`!
    * - Fails-closed pending Swarm decisions (`shutdown`).
-   * - Cancels queued waiters and awaits all active driver `cancel('shutdown')` calls
-   *   inside a single bounded timeout.
+   * - Cancels queued waiters and awaits all active AND previously unconfirmed driver
+   *   `cancel('shutdown')` calls inside a single bounded timeout.
    * - Reverts ALL `dispatched` deliveries back to `pending` and pauses `working` members
    *   as `stopped(stopReason = 'restart')` BEFORE `SwarmStore.close()`.
    */
@@ -940,10 +965,24 @@ export class SwarmScheduler {
 
     this.decisionInbox.cancelAllPending('shutdown');
 
-    const activeList = [...this.activeRuns.values()];
+    const seen = new Set<ActiveMemberRun>();
+    const toAbort: ActiveMemberRun[] = [];
+    for (const active of this.activeRuns.values()) {
+      if (!seen.has(active)) {
+        seen.add(active);
+        toAbort.push(active);
+      }
+    }
+    for (const unconfirmed of this.unconfirmedRuns.values()) {
+      if (!seen.has(unconfirmed)) {
+        seen.add(unconfirmed);
+        toAbort.push(unconfirmed);
+      }
+    }
+
     const abortCalls: Promise<unknown>[] = [];
 
-    for (const active of activeList) {
+    for (const active of toAbort) {
       active.stopKind = 'shutdown';
       active.controller.abort();
       if (active.cancelQueuedWaiter) {
@@ -958,6 +997,7 @@ export class SwarmScheduler {
             .then((res) => {
               if (res.confirmed) {
                 active.cancelConfirmed = true;
+                this.unconfirmedRuns.delete(active.memberId);
                 lease?.release();
               }
             })

@@ -73,6 +73,10 @@ export class SwarmDecisionInbox {
   private readonly hooks: SwarmDecisionInboxHooks;
   private readonly pendingWaiters = new Map<string, PendingWaiter>();
   private readonly pendingCountByLease = new WeakMap<SlotLease, number>();
+  private readonly inFlightResumeByLease = new WeakMap<
+    SlotLease,
+    Promise<void>
+  >();
 
   constructor(options: SwarmDecisionInboxOptions) {
     this.store = options.store;
@@ -97,6 +101,31 @@ export class SwarmDecisionInbox {
     } catch {
       // Never allow observer errors to break permission gating.
     }
+  }
+
+  /**
+   * Coalesces concurrent `resumeFromWaiting()` calls on the same `SlotLease` so two
+   * simultaneous `'allow-once'` resolutions share one atomic slot reacquisition instead of
+   * tripping `WorkerConcurrencyScheduler`'s single-in-flight-resume guard.
+   */
+  private resumeLeaseCoalesced(
+    lease: SlotLease,
+    turnSignal?: AbortSignal,
+  ): Promise<void> {
+    const existing = this.inFlightResumeByLease.get(lease);
+    if (existing) {
+      return existing;
+    }
+    const promise = lease
+      .resumeFromWaiting(turnSignal)
+      .then(() => undefined)
+      .finally(() => {
+        if (this.inFlightResumeByLease.get(lease) === promise) {
+          this.inFlightResumeByLease.delete(lease);
+        }
+      });
+    this.inFlightResumeByLease.set(lease, promise);
+    return promise;
   }
 
   listDecisions(
@@ -289,7 +318,7 @@ export class SwarmDecisionInbox {
         }
         if (reply === 'allow-once' || remaining === 0) {
           try {
-            await lease.resumeFromWaiting(turnSignal);
+            await this.resumeLeaseCoalesced(lease, turnSignal);
           } catch {
             // Failed or aborted while reacquiring slots -> fail-closed deny.
             return 'deny';
