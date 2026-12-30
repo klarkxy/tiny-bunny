@@ -24,7 +24,7 @@ import {
 } from '../process-manager.js';
 import {
   assertClaudeCompliance,
-  assertValidExtraArgs,
+  assertSafeExtraArgsForBackend,
   BoundedLineSplitter,
   buildChildEnvHygienePatch,
   DEFAULT_DIAGNOSTIC_RING_BYTES,
@@ -32,7 +32,6 @@ import {
   detectRateLimitInfo,
   type ExternalCommandOverride,
   isAgyIdeShimFile,
-  isClaudeBackendId,
   mergeAdapterEnv,
   probeExternalCommand,
   redactWorkerText,
@@ -56,13 +55,9 @@ interface CliNdjsonDescriptor {
     request: ExternalTurnRequest,
     effectiveAccess: WorkerAccessMode,
   ) => readonly string[];
+  /** Positional arguments appended strictly AFTER `extraArgs` (e.g. `'-'` stdin marker for `codex exec`). */
+  readonly trailingArgs?: readonly string[];
 }
-
-const CLAUDE_FORBIDDEN_EXTRA_ARGS = new Set([
-  '--no-bare',
-  '--dangerously-skip-permissions',
-  '--allow-dangerously-skip-permissions',
-]);
 
 export const CLI_NDJSON_DESCRIPTORS: Readonly<
   Record<CliNdjsonBackendId, CliNdjsonDescriptor>
@@ -97,10 +92,10 @@ export const CLI_NDJSON_DESCRIPTORS: Readonly<
       if (req.target.model?.modelId) {
         args.push('-m', req.target.model.modelId);
       }
-      // Read prompt from stdin (`-`), which is closed immediately after writing.
-      args.push('-');
       return args;
     },
+    // Positional `-` (read prompt from stdin) must appear AFTER any `extraArgs` flags (#347 #5).
+    trailingArgs: ['-'],
   },
   'cli-ndjson:claude': {
     backendId: 'cli-ndjson:claude',
@@ -284,11 +279,9 @@ export class CliNdjsonAdapter implements ExternalAgentAdapter {
       effectiveEnv,
     );
 
-    const validatedExtraArgs = assertValidExtraArgs(
+    const validatedExtraArgs = assertSafeExtraArgsForBackend(
+      this.backendId,
       request.target.extraArgs,
-      isClaudeBackendId(this.backendId)
-        ? CLAUDE_FORBIDDEN_EXTRA_ARGS
-        : undefined,
     );
 
     const rawCommand = this.commandOverride?.command ?? this.descriptor.command;
@@ -330,7 +323,12 @@ export class CliNdjsonAdapter implements ExternalAgentAdapter {
 
     const baseArgs = this.commandOverride?.baseArgs ?? [];
     const descriptorArgs = this.descriptor.buildArgs(request, effectiveAccess);
-    const spawnArgs = [...baseArgs, ...descriptorArgs, ...validatedExtraArgs];
+    const spawnArgs = [
+      ...baseArgs,
+      ...descriptorArgs,
+      ...validatedExtraArgs,
+      ...(this.descriptor.trailingArgs ?? []),
+    ];
 
     const childEnv = mergeAdapterEnv(
       buildChildEnvHygienePatch(),
@@ -683,7 +681,10 @@ export class CliNdjsonAdapter implements ExternalAgentAdapter {
       done,
       cancel: async (reason?: string) => {
         const res = await cancelTurn(reason);
-        await done.catch(() => undefined);
+        if (res.confirmed) {
+          this.activeHandles.delete(request.runId);
+          await done.catch(() => undefined);
+        }
         return res;
       },
     };
@@ -693,8 +694,14 @@ export class CliNdjsonAdapter implements ExternalAgentAdapter {
 
   async dispose(reason = 'cli_ndjson_adapter_disposed'): Promise<void> {
     this.disposed = true;
-    const handles = [...this.activeHandles.values()];
-    await Promise.allSettled(handles.map((h) => h.cancel(reason)));
-    this.activeHandles.clear();
+    const entries = [...this.activeHandles.entries()];
+    await Promise.allSettled(
+      entries.map(async ([runId, handle]) => {
+        const res = await handle.cancel(reason);
+        if (res.confirmed) {
+          this.activeHandles.delete(runId);
+        }
+      }),
+    );
   }
 }

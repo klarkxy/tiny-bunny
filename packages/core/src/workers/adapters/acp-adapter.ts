@@ -48,7 +48,7 @@ import type {
 import { resolveWindowsSafeCommand } from '../process-manager.js';
 import {
   assertClaudeCompliance,
-  assertValidExtraArgs,
+  assertSafeExtraArgsForBackend,
   buildChildEnvHygienePatch,
   buildTimeoutAbortSignal,
   createJsonRpcStdioBridge,
@@ -60,7 +60,6 @@ import {
   type ExternalCommandOverride,
   formatSimpleUnifiedDiff,
   isAgyIdeShimFile,
-  isClaudeBackendId,
   isMutatingToolRequest,
   mergeAdapterEnv,
   normalizeSafeRelativePath,
@@ -154,12 +153,6 @@ export interface AcpWorkerAdapterOptions {
   /** Optional hook receiving non-JSON stdout lines filtered before `ndJsonStream`. */
   readonly onFilteredStdoutLine?: (line: string) => void;
 }
-
-const CLAUDE_FORBIDDEN_EXTRA_ARGS = new Set([
-  '--no-bare',
-  '--dangerously-skip-permissions',
-  '--allow-dangerously-skip-permissions',
-]);
 
 function safeEmitStream(
   hooks: WorkerDriverHooks,
@@ -528,11 +521,9 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       effectiveEnv,
     );
 
-    const validatedExtraArgs = assertValidExtraArgs(
+    const validatedExtraArgs = assertSafeExtraArgsForBackend(
+      this.backendId,
       request.target.extraArgs,
-      isClaudeBackendId(this.backendId)
-        ? CLAUDE_FORBIDDEN_EXTRA_ARGS
-        : undefined,
     );
 
     const rawCommand = this.commandOverride?.command ?? this.descriptor.command;
@@ -1107,13 +1098,18 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       once: true,
     });
 
+    let exitConfirmed = false;
+
     const shutdownChildAndConfirmExit = async (): Promise<boolean> => {
       try {
         connection.close();
       } catch {
         // ignore close errors
       }
-      if (!managedHandle) return true;
+      if (!managedHandle) {
+        exitConfirmed = true;
+        return true;
+      }
       if (managedHandle.child.stdin && !managedHandle.child.stdin.destroyed) {
         try {
           managedHandle.child.stdin.end();
@@ -1129,8 +1125,14 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           timer.unref?.();
         }),
       ]);
-      if (naturalExit) return true;
+      if (naturalExit) {
+        exitConfirmed = true;
+        return true;
+      }
       const killed = await managedHandle.terminateTree('acp_session_shutdown');
+      if (killed.confirmed) {
+        exitConfirmed = true;
+      }
       return killed.confirmed;
     };
 
@@ -1142,9 +1144,13 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
         turnAbort.abort(new Error(reason ?? 'cancelled'));
       }
       if (!managedHandle) {
+        exitConfirmed = true;
         return { confirmed: true };
       }
       const res = await managedHandle.cancel(reason ?? 'cancelled');
+      if (res.confirmed) {
+        exitConfirmed = true;
+      }
       try {
         connection.close();
       } catch {
@@ -1509,12 +1515,31 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           sendCancelOpts,
         );
 
-        await shutdownChildAndConfirmExit();
+        const shutdownConfirmed = await shutdownChildAndConfirmExit();
 
         const finalText = accumulatedText.trim();
         const effectiveModel = buildEffectiveModel();
 
         if (cancelRequested || promptResult.stopReason === 'cancelled') {
+          if (!shutdownConfirmed && !exitConfirmed) {
+            const error =
+              'ACP turn cancellation was not confirmed; subprocess tree termination remains pending.';
+            safeEmitStream(hooks, {
+              type: 'turn.finished',
+              status: 'failed',
+              ...(finalText ? { text: finalText } : {}),
+              error,
+            });
+            return {
+              runId: request.runId,
+              status: 'failed',
+              ...(finalText ? { text: finalText } : {}),
+              error,
+              ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+              ...(effectiveModel ? { effectiveModel } : {}),
+              ...(latestUsage ? { usage: latestUsage } : {}),
+            };
+          }
           safeEmitStream(hooks, { type: 'turn.finished', status: 'aborted' });
           return {
             runId: request.runId,
@@ -1560,7 +1585,33 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
         };
       } catch (error) {
         if (cancelRequested || turnAbort.signal.aborted) {
-          await shutdownChildAndConfirmExit();
+          const confirmed =
+            exitConfirmed || (await shutdownChildAndConfirmExit());
+          if (!confirmed) {
+            const errMsg =
+              'ACP turn cancellation was not confirmed; subprocess tree termination remains pending.';
+            safeEmitStream(hooks, {
+              type: 'turn.finished',
+              status: 'failed',
+              ...(accumulatedText.trim()
+                ? { text: accumulatedText.trim() }
+                : {}),
+              error: errMsg,
+            });
+            return {
+              runId: request.runId,
+              status: 'failed',
+              error: errMsg,
+              ...(accumulatedText.trim()
+                ? { text: accumulatedText.trim() }
+                : {}),
+              ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+              ...(buildEffectiveModel()
+                ? { effectiveModel: buildEffectiveModel() }
+                : {}),
+              ...(latestUsage ? { usage: latestUsage } : {}),
+            };
+          }
           safeEmitStream(hooks, { type: 'turn.finished', status: 'aborted' });
           return {
             runId: request.runId,
@@ -1628,7 +1679,9 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
         };
       } finally {
         request.signal?.removeEventListener('abort', onExternalSignalAbort);
-        this.activeHandles.delete(request.runId);
+        if (exitConfirmed) {
+          this.activeHandles.delete(request.runId);
+        }
       }
     })();
 
@@ -1640,7 +1693,10 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       done,
       cancel: async (reason?: string) => {
         const res = await cancelTurn(reason);
-        await done.catch(() => undefined);
+        if (res.confirmed) {
+          this.activeHandles.delete(request.runId);
+          await done.catch(() => undefined);
+        }
         return res;
       },
     };
@@ -1650,8 +1706,14 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
 
   async dispose(reason = 'adapter_disposed'): Promise<void> {
     this.disposed = true;
-    const handles = [...this.activeHandles.values()];
-    await Promise.allSettled(handles.map((h) => h.cancel(reason)));
-    this.activeHandles.clear();
+    const entries = [...this.activeHandles.entries()];
+    await Promise.allSettled(
+      entries.map(async ([runId, handle]) => {
+        const res = await handle.cancel(reason);
+        if (res.confirmed) {
+          this.activeHandles.delete(runId);
+        }
+      }),
+    );
   }
 }

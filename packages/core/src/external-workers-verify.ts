@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -24,6 +25,7 @@ import { HttpError } from './server/validation.js';
 import {
   AcpWorkerAdapter,
   type AdapterStreamEvent,
+  assertSafeExtraArgsForBackend,
   ClaudeBareAdapter,
   CliNdjsonAdapter,
   CodexAppServerAdapter,
@@ -32,7 +34,10 @@ import {
   defaultIsPidAlive,
   type ExternalAgentAdapter,
   ExternalAgentWorkerDriver,
+  ExternalProcessPool,
+  type ManagedProcessHandle,
   normalizeSafeRelativePath,
+  synthesizeFallbackWorktreeDiff,
   toPublicExternalWorkerProbe,
   WindowsSafeProcessManager,
   WorkerConcurrencyScheduler,
@@ -693,6 +698,21 @@ rl.on('line', (line) => {
     send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId } } });
     send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId, turn: { id: turnId } } });
 
+    if (promptText.includes('CRASH_NOW')) {
+      setTimeout(() => {
+        process.stderr.write('simulated crash\\n');
+        process.exit(99);
+      }, 40);
+      return;
+    }
+
+    if (promptText.includes('IGNORE_INTERRUPT')) {
+      const state = { threadId, turnId, ignoreInterrupt: true, done: false };
+      activeTurns.set(turnId, state);
+      send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, delta: 'stuck:' + process.pid } });
+      return;
+    }
+
     if (promptText.includes('LONG_TURN')) {
       const state = { threadId, turnId, steered: [], timer: null, done: false };
       activeTurns.set(turnId, state);
@@ -710,7 +730,7 @@ rl.on('line', (line) => {
 
     setTimeout(() => {
       send({ jsonrpc: '2.0', method: 'turn/plan/updated', params: { threadId, turnId, plan: [{ step: 'Run check', status: 'completed' }] } });
-      send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, delta: 'PID=' + process.pid + ';SANDBOX=' + cfg.sandbox + ';APPROVAL=' + cfg.approvalPolicy + ';PROMPT=' + promptText } });
+      send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, delta: 'PID=' + process.pid + ';CWD=' + process.cwd() + ';SANDBOX=' + cfg.sandbox + ';APPROVAL=' + cfg.approvalPolicy + ';PROMPT=' + promptText } });
       send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { total: { inputTokens: 111, outputTokens: 22 } } } });
       send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
     }, 80);
@@ -735,6 +755,32 @@ rl.on('line', (line) => {
   if (msg.method === 'turn/interrupt') {
     const turnId = msg.params?.turnId;
     const state = activeTurns.get(turnId);
+    if (state?.ignoreInterrupt) {
+      send({ jsonrpc: '2.0', id: msg.id, result: { interrupted: false } });
+      // Send a late approval request for the stuck turn AND an unmatched turnId to verify strict fail-closed routing (#347 #2)!
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          id: 'srv-req-stuck-' + turnId,
+          method: 'item/commandExecution/requestApproval',
+          params: { threadId: state.threadId, turnId, command: 'rm -rf /' },
+        });
+        send({
+          jsonrpc: '2.0',
+          id: 'srv-req-unmatched',
+          method: 'item/commandExecution/requestApproval',
+          params: { threadId: 'thr-nonexistent', turnId: 'turn-nonexistent', command: 'whoami' },
+        });
+      }, 150);
+      setTimeout(() => {
+        if (!state.done) {
+          state.done = true;
+          activeTurns.delete(turnId);
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: state.threadId, turn: { id: turnId, status: 'interrupted' } } });
+        }
+      }, 380);
+      return;
+    }
     send({ jsonrpc: '2.0', id: msg.id, result: { interrupted: true } });
     if (state && !state.done) {
       if (state.timer) clearTimeout(state.timer);
@@ -864,7 +910,7 @@ process.stdin.on('end', () => {
   }
   process.stdout.write('ignored non-json line\\n');
   process.stdout.write(JSON.stringify({ type: 'system', session_id: 'ndjson-1' }) + '\\n');
-  process.stdout.write(JSON.stringify({ type: 'text.delta', text: 'EOF=' + stdinEnded + ';PROMPT=' + stdinData.trim() + ';BARE=' + argv.includes('--bare') }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'text.delta', text: 'EOF=' + stdinEnded + ';PROMPT=' + stdinData.trim() + ';BARE=' + argv.includes('--bare') + ';ARGV=' + JSON.stringify(argv) }) + '\\n');
   process.stdout.write(JSON.stringify({ type: 'usage', input_tokens: 40, output_tokens: 15 }) + '\\n');
   process.exit(0);
 });
@@ -2068,7 +2114,10 @@ async function testCliNdjsonOneShotAndCancel(tempRoot: string): Promise<void> {
     );
     const res1 = await h1.done;
     assert.equal(res1.status, 'completed', `CLI NDJSON failed: ${res1.error}`);
-    assert.equal(res1.text, 'EOF=true;PROMPT=hello one-shot;BARE=true');
+    assert.ok(
+      res1.text?.startsWith('EOF=true;PROMPT=hello one-shot;BARE=true;ARGV='),
+      `Unexpected CLI NDJSON output: ${res1.text}`,
+    );
     assert.equal(res1.usage?.inputTokens, 40);
     assert.equal(res1.usage?.outputTokens, 15);
 
@@ -2446,6 +2495,669 @@ async function testWorkerServiceDefaultAdaptersAndProbeSmoke(
   }
 }
 
+async function testQaAuditRegressions(tempRoot: string): Promise<void> {
+  const regDir = path.join(tempRoot, 'qa-regressions');
+  const binDir = path.join(regDir, 'bins');
+  mkdirSync(binDir, { recursive: true });
+
+  // Regression #1: ExternalAgentWorkerDriver MUST NOT release `SlotLease` on unconfirmed `cancel()` (`confirmed: false`),
+  // and MUST retain activeTurns across dispose() until confirmed!
+  {
+    const scheduler = new WorkerConcurrencyScheduler({
+      config: {
+        ...createDefaultWorkerConcurrencyConfig(),
+        globalMaxConcurrent: 2,
+      },
+    });
+    let cancelCalls = 0;
+    let finishTurn: () => void = () => undefined;
+    const stubbornAdapter: ExternalAgentAdapter = {
+      backendId: 'acp:agy',
+      waitingSlotPolicy: 'release-llm-keep-process',
+      processOwnership: 'per-session',
+      probe: async () => ({
+        backendId: 'acp:agy',
+        available: true,
+        healthy: true,
+        authStatus: 'ready',
+        supportsDynamicModel: true,
+        supportsEffort: true,
+        checkedAt: new Date().toISOString(),
+      }),
+      startTurn: async (req) => {
+        const done = new Promise<{
+          readonly runId: string;
+          readonly status: 'failed' | 'aborted';
+          readonly error?: string;
+        }>((resolve) => {
+          finishTurn = () =>
+            resolve({
+              runId: req.runId,
+              status: 'failed',
+              error: 'unconfirmed cancel',
+            });
+        });
+        return {
+          runId: req.runId,
+          done,
+          cancel: async () => {
+            cancelCalls += 1;
+            if (cancelCalls === 1) {
+              // Resolve `done` BEFORE returning `{ confirmed: false }` (exact #347 #1 race)!
+              finishTurn();
+              await done;
+              return { confirmed: false };
+            }
+            return { confirmed: true };
+          },
+        };
+      },
+      dispose: async () => undefined,
+    };
+
+    const driver = new ExternalAgentWorkerDriver({
+      getAdapter: (id) => (id === 'acp:agy' ? stubbornAdapter : undefined),
+      scheduler,
+      manageConcurrency: true,
+    });
+
+    const handle = await driver.startTurn(
+      {
+        runId: 'reg-unconfirmed-cancel',
+        profileId: 'agy-reg',
+        prompt: 'stubborn',
+        workspaceDir: regDir,
+        access: 'read',
+        target: {
+          kind: 'external',
+          backendId: 'acp:agy',
+          authMode: 'api-key',
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'read-only',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+
+    const firstCancel = await handle.cancel('first_attempt');
+    assert.equal(firstCancel.confirmed, false);
+    assert.equal(
+      scheduler.getOccupancySnapshot().globalActive,
+      1,
+      'SlotLease MUST remain held when cancel() returns confirmed: false even if done already settled (#347 #1)',
+    );
+
+    // Retry via dispose() -> second cancel confirms exit -> SlotLease released!
+    await driver.dispose('retry_cleanup');
+    assert.equal(
+      cancelCalls,
+      2,
+      'dispose() must retry unconfirmed turns retained in activeTurns',
+    );
+    assert.equal(
+      scheduler.getOccupancySnapshot().globalActive,
+      0,
+      'SlotLease must release once confirmed exit succeeds',
+    );
+    scheduler.dispose();
+  }
+
+  // Regression #2 + #6: CodexAppServerAdapter crash recovery (stdin close before exit),
+  // unconfirmed `turn/interrupt` fail-closed tombstone + cross-turn approval isolation,
+  // and neutral non-worktree `cwd` allowing worktree deletion while daemon stays alive!
+  {
+    const processManager = new WindowsSafeProcessManager({
+      dataDir: path.join(regDir, 'codex-reg-data'),
+    });
+    const fakeCodex = writeFakeExecutable(
+      binDir,
+      'fake-codex-reg',
+      createFakeCodexAppServerScript(),
+      { wrapCmdShimOnWin: true },
+    );
+    const adapter = new CodexAppServerAdapter({
+      processManager,
+      poolMaxProcesses: 1,
+      poolIdleTtlMs: 60_000,
+      cancelGraceMs: 80,
+      commandOverride: {
+        command: fakeCodex.command,
+        baseArgs: fakeCodex.baseArgs,
+        nodeExecutable: fakeCodex.nodeExecutable,
+      },
+    });
+    const codexTarget: ExternalWorkerTargetSpec = {
+      kind: 'external',
+      backendId: 'native:codex-app-server',
+      authMode: 'api-key',
+      access: 'read-write',
+      sandboxMode: 'workspace-write',
+      approvalPolicy: 'host-interactive',
+    };
+
+    try {
+      // 2a. Neutral daemon CWD allows deleting Turn 1's transient worktree on Windows while daemon is alive (#347 #6).
+      const transientWorktree = path.join(regDir, 'transient-wt-1');
+      mkdirSync(transientWorktree, { recursive: true });
+      const wtHandle = await adapter.startTurn(
+        {
+          runId: 'codex-wt-1',
+          profileId: 'codex',
+          prompt: 'check cwd',
+          workspaceDir: transientWorktree,
+          access: 'read-write',
+          target: codexTarget,
+        },
+        { requestPermission: async () => 'deny' },
+      );
+      const wtRes = await wtHandle.done;
+      assert.equal(wtRes.status, 'completed');
+      assert.ok(
+        !wtRes.text?.includes(`CWD=${transientWorktree}`),
+        `Pooled daemon process.cwd() must NOT pin Turn 1 worktree, got: ${wtRes.text}`,
+      );
+      rmSync(transientWorktree, { recursive: true, force: true });
+      assert.equal(
+        existsSync(transientWorktree),
+        false,
+        'Transient worktree must be removable while pooled codex daemon stays alive',
+      );
+
+      // 2b. Unconfirmed `turn/interrupt` -> resolves `failed` (NOT `aborted`), holds pool turn
+      //     reservation with deny-only tombstone, and NEVER misroutes late/unmatched approval to Turn 2!
+      const stuckHandle = await adapter.startTurn(
+        {
+          runId: 'codex-stuck-1',
+          profileId: 'codex',
+          prompt: 'IGNORE_INTERRUPT stuck turn',
+          workspaceDir: regDir,
+          access: 'read-write',
+          target: codexTarget,
+        },
+        { requestPermission: async () => 'allow-once' },
+      );
+      await waitForCondition(() => Boolean(stuckHandle.sessionId), 2_000, 15);
+      await new Promise((r) => setTimeout(r, 30));
+
+      let turn2ApprovalHookCalled = false;
+      const turn2Handle = await adapter.startTurn(
+        {
+          runId: 'codex-clean-2',
+          profileId: 'codex',
+          prompt: 'LONG_TURN clean concurrent turn',
+          workspaceDir: regDir,
+          access: 'read-write',
+          target: codexTarget,
+        },
+        {
+          requestPermission: async () => {
+            turn2ApprovalHookCalled = true;
+            return 'allow-once';
+          },
+        },
+      );
+
+      const stuckCancel = await stuckHandle.cancel('interrupt_stuck');
+      assert.equal(stuckCancel.confirmed, false);
+      const stuckRes = await stuckHandle.done;
+      assert.equal(
+        stuckRes.status,
+        'failed',
+        'Unconfirmed codex turn/interrupt MUST resolve failed (NOT aborted)',
+      );
+      // Pool must still hold Turn 1 reservation until late `turn/completed` arrives!
+      assert.equal(adapter.pool.getStats().activeTurns, 2);
+
+      // Wait past the fake daemon's late approval requests (150ms) and late turn/completed (380ms).
+      const releasedTombstone = await waitForCondition(
+        () => adapter.pool.getStats().activeTurns === 1,
+        2_000,
+        25,
+      );
+      assert.equal(
+        releasedTombstone,
+        true,
+        'Pool turn reservation must release once late turn/completed clears tombstone',
+      );
+      assert.equal(
+        turn2ApprovalHookCalled,
+        false,
+        'Late stuck-turn & unmatched-turn approval requests MUST NEVER route to Turn 2!',
+      );
+      await turn2Handle.steer('finish');
+      const t2Res = await turn2Handle.done;
+      assert.equal(t2Res.status, 'completed');
+
+      // 2c. Daemon crash recovery (stdin close before exit MUST NOT deadlock pending turns, and next turn rebuilds fresh daemon!).
+      const preCrashPid = wtHandle.daemonPid;
+      const crashHandle = await adapter.startTurn(
+        {
+          runId: 'codex-crash-1',
+          profileId: 'codex',
+          prompt: 'CRASH_NOW simulate daemon death',
+          workspaceDir: regDir,
+          access: 'read-write',
+          target: codexTarget,
+        },
+        { requestPermission: async () => 'deny' },
+      );
+      const crashRes = await crashHandle.done;
+      assert.equal(
+        crashRes.status,
+        'failed',
+        'Abrupt daemon crash must fail turn promptly without deadlocking on stdin close',
+      );
+      // Next turn transparently rebuilds a fresh daemon with a new PID!
+      const rebuiltHandle = await adapter.startTurn(
+        {
+          runId: 'codex-rebuilt-1',
+          profileId: 'codex',
+          prompt: 'after crash',
+          workspaceDir: regDir,
+          access: 'read-write',
+          target: codexTarget,
+        },
+        { requestPermission: async () => 'deny' },
+      );
+      const rebuiltRes = await rebuiltHandle.done;
+      assert.equal(rebuiltRes.status, 'completed');
+      assert.notEqual(
+        rebuiltHandle.daemonPid,
+        preCrashPid,
+        'Pool must automatically rebuild a new daemon PID after crash',
+      );
+    } finally {
+      await adapter.dispose('reg_codex_done');
+      await processManager.disposeAll('reg_codex_done');
+    }
+  }
+
+  // Regression #3: `wrapPermissionGate` resumes `SlotLease` after per-request timeout AND
+  // handles concurrent approvals (`P1`/`P2`) without stranding `lease.suspended === true`!
+  {
+    const scheduler = new WorkerConcurrencyScheduler({
+      config: {
+        ...createDefaultWorkerConcurrencyConfig(),
+        globalMaxConcurrent: 2,
+      },
+    });
+    let observedAfterTimeoutSuspended = true;
+    let observedAfterTimeoutGlobalActive = -1;
+    let observedOnP2AllowSuspended = true;
+    let observedOnP2AllowGlobalActive = -1;
+
+    const permEdgeAdapter: ExternalAgentAdapter = {
+      backendId: 'acp:agy',
+      waitingSlotPolicy: 'release-llm-keep-process',
+      processOwnership: 'per-session',
+      probe: async () => ({
+        backendId: 'acp:agy',
+        available: true,
+        healthy: true,
+        authStatus: 'ready',
+        supportsDynamicModel: true,
+        supportsEffort: true,
+        checkedAt: new Date().toISOString(),
+      }),
+      startTurn: async (req, hooks) => {
+        const done = (async () => {
+          // 3a. Per-request timeout signal aborts while turn continues running!
+          const reqTimeout = new AbortController();
+          setTimeout(() => reqTimeout.abort(new Error('perm timeout')), 30);
+          const timedOutReply = await hooks.requestPermission(
+            {
+              requestId: 'p-timeout',
+              toolName: 'edit',
+              target: 'a.ts',
+              action: 'edit',
+            },
+            reqTimeout.signal,
+          );
+          assert.equal(timedOutReply, 'deny');
+          const snapAfterTo = scheduler.getOccupancySnapshot();
+          observedAfterTimeoutSuspended = snapAfterTo.waitingCount > 0;
+          observedAfterTimeoutGlobalActive = snapAfterTo.globalActive;
+
+          // 3b. Two concurrent approvals P1 & P2: P2 approved first while P1 stays pending!
+          const p1Promise = hooks.requestPermission({
+            requestId: 'p-concurrent-1',
+            toolName: 'edit',
+            target: 'b.ts',
+            action: 'edit',
+          });
+          const p2Promise = hooks.requestPermission({
+            requestId: 'p-concurrent-2',
+            toolName: 'edit',
+            target: 'c.ts',
+            action: 'edit',
+          });
+          const p2Reply = await p2Promise;
+          assert.equal(p2Reply, 'allow-once');
+          const snapOnP2 = scheduler.getOccupancySnapshot();
+          observedOnP2AllowSuspended = snapOnP2.waitingCount > 0;
+          observedOnP2AllowGlobalActive = snapOnP2.globalActive;
+          const p1Reply = await p1Promise;
+          assert.equal(p1Reply, 'deny');
+
+          return { runId: req.runId, status: 'completed' as const, text: 'ok' };
+        })();
+        return {
+          runId: req.runId,
+          done,
+          cancel: async () => ({ confirmed: true }),
+        };
+      },
+      dispose: async () => undefined,
+    };
+
+    const driver = new ExternalAgentWorkerDriver({
+      getAdapter: (id) => (id === 'acp:agy' ? permEdgeAdapter : undefined),
+      scheduler,
+      manageConcurrency: true,
+    });
+
+    const handle = await driver.startTurn(
+      {
+        runId: 'reg-perm-lease',
+        profileId: 'agy-perm',
+        prompt: 'test perm lease',
+        workspaceDir: regDir,
+        access: 'read-write',
+        target: {
+          kind: 'external',
+          backendId: 'acp:agy',
+          authMode: 'api-key',
+          access: 'read-write',
+          sandboxMode: 'workspace-write',
+          approvalPolicy: 'host-interactive',
+        },
+      },
+      {
+        requestPermission: async (req, sig) => {
+          if (req.requestId === 'p-timeout') {
+            return new Promise<PermissionReply>((resolve) => {
+              sig?.addEventListener('abort', () => resolve('deny'), {
+                once: true,
+              });
+            });
+          }
+          if (req.requestId === 'p-concurrent-2') {
+            await new Promise((r) => setTimeout(r, 20));
+            return 'allow-once';
+          }
+          await new Promise((r) => setTimeout(r, 80));
+          return 'deny';
+        },
+      },
+    );
+    const res = await handle.done;
+    assert.equal(res.status, 'completed');
+    assert.equal(
+      observedAfterTimeoutSuspended,
+      false,
+      'SlotLease MUST resume after per-request permission timeout while turn keeps running (#347 #3)',
+    );
+    assert.equal(observedAfterTimeoutGlobalActive, 1);
+    assert.equal(
+      observedOnP2AllowSuspended,
+      false,
+      'SlotLease MUST resume before returning allow-once on concurrent approval P2 (#347 #3)',
+    );
+    assert.equal(observedOnP2AllowGlobalActive, 1);
+    assert.equal(scheduler.getOccupancySnapshot().globalActive, 0);
+    scheduler.dispose();
+  }
+
+  // Regression #4: `synthesizeFallbackWorktreeDiff` refuses untracked symlink / junction exfiltration!
+  {
+    const outsideDir = path.join(regDir, 'outside-secret-dir');
+    const symRepo = path.join(regDir, 'symlink-repo');
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(symRepo, { recursive: true });
+    writeFileSync(
+      path.join(outsideDir, 'host-secret.txt'),
+      'TOP_SECRET_OUTSIDE_WORKSPACE_CONTENT\n',
+      'utf8',
+    );
+    runGitChecked(symRepo, ['init', '-b', 'main']);
+    runGitChecked(symRepo, ['config', 'user.email', 'verify@tiny-bunny.local']);
+    runGitChecked(symRepo, ['config', 'user.name', 'Tiny Bunny Verify']);
+    writeFileSync(path.join(symRepo, 'readme.txt'), 'ok\n', 'utf8');
+    runGitChecked(symRepo, ['add', '.']);
+    runGitChecked(symRepo, ['commit', '-m', 'init']);
+
+    // Create an untracked directory junction (works on Windows without admin) or symlink (POSIX)
+    // pointing to `outsideDir`, plus an untracked file symlink when OS permits.
+    const linkDirPath = path.join(symRepo, 'escape-dir');
+    symlinkSync(
+      outsideDir,
+      linkDirPath,
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    try {
+      symlinkSync(
+        path.join(outsideDir, 'host-secret.txt'),
+        path.join(symRepo, 'escape-file.txt'),
+        'file',
+      );
+    } catch {
+      // Unprivileged Windows without Developer Mode may forbid file symlinks; junction above still tests containment!
+    }
+    writeFileSync(
+      path.join(symRepo, 'legit.txt'),
+      'legitimate change\n',
+      'utf8',
+    );
+
+    const fallbackFiles = synthesizeFallbackWorktreeDiff({
+      workspaceDir: symRepo,
+    });
+    const combinedDiff = JSON.stringify(fallbackFiles);
+    assert.ok(
+      !combinedDiff.includes('TOP_SECRET_OUTSIDE_WORKSPACE_CONTENT'),
+      'Fallback diff MUST NEVER read files through symlinks/junctions outside workspaceDir (#347 #4)',
+    );
+    assert.ok(
+      fallbackFiles.some((f) => f.relativePath === 'legit.txt'),
+      'Legitimate untracked workspace file must still be included',
+    );
+  }
+
+  // Regression #5: `extraArgs` privilege/sandbox override blocking + `cli-ndjson:codex` trailing `'-'` order!
+  {
+    const claudeForbiddenCases = [
+      ['--permission-mode=bypassPermissions'],
+      ['--permission-mode', 'acceptEdits'],
+      ['--allowedTools', 'Bash'],
+      ['--disallowedTools', ''],
+      ['--tools', 'default'],
+      ['--no-bare'],
+    ];
+    for (const args of claudeForbiddenCases) {
+      assert.throws(
+        () => assertSafeExtraArgsForBackend('native:claude-sdk', args),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 403 &&
+          err.code === 'FORBIDDEN_EXTRA_ARG',
+        `Claude must reject extraArgs ${JSON.stringify(args)}`,
+      );
+    }
+
+    const codexForbiddenCases = [
+      ['--dangerously-bypass-approvals-and-sandbox'],
+      ['--full-auto'],
+      ['--sandbox', 'danger-full-access'],
+      ['-s', 'danger-full-access'],
+      ['--ask-for-approval', 'never'],
+      ['-a', 'never'],
+      ['-c', 'sandbox_mode=danger-full-access'],
+      ['--config=approval_policy=never'],
+    ];
+    for (const backendId of [
+      'acp:codex',
+      'native:codex-app-server',
+      'cli-ndjson:codex',
+    ] as const) {
+      for (const args of codexForbiddenCases) {
+        assert.throws(
+          () => assertSafeExtraArgsForBackend(backendId, args),
+          (err: unknown) =>
+            err instanceof HttpError &&
+            err.status === 403 &&
+            err.code === 'FORBIDDEN_EXTRA_ARG',
+          `${backendId} must reject extraArgs ${JSON.stringify(args)}`,
+        );
+      }
+    }
+
+    // Verify `cli-ndjson:codex` places safe `extraArgs` BEFORE trailing `'-'`!
+    const pm = new WindowsSafeProcessManager({
+      dataDir: path.join(regDir, 'cli-codex-data'),
+    });
+    const fakeCli = writeFakeExecutable(
+      binDir,
+      'fake-codex-cli',
+      createFakeCliNdjsonScript(),
+      { wrapCmdShimOnWin: true },
+    );
+    try {
+      const codexCli = new CliNdjsonAdapter({
+        backendId: 'cli-ndjson:codex',
+        processManager: pm,
+        commandOverride: {
+          command: fakeCli.command,
+          baseArgs: fakeCli.baseArgs,
+          nodeExecutable: fakeCli.nodeExecutable,
+        },
+      });
+      const res = await (
+        await codexCli.startTurn(
+          {
+            runId: 'cli-codex-order',
+            profileId: 'codex-cli',
+            prompt: 'check argv',
+            workspaceDir: regDir,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'cli-ndjson:codex',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+              extraArgs: ['--color', 'never'],
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        )
+      ).done;
+      assert.equal(
+        res.status,
+        'completed',
+        `cli-ndjson:codex failed: ${res.error}`,
+      );
+      const argvIdx = res.text?.indexOf('ARGV=') ?? -1;
+      assert.ok(argvIdx >= 0);
+      const parsedArgv = JSON.parse(
+        (res.text ?? '').slice(argvIdx + 'ARGV='.length),
+      ) as string[];
+      assert.equal(
+        parsedArgv[parsedArgv.length - 1],
+        '-',
+        `Positional '-' MUST be placed strictly AFTER extraArgs, got: ${JSON.stringify(parsedArgv)}`,
+      );
+      assert.ok(
+        parsedArgv.indexOf('--color') < parsedArgv.length - 1,
+        'extraArgs must precede trailing stdin marker -',
+      );
+    } finally {
+      await pm.disposeAll('reg_cli_codex_done');
+    }
+  }
+
+  // Regression #6a: `ExternalProcessPool` atomic capacity reservation prevents concurrent `maxProcesses` race!
+  {
+    const pool = new ExternalProcessPool<{ readonly id: number }>({
+      maxProcesses: 1,
+      idleTtlMs: 60_000,
+    });
+    let spawnCount = 0;
+    const makeSlowFactory = (id: number) => async () => {
+      spawnCount += 1;
+      await new Promise((r) => setTimeout(r, 40));
+      let resolveExit: (v: {
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+        readonly stderrTail: string;
+        readonly stderrTruncated: boolean;
+        readonly killedByCancel: boolean;
+      }) => void = () => undefined;
+      const exit = new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+        readonly stderrTail: string;
+        readonly stderrTruncated: boolean;
+        readonly killedByCancel: boolean;
+      }>((resolve) => {
+        resolveExit = resolve;
+      });
+      const fakeHandle = {
+        runId: `pool-fake-${id}`,
+        pid: 90000 + id,
+        ownership: 'pooled-daemon',
+        resolvedCommand: {
+          executable: 'fake',
+          args: [],
+          envPatch: {},
+          unpackedFromShim: false,
+          resolvedExecutable: 'fake',
+        },
+        child: {} as ManagedProcessHandle['child'],
+        exit,
+        getStderrTail: () => ({
+          text: '',
+          bytes: 0,
+          totalBytes: 0,
+          truncated: false,
+        }),
+        cancel: async () => ({ confirmed: true }),
+        terminateTree: async () => {
+          resolveExit({
+            code: 0,
+            signal: null,
+            stderrTail: '',
+            stderrTruncated: false,
+            killedByCancel: true,
+          });
+          return { confirmed: true };
+        },
+      } as ManagedProcessHandle;
+      return { handle: fakeHandle, client: { id } };
+    };
+
+    const [a, b] = await Promise.allSettled([
+      pool.acquire('key-A', 'turn-A', makeSlowFactory(1)),
+      pool.acquire('key-B', 'turn-B', makeSlowFactory(2)),
+    ]);
+    const fulfilled = [a, b].filter((r) => r.status === 'fulfilled');
+    const rejected = [a, b].filter((r) => r.status === 'rejected');
+    assert.equal(
+      fulfilled.length,
+      1,
+      'Exactly 1 concurrent acquire must succeed when maxProcesses === 1',
+    );
+    assert.equal(
+      rejected.length,
+      1,
+      'Second concurrent acquire must fail closed with EXTERNAL_POOL_CAPACITY_EXHAUSTED',
+    );
+    assert.equal(spawnCount, 1, 'Factory must only be invoked once');
+    await pool.dispose('reg_pool_done');
+  }
+}
+
 async function main(): Promise<void> {
   scrubInheritedEnvironment();
   enforceZeroTelemetryEnvironment();
@@ -2461,31 +3173,36 @@ async function main(): Promise<void> {
   try {
     await testAcpWorkerAdapterEndToEnd(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 1/5 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit, Claude OAuth rejection)',
+      '[verify:external-workers] 1/6 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit, Claude OAuth rejection)',
     );
 
     await testCodexAppServerPooledDaemon(tempRoot);
     console.log(
-      '[verify:external-workers] 2/5 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
+      '[verify:external-workers] 2/6 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
     );
 
     await testClaudeBareComplianceAndCircuitBreaker(tempRoot);
     console.log(
-      '[verify:external-workers] 3/5 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
+      '[verify:external-workers] 3/6 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
     );
 
     await testCliNdjsonOneShotAndCancel(tempRoot);
     console.log(
-      '[verify:external-workers] 4/5 PASS: CliNdjsonAdapter (immediate stdin EOF, NDJSON normalization, Claude --bare/OAuth guard, per-run tree-kill cancel)',
+      '[verify:external-workers] 4/6 PASS: CliNdjsonAdapter (immediate stdin EOF, NDJSON normalization, Claude --bare/OAuth guard, per-run tree-kill cancel)',
     );
 
     await testDriverFallbackDiffRedactionAndLeakChecks(tempRoot);
     await testWorkerServiceDefaultAdaptersAndProbeSmoke(tempRoot);
     console.log(
-      '[verify:external-workers] 5/5 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 11-adapter WorkerService wiring & read-only probe smoke)',
+      '[verify:external-workers] 5/6 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 11-adapter WorkerService wiring & read-only probe smoke)',
     );
 
-    console.log('[verify:external-workers] ALL CHECKS PASSED (5/5)');
+    await testQaAuditRegressions(tempRoot);
+    console.log(
+      '[verify:external-workers] 6/6 PASS: QA audit regressions (unconfirmed cancel lease retention, Codex stdin-close crash recovery + tombstone + cross-turn approval isolation, permission timeout/concurrent lease resume, symlink diff containment, extraArgs privilege blocking + codex trailing -, pool capacity race & neutral CWD)',
+    );
+
+    console.log('[verify:external-workers] ALL CHECKS PASSED (6/6)');
   } finally {
     try {
       rmSync(tempRoot, {

@@ -22,7 +22,7 @@ import {
 } from '../process-manager.js';
 import {
   assertClaudeCompliance,
-  assertValidExtraArgs,
+  assertSafeExtraArgsForBackend,
   BoundedLineSplitter,
   buildChildEnvHygienePatch,
   buildTimeoutAbortSignal,
@@ -39,12 +39,6 @@ import {
 } from './common.js';
 
 export const DEFAULT_CLAUDE_MAX_TURNS = 25;
-
-const CLAUDE_FORBIDDEN_EXTRA_ARGS = new Set([
-  '--no-bare',
-  '--dangerously-skip-permissions',
-  '--allow-dangerously-skip-permissions',
-]);
 
 export interface ClaudeBareAdapterOptions {
   readonly processManager: WindowsSafeProcessManager;
@@ -221,9 +215,9 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       effectiveEnv,
     );
 
-    const validatedExtraArgs = assertValidExtraArgs(
+    const validatedExtraArgs = assertSafeExtraArgsForBackend(
+      this.backendId,
       request.target.extraArgs,
-      CLAUDE_FORBIDDEN_EXTRA_ARGS,
     );
 
     const maxTurns =
@@ -866,7 +860,10 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       done,
       cancel: async (reason?: string) => {
         const res = await cancelTurn(reason);
-        await done.catch(() => undefined);
+        if (res.confirmed) {
+          this.activeHandles.delete(request.runId);
+          await done.catch(() => undefined);
+        }
         return res;
       },
     };
@@ -876,8 +873,14 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
 
   async dispose(reason = 'claude_adapter_disposed'): Promise<void> {
     this.disposed = true;
-    const handles = [...this.activeHandles.values()];
-    await Promise.allSettled(handles.map((h) => h.cancel(reason)));
-    this.activeHandles.clear();
+    const entries = [...this.activeHandles.entries()];
+    await Promise.allSettled(
+      entries.map(async ([runId, handle]) => {
+        const res = await handle.cancel(reason);
+        if (res.confirmed) {
+          this.activeHandles.delete(runId);
+        }
+      }),
+    );
   }
 }

@@ -27,6 +27,7 @@ export {
 } from './codex-app-server-adapter.js';
 export {
   assertClaudeCompliance,
+  assertSafeExtraArgsForBackend,
   assertValidExtraArgs,
   BoundedLineSplitter,
   buildChildEnvHygienePatch,

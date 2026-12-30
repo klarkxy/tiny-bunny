@@ -1280,6 +1280,110 @@ export function resolveEffectiveAccess(
     : 'read-write';
 }
 
+const CLAUDE_FORBIDDEN_EXTRA_FLAGS = new Set([
+  '--no-bare',
+  '--dangerously-skip-permissions',
+  '--allow-dangerously-skip-permissions',
+  '--permission-mode',
+  '--permission-prompt-tool',
+  '--allowedtools',
+  '--allowed-tools',
+  '--disallowedtools',
+  '--disallowed-tools',
+  '--tools',
+]);
+
+const CODEX_FORBIDDEN_EXTRA_FLAGS = new Set([
+  '--dangerously-bypass-approvals-and-sandbox',
+  '--yolo',
+  '--full-auto',
+  '--sandbox',
+  '-s',
+  '--ask-for-approval',
+  '-a',
+]);
+
+const CODEX_FORBIDDEN_CONFIG_PREFIXES = [
+  'sandbox_mode',
+  'approval_policy',
+  'windows.sandbox',
+  'shell_environment_policy',
+] as const;
+
+const GEMINI_FORBIDDEN_EXTRA_FLAGS = new Set([
+  '--yolo',
+  '-y',
+  '--approval-mode',
+]);
+
+function isForbiddenCodexConfigOverride(rawValue: string): boolean {
+  const normalized = rawValue.trim().toLowerCase();
+  return CODEX_FORBIDDEN_CONFIG_PREFIXES.some(
+    (prefix) =>
+      normalized === prefix ||
+      normalized.startsWith(`${prefix}=`) ||
+      normalized.startsWith(`${prefix}.`),
+  );
+}
+
+/**
+ * Validates user-configured `extraArgs` and blocks privilege/sandbox/approval bypass flags
+ * per backend family so `access="read"` and host approval policies cannot be overridden.
+ */
+export function assertSafeExtraArgsForBackend(
+  backendId: ExternalBackendId,
+  extraArgs: readonly string[] | undefined,
+): readonly string[] {
+  const isClaude = isClaudeBackendId(backendId);
+  const isCodex =
+    backendId === 'acp:codex' ||
+    backendId === 'native:codex-app-server' ||
+    backendId === 'cli-ndjson:codex';
+  const isGemini =
+    backendId === 'acp:gemini' || backendId === 'cli-ndjson:gemini';
+
+  const forbiddenFlags = isClaude
+    ? CLAUDE_FORBIDDEN_EXTRA_FLAGS
+    : isCodex
+      ? CODEX_FORBIDDEN_EXTRA_FLAGS
+      : isGemini
+        ? GEMINI_FORBIDDEN_EXTRA_FLAGS
+        : undefined;
+
+  const validated = assertValidExtraArgs(extraArgs, forbiddenFlags);
+  if (!isCodex || validated.length === 0) {
+    return validated;
+  }
+
+  for (let i = 0; i < validated.length; i += 1) {
+    const arg = validated[i] ?? '';
+    const lower = arg.toLowerCase();
+    if (lower === '-c' || lower === '--config') {
+      const nextVal = validated[i + 1] ?? '';
+      if (isForbiddenCodexConfigOverride(nextVal)) {
+        throw new HttpError(
+          403,
+          'FORBIDDEN_EXTRA_ARG',
+          `External worker config override "${arg} ${nextVal}" is forbidden by sandbox/approval policy.`,
+        );
+      }
+      continue;
+    }
+    if (lower.startsWith('-c=') || lower.startsWith('--config=')) {
+      const val = arg.slice(arg.indexOf('=') + 1);
+      if (isForbiddenCodexConfigOverride(val)) {
+        throw new HttpError(
+          403,
+          'FORBIDDEN_EXTRA_ARG',
+          `External worker config override "${arg}" is forbidden by sandbox/approval policy.`,
+        );
+      }
+    }
+  }
+
+  return validated;
+}
+
 export function assertValidExtraArgs(
   extraArgs: readonly string[] | undefined,
   forbiddenFlags?: ReadonlySet<string>,

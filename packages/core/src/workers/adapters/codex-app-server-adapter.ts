@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { HttpError } from '../../server/validation.js';
 import {
@@ -25,7 +26,7 @@ import {
   type WindowsSafeProcessManager,
 } from '../process-manager.js';
 import {
-  assertValidExtraArgs,
+  assertSafeExtraArgsForBackend,
   BoundedLineSplitter,
   buildChildEnvHygienePatch,
   buildTimeoutAbortSignal,
@@ -169,9 +170,17 @@ export class ExternalProcessPool<TClient> {
       return started;
     }
 
-    await this.ensureCapacityBeforeSpawn();
+    // Reserve pool capacity SYNCHRONOUSLY before any `await` so concurrent `acquire(keyA)`
+    // and `acquire(keyB)` calls can never race past `maxProcesses` (#347 #6).
+    const idleToEvict = this.reserveCapacityOrFindIdleEvictionSync();
 
     const startPromise = (async (): Promise<PooledDaemonEntry<TClient>> => {
+      if (idleToEvict) {
+        await idleToEvict.handle
+          .terminateTree('pool_capacity_eviction')
+          .catch(() => undefined);
+      }
+
       const created = await factory();
       const entry: PooledDaemonEntry<TClient> = {
         poolId: `pool-${randomUUID().slice(0, 10)}`,
@@ -249,13 +258,15 @@ export class ExternalProcessPool<TClient> {
     entry.idleTimer.unref?.();
   }
 
-  private async ensureCapacityBeforeSpawn(): Promise<void> {
+  private reserveCapacityOrFindIdleEvictionSync():
+    | PooledDaemonEntry<TClient>
+    | undefined {
     const limit = this.getMaxProcesses();
     const liveEntries = [...this.entries.values()].filter((e) => e.alive);
     if (liveEntries.length + this.inFlightStarts.size < limit) {
-      return;
+      return undefined;
     }
-    // Evict an idle daemon first if available.
+    // Synchronously detach an idle daemon so no concurrent acquire() can reuse or double-evict it.
     const idleEntry = liveEntries.find((e) => e.activeTurns.size === 0);
     if (idleEntry) {
       idleEntry.alive = false;
@@ -266,10 +277,7 @@ export class ExternalProcessPool<TClient> {
       if (this.entries.get(idleEntry.key) === idleEntry) {
         this.entries.delete(idleEntry.key);
       }
-      await idleEntry.handle
-        .terminateTree('pool_capacity_eviction')
-        .catch(() => undefined);
-      return;
+      return idleEntry;
     }
     throw new HttpError(
       503,
@@ -327,7 +335,8 @@ class CodexJsonRpcDaemonClient {
   );
   private readonly splitter: BoundedLineSplitter;
   private stdin: NodeJS.WritableStream | null = null;
-  private closed = false;
+  private stdinClosed = false;
+  private daemonExited = false;
 
   constructor(private readonly onFilteredStdoutLine?: (line: string) => void) {
     this.splitter = new BoundedLineSplitter((line) => this.handleLine(line), {
@@ -340,21 +349,23 @@ class CodexJsonRpcDaemonClient {
   }
 
   readonly onStdout = (chunk: Buffer): void => {
-    if (this.closed) return;
+    if (this.daemonExited) return;
     this.splitter.push(chunk);
   };
 
   bindStdin(stdin: NodeJS.WritableStream | null): void {
     this.stdin = stdin;
     if (!stdin) {
-      this.closed = true;
+      this.stdinClosed = true;
       return;
     }
+    // Split `stdinClosed` from `daemonExited` so an early stdin close/EPIPE during daemon crash
+    // NEVER blocks `onStdout` draining or `handleDaemonExit()` recovery (#347 #2).
     stdin.on('error', () => {
-      this.closed = true;
+      this.stdinClosed = true;
     });
     stdin.on('close', () => {
-      this.closed = true;
+      this.stdinClosed = true;
     });
   }
 
@@ -371,8 +382,9 @@ class CodexJsonRpcDaemonClient {
   }
 
   handleDaemonExit(exit: ManagedProcessExit): void {
-    if (this.closed) return;
-    this.closed = true;
+    if (this.daemonExited) return;
+    this.daemonExited = true;
+    this.stdinClosed = true;
     this.splitter.flush();
     const err = new Error(
       `codex app-server daemon exited unexpectedly (code=${String(exit.code)}, signal=${String(exit.signal)}).`,
@@ -381,14 +393,15 @@ class CodexJsonRpcDaemonClient {
       call.reject(err);
     }
     this.pending.clear();
-    for (const turn of this.turnsByRunId.values()) {
+    const activeObservers = [...this.turnsByRunId.values()];
+    this.turnsByRunId.clear();
+    for (const turn of activeObservers) {
       turn.onDaemonCrash(err.message);
     }
-    this.turnsByRunId.clear();
   }
 
   private writeJson(payload: unknown): Promise<void> {
-    if (this.closed || !this.stdin) {
+    if (this.daemonExited || this.stdinClosed || !this.stdin) {
       return Promise.reject(new Error('codex app-server stdin is closed.'));
     }
     const line = `${JSON.stringify(payload)}\n`;
@@ -417,7 +430,7 @@ class CodexJsonRpcDaemonClient {
     params?: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<TResult> {
-    if (this.closed) {
+    if (this.daemonExited || this.stdinClosed) {
       throw new Error(`codex app-server transport is closed (${method}).`);
     }
     if (signal?.aborted) {
@@ -471,21 +484,24 @@ class CodexJsonRpcDaemonClient {
 
   private findObserverForParams(
     params: Record<string, unknown>,
+    options: { readonly allowUnidentifiedSingleTurnFallback: boolean },
   ): CodexTurnObserver | undefined {
     const turnId =
-      typeof params.turnId === 'string'
+      typeof params.turnId === 'string' && params.turnId.trim()
         ? params.turnId
         : params.turn &&
             typeof params.turn === 'object' &&
-            typeof (params.turn as { id?: unknown }).id === 'string'
+            typeof (params.turn as { id?: unknown }).id === 'string' &&
+            (params.turn as { id: string }).id.trim()
           ? (params.turn as { id: string }).id
           : undefined;
     const threadId =
-      typeof params.threadId === 'string'
+      typeof params.threadId === 'string' && params.threadId.trim()
         ? params.threadId
         : params.thread &&
             typeof params.thread === 'object' &&
-            typeof (params.thread as { id?: unknown }).id === 'string'
+            typeof (params.thread as { id?: unknown }).id === 'string' &&
+            (params.thread as { id: string }).id.trim()
           ? (params.thread as { id: string }).id
           : undefined;
 
@@ -493,13 +509,27 @@ class CodexJsonRpcDaemonClient {
       for (const obs of this.turnsByRunId.values()) {
         if (obs.turnId === turnId) return obs;
       }
+      if (threadId) {
+        for (const obs of this.turnsByRunId.values()) {
+          if (obs.threadId === threadId && !obs.turnId) return obs;
+        }
+      }
+      // NEVER route a mismatched `turnId` to an unrelated turn!
+      return undefined;
     }
+
     if (threadId) {
       for (const obs of this.turnsByRunId.values()) {
         if (obs.threadId === threadId) return obs;
       }
+      // NEVER route a mismatched `threadId` to an unrelated turn!
+      return undefined;
     }
-    if (this.turnsByRunId.size === 1) {
+
+    if (
+      options.allowUnidentifiedSingleTurnFallback &&
+      this.turnsByRunId.size === 1
+    ) {
       return [...this.turnsByRunId.values()][0];
     }
     return undefined;
@@ -560,7 +590,10 @@ class CodexJsonRpcDaemonClient {
         !Array.isArray(msg.params)
           ? (msg.params as Record<string, unknown>)
           : {};
-      const observer = this.findObserverForParams(params);
+      // Reverse approval requests MUST strictly match `turnId`/`threadId` — NEVER fall back to an unrelated turn!
+      const observer = this.findObserverForParams(params, {
+        allowUnidentifiedSingleTurnFallback: false,
+      });
       void (async () => {
         try {
           const result = observer
@@ -594,7 +627,9 @@ class CodexJsonRpcDaemonClient {
         !Array.isArray(msg.params)
           ? (msg.params as Record<string, unknown>)
           : {};
-      const observer = this.findObserverForParams(params);
+      const observer = this.findObserverForParams(params, {
+        allowUnidentifiedSingleTurnFallback: true,
+      });
       observer?.onNotification(method, params);
     }
   }
@@ -744,8 +779,14 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
       effectiveAccess,
       request.target.approvalPolicy,
     );
-    const validatedExtraArgs = assertValidExtraArgs(request.target.extraArgs);
+    const validatedExtraArgs = assertSafeExtraArgsForBackend(
+      this.backendId,
+      request.target.extraArgs,
+    );
     const workspaceAbs = path.resolve(request.workspaceDir);
+    // Spawn the long-lived shared pooled daemon with a neutral non-worktree `cwd` so Windows
+    // never holds a directory handle lock on Turn 1's transient worktree (#347 #6).
+    const daemonNeutralCwd = os.tmpdir();
 
     const command = this.commandOverride?.command ?? 'codex';
     const baseArgs = this.commandOverride?.baseArgs ?? ['app-server'];
@@ -764,7 +805,7 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
           runId: daemonRunId,
           command,
           args: [...baseArgs, ...validatedExtraArgs],
-          cwd: workspaceAbs,
+          cwd: daemonNeutralCwd,
           env: mergeAdapterEnv(
             buildChildEnvHygienePatch(),
             this.commandOverride?.env,
@@ -1243,6 +1284,41 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
       },
     };
 
+    let unconfirmedInterrupt = false;
+    let poolTurnReleased = false;
+    const releasePoolTurnOnce = () => {
+      if (poolTurnReleased) return;
+      poolTurnReleased = true;
+      this.pool.releaseTurn(daemonEntry, request.runId);
+    };
+
+    const installDenyOnlyTombstoneObserver = () => {
+      const tombstoneThreadId = threadId;
+      const tombstoneTurnId = turnId;
+      if (!tombstoneThreadId && !tombstoneTurnId) {
+        releasePoolTurnOnce();
+        return;
+      }
+      client.registerTurn({
+        runId: request.runId,
+        threadId: tombstoneThreadId,
+        turnId: tombstoneTurnId,
+        onNotification: (method) => {
+          if (method === 'turn/completed') {
+            client.unregisterTurn(request.runId);
+            releasePoolTurnOnce();
+            this.activeTurns.delete(request.runId);
+          }
+        },
+        onApprovalRequest: async () => ({ decision: 'decline' }),
+        onDaemonCrash: () => {
+          client.unregisterTurn(request.runId);
+          releasePoolTurnOnce();
+          this.activeTurns.delete(request.runId);
+        },
+      });
+    };
+
     const interruptTurnWithoutKillingDaemon = async (
       reason?: string,
     ): Promise<{ readonly confirmed: boolean }> => {
@@ -1250,11 +1326,13 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
       if (!turnAbort.signal.aborted) {
         turnAbort.abort(new Error(reason ?? 'cancelled'));
       }
-      if (turnSettled) {
+      if (turnSettled && !unconfirmedInterrupt) {
         return { confirmed: true };
       }
       if (!daemonEntry.alive) {
+        unconfirmedInterrupt = false;
         resolveTurnSettled({ status: 'aborted' });
+        releasePoolTurnOnce();
         return { confirmed: true };
       }
       if (threadId && turnId) {
@@ -1268,7 +1346,7 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
         }
       }
       const settledWithinGrace = await Promise.race([
-        turnSettledPromise.then(() => true),
+        turnSettledPromise.then(() => !unconfirmedInterrupt),
         new Promise<boolean>((resolve) => {
           const timer = setTimeout(() => resolve(false), this.cancelGraceMs);
           timer.unref?.();
@@ -1278,7 +1356,14 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
         return { confirmed: true };
       }
       // NOTE: NEVER kill the shared `codex app-server` PID on single-turn cancel!
-      resolveTurnSettled({ status: 'aborted' });
+      // Fail closed: resolve `done` as `'failed'`, keep a fail-closed deny-only tombstone
+      // observer for `(threadId, turnId)`, and hold the pool turn reservation until `turn/completed` or daemon exit (#347 #2).
+      unconfirmedInterrupt = true;
+      resolveTurnSettled({
+        status: 'failed',
+        error:
+          'Codex turn/interrupt timed out without confirmed completion; turn remains fail-closed until exit.',
+      });
       return { confirmed: false };
     };
 
@@ -1446,9 +1531,13 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
         };
       } finally {
         request.signal?.removeEventListener('abort', onExternalAbort);
-        client.unregisterTurn(request.runId);
-        this.pool.releaseTurn(daemonEntry, request.runId);
-        this.activeTurns.delete(request.runId);
+        if (unconfirmedInterrupt && daemonEntry.alive) {
+          installDenyOnlyTombstoneObserver();
+        } else {
+          client.unregisterTurn(request.runId);
+          releasePoolTurnOnce();
+          this.activeTurns.delete(request.runId);
+        }
       }
     })();
 
@@ -1482,7 +1571,9 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
       },
       cancel: async (reason?: string) => {
         const res = await interruptTurnWithoutKillingDaemon(reason);
-        await done.catch(() => undefined);
+        if (res.confirmed) {
+          await done.catch(() => undefined);
+        }
         return res;
       },
     };
@@ -1492,9 +1583,16 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
 
   async dispose(reason = 'codex_adapter_disposed'): Promise<void> {
     this.disposed = true;
-    const active = [...this.activeTurns.values()];
-    await Promise.allSettled(active.map((h) => h.cancel(reason)));
-    this.activeTurns.clear();
+    const entries = [...this.activeTurns.entries()];
+    await Promise.allSettled(
+      entries.map(async ([runId, handle]) => {
+        const res = await handle.cancel(reason);
+        if (res.confirmed) {
+          this.activeTurns.delete(runId);
+        }
+      }),
+    );
     await this.pool.dispose(reason);
+    this.activeTurns.clear();
   }
 }

@@ -2,10 +2,11 @@ import { execFileSync } from 'node:child_process';
 import {
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
   readFileSync,
   readSync,
-  statSync,
+  realpathSync,
 } from 'node:fs';
 import path from 'node:path';
 import type {
@@ -295,6 +296,34 @@ export function synthesizeFallbackWorktreeDiff(
   const seen = new Set<string>();
   let totalDiffBytes = 0;
 
+  let canonicalWorkspaceRoot: string;
+  try {
+    canonicalWorkspaceRoot = realpathSync(workspaceAbs);
+  } catch {
+    return [];
+  }
+  const canonicalRootForCompare =
+    process.platform === 'win32'
+      ? canonicalWorkspaceRoot.toLowerCase()
+      : canonicalWorkspaceRoot;
+
+  const isStrictlyContainedInWorkspace = (absTarget: string): boolean => {
+    try {
+      const realTarget = realpathSync(absTarget);
+      const targetForCompare =
+        process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+      const rel = path.relative(canonicalRootForCompare, targetForCompare);
+      return (
+        rel !== '' &&
+        rel !== '..' &&
+        !rel.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(rel)
+      );
+    } catch {
+      return false;
+    }
+  };
+
   for (const entry of entries) {
     if (files.length >= maxFiles) break;
     const safeRel = normalizeSafeRelativePath(entry.rawPath, workspaceAbs);
@@ -306,13 +335,15 @@ export function synthesizeFallbackWorktreeDiff(
     const absFile = path.resolve(workspaceAbs, safeRel);
     if (entry.kind !== 'deleted') {
       if (!existsSync(absFile)) continue;
-      let stat: ReturnType<typeof statSync>;
+      let stat: ReturnType<typeof lstatSync>;
       try {
-        stat = statSync(absFile);
+        // Use lstatSync + realpath containment to refuse untracked symlinks / escapes (#347 #4).
+        stat = lstatSync(absFile);
       } catch {
         continue;
       }
-      if (!stat.isFile()) continue;
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
+      if (!isStrictlyContainedInWorkspace(absFile)) continue;
       if (stat.size > maxSourceBytes) continue;
       if (isBinaryFileHead(absFile)) continue;
     }
@@ -551,7 +582,9 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
   /**
    * Defense-in-depth permission gate wrapper:
    * - Hard-denies mutating tools under `access === 'read'`.
-   * - Coordinates `waitingSlotPolicy` suspend/resume when a `SlotLease` is attached.
+   * - Tracks concurrent approvals (`pendingPermissionsCount`) so `waitingSlotPolicy` suspends
+   *   on `0 -> 1`, resumes atomically before returning `'allow-once'` OR on `1 -> 0`, and
+   *   resumes reliably after per-request timeouts (gated strictly on `!turnSignal?.aborted`) (#347 #3).
    * - Enforces fail-closed `'deny'` on cancel, abort, or hook exceptions, and NEVER escalates beyond `'allow-once'`.
    */
   wrapPermissionGate(
@@ -562,11 +595,48 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
       readonly turnSignal?: AbortSignal;
     },
   ): WorkerDriverHooks['requestPermission'] {
+    const lease = options?.lease;
+    const turnSignal = options?.turnSignal;
+    let pendingCount = 0;
+    let suspendedByGate = false;
+    let resumeInFlight: Promise<void> | undefined;
+
+    const ensureLeaseResumed = async (): Promise<boolean> => {
+      if (!lease || lease.released || !lease.suspended) {
+        suspendedByGate = false;
+        return true;
+      }
+      if (!suspendedByGate) {
+        return true;
+      }
+      if (turnSignal?.aborted) {
+        return false;
+      }
+      if (!resumeInFlight) {
+        const current = lease
+          .resumeFromWaiting(turnSignal)
+          .then(() => {
+            suspendedByGate = false;
+          })
+          .finally(() => {
+            if (resumeInFlight === current) {
+              resumeInFlight = undefined;
+            }
+          });
+        resumeInFlight = current;
+      }
+      try {
+        await resumeInFlight;
+        return !turnSignal?.aborted && !lease.suspended;
+      } catch {
+        return false;
+      }
+    };
+
     return async (
       request: WorkerPermissionRequest,
       signal?: AbortSignal,
     ): Promise<PermissionReply> => {
-      const turnSignal = options?.turnSignal;
       if (turnSignal?.aborted || signal?.aborted) {
         return 'deny';
       }
@@ -580,52 +650,57 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
         return 'deny';
       }
 
-      const lease = options?.lease;
-      let suspendedHere = false;
-      if (lease && !lease.released && !lease.suspended) {
+      pendingCount += 1;
+      if (
+        pendingCount === 1 &&
+        lease &&
+        !lease.released &&
+        !lease.suspended &&
+        !turnSignal?.aborted
+      ) {
         lease.suspendForWaiting();
-        suspendedHere = true;
+        suspendedByGate = true;
       }
 
+      let decision: PermissionReply = 'deny';
       try {
-        const decision = await hooks.requestPermission(
+        const rawDecision = await hooks.requestPermission(
           {
             ...request,
             action: normalizedAction,
           },
           signal ?? turnSignal,
         );
-
-        if (turnSignal?.aborted || signal?.aborted) {
-          return 'deny';
+        if (!turnSignal?.aborted && !signal?.aborted) {
+          decision = rawDecision === 'allow-once' ? 'allow-once' : 'deny';
         }
-
-        if (suspendedHere && lease && !lease.released && lease.suspended) {
-          try {
-            await lease.resumeFromWaiting(signal ?? turnSignal);
-          } catch {
-            return 'deny';
-          }
-          suspendedHere = false;
-        }
-
-        if (turnSignal?.aborted || signal?.aborted) {
-          return 'deny';
-        }
-
-        return decision === 'allow-once' ? 'allow-once' : 'deny';
       } catch {
-        return 'deny';
+        decision = 'deny';
       } finally {
-        if (suspendedHere && lease && !lease.released && lease.suspended) {
-          // If turn is not aborted and we failed before resuming, resume cleanly so slots stay consistent.
-          if (!turnSignal?.aborted && !signal?.aborted) {
-            await lease
-              .resumeFromWaiting(signal ?? turnSignal)
-              .catch(() => undefined);
-          }
+        pendingCount = Math.max(0, pendingCount - 1);
+      }
+
+      // Resume before returning `'allow-once'` (even if another approval is still pending)
+      // OR once all pending approvals finish (`pendingCount === 0`), gated strictly on `!turnSignal?.aborted`
+      // so per-request timeouts never strand the lease suspended (#347 #3).
+      if (
+        suspendedByGate &&
+        lease &&
+        !lease.released &&
+        !turnSignal?.aborted &&
+        (decision === 'allow-once' || pendingCount === 0)
+      ) {
+        const resumed = await ensureLeaseResumed();
+        if (!resumed) {
+          return 'deny';
         }
       }
+
+      if (turnSignal?.aborted || signal?.aborted) {
+        return 'deny';
+      }
+
+      return decision;
     };
   }
 
@@ -910,7 +985,6 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
     }
 
     let cancelRequested = false;
-    let unconfirmedCancel = false;
 
     const done = (async (): Promise<WorkerRunResult> => {
       try {
@@ -951,15 +1025,17 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
           });
         }
 
-        // Only mark exitConfirmed if cancellation was not left unconfirmed.
-        if (!unconfirmedCancel) {
+        // Strict invariant (#347 #1): NEVER mark `exitConfirmed = true` inside `done` when
+        // `cancelRequested` is true — only `cancel()` confirming `{ confirmed: true }` may
+        // authorize releasing `ownedLease`!
+        if (!cancelRequested) {
           exitConfirmed = true;
         }
         return result;
       } finally {
         throttler.dispose();
         releaseOwnedLeaseIfConfirmed();
-        if (exitConfirmed || !cancelRequested) {
+        if (exitConfirmed) {
           this.activeTurns.delete(request.runId);
         }
       }
@@ -980,15 +1056,13 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
 
       const res = await adapterHandle.cancel(reason);
       if (res.confirmed) {
-        unconfirmedCancel = false;
         exitConfirmed = true;
         await done.catch(() => undefined);
         releaseOwnedLeaseIfConfirmed();
         this.activeTurns.delete(request.runId);
-      } else {
-        // Strict invariant: NEVER release owned `SlotLease` when process/turn exit is unconfirmed!
-        unconfirmedCancel = true;
       }
+      // When `res.confirmed === false`: keep `exitConfirmed = false`, keep `ownedLease` HELD,
+      // and retain `request.runId` in `this.activeTurns` so retry `cancel()` / `dispose()` can confirm!
 
       safeEmitSchedule(hooks, {
         type: 'run.aborted',
@@ -998,6 +1072,16 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
       });
       return res;
     };
+
+    const onRequestSignalAbort = () => {
+      void cancel('signal_aborted');
+    };
+    request.signal?.addEventListener('abort', onRequestSignalAbort, {
+      once: true,
+    });
+    void done.finally(() => {
+      request.signal?.removeEventListener('abort', onRequestSignalAbort);
+    });
 
     this.activeTurns.set(request.runId, { cancel });
 
@@ -1013,8 +1097,14 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
 
   async dispose(reason = 'external_driver_disposed'): Promise<void> {
     this.disposed = true;
-    const active = [...this.activeTurns.values()];
-    await Promise.allSettled(active.map((entry) => entry.cancel(reason)));
-    this.activeTurns.clear();
+    const entries = [...this.activeTurns.entries()];
+    await Promise.allSettled(
+      entries.map(async ([runId, entry]) => {
+        const res = await entry.cancel(reason);
+        if (res.confirmed) {
+          this.activeTurns.delete(runId);
+        }
+      }),
+    );
   }
 }

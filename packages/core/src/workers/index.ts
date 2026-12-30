@@ -5,6 +5,7 @@ export {
   AcpWorkerAdapter,
   type AcpWorkerAdapterOptions,
   assertClaudeCompliance,
+  assertSafeExtraArgsForBackend,
   assertValidExtraArgs,
   BoundedLineSplitter,
   buildChildEnvHygienePatch,
