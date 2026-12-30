@@ -4000,6 +4000,49 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       leakyColonPosixProbe.reason,
       'External adapter executable was not found on this host.',
     );
+    // Security P2 faa8d6140e5c: `//`-prefixed host paths & `file:///` URIs MUST also be sanitized,
+    // while harmless `https://` doc links stay preserved!
+    const leakyDoubleSlashProbe = toPublicExternalWorkerProbe({
+      backendId: 'acp:claude',
+      available: false,
+      healthy: false,
+      authStatus: 'unknown',
+      supportsDynamicModel: false,
+      supportsEffort: false,
+      reason: 'ENOENT://home/alice/bin/tool',
+      checkedAt: new Date().toISOString(),
+    });
+    assert.equal(leakyDoubleSlashProbe.reason?.includes('alice'), false);
+    assert.equal(
+      leakyDoubleSlashProbe.reason,
+      'External adapter executable was not found on this host.',
+    );
+    const leakyFileUriProbe = toPublicExternalWorkerProbe({
+      backendId: 'acp:claude',
+      available: false,
+      healthy: false,
+      authStatus: 'unknown',
+      supportsDynamicModel: false,
+      supportsEffort: false,
+      reason: 'Failed to load file:///home/alice/bin/tool',
+      checkedAt: new Date().toISOString(),
+    });
+    assert.equal(leakyFileUriProbe.reason?.includes('alice'), false);
+    assert.equal(leakyFileUriProbe.reason, 'External adapter probe failed.');
+    const safeHttpDocsProbe = toPublicExternalWorkerProbe({
+      backendId: 'acp:claude',
+      available: false,
+      healthy: false,
+      authStatus: 'unauthenticated',
+      supportsDynamicModel: false,
+      supportsEffort: false,
+      reason: 'Not logged in; see https://docs.example.com/auth',
+      checkedAt: new Date().toISOString(),
+    });
+    assert.equal(
+      safeHttpDocsProbe.reason,
+      'Not logged in; see https://docs.example.com/auth',
+    );
   }
 
   // 6. ProcessManager P2s (pre-entry flags, quoted args with spaces, dotted win32 bin, pooled-daemon cancel fail, retained records).

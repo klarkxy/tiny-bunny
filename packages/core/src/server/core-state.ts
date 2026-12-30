@@ -17356,6 +17356,14 @@ export class TinyBunnyCoreEngine {
     }
     this.syncNativeBunnyOccupancyMirror();
 
+    if (abortFailures.length > 0) {
+      throw new HttpError(
+        502,
+        'STOP_ALL_PARTIAL_FAILURE',
+        `Some targets could not be confirmed stopped: ${abortFailures.join(', ')}.`,
+      );
+    }
+
     if (!this.isConversationBusy(BUNNY_CONVERSATION_ID)) {
       this.setConversationStatus({ kind: 'bunny' }, STOPPED_STATUS);
     }
@@ -17368,14 +17376,6 @@ export class TinyBunnyCoreEngine {
       ) {
         this.setConversationStatus({ kind: 'miniapp', appId }, STOPPED_STATUS);
       }
-    }
-
-    if (abortFailures.length > 0) {
-      throw new HttpError(
-        502,
-        'STOP_ALL_PARTIAL_FAILURE',
-        `Some targets could not be confirmed stopped: ${abortFailures.join(', ')}.`,
-      );
     }
   }
 

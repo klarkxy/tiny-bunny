@@ -1541,6 +1541,9 @@ export class WindowsSafeProcessManager {
 
       killedByCancel = true;
       cancelInFlight = true;
+      let trackedExclusivePromise:
+        | Promise<{ readonly confirmed: boolean }>
+        | undefined;
       const exclusivePromise = (async () => {
         try {
           // Bound graceful hook + exit wait together by `graceMs` so a hanging hook cannot stall cancel().
@@ -1587,13 +1590,13 @@ export class WindowsSafeProcessManager {
             unregisterOnExit();
           }
         }
-      })();
-      inFlightCancelPromise = exclusivePromise;
-      void exclusivePromise.finally(() => {
-        if (inFlightCancelPromise === exclusivePromise) {
+      })().finally(() => {
+        if (inFlightCancelPromise === trackedExclusivePromise) {
           inFlightCancelPromise = undefined;
         }
       });
+      trackedExclusivePromise = exclusivePromise;
+      inFlightCancelPromise = exclusivePromise;
       return exclusivePromise;
     };
 

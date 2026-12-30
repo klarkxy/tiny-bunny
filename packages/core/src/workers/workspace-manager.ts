@@ -720,11 +720,11 @@ export class WorkspaceManager {
       }
     }
 
-    if (
-      this.assertSafeContainedFile(this.legacyRegistryPath, this.baseRoot) ===
-      'exists'
-    ) {
-      try {
+    try {
+      if (
+        this.assertSafeContainedFile(this.legacyRegistryPath, this.baseRoot) ===
+        'exists'
+      ) {
         const parsed = JSON.parse(
           readFileSync(this.legacyRegistryPath, 'utf8'),
         ) as LegacyWorktreeRegistryFile;
@@ -753,9 +753,9 @@ export class WorkspaceManager {
             }
           }
         }
-      } catch {
-        // Best-effort legacy registry cleanup after verified Git removal.
       }
+    } catch {
+      // Best-effort legacy registry cleanup after verified Git removal.
     }
   }
 

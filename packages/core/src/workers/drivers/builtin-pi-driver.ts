@@ -1254,21 +1254,13 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           opened = raceResult.res;
         } catch (error) {
           sendInFlight = false;
-          // sendMessage() threw synchronously or rejected before establishing a runtime stream:
-          // mark terminated uniformly so resources are released regardless of abort race order.
-          runtimeTerminated = true;
+          // A rejected/thrown sendMessage() cannot guarantee the runtime did not start
+          // processing the turn before failing; require abortSession() confirmation before
+          // releasing fail-closed permission protection and exclusive session ownership.
           if (controller.signal.aborted) {
-            safeEmitStreamEvent(hooks, {
-              type: 'turn.finished',
-              status: 'aborted',
-            });
-            return {
-              runId: request.runId,
-              status: 'aborted',
-              sessionId: activeSessionId,
-              effectiveModel: verified.effectiveModel,
-            };
+            return await handleCancelledOutcome('send_aborted');
           }
+          await cancelRuntime('send_failed');
           const message =
             error instanceof Error ? error.message : String(error);
           safeEmitStreamEvent(hooks, {

@@ -37,7 +37,7 @@ export interface ExternalWorkerProbe extends ExternalWorkerProbePublic {
 }
 
 const HOST_PATH_LEAK_RE =
-  /(?:[A-Za-z]:[\\/][^\s'"]*)|(?:\\\\[^\s'"]+)|(?:(?:^|[\s'"(=:,;[\]{}])\/(?!\/)(?:[^\s'"()]+))|(?:~[\\/][^\s'"]*)/u;
+  /(?:file:\/\/[^\s'"]*)|(?:[A-Za-z]:[\\/][^\s'"]*)|(?:\\\\[^\s'"]+)|(?:(?:^|[\s'"(=:,;[\]{}])\/(?:[^\s'"()]+))|(?:~[\\/][^\s'"]*)/iu;
 
 /**
  * Classifies and sanitizes adapter probe error/reason text so host-private executable
@@ -55,7 +55,8 @@ export function sanitizePublicProbeReason(
   const containsPrivateExec =
     Boolean(privateExecutable?.trim()) &&
     trimmed.includes(privateExecutable?.trim() ?? '');
-  const containsHostPath = HOST_PATH_LEAK_RE.test(trimmed);
+  const textWithoutHttpUrls = trimmed.replace(/\bhttps?:\/\/[^\s'"()]+/giu, '');
+  const containsHostPath = HOST_PATH_LEAK_RE.test(textWithoutHttpUrls);
 
   if (containsPrivateExec || containsHostPath) {
     if (lower.includes('enoent') || lower.includes('not found')) {

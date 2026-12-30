@@ -643,7 +643,9 @@ export class WorkerConcurrencyScheduler {
       case 'profile': {
         const key = bucketKey.slice('profile:'.length);
         const registeredOverride = this.profileOverrides.get(key);
-        // Never allow a saved/request-level override to exceed a tightened registry cap.
+        const configuredLimit = this.config.profileLimits[key];
+        // Never allow a saved/request-level override to exceed a tightened registry override
+        // or configured profileLimits cap.
         if (
           registeredOverride !== undefined &&
           profileMaxConcurrencyOverride !== undefined
@@ -651,14 +653,14 @@ export class WorkerConcurrencyScheduler {
           return Math.min(registeredOverride, profileMaxConcurrencyOverride);
         }
         if (profileMaxConcurrencyOverride !== undefined) {
-          return profileMaxConcurrencyOverride;
+          return configuredLimit !== undefined
+            ? Math.min(configuredLimit, profileMaxConcurrencyOverride)
+            : profileMaxConcurrencyOverride;
         }
         if (registeredOverride !== undefined) {
           return registeredOverride;
         }
-        return (
-          this.config.profileLimits[key] ?? this.config.globalMaxConcurrent
-        );
+        return configuredLimit ?? this.config.globalMaxConcurrent;
       }
     }
   }
