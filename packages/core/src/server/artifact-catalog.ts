@@ -1,6 +1,5 @@
 import {
   accessSync,
-  existsSync,
   constants as fsConstants,
   realpathSync,
   statSync,
@@ -170,6 +169,80 @@ function isPathInsideRoot(candidatePath: string, rootDir: string): boolean {
   );
 }
 
+function rewriteAliasedCandidatePath(
+  candidatePath: string,
+  aliasRoot: string,
+  resolvedAliasRoot: string,
+  pinnedTarget: string,
+): string | undefined {
+  if (!isPathInsideRoot(candidatePath, aliasRoot)) return undefined;
+  const rel = path.relative(resolvedAliasRoot, path.resolve(candidatePath));
+  if (
+    rel &&
+    rel !== '..' &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  ) {
+    return path.resolve(pinnedTarget, rel);
+  }
+  return undefined;
+}
+
+function resolveBoundaryCandidatePath(
+  rawFilePath: string,
+  workspaceDir: string | undefined,
+):
+  | { readonly ok: true; readonly rawCandidate: string }
+  | { readonly ok: false; readonly result: LocalFileBoundaryResult } {
+  const trimmed = rawFilePath.trim();
+  if (!trimmed || isDangerousUriScheme(trimmed)) {
+    return {
+      ok: false,
+      result: {
+        fileStatus: 'unavailable',
+        unavailableReason: '交付物路径无效或协议不受支持。',
+      },
+    };
+  }
+
+  if (path.isAbsolute(rawFilePath)) {
+    return { ok: true, rawCandidate: path.resolve(rawFilePath) };
+  }
+  if (path.isAbsolute(trimmed)) {
+    return { ok: true, rawCandidate: path.resolve(trimmed) };
+  }
+  if (workspaceDir && path.isAbsolute(workspaceDir)) {
+    return { ok: true, rawCandidate: path.resolve(workspaceDir, rawFilePath) };
+  }
+  return {
+    ok: false,
+    result: {
+      fileStatus: 'unavailable',
+      unavailableReason: '缺少有效工作区上下文，无法校验文件路径。',
+    },
+  };
+}
+
+function classifyBoundaryFsError(
+  error: unknown,
+  candidate: string,
+): LocalFileBoundaryResult {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'ENOENT' || code === 'ENOTDIR') {
+    return {
+      fileStatus: 'missing',
+      resolvedPath: candidate,
+      candidatePath: candidate,
+      unavailableReason: '文件已移动、重命名或删除。',
+    };
+  }
+  return {
+    fileStatus: 'unavailable',
+    candidatePath: candidate,
+    unavailableReason: '文件当前无法读取或缺少访问权限。',
+  };
+}
+
 function resolveAliasedCandidate(
   candidatePath: string,
   workspaceAliases?: ReadonlyMap<string, string>,
@@ -185,17 +258,14 @@ function resolveAliasedCandidate(
       ) {
         continue;
       }
-      const rel = path.relative(
+      const rewritten = rewriteAliasedCandidatePath(
+        candidatePath,
+        aliasRoot,
         path.resolve(aliasRoot),
-        path.resolve(candidatePath),
+        pinnedTarget,
       );
-      if (
-        rel &&
-        rel !== '..' &&
-        !rel.startsWith(`..${path.sep}`) &&
-        !path.isAbsolute(rel)
-      ) {
-        return path.resolve(pinnedTarget, rel);
+      if (rewritten) {
+        return rewritten;
       }
     } catch {}
   }
@@ -305,18 +375,14 @@ function resolveAliasedCandidatePrepared(
 ): string {
   if (verifiedAliases.length === 0) return candidatePath;
   for (const entry of verifiedAliases) {
-    if (!isPathInsideRoot(candidatePath, entry.aliasRoot)) continue;
-    const rel = path.relative(
+    const rewritten = rewriteAliasedCandidatePath(
+      candidatePath,
+      entry.aliasRoot,
       entry.resolvedAliasRoot,
-      path.resolve(candidatePath),
+      entry.pinnedTarget,
     );
-    if (
-      rel &&
-      rel !== '..' &&
-      !rel.startsWith(`..${path.sep}`) &&
-      !path.isAbsolute(rel)
-    ) {
-      return path.resolve(entry.pinnedTarget, rel);
+    if (rewritten) {
+      return rewritten;
     }
   }
   return candidatePath;
@@ -329,26 +395,12 @@ export async function verifyLocalFileBoundaryAsync(
   workspaceAliases?: ReadonlyMap<string, string>,
   preparedRoots?: PreparedArtifactBoundaryRoots,
 ): Promise<LocalFileBoundaryResult> {
-  const trimmed = rawFilePath.trim();
-  if (!trimmed || isDangerousUriScheme(trimmed)) {
-    return {
-      fileStatus: 'unavailable',
-      unavailableReason: '交付物路径无效或协议不受支持。',
-    };
-  }
-
-  let rawCandidate: string;
-  if (path.isAbsolute(rawFilePath)) {
-    rawCandidate = path.resolve(rawFilePath);
-  } else if (path.isAbsolute(trimmed)) {
-    rawCandidate = path.resolve(trimmed);
-  } else if (workspaceDir && path.isAbsolute(workspaceDir)) {
-    rawCandidate = path.resolve(workspaceDir, rawFilePath);
-  } else {
-    return {
-      fileStatus: 'unavailable',
-      unavailableReason: '缺少有效工作区上下文，无法校验文件路径。',
-    };
+  const resolvedCandidate = resolveBoundaryCandidatePath(
+    rawFilePath,
+    workspaceDir,
+  );
+  if (!resolvedCandidate.ok) {
+    return resolvedCandidate.result;
   }
 
   const roots =
@@ -359,7 +411,7 @@ export async function verifyLocalFileBoundaryAsync(
     ));
 
   const candidate = resolveAliasedCandidatePrepared(
-    rawCandidate,
+    resolvedCandidate.rawCandidate,
     roots.verifiedAliases,
   );
 
@@ -413,20 +465,7 @@ export async function verifyLocalFileBoundaryAsync(
       candidatePath: candidate,
     };
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
-      return {
-        fileStatus: 'missing',
-        resolvedPath: candidate,
-        candidatePath: candidate,
-        unavailableReason: '文件已移动、重命名或删除。',
-      };
-    }
-    return {
-      fileStatus: 'unavailable',
-      candidatePath: candidate,
-      unavailableReason: '文件当前无法读取或缺少访问权限。',
-    };
+    return classifyBoundaryFsError(error, candidate);
   }
 }
 
@@ -436,29 +475,18 @@ export function verifyLocalFileBoundary(
   authorizedFolderPaths: readonly string[],
   workspaceAliases?: ReadonlyMap<string, string>,
 ): LocalFileBoundaryResult {
-  const trimmed = rawFilePath.trim();
-  if (!trimmed || isDangerousUriScheme(trimmed)) {
-    return {
-      fileStatus: 'unavailable',
-      unavailableReason: '交付物路径无效或协议不受支持。',
-    };
+  const resolvedCandidate = resolveBoundaryCandidatePath(
+    rawFilePath,
+    workspaceDir,
+  );
+  if (!resolvedCandidate.ok) {
+    return resolvedCandidate.result;
   }
 
-  let rawCandidate: string;
-  if (path.isAbsolute(rawFilePath)) {
-    rawCandidate = path.resolve(rawFilePath);
-  } else if (path.isAbsolute(trimmed)) {
-    rawCandidate = path.resolve(trimmed);
-  } else if (workspaceDir && path.isAbsolute(workspaceDir)) {
-    rawCandidate = path.resolve(workspaceDir, rawFilePath);
-  } else {
-    return {
-      fileStatus: 'unavailable',
-      unavailableReason: '缺少有效工作区上下文，无法校验文件路径。',
-    };
-  }
-
-  const candidate = resolveAliasedCandidate(rawCandidate, workspaceAliases);
+  const candidate = resolveAliasedCandidate(
+    resolvedCandidate.rawCandidate,
+    workspaceAliases,
+  );
 
   // `workspaceDir` is only used above to resolve relative paths; authorization roots MUST come
   // strictly from Core's active authorized folder set so revoked/untrusted directories cannot bypass.
@@ -477,15 +505,6 @@ export function verifyLocalFileBoundary(
       fileStatus: 'unavailable',
       candidatePath: candidate,
       unavailableReason: '文件位于未授权目录之外，已拒绝访问。',
-    };
-  }
-
-  if (!existsSync(candidate)) {
-    return {
-      fileStatus: 'missing',
-      resolvedPath: candidate,
-      candidatePath: candidate,
-      unavailableReason: '文件已移动、重命名或删除。',
     };
   }
 
@@ -535,20 +554,7 @@ export function verifyLocalFileBoundary(
       candidatePath: candidate,
     };
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
-      return {
-        fileStatus: 'missing',
-        resolvedPath: candidate,
-        candidatePath: candidate,
-        unavailableReason: '文件已移动、重命名或删除。',
-      };
-    }
-    return {
-      fileStatus: 'unavailable',
-      candidatePath: candidate,
-      unavailableReason: '文件当前无法读取或缺少访问权限。',
-    };
+    return classifyBoundaryFsError(error, candidate);
   }
 }
 

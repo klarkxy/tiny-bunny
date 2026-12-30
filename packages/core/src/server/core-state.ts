@@ -1490,6 +1490,9 @@ export class TinyBunnyCoreEngine {
   private readonly artifactRecordsById = new Map<string, CoreArtifactRecord>();
   private readonly catalogManagedArtifactIds = new Set<string>();
   private folderAuthVersion = 0;
+  private miniAppCatalogVersion = 0;
+  private artifactStatusRevision = 0;
+  private readonly artifactStatusRevisionById = new Map<string, number>();
   private boardProjectionIncomplete = false;
   private artifactCatalogResumeCursor?: string;
   private artifactCatalogStatus: {
@@ -4751,6 +4754,7 @@ export class TinyBunnyCoreEngine {
   private loadPrivateArtifactIndex(): void {
     this.artifactRecordsById.clear();
     this.catalogManagedArtifactIds.clear();
+    this.artifactStatusRevisionById.clear();
     if (!existsSync(this.privateArtifactsFilePath)) return;
     try {
       const parsed = JSON.parse(
@@ -4944,6 +4948,11 @@ export class TinyBunnyCoreEngine {
           });
         }
         this.events.emit({ type: 'library.added', item: nextItem });
+        this.artifactStatusRevision += 1;
+        this.artifactStatusRevisionById.set(
+          artifactId,
+          this.artifactStatusRevision,
+        );
         changed = true;
       }
     }
@@ -5064,6 +5073,7 @@ export class TinyBunnyCoreEngine {
     let verifiedVersion = -1;
     while (verifiedVersion !== this.folderAuthVersion) {
       verifiedVersion = this.folderAuthVersion;
+      const passStatusRevision = this.artifactStatusRevision;
       const authorizedPaths = this.getAuthorizedFolderPaths();
       const preparedRoots = await prepareArtifactBoundaryRoots(
         authorizedPaths,
@@ -5115,6 +5125,11 @@ export class TinyBunnyCoreEngine {
           if (
             !currentRecord ||
             currentRecord.resolvedHostPath !== snapshotRecord.resolvedHostPath
+          ) {
+            continue;
+          }
+          if (
+            (this.artifactStatusRevisionById.get(id) ?? 0) > passStatusRevision
           ) {
             continue;
           }
@@ -5333,6 +5348,8 @@ export class TinyBunnyCoreEngine {
       }
 
       const authVersionBeforeCatalog = this.folderAuthVersion;
+      const miniAppVersionBeforeCatalog = this.miniAppCatalogVersion;
+      const statusRevisionBeforeCatalog = this.artifactStatusRevision;
       const rawArtifactResult = await syncArtifactCatalogFromRuntime({
         cliService: host.cliService,
         spaceNamesById: this.spaceNamesById,
@@ -5352,11 +5369,15 @@ export class TinyBunnyCoreEngine {
       // revalidate fetched records against the latest authorized folder set before committing.
       let artifactResult = rawArtifactResult;
       let verifiedAuthVersion = authVersionBeforeCatalog;
+      let verifiedMiniAppVersion = miniAppVersionBeforeCatalog;
+      let verifiedStatusRevision = statusRevisionBeforeCatalog;
       while (
         artifactResult.supported &&
         this.folderAuthVersion !== verifiedAuthVersion
       ) {
         verifiedAuthVersion = this.folderAuthVersion;
+        verifiedMiniAppVersion = this.miniAppCatalogVersion;
+        verifiedStatusRevision = this.artifactStatusRevision;
         const latestAuthorized = this.getAuthorizedFolderPaths();
         const preparedRoots = await prepareArtifactBoundaryRoots(
           latestAuthorized,
@@ -5511,6 +5532,102 @@ export class TinyBunnyCoreEngine {
         existingLibraryById.set(item.id, item);
       }
 
+      // Synchronously reconcile any concurrent per-artifact status updates (e.g. openArtifact
+      // detecting a deleted file) or MiniApp additions/removals that occurred while async
+      // catalog pagination/boundary checks were yielded, so stale snapshots never overwrite live state.
+      if (
+        artifactResult.supported &&
+        (this.artifactStatusRevision > verifiedStatusRevision ||
+          this.miniAppCatalogVersion !== verifiedMiniAppVersion)
+      ) {
+        const miniAppCatalogChanged =
+          this.miniAppCatalogVersion !== verifiedMiniAppVersion;
+        const reconciledRecords: CoreArtifactRecord[] = [];
+        const reconciledRecordsById = new Map<string, CoreArtifactRecord>();
+        const reconciledArtifactsByTaskId = new Map<string, ArtifactRef[]>();
+
+        for (const record of artifactResult.records) {
+          let nextItem = record.item;
+          let itemUpdated = false;
+
+          const itemStatusRev =
+            this.artifactStatusRevisionById.get(record.item.id) ?? 0;
+          if (itemStatusRev > verifiedStatusRevision) {
+            const liveItem = existingLibraryById.get(record.item.id);
+            if (liveItem) {
+              const mergedItem: LibraryItem = {
+                ...nextItem,
+                fileStatus: liveItem.fileStatus,
+                openable: liveItem.openable,
+                summary: liveItem.summary,
+              };
+              if (liveItem.appId !== undefined) {
+                mergedItem.appId = liveItem.appId;
+              } else {
+                delete mergedItem.appId;
+              }
+              if (liveItem.unavailableReason !== undefined) {
+                mergedItem.unavailableReason = liveItem.unavailableReason;
+              } else {
+                delete mergedItem.unavailableReason;
+              }
+              nextItem = mergedItem;
+              itemUpdated = true;
+            }
+          }
+
+          if (
+            miniAppCatalogChanged &&
+            nextItem.kind !== 'link' &&
+            nextItem.fileStatus === 'available'
+          ) {
+            const nextMatchedApp = matchMiniAppForArtifact(
+              nextItem.kind,
+              nextItem.extension ?? '',
+              record.originAppId,
+              this.state.board.miniapps,
+            );
+            const nextOpenable = nextMatchedApp ? 'miniapp' : 'system';
+            if (
+              nextItem.appId !== nextMatchedApp ||
+              nextItem.openable !== nextOpenable
+            ) {
+              const updatedItem: LibraryItem = {
+                ...nextItem,
+                openable: nextOpenable,
+              };
+              if (nextMatchedApp !== undefined) {
+                updatedItem.appId = nextMatchedApp;
+              } else {
+                delete updatedItem.appId;
+              }
+              nextItem = updatedItem;
+              itemUpdated = true;
+            }
+          }
+
+          const nextRecord = itemUpdated
+            ? { ...record, item: nextItem }
+            : record;
+          reconciledRecords.push(nextRecord);
+          reconciledRecordsById.set(nextRecord.item.id, nextRecord);
+          if (nextRecord.item.taskId) {
+            const list =
+              reconciledArtifactsByTaskId.get(nextRecord.item.taskId) ?? [];
+            list.push(toArtifactRef(nextRecord.item));
+            reconciledArtifactsByTaskId.set(nextRecord.item.taskId, list);
+          }
+        }
+
+        artifactResult = {
+          ...artifactResult,
+          records: reconciledRecords,
+          items: reconciledRecords.map((r) => r.item),
+          recordsById: reconciledRecordsById,
+          artifactsByTaskId: reconciledArtifactsByTaskId,
+        };
+      }
+
       if (artifactResult.supported) {
         const previousManagedIds = new Set(this.catalogManagedArtifactIds);
         // Only prune missing catalog items after a complete pass that started from cursor 0.
@@ -5524,6 +5641,7 @@ export class TinyBunnyCoreEngine {
             if (!artifactResult.recordsById.has(oldId)) {
               this.artifactRecordsById.delete(oldId);
               this.catalogManagedArtifactIds.delete(oldId);
+              this.artifactStatusRevisionById.delete(oldId);
               privateIndexChanged = true;
             }
           }
@@ -5855,6 +5973,7 @@ export class TinyBunnyCoreEngine {
       this.state.board.miniapps = this.state.board.miniapps.filter(
         (item) => item.id !== trimmedId,
       );
+      this.miniAppCatalogVersion += 1;
       this.recomputeArtifactsMiniAppOpenability({ persist: false });
       this.statePersistPending = true;
       if (options?.persist !== false) {
@@ -5888,6 +6007,7 @@ export class TinyBunnyCoreEngine {
         this.state.board.miniapps.push(merged);
         this.recomputeArtifactsMiniAppOpenability({ persist: false });
       }
+      this.miniAppCatalogVersion += 1;
       this.statePersistPending = true;
     }
 
