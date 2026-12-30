@@ -37,6 +37,10 @@ NODE_OPTIONS=--max-old-space-size=4096 pnpm run typecheck
 
 # 5. Build Core, Renderer, and Electron shell
 pnpm run build:all
+
+# 6. Verify production bundle isolation (static) and run Electron unit tests
+pnpm run verify:electron-isolation -- --static-only
+pnpm --filter @tiny-bunny/electron test
 ```
 
 Run the self-contained headless core suites serially with isolated data directories:
@@ -54,6 +58,8 @@ pnpm run verify:w0-reliability
 pnpm run verify:w2-roles-collab
 pnpm run verify:w2-board-artifacts
 pnpm run verify:w2-queue
+# Optional local coverage for P2-E desktop narrow bridges (not currently in CI):
+pnpm run verify:p2-bridges
 ```
 
 ## Stage 2: MiniApp Fixtures and Electron Shell Checks
@@ -74,10 +80,13 @@ pnpm run verify:m3-core
 pnpm run verify:m4-core
 ```
 
-3. Run `verify:electron-h5` with `TINY_BUNNY_DATA_DIR` set to a **fresh disposable directory** (on Linux headless environments, wrap with `xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"`):
+3. Run full static + runtime Electron production isolation checks, build Electron verify entrypoints, and run `verify:electron-h5` with `TINY_BUNNY_DATA_DIR` set to a **fresh disposable directory** (on Linux headless environments, wrap Electron commands with `xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"`):
 
 ```sh
-unset MINIMAX_DATA_DIR MINIMAX_API_KEY
+unset MINIMAX_DATA_DIR TINY_BUNNY_DATA_DIR MINIMAX_API_KEY
+xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:electron-isolation -- --require-runtime
+pnpm run build:electron:verify
+
 H5_DATA_DIR="$(mktemp -d /tmp/tiny-bunny-h5-XXXXXX)"
 TINY_BUNNY_DATA_DIR="$H5_DATA_DIR" xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm run verify:electron-h5
 rm -rf "$H5_DATA_DIR"

@@ -4,11 +4,20 @@
 
 ---
 
-## 1. 定位与实验目标
+## 1. 定位与实验目标（2026-12-29 双形态收敛）
 
-Tiny Bunny 是一个轻量桌面 **ADE（Agent Desktop Environment）**，同时作为 Dorothy 的前置实证实验台：
-- **本质克制**：Dorothy 按赛博生命 / Personal Agent 方向演进，而 Tiny Bunny 本质是轻量 ADE，不硬套复杂赛博生命机制（如复杂 Reflex 引擎、主动超时牵挂、深度做梦印象系统）。
-- **核心目标**：以最小工程成本拿到 5 条关键假设的真机实证，并实现**官方 21 个 MiniApp 完美兼容**。
+Tiny Bunny 是一个轻量桌面 **ADE（Agent Desktop Environment）**，同时作为 Dorothy 的前置实证实验台。一句话核心定位：**「能放手的交给 Bunny，要亲手磨的打开 MiniApp」**。
+
+- **双形态边界**：
+  - **Bunny 放手态**：单一连续主线（不暴露会话列表、不设主界面新建/分叉会话按钮），负责理解意图、后台派活（Planner 只读调研 / Worker 落地执行）、回收成果到统一交付物抽屉；展开看板为极简两级（`任务 → 详情`，后台子会话默认只读，追问统一「告诉 Bunny」）。
+  - **MiniApp 施工态**：每个 MiniApp 拥有独立连续上下文与专属细节 Agent，过程细碎修改不污染 Bunny 主线，仅在用户显式确认「交给 Bunny」后将结论或草稿交回主线。
+- **不做清单（v1 克制边界）**：
+  - 不做复杂赛博生命机制（Reflex 引擎、主动超时牵挂、深度做梦/印象系统）；
+  - 不做主界面多会话树管理、新建会话/分叉会话与人格/角色/主题记忆管理台；
+  - 不把 Hooks / Cron / Advisor / PTC 等高阶运维面板堆到主界面；
+  - 不把生产 mock、假预览或仅跳转型假斜杠命令带入生产包；
+  - 不对上游 `v2/` SQLite 会话历史做破坏性物理删除。
+- **核心目标**：以最小工程成本拿到 5 条关键假设的真机实证，并实现**官方 21 个 MiniApp 完整兼容**。
 
 | 编号 | 要验证的假设 | 判据 |
 | --- | --- | --- |
@@ -45,11 +54,15 @@ Tiny Bunny 是一个轻量桌面 **ADE（Agent Desktop Environment）**，同时
 | **Worker** | 真正落地执行（`worker-lite` 默认；按需点菜挂插件，极少需 `worker-full`） | 默认 0 插件；**支持 Bunny 派活时按次动态点菜 `mcpServers`** | 独立配置（施工主力模型） |
 | **MiniApp 细节 Agent** | 绑在具体 MiniApp 上与人并排施工 | `worker-lite` + 仅该 App 自己的 MCP（UI 可调，换段生效） | **默认继承 Worker 模型**，支持单独覆写 |
 
-### 2.3 换段与纯净 History 归档
+### 2.3 自动纯净 History 归档与 `#43` 三层存储边界
 
-- **触发时机**：手动点「翻篇」或上下文满窗自动换段（带轻量提示）。
-- **归档内容**：自动生成纯净可检索 History，**仅保留用户原话 + Bunny/Agent 最终答复**（附时间戳、来源主线/App、产物指针），彻底剔除工具调用 JSON、MCP 往返、重试日志与中间推理。
-- **使用方式**：Bunny 与细节 Agent 在用户提起旧事时自动检索；前台无常驻会话列表，仅在展开态/搜索中提供极轻的按需历史查看入口。
+- **触发时机**：支持**逐轮自动归档**（正常结束、后台回报、异常/中止简短终态、崩溃补写，不再强依赖手动「翻篇」），同时保留手动「翻篇」与上下文满窗换段。
+- **归档内容**：仅白名单保留用户原话、Bunny/细节 Agent 最终答复、后台汇报、简短终态结论、交付物引用与来源/轮次/项目坐标，严格剔除 `<think>` / `<tool_call>` / `<tool_result>` / `<task-report>` / `<system-reminder>`、原始工具入参出参、MCP 往返、流式分片与未发送草稿。
+- **三层存储留存边界（`#43`）**：
+  1. 上游原生运行时层（`<dataDir>/v2/`）：权威执行记录，保留完整工具配对与检查点，Tiny Bunny 永不物理删除或改写上游表。
+  2. SSE 重播缓存层（`<dataDir>/events.jsonl`）：有界滑动窗口（2 倍水位压缩），过期游标返回 `410` 触发快照重同步。
+  3. 用户纯净历史层（`<dataDir>/history/pure-history.jsonl`）：持久化纯净归档，支持中文分词、多维过滤查询（`/v1/history/query`）、上下文定位（`/v1/history/entries/:id/context`）与单条删除。
+- **使用方式**：前台无常驻会话列表，用户按需在历史检索视图中搜索并定位上下文。
 
 ### 2.4 零负担本地文件与目录处理
 
@@ -62,7 +75,7 @@ Tiny Bunny 是一个轻量桌面 **ADE（Agent Desktop Environment）**，同时
 ### 2.5 权限、问卷与设置页
 
 - 主线、后台 Worker、MiniApp 三方权限/问卷统一进入内嵌卡片队列（说明“谁、对什么、做什么”），同类短时间合并防刷屏；可重试错误先自动重试再请求人工介入。
-- 设置页极简 4 组：① 模型与密钥（BYOK）② 小程序与插件连接 ③ 文件访问授权 ④ 外观、运行方式（托盘常驻）与数据/历史（明确无遥测）。
+- 设置页极简 4 组：① 登录与模型（MiniMax Token Plan / Pay-as-you-go 双源、OAuth 与 4 协议 BYOK、四级角色模型）② 小程序与插件（单开关权威源）③ 文件夹访问授权 ④ 外观、托盘常驻与数据/历史（明确无遥测）；MCP / Skill / 沙箱等低频工程能力统一折叠至「高级」区。
 
 ---
 
@@ -112,37 +125,42 @@ flowchart LR
 
 ---
 
-## 4. 上游补丁清单（目标 ≤ 8 个）
+## 4. 上游补丁清单（实际 7 个，≤ 8 个目标内）
 
 | 编号 | 位置 | 内容 |
 | --- | --- | --- |
-| U1 | `plugin-system/plugin/package/miniapp/validation.ts` | 对齐 3.1.x manifest 字段（`surface.window`、`agentAccess`、`agentConcurrency`、`lifecycle: background`、新 `permissions`、`/__mavis` 保留校验） |
-| U2 | `service/miniapp/host-runner.ts` | 回环凭据校验与剥离（覆盖 HTTP `request` + WS `upgrade` + `Host` 校验） |
-| U3 | `plugin-system/plugin/runtime/miniapp/publication.ts` | MCP endpoint 附带鉴权头 |
+| U1 | `plugin-system/plugin/package/miniapp/validation.ts` 等 | 对齐 3.1.x manifest 字段（`surface.window`、`agentAccess`、`agentConcurrency`、`lifecycle: background`、新 `permissions`、`/__mavis` 保留校验） |
+| U2 | `service/miniapp/host-runner.ts` 等 | 回环凭据校验与剥离（覆盖 HTTP `request` + WS `upgrade` + `Host` 校验） |
+| U3 | `plugin-system/plugin/runtime/miniapp/publication.ts` 等 | MCP endpoint 附带鉴权头（临用注入，零落盘） |
 | U4 | `host-runner.ts` + IPC 协议 | Node 侧 `context.agent` 代理通道 |
 | U5 | `bunny-composition.ts` / `assignment.service.ts` / `task-agent-binding-capture.ts` | 支持按 agent 独立模型（Planner/Worker 分离）、默认任务 agent 配置、以及 `assignment_create` 按次动态点菜 `mcpServers` 白名单 |
-| U6 | `local/cli-service.ts` | 暴露 BunnyService 的 reset / setModelPreset / setPermissionMode（按需） |
+| U6 | `local/host-contract.ts` / `local/create-host.ts` 等 | 暴露桌面端窄桥（MCP live probe、Session/Turn Diff、Sandbox 状态与事务化配置提交等），不扩大内部服务暴露面 |
+| U7 | `local/cli-contract.ts` / `assignment.service.ts` 等 | 补齐任务派发查询元信息、`setCompletion` 收口与后台派发可靠性热修 |
 
 ---
 
-## 5. Core API 草案
+## 5. Core API 概览（当前实装）
 
 ```text
-GET  /v1/events?after=<cursor>        SSE：主对话流帧 + 任务状态 + 权限/问卷 + MiniApp 生命周期
-POST /v1/wish                         {text, attachments[], folders[]} → 追加到 Bunny 主会话
-POST /v1/turn-over                    换段并触发纯净 History 归档
-POST /v1/stop                         停止主会话及全部运行中任务
-POST /v1/permissions/:id              {reply}
-POST /v1/questions/:id                {answers}
-GET  /v1/tasks | /v1/library          正在做 / 抽屉
-GET  /v1/history/search?q=...         纯净 History 检索
-GET  /v1/sessions/:id/messages        只读查看任务或 MiniApp 施工会话
-POST /v1/miniapps/:id/chat            发送消息到该 MiniApp 专属细节 Agent（一跳直连）
-POST /v1/miniapps/:id/turn-over       该 MiniApp 细节 Agent 换段并纯净归档
-GET  /v1/miniapps                     列表 + 状态
-POST /v1/miniapps/:id/open|stop       返回 viewToken（仅主进程凭此换 launch 坐标）
-POST /v1/miniapps/:id/bridge          message.append / agent.* / window.* 统一入口（仅主进程可调）
-GET|PUT /v1/settings                  四级模型、BYOK Key、权限策略、文件夹授权、遥测开关
+GET  /v1/health | /v1/snapshot             健康状态（含 verifyBuild 标记）与完整 Shell 快照
+POST /v1/shutdown | /v1/stop               优雅停机 / 停止全部运行中会话与任务
+GET  /v1/events?afterCursor=<cursor>       SSE：主对话流帧、任务状态、权限/问卷、产物与 MiniApp 生命周期
+POST /v1/conversations/:id/messages        发送消息至 Bunny（bunny）或 MiniApp 细节会话（miniapp:<id>）；只读子会话返回 403
+GET|PUT|PATCH|DELETE /v1/conversations/:id/queue*  原生单消息队列查询、重排、编辑、删除与队列 SSE
+POST /v1/conversations/:id/stop|compact    中止当前轮次 / 上下文压缩
+POST /v1/conversations/:id/turn-over[/prepare]     两步确认换段与纯净归档
+POST /v1/permissions/:id | /v1/questions/:id       权限与问卷回复
+GET  /v1/tasks | /v1/library | /v1/artifacts       看板任务、产物目录与交付物抽屉
+POST /v1/artifacts/:id/open                校验边界并打开交付物（miniapp / system / link）
+GET  /v1/sessions/:id/messages             只读查看后台任务或 MiniApp 施工会话
+GET  /v1/history/query | /v1/history/search        纯净 History 多维检索（中英文分词、来源/角色/时间过滤）
+GET|DELETE /v1/history/entries/:id[/context]       历史上下文定位与单条删除
+GET  /v1/miniapps | /v1/miniapps/signals           MiniApp 列表状态与信号流
+POST /v1/miniapps/:id/open|launch|stop|turn-over|bridge  隔离视图启动凭据签发/兑换、停机、换段与桥接（仅主进程可调）
+PUT  /v1/miniapps/:id/plugins              调整 MiniApp 细节 Agent 挂载插件（换段生效）
+GET|POST /v1/miniapps/:id/agent/*          M4 Agent Gateway（run/answer/reply/cancel/open/create/models/agents/session/sessions）
+GET|PUT /v1/settings | POST /v1/folders/grants     四级模型、外观与目录授权
+/v1/cli/account/* | /v1/cli/security/* | /v1/cli/extensions/* | /v1/cli/bridges/*  原生运行时账号/安全/扩展/窄桥管理接口
 ```
 
 ---
