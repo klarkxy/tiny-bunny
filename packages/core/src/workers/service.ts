@@ -15,6 +15,10 @@ import type {
 import type { TinyBunnyRuntimeHost } from '../runtime-host.js';
 import type { RunnableCliModelCatalog } from '../server/cli-account-service.js';
 import {
+  type DefaultExternalAdaptersOptions,
+  registerDefaultExternalAdapters,
+} from './adapters/registry.js';
+import {
   WorkerConcurrencyScheduler,
   type WorkerConcurrencySchedulerOptions,
 } from './concurrency-scheduler.js';
@@ -22,6 +26,7 @@ import {
   classifyPublicProbeErrorReason,
   type ExternalAgentAdapter,
   toPublicExternalWorkerProbe,
+  type WorkerDriver,
   type WorkerPermissionRequest,
 } from './contracts.js';
 import {
@@ -31,6 +36,10 @@ import {
   validateWorkerRoutingPolicy,
 } from './defaults.js';
 import { BuiltinPiWorkerDriver } from './drivers/builtin-pi-driver.js';
+import {
+  ExternalAgentWorkerDriver,
+  type ExternalAgentWorkerDriverDeps,
+} from './drivers/external-adapter-driver.js';
 import {
   WindowsSafeProcessManager,
   type WindowsSafeProcessManagerOptions,
@@ -73,12 +82,25 @@ export interface WorkerServiceDeps {
     'dataDir'
   >;
   readonly worktreeBaseRoot?: string;
+  /**
+   * Registers all 11 default external agent adapters (`acp:*`, `native:codex-app-server`,
+   * `native:claude-sdk`, `cli-ndjson:*`) on construction. Defaults to `true`.
+   */
+  readonly registerDefaultExternalAdapters?: boolean;
+  readonly externalAdapterOptions?: Omit<
+    DefaultExternalAdaptersOptions,
+    'processManager'
+  >;
+  readonly externalDriverOptions?: Omit<
+    ExternalAgentWorkerDriverDeps,
+    'getAdapter' | 'scheduler' | 'resolveProfile'
+  >;
 }
 
 /**
  * First-party Core service unifying Worker Profile Registry, Worker Router,
  * 8-dim Atomic Concurrency Scheduler, WorkspaceManager, WindowsSafeProcessManager,
- * BuiltinPiWorkerDriver, and ExternalAgentAdapter probes.
+ * BuiltinPiWorkerDriver, ExternalAgentWorkerDriver, and ExternalAgentAdapter probes.
  */
 export class WorkerService {
   readonly registry: WorkerProfileRegistry;
@@ -87,6 +109,7 @@ export class WorkerService {
   readonly workspaceManager: WorkspaceManager;
   readonly processManager: WindowsSafeProcessManager;
   readonly builtinDriver: BuiltinPiWorkerDriver;
+  readonly externalDriver: ExternalAgentWorkerDriver;
 
   private readonly deps: WorkerServiceDeps;
   private readonly externalAdapters = new Map<
@@ -137,7 +160,37 @@ export class WorkerService {
         ? { bindSessionPermissionHandler: deps.bindSessionPermissionHandler }
         : {}),
     });
+    this.externalDriver = new ExternalAgentWorkerDriver({
+      getAdapter: (backendId) => this.externalAdapters.get(backendId),
+      scheduler: this.scheduler,
+      resolveProfile: (profileId) => this.registry.getProfile(profileId),
+      manageConcurrency: false,
+      ...deps.externalDriverOptions,
+    });
+    if (deps.registerDefaultExternalAdapters !== false) {
+      registerDefaultExternalAdapters(this, {
+        processManager: this.processManager,
+        getPoolMaxProcesses: () =>
+          this.scheduler.getConfig().externalPoolMaxProcesses,
+        getPoolIdleTtlMs: () =>
+          this.scheduler.getConfig().externalPoolIdleTtlMs,
+        ...deps.externalAdapterOptions,
+      });
+    }
     this.syncProfileOverridesToScheduler();
+  }
+
+  /**
+   * Unified `WorkerDriver` lookup for Core and Swarm v2 orchestration.
+   */
+  getDriver(kind: 'builtin' | 'external'): WorkerDriver {
+    return kind === 'external' ? this.externalDriver : this.builtinDriver;
+  }
+
+  listExternalAdapters(): readonly ExternalAgentAdapter[] {
+    return [...this.externalAdapters.values()].sort((a, b) =>
+      a.backendId.localeCompare(b.backendId, 'en'),
+    );
   }
 
   private collectProfileOverrides(): Record<string, number> {
@@ -189,12 +242,14 @@ export class WorkerService {
   }
 
   /**
-   * Probes all registered external adapters and returns strictly Renderer-safe public DTOs
+   * Probes all registered external adapters concurrently (preserving deterministic order &
+   * per-adapter staleness checks) and returns strictly Renderer-safe public DTOs
    * (`resolvedExecutable` and host paths are stripped unconditionally).
    */
   async probeAdaptersPublic(
     signal?: AbortSignal,
   ): Promise<readonly ExternalWorkerProbePublic[]> {
+    if (signal?.aborted) return [];
     const entries = [...this.externalAdapters.values()]
       .sort((a, b) => a.backendId.localeCompare(b.backendId, 'en'))
       .map((adapter) => ({
@@ -202,49 +257,50 @@ export class WorkerService {
         generation: this.adapterGenerations.get(adapter.backendId) ?? 0,
         seq: ++this.probeSeq,
       }));
-    const results: ExternalWorkerProbePublic[] = [];
+
     let appliedAnyProbeUpdate = false;
-
-    for (const { adapter, generation, seq } of entries) {
-      if (signal?.aborted) break;
-      let publicResult: ExternalWorkerProbePublic;
-      try {
-        const rawProbe = await adapter.probe(signal);
-        publicResult = toPublicExternalWorkerProbe(rawProbe);
-      } catch (error) {
-        publicResult = {
-          backendId: adapter.backendId,
-          available: false,
-          healthy: false,
-          authStatus: 'unknown',
-          supportsDynamicModel: false,
-          supportsEffort: false,
-          reason: classifyPublicProbeErrorReason(error),
-          checkedAt: new Date().toISOString(),
-        };
-      }
-
-      if (signal?.aborted) break;
-      const currentGen = this.adapterGenerations.get(adapter.backendId);
-      const currentAdapter = this.externalAdapters.get(adapter.backendId);
-      const lastSeq = this.lastAppliedProbeSeq.get(adapter.backendId) ?? 0;
-
-      // Drop stale result if the adapter was unregistered or replaced while probing.
-      if (currentAdapter !== adapter || currentGen !== generation) {
-        continue;
-      }
-      if (seq > lastSeq) {
-        this.lastAppliedProbeSeq.set(adapter.backendId, seq);
-        this.lastAdapterProbes.set(adapter.backendId, publicResult);
-        appliedAnyProbeUpdate = true;
-        results.push(publicResult);
-      } else {
-        const newerCached = this.lastAdapterProbes.get(adapter.backendId);
-        if (newerCached) {
-          results.push(newerCached);
+    const settled = await Promise.all(
+      entries.map(async ({ adapter, generation, seq }) => {
+        if (signal?.aborted) return undefined;
+        let publicResult: ExternalWorkerProbePublic;
+        try {
+          const rawProbe = await adapter.probe(signal);
+          publicResult = toPublicExternalWorkerProbe(rawProbe);
+        } catch (error) {
+          publicResult = {
+            backendId: adapter.backendId,
+            available: false,
+            healthy: false,
+            authStatus: 'unknown',
+            supportsDynamicModel: false,
+            supportsEffort: false,
+            reason: classifyPublicProbeErrorReason(error),
+            checkedAt: new Date().toISOString(),
+          };
         }
-      }
-    }
+
+        if (signal?.aborted) return undefined;
+        const currentGen = this.adapterGenerations.get(adapter.backendId);
+        const currentAdapter = this.externalAdapters.get(adapter.backendId);
+        const lastSeq = this.lastAppliedProbeSeq.get(adapter.backendId) ?? 0;
+
+        // Drop stale result if the adapter was unregistered or replaced while probing.
+        if (currentAdapter !== adapter || currentGen !== generation) {
+          return undefined;
+        }
+        if (seq > lastSeq) {
+          this.lastAppliedProbeSeq.set(adapter.backendId, seq);
+          this.lastAdapterProbes.set(adapter.backendId, publicResult);
+          appliedAnyProbeUpdate = true;
+          return publicResult;
+        }
+        return this.lastAdapterProbes.get(adapter.backendId);
+      }),
+    );
+
+    const results = settled.filter(
+      (item): item is ExternalWorkerProbePublic => item !== undefined,
+    );
 
     if (appliedAnyProbeUpdate) {
       await Promise.resolve(this.deps.onProfilesUpdated?.()).catch(
@@ -360,7 +416,10 @@ export class WorkerService {
 
   async close(): Promise<void> {
     this.scheduler.dispose('Core engine shutting down');
-    await this.builtinDriver.dispose().catch(() => undefined);
+    await Promise.allSettled([
+      this.builtinDriver.dispose('Core engine shutting down'),
+      this.externalDriver.dispose('Core engine shutting down'),
+    ]);
     await Promise.allSettled(
       [...this.externalAdapters.values()].map((adapter) =>
         adapter.dispose('Core engine shutting down'),

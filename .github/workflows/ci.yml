@@ -86,6 +86,7 @@ jobs:
           pnpm run verify:w2-board-artifacts
           pnpm run verify:w2-queue
           pnpm run verify:workers
+          pnpm run verify:external-workers
           pnpm run verify:swarm-v2
 
   miniapp-and-shell-checks:

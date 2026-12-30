@@ -58,6 +58,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "^2.16.1",
     "@mavis/local-runtime-v2": "workspace:*",
     "@mavis/protocol": "workspace:*",
     "@tiny-bunny/core-contract": "workspace:*",
