@@ -38,7 +38,23 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { m } from 'motion/react';
+import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { AnimatedNumber } from './components/AnimatedNumber';
+import { MarkdownReply } from './components/MarkdownReply';
+import {
+  MOTION_CARD_ANIMATE,
+  MOTION_CARD_EXIT,
+  MOTION_CARD_INITIAL,
+  MOTION_CARD_TRANSITION,
+  MOTION_EASE_OUT,
+  MOTION_PANEL_ANIMATE,
+  MOTION_PANEL_EXIT,
+  MOTION_PANEL_INITIAL,
+  MotionPresence,
+  MotionSwitchPill,
+  resolveTransition,
+} from './lib/motion';
 import {
   filterSlashCommands,
   findSlashCommandByToken,
@@ -95,16 +111,23 @@ export function Progress({
         <i className="task-dot" data-state={task.state} aria-hidden="true" />
         <strong className="truncate">{task.title}</strong>
         <small className="ml-auto shrink-0">
-          {p
-            ? `${p.done} / ${p.total} ${p.unit}`
-            : TASK_STATE_LABELS[task.state]}
+          {p ? (
+            <>
+              <AnimatedNumber value={p.done} /> /{' '}
+              <AnimatedNumber value={p.total} /> {p.unit}
+            </>
+          ) : (
+            TASK_STATE_LABELS[task.state]
+          )}
         </small>
         {onSelect && <ChevronRight />}
       </div>
       <p>{task.label}</p>
       {p && <progress aria-label={task.title} value={p.done} max={p.total} />}
       {task.artifacts.length > 0 && (
-        <small className="mt-1">已产出 {task.artifacts.length} 项成果</small>
+        <small className="mt-1">
+          已产出 <AnimatedNumber value={task.artifacts.length} /> 项成果
+        </small>
       )}
     </>
   );
@@ -225,7 +248,7 @@ export const FeedRow = memo(function FeedRow({
           data-highlighted={highlightedAttr}
           tabIndex={-1}
         >
-          {m.text}
+          <MarkdownReply text={m.text} streaming={m.phase === 'streaming'} />
           {!detail &&
             m.artifacts.map((a) => {
               const item = libraryById.get(a.id);
@@ -338,7 +361,13 @@ export function Request({
 }) {
   const [error, setError] = useState('');
   return (
-    <article className="request">
+    <m.article
+      className="request"
+      initial={MOTION_CARD_INITIAL}
+      animate={MOTION_CARD_ANIMATE}
+      exit={MOTION_CARD_EXIT}
+      transition={resolveTransition(MOTION_CARD_TRANSITION)}
+    >
       <small>
         <ShieldCheck />
         {card.requester} · {card.target}
@@ -490,7 +519,7 @@ export function Request({
           </div>
         </form>
       )}
-    </article>
+    </m.article>
   );
 }
 
@@ -602,6 +631,7 @@ export const Composer = memo(function Composer({
   const [compacting, setCompacting] = useState(false);
   const [preparingTurnOver, setPreparingTurnOver] = useState(false);
   const [turningOver, setTurningOver] = useState(false);
+  const deliverySwitchId = useId();
 
   const files = useRef<HTMLInputElement>(null);
   const footerRef = useRef<HTMLElement>(null);
@@ -774,7 +804,7 @@ export const Composer = memo(function Composer({
     const normalized = normalizeCommandName(cmd.name);
     if (
       cmd.availability === 'available' &&
-      (normalized === 'steer' || normalized === 'plan')
+      (normalized === 'steer' || normalized === 'plan' || normalized === 'btw')
     ) {
       change(`/${normalized} `);
       return;
@@ -941,186 +971,241 @@ export const Composer = memo(function Composer({
 
   return (
     <footer ref={footerRef}>
-      {turnOverError && (
-        <div className="composer-alert" role="alert">
-          <span>{turnOverError}</span>
-          {onDismissTurnOverError && (
+      <MotionPresence initial={false}>
+        {turnOverError && (
+          <m.div
+            key="turnover-error"
+            className="composer-alert"
+            role="alert"
+            initial={MOTION_PANEL_INITIAL}
+            animate={MOTION_PANEL_ANIMATE}
+            exit={MOTION_PANEL_EXIT}
+            transition={resolveTransition(MOTION_EASE_OUT)}
+          >
+            <span>{turnOverError}</span>
+            {onDismissTurnOverError && (
+              <button
+                type="button"
+                className="icon-xs"
+                aria-label="关闭提示"
+                onClick={onDismissTurnOverError}
+              >
+                <X size={13} />
+              </button>
+            )}
+          </m.div>
+        )}
+      </MotionPresence>
+
+      <MotionPresence initial={false}>
+        {queue.length > 0 && (
+          <m.div
+            key="queue-strip"
+            className="queue-strip"
+            initial={MOTION_PANEL_INITIAL}
+            animate={MOTION_PANEL_ANIMATE}
+            exit={MOTION_PANEL_EXIT}
+            transition={resolveTransition(MOTION_EASE_OUT)}
+          >
             <button
               type="button"
-              className="icon-xs"
-              aria-label="关闭提示"
-              onClick={onDismissTurnOverError}
+              className="queue-strip-toggle"
+              aria-expanded={queueOpen}
+              onClick={() => setQueueOpen((open) => !open)}
             >
-              <X size={13} />
-            </button>
-          )}
-        </div>
-      )}
-
-      {queue.length > 0 && (
-        <div className="queue-strip">
-          <button
-            type="button"
-            className="queue-strip-toggle"
-            aria-expanded={queueOpen}
-            onClick={() => setQueueOpen((open) => !open)}
-          >
-            <ListOrdered size={14} />
-            <strong>排队中（{queue.length}）</strong>
-            {!queueOpen && headQueued && (
-              <span className="queue-preview truncate">
-                {headQueued.text ||
-                  (headQueued.attachments.length > 0
-                    ? `${headQueued.attachments.length} 个附件`
-                    : `${headQueued.folders.length} 个文件夹`)}
+              <ListOrdered size={14} />
+              <strong>
+                排队中（
+                <AnimatedNumber value={queue.length} />）
+              </strong>
+              {!queueOpen && headQueued && (
+                <span className="queue-preview truncate">
+                  {headQueued.text ||
+                    (headQueued.attachments.length > 0
+                      ? `${headQueued.attachments.length} 个附件`
+                      : `${headQueued.folders.length} 个文件夹`)}
+                </span>
+              )}
+              <span className="ml-auto flex items-center">
+                {queueOpen ? (
+                  <ChevronDown size={14} />
+                ) : (
+                  <ChevronUp size={14} />
+                )}
               </span>
-            )}
-            <span className="ml-auto flex items-center">
-              {queueOpen ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
-            </span>
-          </button>
-          {queueOpen && (
-            <ul className="queue-list">
-              {queue.map((item, idx) => {
-                const isEditing = editingQueueId === item.id;
-                const metaParts: string[] = [];
-                if (item.attachments.length > 0)
-                  metaParts.push(`${item.attachments.length} 附件`);
-                if (item.folders.length > 0)
-                  metaParts.push(`${item.folders.length} 文件夹`);
-                return (
-                  <li key={item.id} className="queue-item">
-                    <span className="queue-index">{idx + 1}</span>
-                    {isEditing ? (
-                      <div className="queue-edit-row">
-                        <textarea
-                          ref={queueEditInputRef}
-                          rows={2}
-                          className="composer-input resize-none leading-snug"
-                          aria-label="编辑排队消息"
-                          value={editingQueueText}
-                          disabled={anyQueueBusy}
-                          onChange={(e) => setEditingQueueText(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (
-                              e.key === 'Enter' &&
-                              !e.shiftKey &&
-                              !e.nativeEvent.isComposing
-                            ) {
-                              e.preventDefault();
-                              void saveQueueEdit(item.id);
-                            } else if (e.key === 'Escape' && !anyQueueBusy) {
-                              setEditingQueueId(undefined);
-                              setEditingQueueText('');
-                            }
-                          }}
-                        />
-                        <button
-                          type="button"
-                          className="mini-btn primary-soft"
-                          disabled={anyQueueBusy || !editingQueueText.trim()}
-                          onClick={() => void saveQueueEdit(item.id)}
-                        >
-                          保存
-                        </button>
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          disabled={anyQueueBusy}
-                          onClick={() => {
-                            setEditingQueueId(undefined);
-                            setEditingQueueText('');
-                          }}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        <span className="queue-text truncate" title={item.text}>
-                          {item.text || '（仅附件或文件夹）'}
-                          {metaParts.length > 0 && (
-                            <small className="queue-meta">
-                              {' '}
-                              · {metaParts.join(' / ')}
-                            </small>
-                          )}
-                        </span>
-                        <span className="queue-actions">
-                          {onReorderQueued && (
-                            <>
-                              <button
-                                type="button"
-                                className="icon-xs"
-                                title="上移"
-                                aria-label="上移排队消息"
-                                disabled={anyQueueBusy || idx === 0}
-                                onClick={() => void moveQueueItem(idx, -1)}
-                              >
-                                <ArrowUp size={13} />
-                              </button>
-                              <button
-                                type="button"
-                                className="icon-xs"
-                                title="下移"
-                                aria-label="下移排队消息"
-                                disabled={
-                                  anyQueueBusy || idx === queue.length - 1
+            </button>
+            <MotionPresence initial={false}>
+              {queueOpen && (
+                <m.ul
+                  key="queue-list"
+                  className="queue-list"
+                  initial={MOTION_PANEL_INITIAL}
+                  animate={MOTION_PANEL_ANIMATE}
+                  exit={MOTION_PANEL_EXIT}
+                  transition={resolveTransition(MOTION_EASE_OUT)}
+                >
+                  {queue.map((item, idx) => {
+                    const isEditing = editingQueueId === item.id;
+                    const metaParts: string[] = [];
+                    if (item.attachments.length > 0)
+                      metaParts.push(`${item.attachments.length} 附件`);
+                    if (item.folders.length > 0)
+                      metaParts.push(`${item.folders.length} 文件夹`);
+                    return (
+                      <li key={item.id} className="queue-item">
+                        <span className="queue-index">{idx + 1}</span>
+                        {isEditing ? (
+                          <div className="queue-edit-row">
+                            <textarea
+                              ref={queueEditInputRef}
+                              rows={2}
+                              className="composer-input resize-none leading-snug"
+                              aria-label="编辑排队消息"
+                              value={editingQueueText}
+                              disabled={anyQueueBusy}
+                              onChange={(e) =>
+                                setEditingQueueText(e.target.value)
+                              }
+                              onKeyDown={(e) => {
+                                if (
+                                  e.key === 'Enter' &&
+                                  !e.shiftKey &&
+                                  !e.nativeEvent.isComposing
+                                ) {
+                                  e.preventDefault();
+                                  void saveQueueEdit(item.id);
+                                } else if (
+                                  e.key === 'Escape' &&
+                                  !anyQueueBusy
+                                ) {
+                                  setEditingQueueId(undefined);
+                                  setEditingQueueText('');
                                 }
-                                onClick={() => void moveQueueItem(idx, 1)}
-                              >
-                                <ArrowDown size={13} />
-                              </button>
-                            </>
-                          )}
-                          {onEditQueued && (
+                              }}
+                            />
                             <button
                               type="button"
-                              className="icon-xs"
-                              title="编辑"
-                              aria-label="编辑排队消息"
+                              className="mini-btn primary-soft"
+                              disabled={
+                                anyQueueBusy || !editingQueueText.trim()
+                              }
+                              onClick={() => void saveQueueEdit(item.id)}
+                            >
+                              保存
+                            </button>
+                            <button
+                              type="button"
+                              className="mini-btn"
                               disabled={anyQueueBusy}
                               onClick={() => {
-                                setEditingQueueId(item.id);
-                                setEditingQueueText(item.text);
+                                setEditingQueueId(undefined);
+                                setEditingQueueText('');
                               }}
                             >
-                              <Pencil size={13} />
+                              取消
                             </button>
-                          )}
-                          {onDeleteQueued && (
-                            <button
-                              type="button"
-                              className="icon-xs"
-                              title="删除"
-                              aria-label="删除排队消息"
-                              disabled={anyQueueBusy}
-                              onClick={() => void removeQueueItem(item.id)}
+                          </div>
+                        ) : (
+                          <>
+                            <span
+                              className="queue-text truncate"
+                              title={item.text}
                             >
-                              <Trash2 size={13} />
-                            </button>
-                          )}
-                        </span>
-                      </>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
-      )}
+                              {item.text || '（仅附件或文件夹）'}
+                              {metaParts.length > 0 && (
+                                <small className="queue-meta">
+                                  {' '}
+                                  · {metaParts.join(' / ')}
+                                </small>
+                              )}
+                            </span>
+                            <span className="queue-actions">
+                              {onReorderQueued && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="icon-xs"
+                                    title="上移"
+                                    aria-label="上移排队消息"
+                                    disabled={anyQueueBusy || idx === 0}
+                                    onClick={() => void moveQueueItem(idx, -1)}
+                                  >
+                                    <ArrowUp size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-xs"
+                                    title="下移"
+                                    aria-label="下移排队消息"
+                                    disabled={
+                                      anyQueueBusy || idx === queue.length - 1
+                                    }
+                                    onClick={() => void moveQueueItem(idx, 1)}
+                                  >
+                                    <ArrowDown size={13} />
+                                  </button>
+                                </>
+                              )}
+                              {onEditQueued && (
+                                <button
+                                  type="button"
+                                  className="icon-xs"
+                                  title="编辑"
+                                  aria-label="编辑排队消息"
+                                  disabled={anyQueueBusy}
+                                  onClick={() => {
+                                    setEditingQueueId(item.id);
+                                    setEditingQueueText(item.text);
+                                  }}
+                                >
+                                  <Pencil size={13} />
+                                </button>
+                              )}
+                              {onDeleteQueued && (
+                                <button
+                                  type="button"
+                                  className="icon-xs"
+                                  title="删除"
+                                  aria-label="删除排队消息"
+                                  disabled={anyQueueBusy}
+                                  onClick={() => void removeQueueItem(item.id)}
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              )}
+                            </span>
+                          </>
+                        )}
+                      </li>
+                    );
+                  })}
+                </m.ul>
+              )}
+            </MotionPresence>
+          </m.div>
+        )}
+      </MotionPresence>
 
       <div className={`composer ${drag ? 'drag' : ''}`}>
-        {slashMenuOpen && (
-          <SlashMenu
-            commands={filteredSlashCommands}
-            activeIndex={activeSlashIndex}
-            loading={slashCommandsLoading}
-            onActiveIndexChange={setSlashIndex}
-            onSelect={handleSelectSlashCommand}
-          />
-        )}
+        <MotionPresence initial={false}>
+          {slashMenuOpen && (
+            <m.div
+              key="slash-menu"
+              initial={MOTION_PANEL_INITIAL}
+              animate={MOTION_PANEL_ANIMATE}
+              exit={MOTION_PANEL_EXIT}
+              transition={resolveTransition(MOTION_EASE_OUT)}
+            >
+              <SlashMenu
+                commands={filteredSlashCommands}
+                activeIndex={activeSlashIndex}
+                loading={slashCommandsLoading}
+                onActiveIndexChange={setSlashIndex}
+                onSelect={handleSelectSlashCommand}
+              />
+            </m.div>
+          )}
+        </MotionPresence>
         {(attachments.length > 0 || folders.length > 0) && (
           <div className="chip-row">
             {attachments.map((att) => (
@@ -1169,71 +1254,87 @@ export const Composer = memo(function Composer({
           </div>
         )}
 
-        {inlinePanel === 'compact' && (
-          <div className="inline-panel">
-            <p>压缩上下文会整理较早记录，并保留工具执行脉络。</p>
-            <div className="inline-panel-row">
-              <input
-                ref={compactInputRef}
-                type="text"
-                className="composer-input"
-                aria-label="压缩保留说明"
-                placeholder="可选：留一句希望保留的重点…"
-                value={compactNote}
-                disabled={lifecycleBusy}
-                onChange={(e) => setCompactNote(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    void submitCompact();
-                  } else if (e.key === 'Escape' && !lifecycleBusy) {
-                    closeInlinePanel();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="mini-btn"
-                disabled={lifecycleBusy}
-                onClick={closeInlinePanel}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="mini-btn primary-soft"
-                disabled={lifecycleBusy}
-                onClick={() => void submitCompact()}
-              >
-                {compacting ? '压缩中…' : '开始压缩'}
-              </button>
-            </div>
-          </div>
-        )}
+        <MotionPresence initial={false}>
+          {inlinePanel === 'compact' && (
+            <m.div
+              key="inline-compact"
+              className="inline-panel"
+              initial={MOTION_PANEL_INITIAL}
+              animate={MOTION_PANEL_ANIMATE}
+              exit={MOTION_PANEL_EXIT}
+              transition={resolveTransition(MOTION_EASE_OUT)}
+            >
+              <p>压缩上下文会整理较早记录，并保留工具执行脉络。</p>
+              <div className="inline-panel-row">
+                <input
+                  ref={compactInputRef}
+                  type="text"
+                  className="composer-input"
+                  aria-label="压缩保留说明"
+                  placeholder="可选：留一句希望保留的重点…"
+                  value={compactNote}
+                  disabled={lifecycleBusy}
+                  onChange={(e) => setCompactNote(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void submitCompact();
+                    } else if (e.key === 'Escape' && !lifecycleBusy) {
+                      closeInlinePanel();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="mini-btn"
+                  disabled={lifecycleBusy}
+                  onClick={closeInlinePanel}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn primary-soft"
+                  disabled={lifecycleBusy}
+                  onClick={() => void submitCompact()}
+                >
+                  {compacting ? '压缩中…' : '开始压缩'}
+                </button>
+              </div>
+            </m.div>
+          )}
 
-        {inlinePanel === 'turnover' && validTurnOverConfirmation && (
-          <div className="inline-panel">
-            <p>翻篇归档只保留你的原话和最终答复，并开启新的一页。</p>
-            <div className="inline-panel-row justify-end">
-              <button
-                type="button"
-                className="mini-btn"
-                disabled={lifecycleBusy}
-                onClick={closeInlinePanel}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="mini-btn primary-soft"
-                disabled={lifecycleBusy}
-                onClick={() => void submitTurnOver()}
-              >
-                {turningOver ? '翻篇中…' : '确认翻篇'}
-              </button>
-            </div>
-          </div>
-        )}
+          {inlinePanel === 'turnover' && validTurnOverConfirmation && (
+            <m.div
+              key="inline-turnover"
+              className="inline-panel"
+              initial={MOTION_PANEL_INITIAL}
+              animate={MOTION_PANEL_ANIMATE}
+              exit={MOTION_PANEL_EXIT}
+              transition={resolveTransition(MOTION_EASE_OUT)}
+            >
+              <p>翻篇归档只保留你的原话和最终答复，并开启新的一页。</p>
+              <div className="inline-panel-row justify-end">
+                <button
+                  type="button"
+                  className="mini-btn"
+                  disabled={lifecycleBusy}
+                  onClick={closeInlinePanel}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn primary-soft"
+                  disabled={lifecycleBusy}
+                  onClick={() => void submitTurnOver()}
+                >
+                  {turningOver ? '翻篇中…' : '确认翻篇'}
+                </button>
+              </div>
+            </m.div>
+          )}
+        </MotionPresence>
 
         <textarea
           ref={textareaRef}
@@ -1380,58 +1481,70 @@ export const Composer = memo(function Composer({
                   <Square size={12} />
                   <span>停止</span>
                 </button>
-                {stopMenuOpen && (
-                  <div className="stop-menu popover" role="menu">
-                    {busy && onStopCurrent && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="stop-menu-item"
-                        onClick={() => {
-                          setStopMenuOpen(false);
-                          onStopCurrent();
-                        }}
-                      >
-                        <strong>停当前</strong>
-                        <small>仅停止这一轮，保留排队消息</small>
-                      </button>
-                    )}
-                    {runningTasks.length > 0 && onStopTask && (
-                      <div className="stop-menu-group">
-                        <small className="stop-menu-heading">停后台任务</small>
-                        {runningTasks.map((task) => (
-                          <button
-                            key={task.id}
-                            type="button"
-                            role="menuitem"
-                            className="stop-menu-item"
-                            onClick={() => {
-                              setStopMenuOpen(false);
-                              onStopTask(task.id);
-                            }}
-                          >
-                            <span className="truncate">{task.title}</span>
-                            <small className="truncate">{task.label}</small>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    {onStopAll && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="stop-menu-item stop-menu-danger"
-                        onClick={() => {
-                          setStopMenuOpen(false);
-                          onStopAll();
-                        }}
-                      >
-                        <strong>全部停</strong>
-                        <small>停当前回复和全部后台任务</small>
-                      </button>
-                    )}
-                  </div>
-                )}
+                <MotionPresence initial={false}>
+                  {stopMenuOpen && (
+                    <m.div
+                      key="stop-menu"
+                      className="stop-menu popover"
+                      role="menu"
+                      initial={MOTION_PANEL_INITIAL}
+                      animate={MOTION_PANEL_ANIMATE}
+                      exit={MOTION_PANEL_EXIT}
+                      transition={resolveTransition(MOTION_EASE_OUT)}
+                    >
+                      {busy && onStopCurrent && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="stop-menu-item"
+                          onClick={() => {
+                            setStopMenuOpen(false);
+                            onStopCurrent();
+                          }}
+                        >
+                          <strong>停当前</strong>
+                          <small>仅停止这一轮，保留排队消息</small>
+                        </button>
+                      )}
+                      {runningTasks.length > 0 && onStopTask && (
+                        <div className="stop-menu-group">
+                          <small className="stop-menu-heading">
+                            停后台任务
+                          </small>
+                          {runningTasks.map((task) => (
+                            <button
+                              key={task.id}
+                              type="button"
+                              role="menuitem"
+                              className="stop-menu-item"
+                              onClick={() => {
+                                setStopMenuOpen(false);
+                                onStopTask(task.id);
+                              }}
+                            >
+                              <span className="truncate">{task.title}</span>
+                              <small className="truncate">{task.label}</small>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {onStopAll && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="stop-menu-item stop-menu-danger"
+                          onClick={() => {
+                            setStopMenuOpen(false);
+                            onStopAll();
+                          }}
+                        >
+                          <strong>全部停</strong>
+                          <small>停当前回复和全部后台任务</small>
+                        </button>
+                      )}
+                    </m.div>
+                  )}
+                </MotionPresence>
               </div>
             )}
 
@@ -1442,14 +1555,20 @@ export const Composer = memo(function Composer({
                   aria-pressed={deliveryMode === 'steer'}
                   onClick={() => onDeliveryModeChange?.('steer')}
                 >
-                  插话
+                  {deliveryMode === 'steer' && (
+                    <MotionSwitchPill layoutId={`${deliverySwitchId}-pill`} />
+                  )}
+                  <span className="motion-switch-label">插话</span>
                 </button>
                 <button
                   type="button"
                   aria-pressed={deliveryMode === 'enqueue'}
                   onClick={() => onDeliveryModeChange?.('enqueue')}
                 >
-                  排队
+                  {deliveryMode === 'enqueue' && (
+                    <MotionSwitchPill layoutId={`${deliverySwitchId}-pill`} />
+                  )}
+                  <span className="motion-switch-label">排队</span>
                 </button>
               </fieldset>
             )}

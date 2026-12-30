@@ -26,6 +26,7 @@ import type {
   TurnOverResult,
 } from '@tiny-bunny/shared-contract';
 import {
+  ArrowDown,
   ArrowLeft,
   Blocks,
   LayoutGrid,
@@ -34,10 +35,23 @@ import {
   RefreshCw,
   Settings2,
 } from 'lucide-react';
+import { m } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Composer, Feed, Request, type RequestResolution } from './Chat';
 import { CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels';
+import { BtwCard, type BtwCardState } from './components/BtwCard';
+import { emitToastNotification, ToasterHost } from './components/ToasterHost';
+import {
+  MOTION_EASE_OUT,
+  MOTION_FLOAT_ANIMATE,
+  MOTION_FLOAT_EXIT,
+  MOTION_FLOAT_INITIAL,
+  MotionPresence,
+  MotionRoot,
+  resolveTransition,
+} from './lib/motion';
+import { useChatStickToBottom } from './lib/use-chat-scroll';
 import {
   Board,
   type HistoryJumpOutcome,
@@ -327,15 +341,41 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const scrolledFocusedIdRef = useRef<string | null>(null);
   const historyBootstrappedRef = useRef(false);
   const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [toast, notify] = useState('');
+  const [toastAnnouncement, setToastAnnouncement] = useState('');
+  const [btwCard, setBtwCard] = useState<BtwCardState | null>(null);
+  const btwSeqRef = useRef(0);
+  const toastTimerRef = useRef<number | undefined>(undefined);
+  const notify = useCallback((message: string) => {
+    const trimmed = message.trim();
+    if (toastTimerRef.current !== undefined) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = undefined;
+    }
+    if (!trimmed) {
+      setToastAnnouncement('');
+      return;
+    }
+    setToastAnnouncement(trimmed);
+    emitToastNotification(trimmed);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = undefined;
+      setToastAnnouncement('');
+    }, 2600);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== undefined) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
   const [preview, toggle] = useState(false);
   const [handled, markHandled] = useState<string[]>([]);
   const [submittingCardId, setSubmittingCardId] = useState<string>();
   const [allowAlwaysByCardId, setAllowAlwaysByCardId] = useState<
     Record<string, boolean>
   >({});
-  const feed = useRef<HTMLDivElement>(null);
-  const scrollFrameRef = useRef<number | null>(null);
+  const chatScroll = useChatStickToBottom();
   const eventBatcherRef = useRef<CoreEventBatcher | null>(null);
   const shellRef = useRef<ShellState>(liveShell);
   const queuesRef = useRef<Record<string, ConversationQueue>>(queues);
@@ -945,7 +985,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         return { status: 'failed', code: 'compaction-failed' };
       }
     },
-    [liveBridge],
+    [liveBridge, notify],
   );
 
   const handleUnmatchedSlashCommand = useCallback(
@@ -969,8 +1009,19 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           : '请输入有效的快捷命令',
       );
     },
-    [loadSlashCommands],
+    [loadSlashCommands, notify],
   );
+
+  const handleDismissBtw = useCallback(() => {
+    btwSeqRef.current += 1;
+    setBtwCard(null);
+  }, []);
+
+  useEffect(() => {
+    void conversationKey;
+    btwSeqRef.current += 1;
+    setBtwCard(null);
+  }, [conversationKey]);
 
   const handleExecuteSlashCommand = useCallback(
     async (command: CliSlashCommand, args: string) => {
@@ -1011,6 +1062,67 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         return;
       }
 
+      if (name === 'btw') {
+        const question = args.trim();
+        if (!question) {
+          restoreDraftIfEmpty('/btw ');
+          notify('请在 /btw 后输入想顺手问的问题');
+          return;
+        }
+        const seq = ++btwSeqRef.current;
+        try {
+          const initial = await cliChat.askBtw(targetConvId, {
+            text: question,
+            requestId: nextRequestId(),
+          });
+          if (seq !== btwSeqRef.current) return;
+          setBtwCard({
+            id: initial.id,
+            question,
+            state: initial.state,
+            ...(initial.text !== undefined ? { text: initial.text } : {}),
+          });
+          if (initial.state === 'accepted' || initial.state === 'running') {
+            const poll = async () => {
+              let currentState = initial.state;
+              let attempts = 0;
+              while (
+                seq === btwSeqRef.current &&
+                (currentState === 'accepted' || currentState === 'running') &&
+                attempts < 90
+              ) {
+                attempts += 1;
+                await new Promise<void>((resolve) => {
+                  window.setTimeout(resolve, 600);
+                });
+                if (seq !== btwSeqRef.current) return;
+                const next = await cliChat.getBtw(targetConvId, initial.id);
+                if (seq !== btwSeqRef.current) return;
+                currentState = next.state;
+                setBtwCard({
+                  id: next.id,
+                  question,
+                  state: next.state,
+                  ...(next.text !== undefined ? { text: next.text } : {}),
+                });
+              }
+            };
+            void poll().catch(() => {
+              if (seq !== btwSeqRef.current) return;
+              setBtwCard((prev) =>
+                prev && prev.id === initial.id
+                  ? { ...prev, state: 'failed' }
+                  : prev,
+              );
+            });
+          }
+        } catch (err) {
+          restoreDraftIfEmpty();
+          notify(err instanceof Error ? err.message : '发起旁问失败');
+        }
+        return;
+      }
+
       try {
         const result = await cliChat.executeCommand(targetConvId, {
           commandId: command.id,
@@ -1025,7 +1137,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           refreshSnapshotFromCore();
           notify(`已执行 /${name}`);
         } else if (result.reason === 'invalid-arguments') {
-          restoreDraftIfEmpty(`/${name} ${args}`.trimEnd() + ' ');
+          const draftPrefix = `/${name} ${args}`.trimEnd();
+          restoreDraftIfEmpty(`${draftPrefix} `);
           notify('命令参数不完整或格式无效，请补充后重试');
         } else if (result.reason === 'confirmation-required') {
           notify(
@@ -1052,14 +1165,9 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       show,
       refreshSnapshotFromCore,
       loadSlashCommands,
+      notify,
     ],
   );
-
-  useEffect(() => {
-    if (!toast) return;
-    const timer = window.setTimeout(() => notify(''), 2300);
-    return () => clearTimeout(timer);
-  }, [toast]);
 
   useEffect(() => {
     void conversationKey;
@@ -1073,13 +1181,20 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     };
   }, [focusedMessageId, conversationKey]);
 
+  const {
+    getScrollElement: getFeedScrollElement,
+    scrollToBottom: scrollFeedToBottom,
+    stopScroll: stopFeedScroll,
+  } = chatScroll;
+
   useEffect(() => {
     void conversationKey;
     void messages;
     if (!focusedMessageId || scrolledFocusedIdRef.current === focusedMessageId)
       return;
+    stopFeedScroll();
     const raf = window.requestAnimationFrame(() => {
-      const container = feed.current;
+      const container = getFeedScrollElement();
       if (!container) return;
       const escaped =
         typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
@@ -1097,36 +1212,28 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     return () => {
       window.cancelAnimationFrame(raf);
     };
-  }, [focusedMessageId, conversationKey, messages]);
+  }, [
+    focusedMessageId,
+    conversationKey,
+    messages,
+    getFeedScrollElement,
+    stopFeedScroll,
+  ]);
 
   useEffect(() => {
     void conversationKey;
-    void messages;
-    void card?.id;
-    if (focusedMessageIdRef.current) return;
-    if (
-      typeof window === 'undefined' ||
-      typeof window.requestAnimationFrame !== 'function'
-    ) {
-      feed.current?.scrollTo(0, feed.current.scrollHeight);
-      return;
+    if (!focusedMessageIdRef.current) {
+      scrollFeedToBottom('instant');
     }
-    if (scrollFrameRef.current !== null) {
-      window.cancelAnimationFrame(scrollFrameRef.current);
-    }
-    scrollFrameRef.current = window.requestAnimationFrame(() => {
-      scrollFrameRef.current = null;
-      if (!focusedMessageIdRef.current) {
-        feed.current?.scrollTo(0, feed.current.scrollHeight);
-      }
+  }, [conversationKey, scrollFeedToBottom]);
+
+  useEffect(() => {
+    if (!card?.id || focusedMessageIdRef.current) return;
+    scrollFeedToBottom({
+      animation: 'smooth',
+      preserveScrollPosition: true,
     });
-    return () => {
-      if (scrollFrameRef.current !== null) {
-        window.cancelAnimationFrame(scrollFrameRef.current);
-        scrollFrameRef.current = null;
-      }
-    };
-  }, [conversationKey, messages, card?.id]);
+  }, [card?.id, scrollFeedToBottom]);
 
   const enter = useCallback(
     (
@@ -1176,7 +1283,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           .catch(() => undefined);
       }
     },
-    [liveBridge, show],
+    [liveBridge, show, notify],
   );
 
   const handleRetryMiniApp = useCallback(
@@ -1203,7 +1310,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           );
         });
     },
-    [liveBridge],
+    [liveBridge, notify],
   );
 
   const handleReadTaskMessages = useCallback(
@@ -1325,7 +1432,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           .catch(() => undefined);
       }
     },
-    [liveBridge, enter],
+    [liveBridge, enter, notify],
   );
 
   const handleSearchHistory = useCallback(
@@ -1389,7 +1496,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       }
       return { mode: 'archived-segment', appUnavailable: !targetApp };
     },
-    [enter],
+    [enter, notify],
   );
 
   const handleOpenTaskFromFeed = useCallback(
@@ -1415,7 +1522,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       setComposerFocusSeq((seq) => seq + 1);
       notify('已填入 Bunny 输入框，请确认后发送');
     },
-    [show],
+    [show, notify],
   );
 
   const handleFocusPendingCard = useCallback(() => {
@@ -1424,9 +1531,9 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     toggle(false);
     show(undefined);
     window.setTimeout(() => {
-      feed.current?.scrollTo(0, feed.current.scrollHeight);
+      scrollFeedToBottom('smooth');
     }, 30);
-  }, [show]);
+  }, [show, scrollFeedToBottom]);
 
   const handleBackFromMiniApp = useCallback(() => {
     toggle(false);
@@ -1453,7 +1560,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       .catch((err) =>
         notify(err instanceof Error ? err.message : '翻篇失败，请稍后重试'),
       );
-  }, [liveBridge, refreshHistory]);
+  }, [liveBridge, refreshHistory, notify]);
 
   const clearTurnOverConfirmation = useCallback((targetKey: string) => {
     setTurnOverConfirmations((prev) => {
@@ -1495,7 +1602,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       notify('准备翻篇失败，已保留当前内容');
       return undefined;
     }
-  }, [liveBridge, flip, clearTurnOverConfirmation]);
+  }, [liveBridge, flip, clearTurnOverConfirmation, notify]);
 
   const handleConfirmTurnOver = useCallback(
     async (
@@ -1637,6 +1744,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       clearTurnOverConfirmation,
       refreshHistory,
       applyQueueSnapshot,
+      notify,
     ],
   );
 
@@ -1702,7 +1810,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         })
         .catch(restoreOnFailure);
     },
-    [liveBridge, applyQueueSnapshot],
+    [liveBridge, applyQueueSnapshot, notify],
   );
 
   const ensureLatestQueue = useCallback(
@@ -1780,7 +1888,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         return false;
       }
     },
-    [liveBridge, ensureLatestQueue, applyQueueSnapshot],
+    [liveBridge, ensureLatestQueue, applyQueueSnapshot, notify],
   );
 
   const handleReorderQueued = useCallback(
@@ -1811,7 +1919,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         );
       }
     },
-    [liveBridge, ensureLatestQueue, applyQueueSnapshot],
+    [liveBridge, ensureLatestQueue, applyQueueSnapshot, notify],
   );
 
   const handleDeleteQueued = useCallback(
@@ -1842,7 +1950,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         );
       }
     },
-    [liveBridge, ensureLatestQueue, applyQueueSnapshot],
+    [liveBridge, ensureLatestQueue, applyQueueSnapshot, notify],
   );
 
   const handleStopCurrent = useCallback(() => {
@@ -1853,7 +1961,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       .catch((err) =>
         notify(err instanceof Error ? err.message : '停止当前回复失败'),
       );
-  }, [liveBridge]);
+  }, [liveBridge, notify]);
 
   const handleStopTask = useCallback(
     (taskId: string) => {
@@ -1865,7 +1973,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           notify(err instanceof Error ? err.message : '停止后台任务失败'),
         );
     },
-    [liveBridge],
+    [liveBridge, notify],
   );
 
   const handleStopAll = useCallback(() => {
@@ -1875,7 +1983,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       .catch((err) =>
         notify(err instanceof Error ? err.message : '全部停止失败'),
       );
-  }, [liveBridge]);
+  }, [liveBridge, notify]);
 
   const handlePickAttachments = useCallback(() => {
     const realtime = liveBridge.realtime;
@@ -1894,7 +2002,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       .catch((err) =>
         notify(err instanceof Error ? err.message : '选择附件失败'),
       );
-  }, [liveBridge]);
+  }, [liveBridge, notify]);
 
   const handleRemoveAttachment = useCallback((attachmentId: string) => {
     const targetKey = conversationKeyRef.current;
@@ -2279,7 +2387,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         },
       );
     },
-    [liveBridge, shellHost],
+    [liveBridge, shellHost, notify],
   );
 
   const handleDraftChange = useCallback((value: string) => {
@@ -2345,7 +2453,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         })
         .catch(() => notify('打开小程序失败，请稍后重试'));
     },
-    [liveBridge, enter],
+    [liveBridge, enter, notify],
   );
 
   return (
@@ -2463,31 +2571,71 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           </button>
         )}
 
-        <div className="feed" key={`feed-${conversationKey}`} ref={feed}>
-          <Feed
-            detail={!!app}
-            messages={messages}
-            enter={enter}
-            answers={answers}
-            board={liveShell.board}
-            cards={liveShell.cards}
-            highlightedMessageId={focusedMessageId}
-            onSelectTask={!app ? handleOpenTaskFromFeed : undefined}
-          />
-          {card && (
-            <Request
-              key={card.id}
-              card={card}
-              resolve={handleResolveCard}
-              allowAlwaysSupported={
-                card.kind === 'permission'
-                  ? Boolean(allowAlwaysByCardId[card.id])
-                  : false
-              }
-              submitting={submittingCardId === card.id}
+        <div className="feed-wrap">
+          <div
+            className="feed"
+            key={`feed-${conversationKey}`}
+            ref={chatScroll.scrollRef}
+          >
+            <div className="feed-content" ref={chatScroll.contentRef}>
+              <Feed
+                detail={!!app}
+                messages={messages}
+                enter={enter}
+                answers={answers}
+                board={liveShell.board}
+                cards={liveShell.cards}
+                highlightedMessageId={focusedMessageId}
+                onSelectTask={!app ? handleOpenTaskFromFeed : undefined}
+              />
+              <MotionPresence initial={false}>
+                {card && (
+                  <Request
+                    key={card.id}
+                    card={card}
+                    resolve={handleResolveCard}
+                    allowAlwaysSupported={
+                      card.kind === 'permission'
+                        ? Boolean(allowAlwaysByCardId[card.id])
+                        : false
+                    }
+                    submitting={submittingCardId === card.id}
+                  />
+                )}
+              </MotionPresence>
+            </div>
+          </div>
+
+          <MotionPresence>
+            {!chatScroll.isAtBottom && (
+              <div className="jump-to-bottom-wrap">
+                <m.button
+                  type="button"
+                  className="jump-to-bottom"
+                  aria-label="回到底部"
+                  initial={MOTION_FLOAT_INITIAL}
+                  animate={MOTION_FLOAT_ANIMATE}
+                  exit={MOTION_FLOAT_EXIT}
+                  transition={resolveTransition(MOTION_EASE_OUT)}
+                  onClick={() => chatScroll.scrollToBottom('smooth')}
+                >
+                  <ArrowDown size={14} aria-hidden="true" />
+                  <span>回到底部</span>
+                </m.button>
+              </div>
+            )}
+          </MotionPresence>
+        </div>
+
+        <MotionPresence initial={false}>
+          {btwCard && (
+            <BtwCard
+              key={btwCard.id}
+              card={btwCard}
+              onDismiss={handleDismissBtw}
             />
           )}
-        </div>
+        </MotionPresence>
 
         <Composer
           key={`composer-${conversationKey}`}
@@ -2530,6 +2678,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           onUnmatchedSlashCommand={handleUnmatchedSlashCommandProp}
           inputFocusSeq={composerFocusSeq}
         />
+        <ToasterHost theme={activeTheme} announcement={toastAnnouncement} />
       </section>
 
       {chatDrawer ? (
@@ -2609,8 +2758,6 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           onOpenMiniApp={handleOpenMiniAppFromSettings}
         />
       )}
-
-      {toast && <output aria-live="polite">{toast}</output>}
     </main>
   );
 }
@@ -2621,7 +2768,11 @@ export function App() {
     [],
   );
   if (!liveBridge) return <BridgeUnavailableView />;
-  return <LiveApp liveBridge={liveBridge} />;
+  return (
+    <MotionRoot>
+      <LiveApp liveBridge={liveBridge} />
+    </MotionRoot>
+  );
 }
 
 const rootEl =

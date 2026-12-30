@@ -1,6 +1,7 @@
 import { Check } from 'lucide-react';
 import type { CSSProperties, KeyboardEvent, ReactNode, RefObject } from 'react';
 import { useCallback, useEffect, useId, useRef } from 'react';
+import { MotionTabPill } from './lib/motion';
 
 export function getAccessibleTabId(idPrefix: string, value: string): string {
   return `${idPrefix}-tab-${value}`;
@@ -83,7 +84,8 @@ export function AccessibleTabs<T extends string>({
             onClick={() => onChange(item.value)}
             onKeyDown={(event) => handleKeyDown(event, index)}
           >
-            {item.label}
+            {isSelected && <MotionTabPill layoutId={`${prefix}-tab-pill`} />}
+            <span className="motion-tab-label">{item.label}</span>
           </button>
         );
       })}

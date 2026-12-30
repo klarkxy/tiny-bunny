@@ -47,7 +47,15 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { AccessibleTabItem, FilterChipItem } from './AccessiblePrimitives';
 import {
   AccessibleTabs,
@@ -60,6 +68,8 @@ import { CliAccountPanel } from './CliAccountPanel';
 import type { CliChatDrawerTab } from './CliChatPanels';
 import { CliExtensionsPanel } from './CliExtensionsPanel';
 import { CliSecurityPanel } from './CliSecurityPanel';
+import { AnimatedNumber } from './components/AnimatedNumber';
+import { MotionSwitchPill } from './lib/motion';
 
 const HISTORY_SEARCH_DEBOUNCE_MS = 150;
 const BOARD_TABS: Record<BoardTab, string> = {
@@ -1024,8 +1034,10 @@ export const Board = memo(function Board({
             {selectedTask.progress && (
               <>
                 <small>
-                  进度：{selectedTask.progress.done} /{' '}
-                  {selectedTask.progress.total} {selectedTask.progress.unit}
+                  进度：
+                  <AnimatedNumber value={selectedTask.progress.done} /> /{' '}
+                  <AnimatedNumber value={selectedTask.progress.total} />{' '}
+                  {selectedTask.progress.unit}
                 </small>
                 <progress
                   aria-label={selectedTask.title}
@@ -1132,7 +1144,8 @@ export const Board = memo(function Board({
               </h3>
               {relevantPendingCards.length > 0 && (
                 <span className="provider-badge ml-auto">
-                  {relevantPendingCards.length} 项待处理
+                  <AnimatedNumber value={relevantPendingCards.length} />{' '}
+                  项待处理
                 </span>
               )}
             </div>
@@ -1241,7 +1254,8 @@ export const Board = memo(function Board({
                       {diffTarget.taskScoped
                         ? '任务变更'
                         : '当前主对话工作区累计变更'}
-                      ：共 {sessionDiff.files.length} 个文件
+                      ：共 <AnimatedNumber value={sessionDiff.files.length} />{' '}
+                      个文件
                       {sessionDiff.truncated ? '（部分已截断）' : ''}
                     </small>
                     {sessionDiff.files.map((file) => (
@@ -2303,6 +2317,7 @@ export function Settings({
   }, [runnableProviders]);
 
   const [folderBusy, setFolderBusy] = useState(false);
+  const advancedTabsPillId = useId();
   const [confirmUpgradeFolderId, setConfirmUpgradeFolderId] = useState<
     string | null
   >(null);
@@ -2967,7 +2982,12 @@ export function Settings({
                         aria-selected={effectiveAdvancedTab === 'security'}
                         onClick={() => setAdvancedTab('security')}
                       >
-                        权限与沙箱
+                        {effectiveAdvancedTab === 'security' && (
+                          <MotionSwitchPill
+                            layoutId={`${advancedTabsPillId}-pill`}
+                          />
+                        )}
+                        <span className="motion-switch-label">权限与沙箱</span>
                       </button>
                     )}
                     {cliExtensions && (
@@ -2978,7 +2998,14 @@ export function Settings({
                           aria-selected={effectiveAdvancedTab === 'extensions'}
                           onClick={() => setAdvancedTab('extensions')}
                         >
-                          MCP 与技能
+                          {effectiveAdvancedTab === 'extensions' && (
+                            <MotionSwitchPill
+                              layoutId={`${advancedTabsPillId}-pill`}
+                            />
+                          )}
+                          <span className="motion-switch-label">
+                            MCP 与技能
+                          </span>
                         </button>
                         <button
                           type="button"
@@ -2986,7 +3013,12 @@ export function Settings({
                           aria-selected={effectiveAdvancedTab === 'discover'}
                           onClick={() => setAdvancedTab('discover')}
                         >
-                          插件市场
+                          {effectiveAdvancedTab === 'discover' && (
+                            <MotionSwitchPill
+                              layoutId={`${advancedTabsPillId}-pill`}
+                            />
+                          )}
+                          <span className="motion-switch-label">插件市场</span>
                         </button>
                       </>
                     )}

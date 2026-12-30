@@ -11,6 +11,7 @@
     "isolatedModules": true,
     "baseUrl": ".",
     "paths": {
+      "@/*": ["./src/*"],
       "@tiny-bunny/shared-contract": ["../shared-contract/src/index.ts"]
     }
   },
