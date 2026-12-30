@@ -3454,24 +3454,28 @@ export class TinyBunnyCoreEngine {
           }
           const bridge = this.getActiveReplyBridge();
           if (bridge) {
-            await bridge
-              .replyPermission({
+            try {
+              await bridge.replyPermission({
                 name: agentName,
                 requestId,
                 reply:
                   decision === 'allow-once'
                     ? RuntimePermissionReply.AllowOnce
                     : RuntimePermissionReply.Deny,
-              })
-              .catch(() => undefined);
+              });
+            } catch {
+              // Ignore synchronous or asynchronous reply bridge failures; never crash the event pump.
+            }
           }
-        })().finally(() => {
-          if (
-            this.pendingWorkerPermissionTasks.get(requestId) === dispatchTask
-          ) {
-            this.pendingWorkerPermissionTasks.delete(requestId);
-          }
-        });
+        })()
+          .catch(() => undefined)
+          .finally(() => {
+            if (
+              this.pendingWorkerPermissionTasks.get(requestId) === dispatchTask
+            ) {
+              this.pendingWorkerPermissionTasks.delete(requestId);
+            }
+          });
         this.pendingWorkerPermissionTasks.set(requestId, dispatchTask);
         return;
       }

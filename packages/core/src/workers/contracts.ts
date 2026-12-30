@@ -37,7 +37,7 @@ export interface ExternalWorkerProbe extends ExternalWorkerProbePublic {
 }
 
 const HOST_PATH_LEAK_RE =
-  /(?:[A-Za-z]:[\\/][^\s'"]*)|(?:\\\\[^\s'"]+)|(?:(?:^|[\s'"(=])\/(?:[^\s'"()]+))|(?:~\/[^\s'"]*)/u;
+  /(?:[A-Za-z]:[\\/][^\s'"]*)|(?:\\\\[^\s'"]+)|(?:(?:^|[\s'"(=:,;[\]{}])\/(?!\/)(?:[^\s'"()]+))|(?:~[\\/][^\s'"]*)/u;
 
 /**
  * Classifies and sanitizes adapter probe error/reason text so host-private executable

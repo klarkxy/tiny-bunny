@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
@@ -172,6 +173,47 @@ async function waitForCondition(
     await new Promise((r) => setTimeout(r, stepMs));
   }
   return predicate();
+}
+
+function parsePorcelainWorktreePaths(porcelainOutput: string): string[] {
+  const paths: string[] = [];
+  for (const line of porcelainOutput.split(/\r?\n/u)) {
+    if (line.startsWith('worktree ')) {
+      paths.push(path.normalize(line.slice('worktree '.length).trim()));
+    }
+  }
+  return paths;
+}
+
+function hasNormalizedPath(paths: readonly string[], target: string): boolean {
+  const normTarget = path.normalize(target);
+  return paths.some((candidate) =>
+    process.platform === 'win32'
+      ? candidate.toLowerCase() === normTarget.toLowerCase()
+      : candidate === normTarget,
+  );
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Timed out after ${timeoutMs}ms: ${label}`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function createSampleCatalog(): RunnableCliModelCatalog {
@@ -2567,7 +2609,9 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     });
     assert.equal(cleanedUnderscore.removed, true);
 
-    // P0 12567bf6d0ce: detached HEAD commit + omitted baseRevision MUST fail closed!
+    // P0 12567bf6d0ce + P0 dd820035fe17: detached HEAD commit + omitted baseRevision MUST fail closed,
+    // and detached HEAD MUST NEVER delete a branch (even with force=true) because the branch name may
+    // have been deleted and reused by another task!
     const detachedWt = wm.createWorktree({
       ownerId: 'det1',
       label: 'worker',
@@ -2589,16 +2633,44 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       (err: unknown) =>
         err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
     );
-    // Clean up with explicit force=true.
+    // Simulate another task deleting & recreating the same branch name while detachedWt is detached!
+    runGitChecked(repoDir, ['branch', '-D', detachedWt.branch]);
+    runGitChecked(repoDir, ['branch', detachedWt.branch]);
+    assert.throws(
+      () =>
+        wm.cleanupWorktree({
+          kind: 'share',
+          path: detachedWt.path,
+          sourcePath: repoDir,
+          branch: detachedWt.branch,
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+          force: true,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'WORKSPACE_OWNERSHIP_MISMATCH',
+    );
+    assert.ok(
+      runGitChecked(repoDir, ['branch', '--list', detachedWt.branch]).includes(
+        detachedWt.branch,
+      ),
+      'Recreated branch must NOT be deleted when detached worktree no longer binds it',
+    );
+    // Omitting `branch` cleans up the detached worktree with explicit force=true while preserving the branch.
     wm.cleanupWorktree({
       kind: 'share',
       path: detachedWt.path,
       sourcePath: repoDir,
-      branch: detachedWt.branch,
       lifecycle: 'retained',
       hasActiveOwner: false,
       force: true,
     });
+    assert.ok(
+      runGitChecked(repoDir, ['branch', '--list', detachedWt.branch]).includes(
+        detachedWt.branch,
+      ),
+    );
+    runGitChecked(repoDir, ['branch', '-D', detachedWt.branch]);
 
     // P0 dd820035fe17: missing worktree with mismatched branch MUST NOT delete unrelated branch!
     runGitChecked(repoDir, ['branch', 'worker/run-b/coder']);
@@ -2680,6 +2752,9 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     ]);
     rmSync(detMissingWt.path, { recursive: true, force: true });
     rmSync(otherMissingWt.path, { recursive: true, force: true });
+    // P0 dd820035fe17: missing detached worktree passing `branch` MUST fail even with force=true!
+    runGitChecked(repoDir, ['branch', '-D', detMissingWt.branch]);
+    runGitChecked(repoDir, ['branch', detMissingWt.branch]);
     assert.throws(
       () =>
         wm.cleanupWorktree({
@@ -2688,6 +2763,28 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
           sourcePath: repoDir,
           baseRevision: detMissingWt.baseRevision,
           branch: detMissingWt.branch,
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+          force: true,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'WORKSPACE_OWNERSHIP_MISMATCH',
+    );
+    assert.ok(
+      runGitChecked(repoDir, [
+        'branch',
+        '--list',
+        detMissingWt.branch,
+      ]).includes(detMissingWt.branch),
+    );
+    // Omitting `branch` still blocks non-force cleanup on unique detached HEAD commit!
+    assert.throws(
+      () =>
+        wm.cleanupWorktree({
+          kind: 'share',
+          path: detMissingWt.path,
+          sourcePath: repoDir,
+          baseRevision: detMissingWt.baseRevision,
           lifecycle: 'retained',
           hasActiveOwner: false,
         }),
@@ -2702,35 +2799,36 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
           path: detMissingWt.path,
           sourcePath: repoDir,
           baseRevision: detachedHeadRev,
-          branch: detMissingWt.branch,
           lifecycle: 'retained',
           hasActiveOwner: false,
         }),
       (err: unknown) =>
         err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
     );
-    // Force cleanup of detMissingWt removes ONLY detMissingWt and leaves otherMissingWt intact in git worktree list!
+    // Force cleanup of detMissingWt (without branch) removes ONLY detMissingWt and leaves otherMissingWt intact!
     wm.cleanupWorktree({
       kind: 'share',
       path: detMissingWt.path,
       sourcePath: repoDir,
       baseRevision: detMissingWt.baseRevision,
-      branch: detMissingWt.branch,
       lifecycle: 'retained',
       hasActiveOwner: false,
       force: true,
     });
-    const porcelainAfter = runGitChecked(repoDir, [
-      'worktree',
-      'list',
-      '--porcelain',
-    ]);
-    assert.ok(
-      porcelainAfter
-        .toLowerCase()
-        .includes(path.basename(otherMissingWt.path).toLowerCase()),
+    const porcelainAfter = parsePorcelainWorktreePaths(
+      runGitChecked(repoDir, ['worktree', 'list', '--porcelain']),
+    );
+    assert.equal(
+      hasNormalizedPath(porcelainAfter, detMissingWt.path),
+      false,
+      'Targeted missing-worktree cleanup must remove target worktree from git worktree list',
+    );
+    assert.equal(
+      hasNormalizedPath(porcelainAfter, otherMissingWt.path),
+      true,
       'Targeted missing-worktree removal must NOT prune unrelated missing worktrees',
     );
+    runGitChecked(repoDir, ['branch', '-D', detMissingWt.branch]);
     wm.cleanupWorktree({
       kind: 'share',
       path: otherMissingWt.path,
@@ -2741,6 +2839,163 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       hasActiveOwner: false,
       force: true,
     });
+
+    // P0 bf49f7e597cb: non-force missing-dir cleanup removes ONLY the targeted admin entry
+    // without invoking `git worktree remove --force` and without pruning unrelated missing worktrees!
+    const cleanMissingWt = wm.createWorktree({
+      ownerId: 'clean-miss',
+      label: 'one',
+      sourcePath: repoDir,
+    });
+    const siblingMissingWt = wm.createWorktree({
+      ownerId: 'clean-miss',
+      label: 'two',
+      sourcePath: repoDir,
+    });
+    rmSync(cleanMissingWt.path, { recursive: true, force: true });
+    rmSync(siblingMissingWt.path, { recursive: true, force: true });
+    const cleanedMissingNonForce = wm.cleanupWorktree({
+      kind: 'share',
+      path: cleanMissingWt.path,
+      sourcePath: repoDir,
+      baseRevision: cleanMissingWt.baseRevision,
+      branch: cleanMissingWt.branch,
+      lifecycle: 'retained',
+      hasActiveOwner: false,
+      force: false,
+    });
+    assert.equal(cleanedMissingNonForce.removed, true);
+    const porcelainNonForce = parsePorcelainWorktreePaths(
+      runGitChecked(repoDir, ['worktree', 'list', '--porcelain']),
+    );
+    assert.equal(
+      hasNormalizedPath(porcelainNonForce, cleanMissingWt.path),
+      false,
+      'Non-force missing-dir cleanup must unregister target worktree',
+    );
+    assert.equal(
+      hasNormalizedPath(porcelainNonForce, siblingMissingWt.path),
+      true,
+      'Non-force missing-dir cleanup must preserve unrelated missing worktrees',
+    );
+    assert.equal(
+      runGitChecked(repoDir, [
+        'branch',
+        '--list',
+        cleanMissingWt.branch,
+      ]).trim(),
+      '',
+      'Non-force missing-dir cleanup must delete owned clean branch',
+    );
+    wm.cleanupWorktree({
+      kind: 'share',
+      path: siblingMissingWt.path,
+      sourcePath: repoDir,
+      baseRevision: siblingMissingWt.baseRevision,
+      branch: siblingMissingWt.branch,
+      lifecycle: 'retained',
+      hasActiveOwner: false,
+      force: false,
+    });
+
+    // P0 9c97448dbc44: legacy `.worktrees-registry.json` preserves original baseRevision (blocking caller
+    // baseRevision bypass on detached HEAD), and corrupt legacy registry fails closed!
+    const legacyWt = wm.createWorktree({
+      ownerId: 'legacy-u',
+      label: 'task',
+      sourcePath: repoDir,
+    });
+    runGitChecked(legacyWt.path, ['switch', '--detach']);
+    writeFileSync(path.join(legacyWt.path, 'legacy.txt'), 'legacy\n', 'utf8');
+    runGitChecked(legacyWt.path, ['add', 'legacy.txt']);
+    runGitChecked(legacyWt.path, ['commit', '-m', 'legacy-detached-only']);
+    const legacyHeadRev = runGitChecked(legacyWt.path, ['rev-parse', 'HEAD']);
+    const metaDir = path.join(wm.getWorktreeBaseRoot(), '.worktree-meta');
+    const legacyRegistryFile = path.join(
+      wm.getWorktreeBaseRoot(),
+      '.worktrees-registry.json',
+    );
+    rmSync(metaDir, { recursive: true, force: true });
+    writeFileSync(
+      legacyRegistryFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        worktrees: [
+          {
+            path: legacyWt.path,
+            repoRoot: legacyWt.repoRoot,
+            branch: legacyWt.branch,
+            baseRevision: legacyWt.baseRevision,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      }),
+      'utf8',
+    );
+    assert.throws(
+      () =>
+        wm.cleanupWorktree({
+          kind: 'share',
+          path: legacyWt.path,
+          sourcePath: repoDir,
+          baseRevision: legacyHeadRev,
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
+      'Legacy .worktrees-registry.json must prevent caller baseRevision bypass on detached HEAD',
+    );
+    // Corrupt legacy registry (when per-worktree meta is absent) MUST fail closed!
+    rmSync(metaDir, { recursive: true, force: true });
+    writeFileSync(legacyRegistryFile, '{corrupt legacy json', 'utf8');
+    assert.throws(
+      () =>
+        wm.cleanupWorktree({
+          kind: 'share',
+          path: legacyWt.path,
+          sourcePath: repoDir,
+          baseRevision: legacyHeadRev,
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
+      'Corrupt legacy .worktrees-registry.json must fail closed for non-force cleanup',
+    );
+    rmSync(legacyRegistryFile, { force: true });
+    wm.cleanupWorktree({
+      kind: 'share',
+      path: legacyWt.path,
+      sourcePath: repoDir,
+      lifecycle: 'retained',
+      hasActiveOwner: false,
+      force: true,
+    });
+    runGitChecked(repoDir, ['branch', '-D', legacyWt.branch]);
+
+    // Security P2 69ff7c6acd49: `.worktree-meta` replaced with symlink/junction MUST be rejected!
+    const symDataDir = path.join(wmRoot, 'sym-data');
+    const outsideDir = path.join(wmRoot, 'outside-meta-target');
+    mkdirSync(symDataDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    const symWm = new WorkspaceManager({ dataDir: symDataDir });
+    mkdirSync(symWm.getWorktreeBaseRoot(), { recursive: true });
+    symlinkSync(
+      outsideDir,
+      path.join(symWm.getWorktreeBaseRoot(), '.worktree-meta'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    assert.throws(
+      () =>
+        symWm.createWorktree({
+          ownerId: 'sym-test',
+          label: 'escape',
+          sourcePath: repoDir,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'FORBIDDEN_WORKTREE_METADATA',
+    );
   }
 
   // 3. P1 6da538463e66 + P2 scheduler hardening (observer throw isolation, dispose resume, sync abort, snapshot override).
@@ -3195,11 +3450,17 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     assert.equal(retryCancelRes.confirmed, true);
     assert.equal(abortCalls, 2);
 
-    // QA P1 regression: abort while sendMessage() is still in-flight MUST NOT release permission
-    // binding prematurely AND must fire a fresh late_send_aborted abortSession() once sendMessage resolves!
-    let lateSendResolve!: (
-      value: Awaited<ReturnType<BuiltinPiCliServiceLike['sendMessage']>>,
-    ) => void;
+    // Security/Bug P2 eba30a124f6f + 88a436dec89d + Info 9cda82443cd1:
+    // Early abortSession() that resolves AFTER sendMessage() MUST NOT confirm prematurely;
+    // late_send_aborted must wait for the stale pre-send abort and issue a fresh abortSession()!
+    let lateSendResolve:
+      | ((
+          value: Awaited<ReturnType<BuiltinPiCliServiceLike['sendMessage']>>,
+        ) => void)
+      | undefined;
+    let firstAbortResolve:
+      | ((value: { readonly success: boolean }) => void)
+      | undefined;
     let lateSendAborts = 0;
     let latePermBound = false;
     const lateSendCli: BuiltinPiCliServiceLike = {
@@ -3209,9 +3470,14 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
         new Promise((resolve) => {
           lateSendResolve = resolve;
         }),
-      abortSession: async () => {
+      abortSession: () => {
         lateSendAborts += 1;
-        return { success: true };
+        if (lateSendAborts === 1) {
+          return new Promise((resolve) => {
+            firstAbortResolve = resolve;
+          });
+        }
+        return Promise.resolve({ success: true });
       },
     };
     const lateSendDriver = new BuiltinPiWorkerDriver({
@@ -3238,31 +3504,110 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       },
       { requestPermission: async () => 'deny' },
     );
-    await new Promise((r) => setTimeout(r, 10));
-    const earlyCancel = await lateHandle.cancel('cancel-during-send');
-    assert.equal(
-      earlyCancel.confirmed,
-      false,
-      'Abort while sendMessage is still in-flight must not report confirmed: true prematurely',
-    );
-    assert.equal(
-      latePermBound,
-      true,
-      'Permission guard must remain bound while sendMessage is still in-flight',
-    );
-    assert.equal(lateSendAborts, 1);
-    lateSendResolve({
-      ok: true,
-      source: [{ dataJson: '[DONE]' }],
-    });
-    assert.equal(
-      await waitForCondition(
-        () => lateSendAborts === 2 && !latePermBound,
+    try {
+      await new Promise((r) => setTimeout(r, 10));
+      // Start cancel while sendMessage is still in-flight (abort #1 stays pending).
+      const earlyCancelPromise = lateHandle.cancel('cancel-during-send');
+      assert.equal(
+        await waitForCondition(() => lateSendAborts === 1, 2_000),
+        true,
+      );
+      // Now sendMessage resolves BEFORE abort #1 returns!
+      lateSendResolve?.({
+        ok: true,
+        source: [{ dataJson: '[DONE]' }],
+      });
+      lateSendResolve = undefined;
+      // Now stale abort #1 resolves { success: true }: MUST still report confirmed: false
+      // because it started while sendInFlight was true, and MUST trigger fresh abort #2!
+      firstAbortResolve?.({ success: true });
+      firstAbortResolve = undefined;
+      const earlyCancel = await withTimeout(
+        earlyCancelPromise,
         2_000,
-      ),
-      true,
-      'Late-resolving sendMessage must trigger a fresh late_send_aborted abortSession and then unbind',
+        'lateHandle.cancel() must not block on pending sendMessage',
+      );
+      assert.equal(
+        earlyCancel.confirmed,
+        false,
+        'Pre-send abortSession must not report confirmed: true even if sendMessage resolved first',
+      );
+      assert.equal(
+        await waitForCondition(
+          () => lateSendAborts === 2 && !latePermBound,
+          2_000,
+        ),
+        true,
+        'Late-resolving sendMessage must wait for stale abort and issue fresh late_send_aborted abort #2 before unbinding',
+      );
+    } finally {
+      lateSendResolve?.({ ok: true, source: [{ dataJson: '[DONE]' }] });
+      firstAbortResolve?.({ success: true });
+    }
+
+    // Bug P2 eabd7c51cd43 & b8ffbde79c34: synchronous sendMessage() throw and throwing unbind()
+    // must BOTH release session ownership cleanly!
+    let syncThrowCount = 0;
+    const syncThrowCli: BuiltinPiCliServiceLike = {
+      ...makeMockCli(() => [{ dataJson: '[DONE]' }]),
+      createSession: async () => ({ sessionId: 'sess-sync-throw' }),
+      getSession: async () => ({
+        session: { agentName: 'planner', workspaceDir: wsA },
+      }),
+      sendMessage: () => {
+        syncThrowCount += 1;
+        if (syncThrowCount === 1) {
+          throw new Error('sync send boom');
+        }
+        return Promise.resolve({
+          ok: true,
+          source: [{ dataJson: '[DONE]' }],
+        });
+      },
+    };
+    const syncThrowDriver = new BuiltinPiWorkerDriver({
+      getCliService: async () => syncThrowCli,
+      bindSessionPermissionHandler: () => () => {
+        throw new Error('unbind boom');
+      },
+    });
+    const syncThrowHandle = await syncThrowDriver.startTurn(
+      {
+        runId: 'sync-send-throw-1',
+        profileId: 'builtin:planner',
+        prompt: 'boom',
+        workspaceDir: wsA,
+        access: 'read',
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.7',
+        },
+      },
+      { requestPermission: async () => 'deny' },
     );
+    const syncThrowRes = await syncThrowHandle.done;
+    assert.equal(syncThrowRes.status, 'failed');
+    assert.ok(syncThrowRes.error?.includes('sync send boom'));
+    // Session MUST be released so a follow-up turn on the same sessionId succeeds cleanly!
+    const followUpHandle = await syncThrowDriver.startTurn(
+      {
+        runId: 'sync-send-throw-2',
+        profileId: 'builtin:planner',
+        prompt: 'ok now',
+        workspaceDir: wsA,
+        access: 'read',
+        sessionId: 'sess-sync-throw',
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.7',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    const followUpRes = await followUpHandle.done;
+    assert.equal(followUpRes.status, 'completed');
 
     // P1 b05c61f79d87 + a5763400e403 + 48b8a9f57231 + 4c4053ad83b2 end-to-end CoreState checks!
     const permDir = path.join(dataDir, 'core-perm-intercept');
@@ -3284,9 +3629,9 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
         }),
       },
     });
+    let releasePendingPerm: (() => void) | undefined;
     try {
       const receivedPermReqs: Array<{ readonly requestId: string }> = [];
-      let releasePendingPerm!: () => void;
       const pendingPermGate = new Promise<void>((resolve) => {
         releasePendingPerm = resolve;
       });
@@ -3315,7 +3660,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
                 toolDescription: 'README.md',
               },
             });
-            releasePendingPerm();
+            releasePendingPerm?.();
             await waitForCondition(() => permReplies.length >= 1, 2_000);
             yield { dataJson: '[DONE]' };
           },
@@ -3382,7 +3727,11 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
         (err: unknown) =>
           err instanceof HttpError && err.code === 'SESSION_BUSY',
       );
-      await h.done;
+      await withTimeout(
+        h.done,
+        5_000,
+        'Worker permission approval must not block Core global event pump',
+      );
       // Assert outside the hook so assertion errors propagate cleanly (29a65aa3f381).
       assert.equal(receivedPermReqs.length, 1);
       assert.equal(receivedPermReqs[0]?.requestId, 'req-worker-1');
@@ -3399,7 +3748,76 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
         'Unrelated Bunny permission event must be processed without blocking on pending Worker approval',
       );
     } finally {
+      releasePendingPerm?.();
       await permServer.close();
+    }
+
+    // Bug P2 5ffb9d208754: synchronous throw from runtimeReplyBridge.replyPermission must NOT
+    // surface as an unhandled Promise rejection!
+    const syncPermThrowDir = path.join(dataDir, 'core-perm-sync-throw');
+    mkdirSync(syncPermThrowDir, { recursive: true });
+    let syncReplyAttempts = 0;
+    const unhandledErrors: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledErrors.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    const syncPermServer = await startCoreServer({
+      dataDir: syncPermThrowDir,
+      runtimeMode: 'offline',
+      port: 0,
+      runtimeReplyBridge: {
+        replyPermission: () => {
+          syncReplyAttempts += 1;
+          throw new Error('sync bridge permission boom');
+        },
+        replyQuestionnaire: async (input) => ({
+          ok: true,
+          requestId: input.requestId,
+          sessionId: 'sess-sync-perm',
+          answeredAt: Date.now(),
+        }),
+      },
+    });
+    try {
+      const unbindSyncPerm = (
+        syncPermServer.engine as unknown as {
+          bindWorkerSessionPermissionHandler: (
+            s: string,
+            h: () => Promise<'deny'>,
+          ) => () => void;
+        }
+      ).bindWorkerSessionPermissionHandler(
+        'sess-sync-perm',
+        async () => 'deny',
+      );
+      try {
+        await syncPermServer.engine.handleRuntimeGlobalEvent({
+          type: 'permission.ask',
+          payload: {
+            requestId: 'req-sync-throw-1',
+            sessionId: 'sess-sync-perm',
+            agentName: 'worker-lite',
+            toolName: 'bash',
+            toolDescription: 'echo hi',
+          },
+        });
+        assert.equal(
+          await waitForCondition(() => syncReplyAttempts === 1, 2_000),
+          true,
+        );
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(
+          unhandledErrors.length,
+          0,
+          'Synchronous throw in runtimeReplyBridge.replyPermission must never emit unhandledRejection',
+        );
+      } finally {
+        unbindSyncPerm();
+      }
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      await syncPermServer.close();
     }
   }
 
@@ -3567,6 +3985,21 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     });
     assert.equal(leakyFwdSlashProbe.reason?.includes('alice'), false);
     assert.equal(leakyFwdSlashProbe.reason?.includes('tool.exe'), false);
+    const leakyColonPosixProbe = toPublicExternalWorkerProbe({
+      backendId: 'acp:claude',
+      available: false,
+      healthy: false,
+      authStatus: 'unknown',
+      supportsDynamicModel: false,
+      supportsEffort: false,
+      reason: 'ENOENT:/home/alice/bin/tool',
+      checkedAt: new Date().toISOString(),
+    });
+    assert.equal(leakyColonPosixProbe.reason?.includes('/home/alice'), false);
+    assert.equal(
+      leakyColonPosixProbe.reason,
+      'External adapter executable was not found on this host.',
+    );
   }
 
   // 6. ProcessManager P2s (pre-entry flags, quoted args with spaces, dotted win32 bin, pooled-daemon cancel fail, retained records).

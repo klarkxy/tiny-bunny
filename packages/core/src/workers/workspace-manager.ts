@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -67,6 +68,7 @@ const VALID_GIT_HEX_REV_PATTERN = /^[0-9a-f]{7,64}$/iu;
 const MANAGED_WORKTREE_BRANCH_PATTERN =
   /^worker\/[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9_-]*$/u;
 const WORKTREE_META_DIRNAME = '.worktree-meta';
+const LEGACY_WORKTREE_REGISTRY_FILENAME = '.worktrees-registry.json';
 
 const GIT_REPO_SELECTION_ENV_KEYS = [
   'GIT_DIR',
@@ -84,6 +86,16 @@ interface TrackedWorktreeRecord {
   readonly branch: string;
   readonly baseRevision: string;
   readonly createdAt: string;
+}
+
+interface LegacyWorktreeRegistryFile {
+  readonly schemaVersion?: number;
+  readonly worktrees?: readonly unknown[];
+}
+
+interface TrackedRecordLookup {
+  readonly record?: TrackedWorktreeRecord;
+  readonly metadataError?: string;
 }
 
 interface PorcelainWorktreeEntry {
@@ -106,6 +118,69 @@ function normalizePathForCompare(rawPath: string): string {
 
 function pathsEqual(a: string, b: string): boolean {
   return normalizePathForCompare(a) === normalizePathForCompare(b);
+}
+
+function isResolvedPathStrictlyInside(
+  resolvedChild: string,
+  resolvedParent: string,
+): boolean {
+  const child = normalizeAlreadyResolved(resolvedChild);
+  const parent = normalizeAlreadyResolved(resolvedParent);
+  if (child === parent) return false;
+  const rel = path.relative(parent, child);
+  return (
+    rel !== '' &&
+    rel !== '..' &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
+}
+
+function pathExistsNoFollow(candidatePath: string): boolean {
+  try {
+    lstatSync(candidatePath);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return false;
+    return true;
+  }
+}
+
+function parseValidatedTrackedRecord(
+  raw: unknown,
+  expectedWorktreePath: string,
+  options?: { readonly allowLegacyPathMatch?: boolean },
+): TrackedWorktreeRecord | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const parsed = raw as Partial<TrackedWorktreeRecord>;
+  if (
+    typeof parsed.path !== 'string' ||
+    parsed.path.trim().length === 0 ||
+    typeof parsed.repoRoot !== 'string' ||
+    parsed.repoRoot.trim().length === 0 ||
+    typeof parsed.branch !== 'string' ||
+    !MANAGED_WORKTREE_BRANCH_PATTERN.test(parsed.branch.trim()) ||
+    typeof parsed.baseRevision !== 'string' ||
+    !VALID_GIT_HEX_REV_PATTERN.test(parsed.baseRevision.trim()) ||
+    typeof parsed.createdAt !== 'string'
+  ) {
+    return undefined;
+  }
+  const pathMatches = options?.allowLegacyPathMatch
+    ? pathsEqual(parsed.path, expectedWorktreePath)
+    : normalizeAlreadyResolved(parsed.path) ===
+      normalizeAlreadyResolved(expectedWorktreePath);
+  if (!pathMatches) {
+    return undefined;
+  }
+  return {
+    path: expectedWorktreePath,
+    repoRoot: canonicalizePathWithExistingAncestor(parsed.repoRoot),
+    branch: parsed.branch.trim(),
+    baseRevision: parsed.baseRevision.trim(),
+    createdAt: parsed.createdAt,
+  };
 }
 
 function worktreeMetaFilenameForPath(resolvedWorktreePath: string): string {
@@ -392,11 +467,16 @@ export class WorkspaceManager {
   private readonly options: WorkspaceManagerOptions;
   private readonly baseRoot: string;
   private readonly metaDir: string;
+  private readonly legacyRegistryPath: string;
 
   constructor(options: WorkspaceManagerOptions) {
     this.options = options;
     this.baseRoot = resolveSafeWorktreeBaseRoot(options);
     this.metaDir = path.join(this.baseRoot, WORKTREE_META_DIRNAME);
+    this.legacyRegistryPath = path.join(
+      this.baseRoot,
+      LEGACY_WORKTREE_REGISTRY_FILENAME,
+    );
   }
 
   /**
@@ -418,6 +498,92 @@ export class WorkspaceManager {
     }
   }
 
+  /**
+   * Rejects any symlink, NTFS junction, non-directory replacement, or escape on `.worktree-meta`
+   * before reading, writing, or removing worktree metadata.
+   */
+  private assertSafeMetaDir(): void {
+    this.assertBaseRootUnchanged();
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(this.metaDir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') return;
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_METADATA',
+        `Unable to verify worktree metadata directory "${this.metaDir}": ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_METADATA',
+        `Refusing metadata access: "${this.metaDir}" must be a real directory, not a symlink or junction.`,
+      );
+    }
+    const canonicalMetaDir = canonicalizePathWithExistingAncestor(this.metaDir);
+    if (
+      normalizeAlreadyResolved(canonicalMetaDir) !==
+        normalizeAlreadyResolved(this.metaDir) ||
+      !isResolvedPathStrictlyInside(canonicalMetaDir, this.baseRoot)
+    ) {
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_METADATA',
+        `Refusing metadata access: "${this.metaDir}" resolved outside managed root "${this.baseRoot}" (${canonicalMetaDir}).`,
+      );
+    }
+  }
+
+  /**
+   * Verifies that a metadata/registry file (when present) is a regular non-symlink file
+   * strictly contained inside `expectedParentDir` and `this.baseRoot`.
+   */
+  private assertSafeContainedFile(
+    filePath: string,
+    expectedParentDir: string,
+  ): 'exists' | 'missing' {
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(filePath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') return 'missing';
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_METADATA',
+        `Unable to verify metadata file "${filePath}": ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_METADATA',
+        `Refusing metadata access: "${filePath}" must be a regular file, not a symlink or directory.`,
+      );
+    }
+    const canonicalFile = canonicalizePathWithExistingAncestor(filePath);
+    if (
+      normalizeAlreadyResolved(canonicalFile) !==
+        normalizeAlreadyResolved(filePath) ||
+      !isResolvedPathStrictlyInside(canonicalFile, expectedParentDir) ||
+      !isResolvedPathStrictlyInside(canonicalFile, this.baseRoot)
+    ) {
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_METADATA',
+        `Refusing metadata access: "${filePath}" resolved outside "${expectedParentDir}" (${canonicalFile}).`,
+      );
+    }
+    return 'exists';
+  }
+
   private getMetaPath(resolvedWorktreePath: string): string {
     return path.join(
       this.metaDir,
@@ -425,55 +591,316 @@ export class WorkspaceManager {
     );
   }
 
-  private getTrackedRecord(
+  private lookupTrackedRecord(
     worktreePath: string,
-  ): TrackedWorktreeRecord | undefined {
+    options?: { readonly migrateLegacy?: boolean },
+  ): TrackedRecordLookup {
+    this.assertSafeMetaDir();
     const metaPath = this.getMetaPath(worktreePath);
-    if (!existsSync(metaPath)) return undefined;
-    try {
-      const parsed = JSON.parse(
-        readFileSync(metaPath, 'utf8'),
-      ) as Partial<TrackedWorktreeRecord>;
-      if (
-        parsed &&
-        typeof parsed.path === 'string' &&
-        parsed.path.trim().length > 0 &&
-        typeof parsed.repoRoot === 'string' &&
-        parsed.repoRoot.trim().length > 0 &&
-        typeof parsed.branch === 'string' &&
-        MANAGED_WORKTREE_BRANCH_PATTERN.test(parsed.branch.trim()) &&
-        typeof parsed.baseRevision === 'string' &&
-        VALID_GIT_HEX_REV_PATTERN.test(parsed.baseRevision.trim()) &&
-        typeof parsed.createdAt === 'string' &&
-        normalizeAlreadyResolved(parsed.path) ===
-          normalizeAlreadyResolved(worktreePath)
-      ) {
+    if (this.assertSafeContainedFile(metaPath, this.metaDir) === 'exists') {
+      try {
+        const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as unknown;
+        const record = parseValidatedTrackedRecord(parsed, worktreePath);
+        if (record) {
+          return { record };
+        }
         return {
-          path: parsed.path,
-          repoRoot: parsed.repoRoot,
-          branch: parsed.branch.trim(),
-          baseRevision: parsed.baseRevision.trim(),
-          createdAt: parsed.createdAt,
+          metadataError: `worktree metadata "${metaPath}" failed schema validation`,
+        };
+      } catch (error) {
+        return {
+          metadataError: `worktree metadata "${metaPath}" could not be read (${
+            error instanceof Error ? error.message : String(error)
+          })`,
         };
       }
-      return undefined;
-    } catch {
-      return undefined;
+    }
+
+    // Backwards-compatibility fallback for worktrees registered in legacy `.worktrees-registry.json`.
+    if (
+      this.assertSafeContainedFile(this.legacyRegistryPath, this.baseRoot) ===
+      'missing'
+    ) {
+      return {};
+    }
+
+    try {
+      const parsed = JSON.parse(
+        readFileSync(this.legacyRegistryPath, 'utf8'),
+      ) as LegacyWorktreeRegistryFile;
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        !Array.isArray(parsed.worktrees)
+      ) {
+        return {
+          metadataError:
+            'legacy .worktrees-registry.json exists but has an invalid structure',
+        };
+      }
+
+      let hasUninspectableEntry = false;
+      for (const entry of parsed.worktrees) {
+        if (
+          !entry ||
+          typeof entry !== 'object' ||
+          typeof (entry as { path?: unknown }).path !== 'string' ||
+          (entry as { path: string }).path.trim().length === 0
+        ) {
+          hasUninspectableEntry = true;
+          continue;
+        }
+        const entryPath = (entry as { path: string }).path;
+        if (!pathsEqual(entryPath, worktreePath)) {
+          continue;
+        }
+        const record = parseValidatedTrackedRecord(entry, worktreePath, {
+          allowLegacyPathMatch: true,
+        });
+        if (!record) {
+          return {
+            metadataError: `legacy .worktrees-registry.json entry for "${worktreePath}" is malformed`,
+          };
+        }
+        if (options?.migrateLegacy) {
+          try {
+            this.writeTrackedRecord(record);
+          } catch (migrationError) {
+            if (
+              migrationError instanceof HttpError &&
+              migrationError.code === 'FORBIDDEN_WORKTREE_METADATA'
+            ) {
+              throw migrationError;
+            }
+            // Best-effort migration; still return the validated legacy record.
+          }
+        }
+        return { record };
+      }
+
+      if (hasUninspectableEntry) {
+        return {
+          metadataError:
+            'legacy .worktrees-registry.json contains malformed entries that cannot be matched reliably',
+        };
+      }
+      return {};
+    } catch (error) {
+      if (
+        error instanceof HttpError &&
+        error.code === 'FORBIDDEN_WORKTREE_METADATA'
+      ) {
+        throw error;
+      }
+      return {
+        metadataError: `legacy .worktrees-registry.json could not be reliably read (${
+          error instanceof Error ? error.message : String(error)
+        })`,
+      };
     }
   }
 
   private writeTrackedRecord(record: TrackedWorktreeRecord): void {
+    this.assertSafeMetaDir();
     mkdirSync(this.metaDir, { recursive: true });
-    writeJsonAtomic(this.getMetaPath(record.path), record);
+    this.assertSafeMetaDir();
+    const metaPath = this.getMetaPath(record.path);
+    this.assertSafeContainedFile(metaPath, this.metaDir);
+    writeJsonAtomic(metaPath, record);
   }
 
   private removeTrackedRecord(worktreePath: string): void {
+    this.assertSafeMetaDir();
     const metaPath = this.getMetaPath(worktreePath);
-    if (!existsSync(metaPath)) return;
+    if (this.assertSafeContainedFile(metaPath, this.metaDir) === 'exists') {
+      try {
+        rmSync(metaPath, { force: true });
+      } catch {
+        // Best-effort metadata cleanup after verified Git removal.
+      }
+    }
+
+    if (
+      this.assertSafeContainedFile(this.legacyRegistryPath, this.baseRoot) ===
+      'exists'
+    ) {
+      try {
+        const parsed = JSON.parse(
+          readFileSync(this.legacyRegistryPath, 'utf8'),
+        ) as LegacyWorktreeRegistryFile;
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          Array.isArray(parsed.worktrees)
+        ) {
+          const remaining = parsed.worktrees.filter(
+            (entry) =>
+              !(
+                entry &&
+                typeof entry === 'object' &&
+                typeof (entry as { path?: unknown }).path === 'string' &&
+                pathsEqual((entry as { path: string }).path, worktreePath)
+              ),
+          );
+          if (remaining.length !== parsed.worktrees.length) {
+            if (remaining.length === 0) {
+              rmSync(this.legacyRegistryPath, { force: true });
+            } else {
+              writeJsonAtomic(this.legacyRegistryPath, {
+                schemaVersion: 1,
+                worktrees: remaining,
+              });
+            }
+          }
+        }
+      } catch {
+        // Best-effort legacy registry cleanup after verified Git removal.
+      }
+    }
+  }
+
+  /**
+   * Unregisters a single missing worktree in non-force mode by removing ONLY its verified
+   * Git admin entry under `<git-common-dir>/worktrees/<entry>`, never invoking
+   * `git worktree remove --force` and never deleting any files if the working directory reappears.
+   */
+  private removeMissingWorktreeAdminEntry(
+    repoRoot: string,
+    resolvedTarget: string,
+  ): void {
+    if (pathExistsNoFollow(resolvedTarget)) {
+      throw new HttpError(
+        409,
+        'WORKSPACE_HAS_UNMERGED_WORK',
+        `Worktree directory "${resolvedTarget}" reappeared before non-force cleanup; aborting to preserve potential uncommitted files.`,
+      );
+    }
+
+    const commonDirRes = runGit(repoRoot, ['rev-parse', '--git-common-dir']);
+    if (!commonDirRes.ok || !commonDirRes.stdout) {
+      throw new HttpError(
+        500,
+        'WORKTREE_CLEANUP_FAILED',
+        `Failed to resolve Git common directory for "${repoRoot}": ${commonDirRes.stderr || 'unknown error'}`,
+      );
+    }
+    const rawCommonDir = path.isAbsolute(commonDirRes.stdout)
+      ? commonDirRes.stdout
+      : path.resolve(repoRoot, commonDirRes.stdout);
+    const gitCommonDir = canonicalizePathWithExistingAncestor(rawCommonDir);
+    const worktreesAdminRoot = path.join(gitCommonDir, 'worktrees');
+
+    let adminRootStat: ReturnType<typeof lstatSync>;
     try {
-      rmSync(metaPath, { force: true });
-    } catch {
-      // Best-effort metadata cleanup after verified Git removal.
+      adminRootStat = lstatSync(worktreesAdminRoot);
+    } catch (error) {
+      throw new HttpError(
+        500,
+        'WORKTREE_CLEANUP_FAILED',
+        `Failed to inspect Git worktree admin root "${worktreesAdminRoot}": ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    if (
+      adminRootStat.isSymbolicLink() ||
+      !adminRootStat.isDirectory() ||
+      !isResolvedPathStrictlyInside(
+        canonicalizePathWithExistingAncestor(worktreesAdminRoot),
+        gitCommonDir,
+      )
+    ) {
+      throw new HttpError(
+        500,
+        'WORKTREE_CLEANUP_FAILED',
+        `Refusing non-force missing-worktree cleanup: unsafe Git admin root "${worktreesAdminRoot}".`,
+      );
+    }
+
+    const matchedAdminDirs: string[] = [];
+    for (const entry of readdirSync(worktreesAdminRoot, {
+      withFileTypes: true,
+    })) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      const candidateAdminDir = path.join(worktreesAdminRoot, entry.name);
+      let candidateStat: ReturnType<typeof lstatSync>;
+      try {
+        candidateStat = lstatSync(candidateAdminDir);
+      } catch {
+        continue;
+      }
+      if (
+        candidateStat.isSymbolicLink() ||
+        !candidateStat.isDirectory() ||
+        !isResolvedPathStrictlyInside(
+          canonicalizePathWithExistingAncestor(candidateAdminDir),
+          worktreesAdminRoot,
+        )
+      ) {
+        continue;
+      }
+      const gitdirFile = path.join(candidateAdminDir, 'gitdir');
+      let gitdirStat: ReturnType<typeof lstatSync>;
+      try {
+        gitdirStat = lstatSync(gitdirFile);
+      } catch {
+        continue;
+      }
+      if (gitdirStat.isSymbolicLink() || !gitdirStat.isFile()) {
+        continue;
+      }
+      const rawGitdir = readFileSync(gitdirFile, 'utf8').trim();
+      if (!rawGitdir) continue;
+      const resolvedGitdir = path.isAbsolute(rawGitdir)
+        ? rawGitdir
+        : path.resolve(candidateAdminDir, rawGitdir);
+      const gitdirBase = path.basename(resolvedGitdir);
+      const isDotGit =
+        process.platform === 'win32'
+          ? gitdirBase.toLowerCase() === '.git'
+          : gitdirBase === '.git';
+      if (
+        isDotGit &&
+        pathsEqual(path.dirname(resolvedGitdir), resolvedTarget)
+      ) {
+        matchedAdminDirs.push(candidateAdminDir);
+      }
+    }
+
+    if (matchedAdminDirs.length !== 1) {
+      throw new HttpError(
+        500,
+        'WORKTREE_CLEANUP_FAILED',
+        `Could not uniquely resolve Git worktree admin entry for missing path "${resolvedTarget}" (matched ${matchedAdminDirs.length}).`,
+      );
+    }
+
+    const adminDir = matchedAdminDirs[0];
+    if (pathExistsNoFollow(path.join(adminDir, 'locked'))) {
+      throw new HttpError(
+        409,
+        'WORKSPACE_LOCKED',
+        `Refusing non-force cleanup of locked missing worktree "${resolvedTarget}".`,
+      );
+    }
+    if (pathExistsNoFollow(resolvedTarget)) {
+      throw new HttpError(
+        409,
+        'WORKSPACE_HAS_UNMERGED_WORK',
+        `Worktree directory "${resolvedTarget}" reappeared before non-force cleanup; aborting to preserve potential uncommitted files.`,
+      );
+    }
+
+    try {
+      rmSync(adminDir, { recursive: true, force: true });
+    } catch (error) {
+      throw new HttpError(
+        500,
+        'WORKTREE_CLEANUP_FAILED',
+        `Failed to remove missing worktree admin entry "${adminDir}": ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
     }
   }
 
@@ -542,6 +969,7 @@ export class WorkspaceManager {
     }
 
     this.assertBaseRootUnchanged();
+    this.assertSafeMetaDir();
     mkdirSync(this.baseRoot, { recursive: true });
 
     const shortOwner = sanitizeSlug(ownerToken, 12);
@@ -673,8 +1101,9 @@ export class WorkspaceManager {
       };
     }
 
+    this.assertBaseRootUnchanged();
     const resolved = this.assertPathInsideWorktreeRoot(input.path);
-    const exists = existsSync(resolved);
+    const exists = pathExistsNoFollow(resolved);
     if (!exists) {
       return {
         exists: false,
@@ -695,7 +1124,14 @@ export class WorkspaceManager {
     }
     const dirty = !status.ok || status.stdout.length > 0;
 
-    const tracked = this.getTrackedRecord(resolved);
+    const trackedLookup = this.lookupTrackedRecord(resolved, {
+      migrateLegacy: true,
+    });
+    if (trackedLookup.metadataError) {
+      inspectionFailed = true;
+      inspectionErrors.push(trackedLookup.metadataError);
+    }
+    const tracked = trackedLookup.record;
     const candidateBaseRevs = new Set<string>();
     if (input.baseRevision) {
       candidateBaseRevs.add(assertValidGitBaseRevision(input.baseRevision));
@@ -820,7 +1256,15 @@ export class WorkspaceManager {
       );
     }
     const repoRoot = sourceGit.repoRoot;
-    const trackedRecord = this.getTrackedRecord(resolvedTarget);
+    const trackedLookup = this.lookupTrackedRecord(resolvedTarget);
+    if (trackedLookup.metadataError && !input.force) {
+      throw new HttpError(
+        409,
+        'WORKSPACE_HAS_UNMERGED_WORK',
+        `Refusing non-force cleanup of "${resolvedTarget}": ${trackedLookup.metadataError}. Pass force=true after manual verification.`,
+      );
+    }
+    const trackedRecord = trackedLookup.record;
 
     if (trackedRecord && !pathsEqual(trackedRecord.repoRoot, repoRoot)) {
       throw new HttpError(
@@ -859,7 +1303,7 @@ export class WorkspaceManager {
           !pathsEqual(entry.worktreePath, resolvedTarget) &&
           entry.branch === validatedBranch,
       );
-    const targetExists = existsSync(resolvedTarget);
+    const targetExists = pathExistsNoFollow(resolvedTarget);
 
     if (branchCheckedOutElsewhere) {
       throw new HttpError(
@@ -877,40 +1321,28 @@ export class WorkspaceManager {
           `Refusing cleanup of "${resolvedTarget}": path is not a registered Git worktree of "${repoRoot}".`,
         );
       }
-      if (validatedBranch) {
-        const matchesCheckedOutBranch =
-          porcelainEntry.branch === validatedBranch;
-        const matchesDetachedTrackedBranch =
-          porcelainEntry.detached && trackedRecord?.branch === validatedBranch;
-        if (!matchesCheckedOutBranch && !matchesDetachedTrackedBranch) {
-          throw new HttpError(
-            409,
-            'WORKSPACE_OWNERSHIP_MISMATCH',
-            `Refusing to delete branch "${validatedBranch}": worktree "${resolvedTarget}" is currently bound to ${
-              porcelainEntry.branch
-                ? `branch "${porcelainEntry.branch}"`
-                : 'detached HEAD without matching tracked branch ownership'
-            }.`,
-          );
-        }
-      }
-    } else if (validatedBranch) {
-      // When the worktree directory is missing on disk, NEVER authorize deleting `refs/heads/<branch>`
-      // solely from local historical metadata (the branch name may have been reused after external
-      // pruning). Require LIVE `git worktree list --porcelain` to STILL associate this path with
-      // `validatedBranch` (or detached HEAD whose tracked record matches `validatedBranch`).
-      const provenByLivePorcelain =
-        porcelainEntry !== undefined &&
-        (porcelainEntry.branch === validatedBranch ||
-          (porcelainEntry.detached &&
-            trackedRecord !== undefined &&
-            pathsEqual(trackedRecord.repoRoot, repoRoot) &&
-            trackedRecord.branch === validatedBranch));
-      if (!provenByLivePorcelain) {
+      if (validatedBranch && porcelainEntry.branch !== validatedBranch) {
+        // NEVER delete a branch from a detached-HEAD worktree based solely on historical
+        // local metadata: the original branch may have been deleted and reused by another task.
         throw new HttpError(
           409,
           'WORKSPACE_OWNERSHIP_MISMATCH',
-          `Refusing to delete branch "${validatedBranch}": live Git worktree metadata for missing path "${resolvedTarget}" in "${repoRoot}" does not confirm ownership of that branch.`,
+          `Refusing to delete branch "${validatedBranch}": worktree "${resolvedTarget}" is currently bound to ${
+            porcelainEntry.branch
+              ? `branch "${porcelainEntry.branch}"`
+              : 'detached HEAD (live Git metadata does not prove branch ownership)'
+          }.`,
+        );
+      }
+    } else if (validatedBranch) {
+      // When the worktree directory is missing on disk, require LIVE `git worktree list --porcelain`
+      // to STILL bind this exact path directly to `validatedBranch` (never detached HEAD or
+      // historical local metadata alone).
+      if (porcelainEntry?.branch !== validatedBranch) {
+        throw new HttpError(
+          409,
+          'WORKSPACE_OWNERSHIP_MISMATCH',
+          `Refusing to delete branch "${validatedBranch}": live Git worktree metadata for missing path "${resolvedTarget}" in "${repoRoot}" does not bind that branch.`,
         );
       }
     }
@@ -1017,25 +1449,38 @@ export class WorkspaceManager {
         );
       }
     } else if (porcelainEntry) {
-      // Remove ONLY this targeted missing worktree entry (`git worktree remove --force`)
-      // rather than repo-wide `git worktree prune` which would drop unrelated missing worktrees.
-      const removed = runGit(repoRoot, [
-        'worktree',
-        'remove',
-        '--force',
-        '--',
-        porcelainEntry.worktreePath,
-      ]);
-      if (!removed.ok) {
-        throw new HttpError(
-          500,
-          'WORKTREE_CLEANUP_FAILED',
-          `Failed to remove missing Git worktree entry "${resolvedTarget}": ${removed.stderr}`,
-        );
+      if (input.force) {
+        // Explicit force cleanup removes ONLY this targeted missing worktree entry
+        // rather than repo-wide `git worktree prune`.
+        const removed = runGit(repoRoot, [
+          'worktree',
+          'remove',
+          '--force',
+          '--',
+          porcelainEntry.worktreePath,
+        ]);
+        if (!removed.ok) {
+          throw new HttpError(
+            500,
+            'WORKTREE_CLEANUP_FAILED',
+            `Failed to remove missing Git worktree entry "${resolvedTarget}": ${removed.stderr}`,
+          );
+        }
+      } else {
+        // Non-force cleanup NEVER passes `--force` to `git worktree remove` so a directory
+        // recreated concurrently with uncommitted files can never be deleted.
+        this.removeMissingWorktreeAdminEntry(repoRoot, resolvedTarget);
       }
     }
 
     if (validatedBranch) {
+      if (!targetExists && !input.force && pathExistsNoFollow(resolvedTarget)) {
+        throw new HttpError(
+          409,
+          'WORKSPACE_HAS_UNMERGED_WORK',
+          `Worktree directory "${resolvedTarget}" reappeared before branch deletion; retaining branch "${validatedBranch}".`,
+        );
+      }
       const branchState = checkGitBranchExists(repoRoot, validatedBranch);
       if (branchState === 'exists') {
         const branchDel = runGit(repoRoot, [

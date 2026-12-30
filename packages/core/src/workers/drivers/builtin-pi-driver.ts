@@ -892,11 +892,16 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
       if (request.signal) {
         request.signal.removeEventListener('abort', onExternalAbort);
       }
-      permissionBinding?.unbind();
-      releaseSessionLock?.();
-      releaseSessionOwnership?.();
-      if (this.activeTurns.get(request.runId) === turnEntry) {
-        this.activeTurns.delete(request.runId);
+      try {
+        permissionBinding?.unbind();
+      } catch {
+        // Isolate host permission unbind failures so session lock/ownership cleanup always completes.
+      } finally {
+        releaseSessionLock?.();
+        releaseSessionOwnership?.();
+        if (this.activeTurns.get(request.runId) === turnEntry) {
+          this.activeTurns.delete(request.runId);
+        }
       }
     };
 
@@ -920,16 +925,18 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
       }
       const activeCli = cliService;
       const activeSessionId = boundSessionId;
+      // Snapshot whether sendMessage() was still in-flight when THIS abortSession() request
+      // was dispatched: an abort initiated before sendMessage() finishes can never prove that
+      // a late-arriving sendMessage() did not start a turn after the abort ran.
+      const startedWhileSendInFlight = sendInFlight;
       const attempt = activeCli
         .abortSession({
           id: activeSessionId,
           reason: reason ?? 'cancelled',
         })
         .then((res) => {
-          // While sendMessage() is still pending, an early abortSession() cannot confirm that
-          // a late-arriving sendMessage() won't start a turn; keep fail-closed protection held
-          // until sendPromise settles and late_send_aborted confirms termination.
-          const confirmed = !sendInFlight && res?.success === true;
+          const confirmed =
+            !startedWhileSendInFlight && !sendInFlight && res?.success === true;
           lastAbortResult = { confirmed };
           if (confirmed) {
             runtimeTerminated = true;
@@ -1192,21 +1199,22 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
         runtimeStarted = true;
         sendInFlight = true;
         let opened: Awaited<ReturnType<BuiltinPiCliServiceLike['sendMessage']>>;
-        const sendPromise = activeCliService.sendMessage({
-          id: activeSessionId,
-          content: request.prompt,
-          turnId: request.runId,
-        });
         try {
+          const sendPromise = activeCliService.sendMessage({
+            id: activeSessionId,
+            content: request.prompt,
+            turnId: request.runId,
+          });
           const raceResult = await Promise.race([
             sendPromise.then((res) => ({ kind: 'sent' as const, res })),
             abortPromise.then(() => ({ kind: 'aborted' as const })),
           ]);
           if (raceResult.kind === 'aborted') {
             // Keep fail-closed protection held until sendPromise settles; if sendMessage later
-            // starts a turn, close its iterator and force a fresh abortSession() retry.
+            // starts a turn, close its iterator, wait for any pre-send abortSession() to finish,
+            // and force a brand-new post-send abortSession() before releasing resources.
             void sendPromise.then(
-              (lateRes) => {
+              async (lateRes) => {
                 sendInFlight = false;
                 if (lateRes.ok) {
                   try {
@@ -1222,13 +1230,17 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
                   } catch {
                     // ignore iterator close failures
                   }
-                  return cancelRuntime('late_send_aborted', {
+                  const staleAttempt = runtimeAbortPromise;
+                  if (staleAttempt) {
+                    await staleAttempt.catch(() => undefined);
+                  }
+                  await cancelRuntime('late_send_aborted', {
                     allowRetry: true,
                   });
+                  return;
                 }
                 runtimeTerminated = true;
                 releaseAllTurnResources();
-                return undefined;
               },
               () => {
                 sendInFlight = false;
@@ -1242,10 +1254,21 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           opened = raceResult.res;
         } catch (error) {
           sendInFlight = false;
-          if (controller.signal.aborted) {
-            return await handleCancelledOutcome('send_aborted');
-          }
+          // sendMessage() threw synchronously or rejected before establishing a runtime stream:
+          // mark terminated uniformly so resources are released regardless of abort race order.
           runtimeTerminated = true;
+          if (controller.signal.aborted) {
+            safeEmitStreamEvent(hooks, {
+              type: 'turn.finished',
+              status: 'aborted',
+            });
+            return {
+              runId: request.runId,
+              status: 'aborted',
+              sessionId: activeSessionId,
+              effectiveModel: verified.effectiveModel,
+            };
+          }
           const message =
             error instanceof Error ? error.message : String(error);
           safeEmitStreamEvent(hooks, {
