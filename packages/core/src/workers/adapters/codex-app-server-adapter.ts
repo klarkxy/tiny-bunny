@@ -1,0 +1,1500 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { HttpError } from '../../server/validation.js';
+import {
+  type AdapterStreamEvent,
+  type ExternalAgentAdapter,
+  type ExternalTurnRequest,
+  type ExternalWorkerProbe,
+  type ProcessOwnership,
+  sanitizePublicProbeReason,
+  type WaitingSlotPolicy,
+  type WorkerDriverHooks,
+  type WorkerEffectiveModel,
+  type WorkerRunHandle,
+  type WorkerRunResult,
+} from '../contracts.js';
+import {
+  DEFAULT_EXTERNAL_POOL_IDLE_TTL_MS,
+  DEFAULT_EXTERNAL_POOL_MAX_PROCESSES,
+} from '../defaults.js';
+import {
+  BoundedByteRingBuffer,
+  type ManagedProcessExit,
+  type ManagedProcessHandle,
+  type WindowsSafeProcessManager,
+} from '../process-manager.js';
+import {
+  assertValidExtraArgs,
+  BoundedLineSplitter,
+  buildChildEnvHygienePatch,
+  buildTimeoutAbortSignal,
+  DEFAULT_ACP_INIT_WARM_TIMEOUT_MS,
+  DEFAULT_DIAGNOSTIC_RING_BYTES,
+  DEFAULT_PERMISSION_TIMEOUT_MS,
+  detectRateLimitInfo,
+  type ExternalCommandOverride,
+  isMutatingToolRequest,
+  mergeAdapterEnv,
+  normalizeSafeRelativePath,
+  probeExternalCommand,
+  redactWorkerText,
+  resolveEffectiveAccess,
+} from './common.js';
+
+export interface PooledDaemonEntry<TClient> {
+  readonly poolId: string;
+  readonly key: string;
+  readonly handle: ManagedProcessHandle;
+  readonly client: TClient;
+  readonly activeTurns: Set<string>;
+  alive: boolean;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+export interface ExternalProcessPoolStats {
+  readonly daemonCount: number;
+  readonly activeTurns: number;
+  readonly daemonPids: readonly number[];
+}
+
+export interface ExternalProcessPoolOptions {
+  readonly maxProcesses?: number;
+  readonly idleTtlMs?: number;
+  readonly getMaxProcesses?: () => number;
+  readonly getIdleTtlMs?: () => number;
+}
+
+/**
+ * Reusable process pool for long-lived `pooled-daemon` external agent servers
+ * (such as `codex app-server`):
+ * - Shares a single daemon PID across concurrent & sequential turns on the same key.
+ * - Never kills the shared daemon on single-turn cancellation.
+ * - Rebuilds automatically after unexpected daemon crashes.
+ * - Evicts idle daemons after `idleTtlMs` via `terminateTree()`.
+ */
+export class ExternalProcessPool<TClient> {
+  private readonly defaultMaxProcesses: number;
+  private readonly defaultIdleTtlMs: number;
+  private readonly getMaxProcessesFn?: () => number;
+  private readonly getIdleTtlMsFn?: () => number;
+
+  private readonly entries = new Map<string, PooledDaemonEntry<TClient>>();
+  private readonly inFlightStarts = new Map<
+    string,
+    Promise<PooledDaemonEntry<TClient>>
+  >();
+  private disposed = false;
+
+  constructor(options: ExternalProcessPoolOptions = {}) {
+    this.defaultMaxProcesses = Math.max(
+      1,
+      Math.trunc(options.maxProcesses ?? DEFAULT_EXTERNAL_POOL_MAX_PROCESSES),
+    );
+    this.defaultIdleTtlMs = Math.max(
+      10,
+      Math.trunc(options.idleTtlMs ?? DEFAULT_EXTERNAL_POOL_IDLE_TTL_MS),
+    );
+    this.getMaxProcessesFn = options.getMaxProcesses;
+    this.getIdleTtlMsFn = options.getIdleTtlMs;
+  }
+
+  private getMaxProcesses(): number {
+    const val = this.getMaxProcessesFn?.() ?? this.defaultMaxProcesses;
+    return Math.max(1, Math.trunc(val));
+  }
+
+  private getIdleTtlMs(): number {
+    const val = this.getIdleTtlMsFn?.() ?? this.defaultIdleTtlMs;
+    return Math.max(10, Math.trunc(val));
+  }
+
+  getStats(): ExternalProcessPoolStats {
+    let activeTurns = 0;
+    const daemonPids: number[] = [];
+    for (const entry of this.entries.values()) {
+      if (!entry.alive) continue;
+      activeTurns += entry.activeTurns.size;
+      daemonPids.push(entry.handle.pid);
+    }
+    return {
+      daemonCount: daemonPids.length,
+      activeTurns,
+      daemonPids,
+    };
+  }
+
+  async acquire(
+    key: string,
+    turnId: string,
+    factory: () => Promise<{
+      readonly handle: ManagedProcessHandle;
+      readonly client: TClient;
+      readonly onUnexpectedExit?: (exit: ManagedProcessExit) => void;
+    }>,
+  ): Promise<PooledDaemonEntry<TClient>> {
+    if (this.disposed) {
+      throw new HttpError(
+        503,
+        'EXTERNAL_POOL_DISPOSED',
+        'ExternalProcessPool has been disposed.',
+      );
+    }
+
+    const existing = this.entries.get(key);
+    if (existing?.alive) {
+      if (existing.idleTimer !== undefined) {
+        clearTimeout(existing.idleTimer);
+        existing.idleTimer = undefined;
+      }
+      existing.activeTurns.add(turnId);
+      return existing;
+    }
+
+    const pending = this.inFlightStarts.get(key);
+    if (pending) {
+      const started = await pending;
+      if (this.disposed || !started.alive) {
+        throw new HttpError(
+          503,
+          'EXTERNAL_POOL_UNAVAILABLE',
+          'Pooled external daemon exited before turn acquisition completed.',
+        );
+      }
+      if (started.idleTimer !== undefined) {
+        clearTimeout(started.idleTimer);
+        started.idleTimer = undefined;
+      }
+      started.activeTurns.add(turnId);
+      return started;
+    }
+
+    await this.ensureCapacityBeforeSpawn();
+
+    const startPromise = (async (): Promise<PooledDaemonEntry<TClient>> => {
+      const created = await factory();
+      const entry: PooledDaemonEntry<TClient> = {
+        poolId: `pool-${randomUUID().slice(0, 10)}`,
+        key,
+        handle: created.handle,
+        client: created.client,
+        activeTurns: new Set<string>(),
+        alive: true,
+      };
+
+      if (this.disposed) {
+        entry.alive = false;
+        await entry.handle
+          .terminateTree('pool_disposed_during_start')
+          .catch(() => undefined);
+        throw new HttpError(
+          503,
+          'EXTERNAL_POOL_DISPOSED',
+          'ExternalProcessPool was disposed during daemon startup.',
+        );
+      }
+
+      this.entries.set(key, entry);
+      void created.handle.exit.then((exit) => {
+        entry.alive = false;
+        if (entry.idleTimer !== undefined) {
+          clearTimeout(entry.idleTimer);
+          entry.idleTimer = undefined;
+        }
+        if (this.entries.get(key) === entry) {
+          this.entries.delete(key);
+        }
+        created.onUnexpectedExit?.(exit);
+      });
+
+      return entry;
+    })();
+
+    this.inFlightStarts.set(key, startPromise);
+    try {
+      const entry = await startPromise;
+      if (entry.idleTimer !== undefined) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = undefined;
+      }
+      entry.activeTurns.add(turnId);
+      return entry;
+    } finally {
+      if (this.inFlightStarts.get(key) === startPromise) {
+        this.inFlightStarts.delete(key);
+      }
+    }
+  }
+
+  releaseTurn(entry: PooledDaemonEntry<TClient>, turnId: string): void {
+    entry.activeTurns.delete(turnId);
+    if (!entry.alive || this.disposed) return;
+    if (entry.activeTurns.size > 0) return;
+
+    if (entry.idleTimer !== undefined) {
+      clearTimeout(entry.idleTimer);
+    }
+    const ttlMs = this.getIdleTtlMs();
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = undefined;
+      if (!entry.alive || entry.activeTurns.size > 0) return;
+      entry.alive = false;
+      if (this.entries.get(entry.key) === entry) {
+        this.entries.delete(entry.key);
+      }
+      void entry.handle
+        .terminateTree('idle_ttl_eviction')
+        .catch(() => undefined);
+    }, ttlMs);
+    entry.idleTimer.unref?.();
+  }
+
+  private async ensureCapacityBeforeSpawn(): Promise<void> {
+    const limit = this.getMaxProcesses();
+    const liveEntries = [...this.entries.values()].filter((e) => e.alive);
+    if (liveEntries.length + this.inFlightStarts.size < limit) {
+      return;
+    }
+    // Evict an idle daemon first if available.
+    const idleEntry = liveEntries.find((e) => e.activeTurns.size === 0);
+    if (idleEntry) {
+      idleEntry.alive = false;
+      if (idleEntry.idleTimer !== undefined) {
+        clearTimeout(idleEntry.idleTimer);
+        idleEntry.idleTimer = undefined;
+      }
+      if (this.entries.get(idleEntry.key) === idleEntry) {
+        this.entries.delete(idleEntry.key);
+      }
+      await idleEntry.handle
+        .terminateTree('pool_capacity_eviction')
+        .catch(() => undefined);
+      return;
+    }
+    throw new HttpError(
+      503,
+      'EXTERNAL_POOL_CAPACITY_EXHAUSTED',
+      `External process pool reached maximum capacity (${limit} busy daemons).`,
+    );
+  }
+
+  async dispose(reason = 'pool_disposed'): Promise<void> {
+    this.disposed = true;
+    const all = [...this.entries.values()];
+    this.entries.clear();
+    for (const entry of all) {
+      entry.alive = false;
+      if (entry.idleTimer !== undefined) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = undefined;
+      }
+    }
+    await Promise.allSettled(
+      all.map((entry) => entry.handle.terminateTree(reason)),
+    );
+  }
+}
+
+interface JsonRpcPendingCall {
+  readonly resolve: (result: unknown) => void;
+  readonly reject: (error: Error) => void;
+}
+
+interface CodexTurnObserver {
+  readonly runId: string;
+  readonly threadId: string;
+  turnId?: string;
+  readonly onNotification: (
+    method: string,
+    params: Record<string, unknown>,
+  ) => void;
+  readonly onApprovalRequest: (
+    method: string,
+    params: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>;
+  readonly onDaemonCrash: (reason: string) => void;
+}
+
+/**
+ * Multiplexed JSON-RPC 2.0 stdio transport for a single pooled `codex app-server` daemon.
+ */
+class CodexJsonRpcDaemonClient {
+  private nextId = 1;
+  private readonly pending = new Map<number, JsonRpcPendingCall>();
+  private readonly turnsByRunId = new Map<string, CodexTurnObserver>();
+  private readonly diagnosticRing = new BoundedByteRingBuffer(
+    DEFAULT_DIAGNOSTIC_RING_BYTES,
+  );
+  private readonly splitter: BoundedLineSplitter;
+  private stdin: NodeJS.WritableStream | null = null;
+  private closed = false;
+
+  constructor(private readonly onFilteredStdoutLine?: (line: string) => void) {
+    this.splitter = new BoundedLineSplitter((line) => this.handleLine(line), {
+      onOversizedLine: () => {
+        this.diagnosticRing.append(
+          Buffer.from('[dropped oversized codex stdout line]\n', 'utf8'),
+        );
+      },
+    });
+  }
+
+  readonly onStdout = (chunk: Buffer): void => {
+    if (this.closed) return;
+    this.splitter.push(chunk);
+  };
+
+  bindStdin(stdin: NodeJS.WritableStream | null): void {
+    this.stdin = stdin;
+    if (!stdin) {
+      this.closed = true;
+      return;
+    }
+    stdin.on('error', () => {
+      this.closed = true;
+    });
+    stdin.on('close', () => {
+      this.closed = true;
+    });
+  }
+
+  registerTurn(observer: CodexTurnObserver): void {
+    this.turnsByRunId.set(observer.runId, observer);
+  }
+
+  unregisterTurn(runId: string): void {
+    this.turnsByRunId.delete(runId);
+  }
+
+  getFilteredStdoutTail(): string {
+    return this.diagnosticRing.toString();
+  }
+
+  handleDaemonExit(exit: ManagedProcessExit): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.splitter.flush();
+    const err = new Error(
+      `codex app-server daemon exited unexpectedly (code=${String(exit.code)}, signal=${String(exit.signal)}).`,
+    );
+    for (const call of this.pending.values()) {
+      call.reject(err);
+    }
+    this.pending.clear();
+    for (const turn of this.turnsByRunId.values()) {
+      turn.onDaemonCrash(err.message);
+    }
+    this.turnsByRunId.clear();
+  }
+
+  private writeJson(payload: unknown): Promise<void> {
+    if (this.closed || !this.stdin) {
+      return Promise.reject(new Error('codex app-server stdin is closed.'));
+    }
+    const line = `${JSON.stringify(payload)}\n`;
+    const target = this.stdin;
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const done = (err?: Error | null) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve();
+      };
+      try {
+        const ok = target.write(line, 'utf8', (err) => done(err));
+        if (!ok) {
+          target.once('drain', () => done());
+        }
+      } catch (err) {
+        done(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async request<TResult = Record<string, unknown>>(
+    method: string,
+    params?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<TResult> {
+    if (this.closed) {
+      throw new Error(`codex app-server transport is closed (${method}).`);
+    }
+    if (signal?.aborted) {
+      throw new Error(`codex app-server request "${method}" aborted.`);
+    }
+    const id = this.nextId;
+    this.nextId += 1;
+
+    return new Promise<TResult>((resolve, reject) => {
+      const onAbort = () => {
+        this.pending.delete(id);
+        reject(new Error(`codex app-server request "${method}" aborted.`));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      this.pending.set(id, {
+        resolve: (val) => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve(val as TResult);
+        },
+        reject: (err) => {
+          signal?.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      });
+
+      void this.writeJson({
+        jsonrpc: '2.0',
+        id,
+        method,
+        ...(params !== undefined ? { params } : {}),
+      }).catch((err) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (this.pending.delete(id)) {
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+    });
+  }
+
+  async notify(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<void> {
+    await this.writeJson({
+      jsonrpc: '2.0',
+      method,
+      ...(params !== undefined ? { params } : {}),
+    });
+  }
+
+  private findObserverForParams(
+    params: Record<string, unknown>,
+  ): CodexTurnObserver | undefined {
+    const turnId =
+      typeof params.turnId === 'string'
+        ? params.turnId
+        : params.turn &&
+            typeof params.turn === 'object' &&
+            typeof (params.turn as { id?: unknown }).id === 'string'
+          ? (params.turn as { id: string }).id
+          : undefined;
+    const threadId =
+      typeof params.threadId === 'string'
+        ? params.threadId
+        : params.thread &&
+            typeof params.thread === 'object' &&
+            typeof (params.thread as { id?: unknown }).id === 'string'
+          ? (params.thread as { id: string }).id
+          : undefined;
+
+    if (turnId) {
+      for (const obs of this.turnsByRunId.values()) {
+        if (obs.turnId === turnId) return obs;
+      }
+    }
+    if (threadId) {
+      for (const obs of this.turnsByRunId.values()) {
+        if (obs.threadId === threadId) return obs;
+      }
+    }
+    if (this.turnsByRunId.size === 1) {
+      return [...this.turnsByRunId.values()][0];
+    }
+    return undefined;
+  }
+
+  private handleLine(rawLine: string): void {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      this.diagnosticRing.append(Buffer.from(`${trimmed}\n`, 'utf8'));
+      this.onFilteredStdoutLine?.(trimmed);
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      this.diagnosticRing.append(Buffer.from(`${trimmed}\n`, 'utf8'));
+      this.onFilteredStdoutLine?.(trimmed);
+      return;
+    }
+    const msg = parsed as Record<string, unknown>;
+    const hasId = typeof msg.id === 'number' || typeof msg.id === 'string';
+    const hasMethod = typeof msg.method === 'string';
+
+    // 1. Response to an outgoing client request.
+    if (hasId && !hasMethod) {
+      const numericId =
+        typeof msg.id === 'number'
+          ? msg.id
+          : Number.parseInt(String(msg.id), 10);
+      const pendingCall = this.pending.get(numericId);
+      if (!pendingCall) return;
+      this.pending.delete(numericId);
+      if (msg.error && typeof msg.error === 'object') {
+        const errObj = msg.error as { code?: unknown; message?: unknown };
+        const err = new Error(
+          typeof errObj.message === 'string'
+            ? errObj.message
+            : 'codex app-server JSON-RPC error',
+        ) as Error & { code?: number };
+        if (typeof errObj.code === 'number') {
+          err.code = errObj.code;
+        }
+        pendingCall.reject(err);
+      } else {
+        pendingCall.resolve(msg.result);
+      }
+      return;
+    }
+
+    // 2. Server-to-client request (e.g. reverse approval request).
+    if (hasId && hasMethod) {
+      const method = String(msg.method);
+      const params =
+        msg.params &&
+        typeof msg.params === 'object' &&
+        !Array.isArray(msg.params)
+          ? (msg.params as Record<string, unknown>)
+          : {};
+      const observer = this.findObserverForParams(params);
+      void (async () => {
+        try {
+          const result = observer
+            ? await observer.onApprovalRequest(method, params)
+            : { decision: 'decline' };
+          await this.writeJson({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result,
+          });
+        } catch (err) {
+          await this.writeJson({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: {
+              code: -32000,
+              message: err instanceof Error ? err.message : String(err),
+            },
+          }).catch(() => undefined);
+        }
+      })();
+      return;
+    }
+
+    // 3. Server notification.
+    if (hasMethod) {
+      const method = String(msg.method);
+      const params =
+        msg.params &&
+        typeof msg.params === 'object' &&
+        !Array.isArray(msg.params)
+          ? (msg.params as Record<string, unknown>)
+          : {};
+      const observer = this.findObserverForParams(params);
+      observer?.onNotification(method, params);
+    }
+  }
+}
+
+export interface CodexWorkerRunHandle extends WorkerRunHandle {
+  /** Sends a live `turn/steer` instruction to the running Codex turn without interrupting it. */
+  steer(text: string): Promise<void>;
+  /** OS PID of the pooled `codex app-server` daemon hosting this turn. */
+  readonly daemonPid: number;
+}
+
+export interface CodexAppServerAdapterOptions {
+  readonly processManager: WindowsSafeProcessManager;
+  readonly commandOverride?: ExternalCommandOverride;
+  readonly poolMaxProcesses?: number;
+  readonly poolIdleTtlMs?: number;
+  readonly getPoolMaxProcesses?: () => number;
+  readonly getPoolIdleTtlMs?: () => number;
+  readonly cancelGraceMs?: number;
+  readonly permissionTimeoutMs?: number;
+  readonly onFilteredStdoutLine?: (line: string) => void;
+}
+
+function safeEmitStream(
+  hooks: WorkerDriverHooks,
+  event: AdapterStreamEvent,
+): void {
+  try {
+    hooks.onStreamEvent?.(event);
+  } catch {
+    // Isolate observer failures.
+  }
+}
+
+function mapCodexSandbox(
+  effectiveAccess: 'read' | 'read-write',
+  sandboxMode: ExternalTurnRequest['target']['sandboxMode'],
+): 'read-only' | 'workspace-write' {
+  if (effectiveAccess === 'read' || sandboxMode === 'read-only') {
+    return 'read-only';
+  }
+  return 'workspace-write';
+}
+
+function mapCodexApprovalPolicy(
+  effectiveAccess: 'read' | 'read-write',
+  approvalPolicy: ExternalTurnRequest['target']['approvalPolicy'],
+): 'never' | 'on-request' | 'on-failure' {
+  if (effectiveAccess === 'read' || approvalPolicy === 'read-only') {
+    return 'never';
+  }
+  if (approvalPolicy === 'auto-edit') {
+    return 'on-failure';
+  }
+  return 'on-request';
+}
+
+/**
+ * Phase 2 Native `codex app-server` adapter (`native:codex-app-server`):
+ * - Uses `processOwnership: 'pooled-daemon'` via `ExternalProcessPool`.
+ * - Supports `thread/start`, `thread/resume`, `turn/start`, `turn/steer`, and `turn/interrupt`.
+ * - NEVER kills the shared `codex app-server` PID on single-turn cancel!
+ * - Strictly enforces `sandboxMode` (`read-only` | `workspace-write`) and `approvalPolicy`.
+ */
+export class CodexAppServerAdapter implements ExternalAgentAdapter {
+  readonly backendId = 'native:codex-app-server' as const;
+  readonly waitingSlotPolicy: WaitingSlotPolicy = 'release-llm-keep-process';
+  readonly processOwnership: ProcessOwnership = 'pooled-daemon';
+
+  readonly pool: ExternalProcessPool<CodexJsonRpcDaemonClient>;
+  private readonly processManager: WindowsSafeProcessManager;
+  private readonly commandOverride?: ExternalCommandOverride;
+  private readonly cancelGraceMs: number;
+  private readonly permissionTimeoutMs: number;
+  private readonly onFilteredStdoutLine?: (line: string) => void;
+  private readonly activeTurns = new Map<string, CodexWorkerRunHandle>();
+  private disposed = false;
+
+  constructor(options: CodexAppServerAdapterOptions) {
+    this.processManager = options.processManager;
+    this.commandOverride = options.commandOverride;
+    this.cancelGraceMs = options.cancelGraceMs ?? 3_000;
+    this.permissionTimeoutMs =
+      options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
+    this.onFilteredStdoutLine = options.onFilteredStdoutLine;
+    this.pool = new ExternalProcessPool<CodexJsonRpcDaemonClient>({
+      maxProcesses: options.poolMaxProcesses,
+      idleTtlMs: options.poolIdleTtlMs,
+      getMaxProcesses: options.getPoolMaxProcesses,
+      getIdleTtlMs: options.getPoolIdleTtlMs,
+    });
+  }
+
+  async probe(signal?: AbortSignal): Promise<ExternalWorkerProbe> {
+    const command = this.commandOverride?.command ?? 'codex';
+    return probeExternalCommand({
+      backendId: this.backendId,
+      command,
+      processManager: this.processManager,
+      supportsDynamicModel: true,
+      supportsEffort: true,
+      env: this.commandOverride?.env,
+      nodeExecutable: this.commandOverride?.nodeExecutable,
+      runVersionProbe: this.commandOverride?.runVersionProbe,
+      versionProbeArgs: this.commandOverride?.versionProbeArgs,
+      versionProbeTimeoutMs: this.commandOverride?.versionProbeTimeoutMs,
+      signal,
+    });
+  }
+
+  async startTurn(
+    request: ExternalTurnRequest,
+    hooks: WorkerDriverHooks,
+  ): Promise<CodexWorkerRunHandle> {
+    if (this.disposed) {
+      throw new HttpError(
+        503,
+        'ADAPTER_DISPOSED',
+        'CodexAppServerAdapter has been disposed.',
+      );
+    }
+    if (request.target.backendId !== this.backendId) {
+      throw new HttpError(
+        400,
+        'ADAPTER_BACKEND_MISMATCH',
+        `CodexAppServerAdapter cannot execute backend "${request.target.backendId}".`,
+      );
+    }
+    if (request.signal?.aborted) {
+      throw new HttpError(
+        499,
+        'TURN_ABORTED',
+        `Codex turn "${request.runId}" was aborted before launch.`,
+      );
+    }
+
+    const effectiveAccess = resolveEffectiveAccess(
+      request.access,
+      request.target.access,
+    );
+    const sandbox = mapCodexSandbox(
+      effectiveAccess,
+      request.target.sandboxMode,
+    );
+    const approvalPolicy = mapCodexApprovalPolicy(
+      effectiveAccess,
+      request.target.approvalPolicy,
+    );
+    const validatedExtraArgs = assertValidExtraArgs(request.target.extraArgs);
+    const workspaceAbs = path.resolve(request.workspaceDir);
+
+    const command = this.commandOverride?.command ?? 'codex';
+    const baseArgs = this.commandOverride?.baseArgs ?? ['app-server'];
+    const poolKey =
+      validatedExtraArgs.length > 0
+        ? `codex:${validatedExtraArgs.join('\u0000')}`
+        : 'codex:default';
+
+    const daemonEntry = await this.pool.acquire(
+      poolKey,
+      request.runId,
+      async () => {
+        const client = new CodexJsonRpcDaemonClient(this.onFilteredStdoutLine);
+        const daemonRunId = `codex-daemon-${randomUUID().slice(0, 10)}`;
+        const handle = await this.processManager.spawnManaged({
+          runId: daemonRunId,
+          command,
+          args: [...baseArgs, ...validatedExtraArgs],
+          cwd: workspaceAbs,
+          env: mergeAdapterEnv(
+            buildChildEnvHygienePatch(),
+            this.commandOverride?.env,
+          ),
+          ownership: 'pooled-daemon',
+          cancelGraceMs: this.cancelGraceMs,
+          nodeExecutable: this.commandOverride?.nodeExecutable,
+          onStdout: client.onStdout,
+        });
+        client.bindStdin(handle.child.stdin);
+
+        const initGuard = buildTimeoutAbortSignal(
+          undefined,
+          DEFAULT_ACP_INIT_WARM_TIMEOUT_MS,
+        );
+        try {
+          await Promise.race([
+            client.request(
+              'initialize',
+              {
+                clientInfo: {
+                  name: 'tiny-bunny',
+                  title: 'Tiny Bunny',
+                  version: '0.1.0',
+                },
+              },
+              initGuard.signal,
+            ),
+            handle.exit.then((exit) => {
+              const tail = sanitizePublicProbeReason(exit.stderrTail.trim());
+              throw new Error(
+                `codex app-server exited during initialize (code=${String(exit.code)})${tail ? `: ${tail}` : ''}.`,
+              );
+            }),
+          ]);
+          await client.notify('initialized', {});
+        } catch (err) {
+          await handle
+            .terminateTree('codex_initialize_failed')
+            .catch(() => undefined);
+          throw err;
+        } finally {
+          initGuard.cleanup();
+        }
+
+        return {
+          handle,
+          client,
+          onUnexpectedExit: (exit) => client.handleDaemonExit(exit),
+        };
+      },
+    );
+
+    const client = daemonEntry.client;
+    const turnAbort = new AbortController();
+    let cancelRequested = false;
+    let threadId = request.sessionId?.trim() || '';
+    let turnId: string | undefined;
+    let accumulatedText = '';
+    let latestUsage: WorkerRunResult['usage'];
+
+    let resolveTurnSettled: (outcome: {
+      readonly status: 'completed' | 'failed' | 'aborted';
+      readonly error?: string;
+    }) => void = () => undefined;
+    let turnSettled = false;
+    const turnSettledPromise = new Promise<{
+      readonly status: 'completed' | 'failed' | 'aborted';
+      readonly error?: string;
+    }>((resolve) => {
+      resolveTurnSettled = (outcome) => {
+        if (turnSettled) return;
+        turnSettled = true;
+        resolve(outcome);
+      };
+    });
+
+    const effectiveModel: WorkerEffectiveModel | undefined = request.target
+      .model?.modelId
+      ? {
+          providerId: request.target.model.providerId ?? 'openai',
+          modelId: request.target.model.modelId,
+          ...(request.target.model.effort
+            ? { effort: request.target.model.effort }
+            : {}),
+        }
+      : undefined;
+
+    const observer: CodexTurnObserver = {
+      runId: request.runId,
+      get threadId() {
+        return threadId;
+      },
+      get turnId() {
+        return turnId;
+      },
+      set turnId(val: string | undefined) {
+        turnId = val;
+      },
+      onNotification: (method, params) => {
+        if (method === 'turn/started') {
+          const tObj = params.turn as { id?: unknown } | undefined;
+          if (!turnId && typeof tObj?.id === 'string') {
+            turnId = tObj.id;
+          }
+          return;
+        }
+
+        if (
+          method === 'item/agentMessage/delta' ||
+          method === 'codex/event/agent_message_delta'
+        ) {
+          const delta =
+            typeof params.delta === 'string'
+              ? params.delta
+              : typeof params.text === 'string'
+                ? params.text
+                : '';
+          if (delta) {
+            accumulatedText += delta;
+            safeEmitStream(hooks, { type: 'text.delta', text: delta });
+          }
+          return;
+        }
+
+        if (
+          method === 'item/reasoning/summaryTextDelta' ||
+          method === 'item/reasoning/textDelta' ||
+          method === 'codex/event/reasoning_delta'
+        ) {
+          const delta =
+            typeof params.delta === 'string'
+              ? params.delta
+              : typeof params.text === 'string'
+                ? params.text
+                : '';
+          if (delta) {
+            safeEmitStream(hooks, { type: 'thinking.delta', text: delta });
+          }
+          return;
+        }
+
+        if (method === 'turn/plan/updated') {
+          const rawPlan = Array.isArray(params.plan)
+            ? params.plan
+            : Array.isArray(params.steps)
+              ? params.steps
+              : [];
+          const steps = rawPlan
+            .filter(
+              (s): s is Record<string, unknown> =>
+                Boolean(s) && typeof s === 'object',
+            )
+            .map((s) => {
+              const rawStatus = String(s.status ?? 'pending').toLowerCase();
+              const status: 'pending' | 'in_progress' | 'completed' | 'failed' =
+                rawStatus === 'completed'
+                  ? 'completed'
+                  : rawStatus === 'in_progress' || rawStatus === 'inprogress'
+                    ? 'in_progress'
+                    : rawStatus === 'failed'
+                      ? 'failed'
+                      : 'pending';
+              return {
+                title: String(s.step ?? s.title ?? s.content ?? 'Step'),
+                status,
+              };
+            });
+          if (steps.length > 0) {
+            safeEmitStream(hooks, { type: 'plan.updated', steps });
+          }
+          return;
+        }
+
+        if (method === 'item/started') {
+          const item =
+            params.item && typeof params.item === 'object'
+              ? (params.item as Record<string, unknown>)
+              : params;
+          const itemType = String(item.type ?? 'tool');
+          if (
+            itemType === 'commandExecution' ||
+            itemType === 'fileChange' ||
+            itemType === 'mcpToolCall' ||
+            itemType === 'toolCall'
+          ) {
+            const toolCallId = String(
+              item.id ?? params.itemId ?? randomUUID().slice(0, 8),
+            );
+            const toolName = String(item.tool ?? item.name ?? itemType);
+            const inputSummary =
+              typeof item.command === 'string'
+                ? item.command.slice(0, 240)
+                : typeof item.path === 'string'
+                  ? item.path.slice(0, 240)
+                  : undefined;
+            safeEmitStream(hooks, {
+              type: 'tool.started',
+              toolCallId,
+              toolName,
+              ...(inputSummary ? { inputSummary } : {}),
+            });
+          }
+          return;
+        }
+
+        if (
+          method === 'item/commandExecution/outputDelta' ||
+          method === 'item/fileChange/outputDelta'
+        ) {
+          const toolCallId = String(params.itemId ?? params.id ?? 'codex-tool');
+          const chunk =
+            typeof params.delta === 'string'
+              ? params.delta
+              : typeof params.output === 'string'
+                ? params.output
+                : '';
+          if (chunk) {
+            safeEmitStream(hooks, { type: 'tool.output', toolCallId, chunk });
+          }
+          return;
+        }
+
+        if (method === 'item/completed') {
+          const item =
+            params.item && typeof params.item === 'object'
+              ? (params.item as Record<string, unknown>)
+              : params;
+          const itemType = String(item.type ?? '');
+          if (itemType === 'agentMessage' && typeof item.text === 'string') {
+            if (!accumulatedText && item.text) {
+              accumulatedText = item.text;
+              safeEmitStream(hooks, { type: 'text.delta', text: item.text });
+            }
+            return;
+          }
+          if (
+            itemType === 'commandExecution' ||
+            itemType === 'fileChange' ||
+            itemType === 'mcpToolCall' ||
+            itemType === 'toolCall'
+          ) {
+            const toolCallId = String(item.id ?? params.itemId ?? 'codex-tool');
+            const toolName = String(item.tool ?? item.name ?? itemType);
+            const statusStr = String(item.status ?? 'completed').toLowerCase();
+            safeEmitStream(hooks, {
+              type: 'tool.finished',
+              toolCallId,
+              toolName,
+              ok: statusStr !== 'failed' && statusStr !== 'declined',
+              ...(typeof item.aggregatedOutput === 'string'
+                ? { outputSummary: item.aggregatedOutput.slice(0, 240) }
+                : {}),
+            });
+          }
+          return;
+        }
+
+        if (method === 'turn/diff/updated') {
+          const rawFiles = Array.isArray(params.files) ? params.files : [];
+          const files: {
+            readonly relativePath: string;
+            readonly kind: 'added' | 'modified' | 'deleted' | 'renamed';
+            readonly diff?: string;
+          }[] = [];
+          for (const rawFile of rawFiles) {
+            if (!rawFile || typeof rawFile !== 'object') continue;
+            const rec = rawFile as Record<string, unknown>;
+            const rel = normalizeSafeRelativePath(
+              String(rec.path ?? rec.relativePath ?? ''),
+              workspaceAbs,
+            );
+            if (!rel) continue;
+            const rawKind = String(rec.kind ?? 'modified');
+            const kind: 'added' | 'modified' | 'deleted' | 'renamed' =
+              rawKind === 'added' ||
+              rawKind === 'deleted' ||
+              rawKind === 'renamed'
+                ? rawKind
+                : 'modified';
+            const diffStr =
+              typeof rec.diff === 'string'
+                ? redactWorkerText(rec.diff, { workspaceDir: workspaceAbs })
+                : undefined;
+            files.push({
+              relativePath: rel,
+              kind,
+              ...(diffStr !== undefined ? { diff: diffStr } : {}),
+            });
+          }
+          if (files.length > 0) {
+            safeEmitStream(hooks, { type: 'diff.updated', files });
+          }
+          return;
+        }
+
+        if (method === 'thread/tokenUsage/updated') {
+          const info =
+            params.tokenUsage && typeof params.tokenUsage === 'object'
+              ? (params.tokenUsage as Record<string, unknown>)
+              : params;
+          const total =
+            info.total && typeof info.total === 'object'
+              ? (info.total as Record<string, unknown>)
+              : info;
+          const inputTokens =
+            typeof total.inputTokens === 'number'
+              ? total.inputTokens
+              : typeof total.input_tokens === 'number'
+                ? total.input_tokens
+                : undefined;
+          const outputTokens =
+            typeof total.outputTokens === 'number'
+              ? total.outputTokens
+              : typeof total.output_tokens === 'number'
+                ? total.output_tokens
+                : undefined;
+          const cacheReadTokens =
+            typeof total.cachedInputTokens === 'number'
+              ? total.cachedInputTokens
+              : undefined;
+          const usage = {
+            ...(inputTokens !== undefined ? { inputTokens } : {}),
+            ...(outputTokens !== undefined ? { outputTokens } : {}),
+            ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+          };
+          latestUsage = usage;
+          safeEmitStream(hooks, { type: 'usage.reported', usage });
+          return;
+        }
+
+        if (method === 'error') {
+          const errObj =
+            params.error && typeof params.error === 'object'
+              ? (params.error as Record<string, unknown>)
+              : params;
+          const msgText = String(errObj.message ?? 'Codex error');
+          const rl = detectRateLimitInfo(msgText);
+          if (rl.rateLimited) {
+            safeEmitStream(hooks, {
+              type: 'rate_limited',
+              ...(rl.retryAfterMs !== undefined
+                ? { retryAfterMs: rl.retryAfterMs }
+                : {}),
+              bucketHint: `provider:${request.target.model?.providerId ?? 'openai'}:${request.target.authMode}`,
+              ...(rl.message ? { message: rl.message } : {}),
+            });
+          }
+          return;
+        }
+
+        if (method === 'turn/completed') {
+          const tObj =
+            params.turn && typeof params.turn === 'object'
+              ? (params.turn as Record<string, unknown>)
+              : params;
+          const rawStatus = String(tObj.status ?? 'completed').toLowerCase();
+          if (cancelRequested || rawStatus === 'interrupted') {
+            resolveTurnSettled({ status: 'aborted' });
+          } else if (rawStatus === 'failed') {
+            const errObj =
+              tObj.error && typeof tObj.error === 'object'
+                ? (tObj.error as Record<string, unknown>)
+                : undefined;
+            const rawErr =
+              typeof errObj?.message === 'string'
+                ? errObj.message
+                : typeof tObj.error === 'string'
+                  ? tObj.error
+                  : 'Codex turn failed';
+            const rl = detectRateLimitInfo(rawErr);
+            if (rl.rateLimited) {
+              safeEmitStream(hooks, {
+                type: 'rate_limited',
+                ...(rl.retryAfterMs !== undefined
+                  ? { retryAfterMs: rl.retryAfterMs }
+                  : {}),
+                bucketHint: `provider:${request.target.model?.providerId ?? 'openai'}:${request.target.authMode}`,
+                ...(rl.message ? { message: rl.message } : {}),
+              });
+            }
+            resolveTurnSettled({
+              status: 'failed',
+              error:
+                sanitizePublicProbeReason(rawErr) ??
+                redactWorkerText(rawErr, { workspaceDir: workspaceAbs }),
+            });
+          } else {
+            resolveTurnSettled({ status: 'completed' });
+          }
+        }
+      },
+      onApprovalRequest: async (method, params) => {
+        if (
+          cancelRequested ||
+          turnAbort.signal.aborted ||
+          request.signal?.aborted
+        ) {
+          return { decision: 'decline' };
+        }
+        const toolName =
+          method.includes('fileChange') || method.includes('Patch')
+            ? 'edit'
+            : method.includes('command') || method.includes('Command')
+              ? 'exec'
+              : String(params.toolName ?? method);
+        const action = String(params.action ?? toolName);
+        const target =
+          typeof params.command === 'string'
+            ? params.command
+            : typeof params.path === 'string'
+              ? params.path
+              : typeof params.target === 'string'
+                ? params.target
+                : toolName;
+
+        if (
+          (effectiveAccess === 'read' ||
+            request.target.approvalPolicy === 'read-only') &&
+          isMutatingToolRequest(toolName, undefined, action)
+        ) {
+          return { decision: 'decline' };
+        }
+
+        const timeoutGuard = buildTimeoutAbortSignal(
+          turnAbort.signal,
+          this.permissionTimeoutMs,
+        );
+        try {
+          const decision = await Promise.race([
+            hooks.requestPermission(
+              {
+                requestId: `codex-perm-${String(params.itemId ?? randomUUID().slice(0, 8))}`,
+                toolName,
+                target,
+                action,
+                ...(typeof params.reason === 'string' && params.reason.trim()
+                  ? { reason: params.reason.trim() }
+                  : {}),
+              },
+              timeoutGuard.signal,
+            ),
+            new Promise<'deny'>((resolve) => {
+              if (timeoutGuard.signal.aborted) {
+                resolve('deny');
+                return;
+              }
+              timeoutGuard.signal.addEventListener(
+                'abort',
+                () => resolve('deny'),
+                { once: true },
+              );
+            }),
+          ]);
+          if (
+            cancelRequested ||
+            turnAbort.signal.aborted ||
+            timeoutGuard.signal.aborted ||
+            timeoutGuard.didTimeout()
+          ) {
+            return { decision: 'decline' };
+          }
+          // Strictly map allow-once -> accept (NEVER acceptForSession!).
+          return { decision: decision === 'allow-once' ? 'accept' : 'decline' };
+        } catch {
+          return { decision: 'decline' };
+        } finally {
+          timeoutGuard.cleanup();
+        }
+      },
+      onDaemonCrash: (reason) => {
+        resolveTurnSettled({
+          status: cancelRequested ? 'aborted' : 'failed',
+          error: reason,
+        });
+      },
+    };
+
+    const interruptTurnWithoutKillingDaemon = async (
+      reason?: string,
+    ): Promise<{ readonly confirmed: boolean }> => {
+      cancelRequested = true;
+      if (!turnAbort.signal.aborted) {
+        turnAbort.abort(new Error(reason ?? 'cancelled'));
+      }
+      if (turnSettled) {
+        return { confirmed: true };
+      }
+      if (!daemonEntry.alive) {
+        resolveTurnSettled({ status: 'aborted' });
+        return { confirmed: true };
+      }
+      if (threadId && turnId) {
+        try {
+          await client.request('turn/interrupt', {
+            threadId,
+            turnId,
+          });
+        } catch {
+          // Proceed to wait for turn settlement.
+        }
+      }
+      const settledWithinGrace = await Promise.race([
+        turnSettledPromise.then(() => true),
+        new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), this.cancelGraceMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (settledWithinGrace) {
+        return { confirmed: true };
+      }
+      // NOTE: NEVER kill the shared `codex app-server` PID on single-turn cancel!
+      resolveTurnSettled({ status: 'aborted' });
+      return { confirmed: false };
+    };
+
+    const onExternalAbort = () => {
+      void interruptTurnWithoutKillingDaemon('signal_aborted');
+    };
+    request.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    const done = (async (): Promise<WorkerRunResult> => {
+      client.registerTurn(observer);
+      try {
+        // 1. Start or resume thread respecting sandbox & approvalPolicy.
+        if (threadId) {
+          try {
+            await client.request(
+              'thread/resume',
+              {
+                threadId,
+                cwd: workspaceAbs,
+                sandbox,
+                approvalPolicy,
+                ...(request.target.model?.modelId
+                  ? { model: request.target.model.modelId }
+                  : {}),
+              },
+              turnAbort.signal,
+            );
+          } catch {
+            // Fall back to fresh thread/start if resume is unsupported/unknown.
+            const started = await client.request<Record<string, unknown>>(
+              'thread/start',
+              {
+                cwd: workspaceAbs,
+                sandbox,
+                approvalPolicy,
+                ...(request.target.model?.modelId
+                  ? { model: request.target.model.modelId }
+                  : {}),
+              },
+              turnAbort.signal,
+            );
+            const tObj = started.thread as { id?: unknown } | undefined;
+            threadId =
+              (typeof tObj?.id === 'string' ? tObj.id : undefined) ??
+              (typeof started.threadId === 'string'
+                ? started.threadId
+                : undefined) ??
+              `thr-${randomUUID().slice(0, 8)}`;
+          }
+        } else {
+          const started = await client.request<Record<string, unknown>>(
+            'thread/start',
+            {
+              cwd: workspaceAbs,
+              sandbox,
+              approvalPolicy,
+              ...(request.target.model?.modelId
+                ? { model: request.target.model.modelId }
+                : {}),
+            },
+            turnAbort.signal,
+          );
+          const tObj = started.thread as { id?: unknown } | undefined;
+          threadId =
+            (typeof tObj?.id === 'string' ? tObj.id : undefined) ??
+            (typeof started.threadId === 'string'
+              ? started.threadId
+              : undefined) ??
+            `thr-${randomUUID().slice(0, 8)}`;
+        }
+
+        safeEmitStream(hooks, {
+          type: 'session.ready',
+          sessionId: threadId,
+          ...(request.target.model?.modelId
+            ? { model: request.target.model.modelId }
+            : {}),
+        });
+
+        // 2. Start turn.
+        const turnStartRes = await client.request<Record<string, unknown>>(
+          'turn/start',
+          {
+            threadId,
+            input: [{ type: 'text', text: request.prompt }],
+            sandbox,
+            approvalPolicy,
+            ...(request.target.model?.modelId
+              ? { model: request.target.model.modelId }
+              : {}),
+            ...(request.target.model?.effort
+              ? { effort: request.target.model.effort }
+              : {}),
+          },
+          turnAbort.signal,
+        );
+        const turnObj = turnStartRes.turn as { id?: unknown } | undefined;
+        if (!turnId) {
+          turnId =
+            (typeof turnObj?.id === 'string' ? turnObj.id : undefined) ??
+            (typeof turnStartRes.turnId === 'string'
+              ? turnStartRes.turnId
+              : undefined) ??
+            `turn-${randomUUID().slice(0, 8)}`;
+        }
+
+        // 3. Await `turn/completed` notification (or interrupt/daemon crash).
+        const outcome = await turnSettledPromise;
+        const text = accumulatedText.trim();
+        safeEmitStream(hooks, {
+          type: 'turn.finished',
+          status: outcome.status,
+          ...(text ? { text } : {}),
+          ...(outcome.error ? { error: outcome.error } : {}),
+        });
+        return {
+          runId: request.runId,
+          status: outcome.status,
+          ...(text ? { text } : {}),
+          ...(outcome.error ? { error: outcome.error } : {}),
+          sessionId: threadId,
+          ...(effectiveModel ? { effectiveModel } : {}),
+          ...(latestUsage ? { usage: latestUsage } : {}),
+        };
+      } catch (error) {
+        if (cancelRequested || turnAbort.signal.aborted) {
+          safeEmitStream(hooks, { type: 'turn.finished', status: 'aborted' });
+          return {
+            runId: request.runId,
+            status: 'aborted',
+            ...(accumulatedText.trim() ? { text: accumulatedText.trim() } : {}),
+            ...(threadId ? { sessionId: threadId } : {}),
+            ...(effectiveModel ? { effectiveModel } : {}),
+            ...(latestUsage ? { usage: latestUsage } : {}),
+          };
+        }
+        const rawMsg = error instanceof Error ? error.message : String(error);
+        const rl = detectRateLimitInfo(rawMsg);
+        if (rl.rateLimited) {
+          safeEmitStream(hooks, {
+            type: 'rate_limited',
+            ...(rl.retryAfterMs !== undefined
+              ? { retryAfterMs: rl.retryAfterMs }
+              : {}),
+            bucketHint: `provider:${request.target.model?.providerId ?? 'openai'}:${request.target.authMode}`,
+            ...(rl.message ? { message: rl.message } : {}),
+          });
+        }
+        const safeErr =
+          sanitizePublicProbeReason(rawMsg) ??
+          redactWorkerText(rawMsg, { workspaceDir: workspaceAbs });
+        safeEmitStream(hooks, {
+          type: 'turn.finished',
+          status: 'failed',
+          error: safeErr,
+        });
+        return {
+          runId: request.runId,
+          status: 'failed',
+          error: safeErr,
+          ...(accumulatedText.trim() ? { text: accumulatedText.trim() } : {}),
+          ...(threadId ? { sessionId: threadId } : {}),
+          ...(effectiveModel ? { effectiveModel } : {}),
+          ...(latestUsage ? { usage: latestUsage } : {}),
+        };
+      } finally {
+        request.signal?.removeEventListener('abort', onExternalAbort);
+        client.unregisterTurn(request.runId);
+        this.pool.releaseTurn(daemonEntry, request.runId);
+        this.activeTurns.delete(request.runId);
+      }
+    })();
+
+    const runHandle: CodexWorkerRunHandle = {
+      runId: request.runId,
+      get sessionId() {
+        return threadId || undefined;
+      },
+      daemonPid: daemonEntry.handle.pid,
+      done,
+      steer: async (text: string): Promise<void> => {
+        if (turnSettled || cancelRequested) {
+          throw new HttpError(
+            409,
+            'TURN_NOT_ACTIVE',
+            `Cannot steer Codex turn "${request.runId}": turn is no longer active.`,
+          );
+        }
+        if (!threadId || !turnId) {
+          throw new HttpError(
+            409,
+            'TURN_NOT_READY',
+            `Cannot steer Codex turn "${request.runId}": turn has not started yet.`,
+          );
+        }
+        await client.request('turn/steer', {
+          threadId,
+          turnId,
+          input: [{ type: 'text', text }],
+        });
+      },
+      cancel: async (reason?: string) => {
+        const res = await interruptTurnWithoutKillingDaemon(reason);
+        await done.catch(() => undefined);
+        return res;
+      },
+    };
+    this.activeTurns.set(request.runId, runHandle);
+    return runHandle;
+  }
+
+  async dispose(reason = 'codex_adapter_disposed'): Promise<void> {
+    this.disposed = true;
+    const active = [...this.activeTurns.values()];
+    await Promise.allSettled(active.map((h) => h.cancel(reason)));
+    this.activeTurns.clear();
+    await this.pool.dispose(reason);
+  }
+}

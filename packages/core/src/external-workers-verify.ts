@@ -1,0 +1,2503 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import type {
+  ExternalBackendId,
+  ExternalWorkerTargetSpec,
+  ModelSettings,
+  PermissionReply,
+  WorkerSettings,
+} from '@tiny-bunny/shared-contract';
+import { enforceZeroTelemetryEnvironment } from './data-dir.js';
+import type { RunnableCliModelCatalog } from './server/cli-account-service.js';
+import { HttpError } from './server/validation.js';
+import {
+  AcpWorkerAdapter,
+  type AdapterStreamEvent,
+  ClaudeBareAdapter,
+  CliNdjsonAdapter,
+  CodexAppServerAdapter,
+  createDefaultWorkerConcurrencyConfig,
+  createDefaultWorkerSettings,
+  defaultIsPidAlive,
+  type ExternalAgentAdapter,
+  ExternalAgentWorkerDriver,
+  normalizeSafeRelativePath,
+  toPublicExternalWorkerProbe,
+  WindowsSafeProcessManager,
+  WorkerConcurrencyScheduler,
+  type WorkerDriverHooks,
+  type WorkerPermissionRequest,
+  WorkerService,
+} from './workers/index.js';
+
+const HOST_ISOLATION_ENV_KEYS = [
+  'MINIMAX_DATA_DIR',
+  'TINY_BUNNY_DATA_DIR',
+  'MINIMAX_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GENAI_USE_VERTEXAI',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'CLAUDE_OAUTH_TOKEN',
+  'ANTHROPIC_OAUTH_TOKEN',
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_PREFIX',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+] as const;
+
+let isolatedGitConfigPath: string | undefined;
+
+function scrubInheritedEnvironment(): void {
+  for (const key of HOST_ISOLATION_ENV_KEYS) {
+    delete process.env[key];
+    if (process.platform === 'win32') {
+      const lower = key.toLowerCase();
+      for (const existing of Object.keys(process.env)) {
+        if (existing.toLowerCase() === lower) {
+          delete process.env[existing];
+        }
+      }
+    }
+  }
+}
+
+function buildCleanGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of HOST_ISOLATION_ENV_KEYS) {
+    delete env[key];
+  }
+  if (isolatedGitConfigPath) {
+    env.GIT_CONFIG_GLOBAL = isolatedGitConfigPath;
+  }
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  return env;
+}
+
+function runGitChecked(cwd: string, args: readonly string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    env: buildCleanGitEnv(),
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  }).trim();
+}
+
+function resolveTempRoot(): string {
+  if (process.platform === 'win32' && existsSync('H:\\Temp')) {
+    const devDir = path.join('H:\\Temp', 'tiny-bunny-dev');
+    mkdirSync(devDir, { recursive: true });
+    return devDir;
+  }
+  return os.tmpdir();
+}
+
+function resolveAcpSdkModuleUrl(): string {
+  const candidates = [
+    path.resolve(
+      process.cwd(),
+      'node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js',
+    ),
+    path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../../node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js',
+    ),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return pathToFileURL(candidate).href;
+    }
+  }
+  throw new Error(
+    `Unable to locate @agentclientprotocol/sdk dist entry in: ${candidates.join(', ')}`,
+  );
+}
+
+function resolveRealNodeExecutable(): string {
+  if (typeof process.versions.electron !== 'string') {
+    return process.execPath;
+  }
+  const pathVar = process.env.PATH ?? process.env.Path ?? '';
+  const delim = process.platform === 'win32' ? ';' : ':';
+  const binName = process.platform === 'win32' ? 'node.exe' : 'node';
+  for (const dir of pathVar.split(delim)) {
+    const clean = dir.trim().replace(/^"|"$/gu, '');
+    if (!clean) continue;
+    const candidate = path.join(clean, binName);
+    if (existsSync(candidate)) return candidate;
+  }
+  return process.execPath;
+}
+
+function writeFakeExecutable(
+  dir: string,
+  baseName: string,
+  mjsSource: string,
+  options?: { readonly wrapCmdShimOnWin?: boolean },
+): {
+  readonly command: string;
+  readonly baseArgs: readonly string[];
+  readonly scriptPath: string;
+  readonly nodeExecutable: string;
+} {
+  const scriptPath = path.join(dir, `${baseName}.mjs`);
+  writeFileSync(scriptPath, mjsSource, 'utf8');
+  const nodeExe = resolveRealNodeExecutable();
+
+  if (process.platform === 'win32' && options?.wrapCmdShimOnWin) {
+    const cmdPath = path.join(dir, `${baseName}.cmd`);
+    const shimBody = [
+      '@ECHO off',
+      'SETLOCAL',
+      `node "%~dp0\\${baseName}.mjs" %*`,
+      '',
+    ].join('\r\n');
+    writeFileSync(cmdPath, shimBody, 'utf8');
+    return {
+      command: cmdPath,
+      baseArgs: [],
+      scriptPath,
+      nodeExecutable: nodeExe,
+    };
+  }
+
+  if (process.platform !== 'win32' && options?.wrapCmdShimOnWin) {
+    const shPath = path.join(dir, baseName);
+    writeFileSync(
+      shPath,
+      `#!/bin/sh\nexec "${nodeExe}" "${scriptPath}" "$@"\n`,
+      'utf8',
+    );
+    chmodSync(shPath, 0o755);
+    return {
+      command: shPath,
+      baseArgs: [],
+      scriptPath,
+      nodeExecutable: nodeExe,
+    };
+  }
+
+  return {
+    command: nodeExe,
+    baseArgs: [scriptPath],
+    scriptPath,
+    nodeExecutable: nodeExe,
+  };
+}
+
+async function waitForCondition(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 5_000,
+  stepMs = 30,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return true;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  return predicate();
+}
+
+function createFakeAcpServerScript(acpSdkUrl: string): string {
+  return `
+import { Readable, Writable } from 'node:stream';
+import {
+  agent,
+  AGENT_METHODS,
+  CLIENT_METHODS,
+  ndJsonStream,
+  PROTOCOL_VERSION,
+  RequestError,
+} from ${JSON.stringify(acpSdkUrl)};
+
+const argv = process.argv.slice(2);
+if (argv.includes('--version')) {
+  process.stdout.write('fake-acp 1.4.2\\n');
+  process.exit(0);
+}
+
+const mode = process.env.FAKE_ACP_MODE || 'normal';
+
+if (mode === 'crash_on_init') {
+  process.stderr.write('fatal startup crash before initialize\\n');
+  process.exit(42);
+}
+
+// Emit stray non-JSON startup banners on stdout BEFORE JSON-RPC messages (#340 #3).
+if (process.env.FAKE_ACP_EMIT_BANNER === '1') {
+  process.stdout.write('Loaded cached credentials.\\n');
+  process.stdout.write('[startup] Windows ANSI-free banner line\\n');
+}
+
+const app = agent({ name: 'fake-acp-server' });
+let currentModel = 'gemini-2.5-flash';
+let currentEffort = 'medium';
+let currentMode = mode === 'claude_auto_mode' ? 'auto' : 'workspace-write';
+let receivedClientCaps = null;
+let receivedMcpServers = [];
+const cancelledSessions = new Set();
+
+app.onRequest(AGENT_METHODS.initialize, ({ params }) => {
+  receivedClientCaps = params.clientCapabilities ?? null;
+  return {
+    protocolVersion: PROTOCOL_VERSION,
+    agentInfo: { name: 'fake-acp', version: '1.4.2' },
+    agentCapabilities: { loadSession: true },
+    authMethods: [{ id: 'api-key', name: 'API Key' }],
+  };
+});
+
+app.onRequest(AGENT_METHODS.session_new, ({ params }) => {
+  receivedMcpServers = params.mcpServers ?? [];
+  if (mode === 'auth_required') {
+    throw new RequestError(-32000, 'Auth required: missing C:\\\\Users\\\\secret\\\\token.json');
+  }
+  if (mode === 'gemini_401') {
+    throw new RequestError(401, 'Unauthorized gemini token');
+  }
+  if (mode === 'gemini_429') {
+    throw new RequestError(429, 'Quota exhausted; retry after 2s');
+  }
+  const configOptions =
+    mode === 'no_config_32601'
+      ? undefined
+      : mode === 'claude_auto_mode'
+        ? [
+            {
+              id: 'mode',
+              name: 'Mode',
+              type: 'select',
+              category: 'mode',
+              currentValue: currentMode,
+              options: [
+                { value: 'auto', name: 'Auto' },
+                { value: 'default', name: 'Default' },
+                { value: 'https://agentclientprotocol.com/protocol/session-modes#plan', name: 'Plan' },
+              ],
+            },
+          ]
+        : [
+            {
+              id: 'model',
+              name: 'Model',
+              type: 'select',
+              category: 'model',
+              currentValue: currentModel,
+              options: [
+                { value: 'gemini-2.5-flash', name: 'Flash' },
+                { value: 'gemini-2.5-pro', name: 'Pro' },
+              ],
+            },
+            {
+              id: 'thought_level',
+              name: 'Thinking Effort',
+              type: 'select',
+              category: 'thought_level',
+              currentValue: currentEffort,
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'medium', name: 'Medium' },
+                { value: 'high', name: 'High' },
+              ],
+            },
+            {
+              id: 'mode',
+              name: 'Mode',
+              type: 'select',
+              category: 'mode',
+              currentValue: currentMode,
+              options: [
+                { value: 'workspace-write', name: 'Write' },
+                { value: 'read-only', name: 'Read Only' },
+              ],
+            },
+          ];
+  return {
+    sessionId: 'acp-sess-1',
+    ...(configOptions ? { configOptions } : {}),
+  };
+});
+
+app.onRequest(AGENT_METHODS.session_load, async ({ params, client }) => {
+  // Emit a historical replay chunk during session/load; adapter MUST suppress it (#343 #8)!
+  await client.notify(CLIENT_METHODS.session_update, {
+    sessionId: params.sessionId,
+    update: {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'STALE_REPLAY_SHOULD_BE_SUPPRESSED ' },
+    },
+  });
+  // Also emit a raw mixed grouped+ungrouped config_option_update line directly on stdout (#343 #4)!
+  process.stdout.write(
+    JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              type: 'select',
+              category: 'model',
+              currentValue: 'gemini-2.5-pro',
+              options: [
+                { group: 'featured', name: 'Featured', options: [{ value: 'gemini-2.5-pro', name: 'Pro' }] },
+                { value: 'gemini-2.5-flash', name: 'Flash' },
+              ],
+            },
+          ],
+        },
+      },
+    }) + '\\n',
+  );
+  return {
+    configOptions: [
+      {
+        id: 'model',
+        name: 'Model',
+        type: 'select',
+        category: 'model',
+        currentValue: currentModel,
+        options: [
+          { value: 'gemini-2.5-flash', name: 'Flash' },
+          { value: 'gemini-2.5-pro', name: 'Pro' },
+        ],
+      },
+    ],
+    _meta: { loaded: params.sessionId },
+  };
+});
+
+app.onRequest(AGENT_METHODS.session_set_config_option, ({ params }) => {
+  if (mode === 'no_config_32601') {
+    throw RequestError.methodNotFound(AGENT_METHODS.session_set_config_option);
+  }
+  if (params.configId === 'model') currentModel = String(params.value);
+  if (params.configId === 'thought_level') currentEffort = String(params.value);
+  if (params.configId === 'mode') currentMode = String(params.value);
+  return {
+    configOptions: [
+      {
+        id: 'model',
+        name: 'Model',
+        type: 'select',
+        category: 'model',
+        currentValue: currentModel,
+        options: [
+          { value: 'gemini-2.5-flash', name: 'Flash' },
+          { value: 'gemini-2.5-pro', name: 'Pro' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking Effort',
+        type: 'select',
+        category: 'thought_level',
+        currentValue: currentEffort,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+      {
+        id: 'mode',
+        name: 'Mode',
+        type: 'select',
+        category: 'mode',
+        currentValue: currentMode,
+        options: [
+          { value: 'workspace-write', name: 'Write' },
+          { value: 'read-only', name: 'Read Only' },
+        ],
+      },
+    ],
+  };
+});
+
+app.onNotification(AGENT_METHODS.session_cancel, ({ params }) => {
+  cancelledSessions.add(params.sessionId);
+});
+
+app.onRequest(AGENT_METHODS.session_prompt, async ({ params, client }) => {
+  const sid = params.sessionId;
+  const promptText = params.prompt?.[0]?.type === 'text' ? params.prompt[0].text : '';
+
+  if (mode === 'full_stream_and_perms') {
+    // Assert honest clientCapabilities
+    if (
+      receivedClientCaps?.fs?.readTextFile !== false ||
+      receivedClientCaps?.fs?.writeTextFile !== false ||
+      receivedClientCaps?.terminal !== false
+    ) {
+      throw new Error('Unexpected dishonest clientCapabilities: ' + JSON.stringify(receivedClientCaps));
+    }
+
+    await client.notify(CLIENT_METHODS.session_update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: 'Analyzing request... ' },
+      },
+    });
+    await client.notify(CLIENT_METHODS.session_update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'plan',
+        entries: [
+          { content: 'Inspect workspace', priority: 'high', status: 'completed' },
+          { content: 'Apply edit', priority: 'medium', status: 'in_progress' },
+        ],
+      },
+    });
+    await client.notify(CLIENT_METHODS.session_update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-1',
+        title: 'Edit src/app.ts',
+        name: 'edit',
+        kind: 'edit',
+        status: 'in_progress',
+        rawInput: { path: 'src/app.ts' },
+      },
+    });
+
+    // Reverse permission #1: offer allow_always FIRST to verify adapter strictly chooses allow_once!
+    const perm1 = await client.request(CLIENT_METHODS.session_request_permission, {
+      sessionId: sid,
+      toolCall: {
+        toolCallId: 'tc-1',
+        title: 'Edit src/app.ts',
+        name: 'edit',
+        kind: 'edit',
+        locations: [{ path: 'src/app.ts' }],
+      },
+      options: [
+        { optionId: 'opt-allow-always', name: 'Allow Always', kind: 'allow_always' },
+        { optionId: 'opt-allow-once', name: 'Allow Once', kind: 'allow_once' },
+        { optionId: 'opt-reject-once', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+
+    // Reverse permission #2: expect deny!
+    const perm2 = await client.request(CLIENT_METHODS.session_request_permission, {
+      sessionId: sid,
+      toolCall: {
+        toolCallId: 'tc-2',
+        title: 'Run shell rm',
+        name: 'bash',
+        kind: 'execute',
+      },
+      options: [
+        { optionId: 'opt-allow-once-2', name: 'Allow Once', kind: 'allow_once' },
+        { optionId: 'opt-reject-once-2', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+
+    await client.notify(CLIENT_METHODS.session_update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-1',
+        status: 'completed',
+        content: [
+          { type: 'content', content: { type: 'text', text: 'patched src/app.ts' } },
+          { type: 'diff', path: 'src/app.ts', oldText: 'const x = 1;', newText: 'const x = 2;' },
+        ],
+      },
+    });
+
+    await client.notify(CLIENT_METHODS.session_update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'usage_update',
+        used: 420,
+        size: 128000,
+        cost: { amount: 0.0125, currency: 'USD' },
+        _meta: { inputTokens: 300, outputTokens: 120 },
+      },
+    });
+
+    const summary = JSON.stringify({
+      model: currentModel,
+      effort: currentEffort,
+      mcpCount: receivedMcpServers.length,
+      perm1: perm1.outcome,
+      perm2: perm2.outcome,
+      prompt: promptText,
+    });
+    await client.notify(CLIENT_METHODS.session_update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: summary },
+      },
+    });
+    return { stopReason: 'end_turn' };
+  }
+
+  if (mode === 'readonly_perm' || mode === 'timeout_perm') {
+    const perm = await client.request(CLIENT_METHODS.session_request_permission, {
+      sessionId: sid,
+      toolCall: {
+        toolCallId: 'tc-ro',
+        title: 'Write secret.ts',
+        name: 'edit',
+        kind: 'edit',
+      },
+      options: [
+        { optionId: 'opt-allow-once', name: 'Allow Once', kind: 'allow_once' },
+        { optionId: 'opt-reject-once', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    await client.notify(CLIENT_METHODS.session_update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'PERM_RESULT:' + JSON.stringify(perm.outcome) },
+      },
+    });
+    return { stopReason: 'end_turn' };
+  }
+
+  if (mode === 'cancel_during_perm') {
+    const perm = await client.request(CLIENT_METHODS.session_request_permission, {
+      sessionId: sid,
+      toolCall: {
+        toolCallId: 'tc-cancel',
+        title: 'Long command',
+        name: 'bash',
+        kind: 'execute',
+      },
+      options: [
+        { optionId: 'opt-allow-once', name: 'Allow Once', kind: 'allow_once' },
+        { optionId: 'opt-reject-once', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    await client.notify(CLIENT_METHODS.session_update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'CANCEL_PERM:' + JSON.stringify(perm.outcome) },
+      },
+    });
+    // Wait until session/cancel arrives or killed.
+    const deadline = Date.now() + 5000;
+    while (!cancelledSessions.has(sid) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return { stopReason: 'cancelled' };
+  }
+
+  await client.notify(CLIENT_METHODS.session_update, {
+    sessionId: sid,
+    update: {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'OK:' + mode + ':' + currentModel + ':' + currentMode + ':' + argv.join(',') },
+    },
+  });
+  return { stopReason: 'end_turn' };
+});
+
+const stream = ndJsonStream(
+  Writable.toWeb(process.stdout),
+  Readable.toWeb(process.stdin),
+);
+const conn = app.connect(stream);
+await conn.closed;
+`;
+}
+
+function createFakeCodexAppServerScript(): string {
+  return `
+import readline from 'node:readline';
+
+const argv = process.argv.slice(2);
+if (argv.includes('--version')) {
+  process.stdout.write('codex-cli 0.179.0\\n');
+  process.exit(0);
+}
+
+// Emit startup noise to test resilient pre-filter.
+process.stdout.write('codex app-server warming up...\\n');
+
+let threadCounter = 0;
+let turnCounter = 0;
+const activeTurns = new Map();
+const threadConfigs = new Map();
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\\n');
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'fake-codex', version: '0.179.0' }, pid: process.pid } });
+    return;
+  }
+  if (msg.method === 'initialized') {
+    return;
+  }
+  if (msg.method === 'thread/start') {
+    threadCounter += 1;
+    const threadId = 'thr-' + threadCounter;
+    threadConfigs.set(threadId, {
+      sandbox: msg.params?.sandbox,
+      approvalPolicy: msg.params?.approvalPolicy,
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId } } });
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    turnCounter += 1;
+    const threadId = msg.params?.threadId;
+    const turnId = 'turn-' + turnCounter;
+    const promptText = msg.params?.input?.[0]?.text || '';
+    const cfg = threadConfigs.get(threadId) || {};
+    send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId } } });
+    send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+
+    if (promptText.includes('LONG_TURN')) {
+      const state = { threadId, turnId, steered: [], timer: null, done: false };
+      activeTurns.set(turnId, state);
+      send({ jsonrpc: '2.0', method: 'item/reasoning/summaryTextDelta', params: { threadId, turnId, delta: 'Thinking on long turn...' } });
+      send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, delta: 'started:' + process.pid } });
+      state.timer = setTimeout(() => {
+        if (state.done) return;
+        state.done = true;
+        activeTurns.delete(turnId);
+        send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, delta: ':steered=' + state.steered.join('|') } });
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+      }, 2500);
+      return;
+    }
+
+    setTimeout(() => {
+      send({ jsonrpc: '2.0', method: 'turn/plan/updated', params: { threadId, turnId, plan: [{ step: 'Run check', status: 'completed' }] } });
+      send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, delta: 'PID=' + process.pid + ';SANDBOX=' + cfg.sandbox + ';APPROVAL=' + cfg.approvalPolicy + ';PROMPT=' + promptText } });
+      send({ jsonrpc: '2.0', method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { total: { inputTokens: 111, outputTokens: 22 } } } });
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+    }, 80);
+    return;
+  }
+  if (msg.method === 'turn/steer') {
+    const turnId = msg.params?.turnId;
+    const state = activeTurns.get(turnId);
+    if (state && !state.done) {
+      state.steered.push(msg.params?.input?.[0]?.text || '');
+      if (state.timer) clearTimeout(state.timer);
+      state.done = true;
+      activeTurns.delete(turnId);
+      send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+      send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: state.threadId, turnId, delta: ':steered=' + state.steered.join('|') } });
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: state.threadId, turn: { id: turnId, status: 'completed' } } });
+      return;
+    }
+    send({ jsonrpc: '2.0', id: msg.id, result: { ok: false } });
+    return;
+  }
+  if (msg.method === 'turn/interrupt') {
+    const turnId = msg.params?.turnId;
+    const state = activeTurns.get(turnId);
+    send({ jsonrpc: '2.0', id: msg.id, result: { interrupted: true } });
+    if (state && !state.done) {
+      if (state.timer) clearTimeout(state.timer);
+      state.done = true;
+      activeTurns.delete(turnId);
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: state.threadId, turn: { id: turnId, status: 'interrupted' } } });
+    }
+  }
+});
+`;
+}
+
+function createFakeClaudeBareScript(): string {
+  return `
+import readline from 'node:readline';
+
+const argv = process.argv.slice(2);
+if (argv.includes('--version')) {
+  process.stdout.write('2.1.355 (Claude Code)\\n');
+  process.exit(0);
+}
+
+const mode = process.env.FAKE_CLAUDE_MODE || 'normal';
+function emit(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\\n');
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let handledInitial = false;
+let pendingControlResolve = null;
+
+rl.on('line', async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+
+  if (msg.type === 'control_response' && pendingControlResolve) {
+    const res = pendingControlResolve;
+    pendingControlResolve = null;
+    res(msg.response);
+    return;
+  }
+
+  if (msg.type === 'user' && !handledInitial) {
+    handledInitial = true;
+    emit({ type: 'system', subtype: 'init', session_id: 'claude-sess-1', model: 'claude-sonnet-4-6' });
+
+    if (mode === 'circuit_breaker') {
+      for (let i = 1; i <= 8; i += 1) {
+        emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'turn-' + i + ' ' }] } });
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      emit({ type: 'result', subtype: 'success', is_error: false, result: 'done', total_cost_usd: 0.05 });
+      process.exit(0);
+      return;
+    }
+
+    if (mode === 'rate_limit') {
+      emit({ type: 'rate_limit_event', retry_after_ms: 4000, message: 'HTTP 429 rate_limit_error' });
+      emit({ type: 'result', subtype: 'error', is_error: true, result: 'HTTP 429 rate_limit_error', total_cost_usd: 0.0 });
+      process.exit(0);
+      return;
+    }
+
+    // Request permission via bidirectional control_request!
+    const permPromise = new Promise((resolve) => {
+      pendingControlResolve = resolve;
+    });
+    emit({
+      type: 'control_request',
+      request_id: 'cr-1',
+      request: { subtype: 'can_use_tool', tool_name: 'edit', input: { file_path: 'src/index.ts' } },
+    });
+    const permReply = await permPromise;
+
+    const payload = JSON.stringify({
+      hasBare: argv.includes('--bare'),
+      hasOAuthEnv: Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN),
+      hasApiKey: Boolean(process.env.ANTHROPIC_API_KEY),
+      bedrock: process.env.CLAUDE_CODE_USE_BEDROCK || '',
+      argv,
+      permBehavior: permReply?.response?.behavior || 'unknown',
+    });
+    emit({ type: 'stream_event', event: { delta: { type: 'thinking_delta', thinking: 'Checking flags' } } });
+    emit({ type: 'stream_event', event: { delta: { type: 'text_delta', text: payload } } });
+    emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: payload,
+      total_cost_usd: 0.023,
+      usage: { input_tokens: 500, output_tokens: 150, cache_read_input_tokens: 100 },
+    });
+    process.exit(0);
+  }
+});
+`;
+}
+
+function createFakeCliNdjsonScript(): string {
+  return `
+const argv = process.argv.slice(2);
+if (argv.includes('--version')) {
+  process.stdout.write('fake-cli 1.0.0\\n');
+  process.exit(0);
+}
+
+const mode = process.env.FAKE_CLI_MODE || 'normal';
+let stdinData = '';
+let stdinEnded = false;
+
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  stdinData += chunk;
+});
+process.stdin.on('end', () => {
+  stdinEnded = true;
+  if (mode === 'hang_for_cancel') {
+    process.stdout.write(JSON.stringify({ type: 'text.delta', text: 'running...' }) + '\\n');
+    setInterval(() => {}, 1000);
+    return;
+  }
+  process.stdout.write('ignored non-json line\\n');
+  process.stdout.write(JSON.stringify({ type: 'system', session_id: 'ndjson-1' }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'text.delta', text: 'EOF=' + stdinEnded + ';PROMPT=' + stdinData.trim() + ';BARE=' + argv.includes('--bare') }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'usage', input_tokens: 40, output_tokens: 15 }) + '\\n');
+  process.exit(0);
+});
+`;
+}
+
+async function testAcpWorkerAdapterEndToEnd(
+  tempRoot: string,
+  acpSdkUrl: string,
+): Promise<void> {
+  const workDir = path.join(tempRoot, 'acp-test');
+  const binDir = path.join(tempRoot, 'acp-bins');
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+
+  const processManager = new WindowsSafeProcessManager({
+    dataDir: path.join(tempRoot, 'acp-data'),
+  });
+  const fakeBin = writeFakeExecutable(
+    binDir,
+    'fake-acp-agent',
+    createFakeAcpServerScript(acpSdkUrl),
+    { wrapCmdShimOnWin: true },
+  );
+
+  try {
+    // 1a. Full ACP lifecycle + .cmd shim + stdout banner pre-filter + waitingSlotPolicy + allow-once/deny
+    const filteredBanners: string[] = [];
+    const adapter = new AcpWorkerAdapter({
+      backendId: 'acp:agy',
+      processManager,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: {
+          FAKE_ACP_MODE: 'full_stream_and_perms',
+          FAKE_ACP_EMIT_BANNER: '1',
+        },
+      },
+    });
+
+    // Attach banner observer via dedicated instance to verify filtered stdout lines.
+    const bannerAdapter = new AcpWorkerAdapter({
+      backendId: 'acp:agy',
+      processManager,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: {
+          FAKE_ACP_MODE: 'full_stream_and_perms',
+          FAKE_ACP_EMIT_BANNER: '1',
+        },
+      },
+      onFilteredStdoutLine: (line) => filteredBanners.push(line),
+    });
+
+    const scheduler = new WorkerConcurrencyScheduler({
+      config: {
+        ...createDefaultWorkerConcurrencyConfig(),
+        globalMaxConcurrent: 2,
+        adapterLimits: { 'acp:agy': 2 },
+        providerAuthLimits: { 'agy:api-key': 1 },
+      },
+    });
+    const driver = new ExternalAgentWorkerDriver({
+      getAdapter: (id) => (id === 'acp:agy' ? bannerAdapter : undefined),
+      scheduler,
+      manageConcurrency: true,
+      toolOutputThrottleMs: 0,
+    });
+
+    const events: AdapterStreamEvent[] = [];
+    const permRequests: WorkerPermissionRequest[] = [];
+    let observedSuspendedDuringPerm = false;
+    let observedKeptProcessBuckets = false;
+    let observedReleasedLlmBuckets = false;
+
+    const target: ExternalWorkerTargetSpec = {
+      kind: 'external',
+      backendId: 'acp:agy',
+      authMode: 'api-key',
+      model: { providerId: 'agy', modelId: 'gemini-2.5-pro', effort: 'high' },
+      access: 'read-write',
+      sandboxMode: 'workspace-write',
+      approvalPolicy: 'host-interactive',
+    };
+
+    const handle = await driver.startTurn(
+      {
+        runId: 'acp-full-1',
+        profileId: 'agy-pro',
+        prompt: 'Implement feature X',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target,
+        metadata: {
+          mcpServersJson: JSON.stringify([
+            { name: 'local-docs', command: 'docs-mcp', args: [], env: [] },
+          ]),
+        },
+      },
+      {
+        onStreamEvent: (ev) => events.push(ev),
+        requestPermission: async (req) => {
+          permRequests.push(req);
+          if (permRequests.length === 1) {
+            // Check waitingSlotPolicy: 'release-llm-keep-process' live occupancy!
+            const snap = scheduler.getOccupancySnapshot();
+            observedSuspendedDuringPerm = snap.waitingCount === 1;
+            const globalBucket = snap.buckets.find(
+              (b) => b.bucketKey === 'global',
+            );
+            const providerBucket = snap.buckets.find(
+              (b) => b.bucketKey === 'provider:agy:api-key',
+            );
+            const adapterBucket = snap.buckets.find(
+              (b) => b.bucketKey === 'adapter:acp:agy',
+            );
+            const poolBucket = snap.buckets.find(
+              (b) => b.bucketKey === 'external-pool',
+            );
+            observedReleasedLlmBuckets =
+              (globalBucket?.active ?? 0) === 0 &&
+              (providerBucket?.active ?? 0) === 0;
+            observedKeptProcessBuckets =
+              (adapterBucket?.active ?? 0) === 1 &&
+              (poolBucket?.active ?? 0) === 1;
+            return 'allow-once';
+          }
+          return 'deny';
+        },
+      },
+    );
+
+    const res = await handle.done;
+    assert.equal(res.status, 'completed', `ACP full turn failed: ${res.error}`);
+    assert.equal(res.sessionId, 'acp-sess-1');
+    assert.ok(res.text, 'ACP full turn must return accumulated text');
+
+    const payload = JSON.parse(res.text) as {
+      model: string;
+      effort: string;
+      mcpCount: number;
+      perm1: { outcome: string; optionId?: string };
+      perm2: { outcome: string; optionId?: string };
+    };
+    assert.equal(payload.model, 'gemini-2.5-pro');
+    assert.equal(payload.effort, 'high');
+    assert.equal(
+      payload.mcpCount,
+      1,
+      'mcpServers must pass through session/new',
+    );
+    assert.equal(
+      payload.perm1.optionId,
+      'opt-allow-once',
+      'Must strictly select allow_once (NEVER allow_always)',
+    );
+    assert.equal(
+      payload.perm2.optionId,
+      'opt-reject-once-2',
+      'Denied permission must select reject_once',
+    );
+    assert.ok(
+      filteredBanners.some((l) => l.includes('Loaded cached credentials')),
+      'Non-JSON stdout banners must be filtered cleanly before ndJsonStream',
+    );
+    assert.equal(
+      observedSuspendedDuringPerm,
+      true,
+      'waitingCount must be 1 during permission pause',
+    );
+    assert.equal(
+      observedReleasedLlmBuckets,
+      true,
+      'release-llm-keep-process must release global & provider buckets while waiting',
+    );
+    assert.equal(
+      observedKeptProcessBuckets,
+      true,
+      'release-llm-keep-process must retain adapter & external-pool buckets while waiting',
+    );
+
+    const eventTypes = new Set(events.map((e) => e.type));
+    for (const expectedType of [
+      'session.ready',
+      'thinking.delta',
+      'plan.updated',
+      'tool.started',
+      'tool.output',
+      'diff.updated',
+      'tool.finished',
+      'usage.reported',
+      'text.delta',
+      'turn.finished',
+    ] as const) {
+      assert.ok(
+        eventTypes.has(expectedType),
+        `Expected normalized stream event "${expectedType}"`,
+      );
+    }
+    assert.equal(res.usage?.inputTokens, 300);
+    assert.equal(res.usage?.outputTokens, 120);
+    assert.equal(res.usage?.costUsd, 0.0125);
+
+    // SlotLease must be fully released after confirmed exit.
+    const postSnap = scheduler.getOccupancySnapshot();
+    assert.equal(postSnap.globalActive, 0);
+    assert.equal(postSnap.waitingCount, 0);
+
+    // 1b. Read-only access auto-deny without calling hooks.requestPermission
+    const roAdapter = new AcpWorkerAdapter({
+      backendId: 'acp:agy',
+      processManager,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'readonly_perm' },
+      },
+    });
+    let roHookCalled = false;
+    const roHandle = await roAdapter.startTurn(
+      {
+        runId: 'acp-ro-1',
+        profileId: 'agy-ro',
+        prompt: 'Check read-only',
+        workspaceDir: workDir,
+        access: 'read',
+        target: {
+          ...target,
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'read-only',
+        },
+      },
+      {
+        requestPermission: async () => {
+          roHookCalled = true;
+          return 'allow-once';
+        },
+      },
+    );
+    const roRes = await roHandle.done;
+    assert.equal(roRes.status, 'completed');
+    assert.equal(
+      roHookCalled,
+      false,
+      'access="read" must auto-deny mutating tool without prompting',
+    );
+    assert.ok(
+      roRes.text?.includes('opt-reject-once'),
+      `Read-only permission should return reject_once, got: ${roRes.text}`,
+    );
+
+    // 1c. Headless permission timeout fail-closed (#340 #5)
+    const timeoutAdapter = new AcpWorkerAdapter({
+      backendId: 'acp:agy',
+      processManager,
+      permissionTimeoutMs: 120,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'timeout_perm' },
+      },
+    });
+    const toHandle = await timeoutAdapter.startTurn(
+      {
+        runId: 'acp-timeout-1',
+        profileId: 'agy-to',
+        prompt: 'Trigger permission timeout',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target,
+      },
+      {
+        requestPermission: () => new Promise<PermissionReply>(() => undefined),
+      },
+    );
+    const toRes = await toHandle.done;
+    assert.equal(toRes.status, 'completed');
+    assert.ok(
+      toRes.text?.includes('"outcome":"cancelled"'),
+      `Timed-out permission must fail closed to cancelled, got: ${toRes.text}`,
+    );
+
+    // 1d. Fragmented `session/set_config_option` -32601 graceful degradation (#340 #2)
+    const degradeAdapter = new AcpWorkerAdapter({
+      backendId: 'acp:gemini',
+      processManager,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'no_config_32601' },
+      },
+    });
+    const degradeHandle = await degradeAdapter.startTurn(
+      {
+        runId: 'acp-32601-1',
+        profileId: 'gemini-cli',
+        prompt: 'Test -32601 degrade',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target: {
+          ...target,
+          backendId: 'acp:gemini',
+          model: {
+            providerId: 'gemini',
+            modelId: 'gemini-2.5-pro',
+            effort: 'high',
+          },
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    const degradeRes = await degradeHandle.done;
+    assert.equal(
+      degradeRes.status,
+      'completed',
+      `-32601 on session/set_config_option must degrade gracefully, got: ${degradeRes.error}`,
+    );
+    assert.ok(
+      degradeRes.text?.includes('-m,gemini-2.5-pro'),
+      `acp:gemini should also pass -m startup flag, got: ${degradeRes.text}`,
+    );
+
+    // 1e. Auth -32000 classification with zero host path leak (#340 #4)
+    const authAdapter = new AcpWorkerAdapter({
+      backendId: 'acp:opencode',
+      processManager,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'auth_required' },
+      },
+    });
+    const authHandle = await authAdapter.startTurn(
+      {
+        runId: 'acp-auth-1',
+        profileId: 'opencode',
+        prompt: 'Test auth error',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target: { ...target, backendId: 'acp:opencode' },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    const authRes = await authHandle.done;
+    assert.equal(authRes.status, 'failed');
+    assert.ok(authRes.error?.includes('AUTH_REQUIRED'));
+    assert.ok(authRes.error?.includes('api-key'));
+    assert.ok(
+      !authRes.error?.includes('C:\\Users\\secret'),
+      `Auth error MUST NOT leak host path: ${authRes.error}`,
+    );
+
+    // 1f. Cancel during approval -> fail-closed deny + session/cancel + confirmed process exit + SlotLease release
+    const cancelAdapter = new AcpWorkerAdapter({
+      backendId: 'acp:agy',
+      processManager,
+      cancelGraceMs: 600,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'cancel_during_perm' },
+      },
+    });
+    const cancelDriver = new ExternalAgentWorkerDriver({
+      getAdapter: (id) => (id === 'acp:agy' ? cancelAdapter : undefined),
+      scheduler,
+      manageConcurrency: true,
+    });
+    let permEnteredResolve: () => void = () => undefined;
+    const permEntered = new Promise<void>((r) => {
+      permEnteredResolve = r;
+    });
+    const cancelHandle = await cancelDriver.startTurn(
+      {
+        runId: 'acp-cancel-1',
+        profileId: 'agy-cancel',
+        prompt: 'Wait for cancel',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target,
+      },
+      {
+        requestPermission: async (_req, sig) => {
+          permEnteredResolve();
+          return new Promise<PermissionReply>((resolve) => {
+            sig?.addEventListener('abort', () => resolve('deny'), {
+              once: true,
+            });
+          });
+        },
+      },
+    );
+    await permEntered;
+    const cancelRes = await cancelHandle.cancel('user_cancelled');
+    assert.equal(
+      cancelRes.confirmed,
+      true,
+      'ACP cancel must confirm process exit',
+    );
+    const cancelOutcome = await cancelHandle.done;
+    assert.equal(cancelOutcome.status, 'aborted');
+    assert.equal(scheduler.getOccupancySnapshot().globalActive, 0);
+    assert.equal(scheduler.getOccupancySnapshot().waitingCount, 0);
+
+    // 1g. Compliance check on `acp:claude`: HARD REJECT `local-cli-session`!
+    const claudeAcpAdapter = new AcpWorkerAdapter({
+      backendId: 'acp:claude',
+      processManager,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+      },
+    });
+    await assert.rejects(
+      () =>
+        claudeAcpAdapter.startTurn(
+          {
+            runId: 'acp-claude-oauth-reject',
+            profileId: 'claude-bad',
+            prompt: 'Should reject',
+            workspaceDir: workDir,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'acp:claude',
+              authMode: 'local-cli-session',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        ),
+      (err: unknown) =>
+        err instanceof HttpError &&
+        err.status === 403 &&
+        err.code === 'CLAUDE_CONSUMER_OAUTH_FORBIDDEN',
+    );
+
+    // 1h. Non-billable probe through .cmd shim returns version without leaking path in public DTO!
+    const rawProbe = await adapter.probe();
+    assert.equal(rawProbe.available, true);
+    assert.equal(rawProbe.healthy, true);
+    assert.equal(rawProbe.version, '1.4.2');
+    const pubProbe = toPublicExternalWorkerProbe(rawProbe);
+    assert.equal('resolvedExecutable' in pubProbe, false);
+
+    // 1i. ADE benchmark defenses (#343):
+    //   - `session/load` replay suppression + mixed grouped/ungrouped `config_option_update` normalization
+    const loadAdapter = new AcpWorkerAdapter({
+      backendId: 'acp:agy',
+      processManager,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'normal' },
+      },
+    });
+    const loadEvents: AdapterStreamEvent[] = [];
+    const loadHandle = await loadAdapter.startTurn(
+      {
+        runId: 'acp-load-replay-1',
+        profileId: 'agy-load',
+        sessionId: 'acp-sess-loaded-1',
+        prompt: 'Fresh turn after load',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target: { ...target, model: undefined },
+      },
+      {
+        onStreamEvent: (ev) => loadEvents.push(ev),
+        requestPermission: async () => 'deny',
+      },
+    );
+    const loadRes = await loadHandle.done;
+    assert.equal(
+      loadRes.status,
+      'completed',
+      `session/load failed: ${loadRes.error}`,
+    );
+    assert.ok(
+      !loadRes.text?.includes('STALE_REPLAY_SHOULD_BE_SUPPRESSED'),
+      `Replayed history during session/load MUST be suppressed, got: ${loadRes.text}`,
+    );
+    assert.equal(
+      loadRes.effectiveModel?.modelId,
+      'gemini-2.5-pro',
+      'Normalized mixed grouped/ungrouped config_option_update must update effectiveModel cleanly',
+    );
+
+    //   - `acp:claude` overrides silent `auto` default mode to `default` when `host-interactive`
+    const claudeAutoAdapter = new AcpWorkerAdapter({
+      backendId: 'acp:claude',
+      processManager,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: {
+          FAKE_ACP_MODE: 'claude_auto_mode',
+          ANTHROPIC_API_KEY: 'sk-ant-valid-byok-key-9876543210',
+        },
+      },
+    });
+    const claudeAutoHandle = await claudeAutoAdapter.startTurn(
+      {
+        runId: 'acp-claude-default-mode',
+        profileId: 'claude-safe',
+        prompt: 'Verify default mode override',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target: {
+          kind: 'external',
+          backendId: 'acp:claude',
+          authMode: 'api-key',
+          access: 'read-write',
+          sandboxMode: 'workspace-write',
+          approvalPolicy: 'host-interactive',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    const claudeAutoRes = await claudeAutoHandle.done;
+    assert.equal(
+      claudeAutoRes.status,
+      'completed',
+      `claude auto-mode test failed: ${claudeAutoRes.error}`,
+    );
+    assert.ok(
+      claudeAutoRes.text?.includes(':default:'),
+      `claude-agent-acp must switch out of auto -> default under host-interactive, got: ${claudeAutoRes.text}`,
+    );
+
+    //   - `acp:gemini` JSON-RPC 401 -> AUTH_REQUIRED & 429 -> rate_limited
+    const gem401Adapter = new AcpWorkerAdapter({
+      backendId: 'acp:gemini',
+      processManager,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'gemini_401' },
+      },
+    });
+    const gem401Res = await (
+      await gem401Adapter.startTurn(
+        {
+          runId: 'acp-gem-401',
+          profileId: 'gem-401',
+          prompt: 'Trigger 401',
+          workspaceDir: workDir,
+          access: 'read',
+          target: { ...target, backendId: 'acp:gemini', access: 'read' },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(gem401Res.status, 'failed');
+    assert.ok(gem401Res.error?.includes('AUTH_REQUIRED'));
+
+    const gem429Adapter = new AcpWorkerAdapter({
+      backendId: 'acp:gemini',
+      processManager,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'gemini_429' },
+      },
+    });
+    const gem429Events: AdapterStreamEvent[] = [];
+    const gem429Res = await (
+      await gem429Adapter.startTurn(
+        {
+          runId: 'acp-gem-429',
+          profileId: 'gem-429',
+          prompt: 'Trigger 429',
+          workspaceDir: workDir,
+          access: 'read',
+          target: { ...target, backendId: 'acp:gemini', access: 'read' },
+        },
+        {
+          onStreamEvent: (ev) => gem429Events.push(ev),
+          requestPermission: async () => 'deny',
+        },
+      )
+    ).done;
+    assert.equal(gem429Res.status, 'failed');
+    assert.ok(
+      gem429Events.some((e) => e.type === 'rate_limited'),
+      'Gemini JSON-RPC 429 must emit rate_limited event',
+    );
+
+    //   - `initialize` immediate subprocess exit crash race fails fast!
+    const crashAdapter = new AcpWorkerAdapter({
+      backendId: 'acp:agy',
+      processManager,
+      initializeTimeoutMs: 10_000,
+      commandOverride: {
+        command: fakeBin.command,
+        baseArgs: fakeBin.baseArgs,
+        nodeExecutable: fakeBin.nodeExecutable,
+        env: { FAKE_ACP_MODE: 'crash_on_init' },
+      },
+    });
+    const crashStartMs = Date.now();
+    const crashRes = await (
+      await crashAdapter.startTurn(
+        {
+          runId: 'acp-crash-init',
+          profileId: 'agy-crash',
+          prompt: 'Crash before initialize',
+          workspaceDir: workDir,
+          access: 'read',
+          target: { ...target, access: 'read' },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(crashRes.status, 'failed');
+    assert.ok(
+      Date.now() - crashStartMs < 4_000,
+      'initialize must race subprocess exit and fail fast instead of waiting out 10s timeout',
+    );
+
+    //   - `acp:agy` IDE shim detection rejects VS Code Electron launcher shims!
+    const ideShimPath = path.join(binDir, 'agy-ide-shim.cmd');
+    writeFileSync(
+      ideShimPath,
+      '@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"%~dp0\\..\\resources\\app\\out\\cli.js" %*\r\n',
+      'utf8',
+    );
+    const ideShimAdapter = new AcpWorkerAdapter({
+      backendId: 'acp:agy',
+      processManager,
+      commandOverride: {
+        command: ideShimPath,
+        runVersionProbe: false,
+      },
+    });
+    const ideShimProbe = await ideShimAdapter.probe();
+    assert.equal(ideShimProbe.available, false);
+    assert.ok(
+      ideShimProbe.reason?.includes('AGY_BIN'),
+      `IDE shim probe should guide user to AGY_BIN, got: ${ideShimProbe.reason}`,
+    );
+
+    scheduler.dispose();
+  } finally {
+    await processManager.disposeAll('test_acp_done');
+  }
+}
+
+async function testCodexAppServerPooledDaemon(tempRoot: string): Promise<void> {
+  const workDir = path.join(tempRoot, 'codex-test');
+  const binDir = path.join(tempRoot, 'codex-bins');
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+
+  const processManager = new WindowsSafeProcessManager({
+    dataDir: path.join(tempRoot, 'codex-data'),
+  });
+  const fakeCodex = writeFakeExecutable(
+    binDir,
+    'fake-codex',
+    createFakeCodexAppServerScript(),
+    { wrapCmdShimOnWin: true },
+  );
+
+  const adapter = new CodexAppServerAdapter({
+    processManager,
+    poolMaxProcesses: 2,
+    poolIdleTtlMs: 220,
+    cancelGraceMs: 1_500,
+    commandOverride: {
+      command: fakeCodex.command,
+      baseArgs: fakeCodex.baseArgs,
+      nodeExecutable: fakeCodex.nodeExecutable,
+    },
+  });
+
+  try {
+    const baseTarget: ExternalWorkerTargetSpec = {
+      kind: 'external',
+      backendId: 'native:codex-app-server',
+      authMode: 'api-key',
+      model: { providerId: 'openai', modelId: 'gpt-5-codex', effort: 'high' },
+      access: 'read-write',
+      sandboxMode: 'workspace-write',
+      approvalPolicy: 'host-interactive',
+    };
+    const hooks: WorkerDriverHooks = { requestPermission: async () => 'deny' };
+
+    // 1. Concurrent Turn 1 (LONG_TURN, to be cancelled) & Turn 2 (normal) share ONE pooled daemon PID!
+    const h1 = await adapter.startTurn(
+      {
+        runId: 'codex-turn-1',
+        profileId: 'codex-1',
+        prompt: 'LONG_TURN interrupt me',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target: baseTarget,
+      },
+      hooks,
+    );
+    const h2 = await adapter.startTurn(
+      {
+        runId: 'codex-turn-2',
+        profileId: 'codex-2',
+        prompt: 'quick turn two',
+        workspaceDir: workDir,
+        access: 'read',
+        target: {
+          ...baseTarget,
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'read-only',
+        },
+      },
+      hooks,
+    );
+
+    assert.equal(
+      h1.daemonPid,
+      h2.daemonPid,
+      'Pooled codex app-server must share one daemon PID across concurrent turns',
+    );
+    const sharedPid = h1.daemonPid;
+
+    // Wait briefly so turn/start completes on h1, then cancel Turn 1 via turn/interrupt.
+    await new Promise((r) => setTimeout(r, 40));
+    const cancel1 = await h1.cancel('cancel_turn_1_only');
+    assert.equal(cancel1.confirmed, true);
+    const res1 = await h1.done;
+    assert.equal(res1.status, 'aborted');
+
+    // CRITICAL: shared daemon PID MUST STILL BE ALIVE and Turn 2 MUST complete cleanly!
+    assert.equal(
+      defaultIsPidAlive(sharedPid),
+      true,
+      'Single-turn cancel MUST NEVER kill shared codex app-server daemon PID!',
+    );
+    const res2 = await h2.done;
+    assert.equal(res2.status, 'completed', `Turn 2 failed: ${res2.error}`);
+    assert.ok(res2.text?.includes(`PID=${sharedPid}`));
+    assert.ok(res2.text?.includes('SANDBOX=read-only'));
+    assert.ok(res2.text?.includes('APPROVAL=never'));
+
+    // 2. Turn 3 tests live `turn/steer` on the EXACT same pooled daemon PID!
+    const h3 = await adapter.startTurn(
+      {
+        runId: 'codex-turn-3',
+        profileId: 'codex-3',
+        prompt: 'LONG_TURN steer me',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target: baseTarget,
+      },
+      hooks,
+    );
+    assert.equal(
+      h3.daemonPid,
+      sharedPid,
+      'Turn 3 must reuse the warm pooled daemon',
+    );
+    await waitForCondition(() => Boolean(h3.sessionId), 2_000, 15);
+    await new Promise((r) => setTimeout(r, 40));
+    await h3.steer('focus on tests');
+    const res3 = await h3.done;
+    assert.equal(res3.status, 'completed');
+    assert.ok(
+      res3.text?.includes('steered=focus on tests'),
+      `Expected steer payload in output, got: ${res3.text}`,
+    );
+
+    // 3. Idle TTL eviction cleanly terminates the pooled daemon after 220ms!
+    const evicted = await waitForCondition(
+      () =>
+        adapter.pool.getStats().daemonCount === 0 &&
+        !defaultIsPidAlive(sharedPid),
+      3_000,
+      40,
+    );
+    assert.equal(
+      evicted,
+      true,
+      'Idle TTL must evict and terminate idle pooled codex app-server daemon',
+    );
+  } finally {
+    await adapter.dispose('test_codex_done');
+    await processManager.disposeAll('test_codex_done');
+  }
+}
+
+async function testClaudeBareComplianceAndCircuitBreaker(
+  tempRoot: string,
+): Promise<void> {
+  const workDir = path.join(tempRoot, 'claude-test');
+  const binDir = path.join(tempRoot, 'claude-bins');
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+
+  const processManager = new WindowsSafeProcessManager({
+    dataDir: path.join(tempRoot, 'claude-data'),
+  });
+  const fakeClaude = writeFakeExecutable(
+    binDir,
+    'fake-claude',
+    createFakeClaudeBareScript(),
+    { wrapCmdShimOnWin: true },
+  );
+
+  try {
+    // 1. HARD REJECT `authMode: 'local-cli-session'` (Anthropic Feb 2026 ToS red line!)
+    const rejectAdapter = new ClaudeBareAdapter({
+      processManager,
+      commandOverride: {
+        command: fakeClaude.command,
+        baseArgs: fakeClaude.baseArgs,
+        nodeExecutable: fakeClaude.nodeExecutable,
+        env: { ANTHROPIC_API_KEY: 'sk-ant-test-byok-key-123456' },
+      },
+    });
+    await assert.rejects(
+      () =>
+        rejectAdapter.startTurn(
+          {
+            runId: 'claude-oauth-forbidden',
+            profileId: 'claude-bad',
+            prompt: 'Forbidden consumer OAuth',
+            workspaceDir: workDir,
+            access: 'read-write',
+            target: {
+              kind: 'external',
+              backendId: 'native:claude-sdk',
+              authMode: 'local-cli-session',
+              access: 'read-write',
+              sandboxMode: 'workspace-write',
+              approvalPolicy: 'host-interactive',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        ),
+      (err: unknown) =>
+        err instanceof HttpError &&
+        err.status === 403 &&
+        err.code === 'CLAUDE_CONSUMER_OAUTH_FORBIDDEN',
+    );
+
+    // 2. Reject missing BYOK key when `authMode: 'api-key'`
+    const missingKeyAdapter = new ClaudeBareAdapter({
+      processManager,
+      commandOverride: {
+        command: fakeClaude.command,
+        baseArgs: fakeClaude.baseArgs,
+        nodeExecutable: fakeClaude.nodeExecutable,
+        env: { ANTHROPIC_API_KEY: undefined },
+      },
+    });
+    await assert.rejects(
+      () =>
+        missingKeyAdapter.startTurn(
+          {
+            runId: 'claude-missing-byok',
+            profileId: 'claude-no-key',
+            prompt: 'Missing key',
+            workspaceDir: workDir,
+            access: 'read-write',
+            target: {
+              kind: 'external',
+              backendId: 'native:claude-sdk',
+              authMode: 'api-key',
+              access: 'read-write',
+              sandboxMode: 'workspace-write',
+              approvalPolicy: 'host-interactive',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        ),
+      (err: unknown) =>
+        err instanceof HttpError &&
+        err.status === 401 &&
+        err.code === 'CLAUDE_BYOK_KEY_REQUIRED',
+    );
+
+    // 3. BYOK `ANTHROPIC_API_KEY` allowed -> verifies `--bare`, strips `CLAUDE_CODE_OAUTH_TOKEN`,
+    //    passes `--model`, `--effort`, `--max-budget-usd`, routes bidirectional control_request!
+    const byokAdapter = new ClaudeBareAdapter({
+      processManager,
+      commandOverride: {
+        command: fakeClaude.command,
+        baseArgs: fakeClaude.baseArgs,
+        nodeExecutable: fakeClaude.nodeExecutable,
+        env: {
+          ANTHROPIC_API_KEY: 'sk-ant-valid-byok-key-9876543210',
+          CLAUDE_CODE_OAUTH_TOKEN: 'leaked-oauth-must-be-stripped',
+        },
+      },
+    });
+    const byokHandle = await byokAdapter.startTurn(
+      {
+        runId: 'claude-byok-ok',
+        profileId: 'claude-byok',
+        prompt: 'Verify --bare + BYOK',
+        workspaceDir: workDir,
+        access: 'read-write',
+        metadata: { budgetCapUsd: '1.5' },
+        target: {
+          kind: 'external',
+          backendId: 'native:claude-sdk',
+          authMode: 'api-key',
+          model: {
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet-4-6',
+            effort: 'high',
+          },
+          access: 'read-write',
+          sandboxMode: 'workspace-write',
+          approvalPolicy: 'host-interactive',
+        },
+      },
+      { requestPermission: async () => 'allow-once' },
+    );
+    const byokRes = await byokHandle.done;
+    assert.equal(
+      byokRes.status,
+      'completed',
+      `Claude BYOK failed: ${byokRes.error}`,
+    );
+    assert.ok(byokRes.text);
+    const parsedByok = JSON.parse(byokRes.text) as {
+      hasBare: boolean;
+      hasOAuthEnv: boolean;
+      hasApiKey: boolean;
+      argv: string[];
+      permBehavior: string;
+    };
+    assert.equal(
+      parsedByok.hasBare,
+      true,
+      '--bare flag MUST always be present',
+    );
+    assert.equal(
+      parsedByok.hasOAuthEnv,
+      false,
+      'CLAUDE_CODE_OAUTH_TOKEN MUST be stripped from child env',
+    );
+    assert.equal(parsedByok.hasApiKey, true);
+    assert.ok(parsedByok.argv.includes('--model'));
+    assert.ok(parsedByok.argv.includes('claude-sonnet-4-6'));
+    assert.ok(parsedByok.argv.includes('--effort'));
+    assert.ok(parsedByok.argv.includes('high'));
+    assert.ok(parsedByok.argv.includes('--max-budget-usd'));
+    assert.ok(parsedByok.argv.includes('1.5'));
+    assert.equal(parsedByok.permBehavior, 'allow');
+    assert.equal(byokRes.usage?.costUsd, 0.023);
+
+    // 4. Cloud IAM (`CLAUDE_CODE_USE_BEDROCK=1`) allowed with `--bare`
+    const iamAdapter = new ClaudeBareAdapter({
+      processManager,
+      commandOverride: {
+        command: fakeClaude.command,
+        baseArgs: fakeClaude.baseArgs,
+        nodeExecutable: fakeClaude.nodeExecutable,
+        env: { CLAUDE_CODE_USE_BEDROCK: '1' },
+      },
+    });
+    const iamHandle = await iamAdapter.startTurn(
+      {
+        runId: 'claude-iam-ok',
+        profileId: 'claude-bedrock',
+        prompt: 'Verify cloud IAM',
+        workspaceDir: workDir,
+        access: 'read',
+        target: {
+          kind: 'external',
+          backendId: 'native:claude-sdk',
+          authMode: 'cloud-iam',
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'read-only',
+        },
+      },
+      { requestPermission: async () => 'allow-once' },
+    );
+    const iamRes = await iamHandle.done;
+    assert.equal(
+      iamRes.status,
+      'completed',
+      `Claude IAM failed: ${iamRes.error}`,
+    );
+    const parsedIam = JSON.parse(iamRes.text ?? '{}') as {
+      hasBare: boolean;
+      bedrock: string;
+      permBehavior: string;
+    };
+    assert.equal(parsedIam.hasBare, true);
+    assert.equal(parsedIam.bedrock, '1');
+    assert.equal(
+      parsedIam.permBehavior,
+      'deny',
+      'Read-only access must auto-deny edit control_request',
+    );
+
+    // 5. Core turn-count circuit breaker trips when assistant turns exceed `maxTurns`
+    const cbAdapter = new ClaudeBareAdapter({
+      processManager,
+      defaultMaxTurns: 2,
+      cancelGraceMs: 300,
+      commandOverride: {
+        command: fakeClaude.command,
+        baseArgs: fakeClaude.baseArgs,
+        nodeExecutable: fakeClaude.nodeExecutable,
+        env: {
+          ANTHROPIC_API_KEY: 'sk-ant-valid-byok-key-9876543210',
+          FAKE_CLAUDE_MODE: 'circuit_breaker',
+        },
+      },
+    });
+    const cbHandle = await cbAdapter.startTurn(
+      {
+        runId: 'claude-cb-1',
+        profileId: 'claude-cb',
+        prompt: 'Loop turns',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target: {
+          kind: 'external',
+          backendId: 'native:claude-sdk',
+          authMode: 'api-key',
+          access: 'read-write',
+          sandboxMode: 'workspace-write',
+          approvalPolicy: 'host-interactive',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    const cbRes = await cbHandle.done;
+    assert.equal(cbRes.status, 'failed');
+    assert.ok(
+      cbRes.error?.includes('CIRCUIT_BREAKER_MAX_TURNS'),
+      `Expected CIRCUIT_BREAKER_MAX_TURNS error, got: ${cbRes.error}`,
+    );
+
+    // 6. `rate_limited` triggers isolated single-bucket cooldown in `WorkerConcurrencyScheduler`!
+    const rlAdapter = new ClaudeBareAdapter({
+      processManager,
+      commandOverride: {
+        command: fakeClaude.command,
+        baseArgs: fakeClaude.baseArgs,
+        nodeExecutable: fakeClaude.nodeExecutable,
+        env: {
+          ANTHROPIC_API_KEY: 'sk-ant-valid-byok-key-9876543210',
+          FAKE_CLAUDE_MODE: 'rate_limit',
+        },
+      },
+    });
+    const scheduler = new WorkerConcurrencyScheduler();
+    const driver = new ExternalAgentWorkerDriver({
+      getAdapter: (id) => (id === 'native:claude-sdk' ? rlAdapter : undefined),
+      scheduler,
+      manageConcurrency: true,
+    });
+    const rlHandle = await driver.startTurn(
+      {
+        runId: 'claude-rl-1',
+        profileId: 'claude-rl',
+        prompt: 'Trigger 429',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target: {
+          kind: 'external',
+          backendId: 'native:claude-sdk',
+          authMode: 'api-key',
+          access: 'read-write',
+          sandboxMode: 'workspace-write',
+          approvalPolicy: 'host-interactive',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    await rlHandle.done;
+
+    const snap = scheduler.getOccupancySnapshot();
+    const anthropicBucket = snap.buckets.find(
+      (b) => b.bucketKey === 'provider:anthropic:api-key',
+    );
+    assert.ok(
+      anthropicBucket?.cooldownUntil,
+      'provider:anthropic:api-key bucket must be cooled down after rate_limited event',
+    );
+    // Verify another provider bucket (openai) is NOT blocked by Anthropic's cooldown!
+    const openaiAcq = scheduler.tryAcquireOrEnqueue({
+      runId: 'openai-unblocked',
+      profileId: 'codex-1',
+      target: {
+        kind: 'external',
+        backendId: 'acp:codex',
+        authMode: 'api-key',
+        access: 'read',
+        sandboxMode: 'read-only',
+        approvalPolicy: 'read-only',
+      },
+      access: 'read',
+    });
+    assert.equal(
+      openaiAcq.acquired,
+      true,
+      'Rate-limit cooldown on Anthropic must NOT block OpenAI bucket',
+    );
+    if (openaiAcq.acquired) openaiAcq.lease.release();
+    scheduler.dispose();
+  } finally {
+    await processManager.disposeAll('test_claude_done');
+  }
+}
+
+async function testCliNdjsonOneShotAndCancel(tempRoot: string): Promise<void> {
+  const workDir = path.join(tempRoot, 'cli-ndjson-test');
+  const binDir = path.join(tempRoot, 'cli-ndjson-bins');
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+
+  const processManager = new WindowsSafeProcessManager({
+    dataDir: path.join(tempRoot, 'cli-ndjson-data'),
+  });
+  const fakeCli = writeFakeExecutable(
+    binDir,
+    'fake-cli',
+    createFakeCliNdjsonScript(),
+    { wrapCmdShimOnWin: true },
+  );
+
+  try {
+    // 1. One-shot prompt with immediate stdin EOF + `--bare` compliance on `cli-ndjson:claude`
+    const claudeNdjson = new CliNdjsonAdapter({
+      backendId: 'cli-ndjson:claude',
+      processManager,
+      commandOverride: {
+        command: fakeCli.command,
+        baseArgs: fakeCli.baseArgs,
+        nodeExecutable: fakeCli.nodeExecutable,
+        env: { ANTHROPIC_API_KEY: 'sk-ant-valid-byok-key-9876543210' },
+      },
+    });
+    await assert.rejects(
+      () =>
+        claudeNdjson.startTurn(
+          {
+            runId: 'cli-claude-oauth-reject',
+            profileId: 'cli-claude-bad',
+            prompt: 'Reject oauth',
+            workspaceDir: workDir,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'cli-ndjson:claude',
+              authMode: 'local-cli-session',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        ),
+      (err: unknown) =>
+        err instanceof HttpError &&
+        err.status === 403 &&
+        err.code === 'CLAUDE_CONSUMER_OAUTH_FORBIDDEN',
+    );
+
+    const h1 = await claudeNdjson.startTurn(
+      {
+        runId: 'cli-claude-ok',
+        profileId: 'cli-claude',
+        prompt: 'hello one-shot',
+        workspaceDir: workDir,
+        access: 'read-write',
+        target: {
+          kind: 'external',
+          backendId: 'cli-ndjson:claude',
+          authMode: 'api-key',
+          access: 'read-write',
+          sandboxMode: 'workspace-write',
+          approvalPolicy: 'host-interactive',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    const res1 = await h1.done;
+    assert.equal(res1.status, 'completed', `CLI NDJSON failed: ${res1.error}`);
+    assert.equal(res1.text, 'EOF=true;PROMPT=hello one-shot;BARE=true');
+    assert.equal(res1.usage?.inputTokens, 40);
+    assert.equal(res1.usage?.outputTokens, 15);
+
+    // 2. Cancel triggers confirmed tree kill
+    const hangCli = new CliNdjsonAdapter({
+      backendId: 'cli-ndjson:gemini',
+      processManager,
+      cancelGraceMs: 250,
+      commandOverride: {
+        command: fakeCli.command,
+        baseArgs: fakeCli.baseArgs,
+        nodeExecutable: fakeCli.nodeExecutable,
+        env: { FAKE_CLI_MODE: 'hang_for_cancel' },
+      },
+    });
+    const h2 = await hangCli.startTurn(
+      {
+        runId: 'cli-gemini-cancel',
+        profileId: 'cli-gemini',
+        prompt: 'hang',
+        workspaceDir: workDir,
+        access: 'read',
+        target: {
+          kind: 'external',
+          backendId: 'cli-ndjson:gemini',
+          authMode: 'api-key',
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'read-only',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const cancelRes = await h2.cancel('stop_cli');
+    assert.equal(cancelRes.confirmed, true);
+    const res2 = await h2.done;
+    assert.equal(res2.status, 'aborted');
+  } finally {
+    await processManager.disposeAll('test_cli_ndjson_done');
+  }
+}
+
+async function testDriverFallbackDiffRedactionAndLeakChecks(
+  tempRoot: string,
+): Promise<void> {
+  const repoDir = path.join(tempRoot, 'diff-repo');
+  mkdirSync(repoDir, { recursive: true });
+  runGitChecked(repoDir, ['init', '-b', 'main']);
+  runGitChecked(repoDir, ['config', 'user.email', 'verify@tiny-bunny.local']);
+  runGitChecked(repoDir, ['config', 'user.name', 'Tiny Bunny Verify']);
+
+  mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+  writeFileSync(
+    path.join(repoDir, 'src', 'config.ts'),
+    'export const v = 1;\n',
+    'utf8',
+  );
+  runGitChecked(repoDir, ['add', '.']);
+  runGitChecked(repoDir, ['commit', '-m', 'init']);
+
+  // Synthetic adapter that writes workspace files (including secrets, binary, oversized)
+  // and emits noisy tool output, WITHOUT emitting any explicit `diff.updated`.
+  const syntheticWriterAdapter: ExternalAgentAdapter = {
+    backendId: 'acp:codex',
+    waitingSlotPolicy: 'release-llm-keep-process',
+    processOwnership: 'per-session',
+    probe: async () => ({
+      backendId: 'acp:codex',
+      available: true,
+      healthy: true,
+      authStatus: 'ready',
+      supportsDynamicModel: true,
+      supportsEffort: true,
+      checkedAt: new Date().toISOString(),
+      resolvedExecutable:
+        'C:\\Users\\alice\\AppData\\Roaming\\npm\\codex-acp.cmd',
+      reason:
+        'Spawn warning at C:\\Users\\alice\\AppData\\Roaming\\npm\\codex-acp.cmd',
+    }),
+    startTurn: async (req, hooks) => {
+      const done = (async () => {
+        hooks.onStreamEvent?.({
+          type: 'tool.started',
+          toolCallId: 'noisy-1',
+          toolName: 'exec',
+        });
+        for (let i = 0; i < 20; i += 1) {
+          hooks.onStreamEvent?.({
+            type: 'tool.output',
+            toolCallId: 'noisy-1',
+            chunk: `line-${i}: ${'x'.repeat(200)} Bearer secretTokenValue999999\n`,
+          });
+        }
+        hooks.onStreamEvent?.({
+          type: 'tool.finished',
+          toolCallId: 'noisy-1',
+          toolName: 'exec',
+          ok: true,
+        });
+
+        // Modify tracked file with secret + host workspace path
+        writeFileSync(
+          path.join(req.workspaceDir, 'src', 'config.ts'),
+          `${[
+            'export const v = 2;',
+            'export const key = "sk-ant-supersecretvalue1234567890";',
+            'export const token = "OPENAI_API_KEY=sk-proj-abc1234567890xyz987654";',
+            `export const root = ${JSON.stringify(req.workspaceDir)};`,
+          ].join('\n')}\n`,
+          'utf8',
+        );
+        // Add untracked text file
+        writeFileSync(
+          path.join(req.workspaceDir, 'src', 'added.ts'),
+          'export const added = true;\n',
+          'utf8',
+        );
+        // Add binary file (contains NUL bytes — must be skipped!)
+        writeFileSync(
+          path.join(req.workspaceDir, 'src', 'image.bin'),
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x01, 0x02]),
+        );
+        // Add oversized file (> 4096 bytes test threshold — must be skipped!)
+        writeFileSync(
+          path.join(req.workspaceDir, 'src', 'huge.txt'),
+          'A'.repeat(6000),
+          'utf8',
+        );
+
+        hooks.onStreamEvent?.({
+          type: 'turn.finished',
+          status: 'completed',
+          text: 'Wrote workspace changes',
+        });
+        return {
+          runId: req.runId,
+          status: 'completed' as const,
+          text: 'Wrote workspace changes',
+        };
+      })();
+      return {
+        runId: req.runId,
+        done,
+        cancel: async () => ({ confirmed: true }),
+      };
+    },
+    dispose: async () => undefined,
+  };
+
+  const driver = new ExternalAgentWorkerDriver({
+    getAdapter: (id) =>
+      id === 'acp:codex' ? syntheticWriterAdapter : undefined,
+    toolOutputThrottleMs: 10,
+    maxToolOutputBytesPerEvent: 512,
+    maxToolOutputBytesPerTool: 1024,
+    maxSourceFileBytesForDiff: 4096,
+  });
+
+  const events: AdapterStreamEvent[] = [];
+  const handle = await driver.startTurn(
+    {
+      runId: 'diff-fallback-1',
+      profileId: 'codex-writer',
+      prompt: 'Write files',
+      workspaceDir: repoDir,
+      access: 'read-write',
+      target: {
+        kind: 'external',
+        backendId: 'acp:codex',
+        authMode: 'api-key',
+        access: 'read-write',
+        sandboxMode: 'workspace-write',
+        approvalPolicy: 'host-interactive',
+      },
+    },
+    {
+      onStreamEvent: (ev) => events.push(ev),
+      requestPermission: async () => 'deny',
+    },
+  );
+  const res = await handle.done;
+  assert.equal(res.status, 'completed');
+
+  // Verify tool output throttling + truncation + secret redaction!
+  const toolOutputs = events.filter(
+    (e): e is Extract<AdapterStreamEvent, { type: 'tool.output' }> =>
+      e.type === 'tool.output',
+  );
+  assert.ok(
+    toolOutputs.length >= 1 && toolOutputs.length < 20,
+    'Tool output must be throttled/capped',
+  );
+  assert.ok(
+    toolOutputs.some((e) => e.truncated === true),
+    'Oversized tool output must be marked truncated',
+  );
+  for (const out of toolOutputs) {
+    assert.ok(
+      !out.chunk.includes('secretTokenValue999999'),
+      'Tool output must redact bearer tokens',
+    );
+  }
+
+  // Verify fallback diff.updated emitted BEFORE turn.finished!
+  const diffIdx = events.findIndex((e) => e.type === 'diff.updated');
+  const finishIdx = events.findIndex((e) => e.type === 'turn.finished');
+  assert.ok(diffIdx >= 0, 'Driver must synthesize fallback diff.updated');
+  assert.ok(
+    diffIdx < finishIdx,
+    'Fallback diff.updated must be emitted before turn.finished',
+  );
+
+  const diffEv = events[diffIdx];
+  assert.equal(diffEv?.type, 'diff.updated');
+  if (diffEv?.type === 'diff.updated') {
+    const relPaths = diffEv.files.map((f) => f.relativePath);
+    assert.ok(
+      relPaths.includes('src/config.ts'),
+      'Modified tracked file must appear',
+    );
+    assert.ok(
+      relPaths.includes('src/added.ts'),
+      'Added untracked file must appear',
+    );
+    assert.ok(
+      !relPaths.includes('src/image.bin'),
+      'Binary file must be skipped',
+    );
+    assert.ok(
+      !relPaths.includes('src/huge.txt'),
+      'Oversized file must be skipped',
+    );
+
+    const cfgDiff =
+      diffEv.files.find((f) => f.relativePath === 'src/config.ts')?.diff ?? '';
+    assert.ok(
+      !cfgDiff.includes('sk-ant-supersecretvalue1234567890'),
+      'Anthropic secret must be redacted',
+    );
+    assert.ok(
+      !cfgDiff.includes('sk-proj-abc1234567890xyz987654'),
+      'OpenAI secret must be redacted',
+    );
+    assert.ok(
+      !cfgDiff.includes(repoDir),
+      'Workspace host path must be redacted',
+    );
+    assert.ok(
+      cfgDiff.includes('<workspace>'),
+      'Workspace host path should be replaced with <workspace>',
+    );
+  }
+
+  // Path confinement assertions
+  assert.equal(normalizeSafeRelativePath('../escape.txt', repoDir), undefined);
+  assert.equal(normalizeSafeRelativePath('.git/config', repoDir), undefined);
+  assert.equal(
+    normalizeSafeRelativePath('C:\\Windows\\System32\\cmd.exe', repoDir),
+    undefined,
+  );
+  assert.equal(
+    normalizeSafeRelativePath(path.join(repoDir, 'src', 'ok.ts'), repoDir),
+    'src/ok.ts',
+  );
+
+  // ExternalWorkerProbePublic DTO leak check
+  const rawProbe = await syntheticWriterAdapter.probe();
+  const publicProbe = toPublicExternalWorkerProbe(rawProbe);
+  assert.equal('resolvedExecutable' in publicProbe, false);
+  assert.ok(
+    !JSON.stringify(publicProbe).includes('alice'),
+    `Public probe DTO must never leak host path/username: ${JSON.stringify(publicProbe)}`,
+  );
+}
+
+async function testWorkerServiceDefaultAdaptersAndProbeSmoke(
+  tempRoot: string,
+): Promise<void> {
+  const dataDir = path.join(tempRoot, 'service-data');
+  mkdirSync(dataDir, { recursive: true });
+
+  let workerSettings: WorkerSettings = createDefaultWorkerSettings();
+  const roles: ModelSettings = {
+    bunny: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+    planner: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+    worker: { providerId: 'minimax', modelId: 'MiniMax-M2.5' },
+    detail: { inheritWorker: true },
+  };
+  const catalog: RunnableCliModelCatalog = {
+    minimaxSource: 'minimax_api_key',
+    minimaxReady: false,
+    minimaxModels: [],
+    defaultModel: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+    providers: [],
+  };
+
+  // Use an empty PATH override per adapter so probe() is fast, 100% deterministic,
+  // non-billable, and tests real read-only probe wiring across all 11 registered adapters.
+  const emptyBinDir = path.join(tempRoot, 'empty-path');
+  mkdirSync(emptyBinDir, { recursive: true });
+  const expectedBackends: readonly ExternalBackendId[] = [
+    'acp:agy',
+    'acp:claude',
+    'acp:codex',
+    'acp:gemini',
+    'acp:opencode',
+    'cli-ndjson:agy',
+    'cli-ndjson:claude',
+    'cli-ndjson:codex',
+    'cli-ndjson:gemini',
+    'native:claude-sdk',
+    'native:codex-app-server',
+  ];
+  const commandOverrides: Record<
+    string,
+    { env: Record<string, string>; runVersionProbe: boolean }
+  > = {};
+  for (const id of expectedBackends) {
+    commandOverrides[id] = {
+      env: { PATH: emptyBinDir, Path: emptyBinDir },
+      runVersionProbe: false,
+    };
+  }
+
+  const service = new WorkerService({
+    dataDir,
+    getModelRoles: () => roles,
+    getWorkerSettings: () => workerSettings,
+    persistWorkerSettings: (next) => {
+      workerSettings = next;
+    },
+    getRunnableCliModelCatalog: () => catalog,
+    getLiveRuntimeHost: () => undefined,
+    ensureLiveRuntime: async () => undefined,
+    resolveRuntimeProviderId: (id) => id,
+    externalAdapterOptions: {
+      commandOverrides,
+    },
+  });
+
+  try {
+    assert.equal(service.getDriver('builtin'), service.builtinDriver);
+    assert.equal(service.getDriver('external'), service.externalDriver);
+    assert.equal(service.getDriver('external').kind, 'external');
+
+    const registeredIds = service
+      .listExternalAdapters()
+      .map((a) => a.backendId);
+    assert.deepEqual(registeredIds, expectedBackends);
+
+    const probes = await service.probeAdaptersPublic();
+    assert.equal(probes.length, 11);
+    for (const probe of probes) {
+      assert.equal('resolvedExecutable' in probe, false);
+      const json = JSON.stringify(probe);
+      assert.ok(
+        !json.includes(emptyBinDir),
+        `Probe DTO must not leak temp/host paths: ${json}`,
+      );
+      if (
+        probe.backendId === 'acp:claude' ||
+        probe.backendId === 'native:claude-sdk' ||
+        probe.backendId === 'cli-ndjson:claude'
+      ) {
+        assert.equal(
+          probe.authStatus,
+          'unauthenticated',
+          `${probe.backendId} without BYOK/IAM must report unauthenticated`,
+        );
+      }
+    }
+  } finally {
+    await service.close();
+  }
+}
+
+async function main(): Promise<void> {
+  scrubInheritedEnvironment();
+  enforceZeroTelemetryEnvironment();
+
+  const tempRoot = mkdtempSync(
+    path.join(resolveTempRoot(), 'tb-ext-workers-verify-'),
+  );
+  isolatedGitConfigPath = path.join(tempRoot, 'isolated.gitconfig');
+  writeFileSync(isolatedGitConfigPath, '', 'utf8');
+
+  const acpSdkUrl = resolveAcpSdkModuleUrl();
+
+  try {
+    await testAcpWorkerAdapterEndToEnd(tempRoot, acpSdkUrl);
+    console.log(
+      '[verify:external-workers] 1/5 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit, Claude OAuth rejection)',
+    );
+
+    await testCodexAppServerPooledDaemon(tempRoot);
+    console.log(
+      '[verify:external-workers] 2/5 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
+    );
+
+    await testClaudeBareComplianceAndCircuitBreaker(tempRoot);
+    console.log(
+      '[verify:external-workers] 3/5 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
+    );
+
+    await testCliNdjsonOneShotAndCancel(tempRoot);
+    console.log(
+      '[verify:external-workers] 4/5 PASS: CliNdjsonAdapter (immediate stdin EOF, NDJSON normalization, Claude --bare/OAuth guard, per-run tree-kill cancel)',
+    );
+
+    await testDriverFallbackDiffRedactionAndLeakChecks(tempRoot);
+    await testWorkerServiceDefaultAdaptersAndProbeSmoke(tempRoot);
+    console.log(
+      '[verify:external-workers] 5/5 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 11-adapter WorkerService wiring & read-only probe smoke)',
+    );
+
+    console.log('[verify:external-workers] ALL CHECKS PASSED (5/5)');
+  } finally {
+    try {
+      rmSync(tempRoot, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100,
+      });
+    } catch {
+      // Best-effort temp cleanup on Windows handle release lag.
+    }
+  }
+}
+
+await main();
