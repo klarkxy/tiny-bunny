@@ -117,7 +117,7 @@ export function FilterChipGroup({
   return (
     <fieldset
       className={
-        className ? `${className} border-0 m-0 p-0` : 'border-0 m-0 p-0'
+        className ? `filter-chip-group ${className}` : 'filter-chip-group'
       }
       aria-label={label}
       style={style}

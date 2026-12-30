@@ -20,6 +20,7 @@ The following paths are excluded from linting and formatting (`biome.json` and `
 - `dist/`, `out/`, `release/` (build outputs)
 - `node_modules/`, `pnpm-lock.yaml`
 - `**/*.md` (Markdown files; excluded in `biome.json` and outside `lefthook.yml`'s code-file glob)
+- Paths matched by `.gitignore` (honored automatically by `biome.json` via `vcs.useIgnoreFile: true`, e.g. `.tiny-bunny/`, `data/`, `logs/`, `*.tsbuildinfo`, `.env*`)
 
 ## Environment Hygiene
 
