@@ -1,4 +1,5 @@
 import type {
+  ExternalWorkerProbePublic,
   WorkerAccessMode,
   WorkerCostTier,
   WorkerProfile,
@@ -11,10 +12,11 @@ import {
   BUILTIN_DEFAULT_PROFILE_IDS,
   checkProfileDenylist,
   createDefaultWorkerRoutingPolicy,
+  isModelBlockedByDenylist,
   normalizeModelPattern,
   normalizeWorkerProviderId,
+  READONLY_BUILTIN_WORKER_AGENTS,
 } from './defaults.js';
-import { READONLY_BUILTIN_WORKER_AGENTS } from './drivers/builtin-pi-driver.js';
 import {
   isBuiltinModelRunnableInCatalog,
   type WorkerProfileRegistry,
@@ -134,6 +136,7 @@ function applyTargetConstraints(
     readonly effort?: string;
     readonly variant?: string;
     readonly rejectWritableFallback?: boolean;
+    readonly externalProbe?: ExternalWorkerProbePublic;
   },
 ):
   | { readonly ok: true; readonly target: WorkerTargetSpec }
@@ -202,6 +205,13 @@ function applyTargetConstraints(
       ok: false,
       code: 'UNSUPPORTED_OVERRIDE',
       reason: `External backend "${nextTarget.backendId}" has no explicit model and cannot apply requested reasoningEffort/variant overrides.`,
+    };
+  }
+  if (cleanEffort && options.externalProbe?.supportsEffort === false) {
+    return {
+      ok: false,
+      code: 'UNSUPPORTED_OVERRIDE',
+      reason: `External backend "${nextTarget.backendId}" does not support reasoningEffort overrides.`,
     };
   }
 
@@ -354,12 +364,19 @@ export class WorkerRouter {
       primaryCode = 'MODEL_DENIED';
       primaryReason = deniedReason;
     } else {
+      const externalProbe =
+        requested.target.kind === 'external'
+          ? this.deps.registry.getExternalAdapterProbe(
+              requested.target.backendId,
+            )
+          : undefined;
       const constrained = applyTargetConstraints(requested.target, {
         ...(requiredAccess ? { requiredAccess } : {}),
         ...(request.reasoningEffort !== undefined
           ? { effort: request.reasoningEffort }
           : {}),
         ...(request.variant !== undefined ? { variant: request.variant } : {}),
+        ...(externalProbe ? { externalProbe } : {}),
       });
       if (constrained.ok) {
         return {
@@ -505,12 +522,19 @@ export class WorkerRouter {
         continue;
       }
 
+      const candidateProbe =
+        candidate.target.kind === 'external'
+          ? this.deps.registry.getExternalAdapterProbe(
+              candidate.target.backendId,
+            )
+          : undefined;
       const constrained = applyTargetConstraints(candidate.target, {
         ...(requiredAccess ? { requiredAccess } : {}),
         ...(request.reasoningEffort !== undefined
           ? { effort: request.reasoningEffort }
           : {}),
         ...(request.variant !== undefined ? { variant: request.variant } : {}),
+        ...(candidateProbe ? { externalProbe: candidateProbe } : {}),
         rejectWritableFallback: requiredAccess === 'read',
       });
       if (!constrained.ok) {
@@ -549,8 +573,9 @@ export class WorkerRouter {
     }
 
     const qualified = `${parsed.providerId}/${parsed.modelId}`;
-    const denylist = (policy.modelDenylist ?? []).map(normalizeModelPattern);
-    if (denylist.includes(qualified) || denylist.includes(parsed.modelId)) {
+    if (
+      isModelBlockedByDenylist(qualified, parsed.modelId, policy.modelDenylist)
+    ) {
       return {
         ok: false,
         code: 'MODEL_DENIED',

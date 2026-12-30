@@ -4,6 +4,7 @@ import {
   type SpawnOptions,
   spawn,
 } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   accessSync,
   existsSync,
@@ -21,7 +22,9 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_STDERR_RING_BYTES = 64 * 1024;
 export const DEFAULT_CANCEL_GRACE_MS = 3_000;
 export const DEFAULT_PID_START_TIME_TOLERANCE_MS =
-  process.platform === 'darwin' ? 1_000 : 100;
+  process.platform === 'darwin' ? 1_000 : 50;
+
+const liveProcessManagerInstanceIds = new Set<string>();
 
 export interface ActiveRunRecord {
   readonly runId: string;
@@ -32,6 +35,8 @@ export interface ActiveRunRecord {
   /** PID of the Core instance that spawned this process (prevents concurrent Core instances killing live siblings). */
   readonly ownerPid?: number;
   readonly ownerStartTimeMs?: number;
+  /** Unique in-process instance ID so two managers inside the same Node process never kill each other's live runs. */
+  readonly ownerInstanceId?: string;
   readonly ownership: ProcessOwnership;
   readonly startedAt: string;
 }
@@ -216,13 +221,15 @@ function getEnvCaseInsensitive(
   if (platform !== 'win32') {
     return Object.hasOwn(env, key) ? env[key] : undefined;
   }
+  // Last-write-wins matching setEnvKeyNormalized so `{ ...process.env, PATH: override }` works even when `Path` came first.
   const lower = key.toLowerCase();
+  let matched: string | undefined;
   for (const [k, v] of Object.entries(env)) {
     if (k.toLowerCase() === lower) {
-      return v;
+      matched = v;
     }
   }
-  return undefined;
+  return matched;
 }
 
 function setEnvKeyNormalized(
@@ -327,6 +334,7 @@ function resolveNodeForShim(
   shimDir: string,
   env: Readonly<Record<string, string | undefined>>,
   overrideNodeExecutable?: string,
+  cwd?: string,
 ): { readonly executable: string; readonly envPatch: Record<string, string> } {
   if (overrideNodeExecutable?.trim()) {
     return { executable: overrideNodeExecutable.trim(), envPatch: {} };
@@ -340,7 +348,12 @@ function resolveNodeForShim(
   if (envNode && isFileSafe(envNode)) {
     return { executable: envNode, envPatch: {} };
   }
-  const pathNode = resolveExecutableOnPath(siblingName, env, process.platform);
+  const pathNode = resolveExecutableOnPath(
+    siblingName,
+    env,
+    process.platform,
+    cwd,
+  );
   if (pathNode) {
     return { executable: pathNode, envPatch: {} };
   }
@@ -395,10 +408,18 @@ const NODE_FLAGS_WITH_SEPARATE_VALUE = new Set([
 
 const FORBIDDEN_NODE_EVAL_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
 
+function isForbiddenNodeEvalFlag(tok: string): boolean {
+  if (FORBIDDEN_NODE_EVAL_FLAGS.has(tok)) return true;
+  if (tok.startsWith('--eval=') || tok.startsWith('--print=')) return true;
+  if (tok.startsWith('-e') && tok.length > 2) return true;
+  if (tok.startsWith('-p') && tok.length > 2) return true;
+  return false;
+}
+
 /**
  * Static quote-aware argument tokenizer for Windows `.cmd` and `.ps1` shims.
- * Preserves quoted spaces and explicit empty string arguments (`""` / `''`),
- * and fails closed (`undefined`) on unclosed quotes or unsafe unquoted shell metacharacters.
+ * Preserves quoted spaces, PowerShell doubled `''` escapes, and explicit empty string arguments
+ * (`""` / `''`), and fails closed (`undefined`) on unclosed quotes or unsafe metacharacters.
  */
 function tokenizeStaticShimCommand(
   rawSegment: string,
@@ -414,6 +435,16 @@ function tokenizeStaticShimCommand(
     if (!ch) continue;
 
     if (quote !== null) {
+      if (style === 'ps1' && quote === "'" && ch === "'") {
+        // PowerShell represents a literal single quote inside `'...'` as `''`.
+        if (rawSegment[i + 1] === "'") {
+          current += "'";
+          i += 1;
+          continue;
+        }
+        quote = null;
+        continue;
+      }
       if (style === 'ps1' && quote === '"' && ch === '`') {
         const next = rawSegment[i + 1];
         if (next === undefined) return undefined;
@@ -471,6 +502,22 @@ function expandStaticShimToken(
   token: string,
   style: 'cmd' | 'ps1',
 ): string | undefined {
+  // Handle inline `--option=value` tokens containing `%~dp0`/`%dp0%`/`$basedir` by expanding
+  // ONLY the value portion after `=`, preserving the option prefix intact.
+  const eqIdx = token.startsWith('-') ? token.indexOf('=') : -1;
+  if (eqIdx > 0) {
+    const prefix = token.slice(0, eqIdx + 1);
+    const val = token.slice(eqIdx + 1);
+    if (
+      (style === 'cmd' && prefix.includes('%')) ||
+      (style === 'ps1' && prefix.includes('$'))
+    ) {
+      return undefined;
+    }
+    const expandedVal = expandStaticShimToken(shimDir, val, style);
+    if (expandedVal === undefined) return undefined;
+    return `${prefix}${expandedVal}`;
+  }
   if (style === 'cmd') {
     if (/(?:%~dp0|%dp0%)/iu.test(token)) {
       const expanded = normalizeShimRelativePath(shimDir, token);
@@ -523,6 +570,7 @@ function resolveUnpackedTokens(
   style: 'cmd' | 'ps1',
   env: Readonly<Record<string, string | undefined>>,
   overrideNodeExecutable?: string,
+  cwd?: string,
 ): ResolvedSafeCommand | undefined {
   if (rawTokens.length === 0) return undefined;
   const tokens =
@@ -539,8 +587,13 @@ function resolveUnpackedTokens(
     for (let i = 1; i < tokens.length; i += 1) {
       const tok = tokens[i];
       if (tok === undefined) break;
+      if (tok === '--') {
+        entryToken = tokens[i + 1];
+        entryIdx = i + 1;
+        break;
+      }
       if (tok.startsWith('-')) {
-        if (FORBIDDEN_NODE_EVAL_FLAGS.has(tok)) return undefined;
+        if (isForbiddenNodeEvalFlag(tok)) return undefined;
         const expandedFlag = expandStaticShimToken(shimDir, tok, style);
         if (expandedFlag === undefined) return undefined;
         preEntryArgs.push(expandedFlag);
@@ -581,7 +634,12 @@ function resolveUnpackedTokens(
       postEntryArgs.push(expandedArg);
     }
 
-    const nodeInfo = resolveNodeForShim(shimDir, env, overrideNodeExecutable);
+    const nodeInfo = resolveNodeForShim(
+      shimDir,
+      env,
+      overrideNodeExecutable,
+      cwd,
+    );
     return {
       executable: nodeInfo.executable,
       args: [...preEntryArgs, entryPath, ...postEntryArgs],
@@ -647,6 +705,7 @@ export function unpackCmdShim(
   shimPath: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
   overrideNodeExecutable?: string,
+  cwd?: string,
 ): ResolvedSafeCommand {
   const absShim = path.resolve(shimPath);
   const shimDir = path.dirname(absShim);
@@ -674,6 +733,7 @@ export function unpackCmdShim(
       'cmd',
       env,
       overrideNodeExecutable,
+      cwd,
     );
     if (resolved) return resolved;
   }
@@ -692,6 +752,7 @@ export function unpackPs1Shim(
   shimPath: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
   overrideNodeExecutable?: string,
+  cwd?: string,
 ): ResolvedSafeCommand {
   const absShim = path.resolve(shimPath);
   const shimDir = path.dirname(absShim);
@@ -711,6 +772,7 @@ export function unpackPs1Shim(
       'ps1',
       env,
       overrideNodeExecutable,
+      cwd,
     );
     if (resolved) return resolved;
   }
@@ -747,14 +809,24 @@ export function resolveWindowsSafeCommand(
   const ext = path.extname(resolved).toLowerCase();
 
   if (ext === '.cmd' || ext === '.bat') {
-    const unpacked = unpackCmdShim(resolved, env, overrideNodeExecutable);
+    const unpacked = unpackCmdShim(
+      resolved,
+      env,
+      overrideNodeExecutable,
+      baseCwd,
+    );
     return {
       ...unpacked,
       args: [...unpacked.args, ...args],
     };
   }
   if (ext === '.ps1') {
-    const unpacked = unpackPs1Shim(resolved, env, overrideNodeExecutable);
+    const unpacked = unpackPs1Shim(
+      resolved,
+      env,
+      overrideNodeExecutable,
+      baseCwd,
+    );
     return {
       ...unpacked,
       args: [...unpacked.args, ...args],
@@ -946,6 +1018,7 @@ export class WindowsSafeProcessManager {
   private readonly queryStartTime: (pid: number) => Promise<number | undefined>;
   private readonly checkPidAlive: (pid: number) => boolean;
   private readonly killTree: (pid: number) => Promise<void>;
+  private readonly instanceId = randomUUID();
   private readonly tracked = new Map<string, ActiveRunRecord>();
   private readonly retainedExternalRuns = new Map<string, ActiveRunRecord>();
   private readonly activeHandles = new Map<string, ManagedProcessHandle>();
@@ -954,7 +1027,7 @@ export class WindowsSafeProcessManager {
     (reason?: string) => Promise<{ readonly confirmed: boolean }>
   >();
   private cachedOwnerStartTimeMs: number | undefined;
-  private ownerStartTimeQueried = false;
+  private ownerStartTimeInFlight: Promise<number | undefined> | undefined;
   private disposed = false;
 
   constructor(options: WindowsSafeProcessManagerOptions) {
@@ -969,16 +1042,30 @@ export class WindowsSafeProcessManager {
       options.queryProcessStartTimeMs ?? defaultQueryProcessStartTimeMs;
     this.checkPidAlive = options.isPidAlive ?? defaultIsPidAlive;
     this.killTree = options.killProcessTree ?? defaultKillProcessTree;
+    liveProcessManagerInstanceIds.add(this.instanceId);
   }
 
   private async getOwnerStartTimeMs(): Promise<number | undefined> {
-    if (!this.ownerStartTimeQueried) {
-      this.ownerStartTimeQueried = true;
-      this.cachedOwnerStartTimeMs = await this.queryStartTime(
-        process.pid,
-      ).catch(() => undefined);
+    if (this.cachedOwnerStartTimeMs !== undefined) {
+      return this.cachedOwnerStartTimeMs;
     }
-    return this.cachedOwnerStartTimeMs;
+    if (!this.ownerStartTimeInFlight) {
+      const pending = this.queryStartTime(process.pid)
+        .then((ts) => {
+          if (ts !== undefined) {
+            this.cachedOwnerStartTimeMs = ts;
+          }
+          return ts;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.ownerStartTimeInFlight === pending) {
+            this.ownerStartTimeInFlight = undefined;
+          }
+        });
+      this.ownerStartTimeInFlight = pending;
+    }
+    return this.ownerStartTimeInFlight;
   }
 
   readPersistedActiveRuns(): readonly ActiveRunRecord[] {
@@ -1068,6 +1155,23 @@ export class WindowsSafeProcessManager {
         continue;
       }
 
+      // If another live ProcessManager instance in this same Node process owns this run,
+      // skip killing it!
+      if (
+        typeof entry.ownerInstanceId === 'string' &&
+        entry.ownerInstanceId !== this.instanceId &&
+        liveProcessManagerInstanceIds.has(entry.ownerInstanceId)
+      ) {
+        actions.push({
+          runId: entry.runId,
+          pid: entry.pid,
+          ownership: entry.ownership,
+          outcome: 'skipped-owner-alive',
+        });
+        this.retainedExternalRuns.set(entry.runId, entry);
+        continue;
+      }
+
       // If another Core process owns this run and is still alive, do not kill its live child!
       if (
         typeof entry.ownerPid === 'number' &&
@@ -1104,8 +1208,9 @@ export class WindowsSafeProcessManager {
         }
       }
 
-      // Refuse auto-kill if the persisted timestamp came from fallback `Date.now()` rather than OS.
-      if (entry.processStartTimeSource === 'fallback') {
+      // Strictly require OS-verified creation timestamps (`processStartTimeSource === 'os'`)
+      // before authorizing automatic orphan termination.
+      if (entry.processStartTimeSource !== 'os') {
         actions.push({
           runId: entry.runId,
           pid: entry.pid,
@@ -1314,14 +1419,23 @@ export class WindowsSafeProcessManager {
     }
 
     let cancelInFlight = false;
+    let inFlightCancelPromise:
+      | Promise<{ readonly confirmed: boolean }>
+      | undefined;
+    let handle!: ManagedProcessHandle;
+    let unregistered = false;
     const unregisterOnExit = () => {
-      this.tracked.delete(options.runId);
-      this.activeHandles.delete(options.runId);
-      this.startingTerminators.delete(options.runId);
-      try {
-        this.persistTrackedRuns();
-      } catch {
-        // Best-effort cleanup on shutdown.
+      if (unregistered) return;
+      unregistered = true;
+      if (this.activeHandles.get(options.runId) === handle) {
+        this.activeHandles.delete(options.runId);
+        this.tracked.delete(options.runId);
+        this.startingTerminators.delete(options.runId);
+        try {
+          this.persistTrackedRuns();
+        } catch {
+          // Best-effort cleanup on shutdown.
+        }
       }
     };
 
@@ -1383,87 +1497,107 @@ export class WindowsSafeProcessManager {
       return { confirmed: exited || !this.checkPidAlive(pid) };
     };
 
-    const cancel = async (
+    const cancel = (
       reason?: string,
     ): Promise<{ readonly confirmed: boolean }> => {
+      if (inFlightCancelPromise) {
+        return inFlightCancelPromise;
+      }
       // Already exited & reaped: return confirmed immediately without risking a PID-reuse kill.
       if (exited) {
-        return { confirmed: true };
+        return Promise.resolve({ confirmed: true });
       }
 
       // Pooled daemons NEVER kill the shared daemon PID on single-turn cancellation!
       if (options.ownership === 'pooled-daemon') {
         if (!options.onGracefulCancel) {
-          return { confirmed: false };
+          return Promise.resolve({ confirmed: false });
         }
-        try {
-          if (graceMs > 0) {
-            let timedOut = false;
-            await Promise.race([
-              Promise.resolve(options.onGracefulCancel(reason)),
-              waitMs(graceMs).then(() => {
-                timedOut = true;
-              }),
-            ]);
-            return { confirmed: !timedOut };
+        const pooledPromise = (async () => {
+          try {
+            if (graceMs > 0) {
+              let timedOut = false;
+              await Promise.race([
+                Promise.resolve(options.onGracefulCancel?.(reason)),
+                waitMs(graceMs).then(() => {
+                  timedOut = true;
+                }),
+              ]);
+              return { confirmed: !timedOut };
+            }
+            await Promise.resolve(options.onGracefulCancel?.(reason));
+            return { confirmed: true };
+          } catch {
+            return { confirmed: false };
           }
-          await Promise.resolve(options.onGracefulCancel(reason));
-          return { confirmed: true };
-        } catch {
-          return { confirmed: false };
-        }
+        })().finally(() => {
+          if (inFlightCancelPromise === pooledPromise) {
+            inFlightCancelPromise = undefined;
+          }
+        });
+        inFlightCancelPromise = pooledPromise;
+        return pooledPromise;
       }
 
       killedByCancel = true;
       cancelInFlight = true;
-      try {
-        // Bound graceful hook + exit wait together by `graceMs` so a hanging hook cannot stall cancel().
-        const deadlineMs = Date.now() + Math.max(0, graceMs);
-        if (options.onGracefulCancel) {
-          const hookRemaining = Math.max(1, deadlineMs - Date.now());
-          try {
+      const exclusivePromise = (async () => {
+        try {
+          // Bound graceful hook + exit wait together by `graceMs` so a hanging hook cannot stall cancel().
+          const deadlineMs = Date.now() + Math.max(0, graceMs);
+          if (options.onGracefulCancel) {
+            const hookRemaining = Math.max(1, deadlineMs - Date.now());
+            try {
+              await Promise.race([
+                Promise.resolve(options.onGracefulCancel(reason)),
+                waitMs(hookRemaining),
+              ]);
+            } catch {
+              // Proceed to grace / tree kill if graceful hook fails.
+            }
+          }
+
+          const remainingGrace = deadlineMs - Date.now();
+          if (!exited && remainingGrace > 0) {
             await Promise.race([
-              Promise.resolve(options.onGracefulCancel(reason)),
-              waitMs(hookRemaining),
+              exitPromise.then(() => true),
+              waitMs(remainingGrace).then(() => exited),
             ]);
-          } catch {
-            // Proceed to grace / tree kill if graceful hook fails.
+          }
+
+          if (!exited) {
+            return await terminateTree(reason);
+          }
+
+          // Parent exited during the grace window: on POSIX ONLY, perform a one-shot process-group
+          // sweep (`-pid`, never single-PID fallback) to clean up any detached stdio-ignored
+          // grandchildren without risking killing an unrelated process that reused `pid`.
+          if (process.platform !== 'win32' && !posixGroupSwept) {
+            posixGroupSwept = true;
+            try {
+              process.kill(-pid, 'SIGKILL');
+            } catch {
+              // ESRCH when no surviving members remain in process group `-pid`.
+            }
+          }
+          return { confirmed: true };
+        } finally {
+          cancelInFlight = false;
+          if (exited) {
+            unregisterOnExit();
           }
         }
-
-        const remainingGrace = deadlineMs - Date.now();
-        if (!exited && remainingGrace > 0) {
-          await Promise.race([
-            exitPromise.then(() => true),
-            waitMs(remainingGrace).then(() => exited),
-          ]);
+      })();
+      inFlightCancelPromise = exclusivePromise;
+      void exclusivePromise.finally(() => {
+        if (inFlightCancelPromise === exclusivePromise) {
+          inFlightCancelPromise = undefined;
         }
-
-        if (!exited) {
-          return await terminateTree(reason);
-        }
-
-        // Parent exited during the grace window: on POSIX ONLY, perform a one-shot process-group
-        // sweep (`-pid`, never single-PID fallback) to clean up any detached stdio-ignored
-        // grandchildren without risking killing an unrelated process that reused `pid`.
-        if (process.platform !== 'win32' && !posixGroupSwept) {
-          posixGroupSwept = true;
-          try {
-            process.kill(-pid, 'SIGKILL');
-          } catch {
-            // ESRCH when no surviving members remain in process group `-pid`.
-          }
-        }
-        return { confirmed: true };
-      } finally {
-        cancelInFlight = false;
-        if (exited) {
-          unregisterOnExit();
-        }
-      }
+      });
+      return exclusivePromise;
     };
 
-    const handle: ManagedProcessHandle = {
+    handle = {
       runId: options.runId,
       pid,
       ownership: options.ownership,
@@ -1501,6 +1635,25 @@ export class WindowsSafeProcessManager {
       if (term.confirmed) {
         this.tracked.delete(options.runId);
         this.activeHandles.delete(options.runId);
+      } else if (!exited) {
+        const procStartMs = detectedStartMs ?? fallbackStartMs;
+        this.tracked.set(options.runId, {
+          runId: options.runId,
+          pid,
+          processStartTimeMs: procStartMs,
+          processStartTimeSource:
+            detectedStartMs !== undefined ? 'os' : 'fallback',
+          ownerPid: process.pid,
+          ownerInstanceId: this.instanceId,
+          ...(ownerStartTimeMs !== undefined ? { ownerStartTimeMs } : {}),
+          ownership: options.ownership,
+          startedAt: new Date(procStartMs).toISOString(),
+        });
+        try {
+          this.persistTrackedRuns();
+        } catch {
+          // Best-effort persistence for unconfirmed termination during dispose.
+        }
       }
       throw new Error(
         `WindowsSafeProcessManager was disposed while spawning run "${options.runId}".`,
@@ -1518,6 +1671,7 @@ export class WindowsSafeProcessManager {
         processStartTimeMs,
         processStartTimeSource,
         ownerPid: process.pid,
+        ownerInstanceId: this.instanceId,
         ...(ownerStartTimeMs !== undefined ? { ownerStartTimeMs } : {}),
         ownership: options.ownership,
         startedAt: new Date(processStartTimeMs).toISOString(),
@@ -1560,6 +1714,10 @@ export class WindowsSafeProcessManager {
         this.activeHandles.delete(runId);
         this.startingTerminators.delete(runId);
       }
+    }
+
+    if (this.activeHandles.size === 0) {
+      liveProcessManagerInstanceIds.delete(this.instanceId);
     }
 
     try {

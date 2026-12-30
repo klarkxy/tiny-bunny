@@ -15,7 +15,26 @@ import type {
   WorkerSandboxMode,
   WorkerSettings,
 } from '@tiny-bunny/shared-contract';
+import {
+  NATIVE_BUILTIN_ROLE_NAMES,
+  TINY_BUNNY_ROLE_AGENT_NAMES,
+} from '../agents/roles.js';
 import { HttpError } from '../server/validation.js';
+
+export const READONLY_BUILTIN_WORKER_AGENTS = new Set<string>([
+  TINY_BUNNY_ROLE_AGENT_NAMES.planner,
+  NATIVE_BUILTIN_ROLE_NAMES.verifier,
+  NATIVE_BUILTIN_ROLE_NAMES.explore,
+]);
+
+export function isBuiltinTargetAccessCompatible(
+  target: BuiltinWorkerTargetSpec,
+): boolean {
+  if (target.access !== 'read') return true;
+  const explicitAgent = target.agentName?.trim();
+  if (!explicitAgent) return true;
+  return READONLY_BUILTIN_WORKER_AGENTS.has(explicitAgent);
+}
 
 export const MIN_WORKER_CONCURRENCY = 1;
 export const MAX_WORKER_CONCURRENCY = 32;
@@ -201,17 +220,36 @@ export function normalizeModelLimitKey(rawKey: string): string {
   return `${providerPart}/${modelPart}`;
 }
 
+export function isModelBlockedByDenylist(
+  qualifiedModel: string,
+  modelId: string,
+  denylist: readonly string[] | undefined,
+): boolean {
+  if (!denylist || denylist.length === 0) return false;
+  for (const rawPattern of denylist) {
+    const pattern = normalizeModelPattern(rawPattern);
+    if (!pattern) continue;
+    // Qualified patterns (`<provider>/<model>`) ONLY match the full qualified model key so
+    // denying `openai/gpt-4o` never blocks `custom_provider:openrouter/openai/gpt-4o`.
+    if (pattern.includes('/')) {
+      if (pattern === qualifiedModel) return true;
+    } else if (pattern === modelId) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function checkProfileDenylist(
   profile: WorkerProfile,
   policy: WorkerRoutingPolicy,
 ): string | undefined {
   const denylist = policy.modelDenylist;
   if (!denylist || denylist.length === 0) return undefined;
-  const deniedSet = new Set(denylist.map(normalizeModelPattern));
   if (profile.target.kind === 'builtin') {
     const modelId = profile.target.modelId.trim();
     const key = `${normalizeWorkerProviderId(profile.target.providerId)}/${modelId}`;
-    if (deniedSet.has(key) || deniedSet.has(modelId)) {
+    if (isModelBlockedByDenylist(key, modelId, denylist)) {
       return `Model "${key}" is blocked by routingPolicy.modelDenylist.`;
     }
   } else if (profile.target.model?.modelId) {
@@ -220,7 +258,7 @@ export function checkProfileDenylist(
       ? normalizeWorkerProviderId(profile.target.model.providerId)
       : inferExternalProviderKey(profile.target.backendId);
     const key = `${providerId}/${modelId}`;
-    if (deniedSet.has(key) || deniedSet.has(modelId)) {
+    if (isModelBlockedByDenylist(key, modelId, denylist)) {
       return `Model "${key}" is blocked by routingPolicy.modelDenylist.`;
     }
   }
@@ -430,11 +468,7 @@ export function validateWorkerConcurrencyConfig(
 
   const modelLimits =
     raw.modelLimits !== undefined
-      ? validateLimitRecord(
-          raw.modelLimits,
-          'concurrency.modelLimits',
-          normalizeModelLimitKey,
-        )
+      ? validateLimitRecord(raw.modelLimits, 'concurrency.modelLimits')
       : { ...defaults.modelLimits };
 
   const profileLimits =
@@ -1104,7 +1138,6 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
         modelLimits: sanitizeLimitRecord(
           rawConc.modelLimits,
           defaults.concurrency.modelLimits,
-          normalizeModelLimitKey,
         ),
         profileLimits: sanitizeLimitRecord(
           rawConc.profileLimits,

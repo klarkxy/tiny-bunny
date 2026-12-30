@@ -14,6 +14,7 @@ import {
   BUILTIN_DEFAULT_PROFILE_IDS,
   checkProfileDenylist,
   createDefaultWorkerSettings,
+  isBuiltinTargetAccessCompatible,
   normalizeWorkerProviderId,
 } from './defaults.js';
 
@@ -365,10 +366,16 @@ export class WorkerProfileRegistry {
       .map((entry) => entry.profile);
   }
 
+  getExternalAdapterProbe(
+    backendId: ExternalBackendId,
+  ): ExternalWorkerProbePublic | undefined {
+    return this.deps.getExternalAdapterProbe?.(backendId);
+  }
+
   /**
    * Lists profiles actually selectable under the active (or specified) `WorkerRoutingPolicy`:
-   * enabled, healthy, not blocked by `modelDenylist`, and restricted to built-in default roles
-   * when `policy.mode === 'static-roles'`.
+   * enabled, healthy, compatible with its declared access mode, not blocked by `modelDenylist`,
+   * and restricted to built-in default roles when `policy.mode === 'static-roles'`.
    */
   listSelectableProfiles(
     policyOverride?: WorkerRoutingPolicy,
@@ -378,6 +385,12 @@ export class WorkerProfileRegistry {
     const policy = policyOverride ?? settings.routingPolicy;
     return this.listHealthyEnabledProfiles().filter((profile) => {
       if (policy.mode === 'static-roles' && profile.builtinDefault !== true) {
+        return false;
+      }
+      if (
+        profile.target.kind === 'builtin' &&
+        !isBuiltinTargetAccessCompatible(profile.target)
+      ) {
         return false;
       }
       return checkProfileDenylist(profile, policy) === undefined;

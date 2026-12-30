@@ -140,14 +140,20 @@ export class WorkerService {
     this.syncProfileOverridesToScheduler();
   }
 
-  private syncProfileOverridesToScheduler(): void {
+  private collectProfileOverrides(): Record<string, number> {
     const overrides: Record<string, number> = {};
     for (const profile of this.registry.listProfiles()) {
       if (profile.maxConcurrencyOverride !== undefined) {
         overrides[profile.id] = profile.maxConcurrencyOverride;
       }
     }
-    this.scheduler.setProfileConcurrencyOverrides(overrides);
+    return overrides;
+  }
+
+  private syncProfileOverridesToScheduler(): void {
+    this.scheduler.setProfileConcurrencyOverrides(
+      this.collectProfileOverrides(),
+    );
   }
 
   registerExternalAdapter(adapter: ExternalAgentAdapter): void {
@@ -189,7 +195,6 @@ export class WorkerService {
   async probeAdaptersPublic(
     signal?: AbortSignal,
   ): Promise<readonly ExternalWorkerProbePublic[]> {
-    const summaryBefore = this.registry.renderAgentsMdSummary();
     const entries = [...this.externalAdapters.values()]
       .sort((a, b) => a.backendId.localeCompare(b.backendId, 'en'))
       .map((adapter) => ({
@@ -198,6 +203,7 @@ export class WorkerService {
         seq: ++this.probeSeq,
       }));
     const results: ExternalWorkerProbePublic[] = [];
+    let appliedAnyProbeUpdate = false;
 
     for (const { adapter, generation, seq } of entries) {
       if (signal?.aborted) break;
@@ -222,19 +228,25 @@ export class WorkerService {
       const currentGen = this.adapterGenerations.get(adapter.backendId);
       const currentAdapter = this.externalAdapters.get(adapter.backendId);
       const lastSeq = this.lastAppliedProbeSeq.get(adapter.backendId) ?? 0;
-      if (
-        currentAdapter === adapter &&
-        currentGen === generation &&
-        seq > lastSeq
-      ) {
+
+      // Drop stale result if the adapter was unregistered or replaced while probing.
+      if (currentAdapter !== adapter || currentGen !== generation) {
+        continue;
+      }
+      if (seq > lastSeq) {
         this.lastAppliedProbeSeq.set(adapter.backendId, seq);
         this.lastAdapterProbes.set(adapter.backendId, publicResult);
+        appliedAnyProbeUpdate = true;
+        results.push(publicResult);
+      } else {
+        const newerCached = this.lastAdapterProbes.get(adapter.backendId);
+        if (newerCached) {
+          results.push(newerCached);
+        }
       }
-      results.push(publicResult);
     }
 
-    const summaryAfter = this.registry.renderAgentsMdSummary();
-    if (summaryAfter !== summaryBefore) {
+    if (appliedAnyProbeUpdate) {
       await Promise.resolve(this.deps.onProfilesUpdated?.()).catch(
         () => undefined,
       );
@@ -296,8 +308,10 @@ export class WorkerService {
           : {}),
       };
     });
-    this.scheduler.updateConfig(committed.concurrency);
-    this.syncProfileOverridesToScheduler();
+    this.scheduler.updateConfigAndProfileOverrides(
+      committed.concurrency,
+      this.collectProfileOverrides(),
+    );
     await this.deps.onProfilesUpdated?.();
     return this.getProfilesResponse();
   }
@@ -319,13 +333,17 @@ export class WorkerService {
         concurrency: validated,
       };
     });
-    this.syncProfileOverridesToScheduler();
-    return this.scheduler.updateConfig(committed.concurrency);
+    return this.scheduler.updateConfigAndProfileOverrides(
+      committed.concurrency,
+      this.collectProfileOverrides(),
+    );
   }
 
   syncConcurrencyFromSettings(config: WorkerConcurrencyConfig): void {
-    this.syncProfileOverridesToScheduler();
-    this.scheduler.updateConfig(config);
+    this.scheduler.updateConfigAndProfileOverrides(
+      config,
+      this.collectProfileOverrides(),
+    );
   }
 
   getOccupancySnapshot(): WorkerOccupancySnapshot {

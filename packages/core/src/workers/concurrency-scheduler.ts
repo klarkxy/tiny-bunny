@@ -290,15 +290,38 @@ export class WorkerConcurrencyScheduler {
   setProfileConcurrencyOverrides(
     overrides: Readonly<Record<string, number>>,
   ): void {
+    this.applyProfileOverridesState(overrides);
+    this.drainQueue();
+    this.emitOccupancy();
+  }
+
+  /**
+   * Atomically updates both concurrency limits and profile concurrency overrides before running
+   * a single queue scan, preventing intermediate windows where relaxed overrides mix with stale caps.
+   */
+  updateConfigAndProfileOverrides(
+    next: Partial<WorkerConcurrencyConfig>,
+    overrides: Readonly<Record<string, number>>,
+  ): WorkerConcurrencyConfig {
+    const validated = validateWorkerConcurrencyConfig(next, this.config);
+    this.config = validated;
+    this.applyProfileOverridesState(overrides);
+    this.drainQueue();
+    this.emitOccupancy();
+    return this.getConfig();
+  }
+
+  private applyProfileOverridesState(
+    overrides: Readonly<Record<string, number>>,
+  ): void {
     this.profileOverrides.clear();
+    this.latestProfileRequestOverrides.clear();
     for (const [profileId, limit] of Object.entries(overrides)) {
       const key = profileId.trim();
       if (key && Number.isInteger(limit) && limit >= 1) {
         this.profileOverrides.set(key, limit);
       }
     }
-    this.drainQueue();
-    this.emitOccupancy();
   }
 
   /**
@@ -604,6 +627,11 @@ export class WorkerConcurrencyScheduler {
         const key = bucketKey.slice('model:'.length);
         const exact = this.config.modelLimits[key];
         if (exact !== undefined) return exact;
+        if (key.startsWith('minimax/')) {
+          const aliasKey = `minimax_api/${key.slice('minimax/'.length)}`;
+          const byAlias = this.config.modelLimits[aliasKey];
+          if (byAlias !== undefined) return byAlias;
+        }
         const slash = key.indexOf('/');
         if (slash > 0) {
           const shortKey = key.slice(slash + 1);
@@ -614,10 +642,17 @@ export class WorkerConcurrencyScheduler {
       }
       case 'profile': {
         const key = bucketKey.slice('profile:'.length);
+        const registeredOverride = this.profileOverrides.get(key);
+        // Never allow a saved/request-level override to exceed a tightened registry cap.
+        if (
+          registeredOverride !== undefined &&
+          profileMaxConcurrencyOverride !== undefined
+        ) {
+          return Math.min(registeredOverride, profileMaxConcurrencyOverride);
+        }
         if (profileMaxConcurrencyOverride !== undefined) {
           return profileMaxConcurrencyOverride;
         }
-        const registeredOverride = this.profileOverrides.get(key);
         if (registeredOverride !== undefined) {
           return registeredOverride;
         }

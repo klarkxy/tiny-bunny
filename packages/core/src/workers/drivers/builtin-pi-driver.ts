@@ -4,14 +4,13 @@ import type {
   BuiltinWorkerTargetSpec,
   PermissionReply,
 } from '@tiny-bunny/shared-contract';
-import {
-  NATIVE_BUILTIN_ROLE_NAMES,
-  TINY_BUNNY_ROLE_AGENT_NAMES,
-} from '../../agents/roles.js';
+import { TINY_BUNNY_ROLE_AGENT_NAMES } from '../../agents/roles.js';
 import { canonicalizePathWithExistingAncestor } from '../../data-dir.js';
 import type { TinyBunnyRuntimeHost } from '../../runtime-host.js';
 import { HttpError } from '../../server/validation.js';
 import type {
+  AdapterStreamEvent,
+  CoreScheduleEvent,
   ProcessOwnership,
   WaitingSlotPolicy,
   WorkerDriver,
@@ -22,17 +21,12 @@ import type {
   WorkerRunResult,
   WorkerTurnRequest,
 } from '../contracts.js';
-import { normalizeWorkerProviderId } from '../defaults.js';
+import {
+  normalizeWorkerProviderId,
+  READONLY_BUILTIN_WORKER_AGENTS,
+} from '../defaults.js';
 
-/**
- * Strict set of built-in / custom agents verified to enforce read-only tool ceilings.
- * When `request.access === 'read'`, any agent outside this allowlist is refused.
- */
-export const READONLY_BUILTIN_WORKER_AGENTS = new Set<string>([
-  TINY_BUNNY_ROLE_AGENT_NAMES.planner,
-  NATIVE_BUILTIN_ROLE_NAMES.verifier,
-  NATIVE_BUILTIN_ROLE_NAMES.explore,
-]);
+export { READONLY_BUILTIN_WORKER_AGENTS } from '../defaults.js';
 
 const WRITE_OR_EXEC_TOOL_NAME_RE =
   /^(?:write|edit|multi_edit|bash|shell|exec|run_command|delete|remove|website_deploy|computer_)/iu;
@@ -262,13 +256,65 @@ function isModelSelectionEqual(
   ) {
     return false;
   }
-  if (expected.variant !== undefined && actual.variant !== expected.variant) {
+  if ((actual.variant ?? undefined) !== (expected.variant ?? undefined)) {
     return false;
   }
-  if (expected.effort !== undefined && actual.effort !== expected.effort) {
+  if ((actual.effort ?? undefined) !== (expected.effort ?? undefined)) {
     return false;
   }
   return true;
+}
+
+function safeEmitStreamEvent(
+  hooks: WorkerDriverHooks,
+  event: AdapterStreamEvent,
+): void {
+  try {
+    hooks.onStreamEvent?.(event);
+  } catch {
+    // Isolate observer exceptions so turn resources, locks, and permission bindings never leak.
+  }
+}
+
+function safeEmitScheduleEvent(
+  hooks: WorkerDriverHooks,
+  event: CoreScheduleEvent,
+): void {
+  try {
+    hooks.onScheduleEvent?.(event);
+  } catch {
+    // Isolate observer exceptions so cancellation confirmation always completes cleanly.
+  }
+}
+
+// Shared per-(cliService, sessionId) coordination maps so even multiple driver instances
+// sharing one runtime serialize model mutations and enforce exclusive active-turn ownership.
+const sharedSessionModelLocks = new WeakMap<
+  object,
+  Map<string, Promise<void>>
+>();
+const sharedActiveSessionOwners = new WeakMap<object, Map<string, symbol>>();
+
+function getSessionModelLocksMap(
+  cliService: BuiltinPiCliServiceLike,
+): Map<string, Promise<void>> {
+  let map = sharedSessionModelLocks.get(cliService);
+  if (!map) {
+    map = new Map<string, Promise<void>>();
+    sharedSessionModelLocks.set(cliService, map);
+  }
+  return map;
+}
+
+function getActiveSessionOwnersMap(
+  cliService: BuiltinPiCliServiceLike,
+): Map<string, symbol> {
+  let map = sharedActiveSessionOwners.get(cliService);
+  if (!map) {
+    map = new Map<string, symbol>();
+    sharedActiveSessionOwners.set(cliService, map);
+  }
+  return map;
 }
 
 interface ActiveBuiltinTurnEntry {
@@ -283,6 +329,7 @@ interface ActiveBuiltinTurnEntry {
  *   readback from `cliService.listModels({ sessionId })`, with atomic rollback to the prior
  *   session model on any mismatch or readback failure.
  * - Enforces `access === 'read'` read-only guard on both agent binding and permission requests.
+ * - Enforces exclusive per-session active-turn ownership across the entire turn lifecycle.
  */
 export class BuiltinPiWorkerDriver implements WorkerDriver {
   readonly kind = 'builtin' as const;
@@ -291,7 +338,6 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
 
   private readonly deps: BuiltinPiWorkerDriverDeps;
   private readonly activeTurns = new Map<string, ActiveBuiltinTurnEntry>();
-  private readonly sessionModelLocks = new Map<string, Promise<void>>();
   private disposed = false;
 
   constructor(deps: BuiltinPiWorkerDriverDeps) {
@@ -299,32 +345,80 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
   }
 
   private async acquireSessionModelLock(
+    cliService: BuiltinPiCliServiceLike,
     sessionId: string,
+    signal?: AbortSignal,
   ): Promise<() => void> {
-    const prev = this.sessionModelLocks.get(sessionId) ?? Promise.resolve();
+    if (signal?.aborted) {
+      throw new HttpError(
+        499,
+        'TURN_ABORTED',
+        `Aborted while waiting for session model lock on "${sessionId}".`,
+      );
+    }
+    const locks = getSessionModelLocksMap(cliService);
+    const prev = locks.get(sessionId) ?? Promise.resolve();
     let releaseLock!: () => void;
     const current = new Promise<void>((resolve) => {
       releaseLock = resolve;
     });
     const tail = prev.catch(() => undefined).then(() => current);
-    this.sessionModelLocks.set(sessionId, tail);
-    await prev.catch(() => undefined);
+    locks.set(sessionId, tail);
+
     let released = false;
-    return () => {
+    const release = () => {
       if (released) return;
       released = true;
       releaseLock();
-      if (this.sessionModelLocks.get(sessionId) === tail) {
-        this.sessionModelLocks.delete(sessionId);
+      if (locks.get(sessionId) === tail) {
+        locks.delete(sessionId);
       }
     };
+
+    if (!signal) {
+      await prev.catch(() => undefined);
+      return release;
+    }
+
+    let onAbort: (() => void) | undefined;
+    const abortWait = new Promise<'aborted'>((resolve) => {
+      if (signal.aborted) {
+        resolve('aborted');
+        return;
+      }
+      onAbort = () => resolve('aborted');
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+    try {
+      const outcome = await Promise.race([
+        prev.catch(() => undefined).then(() => 'acquired' as const),
+        abortWait,
+      ]);
+      if (outcome === 'aborted' || signal.aborted) {
+        // Release our node ONLY after `prev` settles so we neither block later waiters nor
+        // let them enter the critical section before `prev` finishes.
+        void prev.catch(() => undefined).finally(() => release());
+        throw new HttpError(
+          499,
+          'TURN_ABORTED',
+          `Aborted while waiting for session model lock on "${sessionId}".`,
+        );
+      }
+      return release;
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    }
   }
 
   private async withSessionModelLock<T>(
+    cliService: BuiltinPiCliServiceLike,
     sessionId: string,
     fn: () => Promise<T>,
   ): Promise<T> {
-    const release = await this.acquireSessionModelLock(sessionId);
+    const release = await this.acquireSessionModelLock(cliService, sessionId);
     try {
       return await fn();
     } finally {
@@ -408,7 +502,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
       'providerId' | 'modelId' | 'variant' | 'effort'
     >,
   ): Promise<VerifiedModelSelectionResult> {
-    return this.withSessionModelLock(sessionId, () =>
+    return this.withSessionModelLock(cliService, sessionId, () =>
       this.selectAndVerifySessionModelUnlocked(cliService, sessionId, target),
     );
   }
@@ -581,14 +675,28 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
     effectiveAccess: 'read' | 'read-write',
     hooks: WorkerDriverHooks,
     turnSignal: AbortSignal,
-  ): () => void {
+  ): {
+    readonly unbind: () => void;
+    readonly switchToFailClosedDenyOnly: () => void;
+  } {
     const rawGate = this.wrapPermissionGate(effectiveAccess, hooks);
+    let denyOnly = false;
+    let unbound = false;
+
     const strictGate: WorkerDriverHooks['requestPermission'] = async (
       permRequest,
       signal,
     ) => {
+      if (denyOnly || unbound || turnSignal.aborted || signal?.aborted) {
+        return 'deny';
+      }
       try {
         const decision = await rawGate(permRequest, signal ?? turnSignal);
+        // Re-check cancellation/unbind AFTER awaiting the hook so a late approval after cancel
+        // can NEVER authorize tool execution!
+        if (denyOnly || unbound || turnSignal.aborted || signal?.aborted) {
+          return 'deny';
+        }
         return decision === 'allow-once' ? 'allow-once' : 'deny';
       } catch {
         return 'deny';
@@ -596,7 +704,20 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
     };
 
     if (this.deps.bindSessionPermissionHandler) {
-      return this.deps.bindSessionPermissionHandler(sessionId, strictGate);
+      const releaseHostBinding = this.deps.bindSessionPermissionHandler(
+        sessionId,
+        strictGate,
+      );
+      return {
+        unbind: () => {
+          if (unbound) return;
+          unbound = true;
+          releaseHostBinding();
+        },
+        switchToFailClosedDenyOnly: () => {
+          denyOnly = true;
+        },
+      };
     }
 
     if (
@@ -606,6 +727,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
       const watchAbort = new AbortController();
       const watchEvents = cliService.watchEvents.bind(cliService);
       const replyPermission = cliService.replyPermission.bind(cliService);
+      const inFlightReqIds = new Set<string>();
       void (async () => {
         try {
           for await (const event of watchEvents(watchAbort.signal)) {
@@ -627,7 +749,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
               typeof payload.requestId === 'string'
                 ? payload.requestId.trim()
                 : '';
-            if (!requestId) continue;
+            if (!requestId || inFlightReqIds.has(requestId)) continue;
             const agentName =
               typeof payload.agentName === 'string' && payload.agentName.trim()
                 ? payload.agentName.trim()
@@ -649,32 +771,46 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
                 ? payload.reason.trim()
                 : undefined;
 
-            const decision = await strictGate(
-              {
-                requestId,
-                toolName,
-                target,
-                action: toolName,
-                ...(reason ? { reason } : {}),
-                ...(ruleContents.length > 1 ? { items: ruleContents } : {}),
-              },
-              turnSignal,
-            );
-            await replyPermission({
-              name: agentName,
-              requestId,
-              reply:
-                decision === 'allow-once'
-                  ? RuntimePermissionReply.AllowOnce
-                  : RuntimePermissionReply.Deny,
-            }).catch(() => undefined);
+            inFlightReqIds.add(requestId);
+            void (async () => {
+              try {
+                const decision = await strictGate(
+                  {
+                    requestId,
+                    toolName,
+                    target,
+                    action: toolName,
+                    ...(reason ? { reason } : {}),
+                    ...(ruleContents.length > 1 ? { items: ruleContents } : {}),
+                  },
+                  turnSignal,
+                );
+                await replyPermission({
+                  name: agentName,
+                  requestId,
+                  reply:
+                    decision === 'allow-once'
+                      ? RuntimePermissionReply.AllowOnce
+                      : RuntimePermissionReply.Deny,
+                }).catch(() => undefined);
+              } finally {
+                inFlightReqIds.delete(requestId);
+              }
+            })();
           }
         } catch {
           // Stopped on abort or runtime close.
         }
       })();
-      return () => {
-        watchAbort.abort();
+      return {
+        unbind: () => {
+          if (unbound) return;
+          unbound = true;
+          watchAbort.abort();
+        },
+        switchToFailClosedDenyOnly: () => {
+          denyOnly = true;
+        },
       };
     }
 
@@ -710,6 +846,13 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
         `Builtin worker turn "${request.runId}" was aborted before initialization.`,
       );
     }
+    if (this.activeTurns.has(request.runId)) {
+      throw new HttpError(
+        409,
+        'DUPLICATE_RUN_ID',
+        `Builtin worker runId "${request.runId}" is already active.`,
+      );
+    }
 
     const effectiveAccess =
       request.access === 'read' || request.target.access === 'read'
@@ -726,53 +869,93 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
     let runtimeAbortPromise:
       | Promise<{ readonly confirmed: boolean }>
       | undefined;
+    let lastAbortResult: { readonly confirmed: boolean } | undefined;
 
     let cliService: BuiltinPiCliServiceLike | undefined;
     let boundSessionId: string | undefined;
+    let releaseSessionOwnership: (() => void) | undefined;
+    let permissionBinding:
+      | {
+          readonly unbind: () => void;
+          readonly switchToFailClosedDenyOnly: () => void;
+        }
+      | undefined;
+    let releaseSessionLock: (() => void) | undefined;
+
+    let turnEntry!: ActiveBuiltinTurnEntry;
+    const onExternalAbort = () => {
+      void cancelRuntime('signal_aborted', { allowRetry: true });
+    };
+
+    const releaseAllTurnResources = () => {
+      if (request.signal) {
+        request.signal.removeEventListener('abort', onExternalAbort);
+      }
+      permissionBinding?.unbind();
+      releaseSessionLock?.();
+      releaseSessionOwnership?.();
+      if (this.activeTurns.get(request.runId) === turnEntry) {
+        this.activeTurns.delete(request.runId);
+      }
+    };
 
     const cancelRuntime = (
       reason?: string,
+      options?: { readonly allowRetry?: boolean },
     ): Promise<{ readonly confirmed: boolean }> => {
       controller.abort();
+      permissionBinding?.switchToFailClosedDenyOnly();
       if (!runtimeStarted || runtimeTerminated) {
         return Promise.resolve({ confirmed: true });
       }
       if (!cliService || !boundSessionId) {
         return Promise.resolve({ confirmed: false });
       }
-      if (!runtimeAbortPromise) {
-        const activeCli = cliService;
-        const activeSessionId = boundSessionId;
-        runtimeAbortPromise = activeCli
-          .abortSession({
-            id: activeSessionId,
-            reason: reason ?? 'cancelled',
-          })
-          .then((res) => ({ confirmed: res?.success === true }))
-          .catch(() => ({ confirmed: false }));
+      if (runtimeAbortPromise) {
+        return runtimeAbortPromise;
       }
-      return runtimeAbortPromise;
+      if (lastAbortResult && !options?.allowRetry) {
+        return Promise.resolve(lastAbortResult);
+      }
+      const activeCli = cliService;
+      const activeSessionId = boundSessionId;
+      const attempt = activeCli
+        .abortSession({
+          id: activeSessionId,
+          reason: reason ?? 'cancelled',
+        })
+        .then((res) => {
+          const confirmed = res?.success === true;
+          lastAbortResult = { confirmed };
+          if (confirmed) {
+            runtimeTerminated = true;
+            releaseAllTurnResources();
+          }
+          if (runtimeAbortPromise === attempt) {
+            runtimeAbortPromise = undefined;
+          }
+          return { confirmed };
+        })
+        .catch(() => {
+          lastAbortResult = { confirmed: false };
+          if (runtimeAbortPromise === attempt) {
+            runtimeAbortPromise = undefined;
+          }
+          return { confirmed: false };
+        });
+      runtimeAbortPromise = attempt;
+      return attempt;
     };
 
-    const turnEntry: ActiveBuiltinTurnEntry = {
+    turnEntry = {
       controller,
-      cancelRuntime,
+      cancelRuntime: (reason) => cancelRuntime(reason, { allowRetry: true }),
     };
     this.activeTurns.set(request.runId, turnEntry);
 
-    const onExternalAbort = () => {
-      void cancelRuntime('signal_aborted');
-    };
     if (request.signal) {
       request.signal.addEventListener('abort', onExternalAbort, { once: true });
     }
-
-    const cleanupInitRegistration = () => {
-      if (request.signal) {
-        request.signal.removeEventListener('abort', onExternalAbort);
-      }
-      this.activeTurns.delete(request.runId);
-    };
 
     const assertStillActive = () => {
       if (this.disposed) {
@@ -792,8 +975,6 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
     };
 
     let verified: VerifiedModelSelectionResult;
-    let unbindPermission: (() => void) | undefined;
-    let releaseSessionLock: (() => void) | undefined;
 
     try {
       cliService = await this.resolveCliService();
@@ -846,9 +1027,10 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
             `Session "${requestedSessionId}" is bound to agent "${actualAgent}", not requested "${explicitRequestedAgent}".`,
           );
         }
-        const actualWorkspace = inspected.session.workspaceDir?.trim();
+        const actualWorkspace = inspected.session.workspaceDir;
         if (
-          !actualWorkspace ||
+          typeof actualWorkspace !== 'string' ||
+          actualWorkspace.trim().length === 0 ||
           normalizeWorkspaceForCompare(actualWorkspace) !==
             normalizeWorkspaceForCompare(request.workspaceDir)
         ) {
@@ -877,9 +1059,32 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
         assertStillActive();
       }
 
+      // Claim exclusive active-turn ownership for this `(cliService, sessionId)` across the
+      // ENTIRE turn lifecycle so concurrent turns can never overwrite/unbind our permission gate.
+      const sessionOwners = getActiveSessionOwnersMap(cliService);
+      if (sessionOwners.has(boundSessionId)) {
+        throw new HttpError(
+          409,
+          'SESSION_BUSY',
+          `Builtin worker session "${boundSessionId}" already has an active turn in progress.`,
+        );
+      }
+      const ownerToken = Symbol('session-turn-owner');
+      const claimedSessionId = boundSessionId;
+      sessionOwners.set(claimedSessionId, ownerToken);
+      releaseSessionOwnership = () => {
+        if (sessionOwners.get(claimedSessionId) === ownerToken) {
+          sessionOwners.delete(claimedSessionId);
+        }
+      };
+
       // Hold the per-session model lock across select+verify AND initial sendMessage submission
       // so concurrent model writes cannot interleave before this turn is submitted.
-      releaseSessionLock = await this.acquireSessionModelLock(boundSessionId);
+      releaseSessionLock = await this.acquireSessionModelLock(
+        cliService,
+        boundSessionId,
+        controller.signal,
+      );
       assertStillActive();
 
       verified = await this.selectAndVerifySessionModelUnlocked(
@@ -890,7 +1095,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
       assertStillActive();
 
       // Bind scoped single-source permission gate BEFORE sending the turn to runtime.
-      unbindPermission = this.bindScopedPermissionGate(
+      permissionBinding = this.bindScopedPermissionGate(
         cliService,
         boundSessionId,
         effectiveAccess,
@@ -898,23 +1103,20 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
         controller.signal,
       );
       assertStillActive();
+
+      // Emit session.ready safely INSIDE the init cleanup boundary with observer throw isolation.
+      safeEmitStreamEvent(hooks, {
+        type: 'session.ready',
+        sessionId: boundSessionId,
+        model: `${verified.effectiveModel.providerId}/${verified.effectiveModel.modelId}`,
+      });
     } catch (error) {
-      unbindPermission?.();
-      releaseSessionLock?.();
-      cleanupInitRegistration();
+      releaseAllTurnResources();
       throw error;
     }
 
     const activeCliService = cliService;
     const activeSessionId = boundSessionId;
-    const activeUnbindPermission = unbindPermission;
-    const activeReleaseSessionLock = releaseSessionLock;
-
-    hooks.onStreamEvent?.({
-      type: 'session.ready',
-      sessionId: activeSessionId,
-      model: `${verified.effectiveModel.providerId}/${verified.effectiveModel.modelId}`,
-    });
 
     const done = (async (): Promise<WorkerRunResult> => {
       let iterator:
@@ -923,10 +1125,58 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
         | undefined;
       let resolveAbort: (() => void) | undefined;
 
+      const abortPromise = new Promise<'aborted'>((resolve) => {
+        if (controller.signal.aborted) {
+          resolve('aborted');
+          return;
+        }
+        resolveAbort = () => resolve('aborted');
+        controller.signal.addEventListener('abort', resolveAbort, {
+          once: true,
+        });
+      });
+
+      const handleCancelledOutcome = async (
+        reason: string,
+      ): Promise<WorkerRunResult> => {
+        const { confirmed } = await cancelRuntime(reason);
+        if (confirmed) {
+          runtimeTerminated = true;
+          safeEmitStreamEvent(hooks, {
+            type: 'turn.finished',
+            status: 'aborted',
+          });
+          return {
+            runId: request.runId,
+            status: 'aborted',
+            sessionId: activeSessionId,
+            effectiveModel: verified.effectiveModel,
+          };
+        }
+        const error =
+          'Runtime did not confirm aborting builtin worker turn; session remains fail-closed.';
+        safeEmitStreamEvent(hooks, {
+          type: 'turn.finished',
+          status: 'failed',
+          error,
+        });
+        return {
+          runId: request.runId,
+          status: 'failed',
+          error,
+          sessionId: activeSessionId,
+          effectiveModel: verified.effectiveModel,
+        };
+      };
+
       try {
         if (controller.signal.aborted || this.disposed) {
-          activeReleaseSessionLock?.();
-          hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
+          runtimeTerminated = true;
+          releaseSessionLock?.();
+          safeEmitStreamEvent(hooks, {
+            type: 'turn.finished',
+            status: 'aborted',
+          });
           return {
             runId: request.runId,
             status: 'aborted',
@@ -937,28 +1187,49 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
 
         runtimeStarted = true;
         let opened: Awaited<ReturnType<BuiltinPiCliServiceLike['sendMessage']>>;
+        const sendPromise = activeCliService.sendMessage({
+          id: activeSessionId,
+          content: request.prompt,
+          turnId: request.runId,
+        });
         try {
-          opened = await activeCliService.sendMessage({
-            id: activeSessionId,
-            content: request.prompt,
-            turnId: request.runId,
-          });
+          const raceResult = await Promise.race([
+            sendPromise.then((res) => ({ kind: 'sent' as const, res })),
+            abortPromise.then(() => ({ kind: 'aborted' as const })),
+          ]);
+          if (raceResult.kind === 'aborted') {
+            // Ensure a late-resolving sendMessage cleans up its iterator and aborts runtime.
+            void sendPromise
+              .then((lateRes) => {
+                if (lateRes.ok) {
+                  try {
+                    const lateIter =
+                      Symbol.asyncIterator in lateRes.source
+                        ? lateRes.source[Symbol.asyncIterator]()
+                        : lateRes.source[Symbol.iterator]();
+                    if (lateIter.return) {
+                      void Promise.resolve(lateIter.return()).catch(
+                        () => undefined,
+                      );
+                    }
+                  } catch {
+                    // ignore iterator close failures
+                  }
+                }
+                return cancelRuntime('late_send_aborted');
+              })
+              .catch(() => undefined);
+            return await handleCancelledOutcome('send_aborted');
+          }
+          opened = raceResult.res;
         } catch (error) {
           if (controller.signal.aborted) {
-            await cancelRuntime('send_aborted');
-            runtimeTerminated = true;
-            hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
-            return {
-              runId: request.runId,
-              status: 'aborted',
-              sessionId: activeSessionId,
-              effectiveModel: verified.effectiveModel,
-            };
+            return await handleCancelledOutcome('send_aborted');
           }
           runtimeTerminated = true;
           const message =
             error instanceof Error ? error.message : String(error);
-          hooks.onStreamEvent?.({
+          safeEmitStreamEvent(hooks, {
             type: 'turn.finished',
             status: 'failed',
             error: message,
@@ -971,13 +1242,13 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
             effectiveModel: verified.effectiveModel,
           };
         } finally {
-          activeReleaseSessionLock?.();
+          releaseSessionLock?.();
         }
 
         if (!opened.ok) {
           runtimeTerminated = true;
           const error = `${opened.body.key}: ${opened.body.message}`;
-          hooks.onStreamEvent?.({
+          safeEmitStreamEvent(hooks, {
             type: 'turn.finished',
             status: 'failed',
             error,
@@ -1000,47 +1271,22 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
             ? source[Symbol.asyncIterator]()
             : source[Symbol.iterator]();
 
-        const abortPromise = new Promise<'aborted'>((resolve) => {
-          if (controller.signal.aborted) {
-            resolve('aborted');
-            return;
-          }
-          resolveAbort = () => resolve('aborted');
-          controller.signal.addEventListener('abort', resolveAbort, {
-            once: true,
-          });
-        });
-
         while (true) {
           if (controller.signal.aborted) {
-            await cancelRuntime('aborted');
-            hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
-            return {
-              runId: request.runId,
-              status: 'aborted',
-              sessionId: activeSessionId,
-              effectiveModel: verified.effectiveModel,
-            };
+            return await handleCancelledOutcome('aborted');
           }
           const step = await Promise.race([
             Promise.resolve(iterator.next()),
             abortPromise,
           ]);
           if (step === 'aborted' || controller.signal.aborted) {
-            await cancelRuntime('aborted');
-            hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
-            return {
-              runId: request.runId,
-              status: 'aborted',
-              sessionId: activeSessionId,
-              effectiveModel: verified.effectiveModel,
-            };
+            return await handleCancelledOutcome('aborted');
           }
           if (step.done) break;
           const update = extractStreamUpdate(step.value);
           if (update.error) {
             runtimeTerminated = true;
-            hooks.onStreamEvent?.({
+            safeEmitStreamEvent(hooks, {
               type: 'turn.finished',
               status: 'failed',
               error: update.error,
@@ -1055,7 +1301,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           }
           if (update.textDelta) {
             streamedText += update.textDelta;
-            hooks.onStreamEvent?.({
+            safeEmitStreamEvent(hooks, {
               type: 'text.delta',
               text: update.textDelta,
             });
@@ -1069,12 +1315,14 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           }
         }
 
-        runtimeTerminated = true;
         const text = (finalText || streamedText).trim();
         if (!streamCompleted) {
+          // Premature EOF does not guarantee runtime finished; attempt runtime abort so no
+          // runaway execution persists without a fail-closed permission guard.
+          await cancelRuntime('premature_eof');
           const error =
             'Builtin worker response stream ended prematurely without [DONE] completion frame.';
-          hooks.onStreamEvent?.({
+          safeEmitStreamEvent(hooks, {
             type: 'turn.finished',
             status: 'failed',
             ...(text ? { text } : {}),
@@ -1090,7 +1338,8 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           };
         }
 
-        hooks.onStreamEvent?.({
+        runtimeTerminated = true;
+        safeEmitStreamEvent(hooks, {
           type: 'turn.finished',
           status: 'completed',
           ...(text ? { text } : {}),
@@ -1104,18 +1353,12 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
         };
       } catch (error) {
         if (controller.signal.aborted) {
-          await cancelRuntime('aborted');
-          hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
-          return {
-            runId: request.runId,
-            status: 'aborted',
-            sessionId: activeSessionId,
-            effectiveModel: verified.effectiveModel,
-          };
+          return await handleCancelledOutcome('aborted');
         }
-        runtimeTerminated = true;
+        // Local stream read failure does not prove runtime stopped: attempt abort before releasing.
+        await cancelRuntime('stream_error');
         const message = error instanceof Error ? error.message : String(error);
-        hooks.onStreamEvent?.({
+        safeEmitStreamEvent(hooks, {
           type: 'turn.finished',
           status: 'failed',
           error: message,
@@ -1132,11 +1375,24 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           controller.signal.removeEventListener('abort', resolveAbort);
         }
         if (iterator?.return) {
-          void Promise.resolve(iterator.return()).catch(() => undefined);
+          try {
+            void Promise.resolve(iterator.return()).catch(() => undefined);
+          } catch {
+            // Ignore synchronous iterator.return() failures so cleanup always finishes.
+          }
         }
-        activeUnbindPermission?.();
-        activeReleaseSessionLock?.();
-        cleanupInitRegistration();
+        releaseSessionLock?.();
+        if (runtimeTerminated) {
+          releaseAllTurnResources();
+        } else {
+          // Unconfirmed termination: keep fail-closed deny-only permission guard, exclusive
+          // session ownership, and activeTurns retry entry until a subsequent cancel()/dispose()
+          // confirms runtime exit.
+          permissionBinding?.switchToFailClosedDenyOnly();
+          if (request.signal) {
+            request.signal.removeEventListener('abort', onExternalAbort);
+          }
+        }
       }
     })();
 
@@ -1145,14 +1401,16 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
       sessionId: activeSessionId,
       done,
       cancel: async (reason?: string) => {
-        hooks.onScheduleEvent?.({
+        safeEmitScheduleEvent(hooks, {
           type: 'run.cancelling',
           runId: request.runId,
           ...(reason ? { reason } : {}),
         });
-        const { confirmed } = await cancelRuntime(reason ?? 'cancelled');
+        const { confirmed } = await cancelRuntime(reason ?? 'cancelled', {
+          allowRetry: true,
+        });
         await done.catch(() => undefined);
-        hooks.onScheduleEvent?.({
+        safeEmitScheduleEvent(hooks, {
           type: 'run.aborted',
           runId: request.runId,
           confirmed,
@@ -1169,6 +1427,5 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
     await Promise.allSettled(
       active.map((entry) => entry.cancelRuntime(reason)),
     );
-    this.activeTurns.clear();
   }
 }

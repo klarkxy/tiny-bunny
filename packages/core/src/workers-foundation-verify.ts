@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -134,15 +135,19 @@ const HOST_ISOLATION_ENV_KEYS = [
   'GIT_PREFIX',
   'GIT_CONFIG_PARAMETERS',
   'GIT_CONFIG_COUNT',
-  'GIT_CONFIG_GLOBAL',
-  'GIT_CONFIG_SYSTEM',
 ] as const;
+
+let isolatedGitConfigPath: string | undefined;
 
 function buildCleanGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of HOST_ISOLATION_ENV_KEYS) {
     delete env[key];
   }
+  if (isolatedGitConfigPath) {
+    env.GIT_CONFIG_GLOBAL = isolatedGitConfigPath;
+  }
+  env.GIT_CONFIG_NOSYSTEM = '1';
   return env;
 }
 
@@ -1615,7 +1620,7 @@ async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
 
   // 5. Crash-recovery PID-reuse guard on `active-runs.json`.
   const killedPids: number[] = [];
-  const alivePids = new Set<number>([40001, 40002, 40003]);
+  const alivePids = new Set<number>([40001, 40002, 40003, 40004]);
   const fakePm = new WindowsSafeProcessManager({
     dataDir: path.join(dataDir, 'pid-reuse-test'),
     pidStartTimeToleranceMs: 2_000,
@@ -1624,6 +1629,7 @@ async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
       if (pid === 40001) return 1_700_000_060_000; // Reused PID: 60s newer than persisted!
       if (pid === 40002) return 1_700_000_000_500; // Matches persisted within tolerance
       if (pid === 40003) return 1_700_000_000_100; // Pooled daemon matching start time
+      if (pid === 40004) return 1_700_000_000_000; // Legacy record missing processStartTimeSource
       return undefined;
     },
     killProcessTree: async (pid) => {
@@ -1641,6 +1647,7 @@ async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
           runId: 'reused-pid-run',
           pid: 40001,
           processStartTimeMs: 1_700_000_000_000,
+          processStartTimeSource: 'os',
           ownership: 'per-run',
           startedAt: new Date(1_700_000_000_000).toISOString(),
         },
@@ -1648,6 +1655,7 @@ async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
           runId: 'legit-orphan-run',
           pid: 40002,
           processStartTimeMs: 1_700_000_000_000,
+          processStartTimeSource: 'os',
           ownership: 'per-session',
           startedAt: new Date(1_700_000_000_000).toISOString(),
         },
@@ -1655,13 +1663,22 @@ async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
           runId: 'pooled-survivor',
           pid: 40003,
           processStartTimeMs: 1_700_000_000_000,
+          processStartTimeSource: 'os',
           ownership: 'pooled-daemon',
+          startedAt: new Date(1_700_000_000_000).toISOString(),
+        },
+        {
+          runId: 'legacy-unknown-source',
+          pid: 40004,
+          processStartTimeMs: 1_700_000_000_000,
+          ownership: 'per-run',
           startedAt: new Date(1_700_000_000_000).toISOString(),
         },
         {
           runId: 'already-dead',
           pid: 49999,
           processStartTimeMs: 1_700_000_000_000,
+          processStartTimeSource: 'os',
           ownership: 'per-run',
           startedAt: new Date(1_700_000_000_000).toISOString(),
         },
@@ -1674,7 +1691,7 @@ async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
   assert.deepEqual(
     killedPids,
     [40002],
-    'Must ONLY kill verified non-pooled orphan',
+    'Must ONLY kill OS-verified non-pooled orphan',
   );
   assert.equal(
     recovery.find((a) => a.runId === 'reused-pid-run')?.outcome,
@@ -1689,9 +1706,14 @@ async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
     'skipped-pooled-daemon',
   );
   assert.equal(
+    recovery.find((a) => a.runId === 'legacy-unknown-source')?.outcome,
+    'skipped-start-time-unverifiable',
+  );
+  assert.equal(
     recovery.find((a) => a.runId === 'already-dead')?.outcome,
     'already-exited',
   );
+  await fakePm.disposeAll();
 }
 
 async function testBuiltinPiDriverReadbackAndReadonly(): Promise<void> {
@@ -2381,6 +2403,14 @@ async function testCoreHttpWorkerRoutesAndDtoHygiene(
       }
       return origEmit(payload);
     };
+    // Seed mirrored occupancy = 1 before stopping to verify stopTask clears it immediately (b90baa826ef9 / 17063ab3b9a0).
+    server.engine.workers.scheduler.setExternalOccupancy('native-bunny', {
+      global: 1,
+    });
+    assert.equal(
+      server.engine.workers.getOccupancySnapshot().globalMirroredActive,
+      1,
+    );
     await server.engine.stopTask('task-cancel-probe');
     assert.ok(
       observedLabels.includes('running:正在停止…'),
@@ -2390,7 +2420,6 @@ async function testCoreHttpWorkerRoutesAndDtoHygiene(
       server.engine.getTaskWorkerState('task-cancel-probe'),
       'stopped',
     );
-    // Verify P2 17063ab3b9a0: stopping native task clears native-bunny mirrored occupancy immediately.
     assert.equal(
       server.engine.workers.getOccupancySnapshot().globalMirroredActive,
       0,
@@ -2596,6 +2625,103 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       branchStillThere.includes('worker/run-b/coder'),
       'Unrelated branch worker/run-b/coder must be preserved on ownership mismatch',
     );
+
+    // P0 dd820035fe17 (recheck): missing dir externally pruned + reused branch name MUST fail even with force=true!
+    const reusedWt = wm.createWorktree({
+      ownerId: 'reuse-a',
+      label: 'task',
+      sourcePath: repoDir,
+    });
+    rmSync(reusedWt.path, { recursive: true, force: true });
+    runGitChecked(repoDir, ['worktree', 'prune']);
+    runGitChecked(repoDir, ['branch', '-D', reusedWt.branch]);
+    // Another task reuses the exact same branch name on a new commit.
+    runGitChecked(repoDir, ['branch', reusedWt.branch]);
+    assert.throws(
+      () =>
+        wm.cleanupWorktree({
+          kind: 'share',
+          path: reusedWt.path,
+          sourcePath: repoDir,
+          branch: reusedWt.branch,
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+          force: true,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'WORKSPACE_OWNERSHIP_MISMATCH',
+    );
+    assert.ok(
+      runGitChecked(repoDir, ['branch', '--list', reusedWt.branch]).includes(
+        reusedWt.branch,
+      ),
+      'Reused branch must NOT be deleted when live git worktree no longer binds it',
+    );
+
+    // P0 952e4a7c4ea0: missing detached-HEAD worktree with unique commit MUST block non-force cleanup,
+    // and targeted missing-dir cleanup MUST NOT prune unrelated missing worktrees!
+    const detMissingWt = wm.createWorktree({
+      ownerId: 'det-miss',
+      label: 'one',
+      sourcePath: repoDir,
+    });
+    const otherMissingWt = wm.createWorktree({
+      ownerId: 'det-miss',
+      label: 'two',
+      sourcePath: repoDir,
+    });
+    runGitChecked(detMissingWt.path, ['switch', '--detach']);
+    writeFileSync(path.join(detMissingWt.path, 'det-only.txt'), 'x\n', 'utf8');
+    runGitChecked(detMissingWt.path, ['add', 'det-only.txt']);
+    runGitChecked(detMissingWt.path, ['commit', '-m', 'detached-missing-only']);
+    rmSync(detMissingWt.path, { recursive: true, force: true });
+    rmSync(otherMissingWt.path, { recursive: true, force: true });
+    assert.throws(
+      () =>
+        wm.cleanupWorktree({
+          kind: 'share',
+          path: detMissingWt.path,
+          sourcePath: repoDir,
+          baseRevision: detMissingWt.baseRevision,
+          branch: detMissingWt.branch,
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
+    );
+    // Force cleanup of detMissingWt removes ONLY detMissingWt and leaves otherMissingWt intact in git worktree list!
+    wm.cleanupWorktree({
+      kind: 'share',
+      path: detMissingWt.path,
+      sourcePath: repoDir,
+      baseRevision: detMissingWt.baseRevision,
+      branch: detMissingWt.branch,
+      lifecycle: 'retained',
+      hasActiveOwner: false,
+      force: true,
+    });
+    const porcelainAfter = runGitChecked(repoDir, [
+      'worktree',
+      'list',
+      '--porcelain',
+    ]);
+    assert.ok(
+      porcelainAfter
+        .toLowerCase()
+        .includes(path.basename(otherMissingWt.path).toLowerCase()),
+      'Targeted missing-worktree removal must NOT prune unrelated missing worktrees',
+    );
+    wm.cleanupWorktree({
+      kind: 'share',
+      path: otherMissingWt.path,
+      sourcePath: repoDir,
+      baseRevision: otherMissingWt.baseRevision,
+      branch: otherMissingWt.branch,
+      lifecycle: 'retained',
+      hasActiveOwner: false,
+      force: true,
+    });
   }
 
   // 3. P1 6da538463e66 + P2 scheduler hardening (observer throw isolation, dispose resume, sync abort, snapshot override).
@@ -3010,7 +3136,16 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
 
     abortCalls = 0;
     abortSuccess = false;
-    const rejectAbortHandle = await sigDriver.startTurn(
+    let sessionSeq = 0;
+    const rejectAbortCli: BuiltinPiCliServiceLike = {
+      ...makeMockCli(hangingStream),
+      createSession: async () => ({ sessionId: `sess-abort-${++sessionSeq}` }),
+    };
+    const rejectAbortDriver = new BuiltinPiWorkerDriver({
+      getCliService: async () => rejectAbortCli,
+      bindSessionPermissionHandler: () => () => undefined,
+    });
+    const rejectAbortHandle = await rejectAbortDriver.startTurn(
       {
         runId: 'abort-false-run',
         profileId: 'builtin:planner',
@@ -3029,8 +3164,19 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     const cancelRes = await rejectAbortHandle.cancel('stop');
     assert.equal(cancelRes.confirmed, false);
     assert.equal(abortCalls, 1);
+    const unconfirmedDone = await rejectAbortHandle.done;
+    assert.equal(
+      unconfirmedDone.status,
+      'failed',
+      'Unconfirmed abortSession({success:false}) must resolve done as failed, NOT aborted',
+    );
+    // Retrying cancel() once runtime accepts abort MUST succeed and release session ownership!
+    abortSuccess = true;
+    const retryCancelRes = await rejectAbortHandle.cancel('retry-stop');
+    assert.equal(retryCancelRes.confirmed, true);
+    assert.equal(abortCalls, 2);
 
-    // P1 b05c61f79d87 end-to-end CoreState permission interception (never leaks to Bunny cards!).
+    // P1 b05c61f79d87 + a5763400e403 + 48b8a9f57231 + 4c4053ad83b2 end-to-end CoreState checks!
     const permDir = path.join(dataDir, 'core-perm-intercept');
     mkdirSync(permDir, { recursive: true });
     const permServer = await startCoreServer({
@@ -3051,10 +3197,16 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
       },
     });
     try {
-      let hookCalled = false;
+      const receivedPermReqs: Array<{ readonly requestId: string }> = [];
+      let releasePendingPerm!: () => void;
+      const pendingPermGate = new Promise<void>((resolve) => {
+        releasePendingPerm = resolve;
+      });
       const permCli: BuiltinPiCliServiceLike = {
         ...makeMockCli(() => ({
           async *[Symbol.asyncIterator]() {
+            // Fire pending Worker permission.ask AND immediately fire a second unrelated Bunny event;
+            // Core's global event pump MUST NOT block on the pending Worker human approval (48b8a9f57231)!
             await permServer.engine.handleRuntimeGlobalEvent({
               type: 'permission.ask',
               payload: {
@@ -3065,9 +3217,24 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
                 toolDescription: 'rm -rf /tmp/x',
               },
             });
+            await permServer.engine.handleRuntimeGlobalEvent({
+              type: 'permission.ask',
+              payload: {
+                requestId: 'req-bunny-unblocked',
+                sessionId: 'sess-bunny-other',
+                agentName: 'bunny',
+                toolName: 'read',
+                toolDescription: 'README.md',
+              },
+            });
+            releasePendingPerm();
+            await waitForCondition(() => permReplies.length >= 1, 2_000);
             yield { dataJson: '[DONE]' };
           },
         })),
+        getSession: async () => ({
+          session: { agentName: 'worker-lite', workspaceDir: wsA },
+        }),
       };
       const scopedDriver = new BuiltinPiWorkerDriver({
         getCliService: async () => permCli,
@@ -3095,20 +3262,53 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
           },
         },
         {
+          // P1 4c4053ad83b2: throwing session.ready observer must be isolated and NOT leak locks/bindings!
+          onStreamEvent: (ev) => {
+            if (ev.type === 'session.ready') throw new Error('observer boom');
+          },
           requestPermission: async (req) => {
-            hookCalled = true;
-            assert.equal(req.requestId, 'req-worker-1');
+            receivedPermReqs.push({ requestId: req.requestId });
+            await pendingPermGate;
             return 'deny';
           },
         },
       );
+      // P1 a5763400e403: concurrent turn targeting the same active sessionId MUST be rejected with SESSION_BUSY!
+      await assert.rejects(
+        scopedDriver.startTurn(
+          {
+            runId: 'worker-perm-concurrent-collision',
+            profileId: 'builtin:worker',
+            prompt: 'steal session',
+            workspaceDir: wsA,
+            access: 'read-write',
+            sessionId: 'sess-new',
+            target: {
+              kind: 'builtin',
+              providerId: 'minimax',
+              modelId: 'MiniMax-M2.7',
+            },
+          },
+          { requestPermission: async () => 'allow-once' },
+        ),
+        (err: unknown) =>
+          err instanceof HttpError && err.code === 'SESSION_BUSY',
+      );
       await h.done;
-      assert.equal(hookCalled, true, 'Worker hooks.requestPermission must run');
+      // Assert outside the hook so assertion errors propagate cleanly (29a65aa3f381).
+      assert.equal(receivedPermReqs.length, 1);
+      assert.equal(receivedPermReqs[0]?.requestId, 'req-worker-1');
       assert.equal(permReplies.length, 1);
+      const cards = permServer.engine.getSnapshot().state.cards;
       assert.equal(
-        permServer.engine.getSnapshot().state.cards.length,
-        0,
+        cards.some((c) => c.id === 'req-worker-1'),
+        false,
         'Worker permission request must NOT leak as generic Bunny permission card',
+      );
+      assert.equal(
+        cards.some((c) => c.id === 'req-bunny-unblocked'),
+        true,
+        'Unrelated Bunny permission event must be processed without blocking on pending Worker approval',
       );
     } finally {
       await permServer.close();
@@ -3252,7 +3452,7 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     const staticFallback = rtr.resolve({ roleHint: 'worker' });
     assert.equal(staticFallback.ok, false);
 
-    // Security P2 ddab6c9d437b: probe reason & thrown error NEVER leak local host paths!
+    // Security P2 ddab6c9d437b: backslash AND forward-slash host paths NEVER leak in public probe!
     const leakyProbe = toPublicExternalWorkerProbe({
       backendId: 'acp:claude',
       available: false,
@@ -3267,6 +3467,18 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     assert.equal('resolvedExecutable' in leakyProbe, false);
     assert.equal(leakyProbe.reason?.includes('secret'), false);
     assert.equal(leakyProbe.reason?.includes('claude.exe'), false);
+    const leakyFwdSlashProbe = toPublicExternalWorkerProbe({
+      backendId: 'acp:claude',
+      available: false,
+      healthy: false,
+      authStatus: 'unknown',
+      supportsDynamicModel: false,
+      supportsEffort: false,
+      reason: 'spawn C:/Users/alice/bin/tool.exe ENOENT',
+      checkedAt: new Date().toISOString(),
+    });
+    assert.equal(leakyFwdSlashProbe.reason?.includes('alice'), false);
+    assert.equal(leakyFwdSlashProbe.reason?.includes('tool.exe'), false);
   }
 
   // 6. ProcessManager P2s (pre-entry flags, quoted args with spaces, dotted win32 bin, pooled-daemon cancel fail, retained records).
@@ -3370,14 +3582,17 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     await pmExited.disposeAll();
   }
 
-  // 7. Defaults P2s (9e134b674d57, 044b848ea837, 98c8f66a3bd0, c3f67642b6b0).
+  // 7. Defaults P2s (9e134b674d57, bfb6e43167ba, 044b848ea837, 98c8f66a3bd0, c3f67642b6b0).
   {
     const normalizedConc = validateWorkerConcurrencyConfig({
       providerAuthLimits: { 'minimax_api:api-key': 1 },
       modelLimits: { 'minimax_api/MiniMax-M2.7': 1 },
     });
     assert.equal(normalizedConc.providerAuthLimits['minimax:api-key'], 1);
-    assert.equal(normalizedConc.modelLimits['minimax/MiniMax-M2.7'], 1);
+    const aliasSched = new WorkerConcurrencyScheduler({
+      config: normalizedConc,
+    });
+    assert.equal(aliasSched.getBucketLimit('model:minimax/MiniMax-M2.7'), 1);
 
     assert.throws(
       () =>
@@ -3461,9 +3676,12 @@ async function main(): Promise<void> {
     undefined,
     `workers-verify-${Date.now()}`,
   );
-  const baseRootExistedBefore = existsSync(baseRoot);
   mkdirSync(baseRoot, { recursive: true });
   const dataDir = mkdtempSync(path.join(baseRoot, 'run-'));
+  isolatedGitConfigPath = path.join(dataDir, '.empty-gitconfig');
+  writeFileSync(isolatedGitConfigPath, '', 'utf8');
+  process.env.GIT_CONFIG_GLOBAL = isolatedGitConfigPath;
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
 
   const checks: Array<{
     readonly name: string;
@@ -3523,13 +3741,11 @@ async function main(): Promise<void> {
         maxRetries: 5,
         retryDelay: 100,
       });
-      if (!baseRootExistedBefore) {
-        rmSync(baseRoot, {
-          recursive: true,
-          force: true,
-          maxRetries: 5,
-          retryDelay: 100,
-        });
+      // Only remove `baseRoot` if completely empty (safe under concurrent verify runs).
+      try {
+        rmdirSync(baseRoot);
+      } catch {
+        // Ignore non-empty baseRoot.
       }
     } catch {
       // Best-effort cleanup on Windows when SQLite WAL handles linger briefly.
