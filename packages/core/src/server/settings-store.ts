@@ -8,8 +8,14 @@ import type {
   ModelSettings,
   Settings,
   SettingsChange,
+  WorkerSettings,
 } from '@tiny-bunny/shared-contract';
 import { writeJsonAtomic } from '../fs/atomic-write.js';
+import {
+  createDefaultWorkerSettings,
+  sanitizeStoredWorkerSettings,
+  validateWorkerSettings,
+} from '../workers/defaults.js';
 import { HttpError } from './validation.js';
 
 const FORBIDDEN_RECORD_KEYS = new Set([
@@ -127,6 +133,7 @@ interface StoredSettingsFile {
     theme: Settings['preferences']['theme'];
     keepInTray: boolean;
   };
+  workers: WorkerSettings;
 }
 
 function createDefaultStoredSettings(): StoredSettingsFile {
@@ -147,6 +154,7 @@ function createDefaultStoredSettings(): StoredSettingsFile {
       theme: 'system',
       keepInTray: true,
     },
+    workers: createDefaultWorkerSettings(),
   };
 }
 
@@ -157,12 +165,17 @@ export class SettingsStore {
   private secrets: PrivateHostMetadataFile;
   private settingsLoadFailed = false;
   private pendingPersist = false;
+  private onSettingsReloaded?: (settings: Settings) => void;
 
   constructor(dataDir: string) {
     this.settingsPath = path.join(dataDir, 'settings.json');
     this.secretsPath = path.join(dataDir, 'private-secrets.json');
     this.stored = this.loadSettings();
     this.secrets = this.loadSecrets();
+  }
+
+  setOnSettingsReloaded(listener: (settings: Settings) => void): void {
+    this.onSettingsReloaded = listener;
   }
 
   /**
@@ -246,6 +259,7 @@ export class SettingsStore {
         typeof parsed.preferences?.keepInTray === 'boolean'
           ? parsed.preferences.keepInTray
           : true;
+      const workers = sanitizeStoredWorkerSettings(parsed.workers);
 
       this.settingsLoadFailed = false;
       return {
@@ -253,6 +267,7 @@ export class SettingsStore {
         connections,
         files: { folders },
         preferences: { theme, keepInTray },
+        workers,
       };
     } catch {
       this.settingsLoadFailed = true;
@@ -331,9 +346,105 @@ export class SettingsStore {
         theme: this.stored.preferences.theme,
         keepInTray: this.stored.preferences.keepInTray,
       },
+      workers: this.cloneWorkerSettings(this.stored.workers),
     };
     writeJsonAtomic(this.settingsPath, sanitized);
     this.pendingPersist = false;
+  }
+
+  private cloneWorkerSettings(workers: WorkerSettings): WorkerSettings {
+    return {
+      routingPolicy: {
+        ...workers.routingPolicy,
+        ...(workers.routingPolicy.modelAllowlist
+          ? { modelAllowlist: [...workers.routingPolicy.modelAllowlist] }
+          : {}),
+        ...(workers.routingPolicy.modelDenylist
+          ? { modelDenylist: [...workers.routingPolicy.modelDenylist] }
+          : {}),
+      },
+      concurrency: {
+        ...workers.concurrency,
+        backendLimits: { ...workers.concurrency.backendLimits },
+        adapterLimits: { ...workers.concurrency.adapterLimits },
+        providerAuthLimits: { ...workers.concurrency.providerAuthLimits },
+        modelLimits: { ...workers.concurrency.modelLimits },
+        profileLimits: { ...workers.concurrency.profileLimits },
+      },
+      customProfiles: workers.customProfiles.map((p) => ({
+        ...p,
+        target:
+          p.target.kind === 'external'
+            ? {
+                ...p.target,
+                ...(p.target.model ? { model: { ...p.target.model } } : {}),
+                ...(p.target.extraArgs
+                  ? { extraArgs: [...p.target.extraArgs] }
+                  : {}),
+              }
+            : { ...p.target },
+        ...(p.strengths ? { strengths: [...p.strengths] } : {}),
+        ...(p.fallbackProfileIds
+          ? { fallbackProfileIds: [...p.fallbackProfileIds] }
+          : {}),
+      })),
+      ...(workers.builtinProfileOverrides
+        ? {
+            builtinProfileOverrides: Object.fromEntries(
+              Object.entries(workers.builtinProfileOverrides).map(([k, v]) => [
+                k,
+                {
+                  ...v,
+                  ...(v.fallbackProfileIds
+                    ? { fallbackProfileIds: [...v.fallbackProfileIds] }
+                    : {}),
+                },
+              ]),
+            ),
+          }
+        : {}),
+    };
+  }
+
+  getWorkerSettings(): WorkerSettings {
+    return this.cloneWorkerSettings(this.stored.workers);
+  }
+
+  setWorkerSettings(next: WorkerSettings): WorkerSettings {
+    this.ensureConfirmedSnapshotBeforeWrite();
+    const validated = validateWorkerSettings(next);
+    const prev = this.stored.workers;
+    this.stored.workers = this.cloneWorkerSettings(validated);
+    try {
+      this.persistSettings();
+    } catch (error) {
+      this.stored.workers = prev;
+      throw error;
+    }
+    return this.getWorkerSettings();
+  }
+
+  /**
+   * Atomically confirms any transiently-failed `settings.json` snapshot BEFORE computing
+   * a partial worker settings update so recovered custom profiles, routing policies, and
+   * concurrency limits are never clobbered by startup defaults.
+   */
+  updateWorkerSettings(
+    updater: (current: WorkerSettings) => WorkerSettings,
+  ): WorkerSettings {
+    this.ensureConfirmedSnapshotBeforeWrite();
+    const current = this.cloneWorkerSettings(this.stored.workers);
+    const next = updater(current);
+    const validated = validateWorkerSettings(next);
+    const prev = this.stored.workers;
+    this.stored.workers = this.cloneWorkerSettings(validated);
+    try {
+      this.persistSettings();
+    } catch (error) {
+      this.stored.workers = prev;
+      throw error;
+    }
+    return this.getWorkerSettings();
   }
 
   /**
@@ -432,6 +543,7 @@ export class SettingsStore {
         history: { searchable: true, content: 'user-and-final' },
         telemetry: false,
       },
+      workers: this.cloneWorkerSettings(this.stored.workers),
     };
   }
 
@@ -471,6 +583,11 @@ export class SettingsStore {
       reloaded.connections = merged;
     }
     this.stored = reloaded;
+    try {
+      this.onSettingsReloaded?.(this.getSettings());
+    } catch {
+      // Never block snapshot recovery on observer errors.
+    }
   }
 
   /** Updates the persisted Bunny role model when the user selects a new global default model. */
@@ -672,6 +789,10 @@ export class SettingsStore {
           keepInTray: change.preferences.keepInTray,
         };
         this.persistSettings();
+        return this.getSettings();
+      }
+      case 'workers': {
+        this.setWorkerSettings(change.workers);
         return this.getSettings();
       }
     }

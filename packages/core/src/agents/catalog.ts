@@ -42,6 +42,8 @@ export interface RenderCapabilityCatalogOptions {
   readonly defaultTaskAgent?: string;
   /** Parameter name for on-demand MCP allowlist in `assignment_create` (default: `mcpServers`). */
   readonly mcpServersParamName?: string;
+  /** Optional compact `## Available Worker Profiles & Dynamic Routing` Markdown summary rendered by WorkerProfileRegistry. */
+  readonly workerProfilesSummary?: string;
 }
 
 export interface DynamicDispatchRequest {
@@ -238,6 +240,11 @@ export function renderCapabilityCatalog(
       const detailHint = safeDetailAgent ? ` | detail=${safeDetailAgent}` : '';
       lines.push(`- **${label}**: ${summary} [${serverHint}${detailHint}]`);
     }
+  }
+
+  const workerProfilesSummary = options.workerProfilesSummary?.trim();
+  if (workerProfilesSummary) {
+    lines.push('', workerProfilesSummary);
   }
 
   return lines.join('\n');

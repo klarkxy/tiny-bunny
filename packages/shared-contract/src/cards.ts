@@ -1,5 +1,11 @@
 import type { Source, Timestamp } from './conversation.js';
 
+export interface SwarmCardMeta {
+  readonly swarmId: string;
+  readonly memberId: string;
+  readonly memberName: string;
+}
+
 interface RequestBase {
   id: string;
   at: Timestamp;
@@ -11,6 +17,8 @@ interface RequestBase {
   reason?: string;
   /** Grouped by Core only; reply once to this card's id. */
   items?: readonly string[];
+  /** Present when this decision card originated from a Swarm member. */
+  swarmMeta?: SwarmCardMeta;
 }
 export type PermissionReply = 'allow-once' | 'deny';
 export interface QuestionOption {
@@ -40,3 +48,4 @@ export type QuestionCard = RequestBase & {
   questions: readonly Question[];
 } & Resolution<QuestionResponse>;
 export type InlineCard = PermissionCard | QuestionCard;
+export type DecisionCard = InlineCard;

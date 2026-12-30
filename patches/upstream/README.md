@@ -6,7 +6,7 @@
   - `node scripts/sync-upstream.mjs --reset` (clean reset to pinned commit & re-apply; required when updating an existing workspace that previously applied an older untrimmed patch such as pre-`#48` U5 — **warning**: `--reset` discards uncommitted local changes inside `vendor/minimax-code`)
   - `pnpm run sync:upstream:check` (verify pinned commit, patch status, and zero stale tracked modifications outside active patches)
 
-## Patch Inventory (U1–U7)
+## Patch Inventory (U1–U8)
 
 | Patch | Purpose |
 | --- | --- |
@@ -17,6 +17,7 @@
 | `0005-u5-agent-model-and-dynamic-mcp.patch` | Per-agent model selection, `bunny.defaultTaskAgent`, and dynamic per-dispatch `mcpServers` allowlist freezing |
 | `0006-u6-runtime-v2-desktop-bridges.patch` | `DesktopRuntimeBridges` (`cron`, `hookConfig`, `mcpLive`, `diff`, `sandbox`) on `desktopBridges`, plus `bunny.memory.enabled` config-update whitelist in `config/update.ts` |
 | `0007-u7-assignment-reliability-hotfix.patch` | Assignment reliability hotfix (`hasBackgroundWork` compatibility, `interruptTurn` exact abort outcomes, `listBunnyAssignmentStatuses` / `cancelBunnyAssignment` CliService accessors) |
+| `0008-u8-host-tool-contribution.patch` | Process-local `hostToolContributor` and opt-in `ptcDirectOnly` for host-owned native tools without bypassing upstream permission gates |
 
 ## U5 Retained Scope & Trimmed Exports (`#48`)
 
@@ -32,5 +33,5 @@
 
 ## Note on PR `#55` U6/U7 vs. U7/U8 Numbering
 
-- Experimental Swarm PR `#55` (`db69adb`) is **not** adopted in `main` by default; its `forkTrustedAgentConversation` and `hostToolContributor` patches are intentionally omitted from `patches/upstream/`.
-- For historical reference: PR `#55`'s design doc referred to those capabilities as "U6/U7" in prose while its branch patch files were named `0007-u7-trusted-agent-conversation-fork.patch` and `0008-u8-host-tool-contribution.patch` (meanwhile on `main`, `0006` is occupied by `0006-u6-runtime-v2-desktop-bridges.patch` and `0007` is now occupied by `0007-u7-assignment-reliability-hotfix.patch` from PR `#59`).
+- Experimental Swarm PR `#55` (`db69adb`) `0007-u7-trusted-agent-conversation-fork.patch` is intentionally **not** adopted; only the zero-defect `0008-u8-host-tool-contribution.patch` (`hostToolContributor` + `ptcDirectOnly`) is adopted as patch `8/8`.
+- For historical reference: PR `#55`'s design doc referred to those capabilities as "U6/U7" in prose while its branch patch files were named `0007-u7-trusted-agent-conversation-fork.patch` and `0008-u8-host-tool-contribution.patch` (on `main`, `0006` is `0006-u6-runtime-v2-desktop-bridges.patch`, `0007` is `0007-u7-assignment-reliability-hotfix.patch`, and `0008` is `0008-u8-host-tool-contribution.patch`).

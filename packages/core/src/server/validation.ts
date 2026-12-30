@@ -40,6 +40,7 @@ import {
   isSameOrSubpath,
 } from '../data-dir.js';
 import { MiniAppAgentGatewayError } from '../miniapp/agent-gateway.js';
+import { validateWorkerSettings } from '../workers/defaults.js';
 
 export class HttpError extends Error {
   readonly status: number;
@@ -711,6 +712,13 @@ export function validateSettingsChange(raw: unknown): SettingsChange {
       return {
         kind: 'preferences',
         preferences: { theme, keepInTray: raw.preferences.keepInTray },
+      };
+    }
+    case 'workers': {
+      assertOnlyKeys(raw, ['kind', 'workers'], 'settings(workers)');
+      return {
+        kind: 'workers',
+        workers: validateWorkerSettings(raw.workers),
       };
     }
     default:

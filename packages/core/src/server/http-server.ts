@@ -25,6 +25,7 @@ import {
   isHostReservedMavisPath,
   MiniAppAgentGatewayError,
 } from '../miniapp/index.js';
+import { handleWorkersHttpRoute } from '../workers/routes.js';
 import { handleCliAccountHttpRoute } from './cli-account-routes.js';
 import { handleCliBridgesHttpRoute } from './cli-bridges-routes.js';
 import { handleCliChatHttpRoute } from './cli-chat-routes.js';
@@ -569,6 +570,20 @@ export function createCoreHttpServer(
         decodeSegment,
         sendJson,
         sendNoContent,
+      })
+    ) {
+      return;
+    }
+
+    // M-S1a Unified Worker profiles, 8-dim occupancy/concurrency, and public adapter probes
+    if (
+      await handleWorkersHttpRoute({
+        req,
+        res,
+        method,
+        pathname,
+        workers: engine.workers,
+        sendJson,
       })
     ) {
       return;
@@ -1314,6 +1329,9 @@ export async function startCoreServer(
     ...(options.platform ? { platform: options.platform } : {}),
     ...(options.sandboxAdapter
       ? { sandboxAdapter: options.sandboxAdapter }
+      : {}),
+    ...(options.hostToolContributor
+      ? { hostToolContributor: options.hostToolContributor }
       : {}),
   });
   await engine.init();
