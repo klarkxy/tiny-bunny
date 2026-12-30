@@ -803,9 +803,11 @@ function must<T>(value: T | null | undefined, label = 'value'): T {
 function AsyncConfirmHarness({
   portalLayer,
   onConfirm,
+  onError,
 }: {
   readonly portalLayer: HTMLElement;
   readonly onConfirm: () => Promise<void>;
+  readonly onError?: (error: unknown) => void;
 }) {
   const [open, setOpen] = useState(true);
   return (
@@ -817,6 +819,7 @@ function AsyncConfirmHarness({
         description="即使调用方未传 busy，也应防止重复提交。"
         confirmLabel="确认执行"
         onConfirm={onConfirm}
+        onError={onError}
       />
     </PortalContainerProvider>
   );
@@ -2099,6 +2102,50 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
     act(() => {
       root.unmount();
     });
+
+    // Rejecting async onConfirm must surface inline error + call onError (never silently swallow).
+    const onError = vi.fn();
+    const consoleErrorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+    const failingConfirm = vi
+      .fn()
+      .mockRejectedValue(new Error('删除失败：权限不足'));
+    const root2 = createRoot(container as unknown as Element);
+    act(() => {
+      root2.render(
+        <AsyncConfirmHarness
+          portalLayer={portalLayer as unknown as HTMLElement}
+          onConfirm={failingConfirm}
+          onError={onError}
+        />,
+      );
+    });
+    const failConfirmBtn = must(
+      findElements(
+        portalLayer,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '确认执行',
+      )[0],
+      'failConfirmBtn',
+    );
+    await act(async () => {
+      failConfirmBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+    const errorAlert = must(
+      findElements(portalLayer, (el) => el.getAttribute('role') === 'alert')[0],
+      'confirmErrorAlert',
+    );
+    expect(errorAlert.textContent).toContain('删除失败：权限不足');
+    expect(failConfirmBtn.disabled).toBe(false);
+    consoleErrorSpy.mockRestore();
+
+    act(() => {
+      root2.unmount();
+    });
   });
 
   it('keeps AgentPlanCard progress honest, preserves full target/path visibility in Confirmation & Tool cards, and includes scope/short-id in CliSecurityPanel dialogs', async () => {
@@ -2583,6 +2630,69 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       keepDraftBtn.click();
     });
     expect(appTextarea.value).toBe('小程序里的未发送草稿');
+
+    // 5. Switching theme from CommandPalette must send ONLY writable `theme` and `keepInTray`
+    //    (never read-only `telemetry` or `history` which Core rejects with 400 FORBIDDEN_SETTING_OVERRIDE).
+    act(() => {
+      win.dispatchWindowKeyDown('k', { ctrlKey: true });
+    });
+    const palette4 = must(
+      findElements(container, (el) => el.getAttribute('role') === 'dialog')[0],
+      'palette4',
+    );
+    const darkThemeItem = must(
+      findElements(
+        palette4,
+        (el) =>
+          el.hasAttribute('cmdk-item') &&
+          el.textContent.includes('切换主题：夜梅'),
+      )[0],
+      'darkThemeItem',
+    );
+    await act(async () => {
+      darkThemeItem.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const updateSettingsMock = bridge.updateSettings as ReturnType<
+      typeof vi.fn
+    >;
+    expect(updateSettingsMock).toHaveBeenCalledTimes(1);
+    const sentChange = updateSettingsMock.mock.calls[0]?.[0] as {
+      kind: string;
+      preferences: Record<string, unknown>;
+    };
+    expect(sentChange).toEqual({
+      kind: 'preferences',
+      preferences: { theme: 'dark', keepInTray: false },
+    });
+    expect(Object.keys(sentChange.preferences).sort()).toEqual([
+      'keepInTray',
+      'theme',
+    ]);
+
+    // 6. Launching a MiniApp while Usage drawer is open must close the drawer and re-enter 'desk' mode.
+    act(() => {
+      win.dispatchWindowKeyDown('k', { ctrlKey: true });
+    });
+    const palette5 = must(
+      findElements(container, (el) => el.getAttribute('role') === 'dialog')[0],
+      'palette5',
+    );
+    const miniAppItem2 = must(
+      findElements(
+        palette5,
+        (el) =>
+          el.hasAttribute('cmdk-item') && el.textContent.includes('Repo X-Ray'),
+      )[0],
+      'miniAppItem2',
+    );
+    await act(async () => {
+      miniAppItem2.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(setLayoutMode).toHaveBeenLastCalledWith('desk');
 
     await act(async () => {
       await Promise.resolve();

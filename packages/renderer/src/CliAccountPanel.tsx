@@ -1104,8 +1104,15 @@ export function CliAccountPanel({
     }
   }
 
+  const deletingProviderIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!confirmDeleteTarget) return;
+    if (
+      !confirmDeleteTarget ||
+      deletingProviderIdRef.current === confirmDeleteTarget.id
+    ) {
+      return;
+    }
     const matched = providers.find((p) => p.id === confirmDeleteTarget.id);
     if (!matched) {
       setConfirmDeleteTarget(undefined);
@@ -1124,6 +1131,7 @@ export function CliAccountPanel({
   async function handleDeleteProvider(provider: CliProviderView) {
     if (editorBusy) return;
     setEditorBusy(true);
+    deletingProviderIdRef.current = provider.id;
     try {
       await cliAccount.deleteProvider(provider.id, provider.revision);
       setConfirmDeleteTarget(undefined);
@@ -1143,6 +1151,7 @@ export function CliAccountPanel({
         report(false, err instanceof Error ? err.message : '删除模型来源失败');
       }
     } finally {
+      deletingProviderIdRef.current = null;
       setEditorBusy(false);
     }
   }

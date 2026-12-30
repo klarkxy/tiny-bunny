@@ -19,7 +19,8 @@ export interface ConfirmAlertDialogProps {
   readonly cancelLabel?: string;
   readonly destructive?: boolean;
   readonly busy?: boolean;
-  readonly onConfirm: () => Promise<void> | void;
+  readonly onConfirm: () => boolean | Promise<void> | void;
+  readonly onError?: (error: unknown) => void;
   readonly container?: HTMLElement | null;
 }
 
@@ -39,9 +40,11 @@ export function ConfirmAlertDialog({
   destructive = true,
   busy = false,
   onConfirm,
+  onError,
   container,
 }: ConfirmAlertDialogProps) {
   const [internalBusy, setInternalBusy] = useState(false);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -52,7 +55,23 @@ export function ConfirmAlertDialog({
     };
   }, []);
 
+  useEffect(() => {
+    if (!open) {
+      setConfirmError(null);
+    }
+  }, [open]);
+
   const effectiveBusy = busy || internalBusy;
+
+  const surfaceConfirmError = (err: unknown) => {
+    console.error('[ConfirmAlertDialog] onConfirm failed:', err);
+    onError?.(err);
+    if (mountedRef.current) {
+      setConfirmError(
+        err instanceof Error && err.message ? err.message : '操作失败，请重试',
+      );
+    }
+  };
 
   return (
     <AlertDialog
@@ -74,6 +93,11 @@ export function ConfirmAlertDialog({
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
+        {confirmError && (
+          <p role="alert" className="text-xs text-destructive">
+            {confirmError}
+          </p>
+        )}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={effectiveBusy}>
             {cancelLabel}
@@ -84,10 +108,12 @@ export function ConfirmAlertDialog({
             onClick={(event) => {
               event.preventDefault();
               if (effectiveBusy || inFlightRef.current) return;
-              let outcome: Promise<void> | void;
+              setConfirmError(null);
+              let outcome: boolean | Promise<void> | void;
               try {
                 outcome = onConfirm();
-              } catch {
+              } catch (err) {
+                surfaceConfirmError(err);
                 return;
               }
               if (
@@ -99,14 +125,16 @@ export function ConfirmAlertDialog({
                 inFlightRef.current = true;
                 setInternalBusy(true);
                 void Promise.resolve(outcome)
-                  .catch(() => {})
+                  .catch((err) => {
+                    surfaceConfirmError(err);
+                  })
                   .finally(() => {
                     inFlightRef.current = false;
                     if (mountedRef.current) {
                       setInternalBusy(false);
                     }
                   });
-              } else {
+              } else if (outcome !== false) {
                 onOpenChange(false);
               }
             }}

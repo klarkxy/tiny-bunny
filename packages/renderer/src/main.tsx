@@ -1371,11 +1371,18 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       }
 
       try {
+        const navSeqBefore = navigationSeqRef.current;
         const result = await cliChat.executeCommand(targetConvId, {
           commandId: command.id,
           args,
         });
         if (result.status === 'open-panel') {
+          if (
+            navSeqBefore !== navigationSeqRef.current ||
+            conversationKeyRef.current !== targetKey
+          ) {
+            return;
+          }
           if (result.panel === 'usage') handleOpenUsageFromPalette();
           else if (result.panel === 'tasks')
             handleOpenBoardFromPalette(
@@ -1504,6 +1511,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       const navSeq = options?.navSeq ?? ++navigationSeqRef.current;
       setFocusedMessageId(null);
       setAppId(next?.id);
+      openChatDrawer(null);
       show(undefined);
       toggle(false);
       if (next) {
@@ -1549,7 +1557,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           .catch(() => undefined);
       }
     },
-    [liveBridge, show, notify],
+    [liveBridge, openChatDrawer, show, notify],
   );
 
   const handleRetryMiniApp = useCallback(
@@ -2722,16 +2730,20 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   handleSettingsChangeRef.current = handleSettingsChange;
 
   const handleUpdatePreferences = useCallback(
-    (patch: Partial<SettingsData['preferences']>): Promise<boolean> => {
+    (
+      patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
+    ): Promise<boolean> => {
       const next = preferencesWriteChainRef.current
         .catch(() => false)
         .then(async () => {
           const latestPrefs = shellRef.current.settings.preferences;
+          // Explicitly send ONLY the writable `theme` and `keepInTray` fields
+          // so Core never receives read-only `telemetry` or `history` keys.
           return handleSettingsChangeRef.current({
             kind: 'preferences',
             preferences: {
-              ...latestPrefs,
-              ...patch,
+              theme: patch.theme ?? latestPrefs.theme,
+              keepInTray: patch.keepInTray ?? latestPrefs.keepInTray,
             },
           });
         });
@@ -2740,6 +2752,12 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     },
     [],
   );
+
+  useEffect(() => {
+    setPendingDraftReplace((prev) =>
+      prev && prev.conversationKey !== conversationKey ? null : prev,
+    );
+  }, [conversationKey]);
 
   const handleChangeThemeFromPalette = useCallback(
     (nextTheme: SettingsData['preferences']['theme']) => {
@@ -3243,12 +3261,17 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           />
 
           <ConfirmAlertDialog
-            open={Boolean(pendingDraftReplace)}
+            open={Boolean(
+              pendingDraftReplace &&
+                pendingDraftReplace.conversationKey === conversationKey,
+            )}
             onOpenChange={(open) => {
               if (!open) {
                 const targetKey = pendingDraftReplace?.conversationKey;
                 setPendingDraftReplace(null);
-                if (targetKey) requestComposerFocus(targetKey);
+                if (targetKey && targetKey === conversationKeyRef.current) {
+                  requestComposerFocus(targetKey);
+                }
               }
             }}
             title="替换当前未发送草稿？"
@@ -3272,8 +3295,29 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             destructive={false}
             onConfirm={() => {
               if (!pendingDraftReplace) return;
-              const { conversationKey: targetKey, nextDraft } =
-                pendingDraftReplace;
+              const {
+                conversationKey: targetKey,
+                existingDraft,
+                nextDraft,
+              } = pendingDraftReplace;
+              if (targetKey !== conversationKeyRef.current) {
+                setPendingDraftReplace(null);
+                return;
+              }
+              const currentDraft = draftsRef.current[targetKey] ?? '';
+              if (
+                currentDraft !== existingDraft &&
+                currentDraft.trim().length > 0 &&
+                currentDraft !== nextDraft
+              ) {
+                setPendingDraftReplace({
+                  conversationKey: targetKey,
+                  existingDraft: currentDraft,
+                  nextDraft,
+                });
+                notify('草稿内容已变化，请再次核对后再决定是否替换');
+                return false;
+              }
               setDrafts((prev) => ({ ...prev, [targetKey]: nextDraft }));
               setPendingDraftReplace(null);
               requestComposerFocus(targetKey);

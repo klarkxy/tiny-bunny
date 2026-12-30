@@ -334,7 +334,9 @@ export const Board = memo(function Board({
   const historyDetailsRef = useRef<HTMLDetailsElement | null>(null);
   const historySearchInputRef = useRef<HTMLInputElement | null>(null);
   const lastOpenHistorySeqRef = useRef(0);
-  const suppressNextHistoryToggleSearchRef = useRef(false);
+  const suppressNextHistoryToggleSearchRef = useRef<HTMLDetailsElement | null>(
+    null,
+  );
   const onConsumeOpenHistoryRef = useRef(onConsumeOpenHistory);
   onConsumeOpenHistoryRef.current = onConsumeOpenHistory;
   const taskDetailHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -729,7 +731,7 @@ export const Board = memo(function Board({
       lastOpenHistorySeqRef.current = openHistorySeq;
       const wasOpen = historyDetailsRef.current.open;
       if (!wasOpen) {
-        suppressNextHistoryToggleSearchRef.current = true;
+        suppressNextHistoryToggleSearchRef.current = historyDetailsRef.current;
         historyDetailsRef.current.open = true;
       }
       const latest = latestHistoryFiltersRef.current;
@@ -1942,11 +1944,17 @@ export const Board = memo(function Board({
             className="history"
             onToggle={(e) => {
               if (!e.currentTarget.open) {
-                suppressNextHistoryToggleSearchRef.current = false;
+                if (
+                  suppressNextHistoryToggleSearchRef.current === e.currentTarget
+                ) {
+                  suppressNextHistoryToggleSearchRef.current = null;
+                }
                 return;
               }
-              if (suppressNextHistoryToggleSearchRef.current) {
-                suppressNextHistoryToggleSearchRef.current = false;
+              if (
+                suppressNextHistoryToggleSearchRef.current === e.currentTarget
+              ) {
+                suppressNextHistoryToggleSearchRef.current = null;
                 return;
               }
               if (onQueryHistoryRef.current || onSearchRef.current) {
@@ -2321,7 +2329,7 @@ export interface SettingsProps {
   readonly settings: SettingsData;
   readonly onChange?: (change: SettingsChange) => Promise<boolean> | undefined;
   readonly onUpdatePreferences?: (
-    patch: Partial<SettingsData['preferences']>,
+    patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
   ) => Promise<boolean> | undefined;
   readonly cliAccount?: CliAccountBridge;
   readonly cliSecurity?: CliSecurityBridge;

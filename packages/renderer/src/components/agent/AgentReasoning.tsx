@@ -43,7 +43,7 @@ export function parseAssistantReasoning(
   const tagName = openMatch[1]?.toLowerCase() ?? 'think';
   const bodyStart = openMatch[0].length;
   const rest = text.slice(bodyStart);
-  const closeRe = new RegExp(`</${tagName}\\s*>`, 'iu');
+  const closeRe = new RegExp(`</${tagName}[ \\t\\r\\n]*>`, 'iu');
   const closeMatch = closeRe.exec(rest);
 
   if (!closeMatch || closeMatch.index === undefined) {

@@ -140,7 +140,9 @@ export function AgentToolCard({
         <span
           className={cn(
             'min-w-0 flex-1 font-medium',
-            wrapName ? 'break-all whitespace-normal leading-snug' : 'truncate',
+            wrapName
+              ? 'break-all whitespace-break-spaces leading-snug'
+              : 'truncate',
           )}
           title={name}
         >
