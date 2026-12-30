@@ -8,6 +8,7 @@ import {
   MOTION_CARD_TRANSITION,
   resolveTransition,
 } from '../lib/motion';
+import { TextShimmer } from './agent/TextShimmer';
 import { MarkdownReply } from './MarkdownReply';
 
 const BTW_STATE_LABELS: Record<CliBtwResult['state'], string> = {
@@ -65,7 +66,7 @@ export function BtwCard({ card, onDismiss }: BtwCardProps) {
         </div>
       ) : isStreaming ? (
         <p className="btw-question">
-          正在参考当前上下文整理回复，不打断主对话…
+          <TextShimmer>正在参考当前上下文整理回复，不打断主对话…</TextShimmer>
         </p>
       ) : null}
     </m.aside>

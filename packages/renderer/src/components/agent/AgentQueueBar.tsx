@@ -1,0 +1,351 @@
+import type { QueuedMessage } from '@tiny-bunny/shared-contract';
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronUp,
+  ListOrdered,
+  Pencil,
+  Trash2,
+} from 'lucide-react';
+import { m } from 'motion/react';
+import { useEffect, useRef, useState } from 'react';
+import { AnimatedNumber } from '@/components/AnimatedNumber';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible';
+import {
+  MOTION_EASE_OUT,
+  MOTION_PANEL_ANIMATE,
+  MOTION_PANEL_EXIT,
+  MOTION_PANEL_INITIAL,
+  MotionPresence,
+  resolveTransition,
+} from '@/lib/motion';
+
+export interface AgentQueueBarProps {
+  readonly queue: readonly QueuedMessage[];
+  readonly busy?: boolean;
+  readonly deliveryMode?: 'steer' | 'enqueue';
+  readonly onEditQueued?: (
+    messageId: string,
+    text: string,
+  ) => Promise<boolean> | boolean;
+  readonly onReorderQueued?: (
+    messageIds: readonly string[],
+  ) => Promise<void> | void;
+  readonly onDeleteQueued?: (messageId: string) => Promise<void> | void;
+}
+
+/**
+ * Upgraded queued/steer message strip inspired by `ai-elements/queue`, backed
+ * by Radix `Collapsible`, `AnimatedNumber` count transitions, and Motion
+ * `AnimatePresence` enter/exit animations.
+ */
+export function AgentQueueBar({
+  queue,
+  busy = false,
+  deliveryMode = 'enqueue',
+  onEditQueued,
+  onReorderQueued,
+  onDeleteQueued,
+}: AgentQueueBarProps) {
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [editingQueueId, setEditingQueueId] = useState<string>();
+  const [editingQueueText, setEditingQueueText] = useState('');
+  const [busyQueueId, setBusyQueueId] = useState<string>();
+  const queueEditInputRef = useRef<HTMLTextAreaElement>(null);
+  const editingQueueIdRef = useRef<string | undefined>(editingQueueId);
+  editingQueueIdRef.current = editingQueueId;
+
+  const anyQueueBusy = Boolean(busyQueueId);
+
+  useEffect(() => {
+    if (editingQueueId) {
+      queueEditInputRef.current?.focus();
+    }
+  }, [editingQueueId]);
+
+  useEffect(() => {
+    if (queue.length === 0) {
+      setQueueOpen(false);
+      if (!busyQueueId) {
+        setEditingQueueId(undefined);
+        setEditingQueueText('');
+      }
+    }
+  }, [queue.length, busyQueueId]);
+
+  async function moveQueueItem(index: number, delta: -1 | 1) {
+    if (!onReorderQueued || anyQueueBusy) return;
+    const nextIndex = index + delta;
+    if (nextIndex < 0 || nextIndex >= queue.length) return;
+    const item = queue[index];
+    if (!item) return;
+    const ids = queue.map((entry) => entry.id);
+    const [moved] = ids.splice(index, 1);
+    if (!moved) return;
+    ids.splice(nextIndex, 0, moved);
+    setBusyQueueId(item.id);
+    try {
+      await onReorderQueued(ids);
+    } finally {
+      setBusyQueueId(undefined);
+    }
+  }
+
+  async function saveQueueEdit(messageId: string) {
+    if (!onEditQueued || anyQueueBusy) return;
+    const trimmed = editingQueueText.trim();
+    if (!trimmed) return;
+    setBusyQueueId(messageId);
+    try {
+      const saved = await onEditQueued(messageId, trimmed);
+      if (saved && editingQueueIdRef.current === messageId) {
+        setEditingQueueId(undefined);
+        setEditingQueueText('');
+      }
+    } finally {
+      setBusyQueueId(undefined);
+    }
+  }
+
+  async function removeQueueItem(messageId: string) {
+    if (!onDeleteQueued || anyQueueBusy) return;
+    setBusyQueueId(messageId);
+    try {
+      await onDeleteQueued(messageId);
+      if (editingQueueIdRef.current === messageId) {
+        setEditingQueueId(undefined);
+        setEditingQueueText('');
+      }
+    } finally {
+      setBusyQueueId(undefined);
+    }
+  }
+
+  const headQueued = queue[0];
+
+  return (
+    <MotionPresence initial={false}>
+      {queue.length > 0 && (
+        <m.div
+          key="queue-strip"
+          data-slot="agent-queue-bar"
+          className="queue-strip"
+          initial={MOTION_PANEL_INITIAL}
+          animate={MOTION_PANEL_ANIMATE}
+          exit={MOTION_PANEL_EXIT}
+          transition={resolveTransition(MOTION_EASE_OUT)}
+        >
+          <Collapsible open={queueOpen} onOpenChange={setQueueOpen}>
+            <CollapsibleTrigger asChild>
+              <button
+                type="button"
+                className="queue-strip-toggle"
+                aria-expanded={queueOpen}
+              >
+                <ListOrdered size={14} aria-hidden="true" />
+                <strong>
+                  排队中（
+                  <AnimatedNumber value={queue.length} />）
+                </strong>
+                {busy && (
+                  <Badge variant="default" className="px-1.5 py-0 text-[10px]">
+                    {deliveryMode === 'steer' ? '插话模式' : '按序发送'}
+                  </Badge>
+                )}
+                {!queueOpen && headQueued && (
+                  <span className="queue-preview truncate">
+                    {headQueued.text ||
+                      (headQueued.attachments.length > 0
+                        ? `${headQueued.attachments.length} 个附件`
+                        : `${headQueued.folders.length} 个文件夹`)}
+                  </span>
+                )}
+                <span className="ml-auto flex items-center text-muted-foreground">
+                  {queueOpen ? (
+                    <ChevronDown size={14} aria-hidden="true" />
+                  ) : (
+                    <ChevronUp size={14} aria-hidden="true" />
+                  )}
+                </span>
+              </button>
+            </CollapsibleTrigger>
+
+            <CollapsibleContent forceMount>
+              <MotionPresence initial={false}>
+                {queueOpen && (
+                  <m.ul
+                    key="queue-list"
+                    className="queue-list"
+                    initial={MOTION_PANEL_INITIAL}
+                    animate={MOTION_PANEL_ANIMATE}
+                    exit={MOTION_PANEL_EXIT}
+                    transition={resolveTransition(MOTION_EASE_OUT)}
+                  >
+                    <MotionPresence initial={false}>
+                      {queue.map((item, idx) => {
+                        const isEditing = editingQueueId === item.id;
+                        const metaParts: string[] = [];
+                        if (item.attachments.length > 0)
+                          metaParts.push(`${item.attachments.length} 附件`);
+                        if (item.folders.length > 0)
+                          metaParts.push(`${item.folders.length} 文件夹`);
+                        return (
+                          <m.li
+                            key={item.id}
+                            className="queue-item"
+                            initial={MOTION_PANEL_INITIAL}
+                            animate={MOTION_PANEL_ANIMATE}
+                            exit={MOTION_PANEL_EXIT}
+                            transition={resolveTransition(MOTION_EASE_OUT)}
+                          >
+                            <span className="queue-index">{idx + 1}</span>
+                            {isEditing ? (
+                              <div className="queue-edit-row">
+                                <textarea
+                                  ref={queueEditInputRef}
+                                  rows={2}
+                                  className="composer-input resize-none leading-snug"
+                                  aria-label="编辑排队消息"
+                                  value={editingQueueText}
+                                  disabled={anyQueueBusy}
+                                  onChange={(e) =>
+                                    setEditingQueueText(e.target.value)
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (
+                                      e.key === 'Enter' &&
+                                      !e.shiftKey &&
+                                      !e.nativeEvent.isComposing
+                                    ) {
+                                      e.preventDefault();
+                                      void saveQueueEdit(item.id);
+                                    } else if (
+                                      e.key === 'Escape' &&
+                                      !anyQueueBusy
+                                    ) {
+                                      setEditingQueueId(undefined);
+                                      setEditingQueueText('');
+                                    }
+                                  }}
+                                />
+                                <Button
+                                  variant="default"
+                                  size="xs"
+                                  disabled={
+                                    anyQueueBusy || !editingQueueText.trim()
+                                  }
+                                  onClick={() => void saveQueueEdit(item.id)}
+                                >
+                                  保存
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  disabled={anyQueueBusy}
+                                  onClick={() => {
+                                    setEditingQueueId(undefined);
+                                    setEditingQueueText('');
+                                  }}
+                                >
+                                  取消
+                                </Button>
+                              </div>
+                            ) : (
+                              <>
+                                <span
+                                  className="queue-text truncate"
+                                  title={item.text}
+                                >
+                                  {item.text || '（仅附件或文件夹）'}
+                                  {metaParts.length > 0 && (
+                                    <small className="queue-meta">
+                                      {' '}
+                                      · {metaParts.join(' / ')}
+                                    </small>
+                                  )}
+                                </span>
+                                <span className="queue-actions">
+                                  {onReorderQueued && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="icon-xs"
+                                        title="上移"
+                                        aria-label="上移排队消息"
+                                        disabled={anyQueueBusy || idx === 0}
+                                        onClick={() =>
+                                          void moveQueueItem(idx, -1)
+                                        }
+                                      >
+                                        <ArrowUp size={13} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="icon-xs"
+                                        title="下移"
+                                        aria-label="下移排队消息"
+                                        disabled={
+                                          anyQueueBusy ||
+                                          idx === queue.length - 1
+                                        }
+                                        onClick={() =>
+                                          void moveQueueItem(idx, 1)
+                                        }
+                                      >
+                                        <ArrowDown size={13} />
+                                      </button>
+                                    </>
+                                  )}
+                                  {onEditQueued && (
+                                    <button
+                                      type="button"
+                                      className="icon-xs"
+                                      title="编辑"
+                                      aria-label="编辑排队消息"
+                                      disabled={anyQueueBusy}
+                                      onClick={() => {
+                                        setEditingQueueId(item.id);
+                                        setEditingQueueText(item.text);
+                                      }}
+                                    >
+                                      <Pencil size={13} />
+                                    </button>
+                                  )}
+                                  {onDeleteQueued && (
+                                    <button
+                                      type="button"
+                                      className="icon-xs"
+                                      title="删除"
+                                      aria-label="删除排队消息"
+                                      disabled={anyQueueBusy}
+                                      onClick={() =>
+                                        void removeQueueItem(item.id)
+                                      }
+                                    >
+                                      <Trash2 size={13} />
+                                    </button>
+                                  )}
+                                </span>
+                              </>
+                            )}
+                          </m.li>
+                        );
+                      })}
+                    </MotionPresence>
+                  </m.ul>
+                )}
+              </MotionPresence>
+            </CollapsibleContent>
+          </Collapsible>
+        </m.div>
+      )}
+    </MotionPresence>
+  );
+}

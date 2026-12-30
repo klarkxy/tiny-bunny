@@ -30,6 +30,22 @@ export function isLocalBtwCommand(command: CliSlashCommand): boolean {
 }
 
 /**
+ * Returns true when selecting a slash command from the inline menu or global
+ * command palette should prefill the composer draft (e.g. `/btw `, `/steer `,
+ * `/plan `) rather than executing immediately with empty arguments.
+ * Never matches a user's `skill:btw` command.
+ */
+export function shouldPrefillSlashCommand(command: CliSlashCommand): boolean {
+  if (command.availability !== 'available') return false;
+  if (isLocalBtwCommand(command)) return true;
+  const normalized = normalizeCommandName(command.name);
+  return (
+    command.source === 'builtin' &&
+    (normalized === 'steer' || normalized === 'plan')
+  );
+}
+
+/**
  * Merges the renderer's local `/btw` entry into Core's slash catalog only when
  * the catalog does not already declare a `btw` command or alias (so a user's
  * `skill:btw` is preserved and never hijacked).

@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
 import { MotionSwitchPill } from './lib/motion';
 
 export type BridgesTab = 'cron' | 'hooks' | 'memory';
@@ -1631,7 +1632,6 @@ export function CliBridgesPanel({
           ) : (
             <div className="provider-list">
               {crons.map((item) => {
-                const confirming = confirmDeleteCronId === item.cronId;
                 const scheduleText =
                   item.schedule.kind === 'once'
                     ? `一次性 · ${formatDateTime(item.schedule.runAtMs)}`
@@ -1700,35 +1700,14 @@ export function CliBridgesPanel({
                       >
                         <Pencil size={12} /> 编辑
                       </button>
-                      {confirming ? (
-                        <>
-                          <button
-                            type="button"
-                            className="mini-btn primary-soft"
-                            disabled={cronBusy}
-                            onClick={() => void handleDeleteCron(item)}
-                          >
-                            确认删除
-                          </button>
-                          <button
-                            type="button"
-                            className="mini-btn"
-                            disabled={cronBusy}
-                            onClick={() => setConfirmDeleteCronId(null)}
-                          >
-                            取消
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          disabled={cronBusy}
-                          onClick={() => setConfirmDeleteCronId(item.cronId)}
-                        >
-                          <Trash2 size={12} /> 删除
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={cronBusy}
+                        onClick={() => setConfirmDeleteCronId(item.cronId)}
+                      >
+                        <Trash2 size={12} /> 删除
+                      </button>
                     </div>
 
                     {runsCronId === item.cronId && (
@@ -2181,35 +2160,14 @@ export function CliBridgesPanel({
               </small>
               {onUpdateFolderAccess && (
                 <div className="account-actions">
-                  {confirmUpgradeHookFolder ? (
-                    <>
-                      <button
-                        type="button"
-                        className="mini-btn primary-soft"
-                        disabled={upgradingHookFolder}
-                        onClick={() => void handleUpgradeSelectedHookFolder()}
-                      >
-                        {upgradingHookFolder ? '升级中…' : '确认升级为读写'}
-                      </button>
-                      <button
-                        type="button"
-                        className="mini-btn"
-                        disabled={upgradingHookFolder}
-                        onClick={() => setConfirmUpgradeHookFolder(false)}
-                      >
-                        取消
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      className="mini-btn primary-soft"
-                      disabled={upgradingHookFolder}
-                      onClick={() => setConfirmUpgradeHookFolder(true)}
-                    >
-                      升级为读写授权
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="mini-btn primary-soft"
+                    disabled={upgradingHookFolder}
+                    onClick={() => setConfirmUpgradeHookFolder(true)}
+                  >
+                    升级为读写授权
+                  </button>
                 </div>
               )}
             </div>
@@ -2259,7 +2217,6 @@ export function CliBridgesPanel({
               ) : (
                 <div className="provider-list">
                   {matchedHookList.hooks.map((entry) => {
-                    const confirming = confirmDeleteHookId === entry.hookId;
                     return (
                       <div key={entry.hookId} className="provider-item">
                         <div className="provider-item-head">
@@ -2303,37 +2260,14 @@ export function CliBridgesPanel({
                           >
                             <Pencil size={12} /> 编辑
                           </button>
-                          {confirming ? (
-                            <>
-                              <button
-                                type="button"
-                                className="mini-btn primary-soft"
-                                disabled={hooksBusy || projectReadOnly}
-                                onClick={() => void handleDeleteHook(entry)}
-                              >
-                                确认删除
-                              </button>
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                disabled={hooksBusy}
-                                onClick={() => setConfirmDeleteHookId(null)}
-                              >
-                                取消
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              disabled={hooksBusy || projectReadOnly}
-                              onClick={() =>
-                                setConfirmDeleteHookId(entry.hookId)
-                              }
-                            >
-                              <Trash2 size={12} /> 删除
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            disabled={hooksBusy || projectReadOnly}
+                            onClick={() => setConfirmDeleteHookId(entry.hookId)}
+                          >
+                            <Trash2 size={12} /> 删除
+                          </button>
                         </div>
                       </div>
                     );
@@ -2645,7 +2579,6 @@ export function CliBridgesPanel({
             ) : currentRoleTopics.items.length > 0 ? (
               <div className="provider-list">
                 {currentRoleTopics.items.map((topic) => {
-                  const confirming = confirmDeleteTopicId === topic.topicId;
                   const topicDisabled =
                     memoryBusy || Boolean(currentRoleTopics.error);
                   return (
@@ -2661,37 +2594,16 @@ export function CliBridgesPanel({
                           >
                             查看
                           </button>
-                          {confirming ? (
-                            <>
-                              <button
-                                type="button"
-                                className="mini-btn primary-soft"
-                                disabled={topicDisabled}
-                                onClick={() => void handleDeleteTopic(topic)}
-                              >
-                                确认删除
-                              </button>
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                disabled={memoryBusy}
-                                onClick={() => setConfirmDeleteTopicId(null)}
-                              >
-                                取消
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              disabled={topicDisabled}
-                              onClick={() =>
-                                setConfirmDeleteTopicId(topic.topicId)
-                              }
-                            >
-                              <Trash2 size={12} /> 删除
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            disabled={topicDisabled}
+                            onClick={() =>
+                              setConfirmDeleteTopicId(topic.topicId)
+                            }
+                          >
+                            <Trash2 size={12} /> 删除
+                          </button>
                         </div>
                       </div>
                       {topic.description && <small>{topic.description}</small>}
@@ -2724,6 +2636,100 @@ export function CliBridgesPanel({
           </div>
         </>
       )}
+
+      {(() => {
+        const cronTarget = confirmDeleteCronId
+          ? crons.find((c) => c.cronId === confirmDeleteCronId)
+          : undefined;
+        const hookTarget =
+          confirmDeleteHookId && matchedHookList
+            ? matchedHookList.hooks.find(
+                (h) => h.hookId === confirmDeleteHookId,
+              )
+            : undefined;
+        const topicTarget = confirmDeleteTopicId
+          ? currentRoleTopics.items.find(
+              (t) => t.topicId === confirmDeleteTopicId,
+            )
+          : undefined;
+        return (
+          <>
+            <ConfirmAlertDialog
+              open={Boolean(cronTarget)}
+              onOpenChange={(open) => {
+                if (!open) setConfirmDeleteCronId(null);
+              }}
+              title="确认删除定时任务？"
+              description={
+                cronTarget
+                  ? `将删除定时任务「${cronTarget.name}」并停止后续自动调度。`
+                  : ''
+              }
+              confirmLabel="确认删除"
+              destructive
+              busy={cronBusy}
+              onConfirm={() => {
+                if (cronTarget) return handleDeleteCron(cronTarget);
+                return undefined;
+              }}
+            />
+            <ConfirmAlertDialog
+              open={Boolean(hookTarget)}
+              onOpenChange={(open) => {
+                if (!open) setConfirmDeleteHookId(null);
+              }}
+              title="确认删除自动化钩子？"
+              description={
+                hookTarget
+                  ? `将从当前作用域移除自动化钩子「${hookTarget.name || '未命名钩子'}」。`
+                  : ''
+              }
+              confirmLabel="确认删除"
+              destructive
+              busy={hooksBusy}
+              onConfirm={() => {
+                if (hookTarget) return handleDeleteHook(hookTarget);
+                return undefined;
+              }}
+            />
+            <ConfirmAlertDialog
+              open={Boolean(topicTarget)}
+              onOpenChange={(open) => {
+                if (!open) setConfirmDeleteTopicId(null);
+              }}
+              title="确认删除记忆话题？"
+              description={
+                topicTarget
+                  ? `将删除角色记忆话题「${topicTarget.name}」，此操作不可撤销。`
+                  : ''
+              }
+              confirmLabel="确认删除"
+              destructive
+              busy={memoryBusy}
+              onConfirm={() => {
+                if (topicTarget) return handleDeleteTopic(topicTarget);
+                return undefined;
+              }}
+            />
+            <ConfirmAlertDialog
+              open={confirmUpgradeHookFolder && Boolean(selectedProjectGrant)}
+              onOpenChange={(open) => {
+                if (!open) setConfirmUpgradeHookFolder(false);
+              }}
+              title="确认升级为读写授权？"
+              description={
+                selectedProjectGrant
+                  ? `升级后，可在「@${selectedProjectGrant.folder.name} (#${selectedProjectGrant.folder.id.replace(/^folder-/u, '').slice(0, 6)})」中新建、编辑或启停项目级自动化钩子。`
+                  : ''
+              }
+              confirmLabel="确认升级为读写"
+              destructive={false}
+              busy={upgradingHookFolder}
+              onConfirm={() => handleUpgradeSelectedHookFolder()}
+            />
+          </>
+        );
+      })()}
     </div>
   );
 }

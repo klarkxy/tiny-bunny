@@ -29,6 +29,7 @@ import {
   ArrowDown,
   ArrowLeft,
   Blocks,
+  Command as CommandIcon,
   LayoutGrid,
   PanelRight,
   Rabbit,
@@ -41,7 +42,23 @@ import { createRoot } from 'react-dom/client';
 import { Composer, Feed, Request, type RequestResolution } from './Chat';
 import { CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels';
 import { BtwCard, type BtwCardState } from './components/BtwCard';
+import { CommandPalette } from './components/CommandPalette';
+import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
 import { emitToastNotification, ToasterHost } from './components/ToasterHost';
+import { Badge } from './components/ui/badge';
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from './components/ui/popover';
+import { PortalContainerProvider } from './components/ui/portal-container';
+import { Switch } from './components/ui/switch';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from './components/ui/tooltip';
 import {
   classifyBtwScopeTransition,
   executeBtwFlow,
@@ -292,21 +309,79 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const [slashCommandsStatus, setSlashCommandsStatus] = useState<
     'loading' | 'ready' | 'error'
   >('loading');
-  const [composerFocusSeq, setComposerFocusSeq] = useState(0);
+  const nextComposerFocusSeqRef = useRef(0);
+  const [composerFocusReq, setComposerFocusReq] = useState<{
+    readonly seq: number;
+    readonly conversationKey: string;
+  } | null>(null);
+  const [pendingDraftReplace, setPendingDraftReplace] = useState<{
+    readonly conversationKey: string;
+    readonly existingDraft: string;
+    readonly nextDraft: string;
+  } | null>(null);
+  const [turnOverTriggerSeq, setTurnOverTriggerSeq] = useState(0);
+  const nextOpenHistorySeqRef = useRef(0);
+  const [openHistorySeq, setOpenHistorySeq] = useState(0);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [portalLayerEl, setPortalLayerEl] = useState<HTMLDivElement | null>(
+    null,
+  );
   const slashLoadSeqRef = useRef(0);
+  const panelNavSeqRef = useRef(0);
+  const miniAppOpenChainRef = useRef<Promise<void>>(Promise.resolve());
+  const preferencesWriteChainRef = useRef<Promise<boolean>>(
+    Promise.resolve(true),
+  );
+  const lifecycleBusyByConvRef = useRef<Record<string, boolean>>({});
+  const [lifecycleBusyByConv, setLifecycleBusyByConv] = useState<
+    Record<string, boolean>
+  >({});
+
+  const setConversationLifecycleBusy = useCallback(
+    (targetKey: string, nextBusy: boolean) => {
+      if (nextBusy) {
+        lifecycleBusyByConvRef.current[targetKey] = true;
+      } else {
+        delete lifecycleBusyByConvRef.current[targetKey];
+      }
+      setLifecycleBusyByConv((prev) => {
+        if (Boolean(prev[targetKey]) === nextBusy) return prev;
+        const next = { ...prev };
+        if (nextBusy) next[targetKey] = true;
+        else delete next[targetKey];
+        return next;
+      });
+    },
+    [],
+  );
+
+  const requestComposerFocus = useCallback((targetKey: string) => {
+    setComposerFocusReq({
+      seq: ++nextComposerFocusSeqRef.current,
+      conversationKey: targetKey,
+    });
+  }, []);
+
+  const handleConsumeComposerFocus = useCallback((seq: number) => {
+    setComposerFocusReq((prev) => (prev?.seq === seq ? null : prev));
+  }, []);
 
   const show = useCallback((next?: BoardTab | 'settings') => {
+    panelNavSeqRef.current += 1;
     setPanel(next);
     if (next) setChatDrawer(null);
     if (next !== 'tasks') setSelectedTaskId(null);
   }, []);
 
   const openChatDrawer = useCallback((next: CliChatDrawerTab | null) => {
+    panelNavSeqRef.current += 1;
     setChatDrawer(next);
     if (next) setPanel(undefined);
   }, []);
 
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
   const [pendingAttachments, setPendingAttachments] = useState<
     Record<string, readonly AttachmentRef[]>
   >({});
@@ -915,12 +990,17 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, [liveBridge, conversationId, applyQueueSnapshot]);
 
   // Inform Electron Main when switching narrow rail / expanded board / MiniApp desk layout.
+  // `chatDrawer` (e.g. Usage drawer opened inside an inline MiniApp) takes priority over
+  // `desk` so Electron detaches the native `WebContentsView` while keeping `appId` intact.
+  const isDeskLayout = Boolean(app && !chatDrawer);
   useEffect(() => {
-    const mode: LayoutMode = app
-      ? 'desk'
-      : panel || chatDrawer
-        ? 'expanded'
-        : 'narrow';
+    const mode: LayoutMode = chatDrawer
+      ? 'expanded'
+      : app
+        ? 'desk'
+        : panel
+          ? 'expanded'
+          : 'narrow';
     shellHost?.setLayoutMode(mode);
   }, [app, panel, chatDrawer, shellHost]);
 
@@ -1006,15 +1086,22 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     async (
       customInstructions?: string,
     ): Promise<CompactionResult | undefined> => {
+      const targetKey = conversationKeyRef.current;
+      const targetConvId = conversationIdRef.current;
       const trimmed = customInstructions?.trim() || undefined;
       const realtime = liveBridge.realtime;
       if (!realtime) {
         notify('当前核心服务暂不支持手动压缩上下文');
         return { status: 'failed', code: 'runtime-unavailable' };
       }
+      if (lifecycleBusyByConvRef.current[targetKey]) {
+        notify('当前会话已有压缩或翻篇操作在进行，请稍候');
+        return { status: 'failed', code: 'busy' };
+      }
+      setConversationLifecycleBusy(targetKey, true);
       try {
         const result = await realtime.compactConversation(
-          conversationIdRef.current,
+          targetConvId,
           trimmed,
         );
         notify(formatCompactionResult(result));
@@ -1024,9 +1111,11 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           err instanceof Error ? err.message : '压缩上下文失败，原对话已保留',
         );
         return { status: 'failed', code: 'compaction-failed' };
+      } finally {
+        setConversationLifecycleBusy(targetKey, false);
       }
     },
-    [liveBridge, notify],
+    [liveBridge, notify, setConversationLifecycleBusy],
   );
 
   const handleUnmatchedSlashCommand = useCallback(
@@ -1104,8 +1193,68 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     setBtwCard(null);
   }, [conversationKey, activeSegmentId]);
 
+  const handlePrefillSlashFromPalette = useCallback(
+    (nextDraft: string) => {
+      const targetKey = conversationKeyRef.current;
+      show(undefined);
+      openChatDrawer(null);
+      const existingDraft = draftsRef.current[targetKey] ?? '';
+      if (existingDraft.trim().length > 0 && existingDraft !== nextDraft) {
+        setPendingDraftReplace({
+          conversationKey: targetKey,
+          existingDraft,
+          nextDraft,
+        });
+        return;
+      }
+      setDrafts((prev) => ({ ...prev, [targetKey]: nextDraft }));
+      requestComposerFocus(targetKey);
+    },
+    [show, openChatDrawer, requestComposerFocus],
+  );
+
+  const handleOpenBoardFromPalette = useCallback(
+    (nextTab: BoardTab) => {
+      navigationSeqRef.current += 1;
+      setAppId(undefined);
+      toggle(false);
+      show(nextTab);
+    },
+    [show],
+  );
+
+  const handleOpenHistoryFromPalette = useCallback(() => {
+    navigationSeqRef.current += 1;
+    setAppId(undefined);
+    toggle(false);
+    setSelectedTaskId(null);
+    show('tasks');
+    setOpenHistorySeq(++nextOpenHistorySeqRef.current);
+  }, [show]);
+
+  const handleConsumeOpenHistory = useCallback((seq: number) => {
+    setOpenHistorySeq((prev) => (prev === seq ? 0 : prev));
+  }, []);
+
+  const handleOpenSettingsFromPalette = useCallback(() => {
+    navigationSeqRef.current += 1;
+    setAppId(undefined);
+    toggle(false);
+    show('settings');
+  }, [show]);
+
+  const handleOpenUsageFromPalette = useCallback(() => {
+    show(undefined);
+    openChatDrawer('usage');
+  }, [show, openChatDrawer]);
+
   const handleExecuteSlashCommand = useCallback(
-    async (command: CliSlashCommand, args: string) => {
+    async (
+      command: CliSlashCommand,
+      args: string,
+      options?: { readonly source?: 'composer' | 'palette' },
+    ) => {
+      const fromPalette = options?.source === 'palette';
       const targetKey = conversationKeyRef.current;
       const targetConvId = conversationIdRef.current;
       const targetSegmentId = activeSegmentIdRef.current;
@@ -1128,13 +1277,17 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
       const restoredDraft = args ? `/${name} ${args}` : `/${name}`;
       const restoreDraftIfEmpty = (value = restoredDraft) => {
+        if (fromPalette) return;
         setDrafts((prev) =>
           prev[targetKey] ? prev : { ...prev, [targetKey]: value },
         );
       };
 
-      // Clear composer input once accepted; restore if execution fails or command becomes unavailable.
-      setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
+      // Only clear the composer input when the command came from the composer itself;
+      // global CommandPalette executions must never wipe an unsent draft.
+      if (!fromPalette) {
+        setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
+      }
 
       if (command.source === 'builtin' && name === 'compact') {
         const compactResult = await handleCompact(args || undefined);
@@ -1147,7 +1300,11 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       if (isLocalBtwCommand(command)) {
         const question = args.trim();
         if (!question) {
-          restoreDraftIfEmpty('/btw ');
+          if (fromPalette) {
+            handlePrefillSlashFromPalette('/btw ');
+          } else {
+            restoreDraftIfEmpty('/btw ');
+          }
           notify('请在 /btw 后输入想顺手问的问题');
           return;
         }
@@ -1217,21 +1374,36 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       }
 
       try {
+        const navSeqBefore = navigationSeqRef.current;
+        const panelNavSeqBefore = panelNavSeqRef.current;
         const result = await cliChat.executeCommand(targetConvId, {
           commandId: command.id,
           args,
         });
         if (result.status === 'open-panel') {
-          if (result.panel === 'usage') openChatDrawer('usage');
+          if (
+            navSeqBefore !== navigationSeqRef.current ||
+            panelNavSeqBefore !== panelNavSeqRef.current ||
+            conversationKeyRef.current !== targetKey
+          ) {
+            return;
+          }
+          if (result.panel === 'usage') handleOpenUsageFromPalette();
           else if (result.panel === 'tasks')
-            show(name === 'library' ? 'library' : 'tasks');
-          else show('settings');
+            handleOpenBoardFromPalette(
+              name === 'library' ? 'library' : 'tasks',
+            );
+          else handleOpenSettingsFromPalette();
         } else if (result.status === 'handled') {
           refreshSnapshotFromCore();
           notify(`已执行 /${name}`);
         } else if (result.reason === 'invalid-arguments') {
           const draftPrefix = `/${name} ${args}`.trimEnd();
-          restoreDraftIfEmpty(`${draftPrefix} `);
+          if (fromPalette) {
+            handlePrefillSlashFromPalette(`${draftPrefix} `);
+          } else {
+            restoreDraftIfEmpty(`${draftPrefix} `);
+          }
           notify('命令参数不完整或格式无效，请补充后重试');
         } else if (result.reason === 'confirmation-required') {
           notify(
@@ -1254,12 +1426,20 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     [
       liveBridge,
       handleCompact,
-      openChatDrawer,
-      show,
+      handlePrefillSlashFromPalette,
+      handleOpenUsageFromPalette,
+      handleOpenBoardFromPalette,
+      handleOpenSettingsFromPalette,
       refreshSnapshotFromCore,
       loadSlashCommands,
       notify,
     ],
+  );
+
+  const handleExecuteSlashCommandFromPalette = useCallback(
+    (command: CliSlashCommand, args: string) =>
+      handleExecuteSlashCommand(command, args, { source: 'palette' }),
+    [handleExecuteSlashCommand],
   );
 
   useEffect(() => {
@@ -1336,24 +1516,30 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       const navSeq = options?.navSeq ?? ++navigationSeqRef.current;
       setFocusedMessageId(null);
       setAppId(next?.id);
+      openChatDrawer(null);
       show(undefined);
       toggle(false);
       if (next) {
         const targetKey = toConversationKey(next.id);
-        void liveBridge
-          .openMiniApp(
-            next.id,
-            options?.artifactId
-              ? { artifactId: options.artifactId }
-              : undefined,
-          )
-          .catch((err) => {
+        miniAppOpenChainRef.current = miniAppOpenChainRef.current
+          .catch(() => undefined)
+          .then(async () => {
             if (navSeq !== navigationSeqRef.current) return;
-            notify(
-              err instanceof Error
-                ? err.message
-                : `打开小程序「${next.name}」失败`,
-            );
+            try {
+              await liveBridge.openMiniApp(
+                next.id,
+                options?.artifactId
+                  ? { artifactId: options.artifactId }
+                  : undefined,
+              );
+            } catch (err) {
+              if (navSeq !== navigationSeqRef.current) return;
+              notify(
+                err instanceof Error
+                  ? err.message
+                  : `打开小程序「${next.name}」失败`,
+              );
+            }
           });
         void liveBridge
           .getMiniAppDetail(next.id)
@@ -1376,31 +1562,38 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           .catch(() => undefined);
       }
     },
-    [liveBridge, show, notify],
+    [liveBridge, openChatDrawer, show, notify],
   );
 
   const handleRetryMiniApp = useCallback(
     (targetAppId: string) => {
+      const navSeq = ++navigationSeqRef.current;
       const activeArtifactId =
         shellRef.current.details[targetAppId]?.activeArtifact?.artifactId;
-      void liveBridge
-        .openMiniApp(
-          targetAppId,
-          activeArtifactId ? { artifactId: activeArtifactId } : undefined,
-        )
-        .then(() => liveBridge.listMiniApps())
-        .then((list) => {
-          setLiveShell((prev) => ({
-            ...prev,
-            board: { ...prev.board, miniapps: list },
-          }));
-        })
-        .catch((err) => {
-          notify(
-            err instanceof Error
-              ? err.message
-              : '重新打开小程序失败，请稍后重试',
-          );
+      miniAppOpenChainRef.current = miniAppOpenChainRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          if (navSeq !== navigationSeqRef.current) return;
+          try {
+            await liveBridge.openMiniApp(
+              targetAppId,
+              activeArtifactId ? { artifactId: activeArtifactId } : undefined,
+            );
+            if (navSeq !== navigationSeqRef.current) return;
+            const list = await liveBridge.listMiniApps();
+            if (navSeq !== navigationSeqRef.current) return;
+            setLiveShell((prev) => ({
+              ...prev,
+              board: { ...prev.board, miniapps: list },
+            }));
+          } catch (err) {
+            if (navSeq !== navigationSeqRef.current) return;
+            notify(
+              err instanceof Error
+                ? err.message
+                : '重新打开小程序失败，请稍后重试',
+            );
+          }
         });
     },
     [liveBridge, notify],
@@ -1413,8 +1606,6 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   const boardMiniAppsRef = useRef(liveShell.board.miniapps);
   boardMiniAppsRef.current = liveShell.board.miniapps;
-  const draftsRef = useRef(drafts);
-  draftsRef.current = drafts;
 
   const handleOpenArtifact = useCallback(
     async (artifactId: string, mode?: 'miniapp' | 'system' | 'link') => {
@@ -1612,10 +1803,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       setAppId(undefined);
       show(undefined);
       toggle(false);
-      setComposerFocusSeq((seq) => seq + 1);
+      requestComposerFocus('bunny');
       notify('已填入 Bunny 输入框，请确认后发送');
     },
-    [show, notify],
+    [show, requestComposerFocus, notify],
   );
 
   const handleFocusPendingCard = useCallback(() => {
@@ -1680,6 +1871,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       flip();
       return undefined;
     }
+    if (lifecycleBusyByConvRef.current[targetKey]) {
+      return undefined;
+    }
+    setConversationLifecycleBusy(targetKey, true);
     try {
       const confirmation = await realtime.prepareTurnOver(targetConversationId);
       setTurnOverConfirmations((prev) => ({
@@ -1694,8 +1889,16 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
       notify('准备翻篇失败，已保留当前内容');
       return undefined;
+    } finally {
+      setConversationLifecycleBusy(targetKey, false);
     }
-  }, [liveBridge, flip, clearTurnOverConfirmation, notify]);
+  }, [
+    liveBridge,
+    flip,
+    clearTurnOverConfirmation,
+    notify,
+    setConversationLifecycleBusy,
+  ]);
 
   const handleConfirmTurnOver = useCallback(
     async (
@@ -1748,6 +1951,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         flip();
         return undefined;
       }
+      if (lifecycleBusyByConvRef.current[targetKey]) {
+        return undefined;
+      }
+      setConversationLifecycleBusy(targetKey, true);
 
       try {
         const result = await realtime.turnOver(
@@ -1829,6 +2036,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           notify('连接中断，暂无法确认翻篇结果');
         }
         return undefined;
+      } finally {
+        setConversationLifecycleBusy(targetKey, false);
       }
     },
     [
@@ -1838,6 +2047,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       refreshHistory,
       applyQueueSnapshot,
       notify,
+      setConversationLifecycleBusy,
     ],
   );
 
@@ -2522,6 +2732,58 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     openChatDrawer(null);
   }, [openChatDrawer]);
 
+  const handleNavigateChatFromPalette = useCallback(() => {
+    enter(undefined);
+    openChatDrawer(null);
+    requestComposerFocus('bunny');
+  }, [enter, openChatDrawer, requestComposerFocus]);
+
+  const handleSettingsChangeRef = useRef(handleSettingsChange);
+  handleSettingsChangeRef.current = handleSettingsChange;
+
+  const handleUpdatePreferences = useCallback(
+    (
+      patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
+    ): Promise<boolean> => {
+      const next = preferencesWriteChainRef.current
+        .catch(() => false)
+        .then(async () => {
+          const latestPrefs = shellRef.current.settings.preferences;
+          // Explicitly send ONLY the writable `theme` and `keepInTray` fields
+          // so Core never receives read-only `telemetry` or `history` keys.
+          return handleSettingsChangeRef.current({
+            kind: 'preferences',
+            preferences: {
+              theme: patch.theme ?? latestPrefs.theme,
+              keepInTray: patch.keepInTray ?? latestPrefs.keepInTray,
+            },
+          });
+        });
+      preferencesWriteChainRef.current = next;
+      return next;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setPendingDraftReplace((prev) =>
+      prev && prev.conversationKey !== conversationKey ? null : prev,
+    );
+  }, [conversationKey]);
+
+  const handleChangeThemeFromPalette = useCallback(
+    (nextTheme: SettingsData['preferences']['theme']) => {
+      void handleUpdatePreferences({ theme: nextTheme });
+    },
+    [handleUpdatePreferences],
+  );
+
+  const handleTriggerTurnOverFromPalette = useCallback(() => {
+    show(undefined);
+    openChatDrawer(null);
+    setTurnOverTriggerSeq((seq) => seq + 1);
+  }, [show, openChatDrawer]);
+
   const handleOpenMiniAppFromSettings = useCallback(
     (pluginId: string) => {
       const navSeq = ++navigationSeqRef.current;
@@ -2550,313 +2812,540 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   );
 
   return (
-    <main
-      data-theme={activeTheme}
-      className={`${app ? 'desk' : panel || chatDrawer ? 'expanded' : ''} ${preview ? 'peek' : ''}`}
+    <PortalContainerProvider
+      container={portalLayerEl}
+      isDeskMode={isDeskLayout}
     >
-      <section className="chat">
-        <header>
-          {app ? (
-            <>
-              <button type="button" className="back" onClick={() => enter()}>
-                <ArrowLeft /> Bunny
-              </button>
-              <strong className="truncate">{app.name}</strong>
-              <details key={conversationKey} className="plugins">
-                <summary>
-                  <Blocks /> 插件
-                </summary>
-                <div className="popover">
-                  <strong>临时插件</strong>
-                  <p>换段生效，点击「翻篇」开始新段。</p>
-                  {activePlugins.map((p) => (
-                    <label key={p.id}>
-                      <input
-                        type="checkbox"
-                        checked={p.selected}
-                        disabled={p.own}
-                        onChange={() => togglePlugin(p.id)}
-                      />
-                      {p.name}
-                      <small>{p.active ? '使用中' : '未启用'}</small>
-                    </label>
-                  ))}
-                </div>
-              </details>
+      <TooltipProvider delayDuration={300}>
+        <main
+          data-theme={activeTheme}
+          className={`${isDeskLayout ? 'desk' : panel || chatDrawer ? 'expanded' : ''} ${preview ? 'peek' : ''}`}
+        >
+          <section className="chat">
+            <header>
+              {app ? (
+                <>
+                  <button
+                    type="button"
+                    className="back"
+                    onClick={() => enter()}
+                  >
+                    <ArrowLeft /> Bunny
+                  </button>
+                  <strong className="truncate">{app.name}</strong>
+                  <div className="ml-auto flex items-center gap-1">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          title="命令面板 (Ctrl+K)"
+                          aria-label="命令面板"
+                          onClick={() => {
+                            setCommandPaletteOpen(true);
+                            loadSlashCommands();
+                          }}
+                        >
+                          <CommandIcon size={15} />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        命令面板 (Ctrl+K)
+                      </TooltipContent>
+                    </Tooltip>
+                    <Popover key={conversationKey}>
+                      <PopoverTrigger asChild>
+                        <button
+                          type="button"
+                          className="plugins"
+                          title="临时插件"
+                          aria-label="临时插件"
+                        >
+                          <Blocks /> 插件
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent
+                        align="end"
+                        side="bottom"
+                        className="w-60"
+                      >
+                        <div className="flex flex-col gap-2">
+                          <div className="flex flex-col gap-0.5">
+                            <strong className="text-[13px]">临时插件</strong>
+                            <p className="text-xs text-muted-foreground">
+                              换段生效，点击「翻篇」开始新段。
+                            </p>
+                          </div>
+                          <div className="flex flex-col gap-2">
+                            {activePlugins.map((p) => (
+                              <div
+                                key={p.id}
+                                className="flex items-center justify-between gap-2 text-[13px]"
+                              >
+                                <label
+                                  htmlFor={`plugin-switch-${p.id}`}
+                                  title={p.name}
+                                  className="min-w-0 flex-1 break-words leading-snug text-foreground"
+                                >
+                                  {p.name}
+                                </label>
+                                <Badge
+                                  variant={p.active ? 'default' : 'secondary'}
+                                  className="shrink-0"
+                                >
+                                  {p.active ? '使用中' : '未启用'}
+                                </Badge>
+                                <Switch
+                                  id={`plugin-switch-${p.id}`}
+                                  checked={p.selected}
+                                  disabled={p.own}
+                                  aria-label={`切换插件 ${p.name}`}
+                                  onCheckedChange={() => togglePlugin(p.id)}
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                  </div>
+                  <button
+                    type="button"
+                    className="mobile"
+                    onClick={() => toggle(true)}
+                  >
+                    预览
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="avatar">
+                    <Rabbit size={23} />
+                  </span>
+                  <strong className="brand">Bunny</strong>
+                  <span className="pill">{status.label}</span>
+                  <nav className="ml-auto flex" aria-label="主导航">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          title="命令面板 (Ctrl+K)"
+                          aria-label="命令面板"
+                          onClick={() => {
+                            setCommandPaletteOpen(true);
+                            loadSlashCommands();
+                          }}
+                        >
+                          <CommandIcon size={16} />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        命令面板 (Ctrl+K)
+                      </TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          title={boardOpen ? '收起看板' : '展开看板'}
+                          aria-label={boardOpen ? '收起看板' : '展开看板'}
+                          aria-pressed={boardOpen}
+                          onClick={() => show(boardOpen ? undefined : 'tasks')}
+                        >
+                          <PanelRight />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        {boardOpen ? '收起看板' : '展开看板'}
+                      </TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          title="小程序"
+                          aria-label="小程序"
+                          aria-pressed={panel === 'miniapps'}
+                          onClick={() => show('miniapps')}
+                        >
+                          <LayoutGrid />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">小程序</TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          title="设置"
+                          aria-label="设置"
+                          aria-pressed={panel === 'settings'}
+                          onClick={() => show('settings')}
+                        >
+                          <Settings2 />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">设置</TooltipContent>
+                    </Tooltip>
+                  </nav>
+                </>
+              )}
+            </header>
+
+            {coreDisconnected && (
+              <div className="notice" role="alert">
+                <span>核心服务暂未连接，正在自动重连…</span>
+                <button
+                  type="button"
+                  className="mini-btn ml-auto"
+                  onClick={() => setReconnectSeq((seq) => seq + 1)}
+                >
+                  <RefreshCw size={12} /> 立即重连
+                </button>
+              </div>
+            )}
+
+            {app && notice && (
               <button
                 type="button"
-                className="mobile"
-                onClick={() => toggle(true)}
+                className="notice"
+                onClick={() => {
+                  const targetNoticeId = notice.id;
+                  void liveBridge
+                    .markNoticeRead(targetNoticeId)
+                    .then(() => {
+                      markHandled((previous) => [...previous, targetNoticeId]);
+                    })
+                    .catch(() => undefined);
+                  enter();
+                }}
               >
-                预览
+                <Rabbit /> {notice.text}
+                <span className="ml-auto">返回 Bunny</span>
               </button>
-            </>
-          ) : (
-            <>
-              <span className="avatar">
-                <Rabbit size={23} />
-              </span>
-              <strong className="brand">Bunny</strong>
-              <span className="pill">{status.label}</span>
-              <nav className="ml-auto flex" aria-label="主导航">
-                <button
-                  type="button"
-                  title={boardOpen ? '收起看板' : '展开看板'}
-                  aria-label={boardOpen ? '收起看板' : '展开看板'}
-                  aria-pressed={boardOpen}
-                  onClick={() => show(boardOpen ? undefined : 'tasks')}
-                >
-                  <PanelRight />
-                </button>
-                <button
-                  type="button"
-                  title="小程序"
-                  aria-label="小程序"
-                  aria-pressed={panel === 'miniapps'}
-                  onClick={() => show('miniapps')}
-                >
-                  <LayoutGrid />
-                </button>
-                <button
-                  type="button"
-                  title="设置"
-                  aria-label="设置"
-                  aria-pressed={panel === 'settings'}
-                  onClick={() => show('settings')}
-                >
-                  <Settings2 />
-                </button>
-              </nav>
-            </>
-          )}
-        </header>
+            )}
 
-        {coreDisconnected && (
-          <div className="notice" role="alert">
-            <span>核心服务暂未连接，正在自动重连…</span>
-            <button
-              type="button"
-              className="mini-btn ml-auto"
-              onClick={() => setReconnectSeq((seq) => seq + 1)}
-            >
-              <RefreshCw size={12} /> 立即重连
-            </button>
-          </div>
-        )}
-
-        {app && notice && (
-          <button
-            type="button"
-            className="notice"
-            onClick={() => {
-              const targetNoticeId = notice.id;
-              void liveBridge
-                .markNoticeRead(targetNoticeId)
-                .then(() => {
-                  markHandled((previous) => [...previous, targetNoticeId]);
-                })
-                .catch(() => undefined);
-              enter();
-            }}
-          >
-            <Rabbit /> {notice.text}
-            <span className="ml-auto">返回 Bunny</span>
-          </button>
-        )}
-
-        <div className="feed-wrap">
-          <div
-            className="feed"
-            key={`feed-${conversationKey}`}
-            ref={chatScroll.scrollRef}
-          >
-            <div className="feed-content" ref={chatScroll.contentRef}>
-              <Feed
-                detail={!!app}
-                messages={messages}
-                enter={enter}
-                answers={answers}
-                board={liveShell.board}
-                cards={liveShell.cards}
-                highlightedMessageId={focusedMessageId}
-                onSelectTask={!app ? handleOpenTaskFromFeed : undefined}
-              />
-              <MotionPresence initial={false}>
-                {card && (
-                  <Request
-                    key={card.id}
-                    card={card}
-                    resolve={handleResolveCard}
-                    allowAlwaysSupported={
-                      card.kind === 'permission'
-                        ? Boolean(allowAlwaysByCardId[card.id])
-                        : false
-                    }
-                    submitting={submittingCardId === card.id}
+            <div className="feed-wrap">
+              <div
+                className="feed"
+                key={`feed-${conversationKey}`}
+                ref={chatScroll.scrollRef}
+              >
+                <div className="feed-content" ref={chatScroll.contentRef}>
+                  <Feed
+                    detail={!!app}
+                    messages={messages}
+                    enter={enter}
+                    answers={answers}
+                    board={liveShell.board}
+                    cards={liveShell.cards}
+                    highlightedMessageId={focusedMessageId}
+                    onSelectTask={!app ? handleOpenTaskFromFeed : undefined}
                   />
+                  <MotionPresence initial={false}>
+                    {card && (
+                      <Request
+                        key={card.id}
+                        card={card}
+                        resolve={handleResolveCard}
+                        allowAlwaysSupported={
+                          card.kind === 'permission'
+                            ? Boolean(allowAlwaysByCardId[card.id])
+                            : false
+                        }
+                        submitting={submittingCardId === card.id}
+                      />
+                    )}
+                  </MotionPresence>
+                </div>
+              </div>
+
+              <MotionPresence>
+                {!chatScroll.isAtBottom && (
+                  <div className="jump-to-bottom-wrap">
+                    <m.button
+                      type="button"
+                      className="jump-to-bottom"
+                      aria-label="回到底部"
+                      initial={MOTION_FLOAT_INITIAL}
+                      animate={MOTION_FLOAT_ANIMATE}
+                      exit={MOTION_FLOAT_EXIT}
+                      transition={resolveTransition(MOTION_EASE_OUT)}
+                      onClick={() => chatScroll.scrollToBottom('smooth')}
+                    >
+                      <ArrowDown size={14} aria-hidden="true" />
+                      <span>回到底部</span>
+                    </m.button>
+                  </div>
                 )}
               </MotionPresence>
             </div>
-          </div>
 
-          <MotionPresence>
-            {!chatScroll.isAtBottom && (
-              <div className="jump-to-bottom-wrap">
-                <m.button
-                  type="button"
-                  className="jump-to-bottom"
-                  aria-label="回到底部"
-                  initial={MOTION_FLOAT_INITIAL}
-                  animate={MOTION_FLOAT_ANIMATE}
-                  exit={MOTION_FLOAT_EXIT}
-                  transition={resolveTransition(MOTION_EASE_OUT)}
-                  onClick={() => chatScroll.scrollToBottom('smooth')}
-                >
-                  <ArrowDown size={14} aria-hidden="true" />
-                  <span>回到底部</span>
-                </m.button>
-              </div>
-            )}
-          </MotionPresence>
-        </div>
+            <MotionPresence initial={false}>
+              {btwCard && (
+                <BtwCard
+                  key={btwCard.clientKey ?? btwCard.id}
+                  card={btwCard}
+                  onDismiss={handleDismissBtw}
+                />
+              )}
+            </MotionPresence>
 
-        <MotionPresence initial={false}>
-          {btwCard && (
-            <BtwCard
-              key={btwCard.clientKey ?? btwCard.id}
-              card={btwCard}
-              onDismiss={handleDismissBtw}
+            <Composer
+              key={`composer-${conversationKey}`}
+              value={draft}
+              change={handleDraftChange}
+              send={send}
+              flip={flip}
+              detail={!!app}
+              onDropFiles={handleDropFiles}
+              allowAttachmentOnlySend={hasRealtime}
+              busy={busy}
+              deliveryMode={deliveryMode}
+              onDeliveryModeChange={handleDeliveryModeChange}
+              queue={queueMessages}
+              onEditQueued={hasRealtime ? handleEditQueued : undefined}
+              onReorderQueued={hasRealtime ? handleReorderQueued : undefined}
+              onDeleteQueued={hasRealtime ? handleDeleteQueued : undefined}
+              attachments={attachments}
+              folders={folders}
+              onPickAttachments={
+                hasRealtime ? handlePickAttachments : undefined
+              }
+              onRemoveAttachment={handleRemoveAttachment}
+              onRemoveFolder={handleRemoveFolder}
+              runningTasks={runningTasks}
+              onStopCurrent={hasRealtime ? handleStopCurrent : undefined}
+              onStopTask={hasRealtime ? handleStopTask : undefined}
+              onStopAll={handleStopAll}
+              onCompact={hasRealtime ? handleCompact : undefined}
+              activeSegmentId={activeSegmentId}
+              turnOverConfirmation={pendingTurnOver}
+              onPrepareTurnOver={
+                hasRealtime ? handlePrepareTurnOver : undefined
+              }
+              onConfirmTurnOver={
+                hasRealtime ? handleConfirmTurnOver : undefined
+              }
+              onCancelTurnOver={handleCancelTurnOver}
+              turnOverError={turnOverError}
+              onDismissTurnOverError={handleDismissTurnOverError}
+              slashCommands={effectiveSlashCommands}
+              slashCommandsLoading={
+                slashCommandsLoading ||
+                (slashCommandsStatus !== 'error' &&
+                  !slashCommandsReadyForConversation)
+              }
+              slashCommandsReady={slashCommandsReadyForConversation}
+              onSlashMenuOpen={loadSlashCommands}
+              onExecuteSlashCommand={handleExecuteSlashCommand}
+              onUnmatchedSlashCommand={handleUnmatchedSlashCommandProp}
+              inputFocusSeq={
+                composerFocusReq?.conversationKey === conversationKey
+                  ? composerFocusReq.seq
+                  : 0
+              }
+              onConsumeInputFocus={handleConsumeComposerFocus}
+              turnOverTriggerSeq={turnOverTriggerSeq}
+              lifecycleBusyExternal={Boolean(
+                lifecycleBusyByConv[conversationKey],
+              )}
+            />
+          </section>
+
+          {chatDrawer ? (
+            <CliChatDrawer
+              tab={chatDrawer}
+              onClose={handleCloseChatDrawer}
+              conversationId={conversationId}
+              cliChat={liveBridge.cliChat}
+              onNotify={notify}
+            />
+          ) : app ? (
+            <MiniAppSurface
+              app={app}
+              back={handleBackFromMiniApp}
+              onRetryOpen={handleRetryMiniApp}
+              onTellBunny={handleTellBunny}
+              board={liveShell.board}
+              activeArtifact={appDetail?.activeArtifact}
+            />
+          ) : (
+            panel &&
+            panel !== 'settings' && (
+              <Board
+                tab={panel}
+                show={show}
+                enter={enter}
+                history={history}
+                historyPage={hasQueryHistory ? historyPage : undefined}
+                historyLoadingMore={historyLoadingMore}
+                historyQueryPending={historyQueryPending}
+                historyError={historyError}
+                activeProjectId={activeProjectId}
+                projectLabelsById={projectLabelsById}
+                board={liveShell.board}
+                pendingCards={pending}
+                selectedTaskId={selectedTaskId}
+                onSelectTask={setSelectedTaskId}
+                onSearch={handleSearchHistory}
+                onQueryHistory={
+                  hasQueryHistory ? handleQueryHistory : undefined
+                }
+                onLoadMoreHistory={
+                  hasQueryHistory ? handleLoadMoreHistory : undefined
+                }
+                onLocateHistory={
+                  hasLocateHistory ? handleLocateHistory : undefined
+                }
+                onJumpToHistory={
+                  hasLocateHistory ? handleJumpToHistory : undefined
+                }
+                onOpenCliPanel={openChatDrawer}
+                onReadTaskMessages={handleReadTaskMessages}
+                onOpenArtifact={
+                  liveBridge.openArtifact ? handleOpenArtifact : undefined
+                }
+                cliBridges={liveBridge.cliBridges}
+                onStopTask={hasRealtime ? handleStopTask : undefined}
+                onFocusPendingCard={handleFocusPendingCard}
+                onTellBunny={handleTellBunny}
+                openHistorySeq={openHistorySeq}
+                onConsumeOpenHistory={handleConsumeOpenHistory}
+              />
+            )
+          )}
+
+          {panel === 'settings' && (
+            <Settings
+              visible
+              close={handleCloseSettings}
+              theme={activeTheme}
+              settings={liveShell.settings}
+              onChange={handleSettingsChange}
+              onUpdatePreferences={handleUpdatePreferences}
+              cliAccount={liveBridge.cliAccount}
+              cliSecurity={liveBridge.cliSecurity}
+              cliExtensions={liveBridge.cliExtensions}
+              cliBridges={liveBridge.cliBridges}
+              activeConversationId={conversationId}
+              onChooseAndGrantFolder={handleChooseAndGrantFolder}
+              onUpdateFolderAccess={handleUpdateAuthorizedFolderAccess}
+              onRevokeFolder={handleRevokeAuthorizedFolder}
+              onNotify={notify}
+              onAccountUpdated={refreshSettingsFromCore}
+              onExtensionsUpdated={handleExtensionsUpdated}
+              onSkillsChanged={loadSlashCommands}
+              onOpenMiniApp={handleOpenMiniAppFromSettings}
             />
           )}
-        </MotionPresence>
 
-        <Composer
-          key={`composer-${conversationKey}`}
-          value={draft}
-          change={handleDraftChange}
-          send={send}
-          flip={flip}
-          detail={!!app}
-          onDropFiles={handleDropFiles}
-          allowAttachmentOnlySend={hasRealtime}
-          busy={busy}
-          deliveryMode={deliveryMode}
-          onDeliveryModeChange={handleDeliveryModeChange}
-          queue={queueMessages}
-          onEditQueued={hasRealtime ? handleEditQueued : undefined}
-          onReorderQueued={hasRealtime ? handleReorderQueued : undefined}
-          onDeleteQueued={hasRealtime ? handleDeleteQueued : undefined}
-          attachments={attachments}
-          folders={folders}
-          onPickAttachments={hasRealtime ? handlePickAttachments : undefined}
-          onRemoveAttachment={handleRemoveAttachment}
-          onRemoveFolder={handleRemoveFolder}
-          runningTasks={runningTasks}
-          onStopCurrent={hasRealtime ? handleStopCurrent : undefined}
-          onStopTask={hasRealtime ? handleStopTask : undefined}
-          onStopAll={handleStopAll}
-          onCompact={hasRealtime ? handleCompact : undefined}
-          activeSegmentId={activeSegmentId}
-          turnOverConfirmation={pendingTurnOver}
-          onPrepareTurnOver={hasRealtime ? handlePrepareTurnOver : undefined}
-          onConfirmTurnOver={hasRealtime ? handleConfirmTurnOver : undefined}
-          onCancelTurnOver={handleCancelTurnOver}
-          turnOverError={turnOverError}
-          onDismissTurnOverError={handleDismissTurnOverError}
-          slashCommands={effectiveSlashCommands}
-          slashCommandsLoading={
-            slashCommandsLoading ||
-            (slashCommandsStatus !== 'error' &&
-              !slashCommandsReadyForConversation)
-          }
-          slashCommandsReady={slashCommandsReadyForConversation}
-          onSlashMenuOpen={loadSlashCommands}
-          onExecuteSlashCommand={handleExecuteSlashCommand}
-          onUnmatchedSlashCommand={handleUnmatchedSlashCommandProp}
-          inputFocusSeq={composerFocusSeq}
-        />
-      </section>
-
-      {chatDrawer ? (
-        <CliChatDrawer
-          tab={chatDrawer}
-          onClose={handleCloseChatDrawer}
-          conversationId={conversationId}
-          cliChat={liveBridge.cliChat}
-          onNotify={notify}
-        />
-      ) : app ? (
-        <MiniAppSurface
-          app={app}
-          back={handleBackFromMiniApp}
-          onRetryOpen={handleRetryMiniApp}
-          onTellBunny={handleTellBunny}
-          board={liveShell.board}
-          activeArtifact={appDetail?.activeArtifact}
-        />
-      ) : (
-        panel &&
-        panel !== 'settings' && (
-          <Board
-            tab={panel}
-            show={show}
-            enter={enter}
-            history={history}
-            historyPage={hasQueryHistory ? historyPage : undefined}
-            historyLoadingMore={historyLoadingMore}
-            historyQueryPending={historyQueryPending}
-            historyError={historyError}
-            activeProjectId={activeProjectId}
-            projectLabelsById={projectLabelsById}
-            board={liveShell.board}
-            pendingCards={pending}
-            selectedTaskId={selectedTaskId}
-            onSelectTask={setSelectedTaskId}
-            onSearch={handleSearchHistory}
-            onQueryHistory={hasQueryHistory ? handleQueryHistory : undefined}
-            onLoadMoreHistory={
-              hasQueryHistory ? handleLoadMoreHistory : undefined
+          <CommandPalette
+            open={commandPaletteOpen}
+            onOpenChange={setCommandPaletteOpen}
+            slashCommands={effectiveSlashCommands}
+            slashCommandsLoading={
+              slashCommandsLoading ||
+              (slashCommandsStatus !== 'error' &&
+                !slashCommandsReadyForConversation)
             }
-            onLocateHistory={hasLocateHistory ? handleLocateHistory : undefined}
-            onJumpToHistory={hasLocateHistory ? handleJumpToHistory : undefined}
-            onOpenCliPanel={openChatDrawer}
-            onReadTaskMessages={handleReadTaskMessages}
-            onOpenArtifact={
-              liveBridge.openArtifact ? handleOpenArtifact : undefined
-            }
-            cliBridges={liveBridge.cliBridges}
-            onStopTask={hasRealtime ? handleStopTask : undefined}
-            onFocusPendingCard={handleFocusPendingCard}
-            onTellBunny={handleTellBunny}
+            miniapps={liveShell.board.miniapps}
+            activeApp={app}
+            activeTheme={activeTheme}
+            busy={busy}
+            lifecycleBusy={Boolean(lifecycleBusyByConv[conversationKey])}
+            hasRunningTasks={runningTasks.length > 0}
+            onExecuteSlashCommand={handleExecuteSlashCommandFromPalette}
+            onPrefillSlashCommand={handlePrefillSlashFromPalette}
+            onNavigateChat={handleNavigateChatFromPalette}
+            onOpenBoard={handleOpenBoardFromPalette}
+            onOpenHistory={handleOpenHistoryFromPalette}
+            onOpenUsage={handleOpenUsageFromPalette}
+            onOpenSettings={handleOpenSettingsFromPalette}
+            onEnterMiniApp={enter}
+            onChangeTheme={handleChangeThemeFromPalette}
+            onCompact={hasRealtime ? () => void handleCompact() : undefined}
+            onTurnOver={handleTriggerTurnOverFromPalette}
+            onChooseAndGrantFolder={() => void handleChooseAndGrantFolder()}
+            onPickAttachments={hasRealtime ? handlePickAttachments : undefined}
+            onStopCurrent={hasRealtime ? handleStopCurrent : undefined}
+            onStopAll={handleStopAll}
+            onOpenRefresh={loadSlashCommands}
           />
-        )
-      )}
 
-      {panel === 'settings' && (
-        <Settings
-          visible
-          close={handleCloseSettings}
-          theme={activeTheme}
-          settings={liveShell.settings}
-          onChange={handleSettingsChange}
-          cliAccount={liveBridge.cliAccount}
-          cliSecurity={liveBridge.cliSecurity}
-          cliExtensions={liveBridge.cliExtensions}
-          cliBridges={liveBridge.cliBridges}
-          activeConversationId={conversationId}
-          onChooseAndGrantFolder={handleChooseAndGrantFolder}
-          onUpdateFolderAccess={handleUpdateAuthorizedFolderAccess}
-          onRevokeFolder={handleRevokeAuthorizedFolder}
-          onNotify={notify}
-          onAccountUpdated={refreshSettingsFromCore}
-          onExtensionsUpdated={handleExtensionsUpdated}
-          onSkillsChanged={loadSlashCommands}
-          onOpenMiniApp={handleOpenMiniAppFromSettings}
-        />
-      )}
+          <ConfirmAlertDialog
+            open={Boolean(
+              pendingDraftReplace &&
+                pendingDraftReplace.conversationKey === conversationKey,
+            )}
+            onOpenChange={(open) => {
+              if (!open) {
+                const targetKey = pendingDraftReplace?.conversationKey;
+                setPendingDraftReplace(null);
+                if (targetKey && targetKey === conversationKeyRef.current) {
+                  requestComposerFocus(targetKey);
+                }
+              }
+            }}
+            title="替换当前未发送草稿？"
+            description={
+              pendingDraftReplace ? (
+                <span className="flex flex-col gap-1.5">
+                  <span>
+                    输入框中还有未发送的内容，确认替换为「
+                    {pendingDraftReplace.nextDraft.trim()}」吗？
+                  </span>
+                  <span className="max-h-20 overflow-y-auto rounded-[8px] border border-border bg-secondary/70 px-2 py-1 font-mono text-[11px] break-all whitespace-pre-wrap text-foreground">
+                    {pendingDraftReplace.existingDraft}
+                  </span>
+                </span>
+              ) : (
+                ''
+              )
+            }
+            confirmLabel="替换并填入"
+            cancelLabel="保留原草稿"
+            destructive={false}
+            onConfirm={() => {
+              if (!pendingDraftReplace) return;
+              const {
+                conversationKey: targetKey,
+                existingDraft,
+                nextDraft,
+              } = pendingDraftReplace;
+              if (targetKey !== conversationKeyRef.current) {
+                setPendingDraftReplace(null);
+                return;
+              }
+              const currentDraft = draftsRef.current[targetKey] ?? '';
+              if (
+                currentDraft !== existingDraft &&
+                currentDraft.trim().length > 0 &&
+                currentDraft !== nextDraft
+              ) {
+                setPendingDraftReplace({
+                  conversationKey: targetKey,
+                  existingDraft: currentDraft,
+                  nextDraft,
+                });
+                notify('草稿内容已变化，请再次核对后再决定是否替换');
+                return false;
+              }
+              setDrafts((prev) => ({ ...prev, [targetKey]: nextDraft }));
+              setPendingDraftReplace(null);
+              requestComposerFocus(targetKey);
+            }}
+          />
 
-      <ToasterHost theme={activeTheme} announcement={toastAnnouncement} />
-    </main>
+          <div
+            ref={setPortalLayerEl}
+            className="tb-portal-layer"
+            data-portal-scope={isDeskLayout ? 'desk-rail' : 'main'}
+          />
+
+          <ToasterHost theme={activeTheme} announcement={toastAnnouncement} />
+        </main>
+      </TooltipProvider>
+    </PortalContainerProvider>
   );
 }
 

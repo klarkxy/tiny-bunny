@@ -69,6 +69,17 @@ import type { CliChatDrawerTab } from './CliChatPanels';
 import { CliExtensionsPanel } from './CliExtensionsPanel';
 import { CliSecurityPanel } from './CliSecurityPanel';
 import { AnimatedNumber } from './components/AnimatedNumber';
+import { AgentToolCard } from './components/agent/AgentToolCard';
+import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from './components/ui/select';
+import { Switch } from './components/ui/switch';
 import { MotionSwitchPill } from './lib/motion';
 
 const HISTORY_SEARCH_DEBOUNCE_MS = 150;
@@ -255,6 +266,8 @@ export interface BoardProps {
   readonly onStopTask?: (taskId: string) => void;
   readonly onFocusPendingCard?: () => void;
   readonly onTellBunny?: (text: string) => void;
+  readonly openHistorySeq?: number;
+  readonly onConsumeOpenHistory?: (seq: number) => void;
 }
 
 export const Board = memo(function Board({
@@ -284,6 +297,8 @@ export const Board = memo(function Board({
   onStopTask,
   onFocusPendingCard,
   onTellBunny,
+  openHistorySeq = 0,
+  onConsumeOpenHistory,
 }: BoardProps) {
   const [query, setQuery] = useState('');
   const [historyScope, setHistoryScope] = useState<HistorySearchScope>('all');
@@ -316,6 +331,14 @@ export const Board = memo(function Board({
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
   const locateSeqRef = useRef(0);
   const boardAsideRef = useRef<HTMLElement | null>(null);
+  const historyDetailsRef = useRef<HTMLDetailsElement | null>(null);
+  const historySearchInputRef = useRef<HTMLInputElement | null>(null);
+  const lastOpenHistorySeqRef = useRef(0);
+  const suppressNextHistoryToggleSearchRef = useRef<HTMLDetailsElement | null>(
+    null,
+  );
+  const onConsumeOpenHistoryRef = useRef(onConsumeOpenHistory);
+  onConsumeOpenHistoryRef.current = onConsumeOpenHistory;
   const taskDetailHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const archivedHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const lastSelectedTaskIdRef = useRef<string | null>(null);
@@ -691,6 +714,46 @@ export const Board = memo(function Board({
     targetRef: archivedHeadingRef,
     fallbackRef: boardAsideRef,
   });
+
+  // Declared after both `useViewFocusRestore` hooks so programmatically opening
+  // Pure History from Task Detail / Archived Segment views wins final focus on
+  // the search input instead of having focus restored back to a task row.
+  useEffect(() => {
+    if (openHistorySeq > 0 && openHistorySeq > lastOpenHistorySeqRef.current) {
+      if (archivedSegmentView) {
+        skipArchivedRestore();
+        setArchivedSegmentView(null);
+        return;
+      }
+      if (selectedTaskId || tab === 'miniapps' || !historyDetailsRef.current) {
+        return;
+      }
+      lastOpenHistorySeqRef.current = openHistorySeq;
+      const wasOpen = historyDetailsRef.current.open;
+      if (!wasOpen) {
+        suppressNextHistoryToggleSearchRef.current = historyDetailsRef.current;
+        historyDetailsRef.current.open = true;
+      }
+      const latest = latestHistoryFiltersRef.current;
+      if (onQueryHistoryRef.current || onSearchRef.current) {
+        dispatchHistorySearch(
+          latest.query,
+          latest.scope,
+          latest.artifactsOnly,
+          latest.projectMode,
+        );
+      }
+      historySearchInputRef.current?.focus();
+      onConsumeOpenHistoryRef.current?.(openHistorySeq);
+    }
+  }, [
+    openHistorySeq,
+    archivedSegmentView,
+    selectedTaskId,
+    tab,
+    dispatchHistorySearch,
+    skipArchivedRestore,
+  ]);
 
   useEffect(() => {
     if (prevActiveProjectIdRef.current === activeProjectId) return;
@@ -1259,40 +1322,33 @@ export const Board = memo(function Board({
                       {sessionDiff.truncated ? '（部分已截断）' : ''}
                     </small>
                     {sessionDiff.files.map((file) => (
-                      <div
+                      <AgentToolCard
                         key={`task-diff-${file.relativePath}`}
-                        className="diff-file-card"
-                      >
-                        <div className="account-row">
-                          <span className="provider-badge">
-                            {DIFF_KIND_LABELS[file.kind]}
-                          </span>
-                          <small style={{ wordBreak: 'break-all' }}>
-                            {file.relativePath}
-                          </small>
-                          {(file.additions !== undefined ||
-                            file.deletions !== undefined) && (
-                            <small className="ml-auto">
-                              +{file.additions ?? 0} / -{file.deletions ?? 0}
-                            </small>
-                          )}
-                        </div>
-                        {file.patch && (
-                          <textarea
-                            readOnly
-                            className="diff-patch"
-                            rows={Math.min(
-                              10,
-                              Math.max(2, file.patch.split('\n').length),
-                            )}
-                            aria-label={`${file.relativePath} 文件差异`}
-                            value={file.patch}
+                        name={file.relativePath}
+                        status="completed"
+                        statusLabel={DIFF_KIND_LABELS[file.kind]}
+                        icon={
+                          <FileDiff
+                            className="size-3.5 shrink-0 text-muted-foreground"
+                            aria-hidden="true"
                           />
-                        )}
+                        }
+                        meta={
+                          file.additions !== undefined ||
+                          file.deletions !== undefined
+                            ? `+${file.additions ?? 0} / -${file.deletions ?? 0}`
+                            : undefined
+                        }
+                        output={file.patch}
+                        outputAsReadonlyTextarea
+                        outputAriaLabel={`${file.relativePath} 文件差异`}
+                        wrapName
+                        defaultOpen
+                      >
                         {file.truncated && (
                           <small>（该文件差异已截断展示）</small>
                         )}
-                      </div>
+                      </AgentToolCard>
                     ))}
                   </div>
                 )}
@@ -1884,12 +1940,24 @@ export const Board = memo(function Board({
 
         {tab !== 'miniapps' && (
           <details
+            ref={historyDetailsRef}
             className="history"
             onToggle={(e) => {
+              if (!e.currentTarget.open) {
+                if (
+                  suppressNextHistoryToggleSearchRef.current === e.currentTarget
+                ) {
+                  suppressNextHistoryToggleSearchRef.current = null;
+                }
+                return;
+              }
               if (
-                e.currentTarget.open &&
-                (onQueryHistoryRef.current || onSearchRef.current)
+                suppressNextHistoryToggleSearchRef.current === e.currentTarget
               ) {
+                suppressNextHistoryToggleSearchRef.current = null;
+                return;
+              }
+              if (onQueryHistoryRef.current || onSearchRef.current) {
                 dispatchHistorySearch(
                   query,
                   historyScope,
@@ -1903,6 +1971,7 @@ export const Board = memo(function Board({
               <History /> 历史 <ChevronRight className="ml-auto" />
             </summary>
             <input
+              ref={historySearchInputRef}
               type="search"
               aria-label="搜索原话和最终答复"
               placeholder="搜索原话、汇报和最终答复"
@@ -2259,6 +2328,9 @@ export interface SettingsProps {
   readonly theme: string;
   readonly settings: SettingsData;
   readonly onChange?: (change: SettingsChange) => Promise<boolean> | undefined;
+  readonly onUpdatePreferences?: (
+    patch: Partial<Pick<SettingsData['preferences'], 'theme' | 'keepInTray'>>,
+  ) => Promise<boolean> | undefined;
   readonly cliAccount?: CliAccountBridge;
   readonly cliSecurity?: CliSecurityBridge;
   readonly cliExtensions?: CliExtensionsBridge;
@@ -2285,6 +2357,7 @@ export function Settings({
   theme,
   settings,
   onChange,
+  onUpdatePreferences,
   cliAccount,
   cliSecurity,
   cliExtensions,
@@ -2753,21 +2826,21 @@ export function Settings({
                 独立连接
               </small>
               {standaloneConnections.map((c) => (
-                <label key={c.id}>
-                  {c.name}
-                  <input
-                    className="ml-auto"
-                    type="checkbox"
+                <div key={c.id} className="setting-action justify-between">
+                  <label htmlFor={`standalone-conn-${c.id}`}>{c.name}</label>
+                  <Switch
+                    id={`standalone-conn-${c.id}`}
                     checked={c.enabled}
-                    onChange={(e) =>
+                    aria-label={c.name}
+                    onCheckedChange={(checked) =>
                       void onChange?.({
                         kind: 'connection',
                         id: c.id,
-                        enabled: e.target.checked,
+                        enabled: checked,
                       })
                     }
                   />
-                </label>
+                </div>
               ))}
             </div>
           )}
@@ -2798,8 +2871,6 @@ export function Settings({
                 const shortTag = grant.folder.id
                   .replace(/^folder-/u, '')
                   .slice(0, 6);
-                const confirmingUpgrade =
-                  confirmUpgradeFolderId === grant.folder.id;
                 return (
                   <div className="provider-item" key={grant.folder.id}>
                     <div className="provider-item-head">
@@ -2816,42 +2887,16 @@ export function Settings({
                     <div className="account-actions">
                       {onUpdateFolderAccess &&
                         (grant.access === 'read' ? (
-                          confirmingUpgrade ? (
-                            <>
-                              <button
-                                type="button"
-                                className="mini-btn primary-soft"
-                                disabled={folderBusy}
-                                onClick={() =>
-                                  void handleChangeFolderAccess(
-                                    grant,
-                                    'read-write',
-                                  )
-                                }
-                              >
-                                确认升级读写
-                              </button>
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                disabled={folderBusy}
-                                onClick={() => setConfirmUpgradeFolderId(null)}
-                              >
-                                取消
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              disabled={folderBusy}
-                              onClick={() =>
-                                setConfirmUpgradeFolderId(grant.folder.id)
-                              }
-                            >
-                              升级为读写
-                            </button>
-                          )
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            disabled={folderBusy}
+                            onClick={() =>
+                              setConfirmUpgradeFolderId(grant.folder.id)
+                            }
+                          >
+                            升级为读写
+                          </button>
                         ) : (
                           <button
                             type="button"
@@ -2886,44 +2931,58 @@ export function Settings({
         {/* 4. 外观、托盘与数据 */}
         <section>
           <h3>外观、托盘与数据</h3>
-          <label>
-            外观
-            <select
+          <div className="setting-action justify-between">
+            <span>外观</span>
+            <Select
               value={theme}
-              onChange={(e) => {
-                const nextTheme = e.target
-                  .value as SettingsData['preferences']['theme'];
-                void onChange?.({
-                  kind: 'preferences',
-                  preferences: {
-                    theme: nextTheme,
-                    keepInTray: settings.preferences.keepInTray,
-                  },
-                });
+              onValueChange={(next) => {
+                const nextTheme = next as SettingsData['preferences']['theme'];
+                if (onUpdatePreferences) {
+                  void onUpdatePreferences({ theme: nextTheme });
+                } else {
+                  void onChange?.({
+                    kind: 'preferences',
+                    preferences: {
+                      theme: nextTheme,
+                      keepInTray: settings.preferences.keepInTray,
+                    },
+                  });
+                }
               }}
             >
-              <option value="system">跟随系统</option>
-              <option value="light">暖白</option>
-              <option value="dark">夜梅</option>
-            </select>
-          </label>
-          <label>
-            关窗后常驻托盘
-            <input
-              className="ml-auto"
-              type="checkbox"
+              <SelectTrigger aria-label="外观" className="min-w-[128px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent align="end">
+                <SelectGroup>
+                  <SelectItem value="system">跟随系统</SelectItem>
+                  <SelectItem value="light">暖白</SelectItem>
+                  <SelectItem value="dark">夜梅</SelectItem>
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="setting-action justify-between">
+            <label htmlFor="settings-keep-in-tray">关窗后常驻托盘</label>
+            <Switch
+              id="settings-keep-in-tray"
               checked={settings.preferences.keepInTray}
-              onChange={(e) =>
-                void onChange?.({
-                  kind: 'preferences',
-                  preferences: {
-                    theme: settings.preferences.theme,
-                    keepInTray: e.target.checked,
-                  },
-                })
-              }
+              aria-label="关窗后常驻托盘"
+              onCheckedChange={(checked) => {
+                if (onUpdatePreferences) {
+                  void onUpdatePreferences({ keepInTray: checked });
+                } else {
+                  void onChange?.({
+                    kind: 'preferences',
+                    preferences: {
+                      theme: settings.preferences.theme,
+                      keepInTray: checked,
+                    },
+                  });
+                }
+              }}
             />
-          </label>
+          </div>
           <p className="account-hint" style={{ marginTop: 6 }}>
             无遥测。纯净历史仅保留你的原话与最终答复；项目约定与纯净历史独立生效，不受记忆开关影响（记忆画像与主题管理在当前版本默认关闭并隐藏）。
           </p>
@@ -3094,6 +3153,35 @@ export function Settings({
           </details>
         </section>
       </div>
+
+      {(() => {
+        const upgradeTarget = confirmUpgradeFolderId
+          ? folders.find((f) => f.folder.id === confirmUpgradeFolderId)
+          : undefined;
+        return (
+          <ConfirmAlertDialog
+            open={Boolean(upgradeTarget)}
+            onOpenChange={(open) => {
+              if (!open) setConfirmUpgradeFolderId(null);
+            }}
+            title="确认升级为读写授权？"
+            description={
+              upgradeTarget
+                ? `升级后，Bunny 与后台任务将可以在「@${upgradeTarget.folder.name} (#${upgradeTarget.folder.id.replace(/^folder-/u, '').slice(0, 6)})」中直接修改文件。`
+                : ''
+            }
+            confirmLabel="确认升级读写"
+            destructive={false}
+            busy={folderBusy}
+            onConfirm={() => {
+              if (upgradeTarget) {
+                return handleChangeFolderAccess(upgradeTarget, 'read-write');
+              }
+              return undefined;
+            }}
+          />
+        );
+      })()}
     </aside>
   );
 }
