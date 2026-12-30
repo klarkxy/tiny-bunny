@@ -3335,6 +3335,39 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     assert.equal(failCancel.confirmed, false);
     assert.equal(defaultIsPidAlive(daemonFail.pid), true);
     await pm.disposeAll();
+
+    // Already-exited handle MUST NOT invoke killProcessTree on cancel() or terminateTree()
+    // even if isPidAlive returns true (simulating OS PID reuse after child exit).
+    let exitedKillCalls = 0;
+    const pmExited = new WindowsSafeProcessManager({
+      dataDir: path.join(pmDir, 'pm-exited-guard'),
+      isPidAlive: () => true,
+      killProcessTree: async () => {
+        exitedKillCalls += 1;
+      },
+    });
+    const exitedHandle = await pmExited.spawnManaged({
+      runId: 'already-exited-run',
+      command: process.execPath,
+      args: [entryJs],
+      cwd: pmDir,
+      ownership: 'per-run',
+      env:
+        typeof process.versions.electron === 'string'
+          ? { ELECTRON_RUN_AS_NODE: '1' }
+          : undefined,
+    });
+    await exitedHandle.exit;
+    const exitedCancel = await exitedHandle.cancel('after-exit');
+    const exitedTerm = await exitedHandle.terminateTree('after-exit');
+    assert.equal(exitedCancel.confirmed, true);
+    assert.equal(exitedTerm.confirmed, true);
+    assert.equal(
+      exitedKillCalls,
+      0,
+      'cancel()/terminateTree() on an already-exited handle must never invoke killProcessTree',
+    );
+    await pmExited.disposeAll();
   }
 
   // 7. Defaults P2s (9e134b674d57, 044b848ea837, 98c8f66a3bd0, c3f67642b6b0).

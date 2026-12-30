@@ -1355,37 +1355,40 @@ export class WindowsSafeProcessManager {
     });
 
     const graceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
+    let posixGroupSwept = false;
 
     const terminateTree = async (
       reason?: string,
     ): Promise<{ readonly confirmed: boolean }> => {
+      // Never kill a PID after Node has already reaped the child; OS may have reused the PID.
+      if (exited) {
+        return { confirmed: true };
+      }
       killedByCancel = true;
       void reason;
       try {
         await this.killTree(pid);
       } catch {
-        if (this.checkPidAlive(pid)) {
+        if (!exited && this.checkPidAlive(pid)) {
           return { confirmed: false };
         }
       }
       if (exited) {
-        return { confirmed: !this.checkPidAlive(pid) };
+        return { confirmed: true };
       }
-      const settled = await Promise.race([
+      await Promise.race([
         exitPromise.then(() => true),
         waitMs(5_000).then(() => exited || !this.checkPidAlive(pid)),
       ]);
-      return { confirmed: settled && !this.checkPidAlive(pid) };
+      return { confirmed: exited || !this.checkPidAlive(pid) };
     };
 
     const cancel = async (
       reason?: string,
     ): Promise<{ readonly confirmed: boolean }> => {
+      // Already exited & reaped: return confirmed immediately without risking a PID-reuse kill.
       if (exited) {
-        if (options.ownership !== 'pooled-daemon') {
-          await this.killTree(pid).catch(() => undefined);
-        }
-        return { confirmed: !this.checkPidAlive(pid) };
+        return { confirmed: true };
       }
 
       // Pooled daemons NEVER kill the shared daemon PID on single-turn cancellation!
@@ -1436,10 +1439,22 @@ export class WindowsSafeProcessManager {
           ]);
         }
 
-        // Always sweep the process tree/group even if parent closed during grace so detached
-        // stdio-ignored grandchildren do not survive cancellation.
-        const result = await terminateTree(reason);
-        return result;
+        if (!exited) {
+          return await terminateTree(reason);
+        }
+
+        // Parent exited during the grace window: on POSIX ONLY, perform a one-shot process-group
+        // sweep (`-pid`, never single-PID fallback) to clean up any detached stdio-ignored
+        // grandchildren without risking killing an unrelated process that reused `pid`.
+        if (process.platform !== 'win32' && !posixGroupSwept) {
+          posixGroupSwept = true;
+          try {
+            process.kill(-pid, 'SIGKILL');
+          } catch {
+            // ESRCH when no surviving members remain in process group `-pid`.
+          }
+        }
+        return { confirmed: true };
       } finally {
         cancelInFlight = false;
         if (exited) {

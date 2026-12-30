@@ -944,9 +944,9 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
             turnId: request.runId,
           });
         } catch (error) {
-          runtimeTerminated = true;
           if (controller.signal.aborted) {
             await cancelRuntime('send_aborted');
+            runtimeTerminated = true;
             hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
             return {
               runId: request.runId,
@@ -955,6 +955,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
               effectiveModel: verified.effectiveModel,
             };
           }
+          runtimeTerminated = true;
           const message =
             error instanceof Error ? error.message : String(error);
           hooks.onStreamEvent?.({
