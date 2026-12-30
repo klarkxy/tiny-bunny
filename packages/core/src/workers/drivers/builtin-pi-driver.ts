@@ -865,6 +865,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
 
     const controller = new AbortController();
     let runtimeStarted = false;
+    let sendInFlight = false;
     let runtimeTerminated = false;
     let runtimeAbortPromise:
       | Promise<{ readonly confirmed: boolean }>
@@ -925,7 +926,10 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           reason: reason ?? 'cancelled',
         })
         .then((res) => {
-          const confirmed = res?.success === true;
+          // While sendMessage() is still pending, an early abortSession() cannot confirm that
+          // a late-arriving sendMessage() won't start a turn; keep fail-closed protection held
+          // until sendPromise settles and late_send_aborted confirms termination.
+          const confirmed = !sendInFlight && res?.success === true;
           lastAbortResult = { confirmed };
           if (confirmed) {
             runtimeTerminated = true;
@@ -1186,6 +1190,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
         }
 
         runtimeStarted = true;
+        sendInFlight = true;
         let opened: Awaited<ReturnType<BuiltinPiCliServiceLike['sendMessage']>>;
         const sendPromise = activeCliService.sendMessage({
           id: activeSessionId,
@@ -1198,9 +1203,11 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
             abortPromise.then(() => ({ kind: 'aborted' as const })),
           ]);
           if (raceResult.kind === 'aborted') {
-            // Ensure a late-resolving sendMessage cleans up its iterator and aborts runtime.
-            void sendPromise
-              .then((lateRes) => {
+            // Keep fail-closed protection held until sendPromise settles; if sendMessage later
+            // starts a turn, close its iterator and force a fresh abortSession() retry.
+            void sendPromise.then(
+              (lateRes) => {
+                sendInFlight = false;
                 if (lateRes.ok) {
                   try {
                     const lateIter =
@@ -1215,14 +1222,26 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
                   } catch {
                     // ignore iterator close failures
                   }
+                  return cancelRuntime('late_send_aborted', {
+                    allowRetry: true,
+                  });
                 }
-                return cancelRuntime('late_send_aborted');
-              })
-              .catch(() => undefined);
+                runtimeTerminated = true;
+                releaseAllTurnResources();
+                return undefined;
+              },
+              () => {
+                sendInFlight = false;
+                runtimeTerminated = true;
+                releaseAllTurnResources();
+              },
+            );
             return await handleCancelledOutcome('send_aborted');
           }
+          sendInFlight = false;
           opened = raceResult.res;
         } catch (error) {
+          sendInFlight = false;
           if (controller.signal.aborted) {
             return await handleCancelledOutcome('send_aborted');
           }

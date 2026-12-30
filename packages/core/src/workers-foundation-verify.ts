@@ -2674,6 +2674,10 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     writeFileSync(path.join(detMissingWt.path, 'det-only.txt'), 'x\n', 'utf8');
     runGitChecked(detMissingWt.path, ['add', 'det-only.txt']);
     runGitChecked(detMissingWt.path, ['commit', '-m', 'detached-missing-only']);
+    const detachedHeadRev = runGitChecked(detMissingWt.path, [
+      'rev-parse',
+      'HEAD',
+    ]);
     rmSync(detMissingWt.path, { recursive: true, force: true });
     rmSync(otherMissingWt.path, { recursive: true, force: true });
     assert.throws(
@@ -2683,6 +2687,21 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
           path: detMissingWt.path,
           sourcePath: repoDir,
           baseRevision: detMissingWt.baseRevision,
+          branch: detMissingWt.branch,
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
+    );
+    // Passing caller-supplied baseRevision == detachedHeadRev MUST NOT bypass trackedRecord.baseRevision!
+    assert.throws(
+      () =>
+        wm.cleanupWorktree({
+          kind: 'share',
+          path: detMissingWt.path,
+          sourcePath: repoDir,
+          baseRevision: detachedHeadRev,
           branch: detMissingWt.branch,
           lifecycle: 'retained',
           hasActiveOwner: false,
@@ -3175,6 +3194,75 @@ async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
     const retryCancelRes = await rejectAbortHandle.cancel('retry-stop');
     assert.equal(retryCancelRes.confirmed, true);
     assert.equal(abortCalls, 2);
+
+    // QA P1 regression: abort while sendMessage() is still in-flight MUST NOT release permission
+    // binding prematurely AND must fire a fresh late_send_aborted abortSession() once sendMessage resolves!
+    let lateSendResolve!: (
+      value: Awaited<ReturnType<BuiltinPiCliServiceLike['sendMessage']>>,
+    ) => void;
+    let lateSendAborts = 0;
+    let latePermBound = false;
+    const lateSendCli: BuiltinPiCliServiceLike = {
+      ...makeMockCli(() => [{ dataJson: '[DONE]' }]),
+      createSession: async () => ({ sessionId: 'sess-late-send' }),
+      sendMessage: () =>
+        new Promise((resolve) => {
+          lateSendResolve = resolve;
+        }),
+      abortSession: async () => {
+        lateSendAborts += 1;
+        return { success: true };
+      },
+    };
+    const lateSendDriver = new BuiltinPiWorkerDriver({
+      getCliService: async () => lateSendCli,
+      bindSessionPermissionHandler: () => {
+        latePermBound = true;
+        return () => {
+          latePermBound = false;
+        };
+      },
+    });
+    const lateHandle = await lateSendDriver.startTurn(
+      {
+        runId: 'late-send-race-run',
+        profileId: 'builtin:planner',
+        prompt: 'slow send',
+        workspaceDir: wsA,
+        access: 'read',
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.7',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    const earlyCancel = await lateHandle.cancel('cancel-during-send');
+    assert.equal(
+      earlyCancel.confirmed,
+      false,
+      'Abort while sendMessage is still in-flight must not report confirmed: true prematurely',
+    );
+    assert.equal(
+      latePermBound,
+      true,
+      'Permission guard must remain bound while sendMessage is still in-flight',
+    );
+    assert.equal(lateSendAborts, 1);
+    lateSendResolve({
+      ok: true,
+      source: [{ dataJson: '[DONE]' }],
+    });
+    assert.equal(
+      await waitForCondition(
+        () => lateSendAborts === 2 && !latePermBound,
+        2_000,
+      ),
+      true,
+      'Late-resolving sendMessage must trigger a fresh late_send_aborted abortSession and then unbind',
+    );
 
     // P1 b05c61f79d87 + a5763400e403 + 48b8a9f57231 + 4c4053ad83b2 end-to-end CoreState checks!
     const permDir = path.join(dataDir, 'core-perm-intercept');

@@ -852,7 +852,22 @@ export class WorkspaceManager {
     const porcelainEntry = porcelain.entries.find((entry) =>
       pathsEqual(entry.worktreePath, resolvedTarget),
     );
+    const branchCheckedOutElsewhere =
+      validatedBranch !== undefined &&
+      porcelain.entries.some(
+        (entry) =>
+          !pathsEqual(entry.worktreePath, resolvedTarget) &&
+          entry.branch === validatedBranch,
+      );
     const targetExists = existsSync(resolvedTarget);
+
+    if (branchCheckedOutElsewhere) {
+      throw new HttpError(
+        409,
+        'WORKSPACE_OWNERSHIP_MISMATCH',
+        `Refusing to delete branch "${validatedBranch}": branch is currently checked out in another live worktree of "${repoRoot}".`,
+      );
+    }
 
     if (targetExists) {
       if (!porcelainEntry) {
@@ -921,58 +936,69 @@ export class WorkspaceManager {
 
     // If directory already vanished on disk, check reachability of BOTH `porcelainEntry.head`
     // (which may be the sole ref keeping detached-HEAD commits alive!) and any owned branch
-    // before removing the worktree admin entry or deleting the branch in non-force mode.
+    // against ALL trusted candidate base revisions (tracked + caller-supplied) so a caller
+    // cannot bypass `trackedRecord.baseRevision` by passing a newer revision.
     if (!targetExists && !input.force) {
-      const effectiveBase =
-        validatedBaseRevision ?? trackedRecord?.baseRevision;
+      const candidateBaseRevs = new Set<string>();
+      if (trackedRecord?.baseRevision) {
+        candidateBaseRevs.add(trackedRecord.baseRevision);
+      }
+      if (validatedBaseRevision) {
+        candidateBaseRevs.add(validatedBaseRevision);
+      }
+
       if (porcelainEntry?.head) {
-        if (!effectiveBase) {
+        if (candidateBaseRevs.size === 0) {
           throw new HttpError(
             409,
             'WORKSPACE_HAS_UNMERGED_WORK',
             `Refusing to remove missing worktree "${resolvedTarget}" (HEAD ${porcelainEntry.head}) without a trusted baseRevision to verify commit reachability.`,
           );
         }
-        const aheadHead = runGit(repoRoot, [
-          'rev-list',
-          '--count',
-          `${effectiveBase}..${porcelainEntry.head}`,
-        ]);
-        const headCount = aheadHead.ok
-          ? Number.parseInt(aheadHead.stdout, 10)
-          : Number.NaN;
-        if (!aheadHead.ok || !Number.isFinite(headCount) || headCount > 0) {
-          throw new HttpError(
-            409,
-            'WORKSPACE_HAS_UNMERGED_WORK',
-            `Refusing to remove missing worktree "${resolvedTarget}": its recorded HEAD (${porcelainEntry.head}) still has unmerged or unverified commits.`,
-          );
+        for (const baseRev of candidateBaseRevs) {
+          const aheadHead = runGit(repoRoot, [
+            'rev-list',
+            '--count',
+            `${baseRev}..${porcelainEntry.head}`,
+          ]);
+          const headCount = aheadHead.ok
+            ? Number.parseInt(aheadHead.stdout, 10)
+            : Number.NaN;
+          if (!aheadHead.ok || !Number.isFinite(headCount) || headCount > 0) {
+            throw new HttpError(
+              409,
+              'WORKSPACE_HAS_UNMERGED_WORK',
+              `Refusing to remove missing worktree "${resolvedTarget}": its recorded HEAD (${porcelainEntry.head}) still has unmerged or unverified commits relative to ${baseRev}.`,
+            );
+          }
         }
       }
       if (validatedBranch) {
         const branchState = checkGitBranchExists(repoRoot, validatedBranch);
         if (branchState === 'exists') {
-          if (!effectiveBase) {
+          if (candidateBaseRevs.size === 0) {
             throw new HttpError(
               409,
               'WORKSPACE_HAS_UNMERGED_WORK',
               `Refusing to delete branch "${validatedBranch}" without a trusted baseRevision to verify commit reachability.`,
             );
           }
-          const ahead = runGit(repoRoot, [
-            'rev-list',
-            '--count',
-            `${effectiveBase}..refs/heads/${validatedBranch}`,
-          ]);
-          const count = ahead.ok
-            ? Number.parseInt(ahead.stdout, 10)
-            : Number.NaN;
-          if (!ahead.ok || !Number.isFinite(count) || count > 0) {
-            throw new HttpError(
-              409,
-              'WORKSPACE_HAS_UNMERGED_WORK',
-              `Refusing to delete branch "${validatedBranch}": branch still contains unmerged or unverified commits.`,
-            );
+          for (const baseRev of candidateBaseRevs) {
+            const ahead = runGit(repoRoot, [
+              'rev-list',
+              '--count',
+              `${baseRev}..refs/heads/${validatedBranch}`,
+            ]);
+            const count = ahead.ok
+              ? Number.parseInt(ahead.stdout, 10)
+              : Number.NaN;
+            if (!ahead.ok || !Number.isFinite(count) || count > 0) {
+              throw new HttpError(
+                409,
+                'WORKSPACE_HAS_UNMERGED_WORK',
+                `Refusing to delete branch "${validatedBranch}": branch still contains unmerged or unverified commits relative to ${baseRev}.`,
+              );
+            }
           }
         }
       }

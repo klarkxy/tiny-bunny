@@ -3419,8 +3419,9 @@ export class TinyBunnyCoreEngine {
       // Intercept permission requests belonging to an active Unified Worker session and route
       // EXCLUSIVELY through the worker's scoped permission gate asynchronously so a pending
       // worker human approval NEVER blocks Core's serial global event pump for other sessions.
-      const workerPermissionEntry = sessionId
-        ? this.workerSessionPermissionHandlers.get(sessionId)
+      const normalizedSessionId = sessionId.trim();
+      const workerPermissionEntry = normalizedSessionId
+        ? this.workerSessionPermissionHandlers.get(normalizedSessionId)
         : undefined;
       if (workerPermissionEntry) {
         if (this.pendingWorkerPermissionTasks.has(requestId)) {
@@ -3444,7 +3445,7 @@ export class TinyBunnyCoreEngine {
           }
           // Re-check that this handler is still the active owner before sending allow-once.
           const currentOwner =
-            this.workerSessionPermissionHandlers.get(sessionId);
+            this.workerSessionPermissionHandlers.get(normalizedSessionId);
           if (
             decision === 'allow-once' &&
             currentOwner?.token !== workerPermissionEntry.token
