@@ -14,7 +14,7 @@ Tiny Bunny 是基于 [MiniMax Code](https://github.com/MiniMax-AI/minimax-code) 
 
 ## 从源码启动
 
-需要支持子模块的 Git、Node.js 24 LTS（24.2 及以上）和 pnpm 11.7.0。首次安装需要联网下载上游代码、依赖和 Electron。
+需要支持子模块的 Git、Node.js `>=22.19 <23 || >=24.2 <27`（推荐 24 LTS）和 pnpm 11.7.0。首次安装需要联网下载上游代码、依赖和 Electron。
 
 ```sh
 git clone https://github.com/klarkxy/tiny-bunny.git

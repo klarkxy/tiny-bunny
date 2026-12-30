@@ -12,7 +12,7 @@ Tiny Bunny 在 MiniMax Code 的 Bunny 协调器上提供桌面界面。用户可
 | --- | --- | --- |
 | H1 | “隐藏会话列表 + 窄竖条单主线 + 换段纯净归档”在真实日常中成立 | 连续使用 2 周，是否仍需人工管理会话列表；交付物能否靠“抽屉”和检索找回 |
 | H2 | 把多代理编排交给底座（Bunny Coordinator）是否可控、不膨胀 | 任务派发成功率、回报质量、主线上下文稳定性 |
-| H3 | 角色分级（Bunny / Planner / Worker / 细节 Agent）+ 按次按次选择 MCP挂插件，能显著省 token 且不降成功率 | 基准任务集的 token、缓存命中与成功率对比 |
+| H3 | 按角色配置模型、按任务选择 MCP 服务，能否在保持成功率的同时减少 token 消耗？ | 基准任务集的 token、缓存命中与成功率对比 |
 | H4 | “MiniApp（网页 + MCP）”作为统一扩展面可行，且能完整兼容官方 21 个 MiniApp | 官方 21 个插件兼容矩阵通过率 |
 | H5 | Core 常驻 + Shell 可关闭、本地 HTTP/SSE 通信的进程模型 | 关窗后任务继续、重开后无损续流 |
 
@@ -184,7 +184,7 @@ POST /v1/swarms/:id/members | /v1/swarms/:id/members/:memberId/stop|kill|model  
 2. **M1 Core + 窄竖条 Electron 壳 + 纯净归档**
    - Core HTTP/SSE（主进程代理）、托盘常驻关窗续跑（H5）、窄竖条对话、看板（正在做/抽屉/小程序）、权限/问卷内嵌卡、换段自动纯净归档与检索（H1）。
 3. **M2 能力分级 + Planner + 按次选择 MCP**
-   - 落地 `Planner`、`worker-lite`、U5（按次按次选择 MCP `mcpServers` + 独立模型）、能力目录注入，跑基准任务集输出 token 与成功率报告（H2、H3）。
+   - 引入 `Planner`、`worker-lite` 和能力目录。U5 支持按角色配置模型，并在每次派发时通过 `mcpServers` 指定可用服务。基准任务用于比较 token 消耗与成功率（H2、H3）。
 4. **M3 MiniApp 一期（施工态 + 隔离与安全）**
    - 落地 U1–U3、`MiniAppPresenter`、两栏施工态（每 App 独立干净上下文 + 细节 Agent 默认继承 Worker 模型）、WebContentsView 隔离、preload 桥（`message`/`window`）、回环鉴权（HTTP+WS+Host）与授权卡；非 agent 类官方插件全部通过。
 5. **M4 MiniApp 二期（Agent Gateway + 全矩阵）**
