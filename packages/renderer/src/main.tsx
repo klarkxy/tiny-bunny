@@ -310,6 +310,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   >('loading');
   const [composerFocusSeq, setComposerFocusSeq] = useState(0);
   const [turnOverTriggerSeq, setTurnOverTriggerSeq] = useState(0);
+  const nextOpenHistorySeqRef = useRef(0);
   const [openHistorySeq, setOpenHistorySeq] = useState(0);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [portalLayerEl, setPortalLayerEl] = useState<HTMLDivElement | null>(
@@ -2575,9 +2576,14 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     navigationSeqRef.current += 1;
     setAppId(undefined);
     toggle(false);
+    setSelectedTaskId(null);
     show('tasks');
-    setOpenHistorySeq((seq) => seq + 1);
+    setOpenHistorySeq(++nextOpenHistorySeqRef.current);
   }, [show]);
+
+  const handleConsumeOpenHistory = useCallback((seq: number) => {
+    setOpenHistorySeq((prev) => (prev === seq ? 0 : prev));
+  }, []);
 
   const handleOpenSettingsFromPalette = useCallback(() => {
     navigationSeqRef.current += 1;
@@ -3030,6 +3036,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
                 onFocusPendingCard={handleFocusPendingCard}
                 onTellBunny={handleTellBunny}
                 openHistorySeq={openHistorySeq}
+                onConsumeOpenHistory={handleConsumeOpenHistory}
               />
             )
           )}

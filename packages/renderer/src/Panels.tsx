@@ -267,6 +267,7 @@ export interface BoardProps {
   readonly onFocusPendingCard?: () => void;
   readonly onTellBunny?: (text: string) => void;
   readonly openHistorySeq?: number;
+  readonly onConsumeOpenHistory?: (seq: number) => void;
 }
 
 export const Board = memo(function Board({
@@ -297,6 +298,7 @@ export const Board = memo(function Board({
   onFocusPendingCard,
   onTellBunny,
   openHistorySeq = 0,
+  onConsumeOpenHistory,
 }: BoardProps) {
   const [query, setQuery] = useState('');
   const [historyScope, setHistoryScope] = useState<HistorySearchScope>('all');
@@ -331,7 +333,9 @@ export const Board = memo(function Board({
   const boardAsideRef = useRef<HTMLElement | null>(null);
   const historyDetailsRef = useRef<HTMLDetailsElement | null>(null);
   const historySearchInputRef = useRef<HTMLInputElement | null>(null);
-  const lastOpenHistorySeqRef = useRef(openHistorySeq);
+  const lastOpenHistorySeqRef = useRef(0);
+  const onConsumeOpenHistoryRef = useRef(onConsumeOpenHistory);
+  onConsumeOpenHistoryRef.current = onConsumeOpenHistory;
   const taskDetailHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const archivedHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const lastSelectedTaskIdRef = useRef<string | null>(null);
@@ -460,11 +464,16 @@ export const Board = memo(function Board({
   const prevActiveProjectIdRef = useRef<string | undefined>(activeProjectId);
 
   useEffect(() => {
-    if (openHistorySeq > lastOpenHistorySeqRef.current) {
-      lastOpenHistorySeqRef.current = openHistorySeq;
-      if (historyDetailsRef.current) {
-        historyDetailsRef.current.open = true;
+    if (openHistorySeq > 0 && openHistorySeq > lastOpenHistorySeqRef.current) {
+      if (archivedSegmentView) {
+        setArchivedSegmentView(null);
+        return;
       }
+      if (selectedTaskId || tab === 'miniapps' || !historyDetailsRef.current) {
+        return;
+      }
+      lastOpenHistorySeqRef.current = openHistorySeq;
+      historyDetailsRef.current.open = true;
       const latest = latestHistoryFiltersRef.current;
       if (onQueryHistoryRef.current || onSearchRef.current) {
         dispatchHistorySearch(
@@ -475,8 +484,15 @@ export const Board = memo(function Board({
         );
       }
       historySearchInputRef.current?.focus();
+      onConsumeOpenHistoryRef.current?.(openHistorySeq);
     }
-  }, [openHistorySeq, dispatchHistorySearch]);
+  }, [
+    openHistorySeq,
+    archivedSegmentView,
+    selectedTaskId,
+    tab,
+    dispatchHistorySearch,
+  ]);
 
   useEffect(() => {
     return () => {

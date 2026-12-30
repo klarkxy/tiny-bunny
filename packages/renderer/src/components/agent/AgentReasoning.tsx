@@ -14,50 +14,48 @@ export interface ParsedAssistantReasoning {
   readonly content: string;
 }
 
-const THINK_OPEN_RE = /<(think|thinking)>/iu;
+const THINK_OPEN_RE = /^\s*<(think|thinking)>/iu;
 
 /**
- * Extracts optional `<think>...</think>` or `<thinking>...</thinking>` blocks
- * from assistant output (including in-progress unclosed streaming blocks).
- * Fast-paths normal replies with zero regex overhead.
+ * Extracts optional leading `<think>...</think>` or `<thinking>...</thinking>`
+ * blocks from assistant output (including in-progress unclosed streaming
+ * blocks). Anchored strictly to the start of the message so mentions of
+ * `<think>` inside inline backticks, prose, or fenced code blocks are never
+ * split out of normal Markdown replies.
  */
 export function parseAssistantReasoning(
   text: string,
   streaming = false,
 ): ParsedAssistantReasoning {
-  if (!text.includes('<')) {
+  if (!text.trimStart().startsWith('<')) {
     return { reasoning: null, reasoningStreaming: false, content: text };
   }
   const openMatch = THINK_OPEN_RE.exec(text);
-  if (!openMatch || openMatch.index === undefined) {
+  if (!openMatch) {
     return { reasoning: null, reasoningStreaming: false, content: text };
   }
 
   const tagName = openMatch[1]?.toLowerCase() ?? 'think';
-  const startIdx = openMatch.index;
-  const bodyStart = startIdx + openMatch[0].length;
+  const bodyStart = openMatch[0].length;
   const closeTag = `</${tagName}>`;
   const lowerRest = text.slice(bodyStart).toLowerCase();
   const closeRel = lowerRest.indexOf(closeTag);
 
   if (closeRel === -1) {
-    const before = text.slice(0, startIdx).trim();
     const reasoning = text.slice(bodyStart).trim();
     return {
       reasoning,
       reasoningStreaming: streaming,
-      content: before,
+      content: '',
     };
   }
 
   const reasoning = text.slice(bodyStart, bodyStart + closeRel).trim();
-  const before = text.slice(0, startIdx).trim();
-  const after = text.slice(bodyStart + closeRel + closeTag.length).trim();
-  const combinedContent = [before, after].filter(Boolean).join('\n\n');
+  const content = text.slice(bodyStart + closeRel + closeTag.length).trim();
   return {
     reasoning: reasoning || null,
     reasoningStreaming: false,
-    content: combinedContent,
+    content,
   };
 }
 

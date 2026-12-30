@@ -39,6 +39,7 @@ import {
 } from '../components/ui';
 import { LOCAL_BTW_COMMAND, mergeLocalSlashCommands } from '../lib/btw';
 import { MotionRoot } from '../lib/motion';
+import { Board } from '../Panels';
 
 class Phase2Node {
   static readonly ELEMENT_NODE = 1;
@@ -777,6 +778,28 @@ function must<T>(value: T | null | undefined, label = 'value'): T {
     throw new Error(`Expected ${label} to be defined`);
   }
   return value;
+}
+
+function AsyncConfirmHarness({
+  portalLayer,
+  onConfirm,
+}: {
+  readonly portalLayer: HTMLElement;
+  readonly onConfirm: () => Promise<void>;
+}) {
+  const [open, setOpen] = useState(true);
+  return (
+    <PortalContainerProvider container={portalLayer} isDeskMode>
+      <ConfirmAlertDialog
+        open={open}
+        onOpenChange={setOpen}
+        title="确认执行异步删除？"
+        description="即使调用方未传 busy，也应防止重复提交。"
+        confirmLabel="确认执行"
+        onConfirm={onConfirm}
+      />
+    </PortalContainerProvider>
+  );
 }
 
 function DialogHarness({
@@ -1785,6 +1808,199 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
     });
     expect(onPrefillSlash).not.toHaveBeenCalled();
     expect(onExecSlash).toHaveBeenCalledWith(skillBtw, '');
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('anchors parseAssistantReasoning to leading tags so inline backticks and fenced code blocks are never corrupted', () => {
+    const inlineMention =
+      '在解析模型输出时，可以用 `<think>` 或 `<thinking>` 包裹思考内容。';
+    expect(parseAssistantReasoning(inlineMention, false)).toEqual({
+      reasoning: null,
+      reasoningStreaming: false,
+      content: inlineMention,
+    });
+
+    const fencedCode = [
+      '下面是一段示例代码：',
+      '```ts',
+      'const re = /<think>(.*?)<\\/think>/s;',
+      'const sample = "<thinking>demo</thinking>";',
+      '```',
+    ].join('\n');
+    expect(parseAssistantReasoning(fencedCode, false)).toEqual({
+      reasoning: null,
+      reasoningStreaming: false,
+      content: fencedCode,
+    });
+
+    // Leading whitespace and case-insensitive leading tag still extract cleanly.
+    expect(
+      parseAssistantReasoning(
+        '  \n<THINK>先检查配置</THINK>\n保留正文 `<think>` 示例',
+        false,
+      ),
+    ).toEqual({
+      reasoning: '先检查配置',
+      reasoningStreaming: false,
+      content: '保留正文 `<think>` 示例',
+    });
+  });
+
+  it('opens Board History details and focuses search when mounting from closed state with openHistorySeq > 0 without re-opening on normal remount', () => {
+    const onQueryHistory = vi.fn();
+    const onConsumeOpenHistory = vi.fn();
+    const emptyBoard = { tasks: [], library: [], miniapps: [] };
+
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <Board
+            tab="tasks"
+            show={() => {}}
+            enter={() => {}}
+            history={[]}
+            board={emptyBoard}
+            pendingCards={[]}
+            selectedTaskId={null}
+            onSelectTask={() => {}}
+            onQueryHistory={onQueryHistory}
+            openHistorySeq={1}
+            onConsumeOpenHistory={onConsumeOpenHistory}
+          />
+        </MotionRoot>,
+      );
+    });
+
+    const historyDetails = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'DETAILS' && el.className.includes('history'),
+      )[0],
+      'historyDetails',
+    );
+    const searchInput = must(
+      findElements(
+        historyDetails,
+        (el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'search',
+      )[0],
+      'historySearchInput',
+    );
+    expect(historyDetails.open).toBe(true);
+    expect(searchInput.focusSpy).toHaveBeenCalledTimes(1);
+    expect(onQueryHistory).toHaveBeenCalledTimes(1);
+    expect(onConsumeOpenHistory).toHaveBeenCalledWith(1);
+
+    // Unmount (Board closed) and remount with consumed seq=0 (normal Tasks tab open):
+    // History <details> must remain collapsed.
+    act(() => {
+      root.unmount();
+    });
+    const root2 = createRoot(container as unknown as Element);
+    act(() => {
+      root2.render(
+        <MotionRoot>
+          <Board
+            tab="tasks"
+            show={() => {}}
+            enter={() => {}}
+            history={[]}
+            board={emptyBoard}
+            pendingCards={[]}
+            selectedTaskId={null}
+            onSelectTask={() => {}}
+            onQueryHistory={onQueryHistory}
+            openHistorySeq={0}
+            onConsumeOpenHistory={onConsumeOpenHistory}
+          />
+        </MotionRoot>,
+      );
+    });
+    const historyDetails2 = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'DETAILS' && el.className.includes('history'),
+      )[0],
+      'historyDetails2',
+    );
+    expect(historyDetails2.open).toBe(false);
+
+    act(() => {
+      root2.unmount();
+    });
+  });
+
+  it('guards ConfirmAlertDialog against rapid double-clicks and Escape while an async onConfirm Promise is pending (even without external busy prop)', async () => {
+    const portalLayer = doc.createElement('div');
+    doc.body.appendChild(portalLayer);
+
+    let resolveConfirm: (() => void) | undefined;
+    const onConfirm = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveConfirm = resolve;
+        }),
+    );
+
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(
+        <AsyncConfirmHarness
+          portalLayer={portalLayer as unknown as HTMLElement}
+          onConfirm={onConfirm}
+        />,
+      );
+    });
+
+    const confirmBtn = must(
+      findElements(
+        portalLayer,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '确认执行',
+      )[0],
+      'asyncConfirmBtn',
+    );
+
+    // Rapid same-tick double click before React even commits internalBusy=true.
+    act(() => {
+      confirmBtn.click();
+      confirmBtn.click();
+    });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(confirmBtn.disabled).toBe(true);
+    expect(confirmBtn.textContent.trim()).toBe('处理中…');
+
+    // Escape must be blocked while async confirm is still pending.
+    act(() => {
+      doc.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    });
+    expect(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      ),
+    ).toHaveLength(1);
+
+    // Settle the async Promise -> unlocks buttons and allows Escape dismiss.
+    await act(async () => {
+      resolveConfirm?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(confirmBtn.disabled).toBe(false);
+    expect(confirmBtn.textContent.trim()).toBe('确认执行');
+
+    act(() => {
+      doc.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    });
+    expect(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      ),
+    ).toHaveLength(0);
 
     act(() => {
       root.unmount();

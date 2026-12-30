@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -41,18 +41,31 @@ export function ConfirmAlertDialog({
   onConfirm,
   container,
 }: ConfirmAlertDialogProps) {
+  const [internalBusy, setInternalBusy] = useState(false);
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const effectiveBusy = busy || internalBusy;
+
   return (
     <AlertDialog
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && busy) return;
+        if (!nextOpen && (effectiveBusy || inFlightRef.current)) return;
         onOpenChange(nextOpen);
       }}
     >
       <AlertDialogContent
         container={container}
         onEscapeKeyDown={(event) => {
-          if (busy) {
+          if (effectiveBusy || inFlightRef.current) {
             event.preventDefault();
           }
         }}
@@ -62,27 +75,43 @@ export function ConfirmAlertDialog({
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel disabled={busy}>{cancelLabel}</AlertDialogCancel>
+          <AlertDialogCancel disabled={effectiveBusy}>
+            {cancelLabel}
+          </AlertDialogCancel>
           <AlertDialogAction
             variant={destructive ? 'destructive' : 'default'}
-            disabled={busy}
+            disabled={effectiveBusy}
             onClick={(event) => {
               event.preventDefault();
-              if (busy) return;
-              const outcome = onConfirm();
+              if (effectiveBusy || inFlightRef.current) return;
+              let outcome: Promise<void> | void;
+              try {
+                outcome = onConfirm();
+              } catch {
+                return;
+              }
               if (
                 outcome !== null &&
                 typeof outcome === 'object' &&
                 'then' in outcome &&
                 typeof outcome.then === 'function'
               ) {
-                void Promise.resolve(outcome).catch(() => {});
+                inFlightRef.current = true;
+                setInternalBusy(true);
+                void Promise.resolve(outcome)
+                  .catch(() => {})
+                  .finally(() => {
+                    inFlightRef.current = false;
+                    if (mountedRef.current) {
+                      setInternalBusy(false);
+                    }
+                  });
               } else {
                 onOpenChange(false);
               }
             }}
           >
-            {busy ? '处理中…' : confirmLabel}
+            {effectiveBusy ? '处理中…' : confirmLabel}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
