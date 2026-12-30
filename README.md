@@ -2,7 +2,7 @@
 
 A lightweight Agent Desktop Environment (ADE) built on the open-source [MiniMax Code](https://github.com/MiniMax-AI/minimax-code) Bunny coordinator. Start with one conversation. Open a MiniApp alongside its own assistant when you need hands-on control.
 
-> **Status:** W0–W6 pre-release verification established the baseline on `main` (see [W6 · Pre-release verification report](docs/reports/w6-release-verification.md)), and `main` now also includes the **UI Phase 0–2 desktop stack** (Tailwind v4 + `Streamdown` + `Motion` + `shadcn/ui` Agent blocks + `cmdk`), **Unified Multi-Model & External Agent Workers + 8-Dim Concurrency + U8 host tools**, and **Lightweight Swarm v2 + M-S3 UI / Electron Bridge**. Offline verification covers **15 headless Core suites** (14 in CI plus optional `verify:p2-bridges`), **17 Electron unit tests**, **48 Renderer Vitest tests**, **5 MiniApp/Electron shell suites** (`21/21` official samples at `62773d1`), static/runtime **production isolation gates**, and **8/8 upstream patches**. Historical W6 scope boundaries and untested online items remain documented in the W6 report.
+> **Status:** W0–W6 pre-release verification established the baseline on `main` (see [W6 · Pre-release verification report](docs/reports/w6-release-verification.md)), and `main` now also includes the **UI Phase 0–2 desktop stack** (Tailwind v4 + `Streamdown` + `Motion` + `shadcn/ui` Agent blocks + `cmdk`), **Unified Multi-Model & External Agent Workers + 8-Dim Concurrency + U8 host tools**, and **Lightweight Swarm v2 + M-S3 UI / Electron Bridge**. Offline verification covers **15 headless Core suites**, **17 Electron unit tests**, **48 Renderer Vitest tests**, **5 MiniApp/Electron shell suites** (`21/21` official samples at `62773d1`), static/runtime **production isolation gates**, and **8/8 upstream patches**. Historical W6 scope boundaries and untested online items remain documented in the W6 report.
 >
 > **Disclaimer:** Independent community experiment, not affiliated with or endorsed by MiniMax.
 
@@ -50,14 +50,14 @@ Run after `build:all`. Use a clean test environment without provider keys for of
 | --- | --- | --- |
 | Isolation | `pnpm run verify:electron-isolation -- --require-runtime` | Static & live production bundle isolation, forbidden CLI flags (`--verify*`/`--offline*`) and poisoned env refusal |
 | Electron | `pnpm --filter @tiny-bunny/electron test` | `CoreManager` health/retry/reconnect/history/artifact proxying, production isolation guards, and all 15 Worker & Swarm IPC channels + boundary validation (17 tests) |
-| Renderer | `pnpm --filter @tiny-bunny/renderer test` | Vitest unit tests for a11y primitives, streaming batching/feed, UI Phase 1–2 (`Streamdown`, `Motion`, `shadcn/ui`, Agent blocks, `CommandPalette`), and M-S3 Swarm/Workers UI (48 tests; local suite) |
+| Renderer | `pnpm --filter @tiny-bunny/renderer test` | Vitest unit tests for a11y primitives, streaming batching/feed, UI Phase 1–2 (`Streamdown`, `Motion`, `shadcn/ui`, Agent blocks, `CommandPalette`), and M-S3 Swarm/Workers UI (48 tests) |
 | M0 | `pnpm run smoke:probe` | Isolated startup, desktop vs CLI host, model precedence and skill discovery |
 | M1 | `pnpm run verify:m1-core` | Core HTTP/SSE, state, cards, rollover, automatic Pure History archiving and `/v1/history/query` + `/context` |
 | P1-A | `pnpm run verify:p1-account` | Dual MiniMax model sources (`token_plan` / `minimax_api_key` pay-as-you-go), 4-protocol BYOK and OAuth lifecycle |
 | P1-B | `pnpm run verify:p1-security` | Permission modes, allow/deny rules, sandbox policy and zero-touch `~/.minimax` isolation |
 | P1-C | `pnpm run verify:p1-chat` | Conversation send paths, supported slash commands, busy-state guards and compaction request forwarding |
 | P1-D | `pnpm run verify:p1-extensions` | MCP/Skill/Plugin management and single-authority plugin switches |
-| P2-E | `pnpm run verify:p2-bridges` | Narrow desktop bridges (Cron V2, Hooks, Diff, Layered Memory, Sandbox violations; optional local suite) |
+| P2-E | `pnpm run verify:p2-bridges` | Narrow desktop bridges (Cron V2, Hooks, Diff, Layered Memory, Sandbox violations) |
 | M2 | `pnpm run verify:m2` | Eleven offline checks including SQLite capability snapshots, model routing, dynamic MCP selection, Space `context.md` isolation and default-OFF memory guards |
 | W0 | `pnpm run verify:w0-reliability` | Assignment dispatch reliability, recovery and upstream U7 hotfix behavior |
 | W2 | `pnpm run verify:w2-roles-collab` | Role boundaries, planning handoff and multi-session collaboration |
