@@ -150,6 +150,7 @@ const sharedCoreEntries = {
     'packages/core/src/w2-board-artifacts-access-verify.ts',
   'w2-queue-verify': 'packages/core/src/w2-queue-verify.ts',
   'workers-foundation-verify': 'packages/core/src/workers-foundation-verify.ts',
+  'swarm-v2-verify': 'packages/core/src/swarm-v2-verify.ts',
 };
 
 const standaloneWorkerEntries = {

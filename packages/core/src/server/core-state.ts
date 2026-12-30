@@ -150,7 +150,12 @@ import type {
   TinyBunnyRuntimeConfig,
   TinyBunnyRuntimeHost,
 } from '../runtime-host.js';
+import {
+  type SwarmCompletionReflowPayload,
+  SwarmService,
+} from '../swarm/index.js';
 import type { WorkerPermissionRequest } from '../workers/contracts.js';
+import type { BuiltinPiCliServiceLike } from '../workers/drivers/builtin-pi-driver.js';
 import { WorkerService } from '../workers/service.js';
 import {
   type AuthorizedArtifactOpenResult,
@@ -1266,6 +1271,7 @@ export class TinyBunnyCoreEngine {
   readonly cliExtensions: CliExtensionsService;
   readonly cliBridges: CliBridgesService;
   readonly workers: WorkerService;
+  readonly swarm: SwarmService;
   readonly events: CoreEventLog;
   readonly queueEvents: ConversationQueueEventHub;
   readonly nativeQueue: NativeQueueProjectionStore;
@@ -1944,6 +1950,20 @@ export class TinyBunnyCoreEngine {
           );
         }
       },
+    });
+    this.swarm = new SwarmService({
+      dataDir: this.dataDir,
+      workerService: this.workers,
+      getDefaultWorkspaceDir: () =>
+        this.defaultWorkspaceDir ??
+        this.pinnedManagedWorkspaceDir ??
+        this.dataDir,
+      getLiveCliService: () =>
+        this.runtimeHost?.cliService as unknown as
+          | BuiltinPiCliServiceLike
+          | undefined,
+      onCompletionReflow: (payload) =>
+        this.handleSwarmCompletionReflow(payload),
     });
     this.settings.setOnSettingsReloaded((reloaded) => {
       if (reloaded.workers) {
@@ -2864,9 +2884,7 @@ export class TinyBunnyCoreEngine {
               rejectedToken,
               loginEpoch,
             ),
-          ...(this.hostToolContributor
-            ? { hostToolContributor: this.hostToolContributor }
-            : {}),
+          hostToolContributor: this.createComposedHostToolContributor(),
           configTransform: (config) => this.applyRuntimeProviderConfig(config),
           ...(this.defaultWorkspaceDir
             ? { defaultWorkspaceDir: this.defaultWorkspaceDir }
@@ -2963,10 +2981,80 @@ export class TinyBunnyCoreEngine {
     return { kind: 'worker', taskId: parentTaskId ?? sessionId };
   }
 
+  private createComposedHostToolContributor(): NonNullable<
+    CreateLocalRuntimeHostOptions['hostToolContributor']
+  > {
+    const swarmContributor = this.swarm.createHostToolContributor();
+    const customContributor = this.hostToolContributor;
+    return async (context) => {
+      const swarmTools = await swarmContributor(context);
+      const customTools = customContributor
+        ? await customContributor(context)
+        : [];
+      return [...swarmTools, ...customTools];
+    };
+  }
+
+  private handleSwarmCompletionReflow(
+    payload: SwarmCompletionReflowPayload,
+  ): void {
+    if (this.closed) return;
+    const now = new Date().toISOString();
+    const segmentId = this.state.bunny.segmentId;
+    const message: ChatMessage = {
+      id: `msg-swarm-${payload.swarmId}`,
+      at: now,
+      kind: 'assistant',
+      phase: 'final',
+      text: payload.formattedMessage,
+      artifacts: [],
+    };
+    this.appendConversationMessage({ kind: 'bunny' }, message, {
+      persist: false,
+      emit: false,
+    });
+    const reportEntries = extractPureHistoryEntries(
+      { kind: 'bunny' },
+      segmentId,
+      [message],
+      this.buildHistoryMetadata(
+        { kind: 'bunny' },
+        {
+          taskIdsByMessageId: { [message.id]: payload.swarmId },
+          entryKindsByMessageId: { [message.id]: 'report' },
+          persistProjectPin: false,
+        },
+      ),
+    );
+    this.stagePendingHistoryEntries(reportEntries, { persist: false });
+    this.persistState();
+    this.events.emit({
+      type: 'message.upsert',
+      source: { kind: 'bunny' },
+      segmentId,
+      message,
+    });
+    this.scheduleHistoryArchiveTask(() =>
+      this.archiveHistoryEntriesResilient(reportEntries),
+    );
+    const label = payload.mode === 'direct-worker' ? 'Worker' : 'Swarm';
+    this.publishNotice({
+      id: `notice-swarm-${payload.swarmId}`,
+      at: now,
+      text: `${label} "${payload.title}" ${payload.status === 'completed' ? '已完成' : '执行失败'}`,
+      target: {
+        kind: payload.status === 'completed' ? 'completed' : 'failed',
+        taskId: payload.swarmId,
+      },
+    });
+  }
+
   private getPendingCardIdsForConversation(source: Conversation): Set<string> {
     const ids = new Set<string>();
     for (const c of this.state.cards) {
       if (c.state !== 'pending') continue;
+      // E1 isolation: Swarm decision cards live in SwarmDecisionInbox and MUST NEVER block Bunny/MiniApp queues.
+      if (c.swarmMeta) continue;
       if (source.kind === 'bunny') {
         if (c.source.kind === 'bunny' || c.source.kind === 'worker') {
           ids.add(c.id);
@@ -2988,6 +3076,7 @@ export class TinyBunnyCoreEngine {
     const ids = new Set<string>();
     for (const c of this.state.cards) {
       if (c.state !== 'pending') continue;
+      if (c.swarmMeta) continue;
       if (source.kind === 'bunny') {
         if (c.source.kind === 'bunny') {
           ids.add(c.id);
@@ -17636,7 +17725,7 @@ export class TinyBunnyCoreEngine {
     }
     this.persistState();
     this.events.emit({ type: 'card.changed', card });
-    if (card.state === 'pending') {
+    if (card.state === 'pending' && !card.swarmMeta) {
       const target: Conversation =
         card.source.kind === 'miniapp' ? card.source : { kind: 'bunny' };
       this.setConversationStatus(target, WAITING_STATUS);
@@ -17758,6 +17847,7 @@ export class TinyBunnyCoreEngine {
       this.runtimeEventPump = undefined;
     }
 
+    await this.swarm.shutdown().catch(() => undefined);
     await this.workers.close().catch(() => undefined);
     await this.cliAccount.close().catch(() => undefined);
     this.events.closeAll();
