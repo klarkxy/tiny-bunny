@@ -20,7 +20,7 @@ const SESSION_TREE_PAGE_LIMIT = 200;
 const MAX_SESSION_TREE_PAGES = 10;
 export const BOARD_PROJECTION_MAX_CONCURRENCY = 4;
 
-async function mapWithConcurrency<T, R>(
+export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   mapper: (item: T, index: number) => Promise<R>,
@@ -29,15 +29,21 @@ async function mapWithConcurrency<T, R>(
   const workerCount = Math.max(1, Math.min(concurrency, items.length));
   const results = new Array<R>(items.length);
   let nextIndex = 0;
+  let failed = false;
 
   const worker = async (): Promise<void> => {
-    while (nextIndex < items.length) {
+    while (!failed && nextIndex < items.length) {
       const currentIndex = nextIndex;
       nextIndex += 1;
-      results[currentIndex] = await mapper(
-        items[currentIndex] as T,
-        currentIndex,
-      );
+      try {
+        results[currentIndex] = await mapper(
+          items[currentIndex] as T,
+          currentIndex,
+        );
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
     }
   };
 

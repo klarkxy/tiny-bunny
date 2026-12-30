@@ -22,6 +22,7 @@ import { syncArtifactCatalogFromRuntime } from './server/artifact-catalog.js';
 import {
   BOARD_PROJECTION_MAX_CONCURRENCY,
   type BoardProjectionCliService,
+  mapWithConcurrency,
   projectBoardTasksFromRuntime,
 } from './server/board-projection.js';
 import { type RunningCoreServer, startCoreServer } from './server/index.js';
@@ -2859,6 +2860,38 @@ async function run(): Promise<void> {
       });
       assert.equal(spacesFallbackRes.spaceNamesById.size, 0);
       assert.equal(spacesFallbackRes.incomplete, false);
+
+      // mapWithConcurrency fail-fast guard: once one worker rejects, remaining
+      // workers stop pulling subsequent items instead of exhausting the queue.
+      {
+        const started: number[] = [];
+        let releaseWorker1!: () => void;
+        const worker1Gate = new Promise<void>((resolve) => {
+          releaseWorker1 = resolve;
+        });
+        await assert.rejects(
+          () =>
+            mapWithConcurrency([0, 1, 2, 3, 4, 5], 2, async (item) => {
+              started.push(item);
+              if (item === 0) {
+                throw new Error('worker-0-boom');
+              }
+              if (item === 1) {
+                await worker1Gate;
+              }
+              return item;
+            }),
+          /worker-0-boom/,
+        );
+        releaseWorker1();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(
+          started,
+          [0, 1],
+          'mapWithConcurrency must stop pulling remaining items after a worker rejects',
+        );
+      }
 
       // Coalescing regression tests & reversion guard on TinyBunnyCoreEngine.syncTasksFromLiveRuntime
       const coalesceDataDir = path.join(tempRoot, 'coalesce-data');
