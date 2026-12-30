@@ -191,7 +191,7 @@ function resolveExecutableOnPath(
   const hasSeparator = trimmed.includes('/') || trimmed.includes('\\');
   const pathextRaw =
     platform === 'win32'
-      ? env.PATHEXT || env.PathExt || '.EXE;.CMD;.BAT;.PS1;.COM'
+      ? env.PATHEXT || env.PathExt || '.EXE;.COM;.CMD;.BAT;.PS1'
       : '';
   const extensions =
     platform === 'win32'
@@ -205,7 +205,8 @@ function resolveExecutableOnPath(
     platform === 'win32' && /\.[a-z0-9]{1,8}$/iu.test(path.basename(trimmed));
 
   const tryBase = (base: string): string | undefined => {
-    if (isFileSafe(base)) return path.resolve(base);
+    // On Windows, probe PATHEXT (.EXE/.COM/.CMD/.BAT/.PS1) BEFORE bare extensionless files so
+    // global npm/pnpm shims resolve `<bin>.cmd` rather than the sibling POSIX `#!/bin/sh` file.
     if (platform === 'win32' && !hasKnownExt) {
       for (const ext of extensions) {
         const candidate = `${base}${ext.toLowerCase()}`;
@@ -214,6 +215,7 @@ function resolveExecutableOnPath(
         if (isFileSafe(upperCandidate)) return path.resolve(upperCandidate);
       }
     }
+    if (isFileSafe(base)) return path.resolve(base);
     return undefined;
   };
 
@@ -278,8 +280,26 @@ function normalizeShimRelativePath(shimDir: string, rawToken: string): string {
   return path.resolve(shimDir, ...segments);
 }
 
+function findLastRegexMatch(
+  content: string,
+  pattern: RegExp,
+): RegExpExecArray | null {
+  let lastMatch: RegExpExecArray | null = null;
+  for (
+    let match = pattern.exec(content);
+    match !== null;
+    match = pattern.exec(content)
+  ) {
+    lastMatch = match;
+  }
+  return lastMatch;
+}
+
+const FORBIDDEN_UNPACKED_SHIM_EXTS = new Set(['.cmd', '.bat', '.ps1']);
+
 /**
- * Unpacks a Windows `.cmd` / `.bat` npm/pnpm shim into its Node.js JS entry script + static args
+ * Unpacks a Windows `.cmd` / `.bat` npm/pnpm shim into its direct `.exe` target or Node.js
+ * entry script (`.js`/`.mjs`/`.cjs` or extensionless node-invoked CLI script) + static args
  * so `spawn` ALWAYS executes with `shell: false, windowsHide: true` (CVE-2024-27980 safe).
  */
 export function unpackCmdShim(
@@ -291,41 +311,68 @@ export function unpackCmdShim(
   const shimDir = path.dirname(absShim);
   const content = readFileSync(absShim, 'utf8');
 
-  // Match npm/pnpm cmd-shim invocations referencing a JS entry (.js/.mjs/.cjs) before `%*`.
-  const pattern =
-    /"([^"]*(?:%~?dp0%?|[\\/])[^"]+\.(?:m?js|cjs))"\s*([^%\r\n]*?)%\*/giu;
-  let lastMatch: RegExpExecArray | null = null;
-  for (
-    let match = pattern.exec(content);
-    match !== null;
-    match = pattern.exec(content)
-  ) {
-    lastMatch = match;
+  // 1. Direct `.exe` binary target wrapped by a pnpm/npm `.cmd` shim (e.g. `"%~dp0\..\biome.exe" %*`).
+  const directExeMatch = findLastRegexMatch(
+    content,
+    /(?:^|[\r\n&|]\s*)"([^"]*(?:%~?dp0%?|[\\/])[^"]+\.exe)"\s*([^%\r\n]*?)%\*/giu,
+  );
+  if (directExeMatch?.[1]) {
+    const exePath = normalizeShimRelativePath(shimDir, directExeMatch[1]);
+    if (
+      isFileSafe(exePath) &&
+      path.basename(exePath).toLowerCase() !== 'node.exe'
+    ) {
+      const rawExtra = (directExeMatch[2] ?? '').trim();
+      const extraShimArgs = rawExtra
+        ? rawExtra
+            .split(/\s+/u)
+            .map((tok) => tok.replace(/^"|"$/gu, ''))
+            .filter((tok) => tok.length > 0 && !tok.includes('%'))
+        : [];
+      return {
+        executable: exePath,
+        args: extraShimArgs,
+        envPatch: {},
+        unpackedFromShim: true,
+        resolvedExecutable: exePath,
+      };
+    }
   }
 
-  // Fallback for unquoted JS entry path in simple custom `.cmd` shims.
+  // 2. Match npm/pnpm cmd-shim invocations referencing a JS entry (.js/.mjs/.cjs) before `%*`.
+  let lastMatch = findLastRegexMatch(
+    content,
+    /"([^"]*(?:%~?dp0%?|[\\/])[^"]+\.(?:m?js|cjs))"\s*([^%\r\n]*?)%\*/giu,
+  );
+
+  // 3. Fallback for unquoted JS entry path in simple custom `.cmd` shims.
   if (!lastMatch) {
-    const simplePattern =
-      /(?:^|\s)([^\s"&|]+\.(?:m?js|cjs))\s*([^%\r\n]*?)%\*/giu;
-    for (
-      let match = simplePattern.exec(content);
-      match !== null;
-      match = simplePattern.exec(content)
-    ) {
-      lastMatch = match;
-    }
+    lastMatch = findLastRegexMatch(
+      content,
+      /(?:^|\s)([^\s"&|]+\.(?:m?js|cjs))\s*([^%\r\n]*?)%\*/giu,
+    );
+  }
+
+  // 4. Real pnpm/npm `.cmd` shims referencing an extensionless Node entry script
+  //    (e.g. `"%_prog%" "%dp0%\..\pkg\bin\cli" %*` or `node "%~dp0\..\pkg\bin\acorn" %*`).
+  if (!lastMatch) {
+    lastMatch = findLastRegexMatch(
+      content,
+      /(?:node(?:\.exe)?|"%_prog%"|"%~?dp0%?\\node\.exe")\s+"([^"]*(?:%~?dp0%?|[\\/])[^"]+)"\s*([^%\r\n]*?)%\*/giu,
+    );
   }
 
   if (!lastMatch?.[1]) {
     throw new Error(
-      `UNSAFE_SHIM_UNPACK_FAILED: Unable to extract Node.js entry script from "${absShim}" (refusing shell: true).`,
+      `UNSAFE_SHIM_UNPACK_FAILED: Unable to extract executable or Node.js entry script from "${absShim}" (refusing shell: true).`,
     );
   }
 
   const entryPath = normalizeShimRelativePath(shimDir, lastMatch[1]);
-  if (!isFileSafe(entryPath)) {
+  const entryExt = path.extname(entryPath).toLowerCase();
+  if (FORBIDDEN_UNPACKED_SHIM_EXTS.has(entryExt) || !isFileSafe(entryPath)) {
     throw new Error(
-      `UNSAFE_SHIM_UNPACK_FAILED: Unpacked JS entry "${entryPath}" from "${absShim}" does not exist.`,
+      `UNSAFE_SHIM_UNPACK_FAILED: Unpacked entry "${entryPath}" from "${absShim}" does not exist or is an unsafe script type.`,
     );
   }
 
@@ -336,6 +383,16 @@ export function unpackCmdShim(
         .map((tok) => tok.replace(/^"|"$/gu, ''))
         .filter((tok) => tok.length > 0 && !tok.includes('%'))
     : [];
+
+  if (entryExt === '.exe') {
+    return {
+      executable: entryPath,
+      args: extraShimArgs,
+      envPatch: {},
+      unpackedFromShim: true,
+      resolvedExecutable: entryPath,
+    };
+  }
 
   const nodeInfo = resolveNodeForShim(shimDir, env, overrideNodeExecutable);
   return {
@@ -348,8 +405,9 @@ export function unpackCmdShim(
 }
 
 /**
- * Unpacks a PowerShell `.ps1` npm/pnpm shim into its Node.js JS entry script so `spawn`
- * never invokes `powershell.exe` or `shell: true`.
+ * Unpacks a PowerShell `.ps1` npm/pnpm shim into its direct `.exe` target or Node.js entry script
+ * (`.js`/`.mjs`/`.cjs` or extensionless node-invoked CLI script) so `spawn` never invokes
+ * `powershell.exe` or `shell: true`.
  */
 export function unpackPs1Shim(
   shimPath: string,
@@ -360,27 +418,56 @@ export function unpackPs1Shim(
   const shimDir = path.dirname(absShim);
   const content = readFileSync(absShim, 'utf8');
 
-  const pattern =
-    /"([^"]*(?:\$basedir|[\\/])[^"]+\.(?:m?js|cjs))"\s*([^$\r\n]*?)\$args/giu;
-  let lastMatch: RegExpExecArray | null = null;
-  for (
-    let match = pattern.exec(content);
-    match !== null;
-    match = pattern.exec(content)
-  ) {
-    lastMatch = match;
+  const directExeMatch = findLastRegexMatch(
+    content,
+    /&\s*"([^"]*(?:\$basedir|[\\/])[^"]+\.exe)"\s*([^$\r\n]*?)\$args/giu,
+  );
+  if (directExeMatch?.[1]) {
+    const exePath = normalizeShimRelativePath(shimDir, directExeMatch[1]);
+    if (
+      isFileSafe(exePath) &&
+      path.basename(exePath).toLowerCase() !== 'node.exe'
+    ) {
+      const rawExtra = (directExeMatch[2] ?? '').trim();
+      const extraShimArgs = rawExtra
+        ? rawExtra
+            .split(/\s+/u)
+            .map((tok) => tok.replace(/^["']|["']$/gu, ''))
+            .filter((tok) => tok.length > 0 && !tok.includes('$'))
+        : [];
+      return {
+        executable: exePath,
+        args: extraShimArgs,
+        envPatch: {},
+        unpackedFromShim: true,
+        resolvedExecutable: exePath,
+      };
+    }
+  }
+
+  let lastMatch = findLastRegexMatch(
+    content,
+    /"([^"]*(?:\$basedir|[\\/])[^"]+\.(?:m?js|cjs))"\s*([^$\r\n]*?)\$args/giu,
+  );
+
+  if (!lastMatch) {
+    lastMatch = findLastRegexMatch(
+      content,
+      /&\s*"[^"]*node[^"]*"\s+"([^"]*(?:\$basedir|[\\/])[^"]+)"\s*([^$\r\n]*?)\$args/giu,
+    );
   }
 
   if (!lastMatch?.[1]) {
     throw new Error(
-      `UNSAFE_SHIM_UNPACK_FAILED: Unable to extract Node.js entry script from "${absShim}" (refusing shell: true).`,
+      `UNSAFE_SHIM_UNPACK_FAILED: Unable to extract executable or Node.js entry script from "${absShim}" (refusing shell: true).`,
     );
   }
 
   const entryPath = normalizeShimRelativePath(shimDir, lastMatch[1]);
-  if (!isFileSafe(entryPath)) {
+  const entryExt = path.extname(entryPath).toLowerCase();
+  if (FORBIDDEN_UNPACKED_SHIM_EXTS.has(entryExt) || !isFileSafe(entryPath)) {
     throw new Error(
-      `UNSAFE_SHIM_UNPACK_FAILED: Unpacked JS entry "${entryPath}" from "${absShim}" does not exist.`,
+      `UNSAFE_SHIM_UNPACK_FAILED: Unpacked entry "${entryPath}" from "${absShim}" does not exist or is an unsafe script type.`,
     );
   }
 
@@ -411,14 +498,14 @@ export function resolveWindowsSafeCommand(
   args: readonly string[] = [],
   env: Readonly<Record<string, string | undefined>> = process.env,
   overrideNodeExecutable?: string,
+  platform: NodeJS.Platform = process.platform,
 ): ResolvedSafeCommand {
   const trimmed = command.trim();
   if (!trimmed || trimmed.includes('\0')) {
     throw new Error('Command must be a non-empty string without null bytes.');
   }
 
-  const resolved =
-    resolveExecutableOnPath(trimmed, env, process.platform) ?? trimmed;
+  const resolved = resolveExecutableOnPath(trimmed, env, platform) ?? trimmed;
   const ext = path.extname(resolved).toLowerCase();
 
   if (ext === '.cmd' || ext === '.bat') {
@@ -776,10 +863,9 @@ export class WindowsSafeProcessManager {
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
       windowsHide: true,
-      // On POSIX, spawn in its own process group so tree kills cleanly target `-pid`.
-      ...(process.platform !== 'win32' && options.ownership !== 'pooled-daemon'
-        ? { detached: true }
-        : {}),
+      // On POSIX, place all managed children (including pooled daemons, without `unref()`) in
+      // their own process group so `terminateTree()`/`disposeAll()` kills grandchildren via `-pid`.
+      ...(process.platform !== 'win32' ? { detached: true } : {}),
     };
 
     const child = spawn(
@@ -788,16 +874,47 @@ export class WindowsSafeProcessManager {
       spawnOpts,
     );
 
-    const pid = child.pid;
-    if (typeof pid !== 'number' || pid <= 0) {
-      throw new Error(
-        `Failed to spawn process "${resolvedCommand.executable}" for run "${options.runId}".`,
-      );
-    }
-
     const stderrRing = new BoundedByteRingBuffer(
       options.maxStderrBytes ?? DEFAULT_STDERR_RING_BYTES,
     );
+
+    // Attach `'error'` and `stdin` error guards IMMEDIATELY after `spawn()` so ENOENT/EACCES
+    // or fast-exit EPIPE can NEVER raise an uncaught exception crashing Core.
+    let spawnError: Error | undefined;
+    let exited = false;
+    let killedByCancel = false;
+    let settleExit:
+      | ((code: number | null, signal: NodeJS.Signals | null) => void)
+      | undefined;
+
+    child.stdin?.on('error', () => undefined);
+    child.on('error', (err) => {
+      spawnError = err;
+      stderrRing.append(
+        Buffer.from(`\n[spawn error] ${err.message}\n`, 'utf8'),
+      );
+      settleExit?.(null, null);
+    });
+
+    const pid = child.pid;
+    if (typeof pid !== 'number' || pid <= 0) {
+      // Wait one event-loop turn for Node to deliver the async `'error'` event cleanly.
+      const capturedErr =
+        spawnError ??
+        (await new Promise<Error | undefined>((resolve) => {
+          const onErr = (err: Error) => resolve(err);
+          child.once('error', onErr);
+          setImmediate(() => {
+            child.off('error', onErr);
+            resolve(spawnError);
+          });
+        }));
+      const detail = capturedErr ? `: ${capturedErr.message}` : '';
+      throw new Error(
+        `Failed to spawn process "${resolvedCommand.executable}" for run "${options.runId}"${detail}.`,
+      );
+    }
+
     child.stderr?.on('data', (chunk: Buffer | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
       stderrRing.append(buf);
@@ -808,15 +925,21 @@ export class WindowsSafeProcessManager {
       options.onStdout?.(buf);
     });
 
-    if (options.stdinText !== undefined && child.stdin) {
+    if (
+      options.stdinText !== undefined &&
+      child.stdin &&
+      !child.stdin.destroyed
+    ) {
       child.stdin.write(options.stdinText, 'utf8');
     }
-    if (options.closeStdinImmediately && child.stdin) {
+    if (
+      options.closeStdinImmediately &&
+      child.stdin &&
+      !child.stdin.destroyed
+    ) {
       child.stdin.end();
     }
 
-    let exited = false;
-    let killedByCancel = false;
     const exitPromise = new Promise<ManagedProcessExit>((resolve) => {
       const settle = (
         code: number | null,
@@ -839,14 +962,13 @@ export class WindowsSafeProcessManager {
           killedByCancel,
         });
       };
+      settleExit = settle;
 
-      child.once('close', (code, signal) => settle(code, signal));
-      child.once('error', (err) => {
-        stderrRing.append(
-          Buffer.from(`\n[spawn error] ${err.message}\n`, 'utf8'),
-        );
+      if (spawnError) {
         settle(null, null);
-      });
+        return;
+      }
+      child.once('close', (code, signal) => settle(code, signal));
     });
 
     const fallbackStartMs = Date.now();

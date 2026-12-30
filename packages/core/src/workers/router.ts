@@ -7,6 +7,7 @@ import type {
   WorkerTargetSpec,
 } from '@tiny-bunny/shared-contract';
 import type { RunnableCliModelCatalog } from '../server/cli-account-service.js';
+import { inferExternalProviderKey } from './concurrency-scheduler.js';
 import {
   BUILTIN_DEFAULT_PROFILE_IDS,
   createDefaultWorkerRoutingPolicy,
@@ -266,38 +267,34 @@ export class WorkerRouter {
     }
 
     const health = this.deps.registry.evaluateProfileHealth(requested);
-    if (requested.enabled && health.healthy) {
-      // Also honor explicit modelDenylist for builtin profiles.
-      const deniedReason = this.checkDenylistForProfile(requested, policy);
-      if (!deniedReason) {
-        return {
-          ok: true,
-          resolvedProfileId: requested.id,
-          profile: requested,
-          target: applyOptionalEffortAndVariant(
-            requested.target,
-            request.reasoningEffort,
-            request.variant,
-          ),
-          costTier: requested.costTier,
-        };
-      }
-      if (!policy.autoFallback) {
-        return {
-          ok: false,
-          code: 'MODEL_DENIED',
-          message: deniedReason,
-          availableProfiles,
-        };
-      }
+    const deniedReason =
+      requested.enabled && health.healthy
+        ? this.checkDenylistForProfile(requested, policy)
+        : undefined;
+    if (requested.enabled && health.healthy && !deniedReason) {
+      return {
+        ok: true,
+        resolvedProfileId: requested.id,
+        profile: requested,
+        target: applyOptionalEffortAndVariant(
+          requested.target,
+          request.reasoningEffort,
+          request.variant,
+        ),
+        costTier: requested.costTier,
+      };
     }
 
     const primaryReason = !requested.enabled
       ? `Worker profile "${requested.id}" is disabled.`
-      : (health.reason ?? `Worker profile "${requested.id}" is unhealthy.`);
+      : deniedReason
+        ? deniedReason
+        : (health.reason ?? `Worker profile "${requested.id}" is unhealthy.`);
     const primaryCode: WorkerRouteErrorCode = !requested.enabled
       ? 'PROFILE_DISABLED'
-      : 'PROFILE_UNHEALTHY';
+      : deniedReason
+        ? 'MODEL_DENIED'
+        : 'PROFILE_UNHEALTHY';
 
     if (!policy.autoFallback) {
       return {
@@ -428,13 +425,18 @@ export class WorkerRouter {
     if (!denylist || denylist.length === 0) return undefined;
     const deniedSet = new Set(denylist.map(normalizeModelPattern));
     if (profile.target.kind === 'builtin') {
-      const key = `${normalizeWorkerProviderId(profile.target.providerId)}/${profile.target.modelId}`;
-      if (deniedSet.has(key)) {
+      const modelId = profile.target.modelId.trim();
+      const key = `${normalizeWorkerProviderId(profile.target.providerId)}/${modelId}`;
+      if (deniedSet.has(key) || deniedSet.has(modelId)) {
         return `Model "${key}" is blocked by routingPolicy.modelDenylist.`;
       }
-    } else if (profile.target.model?.providerId) {
-      const key = `${normalizeWorkerProviderId(profile.target.model.providerId)}/${profile.target.model.modelId}`;
-      if (deniedSet.has(key)) {
+    } else if (profile.target.model?.modelId) {
+      const modelId = profile.target.model.modelId.trim();
+      const providerId = profile.target.model.providerId
+        ? normalizeWorkerProviderId(profile.target.model.providerId)
+        : inferExternalProviderKey(profile.target.backendId);
+      const key = `${providerId}/${modelId}`;
+      if (deniedSet.has(key) || deniedSet.has(modelId)) {
         return `Model "${key}" is blocked by routingPolicy.modelDenylist.`;
       }
     }
@@ -461,7 +463,7 @@ export class WorkerRouter {
 
     const qualified = `${parsed.providerId}/${parsed.modelId}`;
     const denylist = (policy.modelDenylist ?? []).map(normalizeModelPattern);
-    if (denylist.includes(qualified)) {
+    if (denylist.includes(qualified) || denylist.includes(parsed.modelId)) {
       return {
         ok: false,
         code: 'MODEL_DENIED',
@@ -472,7 +474,8 @@ export class WorkerRouter {
     }
 
     const allowlist = (policy.modelAllowlist ?? []).map(normalizeModelPattern);
-    if (allowlist.length > 0 && !allowlist.includes(qualified)) {
+    // Fail closed: `profiles-and-allowlist` requires an explicit non-empty allowlist match.
+    if (allowlist.length === 0 || !allowlist.includes(qualified)) {
       return {
         ok: false,
         code: 'MODEL_NOT_ALLOWLISTED',

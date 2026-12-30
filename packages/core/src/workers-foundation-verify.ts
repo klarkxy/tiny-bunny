@@ -471,6 +471,89 @@ async function testWorkerRouterPoliciesAndCostTierGuard(): Promise<void> {
   const unlistedAdHoc = router.resolve({ model: 'custom:openai/gpt-5-pro' });
   assert.equal(unlistedAdHoc.ok, false);
   assert.equal(unlistedAdHoc.code, 'MODEL_NOT_ALLOWLISTED');
+
+  // 5. P1 regression: fail-closed modelAllowlist when omitted or empty [].
+  settings = {
+    ...settings,
+    routingPolicy: {
+      mode: 'profiles-and-allowlist',
+      autoFallback: false,
+      modelAllowlist: [],
+    },
+  };
+  const emptyAllowlistRes = router.resolve({
+    model: 'custom:openai/gpt-5-mini',
+  });
+  assert.equal(emptyAllowlistRes.ok, false);
+  assert.equal(emptyAllowlistRes.code, 'MODEL_NOT_ALLOWLISTED');
+
+  settings = {
+    ...settings,
+    routingPolicy: {
+      mode: 'profiles-and-allowlist',
+      autoFallback: false,
+    },
+  };
+  const omittedAllowlistRes = router.resolve({
+    model: 'custom:openai/gpt-5-mini',
+  });
+  assert.equal(omittedAllowlistRes.ok, false);
+  assert.equal(omittedAllowlistRes.code, 'MODEL_NOT_ALLOWLISTED');
+
+  // 6. P1 regression: external profile without target.model.providerId still honors modelDenylist
+  //    AND deniedReason is preserved when autoFallback=true finds no eligible fallback.
+  const extDeniedProfile: WorkerProfile = {
+    id: 'ext-claude-no-provider',
+    name: 'Claude External No Provider',
+    enabled: true,
+    roleHint: 'worker',
+    costTier: 'low',
+    fallbackProfileIds: [],
+    target: {
+      kind: 'external',
+      backendId: 'acp:claude',
+      authMode: 'api-key',
+      model: { modelId: 'claude-blocked-v1' },
+      access: 'read',
+      sandboxMode: 'read-only',
+      approvalPolicy: 'read-only',
+    },
+  };
+  const extRegistry = new WorkerProfileRegistry({
+    getModelRoles: () => roles,
+    getWorkerSettings: () => ({
+      ...settings,
+      customProfiles: [extDeniedProfile],
+    }),
+    getRunnableCliModelCatalog: () => catalog,
+    getExternalAdapterProbe: () => ({
+      backendId: 'acp:claude',
+      available: true,
+      healthy: true,
+      authStatus: 'ready',
+      supportsDynamicModel: true,
+      supportsEffort: true,
+      checkedAt: new Date().toISOString(),
+    }),
+  });
+  const extRouter = new WorkerRouter({
+    registry: extRegistry,
+    getRoutingPolicy: () => ({
+      mode: 'profiles-only',
+      autoFallback: true,
+      modelDenylist: ['anthropic/claude-blocked-v1'],
+    }),
+    getRunnableCliModelCatalog: () => catalog,
+  });
+  const extDeniedRes = extRouter.resolve({
+    workerProfileId: 'ext-claude-no-provider',
+  });
+  assert.equal(extDeniedRes.ok, false);
+  assert.equal(extDeniedRes.code, 'NO_HEALTHY_FALLBACK');
+  assert.ok(
+    extDeniedRes.message.includes('routingPolicy.modelDenylist'),
+    `Expected preserved denylist reason, got: ${extDeniedRes.message}`,
+  );
 }
 
 async function testConcurrencySchedulerAll8Dimensions(
@@ -829,6 +912,88 @@ async function testConcurrencySchedulerAll8Dimensions(
   const mirroredLease = await mirroredBlocked.wait;
   mirroredLease.release();
 
+  // P1 regression: concurrent resumeFromWaiting() must reject duplicate calls & never leak slots.
+  scheduler.updateConfig({ globalMaxConcurrent: 1 });
+  const rLease = scheduler.tryAcquireOrEnqueue({
+    runId: 'resume-dup-target',
+    profileId: 'builtin:worker',
+    target: builtinTarget,
+    access: 'read',
+    waitingSlotPolicy: 'release-all',
+  });
+  assert.equal(rLease.acquired, true);
+  rLease.lease.suspendForWaiting();
+  const rBlocker = scheduler.tryAcquireOrEnqueue({
+    runId: 'resume-dup-blocker',
+    profileId: 'builtin:worker',
+    target: builtinTarget,
+    access: 'read',
+  });
+  assert.equal(rBlocker.acquired, true);
+  const firstResume = rLease.lease.resumeFromWaiting();
+  await assert.rejects(
+    rLease.lease.resumeFromWaiting(),
+    /already has a resumeFromWaiting/u,
+  );
+  rBlocker.lease.release();
+  await firstResume;
+  assert.equal(scheduler.getOccupancySnapshot().globalActive, 1);
+  rLease.lease.release();
+  assert.equal(
+    scheduler.getOccupancySnapshot().globalActive,
+    0,
+    'Concurrent resume rejection must leave 0 leaked slots',
+  );
+
+  // P1 regression: newcomer arriving after 429 cooldown expiry (before setTimeout fires) must NOT jump ahead of queued urgent waiter.
+  scheduler.updateConfig({ globalMaxConcurrent: 1 });
+  scheduler.recordRateLimit('provider:minimax:api-key', {
+    retryAfterMs: 2_000,
+  });
+  const urgentQueued = scheduler.tryAcquireOrEnqueue({
+    runId: 'urgent-after-429',
+    profileId: 'builtin:worker',
+    target: builtinTarget,
+    access: 'read',
+    priority: 'urgent',
+  });
+  assert.equal(urgentQueued.acquired, false);
+  // Advance virtual clock past cooldown WITHOUT calling tick() first!
+  virtualNow += 2_500;
+  const lowNewcomer = scheduler.tryAcquireOrEnqueue({
+    runId: 'low-newcomer',
+    profileId: 'builtin:worker',
+    target: builtinTarget,
+    access: 'read',
+    priority: 'low',
+  });
+  assert.equal(
+    lowNewcomer.acquired,
+    false,
+    'Low-priority newcomer must NOT jump ahead of already-queued urgent waiter after cooldown expires',
+  );
+  const urgentLease = await urgentQueued.wait;
+  assert.equal(urgentLease.runId, 'urgent-after-429');
+  urgentLease.release();
+  const newcomerLease = await lowNewcomer.wait;
+  newcomerLease.release();
+
+  // P2 regression: getOccupancySnapshot() reflects active profileMaxConcurrencyOverride limit.
+  scheduler.updateConfig({ globalMaxConcurrent: 4 });
+  const overrideRun = scheduler.tryAcquireOrEnqueue({
+    runId: 'override-limit-run',
+    profileId: 'custom-tight-profile',
+    target: builtinTarget,
+    access: 'read',
+    profileMaxConcurrencyOverride: 1,
+  });
+  assert.equal(overrideRun.acquired, true);
+  const overrideBucket = scheduler
+    .getOccupancySnapshot()
+    .buckets.find((b) => b.bucketKey === 'profile:custom-tight-profile');
+  assert.equal(overrideBucket?.limit, 1);
+  overrideRun.lease.release();
+
   scheduler.dispose();
 }
 
@@ -986,6 +1151,79 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   assert.equal(existsSync(retained.path), false);
   const pruned = manager.pruneWorktrees(repoDir);
   assert.equal(pruned.pruned, true);
+
+  // P1 regression: fail-closed when Git inspection errors on an existing directory inside worktree root.
+  const corruptedDir = path.join(manager.getWorktreeBaseRoot(), 'wt-corrupt-1');
+  mkdirSync(corruptedDir, { recursive: true });
+  writeFileSync(
+    path.join(corruptedDir, '.git'),
+    'gitdir: /nonexistent/broken\n',
+    'utf8',
+  );
+  const corruptSafety = manager.inspectSafety({
+    kind: 'share',
+    path: corruptedDir,
+    lifecycle: 'retained',
+    hasActiveOwner: false,
+  });
+  assert.equal(corruptSafety.inspectionFailed, true);
+  assert.equal(corruptSafety.dirty, true);
+  assert.throws(
+    () =>
+      manager.cleanupWorktree({
+        kind: 'share',
+        path: corruptedDir,
+        sourcePath: repoDir,
+        lifecycle: 'retained',
+        hasActiveOwner: false,
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
+  );
+  rmSync(corruptedDir, { recursive: true, force: true });
+
+  // P1 regression: refuse non-managed branches (`main`, flag-injection `--all`) and invalid baseRevision.
+  assert.throws(
+    () =>
+      manager.cleanupWorktree({
+        kind: 'share',
+        path: retained.path,
+        sourcePath: repoDir,
+        branch: 'main',
+        lifecycle: 'retained',
+        hasActiveOwner: false,
+        force: true,
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'INVALID_WORKTREE_BRANCH',
+  );
+  assert.throws(
+    () =>
+      manager.cleanupWorktree({
+        kind: 'share',
+        path: retained.path,
+        sourcePath: repoDir,
+        branch: '--force',
+        lifecycle: 'retained',
+        hasActiveOwner: false,
+        force: true,
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'INVALID_WORKTREE_BRANCH',
+  );
+  assert.throws(
+    () =>
+      manager.cleanupWorktree({
+        kind: 'share',
+        path: retained.path,
+        sourcePath: repoDir,
+        baseRevision: '--all',
+        lifecycle: 'retained',
+        hasActiveOwner: false,
+      }),
+    (err: unknown) =>
+      err instanceof HttpError && err.code === 'INVALID_BASE_REVISION',
+  );
 }
 
 async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
@@ -1061,6 +1299,72 @@ async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
     /UNSAFE_SHIM_UNPACK_FAILED/u,
   );
 
+  // P1 regression: Windows PATHEXT precedence picks `<bin>.cmd` over sibling extensionless `#!/bin/sh` shim.
+  writeFileSync(
+    path.join(shimDir, 'claude'),
+    '#!/bin/sh\necho posix-shim\n',
+    'utf8',
+  );
+  writeFileSync(
+    path.join(shimDir, 'claude.cmd'),
+    '@ECHO off\r\n"%_prog%" "%dp0%\\echo-worker.mjs" --from-cmd %*\r\n',
+    'utf8',
+  );
+  const winResolvedClaude = resolveWindowsSafeCommand(
+    'claude',
+    ['--arg1'],
+    {
+      ...process.env,
+      PATH: `${shimDir};${process.env.PATH ?? ''}`,
+      PATHEXT: '.EXE;.COM;.CMD;.BAT;.PS1',
+    },
+    undefined,
+    'win32',
+  );
+  assert.equal(winResolvedClaude.unpackedFromShim, true);
+  assert.equal(
+    path.resolve(winResolvedClaude.resolvedExecutable),
+    path.resolve(entryScript),
+  );
+  assert.deepEqual(winResolvedClaude.args.slice(1), ['--from-cmd', '--arg1']);
+
+  // P1 regression: real pnpm `.cmd` shims referencing extensionless Node scripts and `.exe` binaries.
+  const extlessCli = path.join(shimDir, 'acorn-cli');
+  writeFileSync(
+    extlessCli,
+    '#!/usr/bin/env node\nconsole.log("ok");\n',
+    'utf8',
+  );
+  const extlessCmd = path.join(shimDir, 'acorn.CMD');
+  writeFileSync(
+    extlessCmd,
+    '@ECHO off\r\n"%_prog%"  "%dp0%\\acorn-cli" --extless %*\r\n',
+    'utf8',
+  );
+  const unpackedExtless = unpackCmdShim(extlessCmd);
+  assert.equal(unpackedExtless.unpackedFromShim, true);
+  assert.equal(
+    path.resolve(unpackedExtless.resolvedExecutable),
+    path.resolve(extlessCli),
+  );
+  assert.deepEqual(unpackedExtless.args.slice(1), ['--extless']);
+
+  const fakeNativeExe = path.join(shimDir, 'biome-bin.exe');
+  writeFileSync(fakeNativeExe, 'MZ', 'utf8');
+  const exeWrapperCmd = path.join(shimDir, 'biome.CMD');
+  writeFileSync(
+    exeWrapperCmd,
+    '@ECHO off\r\n"%~dp0\\biome-bin.exe" --check %*\r\n',
+    'utf8',
+  );
+  const unpackedExe = unpackCmdShim(exeWrapperCmd);
+  assert.equal(unpackedExe.unpackedFromShim, true);
+  assert.equal(
+    path.resolve(unpackedExe.executable),
+    path.resolve(fakeNativeExe),
+  );
+  assert.deepEqual(unpackedExe.args, ['--check']);
+
   const pm = new WindowsSafeProcessManager({ dataDir });
   let capturedStdout = '';
   const shimHandle = await pm.spawnManaged({
@@ -1094,6 +1398,34 @@ async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
   assert.equal(parsedOut.NO_COLOR, '1');
   assert.equal(parsedOut.FORCE_COLOR, '0');
   assert.equal(parsedOut.PYTHONUTF8, '1');
+
+  // P1 regression: spawn ENOENT failure must reject cleanly without uncaught `'error'` crash,
+  // and fast-exiting child with large stdinText must not emit unhandled `EPIPE`.
+  await assert.rejects(
+    pm.spawnManaged({
+      runId: 'run-enoent-safe',
+      command: path.join(shimDir, 'definitely-missing-binary-xyz.exe'),
+      cwd: shimDir,
+      ownership: 'per-run',
+    }),
+    /Failed to spawn process/u,
+  );
+  await new Promise((r) => setTimeout(r, 50));
+
+  const fastExitScript = path.join(shimDir, 'fast-exit.mjs');
+  writeFileSync(fastExitScript, 'process.exit(0);\n', 'utf8');
+  const fastExitCmd = path.join(shimDir, 'fast-exit.cmd');
+  writeFileSync(fastExitCmd, 'node "%~dp0\\fast-exit.mjs" %*\r\n', 'utf8');
+  const fastExitHandle = await pm.spawnManaged({
+    runId: 'run-fast-exit-epipe',
+    command: fastExitCmd,
+    cwd: shimDir,
+    ownership: 'per-run',
+    stdinText: 'A'.repeat(128 * 1024),
+    closeStdinImmediately: true,
+  });
+  const fastExitRes = await fastExitHandle.exit;
+  assert.equal(fastExitRes.code, 0);
 
   // 2. Bounded stderr ring buffer prevents 64KB pipe deadlock.
   const noisyScript = path.join(shimDir, 'noisy-stderr.mjs');

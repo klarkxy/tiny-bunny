@@ -32,6 +32,7 @@ export interface WorkspaceSafetyStatus {
   readonly exists: boolean;
   readonly dirty: boolean;
   readonly unmergedCommits: number;
+  readonly inspectionFailed?: boolean;
   readonly retainReason?: string;
   readonly canCleanup: boolean;
 }
@@ -54,6 +55,33 @@ export interface WorkspaceManagerOptions {
 }
 
 const MAIN_REPO_FORBIDDEN_WIN = 'H:\\Code\\tiny-bunny';
+const VALID_GIT_HEX_REV_PATTERN = /^[0-9a-f]{7,64}$/iu;
+const MANAGED_WORKTREE_BRANCH_PATTERN =
+  /^worker\/[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9_-]*$/u;
+
+function assertValidGitBaseRevision(raw: string): string {
+  const trimmed = raw.trim();
+  if (!VALID_GIT_HEX_REV_PATTERN.test(trimmed)) {
+    throw new HttpError(
+      400,
+      'INVALID_BASE_REVISION',
+      `Invalid baseRevision "${raw}": expected a 7-64 character hexadecimal Git revision.`,
+    );
+  }
+  return trimmed;
+}
+
+function assertManagedWorktreeBranch(raw: string): string {
+  const trimmed = raw.trim();
+  if (!MANAGED_WORKTREE_BRANCH_PATTERN.test(trimmed)) {
+    throw new HttpError(
+      400,
+      'INVALID_WORKTREE_BRANCH',
+      `Refusing to delete non-managed branch "${raw}": only managed "worker/<owner>/<label>" branches may be removed.`,
+    );
+  }
+  return trimmed;
+}
 
 function runGit(
   cwd: string,
@@ -376,25 +404,48 @@ export class WorkspaceManager {
     }
 
     const status = runGit(resolved, ['status', '--porcelain']);
-    const dirty = status.ok && status.stdout.length > 0;
+    let inspectionFailed = false;
+    const inspectionErrors: string[] = [];
+    if (!status.ok) {
+      inspectionFailed = true;
+      inspectionErrors.push(
+        `git status failed (${status.stderr || 'unknown error'})`,
+      );
+    }
+    const dirty = !status.ok || status.stdout.length > 0;
 
     let unmergedCommits = 0;
     if (input.baseRevision) {
+      const validBase = assertValidGitBaseRevision(input.baseRevision);
       const ahead = runGit(resolved, [
         'rev-list',
         '--count',
-        `${input.baseRevision}..HEAD`,
+        `${validBase}..HEAD`,
       ]);
-      if (ahead.ok) {
+      if (!ahead.ok) {
+        inspectionFailed = true;
+        inspectionErrors.push(
+          `git rev-list failed (${ahead.stderr || 'unknown error'})`,
+        );
+      } else {
         const parsed = Number.parseInt(ahead.stdout, 10);
-        if (Number.isFinite(parsed) && parsed > 0) {
+        if (!Number.isFinite(parsed) || parsed < 0) {
+          inspectionFailed = true;
+          inspectionErrors.push('git rev-list returned non-numeric count');
+        } else {
           unmergedCommits = parsed;
         }
       }
     }
 
     const reasons: string[] = [];
-    if (dirty) reasons.push('uncommitted changes');
+    if (inspectionFailed) {
+      reasons.push(
+        `Git safety inspection failed (${inspectionErrors.join('; ')})`,
+      );
+    } else if (dirty) {
+      reasons.push('uncommitted changes');
+    }
     if (unmergedCommits > 0) {
       reasons.push(`${unmergedCommits} unmerged commit(s)`);
     }
@@ -413,6 +464,7 @@ export class WorkspaceManager {
       exists,
       dirty,
       unmergedCommits,
+      ...(inspectionFailed ? { inspectionFailed: true } : {}),
       ...(retainReason ? { retainReason } : {}),
       canCleanup: !input.hasActiveOwner,
     };
@@ -420,7 +472,7 @@ export class WorkspaceManager {
 
   /**
    * Explicitly removes an isolated worktree once no active owner holds it.
-   * Refuses deletion when dirty or unmerged commits exist unless `force: true` is explicitly passed.
+   * Refuses deletion when dirty, unmerged commits, or failed Git inspection exist unless `force: true` is explicitly passed.
    */
   cleanupWorktree(input: {
     readonly kind: ManagedWorkspaceKind;
@@ -450,20 +502,30 @@ export class WorkspaceManager {
       return { removed: false, lifecycle: 'cleaned' };
     }
 
+    const validatedBranch = input.branch
+      ? assertManagedWorktreeBranch(input.branch)
+      : undefined;
+    const validatedBaseRevision = input.baseRevision
+      ? assertValidGitBaseRevision(input.baseRevision)
+      : undefined;
+
     const resolvedTarget = this.assertPathInsideWorktreeRoot(input.path);
     const safety = this.inspectSafety({
       kind: input.kind,
       path: resolvedTarget,
-      ...(input.baseRevision ? { baseRevision: input.baseRevision } : {}),
+      ...(validatedBaseRevision ? { baseRevision: validatedBaseRevision } : {}),
       lifecycle: input.lifecycle,
       hasActiveOwner: false,
     });
 
-    if ((safety.dirty || safety.unmergedCommits > 0) && !input.force) {
+    if (
+      (safety.inspectionFailed || safety.dirty || safety.unmergedCommits > 0) &&
+      !input.force
+    ) {
       throw new HttpError(
         409,
         'WORKSPACE_HAS_UNMERGED_WORK',
-        `Refusing to remove worktree "${resolvedTarget}": ${safety.retainReason ?? 'uncommitted or unmerged work detected'}. Pass force=true after reviewing or landing your changes.`,
+        `Refusing to remove worktree "${resolvedTarget}": ${safety.retainReason ?? 'uncommitted, unmerged, or unverified work detected'}. Pass force=true after reviewing or landing your changes.`,
       );
     }
 
@@ -472,8 +534,8 @@ export class WorkspaceManager {
 
     if (existsSync(resolvedTarget)) {
       const removeArgs = input.force
-        ? ['worktree', 'remove', '--force', resolvedTarget]
-        : ['worktree', 'remove', resolvedTarget];
+        ? ['worktree', 'remove', '--force', '--', resolvedTarget]
+        : ['worktree', 'remove', '--', resolvedTarget];
       const removed = runGit(repoRoot, removeArgs);
       if (!removed.ok) {
         throw new HttpError(
@@ -486,8 +548,13 @@ export class WorkspaceManager {
       runGit(repoRoot, ['worktree', 'prune']);
     }
 
-    if (input.branch && sourceGit.isGit) {
-      runGit(repoRoot, ['branch', input.force ? '-D' : '-d', input.branch]);
+    if (validatedBranch && sourceGit.isGit) {
+      runGit(repoRoot, [
+        'branch',
+        input.force ? '-D' : '-d',
+        '--',
+        validatedBranch,
+      ]);
     }
 
     return { removed: true, lifecycle: 'cleaned' };
