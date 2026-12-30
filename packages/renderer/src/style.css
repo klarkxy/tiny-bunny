@@ -2084,9 +2084,15 @@
     z-index: 40;
   }
 
-  main.expanded > .tb-toaster-layer,
-  main.desk > .tb-toaster-layer {
+  main.expanded > .tb-toaster-layer {
     width: min(460px, 48%);
+  }
+
+  /* Matches Electron MiniAppViewManager inline WebContentsView x-offset
+     (min(clamp(320px, 40%, 420px), max(0px, 100% - 200px))) so toasts never
+     clip underneath the native right-side WebContentsView at any width. */
+  main.desk > .tb-toaster-layer {
+    width: min(clamp(320px, 40%, 420px), max(0px, calc(100% - 200px)));
   }
 
   .tb-sonner-toaster {
@@ -2113,8 +2119,7 @@
       grid-template-columns: minmax(0, 1fr);
     }
 
-    main.expanded > .tb-toaster-layer,
-    main.desk > .tb-toaster-layer {
+    main.expanded:not(.desk) > .tb-toaster-layer {
       width: 100%;
     }
 

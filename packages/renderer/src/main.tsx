@@ -43,6 +43,7 @@ import { CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels';
 import { BtwCard, type BtwCardState } from './components/BtwCard';
 import { emitToastNotification, ToasterHost } from './components/ToasterHost';
 import {
+  classifyBtwScopeTransition,
   executeBtwFlow,
   isLocalBtwCommand,
   mergeLocalSlashCommands,
@@ -283,6 +284,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const [slashCommands, setSlashCommands] = useState<
     readonly CliSlashCommand[]
   >([]);
+  const [slashCommandsConversationId, setSlashCommandsConversationId] =
+    useState<ConversationId | null>(null);
+  const slashCommandsConversationIdRef = useRef<ConversationId | null>(null);
+  slashCommandsConversationIdRef.current = slashCommandsConversationId;
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
   const [slashCommandsStatus, setSlashCommandsStatus] = useState<
     'loading' | 'ready' | 'error'
@@ -350,8 +355,18 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const [btwCard, setBtwCard] = useState<BtwCardState | null>(null);
   const btwSeqRef = useRef(0);
   const btwRetryRequestRef = useRef<{
-    readonly scopeKey: string;
+    readonly conversationKey: string;
+    segmentId: string;
+    readonly question: string;
     readonly requestId: string;
+  } | null>(null);
+  const btwActiveBindingRef = useRef<{
+    readonly conversationKey: string;
+    segmentId: string;
+  } | null>(null);
+  const prevBtwScopeRef = useRef<{
+    readonly conversationKey: string;
+    readonly segmentId: string;
   } | null>(null);
   const toastTimerRef = useRef<number | undefined>(undefined);
   const notify = useCallback((message: string) => {
@@ -922,15 +937,26 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   const loadSlashCommands = useCallback(() => {
     const cliChat = liveBridge.cliChat;
+    const targetConvId = conversationIdRef.current;
     if (!cliChat) {
       setSlashCommands([]);
+      setSlashCommandsConversationId(targetConvId);
       setSlashCommandsStatus('ready');
       return;
     }
-    const targetConvId = conversationIdRef.current;
     const seq = ++slashLoadSeqRef.current;
+    const switchingConversation =
+      slashCommandsConversationIdRef.current !== targetConvId;
+    if (switchingConversation) {
+      setSlashCommands([]);
+      setSlashCommandsConversationId(null);
+      setSlashCommandsStatus('loading');
+    } else {
+      setSlashCommandsStatus((prev) =>
+        prev === 'ready' ? 'ready' : 'loading',
+      );
+    }
     setSlashCommandsLoading(true);
-    setSlashCommandsStatus((prev) => (prev === 'ready' ? 'ready' : 'loading'));
     void cliChat
       .listCommands(targetConvId)
       .then((list) => {
@@ -940,6 +966,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         )
           return;
         setSlashCommands(list);
+        setSlashCommandsConversationId(targetConvId);
         setSlashCommandsStatus('ready');
       })
       .catch(() => {
@@ -949,7 +976,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         )
           return;
         setSlashCommandsStatus((prev) =>
-          prev === 'ready' ? 'ready' : 'error',
+          prev === 'ready' &&
+          slashCommandsConversationIdRef.current === targetConvId
+            ? 'ready'
+            : 'error',
         );
       })
       .finally(() => {
@@ -1004,7 +1034,9 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       const name = normalizeCommandName(token);
       if (
         slashCommandsStatusRef.current === 'loading' ||
-        slashCommandsLoadingRef.current
+        slashCommandsLoadingRef.current ||
+        (slashCommandsStatusRef.current !== 'error' &&
+          slashCommandsConversationIdRef.current !== conversationIdRef.current)
       ) {
         notify('命令目录正在加载，已为你保留输入，请稍候再试');
         return;
@@ -1023,25 +1055,52 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     [loadSlashCommands, notify],
   );
 
+  const slashCommandsReadyForConversation =
+    slashCommandsStatus === 'ready' &&
+    slashCommandsConversationId === conversationId;
+
   const effectiveSlashCommands = useMemo(
     () =>
-      slashCommandsStatus === 'ready'
+      slashCommandsReadyForConversation
         ? mergeLocalSlashCommands(slashCommands, Boolean(liveBridge.cliChat))
-        : slashCommands,
-    [slashCommands, slashCommandsStatus, liveBridge.cliChat],
+        : [],
+    [slashCommands, slashCommandsReadyForConversation, liveBridge.cliChat],
   );
 
   const handleDismissBtw = useCallback(() => {
     btwSeqRef.current += 1;
     btwRetryRequestRef.current = null;
+    btwActiveBindingRef.current = null;
     setBtwCard(null);
   }, []);
 
   useEffect(() => {
-    void conversationKey;
-    void activeSegmentId;
+    const nextScope = { conversationKey, segmentId: activeSegmentId };
+    const prevScope = prevBtwScopeRef.current;
+    prevBtwScopeRef.current = nextScope;
+    if (!prevScope) return;
+    const transition = classifyBtwScopeTransition(prevScope, nextScope);
+    if (transition === 'unchanged') return;
+    if (transition === 'bind-initial-segment') {
+      if (
+        btwActiveBindingRef.current &&
+        btwActiveBindingRef.current.conversationKey === conversationKey &&
+        btwActiveBindingRef.current.segmentId === ''
+      ) {
+        btwActiveBindingRef.current.segmentId = activeSegmentId;
+      }
+      if (
+        btwRetryRequestRef.current &&
+        btwRetryRequestRef.current.conversationKey === conversationKey &&
+        btwRetryRequestRef.current.segmentId === ''
+      ) {
+        btwRetryRequestRef.current.segmentId = activeSegmentId;
+      }
+      return;
+    }
     btwSeqRef.current += 1;
     btwRetryRequestRef.current = null;
+    btwActiveBindingRef.current = null;
     setBtwCard(null);
   }, [conversationKey, activeSegmentId]);
 
@@ -1093,19 +1152,34 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           return;
         }
         const seq = ++btwSeqRef.current;
-        const retryScopeKey = `${targetKey}|${targetSegmentId}|${question}`;
+        const binding = {
+          conversationKey: targetKey,
+          segmentId: targetSegmentId,
+        };
+        btwActiveBindingRef.current = binding;
         const existingRetry = btwRetryRequestRef.current;
-        const requestId =
-          existingRetry?.scopeKey === retryScopeKey
-            ? existingRetry.requestId
-            : nextRequestId();
-        if (existingRetry && existingRetry.scopeKey !== retryScopeKey) {
+        const retryMatches =
+          existingRetry !== null &&
+          existingRetry.conversationKey === targetKey &&
+          existingRetry.question === question &&
+          (existingRetry.segmentId === targetSegmentId ||
+            existingRetry.segmentId === '' ||
+            targetSegmentId === '');
+        const requestId = retryMatches
+          ? existingRetry.requestId
+          : nextRequestId();
+        if (existingRetry && !retryMatches) {
           btwRetryRequestRef.current = null;
         }
-        const isCurrentBtw = () =>
-          seq === btwSeqRef.current &&
-          conversationKeyRef.current === targetKey &&
-          activeSegmentIdRef.current === targetSegmentId;
+        const isCurrentBtw = () => {
+          if (seq !== btwSeqRef.current) return false;
+          if (conversationKeyRef.current !== targetKey) return false;
+          const currentSeg = activeSegmentIdRef.current;
+          if (binding.segmentId === '' && currentSeg !== '') {
+            binding.segmentId = currentSeg;
+          }
+          return currentSeg === binding.segmentId;
+        };
         await executeBtwFlow({
           cliChat,
           conversationId: targetConvId,
@@ -1127,12 +1201,14 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           onKeepRetryRequestId: (id) => {
             if (!isCurrentBtw()) return;
             btwRetryRequestRef.current = {
-              scopeKey: retryScopeKey,
+              conversationKey: targetKey,
+              segmentId: binding.segmentId,
+              question,
               requestId: id,
             };
           },
           onClearRetryRequestId: () => {
-            if (btwRetryRequestRef.current?.scopeKey === retryScopeKey) {
+            if (btwRetryRequestRef.current?.requestId === requestId) {
               btwRetryRequestRef.current = null;
             }
           },
@@ -2688,8 +2764,12 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           turnOverError={turnOverError}
           onDismissTurnOverError={handleDismissTurnOverError}
           slashCommands={effectiveSlashCommands}
-          slashCommandsLoading={slashCommandsLoading}
-          slashCommandsReady={slashCommandsStatus === 'ready'}
+          slashCommandsLoading={
+            slashCommandsLoading ||
+            (slashCommandsStatus !== 'error' &&
+              !slashCommandsReadyForConversation)
+          }
+          slashCommandsReady={slashCommandsReadyForConversation}
           onSlashMenuOpen={loadSlashCommands}
           onExecuteSlashCommand={handleExecuteSlashCommand}
           onUnmatchedSlashCommand={handleUnmatchedSlashCommandProp}

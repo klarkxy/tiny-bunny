@@ -49,22 +49,60 @@ export function mergeLocalSlashCommands(
 }
 
 /**
- * Detects timeouts and ambiguous transport failures where Core may still be
- * executing the original `/btw` turn under the same `requestId`.
+ * Detects HTTP/IPC request timeouts where Core is likely still streaming the
+ * original `/btw` turn in memory under the same `requestId`, making automatic
+ * idempotent `askBtw` reconciliation safe.
  */
-export function isAmbiguousBtwTransportError(err: unknown): boolean {
+export function isBtwTimeoutError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const code =
     'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
-  if (code === 'ETIMEDOUT' || code === 'ECONNRESET' || code === 'EPIPE') {
-    return true;
-  }
+  if (code === 'ETIMEDOUT') return true;
   const name = err instanceof Error ? err.name : '';
   if (name === 'AbortError' || name === 'TimeoutError') return true;
   const msg = err instanceof Error ? err.message : String(err);
-  return /timed?\s*out|etimedout|econnreset|socket hang up|aborted|fetch failed/iu.test(
-    msg,
-  );
+  return /timed?\s*out|etimedout|aborted/iu.test(msg);
+}
+
+/**
+ * Detects connection drops where Core may have crashed/restarted and lost
+ * in-memory `requestId` deduplication; we must NOT auto-resend `askBtw`.
+ */
+export function isBtwConnectionDropError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code =
+    'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  if (code === 'ECONNRESET' || code === 'EPIPE') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /econnreset|socket hang up|fetch failed/iu.test(msg);
+}
+
+/**
+ * Detects timeouts or connection drops where the server-side outcome is
+ * uncertain (used to preserve `requestId` for optional manual retry and to
+ * allow transient retries on read-only `getBtw` polling).
+ */
+export function isAmbiguousBtwTransportError(err: unknown): boolean {
+  return isBtwTimeoutError(err) || isBtwConnectionDropError(err);
+}
+
+export type BtwScopeTransition = 'unchanged' | 'bind-initial-segment' | 'reset';
+
+/**
+ * Distinguishes first-time segment hydration (`'' -> actualId` within the same
+ * conversation when MiniApp details arrive) from a real conversation switch or
+ * segment flip ("翻篇").
+ */
+export function classifyBtwScopeTransition(
+  prev: { readonly conversationKey: string; readonly segmentId: string },
+  next: { readonly conversationKey: string; readonly segmentId: string },
+): BtwScopeTransition {
+  if (prev.conversationKey !== next.conversationKey) return 'reset';
+  if (prev.segmentId === next.segmentId) return 'unchanged';
+  if (prev.segmentId === '' && next.segmentId !== '') {
+    return 'bind-initial-segment';
+  }
+  return 'reset';
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -132,7 +170,9 @@ export async function executeBtwFlow({
       });
     } catch (initialErr) {
       if (!isCurrent()) return null;
-      if (!isAmbiguousBtwTransportError(initialErr)) {
+      // Only auto-reconcile on HTTP/IPC timeout; connection drops may mean Core
+      // restarted and lost in-memory requestId dedupe, so never auto-resend.
+      if (!isBtwTimeoutError(initialErr)) {
         throw initialErr;
       }
       onKeepRetryRequestId?.(requestId);
@@ -148,7 +188,7 @@ export async function executeBtwFlow({
         } catch (reconcileErr) {
           if (!isCurrent()) return null;
           lastErr = reconcileErr;
-          if (!isAmbiguousBtwTransportError(reconcileErr)) {
+          if (!isBtwTimeoutError(reconcileErr)) {
             throw reconcileErr;
           }
         }
@@ -169,12 +209,15 @@ export async function executeBtwFlow({
     }
     onUpdate(null);
     onRestoreDraft();
-    onNotify(err instanceof Error ? err.message : '发起旁问失败');
+    if (isBtwConnectionDropError(err)) {
+      onNotify('连接中断，暂无法确认旁问是否已提交，可按需手动重试');
+    } else {
+      onNotify(err instanceof Error ? err.message : '发起旁问失败');
+    }
     return;
   }
 
   if (!initial || !isCurrent()) return;
-  onClearRetryRequestId?.();
 
   onUpdate({
     id: initial.id,
@@ -185,8 +228,13 @@ export async function executeBtwFlow({
   });
 
   if (initial.state !== 'accepted' && initial.state !== 'running') {
+    onClearRetryRequestId?.();
     return;
   }
+
+  // Keep requestId until a terminal server state is confirmed so manual retries
+  // after polling interruption/timeout remain idempotent.
+  onKeepRetryRequestId?.(requestId);
 
   let currentState: CliBtwResult['state'] = initial.state;
   let attempts = 0;
@@ -212,6 +260,10 @@ export async function executeBtwFlow({
         state: next.state,
         ...(next.text !== undefined ? { text: next.text } : {}),
       });
+      if (currentState !== 'accepted' && currentState !== 'running') {
+        onClearRetryRequestId?.();
+        return;
+      }
     } catch (pollErr) {
       if (!isCurrent()) return;
       consecutivePollErrors += 1;

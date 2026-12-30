@@ -24,6 +24,7 @@ import {
   ToasterHost,
 } from '../components/ToasterHost';
 import {
+  classifyBtwScopeTransition,
   executeBtwFlow,
   isLocalBtwCommand,
   LOCAL_BTW_COMMAND,
@@ -905,12 +906,15 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
       el.className.includes('tb-toaster-layer'),
     )[0];
     expect(layer).toBeDefined();
+    if (!layer) throw new Error('toaster layer missing');
 
+    // Enforce strict parent-child containment inside .tb-toaster-layer.
     const toasterList = findElements(
-      container,
+      layer,
       (el) => el.getAttribute('data-sonner-toaster') === 'true',
     )[0];
     expect(toasterList).toBeDefined();
+    expect(toasterList ? layer.contains(toasterList) : false).toBe(true);
     expect(toasterList?.getAttribute('data-y-position')).toBe('bottom');
     expect(toasterList?.getAttribute('data-x-position')).toBe('left');
     expect(toasterList?.getAttribute('data-sonner-theme')).toBe('dark');
@@ -921,25 +925,28 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
     expect(toasterList?.textContent).toContain('视觉 Toast 通知');
     expect(toasterList?.textContent).not.toContain('无障碍朗读通知');
 
-    const liveOutput = findElements(
-      container,
-      (el) => el.tagName === 'OUTPUT',
-    )[0];
+    const liveOutput = findElements(layer, (el) => el.tagName === 'OUTPUT')[0];
     expect(liveOutput).toBeDefined();
+    expect(liveOutput ? layer.contains(liveOutput) : false).toBe(true);
     expect(liveOutput?.getAttribute('aria-live')).toBe('polite');
     expect(liveOutput?.textContent).toBe('无障碍朗读通知');
 
-    // Verify CSS constrains .tb-toaster-layer to the left rail in 2-col/desk modes
-    // and widens back to 100% at <=756px where .chat is hidden (display: none).
+    // Verify CSS constrains .tb-toaster-layer to the left rail in expanded mode,
+    // keeps desk mode strictly left of the native WebContentsView at ALL widths,
+    // and only widens expanded:not(.desk) back to 100% at <=756px.
     const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
     const css = readFileSync(resolve(srcDir, 'style.css'), 'utf8');
-    expect(css).toContain('main.expanded > .tb-toaster-layer');
-    expect(css).toContain('main.desk > .tb-toaster-layer');
     expect(css).toMatch(
-      /main\.expanded > \.tb-toaster-layer,\s*main\.desk > \.tb-toaster-layer\s*\{\s*width:\s*min\(460px,\s*48%\);/u,
+      /main\.expanded > \.tb-toaster-layer\s*\{\s*width:\s*min\(460px,\s*48%\);/u,
     );
     expect(css).toMatch(
-      /@media \(max-width:\s*756px\)[\s\S]*?main\.expanded > \.tb-toaster-layer,\s*main\.desk > \.tb-toaster-layer\s*\{\s*width:\s*100%;/u,
+      /main\.desk > \.tb-toaster-layer\s*\{\s*width:\s*min\(clamp\(320px,\s*40%,\s*420px\),\s*max\(0px,\s*calc\(100% - 200px\)\)\);/u,
+    );
+    expect(css).toMatch(
+      /@media \(max-width:\s*756px\)[\s\S]*?main\.expanded:not\(\.desk\) > \.tb-toaster-layer\s*\{\s*width:\s*100%;/u,
+    );
+    expect(css).not.toMatch(
+      /@media \(max-width:\s*756px\)[\s\S]*?main\.desk > \.tb-toaster-layer\s*\{\s*width:\s*100%;/u,
     );
 
     // Verify main.tsx mounts ToasterHost at <main> level (outside <section className="chat">).
@@ -1361,7 +1368,7 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
       requestId: 'req-stable-1',
     });
     expect(getBtwMock).toHaveBeenCalledTimes(2);
-    expect(keptRetryIds).toEqual(['req-stable-1']);
+    expect(keptRetryIds).toEqual(['req-stable-1', 'req-stable-1']);
     expect(clearedRetry).toHaveBeenCalledTimes(1);
     expect(onRestoreDraft).not.toHaveBeenCalled();
     expect(onNotify).not.toHaveBeenCalled();
@@ -1372,6 +1379,92 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
       state: 'finished',
       text: '延迟 45 秒后的答案',
     });
+
+    // 1b. Connection drop (ECONNRESET / socket hang up) must NOT auto-resend askBtw;
+    //     it keeps requestId for optional manual retry and notifies uncertain outcome.
+    const dropAskBtw = vi
+      .fn<CliChatBridge['askBtw']>()
+      .mockRejectedValueOnce(new Error('socket hang up'));
+    const dropKeptRetry: string[] = [];
+    const dropClearedRetry = vi.fn();
+    const dropRestore = vi.fn();
+    const dropNotify = vi.fn();
+
+    await executeBtwFlow({
+      cliChat: {
+        askBtw: dropAskBtw,
+        getBtw: vi.fn<CliChatBridge['getBtw']>(),
+      },
+      conversationId: 'bunny',
+      question: '核对连接中断行为',
+      requestId: 'req-drop-1',
+      isCurrent: () => true,
+      onUpdate: () => {},
+      onRestoreDraft: dropRestore,
+      onNotify: dropNotify,
+      onKeepRetryRequestId: (id) => dropKeptRetry.push(id),
+      onClearRetryRequestId: dropClearedRetry,
+      sleep: instantSleep,
+    });
+
+    expect(dropAskBtw).toHaveBeenCalledTimes(1);
+    expect(dropKeptRetry).toEqual(['req-drop-1']);
+    expect(dropClearedRetry).not.toHaveBeenCalled();
+    expect(dropRestore).toHaveBeenCalledTimes(1);
+    expect(dropNotify).toHaveBeenCalledWith(
+      expect.stringContaining('连接中断'),
+    );
+
+    // 1c. Poll timeout while server stays `running` must NOT clear retry requestId.
+    const pollTimeoutAsk = vi.fn<CliChatBridge['askBtw']>().mockResolvedValue({
+      id: 'btw-slow',
+      state: 'running',
+    });
+    const pollTimeoutGet = vi.fn<CliChatBridge['getBtw']>().mockResolvedValue({
+      id: 'btw-slow',
+      state: 'running',
+    });
+    const slowKept: string[] = [];
+    const slowCleared = vi.fn();
+
+    await executeBtwFlow({
+      cliChat: { askBtw: pollTimeoutAsk, getBtw: pollTimeoutGet },
+      conversationId: 'bunny',
+      question: '超长旁问',
+      requestId: 'req-slow-1',
+      isCurrent: () => true,
+      onUpdate: () => {},
+      onRestoreDraft: vi.fn(),
+      onNotify: vi.fn(),
+      onKeepRetryRequestId: (id) => slowKept.push(id),
+      onClearRetryRequestId: slowCleared,
+      sleep: instantSleep,
+      maxPollAttempts: 2,
+    });
+
+    expect(slowKept).toEqual(['req-slow-1']);
+    expect(slowCleared).not.toHaveBeenCalled();
+
+    // 1d. Segment scope classification: initial hydration ('' -> id) binds in-place,
+    //     while actual segment flip (id1 -> id2) or conversation switch resets.
+    expect(
+      classifyBtwScopeTransition(
+        { conversationKey: 'app:notes', segmentId: '' },
+        { conversationKey: 'app:notes', segmentId: 'seg-1' },
+      ),
+    ).toBe('bind-initial-segment');
+    expect(
+      classifyBtwScopeTransition(
+        { conversationKey: 'app:notes', segmentId: 'seg-1' },
+        { conversationKey: 'app:notes', segmentId: 'seg-2' },
+      ),
+    ).toBe('reset');
+    expect(
+      classifyBtwScopeTransition(
+        { conversationKey: 'app:notes', segmentId: 'seg-1' },
+        { conversationKey: 'bunny', segmentId: 'seg-1' },
+      ),
+    ).toBe('reset');
 
     // 2. Stale rejection after segment flip ("翻篇") must NOT restore draft, clear new card, or notify.
     let activeSegment = 'seg-1';
