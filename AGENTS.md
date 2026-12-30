@@ -50,6 +50,8 @@ Run all commands from the repository root:
 | `pnpm run check`        | Run Biome lint, format, and assist checks in strict mode (`biome check --error-on-warnings .`)                                                |
 | `pnpm run typecheck`    | Typecheck `tsconfig.json`, `packages/electron/tsconfig.json`, `packages/renderer/tsconfig.json`, and `packages/shared-contract/tsconfig.json` |
 | `pnpm run build:all`    | Build Core, Renderer, and Electron bundles                                                                                                    |
+| `pnpm --filter @tiny-bunny/electron test` | Run Electron unit tests (`core-manager`, `isolation-guard`, `workers-swarm-bridge`)                                         |
+| `pnpm --filter @tiny-bunny/renderer test` | Run Renderer Vitest unit tests (a11y, streaming, UI Phase 1–2, M-S3 Swarm/Workers UI)                                       |
 
 ### Guardrails
 
@@ -63,7 +65,7 @@ Run all commands from the repository root:
 Run from the repository root in this exact order:
 
 ```sh
-# 1. Initialize vendor/minimax-code (@ 83d6ef8) and apply/verify all patches under patches/upstream/
+# 1. Initialize vendor/minimax-code (@ 83d6ef8) and apply/verify all 8/8 patches under patches/upstream/ (0001-u1 through 0008-u8)
 #    Must run BEFORE `pnpm install` because workspace packages and patchedDependencies reference the submodule.
 #    Disabling verify-deps-before-run prevents pnpm 11 from auto-running `pnpm install` beforehand.
 pnpm_config_verify_deps_before_run=false pnpm run sync:upstream
@@ -85,9 +87,11 @@ NODE_OPTIONS=--max-old-space-size=4096 pnpm run typecheck
 # 6. Build Core, Renderer, and Electron shell
 pnpm run build:all
 
-# 7. Verify production bundle isolation (static) and run Electron unit tests
+# 7. Verify production bundle isolation (static), run Electron unit tests, and run Renderer unit tests
 pnpm run verify:electron-isolation -- --static-only
 pnpm --filter @tiny-bunny/electron test
+# Optional local Renderer unit test suite (Vitest; not currently in CI):
+pnpm --filter @tiny-bunny/renderer test
 ```
 
 Run the self-contained headless core suites serially with isolated data directories:
@@ -105,6 +109,9 @@ pnpm run verify:w0-reliability
 pnpm run verify:w2-roles-collab
 pnpm run verify:w2-board-artifacts
 pnpm run verify:w2-queue
+pnpm run verify:workers
+pnpm run verify:external-workers
+pnpm run verify:swarm-v2
 # Optional local coverage for P2-E desktop narrow bridges (not currently in CI):
 pnpm run verify:p2-bridges
 ```
