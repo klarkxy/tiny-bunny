@@ -153,6 +153,57 @@ const MIN_IDLE_TTL_MS = 5_000;
 const MAX_IDLE_TTL_MS = 3_600_000;
 const MAX_CUSTOM_PROFILES = 64;
 
+const PROFILE_ID_PATTERN = /^[a-z0-9][a-z0-9:._-]{0,63}$/u;
+const RESERVED_BUILTIN_PROFILE_IDS = new Set([
+  'builtin:bunny',
+  'builtin:planner',
+  'builtin:worker',
+  'builtin:detail',
+]);
+const WORKER_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,23}$/u;
+const RESERVED_WORKER_NAMES = new Set(['all', 'coordinator', 'user', 'system']);
+const EFFORT_TOKEN_PATTERN = /^[a-z0-9_-]{1,32}$/iu;
+
+function assertOptionalEffortToken(
+  value: unknown,
+  field: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid ${field}: expected string.`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed || !EFFORT_TOKEN_PATTERN.test(trimmed)) {
+    throw new Error(
+      `Invalid ${field}: expected alphanumeric/hyphen/underscore token (1..32 chars).`,
+    );
+  }
+  return trimmed;
+}
+
+function assertOptionalWorkerName(
+  value: unknown,
+  field: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid ${field}: expected string.`);
+  }
+  const normalized = value.trim().toLowerCase();
+  if (!normalized || !WORKER_NAME_PATTERN.test(normalized)) {
+    throw new Error(
+      `Invalid ${field}: must match /^[a-z0-9][a-z0-9_-]{0,23}$/.`,
+    );
+  }
+  if (
+    RESERVED_WORKER_NAMES.has(normalized) ||
+    normalized.startsWith('coordinator-')
+  ) {
+    throw new Error(`Invalid ${field}: "${normalized}" is reserved.`);
+  }
+  return normalized;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
@@ -272,7 +323,13 @@ function assertLimitRecord(
     ) {
       throw new Error(`Invalid ${field} key "${rawKey}".`);
     }
-    out[key] = assertConcurrencyInt(rawVal, `${field}["${key}"]`);
+    const parsedVal = assertConcurrencyInt(rawVal, `${field}["${key}"]`);
+    if (Object.hasOwn(out, key) && out[key] !== parsedVal) {
+      throw new Error(
+        `Invalid ${field}: conflicting values for duplicate key "${key}".`,
+      );
+    }
+    out[key] = parsedVal;
   }
   return out;
 }
@@ -443,7 +500,7 @@ function assertExternalWorkerModelSpec(
     }
     variant = raw.variant;
   }
-  const effort = assertOptionalTrimmedString(raw.effort, `${field}.effort`, 64);
+  const effort = assertOptionalEffortToken(raw.effort, `${field}.effort`);
   return {
     ...(providerId ? { providerId } : {}),
     modelId,
@@ -488,11 +545,7 @@ function assertWorkerTargetSpec(raw: unknown, field: string): WorkerTargetSpec {
       }
       variant = raw.variant;
     }
-    const effort = assertOptionalTrimmedString(
-      raw.effort,
-      `${field}.effort`,
-      64,
-    );
+    const effort = assertOptionalEffortToken(raw.effort, `${field}.effort`);
     const agentName = assertOptionalTrimmedString(
       raw.agentName,
       `${field}.agentName`,
@@ -623,11 +676,20 @@ function assertWorkerProfile(raw: unknown, field: string): WorkerProfile {
     field,
   );
   const id = assertNonEmptyTrimmedString(raw.id, `${field}.id`, 64);
-  const name = assertNonEmptyTrimmedString(raw.name, `${field}.name`, 128);
+  if (
+    !PROFILE_ID_PATTERN.test(id) ||
+    FORBIDDEN_RECORD_KEYS.has(id) ||
+    RESERVED_BUILTIN_PROFILE_IDS.has(id)
+  ) {
+    throw new Error(
+      `Invalid ${field}.id "${id}": must match /^[a-z0-9][a-z0-9:._-]{0,63}$/ and not use a reserved built-in ID.`,
+    );
+  }
+  const name = assertNonEmptyTrimmedString(raw.name, `${field}.name`, 80);
   const description = assertOptionalTrimmedString(
     raw.description,
     `${field}.description`,
-    512,
+    280,
   );
   if (typeof raw.enabled !== 'boolean') {
     throw new Error(`Invalid ${field}.enabled: expected boolean.`);
@@ -744,6 +806,14 @@ function assertBuiltinProfileOverrides(
         64,
       );
     }
+    if (
+      Object.hasOwn(out, trimmedKey) &&
+      JSON.stringify(out[trimmedKey]) !== JSON.stringify(entry)
+    ) {
+      throw new Error(
+        `Invalid builtinProfileOverrides: conflicting values for duplicate key "${trimmedKey}".`,
+      );
+    }
     out[trimmedKey] = entry;
   }
   return out;
@@ -841,7 +911,7 @@ export function assertSwarmStartInput(raw: unknown): SwarmStartInput {
     throw new Error('Invalid startSwarm input: expected plain object.');
   }
   assertAllowedKeys(raw, VALID_SWARM_START_KEYS, 'startSwarm input');
-  const goal = assertNonEmptyTrimmedString(raw.goal, 'goal', 16_000);
+  const goal = assertNonEmptyTrimmedString(raw.goal, 'goal', 32_000);
   let mode: SwarmMode | undefined;
   if (raw.mode !== undefined) {
     if (
@@ -852,7 +922,7 @@ export function assertSwarmStartInput(raw: unknown): SwarmStartInput {
     }
     mode = raw.mode as SwarmMode;
   }
-  const title = assertOptionalTrimmedString(raw.title, 'title', 200);
+  const title = assertOptionalTrimmedString(raw.title, 'title', 120);
   const sourceConversationId = assertOptionalTrimmedString(
     raw.sourceConversationId,
     'sourceConversationId',
@@ -861,14 +931,17 @@ export function assertSwarmStartInput(raw: unknown): SwarmStartInput {
   const workspacePath = assertOptionalTrimmedString(
     raw.workspacePath,
     'workspacePath',
-    1024,
+    2_048,
   );
-  const profileId = assertOptionalTrimmedString(raw.profileId, 'profileId', 64);
-  const model = assertOptionalTrimmedString(raw.model, 'model', 160);
-  const reasoningEffort = assertOptionalTrimmedString(
+  const profileId = assertOptionalTrimmedString(
+    raw.profileId,
+    'profileId',
+    128,
+  );
+  const model = assertOptionalTrimmedString(raw.model, 'model', 256);
+  const reasoningEffort = assertOptionalEffortToken(
     raw.reasoningEffort,
     'reasoningEffort',
-    64,
   );
   let variant: string | undefined;
   if (raw.variant !== undefined) {
@@ -907,11 +980,7 @@ export function assertSwarmStartInput(raw: unknown): SwarmStartInput {
     }
     priority = raw.priority as SwarmPriority;
   }
-  const workerName = assertOptionalTrimmedString(
-    raw.workerName,
-    'workerName',
-    32,
-  );
+  const workerName = assertOptionalWorkerName(raw.workerName, 'workerName');
 
   return {
     goal,
@@ -963,7 +1032,7 @@ export function assertSwarmPostMessagePayload(
   text: unknown,
   options: unknown,
 ): SwarmPostMessageInput {
-  const body = assertNonEmptyTrimmedString(text, 'text', 32_000);
+  const body = assertNonEmptyTrimmedString(text, 'text', 64_000);
   if (options === undefined) {
     return { text: body };
   }

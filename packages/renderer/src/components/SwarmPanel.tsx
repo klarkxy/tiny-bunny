@@ -75,6 +75,7 @@ export interface SwarmPanelProps {
   readonly liveOccupancy?: WorkerOccupancySnapshot | null;
   readonly providers?: Settings['models']['providers'];
   readonly onSwarmsUpdated: (swarms: readonly SwarmSummary[]) => void;
+  readonly onRefreshSwarmList?: () => Promise<void> | void;
   readonly onClose: () => void;
   readonly onNotify?: (message: string) => void;
 }
@@ -165,6 +166,23 @@ function mergeMessagesBySeq(
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
+function mergeDecisionsById(
+  existing: readonly SwarmDecisionRecord[],
+  incoming: readonly SwarmDecisionRecord[],
+): readonly SwarmDecisionRecord[] {
+  const byId = new Map<string, SwarmDecisionRecord>();
+  for (const item of existing) byId.set(item.id, item);
+  for (const item of incoming) {
+    const prev = byId.get(item.id);
+    if (!prev || item.updatedAt >= prev.updatedAt) {
+      byId.set(item.id, item);
+    }
+  }
+  return [...byId.values()].sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt),
+  );
+}
+
 function toSwarmPermissionCard(record: SwarmDecisionRecord): PermissionCard {
   const reasonParts: string[] = [];
   if (record.reason) reasonParts.push(record.reason);
@@ -215,6 +233,7 @@ export const SwarmPanel = memo(function SwarmPanel({
   liveOccupancy,
   providers,
   onSwarmsUpdated,
+  onRefreshSwarmList,
   onClose,
   onNotify,
 }: SwarmPanelProps) {
@@ -225,8 +244,11 @@ export const SwarmPanel = memo(function SwarmPanel({
   const listDecisionsSeqRef = useRef(0);
   const listProfilesSeqRef = useRef(0);
   const skipNextDetailFetchIdRef = useRef<string | null>(null);
+  const loadedSwarmIdRef = useRef<string | null>(null);
   const swarmsRef = useRef(swarms);
   swarmsRef.current = swarms;
+  const onSwarmsUpdatedRef = useRef(onSwarmsUpdated);
+  onSwarmsUpdatedRef.current = onSwarmsUpdated;
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
 
@@ -337,6 +359,15 @@ export const SwarmPanel = memo(function SwarmPanel({
   }, [bridge]);
 
   const refreshSwarmList = useCallback(async () => {
+    if (onRefreshSwarmList) {
+      setLoadingList(true);
+      try {
+        await onRefreshSwarmList();
+      } finally {
+        if (mountedRef.current) setLoadingList(false);
+      }
+      return;
+    }
     if (!bridge.listSwarms) return;
     const seq = ++listSwarmsSeqRef.current;
     setLoadingList(true);
@@ -355,7 +386,7 @@ export const SwarmPanel = memo(function SwarmPanel({
         setLoadingList(false);
       }
     }
-  }, [bridge, onSwarmsUpdated]);
+  }, [bridge, onSwarmsUpdated, onRefreshSwarmList]);
 
   const refreshMessages = useCallback(
     async (swarmId: string, sinceSeq?: number) => {
@@ -371,9 +402,10 @@ export const SwarmPanel = memo(function SwarmPanel({
           return;
         }
         setMessages((prev) =>
-          sinceSeq !== undefined
-            ? mergeMessagesBySeq(prev, list)
-            : [...list].sort((a, b) => a.seq - b.seq),
+          mergeMessagesBySeq(
+            prev.filter((item) => item.swarmId === swarmId),
+            list,
+          ),
         );
       } catch (err) {
         if (
@@ -404,7 +436,12 @@ export const SwarmPanel = memo(function SwarmPanel({
         ) {
           return;
         }
-        setDecisions(list);
+        setDecisions((prev) =>
+          mergeDecisionsById(
+            prev.filter((item) => item.swarmId === swarmId),
+            list,
+          ),
+        );
       } catch (err) {
         if (
           !mountedRef.current ||
@@ -439,9 +476,20 @@ export const SwarmPanel = memo(function SwarmPanel({
         ) {
           return;
         }
+        loadedSwarmIdRef.current = swarmId;
         setSnapshot(snap);
-        setMessages([...snap.messages].sort((a, b) => a.seq - b.seq));
-        setDecisions(snap.decisions);
+        setMessages((prev) =>
+          mergeMessagesBySeq(
+            prev.filter((item) => item.swarmId === swarmId),
+            snap.messages,
+          ),
+        );
+        setDecisions((prev) =>
+          mergeDecisionsById(
+            prev.filter((item) => item.swarmId === swarmId),
+            snap.decisions,
+          ),
+        );
       } catch (err) {
         if (
           !mountedRef.current ||
@@ -471,6 +519,7 @@ export const SwarmPanel = memo(function SwarmPanel({
 
   useEffect(() => {
     if (!selectedSwarmId) {
+      loadedSwarmIdRef.current = null;
       setSnapshot(null);
       setMessages([]);
       setDecisions([]);
@@ -479,6 +528,14 @@ export const SwarmPanel = memo(function SwarmPanel({
     if (skipNextDetailFetchIdRef.current === selectedSwarmId) {
       skipNextDetailFetchIdRef.current = null;
       return;
+    }
+    // Clear previous swarm's data immediately when switching IDs so Swarm A's
+    // snapshot/messages/decisions never mix with Swarm B while B is loading.
+    if (loadedSwarmIdRef.current !== selectedSwarmId) {
+      loadedSwarmIdRef.current = null;
+      setSnapshot(null);
+      setMessages([]);
+      setDecisions([]);
     }
     void loadSwarmDetail(selectedSwarmId);
   }, [selectedSwarmId, loadSwarmDetail]);
@@ -495,23 +552,43 @@ export const SwarmPanel = memo(function SwarmPanel({
         case 'swarm.created':
           return;
         case 'swarm.updated':
-          if (currentId === event.swarm.id) {
+          if (
+            currentId === event.swarm.id &&
+            loadedSwarmIdRef.current === currentId
+          ) {
+            getSwarmSeqRef.current += 1;
             setSnapshot((prev) =>
-              prev ? { ...prev, swarm: event.swarm } : prev,
+              prev && prev.swarm.id === currentId
+                ? { ...prev, swarm: event.swarm }
+                : prev,
             );
           }
           return;
-        case 'swarm.deleted':
+        case 'swarm.deleted': {
+          const remaining = swarmsRef.current.filter(
+            (item) => item.id !== event.swarmId,
+          );
+          onSwarmsUpdatedRef.current(remaining);
           if (currentId === event.swarmId) {
+            getSwarmSeqRef.current += 1;
+            listMessagesSeqRef.current += 1;
+            listDecisionsSeqRef.current += 1;
+            loadedSwarmIdRef.current = null;
+            setSelectedSwarmId(remaining[0]?.id ?? null);
             setSnapshot(null);
             setMessages([]);
             setDecisions([]);
           }
           return;
+        }
         case 'swarm.member.updated':
-          if (currentId === event.member.swarmId) {
+          if (
+            currentId === event.member.swarmId &&
+            loadedSwarmIdRef.current === currentId
+          ) {
+            getSwarmSeqRef.current += 1;
             setSnapshot((prev) => {
-              if (!prev) return prev;
+              if (!prev || prev.swarm.id !== currentId) return prev;
               const exists = prev.members.some(
                 (item) => item.id === event.member.id,
               );
@@ -526,20 +603,25 @@ export const SwarmPanel = memo(function SwarmPanel({
           return;
         case 'swarm.message.posted':
           if (currentId === event.message.swarmId) {
-            setMessages((prev) => mergeMessagesBySeq(prev, [event.message]));
+            listMessagesSeqRef.current += 1;
+            setMessages((prev) =>
+              mergeMessagesBySeq(
+                prev.filter((item) => item.swarmId === currentId),
+                [event.message],
+              ),
+            );
           }
           return;
         case 'swarm.decision.created':
         case 'swarm.decision.resolved':
           if (currentId === event.decision.swarmId) {
-            setDecisions((prev) => {
-              const exists = prev.some((item) => item.id === event.decision.id);
-              return exists
-                ? prev.map((item) =>
-                    item.id === event.decision.id ? event.decision : item,
-                  )
-                : [event.decision, ...prev];
-            });
+            listDecisionsSeqRef.current += 1;
+            setDecisions((prev) =>
+              mergeDecisionsById(
+                prev.filter((item) => item.swarmId === currentId),
+                [event.decision],
+              ),
+            );
           }
           return;
         case 'swarm.monitor.alert':
@@ -580,12 +662,17 @@ export const SwarmPanel = memo(function SwarmPanel({
           : {}),
       });
       if (!mountedRef.current) return;
+      getSwarmSeqRef.current += 1;
+      listMessagesSeqRef.current += 1;
+      listDecisionsSeqRef.current += 1;
+      listSwarmsSeqRef.current += 1;
       const optimisticSummary = snapshotToSwarmSummary(created);
       onSwarmsUpdated([
         optimisticSummary,
         ...swarmsRef.current.filter((item) => item.id !== optimisticSummary.id),
       ]);
       skipNextDetailFetchIdRef.current = created.swarm.id;
+      loadedSwarmIdRef.current = created.swarm.id;
       setStartFormOpen(false);
       setStartTitle('');
       setStartGoal('');
@@ -621,6 +708,7 @@ export const SwarmPanel = memo(function SwarmPanel({
       if (!mountedRef.current || selectedSwarmIdRef.current !== targetSwarmId) {
         return;
       }
+      listMessagesSeqRef.current += 1;
       setBoardDraft('');
       setMessages((prev) => mergeMessagesBySeq(prev, [posted]));
     } catch (err) {
@@ -658,9 +746,8 @@ export const SwarmPanel = memo(function SwarmPanel({
       );
       if (!mountedRef.current) return;
       if (selectedSwarmIdRef.current === decisionRecord.swarmId) {
-        setDecisions((prev) =>
-          prev.map((item) => (item.id === resolved.id ? resolved : item)),
-        );
+        listDecisionsSeqRef.current += 1;
+        setDecisions((prev) => mergeDecisionsById(prev, [resolved]));
       }
       onNotify?.(
         reply === 'allow-once'
@@ -691,6 +778,9 @@ export const SwarmPanel = memo(function SwarmPanel({
       const updated = await bridge.stopSwarm(targetId);
       if (!mountedRef.current) return;
       if (selectedSwarmIdRef.current === targetId) {
+        getSwarmSeqRef.current += 1;
+        listDecisionsSeqRef.current += 1;
+        loadedSwarmIdRef.current = targetId;
         setSnapshot(updated);
         setDecisions(updated.decisions);
       }
@@ -714,10 +804,17 @@ export const SwarmPanel = memo(function SwarmPanel({
       force: forceDeleteWorktrees,
     });
     if (!mountedRef.current) return;
+    getSwarmSeqRef.current += 1;
+    listMessagesSeqRef.current += 1;
+    listDecisionsSeqRef.current += 1;
+    listSwarmsSeqRef.current += 1;
+    const remaining = swarmsRef.current.filter((item) => item.id !== targetId);
+    onSwarmsUpdated(remaining);
     setDeleteDialogOpen(false);
     setForceDeleteWorktrees(false);
     if (selectedSwarmIdRef.current === targetId) {
-      setSelectedSwarmId(null);
+      loadedSwarmIdRef.current = null;
+      setSelectedSwarmId(remaining[0]?.id ?? null);
       setSnapshot(null);
       setMessages([]);
       setDecisions([]);

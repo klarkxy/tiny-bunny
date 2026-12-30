@@ -2456,8 +2456,12 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       await Promise.resolve();
     });
 
-    // P2 #6: Expired cooldown timestamp must NOT render a destructive "冷却结束" badge
-    expect(container.textContent).not.toContain('冷却结束');
+    // P2 #6 / P3 #9: Expired cooldown timestamp must NOT render any cooldown text or badge
+    const expiredBucket = must(
+      container.querySelector('[data-bucket-key="adapter:acp:expired"]'),
+      'expiredBucket',
+    );
+    expect(expiredBucket.textContent).not.toContain('冷却');
 
     // P1 #3a: Creating a new builtin custom profile defaults authMode to 'api-key' (not local-cli-session!)
     const newProfileBtn = must(
@@ -2585,6 +2589,556 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
       await Promise.resolve();
     });
     expect(autoFallbackSwitch.getAttribute('aria-checked')).toBe('false');
+
+    act(() => root.unmount());
+  });
+
+  it('locks save/create/routing controls after initial load failure so persisted Core config is never wiped, and unlocks cleanly after refresh (P1 #1)', async () => {
+    const updateWorkerConcurrency = vi
+      .fn()
+      .mockResolvedValue(makeSampleConcurrency());
+    const updateWorkerProfiles = vi
+      .fn()
+      .mockResolvedValue(makeSampleProfilesResponse());
+    const listWorkerProfiles = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('profiles load failed'))
+      .mockResolvedValueOnce(makeSampleProfilesResponse());
+    const getWorkerConcurrency = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('concurrency load failed'))
+      .mockResolvedValueOnce(makeSampleConcurrency());
+
+    const bridge = {
+      listWorkerProfiles,
+      updateWorkerProfiles,
+      getWorkerOccupancy: vi.fn().mockResolvedValue(makeSampleOccupancy()),
+      getWorkerConcurrency,
+      updateWorkerConcurrency,
+      listWorkerAdapters: vi.fn().mockResolvedValue(makeSampleAdapters()),
+    };
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <WorkersConfigPanel bridge={bridge} visible />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Explicit load-required prompts rendered for both concurrency and profiles
+    expect(
+      container.querySelector('[data-slot="concurrency-load-required"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[data-slot="profiles-load-required"]'),
+    ).not.toBeNull();
+
+    const saveConcBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('保存并发上限'),
+      )[0],
+      'saveConcBtnLocked',
+    );
+    const newProfileBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('新建配置档'),
+      )[0],
+      'newProfileBtnLocked',
+    );
+    const routingTrigger = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '路由策略模式',
+      )[0],
+      'routingTriggerLocked',
+    );
+    const autoFallbackSwitch = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '自动回退',
+      )[0],
+      'autoFallbackLocked',
+    );
+
+    expect(saveConcBtn.disabled).toBe(true);
+    expect(newProfileBtn.disabled).toBe(true);
+    expect(
+      routingTrigger.disabled || routingTrigger.hasAttribute('disabled'),
+    ).toBe(true);
+    expect(
+      autoFallbackSwitch.disabled ||
+        autoFallbackSwitch.hasAttribute('disabled'),
+    ).toBe(true);
+
+    // Clicking locked controls MUST NOT send any PUT wiping Core state
+    await act(async () => {
+      saveConcBtn.click();
+      newProfileBtn.click();
+      autoFallbackSwitch.click();
+      await Promise.resolve();
+    });
+    expect(updateWorkerConcurrency).not.toHaveBeenCalled();
+    expect(updateWorkerProfiles).not.toHaveBeenCalled();
+
+    // Retry via Refresh -> succeeds and unlocks controls while preserving loaded limits
+    const refreshBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('刷新'),
+      )[0],
+      'refreshBtnAfterFail',
+    );
+    await act(async () => {
+      refreshBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      container.querySelector('[data-slot="concurrency-load-required"]'),
+    ).toBeNull();
+    expect(
+      container.querySelector('[data-slot="profiles-load-required"]'),
+    ).toBeNull();
+    expect(saveConcBtn.disabled).toBe(false);
+    expect(newProfileBtn.disabled).toBe(false);
+    expect(autoFallbackSwitch.disabled).toBe(false);
+
+    await act(async () => {
+      saveConcBtn.click();
+      await Promise.resolve();
+    });
+    expect(updateWorkerConcurrency).toHaveBeenCalledWith(
+      expect.objectContaining({
+        globalMaxConcurrent: 4,
+        backendLimits: { builtin: 4, 'external-acp': 2 },
+        adapterLimits: { 'acp:gemini': 2 },
+      }),
+    );
+
+    act(() => root.unmount());
+  });
+
+  it('preserves dirty concurrency draft across refresh and enforces client-side custom profile validation (P2 #6)', async () => {
+    const getWorkerConcurrency = vi
+      .fn()
+      .mockResolvedValueOnce(makeSampleConcurrency())
+      .mockResolvedValueOnce(makeSampleConcurrency())
+      .mockResolvedValueOnce({
+        ...makeSampleConcurrency(),
+        globalMaxConcurrent: 6,
+      });
+    const getWorkerOccupancy = vi
+      .fn()
+      .mockResolvedValueOnce(makeSampleOccupancy())
+      .mockResolvedValueOnce({
+        ...makeSampleOccupancy(),
+        globalActive: 3,
+      })
+      .mockResolvedValue(makeSampleOccupancy());
+    const updateWorkerConcurrency = vi.fn().mockResolvedValue({
+      ...makeSampleConcurrency(),
+      globalMaxConcurrent: 12,
+    });
+    const updateWorkerProfiles = vi
+      .fn()
+      .mockResolvedValue(makeSampleProfilesResponse());
+
+    const bridge = {
+      listWorkerProfiles: vi
+        .fn()
+        .mockResolvedValue(makeSampleProfilesResponse()),
+      updateWorkerProfiles,
+      getWorkerOccupancy,
+      getWorkerConcurrency,
+      updateWorkerConcurrency,
+      listWorkerAdapters: vi.fn().mockResolvedValue(makeSampleAdapters()),
+    };
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <WorkersConfigPanel bridge={bridge} visible />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Edit globalMaxDraft (marks concurrency dirty)
+    const globalInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '全局并发上限',
+      )[0],
+      'globalInputDirty',
+    );
+    act(() => {
+      setInputValue(globalInput, '12');
+    });
+
+    // Click Refresh -> occupancy updates, unsaved draft '12' stays intact!
+    const refreshBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('刷新'),
+      )[0],
+      'refreshDirtyBtn',
+    );
+    await act(async () => {
+      refreshBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(globalInput.value).toBe('12');
+
+    // Save clears dirty flag -> subsequent Refresh hydrates server value (6)
+    const saveConcBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('保存并发上限'),
+      )[0],
+      'saveDirtyConcBtn',
+    );
+    await act(async () => {
+      saveConcBtn.click();
+      await Promise.resolve();
+    });
+    expect(updateWorkerConcurrency).toHaveBeenCalledWith(
+      expect.objectContaining({ globalMaxConcurrent: 12 }),
+    );
+    await act(async () => {
+      refreshBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(globalInput.value).toBe('6');
+
+    // 2. Client-side validation rejects reserved built-in ID, invalid ID syntax, name > 80, description > 280
+    const newProfileBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('新建配置档'),
+      )[0],
+      'newProfileValidationBtn',
+    );
+    act(() => {
+      newProfileBtn.click();
+    });
+    const idInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '配置档 ID',
+      )[0],
+      'valIdInput',
+    );
+    const nameInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '配置档名称',
+      )[0],
+      'valNameInput',
+    );
+    const descInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '配置档描述',
+      )[0],
+      'valDescInput',
+    );
+    const providerInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === 'Provider ID',
+      )[0],
+      'valProviderInput',
+    );
+    const modelInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === 'Model ID',
+      )[0],
+      'valModelInput',
+    );
+    const saveProfileBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('保存配置档'),
+      )[0],
+      'valSaveProfileBtn',
+    );
+
+    act(() => {
+      setInputValue(providerInput, 'minimax');
+      setInputValue(modelInput, 'MiniMax-M2.5');
+    });
+
+    // Reserved built-in ID
+    act(() => {
+      setInputValue(idInput, 'builtin:worker');
+      setInputValue(nameInput, '冒充内置');
+    });
+    await act(async () => {
+      saveProfileBtn.click();
+      await Promise.resolve();
+    });
+    expect(updateWorkerProfiles).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('内置保留配置档 ID');
+
+    // Invalid ID syntax
+    act(() => {
+      setInputValue(idInput, 'bad/id!');
+      setInputValue(nameInput, '非法ID');
+    });
+    await act(async () => {
+      saveProfileBtn.click();
+      await Promise.resolve();
+    });
+    expect(updateWorkerProfiles).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('长度 1–64');
+
+    // Name > 80 chars
+    act(() => {
+      setInputValue(idInput, 'valid-profile-id');
+      setInputValue(nameInput, 'a'.repeat(81));
+    });
+    await act(async () => {
+      saveProfileBtn.click();
+      await Promise.resolve();
+    });
+    expect(updateWorkerProfiles).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('不能超过 80 个字符');
+
+    // Description > 280 chars
+    act(() => {
+      setInputValue(nameInput, '合法名称');
+      setInputValue(descInput, 'd'.repeat(281));
+    });
+    await act(async () => {
+      saveProfileBtn.click();
+      await Promise.resolve();
+    });
+    expect(updateWorkerProfiles).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('不能超过 280 个字符');
+
+    act(() => root.unmount());
+  });
+
+  it('guards same-swarmId double-refresh out-of-order responses, clears snapshot immediately on switch, and avoids post-delete 404 re-select (P2 #2/#3/#4 + P3 #9)', async () => {
+    const swarmA = makeSampleSummary({ id: 'sw-a', title: 'Swarm A' });
+    const swarmB = makeSampleSummary({ id: 'sw-b', title: 'Swarm B' });
+    const deferredA1 = createDeferred<SwarmSnapshot>();
+    const deferredA2 = createDeferred<SwarmSnapshot>();
+    const deferredB1 = createDeferred<SwarmSnapshot>();
+    let aCalls = 0;
+
+    let sseListener: ((ev: CoreEvent) => void) | undefined;
+    const subscribeSwarmEvents = vi.fn((cb: (ev: CoreEvent) => void) => {
+      sseListener = cb;
+      return () => {
+        sseListener = undefined;
+      };
+    });
+
+    const getSwarm = vi.fn((id: string) => {
+      if (id === 'sw-a') {
+        aCalls += 1;
+        return aCalls === 1 ? deferredA1.promise : deferredA2.promise;
+      }
+      return deferredB1.promise;
+    });
+    const deleteSwarm = vi.fn().mockResolvedValue({
+      deleted: true,
+      swarmId: 'sw-b',
+      retainedWorktrees: [],
+    });
+
+    const bridge = {
+      listSwarms: vi.fn().mockResolvedValue([swarmA, swarmB]),
+      getSwarm,
+      listSwarmMessages: vi.fn().mockResolvedValue([]),
+      listSwarmDecisions: vi.fn().mockResolvedValue([]),
+      deleteSwarm,
+      listWorkerProfiles: vi
+        .fn()
+        .mockResolvedValue(makeSampleProfilesResponse()),
+    } as unknown as BunnyBridge;
+
+    const onSwarmsUpdated = vi.fn();
+    const root = createRoot(container as unknown as Element);
+
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <SwarmPanel
+              bridge={bridge}
+              swarms={[swarmA, swarmB]}
+              initialSwarmId="sw-a"
+              initialTab="members"
+              subscribeSwarmEvents={subscribeSwarmEvents as never}
+              onSwarmsUpdated={onSwarmsUpdated}
+              onClose={() => {}}
+            />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+    });
+
+    // Trigger a second refresh on the SAME swarmId ('sw-a') while first GET is still pending
+    const refreshBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '刷新蜂群列表',
+      )[0],
+      'swarmRefreshBtn',
+    );
+    act(() => {
+      refreshBtn.click();
+    });
+    expect(aCalls).toBe(2);
+
+    // Second (newer) GET for 'sw-a' resolves FIRST
+    await act(async () => {
+      deferredA2.resolve(
+        makeSampleSnapshot({
+          swarm: swarmA,
+          members: [
+            makeSampleMember({
+              id: 'mem-a-new',
+              swarmId: 'sw-a',
+              name: 'newer-refresh-member',
+            }),
+          ],
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('@newer-refresh-member');
+
+    // First (stale) GET for 'sw-a' resolves LATE -> MUST NOT overwrite newer snapshot!
+    await act(async () => {
+      deferredA1.resolve(
+        makeSampleSnapshot({
+          swarm: swarmA,
+          members: [
+            makeSampleMember({
+              id: 'mem-a-old',
+              swarmId: 'sw-a',
+              name: 'older-stale-member',
+            }),
+          ],
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('@newer-refresh-member');
+    expect(container.textContent).not.toContain('@older-stale-member');
+
+    // Switch to 'sw-b' -> 'sw-a' member immediately cleared while 'sw-b' loads!
+    const btnB = must(
+      container.querySelector('[data-swarm-id="sw-b"]'),
+      'switchToSwarmB',
+    );
+    act(() => {
+      btnB.click();
+    });
+    expect(container.textContent).not.toContain('@newer-refresh-member');
+
+    // An SSE member update arriving while initial GET for 'sw-b' is in-flight MUST NOT cancel initial GET!
+    act(() => {
+      sseListener?.({
+        type: 'swarm.member.updated',
+        cursor: 'ev-200',
+        at: '2026-04-12T10:10:00.000Z',
+        member: makeSampleMember({
+          id: 'mem-b-1',
+          swarmId: 'sw-b',
+          name: 'member-b-sse',
+        }),
+      });
+    });
+    await act(async () => {
+      deferredB1.resolve(
+        makeSampleSnapshot({
+          swarm: swarmB,
+          members: [
+            makeSampleMember({
+              id: 'mem-b-1',
+              swarmId: 'sw-b',
+              name: 'member-b-loaded',
+            }),
+          ],
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('@member-b-loaded');
+
+    // Delete 'sw-b' -> optimistically removes 'sw-b' via onSwarmsUpdated and never re-fetches deleted 'sw-b'!
+    const bCallsBeforeDelete = getSwarm.mock.calls.filter(
+      (call) => call[0] === 'sw-b',
+    ).length;
+    const deleteBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '删除蜂群',
+      )[0],
+      'deleteSwarmBBtn',
+    );
+    act(() => {
+      deleteBtn.click();
+    });
+    const dialog = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      )[0],
+      'deleteSwarmBDialog',
+    );
+    const confirmDelete = must(
+      findElements(
+        dialog,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('确认删除'),
+      )[0],
+      'confirmDeleteSwarmB',
+    );
+    await act(async () => {
+      confirmDelete.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onSwarmsUpdated).toHaveBeenCalledWith([swarmA]);
+    const bCallsAfterDelete = getSwarm.mock.calls.filter(
+      (call) => call[0] === 'sw-b',
+    ).length;
+    expect(bCallsAfterDelete).toBe(bCallsBeforeDelete);
 
     act(() => root.unmount());
   });

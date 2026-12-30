@@ -568,6 +568,35 @@ export class CoreEventLog {
     return event;
   }
 
+  /**
+   * Fans out a live, high-frequency ephemeral event (e.g. `worker.occupancy.changed`) to
+   * connected SSE clients WITHOUT advancing the monotonic cursor, writing to `events.jsonl`,
+   * or evicting durable events (`message.delta`, `task.changed`, `swarm.*`) from the replay ring.
+   */
+  broadcastEphemeral(
+    payload: CoreEventPayload,
+    at = new Date().toISOString(),
+  ): void {
+    if (this.clients.size === 0) return;
+    const event: CoreEvent = {
+      ...payload,
+      cursor: this.currentCursor(),
+      at,
+    } as CoreEvent;
+    const frame = `data: ${JSON.stringify(event)}\n\n`;
+    for (const client of [...this.clients]) {
+      if (client.res.writableEnded || client.res.destroyed) {
+        this.detachClient(client);
+        continue;
+      }
+      try {
+        client.res.write(frame);
+      } catch {
+        this.detachClient(client);
+      }
+    }
+  }
+
   private validateReplayCursor(afterCursor: Cursor): number {
     const afterSeq = parseCursorSequence(afterCursor);
     if (afterSeq > this.seq) {

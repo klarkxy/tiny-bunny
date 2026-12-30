@@ -1954,7 +1954,7 @@ export class TinyBunnyCoreEngine {
       schedulerOptions: {
         onOccupancyChanged: (occupancy) => {
           if (!this.workersEventsReady) return;
-          this.events.emit({
+          this.events.broadcastEphemeral({
             type: 'worker.occupancy.changed',
             occupancy,
           });
@@ -17053,7 +17053,8 @@ export class TinyBunnyCoreEngine {
     if (
       initialTask.state === 'running' ||
       initialTask.state === 'queued' ||
-      initialTask.state === 'waiting'
+      initialTask.state === 'waiting' ||
+      initialTask.state === 'cancelling'
     ) {
       const stopToken = Symbol('stop-task');
       const overlayEntry: {
@@ -17122,7 +17123,8 @@ export class TinyBunnyCoreEngine {
         if (
           currentTask.state !== 'running' &&
           currentTask.state !== 'queued' &&
-          currentTask.state !== 'waiting'
+          currentTask.state !== 'waiting' &&
+          currentTask.state !== 'cancelling'
         ) {
           this.syncNativeBunnyOccupancyMirror();
           return;
@@ -17399,7 +17401,8 @@ export class TinyBunnyCoreEngine {
           !t.stateUnknown &&
           (t.state === 'running' ||
             t.state === 'queued' ||
-            t.state === 'waiting'),
+            t.state === 'waiting' ||
+            t.state === 'cancelling'),
       )
       .map((t) => t.id);
 
@@ -17421,7 +17424,8 @@ export class TinyBunnyCoreEngine {
         !taskBefore ||
         (taskBefore.state !== 'running' &&
           taskBefore.state !== 'queued' &&
-          taskBefore.state !== 'waiting')
+          taskBefore.state !== 'waiting' &&
+          taskBefore.state !== 'cancelling')
       ) {
         continue;
       }

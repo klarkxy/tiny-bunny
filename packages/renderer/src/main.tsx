@@ -397,22 +397,32 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     if (next !== 'tasks') setSelectedTaskId(null);
   }, []);
 
-  const refreshSwarmSummaries = useCallback(() => {
+  const refreshSwarmSummaries = useCallback(async () => {
     if (!liveBridge.listSwarms) return;
     if (swarmRefreshTimerRef.current !== undefined) {
       window.clearTimeout(swarmRefreshTimerRef.current);
       swarmRefreshTimerRef.current = undefined;
     }
     const seq = ++swarmSummariesSeqRef.current;
-    void liveBridge
-      .listSwarms()
-      .then((list) => {
-        if (seq === swarmSummariesSeqRef.current) {
-          setSwarmSummaries(list);
-        }
-      })
-      .catch(() => undefined);
+    try {
+      const list = await liveBridge.listSwarms();
+      if (seq === swarmSummariesSeqRef.current) {
+        setSwarmSummaries(list);
+      }
+    } catch {
+      // Keep last known summaries on transient error.
+    }
   }, [liveBridge]);
+
+  const handleSwarmSummariesMutation = useCallback(
+    (next: readonly SwarmSummary[]) => {
+      // Bump the shared sequence guard so any in-flight listSwarms() started before
+      // this optimistic mutation cannot overwrite fresher state out of order.
+      swarmSummariesSeqRef.current += 1;
+      setSwarmSummaries(next);
+    },
+    [],
+  );
 
   const scheduleRefreshSwarmSummaries = useCallback(() => {
     if (!liveBridge.listSwarms) return;
@@ -421,7 +431,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     }
     swarmRefreshTimerRef.current = window.setTimeout(() => {
       swarmRefreshTimerRef.current = undefined;
-      refreshSwarmSummaries();
+      void refreshSwarmSummaries();
     }, 200);
   }, [liveBridge, refreshSwarmSummaries]);
 
@@ -3323,7 +3333,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               subscribeSwarmEvents={subscribeSwarmEvents}
               liveOccupancy={liveWorkerOccupancy}
               providers={liveShell.settings.models.providers}
-              onSwarmsUpdated={setSwarmSummaries}
+              onSwarmsUpdated={handleSwarmSummariesMutation}
+              onRefreshSwarmList={refreshSwarmSummaries}
               onClose={handleCloseSwarmPanel}
               onNotify={notify}
             />

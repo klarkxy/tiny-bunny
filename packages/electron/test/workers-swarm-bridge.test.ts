@@ -456,6 +456,67 @@ describe('Workers & Swarm Electron IPC channels, validation, and CoreManager bri
     );
     assert.throws(() => assertSwarmStartInput({ goal: '' }));
     assert.throws(() => assertSwarmStartInput({ goal: 'ok', extra: 1 }));
+    assert.throws(() =>
+      assertSwarmStartInput({ goal: 'ok', title: 'x'.repeat(121) }),
+    );
+    assert.throws(() =>
+      assertSwarmStartInput({ goal: 'ok', workerName: 'coordinator' }),
+    );
+    assert.throws(() =>
+      assertSwarmStartInput({ goal: 'ok', workerName: 'coordinator-1' }),
+    );
+    assert.throws(() =>
+      assertSwarmStartInput({ goal: 'ok', reasoningEffort: 'bad effort!' }),
+    );
+    assert.throws(() =>
+      assertWorkerConcurrencyUpdateInput({
+        backendLimits: { builtin: 2, ' builtin ': 4 },
+      }),
+    );
+    assert.throws(() =>
+      assertWorkerProfilesUpdateInput({
+        customProfiles: [
+          {
+            id: 'builtin:worker',
+            name: 'Spoof Builtin',
+            enabled: true,
+            roleHint: 'worker',
+            costTier: 'low',
+            target: {
+              kind: 'builtin',
+              providerId: 'minimax',
+              modelId: 'MiniMax-M2.5',
+            },
+          },
+        ],
+      }),
+    );
+    assert.throws(() =>
+      assertWorkerProfilesUpdateInput({
+        customProfiles: [
+          {
+            id: 'valid-id',
+            name: 'n'.repeat(81),
+            enabled: true,
+            roleHint: 'worker',
+            costTier: 'low',
+            target: {
+              kind: 'builtin',
+              providerId: 'minimax',
+              modelId: 'MiniMax-M2.5',
+            },
+          },
+        ],
+      }),
+    );
+    assert.throws(() =>
+      assertWorkerProfilesUpdateInput({
+        builtinProfileOverrides: {
+          'builtin:worker': { enabled: true },
+          ' builtin:worker ': { enabled: false },
+        },
+      }),
+    );
     assert.deepEqual(assertSwarmMessagesQuery(5, 50), { since: 5, limit: 50 });
     assert.throws(() => assertSwarmMessagesQuery(-1, 50));
     assert.throws(() => assertSwarmMessagesQuery(0, 201));

@@ -153,6 +153,21 @@ const CAP_CATEGORY_LABELS: Record<CapCategoryKey, string> = {
   profileLimits: '配置档上限 (profileId)',
 };
 
+const WORKER_PROFILE_ID_RE = /^[a-z0-9][a-z0-9:._-]{0,63}$/u;
+const FORBIDDEN_PROFILE_IDS = new Set([
+  '__proto__',
+  'prototype',
+  'constructor',
+]);
+const RESERVED_BUILTIN_PROFILE_IDS = new Set([
+  'builtin:bunny',
+  'builtin:planner',
+  'builtin:worker',
+  'builtin:detail',
+]);
+const MAX_PROFILE_NAME_LENGTH = 80;
+const MAX_PROFILE_DESCRIPTION_LENGTH = 280;
+
 interface ProfileDraft {
   readonly isEditing: boolean;
   readonly id: string;
@@ -317,6 +332,8 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
   const occupancyReqSeqRef = useRef(0);
   const concurrencyReqSeqRef = useRef(0);
   const adaptersReqSeqRef = useRef(0);
+  const concurrencyDirtyRef = useRef(false);
+  const routingDirtyRef = useRef(false);
 
   const [profilesData, setProfilesData] =
     useState<WorkerProfilesResponse | null>(null);
@@ -406,8 +423,10 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       const resp = await bridge.listWorkerProfiles();
       if (!mountedRef.current || seq !== profilesReqSeqRef.current) return;
       setProfilesData(resp);
-      setRoutingModeDraft(resp.routingPolicy.mode);
-      setAutoFallbackDraft(resp.routingPolicy.autoFallback);
+      if (!routingDirtyRef.current) {
+        setRoutingModeDraft(resp.routingPolicy.mode);
+        setAutoFallbackDraft(resp.routingPolicy.autoFallback);
+      }
     } catch (err) {
       if (!mountedRef.current || seq !== profilesReqSeqRef.current) return;
       setErrorMessage(
@@ -436,7 +455,9 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       const cfg = await bridge.getWorkerConcurrency();
       if (!mountedRef.current || seq !== concurrencyReqSeqRef.current) return;
       setConcurrency(cfg);
-      hydrateConcurrencyDraft(cfg);
+      if (!concurrencyDirtyRef.current) {
+        hydrateConcurrencyDraft(cfg);
+      }
     } catch (err) {
       if (!mountedRef.current || seq !== concurrencyReqSeqRef.current) return;
       setErrorMessage(err instanceof Error ? err.message : '加载并发配置失败');
@@ -495,22 +516,24 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
   }, [orderedBuckets]);
 
   const handleSaveConcurrency = async () => {
-    if (!bridge.updateWorkerConcurrency || savingConcurrency) return;
+    if (!bridge.updateWorkerConcurrency || savingConcurrency || !concurrency) {
+      return;
+    }
     setSavingConcurrency(true);
     setErrorMessage(null);
     try {
       const globalMaxConcurrent = clampConcurrencyValue(
         globalMaxDraft,
-        concurrency?.globalMaxConcurrent ?? 4,
+        concurrency.globalMaxConcurrent,
       );
       const externalPoolMaxProcesses = clampConcurrencyValue(
         externalPoolMaxDraft,
-        concurrency?.externalPoolMaxProcesses ?? 4,
+        concurrency.externalPoolMaxProcesses,
       );
       const rawIdleSec = Number.parseInt(externalIdleSecDraft.trim(), 10);
       const externalPoolIdleTtlMs = Number.isFinite(rawIdleSec)
         ? Math.max(5_000, Math.min(3_600_000, rawIdleSec * 1000))
-        : (concurrency?.externalPoolIdleTtlMs ?? 300_000);
+        : concurrency.externalPoolIdleTtlMs;
 
       // Strictly send ONLY writable WorkerConcurrencyConfig fields.
       const payload: WorkerConcurrencyUpdateInput = {
@@ -525,6 +548,8 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       };
       const updated = await bridge.updateWorkerConcurrency(payload);
       if (!mountedRef.current) return;
+      concurrencyReqSeqRef.current += 1;
+      concurrencyDirtyRef.current = false;
       setConcurrency(updated);
       hydrateConcurrencyDraft(updated);
       void loadOccupancy();
@@ -543,24 +568,27 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
     nextMode: WorkerRoutingMode,
     nextAutoFallback: boolean,
   ) => {
-    if (!bridge.updateWorkerProfiles || savingProfiles) return;
     const prevMode = profilesData?.routingPolicy.mode ?? 'profiles-only';
     const prevAutoFallback = profilesData?.routingPolicy.autoFallback ?? false;
+    if (!bridge.updateWorkerProfiles || savingProfiles || !profilesData) {
+      setRoutingModeDraft(prevMode);
+      setAutoFallbackDraft(prevAutoFallback);
+      return;
+    }
+    routingDirtyRef.current = true;
     setSavingProfiles(true);
     setErrorMessage(null);
     try {
-      const currentPolicy = profilesData?.routingPolicy;
       const updated = await bridge.updateWorkerProfiles({
         routingPolicy: {
-          ...(currentPolicy ?? {
-            mode: nextMode,
-            autoFallback: nextAutoFallback,
-          }),
+          ...profilesData.routingPolicy,
           mode: nextMode,
           autoFallback: nextAutoFallback,
         },
       });
       if (!mountedRef.current) return;
+      profilesReqSeqRef.current += 1;
+      routingDirtyRef.current = false;
       setProfilesData(updated);
       setRoutingModeDraft(updated.routingPolicy.mode);
       setAutoFallbackDraft(updated.routingPolicy.autoFallback);
@@ -568,12 +596,14 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       onNotify?.('已更新工作器路由策略');
     } catch (err) {
       if (!mountedRef.current) return;
+      routingDirtyRef.current = false;
       setRoutingModeDraft(prevMode);
       setAutoFallbackDraft(prevAutoFallback);
       const msg = err instanceof Error ? err.message : '更新路由策略失败';
       setErrorMessage(msg);
       onNotify?.(msg);
     } finally {
+      routingDirtyRef.current = false;
       if (mountedRef.current) setSavingProfiles(false);
     }
   };
@@ -582,14 +612,14 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
     profile: WorkerProfile,
     enabled: boolean,
   ) => {
-    if (!bridge.updateWorkerProfiles || savingProfiles) return;
+    if (!bridge.updateWorkerProfiles || savingProfiles || !profilesData) return;
     setSavingProfiles(true);
     setErrorMessage(null);
     try {
       const nextOverrides: Record<string, WorkerBuiltinProfileOverride> = {
-        ...(profilesData?.builtinProfileOverrides ?? {}),
+        ...(profilesData.builtinProfileOverrides ?? {}),
         [profile.id]: {
-          ...(profilesData?.builtinProfileOverrides?.[profile.id] ?? {}),
+          ...(profilesData.builtinProfileOverrides?.[profile.id] ?? {}),
           enabled,
         },
       };
@@ -597,6 +627,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
         builtinProfileOverrides: nextOverrides,
       });
       if (!mountedRef.current) return;
+      profilesReqSeqRef.current += 1;
       setProfilesData(updated);
       onProfilesChanged?.();
       onNotify?.(`${profile.name} 已${enabled ? '启用' : '停用'}`);
@@ -614,17 +645,18 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
     profile: WorkerProfile,
     enabled: boolean,
   ) => {
-    if (!bridge.updateWorkerProfiles || savingProfiles) return;
+    if (!bridge.updateWorkerProfiles || savingProfiles || !profilesData) return;
     setSavingProfiles(true);
     setErrorMessage(null);
     try {
-      const nextCustom = (profilesData?.customProfiles ?? []).map((item) =>
+      const nextCustom = profilesData.customProfiles.map((item) =>
         item.id === profile.id ? { ...item, enabled } : item,
       );
       const updated = await bridge.updateWorkerProfiles({
         customProfiles: nextCustom,
       });
       if (!mountedRef.current) return;
+      profilesReqSeqRef.current += 1;
       setProfilesData(updated);
       onProfilesChanged?.();
       onNotify?.(`${profile.name} 已${enabled ? '启用' : '停用'}`);
@@ -639,11 +671,34 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
   };
 
   const handleSaveCustomProfile = async () => {
-    if (!bridge.updateWorkerProfiles || savingProfiles) return;
+    if (!bridge.updateWorkerProfiles || savingProfiles || !profilesData) return;
     const id = profileDraft.id.trim().toLowerCase();
     const name = profileDraft.name.trim();
+    const description = profileDraft.description.trim();
     if (!id || !name) {
       setErrorMessage('请填写工作器配置档 ID 与名称。');
+      return;
+    }
+    if (!WORKER_PROFILE_ID_RE.test(id) || FORBIDDEN_PROFILE_IDS.has(id)) {
+      setErrorMessage(
+        '配置档 ID 须以小写字母或数字开头，长度 1–64，仅可包含小写字母、数字、:、.、_ 或 -。',
+      );
+      return;
+    }
+    if (RESERVED_BUILTIN_PROFILE_IDS.has(id)) {
+      setErrorMessage(
+        '不能使用内置保留配置档 ID（builtin:bunny / planner / worker / detail）。',
+      );
+      return;
+    }
+    if (name.length > MAX_PROFILE_NAME_LENGTH) {
+      setErrorMessage(`配置档名称不能超过 ${MAX_PROFILE_NAME_LENGTH} 个字符。`);
+      return;
+    }
+    if (description.length > MAX_PROFILE_DESCRIPTION_LENGTH) {
+      setErrorMessage(
+        `配置档描述不能超过 ${MAX_PROFILE_DESCRIPTION_LENGTH} 个字符。`,
+      );
       return;
     }
     if (
@@ -658,7 +713,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       ? clampConcurrencyValue(profileDraft.maxConcurrencyOverride, 2)
       : undefined;
 
-    const existingCustom = profilesData?.customProfiles ?? [];
+    const existingCustom = profilesData.customProfiles;
     const existingProfile = existingCustom.find((p) => p.id === id);
     const existingBuiltinTarget =
       existingProfile?.target.kind === 'builtin'
@@ -672,9 +727,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
     const builtProfile: WorkerProfile = {
       id,
       name,
-      ...(profileDraft.description.trim()
-        ? { description: profileDraft.description.trim() }
-        : {}),
+      ...(description ? { description } : {}),
       enabled: profileDraft.enabled,
       roleHint: profileDraft.roleHint,
       costTier: profileDraft.costTier,
@@ -748,6 +801,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
         customProfiles: nextCustom,
       });
       if (!mountedRef.current) return;
+      profilesReqSeqRef.current += 1;
       setProfilesData(updated);
       setEditorOpen(false);
       setProfileDraft(createEmptyProfileDraft(providers));
@@ -764,25 +818,41 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
   };
 
   const handleConfirmDeleteProfile = async () => {
-    if (!deleteTargetProfile || !bridge.updateWorkerProfiles) return;
+    if (
+      !deleteTargetProfile ||
+      !bridge.updateWorkerProfiles ||
+      savingProfiles ||
+      !profilesData
+    ) {
+      return;
+    }
     const target = deleteTargetProfile;
-    const nextCustom = (profilesData?.customProfiles ?? []).filter(
-      (p) => p.id !== target.id,
-    );
-    const updated = await bridge.updateWorkerProfiles({
-      customProfiles: nextCustom,
-    });
-    if (!mountedRef.current) return;
-    setProfilesData(updated);
-    setDeleteTargetProfile(null);
-    onProfilesChanged?.();
-    onNotify?.(`已删除工作器配置档「${target.name}」`);
+    setSavingProfiles(true);
+    setErrorMessage(null);
+    try {
+      const nextCustom = profilesData.customProfiles.filter(
+        (p) => p.id !== target.id,
+      );
+      const updated = await bridge.updateWorkerProfiles({
+        customProfiles: nextCustom,
+      });
+      if (!mountedRef.current) return;
+      profilesReqSeqRef.current += 1;
+      setProfilesData(updated);
+      setDeleteTargetProfile(null);
+      onProfilesChanged?.();
+      onNotify?.(`已删除工作器配置档「${target.name}」`);
+    } finally {
+      if (mountedRef.current) setSavingProfiles(false);
+    }
   };
 
   const handleAddBucketCap = () => {
+    if (!concurrency) return;
     const key = capKeyInput.trim();
     if (!key) return;
     const limit = clampConcurrencyValue(capLimitInput, 2);
+    concurrencyDirtyRef.current = true;
     setLimitsDraft((prev) => ({
       ...prev,
       [capCategory]: { ...prev[capCategory], [key]: limit },
@@ -791,6 +861,8 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
   };
 
   const handleRemoveBucketCap = (category: CapCategoryKey, key: string) => {
+    if (!concurrency) return;
+    concurrencyDirtyRef.current = true;
     setLimitsDraft((prev) => {
       const copy = { ...prev[category] };
       delete copy[key];
@@ -827,6 +899,12 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
     (p) => p.builtinDefault,
   );
   const customProfiles = profilesData?.customProfiles ?? [];
+  const concurrencyReady = Boolean(concurrency);
+  const profilesReady = Boolean(profilesData);
+  const concurrencySaveDisabled =
+    savingConcurrency || !concurrencyReady || !bridge.updateWorkerConcurrency;
+  const routingControlsDisabled =
+    savingProfiles || !profilesReady || !bridge.updateWorkerProfiles;
 
   return (
     <div
@@ -985,6 +1063,15 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
 
         {/* Editable Concurrency & Routing Policy Controls */}
         <div className="flex flex-col gap-2 border-t border-border pt-2.5">
+          {!loading && !concurrencyReady && bridge.getWorkerConcurrency && (
+            <div
+              data-slot="concurrency-load-required"
+              role="status"
+              className="rounded-[8px] border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-[11.5px] text-foreground"
+            >
+              当前并发配置尚未加载成功，已锁定保存操作以防覆盖既有配额，请先点击「刷新」重试。
+            </div>
+          )}
           <div className="grid grid-cols-3 gap-2">
             <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
               <span>全局并发 (1–32)</span>
@@ -993,9 +1080,13 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 min={1}
                 max={32}
                 aria-label="全局并发上限"
-                className="w-full rounded-[8px] border border-border bg-card px-2 py-1 text-xs text-foreground"
+                disabled={!concurrencyReady}
+                className="w-full rounded-[8px] border border-border bg-card px-2 py-1 text-xs text-foreground disabled:opacity-50"
                 value={globalMaxDraft}
-                onChange={(e) => setGlobalMaxDraft(e.target.value)}
+                onChange={(e) => {
+                  concurrencyDirtyRef.current = true;
+                  setGlobalMaxDraft(e.target.value);
+                }}
               />
             </label>
             <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
@@ -1005,9 +1096,13 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 min={1}
                 max={32}
                 aria-label="外部进程池上限"
-                className="w-full rounded-[8px] border border-border bg-card px-2 py-1 text-xs text-foreground"
+                disabled={!concurrencyReady}
+                className="w-full rounded-[8px] border border-border bg-card px-2 py-1 text-xs text-foreground disabled:opacity-50"
                 value={externalPoolMaxDraft}
-                onChange={(e) => setExternalPoolMaxDraft(e.target.value)}
+                onChange={(e) => {
+                  concurrencyDirtyRef.current = true;
+                  setExternalPoolMaxDraft(e.target.value);
+                }}
               />
             </label>
             <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
@@ -1017,9 +1112,13 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 min={5}
                 max={3600}
                 aria-label="外部进程空闲回收秒数"
-                className="w-full rounded-[8px] border border-border bg-card px-2 py-1 text-xs text-foreground"
+                disabled={!concurrencyReady}
+                className="w-full rounded-[8px] border border-border bg-card px-2 py-1 text-xs text-foreground disabled:opacity-50"
                 value={externalIdleSecDraft}
-                onChange={(e) => setExternalIdleSecDraft(e.target.value)}
+                onChange={(e) => {
+                  concurrencyDirtyRef.current = true;
+                  setExternalIdleSecDraft(e.target.value);
+                }}
               />
             </label>
           </div>
@@ -1084,6 +1183,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 <Button
                   size="xs"
                   variant="secondary"
+                  disabled={!concurrencyReady || savingConcurrency}
                   onClick={handleAddBucketCap}
                 >
                   <Plus className="size-3" aria-hidden="true" />
@@ -1112,7 +1212,10 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                               <button
                                 type="button"
                                 aria-label={`移除上限 ${key}`}
-                                className="min-h-4 rounded-full px-1 py-0 text-[10px] text-muted-foreground hover:text-destructive"
+                                disabled={
+                                  !concurrencyReady || savingConcurrency
+                                }
+                                className="min-h-4 rounded-full px-1 py-0 text-[10px] text-muted-foreground hover:text-destructive disabled:opacity-45"
                                 onClick={() => handleRemoveBucketCap(cat, key)}
                               >
                                 ×
@@ -1132,7 +1235,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
             <Button
               size="sm"
               variant="default"
-              disabled={savingConcurrency || !bridge.updateWorkerConcurrency}
+              disabled={concurrencySaveDisabled}
               onClick={() => void handleSaveConcurrency()}
             >
               <Save className="size-3.5" aria-hidden="true" />
@@ -1142,6 +1245,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <Select
                 value={routingModeDraft}
+                disabled={routingControlsDisabled}
                 onValueChange={(next) => {
                   const mode = next as WorkerRoutingMode;
                   setRoutingModeDraft(mode);
@@ -1150,6 +1254,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               >
                 <SelectTrigger
                   aria-label="路由策略模式"
+                  disabled={routingControlsDisabled}
                   className="h-7 min-w-[140px] text-xs"
                 >
                   <SelectValue />
@@ -1177,7 +1282,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   id="workers-auto-fallback"
                   aria-label="自动回退"
                   checked={autoFallbackDraft}
-                  disabled={savingProfiles || !bridge.updateWorkerProfiles}
+                  disabled={routingControlsDisabled}
                   onCheckedChange={(checked) => {
                     setAutoFallbackDraft(checked);
                     void handleSaveRoutingPolicy(routingModeDraft, checked);
@@ -1202,6 +1307,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               size="xs"
               variant="soft"
               className="ml-auto"
+              disabled={savingProfiles || !profilesReady}
               onClick={() => {
                 setProfileDraft(createEmptyProfileDraft(providers));
                 setEditorOpen((prev) => !prev);
@@ -1212,6 +1318,16 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
             </Button>
           )}
         </div>
+
+        {!loading && !profilesReady && bridge.listWorkerProfiles && (
+          <div
+            data-slot="profiles-load-required"
+            role="status"
+            className="rounded-[8px] border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-[11.5px] text-foreground"
+          >
+            当前工作器配置档尚未加载成功，已锁定新建与路由策略修改以防覆盖既有配置，请先点击「刷新」重试。
+          </div>
+        )}
 
         {editorOpen && (
           <div
@@ -1247,6 +1363,23 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 />
               </label>
             </div>
+
+            <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+              <span>说明（可选，最多 280 字）</span>
+              <input
+                type="text"
+                aria-label="配置档描述"
+                placeholder="如 专用于只读安全与性能审查"
+                className="w-full rounded-[8px] border border-border bg-background px-2 py-1 text-xs text-foreground"
+                value={profileDraft.description}
+                onChange={(e) =>
+                  setProfileDraft((p) => ({
+                    ...p,
+                    description: e.target.value,
+                  }))
+                }
+              />
+            </label>
 
             <div className="grid grid-cols-3 gap-2">
               <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
@@ -1475,7 +1608,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               <Button
                 size="xs"
                 variant="default"
-                disabled={savingProfiles}
+                disabled={savingProfiles || !profilesReady}
                 onClick={() => void handleSaveCustomProfile()}
               >
                 {savingProfiles ? '保存中…' : '保存配置档'}
@@ -1513,7 +1646,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 <Switch
                   aria-label={`启用 ${profile.name}`}
                   checked={profile.enabled}
-                  disabled={savingProfiles || !bridge.updateWorkerProfiles}
+                  disabled={routingControlsDisabled}
                   onCheckedChange={(checked) =>
                     void handleToggleBuiltinProfile(profile, checked)
                   }
@@ -1561,7 +1694,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   <Switch
                     aria-label={`启用 ${profile.name}`}
                     checked={profile.enabled}
-                    disabled={savingProfiles || !bridge.updateWorkerProfiles}
+                    disabled={routingControlsDisabled}
                     onCheckedChange={(checked) =>
                       void handleToggleCustomProfile(profile, checked)
                     }
@@ -1570,6 +1703,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     size="xs"
                     variant="ghost"
                     aria-label={`编辑 ${profile.name}`}
+                    disabled={savingProfiles || !profilesReady}
                     onClick={() => {
                       setProfileDraft(profileToDraft(profile));
                       setEditorOpen(true);
@@ -1581,6 +1715,7 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     size="icon-xs"
                     variant="ghost"
                     aria-label={`删除 ${profile.name}`}
+                    disabled={savingProfiles || !profilesReady}
                     onClick={() => setDeleteTargetProfile(profile)}
                   >
                     <Trash2
