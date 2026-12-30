@@ -637,7 +637,12 @@ export function createCoreHttpServer(
         parsedUrl.searchParams.get('afterCursor')?.trim() ||
         parsedUrl.searchParams.get('after')?.trim() ||
         lastEventIdHeader;
-      engine.events.attachSseClient(res, afterCursor);
+      engine.events.attachSseClient(res, afterCursor, [
+        {
+          type: 'worker.occupancy.changed',
+          occupancy: engine.workers.getOccupancySnapshot(),
+        },
+      ]);
       return;
     }
 

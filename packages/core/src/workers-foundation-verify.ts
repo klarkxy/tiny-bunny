@@ -2459,7 +2459,7 @@ async function testCoreHttpWorkerRoutesAndDtoHygiene(
     );
     await server.engine.stopTask('task-cancel-probe');
     assert.ok(
-      observedLabels.includes('running:正在停止…'),
+      observedLabels.includes('cancelling:正在停止…'),
       `Expected transient cancelling projection, got: ${observedLabels.join(', ')}`,
     );
     assert.equal(

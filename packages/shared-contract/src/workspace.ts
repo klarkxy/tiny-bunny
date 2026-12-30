@@ -23,7 +23,13 @@ export interface TaskChildSession {
 }
 
 export type TaskState =
-  'queued' | 'running' | 'waiting' | 'completed' | 'failed' | 'stopped';
+  | 'queued'
+  | 'running'
+  | 'waiting'
+  | 'cancelling'
+  | 'completed'
+  | 'failed'
+  | 'stopped';
 
 export interface Task {
   id: string;

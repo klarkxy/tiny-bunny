@@ -31,10 +31,10 @@ export type WorkerApprovalPolicy =
   'host-interactive' | 'auto-edit' | 'read-only';
 
 /**
- * Extended task lifecycle state for Unified Worker orchestration.
- * Wave 1 keeps `Task['state']` at 6 states for Renderer compatibility; Wave 3 promotes `'cancelling'`.
+ * Task lifecycle state for Unified Worker orchestration.
+ * Wave 3 promoted `'cancelling'` directly into `Task['state']`.
  */
-export type WorkerTaskState = Task['state'] | 'cancelling';
+export type WorkerTaskState = Task['state'];
 
 export interface BuiltinWorkerTargetSpec {
   readonly kind: 'builtin';
@@ -184,9 +184,34 @@ export interface ExternalWorkerProbePublic {
   readonly checkedAt: Timestamp;
 }
 
+export interface WorkerProfilesResponse {
+  readonly routingPolicy: WorkerRoutingPolicy;
+  /** Full effective catalog: built-in 4-tier role profiles + validated custom profiles. */
+  readonly profiles: readonly WorkerProfile[];
+  /** Persisted user-defined custom profiles only. */
+  readonly customProfiles: readonly WorkerProfile[];
+  readonly builtinProfileOverrides?: Readonly<
+    Record<string, WorkerBuiltinProfileOverride>
+  >;
+}
+
+export interface WorkerProfilesUpdateInput {
+  readonly routingPolicy?: WorkerRoutingPolicy;
+  readonly customProfiles?: readonly WorkerProfile[];
+  readonly builtinProfileOverrides?: Readonly<
+    Record<string, WorkerBuiltinProfileOverride>
+  >;
+}
+
+export type WorkerConcurrencyUpdateInput = Partial<WorkerConcurrencyConfig>;
+
+export interface WorkerAdaptersResponse {
+  /** Strictly Renderer-safe public adapter probes (never includes `resolvedExecutable`). */
+  readonly adapters: readonly ExternalWorkerProbePublic[];
+}
+
 /**
- * Worker-scoped SSE event union. Kept distinct from `CoreEvent` in Wave 1 to avoid
- * cross-track breakage in Renderer's exhaustive `applyCoreEvent` switch.
+ * Worker-scoped SSE event union, promoted into `CoreEvent` in Wave 3.
  */
 export type WorkerCoreEvent = {
   readonly cursor: Cursor;

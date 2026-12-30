@@ -1,0 +1,1112 @@
+import type {
+  AuthMode,
+  BuiltinWorkerTargetSpec,
+  ExternalBackendId,
+  ExternalWorkerModelSpec,
+  ExternalWorkerProbePublic,
+  ExternalWorkerTargetSpec,
+  PermissionReply,
+  SwarmMessageKind,
+  SwarmMessagesQuery,
+  SwarmMode,
+  SwarmPostMessageInput,
+  SwarmPriority,
+  SwarmStartInput,
+  SwarmWorkspaceKind,
+  WorkerAccessMode,
+  WorkerApprovalPolicy,
+  WorkerBuiltinProfileOverride,
+  WorkerConcurrencyUpdateInput,
+  WorkerCostTier,
+  WorkerProfile,
+  WorkerProfilesUpdateInput,
+  WorkerRoleHint,
+  WorkerRoutingMode,
+  WorkerRoutingPolicy,
+  WorkerSandboxMode,
+  WorkerTargetSpec,
+} from '@tiny-bunny/shared-contract';
+
+const FORBIDDEN_RECORD_KEYS = new Set([
+  '__proto__',
+  'prototype',
+  'constructor',
+]);
+
+const VALID_CONCURRENCY_KEYS = new Set([
+  'globalMaxConcurrent',
+  'backendLimits',
+  'adapterLimits',
+  'providerAuthLimits',
+  'modelLimits',
+  'profileLimits',
+  'externalPoolMaxProcesses',
+  'externalPoolIdleTtlMs',
+]);
+
+const VALID_PROFILES_UPDATE_KEYS = new Set([
+  'routingPolicy',
+  'customProfiles',
+  'builtinProfileOverrides',
+]);
+
+const VALID_ROUTING_POLICY_KEYS = new Set([
+  'mode',
+  'autoFallback',
+  'allowCostTierUpgradeOnFallback',
+  'modelAllowlist',
+  'modelDenylist',
+]);
+
+const VALID_ROUTING_MODES = new Set<WorkerRoutingMode>([
+  'static-roles',
+  'profiles-only',
+  'profiles-and-allowlist',
+]);
+
+const VALID_AUTH_MODES = new Set<AuthMode>([
+  'api-key',
+  'cloud-iam',
+  'local-cli-session',
+]);
+
+const VALID_COST_TIERS = new Set<WorkerCostTier>(['low', 'medium', 'high']);
+
+const VALID_ROLE_HINTS = new Set<WorkerRoleHint>([
+  'bunny',
+  'planner',
+  'worker',
+  'detail',
+  'verifier',
+  'custom',
+]);
+
+const VALID_ACCESS_MODES = new Set<WorkerAccessMode>(['read', 'read-write']);
+
+const VALID_SANDBOX_MODES = new Set<WorkerSandboxMode>([
+  'read-only',
+  'workspace-write',
+  'host-controlled',
+]);
+
+const VALID_APPROVAL_POLICIES = new Set<WorkerApprovalPolicy>([
+  'host-interactive',
+  'auto-edit',
+  'read-only',
+]);
+
+const VALID_EXTERNAL_BACKENDS = new Set<ExternalBackendId>([
+  'acp:agy',
+  'acp:gemini',
+  'acp:claude',
+  'acp:codex',
+  'acp:opencode',
+  'native:claude-sdk',
+  'native:codex-app-server',
+  'cli-ndjson:agy',
+  'cli-ndjson:codex',
+  'cli-ndjson:claude',
+  'cli-ndjson:gemini',
+]);
+
+const VALID_SWARM_MODES = new Set<SwarmMode>(['direct-worker', 'team']);
+const VALID_SWARM_WORKSPACES = new Set<SwarmWorkspaceKind>([
+  'inherit',
+  'share',
+]);
+const VALID_SWARM_PRIORITIES = new Set<SwarmPriority>([
+  'low',
+  'normal',
+  'high',
+  'urgent',
+]);
+const VALID_SWARM_START_KEYS = new Set([
+  'mode',
+  'goal',
+  'title',
+  'sourceConversationId',
+  'workspacePath',
+  'profileId',
+  'model',
+  'reasoningEffort',
+  'variant',
+  'access',
+  'workspace',
+  'priority',
+  'workerName',
+]);
+const VALID_SWARM_POST_OPTION_KEYS = new Set(['mentions', 'kind']);
+const VALID_SWARM_POST_KINDS = new Set<
+  Extract<SwarmMessageKind, 'post' | 'decision' | 'system'>
+>(['post', 'decision', 'system']);
+
+const VALID_AUTH_STATUSES = new Set<ExternalWorkerProbePublic['authStatus']>([
+  'ready',
+  'unauthenticated',
+  'unknown',
+  'unsupported',
+]);
+
+const MIN_CONCURRENCY = 1;
+const MAX_CONCURRENCY = 32;
+const MIN_IDLE_TTL_MS = 5_000;
+const MAX_IDLE_TTL_MS = 3_600_000;
+const MAX_CUSTOM_PROFILES = 64;
+
+const PROFILE_ID_PATTERN = /^[a-z0-9][a-z0-9:._-]{0,63}$/u;
+const RESERVED_BUILTIN_PROFILE_IDS = new Set([
+  'builtin:bunny',
+  'builtin:planner',
+  'builtin:worker',
+  'builtin:detail',
+]);
+const WORKER_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,23}$/u;
+const RESERVED_WORKER_NAMES = new Set(['all', 'coordinator', 'user', 'system']);
+const EFFORT_TOKEN_PATTERN = /^[a-z0-9_-]{1,32}$/iu;
+
+function assertOptionalEffortToken(
+  value: unknown,
+  field: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid ${field}: expected string.`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed || !EFFORT_TOKEN_PATTERN.test(trimmed)) {
+    throw new Error(
+      `Invalid ${field}: expected alphanumeric/hyphen/underscore token (1..32 chars).`,
+    );
+  }
+  return trimmed;
+}
+
+function assertOptionalWorkerName(
+  value: unknown,
+  field: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid ${field}: expected string.`);
+  }
+  const normalized = value.trim().toLowerCase();
+  if (!normalized || !WORKER_NAME_PATTERN.test(normalized)) {
+    throw new Error(
+      `Invalid ${field}: must match /^[a-z0-9][a-z0-9_-]{0,23}$/.`,
+    );
+  }
+  if (
+    RESERVED_WORKER_NAMES.has(normalized) ||
+    normalized.startsWith('coordinator-')
+  ) {
+    throw new Error(`Invalid ${field}: "${normalized}" is reserved.`);
+  }
+  return normalized;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function assertAllowedKeys(
+  record: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  label: string,
+): void {
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) {
+      throw new Error(`Invalid ${label}: unexpected field "${key}".`);
+    }
+  }
+}
+
+function assertNonEmptyTrimmedString(
+  value: unknown,
+  field: string,
+  maxLength = 4_000,
+): string {
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid ${field}: expected non-empty string.`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLength) {
+    throw new Error(
+      `Invalid ${field}: expected non-empty string (<= ${maxLength} chars).`,
+    );
+  }
+  return trimmed;
+}
+
+function assertOptionalTrimmedString(
+  value: unknown,
+  field: string,
+  maxLength = 4_000,
+): string | undefined {
+  if (value === undefined) return undefined;
+  return assertNonEmptyTrimmedString(value, field, maxLength);
+}
+
+function assertSafeStringList(
+  value: unknown,
+  field: string,
+  maxItems = 64,
+  maxItemLength = 160,
+): readonly string[] {
+  if (!Array.isArray(value) || value.length > maxItems) {
+    throw new Error(
+      `Invalid ${field}: expected string array (<= ${maxItems} items).`,
+    );
+  }
+  const out: string[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const item = value[i];
+    if (typeof item !== 'string') {
+      throw new Error(`Invalid ${field}[${i}]: expected string.`);
+    }
+    const trimmed = item.trim();
+    if (
+      !trimmed ||
+      trimmed.length > maxItemLength ||
+      /[\r\n\0]/u.test(trimmed)
+    ) {
+      throw new Error(
+        `Invalid ${field}[${i}]: expected single-line non-empty string.`,
+      );
+    }
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function assertConcurrencyInt(
+  value: unknown,
+  field: string,
+  min = MIN_CONCURRENCY,
+  max = MAX_CONCURRENCY,
+): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new Error(
+      `Invalid ${field}: expected integer between ${min} and ${max}.`,
+    );
+  }
+  return value;
+}
+
+function assertLimitRecord(
+  value: unknown,
+  field: string,
+): Record<string, number> {
+  if (!isPlainRecord(value)) {
+    throw new Error(`Invalid ${field}: expected plain object.`);
+  }
+  const out: Record<string, number> = {};
+  const entries = Object.entries(value);
+  if (entries.length > 256) {
+    throw new Error(`Invalid ${field}: too many entries.`);
+  }
+  for (const [rawKey, rawVal] of entries) {
+    const key = rawKey.trim();
+    if (
+      !key ||
+      key.length > 160 ||
+      FORBIDDEN_RECORD_KEYS.has(key) ||
+      /[\r\n\0]/u.test(key)
+    ) {
+      throw new Error(`Invalid ${field} key "${rawKey}".`);
+    }
+    const parsedVal = assertConcurrencyInt(rawVal, `${field}["${key}"]`);
+    if (Object.hasOwn(out, key) && out[key] !== parsedVal) {
+      throw new Error(
+        `Invalid ${field}: conflicting values for duplicate key "${key}".`,
+      );
+    }
+    out[key] = parsedVal;
+  }
+  return out;
+}
+
+/**
+ * Validates path-segment identifiers (`swarmId`, `decisionId`, `memberId`) before
+ * interpolating them into Core HTTP URLs with `encodeURIComponent`.
+ * Rejects empty values, slashes, traversal dots, control characters, and encoded separators.
+ */
+export function assertSafePathSegment(value: unknown, field: string): string {
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid ${field}: expected non-empty string.`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128) {
+    throw new Error(`Invalid ${field}: expected 1..128 characters.`);
+  }
+  if (
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('..') ||
+    /[/\\\0\r\n]/u.test(trimmed) ||
+    /%2f|%5c|%2e/iu.test(trimmed)
+  ) {
+    throw new Error(
+      `Invalid ${field}: path separators and traversal segments are forbidden.`,
+    );
+  }
+  return trimmed;
+}
+
+export function assertWorkerConcurrencyUpdateInput(
+  raw: unknown,
+): WorkerConcurrencyUpdateInput {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid concurrency update: expected plain object.');
+  }
+  assertAllowedKeys(raw, VALID_CONCURRENCY_KEYS, 'concurrency update');
+
+  const out: {
+    globalMaxConcurrent?: number;
+    backendLimits?: Record<string, number>;
+    adapterLimits?: Record<string, number>;
+    providerAuthLimits?: Record<string, number>;
+    modelLimits?: Record<string, number>;
+    profileLimits?: Record<string, number>;
+    externalPoolMaxProcesses?: number;
+    externalPoolIdleTtlMs?: number;
+  } = {};
+
+  if (raw.globalMaxConcurrent !== undefined) {
+    out.globalMaxConcurrent = assertConcurrencyInt(
+      raw.globalMaxConcurrent,
+      'globalMaxConcurrent',
+    );
+  }
+  if (raw.backendLimits !== undefined) {
+    out.backendLimits = assertLimitRecord(raw.backendLimits, 'backendLimits');
+  }
+  if (raw.adapterLimits !== undefined) {
+    out.adapterLimits = assertLimitRecord(raw.adapterLimits, 'adapterLimits');
+  }
+  if (raw.providerAuthLimits !== undefined) {
+    out.providerAuthLimits = assertLimitRecord(
+      raw.providerAuthLimits,
+      'providerAuthLimits',
+    );
+  }
+  if (raw.modelLimits !== undefined) {
+    out.modelLimits = assertLimitRecord(raw.modelLimits, 'modelLimits');
+  }
+  if (raw.profileLimits !== undefined) {
+    out.profileLimits = assertLimitRecord(raw.profileLimits, 'profileLimits');
+  }
+  if (raw.externalPoolMaxProcesses !== undefined) {
+    out.externalPoolMaxProcesses = assertConcurrencyInt(
+      raw.externalPoolMaxProcesses,
+      'externalPoolMaxProcesses',
+    );
+  }
+  if (raw.externalPoolIdleTtlMs !== undefined) {
+    out.externalPoolIdleTtlMs = assertConcurrencyInt(
+      raw.externalPoolIdleTtlMs,
+      'externalPoolIdleTtlMs',
+      MIN_IDLE_TTL_MS,
+      MAX_IDLE_TTL_MS,
+    );
+  }
+  return out;
+}
+
+function assertWorkerRoutingPolicy(raw: unknown): WorkerRoutingPolicy {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid routingPolicy: expected plain object.');
+  }
+  assertAllowedKeys(raw, VALID_ROUTING_POLICY_KEYS, 'routingPolicy');
+  if (
+    typeof raw.mode !== 'string' ||
+    !VALID_ROUTING_MODES.has(raw.mode as WorkerRoutingMode)
+  ) {
+    throw new Error('Invalid routingPolicy.mode.');
+  }
+  if (typeof raw.autoFallback !== 'boolean') {
+    throw new Error('Invalid routingPolicy.autoFallback: expected boolean.');
+  }
+  if (
+    raw.allowCostTierUpgradeOnFallback !== undefined &&
+    typeof raw.allowCostTierUpgradeOnFallback !== 'boolean'
+  ) {
+    throw new Error(
+      'Invalid routingPolicy.allowCostTierUpgradeOnFallback: expected boolean.',
+    );
+  }
+  const modelAllowlist =
+    raw.modelAllowlist !== undefined
+      ? assertSafeStringList(
+          raw.modelAllowlist,
+          'routingPolicy.modelAllowlist',
+          128,
+        )
+      : undefined;
+  const modelDenylist =
+    raw.modelDenylist !== undefined
+      ? assertSafeStringList(
+          raw.modelDenylist,
+          'routingPolicy.modelDenylist',
+          128,
+        )
+      : undefined;
+
+  return {
+    mode: raw.mode as WorkerRoutingMode,
+    autoFallback: raw.autoFallback,
+    ...(raw.allowCostTierUpgradeOnFallback !== undefined
+      ? { allowCostTierUpgradeOnFallback: raw.allowCostTierUpgradeOnFallback }
+      : {}),
+    ...(modelAllowlist !== undefined ? { modelAllowlist } : {}),
+    ...(modelDenylist !== undefined ? { modelDenylist } : {}),
+  };
+}
+
+function assertExternalWorkerModelSpec(
+  raw: unknown,
+  field: string,
+): ExternalWorkerModelSpec {
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Invalid ${field}: expected plain object.`);
+  }
+  assertAllowedKeys(
+    raw,
+    new Set(['providerId', 'modelId', 'variant', 'effort']),
+    field,
+  );
+  const modelId = assertNonEmptyTrimmedString(
+    raw.modelId,
+    `${field}.modelId`,
+    160,
+  );
+  const providerId = assertOptionalTrimmedString(
+    raw.providerId,
+    `${field}.providerId`,
+    160,
+  );
+  let variant: string | undefined;
+  if (raw.variant !== undefined) {
+    if (typeof raw.variant !== 'string' || raw.variant.length > 64) {
+      throw new Error(`Invalid ${field}.variant: expected string.`);
+    }
+    variant = raw.variant;
+  }
+  const effort = assertOptionalEffortToken(raw.effort, `${field}.effort`);
+  return {
+    ...(providerId ? { providerId } : {}),
+    modelId,
+    ...(variant !== undefined ? { variant } : {}),
+    ...(effort ? { effort } : {}),
+  };
+}
+
+function assertWorkerTargetSpec(raw: unknown, field: string): WorkerTargetSpec {
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Invalid ${field}: expected plain object.`);
+  }
+  if (raw.kind === 'builtin') {
+    assertAllowedKeys(
+      raw,
+      new Set([
+        'kind',
+        'providerId',
+        'modelId',
+        'variant',
+        'effort',
+        'agentName',
+        'access',
+        'authMode',
+      ]),
+      field,
+    );
+    const providerId = assertNonEmptyTrimmedString(
+      raw.providerId,
+      `${field}.providerId`,
+      160,
+    );
+    const modelId = assertNonEmptyTrimmedString(
+      raw.modelId,
+      `${field}.modelId`,
+      160,
+    );
+    let variant: string | undefined;
+    if (raw.variant !== undefined) {
+      if (typeof raw.variant !== 'string' || raw.variant.length > 64) {
+        throw new Error(`Invalid ${field}.variant: expected string.`);
+      }
+      variant = raw.variant;
+    }
+    const effort = assertOptionalEffortToken(raw.effort, `${field}.effort`);
+    const agentName = assertOptionalTrimmedString(
+      raw.agentName,
+      `${field}.agentName`,
+      128,
+    );
+    let access: WorkerAccessMode | undefined;
+    if (raw.access !== undefined) {
+      if (
+        typeof raw.access !== 'string' ||
+        !VALID_ACCESS_MODES.has(raw.access as WorkerAccessMode)
+      ) {
+        throw new Error(`Invalid ${field}.access.`);
+      }
+      access = raw.access as WorkerAccessMode;
+    }
+    let authMode: AuthMode | undefined;
+    if (raw.authMode !== undefined) {
+      if (
+        typeof raw.authMode !== 'string' ||
+        !VALID_AUTH_MODES.has(raw.authMode as AuthMode)
+      ) {
+        throw new Error(`Invalid ${field}.authMode.`);
+      }
+      authMode = raw.authMode as AuthMode;
+    }
+    const spec: BuiltinWorkerTargetSpec = {
+      kind: 'builtin',
+      providerId,
+      modelId,
+      ...(variant !== undefined ? { variant } : {}),
+      ...(effort ? { effort } : {}),
+      ...(agentName ? { agentName } : {}),
+      ...(access ? { access } : {}),
+      ...(authMode ? { authMode } : {}),
+    };
+    return spec;
+  }
+
+  if (raw.kind === 'external') {
+    assertAllowedKeys(
+      raw,
+      new Set([
+        'kind',
+        'backendId',
+        'authMode',
+        'model',
+        'access',
+        'sandboxMode',
+        'approvalPolicy',
+        'extraArgs',
+      ]),
+      field,
+    );
+    if (
+      typeof raw.backendId !== 'string' ||
+      !VALID_EXTERNAL_BACKENDS.has(raw.backendId as ExternalBackendId)
+    ) {
+      throw new Error(`Invalid ${field}.backendId.`);
+    }
+    if (
+      typeof raw.authMode !== 'string' ||
+      !VALID_AUTH_MODES.has(raw.authMode as AuthMode)
+    ) {
+      throw new Error(`Invalid ${field}.authMode.`);
+    }
+    if (
+      typeof raw.access !== 'string' ||
+      !VALID_ACCESS_MODES.has(raw.access as WorkerAccessMode)
+    ) {
+      throw new Error(`Invalid ${field}.access.`);
+    }
+    if (
+      typeof raw.sandboxMode !== 'string' ||
+      !VALID_SANDBOX_MODES.has(raw.sandboxMode as WorkerSandboxMode)
+    ) {
+      throw new Error(`Invalid ${field}.sandboxMode.`);
+    }
+    if (
+      typeof raw.approvalPolicy !== 'string' ||
+      !VALID_APPROVAL_POLICIES.has(raw.approvalPolicy as WorkerApprovalPolicy)
+    ) {
+      throw new Error(`Invalid ${field}.approvalPolicy.`);
+    }
+    const model =
+      raw.model !== undefined
+        ? assertExternalWorkerModelSpec(raw.model, `${field}.model`)
+        : undefined;
+    const extraArgs =
+      raw.extraArgs !== undefined
+        ? assertSafeStringList(raw.extraArgs, `${field}.extraArgs`, 32, 256)
+        : undefined;
+    const spec: ExternalWorkerTargetSpec = {
+      kind: 'external',
+      backendId: raw.backendId as ExternalBackendId,
+      authMode: raw.authMode as AuthMode,
+      ...(model ? { model } : {}),
+      access: raw.access as WorkerAccessMode,
+      sandboxMode: raw.sandboxMode as WorkerSandboxMode,
+      approvalPolicy: raw.approvalPolicy as WorkerApprovalPolicy,
+      ...(extraArgs ? { extraArgs } : {}),
+    };
+    return spec;
+  }
+
+  throw new Error(`Invalid ${field}.kind: expected "builtin" or "external".`);
+}
+
+function assertWorkerProfile(raw: unknown, field: string): WorkerProfile {
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Invalid ${field}: expected plain object.`);
+  }
+  assertAllowedKeys(
+    raw,
+    new Set([
+      'id',
+      'name',
+      'description',
+      'enabled',
+      'builtinDefault',
+      'roleHint',
+      'target',
+      'costTier',
+      'strengths',
+      'fallbackProfileIds',
+      'maxConcurrencyOverride',
+      'budgetCapUsdPerTask',
+    ]),
+    field,
+  );
+  const id = assertNonEmptyTrimmedString(raw.id, `${field}.id`, 64);
+  if (
+    !PROFILE_ID_PATTERN.test(id) ||
+    FORBIDDEN_RECORD_KEYS.has(id) ||
+    RESERVED_BUILTIN_PROFILE_IDS.has(id)
+  ) {
+    throw new Error(
+      `Invalid ${field}.id "${id}": must match /^[a-z0-9][a-z0-9:._-]{0,63}$/ and not use a reserved built-in ID.`,
+    );
+  }
+  const name = assertNonEmptyTrimmedString(raw.name, `${field}.name`, 80);
+  const description = assertOptionalTrimmedString(
+    raw.description,
+    `${field}.description`,
+    280,
+  );
+  if (typeof raw.enabled !== 'boolean') {
+    throw new Error(`Invalid ${field}.enabled: expected boolean.`);
+  }
+  if (
+    typeof raw.roleHint !== 'string' ||
+    !VALID_ROLE_HINTS.has(raw.roleHint as WorkerRoleHint)
+  ) {
+    throw new Error(`Invalid ${field}.roleHint.`);
+  }
+  if (
+    typeof raw.costTier !== 'string' ||
+    !VALID_COST_TIERS.has(raw.costTier as WorkerCostTier)
+  ) {
+    throw new Error(`Invalid ${field}.costTier.`);
+  }
+  const target = assertWorkerTargetSpec(raw.target, `${field}.target`);
+  const strengths =
+    raw.strengths !== undefined
+      ? assertSafeStringList(raw.strengths, `${field}.strengths`, 16, 64)
+      : undefined;
+  const fallbackProfileIds =
+    raw.fallbackProfileIds !== undefined
+      ? assertSafeStringList(
+          raw.fallbackProfileIds,
+          `${field}.fallbackProfileIds`,
+          16,
+          64,
+        )
+      : undefined;
+  const maxConcurrencyOverride =
+    raw.maxConcurrencyOverride !== undefined
+      ? assertConcurrencyInt(
+          raw.maxConcurrencyOverride,
+          `${field}.maxConcurrencyOverride`,
+        )
+      : undefined;
+  let budgetCapUsdPerTask: number | undefined;
+  if (raw.budgetCapUsdPerTask !== undefined) {
+    if (
+      typeof raw.budgetCapUsdPerTask !== 'number' ||
+      !Number.isFinite(raw.budgetCapUsdPerTask) ||
+      raw.budgetCapUsdPerTask <= 0 ||
+      raw.budgetCapUsdPerTask > 10_000
+    ) {
+      throw new Error(
+        `Invalid ${field}.budgetCapUsdPerTask: expected positive number <= 10000.`,
+      );
+    }
+    budgetCapUsdPerTask = raw.budgetCapUsdPerTask;
+  }
+
+  return {
+    id,
+    name,
+    ...(description ? { description } : {}),
+    enabled: raw.enabled,
+    roleHint: raw.roleHint as WorkerRoleHint,
+    target,
+    costTier: raw.costTier as WorkerCostTier,
+    ...(strengths ? { strengths } : {}),
+    ...(fallbackProfileIds ? { fallbackProfileIds } : {}),
+    ...(maxConcurrencyOverride !== undefined ? { maxConcurrencyOverride } : {}),
+    ...(budgetCapUsdPerTask !== undefined ? { budgetCapUsdPerTask } : {}),
+  };
+}
+
+function assertBuiltinProfileOverrides(
+  raw: unknown,
+): Readonly<Record<string, WorkerBuiltinProfileOverride>> {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid builtinProfileOverrides: expected plain object.');
+  }
+  const out: Record<string, WorkerBuiltinProfileOverride> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    const trimmedKey = key.trim();
+    if (!trimmedKey || FORBIDDEN_RECORD_KEYS.has(trimmedKey)) {
+      throw new Error(`Invalid builtinProfileOverrides key "${key}".`);
+    }
+    if (!isPlainRecord(val)) {
+      throw new Error(
+        `Invalid builtinProfileOverrides["${trimmedKey}"]: expected object.`,
+      );
+    }
+    assertAllowedKeys(
+      val,
+      new Set(['enabled', 'maxConcurrencyOverride', 'fallbackProfileIds']),
+      `builtinProfileOverrides["${trimmedKey}"]`,
+    );
+    const entry: {
+      enabled?: boolean;
+      maxConcurrencyOverride?: number;
+      fallbackProfileIds?: readonly string[];
+    } = {};
+    if (val.enabled !== undefined) {
+      if (typeof val.enabled !== 'boolean') {
+        throw new Error(
+          `Invalid builtinProfileOverrides["${trimmedKey}"].enabled.`,
+        );
+      }
+      entry.enabled = val.enabled;
+    }
+    if (val.maxConcurrencyOverride !== undefined) {
+      entry.maxConcurrencyOverride = assertConcurrencyInt(
+        val.maxConcurrencyOverride,
+        `builtinProfileOverrides["${trimmedKey}"].maxConcurrencyOverride`,
+      );
+    }
+    if (val.fallbackProfileIds !== undefined) {
+      entry.fallbackProfileIds = assertSafeStringList(
+        val.fallbackProfileIds,
+        `builtinProfileOverrides["${trimmedKey}"].fallbackProfileIds`,
+        16,
+        64,
+      );
+    }
+    if (
+      Object.hasOwn(out, trimmedKey) &&
+      JSON.stringify(out[trimmedKey]) !== JSON.stringify(entry)
+    ) {
+      throw new Error(
+        `Invalid builtinProfileOverrides: conflicting values for duplicate key "${trimmedKey}".`,
+      );
+    }
+    out[trimmedKey] = entry;
+  }
+  return out;
+}
+
+export function assertWorkerProfilesUpdateInput(
+  raw: unknown,
+): WorkerProfilesUpdateInput {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid worker profiles update: expected plain object.');
+  }
+  assertAllowedKeys(raw, VALID_PROFILES_UPDATE_KEYS, 'worker profiles update');
+
+  const out: {
+    routingPolicy?: WorkerRoutingPolicy;
+    customProfiles?: readonly WorkerProfile[];
+    builtinProfileOverrides?: Readonly<
+      Record<string, WorkerBuiltinProfileOverride>
+    >;
+  } = {};
+
+  if (raw.routingPolicy !== undefined) {
+    out.routingPolicy = assertWorkerRoutingPolicy(raw.routingPolicy);
+  }
+  if (raw.customProfiles !== undefined) {
+    if (
+      !Array.isArray(raw.customProfiles) ||
+      raw.customProfiles.length > MAX_CUSTOM_PROFILES
+    ) {
+      throw new Error(
+        `Invalid customProfiles: expected array (<= ${MAX_CUSTOM_PROFILES} items).`,
+      );
+    }
+    out.customProfiles = raw.customProfiles.map((item, idx) =>
+      assertWorkerProfile(item, `customProfiles[${idx}]`),
+    );
+  }
+  if (raw.builtinProfileOverrides !== undefined) {
+    out.builtinProfileOverrides = assertBuiltinProfileOverrides(
+      raw.builtinProfileOverrides,
+    );
+  }
+  return out;
+}
+
+/**
+ * Defense-in-depth projection guaranteeing only Renderer-safe public probe fields
+ * cross the Electron IPC boundary (never `resolvedExecutable` or host paths).
+ */
+export function sanitizePublicExternalWorkerProbe(
+  raw: unknown,
+): ExternalWorkerProbePublic | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  if (
+    typeof raw.backendId !== 'string' ||
+    !VALID_EXTERNAL_BACKENDS.has(raw.backendId as ExternalBackendId)
+  ) {
+    return undefined;
+  }
+  const authStatus: ExternalWorkerProbePublic['authStatus'] =
+    typeof raw.authStatus === 'string' &&
+    VALID_AUTH_STATUSES.has(
+      raw.authStatus as ExternalWorkerProbePublic['authStatus'],
+    )
+      ? (raw.authStatus as ExternalWorkerProbePublic['authStatus'])
+      : 'unknown';
+  const version =
+    typeof raw.version === 'string' && raw.version.trim()
+      ? raw.version.trim()
+      : undefined;
+  const reason =
+    typeof raw.reason === 'string' && raw.reason.trim()
+      ? raw.reason.trim()
+      : undefined;
+  const checkedAt =
+    typeof raw.checkedAt === 'string' && raw.checkedAt.trim()
+      ? raw.checkedAt.trim()
+      : new Date().toISOString();
+
+  return {
+    backendId: raw.backendId as ExternalBackendId,
+    available: Boolean(raw.available),
+    healthy: Boolean(raw.healthy),
+    ...(version ? { version } : {}),
+    authStatus,
+    supportsDynamicModel: Boolean(raw.supportsDynamicModel),
+    supportsEffort: Boolean(raw.supportsEffort),
+    ...(reason ? { reason } : {}),
+    checkedAt,
+  };
+}
+
+export function assertSwarmStartInput(raw: unknown): SwarmStartInput {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid startSwarm input: expected plain object.');
+  }
+  assertAllowedKeys(raw, VALID_SWARM_START_KEYS, 'startSwarm input');
+  const goal = assertNonEmptyTrimmedString(raw.goal, 'goal', 32_000);
+  let mode: SwarmMode | undefined;
+  if (raw.mode !== undefined) {
+    if (
+      typeof raw.mode !== 'string' ||
+      !VALID_SWARM_MODES.has(raw.mode as SwarmMode)
+    ) {
+      throw new Error('Invalid mode: expected "direct-worker" or "team".');
+    }
+    mode = raw.mode as SwarmMode;
+  }
+  const title = assertOptionalTrimmedString(raw.title, 'title', 120);
+  const sourceConversationId = assertOptionalTrimmedString(
+    raw.sourceConversationId,
+    'sourceConversationId',
+    160,
+  );
+  const workspacePath = assertOptionalTrimmedString(
+    raw.workspacePath,
+    'workspacePath',
+    2_048,
+  );
+  const profileId = assertOptionalTrimmedString(
+    raw.profileId,
+    'profileId',
+    128,
+  );
+  const model = assertOptionalTrimmedString(raw.model, 'model', 256);
+  const reasoningEffort = assertOptionalEffortToken(
+    raw.reasoningEffort,
+    'reasoningEffort',
+  );
+  let variant: string | undefined;
+  if (raw.variant !== undefined) {
+    if (typeof raw.variant !== 'string' || raw.variant.length > 64) {
+      throw new Error('Invalid variant: expected string.');
+    }
+    variant = raw.variant;
+  }
+  let access: WorkerAccessMode | undefined;
+  if (raw.access !== undefined) {
+    if (
+      typeof raw.access !== 'string' ||
+      !VALID_ACCESS_MODES.has(raw.access as WorkerAccessMode)
+    ) {
+      throw new Error('Invalid access: expected "read" or "read-write".');
+    }
+    access = raw.access as WorkerAccessMode;
+  }
+  let workspace: SwarmWorkspaceKind | undefined;
+  if (raw.workspace !== undefined) {
+    if (
+      typeof raw.workspace !== 'string' ||
+      !VALID_SWARM_WORKSPACES.has(raw.workspace as SwarmWorkspaceKind)
+    ) {
+      throw new Error('Invalid workspace: expected "inherit" or "share".');
+    }
+    workspace = raw.workspace as SwarmWorkspaceKind;
+  }
+  let priority: SwarmPriority | undefined;
+  if (raw.priority !== undefined) {
+    if (
+      typeof raw.priority !== 'string' ||
+      !VALID_SWARM_PRIORITIES.has(raw.priority as SwarmPriority)
+    ) {
+      throw new Error('Invalid priority.');
+    }
+    priority = raw.priority as SwarmPriority;
+  }
+  const workerName = assertOptionalWorkerName(raw.workerName, 'workerName');
+
+  return {
+    goal,
+    ...(mode ? { mode } : {}),
+    ...(title ? { title } : {}),
+    ...(sourceConversationId ? { sourceConversationId } : {}),
+    ...(workspacePath ? { workspacePath } : {}),
+    ...(profileId ? { profileId } : {}),
+    ...(model ? { model } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(variant !== undefined ? { variant } : {}),
+    ...(access ? { access } : {}),
+    ...(workspace ? { workspace } : {}),
+    ...(priority ? { priority } : {}),
+    ...(workerName ? { workerName } : {}),
+  };
+}
+
+export function assertSwarmMessagesQuery(
+  sinceSeq: unknown,
+  limit: unknown,
+): SwarmMessagesQuery {
+  const out: { since?: number; limit?: number } = {};
+  if (sinceSeq !== undefined) {
+    if (
+      typeof sinceSeq !== 'number' ||
+      !Number.isSafeInteger(sinceSeq) ||
+      sinceSeq < 0
+    ) {
+      throw new Error('Invalid sinceSeq: expected non-negative safe integer.');
+    }
+    out.since = sinceSeq;
+  }
+  if (limit !== undefined) {
+    if (
+      typeof limit !== 'number' ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 200
+    ) {
+      throw new Error('Invalid limit: expected integer between 1 and 200.');
+    }
+    out.limit = limit;
+  }
+  return out;
+}
+
+export function assertSwarmPostMessagePayload(
+  text: unknown,
+  options: unknown,
+): SwarmPostMessageInput {
+  const body = assertNonEmptyTrimmedString(text, 'text', 64_000);
+  if (options === undefined) {
+    return { text: body };
+  }
+  if (!isPlainRecord(options)) {
+    throw new Error('Invalid postSwarmMessage options: expected plain object.');
+  }
+  assertAllowedKeys(
+    options,
+    VALID_SWARM_POST_OPTION_KEYS,
+    'postSwarmMessage options',
+  );
+  const mentions =
+    options.mentions !== undefined
+      ? assertSafeStringList(options.mentions, 'options.mentions', 64, 64)
+      : undefined;
+  let kind: SwarmPostMessageInput['kind'];
+  if (options.kind !== undefined) {
+    if (
+      typeof options.kind !== 'string' ||
+      !VALID_SWARM_POST_KINDS.has(
+        options.kind as Extract<
+          SwarmMessageKind,
+          'post' | 'decision' | 'system'
+        >,
+      )
+    ) {
+      throw new Error('Invalid options.kind.');
+    }
+    kind = options.kind as SwarmPostMessageInput['kind'];
+  }
+  return {
+    text: body,
+    ...(mentions ? { mentions } : {}),
+    ...(kind ? { kind } : {}),
+  };
+}
+
+export function assertSwarmDeleteOptions(raw: unknown): {
+  readonly force?: boolean;
+} {
+  if (raw === undefined) return {};
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid deleteSwarm options: expected plain object.');
+  }
+  assertAllowedKeys(raw, new Set(['force']), 'deleteSwarm options');
+  if (raw.force !== undefined && typeof raw.force !== 'boolean') {
+    throw new Error('Invalid deleteSwarm.force: expected boolean.');
+  }
+  return raw.force !== undefined ? { force: raw.force } : {};
+}
+
+export function assertSwarmDecisionsOptions(raw: unknown): {
+  readonly pendingOnly?: boolean;
+} {
+  if (raw === undefined) return {};
+  if (!isPlainRecord(raw)) {
+    throw new Error('Invalid listSwarmDecisions options: expected object.');
+  }
+  assertAllowedKeys(
+    raw,
+    new Set(['pendingOnly']),
+    'listSwarmDecisions options',
+  );
+  if (raw.pendingOnly !== undefined && typeof raw.pendingOnly !== 'boolean') {
+    throw new Error('Invalid pendingOnly: expected boolean.');
+  }
+  return raw.pendingOnly !== undefined ? { pendingOnly: raw.pendingOnly } : {};
+}
+
+export function assertSwarmDecisionReply(decision: unknown): PermissionReply {
+  if (decision !== 'allow-once' && decision !== 'deny') {
+    throw new Error(
+      'Invalid Swarm decision reply: strictly expected "allow-once" or "deny".',
+    );
+  }
+  return decision;
+}

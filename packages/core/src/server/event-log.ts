@@ -568,6 +568,35 @@ export class CoreEventLog {
     return event;
   }
 
+  /**
+   * Fans out a live, high-frequency ephemeral event (e.g. `worker.occupancy.changed`) to
+   * connected SSE clients WITHOUT advancing the monotonic cursor, writing to `events.jsonl`,
+   * or evicting durable events (`message.delta`, `task.changed`, `swarm.*`) from the replay ring.
+   */
+  broadcastEphemeral(
+    payload: CoreEventPayload,
+    at = new Date().toISOString(),
+  ): void {
+    if (this.clients.size === 0) return;
+    const event: CoreEvent = {
+      ...payload,
+      cursor: this.currentCursor(),
+      at,
+    } as CoreEvent;
+    const frame = `data: ${JSON.stringify(event)}\n\n`;
+    for (const client of [...this.clients]) {
+      if (client.res.writableEnded || client.res.destroyed) {
+        this.detachClient(client);
+        continue;
+      }
+      try {
+        client.res.write(frame);
+      } catch {
+        this.detachClient(client);
+      }
+    }
+  }
+
   private validateReplayCursor(afterCursor: Cursor): number {
     const afterSeq = parseCursorSequence(afterCursor);
     if (afterSeq > this.seq) {
@@ -620,7 +649,11 @@ export class CoreEventLog {
    * Rejects ahead-of-head (409) or evicted (410) cursors instead of silently dropping events.
    * When omitted, starts at the live edge.
    */
-  attachSseClient(res: ServerResponse, afterCursor?: Cursor): () => void {
+  attachSseClient(
+    res: ServerResponse,
+    afterCursor?: Cursor,
+    initialEphemeralPayloads?: readonly CoreEventPayload[],
+  ): () => void {
     const replayAfterSeq =
       afterCursor !== undefined
         ? this.validateReplayCursor(afterCursor)
@@ -643,6 +676,24 @@ export class CoreEventLog {
         res.write(formatSseFrame(record.event));
         lastSentSeq = record.seq;
       });
+    }
+
+    if (initialEphemeralPayloads && initialEphemeralPayloads.length > 0) {
+      const now = new Date().toISOString();
+      const cursor = this.currentCursor();
+      for (const payload of initialEphemeralPayloads) {
+        if (res.writableEnded || res.destroyed) break;
+        const event: CoreEvent = {
+          ...payload,
+          cursor,
+          at: now,
+        } as CoreEvent;
+        try {
+          res.write(`data: ${JSON.stringify(event)}\n\n`);
+        } catch {
+          return () => undefined;
+        }
+      }
     }
 
     const heartbeat = setInterval(() => {

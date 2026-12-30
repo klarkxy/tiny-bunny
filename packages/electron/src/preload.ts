@@ -96,6 +96,7 @@ import type {
   DetailState,
   DetailTurnOver,
   EventSubscription,
+  ExternalWorkerProbePublic,
   FolderGrant,
   FolderRef,
   HistoryEntry,
@@ -105,6 +106,7 @@ import type {
   LibraryItem,
   MiniApp,
   MiniMaxModelSource,
+  PermissionReply,
   PermissionResponse,
   QuestionResponse,
   RealtimeChatBridge,
@@ -114,10 +116,22 @@ import type {
   Settings,
   SettingsChange,
   ShellState,
+  SwarmDecisionRecord,
+  SwarmDeleteResult,
+  SwarmMessage,
+  SwarmPostMessageInput,
+  SwarmSnapshot,
+  SwarmStartInput,
+  SwarmSummary,
   Task,
   TurnOverConfirmation,
   TurnOverResult,
   UpdateQueuedMessageInput,
+  WorkerConcurrencyConfig,
+  WorkerConcurrencyUpdateInput,
+  WorkerOccupancySnapshot,
+  WorkerProfilesResponse,
+  WorkerProfilesUpdateInput,
 } from '@tiny-bunny/shared-contract';
 import {
   contextBridge,
@@ -1192,6 +1206,101 @@ const bridge: BunnyBridge = {
 
   updateSettings(change: SettingsChange): Promise<Settings> {
     return ipcRenderer.invoke(IPC_CHANNELS.updateSettings, change);
+  },
+
+  listWorkerProfiles(): Promise<WorkerProfilesResponse> {
+    return ipcRenderer.invoke(IPC_CHANNELS.workersListProfiles);
+  },
+
+  updateWorkerProfiles(
+    input: WorkerProfilesUpdateInput,
+  ): Promise<WorkerProfilesResponse> {
+    return ipcRenderer.invoke(IPC_CHANNELS.workersUpdateProfiles, input);
+  },
+
+  getWorkerOccupancy(): Promise<WorkerOccupancySnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.workersGetOccupancy);
+  },
+
+  getWorkerConcurrency(): Promise<WorkerConcurrencyConfig> {
+    return ipcRenderer.invoke(IPC_CHANNELS.workersGetConcurrency);
+  },
+
+  updateWorkerConcurrency(
+    input: WorkerConcurrencyUpdateInput,
+  ): Promise<WorkerConcurrencyConfig> {
+    return ipcRenderer.invoke(IPC_CHANNELS.workersUpdateConcurrency, input);
+  },
+
+  listWorkerAdapters(): Promise<readonly ExternalWorkerProbePublic[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.workersListAdapters);
+  },
+
+  listSwarms(): Promise<readonly SwarmSummary[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmList);
+  },
+
+  startSwarm(input: SwarmStartInput): Promise<SwarmSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmStart, input);
+  },
+
+  getSwarm(id: string): Promise<SwarmSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmGet, id);
+  },
+
+  listSwarmMessages(
+    id: string,
+    sinceSeq?: number,
+    limit?: number,
+  ): Promise<readonly SwarmMessage[]> {
+    return ipcRenderer.invoke(
+      IPC_CHANNELS.swarmListMessages,
+      id,
+      sinceSeq,
+      limit,
+    );
+  },
+
+  postSwarmMessage(
+    id: string,
+    text: string,
+    options?: {
+      readonly mentions?: readonly string[];
+      readonly kind?: SwarmPostMessageInput['kind'];
+    },
+  ): Promise<SwarmMessage> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmPostMessage, id, text, options);
+  },
+
+  stopSwarm(id: string): Promise<SwarmSnapshot> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmStop, id);
+  },
+
+  deleteSwarm(
+    id: string,
+    options?: { readonly force?: boolean },
+  ): Promise<SwarmDeleteResult> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmDelete, id, options);
+  },
+
+  listSwarmDecisions(
+    id: string,
+    options?: { readonly pendingOnly?: boolean },
+  ): Promise<readonly SwarmDecisionRecord[]> {
+    return ipcRenderer.invoke(IPC_CHANNELS.swarmListDecisions, id, options);
+  },
+
+  replySwarmDecision(
+    swarmId: string,
+    decisionId: string,
+    decision: PermissionReply,
+  ): Promise<SwarmDecisionRecord> {
+    return ipcRenderer.invoke(
+      IPC_CHANNELS.swarmReplyDecision,
+      swarmId,
+      decisionId,
+      decision,
+    );
   },
 };
 

@@ -867,7 +867,10 @@ export async function runM1ServerVerify(
     const resumeSeq = parseCursorSequence(resumeCursor);
     const seenCursors = new Set<string>();
     let prevSeq = resumeSeq;
-    for (const evt of sse2.events) {
+    const durableEvents = sse2.events.filter(
+      (evt) => evt.type !== 'worker.occupancy.changed',
+    );
+    for (const evt of durableEvents) {
       assert.ok(
         !seenCursors.has(evt.cursor),
         `Duplicate cursor replayed: ${evt.cursor}`,
@@ -880,6 +883,20 @@ export async function runM1ServerVerify(
         `Gap or out-of-order cursor: expected ${prevSeq + 1}, got ${curSeq}`,
       );
       prevSeq = curSeq;
+    }
+    const ephemeralOccupancyEvents = sse2.events.filter(
+      (evt) => evt.type === 'worker.occupancy.changed',
+    );
+    assert.ok(
+      ephemeralOccupancyEvents.length >= 1,
+      'Reconnected SSE client should receive an initial ephemeral worker.occupancy.changed snapshot',
+    );
+    for (const occEvt of ephemeralOccupancyEvents) {
+      assert.equal(
+        parseCursorSequence(occEvt.cursor),
+        prevSeq,
+        'Ephemeral occupancy frame must reuse current durable cursor without advancing seq',
+      );
     }
 
     // Confirm live streaming continues on the same reconnected SSE stream.

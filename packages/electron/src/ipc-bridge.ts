@@ -107,6 +107,17 @@ import {
   toCoreMcpUpdateInput,
 } from './mcp-config-prompt.js';
 import type { MiniAppViewManager } from './miniapp-view-manager.js';
+import {
+  assertSafePathSegment,
+  assertSwarmDecisionReply,
+  assertSwarmDecisionsOptions,
+  assertSwarmDeleteOptions,
+  assertSwarmMessagesQuery,
+  assertSwarmPostMessagePayload,
+  assertSwarmStartInput,
+  assertWorkerConcurrencyUpdateInput,
+  assertWorkerProfilesUpdateInput,
+} from './swarm-workers-validation.js';
 
 export interface IpcBridgeOptions {
   readonly coreManager: CoreManager;
@@ -4066,6 +4077,130 @@ export function registerIpcBridge(options: IpcBridgeOptions): () => void {
       (event) => {
         assertTrustedSender(event);
         return coreManager.listCliSandboxViolations();
+      },
+    ],
+    [
+      IPC_CHANNELS.workersListProfiles,
+      (event) => {
+        assertTrustedSender(event);
+        return coreManager.listWorkerProfiles();
+      },
+    ],
+    [
+      IPC_CHANNELS.workersUpdateProfiles,
+      (event, rawInput) => {
+        assertTrustedSender(event);
+        return coreManager.updateWorkerProfiles(
+          assertWorkerProfilesUpdateInput(rawInput),
+        );
+      },
+    ],
+    [
+      IPC_CHANNELS.workersGetOccupancy,
+      (event) => {
+        assertTrustedSender(event);
+        return coreManager.getWorkerOccupancy();
+      },
+    ],
+    [
+      IPC_CHANNELS.workersGetConcurrency,
+      (event) => {
+        assertTrustedSender(event);
+        return coreManager.getWorkerConcurrency();
+      },
+    ],
+    [
+      IPC_CHANNELS.workersUpdateConcurrency,
+      (event, rawInput) => {
+        assertTrustedSender(event);
+        return coreManager.updateWorkerConcurrency(
+          assertWorkerConcurrencyUpdateInput(rawInput),
+        );
+      },
+    ],
+    [
+      IPC_CHANNELS.workersListAdapters,
+      (event) => {
+        assertTrustedSender(event);
+        return coreManager.listWorkerAdapters();
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmList,
+      (event) => {
+        assertTrustedSender(event);
+        return coreManager.listSwarms();
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmStart,
+      (event, rawInput) => {
+        assertTrustedSender(event);
+        return coreManager.startSwarm(assertSwarmStartInput(rawInput));
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmGet,
+      (event, id) => {
+        assertTrustedSender(event);
+        return coreManager.getSwarm(assertSafePathSegment(id, 'swarmId'));
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmListMessages,
+      (event, id, sinceSeq, limit) => {
+        assertTrustedSender(event);
+        const safeId = assertSafePathSegment(id, 'swarmId');
+        const query = assertSwarmMessagesQuery(sinceSeq, limit);
+        return coreManager.listSwarmMessages(safeId, query);
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmPostMessage,
+      (event, id, text, options) => {
+        assertTrustedSender(event);
+        const safeId = assertSafePathSegment(id, 'swarmId');
+        const payload = assertSwarmPostMessagePayload(text, options);
+        return coreManager.postSwarmMessage(safeId, payload);
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmStop,
+      (event, id) => {
+        assertTrustedSender(event);
+        return coreManager.stopSwarm(assertSafePathSegment(id, 'swarmId'));
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmDelete,
+      (event, id, rawOptions) => {
+        assertTrustedSender(event);
+        const safeId = assertSafePathSegment(id, 'swarmId');
+        const opts = assertSwarmDeleteOptions(rawOptions);
+        return coreManager.deleteSwarm(safeId, opts);
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmListDecisions,
+      (event, id, rawOptions) => {
+        assertTrustedSender(event);
+        const safeId = assertSafePathSegment(id, 'swarmId');
+        const opts = assertSwarmDecisionsOptions(rawOptions);
+        return coreManager.listSwarmDecisions(safeId, opts);
+      },
+    ],
+    [
+      IPC_CHANNELS.swarmReplyDecision,
+      (event, swarmId, decisionId, decision) => {
+        assertTrustedSender(event);
+        const safeSwarmId = assertSafePathSegment(swarmId, 'swarmId');
+        const safeDecisionId = assertSafePathSegment(decisionId, 'decisionId');
+        const validReply = assertSwarmDecisionReply(decision);
+        return coreManager.replySwarmDecision(
+          safeSwarmId,
+          safeDecisionId,
+          validReply,
+        );
       },
     ],
   ];

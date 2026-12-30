@@ -3,9 +3,31 @@ import type {
   CoreEvent,
   DetailState,
   ShellState,
+  SwarmCoreEvent,
+  WorkerCoreEvent,
 } from '@tiny-bunny/shared-contract';
 
 export type MessageDeltaEvent = Extract<CoreEvent, { type: 'message.delta' }>;
+
+export function isWorkerCoreEvent(event: CoreEvent): event is WorkerCoreEvent {
+  return (
+    event.type === 'worker.occupancy.changed' ||
+    event.type === 'worker.task.state'
+  );
+}
+
+export function isSwarmCoreEvent(event: CoreEvent): event is SwarmCoreEvent {
+  return (
+    event.type === 'swarm.created' ||
+    event.type === 'swarm.updated' ||
+    event.type === 'swarm.deleted' ||
+    event.type === 'swarm.member.updated' ||
+    event.type === 'swarm.message.posted' ||
+    event.type === 'swarm.decision.created' ||
+    event.type === 'swarm.decision.resolved' ||
+    event.type === 'swarm.monitor.alert'
+  );
+}
 
 export function upsertById<T extends { id: string }>(
   list: readonly T[],
@@ -224,6 +246,17 @@ export function applyCoreEvent(
         ...state,
         notices: state.notices.filter((n) => n.id !== event.noticeId),
       };
+    case 'worker.occupancy.changed':
+    case 'worker.task.state':
+    case 'swarm.created':
+    case 'swarm.updated':
+    case 'swarm.deleted':
+    case 'swarm.member.updated':
+    case 'swarm.message.posted':
+    case 'swarm.decision.created':
+    case 'swarm.decision.resolved':
+    case 'swarm.monitor.alert':
+      return state;
   }
 }
 

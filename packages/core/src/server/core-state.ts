@@ -1293,6 +1293,7 @@ export class TinyBunnyCoreEngine {
   private readonly runtimeReplyBridgeOverride?: RuntimeReplyBridge;
   private readonly runtimeLifecycleBridgeOverride?: RuntimeLifecycleBridge;
   private readonly hostToolContributor?: CreateLocalRuntimeHostOptions['hostToolContributor'];
+  private workersEventsReady = false;
   private readonly cancellingTaskOverlays = new Map<
     string,
     {
@@ -1950,6 +1951,15 @@ export class TinyBunnyCoreEngine {
           );
         }
       },
+      schedulerOptions: {
+        onOccupancyChanged: (occupancy) => {
+          if (!this.workersEventsReady) return;
+          this.events.broadcastEphemeral({
+            type: 'worker.occupancy.changed',
+            occupancy,
+          });
+        },
+      },
     });
     this.swarm = new SwarmService({
       dataDir: this.dataDir,
@@ -1964,6 +1974,11 @@ export class TinyBunnyCoreEngine {
           | undefined,
       onCompletionReflow: (payload) =>
         this.handleSwarmCompletionReflow(payload),
+      onSwarmEvent: (event) => {
+        if (!this.workersEventsReady) return;
+        const { cursor: _ignoredCursor, at, ...payload } = event;
+        this.events.emit(payload, at);
+      },
     });
     this.settings.setOnSettingsReloaded((reloaded) => {
       if (reloaded.workers) {
@@ -2091,6 +2106,7 @@ export class TinyBunnyCoreEngine {
     this.scheduleHistoryArchiveTask(() =>
       this.archiveActiveSegmentsBestEffort(),
     );
+    this.workersEventsReady = true;
   }
 
   private loadRuntimeSessionBindings(): void {
@@ -4210,7 +4226,7 @@ export class TinyBunnyCoreEngine {
     ) {
       return {
         ...task,
-        state: 'running',
+        state: 'cancelling',
         label: '正在停止…',
         canStop: false,
         updatedAt: cancellingOverlay.at,
@@ -17037,7 +17053,8 @@ export class TinyBunnyCoreEngine {
     if (
       initialTask.state === 'running' ||
       initialTask.state === 'queued' ||
-      initialTask.state === 'waiting'
+      initialTask.state === 'waiting' ||
+      initialTask.state === 'cancelling'
     ) {
       const stopToken = Symbol('stop-task');
       const overlayEntry: {
@@ -17106,7 +17123,8 @@ export class TinyBunnyCoreEngine {
         if (
           currentTask.state !== 'running' &&
           currentTask.state !== 'queued' &&
-          currentTask.state !== 'waiting'
+          currentTask.state !== 'waiting' &&
+          currentTask.state !== 'cancelling'
         ) {
           this.syncNativeBunnyOccupancyMirror();
           return;
@@ -17383,7 +17401,8 @@ export class TinyBunnyCoreEngine {
           !t.stateUnknown &&
           (t.state === 'running' ||
             t.state === 'queued' ||
-            t.state === 'waiting'),
+            t.state === 'waiting' ||
+            t.state === 'cancelling'),
       )
       .map((t) => t.id);
 
@@ -17405,7 +17424,8 @@ export class TinyBunnyCoreEngine {
         !taskBefore ||
         (taskBefore.state !== 'running' &&
           taskBefore.state !== 'queued' &&
-          taskBefore.state !== 'waiting')
+          taskBefore.state !== 'waiting' &&
+          taskBefore.state !== 'cancelling')
       ) {
         continue;
       }
@@ -17427,7 +17447,8 @@ export class TinyBunnyCoreEngine {
       if (
         currentTask.state !== 'running' &&
         currentTask.state !== 'queued' &&
-        currentTask.state !== 'waiting'
+        currentTask.state !== 'waiting' &&
+        currentTask.state !== 'cancelling'
       ) {
         continue;
       }

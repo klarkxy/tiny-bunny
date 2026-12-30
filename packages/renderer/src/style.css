@@ -1401,6 +1401,7 @@
   }
 
   .row i[data-state="waiting"],
+  .row i[data-state="cancelling"],
   .row i[data-state="failed"] {
     color: var(--amber);
   }

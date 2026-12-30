@@ -98,6 +98,8 @@ const KNOWN_ASSIGNMENT_STATES = new Set([
   'waiting',
   'waiting_approval',
   'waiting_answer',
+  'cancelling',
+  'canceling',
   'completed',
   'done',
   'stopped',
@@ -130,6 +132,9 @@ export function mapNativeStateToTaskState(rawState: string | undefined): {
     case 'waiting_approval':
     case 'waiting_answer':
       return { state: 'waiting', unknown: false };
+    case 'cancelling':
+    case 'canceling':
+      return { state: 'cancelling', unknown: false };
     case 'completed':
     case 'done':
       return { state: 'completed', unknown: false };
@@ -197,6 +202,8 @@ export function formatTaskStateLabel(
       return '正在处理中';
     case 'waiting':
       return details.waitingDetail || '等你决定';
+    case 'cancelling':
+      return '正在停止…';
     case 'stopped':
       return '已停下';
     case 'failed':
