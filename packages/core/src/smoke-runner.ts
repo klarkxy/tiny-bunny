@@ -124,7 +124,10 @@ function snapshotDirMtime(targetPath: string): DirMtimeSnapshot {
   }
 }
 
-async function awaitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+async function awaitWithTimeout(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
@@ -146,7 +149,12 @@ function prepareProbeWorkspace(baseDir: string): {
 } {
   const workspaceGitRoot = path.join(baseDir, 'probe-git-repo');
   const workspaceNestedDir = path.join(workspaceGitRoot, 'packages', 'subpkg');
-  const skillDir = path.join(workspaceGitRoot, '.agents', 'skills', 'probe-workspace-skill');
+  const skillDir = path.join(
+    workspaceGitRoot,
+    '.agents',
+    'skills',
+    'probe-workspace-skill',
+  );
   const standaloneNoGitDir = path.join(baseDir, 'probe-no-git-dir');
 
   mkdirSync(path.join(workspaceGitRoot, '.git'), { recursive: true });
@@ -181,7 +189,9 @@ async function listNativeToolNamesForSession(
 ): Promise<string[]> {
   const session = await runtime.host.apiHost.getSessionById(sessionId);
   if (!session) {
-    throw new Error(`Session not found when inspecting tool sources: ${sessionId}`);
+    throw new Error(
+      `Session not found when inspecting tool sources: ${sessionId}`,
+    );
   }
   const sources = await runtime.host.apiHost.buildOwnerTurnToolSources({
     session,
@@ -202,7 +212,11 @@ async function probeCustomAgentModelOverride(
   const requestedOverrideModel = 'minimax/MiniMax-M2.7';
 
   // Materialize a custom agent directory inside the isolated dataDir.
-  const customAgentDir = path.join(desktopHost.dataDir, 'agents', customAgentName);
+  const customAgentDir = path.join(
+    desktopHost.dataDir,
+    'agents',
+    customAgentName,
+  );
   mkdirSync(customAgentDir, { recursive: true });
   writeFileSync(
     path.join(customAgentDir, 'agent.md'),
@@ -230,11 +244,13 @@ async function probeCustomAgentModelOverride(
     });
     customAgentRegistered = resp.ok || resp.status === 409;
   } catch {
-    const existing = await desktopHost.host.apiHost.agentRoutes.getLocalAgent(customAgentName);
+    const existing =
+      await desktopHost.host.apiHost.agentRoutes.getLocalAgent(customAgentName);
     customAgentRegistered = Boolean(existing);
   }
   if (!customAgentRegistered) {
-    const existing = await desktopHost.host.apiHost.agentRoutes.getLocalAgent(customAgentName);
+    const existing =
+      await desktopHost.host.apiHost.agentRoutes.getLocalAgent(customAgentName);
     customAgentRegistered = Boolean(existing);
   }
 
@@ -299,10 +315,9 @@ async function probeCustomAgentModelOverride(
  * 3. Probes Finding 2 (custom agent.md model vs global taskModel override)
  * 4. Probes Finding 3 (.agents/skills walkUp discovery + cli vs desktop capabilityProfile diff)
  */
-export async function runProbe(options: {
-  readonly dataDir?: string;
-  readonly jsonOut?: string;
-} = {}): Promise<ProbeReport> {
+export async function runProbe(
+  options: { readonly dataDir?: string; readonly jsonOut?: string } = {},
+): Promise<ProbeReport> {
   const baseDataDir = resolveIsolatedDataDir(options.dataDir);
   const desktopDataDir = path.join(baseDataDir, 'desktop');
   const cliDataDir = path.join(baseDataDir, 'cli');
@@ -325,7 +340,9 @@ export async function runProbe(options: {
     const bunnySpaces = await desktopHost.cliService.listBunnySpaces();
 
     // Finding 1: MiniApp surface & Bunny native tools under desktop host
-    const desktopHasMiniAppApplication = Boolean(desktopHost.host.application?.miniApps);
+    const desktopHasMiniAppApplication = Boolean(
+      desktopHost.host.application?.miniApps,
+    );
     let desktopMiniAppsListedCount: number | null = null;
     let desktopMiniAppListError: string | undefined;
     if (desktopHost.host.application?.miniApps) {
@@ -343,7 +360,8 @@ export async function runProbe(options: {
       bunnyRoot.agentName,
       true,
     );
-    const desktopDiagnosticsSummary = await desktopHost.cliService.getRuntimeDiagnostics();
+    const desktopDiagnosticsSummary =
+      await desktopHost.cliService.getRuntimeDiagnostics();
 
     // Finding 2: custom agent.md model vs global taskModel override
     const finding2 = await probeCustomAgentModelOverride(
@@ -357,18 +375,21 @@ export async function runProbe(options: {
       workspaceDir: workspace.workspaceNestedDir,
       title: 'probe-skills-nested',
     });
-    const nestedSessionId = nestedTaskSession.sessionId ?? nestedTaskSession.session?.sessionId;
+    const nestedSessionId =
+      nestedTaskSession.sessionId ?? nestedTaskSession.session?.sessionId;
     const nestedSkillsResp = await desktopHost.cliService.listRuntimeSkills({
       agentName: 'mavis',
       ...(nestedSessionId ? { sessionId: nestedSessionId } : {}),
       workspaceDir: workspace.workspaceNestedDir,
       includePluginSkills: true,
     });
-    const standaloneSkillsResp = await desktopHost.cliService.listRuntimeSkills({
-      agentName: 'mavis',
-      workspaceDir: workspace.standaloneNoGitDir,
-      includePluginSkills: true,
-    });
+    const standaloneSkillsResp = await desktopHost.cliService.listRuntimeSkills(
+      {
+        agentName: 'mavis',
+        workspaceDir: workspace.standaloneNoGitDir,
+        includePluginSkills: true,
+      },
+    );
 
     const nestedWorkspaceSkillNames = (nestedSkillsResp.skills ?? [])
       .map((s) => s.name)
@@ -380,7 +401,12 @@ export async function runProbe(options: {
       .sort();
 
     const desktopMavisTools = nestedSessionId
-      ? await listNativeToolNamesForSession(desktopHost, nestedSessionId, 'mavis', true)
+      ? await listNativeToolNamesForSession(
+          desktopHost,
+          nestedSessionId,
+          'mavis',
+          true,
+        )
       : [];
 
     // Close desktop host before opening CLI host in the same process (clean config singleton reset).
@@ -392,13 +418,16 @@ export async function runProbe(options: {
       profile: 'cli',
       defaultWorkspaceDir: workspace.workspaceNestedDir,
     });
-    const cliHasMiniAppApplication = Boolean(cliHost.host.application?.miniApps);
+    const cliHasMiniAppApplication = Boolean(
+      cliHost.host.application?.miniApps,
+    );
     const cliTaskSession = await cliHost.cliService.createSession({
       name: 'mavis',
       workspaceDir: workspace.workspaceNestedDir,
       title: 'probe-skills-cli',
     });
-    const cliSessionId = cliTaskSession.sessionId ?? cliTaskSession.session?.sessionId;
+    const cliSessionId =
+      cliTaskSession.sessionId ?? cliTaskSession.session?.sessionId;
     const cliSkillsResp = await cliHost.cliService.listRuntimeSkills({
       agentName: 'mavis',
       ...(cliSessionId ? { sessionId: cliSessionId } : {}),
@@ -410,7 +439,12 @@ export async function runProbe(options: {
       .filter((name): name is string => typeof name === 'string')
       .sort();
     const cliMavisTools = cliSessionId
-      ? await listNativeToolNamesForSession(cliHost, cliSessionId, 'mavis', false)
+      ? await listNativeToolNamesForSession(
+          cliHost,
+          cliSessionId,
+          'mavis',
+          false,
+        )
       : [];
 
     const userMinimaxAfter = snapshotDirMtime(userMinimaxPath);
@@ -459,7 +493,9 @@ export async function runProbe(options: {
         nestedWorkspaceDiscoveredProbeSkill: nestedWorkspaceSkillNames.includes(
           'probe-workspace-skill',
         ),
-        standaloneDirDiscoveredProbeSkill: standaloneSkillNames.includes('probe-workspace-skill'),
+        standaloneDirDiscoveredProbeSkill: standaloneSkillNames.includes(
+          'probe-workspace-skill',
+        ),
         nestedWorkspaceSkillNames,
         desktopNativeToolNames: desktopMavisTools,
         cliNativeToolNames: cliMavisTools,
@@ -467,7 +503,10 @@ export async function runProbe(options: {
         cliOnlyTools: setDiff(cliMavisTools, desktopMavisTools),
         desktopRuntimeSkillNames: nestedWorkspaceSkillNames,
         cliRuntimeSkillNames,
-        desktopOnlySkills: setDiff(nestedWorkspaceSkillNames, cliRuntimeSkillNames),
+        desktopOnlySkills: setDiff(
+          nestedWorkspaceSkillNames,
+          cliRuntimeSkillNames,
+        ),
         cliOnlySkills: setDiff(cliRuntimeSkillNames, nestedWorkspaceSkillNames),
       },
     };
@@ -524,7 +563,9 @@ function extractFrameUpdate(frame: SessionStreamFrameView): {
       | undefined;
     if (chunk && typeof chunk === 'object') {
       const content = chunk.msg_content ?? chunk.msgContent ?? chunk.content;
-      const toolCalls = (chunk.tool_calls ?? chunk.toolCalls) as unknown[] | undefined;
+      const toolCalls = (chunk.tool_calls ?? chunk.toolCalls) as
+        | unknown[]
+        | undefined;
       const toolNames = Array.isArray(toolCalls)
         ? toolCalls
             .map((tc) =>
@@ -540,7 +581,9 @@ function extractFrameUpdate(frame: SessionStreamFrameView): {
             .filter(Boolean)
         : undefined;
       return {
-        ...(typeof content === 'string' && content.length > 0 ? { textDelta: content } : {}),
+        ...(typeof content === 'string' && content.length > 0
+          ? { textDelta: content }
+          : {}),
         ...(toolNames && toolNames.length > 0 ? { toolNames } : {}),
       };
     }
@@ -548,11 +591,16 @@ function extractFrameUpdate(frame: SessionStreamFrameView): {
 
   // Full agent message (type === 2 or 'agent_message')
   if (event.type === 2 || event.type === 'agent_message') {
-    const msg = (event.agent_message ?? event.agentMessage) as Record<string, unknown> | undefined;
+    const msg = (event.agent_message ?? event.agentMessage) as
+      | Record<string, unknown>
+      | undefined;
     if (msg && typeof msg === 'object' && msg.role === 'assistant') {
       const content = msg.msg_content ?? msg.msgContent ?? msg.content;
       if (msg.finish_reason === 'error' || msg.finishReason === 'error') {
-        return { error: typeof content === 'string' ? content : 'Assistant turn failed' };
+        return {
+          error:
+            typeof content === 'string' ? content : 'Assistant turn failed',
+        };
       }
       if (typeof content === 'string' && content.trim()) {
         return { finalAssistantText: content };
@@ -609,7 +657,9 @@ export async function runWish(options: WishRunOptions): Promise<WishRunResult> {
 
   try {
     console.log(`[tiny-bunny] isolated dataDir: ${runtime.dataDir}`);
-    console.log('[tiny-bunny] configuring MiniMax BYOK key (secret redacted)...');
+    console.log(
+      '[tiny-bunny] configuring MiniMax BYOK key (secret redacted)...',
+    );
     await runtime.cliService.upsertMiniMaxApiKey({
       apiKey,
       saveAndUse: true,
@@ -617,31 +667,44 @@ export async function runWish(options: WishRunOptions): Promise<WishRunResult> {
     const modelSource = await runtime.cliService.getMiniMaxModelSource();
     console.log(`[tiny-bunny] minimaxModelSource=${modelSource}`);
 
-    const { agentName, mainSessionId } = await runtime.cliService.getBunnyRoot();
-    console.log(`[tiny-bunny] Bunny root ready: agent=${agentName}, mainSessionId=${mainSessionId}`);
+    const { agentName, mainSessionId } =
+      await runtime.cliService.getBunnyRoot();
+    console.log(
+      `[tiny-bunny] Bunny root ready: agent=${agentName}, mainSessionId=${mainSessionId}`,
+    );
 
     if (options.model) {
       const slash = options.model.indexOf('/');
       if (slash <= 0 || slash === options.model.length - 1) {
-        throw new Error(`--model must use <providerId>/<modelId> format, got: ${options.model}`);
+        throw new Error(
+          `--model must use <providerId>/<modelId> format, got: ${options.model}`,
+        );
       }
       const providerId = options.model.slice(0, slash);
       const modelId = options.model.slice(slash + 1);
-      await runtime.cliService.selectModel({ providerId, modelId, sessionId: mainSessionId });
+      await runtime.cliService.selectModel({
+        providerId,
+        modelId,
+        sessionId: mainSessionId,
+      });
       console.log(`[tiny-bunny] selected model: ${providerId}/${modelId}`);
     }
 
     // Stream global events in the background to observe assignment dispatch & completion.
     eventPump = (async () => {
       try {
-        for await (const event of runtime.cliService.watchEvents(eventAbort.signal)) {
+        for await (const event of runtime.cliService.watchEvents(
+          eventAbort.signal,
+        )) {
           if (
             event.type === 'assignment.updated' ||
             event.type === 'workline.updated' ||
             event.type.includes('permission') ||
             event.type.includes('questionnaire')
           ) {
-            console.log(`[event] ${event.type}: ${JSON.stringify(event.payload)}`);
+            console.log(
+              `[event] ${event.type}: ${JSON.stringify(event.payload)}`,
+            );
           }
         }
       } catch {
@@ -695,14 +758,20 @@ export async function runWish(options: WishRunOptions): Promise<WishRunResult> {
 
     // Check dispatched tasks and wait until open assignments settle (up to timeoutMs).
     const deadline = Date.now() + timeoutMs;
-    let openAssignments = await runtime.cliService.listBunnyOpenAssignments(agentName, 20);
+    let openAssignments = await runtime.cliService.listBunnyOpenAssignments(
+      agentName,
+      20,
+    );
     if (openAssignments.length > 0) {
       console.log(
         `[tiny-bunny] ${openAssignments.length} open assignment(s) dispatched; waiting for completion/report (timeout=${timeoutMs}ms)...`,
       );
       while (openAssignments.length > 0 && Date.now() < deadline) {
         await sleep(2_000);
-        openAssignments = await runtime.cliService.listBunnyOpenAssignments(agentName, 20);
+        openAssignments = await runtime.cliService.listBunnyOpenAssignments(
+          agentName,
+          20,
+        );
       }
       // Allow a brief grace window for Bunny's final report-back turn to flush.
       if (openAssignments.length === 0) {
@@ -710,14 +779,22 @@ export async function runWish(options: WishRunOptions): Promise<WishRunResult> {
       }
     }
 
-    const dispatched = await runtime.cliService.listDispatchedTaskSessions([mainSessionId], 20);
-    const messagesResp = await runtime.cliService.getMessages({ id: mainSessionId, limit: 20 });
+    const dispatched = await runtime.cliService.listDispatchedTaskSessions(
+      [mainSessionId],
+      20,
+    );
+    const messagesResp = await runtime.cliService.getMessages({
+      id: mainSessionId,
+      limit: 20,
+    });
     const latestAssistant = [...(messagesResp.messages ?? [])]
       .reverse()
       .find((m) => m.role === 'assistant' && m.msgContent?.trim());
 
     const assistantText =
-      latestAssistant?.msgContent?.trim() || lastFullAssistantText || streamedText;
+      latestAssistant?.msgContent?.trim() ||
+      lastFullAssistantText ||
+      streamedText;
 
     console.log('\n[tiny-bunny] === WISH RUN SUMMARY ===');
     console.log(`[tiny-bunny] dispatched tasks: ${dispatched.length}`);
@@ -726,9 +803,16 @@ export async function runWish(options: WishRunOptions): Promise<WishRunResult> {
         `  - ${task.sessionId} | title=${task.title ?? '(untitled)'} | status=${task.status} | completion=${task.assignmentCompletionState ?? 'open'}`,
       );
     }
-    console.log(`[tiny-bunny] remaining open assignments: ${openAssignments.length}`);
-    if (latestAssistant?.msgContent && latestAssistant.msgContent !== streamedText) {
-      console.log('\n[tiny-bunny] latest Bunny message:\n' + latestAssistant.msgContent);
+    console.log(
+      `[tiny-bunny] remaining open assignments: ${openAssignments.length}`,
+    );
+    if (
+      latestAssistant?.msgContent &&
+      latestAssistant.msgContent !== streamedText
+    ) {
+      console.log(
+        '\n[tiny-bunny] latest Bunny message:\n' + latestAssistant.msgContent,
+      );
     }
 
     return {

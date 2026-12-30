@@ -21,10 +21,15 @@ import type {
 } from '@tiny-bunny/shared-contract';
 
 import type { CliChatService } from './cli-chat-service.js';
-import { HttpError, readJsonBody, validateSendConversationInput } from './validation.js';
+import {
+  HttpError,
+  readJsonBody,
+  validateSendConversationInput,
+} from './validation.js';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
@@ -37,12 +42,20 @@ function assertOnlyKeys(
   const allowedSet = new Set(allowed);
   for (const key of Object.keys(obj)) {
     if (!allowedSet.has(key)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', `Unexpected field "${key}" in ${label}.`);
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Unexpected field "${key}" in ${label}.`,
+      );
     }
   }
 }
 
-function requireNonEmptyString(value: unknown, field: string, maxLength = 4096): string {
+function requireNonEmptyString(
+  value: unknown,
+  field: string,
+  maxLength = 4096,
+): string {
   if (typeof value !== 'string') {
     throw new HttpError(400, 'VALIDATION_ERROR', `${field} must be a string.`);
   }
@@ -51,7 +64,11 @@ function requireNonEmptyString(value: unknown, field: string, maxLength = 4096):
     throw new HttpError(400, 'VALIDATION_ERROR', `${field} must not be empty.`);
   }
   if (trimmed.length > maxLength) {
-    throw new HttpError(400, 'VALIDATION_ERROR', `${field} exceeds maximum length (${maxLength}).`);
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${field} exceeds maximum length (${maxLength}).`,
+    );
   }
   return trimmed;
 }
@@ -65,7 +82,11 @@ function requireBoolean(value: unknown, field: string): boolean {
 
 function validatePlanIntent(raw: unknown): CliPlanIntent {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'clientIntent must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'clientIntent must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['kind'], 'clientIntent');
   if (raw.kind !== 'plan-entry' && raw.kind !== 'plan-exit') {
@@ -80,14 +101,21 @@ function validatePlanIntent(raw: unknown): CliPlanIntent {
 
 function validateReviewRequest(raw: unknown): CliReviewRequest {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'reviewRequest must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'reviewRequest must be an object.',
+    );
   }
   const kind = raw.kind;
   if (kind === 'uncommitted') {
     assertOnlyKeys(raw, ['kind', 'includeUntracked'], 'reviewRequest');
     return {
       kind: 'uncommitted',
-      includeUntracked: requireBoolean(raw.includeUntracked, 'reviewRequest.includeUntracked'),
+      includeUntracked: requireBoolean(
+        raw.includeUntracked,
+        'reviewRequest.includeUntracked',
+      ),
     };
   }
   if (kind === 'base' || kind === 'commit') {
@@ -101,7 +129,11 @@ function validateReviewRequest(raw: unknown): CliReviewRequest {
     assertOnlyKeys(raw, ['kind', 'instructions'], 'reviewRequest');
     return {
       kind: 'custom',
-      instructions: requireNonEmptyString(raw.instructions, 'reviewRequest.instructions', 4096),
+      instructions: requireNonEmptyString(
+        raw.instructions,
+        'reviewRequest.instructions',
+        4096,
+      ),
     };
   }
   throw new HttpError(
@@ -113,7 +145,11 @@ function validateReviewRequest(raw: unknown): CliReviewRequest {
 
 function validateCliChatSendInput(raw: unknown): CliChatSendInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Chat send body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Chat send body must be an object.',
+    );
   }
   const { clientIntent: rawIntent, reviewRequest: rawReview, ...baseRaw } = raw;
   if (rawIntent !== undefined && rawReview !== undefined) {
@@ -141,7 +177,11 @@ function validateCliChatSendInput(raw: unknown): CliChatSendInput {
 
 function validateGoalInput(raw: unknown): CliGoalInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Goal body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Goal body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['objective', 'tokenBudget'], 'goal');
   const objective = requireNonEmptyString(raw.objective, 'objective', 4096);
@@ -152,7 +192,11 @@ function validateGoalInput(raw: unknown): CliGoalInput {
       !Number.isSafeInteger(raw.tokenBudget) ||
       raw.tokenBudget <= 0
     ) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'tokenBudget must be a positive integer.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'tokenBudget must be a positive integer.',
+      );
     }
     tokenBudget = raw.tokenBudget;
   }
@@ -164,11 +208,17 @@ function validateGoalInput(raw: unknown): CliGoalInput {
 
 function validateGoalPatch(raw: unknown): CliGoalPatch {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Goal patch body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Goal patch body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['objective', 'tokenBudget', 'state'], 'goal patch');
   const objective =
-    raw.objective !== undefined ? requireNonEmptyString(raw.objective, 'objective', 4096) : undefined;
+    raw.objective !== undefined
+      ? requireNonEmptyString(raw.objective, 'objective', 4096)
+      : undefined;
   let tokenBudget: number | null | undefined;
   if (raw.tokenBudget === null) {
     tokenBudget = null;
@@ -189,11 +239,19 @@ function validateGoalPatch(raw: unknown): CliGoalPatch {
   let state: 'active' | 'paused' | undefined;
   if (raw.state !== undefined) {
     if (raw.state !== 'active' && raw.state !== 'paused') {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'state must be "active" or "paused".');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'state must be "active" or "paused".',
+      );
     }
     state = raw.state;
   }
-  if (objective === undefined && tokenBudget === undefined && state === undefined) {
+  if (
+    objective === undefined &&
+    tokenBudget === undefined &&
+    state === undefined
+  ) {
     throw new HttpError(
       400,
       'VALIDATION_ERROR',
@@ -209,13 +267,21 @@ function validateGoalPatch(raw: unknown): CliGoalPatch {
 
 function validateUpdateSessionInput(raw: unknown): CoreUpdateSessionInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Session patch body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Session patch body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['title', 'archived'], 'session patch');
   const title =
-    raw.title !== undefined ? requireNonEmptyString(raw.title, 'title', 256) : undefined;
+    raw.title !== undefined
+      ? requireNonEmptyString(raw.title, 'title', 256)
+      : undefined;
   const archived =
-    raw.archived !== undefined ? requireBoolean(raw.archived, 'archived') : undefined;
+    raw.archived !== undefined
+      ? requireBoolean(raw.archived, 'archived')
+      : undefined;
   if (title === undefined && archived === undefined) {
     throw new HttpError(
       400,
@@ -231,11 +297,17 @@ function validateUpdateSessionInput(raw: unknown): CoreUpdateSessionInput {
 
 function validateForkInput(raw: unknown): CliSessionForkInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Fork body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Fork body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['messageId', 'isolateWorktree'], 'fork');
   const messageId =
-    raw.messageId !== undefined ? requireNonEmptyString(raw.messageId, 'messageId', 256) : undefined;
+    raw.messageId !== undefined
+      ? requireNonEmptyString(raw.messageId, 'messageId', 256)
+      : undefined;
   const isolateWorktree =
     raw.isolateWorktree !== undefined
       ? requireBoolean(raw.isolateWorktree, 'isolateWorktree')
@@ -248,18 +320,29 @@ function validateForkInput(raw: unknown): CliSessionForkInput {
 
 function validateRewindPreviewInput(raw: unknown): CliSessionRewindInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Rewind preview body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Rewind preview body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['messageId', 'includeFileChanges'], 'rewind preview');
   return {
     messageId: requireNonEmptyString(raw.messageId, 'messageId', 256),
-    includeFileChanges: requireBoolean(raw.includeFileChanges, 'includeFileChanges'),
+    includeFileChanges: requireBoolean(
+      raw.includeFileChanges,
+      'includeFileChanges',
+    ),
   };
 }
 
 function validateRewindApplyInput(raw: unknown): CoreRewindApplyInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Rewind apply body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Rewind apply body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['previewId'], 'rewind apply');
   return {
@@ -269,7 +352,11 @@ function validateRewindApplyInput(raw: unknown): CoreRewindApplyInput {
 
 function validateEditMessageInput(raw: unknown): CoreEditMessageInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Edit message body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Edit message body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['text'], 'edit message');
   return {
@@ -279,7 +366,11 @@ function validateEditMessageInput(raw: unknown): CoreEditMessageInput {
 
 function validateBtwInput(raw: unknown): CliBtwInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Side question body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Side question body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['text', 'requestId'], 'btw');
   return {
@@ -290,14 +381,22 @@ function validateBtwInput(raw: unknown): CliBtwInput {
 
 function validateChatFlag(raw: string): CliChatFlag {
   if (raw !== 'ptc' && raw !== 'promptSuggestion') {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'flag must be "ptc" or "promptSuggestion".');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'flag must be "ptc" or "promptSuggestion".',
+    );
   }
   return raw;
 }
 
 function validateSetChatFlagInput(raw: unknown): CoreSetChatFlagInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Flag body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Flag body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['enabled'], 'flag');
   return {
@@ -307,7 +406,11 @@ function validateSetChatFlagInput(raw: unknown): CoreSetChatFlagInput {
 
 function validateExecuteCommandInput(raw: unknown): CoreExecuteCommandInput {
   if (!isPlainObject(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Command execution body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Command execution body must be an object.',
+    );
   }
   assertOnlyKeys(raw, ['commandId', 'args'], 'command execution');
   const commandId = requireNonEmptyString(raw.commandId, 'commandId', 256);
@@ -325,11 +428,24 @@ export async function handleCliChatHttpRoute(args: {
   readonly url: URL;
   readonly cliChat: CliChatService;
   readonly decodeSegment: (raw: string) => string;
-  readonly sendJson: (res: ServerResponse, status: number, body: unknown) => void;
+  readonly sendJson: (
+    res: ServerResponse,
+    status: number,
+    body: unknown,
+  ) => void;
   readonly sendNoContent: (res: ServerResponse) => void;
 }): Promise<boolean> {
-  const { req, res, method, pathname, url, cliChat, decodeSegment, sendJson, sendNoContent } =
-    args;
+  const {
+    req,
+    res,
+    method,
+    pathname,
+    url,
+    cliChat,
+    decodeSegment,
+    sendJson,
+    sendNoContent,
+  } = args;
 
   if (!pathname.startsWith('/v1/cli/chat/')) {
     return false;
@@ -354,7 +470,7 @@ export async function handleCliChatHttpRoute(args: {
   // Flags
   let match = /^\/v1\/cli\/chat\/flags\/([^/]+)$/u.exec(pathname);
   if (match) {
-    const flag = validateChatFlag(decodeSegment(match[1]!));
+    const flag = validateChatFlag(decodeSegment(match[1]));
     if (method === 'GET') {
       sendJson(res, 200, await cliChat.getFlag(flag));
       return true;
@@ -369,7 +485,7 @@ export async function handleCliChatHttpRoute(args: {
   // Conversation-scoped routes
   match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/send$/u.exec(pathname);
   if (match && method === 'POST') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     const body = validateCliChatSendInput(await readJsonBody(req));
     sendJson(res, 200, await cliChat.send(id, body));
     return true;
@@ -377,14 +493,14 @@ export async function handleCliChatHttpRoute(args: {
 
   match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/plan$/u.exec(pathname);
   if (match && method === 'GET') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     sendJson(res, 200, await cliChat.getPlan(id));
     return true;
   }
 
   match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/goal$/u.exec(pathname);
   if (match) {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     if (method === 'GET') {
       sendJson(res, 200, await cliChat.getGoal(id));
       return true;
@@ -396,10 +512,12 @@ export async function handleCliChatHttpRoute(args: {
     }
   }
 
-  match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/goal\/([^/]+)$/u.exec(pathname);
+  match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/goal\/([^/]+)$/u.exec(
+    pathname,
+  );
   if (match) {
-    const id = decodeSegment(match[1]!);
-    const goalId = decodeSegment(match[2]!);
+    const id = decodeSegment(match[1]);
+    const goalId = decodeSegment(match[2]);
     if (method === 'PATCH') {
       const body = validateGoalPatch(await readJsonBody(req));
       sendJson(res, 200, await cliChat.updateGoal(id, goalId, body));
@@ -414,37 +532,41 @@ export async function handleCliChatHttpRoute(args: {
 
   match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/usage$/u.exec(pathname);
   if (match && method === 'GET') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     sendJson(res, 200, await cliChat.getUsage(id));
     return true;
   }
 
   match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/btw$/u.exec(pathname);
   if (match && method === 'POST') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     const body = validateBtwInput(await readJsonBody(req));
     sendJson(res, 200, await cliChat.askBtw(id, body));
     return true;
   }
 
-  match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/btw\/([^/]+)$/u.exec(pathname);
+  match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/btw\/([^/]+)$/u.exec(
+    pathname,
+  );
   if (match && method === 'GET') {
-    const id = decodeSegment(match[1]!);
-    const btwId = decodeSegment(match[2]!);
+    const id = decodeSegment(match[1]);
+    const btwId = decodeSegment(match[2]);
     sendJson(res, 200, await cliChat.getBtw(id, btwId));
     return true;
   }
 
   match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/commands$/u.exec(pathname);
   if (match && method === 'GET') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     sendJson(res, 200, await cliChat.listCommands(id));
     return true;
   }
 
-  match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/commands\/execute$/u.exec(pathname);
+  match = /^\/v1\/cli\/chat\/conversations\/([^/]+)\/commands\/execute$/u.exec(
+    pathname,
+  );
   if (match && method === 'POST') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     const body = validateExecuteCommandInput(await readJsonBody(req));
     sendJson(res, 200, await cliChat.executeCommand(id, body));
     return true;
@@ -453,22 +575,24 @@ export async function handleCliChatHttpRoute(args: {
   // Visible session-scoped routes
   match = /^\/v1\/cli\/chat\/sessions\/([^/]+)\/tree$/u.exec(pathname);
   if (match && method === 'GET') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     sendJson(res, 200, await cliChat.getSessionTree(id));
     return true;
   }
 
   match = /^\/v1\/cli\/chat\/sessions\/([^/]+)\/messages$/u.exec(pathname);
   if (match && method === 'GET') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     sendJson(res, 200, await cliChat.readSession(id));
     return true;
   }
 
-  match = /^\/v1\/cli\/chat\/sessions\/([^/]+)\/messages\/([^/]+)$/u.exec(pathname);
+  match = /^\/v1\/cli\/chat\/sessions\/([^/]+)\/messages\/([^/]+)$/u.exec(
+    pathname,
+  );
   if (match && method === 'PATCH') {
-    const id = decodeSegment(match[1]!);
-    const messageId = decodeSegment(match[2]!);
+    const id = decodeSegment(match[1]);
+    const messageId = decodeSegment(match[2]);
     const body = validateEditMessageInput(await readJsonBody(req));
     await cliChat.editMessage(id, messageId, body.text);
     sendNoContent(res);
@@ -477,15 +601,17 @@ export async function handleCliChatHttpRoute(args: {
 
   match = /^\/v1\/cli\/chat\/sessions\/([^/]+)\/fork$/u.exec(pathname);
   if (match && method === 'POST') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     const body = validateForkInput(await readJsonBody(req));
     sendJson(res, 200, await cliChat.forkSession(id, body));
     return true;
   }
 
-  match = /^\/v1\/cli\/chat\/sessions\/([^/]+)\/rewind\/preview$/u.exec(pathname);
+  match = /^\/v1\/cli\/chat\/sessions\/([^/]+)\/rewind\/preview$/u.exec(
+    pathname,
+  );
   if (match && method === 'POST') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     const body = validateRewindPreviewInput(await readJsonBody(req));
     sendJson(res, 200, await cliChat.previewRewind(id, body));
     return true;
@@ -493,7 +619,7 @@ export async function handleCliChatHttpRoute(args: {
 
   match = /^\/v1\/cli\/chat\/sessions\/([^/]+)\/rewind$/u.exec(pathname);
   if (match && method === 'POST') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     const body = validateRewindApplyInput(await readJsonBody(req));
     sendJson(res, 200, await cliChat.rewindSession(id, body.previewId));
     return true;
@@ -501,7 +627,7 @@ export async function handleCliChatHttpRoute(args: {
 
   match = /^\/v1\/cli\/chat\/sessions\/([^/]+)$/u.exec(pathname);
   if (match && method === 'PATCH') {
-    const id = decodeSegment(match[1]!);
+    const id = decodeSegment(match[1]);
     const body = validateUpdateSessionInput(await readJsonBody(req));
     sendJson(res, 200, await cliChat.updateSession(id, body));
     return true;

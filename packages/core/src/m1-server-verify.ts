@@ -14,7 +14,7 @@ import {
 import http from 'node:http';
 import { homedir } from 'node:os';
 import path from 'node:path';
-
+import { PermissionReply as RuntimePermissionReply } from '@mavis/protocol/local';
 import type { CoreSnapshot } from '@tiny-bunny/core-contract';
 import type {
   AttachmentRef,
@@ -31,25 +31,24 @@ import type {
   TurnOverConfirmation,
   TurnOverResult,
 } from '@tiny-bunny/shared-contract';
-import { PermissionReply as RuntimePermissionReply } from '@mavis/protocol/local';
 
 import { resolveIsolatedDataDir } from './data-dir.js';
 import { verifyAtomicWrite } from './fs/atomic-write-verify.js';
 import {
-  PureHistoryStore,
   extractPureHistoryEntries,
+  PureHistoryStore,
   sanitizeHistoryEntry,
 } from './history/index.js';
 import { renameWithRetry } from './server/event-log.js';
 import {
   CoreEventLog,
-  TinyBunnyCoreEngine,
   getIpcDescriptorPath,
   parseCursorSequence,
-  readIpcDescriptor,
-  startCoreServer,
   type RuntimeLifecycleBridge,
   type RuntimeReplyBridge,
+  readIpcDescriptor,
+  startCoreServer,
+  TinyBunnyCoreEngine,
 } from './server/index.js';
 
 interface RawHttpResult {
@@ -72,7 +71,9 @@ function rawHttpRequest(options: {
       options.body !== undefined &&
       !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
     ) {
-      headers['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
+      headers['Content-Length'] = String(
+        Buffer.byteLength(options.body, 'utf8'),
+      );
     }
     const req = http.request(
       {
@@ -84,7 +85,9 @@ function rawHttpRequest(options: {
       },
       (res) => {
         const chunks: Buffer[] = [];
-        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('data', (chunk) =>
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)),
+        );
         res.on('end', () => {
           const body = Buffer.concat(chunks).toString('utf8');
           resolve({
@@ -108,7 +111,10 @@ function rawHttpRequest(options: {
 
 interface SseStreamHandle {
   readonly events: CoreEvent[];
-  waitFor(predicate: (events: readonly CoreEvent[]) => boolean, timeoutMs?: number): Promise<void>;
+  waitFor(
+    predicate: (events: readonly CoreEvent[]) => boolean,
+    timeoutMs?: number,
+  ): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -140,7 +146,9 @@ function openSseStream(options: {
       },
       (res) => {
         if (res.statusCode !== 200) {
-          reject(new Error(`SSE connection failed with HTTP ${res.statusCode}`));
+          reject(
+            new Error(`SSE connection failed with HTTP ${res.statusCode}`),
+          );
           res.resume();
           return;
         }
@@ -220,26 +228,32 @@ export interface M1VerifyReport {
   readonly checks: readonly string[];
 }
 
-export async function runM1ServerVerify(options: {
-  readonly dataDir?: string;
-  readonly keepDataDir?: boolean;
-} = {}): Promise<M1VerifyReport> {
+export async function runM1ServerVerify(
+  options: { readonly dataDir?: string; readonly keepDataDir?: boolean } = {},
+): Promise<M1VerifyReport> {
   const autoTemp = !options.dataDir;
-  const dataDir = resolveIsolatedDataDir(options.dataDir, `m1-verify-${Date.now()}`);
+  const dataDir = resolveIsolatedDataDir(
+    options.dataDir,
+    `m1-verify-${Date.now()}`,
+  );
   const checks: string[] = [];
   const pass = (label: string) => {
     checks.push(label);
     console.log(`[PASS] ${label}`);
   };
 
-  let server1 = await startCoreServer({
+  const server1 = await startCoreServer({
     dataDir,
     runtimeMode: 'offline',
   });
   let server2: Awaited<ReturnType<typeof startCoreServer>> | undefined;
 
   try {
-    const authHeaders = (token: string, port: number, extra: Record<string, string> = {}) => ({
+    const authHeaders = (
+      token: string,
+      port: number,
+      extra: Record<string, string> = {},
+    ) => ({
       Host: `127.0.0.1:${port}`,
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
@@ -248,7 +262,9 @@ export async function runM1ServerVerify(options: {
 
     // 1. ipc.json atomic write & structure
     verifyAtomicWrite(dataDir);
-    pass('Shared atomic text/JSON writer (parent mkdir, 0o600 mode, EPERM/EBUSY/EACCES retry, failure .tmp cleanup) verified');
+    pass(
+      'Shared atomic text/JSON writer (parent mkdir, 0o600 mode, EPERM/EBUSY/EACCES retry, failure .tmp cleanup) verified',
+    );
 
     const ipc = readIpcDescriptor(dataDir);
     assert.ok(ipc, 'ipc.json must exist after server startup');
@@ -258,8 +274,13 @@ export async function runM1ServerVerify(options: {
     assert.equal(ipc.origin, `http://127.0.0.1:${server1.port}`);
     assert.equal(ipc.ownerToken, server1.ownerToken);
     assert.ok(ipc.ownerToken.length >= 32, 'ownerToken must be high entropy');
-    assert.ok(!Number.isNaN(Date.parse(ipc.startedAt)), 'startedAt must be valid ISO timestamp');
-    pass('ipc.json atomic descriptor written with pid/port/origin/ownerToken/startedAt');
+    assert.ok(
+      !Number.isNaN(Date.parse(ipc.startedAt)),
+      'startedAt must be valid ISO timestamp',
+    );
+    pass(
+      'ipc.json atomic descriptor written with pid/port/origin/ownerToken/startedAt',
+    );
 
     // 2. Auth rejection (401)
     const noAuth = await rawHttpRequest({
@@ -293,10 +314,16 @@ export async function runM1ServerVerify(options: {
       headers: { Host: `127.0.0.1:${server1.port}` },
     });
     assert.equal(unauthEvents.status, 401);
-    pass('401 Unauthorized enforced on missing/wrong/query-param tokens across REST and SSE');
+    pass(
+      '401 Unauthorized enforced on missing/wrong/query-param tokens across REST and SSE',
+    );
 
     // 3. Host header & Origin forgery rejection (403)
-    for (const forgedHost of ['evil.example.com', '127.0.0.1.evil.com', '127.0.0.1:1']) {
+    for (const forgedHost of [
+      'evil.example.com',
+      '127.0.0.1.evil.com',
+      '127.0.0.1:1',
+    ]) {
       const forged = await rawHttpRequest({
         port: server1.port,
         method: 'GET',
@@ -306,7 +333,11 @@ export async function runM1ServerVerify(options: {
           Authorization: `Bearer ${server1.ownerToken}`,
         },
       });
-      assert.equal(forged.status, 403, `Expected 403 for forged Host ${forgedHost}`);
+      assert.equal(
+        forged.status,
+        403,
+        `Expected 403 for forged Host ${forgedHost}`,
+      );
     }
 
     const forgedOrigin = await rawHttpRequest({
@@ -331,7 +362,9 @@ export async function runM1ServerVerify(options: {
       },
     });
     assert.equal(localhostOk.status, 200);
-    pass('403 Forbidden enforced on forged Host and cross-origin Origin headers');
+    pass(
+      '403 Forbidden enforced on forged Host and cross-origin Origin headers',
+    );
 
     // 4. Clean initial snapshot (zero mock data, zero token leak)
     const snapRes = await rawHttpRequest({
@@ -341,7 +374,10 @@ export async function runM1ServerVerify(options: {
       headers: authHeaders(server1.ownerToken, server1.port),
     });
     assert.equal(snapRes.status, 200);
-    assert.ok(!snapRes.body.includes(server1.ownerToken), 'ownerToken must never appear in snapshot');
+    assert.ok(
+      !snapRes.body.includes(server1.ownerToken),
+      'ownerToken must never appear in snapshot',
+    );
     const snap = snapRes.json<CoreSnapshot>();
     assert.equal(snap.state.bunny.messages.length, 0);
     assert.equal(snap.state.board.tasks.length, 0);
@@ -369,7 +405,11 @@ export async function runM1ServerVerify(options: {
       headers: authHeaders(server1.ownerToken, server1.port),
       body: JSON.stringify({
         kind: 'preferences',
-        preferences: { theme: 'dark', keepInTray: true, history: { searchable: false } },
+        preferences: {
+          theme: 'dark',
+          keepInTray: true,
+          history: { searchable: false },
+        },
       }),
     });
     assert.equal(badHistory.status, 400);
@@ -427,7 +467,11 @@ export async function runM1ServerVerify(options: {
 
     // Legacy BYOK / custom-provider settings writes must be rejected now that CliAccountService owns all credentials.
     for (const legacyPayload of [
-      { kind: 'set-key', providerId: 'openai', value: 'sk-verify-secret-never-echo-998877' },
+      {
+        kind: 'set-key',
+        providerId: 'openai',
+        value: 'sk-verify-secret-never-echo-998877',
+      },
       { kind: 'remove-key', providerId: 'openai' },
       {
         kind: 'configure-provider',
@@ -466,10 +510,20 @@ export async function runM1ServerVerify(options: {
       }),
     });
     assert.equal(okGrant.status, 200);
-    assert.ok(!okGrant.body.includes(dataDir), 'Canonical host path must stay private in Core');
-    const granted = okGrant.json<Settings>().files.folders.find((g) => g.folder.id === 'f1');
-    assert.ok(granted && !Number.isNaN(Date.parse(granted.grantedAt)), 'Core must assign grantedAt');
-    pass('Settings & folder-grant runtime validation enforced (telemetry:false, legacy BYOK rejected, Core grantedAt)');
+    assert.ok(
+      !okGrant.body.includes(dataDir),
+      'Canonical host path must stay private in Core',
+    );
+    const granted = okGrant
+      .json<Settings>()
+      .files.folders.find((g) => g.folder.id === 'f1');
+    assert.ok(
+      granted && !Number.isNaN(Date.parse(granted.grantedAt)),
+      'Core must assign grantedAt',
+    );
+    pass(
+      'Settings & folder-grant runtime validation enforced (telemetry:false, legacy BYOK rejected, Core grantedAt)',
+    );
 
     // 6. MiniApp open (viewToken isolation), plugins staging, chat, turn-over
     const openRes = await rawHttpRequest({
@@ -488,7 +542,10 @@ export async function runM1ServerVerify(options: {
       path: '/v1/snapshot',
       headers: authHeaders(server1.ownerToken, server1.port),
     });
-    assert.ok(!snapAfterOpen.body.includes(viewToken), 'viewToken must never appear in ShellState');
+    assert.ok(
+      !snapAfterOpen.body.includes(viewToken),
+      'viewToken must never appear in ShellState',
+    );
 
     const stagePlugins = await rawHttpRequest({
       port: server1.port,
@@ -507,9 +564,15 @@ export async function runM1ServerVerify(options: {
         headers: authHeaders(server1.ownerToken, server1.port),
       })
     ).json<DetailState>();
-    const calBefore = detailBeforeTurnOver.plugins.find((p) => p.id === 'calendar');
+    const calBefore = detailBeforeTurnOver.plugins.find(
+      (p) => p.id === 'calendar',
+    );
     assert.equal(calBefore?.selected, true);
-    assert.equal(calBefore?.active, false, 'Staged plugin must not be active until turn-over');
+    assert.equal(
+      calBefore?.active,
+      false,
+      'Staged plugin must not be active until turn-over',
+    );
 
     const appChatRes = await rawHttpRequest({
       port: server1.port,
@@ -544,10 +607,18 @@ export async function runM1ServerVerify(options: {
         headers: authHeaders(server1.ownerToken, server1.port),
       })
     ).json<DetailState>();
-    const calAfter = detailAfterTurnOver.plugins.find((p) => p.id === 'calendar');
-    assert.equal(calAfter?.active, true, 'Staged plugin must become active after turn-over');
+    const calAfter = detailAfterTurnOver.plugins.find(
+      (p) => p.id === 'calendar',
+    );
+    assert.equal(
+      calAfter?.active,
+      true,
+      'Staged plugin must become active after turn-over',
+    );
     assert.equal(detailAfterTurnOver.messages.length, 0);
-    pass('MiniApp viewToken isolation, staged plugin activation on turn-over, and detail archiving verified');
+    pass(
+      'MiniApp viewToken isolation, staged plugin activation on turn-over, and detail archiving verified',
+    );
 
     // 7. Bunny send + noise injection + turn-over Pure History + case-insensitive search
     const wishRes = await rawHttpRequest({
@@ -656,7 +727,10 @@ export async function runM1ServerVerify(options: {
         headers: authHeaders(server1.ownerToken, server1.port),
       })
     ).json<HistoryEntry[]>();
-    assert.ok(lowerSearch.length >= 2, 'Case-insensitive lowercase search must match user + final assistant');
+    assert.ok(
+      lowerSearch.length >= 2,
+      'Case-insensitive lowercase search must match user + final assistant',
+    );
 
     const upperSearch = (
       await rawHttpRequest({
@@ -666,7 +740,10 @@ export async function runM1ServerVerify(options: {
         headers: authHeaders(server1.ownerToken, server1.port),
       })
     ).json<HistoryEntry[]>();
-    assert.ok(upperSearch.length >= 2, 'Case-insensitive uppercase multi-term search must match');
+    assert.ok(
+      upperSearch.length >= 2,
+      'Case-insensitive uppercase multi-term search must match',
+    );
 
     const miniAppSearch = (
       await rawHttpRequest({
@@ -677,7 +754,9 @@ export async function runM1ServerVerify(options: {
       })
     ).json<HistoryEntry[]>();
     assert.ok(
-      miniAppSearch.some((e) => e.source.kind === 'miniapp' && e.source.appId === 'notes'),
+      miniAppSearch.some(
+        (e) => e.source.kind === 'miniapp' && e.source.appId === 'notes',
+      ),
       'MiniApp turn-over history must carry miniapp source',
     );
 
@@ -691,18 +770,30 @@ export async function runM1ServerVerify(options: {
     ).json<HistoryEntry[]>();
     for (const entry of allHistory) {
       assert.ok(
-        entry.role === 'user' || (entry.role === 'assistant' && entry.phase === 'final'),
+        entry.role === 'user' ||
+          (entry.role === 'assistant' && entry.phase === 'final'),
         'Pure History must only contain user and final assistant entries',
       );
       assert.ok(!entry.text.includes('NOISE_TOKEN_NEVER_ARCHIVE'));
     }
-    assert.ok(existsSync(server1.engine.history.filePath), 'pure-history.jsonl must be persisted');
-    const historyDiskText = readFileSync(server1.engine.history.filePath, 'utf8');
+    assert.ok(
+      existsSync(server1.engine.history.filePath),
+      'pure-history.jsonl must be persisted',
+    );
+    const historyDiskText = readFileSync(
+      server1.engine.history.filePath,
+      'utf8',
+    );
     assert.ok(!historyDiskText.includes('NOISE_TOKEN_NEVER_ARCHIVE'));
-    pass('Turn-over Pure History archive + case-insensitive search + noise stripping verified');
+    pass(
+      'Turn-over Pure History archive + case-insensitive search + noise stripping verified',
+    );
 
     // 8. SSE disconnect & reconnect lossless resumption with afterCursor (H5)
-    const sse1 = await openSseStream({ port: server1.port, token: server1.ownerToken });
+    const sse1 = await openSseStream({
+      port: server1.port,
+      token: server1.ownerToken,
+    });
     const wishBeforeDisconnect = await rawHttpRequest({
       port: server1.port,
       method: 'POST',
@@ -767,17 +858,27 @@ export async function runM1ServerVerify(options: {
             e.type === 'message.upsert' &&
             e.message.kind === 'user' &&
             e.message.text === 'While Shell closed H5',
-        ) && evts.some((e) => e.type === 'miniapp.changed' && e.app.state === 'stopped'),
+        ) &&
+        evts.some(
+          (e) => e.type === 'miniapp.changed' && e.app.state === 'stopped',
+        ),
     );
 
     const resumeSeq = parseCursorSequence(resumeCursor);
     const seenCursors = new Set<string>();
     let prevSeq = resumeSeq;
     for (const evt of sse2.events) {
-      assert.ok(!seenCursors.has(evt.cursor), `Duplicate cursor replayed: ${evt.cursor}`);
+      assert.ok(
+        !seenCursors.has(evt.cursor),
+        `Duplicate cursor replayed: ${evt.cursor}`,
+      );
       seenCursors.add(evt.cursor);
       const curSeq = parseCursorSequence(evt.cursor);
-      assert.equal(curSeq, prevSeq + 1, `Gap or out-of-order cursor: expected ${prevSeq + 1}, got ${curSeq}`);
+      assert.equal(
+        curSeq,
+        prevSeq + 1,
+        `Gap or out-of-order cursor: expected ${prevSeq + 1}, got ${curSeq}`,
+      );
       prevSeq = curSeq;
     }
 
@@ -790,10 +891,14 @@ export async function runM1ServerVerify(options: {
     });
     assert.equal(liveReopen.status, 200);
     await sse2.waitFor((evts) =>
-      evts.some((e) => e.type === 'miniapp.changed' && e.app.state === 'running'),
+      evts.some(
+        (e) => e.type === 'miniapp.changed' && e.app.state === 'running',
+      ),
     );
     await sse2.close();
-    pass('SSE disconnect + afterCursor lossless replay + live continuation (H5) verified');
+    pass(
+      'SSE disconnect + afterCursor lossless replay + live continuation (H5) verified',
+    );
 
     // 9. Shutdown + Restart continuity on the same dataDir
     const snapBeforeRestart = (
@@ -809,13 +914,20 @@ export async function runM1ServerVerify(options: {
     const segmentBeforeRestart = snapBeforeRestart.state.bunny.segmentId;
 
     await server1.close();
-    assert.ok(!existsSync(getIpcDescriptorPath(dataDir)), 'ipc.json must be removed on clean shutdown');
+    assert.ok(
+      !existsSync(getIpcDescriptorPath(dataDir)),
+      'ipc.json must be removed on clean shutdown',
+    );
 
     server2 = await startCoreServer({
       dataDir,
       runtimeMode: 'offline',
     });
-    assert.notEqual(server2.ownerToken, oldToken, 'Restart must rotate ownerToken');
+    assert.notEqual(
+      server2.ownerToken,
+      oldToken,
+      'Restart must rotate ownerToken',
+    );
 
     const oldTokenRejected = await rawHttpRequest({
       port: server2.port,
@@ -823,7 +935,11 @@ export async function runM1ServerVerify(options: {
       path: '/v1/snapshot',
       headers: authHeaders(oldToken, server2.port),
     });
-    assert.equal(oldTokenRejected.status, 401, 'Old ownerToken must be rejected after restart');
+    assert.equal(
+      oldTokenRejected.status,
+      401,
+      'Old ownerToken must be rejected after restart',
+    );
 
     const snapAfterRestart = (
       await rawHttpRequest({
@@ -833,11 +949,19 @@ export async function runM1ServerVerify(options: {
         headers: authHeaders(server2.ownerToken, server2.port),
       })
     ).json<CoreSnapshot>();
-    assert.equal(snapAfterRestart.cursor, cursorBeforeRestart, 'Event cursor must persist across restart');
+    assert.equal(
+      snapAfterRestart.cursor,
+      cursorBeforeRestart,
+      'Event cursor must persist across restart',
+    );
     assert.equal(snapAfterRestart.state.bunny.segmentId, segmentBeforeRestart);
     assert.equal(snapAfterRestart.state.settings.preferences.theme, 'dark');
     assert.equal(snapAfterRestart.state.settings.preferences.telemetry, false);
-    assert.ok(snapAfterRestart.state.settings.files.folders.some((f) => f.folder.id === 'f1'));
+    assert.ok(
+      snapAfterRestart.state.settings.files.folders.some(
+        (f) => f.folder.id === 'f1',
+      ),
+    );
 
     const historyAfterRestart = (
       await rawHttpRequest({
@@ -847,7 +971,10 @@ export async function runM1ServerVerify(options: {
         headers: authHeaders(server2.ownerToken, server2.port),
       })
     ).json<HistoryEntry[]>();
-    assert.ok(historyAfterRestart.length >= 2, 'Pure History must survive restart');
+    assert.ok(
+      historyAfterRestart.length >= 2,
+      'Pure History must survive restart',
+    );
 
     // Trigger post-restart event and ensure cursor advances monotonically.
     const postRestartStop = await rawHttpRequest({
@@ -866,7 +993,8 @@ export async function runM1ServerVerify(options: {
       })
     ).json<CoreSnapshot>();
     assert.ok(
-      parseCursorSequence(snapPostEvent.cursor) > parseCursorSequence(cursorBeforeRestart),
+      parseCursorSequence(snapPostEvent.cursor) >
+        parseCursorSequence(cursorBeforeRestart),
       'Post-restart event cursor must strictly advance',
     );
 
@@ -883,8 +1011,13 @@ export async function runM1ServerVerify(options: {
     while (existsSync(getIpcDescriptorPath(dataDir)) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 25));
     }
-    assert.ok(!existsSync(getIpcDescriptorPath(dataDir)), '/v1/shutdown must remove ipc.json cleanly');
-    pass('Shutdown, token rotation, state/history/cursor persistence across restart, and /v1/shutdown verified');
+    assert.ok(
+      !existsSync(getIpcDescriptorPath(dataDir)),
+      '/v1/shutdown must remove ipc.json cleanly',
+    );
+    pass(
+      'Shutdown, token rotation, state/history/cursor persistence across restart, and /v1/shutdown verified',
+    );
 
     // 10. P1 #3: Concurrent wish + immediate turn-over serialization (no cross-segment reply leak)
     const raceDir = path.join(dataDir, 'race-check');
@@ -932,7 +1065,9 @@ export async function runM1ServerVerify(options: {
         0,
         'In-flight turn must be aborted and drained so zero messages leak into the new segment',
       );
-      pass('P1 #3 concurrent wish + immediate turn-over serialization verified (zero cross-segment leak)');
+      pass(
+        'P1 #3 concurrent wish + immediate turn-over serialization verified (zero cross-segment leak)',
+      );
     } finally {
       await raceServer.close();
     }
@@ -1041,7 +1176,9 @@ export async function runM1ServerVerify(options: {
       assert.equal(permOk.status, 204);
       assert.equal(lastPermReply, RuntimePermissionReply.AllowOnce);
       assert.equal(
-        rtServer.engine.getSnapshot().state.cards.find((c) => c.id === 'rt-perm-1')?.state,
+        rtServer.engine
+          .getSnapshot()
+          .state.cards.find((c) => c.id === 'rt-perm-1')?.state,
         'answered',
       );
 
@@ -1057,7 +1194,8 @@ export async function runM1ServerVerify(options: {
       });
       assert.equal(qFail.status, 502);
       assert.equal(
-        rtServer.engine.getSnapshot().state.cards.find((c) => c.id === 'rt-q-1')?.state,
+        rtServer.engine.getSnapshot().state.cards.find((c) => c.id === 'rt-q-1')
+          ?.state,
         'pending',
       );
 
@@ -1072,12 +1210,18 @@ export async function runM1ServerVerify(options: {
         }),
       });
       assert.equal(qOk.status, 204);
-      assert.ok(lastQuestPayload && (lastQuestPayload as { schemaVersion?: number }).schemaVersion === 2);
+      assert.ok(
+        lastQuestPayload &&
+          (lastQuestPayload as { schemaVersion?: number }).schemaVersion === 2,
+      );
       assert.equal(
-        rtServer.engine.getSnapshot().state.cards.find((c) => c.id === 'rt-q-1')?.state,
+        rtServer.engine.getSnapshot().state.cards.find((c) => c.id === 'rt-q-1')
+          ?.state,
         'answered',
       );
-      pass('P1 #2 runtime permission/questionnaire projection and confirmed reply semantics verified');
+      pass(
+        'P1 #2 runtime permission/questionnaire projection and confirmed reply semantics verified',
+      );
     } finally {
       await rtServer.close();
     }
@@ -1097,13 +1241,25 @@ export async function runM1ServerVerify(options: {
       artifacts: [],
     };
     await assert.rejects(() => histStore.appendEntries([testEntry]));
-    assert.equal(histStore.count(), 0, 'Failed disk append must not pollute in-memory entries or seenIds');
-    assert.equal(histStore.search('survive').length, 0, 'Failed disk append must not pollute in-memory search index');
+    assert.equal(
+      histStore.count(),
+      0,
+      'Failed disk append must not pollute in-memory entries or seenIds',
+    );
+    assert.equal(
+      histStore.search('survive').length,
+      0,
+      'Failed disk append must not pollute in-memory search index',
+    );
     rmSync(histStore.filePath, { recursive: true, force: true });
 
     const retried = await histStore.appendEntries([testEntry]);
     assert.equal(retried.length, 1);
-    assert.equal(histStore.count(), 1, 'Retrying after transient disk failure must succeed without dropping history');
+    assert.equal(
+      histStore.count(),
+      1,
+      'Retrying after transient disk failure must succeed without dropping history',
+    );
 
     // Simulate crash leaving corrupt partial JSON line at EOF without newline.
     appendFileSync(histStore.filePath, '{"id":"corrupt-partial', 'utf8');
@@ -1117,8 +1273,14 @@ export async function runM1ServerVerify(options: {
       },
     ]);
     const reloadedStore = new PureHistoryStore({ dataDir: histFailDir });
-    assert.equal(reloadedStore.count(), 2, 'Repaired JSONL tail must allow subsequent appends to parse cleanly');
-    pass('P1 #1 PureHistoryStore commit-after-write rollback and JSONL tail repair verified');
+    assert.equal(
+      reloadedStore.count(),
+      2,
+      'Repaired JSONL tail must allow subsequent appends to parse cleanly',
+    );
+    pass(
+      'P1 #1 PureHistoryStore commit-after-write rollback and JSONL tail repair verified',
+    );
 
     // 12b. PureHistoryStore presorted index: multi-token search, interleaved timestamps, tie-breaking, source filter & limit clamping
     const histIndexDir = path.join(dataDir, 'hist-search-index');
@@ -1179,7 +1341,13 @@ export async function runM1ServerVerify(options: {
       const all = store.listAll();
       assert.deepEqual(
         all.map((e) => e.id),
-        ['idx-tie-2', 'idx-tie-1', 'idx-interleaved-mid-2', 'idx-mid', 'idx-old'],
+        [
+          'idx-tie-2',
+          'idx-tie-1',
+          'idx-interleaved-mid-2',
+          'idx-mid',
+          'idx-old',
+        ],
         `${label}: entries must be ordered newest-first with arrival-order tie-breaking`,
       );
 
@@ -1198,7 +1366,9 @@ export async function runM1ServerVerify(options: {
       );
 
       // Source filtering
-      const notesOnly = store.search('spring', { source: { kind: 'miniapp', appId: 'notes' } });
+      const notesOnly = store.search('spring', {
+        source: { kind: 'miniapp', appId: 'notes' },
+      });
       assert.deepEqual(
         notesOnly.map((e) => e.id),
         ['idx-interleaved-mid-2', 'idx-old'],
@@ -1241,12 +1411,36 @@ export async function runM1ServerVerify(options: {
       });
     }
     await clampStore.appendEntries(bulkEntries);
-    assert.equal(clampStore.search('', { limit: 999 }).length, 500, 'limit > 500 must clamp to 500');
-    assert.equal(clampStore.search('', { limit: 0.5 }).length, 0, 'fractional limit in (0, 1) must floor to 0 results');
-    assert.equal(clampStore.search('', { limit: 0 }).length, 200, 'limit <= 0 must default to 200');
-    assert.equal(clampStore.search('', { limit: Number.NaN }).length, 200, 'non-finite limit must default to 200');
-    assert.equal(clampStore.listAll().length, 200, 'listAll() default limit must be 200');
-    assert.equal(clampStore.listAll()[0]?.id, 'bulk-549', 'listAll() must return newest entry first');
+    assert.equal(
+      clampStore.search('', { limit: 999 }).length,
+      500,
+      'limit > 500 must clamp to 500',
+    );
+    assert.equal(
+      clampStore.search('', { limit: 0.5 }).length,
+      0,
+      'fractional limit in (0, 1) must floor to 0 results',
+    );
+    assert.equal(
+      clampStore.search('', { limit: 0 }).length,
+      200,
+      'limit <= 0 must default to 200',
+    );
+    assert.equal(
+      clampStore.search('', { limit: Number.NaN }).length,
+      200,
+      'non-finite limit must default to 200',
+    );
+    assert.equal(
+      clampStore.listAll().length,
+      200,
+      'listAll() default limit must be 200',
+    );
+    assert.equal(
+      clampStore.listAll()[0]?.id,
+      'bulk-549',
+      'listAll() must return newest entry first',
+    );
 
     // CJK short-word, multi-token mixed CJK/ASCII/PR-number & Chinese artifact title regression
     const cjkDir = path.join(dataDir, 'hist-cjk-search');
@@ -1320,7 +1514,10 @@ export async function runM1ServerVerify(options: {
       );
     };
     assertCjkSearch(cjkStore, 'cjk-in-memory');
-    assertCjkSearch(new PureHistoryStore({ dataDir: cjkDir }), 'cjk-reloaded-from-disk');
+    assertCjkSearch(
+      new PureHistoryStore({ dataDir: cjkDir }),
+      'cjk-reloaded-from-disk',
+    );
 
     // #42: Tool sentinel stripping, multi-dimensional scope/project/session filters,
     // stable cursor pagination, same-scope session/turn location, and durable atomic deletion.
@@ -1341,7 +1538,9 @@ export async function runM1ServerVerify(options: {
           folders: [],
           // Inject non-allowlisted fields via cast to verify sanitizer drops them
           ...({
-            toolCalls: [{ name: 'bash', secret: 'TOOL_SENTINEL_MUST_NOT_INDEX' }],
+            toolCalls: [
+              { name: 'bash', secret: 'TOOL_SENTINEL_MUST_NOT_INDEX' },
+            ],
             reasoning: 'REASONING_SENTINEL_MUST_NOT_INDEX',
             mcpPayload: 'MCP_SENTINEL_MUST_NOT_INDEX',
           } as Record<string, unknown>),
@@ -1390,16 +1589,30 @@ export async function runM1ServerVerify(options: {
       ['hist-seg-alpha-ext-user-1', 'hist-seg-alpha-ext-assistant-1'],
       '#42: extractPureHistoryEntries must keep only user + final assistant entries',
     );
+    const firstExtracted = extracted[0];
+    assert.ok(firstExtracted, 'Expected first extracted history entry');
     const sanitizedDirect = sanitizeHistoryEntry({
-      ...extracted[0]!,
-      ...({ toolOutput: 'RAW_TOOL_OUTPUT_SENTINEL' } as Record<string, unknown>),
+      ...firstExtracted,
+      ...({ toolOutput: 'RAW_TOOL_OUTPUT_SENTINEL' } as Record<
+        string,
+        unknown
+      >),
     } as HistoryEntry);
-    assert.equal('toolOutput' in (sanitizedDirect as unknown as Record<string, unknown>), false);
-    assert.equal('toolCalls' in (extracted[0] as unknown as Record<string, unknown>), false);
-    assert.equal('reasoning' in (extracted[0] as unknown as Record<string, unknown>), false);
-    assert.equal(extracted[0]!.sessionId, 'sess-alpha-1');
-    assert.equal(extracted[0]!.projectId, 'proj-alpha');
-    assert.equal(extracted[0]!.turnId, 'turn-1');
+    assert.equal(
+      'toolOutput' in (sanitizedDirect as unknown as Record<string, unknown>),
+      false,
+    );
+    assert.equal(
+      'toolCalls' in (firstExtracted as unknown as Record<string, unknown>),
+      false,
+    );
+    assert.equal(
+      'reasoning' in (firstExtracted as unknown as Record<string, unknown>),
+      false,
+    );
+    assert.equal(firstExtracted.sessionId, 'sess-alpha-1');
+    assert.equal(firstExtracted.projectId, 'proj-alpha');
+    assert.equal(firstExtracted.turnId, 'turn-1');
     // Multi-turn segment extraction must NEVER stamp a single turnId across unmapped messages
     const multiTurnExtracted = extractPureHistoryEntries(
       { kind: 'bunny' },
@@ -1481,7 +1694,10 @@ export async function runM1ServerVerify(options: {
       },
     ]);
 
-    const assertW1HistoryFeatures = (store: PureHistoryStore, label: string) => {
+    const assertW1HistoryFeatures = (
+      store: PureHistoryStore,
+      label: string,
+    ) => {
       // Tool/reasoning/progress/streaming/notice sentinels must never be searchable
       for (const sentinel of [
         'TOOL_SENTINEL_MUST_NOT_INDEX',
@@ -1507,22 +1723,30 @@ export async function runM1ServerVerify(options: {
 
       // Multi-dimensional filters & same-basename repo isolation via projectId
       assert.deepEqual(
-        store.search('demo-app', { scope: 'bunny', projectId: 'proj-alpha' }).map((e) => e.id),
+        store
+          .search('demo-app', { scope: 'bunny', projectId: 'proj-alpha' })
+          .map((e) => e.id),
         ['alpha-turn-3', 'alpha-turn-2', 'hist-seg-alpha-ext-assistant-1'],
         `${label}: scope=bunny + projectId=proj-alpha must exclude proj-beta & miniapp`,
       );
       assert.deepEqual(
-        store.search('demo-app', { scope: 'bunny', projectId: 'proj-beta' }).map((e) => e.id),
+        store
+          .search('demo-app', { scope: 'bunny', projectId: 'proj-beta' })
+          .map((e) => e.id),
         ['beta-same-name'],
         `${label}: same-basename repo proj-beta must isolate cleanly from proj-alpha`,
       );
       assert.deepEqual(
-        store.search('demo-app', { scope: 'miniapp', appId: 'notes' }).map((e) => e.id),
+        store
+          .search('demo-app', { scope: 'miniapp', appId: 'notes' })
+          .map((e) => e.id),
         ['mini-notes-1'],
         `${label}: scope=miniapp + appId filter must isolate MiniApp notes`,
       );
       assert.deepEqual(
-        store.search('demo-app', { role: 'user', sessionId: 'sess-alpha-1' }).map((e) => e.id),
+        store
+          .search('demo-app', { role: 'user', sessionId: 'sess-alpha-1' })
+          .map((e) => e.id),
         ['alpha-turn-2'],
         `${label}: role + sessionId filter must match exact turn`,
       );
@@ -1565,7 +1789,9 @@ export async function runM1ServerVerify(options: {
         ['alpha-turn-3'],
         `${label}: locateEntry after must return chronological following turn in same scope`,
       );
-      const locatedFull = store.locateEntry('alpha-turn-2', { contextRadius: 10 });
+      const locatedFull = store.locateEntry('alpha-turn-2', {
+        contextRadius: 10,
+      });
       assert.deepEqual(
         [
           ...(locatedFull?.before.map((e) => e.id) ?? []),
@@ -1584,7 +1810,10 @@ export async function runM1ServerVerify(options: {
     };
 
     assertW1HistoryFeatures(w1HistStore, 'w1-in-memory');
-    assertW1HistoryFeatures(new PureHistoryStore({ dataDir: w1HistDir }), 'w1-reloaded-from-disk');
+    assertW1HistoryFeatures(
+      new PureHistoryStore({ dataDir: w1HistDir }),
+      'w1-reloaded-from-disk',
+    );
 
     // 12b-2: Stable cursor pagination even when a newer entry arrives between pages
     const page1 = w1HistStore.searchPage('', { limit: 2 });
@@ -1610,14 +1839,20 @@ export async function runM1ServerVerify(options: {
         artifacts: [],
       },
     ]);
-    const page2 = w1HistStore.searchPage('', { limit: 2, cursor: page1.nextCursor });
+    const page2 = w1HistStore.searchPage('', {
+      limit: 2,
+      cursor: page1.nextCursor,
+    });
     assert.deepEqual(
       page2.items.map((e) => e.id),
       ['alpha-turn-3', 'alpha-turn-2'],
       'searchPage page 2 must stay anchored to page 1 cursor despite newer writes',
     );
     assert.equal(page2.hasMore, true);
-    const page3 = w1HistStore.searchPage('', { limit: 2, cursor: page2.nextCursor });
+    const page3 = w1HistStore.searchPage('', {
+      limit: 2,
+      cursor: page2.nextCursor,
+    });
     assert.deepEqual(
       page3.items.map((e) => e.id),
       ['hist-seg-alpha-ext-assistant-1', 'hist-seg-alpha-ext-user-1'],
@@ -1633,14 +1868,18 @@ export async function runM1ServerVerify(options: {
     // Malformed & invalid-timestamp cursors must fail closed
     for (const badCursor of [
       'not-a-valid-cursor!',
-      Buffer.from(JSON.stringify({ at: 'zzz', id: 'missing', seq: 0 }), 'utf8').toString('base64url'),
+      Buffer.from(
+        JSON.stringify({ at: 'zzz', id: 'missing', seq: 0 }),
+        'utf8',
+      ).toString('base64url'),
       Buffer.from(
         JSON.stringify({ at: '2026-02-30T00:00:00Z', id: 'missing', seq: 0 }),
         'utf8',
       ).toString('base64url'),
-      Buffer.from(JSON.stringify({ at: '2026-04-03T08:00:00.000Z', id: 'missing' }), 'utf8').toString(
-        'base64url',
-      ),
+      Buffer.from(
+        JSON.stringify({ at: '2026-04-03T08:00:00.000Z', id: 'missing' }),
+        'utf8',
+      ).toString('base64url'),
     ]) {
       assert.throws(
         () => w1HistStore.searchPage('', { cursor: badCursor }),
@@ -1716,10 +1955,16 @@ export async function runM1ServerVerify(options: {
       },
     ]);
     const tiePage1 = tieCursorStore.searchPage('', { limit: 1 });
-    assert.deepEqual(tiePage1.items.map((e) => e.id), ['tie-C']);
+    assert.deepEqual(
+      tiePage1.items.map((e) => e.id),
+      ['tie-C'],
+    );
     assert.ok(tiePage1.nextCursor);
     await tieCursorStore.deleteEntries(['tie-C']);
-    const tiePage2 = tieCursorStore.searchPage('', { limit: 2, cursor: tiePage1.nextCursor });
+    const tiePage2 = tieCursorStore.searchPage('', {
+      limit: 2,
+      cursor: tiePage1.nextCursor,
+    });
     assert.deepEqual(
       tiePage2.items.map((e) => e.id),
       ['tie-B', 'tie-A'],
@@ -1791,7 +2036,10 @@ export async function runM1ServerVerify(options: {
     );
     assert.equal(mixedPage1.hasMore, true);
     assert.ok(mixedPage1.nextCursor);
-    const mixedPage2 = mixedTsStore.searchPage('', { limit: 3, cursor: mixedPage1.nextCursor });
+    const mixedPage2 = mixedTsStore.searchPage('', {
+      limit: 3,
+      cursor: mixedPage1.nextCursor,
+    });
     assert.deepEqual(
       mixedPage2.items.map((e) => e.id),
       ['ts-D-broken-older'],
@@ -1828,7 +2076,9 @@ export async function runM1ServerVerify(options: {
       },
     ]);
     assert.deepEqual(
-      subMsStore.search('', { since: '2026-04-03T08:00:00.123500Z' }).map((e) => e.id),
+      subMsStore
+        .search('', { since: '2026-04-03T08:00:00.123500Z' })
+        .map((e) => e.id),
       ['subms-late'],
       'Sub-millisecond since filter must exclude earlier sub-millisecond entries',
     );
@@ -1867,11 +2117,27 @@ export async function runM1ServerVerify(options: {
         artifacts: [],
       },
     ]);
-    const locatedLegacy = symStore.locateEntry('sym-legacy', { contextRadius: 2 });
-    assert.deepEqual(locatedLegacy?.before, [], 'Legacy entry must not pull in session A');
-    assert.deepEqual(locatedLegacy?.after, [], 'Legacy entry must not pull in session B');
-    const locatedSessA = symStore.locateEntry('sym-sess-A', { contextRadius: 2 });
-    assert.deepEqual(locatedSessA?.after, [], 'Session A entry must not pull in legacy or session B');
+    const locatedLegacy = symStore.locateEntry('sym-legacy', {
+      contextRadius: 2,
+    });
+    assert.deepEqual(
+      locatedLegacy?.before,
+      [],
+      'Legacy entry must not pull in session A',
+    );
+    assert.deepEqual(
+      locatedLegacy?.after,
+      [],
+      'Legacy entry must not pull in session B',
+    );
+    const locatedSessA = symStore.locateEntry('sym-sess-A', {
+      contextRadius: 2,
+    });
+    assert.deepEqual(
+      locatedSessA?.after,
+      [],
+      'Session A entry must not pull in legacy or session B',
+    );
 
     // 12b-2f: Sibling PureHistoryStore instance deleting old entry must NOT clobber newer sibling append
     const siblingDir = path.join(dataDir, 'hist-sibling-delete');
@@ -1921,7 +2187,11 @@ export async function runM1ServerVerify(options: {
         artifacts: [],
       },
     ]);
-    assert.equal(reAppended.length, 1, 'Sibling storeA must allow re-archiving deleted id');
+    assert.equal(
+      reAppended.length,
+      1,
+      'Sibling storeA must allow re-archiving deleted id',
+    );
     assert.deepEqual(
       new PureHistoryStore({ dataDir: siblingDir }).listAll().map((e) => e.id),
       ['sib-a', 'sib-b'],
@@ -1934,12 +2204,19 @@ export async function runM1ServerVerify(options: {
       'newest-during-paging',
       'never-existed',
     ]);
-    assert.equal(deletedCount, 2, 'deleteEntries must report exact deleted count');
+    assert.equal(
+      deletedCount,
+      2,
+      'deleteEntries must report exact deleted count',
+    );
     assert.equal(w1HistStore.locateEntry('beta-same-name'), undefined);
     assert.deepEqual(w1HistStore.search('proj-beta'), []);
     const reloadedAfterDelete = new PureHistoryStore({ dataDir: w1HistDir });
     assert.equal(reloadedAfterDelete.locateEntry('beta-same-name'), undefined);
-    assert.equal(reloadedAfterDelete.locateEntry('newest-during-paging'), undefined);
+    assert.equal(
+      reloadedAfterDelete.locateEntry('newest-during-paging'),
+      undefined,
+    );
     assert.deepEqual(
       reloadedAfterDelete.listAll().map((e) => e.id),
       [
@@ -1952,7 +2229,9 @@ export async function runM1ServerVerify(options: {
       'Deleted entries must remain absent after reloading from disk',
     );
 
-    pass('PureHistoryStore presorted index, CJK/NFKC tokenization, multi-dimensional filters, stable cursor pagination, locateEntry & atomic delete (#42) verified');
+    pass(
+      'PureHistoryStore presorted index, CJK/NFKC tokenization, multi-dimensional filters, stable cursor pagination, locateEntry & atomic delete (#42) verified',
+    );
 
     // 13. P2: Event log cursor out-of-window (410) / ahead-of-head (409) & realpath ~/.minimax guard
     const winDir = path.join(dataDir, 'window-check');
@@ -1975,7 +2254,11 @@ export async function runM1ServerVerify(options: {
         path: '/v1/events?afterCursor=ev-1',
         headers: authHeaders(winServer.ownerToken, winServer.port),
       });
-      assert.equal(evictedRes.status, 410, 'Evicted afterCursor must return 410 CURSOR_EXPIRED');
+      assert.equal(
+        evictedRes.status,
+        410,
+        'Evicted afterCursor must return 410 CURSOR_EXPIRED',
+      );
 
       const aheadRes = await rawHttpRequest({
         port: winServer.port,
@@ -1983,7 +2266,11 @@ export async function runM1ServerVerify(options: {
         path: '/v1/events?afterCursor=ev-9999',
         headers: authHeaders(winServer.ownerToken, winServer.port),
       });
-      assert.equal(aheadRes.status, 409, 'Ahead-of-head afterCursor must return 409 CURSOR_RESYNC_REQUIRED');
+      assert.equal(
+        aheadRes.status,
+        409,
+        'Ahead-of-head afterCursor must return 409 CURSOR_RESYNC_REQUIRED',
+      );
 
       const minimaxDir = path.join(homedir(), '.minimax');
       const minimaxForbidden = await rawHttpRequest({
@@ -1993,12 +2280,19 @@ export async function runM1ServerVerify(options: {
         headers: authHeaders(winServer.ownerToken, winServer.port),
         body: JSON.stringify({
           folder: { id: 'bad-home', name: '.minimax', kind: 'folder' },
-          path: process.platform === 'win32' ? `\\\\?\\${minimaxDir}` : minimaxDir,
+          path:
+            process.platform === 'win32' ? `\\\\?\\${minimaxDir}` : minimaxDir,
           access: 'read',
         }),
       });
-      assert.equal(minimaxForbidden.status, 400, 'Granting ~/.minimax (including \\\\?\\ prefix) must be rejected');
-      pass('P2 cursor window eviction (410), ahead-of-head (409), and realpath ~/.minimax grant guard verified');
+      assert.equal(
+        minimaxForbidden.status,
+        400,
+        'Granting ~/.minimax (including \\\\?\\ prefix) must be rejected',
+      );
+      pass(
+        'P2 cursor window eviction (410), ahead-of-head (409), and realpath ~/.minimax grant guard verified',
+      );
     } finally {
       await winServer.close();
     }
@@ -2084,11 +2378,22 @@ export async function runM1ServerVerify(options: {
         headers: authHeaders(byokServer1.ownerToken, byokServer1.port),
       });
       assert.equal(envSettingsRes.status, 200);
-      assert.ok(!envSettingsRes.body.includes(envSecret), 'Env secret must never leak into GET /v1/settings');
-      const envMinimax = envSettingsRes.json<Settings>().models.providers.find((p) => p.id === 'minimax');
+      assert.ok(
+        !envSettingsRes.body.includes(envSecret),
+        'Env secret must never leak into GET /v1/settings',
+      );
+      const envMinimax = envSettingsRes
+        .json<Settings>()
+        .models.providers.find((p) => p.id === 'minimax');
       assert.equal(envMinimax?.keyConfigured, true);
-      assert.ok((envMinimax?.models.length ?? 0) > 0, 'Configured env MiniMax must expose official catalog models');
-      assert.equal(byokServer1.engine.cliAccount.hasRunnableRuntimeSource(), true);
+      assert.ok(
+        (envMinimax?.models.length ?? 0) > 0,
+        'Configured env MiniMax must expose official catalog models',
+      );
+      assert.equal(
+        byokServer1.engine.cliAccount.hasRunnableRuntimeSource(),
+        true,
+      );
 
       // Update role model binding and verify persistence across restart with zero secret leakage.
       const roleUpdateRes = await rawHttpRequest({
@@ -2107,9 +2412,18 @@ export async function runM1ServerVerify(options: {
         }),
       });
       assert.equal(roleUpdateRes.status, 200);
-      const settingsJsonText = readFileSync(byokServer1.engine.settings.settingsPath, 'utf8');
-      assert.ok(!settingsJsonText.includes(envSecret), 'Env secret must never be written to settings.json');
-      assert.ok(!settingsJsonText.includes('"providers"'), 'settings.json must not duplicate provider catalogs');
+      const settingsJsonText = readFileSync(
+        byokServer1.engine.settings.settingsPath,
+        'utf8',
+      );
+      assert.ok(
+        !settingsJsonText.includes(envSecret),
+        'Env secret must never be written to settings.json',
+      );
+      assert.ok(
+        !settingsJsonText.includes('"providers"'),
+        'settings.json must not duplicate provider catalogs',
+      );
 
       await byokServer1.close();
       delete process.env.MINIMAX_API_KEY;
@@ -2127,13 +2441,19 @@ export async function runM1ServerVerify(options: {
           headers: authHeaders(byokServer2.ownerToken, byokServer2.port),
         })
       ).json<Settings>();
-      assert.equal(restartedSettings.models.roles.bunny.modelId, 'MiniMax-M2.5');
       assert.equal(
-        restartedSettings.models.providers.find((p) => p.id === 'minimax')?.keyConfigured,
+        restartedSettings.models.roles.bunny.modelId,
+        'MiniMax-M2.5',
+      );
+      assert.equal(
+        restartedSettings.models.providers.find((p) => p.id === 'minimax')
+          ?.keyConfigured,
         false,
         'Removing MINIMAX_API_KEY before restart must honestly show minimax unconfigured',
       );
-      pass('Single-source model catalog, zero legacy key resurrection, env BYOK isolation & role persistence verified');
+      pass(
+        'Single-source model catalog, zero legacy key resurrection, env BYOK isolation & role persistence verified',
+      );
     } finally {
       await byokServer1.close().catch(() => undefined);
       await byokServer2?.close().catch(() => undefined);
@@ -2161,7 +2481,9 @@ export async function runM1ServerVerify(options: {
       runtimeLifecycleBridge: {
         async createHiddenSession({ appId, agentName, workspaceDir }) {
           if (failLiveHiddenSessionRotation) {
-            throw new Error(`simulated hidden session rotation failure for ${appId}`);
+            throw new Error(
+              `simulated hidden session rotation failure for ${appId}`,
+            );
           }
           const host = p0LiveServer.engine.getLiveRuntimeHost();
           assert.ok(host, 'Live host must exist during createHiddenSession');
@@ -2177,22 +2499,58 @@ export async function runM1ServerVerify(options: {
       },
     });
     try {
-      assert.equal(p0LiveServer.engine.isLiveRuntimeActive, true, 'Live runtime must start for P0 tiers check');
+      assert.equal(
+        p0LiveServer.engine.isLiveRuntimeActive,
+        true,
+        'Live runtime must start for P0 tiers check',
+      );
       const tiers = p0LiveServer.engine.capabilityTiers;
-      assert.ok(tiers, 'Production ensureLiveRuntime must enable capabilityTiers');
-      assert.equal(tiers.defaultTaskAgent, 'worker-lite', 'defaultTaskAgent must be worker-lite');
-      assert.equal(tiers.roles.planner.name, 'planner', 'planner capability role must be provisioned');
-      assert.equal(tiers.roles.workerLite.name, 'worker-lite', 'worker-lite capability role must be provisioned');
-      assert.equal(tiers.roles.workerFull.name, 'worker-full', 'worker-full capability role must be provisioned');
+      assert.ok(
+        tiers,
+        'Production ensureLiveRuntime must enable capabilityTiers',
+      );
+      assert.equal(
+        tiers.defaultTaskAgent,
+        'worker-lite',
+        'defaultTaskAgent must be worker-lite',
+      );
+      assert.equal(
+        tiers.roles.planner.name,
+        'planner',
+        'planner capability role must be provisioned',
+      );
+      assert.equal(
+        tiers.roles.workerLite.name,
+        'worker-lite',
+        'worker-lite capability role must be provisioned',
+      );
+      assert.equal(
+        tiers.roles.workerFull.name,
+        'worker-full',
+        'worker-full capability role must be provisioned',
+      );
 
       const liveHost = p0LiveServer.engine.getLiveRuntimeHost();
-      assert.ok(liveHost, 'Live runtime host must be accessible for verification');
+      assert.ok(
+        liveHost,
+        'Live runtime host must be accessible for verification',
+      );
       const bunnySessionId = p0LiveServer.engine.getBunnyRuntimeSessionId();
-      assert.ok(bunnySessionId, 'Bunny main sessionId must exist in live runtime');
+      assert.ok(
+        bunnySessionId,
+        'Bunny main sessionId must exist in live runtime',
+      );
 
-      const alphaBinding = await p0LiveServer.engine.ensureMiniAppHiddenRuntimeSession('alpha-app');
-      const betaBinding = await p0LiveServer.engine.ensureMiniAppHiddenRuntimeSession('beta-app');
-      assert.ok(alphaBinding && betaBinding, 'Both MiniApps must bind dedicated hidden runtime sessions');
+      const alphaBinding =
+        await p0LiveServer.engine.ensureMiniAppHiddenRuntimeSession(
+          'alpha-app',
+        );
+      const betaBinding =
+        await p0LiveServer.engine.ensureMiniAppHiddenRuntimeSession('beta-app');
+      assert.ok(
+        alphaBinding && betaBinding,
+        'Both MiniApps must bind dedicated hidden runtime sessions',
+      );
       assert.equal(alphaBinding.agentName, 'app-alpha-app');
       assert.equal(betaBinding.agentName, 'app-beta-app');
       assert.notEqual(
@@ -2259,7 +2617,9 @@ export async function runM1ServerVerify(options: {
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aalpha-app/turn-over',
           headers: authHeaders(p0LiveServer.ownerToken, p0LiveServer.port),
-          body: JSON.stringify({ confirmationId: prepAlphaFail.confirmationId }),
+          body: JSON.stringify({
+            confirmationId: prepAlphaFail.confirmationId,
+          }),
         })
       ).json<TurnOverResult>();
       assert.deepEqual(alphaFailTurnOver, {
@@ -2272,9 +2632,11 @@ export async function runM1ServerVerify(options: {
         alphaBinding.runtimeSessionId,
         'Failed MiniApp turn-over must preserve previous hidden runtime session',
       );
-      const rolledBackFingerprint = p0LiveServer.engine.getLastAppDetailsSyncFingerprint();
+      const rolledBackFingerprint =
+        p0LiveServer.engine.getLastAppDetailsSyncFingerprint();
       assert.ok(
-        rolledBackFingerprint && !rolledBackFingerprint.includes('extra-rollback-mcp'),
+        rolledBackFingerprint &&
+          !rolledBackFingerprint.includes('extra-rollback-mcp'),
         'MiniApp turn-over failure must roll back runtime app details and clear staged plugin fingerprint drift',
       );
       failLiveHiddenSessionRotation = false;
@@ -2298,15 +2660,21 @@ export async function runM1ServerVerify(options: {
         })
       ).json<TurnOverResult>();
       assert.equal(alphaTurnOver.status, 'turned-over');
-      const rotatedAlphaId = p0LiveServer.engine.getMiniAppHiddenRuntimeSessionId('alpha-app');
-      assert.ok(rotatedAlphaId, 'alpha-app must receive a new hidden runtime session after turn-over');
+      const rotatedAlphaId =
+        p0LiveServer.engine.getMiniAppHiddenRuntimeSessionId('alpha-app');
+      assert.ok(
+        rotatedAlphaId,
+        'alpha-app must receive a new hidden runtime session after turn-over',
+      );
       assert.notEqual(
         rotatedAlphaId,
         alphaBinding.runtimeSessionId,
         'alpha-app hidden runtime session must rotate on turn-over',
       );
       assert.ok(
-        p0LiveServer.engine.getLastAppDetailsSyncFingerprint()?.includes('extra-rollback-mcp'),
+        p0LiveServer.engine
+          .getLastAppDetailsSyncFingerprint()
+          ?.includes('extra-rollback-mcp'),
         'Subsequent successful MiniApp turn-over must activate staged plugin cleanly after rollback',
       );
       assert.equal(
@@ -2316,7 +2684,8 @@ export async function runM1ServerVerify(options: {
       );
 
       // #12: Late permission prompt from a retired MiniApp hidden session must NOT become a worker card.
-      const cardCountBeforeLate = p0LiveServer.engine.getSnapshot().state.cards.length;
+      const cardCountBeforeLate =
+        p0LiveServer.engine.getSnapshot().state.cards.length;
       await p0LiveServer.engine.handleRuntimeGlobalEvent({
         type: 'permission.ask',
         payload: {
@@ -2347,7 +2716,9 @@ export async function runM1ServerVerify(options: {
         p0LiveServer.engine.ensureMiniAppHiddenRuntimeSession('gamma-app'),
         p0LiveServer.engine.ensureMiniAppHiddenRuntimeSession('gamma-app'),
       ]);
-      assert.ok(gamma1 && gamma2 && gamma1.runtimeSessionId === gamma2.runtimeSessionId);
+      assert.ok(
+        gamma1 && gamma2 && gamma1.runtimeSessionId === gamma2.runtimeSessionId,
+      );
 
       // #53: In live mode, native upstream queue is the single source of truth with NO silent fallback
       // to Core's local `state.queues`. Enqueueing without any runnable live model must fail closed (503).
@@ -2399,11 +2770,18 @@ export async function runM1ServerVerify(options: {
           name: 'Roles Override Local Provider',
           protocol: 'openai-completions',
           baseUrl: 'http://127.0.0.1:18089/v1',
-          models: [{ id: 'gpt-5-planner-override' }, { id: 'gpt-5-detail-override' }],
+          models: [
+            { id: 'gpt-5-planner-override' },
+            { id: 'gpt-5-detail-override' },
+          ],
           enabled: true,
         }),
       });
-      assert.equal(createRolesProviderRes.status, 200, createRolesProviderRes.body);
+      assert.equal(
+        createRolesProviderRes.status,
+        200,
+        createRolesProviderRes.body,
+      );
       const rolesProviderId = createRolesProviderRes.json<{ id: string }>().id;
 
       const currentModels = p0LiveServer.engine.getSettings().models.roles;
@@ -2416,21 +2794,31 @@ export async function runM1ServerVerify(options: {
           kind: 'models',
           roles: {
             ...currentModels,
-            planner: { providerId: rolesProviderId, modelId: 'gpt-5-planner-override' },
+            planner: {
+              providerId: rolesProviderId,
+              modelId: 'gpt-5-planner-override',
+            },
             detail: {
               inheritWorker: false,
-              model: { providerId: rolesProviderId, modelId: 'gpt-5-detail-override' },
+              model: {
+                providerId: rolesProviderId,
+                modelId: 'gpt-5-detail-override',
+              },
             },
           },
         }),
       });
       assert.equal(updateModelsRes.status, 200);
       assert.ok(
-        p0LiveServer.engine.capabilityTiers?.roles.planner.model?.includes('gpt-5-planner-override'),
+        p0LiveServer.engine.capabilityTiers?.roles.planner.model?.includes(
+          'gpt-5-planner-override',
+        ),
         'capabilityTiers.roles must refresh immediately when role models change',
       );
       assert.ok(
-        p0LiveServer.engine.getLastAppDetailsSyncFingerprint()?.includes('gpt-5-detail-override'),
+        p0LiveServer.engine
+          .getLastAppDetailsSyncFingerprint()
+          ?.includes('gpt-5-detail-override'),
       );
       await rawHttpRequest({
         port: p0LiveServer.port,
@@ -2446,7 +2834,9 @@ export async function runM1ServerVerify(options: {
         }),
       });
       assert.ok(
-        !p0LiveServer.engine.getLastAppDetailsSyncFingerprint()?.includes('gpt-5-detail-override'),
+        !p0LiveServer.engine
+          .getLastAppDetailsSyncFingerprint()
+          ?.includes('gpt-5-detail-override'),
         'Switching detail back to inheritWorker must clear detail override from runtime sync',
       );
 
@@ -2460,7 +2850,10 @@ export async function runM1ServerVerify(options: {
         writeIpcFile: false,
       });
       try {
-        const restoredBeta = await p0LiveRestarted.engine.ensureMiniAppHiddenRuntimeSession('beta-app');
+        const restoredBeta =
+          await p0LiveRestarted.engine.ensureMiniAppHiddenRuntimeSession(
+            'beta-app',
+          );
         assert.equal(
           restoredBeta?.runtimeSessionId,
           betaBinding.runtimeSessionId,
@@ -2471,14 +2864,19 @@ export async function runM1ServerVerify(options: {
             port: p0LiveRestarted.port,
             method: 'GET',
             path: '/v1/conversations/bunny/queue',
-            headers: authHeaders(p0LiveRestarted.ownerToken, p0LiveRestarted.port),
+            headers: authHeaders(
+              p0LiveRestarted.ownerToken,
+              p0LiveRestarted.port,
+            ),
           })
         ).json<ConversationQueue>();
         assert.equal(queueAfterLiveRestart.messages.length, 0);
       } finally {
         await p0LiveRestarted.close().catch(() => undefined);
       }
-      pass('P0 capability tiers, role/override sync, dual MiniApp hidden session persistence/isolation/rotation/rollback verified');
+      pass(
+        'P0 capability tiers, role/override sync, dual MiniApp hidden session persistence/isolation/rotation/rollback verified',
+      );
     } finally {
       await p0LiveServer.close().catch(() => undefined);
       for (const [key, value] of Object.entries(savedP0LiveEnv)) {
@@ -2496,10 +2894,16 @@ export async function runM1ServerVerify(options: {
     const pngPath = path.join(p0FixturesDir, 'sample.png');
     const mp4Path = path.join(p0FixturesDir, 'clip.mp4');
     const txtPath = path.join(p0FixturesDir, 'notes.txt');
-    writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]));
+    writeFileSync(
+      pngPath,
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]),
+    );
     writeFileSync(
       mp4Path,
-      Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00]),
+      Buffer.from([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+        0x00, 0x00,
+      ]),
     );
     writeFileSync(txtPath, 'tiny bunny p0 attachment test', 'utf8');
 
@@ -2517,7 +2921,9 @@ export async function runM1ServerVerify(options: {
       const forbiddenDataDirPaths = [
         settingsJsonPath,
         dotDotInsideDataDir,
-        ...(process.platform === 'win32' ? [settingsJsonPath.toUpperCase()] : []),
+        ...(process.platform === 'win32'
+          ? [settingsJsonPath.toUpperCase()]
+          : []),
       ];
       for (const forbiddenPath of forbiddenDataDirPaths) {
         const blockedRes = await rawHttpRequest({
@@ -2549,7 +2955,8 @@ export async function runM1ServerVerify(options: {
       });
       assert.equal(regRes.status, 200);
       assert.ok(
-        !regRes.body.includes(p0FixturesDir) && !regRes.body.includes('filePath'),
+        !regRes.body.includes(p0FixturesDir) &&
+          !regRes.body.includes('filePath'),
         'Registered AttachmentRef response must never leak local host paths',
       );
       const refs = regRes.json<AttachmentRef[]>();
@@ -2571,13 +2978,19 @@ export async function runM1ServerVerify(options: {
           Buffer.from('matroska', 'ascii'),
         ]),
       );
-      writeFileSync(disguisedPdfPath, Buffer.from('%PDF-1.7\n1 0 obj\n', 'ascii'));
+      writeFileSync(
+        disguisedPdfPath,
+        Buffer.from('%PDF-1.7\n1 0 obj\n', 'ascii'),
+      );
       const mimeEdgeRes = await rawHttpRequest({
         port: p0AttServer.port,
         method: 'POST',
         path: '/v1/attachments/register',
         headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
-        body: JSON.stringify({ source: 'picker', paths: [mkvPath, disguisedPdfPath] }),
+        body: JSON.stringify({
+          source: 'picker',
+          paths: [mkvPath, disguisedPdfPath],
+        }),
       });
       assert.equal(mimeEdgeRes.status, 200);
       const mimeEdgeRefs = mimeEdgeRes.json<AttachmentRef[]>();
@@ -2606,7 +3019,10 @@ export async function runM1ServerVerify(options: {
         method: 'POST',
         path: '/v1/attachments/register',
         headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
-        body: JSON.stringify({ source: 'picker', paths: [path.join(p0FixturesDir, 'does-not-exist.png')] }),
+        body: JSON.stringify({
+          source: 'picker',
+          paths: [path.join(p0FixturesDir, 'does-not-exist.png')],
+        }),
       });
       assert.equal(missingAttRes.status, 400);
 
@@ -2620,7 +3036,13 @@ export async function runM1ServerVerify(options: {
           requestId: 'req-spoof-att',
           text: 'Check spoof',
           attachments: [
-            { id: 'att-forged-id', name: 'x.png', mimeType: 'image/png', sizeBytes: 10, kind: 'image' },
+            {
+              id: 'att-forged-id',
+              name: 'x.png',
+              mimeType: 'image/png',
+              sizeBytes: 10,
+              kind: 'image',
+            },
           ],
           folders: [],
         }),
@@ -2665,7 +3087,12 @@ export async function runM1ServerVerify(options: {
           requestId: 'req-valid-att-folder',
           text: 'Inspect attached files',
           attachments: [
-            { ...refs[0], mimeType: 'text/plain', sizeBytes: 999_999, kind: 'file' },
+            {
+              ...refs[0],
+              mimeType: 'text/plain',
+              sizeBytes: 999_999,
+              kind: 'file',
+            },
             refs[1],
           ],
           folders: [{ id: 'f-p0', name: 'GrantedWorkspace', kind: 'folder' }],
@@ -2674,7 +3101,9 @@ export async function runM1ServerVerify(options: {
       assert.equal(sendWithAttAndFolder.status, 200);
       await p0AttServer.engine.waitForIdle();
       const snapWithAtt = p0AttServer.engine.getSnapshot();
-      const sentUserMsg = snapWithAtt.state.bunny.messages.find((m) => m.kind === 'user');
+      const sentUserMsg = snapWithAtt.state.bunny.messages.find(
+        (m) => m.kind === 'user',
+      );
       assert.ok(sentUserMsg && sentUserMsg.kind === 'user');
       assert.equal(
         sentUserMsg.attachmentRefs?.[0]?.kind,
@@ -2692,8 +3121,13 @@ export async function runM1ServerVerify(options: {
         body: JSON.stringify({ kind: 'revoke-folder', folderId: 'f-p0' }),
       });
       assert.equal(revokeP0.status, 200);
-      assert.equal(p0AttServer.engine.settings.getFolderPath('f-p0'), undefined);
-      assert.throws(() => p0AttServer.engine.resolveAuthorizedFolderPath('f-p0'));
+      assert.equal(
+        p0AttServer.engine.settings.getFolderPath('f-p0'),
+        undefined,
+      );
+      assert.throws(() =>
+        p0AttServer.engine.resolveAuthorizedFolderPath('f-p0'),
+      );
 
       const sendAfterRevoke = await rawHttpRequest({
         port: p0AttServer.port,
@@ -2727,7 +3161,11 @@ export async function runM1ServerVerify(options: {
           folders: [],
         }),
       });
-      assert.equal(removedWishRes.status, 404, 'Legacy POST /v1/wish must return 404 (#51)');
+      assert.equal(
+        removedWishRes.status,
+        404,
+        'Legacy POST /v1/wish must return 404 (#51)',
+      );
 
       const removedMiniAppChatRes = await rawHttpRequest({
         port: p0AttServer.port,
@@ -2818,7 +3256,9 @@ export async function runM1ServerVerify(options: {
           headers: authHeaders(p0AttServer.ownerToken, p0AttServer.port),
         })
       ).json<DetailState>();
-      const notesUserMsgs = notesDetailAfterDup.messages.filter((m) => m.kind === 'user');
+      const notesUserMsgs = notesDetailAfterDup.messages.filter(
+        (m) => m.kind === 'user',
+      );
       assert.equal(
         notesUserMsgs.length,
         1,
@@ -2834,12 +3274,16 @@ export async function runM1ServerVerify(options: {
       ).json<CoreSnapshot>();
       assert.equal(
         bunnySnapAfterMiniApp.state.bunny.messages.some(
-          (m) => m.kind === 'user' && m.text.includes('Unified MiniApp Notes prompt'),
+          (m) =>
+            m.kind === 'user' &&
+            m.text.includes('Unified MiniApp Notes prompt'),
         ),
         false,
         'MiniApp unified messages must remain strictly isolated from Bunny main conversation (#51)',
       );
-      pass('P0 attachment registration (image/video/file), path isolation, revoke-folder rejection & #51 unified Bunny/MiniApp ingress verified');
+      pass(
+        'P0 attachment registration (image/video/file), path isolation, revoke-folder rejection & #51 unified Bunny/MiniApp ingress verified',
+      );
     } finally {
       await p0AttServer.close().catch(() => undefined);
     }
@@ -2888,7 +3332,9 @@ export async function runM1ServerVerify(options: {
                   .filter((l) => l.startsWith('data:'))
                   .map((l) => l.slice(5).trim());
                 if (dataLines.length > 0) {
-                  queueSseEvents.push(JSON.parse(dataLines.join('\n')) as ConversationQueueEvent);
+                  queueSseEvents.push(
+                    JSON.parse(dataLines.join('\n')) as ConversationQueueEvent,
+                  );
                 }
                 sep = buf.indexOf('\n\n');
               }
@@ -2916,7 +3362,10 @@ export async function runM1ServerVerify(options: {
         }),
       });
       assert.equal(turn1Send.status, 200);
-      assert.equal(turn1Send.json<SendConversationResult>().deliveryMode, 'send');
+      assert.equal(
+        turn1Send.json<SendConversationResult>().deliveryMode,
+        'send',
+      );
 
       // Idempotent replay with same requestId succeeds; conflicting payload gets 409.
       const turn1Replay = await rawHttpRequest({
@@ -2979,7 +3428,10 @@ export async function runM1ServerVerify(options: {
         }),
       });
       assert.equal(steerRes.status, 200);
-      assert.equal(steerRes.json<SendConversationResult>().deliveryMode, 'steer');
+      assert.equal(
+        steerRes.json<SendConversationResult>().deliveryMode,
+        'steer',
+      );
 
       // Enqueue 3 messages while Turn 1 is still running.
       const enq1 = (
@@ -3141,22 +3593,34 @@ export async function runM1ServerVerify(options: {
           headers: authHeaders(p0QueueServer.ownerToken, p0QueueServer.port),
         })
       ).json<ConversationQueue>();
-      assert.equal(finalQueue.messages.length, 0, 'Queued messages must auto-drain after active turn finishes');
+      assert.equal(
+        finalQueue.messages.length,
+        0,
+        'Queued messages must auto-drain after active turn finishes',
+      );
 
       const assistantReplies = p0QueueServer.engine
         .getSnapshot()
         .state.bunny.messages.filter((m) => m.kind === 'assistant')
         .map((m) => (m.kind === 'assistant' ? m.text : ''));
-      assert.equal(assistantReplies.length, 3, 'Turn 1 + 2 remaining queued messages must all complete');
+      assert.equal(
+        assistantReplies.length,
+        3,
+        'Turn 1 + 2 remaining queued messages must all complete',
+      );
       assert.ok(
-        assistantReplies[0].includes('TurnOneActive') && assistantReplies[0].includes('SteerHintMidTurn'),
+        assistantReplies[0].includes('TurnOneActive') &&
+          assistantReplies[0].includes('SteerHintMidTurn'),
         'Active Turn 1 must finish non-destructively and reflect steered input',
       );
       assert.ok(
         assistantReplies[1].includes('QueuedSecondEdited'),
         'Reordered & edited q2 must auto-drain before q1',
       );
-      assert.ok(assistantReplies[2].includes('QueuedFirst'), 'q1 must auto-drain after q2');
+      assert.ok(
+        assistantReplies[2].includes('QueuedFirst'),
+        'q1 must auto-drain after q2',
+      );
       assert.ok(
         queueSseEvents.length >= 5,
         'Queue SSE stream must deliver queue.changed snapshots for mutations and auto-drain',
@@ -3164,7 +3628,8 @@ export async function runM1ServerVerify(options: {
 
       // #51: MiniApp unified Realtime ingress must support busy 409, steer, enqueue, idempotency,
       // failed-send clean state, and strict isolation from Bunny conversation/queue.
-      const bunnyMsgCountBeforeMiniApp = p0QueueServer.engine.getSnapshot().state.bunny.messages.length;
+      const bunnyMsgCountBeforeMiniApp =
+        p0QueueServer.engine.getSnapshot().state.bunny.messages.length;
       const miniAppTurn1 = await rawHttpRequest({
         port: p0QueueServer.port,
         method: 'POST',
@@ -3179,7 +3644,10 @@ export async function runM1ServerVerify(options: {
         }),
       });
       assert.equal(miniAppTurn1.status, 200);
-      assert.equal(miniAppTurn1.json<SendConversationResult>().deliveryMode, 'send');
+      assert.equal(
+        miniAppTurn1.json<SendConversationResult>().deliveryMode,
+        'send',
+      );
 
       // Duplicate requestId while running is idempotent.
       const miniAppTurn1Replay = await rawHttpRequest({
@@ -3228,7 +3696,10 @@ export async function runM1ServerVerify(options: {
         }),
       });
       assert.equal(miniAppSteer.status, 200);
-      assert.equal(miniAppSteer.json<SendConversationResult>().deliveryMode, 'steer');
+      assert.equal(
+        miniAppSteer.json<SendConversationResult>().deliveryMode,
+        'steer',
+      );
 
       const miniAppEnqueue = await rawHttpRequest({
         port: p0QueueServer.port,
@@ -3244,14 +3715,22 @@ export async function runM1ServerVerify(options: {
         }),
       });
       assert.equal(miniAppEnqueue.status, 200);
-      assert.equal(miniAppEnqueue.json<SendConversationResult>().deliveryMode, 'enqueue');
+      assert.equal(
+        miniAppEnqueue.json<SendConversationResult>().deliveryMode,
+        'enqueue',
+      );
 
       await p0QueueServer.engine.waitForIdle();
-      const miniAppDetailAfterQueue = p0QueueServer.engine.getMiniAppDetail('notes');
+      const miniAppDetailAfterQueue =
+        p0QueueServer.engine.getMiniAppDetail('notes');
       const miniAppAssistantReplies = miniAppDetailAfterQueue.messages
         .filter((m) => m.kind === 'assistant')
         .map((m) => (m.kind === 'assistant' ? m.text : ''));
-      assert.equal(miniAppAssistantReplies.length, 2, 'MiniApp Turn 1 + 1 queued turn must both complete');
+      assert.equal(
+        miniAppAssistantReplies.length,
+        2,
+        'MiniApp Turn 1 + 1 queued turn must both complete',
+      );
       assert.ok(
         miniAppAssistantReplies[0].includes('MiniAppTurnOneActive') &&
           miniAppAssistantReplies[0].includes('MiniAppSteerHint'),
@@ -3273,7 +3752,9 @@ export async function runM1ServerVerify(options: {
         'MiniApp send/steer/enqueue must never leak into Bunny conversation messages',
       );
 
-      pass('P0 non-destructive send/steer/enqueue (Bunny & MiniApp), queue CRUD, revision guards, SSE & auto-drain verified');
+      pass(
+        'P0 non-destructive send/steer/enqueue (Bunny & MiniApp), queue CRUD, revision guards, SSE & auto-drain verified',
+      );
     } finally {
       queueSseRes?.destroy();
       queueSseReq?.destroy();
@@ -3364,16 +3845,21 @@ export async function runM1ServerVerify(options: {
       assert.equal(snapAfterStopCurrent.state.bunny.status.state, 'stopped');
       assert.ok(
         snapAfterStopCurrent.state.details.notes?.messages.some(
-          (m) => m.kind === 'assistant' && m.text.includes('NotesMustKeepRunning'),
+          (m) =>
+            m.kind === 'assistant' && m.text.includes('NotesMustKeepRunning'),
         ),
         'stopCurrent(bunny) must not abort miniapp:notes active turn',
       );
       assert.equal(
-        snapAfterStopCurrent.state.board.tasks.find((t) => t.id === 'task-stop-a')?.state,
+        snapAfterStopCurrent.state.board.tasks.find(
+          (t) => t.id === 'task-stop-a',
+        )?.state,
         'running',
       );
       assert.equal(
-        snapAfterStopCurrent.state.board.tasks.find((t) => t.id === 'task-stop-b')?.state,
+        snapAfterStopCurrent.state.board.tasks.find(
+          (t) => t.id === 'task-stop-b',
+        )?.state,
         'running',
       );
       const queueAfterStopCurrent = (
@@ -3407,8 +3893,14 @@ export async function runM1ServerVerify(options: {
       });
       assert.equal(stopTaskARes.status, 204);
       const tasksAfterStopA = p0StopServer.engine.listTasks();
-      assert.equal(tasksAfterStopA.find((t) => t.id === 'task-stop-a')?.state, 'stopped');
-      assert.equal(tasksAfterStopA.find((t) => t.id === 'task-stop-b')?.state, 'running');
+      assert.equal(
+        tasksAfterStopA.find((t) => t.id === 'task-stop-a')?.state,
+        'stopped',
+      );
+      assert.equal(
+        tasksAfterStopA.find((t) => t.id === 'task-stop-b')?.state,
+        'running',
+      );
 
       // 3) stopAll() stops remaining running turns & task-stop-b while STILL preserving pending queues.
       await rawHttpRequest({
@@ -3432,7 +3924,8 @@ export async function runM1ServerVerify(options: {
       });
       assert.equal(stopAllRes.status, 204);
       assert.equal(
-        p0StopServer.engine.listTasks().find((t) => t.id === 'task-stop-b')?.state,
+        p0StopServer.engine.listTasks().find((t) => t.id === 'task-stop-b')
+          ?.state,
         'stopped',
       );
       const queueAfterStopAll = (
@@ -3448,7 +3941,9 @@ export async function runM1ServerVerify(options: {
         1,
         'stopAll must not delete pending queue entries',
       );
-      pass('P0 three explicit stop scopes (stopCurrent / stopTask / stopAll) verified');
+      pass(
+        'P0 three explicit stop scopes (stopCurrent / stopTask / stopAll) verified',
+      );
     } finally {
       await p0StopServer.close().catch(() => undefined);
     }
@@ -3457,13 +3952,18 @@ export async function runM1ServerVerify(options: {
     const p0LifecycleDir = path.join(dataDir, 'p0-compact-turnover-check');
     let failReset = true;
     let failHiddenSession = true;
-    const recordedCompactions: Array<{ reason?: string; customInstructions?: string }> = [];
+    const recordedCompactions: Array<{
+      reason?: string;
+      customInstructions?: string;
+    }> = [];
     const clearedUpstreamQueueSessions: string[] = [];
     const lifecycleBridge: RuntimeLifecycleBridge = {
       async requestCompaction(req) {
         recordedCompactions.push({
           ...(req.reason ? { reason: req.reason } : {}),
-          ...(req.customInstructions ? { customInstructions: req.customInstructions } : {}),
+          ...(req.customInstructions
+            ? { customInstructions: req.customInstructions }
+            : {}),
         });
         if (req.reason === 'bunny_user_reset') {
           if (failReset) {
@@ -3509,7 +4009,10 @@ export async function runM1ServerVerify(options: {
         port: p0LifecycleServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        headers: authHeaders(
+          p0LifecycleServer.ownerToken,
+          p0LifecycleServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-lc-1',
           deliveryMode: 'send',
@@ -3523,7 +4026,10 @@ export async function runM1ServerVerify(options: {
         port: p0LifecycleServer.port,
         method: 'POST',
         path: '/v1/conversations/bunny/messages',
-        headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        headers: authHeaders(
+          p0LifecycleServer.ownerToken,
+          p0LifecycleServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-lc-q1',
           deliveryMode: 'enqueue',
@@ -3539,8 +4045,13 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/compact',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
-          body: JSON.stringify({ customInstructions: 'Preserve architectural decisions' }),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
+          body: JSON.stringify({
+            customInstructions: 'Preserve architectural decisions',
+          }),
         })
       ).json<CompactionResult>();
       assert.deepEqual(compactRes, {
@@ -3548,9 +4059,15 @@ export async function runM1ServerVerify(options: {
         beforeTokens: 1200,
         afterTokens: 420,
       });
-      assert.equal(recordedCompactions[0]?.customInstructions, 'Preserve architectural decisions');
+      assert.equal(
+        recordedCompactions[0]?.customInstructions,
+        'Preserve architectural decisions',
+      );
       assert.equal(recordedCompactions[0]?.reason, undefined);
-      assert.equal(p0LifecycleServer.engine.getSnapshot().state.bunny.segmentId, 'bunny-seg-1');
+      assert.equal(
+        p0LifecycleServer.engine.getSnapshot().state.bunny.segmentId,
+        'bunny-seg-1',
+      );
 
       // Confirmed turn-over when runtime bunny_user_reset FAILS: must NOT switch segment, must preserve context & queue, ZERO segment.changed.
       const prepFail = (
@@ -3558,7 +4075,10 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over/prepare',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
         })
       ).json<TurnOverConfirmation>();
       const failedTurnOver = (
@@ -3566,7 +4086,10 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
           body: JSON.stringify({ confirmationId: prepFail.confirmationId }),
         })
       ).json<TurnOverResult>();
@@ -3576,11 +4099,16 @@ export async function runM1ServerVerify(options: {
         preservedSegmentId: 'bunny-seg-1',
       });
       assert.equal(recordedCompactions[1]?.reason, 'bunny_user_reset');
-      assert.equal(p0LifecycleServer.engine.getSnapshot().state.bunny.segmentId, 'bunny-seg-1');
+      assert.equal(
+        p0LifecycleServer.engine.getSnapshot().state.bunny.segmentId,
+        'bunny-seg-1',
+      );
       assert.ok(
         p0LifecycleServer.engine
           .getSnapshot()
-          .state.bunny.messages.some((m) => m.kind === 'user' && m.text === 'KeepThisContextOnFailure'),
+          .state.bunny.messages.some(
+            (m) => m.kind === 'user' && m.text === 'KeepThisContextOnFailure',
+          ),
         'Context messages must remain preserved when runtime reset fails',
       );
       const preservedQueue = (
@@ -3588,10 +4116,17 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'GET',
           path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
         })
       ).json<ConversationQueue>();
-      assert.equal(preservedQueue.messages.length, 1, 'Pending queue must remain preserved when reset fails');
+      assert.equal(
+        preservedQueue.messages.length,
+        1,
+        'Pending queue must remain preserved when reset fails',
+      );
       assert.equal(
         clearedUpstreamQueueSessions.length,
         0,
@@ -3609,7 +4144,10 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
           body: JSON.stringify({ confirmationId: prepFail.confirmationId }),
         })
       ).json<TurnOverResult>();
@@ -3621,7 +4159,10 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over/prepare',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
         })
       ).json<TurnOverConfirmation>();
       await new Promise((r) => setTimeout(r, 300));
@@ -3630,7 +4171,10 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
           body: JSON.stringify({ confirmationId: expiringPrep.confirmationId }),
         })
       ).json<TurnOverResult>();
@@ -3642,7 +4186,10 @@ export async function runM1ServerVerify(options: {
         port: p0LifecycleServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Adraftapp/messages',
-        headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        headers: authHeaders(
+          p0LifecycleServer.ownerToken,
+          p0LifecycleServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-lc-app-1',
           deliveryMode: 'send',
@@ -3656,7 +4203,10 @@ export async function runM1ServerVerify(options: {
         port: p0LifecycleServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Adraftapp/messages',
-        headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        headers: authHeaders(
+          p0LifecycleServer.ownerToken,
+          p0LifecycleServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-lc-app-q1',
           deliveryMode: 'enqueue',
@@ -3669,7 +4219,10 @@ export async function runM1ServerVerify(options: {
         port: p0LifecycleServer.port,
         method: 'POST',
         path: '/v1/miniapps/draftapp/bridge',
-        headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+        headers: authHeaders(
+          p0LifecycleServer.ownerToken,
+          p0LifecycleServer.port,
+        ),
         body: JSON.stringify({
           method: 'message.append',
           args: { text: 'PreserveDraftOnFail', confirmed: true },
@@ -3680,7 +4233,10 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Adraftapp/turn-over/prepare',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
         })
       ).json<TurnOverConfirmation>();
       const appTurnOverFail = (
@@ -3688,17 +4244,25 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Adraftapp/turn-over',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
           body: JSON.stringify({ confirmationId: prepAppFail.confirmationId }),
         })
       ).json<TurnOverResult>();
       assert.equal(appTurnOverFail.status, 'failed');
       assert.equal(appTurnOverFail.code, 'reset-failed');
-      const appDetailAfterFail = p0LifecycleServer.engine.getMiniAppDetail('draftapp');
+      const appDetailAfterFail =
+        p0LifecycleServer.engine.getMiniAppDetail('draftapp');
       assert.equal(appDetailAfterFail.draft, 'PreserveDraftOnFail');
       assert.equal(appDetailAfterFail.segmentId, 'miniapp-draftapp-seg-1');
       assert.equal(
-        (await p0LifecycleServer.engine.listConversationQueue('miniapp:draftapp')).messages.length,
+        (
+          await p0LifecycleServer.engine.listConversationQueue(
+            'miniapp:draftapp',
+          )
+        ).messages.length,
         1,
       );
 
@@ -3710,7 +4274,10 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over/prepare',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
         })
       ).json<TurnOverConfirmation>();
       const okTurnOver = (
@@ -3718,7 +4285,10 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'POST',
           path: '/v1/conversations/bunny/turn-over',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
           body: JSON.stringify({ confirmationId: prepSuccess.confirmationId }),
         })
       ).json<TurnOverResult>();
@@ -3737,7 +4307,10 @@ export async function runM1ServerVerify(options: {
           port: p0LifecycleServer.port,
           method: 'GET',
           path: '/v1/conversations/bunny/queue',
-          headers: authHeaders(p0LifecycleServer.ownerToken, p0LifecycleServer.port),
+          headers: authHeaders(
+            p0LifecycleServer.ownerToken,
+            p0LifecycleServer.port,
+          ),
         })
       ).json<ConversationQueue>();
       assert.equal(
@@ -3745,10 +4318,14 @@ export async function runM1ServerVerify(options: {
         0,
         'Local Bunny queue must be empty after confirmed turn-over',
       );
-      await lifecycleSse.waitFor(
-        (evts) => evts.some((e) => e.type === 'segment.changed' && e.segmentId === 'bunny-seg-2'),
+      await lifecycleSse.waitFor((evts) =>
+        evts.some(
+          (e) => e.type === 'segment.changed' && e.segmentId === 'bunny-seg-2',
+        ),
       );
-      pass('P0 compaction vs confirmed turn-over (bunny_user_reset, receipt TTL & failure rollback preserving draft/queue) verified');
+      pass(
+        'P0 compaction vs confirmed turn-over (bunny_user_reset, receipt TTL & failure rollback preserving draft/queue) verified',
+      );
     } finally {
       await lifecycleSse.close();
       await p0LifecycleServer.close().catch(() => undefined);
@@ -3760,7 +4337,7 @@ export async function runM1ServerVerify(options: {
     const p0R1Dir = path.join(dataDir, 'p0-r1-regressions');
     const p0R1FolderA = path.join(dataDir, 'p0-r1-folder-a');
     mkdirSync(p0R1FolderA, { recursive: true });
-    let p0R1Server = await startCoreServer({
+    const p0R1Server = await startCoreServer({
       dataDir: p0R1Dir,
       runtimeMode: 'offline',
       offlineTurnDelayMs: 180,
@@ -3923,7 +4500,8 @@ export async function runM1ServerVerify(options: {
       );
       assert.ok(
         draftKeepDetail.messages.some(
-          (m) => m.kind === 'assistant' && m.text.includes('ValidAfterBrokenItem'),
+          (m) =>
+            m.kind === 'assistant' && m.text.includes('ValidAfterBrokenItem'),
         ),
         'A queued item failing revalidation must not stall subsequent valid queued items',
       );
@@ -3952,7 +4530,10 @@ export async function runM1ServerVerify(options: {
         action: 'read',
         state: 'pending',
       });
-      assert.equal(p0R1Server.engine.getSnapshot().state.bunny.status.state, 'waiting');
+      assert.equal(
+        p0R1Server.engine.getSnapshot().state.bunny.status.state,
+        'waiting',
+      );
       await rawHttpRequest({
         port: p0R1Server.port,
         method: 'POST',
@@ -4025,11 +4606,14 @@ export async function runM1ServerVerify(options: {
         })
       ).json<ConversationQueue>();
       assert.equal(
-        restartedQueue.messages.filter((m) => m.text === 'SurviveRestartDedupe').length,
+        restartedQueue.messages.filter((m) => m.text === 'SurviveRestartDedupe')
+          .length,
         1,
         'Persisted requestId dedupe must prevent duplicate enqueue after Core restart',
       );
-      pass('P0 Margo R1 regressions (honest offline compact, idle steer, persisted dedupe, draft-safe auto-dequeue & working status after card) verified');
+      pass(
+        'P0 Margo R1 regressions (honest offline compact, idle steer, persisted dedupe, draft-safe auto-dequeue & working status after card) verified',
+      );
     } finally {
       await p0R1Server.close().catch(() => undefined);
       await p0R1Restarted?.close().catch(() => undefined);
@@ -4054,7 +4638,9 @@ export async function runM1ServerVerify(options: {
         },
         beforePersistRuntimeSessions() {
           if (failRuntimeSessionPersist) {
-            throw new Error('EIO: simulated private-runtime-sessions.json write failure');
+            throw new Error(
+              'EIO: simulated private-runtime-sessions.json write failure',
+            );
           }
         },
       },
@@ -4063,14 +4649,19 @@ export async function runM1ServerVerify(options: {
       port: p0R2AtomicServer.port,
       token: p0R2AtomicServer.ownerToken,
     });
-    let p0R2AtomicRestarted: Awaited<ReturnType<typeof startCoreServer>> | undefined;
+    let p0R2AtomicRestarted:
+      | Awaited<ReturnType<typeof startCoreServer>>
+      | undefined;
     try {
       // Seed atomicapp seg-1 and cleanly turn over once so seg-2 has an active persisted hidden binding.
       await rawHttpRequest({
         port: p0R2AtomicServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Aatomicapp/messages',
-        headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        headers: authHeaders(
+          p0R2AtomicServer.ownerToken,
+          p0R2AtomicServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-r2-atomic-seed',
           deliveryMode: 'send',
@@ -4085,7 +4676,10 @@ export async function runM1ServerVerify(options: {
           port: p0R2AtomicServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aatomicapp/turn-over/prepare',
-          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+          headers: authHeaders(
+            p0R2AtomicServer.ownerToken,
+            p0R2AtomicServer.port,
+          ),
         })
       ).json<TurnOverConfirmation>();
       const okSeed = (
@@ -4093,13 +4687,20 @@ export async function runM1ServerVerify(options: {
           port: p0R2AtomicServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aatomicapp/turn-over',
-          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+          headers: authHeaders(
+            p0R2AtomicServer.ownerToken,
+            p0R2AtomicServer.port,
+          ),
           body: JSON.stringify({ confirmationId: prepSeed.confirmationId }),
         })
       ).json<TurnOverResult>();
       assert.equal(okSeed.status, 'turned-over');
-      assert.equal(p0R2AtomicServer.engine.getMiniAppDetail('atomicapp').segmentId, 'miniapp-atomicapp-seg-2');
-      const seg2BindingId = p0R2AtomicServer.engine.getMiniAppHiddenRuntimeSessionId('atomicapp');
+      assert.equal(
+        p0R2AtomicServer.engine.getMiniAppDetail('atomicapp').segmentId,
+        'miniapp-atomicapp-seg-2',
+      );
+      const seg2BindingId =
+        p0R2AtomicServer.engine.getMiniAppHiddenRuntimeSessionId('atomicapp');
       assert.equal(seg2BindingId, 'hidden-atomicapp-1');
 
       // Add a message + queued item in seg-2, then fail `private-runtime-sessions.json` write during turn-over.
@@ -4107,7 +4708,10 @@ export async function runM1ServerVerify(options: {
         port: p0R2AtomicServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Aatomicapp/messages',
-        headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        headers: authHeaders(
+          p0R2AtomicServer.ownerToken,
+          p0R2AtomicServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-r2-atomic-s2',
           deliveryMode: 'send',
@@ -4121,7 +4725,10 @@ export async function runM1ServerVerify(options: {
         port: p0R2AtomicServer.port,
         method: 'POST',
         path: '/v1/conversations/miniapp%3Aatomicapp/messages',
-        headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+        headers: authHeaders(
+          p0R2AtomicServer.ownerToken,
+          p0R2AtomicServer.port,
+        ),
         body: JSON.stringify({
           requestId: 'req-r2-atomic-q2',
           deliveryMode: 'enqueue',
@@ -4131,13 +4738,18 @@ export async function runM1ServerVerify(options: {
         }),
       });
 
-      const segEventsBeforeFail = p0R2AtomicSse.events.filter((e) => e.type === 'segment.changed').length;
+      const segEventsBeforeFail = p0R2AtomicSse.events.filter(
+        (e) => e.type === 'segment.changed',
+      ).length;
       const prepFailWrite = (
         await rawHttpRequest({
           port: p0R2AtomicServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aatomicapp/turn-over/prepare',
-          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
+          headers: authHeaders(
+            p0R2AtomicServer.ownerToken,
+            p0R2AtomicServer.port,
+          ),
         })
       ).json<TurnOverConfirmation>();
       failRuntimeSessionPersist = true;
@@ -4146,8 +4758,13 @@ export async function runM1ServerVerify(options: {
           port: p0R2AtomicServer.port,
           method: 'POST',
           path: '/v1/conversations/miniapp%3Aatomicapp/turn-over',
-          headers: authHeaders(p0R2AtomicServer.ownerToken, p0R2AtomicServer.port),
-          body: JSON.stringify({ confirmationId: prepFailWrite.confirmationId }),
+          headers: authHeaders(
+            p0R2AtomicServer.ownerToken,
+            p0R2AtomicServer.port,
+          ),
+          body: JSON.stringify({
+            confirmationId: prepFailWrite.confirmationId,
+          }),
         })
       ).json<TurnOverResult>();
       failRuntimeSessionPersist = false;
@@ -4161,7 +4778,8 @@ export async function runM1ServerVerify(options: {
         },
         'MiniApp turn-over must fail cleanly when private-runtime-sessions.json write fails',
       );
-      const detailAfterWriteFail = p0R2AtomicServer.engine.getMiniAppDetail('atomicapp');
+      const detailAfterWriteFail =
+        p0R2AtomicServer.engine.getMiniAppDetail('atomicapp');
       assert.equal(detailAfterWriteFail.segmentId, 'miniapp-atomicapp-seg-2');
       assert.ok(
         detailAfterWriteFail.messages.some(
@@ -4169,7 +4787,10 @@ export async function runM1ServerVerify(options: {
         ),
         'Original MiniApp messages must remain intact when private-runtime-sessions.json write fails',
       );
-      const queueAfterWriteFail = await p0R2AtomicServer.engine.listConversationQueue('miniapp:atomicapp');
+      const queueAfterWriteFail =
+        await p0R2AtomicServer.engine.listConversationQueue(
+          'miniapp:atomicapp',
+        );
       assert.equal(
         queueAfterWriteFail.messages.length,
         1,
@@ -4195,8 +4816,10 @@ export async function runM1ServerVerify(options: {
         details: Record<string, DetailState>;
         miniAppSegmentSeq: Record<string, number>;
       };
+      const existingAtomicApp = rawState.details.atomicapp;
+      assert.ok(existingAtomicApp, 'Expected atomicapp detail state');
       rawState.details.atomicapp = {
-        ...rawState.details.atomicapp!,
+        ...existingAtomicApp,
         segmentId: 'miniapp-atomicapp-seg-3',
       };
       rawState.miniAppSegmentSeq.atomicapp = 3;
@@ -4209,7 +4832,11 @@ export async function runM1ServerVerify(options: {
         plugins: [],
         messages: [],
       };
-      writeFileSync(stateFilePath, `${JSON.stringify(rawState, null, 2)}\n`, 'utf8');
+      writeFileSync(
+        stateFilePath,
+        `${JSON.stringify(rawState, null, 2)}\n`,
+        'utf8',
+      );
       writeFileSync(
         path.join(p0R2AtomicDir, 'private-runtime-sessions.json'),
         `${JSON.stringify(
@@ -4252,7 +4879,9 @@ export async function runM1ServerVerify(options: {
         writeIpcFile: false,
       });
       assert.equal(
-        p0R2AtomicRestarted.engine.getMiniAppHiddenRuntimeSessionId('atomicapp'),
+        p0R2AtomicRestarted.engine.getMiniAppHiddenRuntimeSessionId(
+          'atomicapp',
+        ),
         'hidden-atomicapp-3',
         'Startup recovery must activate the bySegment binding matching committed state.json segmentId',
       );
@@ -4296,14 +4925,23 @@ export async function runM1ServerVerify(options: {
         200,
         `Expected 200 creating replay provider via CliAccountService, got ${configureReplayProvider.status}: ${configureReplayProvider.body}`,
       );
-      assert.equal(p0R2Live1.engine.cliAccount.hasRunnableRuntimeSource(), true);
-      const seededBinding = await p0R2Live1.engine.ensureMiniAppHiddenRuntimeSession('replayapp');
-      assert.ok(seededBinding?.runtimeSessionId, 'Initial live hidden session must be created');
+      assert.equal(
+        p0R2Live1.engine.cliAccount.hasRunnableRuntimeSource(),
+        true,
+      );
+      const seededBinding =
+        await p0R2Live1.engine.ensureMiniAppHiddenRuntimeSession('replayapp');
+      assert.ok(
+        seededBinding?.runtimeSessionId,
+        'Initial live hidden session must be created',
+      );
       const liveHost1 = p0R2Live1.engine.getLiveRuntimeHost();
       assert.ok(liveHost1, 'Live runtime host must be active');
 
       // Spy live sendMessage on run 1 to record Turn 1 (project codename ORION-7749) into segment history without network.
-      const origSend1 = liveHost1.cliService.sendMessage.bind(liveHost1.cliService);
+      const origSend1 = liveHost1.cliService.sendMessage.bind(
+        liveHost1.cliService,
+      );
       liveHost1.cliService.sendMessage = (async () => ({
         ok: true as const,
         source: (async function* () {
@@ -4354,12 +4992,15 @@ export async function runM1ServerVerify(options: {
       );
 
       // Transient getSession failure must NOT overwrite or discard the persisted binding.
-      const origGetSession2 = liveHost2.cliService.getSession.bind(liveHost2.cliService);
+      const origGetSession2 = liveHost2.cliService.getSession.bind(
+        liveHost2.cliService,
+      );
       liveHost2.cliService.getSession = (async () => {
         throw new Error('SQLITE_BUSY: transient database lock');
       }) as typeof liveHost2.cliService.getSession;
+      const liveServer2 = p0R2Live2;
       await assert.rejects(
-        () => p0R2Live2!.engine.ensureMiniAppHiddenRuntimeSession('replayapp'),
+        () => liveServer2.engine.ensureMiniAppHiddenRuntimeSession('replayapp'),
         /SQLITE_BUSY/,
       );
       assert.equal(
@@ -4370,10 +5011,18 @@ export async function runM1ServerVerify(options: {
       liveHost2.cliService.getSession = origGetSession2;
 
       // Delete the persisted upstream hidden session so real `getSession` throws 404 SESSION_NOT_FOUND.
-      await liveHost2.cliService.deleteSession({ id: seededBinding.runtimeSessionId });
+      await liveHost2.cliService.deleteSession({
+        id: seededBinding.runtimeSessionId,
+      });
 
-      const capturedSends: Array<{ readonly id: string; readonly content: string }> = [];
-      liveHost2.cliService.sendMessage = (async (req: { id: string; content: string }) => {
+      const capturedSends: Array<{
+        readonly id: string;
+        readonly content: string;
+      }> = [];
+      liveHost2.cliService.sendMessage = (async (req: {
+        id: string;
+        content: string;
+      }) => {
         capturedSends.push({ id: req.id, content: req.content });
         return {
           ok: true as const,
@@ -4407,7 +5056,8 @@ export async function runM1ServerVerify(options: {
       });
       await p0R2Live2.engine.waitForIdle();
 
-      const rebuiltBinding = p0R2Live2.engine.getMiniAppHiddenRuntimeSessionBinding('replayapp');
+      const rebuiltBinding =
+        p0R2Live2.engine.getMiniAppHiddenRuntimeSessionBinding('replayapp');
       assert.ok(rebuiltBinding, 'Rebuilt hidden session binding must exist');
       assert.notEqual(
         rebuiltBinding.runtimeSessionId,
@@ -4430,7 +5080,9 @@ export async function runM1ServerVerify(options: {
         'Segment context recovery must replay prior segment dialogue (codename ORION-7749)',
       );
       assert.ok(
-        capturedSends[0]?.content.includes('Recorded project codename ORION-7749.'),
+        capturedSends[0]?.content.includes(
+          'Recorded project codename ORION-7749.',
+        ),
         'Segment context recovery must include prior assistant reply',
       );
       assert.ok(
@@ -4471,18 +5123,56 @@ export async function runM1ServerVerify(options: {
     writeFileSync(
       heifMsf1Path,
       Buffer.from([
-        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, // size + 'ftyp'
-        0x6d, 0x73, 0x66, 0x31, 0x00, 0x00, 0x00, 0x00, // 'msf1' + minor
-        0x6d, 0x73, 0x66, 0x31, 0x68, 0x65, 0x76, 0x63, // compatible brands
+        0x00,
+        0x00,
+        0x00,
+        0x18,
+        0x66,
+        0x74,
+        0x79,
+        0x70, // size + 'ftyp'
+        0x6d,
+        0x73,
+        0x66,
+        0x31,
+        0x00,
+        0x00,
+        0x00,
+        0x00, // 'msf1' + minor
+        0x6d,
+        0x73,
+        0x66,
+        0x31,
+        0x68,
+        0x65,
+        0x76,
+        0x63, // compatible brands
       ]),
     );
     const m4aUnknownBrandPath = path.join(p0R2FixtureDir, 'voice.m4a');
     writeFileSync(
       m4aUnknownBrandPath,
       Buffer.from([
-        0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, // size + 'ftyp'
-        0x4d, 0x34, 0x41, 0x20, 0x00, 0x00, 0x00, 0x00, // 'M4A '
-        0x4d, 0x34, 0x41, 0x20,
+        0x00,
+        0x00,
+        0x00,
+        0x14,
+        0x66,
+        0x74,
+        0x79,
+        0x70, // size + 'ftyp'
+        0x4d,
+        0x34,
+        0x41,
+        0x20,
+        0x00,
+        0x00,
+        0x00,
+        0x00, // 'M4A '
+        0x4d,
+        0x34,
+        0x41,
+        0x20,
       ]),
     );
     const origSwapDir = path.join(p0R2FixtureDir, 'orig-dir');
@@ -4510,10 +5200,18 @@ export async function runM1ServerVerify(options: {
           paths: [heifMsf1Path, m4aUnknownBrandPath, origSwapPath],
         }),
       });
-      assert.equal(regHeifRes.status, 200, `Expected 200 registering R2 fixtures, got ${regHeifRes.body}`);
+      assert.equal(
+        regHeifRes.status,
+        200,
+        `Expected 200 registering R2 fixtures, got ${regHeifRes.body}`,
+      );
       const r2Refs = regHeifRes.json<AttachmentRef[]>();
       assert.equal(r2Refs.length, 3);
-      assert.equal(r2Refs[0]?.kind, 'image', 'HEIF file with msf1 ftyp brand must classify as image');
+      assert.equal(
+        r2Refs[0]?.kind,
+        'image',
+        'HEIF file with msf1 ftyp brand must classify as image',
+      );
       assert.equal(r2Refs[0]?.mimeType, 'image/heif');
       assert.equal(
         r2Refs[1]?.kind,
@@ -4523,7 +5221,8 @@ export async function runM1ServerVerify(options: {
 
       // Replace registered file (or its parent directory via unprivileged Windows NTFS junction)
       // with a link pointing to another target -> must reject with ATTACHMENT_CHANGED.
-      const registeredRef = r2Refs[2]!;
+      const registeredRef = r2Refs[2];
+      assert.ok(registeredRef, 'Expected third registered attachment ref');
       unlinkSync(origSwapPath);
       try {
         symlinkSync(swappedSecretPath, origSwapPath, 'file');
@@ -4558,7 +5257,9 @@ export async function runM1ServerVerify(options: {
         sendSwappedRes.json<{ error?: { code?: string } }>().error?.code,
         'ATTACHMENT_CHANGED',
       );
-      pass('P0 Margo R2 regressions (atomic MiniApp turn-over, lost hidden session context replay, symlink swap & msf1 HEIF) verified');
+      pass(
+        'P0 Margo R2 regressions (atomic MiniApp turn-over, lost hidden session context replay, symlink swap & msf1 HEIF) verified',
+      );
     } finally {
       await p0R2AttServer.close().catch(() => undefined);
     }
@@ -4649,11 +5350,16 @@ export async function runM1ServerVerify(options: {
         settings: {
           persistSettings: () => void;
           applyChange: (change: unknown) => unknown;
-          syncConnection: (conn: unknown, options?: { persist?: boolean }) => boolean;
+          syncConnection: (
+            conn: unknown,
+            options?: { persist?: boolean },
+          ) => boolean;
           hasPendingPersist: () => boolean;
           flushSettings: () => void;
         };
-        events: { emit: (payload: { type: string; [key: string]: unknown }) => unknown };
+        events: {
+          emit: (payload: { type: string; [key: string]: unknown }) => unknown;
+        };
         miniAppSurfaceWindows: Map<string, { width?: number; height?: number }>;
         miniAppAgentAccess: Map<string, string[]>;
         miniAppAgentConcurrency: Map<string, number>;
@@ -4673,7 +5379,9 @@ export async function runM1ServerVerify(options: {
         stateWrites += 1;
         return origPersistState();
       };
-      const origPersistSettings = internal.settings.persistSettings.bind(internal.settings);
+      const origPersistSettings = internal.settings.persistSettings.bind(
+        internal.settings,
+      );
       internal.settings.persistSettings = () => {
         settingsWrites += 1;
         return origPersistSettings();
@@ -4695,33 +5403,72 @@ export async function runM1ServerVerify(options: {
       // Initial MiniApp sync: 50 new MiniApps -> 1 batched state.json write, 0 settings.json writes (#49 single source)
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 1, 'Initial 50-item MiniApp sync must batch into 1 state.json write');
-      assert.equal(settingsWrites, 0, 'Runtime MiniApp sync must never duplicate-write settings.json');
+      assert.equal(
+        stateWrites,
+        1,
+        'Initial 50-item MiniApp sync must batch into 1 state.json write',
+      );
+      assert.equal(
+        settingsWrites,
+        0,
+        'Runtime MiniApp sync must never duplicate-write settings.json',
+      );
       assert.equal(miniAppEvents, ITEM_COUNT);
 
       // Second MiniApp sync with 0 changes -> 0 writes, 0 events
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 0, 'Unchanged 50-item MiniApp sync must perform 0 state.json writes');
-      assert.equal(settingsWrites, 0, 'Unchanged 50-item MiniApp sync must perform 0 settings.json writes');
-      assert.equal(miniAppEvents, 0, 'Unchanged 50-item MiniApp sync must emit 0 miniapp.changed events');
+      assert.equal(
+        stateWrites,
+        0,
+        'Unchanged 50-item MiniApp sync must perform 0 state.json writes',
+      );
+      assert.equal(
+        settingsWrites,
+        0,
+        'Unchanged 50-item MiniApp sync must perform 0 settings.json writes',
+      );
+      assert.equal(
+        miniAppEvents,
+        0,
+        'Unchanged 50-item MiniApp sync must emit 0 miniapp.changed events',
+      );
 
       // Single MiniApp change -> 1 state write, 0 settings writes
-      liveMiniApps[0]!.runtime = { status: 'failed', errorCode: 'BOOM' };
+      const firstMiniApp = liveMiniApps[0];
+      assert.ok(firstMiniApp, 'Expected first live MiniApp');
+      firstMiniApp.runtime = { status: 'failed', errorCode: 'BOOM' };
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 1, 'Single-change MiniApp sync must perform 1 state.json write');
-      assert.equal(settingsWrites, 0, 'Single-change MiniApp sync must not write settings.json');
+      assert.equal(
+        stateWrites,
+        1,
+        'Single-change MiniApp sync must perform 1 state.json write',
+      );
+      assert.equal(
+        settingsWrites,
+        0,
+        'Single-change MiniApp sync must not write settings.json',
+      );
       assert.equal(miniAppEvents, 1);
 
       // 10 of 50 MiniApps change -> 1 state write, 0 settings writes
       for (let i = 0; i < 10; i += 1) {
-        liveMiniApps[i]!.displayName = `Renamed App ${i}`;
+        const app = liveMiniApps[i];
+        if (app) app.displayName = `Renamed App ${i}`;
       }
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 1, '10-of-50 changed MiniApp sync must perform exactly 1 state.json write');
-      assert.equal(settingsWrites, 0, '10-of-50 changed MiniApp sync must not write settings.json');
+      assert.equal(
+        stateWrites,
+        1,
+        '10-of-50 changed MiniApp sync must perform exactly 1 state.json write',
+      );
+      assert.equal(
+        settingsWrites,
+        0,
+        '10-of-50 changed MiniApp sync must not write settings.json',
+      );
       assert.equal(miniAppEvents, 10);
 
       // Standalone non-plugin SettingsStore connection batching & dirty-checked persistence
@@ -4741,11 +5488,23 @@ export async function runM1ServerVerify(options: {
       );
       assert.equal(internal.settings.hasPendingPersist(), true);
       internal.settings.flushSettings();
-      assert.equal(settingsWrites, 1, 'Deferred non-plugin connection must flush in 1 settings.json write');
+      assert.equal(
+        settingsWrites,
+        1,
+        'Deferred non-plugin connection must flush in 1 settings.json write',
+      );
       assert.equal(internal.settings.hasPendingPersist(), false);
       resetCounters();
-      internal.settings.applyChange({ kind: 'connection', id: 'standalone-conn-01', enabled: false });
-      assert.equal(settingsWrites, 1, 'SettingsStore.applyChange must immediately persist settings.json');
+      internal.settings.applyChange({
+        kind: 'connection',
+        id: 'standalone-conn-01',
+        enabled: false,
+      });
+      assert.equal(
+        settingsWrites,
+        1,
+        'SettingsStore.applyChange must immediately persist settings.json',
+      );
       resetCounters();
       assert.equal(
         internal.settings.syncConnection(
@@ -4771,9 +5530,13 @@ export async function runM1ServerVerify(options: {
       // Manifest stat cache invalidation split into two independent steps:
       // Step 1: modify ONLY plugin.json -> verify plugin metadata reloads while miniapp.json stays intact
       const app00Root = path.join(pluginsRoot, 'sync-app-00');
-      const app00PluginJson = path.join(app00Root, '.minimax-plugin', 'plugin.json');
+      const app00PluginJson = path.join(
+        app00Root,
+        '.minimax-plugin',
+        'plugin.json',
+      );
       const app00MiniAppJson = path.join(app00Root, 'miniapp', 'miniapp.json');
-      liveMiniApps[0]!.displayName = undefined;
+      firstMiniApp.displayName = undefined;
       writeFileSync(
         app00PluginJson,
         JSON.stringify({
@@ -4794,9 +5557,15 @@ export async function runM1ServerVerify(options: {
         .getSnapshot()
         .state.board.miniapps.find((a) => a.id === 'sync-app-00');
       assert.equal(reloadedApp?.name, 'Manifest Reloaded App 0');
-      assert.equal(reloadedApp?.purpose, 'Updated description from plugin.json');
+      assert.equal(
+        reloadedApp?.purpose,
+        'Updated description from plugin.json',
+      );
       assert.equal(reloadedApp?.category, 'analytics');
-      assert.equal(internal.miniAppSurfaceWindows.get('sync-app-00')?.width, 800);
+      assert.equal(
+        internal.miniAppSurfaceWindows.get('sync-app-00')?.width,
+        800,
+      );
       assert.equal(internal.miniAppAgentConcurrency.get('sync-app-00'), 2);
 
       // Step 2: modify ONLY miniapp.json -> verify surface/agent metadata reloads independently
@@ -4813,11 +5582,21 @@ export async function runM1ServerVerify(options: {
       utimesSync(app00MiniAppJson, futureTime2, futureTime2);
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 0, 'Surface-only miniapp.json edit must not rewrite unchanged board state');
+      assert.equal(
+        stateWrites,
+        0,
+        'Surface-only miniapp.json edit must not rewrite unchanged board state',
+      );
       assert.equal(settingsWrites, 0);
-      assert.equal(internal.miniAppSurfaceWindows.get('sync-app-00')?.width, 1280);
+      assert.equal(
+        internal.miniAppSurfaceWindows.get('sync-app-00')?.width,
+        1280,
+      );
       assert.equal(internal.miniAppAgentConcurrency.get('sync-app-00'), 6);
-      assert.deepEqual(internal.miniAppAgentAccess.get('sync-app-00'), ['session.read', 'session.run']);
+      assert.deepEqual(internal.miniAppAgentAccess.get('sync-app-00'), [
+        'session.read',
+        'session.run',
+      ]);
 
       // Corrupted miniapp/miniapp.json must still fall back to valid liveboard/liveboard.json
       const app03Root = path.join(pluginsRoot, 'sync-app-03');
@@ -4868,7 +5647,10 @@ export async function runM1ServerVerify(options: {
       const futureTime4 = new Date(Date.now() + 20_000);
       utimesSync(app03LiveboardJson, futureTime4, futureTime4);
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(internal.miniAppSurfaceWindows.get('sync-app-03')?.width, 1024);
+      assert.equal(
+        internal.miniAppSurfaceWindows.get('sync-app-03')?.width,
+        1024,
+      );
       assert.equal(internal.miniAppAgentConcurrency.get('sync-app-03'), 4);
 
       // Repairing miniapp.json must invalidate cache and take precedence over liveboard.json
@@ -4884,12 +5666,19 @@ export async function runM1ServerVerify(options: {
       const futureTime5 = new Date(Date.now() + 25_000);
       utimesSync(app03MiniAppJson, futureTime5, futureTime5);
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(internal.miniAppSurfaceWindows.get('sync-app-03')?.width, 1440);
+      assert.equal(
+        internal.miniAppSurfaceWindows.get('sync-app-03')?.width,
+        1440,
+      );
       assert.equal(internal.miniAppAgentConcurrency.get('sync-app-03'), 8);
-      assert.deepEqual(internal.miniAppAgentAccess.get('sync-app-03'), ['session.run']);
+      assert.deepEqual(internal.miniAppAgentAccess.get('sync-app-03'), [
+        'session.run',
+      ]);
 
       // Batched flush failure retry: persistState failure must retry on next 0-change sync.
-      liveMiniApps[4]!.displayName = 'Retry State App 4';
+      const retryMiniApp = liveMiniApps[4];
+      assert.ok(retryMiniApp, 'Expected fifth live MiniApp');
+      retryMiniApp.displayName = 'Retry State App 4';
       let failNextStatePersist = true;
       internal.persistState = () => {
         if (failNextStatePersist) {
@@ -4908,11 +5697,19 @@ export async function runM1ServerVerify(options: {
       assert.equal(settingsWrites, 0);
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 1, 'Next 0-change sync must retry pending state.json persist');
+      assert.equal(
+        stateWrites,
+        1,
+        'Next 0-change sync must retry pending state.json persist',
+      );
       assert.equal(settingsWrites, 0);
       resetCounters();
       await internal.syncMiniAppsFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 0, 'Subsequent 0-change sync must be clean after retry succeeds');
+      assert.equal(
+        stateWrites,
+        0,
+        'Subsequent 0-change sync must be clean after retry succeeds',
+      );
       assert.equal(settingsWrites, 0);
 
       // Batched flush failure retry for SettingsStore standalone connections:
@@ -4943,12 +5740,18 @@ export async function runM1ServerVerify(options: {
       assert.equal(internal.settings.hasPendingPersist(), true);
       assert.equal(settingsWrites, 0);
       internal.settings.flushSettings();
-      assert.equal(settingsWrites, 1, 'Retry flushSettings must persist pending non-plugin connection');
+      assert.equal(
+        settingsWrites,
+        1,
+        'Retry flushSettings must persist pending non-plugin connection',
+      );
       assert.equal(internal.settings.hasPendingPersist(), false);
 
       // Mid-loop exception in syncMiniAppsFromLiveRuntime must still flush partial state.json mutations in finally
-      liveMiniApps[0]!.displayName = 'Partial Flush App 0';
-      const origSyncGrant = internal.miniAppAgentGateway.syncGrant.bind(internal.miniAppAgentGateway);
+      firstMiniApp.displayName = 'Partial Flush App 0';
+      const origSyncGrant = internal.miniAppAgentGateway.syncGrant.bind(
+        internal.miniAppAgentGateway,
+      );
       let failOnceOnApp01 = true;
       internal.miniAppAgentGateway.syncGrant = (id, meta) => {
         if (failOnceOnApp01 && id === 'sync-app-01') {
@@ -4966,42 +5769,85 @@ export async function runM1ServerVerify(options: {
       } finally {
         internal.miniAppAgentGateway.syncGrant = origSyncGrant;
       }
-      assert.equal(stateWrites, 1, 'Mid-loop exception must still flush partial state.json changes');
-      assert.equal(settingsWrites, 0, 'Mid-loop exception must not write settings.json');
+      assert.equal(
+        stateWrites,
+        1,
+        'Mid-loop exception must still flush partial state.json changes',
+      );
+      assert.equal(
+        settingsWrites,
+        0,
+        'Mid-loop exception must not write settings.json',
+      );
 
       // Initial 50-task sync -> 1 batched state write, 50 task.changed events
       resetCounters();
       await internal.syncTasksFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 1, 'Initial 50-item task sync must batch into 1 state.json write');
+      assert.equal(
+        stateWrites,
+        1,
+        'Initial 50-item task sync must batch into 1 state.json write',
+      );
       assert.equal(taskEvents, ITEM_COUNT);
 
       // Unchanged 50-task sync -> 0 state writes, 0 task.changed events
       resetCounters();
       await internal.syncTasksFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 0, 'Unchanged 50-item task sync must perform 0 state.json writes');
-      assert.equal(taskEvents, 0, 'Unchanged 50-item task sync must emit 0 task.changed events');
+      assert.equal(
+        stateWrites,
+        0,
+        'Unchanged 50-item task sync must perform 0 state.json writes',
+      );
+      assert.equal(
+        taskEvents,
+        0,
+        'Unchanged 50-item task sync must emit 0 task.changed events',
+      );
 
       // Single task change -> 1 state write, 1 task.changed event
-      dispatchedTasks[0]!.assignmentCompletionState = 'completed';
-      dispatchedTasks[0]!.updatedAtMs = baseTime + 500_000;
+      const firstDispatchedTask = dispatchedTasks[0];
+      assert.ok(firstDispatchedTask, 'Expected first dispatched task');
+      firstDispatchedTask.assignmentCompletionState = 'completed';
+      firstDispatchedTask.updatedAtMs = baseTime + 500_000;
       resetCounters();
       await internal.syncTasksFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 1, 'Single-change task sync must perform 1 state.json write');
-      assert.equal(taskEvents, 1, 'Single-change task sync must emit 1 task.changed event');
+      assert.equal(
+        stateWrites,
+        1,
+        'Single-change task sync must perform 1 state.json write',
+      );
+      assert.equal(
+        taskEvents,
+        1,
+        'Single-change task sync must emit 1 task.changed event',
+      );
 
       // 5 of 50 tasks change -> 1 state write, 5 task.changed events
       for (let i = 1; i <= 5; i += 1) {
-        dispatchedTasks[i]!.title = `Updated Task ${i}`;
-        dispatchedTasks[i]!.updatedAtMs = baseTime + 600_000 + i * 1000;
+        const task = dispatchedTasks[i];
+        if (task) {
+          task.title = `Updated Task ${i}`;
+          task.updatedAtMs = baseTime + 600_000 + i * 1000;
+        }
       }
       resetCounters();
       await internal.syncTasksFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 1, '5-of-50 changed task sync must perform exactly 1 state.json write');
-      assert.equal(taskEvents, 5, '5-of-50 changed task sync must emit exactly 5 task.changed events');
+      assert.equal(
+        stateWrites,
+        1,
+        '5-of-50 changed task sync must perform exactly 1 state.json write',
+      );
+      assert.equal(
+        taskEvents,
+        5,
+        '5-of-50 changed task sync must emit exactly 5 task.changed events',
+      );
 
       // Task sync persistState failure must retry on next 0-change sync without duplicating task.changed
-      dispatchedTasks[6]!.title = 'Retry Task 6';
-      dispatchedTasks[6]!.updatedAtMs = baseTime + 650_000;
+      const retryDispatchedTask = dispatchedTasks[6];
+      assert.ok(retryDispatchedTask, 'Expected seventh dispatched task');
+      retryDispatchedTask.title = 'Retry Task 6';
+      retryDispatchedTask.updatedAtMs = baseTime + 650_000;
       let failNextTaskPersist = true;
       internal.persistState = () => {
         if (failNextTaskPersist) {
@@ -5020,8 +5866,16 @@ export async function runM1ServerVerify(options: {
       assert.equal(taskEvents, 1);
       resetCounters();
       await internal.syncTasksFromLiveRuntime(fakeHost);
-      assert.equal(stateWrites, 1, 'Next 0-change task sync must retry pending state.json persist');
-      assert.equal(taskEvents, 0, 'Retry persist must not re-emit task.changed for unchanged tasks');
+      assert.equal(
+        stateWrites,
+        1,
+        'Next 0-change task sync must retry pending state.json persist',
+      );
+      assert.equal(
+        taskEvents,
+        0,
+        'Retry persist must not re-emit task.changed for unchanged tasks',
+      );
       resetCounters();
       await internal.syncTasksFromLiveRuntime(fakeHost);
       assert.equal(stateWrites, 0);
@@ -5038,7 +5892,11 @@ export async function runM1ServerVerify(options: {
         sessionId: 'single-task-direct',
         artifacts: [{ id: 'art-1', title: 'Report' }],
       });
-      assert.equal(stateWrites, 1, 'Single publishTask mutation must persist state.json immediately');
+      assert.equal(
+        stateWrites,
+        1,
+        'Single publishTask mutation must persist state.json immediately',
+      );
       assert.equal(taskEvents, 1);
 
       resetCounters();
@@ -5051,8 +5909,16 @@ export async function runM1ServerVerify(options: {
         sessionId: 'single-task-direct',
         artifacts: [{ id: 'art-1', title: 'Report' }],
       });
-      assert.equal(stateWrites, 0, 'Identical publishTask must skip state.json write');
-      assert.equal(taskEvents, 0, 'Identical publishTask must skip task.changed emission');
+      assert.equal(
+        stateWrites,
+        0,
+        'Identical publishTask must skip state.json write',
+      );
+      assert.equal(
+        taskEvents,
+        0,
+        'Identical publishTask must skip task.changed emission',
+      );
 
       // Artifact extra-field mutation must not be masked by isTaskEqual
       resetCounters();
@@ -5063,19 +5929,41 @@ export async function runM1ServerVerify(options: {
         state: 'running',
         updatedAt: new Date(baseTime + 700_000).toISOString(),
         sessionId: 'single-task-direct',
-        artifacts: [{ id: 'art-1', title: 'Report', summary: 'Updated summary' } as { id: string; title: string }],
+        artifacts: [
+          { id: 'art-1', title: 'Report', summary: 'Updated summary' } as {
+            id: string;
+            title: string;
+          },
+        ],
       });
-      assert.equal(stateWrites, 1, 'Artifact extra-field change must trigger state.json write');
-      assert.equal(taskEvents, 1, 'Artifact extra-field change must emit task.changed');
+      assert.equal(
+        stateWrites,
+        1,
+        'Artifact extra-field change must trigger state.json write',
+      );
+      assert.equal(
+        taskEvents,
+        1,
+        'Artifact extra-field change must emit task.changed',
+      );
 
       resetCounters();
       await syncEngine.openMiniApp('sync-app-02');
-      assert.ok(stateWrites >= 1, 'openMiniApp must immediately persist state.json');
+      assert.ok(
+        stateWrites >= 1,
+        'openMiniApp must immediately persist state.json',
+      );
       resetCounters();
       await syncEngine.stopMiniApp('sync-app-02');
-      assert.equal(stateWrites, 1, 'stopMiniApp must immediately persist state.json');
+      assert.equal(
+        stateWrites,
+        1,
+        'stopMiniApp must immediately persist state.json',
+      );
 
-      pass('Dirty-checked batched MiniApp/task sync and manifest mtime/size cache verified');
+      pass(
+        'Dirty-checked batched MiniApp/task sync and manifest mtime/size cache verified',
+      );
     } finally {
       await syncEngine.close().catch(() => undefined);
     }
@@ -5085,7 +5973,9 @@ export async function runM1ServerVerify(options: {
     const maxRetained = 50;
     const totalEmitted = maxRetained * 2 + 30; // 130 > 2 * maxRetained
     const utf8Filler = '你好世界🚀TinyBunny边界测试'.repeat(80); // ~2.5 KiB per event -> >300 KiB total across 64 KiB chunks
-    const eventLog1 = new CoreEventLog(eventLogDir, { maxRetainedEvents: maxRetained });
+    const eventLog1 = new CoreEventLog(eventLogDir, {
+      maxRetainedEvents: maxRetained,
+    });
     for (let i = 1; i <= totalEmitted; i += 1) {
       eventLog1.emit({
         type: 'message.delta',
@@ -5117,8 +6007,14 @@ export async function runM1ServerVerify(options: {
     );
 
     // Append trailing partial JSON corruption and verify reload repairs tail and restores exact retained window.
-    appendFileSync(eventLog1.filePath, '{"cursor":"ev-999999","type":"notice.read"', 'utf8');
-    const eventLog2 = new CoreEventLog(eventLogDir, { maxRetainedEvents: maxRetained });
+    appendFileSync(
+      eventLog1.filePath,
+      '{"cursor":"ev-999999","type":"notice.read"',
+      'utf8',
+    );
+    const eventLog2 = new CoreEventLog(eventLogDir, {
+      maxRetainedEvents: maxRetained,
+    });
     assert.equal(eventLog2.currentCursor(), `ev-${totalEmitted}`);
     const earliestResumable = `ev-${totalEmitted - maxRetained}`;
     const replayed = eventLog2.listAfter(earliestResumable);
@@ -5134,7 +6030,10 @@ export async function runM1ServerVerify(options: {
       );
     }
     const repairedTailRaw = readFileSync(eventLog2.filePath, 'utf8');
-    assert.ok(repairedTailRaw.endsWith('\n'), 'Repaired events.jsonl must end with newline');
+    assert.ok(
+      repairedTailRaw.endsWith('\n'),
+      'Repaired events.jsonl must end with newline',
+    );
     assert.equal(
       repairedTailRaw.trim().split('\n').length,
       maxRetained,
@@ -5164,7 +6063,9 @@ export async function runM1ServerVerify(options: {
       `${legacyLines.join('\n')}\n{"cursor":"ev-broken"`,
       'utf8',
     );
-    const legacyLog = new CoreEventLog(legacyDir, { maxRetainedEvents: maxRetained });
+    const legacyLog = new CoreEventLog(legacyDir, {
+      maxRetainedEvents: maxRetained,
+    });
     assert.equal(legacyLog.currentCursor(), `ev-${legacyCount}`);
     await legacyLog.flush();
     const legacyCompactedLines = readFileSync(legacyLog.filePath, 'utf8')
@@ -5176,9 +6077,14 @@ export async function runM1ServerVerify(options: {
       maxRetained,
       `Legacy oversized events.jsonl must compact on startup to ${maxRetained} lines`,
     );
-    const legacyReloaded = new CoreEventLog(legacyDir, { maxRetainedEvents: maxRetained });
+    const legacyReloaded = new CoreEventLog(legacyDir, {
+      maxRetainedEvents: maxRetained,
+    });
     assert.equal(legacyReloaded.currentCursor(), `ev-${legacyCount}`);
-    assert.equal(legacyReloaded.listAfter(`ev-${legacyCount - maxRetained}`).length, maxRetained);
+    assert.equal(
+      legacyReloaded.listAfter(`ev-${legacyCount - maxRetained}`).length,
+      maxRetained,
+    );
 
     // Uneven legacy file (many short early lines + large recent lines): must not underestimate line count and skip compaction.
     const unevenDir = path.join(dataDir, 'event-log-uneven-legacy');
@@ -5210,8 +6116,14 @@ export async function runM1ServerVerify(options: {
         }),
       );
     }
-    writeFileSync(path.join(unevenDir, 'events.jsonl'), `${unevenLines.join('\n')}\n`, 'utf8');
-    const unevenLog = new CoreEventLog(unevenDir, { maxRetainedEvents: maxRetained });
+    writeFileSync(
+      path.join(unevenDir, 'events.jsonl'),
+      `${unevenLines.join('\n')}\n`,
+      'utf8',
+    );
+    const unevenLog = new CoreEventLog(unevenDir, {
+      maxRetainedEvents: maxRetained,
+    });
     assert.equal(unevenLog.currentCursor(), `ev-${unevenTotalCount}`);
     await unevenLog.flush();
     const unevenCompactedLines = readFileSync(unevenLog.filePath, 'utf8')
@@ -5227,28 +6139,38 @@ export async function runM1ServerVerify(options: {
     // Leading empty line (\n at byte 0) with readStart === 0 must be counted accurately toward persistedLineCount.
     const leadingEmptyDir = path.join(dataDir, 'event-log-leading-empty');
     mkdirSync(leadingEmptyDir, { recursive: true });
-    const leadingEmptyContent = [
-      '',
-      JSON.stringify({
-        cursor: 'ev-1',
-        at: '2026-01-01T00:00:00.000Z',
-        type: 'notice.read',
-        noticeId: 'lead-1',
-      }),
-      JSON.stringify({
-        cursor: 'ev-2',
-        at: '2026-01-01T00:00:00.000Z',
-        type: 'notice.read',
-        noticeId: 'lead-2',
-      }),
-    ].join('\n') + '\n';
-    writeFileSync(path.join(leadingEmptyDir, 'events.jsonl'), leadingEmptyContent, 'utf8');
-    const leadingEmptyLog = new CoreEventLog(leadingEmptyDir, { maxRetainedEvents: 2 });
+    const leadingEmptyContent =
+      [
+        '',
+        JSON.stringify({
+          cursor: 'ev-1',
+          at: '2026-01-01T00:00:00.000Z',
+          type: 'notice.read',
+          noticeId: 'lead-1',
+        }),
+        JSON.stringify({
+          cursor: 'ev-2',
+          at: '2026-01-01T00:00:00.000Z',
+          type: 'notice.read',
+          noticeId: 'lead-2',
+        }),
+      ].join('\n') + '\n';
+    writeFileSync(
+      path.join(leadingEmptyDir, 'events.jsonl'),
+      leadingEmptyContent,
+      'utf8',
+    );
+    const leadingEmptyLog = new CoreEventLog(leadingEmptyDir, {
+      maxRetainedEvents: 2,
+    });
     // File has 3 lines (1 leading empty + 2 events); emitting 2 more reaches 5 > watermark (4) -> must compact to 2.
     leadingEmptyLog.emit({ type: 'notice.read', noticeId: 'lead-3' });
     leadingEmptyLog.emit({ type: 'notice.read', noticeId: 'lead-4' });
     await leadingEmptyLog.flush();
-    const leadingEmptyLinesAfter = readFileSync(leadingEmptyLog.filePath, 'utf8')
+    const leadingEmptyLinesAfter = readFileSync(
+      leadingEmptyLog.filePath,
+      'utf8',
+    )
       .trim()
       .split('\n')
       .filter((line) => line.length > 0);
@@ -5260,7 +6182,9 @@ export async function runM1ServerVerify(options: {
 
     // Transient appendFile failure must preserve failed batch + mid-flight emits, reject flush, and auto-retry once recovered.
     const appendFailDir = path.join(dataDir, 'event-log-append-retry');
-    const appendFailLog = new CoreEventLog(appendFailDir, { maxRetainedEvents: maxRetained });
+    const appendFailLog = new CoreEventLog(appendFailDir, {
+      maxRetainedEvents: maxRetained,
+    });
     mkdirSync(appendFailLog.filePath, { recursive: true });
     for (let i = 1; i <= 5; i += 1) {
       appendFailLog.emit({ type: 'notice.read', noticeId: `retry-${i}` });
@@ -5289,10 +6213,16 @@ export async function runM1ServerVerify(options: {
       await new Promise((r) => setTimeout(r, 20));
     }
     await appendFailLog.flush();
-    const appendRecovered = new CoreEventLog(appendFailDir, { maxRetainedEvents: maxRetained });
+    const appendRecovered = new CoreEventLog(appendFailDir, {
+      maxRetainedEvents: maxRetained,
+    });
     assert.equal(appendRecovered.currentCursor(), 'ev-7');
     const recoveredEvents = appendRecovered.listAfter('ev-0');
-    assert.equal(recoveredEvents.length, 7, 'All 7 events (failed batch + mid-flight emits) must be persisted');
+    assert.equal(
+      recoveredEvents.length,
+      7,
+      'All 7 events (failed batch + mid-flight emits) must be persisted',
+    );
     assert.deepEqual(
       recoveredEvents.map((e) => e.cursor),
       ['ev-1', 'ev-2', 'ev-3', 'ev-4', 'ev-5', 'ev-6', 'ev-7'],
@@ -5310,20 +6240,30 @@ export async function runM1ServerVerify(options: {
         throw err;
       }
     });
-    assert.equal(transientAttempts, 4, 'renameWithRetry must retry EPERM/EBUSY/EACCES until success');
+    assert.equal(
+      transientAttempts,
+      4,
+      'renameWithRetry must retry EPERM/EBUSY/EACCES until success',
+    );
 
     let exhaustedAttempts = 0;
     await assert.rejects(
       () =>
         renameWithRetry('src.tmp', 'events.jsonl', 3, async () => {
           exhaustedAttempts += 1;
-          const err = new Error('simulated persistent EBUSY') as NodeJS.ErrnoException;
+          const err = new Error(
+            'simulated persistent EBUSY',
+          ) as NodeJS.ErrnoException;
           err.code = 'EBUSY';
           throw err;
         }),
       { code: 'EBUSY' },
     );
-    assert.equal(exhaustedAttempts, 3, 'renameWithRetry must stop after maxAttempts');
+    assert.equal(
+      exhaustedAttempts,
+      3,
+      'renameWithRetry must stop after maxAttempts',
+    );
 
     let nonRetryableAttempts = 0;
     await assert.rejects(
@@ -5336,7 +6276,11 @@ export async function runM1ServerVerify(options: {
         }),
       { code: 'ENOENT' },
     );
-    assert.equal(nonRetryableAttempts, 1, 'renameWithRetry must not retry non-lock errors like ENOENT');
+    assert.equal(
+      nonRetryableAttempts,
+      1,
+      'renameWithRetry must not retry non-lock errors like ENOENT',
+    );
 
     // Missing trailing newline repair on valid final line.
     const noNlDir = path.join(dataDir, 'event-log-no-trailing-nl');
@@ -5351,14 +6295,20 @@ export async function runM1ServerVerify(options: {
       }),
       'utf8',
     );
-    const noNlLog = new CoreEventLog(noNlDir, { maxRetainedEvents: maxRetained });
+    const noNlLog = new CoreEventLog(noNlDir, {
+      maxRetainedEvents: maxRetained,
+    });
     assert.equal(noNlLog.currentCursor(), 'ev-1');
     noNlLog.emit({ type: 'notice.read', noticeId: 'n-2' });
     await noNlLog.flush();
-    const noNlReloaded = new CoreEventLog(noNlDir, { maxRetainedEvents: maxRetained });
+    const noNlReloaded = new CoreEventLog(noNlDir, {
+      maxRetainedEvents: maxRetained,
+    });
     assert.equal(noNlReloaded.currentCursor(), 'ev-2');
     assert.equal(noNlReloaded.listAfter('ev-0').length, 2);
-    pass('CoreEventLog compaction, tail-only reads, multibyte UTF-8 chunk boundaries, and tail repair verified');
+    pass(
+      'CoreEventLog compaction, tail-only reads, multibyte UTF-8 chunk boundaries, and tail repair verified',
+    );
 
     // 25. #39 & #42: Automatic per-turn/stopped/failed/crash-recovery archiving, sentinel stripping,
     //     unexecuted-draft exclusion, and HTTP /v1/history/query + /context + DELETE end-to-end.
@@ -5398,7 +6348,11 @@ export async function runM1ServerVerify(options: {
           artifacts: [],
         },
       ]);
-      assert.equal(sentinelAppended.length, 1, 'Purely thinking/tool entry must be dropped completely');
+      assert.equal(
+        sentinelAppended.length,
+        1,
+        'Purely thinking/tool entry must be dropped completely',
+      );
       assert.equal(
         sentinelAppended[0]?.text,
         'İstanbul 可见结论：审批 klarkxy/tiny-bunny #42 已通过',
@@ -5412,7 +6366,11 @@ export async function runM1ServerVerify(options: {
           headers: authHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
-      assert.equal(sentinelSearch.totalMatched, 0, 'Thinking sentinel must never be searchable');
+      assert.equal(
+        sentinelSearch.totalMatched,
+        0,
+        'Thinking sentinel must never be searchable',
+      );
       const toolSentinelSearch = (
         await rawHttpRequest({
           port: w3Server.port,
@@ -5421,8 +6379,15 @@ export async function runM1ServerVerify(options: {
           headers: authHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
-      assert.equal(toolSentinelSearch.totalMatched, 0, 'Tool sentinel must never be searchable');
-      const rawDiskAfterSentinel = readFileSync(w3Server.engine.history.filePath, 'utf8');
+      assert.equal(
+        toolSentinelSearch.totalMatched,
+        0,
+        'Tool sentinel must never be searchable',
+      );
+      const rawDiskAfterSentinel = readFileSync(
+        w3Server.engine.history.filePath,
+        'utf8',
+      );
       assert.ok(!rawDiskAfterSentinel.includes('THINK_SENTINEL_NEVER_ARCHIVE'));
       assert.ok(!rawDiskAfterSentinel.includes('TOOL_SENTINEL_NEVER_ARCHIVE'));
       assert.ok(!rawDiskAfterSentinel.includes('ONLY_THINKING_SENTINEL'));
@@ -5440,8 +6405,14 @@ export async function runM1ServerVerify(options: {
           phase: 'final',
           text: '<think>A<tool_call path="a/>b">CROSSED_TOOL_SECRET</think>STILL_SECRET</tool_call><tool_call path=foo/>UNQUOTED_SLASH_SECRET</tool_call>VISIBLE_CROSSED_OK<thi<think/>nk>SPLICED_SECRET',
           artifacts: [
-            { id: 'art-clean-1', title: '<think>HIDDEN_ART_THINK</think>清洗后成果标题' },
-            { id: 'art-drop-only-xml', title: '<tool_call>ONLY_XML_ART</tool_call>' },
+            {
+              id: 'art-clean-1',
+              title: '<think>HIDDEN_ART_THINK</think>清洗后成果标题',
+            },
+            {
+              id: 'art-drop-only-xml',
+              title: '<tool_call>ONLY_XML_ART</tool_call>',
+            },
             { id: '<bad-art-id>', title: '非法ID应丢弃' },
           ],
         },
@@ -5465,7 +6436,10 @@ export async function runM1ServerVerify(options: {
         '讨论未闭合 <think> 标签和 `<tool_call>` 语法后半段保留\n  ~~~\n  <system-reminder>CODE_EXAMPLE_KEPT\n  ~~~\n尾部原话保留',
         'User prose discussing literal <think>, inline `<tool_call>`, or indented ~~~ fenced code blocks must be preserved while stripping external internal control XML',
       );
-      const rawDiskAfterAdvanced = readFileSync(w3Server.engine.history.filePath, 'utf8');
+      const rawDiskAfterAdvanced = readFileSync(
+        w3Server.engine.history.filePath,
+        'utf8',
+      );
       assert.ok(!rawDiskAfterAdvanced.includes('CROSSED_TOOL_SECRET'));
       assert.ok(!rawDiskAfterAdvanced.includes('STILL_SECRET'));
       assert.ok(!rawDiskAfterAdvanced.includes('UNQUOTED_SLASH_SECRET'));
@@ -5479,7 +6453,10 @@ export async function runM1ServerVerify(options: {
 
       // (b) Completed Bunny & MiniApp turns archive immediately WITHOUT manual turn-over,
       //     and unexecuted MiniApp drafts are NEVER archived.
-      w3Server.engine.miniAppGateway.restoreDraft('notes', 'UNEXECUTED_DRAFT_NEVER_ARCHIVE');
+      w3Server.engine.miniAppGateway.restoreDraft(
+        'notes',
+        'UNEXECUTED_DRAFT_NEVER_ARCHIVE',
+      );
       const bunnyTurnRes = await rawHttpRequest({
         port: w3Server.port,
         method: 'POST',
@@ -5514,23 +6491,32 @@ export async function runM1ServerVerify(options: {
         await rawHttpRequest({
           port: w3Server.port,
           method: 'GET',
-          path: '/v1/history/query?q=' + encodeURIComponent('跨终端 审批 #42') + '&scope=bunny',
+          path:
+            '/v1/history/query?q=' +
+            encodeURIComponent('跨终端 审批 #42') +
+            '&scope=bunny',
           headers: authHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.ok(
-        autoArchivedBunny.items.some((e) => e.role === 'user' && e.entryKind === 'user' && e.projectId),
+        autoArchivedBunny.items.some(
+          (e) => e.role === 'user' && e.entryKind === 'user' && e.projectId,
+        ),
         'Bunny turn must be auto-archived immediately after completion without manual turn-over',
       );
       assert.ok(
-        autoArchivedBunny.items.some((e) => e.role === 'assistant' && e.phase === 'final'),
+        autoArchivedBunny.items.some(
+          (e) => e.role === 'assistant' && e.phase === 'final',
+        ),
         'Bunny final reply must be auto-archived immediately after completion',
       );
       const autoArchivedMiniApp = (
         await rawHttpRequest({
           port: w3Server.port,
           method: 'GET',
-          path: '/v1/history/query?scope=miniapp&appId=notes&q=' + encodeURIComponent('随手写版本说明'),
+          path:
+            '/v1/history/query?scope=miniapp&appId=notes&q=' +
+            encodeURIComponent('随手写版本说明'),
           headers: authHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
@@ -5547,13 +6533,25 @@ export async function runM1ServerVerify(options: {
           headers: authHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
-      assert.equal(draftSearch.totalMatched, 0, 'Unexecuted MiniApp draft must never be archived');
+      assert.equal(
+        draftSearch.totalMatched,
+        0,
+        'Unexecuted MiniApp draft must never be archived',
+      );
 
       // (b2) Pinned segment projectId stays stable even if an unrelated folder is granted mid-segment,
       //      and MiniApp Pure History uses public sessionId (never exposing hidden runtime session IDs).
-      const initialBunnyProjectId = autoArchivedBunny.items.find((e) => e.role === 'user')?.projectId;
-      assert.ok(initialBunnyProjectId, 'Bunny segment with defaultWorkspaceDir must pin a projectId');
-      const unrelatedFolderDir = path.join(w3HistDir, 'unrelated-granted-folder');
+      const initialBunnyProjectId = autoArchivedBunny.items.find(
+        (e) => e.role === 'user',
+      )?.projectId;
+      assert.ok(
+        initialBunnyProjectId,
+        'Bunny segment with defaultWorkspaceDir must pin a projectId',
+      );
+      const unrelatedFolderDir = path.join(
+        w3HistDir,
+        'unrelated-granted-folder',
+      );
       mkdirSync(unrelatedFolderDir, { recursive: true });
       const grantUnrelatedRes = await rawHttpRequest({
         port: w3Server.port,
@@ -5561,7 +6559,11 @@ export async function runM1ServerVerify(options: {
         path: '/v1/folders/grants',
         headers: authHeaders(w3Server.ownerToken, w3Server.port),
         body: JSON.stringify({
-          folder: { id: 'f-unrelated-w3', name: 'UnrelatedFolder', kind: 'folder' },
+          folder: {
+            id: 'f-unrelated-w3',
+            name: 'UnrelatedFolder',
+            kind: 'folder',
+          },
           path: unrelatedFolderDir,
           access: 'read',
         }),
@@ -5695,17 +6697,22 @@ export async function runM1ServerVerify(options: {
       assert.equal(page1.items.length, 2);
       assert.equal(page1.hasMore, true);
       assert.ok(page1.nextCursor);
+      if (!page1.nextCursor) {
+        throw new Error('Expected page1.nextCursor to be defined');
+      }
       const page2 = (
         await rawHttpRequest({
           port: w3Server.port,
           method: 'GET',
-          path: `/v1/history/query?limit=2&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+          path: `/v1/history/query?limit=2&cursor=${encodeURIComponent(page1.nextCursor)}`,
           headers: authHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
       assert.ok(page2.items.length >= 1);
       assert.ok(
-        !page2.items.some((item) => page1.items.some((p1) => p1.id === item.id)),
+        !page2.items.some((item) =>
+          page1.items.some((p1) => p1.id === item.id),
+        ),
         'Cursor pagination page 2 must not repeat page 1 items',
       );
 
@@ -5715,7 +6722,11 @@ export async function runM1ServerVerify(options: {
         path: '/v1/history/query?cursor=not-valid-cursor!!!',
         headers: authHeaders(w3Server.ownerToken, w3Server.port),
       });
-      assert.equal(badCursorRes.status, 400, 'Malformed history cursor must return 400');
+      assert.equal(
+        badCursorRes.status,
+        400,
+        'Malformed history cursor must return 400',
+      );
 
       const badScopeRes = await rawHttpRequest({
         port: w3Server.port,
@@ -5723,15 +6734,25 @@ export async function runM1ServerVerify(options: {
         path: '/v1/history/query?scope=unknown-scope',
         headers: authHeaders(w3Server.ownerToken, w3Server.port),
       });
-      assert.equal(badScopeRes.status, 400, 'Unknown history scope must return 400');
+      assert.equal(
+        badScopeRes.status,
+        400,
+        'Unknown history scope must return 400',
+      );
 
       const badRolledDateRes = await rawHttpRequest({
         port: w3Server.port,
         method: 'GET',
-        path: '/v1/history/query?since=' + encodeURIComponent('2026-02-30T00:00:00Z'),
+        path:
+          '/v1/history/query?since=' +
+          encodeURIComponent('2026-02-30T00:00:00Z'),
         headers: authHeaders(w3Server.ownerToken, w3Server.port),
       });
-      assert.equal(badRolledDateRes.status, 400, 'Rolled calendar date must be rejected with 400');
+      assert.equal(
+        badRolledDateRes.status,
+        400,
+        'Rolled calendar date must be rejected with 400',
+      );
 
       const badNoTzDateRes = await rawHttpRequest({
         port: w3Server.port,
@@ -5739,7 +6760,11 @@ export async function runM1ServerVerify(options: {
         path: '/v1/history/query?until=' + encodeURIComponent('2026-04-04'),
         headers: authHeaders(w3Server.ownerToken, w3Server.port),
       });
-      assert.equal(badNoTzDateRes.status, 400, 'Timezone-less timestamp must be rejected with 400');
+      assert.equal(
+        badNoTzDateRes.status,
+        400,
+        'Timezone-less timestamp must be rejected with 400',
+      );
 
       // Add a second MiniApp (`other-notes`) sharing the same keyword so `source=miniapp:notes`
       // genuinely proves appId discrimination, plus a positive `source=bunny` check.
@@ -5763,7 +6788,11 @@ export async function runM1ServerVerify(options: {
         await rawHttpRequest({
           port: w3Server.port,
           method: 'GET',
-          path: '/v1/history/query?source=' + encodeURIComponent('miniapp:notes') + '&q=' + encodeURIComponent('随手写版本说明'),
+          path:
+            '/v1/history/query?source=' +
+            encodeURIComponent('miniapp:notes') +
+            '&q=' +
+            encodeURIComponent('随手写版本说明'),
           headers: authHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
@@ -5773,14 +6802,18 @@ export async function runM1ServerVerify(options: {
         'source=miniapp:notes must return both user prompt and final reply exclusively from notes',
       );
       assert.ok(
-        sourceNotesQuery.items.every((e) => e.source.kind === 'miniapp' && e.source.appId === 'notes'),
+        sourceNotesQuery.items.every(
+          (e) => e.source.kind === 'miniapp' && e.source.appId === 'notes',
+        ),
         'source=miniapp:notes must exclude other MiniApps matching the same keyword',
       );
       const sourceBunnyQuery = (
         await rawHttpRequest({
           port: w3Server.port,
           method: 'GET',
-          path: '/v1/history/query?source=bunny&q=' + encodeURIComponent('跨终端 审批 #42'),
+          path:
+            '/v1/history/query?source=bunny&q=' +
+            encodeURIComponent('跨终端 审批 #42'),
           headers: authHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
@@ -5808,7 +6841,11 @@ export async function runM1ServerVerify(options: {
         path: '/v1/history/query?source=invalid',
         headers: authHeaders(w3Server.ownerToken, w3Server.port),
       });
-      assert.equal(badSourceRes.status, 400, 'Invalid source parameter must return 400');
+      assert.equal(
+        badSourceRes.status,
+        400,
+        'Invalid source parameter must return 400',
+      );
 
       const artifactOnly = (
         await rawHttpRequest({
@@ -5824,10 +6861,14 @@ export async function runM1ServerVerify(options: {
         'hasArtifacts=true must return only entries with artifact refs',
       );
 
+      const firstAbortedUser = abortedUserQuery.items[0];
+      if (!firstAbortedUser) {
+        throw new Error('Expected abortedUserQuery to contain an item');
+      }
       const locatedRes = await rawHttpRequest({
         port: w3Server.port,
         method: 'GET',
-        path: `/v1/history/entries/${encodeURIComponent(abortedUserQuery.items[0]!.id)}/context?radius=2`,
+        path: `/v1/history/entries/${encodeURIComponent(firstAbortedUser.id)}/context?radius=2`,
         headers: authHeaders(w3Server.ownerToken, w3Server.port),
       });
       assert.equal(locatedRes.status, 200);
@@ -5862,7 +6903,11 @@ export async function runM1ServerVerify(options: {
           headers: authHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistorySearchPage>();
-      assert.equal(afterDeleteQuery.totalMatched, 0, 'Deleted history entry must vanish from HTTP query immediately');
+      assert.equal(
+        afterDeleteQuery.totalMatched,
+        0,
+        'Deleted history entry must vanish from HTTP query immediately',
+      );
 
       // (e2) P1 regression: deleting an auto-archived ACTIVE-SEGMENT entry must NEVER resurrect on
       //      next turn in the same segment, manual turn-over, shutdown, or restart!
@@ -5890,7 +6935,11 @@ export async function runM1ServerVerify(options: {
         })
       ).json<HistorySearchPage>();
       assert.equal(activeToDelete.items.length, 1);
-      const deletedActiveEntryId = activeToDelete.items[0]!.id;
+      const firstActiveToDelete = activeToDelete.items[0];
+      if (!firstActiveToDelete) {
+        throw new Error('Expected activeToDelete to contain an item');
+      }
+      const deletedActiveEntryId = firstActiveToDelete.id;
       const deleteActiveRes = await rawHttpRequest({
         port: w3Server.port,
         method: 'DELETE',
@@ -5981,11 +7030,18 @@ export async function runM1ServerVerify(options: {
         });
         assert.equal(failDiskStop.status, 204);
         await w3Server.engine.waitForIdle();
-        const stagedOnDisk = JSON.parse(readFileSync(path.join(w3HistDir, 'state.json'), 'utf8')) as {
-          pendingHistoryEntries?: Array<{ terminationReason?: string; text?: string }>;
+        const stagedOnDisk = JSON.parse(
+          readFileSync(path.join(w3HistDir, 'state.json'), 'utf8'),
+        ) as {
+          pendingHistoryEntries?: Array<{
+            terminationReason?: string;
+            text?: string;
+          }>;
         };
         assert.ok(
-          (stagedOnDisk.pendingHistoryEntries ?? []).some((e) => e.terminationReason === 'aborted'),
+          (stagedOnDisk.pendingHistoryEntries ?? []).some(
+            (e) => e.terminationReason === 'aborted',
+          ),
           'Failed termination entry must be durably staged in state.json pendingHistoryEntries',
         );
       } finally {
@@ -6024,16 +7080,24 @@ export async function runM1ServerVerify(options: {
         1,
         'Transient disk failure must retry and commit BEFORE close() or turn-over',
       );
+      const firstRetryRecovered = retryRecoveredBeforeClose.items[0];
+      if (!firstRetryRecovered) {
+        throw new Error(
+          'Expected retryRecoveredBeforeClose to contain an item',
+        );
+      }
       const retryCtxBeforeClose = (
         await rawHttpRequest({
           port: w3Server.port,
           method: 'GET',
-          path: `/v1/history/entries/${encodeURIComponent(retryRecoveredBeforeClose.items[0]!.id)}/context?radius=2`,
+          path: `/v1/history/entries/${encodeURIComponent(firstRetryRecovered.id)}/context?radius=2`,
           headers: authHeaders(w3Server.ownerToken, w3Server.port),
         })
       ).json<HistoryEntryContext>();
       assert.ok(
-        retryCtxBeforeClose.after.some((e) => e.terminationReason === 'aborted'),
+        retryCtxBeforeClose.after.some(
+          (e) => e.terminationReason === 'aborted',
+        ),
         'Retried aborted termination entry must be recovered BEFORE close() or turn-over',
       );
 
@@ -6080,8 +7144,11 @@ export async function runM1ServerVerify(options: {
         sameTsPage1.items.map((i) => i.id),
         ['w3-samets-c', 'w3-samets-b'],
       );
-      const sameTsCursor = sameTsPage1.nextCursor!;
+      const sameTsCursor = sameTsPage1.nextCursor;
       assert.ok(sameTsCursor);
+      if (!sameTsCursor) {
+        throw new Error('Expected sameTsPage1.nextCursor to be defined');
+      }
       await w3Server.engine.deleteHistoryEntry('w3-samets-b');
       await w3Server.engine.deleteHistoryEntry('w3-samets-a');
 
@@ -6089,7 +7156,9 @@ export async function runM1ServerVerify(options: {
 
       // Inject an unarchived persisted message AND a staged pendingHistoryEntry into state.json
       // to simulate pre-archive crash, then restart Core and verify BOTH recover once!
-      const rawW3State = JSON.parse(readFileSync(path.join(w3HistDir, 'state.json'), 'utf8')) as {
+      const rawW3State = JSON.parse(
+        readFileSync(path.join(w3HistDir, 'state.json'), 'utf8'),
+      ) as {
         bunny: { segmentId: string; messages: Array<Record<string, unknown>> };
         pendingHistoryEntries?: Array<Record<string, unknown>>;
       };
@@ -6116,7 +7185,11 @@ export async function runM1ServerVerify(options: {
           artifacts: [],
         },
       ];
-      writeFileSync(path.join(w3HistDir, 'state.json'), `${JSON.stringify(rawW3State, null, 2)}\n`, 'utf8');
+      writeFileSync(
+        path.join(w3HistDir, 'state.json'),
+        `${JSON.stringify(rawW3State, null, 2)}\n`,
+        'utf8',
+      );
 
       w3Restarted = await startCoreServer({
         dataDir: w3HistDir,
@@ -6185,7 +7258,11 @@ export async function runM1ServerVerify(options: {
           headers: authHeaders(w3Restarted.ownerToken, w3Restarted.port),
         })
       ).json<HistorySearchPage>();
-      assert.equal(deletedStillGone.totalMatched, 0, 'Deleted entry must remain absent after Core restart');
+      assert.equal(
+        deletedStillGone.totalMatched,
+        0,
+        'Deleted entry must remain absent after Core restart',
+      );
       const deletedActiveStillGone = (
         await rawHttpRequest({
           port: w3Restarted.port,
@@ -6374,7 +7451,9 @@ export async function runM1ServerVerify(options: {
           })
         ).json<HistorySearchPage>();
         assert.ok(
-          defaultOnlyHist.items.some((e) => e.text.includes('PIN_ISO_TURN_2_MUST_STAY_UNATTACHED')),
+          defaultOnlyHist.items.some((e) =>
+            e.text.includes('PIN_ISO_TURN_2_MUST_STAY_UNATTACHED'),
+          ),
           'projectId=__default__ must return isolated default-workspace entries',
         );
         assert.ok(
@@ -6385,7 +7464,9 @@ export async function runM1ServerVerify(options: {
         await pinServer.close().catch(() => undefined);
       }
 
-      pass('W3 Pure History auto-archiving (turns/aborts/retry/crash-backfill, sentinel stripping) & HTTP /v1/history/query/context/delete (#39, #42) verified');
+      pass(
+        'W3 Pure History auto-archiving (turns/aborts/retry/crash-backfill, sentinel stripping) & HTTP /v1/history/query/context/delete (#39, #42) verified',
+      );
     } finally {
       await w3Server.close().catch(() => undefined);
       await w3Restarted?.close().catch(() => undefined);
@@ -6401,7 +7482,12 @@ export async function runM1ServerVerify(options: {
     await server2?.close().catch(() => undefined);
     if (autoTemp && !options.keepDataDir) {
       try {
-        rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        rmSync(dataDir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 50,
+        });
       } catch {
         // Best-effort cleanup on Windows when SQLite/logger handles settle asynchronously.
       }

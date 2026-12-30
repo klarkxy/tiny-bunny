@@ -10,23 +10,26 @@ import {
   resetConfig,
   updateLocalByokConfig,
 } from '@mavis/config';
+import type {
+  LocalRuntimeAuthContext,
+  LocalRuntimeConfig,
+} from '@mavis/local-runtime-v2/process-local';
 import {
+  type AccessTokenLease,
   AuthLoginCancelledError,
   AuthRequiredError,
   AuthSessionChangedError,
-  MCODE_OAUTH_SCOPES,
-  MCodeOAuthCore,
   createAuthNamespace,
   createCredentialStore,
-  HttpOAuthClient,
-  migrateLegacyAuthNamespace,
-  resolveMCodeOAuthEndpointConfig,
-  type AccessTokenLease,
   type DeviceAuthorizationPrompt,
+  HttpOAuthClient,
+  MCODE_OAUTH_SCOPES,
+  MCodeOAuthCore,
   type MCodeOAuthEndpointEnvironment,
+  migrateLegacyAuthNamespace,
   type OAuthClient,
+  resolveMCodeOAuthEndpointConfig,
 } from '@mavis/oauth-core';
-import type { LocalRuntimeAuthContext, LocalRuntimeConfig } from '@mavis/local-runtime-v2/process-local';
 import type {
   CoreOAuthCancelInput,
   CoreOAuthCompleteInput,
@@ -50,7 +53,6 @@ import type {
   CliAdvisorState,
   CliModelOption,
   CliModelSelection,
-  CliOAuthProvider,
   CliOAuthStartInput,
   CliOAuthState,
   CliProviderCandidate,
@@ -68,12 +70,13 @@ import { markSelfAppliedDataDir } from '../data-dir.js';
 import type { TinyBunnyRuntimeHost } from '../runtime-host.js';
 import { HttpError } from './validation.js';
 
-export const SUPPORTED_CLI_PROVIDER_PROTOCOLS: ReadonlySet<CliProviderProtocol> = new Set([
-  'openai-completions',
-  'openai-responses',
-  'anthropic-messages',
-  'google-generative-ai',
-]);
+export const SUPPORTED_CLI_PROVIDER_PROTOCOLS: ReadonlySet<CliProviderProtocol> =
+  new Set([
+    'openai-completions',
+    'openai-responses',
+    'anthropic-messages',
+    'google-generative-ai',
+  ]);
 
 const MINIMAX_API_PROVIDER_ID = 'minimax_api';
 const OPENAI_CODEX_PROVIDER_ID = 'custom_provider:openai-codex';
@@ -82,7 +85,11 @@ const SAVED_CANDIDATE_IDEMPOTENCY_TTL_MS = 2 * 60_000;
 const MAX_STORED_CANDIDATES = 50;
 const OAUTH_START_PROMPT_TIMEOUT_MS = 15_000;
 const CUSTOM_PROVIDER_PREFIX = 'custom_provider:';
-const FORBIDDEN_HEADER_NAMES = new Set(['__proto__', 'prototype', 'constructor']);
+const FORBIDDEN_HEADER_NAMES = new Set([
+  '__proto__',
+  'prototype',
+  'constructor',
+]);
 const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 const MINIMAX_LOGOUT_URLS: Readonly<Record<'cn' | 'en', string>> = {
   cn: 'https://account.minimax.cn/logout',
@@ -117,13 +124,21 @@ export type ModelsOrProvidersChangeEvent =
       readonly reason: 'providers-changed';
     };
 
-const DEFAULT_MINIMAX_MODELS: readonly string[] = ['MiniMax-M2.7', 'MiniMax-M2.5', 'MiniMax-M2.1'];
+const DEFAULT_MINIMAX_MODELS: readonly string[] = [
+  'MiniMax-M2.7',
+  'MiniMax-M2.5',
+  'MiniMax-M2.1',
+];
 const IPV4_LOOPBACK_HOST_RE =
   /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/u;
 
-function detectEnvMiniMaxApiKeyName(): 'MINIMAX_API_KEY' | 'MINIMAX_CODING_API_KEY' | undefined {
+function detectEnvMiniMaxApiKeyName():
+  | 'MINIMAX_API_KEY'
+  | 'MINIMAX_CODING_API_KEY'
+  | undefined {
   if (process.env.MINIMAX_API_KEY?.trim()) return 'MINIMAX_API_KEY';
-  if (process.env.MINIMAX_CODING_API_KEY?.trim()) return 'MINIMAX_CODING_API_KEY';
+  if (process.env.MINIMAX_CODING_API_KEY?.trim())
+    return 'MINIMAX_CODING_API_KEY';
   return undefined;
 }
 
@@ -144,8 +159,11 @@ interface ResolvedMiniMaxCredentialPolicy {
 
 function isRuntimeConfigUnreadable(cfg?: LocalRuntimeConfig): boolean {
   if (!cfg) return true;
-  const issues = (cfg as { readonly configIssues?: Parameters<typeof configIssuesLostFile>[0] })
-    .configIssues;
+  const issues = (
+    cfg as {
+      readonly configIssues?: Parameters<typeof configIssuesLostFile>[0];
+    }
+  ).configIssues;
   return Array.isArray(issues) && configIssuesLostFile(issues);
 }
 
@@ -154,7 +172,8 @@ function isLoopbackEndpointUrl(rawUrl: string): boolean {
   if (!trimmed) return false;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+      return false;
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, '');
     return (
       host === 'localhost' ||
@@ -191,7 +210,9 @@ export interface CliAccountServiceDeps {
   readonly resolveConversationRuntimeSessionId: (
     conversationId: string,
   ) => Promise<string | undefined>;
-  readonly onModelsOrProvidersChanged?: (change?: ModelsOrProvidersChangeEvent) => Promise<void>;
+  readonly onModelsOrProvidersChanged?: (
+    change?: ModelsOrProvidersChangeEvent,
+  ) => Promise<void>;
   /** Optional test hook for deterministic offline MiniMax OAuth verification. */
   readonly miniMaxOAuthClientFactory?: (region: 'cn' | 'en') => OAuthClient;
   readonly miniMaxOAuthEndpointEnvironment?: MCodeOAuthEndpointEnvironment;
@@ -225,7 +246,12 @@ interface ActiveMiniMaxOAuthAttempt {
 
 function isLoopbackHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
-  return lower === '127.0.0.1' || lower === 'localhost' || lower === '[::1]' || lower === '::1';
+  return (
+    lower === '127.0.0.1' ||
+    lower === 'localhost' ||
+    lower === '[::1]' ||
+    lower === '::1'
+  );
 }
 
 function validateSafeEndpointUrl(rawUrl: string, label: string): string {
@@ -237,7 +263,11 @@ function validateSafeEndpointUrl(rawUrl: string, label: string): string {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new HttpError(400, 'VALIDATION_ERROR', `${label} must be a valid URL.`);
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label} must be a valid URL.`,
+    );
   }
   if (parsed.username || parsed.password || parsed.hash) {
     throw new HttpError(
@@ -266,8 +296,16 @@ function sanitizeCustomHeaders(
   const out: Record<string, string> = {};
   for (const [rawName, rawValue] of Object.entries(headers)) {
     const name = rawName.trim();
-    if (!name || FORBIDDEN_HEADER_NAMES.has(name.toLowerCase()) || !HEADER_NAME_PATTERN.test(name)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', `Invalid custom header name "${rawName}".`);
+    if (
+      !name ||
+      FORBIDDEN_HEADER_NAMES.has(name.toLowerCase()) ||
+      !HEADER_NAME_PATTERN.test(name)
+    ) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Invalid custom header name "${rawName}".`,
+      );
     }
     if (typeof rawValue !== 'string' || /[\r\n]/u.test(rawValue)) {
       throw new HttpError(
@@ -291,9 +329,16 @@ function toProtocol(raw: unknown): CliProviderProtocol | undefined {
 function mapRuntimeError(error: unknown, fallbackMessage: string): HttpError {
   if (error instanceof HttpError) return error;
   if (error && typeof error === 'object') {
-    const rec = error as { status?: unknown; code?: unknown; key?: unknown; message?: unknown };
+    const rec = error as {
+      status?: unknown;
+      code?: unknown;
+      key?: unknown;
+      message?: unknown;
+    };
     const status =
-      typeof rec.status === 'number' && rec.status >= 400 && rec.status <= 599 ? rec.status : 500;
+      typeof rec.status === 'number' && rec.status >= 400 && rec.status <= 599
+        ? rec.status
+        : 500;
     const code =
       typeof rec.code === 'string' && rec.code.trim()
         ? rec.code.trim()
@@ -307,25 +352,36 @@ function mapRuntimeError(error: unknown, fallbackMessage: string): HttpError {
                 ? 'VALIDATION_ERROR'
                 : 'INTERNAL_ERROR';
     const message =
-      typeof rec.message === 'string' && rec.message.trim() ? rec.message.trim() : fallbackMessage;
+      typeof rec.message === 'string' && rec.message.trim()
+        ? rec.message.trim()
+        : fallbackMessage;
     return new HttpError(status, code, message);
   }
-  return new HttpError(500, 'INTERNAL_ERROR', error instanceof Error ? error.message : fallbackMessage);
+  return new HttpError(
+    500,
+    'INTERNAL_ERROR',
+    error instanceof Error ? error.message : fallbackMessage,
+  );
 }
 
-function mapProviderView(raw: Record<string, unknown>): CliProviderView | undefined {
+function mapProviderView(
+  raw: Record<string, unknown>,
+): CliProviderView | undefined {
   const id = typeof raw.providerId === 'string' ? raw.providerId.trim() : '';
   if (!id) return undefined;
   const kind = typeof raw.kind === 'string' ? raw.kind : '';
   if (kind === 'oauth') return undefined;
-  const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : id;
+  const name =
+    typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : id;
   const protocol = toProtocol(raw.apiFormat) ?? 'openai-completions';
   const baseUrl = typeof raw.baseUrl === 'string' ? raw.baseUrl : '';
   const enabled = raw.enabled !== false;
-  const revision = typeof raw.configRevision === 'string' ? raw.configRevision : '';
+  const revision =
+    typeof raw.configRevision === 'string' ? raw.configRevision : '';
   const keyConfigured = raw.hasApiKey === true;
   const rawModels = Array.isArray(raw.models) ? raw.models : [];
-  const models: Array<{ readonly id: string; readonly displayName?: string }> = [];
+  const models: Array<{ readonly id: string; readonly displayName?: string }> =
+    [];
   for (const item of rawModels) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
@@ -355,7 +411,8 @@ function mapProviderView(raw: Record<string, unknown>): CliProviderView | undefi
 function mapModelOption(raw: unknown): CliModelOption | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const rec = raw as Record<string, unknown>;
-  const providerId = typeof rec.providerId === 'string' ? rec.providerId.trim() : '';
+  const providerId =
+    typeof rec.providerId === 'string' ? rec.providerId.trim() : '';
   const modelId = typeof rec.modelId === 'string' ? rec.modelId.trim() : '';
   if (!providerId || !modelId) return undefined;
   const displayName =
@@ -365,10 +422,16 @@ function mapModelOption(raw: unknown): CliModelOption | undefined {
 
   let variants: readonly string[] | undefined;
   if (Array.isArray(rec.variants)) {
-    const filtered = rec.variants.filter((v): v is string => typeof v === 'string');
+    const filtered = rec.variants.filter(
+      (v): v is string => typeof v === 'string',
+    );
     if (filtered.length > 0) variants = filtered;
   }
-  if (!variants && rec.thinkingConfig && typeof rec.thinkingConfig === 'object') {
+  if (
+    !variants &&
+    rec.thinkingConfig &&
+    typeof rec.thinkingConfig === 'object'
+  ) {
     const tc = rec.thinkingConfig as Record<string, unknown>;
     if (tc.mode === 'switchable') variants = ['', 'thinking'];
     else if (tc.mode === 'forced_on') variants = ['thinking'];
@@ -395,7 +458,11 @@ function mapModelOption(raw: unknown): CliModelOption | undefined {
   }
 
   let contextLimit: number | undefined;
-  if (typeof rec.contextWindow === 'number' && Number.isSafeInteger(rec.contextWindow) && rec.contextWindow > 0) {
+  if (
+    typeof rec.contextWindow === 'number' &&
+    Number.isSafeInteger(rec.contextWindow) &&
+    rec.contextWindow > 0
+  ) {
     contextLimit = rec.contextWindow;
   } else if (
     rec.limit &&
@@ -424,8 +491,10 @@ function mapModelOption(raw: unknown): CliModelOption | undefined {
       : undefined;
   if (caps) {
     inputKindSet.add('text');
-    if (caps.support_image === true || caps.image === true) inputKindSet.add('image');
-    if (caps.support_video === true || caps.video === true) inputKindSet.add('video');
+    if (caps.support_image === true || caps.image === true)
+      inputKindSet.add('image');
+    if (caps.support_video === true || caps.video === true)
+      inputKindSet.add('video');
   }
   const inputKinds = inputKindSet.size > 0 ? [...inputKindSet] : undefined;
 
@@ -452,7 +521,9 @@ function mapModelOption(raw: unknown): CliModelOption | undefined {
       selectedDetails = {
         ...(selectedVariant !== undefined ? { variant: selectedVariant } : {}),
         ...(selectedEffort ? { thinking: { effort: selectedEffort } } : {}),
-        ...(selectedContext !== undefined ? { contextLimit: selectedContext } : {}),
+        ...(selectedContext !== undefined
+          ? { contextLimit: selectedContext }
+          : {}),
       };
     }
   }
@@ -487,7 +558,11 @@ function mapTestOutcome(raw: unknown): CliProviderTestResult {
       : typeof rec.errorCode === 'string'
         ? rec.errorCode.toLowerCase()
         : '';
-  if (errorCode === 'unauthorized' || errorCode === 'http_401' || errorCode === 'http_403') {
+  if (
+    errorCode === 'unauthorized' ||
+    errorCode === 'http_401' ||
+    errorCode === 'http_403'
+  ) {
     return { ok: false, code: 'unauthorized' };
   }
   if (
@@ -498,7 +573,11 @@ function mapTestOutcome(raw: unknown): CliProviderTestResult {
   ) {
     return { ok: false, code: 'model-unavailable' };
   }
-  if (errorCode === 'invalid_response' || errorCode === 'unsupported' || errorCode === 'http_405') {
+  if (
+    errorCode === 'invalid_response' ||
+    errorCode === 'unsupported' ||
+    errorCode === 'http_405'
+  ) {
     return { ok: false, code: 'unsupported' };
   }
   return { ok: false, code: 'unreachable' };
@@ -510,7 +589,11 @@ function mapCodexStatus(raw: {
   readonly loginId?: string;
   readonly method?: string;
   readonly authUrl?: string;
-  readonly deviceCode?: { readonly userCode: string; readonly verificationUri: string; readonly expiresAt: number };
+  readonly deviceCode?: {
+    readonly userCode: string;
+    readonly verificationUri: string;
+    readonly expiresAt: number;
+  };
 }): CoreOAuthStartResponse {
   switch (raw.state) {
     case 'hidden':
@@ -531,7 +614,8 @@ function mapCodexStatus(raw: {
       const expiresAt = raw.deviceCode?.expiresAt
         ? new Date(raw.deviceCode.expiresAt).toISOString()
         : undefined;
-      const interaction: 'browser' | 'manual' = raw.method === 'device_code' ? 'manual' : 'browser';
+      const interaction: 'browser' | 'manual' =
+        raw.method === 'device_code' ? 'manual' : 'browser';
       return {
         state: {
           state: 'authorizing',
@@ -547,7 +631,9 @@ function mapCodexStatus(raw: {
                   : raw.deviceCode?.verificationUri
                     ? { verificationUrl: raw.deviceCode.verificationUri }
                     : {}),
-                ...(raw.deviceCode?.userCode ? { userCode: raw.deviceCode.userCode } : {}),
+                ...(raw.deviceCode?.userCode
+                  ? { userCode: raw.deviceCode.userCode }
+                  : {}),
                 ...(expiresAt ? { expiresAt } : {}),
               },
             }
@@ -570,7 +656,10 @@ function mapCodexStatus(raw: {
 export class CliAccountService {
   private readonly deps: CliAccountServiceDeps;
   private readonly candidates = new Map<string, StoredProviderCandidate>();
-  private readonly savedCandidateResults = new Map<string, SavedCandidateResultEntry>();
+  private readonly savedCandidateResults = new Map<
+    string,
+    SavedCandidateResultEntry
+  >();
   private providerMutationChain: Promise<void> = Promise.resolve();
 
   /** Currently committed/authenticated MiniMax region (never mutated by an in-flight/failed attempt). */
@@ -592,11 +681,20 @@ export class CliAccountService {
     this.hasPersistedRegionPreference = loaded.persisted;
   }
 
-  private loadPersistedRegion(): { readonly region: 'cn' | 'en'; readonly persisted: boolean } {
-    const regionFile = path.join(this.deps.dataDir, 'auth', 'region-preference.json');
+  private loadPersistedRegion(): {
+    readonly region: 'cn' | 'en';
+    readonly persisted: boolean;
+  } {
+    const regionFile = path.join(
+      this.deps.dataDir,
+      'auth',
+      'region-preference.json',
+    );
     if (existsSync(regionFile)) {
       try {
-        const parsed = JSON.parse(readFileSync(regionFile, 'utf8')) as { region?: unknown };
+        const parsed = JSON.parse(readFileSync(regionFile, 'utf8')) as {
+          region?: unknown;
+        };
         if (parsed.region === 'en' || parsed.region === 'cn') {
           return { region: parsed.region, persisted: true };
         }
@@ -633,9 +731,13 @@ export class CliAccountService {
     const authPath = path.join(this.deps.dataDir, 'codex-auth.json');
     if (!existsSync(authPath)) return false;
     try {
-      const parsed = JSON.parse(readFileSync(authPath, 'utf8')) as Record<string, unknown>;
+      const parsed = JSON.parse(readFileSync(authPath, 'utf8')) as Record<
+        string,
+        unknown
+      >;
       const entry = parsed['openai-codex'];
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+        return false;
       const rec = entry as Record<string, unknown>;
       if (rec.type !== 'oauth') return false;
       const hasToken =
@@ -663,7 +765,10 @@ export class CliAccountService {
     try {
       const currentEnvDir = process.env.MINIMAX_DATA_DIR?.trim();
       const targetDir = this.deps.dataDir;
-      if (currentEnvDir !== targetDir || process.env.MAVIS_DATA_DIR?.trim() !== targetDir) {
+      if (
+        currentEnvDir !== targetDir ||
+        process.env.MAVIS_DATA_DIR?.trim() !== targetDir
+      ) {
         markSelfAppliedDataDir(targetDir);
         process.env.MINIMAX_DATA_DIR = targetDir;
         process.env.MAVIS_DATA_DIR = targetDir;
@@ -689,7 +794,8 @@ export class CliAccountService {
     const run = (async () => {
       // Only probe the active persisted region when a preference file exists, so logging out
       // of one region never auto-logs into an older session left in the other region.
-      const regionOrder: ReadonlyArray<'cn' | 'en'> = this.hasPersistedRegionPreference
+      const regionOrder: ReadonlyArray<'cn' | 'en'> = this
+        .hasPersistedRegionPreference
         ? [this.activeMiniMaxRegion]
         : this.activeMiniMaxRegion === 'en'
           ? ['en', 'cn']
@@ -714,7 +820,8 @@ export class CliAccountService {
       if (liveHost) {
         try {
           const codexStatus = await liveHost.cliService.getCodexOAuthStatus();
-          this.codexOAuthConnected = mapCodexStatus(codexStatus).state.state === 'signed-in';
+          this.codexOAuthConnected =
+            mapCodexStatus(codexStatus).state.state === 'signed-in';
         } catch {
           this.codexOAuthConnected = this.hasPersistedCodexOAuthCredentials();
         }
@@ -769,7 +876,9 @@ export class CliAccountService {
     if (!record.lease.accessToken?.trim()) return undefined;
     return {
       accessToken: record.lease.accessToken,
-      ...(record.lease.loginEpoch ? { loginEpoch: record.lease.loginEpoch } : {}),
+      ...(record.lease.loginEpoch
+        ? { loginEpoch: record.lease.loginEpoch }
+        : {}),
     };
   }
 
@@ -787,14 +896,21 @@ export class CliAccountService {
     }
     const record = this.sharedAuthLease;
     if (!record) return;
-    if (loginEpoch && record.lease.loginEpoch && loginEpoch !== record.lease.loginEpoch) return;
+    if (
+      loginEpoch &&
+      record.lease.loginEpoch &&
+      loginEpoch !== record.lease.loginEpoch
+    )
+      return;
 
     const core = this.getOrCreateMiniMaxOAuthCore(record.region);
     const run = (async () => {
       try {
         const action = await core.handleUnauthorized({
           generation: record.lease.generation,
-          ...(record.lease.loginEpoch ? { loginEpoch: record.lease.loginEpoch } : {}),
+          ...(record.lease.loginEpoch
+            ? { loginEpoch: record.lease.loginEpoch }
+            : {}),
         });
         if (action === 'retry') {
           await this.refreshSharedAuthLease(core, record.region);
@@ -803,7 +919,9 @@ export class CliAccountService {
         }
       } catch (error) {
         if (error instanceof AuthSessionChangedError) {
-          await this.refreshSharedAuthLease(core, record.region).catch(() => undefined);
+          await this.refreshSharedAuthLease(core, record.region).catch(
+            () => undefined,
+          );
         } else if (this.sharedAuthLease === record) {
           this.sharedAuthLease = undefined;
         }
@@ -861,15 +979,18 @@ export class CliAccountService {
     const host = this.deps.getLiveRuntimeHost();
     if (!host) return;
     try {
-      const maybeNotify = (host.host as unknown as { notifyAuthContextChanged?: () => void })
-        .notifyAuthContextChanged;
+      const maybeNotify = (
+        host.host as unknown as { notifyAuthContextChanged?: () => void }
+      ).notifyAuthContextChanged;
       maybeNotify?.();
     } catch {
       // ignore
     }
     try {
       const maybeRefresh = (
-        host.host.apiHost as unknown as { refreshOfficialModels?: () => Promise<void> }
+        host.host.apiHost as unknown as {
+          refreshOfficialModels?: () => Promise<void>;
+        }
       ).refreshOfficialModels;
       await maybeRefresh?.();
     } catch {
@@ -890,7 +1011,8 @@ export class CliAccountService {
     const configUnreadable = isRuntimeConfigUnreadable(cfg);
     const rawSource = cfg?.minimaxModelSource;
     const explicitSource: MiniMaxModelSource | undefined =
-      !configUnreadable && (rawSource === 'token_plan' || rawSource === 'minimax_api_key')
+      !configUnreadable &&
+      (rawSource === 'token_plan' || rawSource === 'minimax_api_key')
         ? rawSource
         : undefined;
     const oauthReady =
@@ -899,12 +1021,17 @@ export class CliAccountService {
         : Boolean(this.sharedAuthLease?.lease.accessToken?.trim());
 
     const rawConfigApiKey =
-      typeof cfg?.minimax_api?.apiKey === 'string' ? cfg.minimax_api.apiKey.trim() : '';
+      typeof cfg?.minimax_api?.apiKey === 'string'
+        ? cfg.minimax_api.apiKey.trim()
+        : '';
     const hasExplicitApiKeyField = rawConfigApiKey.length > 0;
 
     let apiKeyReady = false;
     let apiKeySource: 'none' | 'saved' | 'environment' = 'none';
-    let envFallbackVarName: 'MINIMAX_API_KEY' | 'MINIMAX_CODING_API_KEY' | undefined;
+    let envFallbackVarName:
+      | 'MINIMAX_API_KEY'
+      | 'MINIMAX_CODING_API_KEY'
+      | undefined;
 
     if (hasExplicitApiKeyField) {
       const probe = probeProviderCredential({
@@ -958,7 +1085,8 @@ export class CliAccountService {
         minimaxSource: 'minimax_api_key',
         minimaxReady: apiKeyReady,
         apiKeySource,
-        shouldInjectEnvKey: !hasExplicitApiKeyField && Boolean(envFallbackVarName),
+        shouldInjectEnvKey:
+          !hasExplicitApiKeyField && Boolean(envFallbackVarName),
         ...(envFallbackVarName ? { envFallbackVarName } : {}),
       };
     }
@@ -979,7 +1107,8 @@ export class CliAccountService {
         minimaxSource: 'minimax_api_key',
         minimaxReady: true,
         apiKeySource,
-        shouldInjectEnvKey: !hasExplicitApiKeyField && Boolean(envFallbackVarName),
+        shouldInjectEnvKey:
+          !hasExplicitApiKeyField && Boolean(envFallbackVarName),
         ...(envFallbackVarName ? { envFallbackVarName } : {}),
       };
     }
@@ -1014,7 +1143,9 @@ export class CliAccountService {
     };
   }
 
-  private resolveMinimaxCatalogModels(cfg?: LocalRuntimeConfig): readonly string[] {
+  private resolveMinimaxCatalogModels(
+    cfg?: LocalRuntimeConfig,
+  ): readonly string[] {
     const names = new Set<string>();
     try {
       const apiModels = minimaxApiModels(cfg ?? {});
@@ -1057,10 +1188,15 @@ export class CliAccountService {
     const enabledProviderModels = new Map<string, ReadonlySet<string>>();
     const codexConnected = this.isCodexOAuthConnected();
 
-    for (const [providerKey, provider] of Object.entries(cfg?.custom_provider ?? {})) {
+    for (const [providerKey, provider] of Object.entries(
+      cfg?.custom_provider ?? {},
+    )) {
       if (!provider || provider.enabled === false) continue;
-      const isOAuthProvider = provider.kind === 'oauth' || provider.options?.authMode === 'oauth';
-      const modelIds = Object.keys(provider.models ?? {}).filter((m) => m.trim().length > 0);
+      const isOAuthProvider =
+        provider.kind === 'oauth' || provider.options?.authMode === 'oauth';
+      const modelIds = Object.keys(provider.models ?? {}).filter(
+        (m) => m.trim().length > 0,
+      );
       if (modelIds.length === 0) continue;
       const fullId = `${CUSTOM_PROVIDER_PREFIX}${providerKey}`;
       if (isOAuthProvider) {
@@ -1083,7 +1219,9 @@ export class CliAccountService {
       });
       const hasUsableCredential =
         Boolean(keyProbe.secret) ||
-        (!keyProbe.configured && Boolean(baseUrl) && isLoopbackEndpointUrl(baseUrl));
+        (!keyProbe.configured &&
+          Boolean(baseUrl) &&
+          isLoopbackEndpointUrl(baseUrl));
       if (!hasUsableCredential) continue;
       providers.push({
         id: fullId,
@@ -1105,7 +1243,8 @@ export class CliAccountService {
         if (enabledProviderModels.get(rawProviderId)?.has(modelId)) {
           defaultModel = { providerId: rawProviderId, modelId };
         } else if (
-          (rawProviderId === 'minimax' || rawProviderId === MINIMAX_API_PROVIDER_ID) &&
+          (rawProviderId === 'minimax' ||
+            rawProviderId === MINIMAX_API_PROVIDER_ID) &&
           minimaxReady &&
           minimaxModels.includes(modelId)
         ) {
@@ -1113,14 +1252,17 @@ export class CliAccountService {
         }
       }
     }
-    if (!defaultModel && providers.length > 0) {
+    const firstProvider = providers[0];
+    const firstProviderModel = firstProvider?.models[0];
+    if (!defaultModel && firstProvider && firstProviderModel) {
       defaultModel = {
-        providerId: providers[0]!.id,
-        modelId: providers[0]!.models[0]!,
+        providerId: firstProvider.id,
+        modelId: firstProviderModel,
       };
     }
-    if (!defaultModel && minimaxReady && minimaxModels.length > 0) {
-      defaultModel = { providerId: 'minimax', modelId: minimaxModels[0]! };
+    const firstMinimaxModel = minimaxModels[0];
+    if (!defaultModel && minimaxReady && firstMinimaxModel) {
+      defaultModel = { providerId: 'minimax', modelId: firstMinimaxModel };
     }
 
     return {
@@ -1175,7 +1317,10 @@ export class CliAccountService {
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    this.providerMutationChain = previous.then(() => gate, () => gate);
+    this.providerMutationChain = previous.then(
+      () => gate,
+      () => gate,
+    );
     await previous.catch(() => undefined);
     try {
       return await fn();
@@ -1197,7 +1342,10 @@ export class CliAccountService {
   }
 
   private async readMiniMaxOAuthState(): Promise<CliOAuthState> {
-    if (this.activeMiniMaxAttempt && this.activeMiniMaxAttempt.state.state === 'authorizing') {
+    if (
+      this.activeMiniMaxAttempt &&
+      this.activeMiniMaxAttempt.state.state === 'authorizing'
+    ) {
       return this.activeMiniMaxAttempt.state;
     }
     const queriedRegion = this.activeMiniMaxRegion;
@@ -1209,7 +1357,10 @@ export class CliAccountService {
         return this.readMiniMaxOAuthState();
       }
       if (snap.status === 'authenticated') {
-        const refreshed = await this.refreshSharedAuthLease(core, queriedRegion);
+        const refreshed = await this.refreshSharedAuthLease(
+          core,
+          queriedRegion,
+        );
         if (this.activeMiniMaxRegion !== queriedRegion) {
           return this.readMiniMaxOAuthState();
         }
@@ -1220,18 +1371,25 @@ export class CliAccountService {
           };
         }
         const regionLabel =
-          (snap.region ?? queriedRegion) === 'en' ? 'MiniMax Global' : 'MiniMax China';
+          (snap.region ?? queriedRegion) === 'en'
+            ? 'MiniMax Global'
+            : 'MiniMax China';
         return {
           state: 'signed-in',
           displayName: regionLabel,
-          ...(snap.expiresAtMs ? { expiresAt: new Date(snap.expiresAtMs).toISOString() } : {}),
+          ...(snap.expiresAtMs
+            ? { expiresAt: new Date(snap.expiresAtMs).toISOString() }
+            : {}),
         };
       }
       if (snap.status === 'expired') {
         if (this.sharedAuthLease?.region === queriedRegion) {
           this.sharedAuthLease = undefined;
         }
-        return { state: 'expired', reason: 'MiniMax OAuth session expired; sign in again.' };
+        return {
+          state: 'expired',
+          reason: 'MiniMax OAuth session expired; sign in again.',
+        };
       }
       if (snap.status === 'authorizing' && this.activeMiniMaxAttempt) {
         return this.activeMiniMaxAttempt.state;
@@ -1239,7 +1397,10 @@ export class CliAccountService {
     } catch (error) {
       return {
         state: 'failed',
-        reason: error instanceof Error ? error.message : 'Unable to read MiniMax OAuth status.',
+        reason:
+          error instanceof Error
+            ? error.message
+            : 'Unable to read MiniMax OAuth status.',
       };
     }
     if (this.lastMiniMaxOAuthFailure) {
@@ -1248,7 +1409,9 @@ export class CliAccountService {
     return { state: 'signed-out' };
   }
 
-  private async readCodexOAuthState(host?: TinyBunnyRuntimeHost): Promise<CliOAuthState> {
+  private async readCodexOAuthState(
+    host?: TinyBunnyRuntimeHost,
+  ): Promise<CliOAuthState> {
     if (!host) return { state: 'unavailable', reason: 'Runtime unavailable.' };
     try {
       const status = await host.cliService.getCodexOAuthStatus();
@@ -1300,7 +1463,9 @@ export class CliAccountService {
     };
   }
 
-  async setMiniMaxModelSource(source: MiniMaxModelSource): Promise<CliAccountStatus> {
+  async setMiniMaxModelSource(
+    source: MiniMaxModelSource,
+  ): Promise<CliAccountStatus> {
     const host = await this.requireLiveHost();
     return this.withProviderMutationLock(async () => {
       try {
@@ -1313,15 +1478,24 @@ export class CliAccountService {
     });
   }
 
-  async setMiniMaxApiKey(input: CoreSetMiniMaxApiKeyInput): Promise<CliAccountStatus> {
+  async setMiniMaxApiKey(
+    input: CoreSetMiniMaxApiKeyInput,
+  ): Promise<CliAccountStatus> {
     const host = await this.requireLiveHost();
     const apiKey = input.apiKey.trim();
     if (!apiKey) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'MiniMax API key must not be empty.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'MiniMax API key must not be empty.',
+      );
     }
     let normalizedBaseUrl: string | undefined;
     if (input.baseUrl !== undefined && input.baseUrl.trim() !== '') {
-      normalizedBaseUrl = validateSafeEndpointUrl(input.baseUrl, 'minimax_api.baseURL');
+      normalizedBaseUrl = validateSafeEndpointUrl(
+        input.baseUrl,
+        'minimax_api.baseURL',
+      );
     }
 
     return this.withProviderMutationLock(async () => {
@@ -1353,7 +1527,9 @@ export class CliAccountService {
     });
   }
 
-  async setMiniMaxBaseUrl(input: CoreSetMiniMaxBaseUrlInput): Promise<CliAccountStatus> {
+  async setMiniMaxBaseUrl(
+    input: CoreSetMiniMaxBaseUrlInput,
+  ): Promise<CliAccountStatus> {
     await this.requireLiveHost();
     const normalized =
       input.baseUrl === null || input.baseUrl.trim() === ''
@@ -1384,7 +1560,9 @@ export class CliAccountService {
     const host = await this.requireLiveHost();
     return this.withProviderMutationLock(async () => {
       try {
-        await host.cliService.deleteUserModelProvider({ providerId: MINIMAX_API_PROVIDER_ID });
+        await host.cliService.deleteUserModelProvider({
+          providerId: MINIMAX_API_PROVIDER_ID,
+        });
       } catch (error) {
         throw mapRuntimeError(error, 'Failed to remove MiniMax API key.');
       }
@@ -1397,7 +1575,9 @@ export class CliAccountService {
     if (input.provider === 'codex') {
       const host = await this.requireLiveHost();
       try {
-        const started = await host.cliService.startCodexOAuthLogin({ method: 'browser' });
+        const started = await host.cliService.startCodexOAuthLogin({
+          method: 'browser',
+        });
         const mapped = mapCodexStatus(started);
         const nextConnected = mapped.state.state === 'signed-in';
         if (nextConnected && this.codexOAuthConnected !== true) {
@@ -1423,7 +1603,9 @@ export class CliAccountService {
       ) {
         return {
           state: this.activeMiniMaxAttempt.state,
-          ...(this.activeMiniMaxAttempt.launch ? { launch: this.activeMiniMaxAttempt.launch } : {}),
+          ...(this.activeMiniMaxAttempt.launch
+            ? { launch: this.activeMiniMaxAttempt.launch }
+            : {}),
         };
       }
       await this.activeMiniMaxAttempt.core.cancelLogin().catch(() => undefined);
@@ -1459,7 +1641,9 @@ export class CliAccountService {
     const loginPromise = core
       .login({
         onDeviceAuthorization: (prompt: DeviceAuthorizationPrompt) => {
-          const expiresAt = new Date(Date.now() + prompt.expiresInSec * 1_000).toISOString();
+          const expiresAt = new Date(
+            Date.now() + prompt.expiresInSec * 1_000,
+          ).toISOString();
           const authorizingState: CliOAuthState = {
             state: 'authorizing',
             attemptId,
@@ -1480,7 +1664,10 @@ export class CliAccountService {
         },
       })
       .then(async () => {
-        const refreshed = await this.refreshSharedAuthLease(core, pendingRegion);
+        const refreshed = await this.refreshSharedAuthLease(
+          core,
+          pendingRegion,
+        );
         if (!refreshed.ok) {
           const failedState: CliOAuthState = {
             state: refreshed.expired ? 'expired' : 'failed',
@@ -1501,8 +1688,11 @@ export class CliAccountService {
         const snap = await core.getStatus().catch(() => undefined);
         const signedIn: CliOAuthState = {
           state: 'signed-in',
-          displayName: pendingRegion === 'en' ? 'MiniMax Global' : 'MiniMax China',
-          ...(snap?.expiresAtMs ? { expiresAt: new Date(snap.expiresAtMs).toISOString() } : {}),
+          displayName:
+            pendingRegion === 'en' ? 'MiniMax Global' : 'MiniMax China',
+          ...(snap?.expiresAtMs
+            ? { expiresAt: new Date(snap.expiresAtMs).toISOString() }
+            : {}),
         };
         attempt.state = signedIn;
         attempt.launch = undefined;
@@ -1536,7 +1726,8 @@ export class CliAccountService {
             resolve({
               state: {
                 state: 'failed',
-                reason: 'Timed out waiting for authorization link; please retry.',
+                reason:
+                  'Timed out waiting for authorization link; please retry.',
               },
             });
           }, OAUTH_START_PROMPT_TIMEOUT_MS);
@@ -1560,7 +1751,9 @@ export class CliAccountService {
     if (input.provider === 'codex') {
       const host = await this.requireLiveHost();
       try {
-        const status = await host.cliService.cancelCodexOAuthLogin(input.attemptId);
+        const status = await host.cliService.cancelCodexOAuthLogin(
+          input.attemptId,
+        );
         const mapped = mapCodexStatus(status).state;
         const nextConnected = mapped.state === 'signed-in';
         if (this.codexOAuthConnected !== nextConnected) {
@@ -1634,7 +1827,9 @@ export class CliAccountService {
     return this.readMiniMaxOAuthState();
   }
 
-  async logoutOAuth(input: CoreOAuthLogoutInput): Promise<CoreOAuthLogoutResponse> {
+  async logoutOAuth(
+    input: CoreOAuthLogoutInput,
+  ): Promise<CoreOAuthLogoutResponse> {
     if (input.provider === 'codex') {
       const host = await this.requireLiveHost();
       try {
@@ -1643,16 +1838,24 @@ export class CliAccountService {
           await host.cliService.cancelCodexOAuthLogin(status.loginId);
         }
         try {
-          await host.cliService.deleteUserModelProvider({ providerId: OPENAI_CODEX_PROVIDER_ID });
+          await host.cliService.deleteUserModelProvider({
+            providerId: OPENAI_CODEX_PROVIDER_ID,
+          });
         } catch (deleteError) {
-          const mapped = mapRuntimeError(deleteError, 'Failed to remove Codex OAuth provider.');
+          const mapped = mapRuntimeError(
+            deleteError,
+            'Failed to remove Codex OAuth provider.',
+          );
           if (mapped.status !== 404) {
             throw mapped;
           }
         }
         const after = await host.cliService.getCodexOAuthStatus();
         const mappedAfter = mapCodexStatus(after).state;
-        if (mappedAfter.state === 'signed-in' || mappedAfter.state === 'authorizing') {
+        if (
+          mappedAfter.state === 'signed-in' ||
+          mappedAfter.state === 'authorizing'
+        ) {
           throw new HttpError(
             502,
             'LOGOUT_FAILED',
@@ -1672,7 +1875,8 @@ export class CliAccountService {
       await this.activeMiniMaxAttempt.promise.catch(() => undefined);
       this.activeMiniMaxAttempt = undefined;
     }
-    const logoutRegion = this.sharedAuthLease?.region ?? this.activeMiniMaxRegion;
+    const logoutRegion =
+      this.sharedAuthLease?.region ?? this.activeMiniMaxRegion;
     const core = this.getOrCreateMiniMaxOAuthCore(logoutRegion);
     await core.logout({ revoke: true });
     this.sharedAuthLease = undefined;
@@ -1730,15 +1934,27 @@ export class CliAccountService {
     const rawList = await host.cliService.listUserModelProviders();
     const found = rawList.find((item) => item.providerId === providerId);
     if (!found) {
-      throw new HttpError(404, 'PROVIDER_NOT_FOUND', `Provider "${providerId}" was not found.`);
+      throw new HttpError(
+        404,
+        'PROVIDER_NOT_FOUND',
+        `Provider "${providerId}" was not found.`,
+      );
     }
     return found;
   }
 
-  private assertRevisionMatches(rawProvider: Record<string, unknown>, expectedRevision: string): void {
+  private assertRevisionMatches(
+    rawProvider: Record<string, unknown>,
+    expectedRevision: string,
+  ): void {
     const currentRevision =
-      typeof rawProvider.configRevision === 'string' ? rawProvider.configRevision : '';
-    if (!expectedRevision.trim() || currentRevision !== expectedRevision.trim()) {
+      typeof rawProvider.configRevision === 'string'
+        ? rawProvider.configRevision
+        : '';
+    if (
+      !expectedRevision.trim() ||
+      currentRevision !== expectedRevision.trim()
+    ) {
       throw new HttpError(
         409,
         'PROVIDER_REVISION_CONFLICT',
@@ -1747,7 +1963,10 @@ export class CliAccountService {
     }
   }
 
-  private resolveCreateApiKey(baseUrl: string, apiKey: string | undefined): string {
+  private resolveCreateApiKey(
+    baseUrl: string,
+    apiKey: string | undefined,
+  ): string {
     const trimmed = apiKey?.trim();
     if (trimmed) return trimmed;
     const parsed = new URL(baseUrl);
@@ -1761,7 +1980,9 @@ export class CliAccountService {
     );
   }
 
-  async createProvider(draft: CoreProviderSecretDraft): Promise<CliProviderView> {
+  async createProvider(
+    draft: CoreProviderSecretDraft,
+  ): Promise<CliProviderView> {
     const host = await this.requireLiveHost();
     const baseUrl = validateSafeEndpointUrl(draft.baseUrl, 'provider.baseUrl');
     const apiKey = this.resolveCreateApiKey(baseUrl, draft.apiKey);
@@ -1781,10 +2002,9 @@ export class CliAccountService {
           ...(headers ? { headers } : {}),
           models,
           saveAndUse: false,
-        } as Parameters<typeof host.cliService.createUserModelProvider>[0])) as Record<
-          string,
-          unknown
-        >;
+        } as Parameters<
+          typeof host.cliService.createUserModelProvider
+        >[0])) as Record<string, unknown>;
         let finalRaw = created;
         if (draft.enabled === false && typeof created.providerId === 'string') {
           finalRaw = (await host.cliService.updateUserModelProvider({
@@ -1794,7 +2014,11 @@ export class CliAccountService {
         }
         const view = mapProviderView(finalRaw);
         if (!view) {
-          throw new HttpError(500, 'INTERNAL_ERROR', 'Runtime returned an invalid provider view.');
+          throw new HttpError(
+            500,
+            'INTERNAL_ERROR',
+            'Runtime returned an invalid provider view.',
+          );
         }
         await this.deps.onModelsOrProvidersChanged?.();
         return view;
@@ -1804,9 +2028,15 @@ export class CliAccountService {
     });
   }
 
-  async updateProvider(id: string, input: CoreProviderUpdateInput): Promise<CliProviderView> {
+  async updateProvider(
+    id: string,
+    input: CoreProviderUpdateInput,
+  ): Promise<CliProviderView> {
     const host = await this.requireLiveHost();
-    const baseUrl = validateSafeEndpointUrl(input.provider.baseUrl, 'provider.baseUrl');
+    const baseUrl = validateSafeEndpointUrl(
+      input.provider.baseUrl,
+      'provider.baseUrl',
+    );
     const headers = sanitizeCustomHeaders(input.provider.headers);
     const models = input.provider.models.map((m) => ({
       modelId: m.id.trim(),
@@ -1825,18 +2055,23 @@ export class CliAccountService {
           apiFormat: input.provider.protocol,
           enabled: input.provider.enabled,
           models,
-          ...(input.provider.apiKey !== undefined ? { apiKey: input.provider.apiKey } : {}),
+          ...(input.provider.apiKey !== undefined
+            ? { apiKey: input.provider.apiKey }
+            : {}),
           ...(headers ? { headers } : {}),
           ...(input.provider.removeHeaders?.length
             ? { removeHeaders: [...input.provider.removeHeaders] }
             : {}),
-        } as Parameters<typeof host.cliService.updateUserModelProvider>[0])) as Record<
-          string,
-          unknown
-        >;
+        } as Parameters<
+          typeof host.cliService.updateUserModelProvider
+        >[0])) as Record<string, unknown>;
         const view = mapProviderView(updated);
         if (!view) {
-          throw new HttpError(500, 'INTERNAL_ERROR', 'Runtime returned an invalid provider view.');
+          throw new HttpError(
+            500,
+            'INTERNAL_ERROR',
+            'Runtime returned an invalid provider view.',
+          );
         }
         await this.deps.onModelsOrProvidersChanged?.();
         return view;
@@ -1846,7 +2081,10 @@ export class CliAccountService {
     });
   }
 
-  async deleteProvider(id: string, input: CoreProviderDeleteInput): Promise<void> {
+  async deleteProvider(
+    id: string,
+    input: CoreProviderDeleteInput,
+  ): Promise<void> {
     const host = await this.requireLiveHost();
     return this.withProviderMutationLock(async () => {
       const existing = await this.findRawProviderOrThrow(host, id);
@@ -1890,9 +2128,14 @@ export class CliAccountService {
       : 'new';
   }
 
-  async discoverProviderModels(input: CoreProviderDiscoverInput): Promise<CliProviderCandidate> {
+  async discoverProviderModels(
+    input: CoreProviderDiscoverInput,
+  ): Promise<CliProviderCandidate> {
     const host = await this.requireLiveHost();
-    const baseUrl = validateSafeEndpointUrl(input.provider.baseUrl, 'provider.baseUrl');
+    const baseUrl = validateSafeEndpointUrl(
+      input.provider.baseUrl,
+      'provider.baseUrl',
+    );
     const headers = sanitizeCustomHeaders(input.provider.headers);
     const removeHeaders = input.provider.removeHeaders
       ?.map((h) => h.trim())
@@ -1901,7 +2144,10 @@ export class CliAccountService {
     let resolvedApiKey: string | undefined;
     let discoverPayload: Record<string, unknown>;
     if (input.target.kind === 'existing') {
-      const existing = await this.findRawProviderOrThrow(host, input.target.providerId);
+      const existing = await this.findRawProviderOrThrow(
+        host,
+        input.target.providerId,
+      );
       this.assertRevisionMatches(existing, input.target.expectedRevision);
       resolvedApiKey = input.provider.apiKey?.trim() || undefined;
       discoverPayload = {
@@ -1926,7 +2172,9 @@ export class CliAccountService {
 
     try {
       const discovered = await host.cliService.discoverUserModelsCandidate(
-        discoverPayload as Parameters<typeof host.cliService.discoverUserModelsCandidate>[0],
+        discoverPayload as Parameters<
+          typeof host.cliService.discoverUserModelsCandidate
+        >[0],
       );
       const discoveredMap = new Map<
         string,
@@ -1936,7 +2184,10 @@ export class CliAccountService {
           readonly raw: Record<string, unknown>;
         }
       >();
-      const models: Array<{ readonly id: string; readonly displayName?: string }> = [];
+      const models: Array<{
+        readonly id: string;
+        readonly displayName?: string;
+      }> = [];
       for (const item of discovered) {
         const modelId = item.modelId?.trim();
         if (!modelId || discoveredMap.has(modelId)) continue;
@@ -1994,7 +2245,11 @@ export class CliAccountService {
         uniqueIds.push(trimmed);
       }
       if (uniqueIds.length === 0) {
-        throw new HttpError(400, 'VALIDATION_ERROR', 'At least one modelId must be selected.');
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          'At least one modelId must be selected.',
+        );
       }
 
       const targetKey = this.toCandidateTargetKey(input.target);
@@ -2027,7 +2282,10 @@ export class CliAccountService {
       }
 
       if (input.target.kind === 'existing') {
-        const existing = await this.findRawProviderOrThrow(host, input.target.providerId);
+        const existing = await this.findRawProviderOrThrow(
+          host,
+          input.target.providerId,
+        );
         this.assertRevisionMatches(existing, input.target.expectedRevision);
       }
 
@@ -2039,10 +2297,18 @@ export class CliAccountService {
         const raw = discovered.raw;
         return {
           modelId,
-          ...(discovered.displayName ? { displayName: discovered.displayName } : {}),
-          ...(typeof raw.reasoning === 'boolean' ? { reasoning: raw.reasoning } : {}),
-          ...(Array.isArray(raw.effortOptions) ? { effortOptions: raw.effortOptions as string[] } : {}),
-          ...(raw.limit && typeof raw.limit === 'object' ? { limit: raw.limit } : {}),
+          ...(discovered.displayName
+            ? { displayName: discovered.displayName }
+            : {}),
+          ...(typeof raw.reasoning === 'boolean'
+            ? { reasoning: raw.reasoning }
+            : {}),
+          ...(Array.isArray(raw.effortOptions)
+            ? { effortOptions: raw.effortOptions as string[] }
+            : {}),
+          ...(raw.limit && typeof raw.limit === 'object'
+            ? { limit: raw.limit }
+            : {}),
           ...(raw.modalities && typeof raw.modalities === 'object'
             ? { modalities: raw.modalities }
             : {}),
@@ -2060,7 +2326,9 @@ export class CliAccountService {
         baseUrl: stored.provider.baseUrl,
         apiFormat: stored.provider.protocol,
         ...(stored.resolvedApiKey ? { apiKey: stored.resolvedApiKey } : {}),
-        ...(stored.provider.headers ? { headers: stored.provider.headers } : {}),
+        ...(stored.provider.headers
+          ? { headers: stored.provider.headers }
+          : {}),
         ...(stored.provider.removeHeaders?.length
           ? { removeHeaders: [...stored.provider.removeHeaders] }
           : {}),
@@ -2091,7 +2359,10 @@ export class CliAccountService {
 
         this.candidates.delete(candidateId);
         let finalRaw = saved.provider;
-        if (stored.provider.enabled === false && typeof finalRaw.providerId === 'string') {
+        if (
+          stored.provider.enabled === false &&
+          typeof finalRaw.providerId === 'string'
+        ) {
           finalRaw = (await host.cliService.updateUserModelProvider({
             providerId: finalRaw.providerId,
             enabled: false,
@@ -2099,7 +2370,11 @@ export class CliAccountService {
         }
         const view = mapProviderView(finalRaw);
         if (!view) {
-          throw new HttpError(500, 'INTERNAL_ERROR', 'Runtime returned an invalid provider view.');
+          throw new HttpError(
+            500,
+            'INTERNAL_ERROR',
+            'Runtime returned an invalid provider view.',
+          );
         }
         this.savedCandidateResults.set(candidateId, {
           targetKey,
@@ -2111,12 +2386,18 @@ export class CliAccountService {
         await this.deps.onModelsOrProvidersChanged?.();
         return view;
       } catch (error) {
-        throw mapRuntimeError(error, 'Failed to save discovered model provider candidate.');
+        throw mapRuntimeError(
+          error,
+          'Failed to save discovered model provider candidate.',
+        );
       }
     });
   }
 
-  async testProvider(id: string, input: CoreProviderTestInput = {}): Promise<CliProviderTestResult> {
+  async testProvider(
+    id: string,
+    input: CoreProviderTestInput = {},
+  ): Promise<CliProviderTestResult> {
     const host = await this.requireLiveHost();
     await this.findRawProviderOrThrow(host, id);
     try {
@@ -2129,7 +2410,10 @@ export class CliAccountService {
       return mapTestOutcome(rawOutcome);
     } catch (error) {
       if (error instanceof HttpError) throw error;
-      const mapped = mapRuntimeError(error, 'Provider connectivity test failed.');
+      const mapped = mapRuntimeError(
+        error,
+        'Provider connectivity test failed.',
+      );
       if (mapped.status === 404) {
         return { ok: false, code: 'model-unavailable' };
       }
@@ -2140,13 +2424,17 @@ export class CliAccountService {
     }
   }
 
-  async listModels(conversationId?: string): Promise<readonly CliModelOption[]> {
+  async listModels(
+    conversationId?: string,
+  ): Promise<readonly CliModelOption[]> {
     const host = await this.requireLiveHost();
     const sessionId = conversationId
       ? await this.deps.resolveConversationRuntimeSessionId(conversationId)
       : undefined;
     try {
-      const rawModels = await host.cliService.listModels(sessionId ? { sessionId } : undefined);
+      const rawModels = await host.cliService.listModels(
+        sessionId ? { sessionId } : undefined,
+      );
       const out: CliModelOption[] = [];
       for (const item of rawModels) {
         const mapped = mapModelOption(item);
@@ -2161,7 +2449,9 @@ export class CliAccountService {
   async selectModel(input: CoreSelectModelInput): Promise<CliModelSelection> {
     const host = await this.requireLiveHost();
     const sessionId = input.conversationId
-      ? await this.deps.resolveConversationRuntimeSessionId(input.conversationId)
+      ? await this.deps.resolveConversationRuntimeSessionId(
+          input.conversationId,
+        )
       : undefined;
     if (input.conversationId && !sessionId) {
       throw new HttpError(
@@ -2171,7 +2461,8 @@ export class CliAccountService {
       );
     }
 
-    const { providerId, modelId, variant, thinking, contextLimit } = input.selection;
+    const { providerId, modelId, variant, thinking, contextLimit } =
+      input.selection;
     const effort = thinking?.effort?.trim();
     const requestPayload = {
       providerId: providerId.trim(),
@@ -2188,7 +2479,11 @@ export class CliAccountService {
         requestPayload as Parameters<typeof host.cliService.selectModel>[0],
       );
       if (!ok) {
-        throw new HttpError(400, 'MODEL_SELECT_FAILED', 'Runtime rejected the requested model selection.');
+        throw new HttpError(
+          400,
+          'MODEL_SELECT_FAILED',
+          'Runtime rejected the requested model selection.',
+        );
       }
     } catch (error) {
       throw mapRuntimeError(error, 'Failed to select model.');
@@ -2197,7 +2492,9 @@ export class CliAccountService {
     // Read back effective model selection from runtime catalog (never swallow readback errors).
     let catalog: readonly unknown[];
     try {
-      catalog = await host.cliService.listModels(sessionId ? { sessionId } : undefined);
+      catalog = await host.cliService.listModels(
+        sessionId ? { sessionId } : undefined,
+      );
     } catch (error) {
       throw mapRuntimeError(
         error,
@@ -2218,15 +2515,23 @@ export class CliAccountService {
     }
 
     const effectiveProviderId =
-      typeof selectedRaw.providerId === 'string' ? selectedRaw.providerId : requestPayload.providerId;
+      typeof selectedRaw.providerId === 'string'
+        ? selectedRaw.providerId
+        : requestPayload.providerId;
     const effectiveModelId =
-      typeof selectedRaw.modelId === 'string' ? selectedRaw.modelId : requestPayload.modelId;
+      typeof selectedRaw.modelId === 'string'
+        ? selectedRaw.modelId
+        : requestPayload.modelId;
     // Prefer authoritative readback variant (preserving explicit empty string `''` when reported).
     const readbackVariant =
-      typeof selectedRaw.selectedVariant === 'string' ? selectedRaw.selectedVariant : undefined;
-    const effectiveVariant = readbackVariant !== undefined ? readbackVariant : variant;
+      typeof selectedRaw.selectedVariant === 'string'
+        ? selectedRaw.selectedVariant
+        : undefined;
+    const effectiveVariant =
+      readbackVariant !== undefined ? readbackVariant : variant;
     const effectiveEffort =
-      typeof selectedRaw.selectedEffort === 'string' && selectedRaw.selectedEffort.trim()
+      typeof selectedRaw.selectedEffort === 'string' &&
+      selectedRaw.selectedEffort.trim()
         ? selectedRaw.selectedEffort.trim()
         : effort;
     const effectiveContext =
@@ -2236,7 +2541,8 @@ export class CliAccountService {
         ? selectedRaw.contextWindow
         : contextLimit;
 
-    const canonicalProviderId = normalizeMiniMaxProviderAlias(effectiveProviderId);
+    const canonicalProviderId =
+      normalizeMiniMaxProviderAlias(effectiveProviderId);
     await this.deps.onModelsOrProvidersChanged?.(
       !input.conversationId
         ? {
@@ -2261,11 +2567,15 @@ export class CliAccountService {
       modelId: effectiveModelId,
       ...(effectiveVariant !== undefined ? { variant: effectiveVariant } : {}),
       ...(effectiveEffort ? { thinking: { effort: effectiveEffort } } : {}),
-      ...(effectiveContext !== undefined ? { contextLimit: effectiveContext } : {}),
+      ...(effectiveContext !== undefined
+        ? { contextLimit: effectiveContext }
+        : {}),
     };
   }
 
-  async setModelFavorite(input: CoreSetModelFavoriteInput): Promise<{ readonly favorite: boolean }> {
+  async setModelFavorite(
+    input: CoreSetModelFavoriteInput,
+  ): Promise<{ readonly favorite: boolean }> {
     const host = await this.requireLiveHost();
     try {
       const ok = await host.cliService.setModelFavorite({
@@ -2274,7 +2584,11 @@ export class CliAccountService {
         favorite: input.favorite,
       });
       if (!ok) {
-        throw new HttpError(503, 'FAVORITES_UNAVAILABLE', 'Model favorite store is unavailable.');
+        throw new HttpError(
+          503,
+          'FAVORITES_UNAVAILABLE',
+          'Model favorite store is unavailable.',
+        );
       }
       return { favorite: input.favorite };
     } catch (error) {
@@ -2297,8 +2611,12 @@ export class CliAccountService {
       model: {
         providerId: raw.providerId,
         modelId: raw.modelId,
-        ...(raw.thinking?.effort ? { thinking: { effort: raw.thinking.effort } } : {}),
-        ...(raw.contextLimit !== undefined ? { contextLimit: raw.contextLimit } : {}),
+        ...(raw.thinking?.effort
+          ? { thinking: { effort: raw.thinking.effort } }
+          : {}),
+        ...(raw.contextLimit !== undefined
+          ? { contextLimit: raw.contextLimit }
+          : {}),
       },
     };
   }
@@ -2309,7 +2627,9 @@ export class CliAccountService {
       ? await this.deps.resolveConversationRuntimeSessionId(conversationId)
       : undefined;
     try {
-      const view = await host.cliService.getAdvisor(sessionId ? { sessionId } : undefined);
+      const view = await host.cliService.getAdvisor(
+        sessionId ? { sessionId } : undefined,
+      );
       return this.mapAdvisorView(view);
     } catch (error) {
       throw mapRuntimeError(error, 'Failed to read advisor state.');
@@ -2336,7 +2656,9 @@ export class CliAccountService {
     }
     const host = await this.requireLiveHost();
     const sessionId = input.conversationId
-      ? await this.deps.resolveConversationRuntimeSessionId(input.conversationId)
+      ? await this.deps.resolveConversationRuntimeSessionId(
+          input.conversationId,
+        )
       : undefined;
     if (input.conversationId && !sessionId) {
       throw new HttpError(

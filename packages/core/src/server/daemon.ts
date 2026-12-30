@@ -2,11 +2,8 @@ import {
   enforceZeroTelemetryEnvironment,
   resolveIsolatedDataDir,
 } from '../data-dir.js';
-import {
-  startCoreServer,
-  type RunningCoreServer,
-} from './http-server.js';
 import type { CoreRuntimeMode } from './core-state.js';
+import { type RunningCoreServer, startCoreServer } from './http-server.js';
 
 export interface CoreDaemonCliOptions {
   readonly dataDir?: string;
@@ -39,17 +36,25 @@ const BLOCKED_PROD_CORE_ENV_FRAGMENTS = [
   'VERIFY',
 ] as const;
 
-function scrubProductionCoreProcessEnv(env: NodeJS.ProcessEnv = process.env): void {
+function scrubProductionCoreProcessEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): void {
   for (const key of Object.keys(env)) {
     const upper = key.toUpperCase();
     if (!upper.startsWith('TINY_BUNNY_')) continue;
-    if (BLOCKED_PROD_CORE_ENV_FRAGMENTS.some((fragment) => upper.includes(fragment))) {
+    if (
+      BLOCKED_PROD_CORE_ENV_FRAGMENTS.some((fragment) =>
+        upper.includes(fragment),
+      )
+    ) {
       delete env[key];
     }
   }
 }
 
-export function parseCoreDaemonArgs(argv: readonly string[]): CoreDaemonCliOptions {
+export function parseCoreDaemonArgs(
+  argv: readonly string[],
+): CoreDaemonCliOptions {
   let dataDir: string | undefined;
   let host = '127.0.0.1';
   let port = 0;
@@ -62,7 +67,10 @@ export function parseCoreDaemonArgs(argv: readonly string[]): CoreDaemonCliOptio
     if (arg === '--data-dir') {
       dataDir = requireOptionValue('--data-dir', argv[++i]);
     } else if (arg.startsWith('--data-dir=')) {
-      dataDir = requireOptionValue('--data-dir', arg.slice('--data-dir='.length));
+      dataDir = requireOptionValue(
+        '--data-dir',
+        arg.slice('--data-dir='.length),
+      );
     } else if (arg === '--host') {
       host = requireOptionValue('--host', argv[++i]);
     } else if (arg.startsWith('--host=')) {
@@ -70,7 +78,9 @@ export function parseCoreDaemonArgs(argv: readonly string[]): CoreDaemonCliOptio
     } else if (arg === '--port') {
       port = parsePort(requireOptionValue('--port', argv[++i]));
     } else if (arg.startsWith('--port=')) {
-      port = parsePort(requireOptionValue('--port', arg.slice('--port='.length)));
+      port = parsePort(
+        requireOptionValue('--port', arg.slice('--port='.length)),
+      );
     } else if (arg === '--offline') {
       if (
         !(

@@ -1,55 +1,78 @@
+import type { PermissionResponse, QuestionResponse } from './cards.js';
 import type {
   ChatMessage,
   HistoryEntry,
   HistoryEntryContext,
   HistorySearchOptions,
   HistorySearchPage,
-} from './conversation.js'
-import type { PermissionResponse, QuestionResponse } from './cards.js'
-import type { CoreEvent, EventSubscription } from './events.js'
-import type { Settings, SettingsChange } from './settings.js'
-import type { ArtifactOpenResult, DetailState, LibraryItem, MiniApp, Task } from './workspace.js'
-import type { ShellState } from './workspace.js'
+} from './conversation.js';
+import type { CoreEvent, EventSubscription } from './events.js';
+import type { Settings, SettingsChange } from './settings.js';
+import type {
+  ArtifactOpenResult,
+  DetailState,
+  LibraryItem,
+  MiniApp,
+  ShellState,
+  Task,
+} from './workspace.js';
 
 /** Omission keeps the app's default selection; an empty list explicitly selects none. */
-export interface DetailTurnOver { pluginIds?: readonly string[] }
+export interface DetailTurnOver {
+  pluginIds?: readonly string[];
+}
 
 /** Narrow preload API for the shell. No generic invoke/fetch, arbitrary channels or view handles. */
 export interface BunnyBridge {
   /** Unified Realtime send/queue/stop/turn-over bridge shared by Bunny and MiniApp conversations. */
-  realtime: import('./realtime-chat.js').RealtimeChatBridge
-  cliAccount?: import('./cli-account.js').CliAccountBridge
-  cliSecurity?: import('./cli-security.js').CliSecurityBridge
-  cliChat?: import('./cli-chat.js').CliChatBridge
-  cliExtensions?: import('./cli-extensions.js').CliExtensionsBridge
-  cliBridges?: import('./cli-bridges.js').CliBridgesBridge
+  realtime: import('./realtime-chat.js').RealtimeChatBridge;
+  cliAccount?: import('./cli-account.js').CliAccountBridge;
+  cliSecurity?: import('./cli-security.js').CliSecurityBridge;
+  cliChat?: import('./cli-chat.js').CliChatBridge;
+  cliExtensions?: import('./cli-extensions.js').CliExtensionsBridge;
+  cliBridges?: import('./cli-bridges.js').CliBridgesBridge;
   /** Subscribe from the last applied SSE cursor; omitted cursor starts at the live edge. */
-  subscribe(options: EventSubscription, onEvent: (event: CoreEvent) => void): () => void
-  getSnapshot(): Promise<{ state: ShellState; cursor: string }>
-  turnOver(): Promise<void>
-  stopAll(): Promise<void>
-  replyPermission(id: string, input: PermissionResponse): Promise<void>
-  answerQuestions(id: string, input: QuestionResponse): Promise<void>
-  listTasks(): Promise<readonly Task[]>
-  listLibrary(): Promise<readonly LibraryItem[]>
+  subscribe(
+    options: EventSubscription,
+    onEvent: (event: CoreEvent) => void,
+  ): () => void;
+  getSnapshot(): Promise<{ state: ShellState; cursor: string }>;
+  turnOver(): Promise<void>;
+  stopAll(): Promise<void>;
+  replyPermission(id: string, input: PermissionResponse): Promise<void>;
+  answerQuestions(id: string, input: QuestionResponse): Promise<void>;
+  listTasks(): Promise<readonly Task[]>;
+  listLibrary(): Promise<readonly LibraryItem[]>;
   openArtifact?(
     artifactId: string,
     mode?: 'miniapp' | 'system' | 'link',
-  ): Promise<ArtifactOpenResult>
-  searchHistory(q: string): Promise<readonly HistoryEntry[]>
-  queryHistory?(query: string, options?: HistorySearchOptions): Promise<HistorySearchPage>
-  locateHistoryEntry?(entryId: string, contextRadius?: number): Promise<HistoryEntryContext | null>
-  markNoticeRead(noticeId: string): Promise<void>
-  readMessages(sessionId: string): Promise<readonly ChatMessage[]>
-  listMiniApps(): Promise<readonly MiniApp[]>
-  getMiniAppDetail(appId: string): Promise<DetailState>
+  ): Promise<ArtifactOpenResult>;
+  searchHistory(q: string): Promise<readonly HistoryEntry[]>;
+  queryHistory?(
+    query: string,
+    options?: HistorySearchOptions,
+  ): Promise<HistorySearchPage>;
+  locateHistoryEntry?(
+    entryId: string,
+    contextRadius?: number,
+  ): Promise<HistoryEntryContext | null>;
+  markNoticeRead(noticeId: string): Promise<void>;
+  readMessages(sessionId: string): Promise<readonly ChatMessage[]>;
+  listMiniApps(): Promise<readonly MiniApp[]>;
+  getMiniAppDetail(appId: string): Promise<DetailState>;
   /** Plugin selection is staged and takes effect on that app's next segment. */
-  updateMiniAppPlugins(appId: string, pluginIds: readonly string[]): Promise<void>
-  openMiniApp(appId: string, options?: { readonly artifactId?: string }): Promise<void>
+  updateMiniAppPlugins(
+    appId: string,
+    pluginIds: readonly string[],
+  ): Promise<void>;
+  openMiniApp(
+    appId: string,
+    options?: { readonly artifactId?: string },
+  ): Promise<void>;
   /** Native folder picker stays in Electron Main; OS drag/drop resolution stays in preload. */
-  chooseFolder(): Promise<import('./conversation.js').FolderRef | undefined>
-  stopMiniApp(appId: string): Promise<void>
-  turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void>
-  getSettings(): Promise<Settings>
-  updateSettings(change: SettingsChange): Promise<Settings>
+  chooseFolder(): Promise<import('./conversation.js').FolderRef | undefined>;
+  stopMiniApp(appId: string): Promise<void>;
+  turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void>;
+  getSettings(): Promise<Settings>;
+  updateSettings(change: SettingsChange): Promise<Settings>;
 }

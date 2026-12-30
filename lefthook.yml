@@ -1,0 +1,13 @@
+pre-commit:
+  commands:
+    biome-check:
+      glob: "*.{js,mjs,cjs,ts,tsx,jsx,json,jsonc,css}"
+      exclude:
+        - "^vendor/"
+        - "^patches/"
+        - "^dist/"
+        - "^out/"
+        - "^release/"
+        - "^node_modules/"
+        - "^pnpm-lock\\.yaml$"
+      run: pnpm exec biome check --error-on-warnings --no-errors-on-unmatched {staged_files}

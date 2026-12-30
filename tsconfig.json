@@ -16,12 +16,8 @@
     "noEmit": true,
     "baseUrl": ".",
     "paths": {
-      "@tiny-bunny/core": [
-        "./packages/core/src/index.ts"
-      ],
-      "@tiny-bunny/core/runtime-host": [
-        "./packages/core/src/runtime-host.ts"
-      ],
+      "@tiny-bunny/core": ["./packages/core/src/index.ts"],
+      "@tiny-bunny/core/runtime-host": ["./packages/core/src/runtime-host.ts"],
       "@tiny-bunny/core/headless-smoke": [
         "./packages/core/src/headless-smoke.ts"
       ],
@@ -31,12 +27,8 @@
       "@tiny-bunny/shared-contract/mock-data": [
         "./packages/shared-contract/src/mock-data.ts"
       ],
-      "@tiny-bunny/core-contract": [
-        "./packages/core-contract/src/index.ts"
-      ],
-      "@tiny-bunny/electron": [
-        "./packages/electron/src/main.ts"
-      ],
+      "@tiny-bunny/core-contract": ["./packages/core-contract/src/index.ts"],
+      "@tiny-bunny/electron": ["./packages/electron/src/main.ts"],
       "@earendil-works/pi-agent-core": [
         "./vendor/minimax-code/third_party/pi-mono/packages/agent/src/index.ts"
       ],
@@ -232,9 +224,7 @@
       "@mavis/browser-core": [
         "./vendor/minimax-code/packages/browser-core/src/index.ts"
       ],
-      "@mavis/config": [
-        "./vendor/minimax-code/packages/config/src/index.ts"
-      ],
+      "@mavis/config": ["./vendor/minimax-code/packages/config/src/index.ts"],
       "@mavis/config/cu-backend": [
         "./vendor/minimax-code/packages/config/src/cu-backend.ts"
       ],
@@ -265,9 +255,7 @@
       "@mavis/goal": [
         "./vendor/minimax-code/packages/agent-modules/goal/src/index.ts"
       ],
-      "@mavis/harness": [
-        "./vendor/minimax-code/packages/harness/src/index.ts"
-      ],
+      "@mavis/harness": ["./vendor/minimax-code/packages/harness/src/index.ts"],
       "@mavis/harness/compaction": [
         "./vendor/minimax-code/packages/harness/src/compaction/index.ts"
       ],
@@ -352,9 +340,7 @@
       "@mavis/session-report": [
         "./vendor/minimax-code/packages/agent-modules/session-report/src/index.ts"
       ],
-      "@mavis/shared": [
-        "./vendor/minimax-code/packages/shared/src/index.ts"
-      ],
+      "@mavis/shared": ["./vendor/minimax-code/packages/shared/src/index.ts"],
       "@mavis/shared/advisor-call": [
         "./vendor/minimax-code/packages/shared/src/advisor-call.ts"
       ],

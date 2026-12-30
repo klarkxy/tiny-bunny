@@ -22,7 +22,9 @@ import type {
 
 import { HttpError } from './validation.js';
 
-type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
+  ? Omit<T, K>
+  : never;
 export type CoreEventPayload = DistributiveOmit<CoreEvent, 'cursor' | 'at'>;
 
 interface StoredEventRecord {
@@ -85,11 +87,19 @@ export interface CoreEventLogOptions {
 export function parseCursorSequence(cursor: string): number {
   const match = CURSOR_REGEX.exec(cursor.trim());
   if (!match) {
-    throw new HttpError(400, 'INVALID_CURSOR', `Invalid cursor format: "${cursor}".`);
+    throw new HttpError(
+      400,
+      'INVALID_CURSOR',
+      `Invalid cursor format: "${cursor}".`,
+    );
   }
   const seq = Number(match[1]);
   if (!Number.isSafeInteger(seq) || seq < 0) {
-    throw new HttpError(400, 'INVALID_CURSOR', `Invalid cursor sequence: "${cursor}".`);
+    throw new HttpError(
+      400,
+      'INVALID_CURSOR',
+      `Invalid cursor sequence: "${cursor}".`,
+    );
   }
   return seq;
 }
@@ -146,13 +156,16 @@ export class CoreEventLog {
         ? options.maxRetainedEvents
         : DEFAULT_MAX_RETAINED_EVENTS;
     this.compactionWatermark = this.maxRetainedEvents * 2;
-    this.retainedRing = new Array<StoredEventRecord | undefined>(this.maxRetainedEvents);
+    this.retainedRing = new Array<StoredEventRecord | undefined>(
+      this.maxRetainedEvents,
+    );
     this.loadFromDisk();
   }
 
   private pushRetained(record: StoredEventRecord): void {
     if (this.retainedSize < this.maxRetainedEvents) {
-      const writeIdx = (this.retainedHead + this.retainedSize) % this.maxRetainedEvents;
+      const writeIdx =
+        (this.retainedHead + this.retainedSize) % this.maxRetainedEvents;
       this.retainedRing[writeIdx] = record;
       this.retainedSize += 1;
       return;
@@ -168,7 +181,8 @@ export class CoreEventLog {
 
   private forEachRetained(fn: (record: StoredEventRecord) => void): void {
     for (let i = 0; i < this.retainedSize; i += 1) {
-      const record = this.retainedRing[(this.retainedHead + i) % this.maxRetainedEvents];
+      const record =
+        this.retainedRing[(this.retainedHead + i) % this.maxRetainedEvents];
       if (record) fn(record);
     }
   }
@@ -177,12 +191,15 @@ export class CoreEventLog {
     if (this.retainedSize === 0) {
       return { content: '', count: 0 };
     }
-    const lines: string[] = new Array<string>(this.retainedSize);
+    const lines: string[] = [];
     for (let i = 0; i < this.retainedSize; i += 1) {
-      const record = this.retainedRing[(this.retainedHead + i) % this.maxRetainedEvents]!;
-      lines[i] = `${JSON.stringify(record.event)}\n`;
+      const record =
+        this.retainedRing[(this.retainedHead + i) % this.maxRetainedEvents];
+      if (record) {
+        lines.push(`${JSON.stringify(record.event)}\n`);
+      }
     }
-    return { content: lines.join(''), count: this.retainedSize };
+    return { content: lines.join(''), count: lines.length };
   }
 
   private loadFromDisk(): void {
@@ -204,14 +221,20 @@ export class CoreEventLog {
       fileSize = fstatSync(fd).size;
       if (fileSize === 0) return;
 
-      const chunkBuf = Buffer.allocUnsafe(Math.min(TAIL_READ_CHUNK_BYTES, fileSize));
+      const chunkBuf = Buffer.allocUnsafe(
+        Math.min(TAIL_READ_CHUNK_BYTES, fileSize),
+      );
       let readEnd = fileSize;
       let carryParts: Buffer[] = [];
       let carryEndOffset = fileSize;
       let carryHasNewline = false;
       let isLastFileLine = true;
 
-      const processLine = (lineBuf: Buffer, lineEnd: number, hasNewline: boolean): boolean => {
+      const processLine = (
+        lineBuf: Buffer,
+        lineEnd: number,
+        hasNewline: boolean,
+      ): boolean => {
         scannedLines += 1;
         const isLastLine = isLastFileLine;
         isLastFileLine = false;
@@ -230,7 +253,9 @@ export class CoreEventLog {
         try {
           const event = JSON.parse(trimmed) as CoreEvent;
           const match =
-            event && typeof event === 'object' && typeof event.cursor === 'string'
+            event &&
+            typeof event === 'object' &&
+            typeof event.cursor === 'string'
               ? CURSOR_REGEX.exec(event.cursor)
               : null;
           const eventSeq = match ? Number(match[1]) : NaN;
@@ -260,11 +285,12 @@ export class CoreEventLog {
       const assembleLineBuffer = (headSlice: Buffer): Buffer => {
         if (carryParts.length === 0) return headSlice;
         carryParts.reverse();
+        const firstCarry = carryParts[0];
         const combined =
           headSlice.length > 0
             ? Buffer.concat([headSlice, ...carryParts])
-            : carryParts.length === 1
-              ? carryParts[0]!
+            : carryParts.length === 1 && firstCarry !== undefined
+              ? firstCarry
               : Buffer.concat(carryParts);
         carryParts = [];
         return combined;
@@ -275,7 +301,13 @@ export class CoreEventLog {
         const bytesToRead = readEnd - readStart;
         let bytesRead = 0;
         while (bytesRead < bytesToRead) {
-          const n = readSync(fd, chunkBuf, bytesRead, bytesToRead - bytesRead, readStart + bytesRead);
+          const n = readSync(
+            fd,
+            chunkBuf,
+            bytesRead,
+            bytesToRead - bytesRead,
+            readStart + bytesRead,
+          );
           if (n <= 0) break;
           bytesRead += n;
         }
@@ -317,7 +349,8 @@ export class CoreEventLog {
             if (readStart === 0) {
               // Count remaining lines in the already-read prefix for exact line count.
               // nlIdx >= 0 always terminates a preceding line (including when nlIdx === 0 for a leading empty line).
-              const remainingLines = countNewlinesInBuffer(chunkBuf, segmentEnd) + 1;
+              const remainingLines =
+                countNewlinesInBuffer(chunkBuf, segmentEnd) + 1;
               scannedLines += remainingLines;
               earliestScannedOffset = 0;
               stoppedEarly = false;
@@ -326,14 +359,21 @@ export class CoreEventLog {
           }
         }
 
-        if (stoppedEarly || (readStart === 0 && collectedReverse.length >= this.maxRetainedEvents)) {
+        if (
+          stoppedEarly ||
+          (readStart === 0 && collectedReverse.length >= this.maxRetainedEvents)
+        ) {
           break;
         }
 
         readEnd = readStart;
       }
 
-      if (!stoppedEarly && readEnd === 0 && (carryParts.length > 0 || carryEndOffset > 0)) {
+      if (
+        !stoppedEarly &&
+        readEnd === 0 &&
+        (carryParts.length > 0 || carryEndOffset > 0)
+      ) {
         if (collectedReverse.length < this.maxRetainedEvents) {
           const lineBuf = assembleLineBuffer(Buffer.alloc(0));
           processLine(lineBuf, carryEndOffset, carryHasNewline);
@@ -355,7 +395,10 @@ export class CoreEventLog {
     }
 
     for (let i = collectedReverse.length - 1; i >= 0; i -= 1) {
-      this.pushRetained(collectedReverse[i]!);
+      const record = collectedReverse[i];
+      if (record) {
+        this.pushRetained(record);
+      }
     }
 
     if (stoppedEarly && earliestScannedOffset > 0) {
@@ -373,7 +416,9 @@ export class CoreEventLog {
       );
       this.persistedLineCount = scannedLines + estimatedUnreadLines;
     } else {
-      this.persistedLineCount = hadTrailingCorruption ? Math.max(0, scannedLines - 1) : scannedLines;
+      this.persistedLineCount = hadTrailingCorruption
+        ? Math.max(0, scannedLines - 1)
+        : scannedLines;
     }
 
     if (this.persistedLineCount > this.compactionWatermark) {
@@ -414,7 +459,8 @@ export class CoreEventLog {
           const delayMs = hadError
             ? Math.min(
                 WRITE_RETRY_MAX_DELAY_MS,
-                FLUSH_BATCH_DELAY_MS * 2 ** Math.min(this.consecutiveWriteErrors, 7),
+                FLUSH_BATCH_DELAY_MS *
+                  2 ** Math.min(this.consecutiveWriteErrors, 7),
               )
             : FLUSH_BATCH_DELAY_MS;
           this.scheduleFlush(delayMs);
@@ -427,7 +473,8 @@ export class CoreEventLog {
   private async drainPendingWrites(): Promise<boolean> {
     const shouldCompact =
       this.needsCompaction ||
-      this.persistedLineCount + this.pendingLines.length > this.compactionWatermark;
+      this.persistedLineCount + this.pendingLines.length >
+        this.compactionWatermark;
 
     if (shouldCompact) {
       this.pendingLines.length = 0;
@@ -449,7 +496,8 @@ export class CoreEventLog {
         await unlink(tmpPath).catch(() => undefined);
         this.needsCompaction = true;
         this.consecutiveWriteErrors += 1;
-        this.lastWriteError = error instanceof Error ? error : new Error(String(error));
+        this.lastWriteError =
+          error instanceof Error ? error : new Error(String(error));
         return false;
       }
     }
@@ -470,7 +518,8 @@ export class CoreEventLog {
       // and remain in chronological order ahead of any lines emitted during the failed write.
       this.pendingLines = batch.concat(this.pendingLines);
       this.consecutiveWriteErrors += 1;
-      this.lastWriteError = error instanceof Error ? error : new Error(String(error));
+      this.lastWriteError =
+        error instanceof Error ? error : new Error(String(error));
       return false;
     }
   }
@@ -573,7 +622,9 @@ export class CoreEventLog {
    */
   attachSseClient(res: ServerResponse, afterCursor?: Cursor): () => void {
     const replayAfterSeq =
-      afterCursor !== undefined ? this.validateReplayCursor(afterCursor) : undefined;
+      afterCursor !== undefined
+        ? this.validateReplayCursor(afterCursor)
+        : undefined;
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -679,11 +730,19 @@ const QUEUE_CURSOR_REGEX = /^qev-(\d+)$/u;
 function parseQueueCursorSequence(cursor: string): number {
   const match = QUEUE_CURSOR_REGEX.exec(cursor.trim());
   if (!match) {
-    throw new HttpError(400, 'INVALID_CURSOR', `Invalid queue cursor format: "${cursor}".`);
+    throw new HttpError(
+      400,
+      'INVALID_CURSOR',
+      `Invalid queue cursor format: "${cursor}".`,
+    );
   }
   const seq = Number(match[1]);
   if (!Number.isSafeInteger(seq) || seq < 0) {
-    throw new HttpError(400, 'INVALID_CURSOR', `Invalid queue cursor sequence: "${cursor}".`);
+    throw new HttpError(
+      400,
+      'INVALID_CURSOR',
+      `Invalid queue cursor sequence: "${cursor}".`,
+    );
   }
   return seq;
 }
@@ -729,7 +788,10 @@ export class ConversationQueueEventHub {
     return formatQueueCursor(entry?.seq ?? 0);
   }
 
-  emit(queue: ConversationQueue, at = new Date().toISOString()): ConversationQueueEvent {
+  emit(
+    queue: ConversationQueue,
+    at = new Date().toISOString(),
+  ): ConversationQueueEvent {
     const entry = this.getOrCreate(queue.conversationId);
     const nextSeq = ++entry.seq;
     const event: ConversationQueueEvent = {
@@ -833,7 +895,10 @@ export class ConversationQueueEventHub {
     return cleanup;
   }
 
-  private detachClient(clients: Set<QueueSseClient>, client: QueueSseClient): void {
+  private detachClient(
+    clients: Set<QueueSseClient>,
+    client: QueueSseClient,
+  ): void {
     clearInterval(client.heartbeat);
     clients.delete(client);
   }

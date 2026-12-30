@@ -1,62 +1,66 @@
-import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import http from 'node:http'
-import type { AddressInfo } from 'node:net'
-import { tmpdir } from 'node:os'
-import path from 'node:path'
-import { afterEach, describe, it } from 'node:test'
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
 
-import { CoreHttpError, CoreManager } from '../src/core-manager.ts'
+import { CoreHttpError, CoreManager } from '../src/core-manager.ts';
 
 interface RecordedRequest {
-  readonly method: string
-  readonly path: string
-  readonly auth: string | undefined
+  readonly method: string;
+  readonly path: string;
+  readonly auth: string | undefined;
 }
 
 interface MockCoreServer {
-  readonly server: http.Server
-  readonly port: number
-  readonly requests: RecordedRequest[]
-  ownerToken: string
-  close(): Promise<void>
-  destroySockets(): void
+  readonly server: http.Server;
+  readonly port: number;
+  readonly requests: RecordedRequest[];
+  ownerToken: string;
+  close(): Promise<void>;
+  destroySockets(): void;
 }
 
 async function startMockCoreServer(options: {
-  ownerToken: string
+  ownerToken: string;
   onRequest?: (
     req: http.IncomingMessage,
     res: http.ServerResponse,
     url: URL,
-  ) => boolean | Promise<boolean>
+  ) => boolean | Promise<boolean>;
 }): Promise<MockCoreServer> {
-  const requests: RecordedRequest[] = []
-  const sockets = new Set<import('node:net').Socket>()
-  let currentToken = options.ownerToken
+  const requests: RecordedRequest[] = [];
+  const sockets = new Set<import('node:net').Socket>();
+  let currentToken = options.ownerToken;
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    const auth = req.headers.authorization
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const auth = req.headers.authorization;
     requests.push({
       method: req.method ?? 'GET',
       path: url.pathname,
       auth,
-    })
+    });
 
     if (auth !== `Bearer ${currentToken}`) {
-      res.writeHead(401, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'Invalid token' } }))
-      return
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: { code: 'UNAUTHORIZED', message: 'Invalid token' },
+        }),
+      );
+      return;
     }
 
     if (options.onRequest) {
-      const handled = await options.onRequest(req, res, url)
-      if (handled) return
+      const handled = await options.onRequest(req, res, url);
+      if (handled) return;
     }
 
     if (req.method === 'GET' && url.pathname === '/v1/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           ok: true,
@@ -65,53 +69,59 @@ async function startMockCoreServer(options: {
           cursor: '0',
           startedAt: new Date().toISOString(),
         }),
-      )
-      return
+      );
+      return;
     }
 
     if (req.method === 'GET' && url.pathname === '/v1/tasks') {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify([]))
-      return
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([]));
+      return;
     }
 
-    res.writeHead(404, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ error: 'Not found' }))
-  })
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
 
   server.on('connection', (socket) => {
-    sockets.add(socket)
-    socket.on('close', () => sockets.delete(socket))
-  })
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
-  const port = (server.address() as AddressInfo).port
+  await new Promise<void>((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve()),
+  );
+  const port = (server.address() as AddressInfo).port;
 
   return {
     server,
     port,
     requests,
     get ownerToken() {
-      return currentToken
+      return currentToken;
     },
     set ownerToken(next: string) {
-      currentToken = next
+      currentToken = next;
     },
     destroySockets() {
       for (const socket of sockets) {
-        socket.destroy()
+        socket.destroy();
       }
     },
     async close() {
       for (const socket of sockets) {
-        socket.destroy()
+        socket.destroy();
       }
-      await new Promise<void>((resolve) => server.close(() => resolve()))
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     },
-  }
+  };
 }
 
-function writeIpcDescriptor(dataDir: string, port: number, ownerToken: string): void {
+function writeIpcDescriptor(
+  dataDir: string,
+  port: number,
+  ownerToken: string,
+): void {
   writeFileSync(
     path.join(dataDir, 'ipc.json'),
     JSON.stringify({
@@ -122,117 +132,126 @@ function writeIpcDescriptor(dataDir: string, port: number, ownerToken: string): 
       ownerToken,
     }),
     'utf8',
-  )
+  );
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 4_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (predicate()) return
-    await new Promise((r) => setTimeout(r, 25))
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 25));
   }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`)
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
 describe('CoreManager probing and reactive retry', () => {
-  const cleanupDirs: string[] = []
-  const cleanupServers: MockCoreServer[] = []
-  const cleanupManagers: CoreManager[] = []
+  const cleanupDirs: string[] = [];
+  const cleanupServers: MockCoreServer[] = [];
+  const cleanupManagers: CoreManager[] = [];
 
   function makeDataDir(): string {
-    const dir = mkdtempSync(path.join(tmpdir(), 'tiny-bunny-cm-test-'))
-    cleanupDirs.push(dir)
-    return dir
+    const dir = mkdtempSync(path.join(tmpdir(), 'tiny-bunny-cm-test-'));
+    cleanupDirs.push(dir);
+    return dir;
   }
 
   afterEach(async () => {
     while (cleanupManagers.length > 0) {
-      await cleanupManagers.pop()!.stop()
+      const manager = cleanupManagers.pop();
+      if (manager) await manager.stop();
     }
     while (cleanupServers.length > 0) {
-      await cleanupServers.pop()!.close()
+      const server = cleanupServers.pop();
+      if (server) await server.close();
     }
     while (cleanupDirs.length > 0) {
-      rmSync(cleanupDirs.pop()!, { recursive: true, force: true })
+      const dir = cleanupDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
     }
-  })
+  });
 
   it('startup ensureRunning and attachOrSpawn probe GET /v1/health and never call GET /v1/snapshot', async () => {
-    const dataDir = makeDataDir()
-    const srv = await startMockCoreServer({ ownerToken: 'tok-1' })
-    cleanupServers.push(srv)
-    writeIpcDescriptor(dataDir, srv.port, 'tok-1')
+    const dataDir = makeDataDir();
+    const srv = await startMockCoreServer({ ownerToken: 'tok-1' });
+    cleanupServers.push(srv);
+    writeIpcDescriptor(dataDir, srv.port, 'tok-1');
 
-    const cm = new CoreManager({ dataDir })
-    cleanupManagers.push(cm)
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
 
-    await cm.ensureRunning()
+    await cm.ensureRunning();
     assert.deepEqual(
       srv.requests.map((r) => `${r.method} ${r.path}`),
       ['GET /v1/health'],
-    )
-    assert.equal(srv.requests[0]?.auth, 'Bearer tok-1')
+    );
+    assert.equal(srv.requests[0]?.auth, 'Bearer tok-1');
 
     // Calling ensureRunning() again explicitly verifies liveness with GET /v1/health.
-    await cm.ensureRunning()
+    await cm.ensureRunning();
     assert.deepEqual(
       srv.requests.map((r) => `${r.method} ${r.path}`),
       ['GET /v1/health', 'GET /v1/health'],
-    )
+    );
     assert.equal(
       srv.requests.filter((r) => r.path === '/v1/snapshot').length,
       0,
-    )
-  })
+    );
+  });
 
   it('cached CoreManager.request issues zero /v1/snapshot and zero /v1/health probes', async () => {
-    const dataDir = makeDataDir()
-    const srv = await startMockCoreServer({ ownerToken: 'tok-cached' })
-    cleanupServers.push(srv)
-    writeIpcDescriptor(dataDir, srv.port, 'tok-cached')
+    const dataDir = makeDataDir();
+    const srv = await startMockCoreServer({ ownerToken: 'tok-cached' });
+    cleanupServers.push(srv);
+    writeIpcDescriptor(dataDir, srv.port, 'tok-cached');
 
-    const cm = new CoreManager({ dataDir })
-    cleanupManagers.push(cm)
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
 
     // First call attaches (1 GET /v1/health) then executes GET /v1/tasks.
-    const first = await cm.listTasks()
-    assert.deepEqual(first, [])
+    const first = await cm.listTasks();
+    assert.deepEqual(first, []);
     assert.deepEqual(
       srv.requests.map((r) => `${r.method} ${r.path}`),
       ['GET /v1/health', 'GET /v1/tasks'],
-    )
+    );
 
     // Subsequent calls on cached descriptor issue zero probes.
-    srv.requests.length = 0
-    const second = await cm.listTasks()
-    const third = await cm.listTasks()
-    assert.deepEqual(second, [])
-    assert.deepEqual(third, [])
+    srv.requests.length = 0;
+    const second = await cm.listTasks();
+    const third = await cm.listTasks();
+    assert.deepEqual(second, []);
+    assert.deepEqual(third, []);
     assert.deepEqual(
       srv.requests.map((r) => `${r.method} ${r.path}`),
       ['GET /v1/tasks', 'GET /v1/tasks'],
-    )
-    assert.equal(srv.requests.filter((r) => r.path === '/v1/health').length, 0)
-    assert.equal(srv.requests.filter((r) => r.path === '/v1/snapshot').length, 0)
-  })
+    );
+    assert.equal(srv.requests.filter((r) => r.path === '/v1/health').length, 0);
+    assert.equal(
+      srv.requests.filter((r) => r.path === '/v1/snapshot').length,
+      0,
+    );
+  });
 
   it('request recovers from 401 credential rotation and dead daemon restart', async () => {
-    const dataDir = makeDataDir()
-    const srv1 = await startMockCoreServer({ ownerToken: 'tok-v1' })
-    cleanupServers.push(srv1)
-    writeIpcDescriptor(dataDir, srv1.port, 'tok-v1')
+    const dataDir = makeDataDir();
+    const srv1 = await startMockCoreServer({ ownerToken: 'tok-v1' });
+    cleanupServers.push(srv1);
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-v1');
 
-    const cm = new CoreManager({ dataDir })
-    cleanupManagers.push(cm)
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
 
-    await cm.listTasks()
+    await cm.listTasks();
 
     // 1. Simulate credential rotation (401 on cached token, new token in ipc.json).
-    srv1.ownerToken = 'tok-v2'
-    writeIpcDescriptor(dataDir, srv1.port, 'tok-v2')
-    srv1.requests.length = 0
+    srv1.ownerToken = 'tok-v2';
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-v2');
+    srv1.requests.length = 0;
 
-    await cm.listTasks()
+    await cm.listTasks();
     assert.deepEqual(
       srv1.requests.map((r) => `${r.method} ${r.path} (${r.auth})`),
       [
@@ -240,297 +259,350 @@ describe('CoreManager probing and reactive retry', () => {
         'GET /v1/health (Bearer tok-v2)',
         'GET /v1/tasks (Bearer tok-v2)',
       ],
-    )
+    );
 
     // 2. Simulate daemon death (ECONNREFUSED) + restart on a new port.
-    await srv1.close()
-    const srv2 = await startMockCoreServer({ ownerToken: 'tok-v3' })
-    cleanupServers.push(srv2)
-    writeIpcDescriptor(dataDir, srv2.port, 'tok-v3')
+    await srv1.close();
+    const srv2 = await startMockCoreServer({ ownerToken: 'tok-v3' });
+    cleanupServers.push(srv2);
+    writeIpcDescriptor(dataDir, srv2.port, 'tok-v3');
 
-    await cm.listTasks()
+    await cm.listTasks();
     assert.deepEqual(
       srv2.requests.map((r) => `${r.method} ${r.path}`),
       ['GET /v1/health', 'GET /v1/tasks'],
-    )
-  })
+    );
+  });
 
   it('streamMiniAppAgentPost retries once on pre-stream 401 and ECONNREFUSED, but never after SSE headers', async () => {
-    const dataDir = makeDataDir()
-    let agentPostCount = 0
-    let dropMidStream = false
-    let pendingMidStreamResponse: http.ServerResponse | undefined
+    const dataDir = makeDataDir();
+    let agentPostCount = 0;
+    let dropMidStream = false;
+    let pendingMidStreamResponse: http.ServerResponse | undefined;
 
     const makeAgentHandler =
       () =>
-      (req: http.IncomingMessage, res: http.ServerResponse, url: URL): boolean => {
-        if (req.method === 'POST' && url.pathname === '/v1/miniapps/app-1/agent/run') {
-          agentPostCount += 1
-          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
-          res.flushHeaders()
+      (
+        req: http.IncomingMessage,
+        res: http.ServerResponse,
+        url: URL,
+      ): boolean => {
+        if (
+          req.method === 'POST' &&
+          url.pathname === '/v1/miniapps/app-1/agent/run'
+        ) {
+          agentPostCount += 1;
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.flushHeaders();
           res.write(
             `data: ${JSON.stringify({ type: 'event', event: { type: 'text_delta', delta: 'hi' } })}\n\n`,
-          )
+          );
           if (dropMidStream) {
-            pendingMidStreamResponse = res
-            return true
+            pendingMidStreamResponse = res;
+            return true;
           }
           res.write(
             `data: ${JSON.stringify({
               type: 'result',
               result: { sessionId: 's1', text: 'done' },
             })}\n\n`,
-          )
-          res.end()
-          return true
+          );
+          res.end();
+          return true;
         }
-        return false
-      }
+        return false;
+      };
 
     const srv1 = await startMockCoreServer({
       ownerToken: 'tok-a1',
       onRequest: makeAgentHandler(),
-    })
-    cleanupServers.push(srv1)
-    writeIpcDescriptor(dataDir, srv1.port, 'tok-a1')
+    });
+    cleanupServers.push(srv1);
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-a1');
 
-    const cm = new CoreManager({ dataDir })
-    cleanupManagers.push(cm)
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
 
     // Prime cached descriptor.
-    await cm.ensureRunning()
+    await cm.ensureRunning();
 
     // 1. Pre-stream 401 -> invalidates stale descriptor and retries once.
-    srv1.ownerToken = 'tok-a2'
-    writeIpcDescriptor(dataDir, srv1.port, 'tok-a2')
-    const events1: unknown[] = []
+    srv1.ownerToken = 'tok-a2';
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-a2');
+    const events1: unknown[] = [];
     const res1 = await cm.streamMiniAppAgentRun(
       'app-1',
       { prompt: 'hello' } as never,
       (ev) => events1.push(ev),
-    )
-    assert.deepEqual(res1, { sessionId: 's1', text: 'done' })
-    assert.equal(events1.length, 1)
-    assert.equal(agentPostCount, 1)
+    );
+    assert.deepEqual(res1, { sessionId: 's1', text: 'done' });
+    assert.equal(events1.length, 1);
+    assert.equal(agentPostCount, 1);
 
     // 2. Pre-stream ECONNREFUSED -> invalidates stale descriptor and retries once on new daemon.
-    await srv1.close()
+    await srv1.close();
     const srv2 = await startMockCoreServer({
       ownerToken: 'tok-a3',
       onRequest: makeAgentHandler(),
-    })
-    cleanupServers.push(srv2)
-    writeIpcDescriptor(dataDir, srv2.port, 'tok-a3')
+    });
+    cleanupServers.push(srv2);
+    writeIpcDescriptor(dataDir, srv2.port, 'tok-a3');
 
-    const events2: unknown[] = []
+    const events2: unknown[] = [];
     const res2 = await cm.streamMiniAppAgentRun(
       'app-1',
       { prompt: 'hello again' } as never,
       (ev) => events2.push(ev),
-    )
-    assert.deepEqual(res2, { sessionId: 's1', text: 'done' })
-    assert.equal(events2.length, 1)
-    assert.equal(agentPostCount, 2)
+    );
+    assert.deepEqual(res2, { sessionId: 's1', text: 'done' });
+    assert.equal(events2.length, 1);
+    assert.equal(agentPostCount, 2);
 
     // 3. Mid-stream drop AFTER SSE headers and an event frame arrive -> MUST NOT retry!
-    dropMidStream = true
-    const countBefore = agentPostCount
-    const events3: unknown[] = []
+    dropMidStream = true;
+    const countBefore = agentPostCount;
+    const events3: unknown[] = [];
     await assert.rejects(
       () =>
-        cm.streamMiniAppAgentRun('app-1', { prompt: 'side effect' } as never, (ev) => {
-          events3.push(ev)
-          pendingMidStreamResponse?.socket?.destroy()
-        }),
+        cm.streamMiniAppAgentRun(
+          'app-1',
+          { prompt: 'side effect' } as never,
+          (ev) => {
+            events3.push(ev);
+            pendingMidStreamResponse?.socket?.destroy();
+          },
+        ),
       (err: unknown) =>
         err instanceof CoreHttpError &&
         err.statusCode === 502 &&
         err.errorCode === 'AGENT_OUTCOME_UNKNOWN',
-    )
-    assert.equal(events3.length, 1)
-    assert.equal(agentPostCount, countBefore + 1)
-  })
+    );
+    assert.equal(events3.length, 1);
+    assert.equal(agentPostCount, countBefore + 1);
+  });
 
   it('subscribeEvents and subscribeMiniAppSignals invalidate stale descriptor on transport error and reconnect', async () => {
-    const dataDir = makeDataDir()
+    const dataDir = makeDataDir();
 
     const srv1 = await startMockCoreServer({
       ownerToken: 'tok-sse1',
       onRequest: (req, res, url) => {
         if (req.method === 'GET' && url.pathname === '/v1/events') {
-          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           res.write(
             `data: ${JSON.stringify({ type: 'connected', cursor: 'c1', at: new Date().toISOString() })}\n\n`,
-          )
-          return true
+          );
+          return true;
         }
         if (req.method === 'GET' && url.pathname === '/v1/miniapps/signals') {
-          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           res.write(
             `data: ${JSON.stringify({ kind: 'opened', appId: 'app-old' })}\n\n`,
-          )
-          return true
+          );
+          return true;
         }
-        return false
+        return false;
       },
-    })
-    cleanupServers.push(srv1)
-    writeIpcDescriptor(dataDir, srv1.port, 'tok-sse1')
+    });
+    cleanupServers.push(srv1);
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-sse1');
 
-    const cm = new CoreManager({ dataDir })
-    cleanupManagers.push(cm)
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
 
-    const receivedEvents: string[] = []
-    const receivedSignals: string[] = []
+    const receivedEvents: string[] = [];
+    const receivedSignals: string[] = [];
 
-    const unsubEvents = cm.subscribeEvents({}, (ev) => receivedEvents.push(ev.cursor))
-    const unsubSignals = cm.subscribeMiniAppSignals((sig) => receivedSignals.push(sig.appId))
+    const unsubEvents = cm.subscribeEvents({}, (ev) =>
+      receivedEvents.push(ev.cursor),
+    );
+    const unsubSignals = cm.subscribeMiniAppSignals((sig) =>
+      receivedSignals.push(sig.appId),
+    );
 
-    await waitFor(() => receivedEvents.includes('c1') && receivedSignals.includes('app-old'))
+    await waitFor(
+      () =>
+        receivedEvents.includes('c1') && receivedSignals.includes('app-old'),
+    );
 
     // Kill srv1 abruptly (transport error) and start srv2 with new port/token.
-    await srv1.close()
+    await srv1.close();
 
     const srv2 = await startMockCoreServer({
       ownerToken: 'tok-sse2',
       onRequest: (req, res, url) => {
         if (req.method === 'GET' && url.pathname === '/v1/events') {
-          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           res.write(
             `data: ${JSON.stringify({ type: 'connected', cursor: 'c2', at: new Date().toISOString() })}\n\n`,
-          )
-          return true
+          );
+          return true;
         }
         if (req.method === 'GET' && url.pathname === '/v1/miniapps/signals') {
-          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           res.write(
             `data: ${JSON.stringify({ kind: 'opened', appId: 'app-new' })}\n\n`,
-          )
-          return true
+          );
+          return true;
         }
-        return false
+        return false;
       },
-    })
-    cleanupServers.push(srv2)
-    writeIpcDescriptor(dataDir, srv2.port, 'tok-sse2')
+    });
+    cleanupServers.push(srv2);
+    writeIpcDescriptor(dataDir, srv2.port, 'tok-sse2');
 
-    await waitFor(() => receivedEvents.includes('c2') && receivedSignals.includes('app-new'))
-    assert.equal(srv2.requests.filter((r) => r.path === '/v1/snapshot').length, 0)
-    assert.ok(srv2.requests.some((r) => r.path === '/v1/health'))
+    await waitFor(
+      () =>
+        receivedEvents.includes('c2') && receivedSignals.includes('app-new'),
+    );
+    assert.equal(
+      srv2.requests.filter((r) => r.path === '/v1/snapshot').length,
+      0,
+    );
+    assert.ok(srv2.requests.some((r) => r.path === '/v1/health'));
 
-    unsubEvents()
-    unsubSignals()
-  })
+    unsubEvents();
+    unsubSignals();
+  });
 
   it('concurrent recovery does not discard a freshly attached descriptor', async () => {
-    const dataDir = makeDataDir()
-    const srv1 = await startMockCoreServer({ ownerToken: 'tok-c1' })
-    cleanupServers.push(srv1)
-    writeIpcDescriptor(dataDir, srv1.port, 'tok-c1')
+    const dataDir = makeDataDir();
+    const srv1 = await startMockCoreServer({ ownerToken: 'tok-c1' });
+    cleanupServers.push(srv1);
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-c1');
 
-    const cm = new CoreManager({ dataDir })
-    cleanupManagers.push(cm)
-    await cm.ensureRunning()
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
+    await cm.ensureRunning();
 
     // Kill srv1 and bring up srv2.
-    await srv1.close()
-    const srv2 = await startMockCoreServer({ ownerToken: 'tok-c2' })
-    cleanupServers.push(srv2)
-    writeIpcDescriptor(dataDir, srv2.port, 'tok-c2')
+    await srv1.close();
+    const srv2 = await startMockCoreServer({ ownerToken: 'tok-c2' });
+    cleanupServers.push(srv2);
+    writeIpcDescriptor(dataDir, srv2.port, 'tok-c2');
 
     // Issue two concurrent requests against the dead cached descriptor.
-    const [r1, r2] = await Promise.all([cm.listTasks(), cm.listTasks()])
-    assert.deepEqual(r1, [])
-    assert.deepEqual(r2, [])
+    const [r1, r2] = await Promise.all([cm.listTasks(), cm.listTasks()]);
+    assert.deepEqual(r1, []);
+    assert.deepEqual(r2, []);
 
     // Both recovered via a single attach (1 GET /v1/health on srv2), and descriptor remains cached.
-    assert.equal(srv2.requests.filter((r) => r.path === '/v1/health').length, 1)
-    assert.equal(srv2.requests.filter((r) => r.path === '/v1/tasks').length, 2)
+    assert.equal(
+      srv2.requests.filter((r) => r.path === '/v1/health').length,
+      1,
+    );
+    assert.equal(srv2.requests.filter((r) => r.path === '/v1/tasks').length, 2);
 
     // Next call uses cached descriptor directly with zero probes.
-    srv2.requests.length = 0
-    await cm.listTasks()
+    srv2.requests.length = 0;
+    await cm.listTasks();
     assert.deepEqual(
       srv2.requests.map((r) => `${r.method} ${r.path}`),
       ['GET /v1/tasks'],
-    )
-  })
+    );
+  });
 
   it('non-idempotent writes do not retry on ECONNRESET but invalidate stale descriptor; idempotent writes with requestId retry safely', async () => {
-    const dataDir = makeDataDir()
-    let turnOverCount = 0
-    let sendMsgAttempts = 0
-    let miniAppMsgAttempts = 0
-    let replyAttempts = 0
-    let agentRunCount = 0
-    let dropNextWrite = true
+    const dataDir = makeDataDir();
+    let turnOverCount = 0;
+    let sendMsgAttempts = 0;
+    let miniAppMsgAttempts = 0;
+    let replyAttempts = 0;
+    let agentRunCount = 0;
+    let dropNextWrite = true;
 
     const srv1 = await startMockCoreServer({
       ownerToken: 'tok-w1',
       onRequest: (req, res, url) => {
         if (req.method === 'POST' && url.pathname === '/v1/turn-over') {
-          turnOverCount += 1
+          turnOverCount += 1;
           if (dropNextWrite) {
-            dropNextWrite = false
-            req.socket.destroy()
-            return true
+            dropNextWrite = false;
+            req.socket.destroy();
+            return true;
           }
-          res.writeHead(204)
-          res.end()
-          return true
+          res.writeHead(204);
+          res.end();
+          return true;
         }
-        if (req.method === 'POST' && url.pathname === '/v1/conversations/bunny/messages') {
-          sendMsgAttempts += 1
+        if (
+          req.method === 'POST' &&
+          url.pathname === '/v1/conversations/bunny/messages'
+        ) {
+          sendMsgAttempts += 1;
           if (sendMsgAttempts === 1) {
-            req.socket.destroy()
-            return true
+            req.socket.destroy();
+            return true;
           }
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ deliveryMode: 'send', requestId: 'req-idempotent-1' }))
-          return true
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              deliveryMode: 'send',
+              requestId: 'req-idempotent-1',
+            }),
+          );
+          return true;
         }
-        if (req.method === 'POST' && url.pathname === '/v1/conversations/miniapp%3Aapp-1/messages') {
-          miniAppMsgAttempts += 1
+        if (
+          req.method === 'POST' &&
+          url.pathname === '/v1/conversations/miniapp%3Aapp-1/messages'
+        ) {
+          miniAppMsgAttempts += 1;
           if (miniAppMsgAttempts === 1) {
-            req.socket.destroy()
-            return true
+            req.socket.destroy();
+            return true;
           }
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ deliveryMode: 'send', requestId: 'req-miniapp-1' }))
-          return true
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              deliveryMode: 'send',
+              requestId: 'req-miniapp-1',
+            }),
+          );
+          return true;
         }
-        if (req.method === 'POST' && url.pathname === '/v1/miniapps/app-1/agent/reply') {
-          replyAttempts += 1
-          req.socket.destroy()
-          return true
+        if (
+          req.method === 'POST' &&
+          url.pathname === '/v1/miniapps/app-1/agent/reply'
+        ) {
+          replyAttempts += 1;
+          req.socket.destroy();
+          return true;
         }
-        if (req.method === 'POST' && url.pathname === '/v1/miniapps/app-1/agent/run') {
-          agentRunCount += 1
-          req.socket.destroy()
-          return true
+        if (
+          req.method === 'POST' &&
+          url.pathname === '/v1/miniapps/app-1/agent/run'
+        ) {
+          agentRunCount += 1;
+          req.socket.destroy();
+          return true;
         }
-        return false
+        return false;
       },
-    })
-    cleanupServers.push(srv1)
-    writeIpcDescriptor(dataDir, srv1.port, 'tok-w1')
+    });
+    cleanupServers.push(srv1);
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-w1');
 
-    const cm = new CoreManager({ dataDir })
-    cleanupManagers.push(cm)
-    await cm.ensureRunning()
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
+    await cm.ensureRunning();
 
     // 1. Non-idempotent POST /v1/turn-over encountering ECONNRESET MUST NOT auto-retry.
-    await assert.rejects(() => cm.turnOver())
-    assert.equal(turnOverCount, 1, 'non-idempotent POST must not auto-retry after ECONNRESET')
+    await assert.rejects(() => cm.turnOver());
+    assert.equal(
+      turnOverCount,
+      1,
+      'non-idempotent POST must not auto-retry after ECONNRESET',
+    );
 
     // Descriptor was still invalidated so the next call re-proves /v1/health and succeeds cleanly.
-    srv1.requests.length = 0
-    await cm.turnOver()
-    assert.equal(turnOverCount, 2)
+    srv1.requests.length = 0;
+    await cm.turnOver();
+    assert.equal(turnOverCount, 2);
     assert.deepEqual(
       srv1.requests.map((r) => `${r.method} ${r.path}`),
       ['GET /v1/health', 'POST /v1/turn-over'],
-    )
+    );
 
     // 2. Idempotent POST /v1/conversations/:id/messages carrying requestId retries safely on ECONNRESET
     //    for both Bunny and MiniApp unified ingress (#51).
@@ -539,111 +611,136 @@ describe('CoreManager probing and reactive retry', () => {
       attachments: [],
       folders: [],
       requestId: 'req-idempotent-1',
-    } as never)
-    assert.equal(sendMsgAttempts, 2)
-    assert.equal((msgRes as unknown as { requestId?: string }).requestId, 'req-idempotent-1')
+    } as never);
+    assert.equal(sendMsgAttempts, 2);
+    assert.equal(
+      (msgRes as unknown as { requestId?: string }).requestId,
+      'req-idempotent-1',
+    );
 
     const miniAppRes = await cm.sendConversationMessage('miniapp:app-1', {
       text: 'hello miniapp',
       attachments: [],
       folders: [],
       requestId: 'req-miniapp-1',
-    } as never)
-    assert.equal(miniAppMsgAttempts, 2)
-    assert.equal((miniAppRes as unknown as { requestId?: string }).requestId, 'req-miniapp-1')
+    } as never);
+    assert.equal(miniAppMsgAttempts, 2);
+    assert.equal(
+      (miniAppRes as unknown as { requestId?: string }).requestId,
+      'req-miniapp-1',
+    );
 
     // 3. replyMiniAppAgent carries a permission requestId (NOT a dedup key) and MUST NOT retry on ECONNRESET.
     await assert.rejects(() =>
-      cm.replyMiniAppAgent('app-1', { requestId: 'perm-req-1', decision: 'allowOnce' } as never),
-    )
-    assert.equal(replyAttempts, 1, 'replyMiniAppAgent must not auto-retry on ECONNRESET')
+      cm.replyMiniAppAgent('app-1', {
+        requestId: 'perm-req-1',
+        decision: 'allowOnce',
+      } as never),
+    );
+    assert.equal(
+      replyAttempts,
+      1,
+      'replyMiniAppAgent must not auto-retry on ECONNRESET',
+    );
 
     // 4. Non-idempotent streamMiniAppAgentRun encountering pre-header ECONNRESET MUST NOT auto-retry.
     await assert.rejects(
       () => cm.streamMiniAppAgentRun('app-1', { prompt: 'once only' } as never),
-      (err: unknown) => err instanceof CoreHttpError && err.errorCode === 'AGENT_UNAVAILABLE',
-    )
-    assert.equal(agentRunCount, 1, 'streamMiniAppAgentPost must not auto-retry on ECONNRESET')
-  })
+      (err: unknown) =>
+        err instanceof CoreHttpError && err.errorCode === 'AGENT_UNAVAILABLE',
+    );
+    assert.equal(
+      agentRunCount,
+      1,
+      'streamMiniAppAgentPost must not auto-retry on ECONNRESET',
+    );
+  });
 
   it('SSE reconnect verifies descriptor after graceful server shutdown without spurious ECONNREFUSED', async () => {
-    const dataDir = makeDataDir()
-    let activeSseRes: http.ServerResponse | undefined
+    const dataDir = makeDataDir();
+    let activeSseRes: http.ServerResponse | undefined;
 
     const srv1 = await startMockCoreServer({
       ownerToken: 'tok-graceful-1',
       onRequest: (req, res, url) => {
         if (req.method === 'GET' && url.pathname === '/v1/events') {
-          activeSseRes = res
-          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          activeSseRes = res;
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           res.write(
             `data: ${JSON.stringify({ type: 'connected', cursor: 'g1', at: new Date().toISOString() })}\n\n`,
-          )
-          return true
+          );
+          return true;
         }
-        return false
+        return false;
       },
-    })
-    cleanupServers.push(srv1)
-    writeIpcDescriptor(dataDir, srv1.port, 'tok-graceful-1')
+    });
+    cleanupServers.push(srv1);
+    writeIpcDescriptor(dataDir, srv1.port, 'tok-graceful-1');
 
-    const cm = new CoreManager({ dataDir })
-    cleanupManagers.push(cm)
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
 
-    const cursors: string[] = []
-    const errors: Error[] = []
+    const cursors: string[] = [];
+    const errors: Error[] = [];
     const unsub = cm.subscribeEvents({}, (ev) => cursors.push(ev.cursor), {
       onError: (err) => errors.push(err),
-    })
+    });
 
-    await waitFor(() => cursors.includes('g1'))
+    await waitFor(() => cursors.includes('g1'));
 
     // Simulate graceful Core shutdown: end SSE stream cleanly, close srv1, start srv2.
     const srv2 = await startMockCoreServer({
       ownerToken: 'tok-graceful-2',
       onRequest: (req, res, url) => {
         if (req.method === 'GET' && url.pathname === '/v1/events') {
-          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           res.write(
             `data: ${JSON.stringify({ type: 'connected', cursor: 'g2', at: new Date().toISOString() })}\n\n`,
-          )
-          return true
+          );
+          return true;
         }
-        return false
+        return false;
       },
-    })
-    cleanupServers.push(srv2)
-    writeIpcDescriptor(dataDir, srv2.port, 'tok-graceful-2')
-    activeSseRes?.end()
-    await srv1.close()
+    });
+    cleanupServers.push(srv2);
+    writeIpcDescriptor(dataDir, srv2.port, 'tok-graceful-2');
+    activeSseRes?.end();
+    await srv1.close();
 
-    await waitFor(() => cursors.includes('g2'))
-    assert.equal(errors.length, 0, 'graceful shutdown reconnect should verify descriptor without spurious errors')
+    await waitFor(() => cursors.includes('g2'));
+    assert.equal(
+      errors.length,
+      0,
+      'graceful shutdown reconnect should verify descriptor without spurious errors',
+    );
 
-    unsub()
-  })
+    unsub();
+  });
 
   it('queryHistory serializes filter params and locateHistoryEntry returns null on 404', async () => {
-    const dataDir = makeDataDir()
-    const seenUrls: string[] = []
+    const dataDir = makeDataDir();
+    const seenUrls: string[] = [];
     const srv = await startMockCoreServer({
       ownerToken: 'tok-hist-1',
       onRequest: (req, res, url) => {
         if (req.method === 'GET' && url.pathname === '/v1/history/query') {
-          seenUrls.push(url.pathname + url.search)
-          res.writeHead(200, { 'Content-Type': 'application/json' })
+          seenUrls.push(url.pathname + url.search);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
               items: [],
               hasMore: false,
               totalMatched: 0,
             }),
-          )
-          return true
+          );
+          return true;
         }
-        if (req.method === 'GET' && url.pathname === '/v1/history/entries/hit-1/context') {
-          seenUrls.push(url.pathname + url.search)
-          res.writeHead(200, { 'Content-Type': 'application/json' })
+        if (
+          req.method === 'GET' &&
+          url.pathname === '/v1/history/entries/hit-1/context'
+        ) {
+          seenUrls.push(url.pathname + url.search);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
               entry: {
@@ -664,22 +761,29 @@ describe('CoreManager probing and reactive retry', () => {
               before: [],
               after: [],
             }),
-          )
-          return true
+          );
+          return true;
         }
-        if (req.method === 'GET' && url.pathname === '/v1/history/entries/missing-1/context') {
-          res.writeHead(404, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'not found' } }))
-          return true
+        if (
+          req.method === 'GET' &&
+          url.pathname === '/v1/history/entries/missing-1/context'
+        ) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: { code: 'NOT_FOUND', message: 'not found' },
+            }),
+          );
+          return true;
         }
-        return false
+        return false;
       },
-    })
-    cleanupServers.push(srv)
-    writeIpcDescriptor(dataDir, srv.port, 'tok-hist-1')
+    });
+    cleanupServers.push(srv);
+    writeIpcDescriptor(dataDir, srv.port, 'tok-hist-1');
 
-    const cm = new CoreManager({ dataDir })
-    cleanupManagers.push(cm)
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
 
     const page = await cm.queryHistory('跨终端', {
       scope: 'miniapp',
@@ -687,29 +791,29 @@ describe('CoreManager probing and reactive retry', () => {
       appId: 'notes',
       hasArtifacts: true,
       limit: 25,
-    })
-    assert.equal(page.totalMatched, 0)
-    assert.ok(seenUrls[0]?.includes('scope=miniapp'))
-    assert.ok(seenUrls[0]?.includes('source=miniapp%3Anotes'))
-    assert.ok(seenUrls[0]?.includes('appId=notes'))
-    assert.ok(seenUrls[0]?.includes('hasArtifacts=true'))
-    assert.ok(seenUrls[0]?.includes('limit=25'))
+    });
+    assert.equal(page.totalMatched, 0);
+    assert.ok(seenUrls[0]?.includes('scope=miniapp'));
+    assert.ok(seenUrls[0]?.includes('source=miniapp%3Anotes'));
+    assert.ok(seenUrls[0]?.includes('appId=notes'));
+    assert.ok(seenUrls[0]?.includes('hasArtifacts=true'));
+    assert.ok(seenUrls[0]?.includes('limit=25'));
 
-    const ctx = await cm.locateHistoryEntry('hit-1', 3)
-    assert.equal(ctx?.entry.id, 'hit-1')
-    assert.equal(seenUrls[1], '/v1/history/entries/hit-1/context?radius=3')
+    const ctx = await cm.locateHistoryEntry('hit-1', 3);
+    assert.equal(ctx?.entry.id, 'hit-1');
+    assert.equal(seenUrls[1], '/v1/history/entries/hit-1/context?radius=3');
 
-    const missing = await cm.locateHistoryEntry('missing-1')
-    assert.equal(missing, null)
-  })
+    const missing = await cm.locateHistoryEntry('missing-1');
+    assert.equal(missing, null);
+  });
 
   it('queryHistory and locateHistoryEntry handle legacy Core without new history routes gracefully', async () => {
-    const dataDir = makeDataDir()
+    const dataDir = makeDataDir();
     const srv = await startMockCoreServer({
       ownerToken: 'tok-hist-legacy',
       onRequest: (req, res, url) => {
         if (req.method === 'GET' && url.pathname === '/v1/history/search') {
-          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify([
               {
@@ -732,86 +836,101 @@ describe('CoreManager probing and reactive retry', () => {
                 artifacts: [],
               },
             ]),
-          )
-          return true
+          );
+          return true;
         }
         if (req.method === 'GET' && url.pathname.startsWith('/v1/history/')) {
-          res.writeHead(404, { 'Content-Type': 'application/json' })
+          res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
-              error: { code: 'NOT_FOUND', message: `Route not found: GET ${url.pathname}` },
+              error: {
+                code: 'NOT_FOUND',
+                message: `Route not found: GET ${url.pathname}`,
+              },
             }),
-          )
-          return true
+          );
+          return true;
         }
-        return false
+        return false;
       },
-    })
-    cleanupServers.push(srv)
-    writeIpcDescriptor(dataDir, srv.port, 'tok-hist-legacy')
+    });
+    cleanupServers.push(srv);
+    writeIpcDescriptor(dataDir, srv.port, 'tok-hist-legacy');
 
-    const cm = new CoreManager({ dataDir })
-    cleanupManagers.push(cm)
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
 
-    const fallbackPage = await cm.queryHistory('旧版', { limit: 10 })
-    assert.equal(fallbackPage.items.length, 2)
-    assert.equal(fallbackPage.items[0]?.id, 'legacy-1')
+    const fallbackPage = await cm.queryHistory('旧版', { limit: 10 });
+    assert.equal(fallbackPage.items.length, 2);
+    assert.equal(fallbackPage.items[0]?.id, 'legacy-1');
 
     const defaultWorkspaceFallback = await cm.queryHistory('旧版', {
       projectId: '__default__',
       limit: 10,
-    })
-    assert.equal(defaultWorkspaceFallback.items.length, 1)
-    assert.equal(defaultWorkspaceFallback.items[0]?.id, 'legacy-1')
-    assert.equal(defaultWorkspaceFallback.totalMatched, 1)
-    assert.equal(defaultWorkspaceFallback.hasMore, false)
+    });
+    assert.equal(defaultWorkspaceFallback.items.length, 1);
+    assert.equal(defaultWorkspaceFallback.items[0]?.id, 'legacy-1');
+    assert.equal(defaultWorkspaceFallback.totalMatched, 1);
+    assert.equal(defaultWorkspaceFallback.hasMore, false);
 
     await assert.rejects(
       () => cm.queryHistory('旧版', { projectId: 'folder-a' }),
       /版本较旧/u,
-    )
+    );
     await assert.rejects(
       () => cm.queryHistory('旧版', { scope: 'miniapp' }),
       /版本较旧/u,
-    )
-    await assert.rejects(
-      () => cm.locateHistoryEntry('legacy-1'),
-      /版本较旧/u,
-    )
-  })
+    );
+    await assert.rejects(() => cm.locateHistoryEntry('legacy-1'), /版本较旧/u);
+  });
 
   it('surfaces HISTORY_UNAVAILABLE terminalNotice and forwards openMiniApp artifactId + mode-scoped resolveSystemPath', async () => {
-    const dataDir = makeDataDir()
-    const capturedBodies: Array<{ path: string; body: Record<string, unknown> }> = []
+    const dataDir = makeDataDir();
+    const capturedBodies: Array<{
+      path: string;
+      body: Record<string, unknown>;
+    }> = [];
 
     const srv = await startMockCoreServer({
       ownerToken: 'tok-art-1',
       onRequest: (req, res, url) => {
-        if (req.method === 'GET' && url.pathname === '/v1/sessions/child-failed/messages') {
-          res.writeHead(503, { 'Content-Type': 'application/json' })
+        if (
+          req.method === 'GET' &&
+          url.pathname === '/v1/sessions/child-failed/messages'
+        ) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
               error: {
                 code: 'HISTORY_UNAVAILABLE',
-                message: '会话 "child-failed" 的历史记录当前不可用（核心服务未连接实时运行时）。',
+                message:
+                  '会话 "child-failed" 的历史记录当前不可用（核心服务未连接实时运行时）。',
                 details: {
-                  terminalNotice: '该子会话未产出最终答复（执行失败：子任务超时）。',
+                  terminalNotice:
+                    '该子会话未产出最终答复（执行失败：子任务超时）。',
                 },
               },
             }),
-          )
-          return true
+          );
+          return true;
         }
         if (
           req.method === 'POST' &&
-          (url.pathname === '/v1/artifacts/art-1/open' || url.pathname === '/v1/miniapps/demo-app/open')
+          (url.pathname === '/v1/artifacts/art-1/open' ||
+            url.pathname === '/v1/miniapps/demo-app/open')
         ) {
-          const chunks: Buffer[] = []
-          req.on('data', (c: Buffer) => chunks.push(c))
+          const chunks: Buffer[] = [];
+          req.on('data', (c: Buffer) => chunks.push(c));
           req.on('end', () => {
-            const parsed = chunks.length > 0 ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>) : {}
-            capturedBodies.push({ path: url.pathname, body: parsed })
-            res.writeHead(200, { 'Content-Type': 'application/json' })
+            const parsed =
+              chunks.length > 0
+                ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<
+                    string,
+                    unknown
+                  >)
+                : {};
+            capturedBodies.push({ path: url.pathname, body: parsed });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
             if (url.pathname.includes('/artifacts/')) {
               res.end(
                 JSON.stringify({
@@ -821,44 +940,60 @@ describe('CoreManager probing and reactive retry', () => {
                   title: 'Report',
                   authorized: true,
                 }),
-              )
+              );
             } else {
-              res.end(JSON.stringify({ viewToken: 'vt-bound-1' }))
+              res.end(JSON.stringify({ viewToken: 'vt-bound-1' }));
             }
-          })
-          return true
+          });
+          return true;
         }
-        return false
+        return false;
       },
-    })
-    cleanupServers.push(srv)
-    writeIpcDescriptor(dataDir, srv.port, 'tok-art-1')
+    });
+    cleanupServers.push(srv);
+    writeIpcDescriptor(dataDir, srv.port, 'tok-art-1');
 
-    const cm = new CoreManager({ dataDir })
-    cleanupManagers.push(cm)
-    await cm.ensureRunning()
+    const cm = new CoreManager({ dataDir });
+    cleanupManagers.push(cm);
+    await cm.ensureRunning();
 
     await assert.rejects(
       () => cm.readMessages('child-failed'),
       (err: unknown) =>
         err instanceof CoreHttpError &&
         err.errorCode === 'HISTORY_UNAVAILABLE' &&
-        err.message.includes('该子会话未产出最终答复（执行失败：子任务超时）。'),
-    )
+        err.message.includes(
+          '该子会话未产出最终答复（执行失败：子任务超时）。',
+        ),
+    );
 
-    await cm.openArtifact('art-1', 'miniapp')
-    await cm.openArtifact('art-1', 'system')
-    await cm.openMiniApp('demo-app', { artifactId: 'art-1' })
+    await cm.openArtifact('art-1', 'miniapp');
+    await cm.openArtifact('art-1', 'system');
+    await cm.openMiniApp('demo-app', { artifactId: 'art-1' });
 
     const miniAppOpenBody = capturedBodies.find(
       (b) => b.path === '/v1/artifacts/art-1/open' && b.body.mode === 'miniapp',
-    )
-    assert.equal(miniAppOpenBody?.body.resolveSystemPath, undefined, 'miniapp open must not request resolveSystemPath')
+    );
+    assert.equal(
+      miniAppOpenBody?.body.resolveSystemPath,
+      undefined,
+      'miniapp open must not request resolveSystemPath',
+    );
     const sysOpenBody = capturedBodies.find(
       (b) => b.path === '/v1/artifacts/art-1/open' && b.body.mode === 'system',
-    )
-    assert.equal(sysOpenBody?.body.resolveSystemPath, true, 'system open must request resolveSystemPath')
-    const boundMiniAppBody = capturedBodies.find((b) => b.path === '/v1/miniapps/demo-app/open')
-    assert.equal(boundMiniAppBody?.body.artifactId, 'art-1', 'openMiniApp must forward artifactId to Core')
-  })
-})
+    );
+    assert.equal(
+      sysOpenBody?.body.resolveSystemPath,
+      true,
+      'system open must request resolveSystemPath',
+    );
+    const boundMiniAppBody = capturedBodies.find(
+      (b) => b.path === '/v1/miniapps/demo-app/open',
+    );
+    assert.equal(
+      boundMiniAppBody?.body.artifactId,
+      'art-1',
+      'openMiniApp must forward artifactId to Core',
+    );
+  });
+});

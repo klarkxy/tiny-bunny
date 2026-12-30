@@ -1,4 +1,11 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  truncateSync,
+} from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -68,7 +75,8 @@ interface DecodedHistoryCursor {
 
 // Split search queries on whitespace and common CJK/ASCII separator punctuation while preserving
 // repo slugs (`owner/repo`), hyphens (`tiny-bunny`), file names (`context.md`), and PR numbers (`#42`).
-const QUERY_SEPARATOR_RE = /[\s,，。、；;：:！？!?（）()【】[\]「」『』《》〈〉"'“”‘’]+/u;
+const QUERY_SEPARATOR_RE =
+  /[\s,，。、；;：:！？!?（）()【】[\]「」『』《》〈〉"'“”‘’]+/u;
 const STRICT_BASE64URL_RE = /^[A-Za-z0-9_-]+$/u;
 const STRICT_ISO_TIMESTAMP_PARTS_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/u;
@@ -77,12 +85,18 @@ const MAX_LOCATE_CONTEXT_RADIUS = 20;
 // Serialize all disk mutations targeting the same canonical pure-history.jsonl across instances in-process,
 // and keep sibling in-process PureHistoryStore instances synchronized on append/delete.
 const PURE_HISTORY_FILE_QUEUES = new Map<string, Promise<void>>();
-const PURE_HISTORY_FILE_INSTANCES = new Map<string, Set<WeakRef<PureHistoryStore>>>();
+const PURE_HISTORY_FILE_INSTANCES = new Map<
+  string,
+  Set<WeakRef<PureHistoryStore>>
+>();
 const PURE_HISTORY_FILE_SEQ = new Map<string, number>();
 const PURE_HISTORY_TAIL_NEEDS_REPAIR = new Set<string>();
 const UNSCOPED_PROJECT_FILTER = '__default__';
 
-function registerPureHistoryInstance(canonicalFilePath: string, instance: PureHistoryStore): void {
+function registerPureHistoryInstance(
+  canonicalFilePath: string,
+  instance: PureHistoryStore,
+): void {
   let set = PURE_HISTORY_FILE_INSTANCES.get(canonicalFilePath);
   if (!set) {
     set = new Set();
@@ -91,7 +105,9 @@ function registerPureHistoryInstance(canonicalFilePath: string, instance: PureHi
   set.add(new WeakRef(instance));
 }
 
-function livePureHistoryInstances(canonicalFilePath: string): PureHistoryStore[] {
+function livePureHistoryInstances(
+  canonicalFilePath: string,
+): PureHistoryStore[] {
   const set = PURE_HISTORY_FILE_INSTANCES.get(canonicalFilePath);
   if (!set) return [];
   const alive: PureHistoryStore[] = [];
@@ -110,7 +126,10 @@ function livePureHistoryInstances(canonicalFilePath: string): PureHistoryStore[]
 }
 
 function allocateFileSeq(canonicalFilePath: string, floor: number): number {
-  const current = Math.max(PURE_HISTORY_FILE_SEQ.get(canonicalFilePath) ?? 0, floor);
+  const current = Math.max(
+    PURE_HISTORY_FILE_SEQ.get(canonicalFilePath) ?? 0,
+    floor,
+  );
   PURE_HISTORY_FILE_SEQ.set(canonicalFilePath, current + 1);
   return current;
 }
@@ -122,8 +141,12 @@ function bumpFileSeqFloor(canonicalFilePath: string, floor: number): void {
   }
 }
 
-function enqueuePureHistoryFileWrite<T>(canonicalFilePath: string, task: () => Promise<T>): Promise<T> {
-  const previous = PURE_HISTORY_FILE_QUEUES.get(canonicalFilePath) ?? Promise.resolve();
+function enqueuePureHistoryFileWrite<T>(
+  canonicalFilePath: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const previous =
+    PURE_HISTORY_FILE_QUEUES.get(canonicalFilePath) ?? Promise.resolve();
   const next = previous.then(task, task);
   const settled = next.then(
     () => undefined,
@@ -144,14 +167,18 @@ function normalizeOptionalId(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function normalizeArtifacts(artifacts: readonly ArtifactRef[] | undefined): readonly ArtifactRef[] {
+function normalizeArtifacts(
+  artifacts: readonly ArtifactRef[] | undefined,
+): readonly ArtifactRef[] {
   if (!Array.isArray(artifacts) || artifacts.length === 0) return [];
   const normalized: ArtifactRef[] = [];
   for (const item of artifacts) {
     if (!item || typeof item !== 'object') continue;
     const id = typeof item.id === 'string' ? item.id.trim() : '';
     const title =
-      typeof item.title === 'string' ? sanitizePureHistoryText(item.title, { mode: 'strict' }) : '';
+      typeof item.title === 'string'
+        ? sanitizePureHistoryText(item.title, { mode: 'strict' })
+        : '';
     if (!id || !title || /[<>\r\n]/u.test(id)) continue;
     normalized.push({ id, title });
   }
@@ -159,12 +186,17 @@ function normalizeArtifacts(artifacts: readonly ArtifactRef[] | undefined): read
 }
 
 function normalizeConversation(source: unknown): Conversation | undefined {
-  if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
+  if (!source || typeof source !== 'object' || Array.isArray(source))
+    return undefined;
   const candidate = source as Record<string, unknown>;
   if (candidate.kind === 'bunny') {
     return { kind: 'bunny' };
   }
-  if (candidate.kind === 'miniapp' && typeof candidate.appId === 'string' && candidate.appId.trim()) {
+  if (
+    candidate.kind === 'miniapp' &&
+    typeof candidate.appId === 'string' &&
+    candidate.appId.trim()
+  ) {
     return { kind: 'miniapp', appId: candidate.appId.trim() };
   }
   return undefined;
@@ -204,7 +236,8 @@ function parseStrictIsoTimestampKey(raw: string): TimestampSortKey | undefined {
   const minute = Number(match[5]);
   const second = Number(match[6]);
   const fracRaw = match[7] ?? '';
-  const tz = match[8]!;
+  const tz = match[8];
+  if (!tz) return undefined;
   const tzSign = match[9];
   const tzHour = match[10] ? Number(match[10]) : 0;
   const tzMinute = match[11] ? Number(match[11]) : 0;
@@ -240,7 +273,8 @@ function parseStrictIsoTimestampKey(raw: string): TimestampSortKey | undefined {
     const absOffsetMs = (tzHour * 60 + tzMinute) * 60_000;
     offsetMs = tzSign === '+' ? absOffsetMs : -absOffsetMs;
   }
-  const ms = Date.UTC(year, month - 1, day, hour, minute, second, millis) - offsetMs;
+  const ms =
+    Date.UTC(year, month - 1, day, hour, minute, second, millis) - offsetMs;
   if (!Number.isFinite(ms)) return undefined;
   return { raw, valid: true, ms, subMsNanos };
 }
@@ -352,7 +386,9 @@ function normalizeEntryKind(value: unknown): HistoryEntryKind | undefined {
     : undefined;
 }
 
-function normalizeTerminationReason(value: unknown): HistoryTerminationReason | undefined {
+function normalizeTerminationReason(
+  value: unknown,
+): HistoryTerminationReason | undefined {
   if (typeof value !== 'string') return undefined;
   return VALID_TERMINATION_REASONS.has(value as HistoryTerminationReason)
     ? (value as HistoryTerminationReason)
@@ -364,7 +400,9 @@ function normalizeTerminationReason(value: unknown): HistoryTerminationReason | 
  * guaranteeing every character index matches the original UTF-16 string verbatim.
  */
 function asciiLower(input: string): string {
-  return input.replace(/[A-Z]/gu, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+  return input.replace(/[A-Z]/gu, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32),
+  );
 }
 
 function isTagNameChar(ch: string): boolean {
@@ -379,7 +417,15 @@ function isTagNameChar(ch: string): boolean {
 }
 
 function isTagBoundaryChar(ch: string | undefined): boolean {
-  return ch === undefined || ch === '>' || ch === '/' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+  return (
+    ch === undefined ||
+    ch === '>' ||
+    ch === '/' ||
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\n' ||
+    ch === '\r'
+  );
 }
 
 function findQuoteAwareTagEnd(
@@ -390,7 +436,7 @@ function findQuoteAwareTagEnd(
   let afterDelimiter = true;
   let selfClosingCandidate = false;
   for (let j = startIdx; j < text.length; j += 1) {
-    const ch = text[j]!;
+    const ch = text.charAt(j);
     if (quote) {
       if (ch === quote) {
         quote = null;
@@ -425,7 +471,7 @@ function findQuoteAwareTagEnd(
 
 function findClosingTagEnd(text: string, startIdx: number): number {
   for (let j = startIdx; j < text.length; j += 1) {
-    const ch = text[j]!;
+    const ch = text.charAt(j);
     if (ch === '>') return j;
     if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') {
       return -1;
@@ -518,7 +564,7 @@ function stripForbiddenTagsLinear(
   };
 
   while (i < raw.length) {
-    const ch = raw[i]!;
+    const ch = raw.charAt(i);
 
     // When preserving user Markdown code examples (only outside an already-open forbidden block),
     // skip fenced blocks (``` / ~~~ with 0–3 leading spaces) and matching inline backtick spans verbatim.
@@ -539,17 +585,27 @@ function stripForbiddenTagsLinear(
           while (scan < raw.length) {
             let linePos = scan;
             let leadingSpaces = 0;
-            while (linePos < raw.length && raw[linePos] === ' ' && leadingSpaces < 3) {
+            while (
+              linePos < raw.length &&
+              raw[linePos] === ' ' &&
+              leadingSpaces < 3
+            ) {
               linePos += 1;
               leadingSpaces += 1;
             }
             let closeLen = 0;
-            while (linePos + closeLen < raw.length && raw[linePos + closeLen] === fenceChar) {
+            while (
+              linePos + closeLen < raw.length &&
+              raw[linePos + closeLen] === fenceChar
+            ) {
               closeLen += 1;
             }
             const lineNl = raw.indexOf('\n', scan);
             const lineEnd = lineNl >= 0 ? lineNl : raw.length;
-            if (closeLen >= fenceLen && raw.slice(linePos + closeLen, lineEnd).trim().length === 0) {
+            if (
+              closeLen >= fenceLen &&
+              raw.slice(linePos + closeLen, lineEnd).trim().length === 0
+            ) {
               scan = lineNl >= 0 ? lineNl + 1 : raw.length;
               break;
             }
@@ -582,11 +638,15 @@ function stripForbiddenTagsLinear(
     const isClose = raw[i + 1] === '/';
     const nameStart = i + (isClose ? 2 : 1);
     let nameEnd = nameStart;
-    while (nameEnd < lower.length && isTagNameChar(lower[nameEnd]!)) {
+    while (nameEnd < lower.length && isTagNameChar(lower.charAt(nameEnd))) {
       nameEnd += 1;
     }
     const tagName = lower.slice(nameStart, nameEnd);
-    if (!tagName || !forbiddenTags.has(tagName) || !isTagBoundaryChar(raw[nameEnd])) {
+    if (
+      !tagName ||
+      !forbiddenTags.has(tagName) ||
+      !isTagBoundaryChar(raw[nameEnd])
+    ) {
       i = advanceCached(i);
       continue;
     }
@@ -649,7 +709,10 @@ function stripForbiddenTagsLinear(
     parts.push(raw.slice(emitStart));
   }
 
-  return parts.join('').replace(/\n{3,}/gu, '\n\n').trim();
+  return parts
+    .join('')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim();
 }
 
 /**
@@ -667,7 +730,9 @@ export function sanitizePureHistoryText(
 ): string {
   if (!raw) return '';
   const tags =
-    options?.mode === 'user' ? INTERNAL_CONTROL_HISTORY_TAGS : ALL_FORBIDDEN_PURE_HISTORY_TAGS;
+    options?.mode === 'user'
+      ? INTERNAL_CONTROL_HISTORY_TAGS
+      : ALL_FORBIDDEN_PURE_HISTORY_TAGS;
   const preserveCode = options?.mode === 'user';
   // Run to a bounded fixed point so splicing removed fragments (e.g. `<thi<think/>nk>`)
   // is strictly idempotent across initial append and subsequent disk reload.
@@ -689,7 +754,8 @@ export function sanitizeHistoryEntry(raw: unknown): HistoryEntry | undefined {
   const rec = raw as Record<string, unknown>;
   const id = typeof rec.id === 'string' ? rec.id.trim() : '';
   const at = typeof rec.at === 'string' ? rec.at.trim() : '';
-  const segmentId = typeof rec.segmentId === 'string' ? rec.segmentId.trim() : '';
+  const segmentId =
+    typeof rec.segmentId === 'string' ? rec.segmentId.trim() : '';
   const source = normalizeConversation(rec.source);
   const sanitizeMode = rec.role === 'user' ? 'user' : 'strict';
   const text =
@@ -698,7 +764,9 @@ export function sanitizeHistoryEntry(raw: unknown): HistoryEntry | undefined {
       : '';
   if (!id || !at || !segmentId || !source || !text) return undefined;
 
-  const artifacts = normalizeArtifacts(rec.artifacts as readonly ArtifactRef[] | undefined);
+  const artifacts = normalizeArtifacts(
+    rec.artifacts as readonly ArtifactRef[] | undefined,
+  );
   const sessionId = normalizeOptionalId(rec.sessionId);
   const projectId = normalizeOptionalId(rec.projectId);
   const turnId = normalizeOptionalId(rec.turnId);
@@ -796,7 +864,9 @@ export function extractPureHistoryEntries(
 ): HistoryEntry[] {
   const entries: HistoryEntry[] = [];
   const normalizedSource: Conversation =
-    source.kind === 'bunny' ? { kind: 'bunny' } : { kind: 'miniapp', appId: source.appId };
+    source.kind === 'bunny'
+      ? { kind: 'bunny' }
+      : { kind: 'miniapp', appId: source.appId };
   const sessionId = normalizeOptionalId(metadata?.sessionId);
   const projectId = normalizeOptionalId(metadata?.projectId);
   const turnIdsByMessageId = metadata?.turnIdsByMessageId;
@@ -808,9 +878,15 @@ export function extractPureHistoryEntries(
   };
 
   for (const message of messages) {
-    const perMessageTurnId = normalizeOptionalId(turnIdsByMessageId?.[message.id]);
-    const perMessageTaskId = normalizeOptionalId(taskIdsByMessageId?.[message.id]);
-    const perMessageKind = normalizeEntryKind(entryKindsByMessageId?.[message.id]);
+    const perMessageTurnId = normalizeOptionalId(
+      turnIdsByMessageId?.[message.id],
+    );
+    const perMessageTaskId = normalizeOptionalId(
+      taskIdsByMessageId?.[message.id],
+    );
+    const perMessageKind = normalizeEntryKind(
+      entryKindsByMessageId?.[message.id],
+    );
     const optionalLocators = {
       ...sharedLocators,
       ...(perMessageTurnId ? { turnId: perMessageTurnId } : {}),
@@ -883,13 +959,18 @@ function cloneHistoryEntry(entry: HistoryEntry): HistoryEntry {
         ? ({ kind: 'bunny' } as const)
         : ({ kind: 'miniapp', appId: entry.source.appId } as const),
     segmentId: entry.segmentId,
-    artifacts: entry.artifacts.map((item) => ({ id: item.id, title: item.title })),
+    artifacts: entry.artifacts.map((item) => ({
+      id: item.id,
+      title: item.title,
+    })),
     ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
     ...(entry.projectId ? { projectId: entry.projectId } : {}),
     ...(entry.turnId ? { turnId: entry.turnId } : {}),
     ...(entry.taskId ? { taskId: entry.taskId } : {}),
     ...(entry.entryKind ? { entryKind: entry.entryKind } : {}),
-    ...(entry.terminationReason ? { terminationReason: entry.terminationReason } : {}),
+    ...(entry.terminationReason
+      ? { terminationReason: entry.terminationReason }
+      : {}),
   };
   if (entry.role === 'user') {
     return { ...base, role: 'user', text: entry.text };
@@ -926,10 +1007,14 @@ interface IndexedHistoryRecord {
  *   unparseable timestamps.
  * - Unparseable timestamps sit in a separate deterministic bucket ordered lexicographically.
  */
-function compareTimestampKeys(a: TimestampSortKey, b: TimestampSortKey): number {
+function compareTimestampKeys(
+  a: TimestampSortKey,
+  b: TimestampSortKey,
+): number {
   if (a.valid && b.valid) {
     if (a.ms !== b.ms) return a.ms < b.ms ? -1 : 1;
-    if (a.subMsNanos !== b.subMsNanos) return a.subMsNanos < b.subMsNanos ? -1 : 1;
+    if (a.subMsNanos !== b.subMsNanos)
+      return a.subMsNanos < b.subMsNanos ? -1 : 1;
     return 0;
   }
   if (a.valid !== b.valid) {
@@ -938,7 +1023,10 @@ function compareTimestampKeys(a: TimestampSortKey, b: TimestampSortKey): number 
   return a.raw < b.raw ? -1 : a.raw > b.raw ? 1 : 0;
 }
 
-function compareRecordsNewestFirst(a: IndexedHistoryRecord, b: IndexedHistoryRecord): number {
+function compareRecordsNewestFirst(
+  a: IndexedHistoryRecord,
+  b: IndexedHistoryRecord,
+): number {
   const cmp = compareTimestampKeys(a.tsKey, b.tsKey);
   if (cmp !== 0) {
     return -cmp;
@@ -946,7 +1034,10 @@ function compareRecordsNewestFirst(a: IndexedHistoryRecord, b: IndexedHistoryRec
   return b.seq - a.seq;
 }
 
-function compareRecordsOldestFirst(a: IndexedHistoryRecord, b: IndexedHistoryRecord): number {
+function compareRecordsOldestFirst(
+  a: IndexedHistoryRecord,
+  b: IndexedHistoryRecord,
+): number {
   const cmp = compareTimestampKeys(a.tsKey, b.tsKey);
   if (cmp !== 0) {
     return cmp;
@@ -975,14 +1066,17 @@ export class PureHistoryStore {
     this.filePath = path.join(historyDir, 'pure-history.jsonl');
     const resolvedFilePath = path.resolve(this.filePath);
     this.canonicalFilePath =
-      process.platform === 'win32' ? resolvedFilePath.toLowerCase() : resolvedFilePath;
+      process.platform === 'win32'
+        ? resolvedFilePath.toLowerCase()
+        : resolvedFilePath;
     this.loadFromDisk();
     registerPureHistoryInstance(this.canonicalFilePath, this);
   }
 
-  private applyAppendedRecords(appended: readonly IndexedHistoryRecord[]): void {
-    for (let i = 0; i < appended.length; i += 1) {
-      const record = appended[i]!;
+  private applyAppendedRecords(
+    appended: readonly IndexedHistoryRecord[],
+  ): void {
+    for (const record of appended) {
       if (this.seenIds.has(record.entry.id)) continue;
       this.seenIds.add(record.entry.id);
       this.insertRecordSorted(record);
@@ -1006,11 +1100,13 @@ export class PureHistoryStore {
 
   private insertRecordSorted(record: IndexedHistoryRecord): void {
     const len = this.records.length;
-    if (len === 0 || compareRecordsNewestFirst(record, this.records[0]!) <= 0) {
+    const first = this.records[0];
+    if (!first || compareRecordsNewestFirst(record, first) <= 0) {
       this.records.unshift(record);
       return;
     }
-    if (compareRecordsNewestFirst(record, this.records[len - 1]!) >= 0) {
+    const last = this.records[len - 1];
+    if (last && compareRecordsNewestFirst(record, last) >= 0) {
       this.records.push(record);
       return;
     }
@@ -1018,7 +1114,8 @@ export class PureHistoryStore {
     let hi = len;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      if (compareRecordsNewestFirst(this.records[mid]!, record) < 0) {
+      const midRecord = this.records[mid];
+      if (midRecord && compareRecordsNewestFirst(midRecord, record) < 0) {
         lo = mid + 1;
       } else {
         hi = mid;
@@ -1035,7 +1132,10 @@ export class PureHistoryStore {
     const rawBuf = readFileSync(this.filePath);
     if (rawBuf.length === 0) return [];
 
-    const records: Array<{ readonly entry: HistoryEntry; readonly persistedSeq?: number }> = [];
+    const records: Array<{
+      readonly entry: HistoryEntry;
+      readonly persistedSeq?: number;
+    }> = [];
     const diskSeen = new Set<string>();
     let offset = 0;
     let lastValidLineEnd = 0;
@@ -1045,7 +1145,9 @@ export class PureHistoryStore {
     while (offset < rawBuf.length) {
       const nlIdx = rawBuf.indexOf(0x0a, offset);
       const lineEnd = nlIdx >= 0 ? nlIdx + 1 : rawBuf.length;
-      const lineText = rawBuf.subarray(offset, nlIdx >= 0 ? nlIdx : rawBuf.length).toString('utf8');
+      const lineText = rawBuf
+        .subarray(offset, nlIdx >= 0 ? nlIdx : rawBuf.length)
+        .toString('utf8');
       const trimmed = lineText.trim();
       const isLastLine = nlIdx < 0 || lineEnd === rawBuf.length;
 
@@ -1068,7 +1170,9 @@ export class PureHistoryStore {
                 ? (parsed as Record<string, unknown>)._seq
                 : undefined;
             const persistedSeq =
-              typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) && rawSeq >= 0
+              typeof rawSeq === 'number' &&
+              Number.isSafeInteger(rawSeq) &&
+              rawSeq >= 0
                 ? rawSeq
                 : undefined;
             records.push({
@@ -1151,13 +1255,20 @@ export class PureHistoryStore {
    * Appends validated Pure History entries to disk first, committing to memory ONLY after disk write succeeds.
    * Rolls back any partial write tail inside the serialized per-file queue so retries never glue onto half-lines.
    */
-  async appendEntries(candidates: readonly HistoryEntry[]): Promise<readonly HistoryEntry[]> {
+  async appendEntries(
+    candidates: readonly HistoryEntry[],
+  ): Promise<readonly HistoryEntry[]> {
     return enqueuePureHistoryFileWrite(this.canonicalFilePath, async () => {
       const accepted: HistoryEntry[] = [];
       const batchSeen = new Set<string>();
       for (const candidate of candidates) {
         const sanitized = sanitizeHistoryEntry(candidate);
-        if (!sanitized || this.seenIds.has(sanitized.id) || batchSeen.has(sanitized.id)) continue;
+        if (
+          !sanitized ||
+          this.seenIds.has(sanitized.id) ||
+          batchSeen.has(sanitized.id)
+        )
+          continue;
         batchSeen.add(sanitized.id);
         accepted.push(sanitized);
       }
@@ -1166,7 +1277,10 @@ export class PureHistoryStore {
 
       // If a prior partial write on any instance targeting this file could not be rolled back,
       // strictly repair the file tail before appending again so retries never glue onto a half-line.
-      if (PURE_HISTORY_TAIL_NEEDS_REPAIR.has(this.canonicalFilePath) && existsSync(this.filePath)) {
+      if (
+        PURE_HISTORY_TAIL_NEEDS_REPAIR.has(this.canonicalFilePath) &&
+        existsSync(this.filePath)
+      ) {
         this.readDurableRecordsFromDisk(true, true);
       }
 
@@ -1182,7 +1296,9 @@ export class PureHistoryStore {
       const payload = `${staged.map(({ entry, seq }) => JSON.stringify({ ...entry, _seq: seq })).join('\n')}\n`;
 
       await mkdir(path.dirname(this.filePath), { recursive: true });
-      const preAppendSize = existsSync(this.filePath) ? statSync(this.filePath).size : 0;
+      const preAppendSize = existsSync(this.filePath)
+        ? statSync(this.filePath).size
+        : 0;
       try {
         await appendFile(this.filePath, payload, 'utf8');
       } catch (writeErr) {
@@ -1207,12 +1323,14 @@ export class PureHistoryStore {
       }
 
       // Commit to in-memory index (and synchronize live sibling instances) ONLY after durable disk append succeeds.
-      const appendedRecords: IndexedHistoryRecord[] = staged.map(({ entry, seq }) => ({
-        entry,
-        haystack: buildSearchHaystack(entry),
-        tsKey: parseTimestampKey(entry.at),
-        seq,
-      }));
+      const appendedRecords: IndexedHistoryRecord[] = staged.map(
+        ({ entry, seq }) => ({
+          entry,
+          haystack: buildSearchHaystack(entry),
+          tsKey: parseTimestampKey(entry.at),
+          seq,
+        }),
+      );
 
       const siblings = livePureHistoryInstances(this.canonicalFilePath);
       if (siblings.length === 0) {
@@ -1234,21 +1352,24 @@ export class PureHistoryStore {
    */
   async deleteEntries(ids: readonly string[]): Promise<number> {
     const targetIds = new Set(
-      ids.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean),
+      ids
+        .map((id) => (typeof id === 'string' ? id.trim() : ''))
+        .filter(Boolean),
     );
     if (targetIds.size === 0) return 0;
 
     return enqueuePureHistoryFileWrite(this.canonicalFilePath, async () => {
       const diskRecords = this.readDurableRecordsFromDisk(false);
-      const remainingRecords = diskRecords.filter((rec) => !targetIds.has(rec.entry.id));
+      const remainingRecords = diskRecords.filter(
+        (rec) => !targetIds.has(rec.entry.id),
+      );
       const removedCount = diskRecords.length - remainingRecords.length;
       if (removedCount === 0) return 0;
 
       // Preserve original monotonic `seq` values strictly in disk arrival order so surviving
       // entries never invert relative order and in-flight cursors stay consistent across restarts.
       const existingSeqById = new Map<string, number>();
-      for (let i = 0; i < this.records.length; i += 1) {
-        const rec = this.records[i]!;
+      for (const rec of this.records) {
         existingSeqById.set(rec.entry.id, rec.seq);
       }
 
@@ -1256,14 +1377,16 @@ export class PureHistoryStore {
       const nextSeenIds = new Set<string>();
       const diskLines: string[] = [];
       let prevAssignedSeq = -1;
-      for (let i = 0; i < remainingRecords.length; i += 1) {
-        const item = remainingRecords[i]!;
+      for (const item of remainingRecords) {
         const entry = item.entry;
         const candidateSeq = item.persistedSeq ?? existingSeqById.get(entry.id);
         const seq =
           candidateSeq !== undefined && candidateSeq > prevAssignedSeq
             ? candidateSeq
-            : allocateFileSeq(this.canonicalFilePath, Math.max(this.nextSeq, prevAssignedSeq + 1));
+            : allocateFileSeq(
+                this.canonicalFilePath,
+                Math.max(this.nextSeq, prevAssignedSeq + 1),
+              );
         prevAssignedSeq = seq;
         nextSeenIds.add(entry.id);
         diskLines.push(JSON.stringify({ ...entry, _seq: seq }));
@@ -1306,7 +1429,12 @@ export class PureHistoryStore {
     messages: readonly ChatMessage[],
     metadata?: PureHistoryExtractMetadata,
   ): Promise<readonly HistoryEntry[]> {
-    const extracted = extractPureHistoryEntries(source, segmentId, messages, metadata);
+    const extracted = extractPureHistoryEntries(
+      source,
+      segmentId,
+      messages,
+      metadata,
+    );
     return this.appendEntries(extracted);
   }
 
@@ -1324,7 +1452,8 @@ export class PureHistoryStore {
     }
     const appIdFilter = normalizeOptionalId(options.appId);
     if (appIdFilter) {
-      if (entry.source.kind !== 'miniapp' || entry.source.appId !== appIdFilter) return false;
+      if (entry.source.kind !== 'miniapp' || entry.source.appId !== appIdFilter)
+        return false;
     }
     const sessionIdFilter = normalizeOptionalId(options.sessionId);
     if (sessionIdFilter && entry.sessionId !== sessionIdFilter) {
@@ -1352,12 +1481,19 @@ export class PureHistoryStore {
     if (options.entryKind) {
       const effectiveKind: HistoryEntryKind =
         entry.entryKind ??
-        (entry.role === 'user' ? 'user' : entry.terminationReason ? 'termination' : 'reply');
+        (entry.role === 'user'
+          ? 'user'
+          : entry.terminationReason
+            ? 'termination'
+            : 'reply');
       if (effectiveKind !== options.entryKind) {
         return false;
       }
     }
-    if (options.terminationReason && entry.terminationReason !== options.terminationReason) {
+    if (
+      options.terminationReason &&
+      entry.terminationReason !== options.terminationReason
+    ) {
       return false;
     }
     const sinceFilter = normalizeOptionalId(options.since);
@@ -1367,13 +1503,19 @@ export class PureHistoryStore {
       if (!record.tsKey.valid) return false;
       if (sinceFilter) {
         const sinceKey = parseTimestampKey(sinceFilter);
-        if (!sinceKey.valid || compareTimestampKeys(record.tsKey, sinceKey) < 0) {
+        if (
+          !sinceKey.valid ||
+          compareTimestampKeys(record.tsKey, sinceKey) < 0
+        ) {
           return false;
         }
       }
       if (untilFilter) {
         const untilKey = parseTimestampKey(untilFilter);
-        if (!untilKey.valid || compareTimestampKeys(record.tsKey, untilKey) > 0) {
+        if (
+          !untilKey.valid ||
+          compareTimestampKeys(record.tsKey, untilKey) > 0
+        ) {
           return false;
         }
       }
@@ -1384,8 +1526,8 @@ export class PureHistoryStore {
     if (options.hasArtifacts === false && entry.artifacts.length > 0) {
       return false;
     }
-    for (let t = 0; t < tokens.length; t += 1) {
-      if (!record.haystack.includes(tokens[t]!)) {
+    for (const token of tokens) {
+      if (!record.haystack.includes(token)) {
         return false;
       }
     }
@@ -1395,7 +1537,10 @@ export class PureHistoryStore {
   /**
    * Paginated, scope-filterable search across Pure History entries with stable cursor pagination.
    */
-  searchPage(query: string, options: PureHistorySearchOptions = {}): HistorySearchPage {
+  searchPage(
+    query: string,
+    options: PureHistorySearchOptions = {},
+  ): HistorySearchPage {
     const limit = resolveEffectiveLimit(options.limit);
     const tokens = tokenizeHistoryQuery(query);
     const decodedCursor =
@@ -1404,8 +1549,7 @@ export class PureHistoryStore {
         : undefined;
 
     const matched: IndexedHistoryRecord[] = [];
-    for (let i = 0; i < this.records.length; i += 1) {
-      const record = this.records[i]!;
+    for (const record of this.records) {
       if (this.matchesFilters(record, tokens, options)) {
         matched.push(record);
       }
@@ -1414,7 +1558,9 @@ export class PureHistoryStore {
     let startIndex = 0;
     if (decodedCursor) {
       const exactIdx = matched.findIndex(
-        (rec) => rec.entry.id === decodedCursor.id && rec.entry.at === decodedCursor.at,
+        (rec) =>
+          rec.entry.id === decodedCursor.id &&
+          rec.entry.at === decodedCursor.at,
       );
       if (exactIdx >= 0) {
         startIndex = exactIdx + 1;
@@ -1446,12 +1592,18 @@ export class PureHistoryStore {
 
     const slice = matched.slice(startIndex, startIndex + limit);
     const hasMore = startIndex + slice.length < matched.length;
-    const last = slice.length > 0 ? slice[slice.length - 1]! : undefined;
+    const last = slice.at(-1);
 
     return {
       items: slice.map((rec) => cloneHistoryEntry(rec.entry)),
       ...(hasMore && last
-        ? { nextCursor: encodeHistoryCursor({ at: last.entry.at, id: last.entry.id, seq: last.seq }) }
+        ? {
+            nextCursor: encodeHistoryCursor({
+              at: last.entry.at,
+              id: last.entry.id,
+              seq: last.seq,
+            }),
+          }
         : {}),
       hasMore,
       totalMatched: matched.length,
@@ -1462,8 +1614,14 @@ export class PureHistoryStore {
    * Case-insensitive substring/token search across Pure History entries, returned newest-first.
    * Preserves O(limit) early exit on the presorted index when no pagination cursor is provided.
    */
-  search(query: string, options: PureHistorySearchOptions = {}): readonly HistoryEntry[] {
-    if (typeof options.cursor === 'string' && options.cursor.trim().length > 0) {
+  search(
+    query: string,
+    options: PureHistorySearchOptions = {},
+  ): readonly HistoryEntry[] {
+    if (
+      typeof options.cursor === 'string' &&
+      options.cursor.trim().length > 0
+    ) {
       return this.searchPage(query, options).items;
     }
     const limit = resolveEffectiveLimit(options.limit);
@@ -1471,7 +1629,8 @@ export class PureHistoryStore {
     const tokens = tokenizeHistoryQuery(query);
     const results: HistoryEntry[] = [];
     for (let i = 0; i < this.records.length && results.length < limit; i += 1) {
-      const record = this.records[i]!;
+      const record = this.records[i];
+      if (!record) continue;
       if (this.matchesFilters(record, tokens, options)) {
         results.push(cloneHistoryEntry(record.entry));
       }
@@ -1505,7 +1664,8 @@ export class PureHistoryStore {
       .filter((rec) => {
         const entry = rec.entry;
         if (!sameConversation(entry.source, target.source)) return false;
-        if ((entry.projectId ?? undefined) !== (target.projectId ?? undefined)) return false;
+        if ((entry.projectId ?? undefined) !== (target.projectId ?? undefined))
+          return false;
         const entrySessionId = entry.sessionId ?? undefined;
         if (targetSessionId !== undefined || entrySessionId !== undefined) {
           return entrySessionId === targetSessionId;
@@ -1514,9 +1674,13 @@ export class PureHistoryStore {
       })
       .sort(compareRecordsOldestFirst);
 
-    const targetPos = sameScopeRecords.findIndex((rec) => rec.entry.id === target.id);
+    const targetPos = sameScopeRecords.findIndex(
+      (rec) => rec.entry.id === target.id,
+    );
     const beforeSlice =
-      targetPos > 0 ? sameScopeRecords.slice(Math.max(0, targetPos - radius), targetPos) : [];
+      targetPos > 0
+        ? sameScopeRecords.slice(Math.max(0, targetPos - radius), targetPos)
+        : [];
     const afterSlice =
       targetPos >= 0 && targetPos + 1 < sameScopeRecords.length
         ? sameScopeRecords.slice(targetPos + 1, targetPos + 1 + radius)
@@ -1532,7 +1696,8 @@ export class PureHistoryStore {
 
   /** Ensures any pending disk writes on this store's file are flushed before shutdown. */
   async flush(): Promise<void> {
-    await (PURE_HISTORY_FILE_QUEUES.get(this.canonicalFilePath) ?? Promise.resolve());
+    await (PURE_HISTORY_FILE_QUEUES.get(this.canonicalFilePath) ??
+      Promise.resolve());
   }
 }
 

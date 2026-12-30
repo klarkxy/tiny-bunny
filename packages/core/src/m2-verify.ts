@@ -13,17 +13,17 @@ import path from 'node:path';
 import {
   CAPABILITY_CATALOG_BLOCK_END,
   CAPABILITY_CATALOG_BLOCK_START,
+  type CapabilityCatalogPluginEntry,
+  type FourTierModelConfig,
   FROZEN_MCP_SERVERS_NONE,
-  PLANNER_DISALLOWED_TOOLS,
-  TINY_BUNNY_ROLE_AGENT_NAMES,
+  type MiniAppDetailDescriptor,
   normalizeAppDetailAgentName,
+  PLANNER_DISALLOWED_TOOLS,
   renderCapabilityCatalog,
   resolveDynamicMcpDispatchPlan,
   syncBunnyGlobalInstructionsCatalog,
+  TINY_BUNNY_ROLE_AGENT_NAMES,
   upsertCanonicalLocalAgent,
-  type CapabilityCatalogPluginEntry,
-  type FourTierModelConfig,
-  type MiniAppDetailDescriptor,
 } from './agents/index.js';
 import {
   createTinyBunnyRuntimeHost,
@@ -115,7 +115,10 @@ interface BoundAssignmentToolsLike {
     name: string;
     goal?: string;
   }) => Promise<{ space: { id: string; name: string } }>;
-  setTaskModel?: (input: { callerSessionId: string; model: string }) => Promise<unknown>;
+  setTaskModel?: (input: {
+    callerSessionId: string;
+    model: string;
+  }) => Promise<unknown>;
   cancelAssignment?: (input: {
     callerSessionId: string;
     sessionId: string;
@@ -128,7 +131,10 @@ interface BoundAssignmentToolsLike {
 }
 
 interface BetterSqlite3ReadonlyDb {
-  prepare(sql: string): { get(...params: unknown[]): unknown; all(...params: unknown[]): unknown[] };
+  prepare(sql: string): {
+    get(...params: unknown[]): unknown;
+    all(...params: unknown[]): unknown[];
+  };
   close(): void;
 }
 
@@ -138,7 +144,9 @@ type BetterSqlite3Ctor = new (
 ) => BetterSqlite3ReadonlyDb;
 
 type OwnerNativeTool = Awaited<
-  ReturnType<TinyBunnyRuntimeHost['host']['apiHost']['buildOwnerTurnToolSources']>
+  ReturnType<
+    TinyBunnyRuntimeHost['host']['apiHost']['buildOwnerTurnToolSources']
+  >
 >['nativeTools'][number];
 
 const OFFLINE_PROVIDER_KEY = 'm2-offline';
@@ -153,7 +161,10 @@ function normalizeComparablePath(targetPath: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
-function arraysEqual(left: readonly string[] | undefined, right: readonly string[]): boolean {
+function arraysEqual(
+  left: readonly string[] | undefined,
+  right: readonly string[],
+): boolean {
   if (!left || left.length !== right.length) return false;
   return left.every((item, idx) => item === right[idx]);
 }
@@ -171,7 +182,9 @@ function readAssignmentTaskGoalFromBunnyDb(
   const db = new Database(dbPath, { readonly: true, fileMustExist: true });
   try {
     const row = db
-      .prepare('SELECT goal FROM local_runtime_assignment_tasks WHERE session_id = ?')
+      .prepare(
+        'SELECT goal FROM local_runtime_assignment_tasks WHERE session_id = ?',
+      )
       .get(sessionId) as { goal?: string | null } | undefined;
     return typeof row?.goal === 'string' ? row.goal : undefined;
   } finally {
@@ -285,9 +298,15 @@ function readSessionTokenTotalsFromDb(
         const cacheWriteTokens = Number(row?.cache_write_tokens ?? 0);
         const safeIn = Number.isFinite(inputTokens) ? inputTokens : 0;
         const safeOut = Number.isFinite(outputTokens) ? outputTokens : 0;
-        const safeReason = Number.isFinite(reasoningTokens) ? reasoningTokens : 0;
-        const safeCacheRead = Number.isFinite(cacheReadTokens) ? cacheReadTokens : 0;
-        const safeCacheWrite = Number.isFinite(cacheWriteTokens) ? cacheWriteTokens : 0;
+        const safeReason = Number.isFinite(reasoningTokens)
+          ? reasoningTokens
+          : 0;
+        const safeCacheRead = Number.isFinite(cacheReadTokens)
+          ? cacheReadTokens
+          : 0;
+        const safeCacheWrite = Number.isFinite(cacheWriteTokens)
+          ? cacheWriteTokens
+          : 0;
         return {
           inputTokens: safeIn,
           outputTokens: safeOut,
@@ -295,7 +314,8 @@ function readSessionTokenTotalsFromDb(
           cacheReadTokens: safeCacheRead,
           cacheWriteTokens: safeCacheWrite,
           callCount,
-          totalTokens: safeIn + safeOut + safeReason + safeCacheRead + safeCacheWrite,
+          totalTokens:
+            safeIn + safeOut + safeReason + safeCacheRead + safeCacheWrite,
         };
       }
     } catch {
@@ -318,16 +338,26 @@ function readSessionTokenTotalsFromDb(
       for (const row of rows) {
         if (!row.payload_json) continue;
         try {
-          const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+          const parsed = JSON.parse(row.payload_json) as Record<
+            string,
+            unknown
+          >;
           const usage = (parsed.usage ??
             (parsed.message as Record<string, unknown> | undefined)?.usage) as
             | Record<string, unknown>
             | undefined;
           if (!usage || typeof usage !== 'object') continue;
-          const input = Number(usage.input ?? usage.inputTokens ?? usage.input_tokens ?? 0);
-          const output = Number(usage.output ?? usage.outputTokens ?? usage.output_tokens ?? 0);
+          const input = Number(
+            usage.input ?? usage.inputTokens ?? usage.input_tokens ?? 0,
+          );
+          const output = Number(
+            usage.output ?? usage.outputTokens ?? usage.output_tokens ?? 0,
+          );
           const reasoning = Number(
-            usage.reasoning ?? usage.reasoningTokens ?? usage.reasoning_tokens ?? 0,
+            usage.reasoning ??
+              usage.reasoningTokens ??
+              usage.reasoning_tokens ??
+              0,
           );
           const cacheRead = Number(
             usage.cacheRead ??
@@ -360,7 +390,12 @@ function readSessionTokenTotalsFromDb(
         cacheReadTokens,
         cacheWriteTokens,
         callCount,
-        totalTokens: inputTokens + outputTokens + reasoningTokens + cacheReadTokens + cacheWriteTokens,
+        totalTokens:
+          inputTokens +
+          outputTokens +
+          reasoningTokens +
+          cacheReadTokens +
+          cacheWriteTokens,
       };
     } catch {
       return empty;
@@ -372,9 +407,12 @@ function readSessionTokenTotalsFromDb(
   }
 }
 
-function withOfflineMockProvider(config: TinyBunnyRuntimeConfig): TinyBunnyRuntimeConfig {
+function withOfflineMockProvider(
+  config: TinyBunnyRuntimeConfig,
+): TinyBunnyRuntimeConfig {
   const existingCustom =
-    (config as unknown as { custom_provider?: Record<string, unknown> }).custom_provider ?? {};
+    (config as unknown as { custom_provider?: Record<string, unknown> })
+      .custom_provider ?? {};
   return {
     ...config,
     defaultModel: MODEL_GLOBAL_TASK,
@@ -409,11 +447,16 @@ function withOfflineMockProvider(config: TinyBunnyRuntimeConfig): TinyBunnyRunti
   } as TinyBunnyRuntimeConfig;
 }
 
-function getBoundAssignmentTools(runtime: TinyBunnyRuntimeHost): BoundAssignmentToolsLike {
-  const tools = (runtime.host.apiHost as unknown as { boundAssignmentTools?: unknown })
-    .boundAssignmentTools as BoundAssignmentToolsLike | undefined;
+function getBoundAssignmentTools(
+  runtime: TinyBunnyRuntimeHost,
+): BoundAssignmentToolsLike {
+  const tools = (
+    runtime.host.apiHost as unknown as { boundAssignmentTools?: unknown }
+  ).boundAssignmentTools as BoundAssignmentToolsLike | undefined;
   if (!tools) {
-    throw new Error('Runtime apiHost did not expose boundAssignmentTools for Bunny.');
+    throw new Error(
+      'Runtime apiHost did not expose boundAssignmentTools for Bunny.',
+    );
   }
   return tools;
 }
@@ -443,7 +486,9 @@ async function resolveBunnyAssignmentCreateTool(
   const tools = await resolveBunnyNativeTools(runtime, bunnyMainSessionId);
   const tool = tools.get('assignment_create');
   if (!tool) {
-    throw new Error('Bunny native tool sources did not expose assignment_create.');
+    throw new Error(
+      'Bunny native tool sources did not expose assignment_create.',
+    );
   }
   return tool;
 }
@@ -455,7 +500,11 @@ async function executeOwnerNativeTool(input: {
   readonly agentName: string;
   readonly role: 'coordinator' | 'worker';
   readonly args: Record<string, unknown>;
-}): Promise<{ readonly isError: boolean; readonly output: Record<string, unknown>; readonly raw: unknown }> {
+}): Promise<{
+  readonly isError: boolean;
+  readonly output: Record<string, unknown>;
+  readonly raw: unknown;
+}> {
   const ctx = {
     sessionId: input.sessionId,
     workspaceDir: input.workspaceDir,
@@ -494,13 +543,16 @@ async function executeOwnerNativeTool(input: {
   return { isError, output, raw };
 }
 
-function readSessionIdFromObject(obj: Record<string, unknown> | undefined): string | undefined {
+function readSessionIdFromObject(
+  obj: Record<string, unknown> | undefined,
+): string | undefined {
   if (!obj) return undefined;
   const direct = obj.sessionId ?? obj.session_id;
   if (typeof direct === 'string' && direct.trim()) return direct.trim();
   const nestedResult = obj.result as Record<string, unknown> | undefined;
   const fromResult = nestedResult?.sessionId ?? nestedResult?.session_id;
-  if (typeof fromResult === 'string' && fromResult.trim()) return fromResult.trim();
+  if (typeof fromResult === 'string' && fromResult.trim())
+    return fromResult.trim();
   const nestedData = obj.data as Record<string, unknown> | undefined;
   const fromData = nestedData?.sessionId ?? nestedData?.session_id;
   if (typeof fromData === 'string' && fromData.trim()) return fromData.trim();
@@ -536,12 +588,17 @@ function extractAssignmentSessionId(toolResult: unknown): string {
     try {
       const inner = JSON.parse(text) as Record<string, unknown>;
       if (inner.ok === false) {
-        throw new Error(`assignment_create failed: ${String(inner.error ?? text)}`);
+        throw new Error(
+          `assignment_create failed: ${String(inner.error ?? text)}`,
+        );
       }
       const id = readSessionIdFromObject(inner);
       if (id) return id;
     } catch (error) {
-      if (error instanceof Error && error.message.startsWith('assignment_create failed:')) {
+      if (
+        error instanceof Error &&
+        error.message.startsWith('assignment_create failed:')
+      ) {
         throw error;
       }
       const match = /mvs_[a-zA-Z0-9]+/u.exec(text);
@@ -566,7 +623,8 @@ async function executeBunnyAssignmentCreate(input: {
 }): Promise<{ readonly sessionId: string; readonly raw: unknown }> {
   const args: Record<string, unknown> = {
     title: input.title,
-    content: input.content ?? `M2 offline verification dispatch: ${input.title}`,
+    content:
+      input.content ?? `M2 offline verification dispatch: ${input.title}`,
     user_words: `Verify ${input.title}`,
     done_when: ['Verify frozen session definition'],
     space: input.spaceName,
@@ -600,7 +658,9 @@ async function executeBunnyAssignmentCreate(input: {
     ((raw as { isError?: unknown }).isError === true ||
       (raw as { ok?: unknown }).ok === false)
   ) {
-    throw new Error(`assignment_create returned error result: ${JSON.stringify(raw)}`);
+    throw new Error(
+      `assignment_create returned error result: ${JSON.stringify(raw)}`,
+    );
   }
 
   return { sessionId: extractAssignmentSessionId(raw), raw };
@@ -627,8 +687,13 @@ function formatError(error: unknown): string {
  *    - `assignment_create(..., mcpServers=[...])` freezes exact MCP allowlist, `[]` -> `[":none"]`,
  *      omitted inherits target agent config, and invalid elements are rejected.
  */
-export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2VerifyReport> {
-  const dataDir = resolveIsolatedDataDir(options.dataDir, `m2-verify-${randomUUID().slice(0, 8)}`);
+export async function runM2Verify(
+  options: M2VerifyOptions = {},
+): Promise<M2VerifyReport> {
+  const dataDir = resolveIsolatedDataDir(
+    options.dataDir,
+    `m2-verify-${randomUUID().slice(0, 8)}`,
+  );
   const workspaceDir = path.join(dataDir, 'workspace');
   mkdirSync(workspaceDir, { recursive: true });
 
@@ -642,8 +707,13 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
   const hasExplicitCallerDataDir = Boolean(options.dataDir?.trim());
 
   // Seed user-authored AGENTS.md content beforehand to verify fenced catalog sync preserves it.
-  const userSentinelLine = 'User custom global instruction sentinel: keep-me-intact.';
-  writeFileSync(path.join(dataDir, 'AGENTS.md'), `${userSentinelLine}\n`, 'utf8');
+  const userSentinelLine =
+    'User custom global instruction sentinel: keep-me-intact.';
+  writeFileSync(
+    path.join(dataDir, 'AGENTS.md'),
+    `${userSentinelLine}\n`,
+    'utf8',
+  );
 
   const models: FourTierModelConfig = {
     planner: { model: MODEL_PLANNER, effort: 'high' },
@@ -718,32 +788,44 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     // Check 1: Capability role agents registered & frozen tool/MCP boundaries
     // -------------------------------------------------------------------------
     try {
-      const plannerSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-planner',
-      });
-      const workerLiteSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-worker-lite',
-      });
+      const plannerSession =
+        await runtime.host.apiHost.agentRoutes.createSession({
+          agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-planner',
+        });
+      const workerLiteSession =
+        await runtime.host.apiHost.agentRoutes.createSession({
+          agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-worker-lite',
+        });
       workerLiteCheckSessionId = workerLiteSession.sessionId;
-      const workerFullSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-worker-full',
-      });
+      const workerFullSession =
+        await runtime.host.apiHost.agentRoutes.createSession({
+          agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-worker-full',
+        });
 
-      const plannerDef = readFrozenSessionAgentDefinition(dataDir, plannerSession.sessionId);
-      const workerLiteDef = readFrozenSessionAgentDefinition(dataDir, workerLiteSession.sessionId);
-      const workerFullDef = readFrozenSessionAgentDefinition(dataDir, workerFullSession.sessionId);
+      const plannerDef = readFrozenSessionAgentDefinition(
+        dataDir,
+        plannerSession.sessionId,
+      );
+      const workerLiteDef = readFrozenSessionAgentDefinition(
+        dataDir,
+        workerLiteSession.sessionId,
+      );
+      const workerFullDef = readFrozenSessionAgentDefinition(
+        dataDir,
+        workerFullSession.sessionId,
+      );
 
       const plannerTools = plannerDef?.capabilities?.tools ?? [];
       const plannerHasForbiddenTools = PLANNER_DISALLOWED_TOOLS.some((t) =>
@@ -758,10 +840,14 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         workerLiteTools.includes('write') &&
         workerLiteTools.includes('edit') &&
         workerLiteTools.includes('bash');
-      const workerLiteMcpOk = arraysEqual(workerLiteDef?.capabilities?.mcpServers, [
-        FROZEN_MCP_SERVERS_NONE,
-      ]);
-      const workerFullMcpOk = arraysEqual(workerFullDef?.capabilities?.mcpServers, []);
+      const workerLiteMcpOk = arraysEqual(
+        workerLiteDef?.capabilities?.mcpServers,
+        [FROZEN_MCP_SERVERS_NONE],
+      );
+      const workerFullMcpOk = arraysEqual(
+        workerFullDef?.capabilities?.mcpServers,
+        [],
+      );
 
       const passed =
         !plannerHasForbiddenTools &&
@@ -802,26 +888,32 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       const kanbanAgentName = normalizeAppDetailAgentName('kanban');
       const notesAgentName = normalizeAppDetailAgentName('notes');
 
-      const kanbanBeforeSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: kanbanAgentName,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-app-kanban-before',
-      });
-      const notesSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: notesAgentName,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-app-notes',
-      });
+      const kanbanBeforeSession =
+        await runtime.host.apiHost.agentRoutes.createSession({
+          agentName: kanbanAgentName,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-app-kanban-before',
+        });
+      const notesSession = await runtime.host.apiHost.agentRoutes.createSession(
+        {
+          agentName: notesAgentName,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-app-notes',
+        },
+      );
 
       const kanbanBeforeDef = readFrozenSessionAgentDefinition(
         dataDir,
         kanbanBeforeSession.sessionId,
       );
-      const notesDef = readFrozenSessionAgentDefinition(dataDir, notesSession.sessionId);
+      const notesDef = readFrozenSessionAgentDefinition(
+        dataDir,
+        notesSession.sessionId,
+      );
 
       // Update kanban detail agent with an extra MCP server; verify existing session stays frozen
       // while a newly created session (after turn-over) picks up the extra MCP server.
@@ -834,34 +926,48 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
             mcpServers: ['kanban-mcp'],
             extraMcpServers: ['calendar-mcp'],
           },
-          miniApps[1]!,
+          miniApps[1],
         ],
       });
 
-      const kanbanAfterSession = await runtime.host.apiHost.agentRoutes.createSession({
-        agentName: kanbanAgentName,
-        workspaceDir,
-        sessionKind: 'task',
-        parentSessionId: bunnyMainSessionId,
-        title: 'm2-check-app-kanban-after-turnover',
-      });
+      const kanbanAfterSession =
+        await runtime.host.apiHost.agentRoutes.createSession({
+          agentName: kanbanAgentName,
+          workspaceDir,
+          sessionKind: 'task',
+          parentSessionId: bunnyMainSessionId,
+          title: 'm2-check-app-kanban-after-turnover',
+        });
 
       const kanbanBeforeStillFrozen = readFrozenSessionAgentDefinition(
         dataDir,
         kanbanBeforeSession.sessionId,
       );
-      const kanbanAfterDef = readFrozenSessionAgentDefinition(dataDir, kanbanAfterSession.sessionId);
+      const kanbanAfterDef = readFrozenSessionAgentDefinition(
+        dataDir,
+        kanbanAfterSession.sessionId,
+      );
 
       const kanbanModelKey = `${kanbanBeforeDef?.model?.providerId}/${kanbanBeforeDef?.model?.modelId}`;
       const notesModelKey = `${notesDef?.model?.providerId}/${notesDef?.model?.modelId}`;
 
       const passed =
-        arraysEqual(kanbanBeforeDef?.capabilities?.mcpServers, ['kanban-mcp']) &&
+        arraysEqual(kanbanBeforeDef?.capabilities?.mcpServers, [
+          'kanban-mcp',
+        ]) &&
         kanbanModelKey === MODEL_WORKER &&
-        arraysEqual(notesDef?.capabilities?.mcpServers, ['notes-mcp', 'extra-docs-mcp']) &&
+        arraysEqual(notesDef?.capabilities?.mcpServers, [
+          'notes-mcp',
+          'extra-docs-mcp',
+        ]) &&
         notesModelKey === MODEL_APP_OVERRIDE &&
-        arraysEqual(kanbanBeforeStillFrozen?.capabilities?.mcpServers, ['kanban-mcp']) &&
-        arraysEqual(kanbanAfterDef?.capabilities?.mcpServers, ['kanban-mcp', 'calendar-mcp']);
+        arraysEqual(kanbanBeforeStillFrozen?.capabilities?.mcpServers, [
+          'kanban-mcp',
+        ]) &&
+        arraysEqual(kanbanAfterDef?.capabilities?.mcpServers, [
+          'kanban-mcp',
+          'calendar-mcp',
+        ]);
 
       recordCheck({
         id: 'app-detail-agents-isolation-and-turnover',
@@ -875,8 +981,10 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
           kanbanModelKey,
           notesMcp: notesDef?.capabilities?.mcpServers,
           notesModelKey,
-          kanbanOldSessionAfterUpdateMcp: kanbanBeforeStillFrozen?.capabilities?.mcpServers,
-          kanbanNewSessionAfterUpdateMcp: kanbanAfterDef?.capabilities?.mcpServers,
+          kanbanOldSessionAfterUpdateMcp:
+            kanbanBeforeStillFrozen?.capabilities?.mcpServers,
+          kanbanNewSessionAfterUpdateMcp:
+            kanbanAfterDef?.capabilities?.mcpServers,
         },
       });
     } catch (error) {
@@ -892,7 +1000,10 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     // Check 3: Capability catalog injection & dispatch routing helper
     // -------------------------------------------------------------------------
     try {
-      const agentsMdContent = readFileSync(path.join(dataDir, 'AGENTS.md'), 'utf8');
+      const agentsMdContent = readFileSync(
+        path.join(dataDir, 'AGENTS.md'),
+        'utf8',
+      );
       const hasUserSentinel = agentsMdContent.includes(userSentinelLine);
       const hasFence =
         agentsMdContent.includes(CAPABILITY_CATALOG_BLOCK_START) &&
@@ -904,13 +1015,22 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         agentsMdContent.includes('planner');
 
       const simplePlan = resolveDynamicMcpDispatchPlan({}, catalogPlugins);
-      const complexPlan = resolveDynamicMcpDispatchPlan({ complex: true }, catalogPlugins);
+      const complexPlan = resolveDynamicMcpDispatchPlan(
+        { complex: true },
+        catalogPlugins,
+      );
       const targetedPlan = resolveDynamicMcpDispatchPlan(
         { requiredPlugins: ['kanban', 'search'] },
         catalogPlugins,
       );
-      const fullPlan = resolveDynamicMcpDispatchPlan({ requireAllPlugins: true }, catalogPlugins);
-      const detailPlan = resolveDynamicMcpDispatchPlan({ miniAppPluginId: 'kanban' }, catalogPlugins);
+      const fullPlan = resolveDynamicMcpDispatchPlan(
+        { requireAllPlugins: true },
+        catalogPlugins,
+      );
+      const detailPlan = resolveDynamicMcpDispatchPlan(
+        { miniAppPluginId: 'kanban' },
+        catalogPlugins,
+      );
 
       // Verify metadata sanitization strips HTML comments, backticks, and Markdown controls.
       const sanitizedCatalog = renderCapabilityCatalog([
@@ -931,7 +1051,8 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       // Verify malformed/orphan fences never swallow user content in AGENTS.md.
       const orphanFenceDir = path.join(dataDir, 'orphan-fence-test');
       mkdirSync(orphanFenceDir, { recursive: true });
-      const preservedMidUserLine = 'Important user note between malformed markers.';
+      const preservedMidUserLine =
+        'Important user note between malformed markers.';
       writeFileSync(
         path.join(orphanFenceDir, 'AGENTS.md'),
         [
@@ -943,8 +1064,14 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         ].join('\n') + '\n',
         'utf8',
       );
-      syncBunnyGlobalInstructionsCatalog(orphanFenceDir, 'Updated managed body');
-      const orphanAfter = readFileSync(path.join(orphanFenceDir, 'AGENTS.md'), 'utf8');
+      syncBunnyGlobalInstructionsCatalog(
+        orphanFenceDir,
+        'Updated managed body',
+      );
+      const orphanAfter = readFileSync(
+        path.join(orphanFenceDir, 'AGENTS.md'),
+        'utf8',
+      );
       const orphanFencePreservedUserText =
         orphanAfter.includes(preservedMidUserLine) &&
         orphanAfter.includes('Updated managed body') &&
@@ -988,7 +1115,13 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
           metadataSanitizedOk,
           orphanFencePreservedUserText,
           alignedCatalogOk,
-          plans: { simplePlan, complexPlan, targetedPlan, fullPlan, detailPlan },
+          plans: {
+            simplePlan,
+            complexPlan,
+            targetedPlan,
+            fullPlan,
+            detailPlan,
+          },
         },
       });
     } catch (error) {
@@ -1005,7 +1138,9 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     // -------------------------------------------------------------------------
     const spaceName = 'm2-verify-space';
     if (!assignmentTools.createWorkline || !assignmentTools.setTaskModel) {
-      throw new Error('Bunny boundAssignmentTools missing createWorkline or setTaskModel.');
+      throw new Error(
+        'Bunny boundAssignmentTools missing createWorkline or setTaskModel.',
+      );
     }
     await assignmentTools.createWorkline({
       callerSessionId: bunnyMainSessionId,
@@ -1023,7 +1158,8 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       {
         name: 'worker-unpinned',
         displayName: 'Worker Unpinned',
-        description: 'Temporary custom worker without declared model for global taskModel fallback verification.',
+        description:
+          'Temporary custom worker without declared model for global taskModel fallback verification.',
         mcpServers: [],
         systemPrompt: 'Temporary unpinned worker.',
       },
@@ -1068,18 +1204,28 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       });
       dispatchedSessionIds.push(unpinnedDispatch.sessionId);
 
-      const plannerSession = await runtime.host.apiHost.getSessionById(plannerDispatch.sessionId);
+      const plannerSession = await runtime.host.apiHost.getSessionById(
+        plannerDispatch.sessionId,
+      );
       const workerLiteSession = await runtime.host.apiHost.getSessionById(
         workerLiteDispatch.sessionId,
       );
-      const unpinnedSession = await runtime.host.apiHost.getSessionById(unpinnedDispatch.sessionId);
+      const unpinnedSession = await runtime.host.apiHost.getSessionById(
+        unpinnedDispatch.sessionId,
+      );
 
-      const plannerFrozen = readFrozenSessionAgentDefinition(dataDir, plannerDispatch.sessionId);
+      const plannerFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        plannerDispatch.sessionId,
+      );
       const workerLiteFrozen = readFrozenSessionAgentDefinition(
         dataDir,
         workerLiteDispatch.sessionId,
       );
-      const unpinnedFrozen = readFrozenSessionAgentDefinition(dataDir, unpinnedDispatch.sessionId);
+      const unpinnedFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        unpinnedDispatch.sessionId,
+      );
 
       const plannerModel = `${plannerFrozen?.model?.providerId}/${plannerFrozen?.model?.modelId}`;
       const plannerEffort = plannerFrozen?.model?.thinking?.effort;
@@ -1144,11 +1290,17 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       });
       dispatchedSessionIds.push(defaultDispatch.sessionId);
 
-      const defaultSession = await runtime.host.apiHost.getSessionById(defaultDispatch.sessionId);
-      const defaultFrozen = readFrozenSessionAgentDefinition(dataDir, defaultDispatch.sessionId);
+      const defaultSession = await runtime.host.apiHost.getSessionById(
+        defaultDispatch.sessionId,
+      );
+      const defaultFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        defaultDispatch.sessionId,
+      );
       const passed =
         defaultSession?.agentName === TINY_BUNNY_ROLE_AGENT_NAMES.workerLite &&
-        defaultFrozen?.exactOwnerName === TINY_BUNNY_ROLE_AGENT_NAMES.workerLite;
+        defaultFrozen?.exactOwnerName ===
+          TINY_BUNNY_ROLE_AGENT_NAMES.workerLite;
 
       recordCheck({
         id: 'u5-default-task-agent',
@@ -1244,14 +1396,30 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         rejectedNonStringEntry = true;
       }
 
-      const pickedFrozen = readFrozenSessionAgentDefinition(dataDir, pickedDispatch.sessionId);
-      const noneFrozen = readFrozenSessionAgentDefinition(dataDir, noneDispatch.sessionId);
-      const inheritFrozen = readFrozenSessionAgentDefinition(dataDir, inheritDispatch.sessionId);
+      const pickedFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        pickedDispatch.sessionId,
+      );
+      const noneFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        noneDispatch.sessionId,
+      );
+      const inheritFrozen = readFrozenSessionAgentDefinition(
+        dataDir,
+        inheritDispatch.sessionId,
+      );
 
       const passed =
-        arraysEqual(pickedFrozen?.capabilities?.mcpServers, ['kanban-mcp', 'search-mcp']) &&
-        arraysEqual(noneFrozen?.capabilities?.mcpServers, [FROZEN_MCP_SERVERS_NONE]) &&
-        arraysEqual(inheritFrozen?.capabilities?.mcpServers, [FROZEN_MCP_SERVERS_NONE]) &&
+        arraysEqual(pickedFrozen?.capabilities?.mcpServers, [
+          'kanban-mcp',
+          'search-mcp',
+        ]) &&
+        arraysEqual(noneFrozen?.capabilities?.mcpServers, [
+          FROZEN_MCP_SERVERS_NONE,
+        ]) &&
+        arraysEqual(inheritFrozen?.capabilities?.mcpServers, [
+          FROZEN_MCP_SERVERS_NONE,
+        ]) &&
         rejectedBlankEntry &&
         rejectedNonStringEntry;
 
@@ -1283,7 +1451,10 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     // Check 7 (#48): Trimmed zero-consumer U5 CliService wrappers must be absent
     // -------------------------------------------------------------------------
     try {
-      const cliServiceRecord = runtime.cliService as unknown as Record<string, unknown>;
+      const cliServiceRecord = runtime.cliService as unknown as Record<
+        string,
+        unknown
+      >;
       const trimmedMethods = [
         'createBunnySpace',
         'createBunnyAssignment',
@@ -1321,13 +1492,23 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     // non-coordinator refusal & #32 handoff pattern (with memory default-OFF)
     // -------------------------------------------------------------------------
     try {
-      const bunnyTools = await resolveBunnyNativeTools(runtime, bunnyMainSessionId);
+      const bunnyTools = await resolveBunnyNativeTools(
+        runtime,
+        bunnyMainSessionId,
+      );
       const spaceCreateTool = bunnyTools.get('bunny_task_space_create');
       const spaceGetTool = bunnyTools.get('bunny_task_space_get');
       const contextReadTool = bunnyTools.get('bunny_task_space_context_read');
       const contextWriteTool = bunnyTools.get('bunny_task_space_context_write');
-      if (!spaceCreateTool || !spaceGetTool || !contextReadTool || !contextWriteTool) {
-        throw new Error('Bunny native tool sources missing one or more bunny_task_space_* tools.');
+      if (
+        !spaceCreateTool ||
+        !spaceGetTool ||
+        !contextReadTool ||
+        !contextWriteTool
+      ) {
+        throw new Error(
+          'Bunny native tool sources missing one or more bunny_task_space_* tools.',
+        );
       }
 
       const projAlphaDir = path.join(workspaceDir, 'proj-alpha', 'demo-app');
@@ -1367,7 +1548,12 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       };
       const spaceAlphaId = createAlphaResp.space?.id ?? '';
       const spaceBetaId = createBetaResp.space?.id ?? '';
-      if (createAlpha.isError || createBeta.isError || !spaceAlphaId || !spaceBetaId) {
+      if (
+        createAlpha.isError ||
+        createBeta.isError ||
+        !spaceAlphaId ||
+        !spaceBetaId
+      ) {
         throw new Error(
           `bunny_task_space_create failed: alpha=${JSON.stringify(createAlpha.output)}, beta=${JSON.stringify(createBeta.output)}`,
         );
@@ -1390,15 +1576,23 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         role: 'coordinator',
         args: { space_id: spaceBetaId },
       });
-      const readAlpha0Resp = (readAlpha0.output.response ?? {}) as Record<string, unknown>;
-      const readBeta0Resp = (readBeta0.output.response ?? {}) as Record<string, unknown>;
+      const readAlpha0Resp = (readAlpha0.output.response ?? {}) as Record<
+        string,
+        unknown
+      >;
+      const readBeta0Resp = (readBeta0.output.response ?? {}) as Record<
+        string,
+        unknown
+      >;
       const alphaRev0 = String(readAlpha0Resp.revision ?? '');
       const alphaDir = String(readAlpha0Resp.directory ?? '');
       const betaRev0 = String(readBeta0Resp.revision ?? '');
       const betaDir = String(readBeta0Resp.directory ?? '');
 
-      const alphaConvention = '- Merge PRs with --merge; run verify:m2 before merge.';
-      const betaConvention = '- Beta repo uses independent staging branch only.';
+      const alphaConvention =
+        '- Merge PRs with --merge; run verify:m2 before merge.';
+      const betaConvention =
+        '- Beta repo uses independent staging branch only.';
       const writeAlpha1 = await executeOwnerNativeTool({
         tool: contextWriteTool,
         sessionId: bunnyMainSessionId,
@@ -1423,12 +1617,16 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
           revision: betaRev0,
         },
       });
-      const writeAlpha1Resp = (writeAlpha1.output.response ?? {}) as Record<string, unknown>;
+      const writeAlpha1Resp = (writeAlpha1.output.response ?? {}) as Record<
+        string,
+        unknown
+      >;
       const alphaRev1 = String(writeAlpha1Resp.revision ?? '');
 
       // Simulate user directly editing alpha's context.md on disk
       const alphaContextFile = path.join(alphaDir, 'context.md');
-      const userDirectEditLine = '- User direct edit: never write to T:\\ drive.';
+      const userDirectEditLine =
+        '- User direct edit: never write to T:\\ drive.';
       const beforeUserEdit = readFileSync(alphaContextFile, 'utf8');
       const afterUserEdit = beforeUserEdit.replace(
         alphaConvention,
@@ -1460,7 +1658,10 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
             readonly details?: {
               readonly provided_revision?: string;
               readonly current_revision?: string;
-              readonly current_sections?: readonly { heading?: string; content?: string }[];
+              readonly current_sections?: readonly {
+                heading?: string;
+                content?: string;
+              }[];
             };
           }
         | undefined;
@@ -1475,7 +1676,8 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         diskAfterStale === afterUserEdit;
 
       // Merge user's direct edit + Bunny's new convention and retry with current_revision
-      const bunnyMergedLine = '- Bunny follow-up: confirm zero vendor/minimax-code diff.';
+      const bunnyMergedLine =
+        '- Bunny follow-up: confirm zero vendor/minimax-code diff.';
       const mergedWrite = await executeOwnerNativeTool({
         tool: contextWriteTool,
         sessionId: bunnyMainSessionId,
@@ -1493,7 +1695,10 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
           revision: conflictRevision,
         },
       });
-      const mergedWriteResp = (mergedWrite.output.response ?? {}) as Record<string, unknown>;
+      const mergedWriteResp = (mergedWrite.output.response ?? {}) as Record<
+        string,
+        unknown
+      >;
       const diskAfterMerge = readFileSync(alphaContextFile, 'utf8');
       const mergePreservedBoth =
         !mergedWrite.isError &&
@@ -1513,77 +1718,98 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         role: 'worker',
         args: {
           space_id: spaceAlphaId,
-          sections: [{ heading: '## 约定', content: 'Unauthorized worker overwrite.' }],
+          sections: [
+            { heading: '## 约定', content: 'Unauthorized worker overwrite.' },
+          ],
           revision: mergedRev,
         },
       });
       const nonCoordError = nonCoordWrite.output.error as
-        | { readonly message?: string; readonly kind?: string; readonly code?: string }
+        | {
+            readonly message?: string;
+            readonly kind?: string;
+            readonly code?: string;
+          }
         | undefined;
       const diskAfterNonCoord = readFileSync(alphaContextFile, 'utf8');
       const nonCoordRefused =
         nonCoordWrite.isError &&
         typeof nonCoordError?.message === 'string' &&
-        /Only bunny sessions can manage worklines/u.test(nonCoordError.message) &&
+        /Only bunny sessions can manage worklines/u.test(
+          nonCoordError.message,
+        ) &&
         nonCoordError.code !== 'SPACE_CONTEXT_CONFLICT' &&
         diskAfterNonCoord === diskAfterMerge;
 
       // Same-basename repo isolation check across w1-space-alpha vs w1-space-beta:
       // verify BOTH project bindings via bunny_task_space_get AND context.md summaries.
-      const [readAlphaFinal, readBetaFinal, alphaGetBeforeHandoff, betaGetFinal] =
-        await Promise.all([
-          executeOwnerNativeTool({
-            tool: contextReadTool,
-            sessionId: bunnyMainSessionId,
-            workspaceDir,
-            agentName: 'bunny',
-            role: 'coordinator',
-            args: { space_id: spaceAlphaId },
-          }),
-          executeOwnerNativeTool({
-            tool: contextReadTool,
-            sessionId: bunnyMainSessionId,
-            workspaceDir,
-            agentName: 'bunny',
-            role: 'coordinator',
-            args: { space_id: spaceBetaId },
-          }),
-          executeOwnerNativeTool({
-            tool: spaceGetTool,
-            sessionId: bunnyMainSessionId,
-            workspaceDir,
-            agentName: 'bunny',
-            role: 'coordinator',
-            args: { space_id: spaceAlphaId },
-          }),
-          executeOwnerNativeTool({
-            tool: spaceGetTool,
-            sessionId: bunnyMainSessionId,
-            workspaceDir,
-            agentName: 'bunny',
-            role: 'coordinator',
-            args: { space_id: spaceBetaId },
-          }),
-        ]);
+      const [
+        readAlphaFinal,
+        readBetaFinal,
+        alphaGetBeforeHandoff,
+        betaGetFinal,
+      ] = await Promise.all([
+        executeOwnerNativeTool({
+          tool: contextReadTool,
+          sessionId: bunnyMainSessionId,
+          workspaceDir,
+          agentName: 'bunny',
+          role: 'coordinator',
+          args: { space_id: spaceAlphaId },
+        }),
+        executeOwnerNativeTool({
+          tool: contextReadTool,
+          sessionId: bunnyMainSessionId,
+          workspaceDir,
+          agentName: 'bunny',
+          role: 'coordinator',
+          args: { space_id: spaceBetaId },
+        }),
+        executeOwnerNativeTool({
+          tool: spaceGetTool,
+          sessionId: bunnyMainSessionId,
+          workspaceDir,
+          agentName: 'bunny',
+          role: 'coordinator',
+          args: { space_id: spaceAlphaId },
+        }),
+        executeOwnerNativeTool({
+          tool: spaceGetTool,
+          sessionId: bunnyMainSessionId,
+          workspaceDir,
+          agentName: 'bunny',
+          role: 'coordinator',
+          args: { space_id: spaceBetaId },
+        }),
+      ]);
       const alphaSummary = String(
-        ((readAlphaFinal.output.response ?? {}) as Record<string, unknown>).summary ?? '',
+        ((readAlphaFinal.output.response ?? {}) as Record<string, unknown>)
+          .summary ?? '',
       );
       const betaSummary = String(
-        ((readBetaFinal.output.response ?? {}) as Record<string, unknown>).summary ?? '',
+        ((readBetaFinal.output.response ?? {}) as Record<string, unknown>)
+          .summary ?? '',
       );
       const alphaProjects = (
-        ((alphaGetBeforeHandoff.output.response ?? {}) as { space?: { projects?: string[] } }).space
-          ?.projects ?? []
+        (
+          (alphaGetBeforeHandoff.output.response ?? {}) as {
+            space?: { projects?: string[] };
+          }
+        ).space?.projects ?? []
       ).map(normalizeComparablePath);
       const betaProjects = (
-        ((betaGetFinal.output.response ?? {}) as { space?: { projects?: string[] } }).space
-          ?.projects ?? []
+        (
+          (betaGetFinal.output.response ?? {}) as {
+            space?: { projects?: string[] };
+          }
+        ).space?.projects ?? []
       ).map(normalizeComparablePath);
       const projectBindingsIsolated =
         arraysEqual(alphaProjects, [normalizeComparablePath(projAlphaDir)]) &&
         arraysEqual(betaProjects, [normalizeComparablePath(projBetaDir)]) &&
         path.basename(projAlphaDir) === path.basename(projBetaDir) &&
-        normalizeComparablePath(projAlphaDir) !== normalizeComparablePath(projBetaDir);
+        normalizeComparablePath(projAlphaDir) !==
+          normalizeComparablePath(projBetaDir);
       const spaceIsolationOk =
         projectBindingsIsolated &&
         alphaDir !== betaDir &&
@@ -1616,14 +1842,24 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         }),
         runtime.host.apiHost.getSessionById(handoffDispatch.sessionId),
       ]);
-      const alphaDetailResp = (alphaDetail.output.response ?? {}) as Record<string, unknown>;
+      const alphaDetailResp = (alphaDetail.output.response ?? {}) as Record<
+        string,
+        unknown
+      >;
       const alphaSessions = Array.isArray(alphaDetailResp.sessions)
-        ? (alphaDetailResp.sessions as Array<{ id?: string; sessionId?: string }>)
+        ? (alphaDetailResp.sessions as Array<{
+            id?: string;
+            sessionId?: string;
+          }>)
         : [];
       const handoffLinkedToSpace = alphaSessions.some(
-        (s) => s.id === handoffDispatch.sessionId || s.sessionId === handoffDispatch.sessionId,
+        (s) =>
+          s.id === handoffDispatch.sessionId ||
+          s.sessionId === handoffDispatch.sessionId,
       );
-      const handoffGoal = readAssignmentTaskGoalFromBunnyDb(dataDir, handoffDispatch.sessionId) ?? '';
+      const handoffGoal =
+        readAssignmentTaskGoalFromBunnyDb(dataDir, handoffDispatch.sessionId) ??
+        '';
       const handoffProjectMatched =
         typeof handoffSession?.workspaceDir === 'string' &&
         normalizeComparablePath(handoffSession.workspaceDir) ===
@@ -1633,12 +1869,16 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
         countSubstringOccurrences(handoffGoal, userDirectEditLine) === 1 &&
         countSubstringOccurrences(handoffGoal, betaConvention) === 0;
       const bunnyMemoryDir = path.join(dataDir, 'bunny', 'memory');
-      const bunnyMemoryEntries = existsSync(bunnyMemoryDir) ? readdirSync(bunnyMemoryDir) : [];
+      const bunnyMemoryEntries = existsSync(bunnyMemoryDir)
+        ? readdirSync(bunnyMemoryDir)
+        : [];
       const addedBunnyMemoryEntries = bunnyMemoryEntries.filter(
         (entry) => !initialBunnyMemoryEntries.has(entry),
       );
-      const addedMemoriesDir = !initialMemoriesExisted && existsSync(path.join(dataDir, 'memories'));
-      const noImplicitMemoryFiles = addedBunnyMemoryEntries.length === 0 && !addedMemoriesDir;
+      const addedMemoriesDir =
+        !initialMemoriesExisted && existsSync(path.join(dataDir, 'memories'));
+      const noImplicitMemoryFiles =
+        addedBunnyMemoryEntries.length === 0 && !addedMemoriesDir;
 
       const passed =
         !writeAlpha1.isError &&
@@ -1691,7 +1931,8 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     // so caller-supplied --data-dir settings are never mutated).
     // -------------------------------------------------------------------------
     try {
-      const desktopBefore = runtime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      const desktopBefore =
+        runtime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
       const desktopDefaultOff =
         hasExplicitCallerDataDir ||
         (desktopBefore.bunny?.memory?.enabled === false &&
@@ -1768,7 +2009,10 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
     cfg.memory?.v2?.recallEnabled === false;
 
   try {
-    const toggleRoot = resolveIsolatedDataDir(undefined, `m2-mem-toggle-${randomUUID().slice(0, 8)}`);
+    const toggleRoot = resolveIsolatedDataDir(
+      undefined,
+      `m2-mem-toggle-${randomUUID().slice(0, 8)}`,
+    );
     mkdirSync(toggleRoot, { recursive: true });
     const toggleDataDir = mkdtempSync(path.join(toggleRoot, 'run-'));
     const toggleRuntime = await createTinyBunnyRuntimeHost({
@@ -1779,24 +2023,36 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       configTransform: withOfflineMockProvider,
     });
     try {
-      const beforeCfg = toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      const beforeCfg =
+        toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
       const freshDefaultOff = checkAllMemoryFlagsOff(beforeCfg);
       const toggleBunnyMemDir = path.join(toggleDataDir, 'bunny', 'memory');
       const toggleBunnyMemEntries = existsSync(toggleBunnyMemDir)
         ? readdirSync(toggleBunnyMemDir)
         : [];
       const toggleNoMemoryFiles =
-        toggleBunnyMemEntries.length === 0 && !existsSync(path.join(toggleDataDir, 'memories'));
+        toggleBunnyMemEntries.length === 0 &&
+        !existsSync(path.join(toggleDataDir, 'memories'));
 
-      await toggleRuntime.host.apiHost.updateConfig({ 'bunny.memory.enabled': true });
-      const afterEnable = toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      await toggleRuntime.host.apiHost.updateConfig({
+        'bunny.memory.enabled': true,
+      });
+      const afterEnable =
+        toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
       const optInEffective = afterEnable.bunny?.memory?.enabled === true;
 
-      await toggleRuntime.host.apiHost.updateConfig({ 'bunny.memory.enabled': false });
-      const afterDisable = toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      await toggleRuntime.host.apiHost.updateConfig({
+        'bunny.memory.enabled': false,
+      });
+      const afterDisable =
+        toggleRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
       const optOutEffective = afterDisable.bunny?.memory?.enabled === false;
 
-      const passed = freshDefaultOff && toggleNoMemoryFiles && optInEffective && optOutEffective;
+      const passed =
+        freshDefaultOff &&
+        toggleNoMemoryFiles &&
+        optInEffective &&
+        optOutEffective;
       recordCheck({
         id: 'w1-memory-opt-in-toggle',
         name: 'W1 (#40): Isolated desktop fresh default-OFF and explicit opt-in/off toggle roundtrip',
@@ -1824,7 +2080,10 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
   }
 
   try {
-    const cliRoot = resolveIsolatedDataDir(undefined, `m2-mem-cli-${randomUUID().slice(0, 8)}`);
+    const cliRoot = resolveIsolatedDataDir(
+      undefined,
+      `m2-mem-cli-${randomUUID().slice(0, 8)}`,
+    );
     mkdirSync(cliRoot, { recursive: true });
     const cliDataDir = mkdtempSync(path.join(cliRoot, 'run-'));
     const cliRuntime = await createTinyBunnyRuntimeHost({
@@ -1835,12 +2094,16 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
       configTransform: withOfflineMockProvider,
     });
     try {
-      const cliCfg = cliRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
+      const cliCfg =
+        cliRuntime.host.apiHost.configGetter() as TinyBunnyRuntimeConfig;
       const cliAllOff = checkAllMemoryFlagsOff(cliCfg);
       const cliBunnyMemDir = path.join(cliDataDir, 'bunny', 'memory');
-      const cliBunnyMemEntries = existsSync(cliBunnyMemDir) ? readdirSync(cliBunnyMemDir) : [];
+      const cliBunnyMemEntries = existsSync(cliBunnyMemDir)
+        ? readdirSync(cliBunnyMemDir)
+        : [];
       const cliNoMemoryFiles =
-        cliBunnyMemEntries.length === 0 && !existsSync(path.join(cliDataDir, 'memories'));
+        cliBunnyMemEntries.length === 0 &&
+        !existsSync(path.join(cliDataDir, 'memories'));
       const passed = cliAllOff && cliNoMemoryFiles;
       recordCheck({
         id: 'w1-memory-default-off-cli',
@@ -1892,7 +2155,9 @@ export async function runM2Verify(options: M2VerifyOptions = {}): Promise<M2Veri
   return report;
 }
 
-async function consumeStreamWithDeadline<T extends { readonly dataJson?: string }>(
+async function consumeStreamWithDeadline<
+  T extends { readonly dataJson?: string },
+>(
   source: AsyncIterable<T> | Iterable<T>,
   deadlineMs: number,
   onTimeout: () => Promise<void>,
@@ -1969,7 +2234,10 @@ function parseBenchEnvModels(raw: string | undefined): string[] {
   return models;
 }
 
-function normalizeCustomBenchModelRef(raw: string | undefined, fallbackModelId: string): {
+function normalizeCustomBenchModelRef(
+  raw: string | undefined,
+  fallbackModelId: string,
+): {
   readonly qualified: string;
   readonly modelId: string;
 } {
@@ -2033,13 +2301,18 @@ function resolveBenchBackendFromEnv(): {
   readonly skipReason?: string;
 } {
   const minimaxKey = process.env.MINIMAX_API_KEY?.trim() || '';
-  const explicitTinyBunnyBaseUrl = process.env.TINY_BUNNY_OPENAI_BASE_URL?.trim() || '';
-  const rawCustomBaseUrl = explicitTinyBunnyBaseUrl || process.env.OPENAI_BASE_URL?.trim() || '';
+  const explicitTinyBunnyBaseUrl =
+    process.env.TINY_BUNNY_OPENAI_BASE_URL?.trim() || '';
+  const rawCustomBaseUrl =
+    explicitTinyBunnyBaseUrl || process.env.OPENAI_BASE_URL?.trim() || '';
   const rawEnvModels = parseBenchEnvModels(process.env.TINY_BUNNY_OPENAI_MODEL);
   const normalizedEnvModels: string[] = [];
   for (const rawModel of rawEnvModels) {
     try {
-      const normalized = normalizeCustomBenchModelRef(rawModel, rawModel).modelId;
+      const normalized = normalizeCustomBenchModelRef(
+        rawModel,
+        rawModel,
+      ).modelId;
       if (normalized) normalizedEnvModels.push(normalized);
     } catch {
       // Skip malformed custom_provider:* entries in TINY_BUNNY_OPENAI_MODEL.
@@ -2051,7 +2324,10 @@ function resolveBenchBackendFromEnv(): {
   let validatedCustomBaseUrl = '';
   if (rawCustomBaseUrl) {
     try {
-      validatedCustomBaseUrl = validateProviderBaseUrl(rawCustomBaseUrl, 'TINY_BUNNY_OPENAI_BASE_URL');
+      validatedCustomBaseUrl = validateProviderBaseUrl(
+        rawCustomBaseUrl,
+        'TINY_BUNNY_OPENAI_BASE_URL',
+      );
     } catch {
       validatedCustomBaseUrl = '';
     }
@@ -2059,9 +2335,13 @@ function resolveBenchBackendFromEnv(): {
   const customApiKey =
     process.env.TINY_BUNNY_OPENAI_API_KEY?.trim() ||
     process.env.OPENAI_API_KEY?.trim() ||
-    (validatedCustomBaseUrl && isLoopbackUrl(validatedCustomBaseUrl) ? 'local-byok' : '');
+    (validatedCustomBaseUrl && isLoopbackUrl(validatedCustomBaseUrl)
+      ? 'local-byok'
+      : '');
 
-  const customReady = Boolean(validatedCustomBaseUrl && customModel && customApiKey);
+  const customReady = Boolean(
+    validatedCustomBaseUrl && customModel && customApiKey,
+  );
 
   // Prefer explicit TINY_BUNNY_OPENAI_BASE_URL + TINY_BUNNY_OPENAI_MODEL when set.
   if (explicitTinyBunnyBaseUrl && customReady) {
@@ -2126,13 +2406,18 @@ async function runSingleBenchWish(input: {
   let resolvedBunnyModel = input.bunnyModel;
   let resolvedPlannerModel = input.plannerModel;
   let resolvedWorkerModel = input.workerModel;
-  let configTransform: ((config: TinyBunnyRuntimeConfig) => TinyBunnyRuntimeConfig) | undefined;
+  let configTransform:
+    | ((config: TinyBunnyRuntimeConfig) => TinyBunnyRuntimeConfig)
+    | undefined;
 
   let runtime: TinyBunnyRuntimeHost | undefined;
   let mainSessionId = '';
   try {
     if (input.backend.kind === 'custom-openai') {
-      const bunnyRef = normalizeCustomBenchModelRef(input.bunnyModel, input.backend.defaultModelId);
+      const bunnyRef = normalizeCustomBenchModelRef(
+        input.bunnyModel,
+        input.backend.defaultModelId,
+      );
       const plannerRef = normalizeCustomBenchModelRef(
         input.plannerModel,
         input.backend.defaultModelId,
@@ -2169,7 +2454,9 @@ async function runSingleBenchWish(input: {
               apiKey: customBackend.apiKey,
               authMode: 'api-key',
             },
-            models: Object.fromEntries(modelIds.map((m) => [m, { name: m, reasoning: true }])),
+            models: Object.fromEntries(
+              modelIds.map((m) => [m, { name: m, reasoning: true }]),
+            ),
           },
         },
       });
@@ -2183,8 +2470,12 @@ async function runSingleBenchWish(input: {
       defaultTaskAgent,
       enablePtc: true,
       models: {
-        ...(resolvedPlannerModel ? { planner: { model: resolvedPlannerModel } } : {}),
-        ...(resolvedWorkerModel ? { worker: { model: resolvedWorkerModel } } : {}),
+        ...(resolvedPlannerModel
+          ? { planner: { model: resolvedPlannerModel } }
+          : {}),
+        ...(resolvedWorkerModel
+          ? { worker: { model: resolvedWorkerModel } }
+          : {}),
       },
       ...(configTransform ? { configTransform } : {}),
     });
@@ -2217,26 +2508,45 @@ async function runSingleBenchWish(input: {
       turnId: `bench-${input.id}-${randomUUID().slice(0, 6)}`,
     });
     if (!opened.ok) {
-      throw new Error(`sendMessage failed (${opened.status}): ${opened.body.message}`);
+      throw new Error(
+        `sendMessage failed (${opened.status}): ${opened.body.message}`,
+      );
     }
     const activeRuntime = runtime;
     await consumeStreamWithDeadline(opened.source, deadline, async () => {
-      await activeRuntime.cliService.abortSession({ id: mainSessionId }).catch(() => undefined);
+      await activeRuntime.cliService
+        .abortSession({ id: mainSessionId })
+        .catch(() => undefined);
     });
 
-    let openAssignments = await runtime.cliService.listBunnyOpenAssignments(agentName, 20);
+    let openAssignments = await runtime.cliService.listBunnyOpenAssignments(
+      agentName,
+      20,
+    );
     while (openAssignments.length > 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 2_000));
-      openAssignments = await runtime.cliService.listBunnyOpenAssignments(agentName, 20);
+      openAssignments = await runtime.cliService.listBunnyOpenAssignments(
+        agentName,
+        20,
+      );
     }
 
-    const dispatched = await runtime.cliService.listDispatchedTaskSessions([mainSessionId], 20);
-    const messages = await runtime.cliService.getMessages({ id: mainSessionId, limit: 10 });
+    const dispatched = await runtime.cliService.listDispatchedTaskSessions(
+      [mainSessionId],
+      20,
+    );
+    const messages = await runtime.cliService.getMessages({
+      id: mainSessionId,
+      limit: 10,
+    });
     const latestAssistant = [...(messages.messages ?? [])]
       .reverse()
       .find((m) => m.role === 'assistant' && m.msgContent?.trim());
 
-    const sessionIds = [mainSessionId, ...dispatched.map((task) => task.sessionId)];
+    const sessionIds = [
+      mainSessionId,
+      ...dispatched.map((task) => task.sessionId),
+    ];
     const tokens = readSessionTokenTotalsFromDb(caseDataDir, sessionIds);
 
     return {
@@ -2252,8 +2562,12 @@ async function runSingleBenchWish(input: {
       totalCacheWriteTokens: tokens.cacheWriteTokens,
       totalTokens: tokens.totalTokens,
       llmCalls: tokens.callCount,
-      succeeded: openAssignments.length === 0 && Boolean(latestAssistant?.msgContent?.trim()),
-      assistantPreview: (latestAssistant?.msgContent ?? '').trim().slice(0, 200),
+      succeeded:
+        openAssignments.length === 0 &&
+        Boolean(latestAssistant?.msgContent?.trim()),
+      assistantPreview: (latestAssistant?.msgContent ?? '')
+        .trim()
+        .slice(0, 200),
     };
   } catch (error) {
     let dispatchedAgents: string[] = [];
@@ -2307,7 +2621,10 @@ async function runSingleBenchWish(input: {
 export async function runM2OnlineBenchmark(
   options: M2OnlineBenchOptions = {},
 ): Promise<M2OnlineBenchReport> {
-  const dataDir = resolveIsolatedDataDir(options.dataDir, `m2-bench-${randomUUID().slice(0, 8)}`);
+  const dataDir = resolveIsolatedDataDir(
+    options.dataDir,
+    `m2-bench-${randomUUID().slice(0, 8)}`,
+  );
   const resolved = resolveBenchBackendFromEnv();
   if (!resolved.backend) {
     const skippedReport: M2OnlineBenchReport = {
@@ -2320,7 +2637,11 @@ export async function runM2OnlineBenchmark(
     if (options.jsonOut) {
       const outPath = path.resolve(options.jsonOut);
       mkdirSync(path.dirname(outPath), { recursive: true });
-      writeFileSync(outPath, `${JSON.stringify(skippedReport, null, 2)}\n`, 'utf8');
+      writeFileSync(
+        outPath,
+        `${JSON.stringify(skippedReport, null, 2)}\n`,
+        'utf8',
+      );
     }
     return skippedReport;
   }

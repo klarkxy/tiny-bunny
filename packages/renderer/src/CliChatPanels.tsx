@@ -1,26 +1,30 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { BarChart3, RefreshCw, X } from 'lucide-react'
-import type { CliChatBridge, CliUsageSummary, ConversationId } from '@tiny-bunny/shared-contract'
+import type {
+  CliChatBridge,
+  CliUsageSummary,
+  ConversationId,
+} from '@tiny-bunny/shared-contract';
+import { BarChart3, RefreshCw, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
-export type CliChatDrawerTab = 'usage'
+export type CliChatDrawerTab = 'usage';
 
 function formatCount(n: number): string {
-  return Number.isFinite(n) ? n.toLocaleString('zh-CN') : '0'
+  return Number.isFinite(n) ? n.toLocaleString('zh-CN') : '0';
 }
 
 /** Never fabricate $0 when costUsd is omitted. */
 function formatCostUsd(costUsd?: number): string {
-  if (typeof costUsd !== 'number' || !Number.isFinite(costUsd)) return '未知'
-  if (costUsd === 0) return '$0.0000'
-  return costUsd < 0.0001 ? '< $0.0001' : `$${costUsd.toFixed(4)}`
+  if (typeof costUsd !== 'number' || !Number.isFinite(costUsd)) return '未知';
+  if (costUsd === 0) return '$0.0000';
+  return costUsd < 0.0001 ? '< $0.0001' : `$${costUsd.toFixed(4)}`;
 }
 
 export interface CliChatDrawerProps {
-  readonly tab: CliChatDrawerTab
-  readonly onClose: () => void
-  readonly conversationId: ConversationId
-  readonly cliChat?: CliChatBridge
-  readonly onNotify?: (message: string) => void
+  readonly tab: CliChatDrawerTab;
+  readonly onClose: () => void;
+  readonly conversationId: ConversationId;
+  readonly cliChat?: CliChatBridge;
+  readonly onNotify?: (message: string) => void;
 }
 
 export function CliChatDrawer({
@@ -30,41 +34,43 @@ export function CliChatDrawer({
   cliChat,
   onNotify,
 }: CliChatDrawerProps) {
-  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
-  const [usage, setUsage] = useState<CliUsageSummary | null>(null)
-  const [usageLoading, setUsageLoading] = useState(false)
-  const [usageError, setUsageError] = useState<string | null>(null)
-  const usageSeqRef = useRef(0)
+  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  );
+  const [usage, setUsage] = useState<CliUsageSummary | null>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [usageError, setUsageError] = useState<string | null>(null);
+  const usageSeqRef = useRef(0);
 
   const loadUsage = useCallback(async () => {
     if (!cliChat) {
-      setUsage(null)
-      setUsageError('当前未连接到核心服务，无法读取实时用量。')
-      return
+      setUsage(null);
+      setUsageError('当前未连接到核心服务，无法读取实时用量。');
+      return;
     }
-    const seq = ++usageSeqRef.current
-    setUsageLoading(true)
-    setUsageError(null)
+    const seq = ++usageSeqRef.current;
+    setUsageLoading(true);
+    setUsageError(null);
     try {
-      const next = await cliChat.getUsage(conversationId)
-      if (seq !== usageSeqRef.current) return
-      setUsage(next)
-      setUsageError(null)
+      const next = await cliChat.getUsage(conversationId);
+      if (seq !== usageSeqRef.current) return;
+      setUsage(next);
+      setUsageError(null);
     } catch (err) {
-      if (seq !== usageSeqRef.current) return
-      const msg = err instanceof Error ? err.message : '读取用量失败'
-      setUsageError(msg)
-      setBanner({ ok: false, text: msg })
-      onNotify?.(msg)
+      if (seq !== usageSeqRef.current) return;
+      const msg = err instanceof Error ? err.message : '读取用量失败';
+      setUsageError(msg);
+      setBanner({ ok: false, text: msg });
+      onNotify?.(msg);
     } finally {
-      if (seq === usageSeqRef.current) setUsageLoading(false)
+      if (seq === usageSeqRef.current) setUsageLoading(false);
     }
-  }, [cliChat, conversationId, onNotify])
+  }, [cliChat, conversationId, onNotify]);
 
   useEffect(() => {
-    setBanner(null)
-    if (tab === 'usage') void loadUsage()
-  }, [tab, loadUsage])
+    setBanner(null);
+    if (tab === 'usage') void loadUsage();
+  }, [tab, loadUsage]);
 
   return (
     <aside className="cli-chat-drawer" aria-label="用量统计">
@@ -152,7 +158,9 @@ export function CliChatDrawer({
                 {usage.outputTokensPerSecond !== undefined && (
                   <div className="usage-stat">
                     <small>输出速度</small>
-                    <strong>{usage.outputTokensPerSecond.toFixed(1)} / 秒</strong>
+                    <strong>
+                      {usage.outputTokensPerSecond.toFixed(1)} / 秒
+                    </strong>
                   </div>
                 )}
                 {usage.totals.cacheReadTokens !== undefined && (
@@ -164,7 +172,9 @@ export function CliChatDrawer({
                 {usage.totals.cacheWriteTokens !== undefined && (
                   <div className="usage-stat">
                     <small>缓存写入</small>
-                    <strong>{formatCount(usage.totals.cacheWriteTokens)}</strong>
+                    <strong>
+                      {formatCount(usage.totals.cacheWriteTokens)}
+                    </strong>
                   </div>
                 )}
               </div>
@@ -179,7 +189,8 @@ export function CliChatDrawer({
                   </div>
                   {usage.quota.resetsAt && (
                     <small>
-                      重置时间：{usage.quota.resetsAt.slice(0, 16).replace('T', ' ')}
+                      重置时间：
+                      {usage.quota.resetsAt.slice(0, 16).replace('T', ' ')}
                     </small>
                   )}
                 </div>
@@ -193,14 +204,20 @@ export function CliChatDrawer({
                   <p className="account-hint">本段还没有产生模型调用记录。</p>
                 ) : (
                   <div className="provider-list">
-                    {usage.byModel.map(row => (
-                      <div key={`${row.providerId}:${row.modelId}`} className="provider-item">
+                    {usage.byModel.map((row) => (
+                      <div
+                        key={`${row.providerId}:${row.modelId}`}
+                        className="provider-item"
+                      >
                         <div className="provider-item-head">
                           <strong className="truncate">{row.modelId}</strong>
-                          <small className="provider-badge ml-auto">{row.providerId}</small>
+                          <small className="provider-badge ml-auto">
+                            {row.providerId}
+                          </small>
                         </div>
                         <small>
-                          输入 {formatCount(row.inputTokens)} · 输出 {formatCount(row.outputTokens)}
+                          输入 {formatCount(row.inputTokens)} · 输出{' '}
+                          {formatCount(row.outputTokens)}
                           {row.cacheReadTokens !== undefined
                             ? ` · 缓存读 ${formatCount(row.cacheReadTokens)}`
                             : ''}
@@ -218,5 +235,5 @@ export function CliChatDrawer({
         </div>
       </div>
     </aside>
-  )
+  );
 }

@@ -6,7 +6,13 @@ import { Readable } from 'node:stream';
 
 import { HttpError } from './validation.js';
 
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
 const REMOTE_SKILL_DNS_TIMEOUT_MS = 5_000;
 const REMOTE_SKILL_REQUEST_TIMEOUT_MS = 30_000;
 const REMOTE_SKILL_MAX_REDIRECTS = 5;
@@ -92,18 +98,28 @@ function stripZoneIdentifier(raw: string): string {
   return idx >= 0 ? raw.slice(0, idx) : raw;
 }
 
-function parseIpv4Octets(ip: string): readonly [number, number, number, number] | null {
+function parseIpv4Octets(
+  ip: string,
+): readonly [number, number, number, number] | null {
   if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u.test(ip)) {
     return null;
   }
   const parts = ip.split('.').map((p) => Number(p));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+  if (
+    parts.length !== 4 ||
+    parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
+  ) {
     return null;
   }
   return parts as unknown as readonly [number, number, number, number];
 }
 
-export function isPrivateIpv4Octets(a: number, b: number, c: number, _d: number): boolean {
+export function isPrivateIpv4Octets(
+  a: number,
+  b: number,
+  c: number,
+  _d: number,
+): boolean {
   // 0.0.0.0/8 (unspecified / "this" network), 10.0.0.0/8 (RFC 1918), 127.0.0.0/8 (loopback)
   if (a === 0 || a === 10 || a === 127) return true;
   // 100.64.0.0/10 (RFC 6598 CGNAT)
@@ -136,19 +152,24 @@ export function isPrivateIpv4(ip: string): boolean {
  */
 export function parseIpv6ToHextets(
   raw: string,
-): readonly [number, number, number, number, number, number, number, number] | null {
+):
+  | readonly [number, number, number, number, number, number, number, number]
+  | null {
   const cleaned = stripZoneIdentifier(stripBrackets(raw.trim().toLowerCase()));
   if (!cleaned) return null;
 
   const doubleColonParts = cleaned.split('::');
   if (doubleColonParts.length > 2) return null;
 
-  const parseSegmentList = (segmentStr: string, allowTrailingIpv4: boolean): number[] | null => {
+  const parseSegmentList = (
+    segmentStr: string,
+    allowTrailingIpv4: boolean,
+  ): number[] | null => {
     if (!segmentStr) return [];
     const tokens = segmentStr.split(':');
     const out: number[] = [];
     for (let i = 0; i < tokens.length; i += 1) {
-      const token = tokens[i]!;
+      const token = tokens[i];
       if (!token) return null;
       if (token.includes('.')) {
         if (!allowTrailingIpv4 || i !== tokens.length - 1) return null;
@@ -164,8 +185,10 @@ export function parseIpv6ToHextets(
   };
 
   if (doubleColonParts.length === 1) {
-    const hextets = parseSegmentList(doubleColonParts[0]!, true);
-    if (!hextets || hextets.length !== 8) return null;
+    const firstPart = doubleColonParts[0];
+    if (firstPart === undefined) return null;
+    const hextets = parseSegmentList(firstPart, true);
+    if (hextets?.length !== 8) return null;
     return hextets as unknown as readonly [
       number,
       number,
@@ -178,8 +201,9 @@ export function parseIpv6ToHextets(
     ];
   }
 
-  const leftStr = doubleColonParts[0]!;
-  const rightStr = doubleColonParts[1]!;
+  const leftStr = doubleColonParts[0];
+  const rightStr = doubleColonParts[1];
+  if (leftStr === undefined || rightStr === undefined) return null;
   // Dotted IPv4 form is only legal at the very end of an IPv6 literal, never left of `::`.
   const left = parseSegmentList(leftStr, false);
   const right = parseSegmentList(rightStr, true);
@@ -240,15 +264,34 @@ export function isPrivateOrDisallowedIpv6(raw: string): boolean {
   }
 
   const embeddedTailIsPrivate = (): boolean =>
-    isPrivateIpv4Octets((h6 >> 8) & 0xff, h6 & 0xff, (h7 >> 8) & 0xff, h7 & 0xff);
+    isPrivateIpv4Octets(
+      (h6 >> 8) & 0xff,
+      h6 & 0xff,
+      (h7 >> 8) & 0xff,
+      h7 & 0xff,
+    );
 
   // IPv4-mapped IPv6 (::ffff:0:0/96) — covers both dotted-quad and hex-pair forms
-  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+  if (
+    h0 === 0 &&
+    h1 === 0 &&
+    h2 === 0 &&
+    h3 === 0 &&
+    h4 === 0 &&
+    h5 === 0xffff
+  ) {
     return embeddedTailIsPrivate();
   }
 
   // IPv4-translated IPv6 (::ffff:0:0:0/96, RFC 2765)
-  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+  if (
+    h0 === 0 &&
+    h1 === 0 &&
+    h2 === 0 &&
+    h3 === 0 &&
+    h4 === 0xffff &&
+    h5 === 0
+  ) {
     return embeddedTailIsPrivate();
   }
 
@@ -273,7 +316,14 @@ export function isPrivateOrDisallowedIpv6(raw: string): boolean {
 
   // 6to4 (2002::/16) with embedded private IPv4 in h1..h2
   if (h0 === 0x2002) {
-    if (isPrivateIpv4Octets((h1 >> 8) & 0xff, h1 & 0xff, (h2 >> 8) & 0xff, h2 & 0xff)) {
+    if (
+      isPrivateIpv4Octets(
+        (h1 >> 8) & 0xff,
+        h1 & 0xff,
+        (h2 >> 8) & 0xff,
+        h2 & 0xff,
+      )
+    ) {
       return true;
     }
   }
@@ -297,10 +347,9 @@ export function isPrivateOrDisallowedIpv6(raw: string): boolean {
 }
 
 export function isLoopbackHost(hostname: string): boolean {
-  const lower = stripZoneIdentifier(stripBrackets(hostname.trim().toLowerCase())).replace(
-    /\.+$/u,
-    '',
-  );
+  const lower = stripZoneIdentifier(
+    stripBrackets(hostname.trim().toLowerCase()),
+  ).replace(/\.+$/u, '');
   if (lower === 'localhost') return true;
   const ipVersion = isIP(lower);
   if (ipVersion === 4) {
@@ -342,8 +391,16 @@ export function isPrivateOrDisallowedHost(hostname: string): boolean {
   // Domain name rules only: never reject public domains such as `fcode.example.org`.
   const normalizedDomain = zoneStripped.replace(/\.+$/u, '');
   if (!normalizedDomain) return true;
-  if (normalizedDomain === 'localhost' || normalizedDomain.endsWith('.localhost')) return true;
-  if (normalizedDomain.endsWith('.local') || normalizedDomain.endsWith('.internal')) return true;
+  if (
+    normalizedDomain === 'localhost' ||
+    normalizedDomain.endsWith('.localhost')
+  )
+    return true;
+  if (
+    normalizedDomain.endsWith('.local') ||
+    normalizedDomain.endsWith('.internal')
+  )
+    return true;
   return false;
 }
 
@@ -367,22 +424,30 @@ export async function defaultRemoteSkillDnsLookup(
     }, timeoutMs);
     timer.unref?.();
 
-    dnsLookupCallback(hostname, { all: true, verbatim: true }, (err, addresses) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (err) {
-        reject(err);
-        return;
-      }
-      const list: ResolvedSkillHostAddress[] = [];
-      for (const entry of addresses ?? []) {
-        if (entry && typeof entry.address === 'string' && (entry.family === 4 || entry.family === 6)) {
-          list.push({ address: entry.address, family: entry.family });
+    dnsLookupCallback(
+      hostname,
+      { all: true, verbatim: true },
+      (err, addresses) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) {
+          reject(err);
+          return;
         }
-      }
-      resolve(list);
-    });
+        const list: ResolvedSkillHostAddress[] = [];
+        for (const entry of addresses ?? []) {
+          if (
+            entry &&
+            typeof entry.address === 'string' &&
+            (entry.family === 4 || entry.family === 6)
+          ) {
+            list.push({ address: entry.address, family: entry.family });
+          }
+        }
+        resolve(list);
+      },
+    );
   });
 }
 
@@ -392,23 +457,38 @@ function classifyDnsError(error: unknown): HttpError {
       ? ((error as { code: string }).code ?? '').toUpperCase()
       : '';
   if (code === 'ETIMEOUT' || code === 'EAI_AGAIN' || code === 'ESERVFAIL') {
-    return new HttpError(502, 'SKILL_URL_DNS_FAILED', REMOTE_SKILL_URL_MESSAGES.dnsTimeout);
+    return new HttpError(
+      502,
+      'SKILL_URL_DNS_FAILED',
+      REMOTE_SKILL_URL_MESSAGES.dnsTimeout,
+    );
   }
-  return new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.dnsUnresolvable);
+  return new HttpError(
+    400,
+    'INVALID_SKILL_URL',
+    REMOTE_SKILL_URL_MESSAGES.dnsUnresolvable,
+  );
 }
 
 /**
  * Unwraps an upstream `LOCAL_SKILL_HUB_REMOTE_DOWNLOAD_FAILED` (or `error.cause` chain)
  * produced when `createSafeRemoteSkillFetch` rejects a redirect hop or DNS lookup.
  */
-export function mapWrappedRemoteSkillUrlError(error: unknown): HttpError | null {
+export function mapWrappedRemoteSkillUrlError(
+  error: unknown,
+): HttpError | null {
   const seen = new Set<unknown>();
   let cursor: unknown = error;
-  for (let depth = 0; depth < 5 && cursor && typeof cursor === 'object' && !seen.has(cursor); depth += 1) {
+  for (
+    let depth = 0;
+    depth < 5 && cursor && typeof cursor === 'object' && !seen.has(cursor);
+    depth += 1
+  ) {
     seen.add(cursor);
     if (
       cursor instanceof HttpError &&
-      (cursor.code === 'INVALID_SKILL_URL' || cursor.code === 'SKILL_URL_DNS_FAILED')
+      (cursor.code === 'INVALID_SKILL_URL' ||
+        cursor.code === 'SKILL_URL_DNS_FAILED')
     ) {
       return cursor;
     }
@@ -417,14 +497,23 @@ export function mapWrappedRemoteSkillUrlError(error: unknown): HttpError | null 
 
   const record = error as { code?: unknown; message?: unknown } | undefined;
   const code = typeof record?.code === 'string' ? record.code.trim() : '';
-  const message = typeof record?.message === 'string' ? record.message.trim() : '';
+  const message =
+    typeof record?.message === 'string' ? record.message.trim() : '';
   if (code !== 'LOCAL_SKILL_HUB_REMOTE_DOWNLOAD_FAILED' || !message) {
     return null;
   }
   if (message.includes(REMOTE_SKILL_URL_MESSAGES.dnsTimeout)) {
-    return new HttpError(502, 'SKILL_URL_DNS_FAILED', REMOTE_SKILL_URL_MESSAGES.dnsTimeout);
+    return new HttpError(
+      502,
+      'SKILL_URL_DNS_FAILED',
+      REMOTE_SKILL_URL_MESSAGES.dnsTimeout,
+    );
   }
-  if (INVALID_SKILL_URL_POLICY_MESSAGES.some((policyMsg) => message.includes(policyMsg))) {
+  if (
+    INVALID_SKILL_URL_POLICY_MESSAGES.some((policyMsg) =>
+      message.includes(policyMsg),
+    )
+  ) {
     return new HttpError(400, 'INVALID_SKILL_URL', message);
   }
   return null;
@@ -435,8 +524,12 @@ export async function validateRemoteSkillUrl(
   options: ValidateRemoteSkillUrlOptions = {},
 ): Promise<ValidatedRemoteSkillUrl> {
   const trimmed = rawUrl.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || /\s/u.test(trimmed)) {
-    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.invalidCharacters);
+  if (!trimmed || hasControlChar(trimmed) || /\s/u.test(trimmed)) {
+    throw new HttpError(
+      400,
+      'INVALID_SKILL_URL',
+      REMOTE_SKILL_URL_MESSAGES.invalidCharacters,
+    );
   }
   if (
     /^[a-zA-Z]:[\\/]/u.test(trimmed) ||
@@ -444,27 +537,46 @@ export async function validateRemoteSkillUrl(
     trimmed.startsWith('\\') ||
     trimmed.toLowerCase().startsWith('file:')
   ) {
-    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.localFilePath);
+    throw new HttpError(
+      400,
+      'INVALID_SKILL_URL',
+      REMOTE_SKILL_URL_MESSAGES.localFilePath,
+    );
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.invalidUrl);
+    throw new HttpError(
+      400,
+      'INVALID_SKILL_URL',
+      REMOTE_SKILL_URL_MESSAGES.invalidUrl,
+    );
   }
   if (parsed.username || parsed.password) {
-    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.embeddedCredentials);
+    throw new HttpError(
+      400,
+      'INVALID_SKILL_URL',
+      REMOTE_SKILL_URL_MESSAGES.embeddedCredentials,
+    );
   }
 
-  const allowLocalTest = process.env.TINY_BUNNY_ALLOW_LOCAL_SKILL_TEST_URL === '1';
+  const allowLocalTest =
+    process.env.TINY_BUNNY_ALLOW_LOCAL_SKILL_TEST_URL === '1';
   const resolvedAddresses: ResolvedSkillHostAddress[] = [];
 
   if (parsed.protocol === 'https:') {
     if (!allowLocalTest) {
       if (isPrivateOrDisallowedHost(parsed.hostname)) {
-        throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.privateOrDisallowedHost);
+        throw new HttpError(
+          400,
+          'INVALID_SKILL_URL',
+          REMOTE_SKILL_URL_MESSAGES.privateOrDisallowedHost,
+        );
       }
-      const unbracketed = stripZoneIdentifier(stripBrackets(parsed.hostname.trim().toLowerCase()));
+      const unbracketed = stripZoneIdentifier(
+        stripBrackets(parsed.hostname.trim().toLowerCase()),
+      );
       const ipVersion = isIP(unbracketed);
       if (ipVersion === 4 || ipVersion === 6) {
         resolvedAddresses.push({ address: unbracketed, family: ipVersion });
@@ -477,27 +589,49 @@ export async function validateRemoteSkillUrl(
           throw classifyDnsError(error);
         }
         if (!addresses || addresses.length === 0) {
-          throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.dnsUnresolvable);
+          throw new HttpError(
+            400,
+            'INVALID_SKILL_URL',
+            REMOTE_SKILL_URL_MESSAGES.dnsUnresolvable,
+          );
         }
         for (const addr of addresses) {
           if (!addr?.address || isPrivateOrDisallowedHost(addr.address)) {
-            throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.privateOrDisallowedHost);
+            throw new HttpError(
+              400,
+              'INVALID_SKILL_URL',
+              REMOTE_SKILL_URL_MESSAGES.privateOrDisallowedHost,
+            );
           }
-          resolvedAddresses.push({ address: addr.address, family: addr.family });
+          resolvedAddresses.push({
+            address: addr.address,
+            family: addr.family,
+          });
         }
       }
     }
-  } else if (parsed.protocol === 'http:' && allowLocalTest && isLoopbackHost(parsed.hostname)) {
+  } else if (
+    parsed.protocol === 'http:' &&
+    allowLocalTest &&
+    isLoopbackHost(parsed.hostname)
+  ) {
     // Allowed strictly under explicit test environment variable for offline verification stubs.
   } else {
-    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.httpsOnly);
+    throw new HttpError(
+      400,
+      'INVALID_SKILL_URL',
+      REMOTE_SKILL_URL_MESSAGES.httpsOnly,
+    );
   }
 
-  const safeLabel = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/u, '') || parsed.origin;
+  const safeLabel =
+    `${parsed.origin}${parsed.pathname}`.replace(/\/+$/u, '') || parsed.origin;
   return { url: trimmed, sourceLabel: safeLabel, resolvedAddresses };
 }
 
-function normalizeHeadersToRecord(headersInit?: RequestInit['headers']): Record<string, string> {
+function normalizeHeadersToRecord(
+  headersInit?: RequestInit['headers'],
+): Record<string, string> {
   const out: Record<string, string> = {};
   if (!headersInit) return out;
   const headers = new Headers(headersInit);
@@ -529,11 +663,15 @@ export function createPinnedSkillLookup(
   return (_host, lookupOptions, callback) => {
     let requestedFamily: 0 | 4 | 6 = 0;
     if (typeof lookupOptions === 'number') {
-      if (lookupOptions === 4 || lookupOptions === 6) requestedFamily = lookupOptions;
+      if (lookupOptions === 4 || lookupOptions === 6)
+        requestedFamily = lookupOptions;
     } else if (typeof lookupOptions === 'object' && lookupOptions !== null) {
       if (lookupOptions.family === 4 || lookupOptions.family === 'IPv4') {
         requestedFamily = 4;
-      } else if (lookupOptions.family === 6 || lookupOptions.family === 'IPv6') {
+      } else if (
+        lookupOptions.family === 6 ||
+        lookupOptions.family === 'IPv6'
+      ) {
         requestedFamily = 6;
       }
     }
@@ -544,23 +682,34 @@ export function createPinnedSkillLookup(
         : resolvedAddresses;
 
     if (candidates.length === 0) {
-      const notFoundErr = Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), {
-        code: 'ENOTFOUND',
-        errno: -3008,
-        syscall: 'getaddrinfo',
-        hostname,
-      });
+      const notFoundErr = Object.assign(
+        new Error(`getaddrinfo ENOTFOUND ${hostname}`),
+        {
+          code: 'ENOTFOUND',
+          errno: -3008,
+          syscall: 'getaddrinfo',
+          hostname,
+        },
+      );
       callback(notFoundErr, '', requestedFamily === 6 ? 6 : 4);
       return;
     }
 
-    if (typeof lookupOptions === 'object' && lookupOptions !== null && lookupOptions.all) {
+    if (
+      typeof lookupOptions === 'object' &&
+      lookupOptions !== null &&
+      lookupOptions.all
+    ) {
       callback(
         null,
-        candidates.map((entry) => ({ address: entry.address, family: entry.family })),
+        candidates.map((entry) => ({
+          address: entry.address,
+          family: entry.family,
+        })),
       );
     } else {
-      const first = candidates[0]!;
+      const first = candidates[0];
+      if (!first) return;
       callback(null, first.address, first.family);
     }
   };
@@ -571,12 +720,18 @@ function defaultNodeHttpsTransport(
 ): Promise<SafeRemoteSkillHopResponse> {
   return new Promise<SafeRemoteSkillHopResponse>((resolve, reject) => {
     if (req.signal?.aborted) {
-      reject(req.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+      reject(
+        req.signal.reason ??
+          new DOMException('The operation was aborted.', 'AbortError'),
+      );
       return;
     }
 
     const hostname = stripBrackets(req.url.hostname);
-    const pinnedLookup = createPinnedSkillLookup(hostname, req.resolvedAddresses);
+    const pinnedLookup = createPinnedSkillLookup(
+      hostname,
+      req.resolvedAddresses,
+    );
 
     const transportModule = req.url.protocol === 'http:' ? http : https;
     const clientReq = transportModule.request(
@@ -595,7 +750,8 @@ function defaultNodeHttpsTransport(
         const status = res.statusCode ?? 502;
         const statusText = res.statusMessage ?? '';
         const headers = toWebHeaders(res.headers);
-        const hasNullBody = req.method === 'HEAD' || NULL_BODY_STATUS_CODES.has(status);
+        const hasNullBody =
+          req.method === 'HEAD' || NULL_BODY_STATUS_CODES.has(status);
         const body = hasNullBody
           ? null
           : (Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>);
@@ -616,7 +772,9 @@ function defaultNodeHttpsTransport(
     );
 
     clientReq.on('timeout', () => {
-      const timeoutErr = new Error('Remote skill download timed out') as NodeJS.ErrnoException;
+      const timeoutErr = new Error(
+        'Remote skill download timed out',
+      ) as NodeJS.ErrnoException;
       timeoutErr.code = 'ETIMEDOUT';
       clientReq.destroy(timeoutErr);
     });
@@ -638,7 +796,10 @@ export function createSafeRemoteSkillFetch(
 ): typeof fetch {
   const transport = options.transport ?? defaultNodeHttpsTransport;
 
-  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  return (async (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ): Promise<Response> => {
     if (process.env.TINY_BUNNY_ALLOW_LOCAL_SKILL_TEST_URL === '1') {
       return (options.fallbackFetch ?? globalThis.fetch)(input, init);
     }
@@ -649,21 +810,32 @@ export function createSafeRemoteSkillFetch(
         : input instanceof URL
           ? input.toString()
           : input.url;
-    let method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    let method = (
+      init?.method ?? (input instanceof Request ? input.method : 'GET')
+    ).toUpperCase();
     const hasRequestBody =
       (init?.body !== undefined && init.body !== null) ||
       (input instanceof Request && input.body !== null);
     if (hasRequestBody) {
-      throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.invalidUrl);
+      throw new HttpError(
+        400,
+        'INVALID_SKILL_URL',
+        REMOTE_SKILL_URL_MESSAGES.invalidUrl,
+      );
     }
     const baseHeaders = normalizeHeadersToRecord(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
-    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const signal =
+      init?.signal ?? (input instanceof Request ? input.signal : undefined);
 
     let currentHeaders = { ...baseHeaders };
 
-    for (let redirectCount = 0; redirectCount <= REMOTE_SKILL_MAX_REDIRECTS; redirectCount += 1) {
+    for (
+      let redirectCount = 0;
+      redirectCount <= REMOTE_SKILL_MAX_REDIRECTS;
+      redirectCount += 1
+    ) {
       const dnsLookup = options.getDnsLookup?.();
       const validated = await validateRemoteSkillUrl(currentUrl, { dnsLookup });
       const parsedUrl = new URL(validated.url);
@@ -687,13 +859,21 @@ export function createSafeRemoteSkillFetch(
         }
         hopResponse.cancelBody();
         if (redirectCount >= REMOTE_SKILL_MAX_REDIRECTS) {
-          throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.tooManyRedirects);
+          throw new HttpError(
+            400,
+            'INVALID_SKILL_URL',
+            REMOTE_SKILL_URL_MESSAGES.tooManyRedirects,
+          );
         }
         let nextUrl: URL;
         try {
           nextUrl = new URL(location, parsedUrl);
         } catch {
-          throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.invalidRedirectTarget);
+          throw new HttpError(
+            400,
+            'INVALID_SKILL_URL',
+            REMOTE_SKILL_URL_MESSAGES.invalidRedirectTarget,
+          );
         }
         if (nextUrl.origin !== parsedUrl.origin) {
           const sanitized: Record<string, string> = {};
@@ -714,7 +894,8 @@ export function createSafeRemoteSkillFetch(
           const stripped: Record<string, string> = {};
           for (const [key, value] of Object.entries(currentHeaders)) {
             const lower = key.toLowerCase();
-            if (lower === 'content-length' || lower === 'content-type') continue;
+            if (lower === 'content-length' || lower === 'content-type')
+              continue;
             stripped[key] = value;
           }
           currentHeaders = stripped;
@@ -730,6 +911,10 @@ export function createSafeRemoteSkillFetch(
       });
     }
 
-    throw new HttpError(400, 'INVALID_SKILL_URL', REMOTE_SKILL_URL_MESSAGES.tooManyRedirects);
+    throw new HttpError(
+      400,
+      'INVALID_SKILL_URL',
+      REMOTE_SKILL_URL_MESSAGES.tooManyRedirects,
+    );
   }) as typeof fetch;
 }

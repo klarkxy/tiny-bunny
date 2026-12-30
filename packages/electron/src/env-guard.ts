@@ -7,7 +7,7 @@ const BLOCKED_TINY_BUNNY_ENV_FRAGMENTS = [
   'SAMPLES',
   'MULTI_INSTANCE',
   'CORE_ENTRY',
-] as const
+] as const;
 
 const MANAGED_CORE_ENV_KEYS = new Set([
   'ELECTRON_RUN_AS_NODE',
@@ -17,21 +17,23 @@ const MANAGED_CORE_ENV_KEYS = new Set([
   'MINIMAX_DATA_DIR',
   'MAVIS_DATA_DIR',
   'MINIMAX_PROFILE',
-])
+]);
 
 /**
  * Returns the first disallowed verification/offline CLI switch passed to the
  * production Electron entrypoint, if any.
  */
-export function findForbiddenProductionFlag(argv: readonly string[]): string | undefined {
+export function findForbiddenProductionFlag(
+  argv: readonly string[],
+): string | undefined {
   for (const rawArg of argv) {
-    const arg = rawArg.trim()
-    const lower = arg.toLowerCase()
+    const arg = rawArg.trim();
+    const lower = arg.toLowerCase();
     if (lower.startsWith('--verify') || lower.startsWith('--offline')) {
-      return arg
+      return arg;
     }
   }
-  return undefined
+  return undefined;
 }
 
 /**
@@ -39,10 +41,12 @@ export function findForbiddenProductionFlag(argv: readonly string[]): string | u
  * never propagate into production Electron or its Core sidecar process.
  */
 export function isBlockedProductionEnvKey(key: string): boolean {
-  const upper = key.toUpperCase()
-  if (upper === 'MINIMAX_PROFILE') return true
-  if (!upper.startsWith('TINY_BUNNY_')) return false
-  return BLOCKED_TINY_BUNNY_ENV_FRAGMENTS.some((fragment) => upper.includes(fragment))
+  const upper = key.toUpperCase();
+  if (upper === 'MINIMAX_PROFILE') return true;
+  if (!upper.startsWith('TINY_BUNNY_')) return false;
+  return BLOCKED_TINY_BUNNY_ENV_FRAGMENTS.some((fragment) =>
+    upper.includes(fragment),
+  );
 }
 
 /**
@@ -52,14 +56,14 @@ export function isBlockedProductionEnvKey(key: string): boolean {
 export function scrubBlockedProductionProcessEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): readonly string[] {
-  const removed: string[] = []
+  const removed: string[] = [];
   for (const key of Object.keys(env)) {
     if (isBlockedProductionEnvKey(key)) {
-      delete env[key]
-      removed.push(key)
+      delete env[key];
+      removed.push(key);
     }
   }
-  return removed
+  return removed;
 }
 
 /**
@@ -79,7 +83,7 @@ export function buildCoreChildEnv(
     typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
     __TINY_BUNNY_ELECTRON_VERIFY_BUILD__
       ? new Set<string>()
-      : undefined
+      : undefined;
   if (
     typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
     __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
@@ -87,32 +91,32 @@ export function buildCoreChildEnv(
     overrideUpperKeys
   ) {
     for (const key of Object.keys(verifyOverrides)) {
-      overrideUpperKeys.add(key.toUpperCase())
+      overrideUpperKeys.add(key.toUpperCase());
     }
   }
 
-  const childEnv: NodeJS.ProcessEnv = {}
+  const childEnv: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
-    if (value === undefined) continue
-    const upper = key.toUpperCase()
-    if (MANAGED_CORE_ENV_KEYS.has(upper)) continue
-    if (isBlockedProductionEnvKey(key)) continue
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (MANAGED_CORE_ENV_KEYS.has(upper)) continue;
+    if (isBlockedProductionEnvKey(key)) continue;
     if (
       typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
       __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ &&
       overrideUpperKeys?.has(upper)
     ) {
-      continue
+      continue;
     }
-    childEnv[key] = value
+    childEnv[key] = value;
   }
 
-  childEnv.ELECTRON_RUN_AS_NODE = '1'
-  childEnv.MCODE_DISABLE_TELEMETRY = '1'
-  childEnv.DO_NOT_TRACK = '1'
-  childEnv.TINY_BUNNY_DATA_DIR = dataDir
-  childEnv.MINIMAX_DATA_DIR = dataDir
-  childEnv.MAVIS_DATA_DIR = dataDir
+  childEnv.ELECTRON_RUN_AS_NODE = '1';
+  childEnv.MCODE_DISABLE_TELEMETRY = '1';
+  childEnv.DO_NOT_TRACK = '1';
+  childEnv.TINY_BUNNY_DATA_DIR = dataDir;
+  childEnv.MINIMAX_DATA_DIR = dataDir;
+  childEnv.MAVIS_DATA_DIR = dataDir;
 
   if (
     typeof __TINY_BUNNY_ELECTRON_VERIFY_BUILD__ !== 'undefined' &&
@@ -120,9 +124,9 @@ export function buildCoreChildEnv(
     verifyOverrides
   ) {
     for (const [key, value] of Object.entries(verifyOverrides)) {
-      childEnv[key] = value
+      childEnv[key] = value;
     }
   }
 
-  return childEnv
+  return childEnv;
 }

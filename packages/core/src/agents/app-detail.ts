@@ -1,16 +1,16 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import {
-  WORKER_LITE_TOOLS,
-  assertValidCustomAgentName,
-  normalizeUniqueStringList,
-  upsertCanonicalLocalAgent,
   type AgentModelSpec,
   type AgentRegistryHostHandle,
+  assertValidCustomAgentName,
   type CanonicalAgentSpec,
+  normalizeUniqueStringList,
   type SyncedAgentRecord,
+  upsertCanonicalLocalAgent,
+  WORKER_LITE_TOOLS,
 } from './roles.js';
 
 export const APP_DETAIL_AGENT_PREFIX = 'app-';
@@ -71,7 +71,9 @@ export interface SyncAppDetailAgentsResult {
 export function normalizeAppDetailAgentName(pluginId: string): string {
   const trimmed = pluginId.trim();
   if (!trimmed) {
-    throw new Error('MiniApp pluginId cannot be empty when building an app detail agent name.');
+    throw new Error(
+      'MiniApp pluginId cannot be empty when building an app detail agent name.',
+    );
   }
   const lowered = trimmed.toLowerCase();
   const sanitized = lowered
@@ -81,17 +83,27 @@ export function normalizeAppDetailAgentName(pluginId: string): string {
   const baseBody = sanitized || 'miniapp';
   const simpleCandidate = `${APP_DETAIL_AGENT_PREFIX}${baseBody}`;
   const needsDisambiguationHash =
-    baseBody !== trimmed || simpleCandidate.length > MAX_APP_DETAIL_AGENT_NAME_LENGTH;
+    baseBody !== trimmed ||
+    simpleCandidate.length > MAX_APP_DETAIL_AGENT_NAME_LENGTH;
 
   if (!needsDisambiguationHash) {
     return assertValidCustomAgentName(simpleCandidate);
   }
 
-  const hashSuffix = createHash('sha256').update(trimmed, 'utf8').digest('hex').slice(0, 6);
+  const hashSuffix = createHash('sha256')
+    .update(trimmed, 'utf8')
+    .digest('hex')
+    .slice(0, 6);
   const maxBodyLen =
-    MAX_APP_DETAIL_AGENT_NAME_LENGTH - APP_DETAIL_AGENT_PREFIX.length - 1 - hashSuffix.length;
-  const truncatedBody = baseBody.slice(0, Math.max(1, maxBodyLen)).replace(/-+$/gu, '') || 'app';
-  return assertValidCustomAgentName(`${APP_DETAIL_AGENT_PREFIX}${truncatedBody}-${hashSuffix}`);
+    MAX_APP_DETAIL_AGENT_NAME_LENGTH -
+    APP_DETAIL_AGENT_PREFIX.length -
+    1 -
+    hashSuffix.length;
+  const truncatedBody =
+    baseBody.slice(0, Math.max(1, maxBodyLen)).replace(/-+$/gu, '') || 'app';
+  return assertValidCustomAgentName(
+    `${APP_DETAIL_AGENT_PREFIX}${truncatedBody}-${hashSuffix}`,
+  );
 }
 
 function mergeAppModelSpec(
@@ -106,7 +118,10 @@ function mergeAppModelSpec(
         override.maxOutputTokens !== undefined),
   );
   if (!hasExplicitOverride) {
-    return { ...(workerModel ? { effective: workerModel } : {}), inherited: true };
+    return {
+      ...(workerModel ? { effective: workerModel } : {}),
+      inherited: true,
+    };
   }
   const merged: AgentModelSpec = {
     ...(workerModel?.model ? { model: workerModel.model } : {}),
@@ -119,7 +134,9 @@ function mergeAppModelSpec(
       : {}),
     ...(override?.model ? { model: override.model } : {}),
     ...(override?.effort ? { effort: override.effort } : {}),
-    ...(override?.contextWindow !== undefined ? { contextWindow: override.contextWindow } : {}),
+    ...(override?.contextWindow !== undefined
+      ? { contextWindow: override.contextWindow }
+      : {}),
     ...(override?.maxOutputTokens !== undefined
       ? { maxOutputTokens: override.maxOutputTokens }
       : {}),
@@ -163,11 +180,19 @@ function collectPluginManifestMcpServers(pluginRoot: string): string[] {
   }
 
   // 2. Plugin MCP declarations: `.mcp.json`, `.minimax-plugin/plugin.json`, `plugin.json`
-  for (const rel of ['.mcp.json', '.minimax-plugin/plugin.json', 'plugin.json']) {
+  for (const rel of [
+    '.mcp.json',
+    '.minimax-plugin/plugin.json',
+    'plugin.json',
+  ]) {
     const doc = readJsonObject(path.join(pluginRoot, rel));
     if (!doc) continue;
     const mcpServers = doc.mcpServers;
-    if (mcpServers && typeof mcpServers === 'object' && !Array.isArray(mcpServers)) {
+    if (
+      mcpServers &&
+      typeof mcpServers === 'object' &&
+      !Array.isArray(mcpServers)
+    ) {
       for (const key of Object.keys(mcpServers as Record<string, unknown>)) {
         pushUnique(key);
       }
@@ -254,14 +279,19 @@ export async function discoverInstalledMiniApps(
   if (!miniAppsApi) return [];
   const { miniApps } = await miniAppsApi.list();
   const pluginIds = miniApps.map((app) => app.pluginId);
-  const mcpByPlugin = await discoverRuntimeMcpServersByPlugin(runtime, pluginIds);
+  const mcpByPlugin = await discoverRuntimeMcpServersByPlugin(
+    runtime,
+    pluginIds,
+  );
   return miniApps.map((app) => {
     const discoveredMcp = mcpByPlugin.get(app.pluginId);
     return {
       pluginId: app.pluginId,
       ...(app.displayName ? { displayName: app.displayName } : {}),
       ...(app.description ? { description: app.description } : {}),
-      ...(discoveredMcp && discoveredMcp.length > 0 ? { mcpServers: discoveredMcp } : {}),
+      ...(discoveredMcp && discoveredMcp.length > 0
+        ? { mcpServers: discoveredMcp }
+        : {}),
     };
   });
 }
@@ -287,8 +317,12 @@ export function buildAppDetailAgentSpec(input: {
     name: agentName,
     displayName: `${title} Detail`,
     description: `MiniApp detail agent for ${input.app.pluginId} (${summary})`,
-    ...(input.effectiveModel?.model ? { model: input.effectiveModel.model } : {}),
-    ...(input.effectiveModel?.effort ? { effort: input.effectiveModel.effort } : {}),
+    ...(input.effectiveModel?.model
+      ? { model: input.effectiveModel.model }
+      : {}),
+    ...(input.effectiveModel?.effort
+      ? { effort: input.effectiveModel.effort }
+      : {}),
     ...(input.effectiveModel?.contextWindow !== undefined
       ? { contextWindow: input.effectiveModel.contextWindow }
       : {}),
@@ -297,7 +331,9 @@ export function buildAppDetailAgentSpec(input: {
       : {}),
     tools: [...WORKER_LITE_TOOLS],
     mcpServers: combinedMcpServers,
-    ...(input.defaultWorkspaceDir ? { defaultWorkspaceDir: input.defaultWorkspaceDir } : {}),
+    ...(input.defaultWorkspaceDir
+      ? { defaultWorkspaceDir: input.defaultWorkspaceDir }
+      : {}),
     systemPrompt: [
       `You are the dedicated MiniApp detail agent for "${title}" (pluginId: ${input.app.pluginId}).`,
       '',
@@ -341,20 +377,24 @@ export async function syncAppDetailAgents(
       ? undefined
       : await discoverRuntimeMcpServersByPlugin(
           runtime,
-          apps.filter((app) => app.mcpServers === undefined).map((app) => app.pluginId),
+          apps
+            .filter((app) => app.mcpServers === undefined)
+            .map((app) => app.pluginId),
         );
 
   const synced: SyncedAppDetailAgentRecord[] = [];
   const activeAgentNames = new Set<string>();
 
   for (const app of apps) {
+    const pluginMcp = mcpByPlugin?.get(app.pluginId);
     const ownMcpServers =
       app.mcpServers !== undefined
-        ? normalizeUniqueStringList(app.mcpServers, `miniApps[${app.pluginId}].mcpServers`)
+        ? normalizeUniqueStringList(
+            app.mcpServers,
+            `miniApps[${app.pluginId}].mcpServers`,
+          )
         : normalizeUniqueStringList(
-            mcpByPlugin?.get(app.pluginId)?.length
-              ? mcpByPlugin.get(app.pluginId)!
-              : [app.pluginId],
+            pluginMcp?.length ? pluginMcp : [app.pluginId],
             `miniApps[${app.pluginId}].mcpServers`,
           );
 
@@ -367,7 +407,10 @@ export async function syncAppDetailAgents(
     );
 
     const override = app.model ?? options.modelOverrides?.[app.pluginId];
-    const { effective, inherited } = mergeAppModelSpec(options.workerModel, override);
+    const { effective, inherited } = mergeAppModelSpec(
+      options.workerModel,
+      override,
+    );
 
     const spec = buildAppDetailAgentSpec({
       app,
@@ -387,9 +430,9 @@ export async function syncAppDetailAgents(
     });
   }
 
-  const staleAgentNames = listExistingAppDetailAgentNames(runtime.dataDir).filter(
-    (name) => !activeAgentNames.has(name),
-  );
+  const staleAgentNames = listExistingAppDetailAgentNames(
+    runtime.dataDir,
+  ).filter((name) => !activeAgentNames.has(name));
 
   return { synced, staleAgentNames };
 }

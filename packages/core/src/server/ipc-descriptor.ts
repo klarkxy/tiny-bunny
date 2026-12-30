@@ -28,7 +28,10 @@ function tokensMatch(left: string, right: string): boolean {
 /**
  * Atomically writes `<dataDir>/ipc.json` via same-directory temp file + rename.
  */
-export function writeIpcDescriptorAtomic(dataDir: string, descriptor: CoreIpcFile): string {
+export function writeIpcDescriptorAtomic(
+  dataDir: string,
+  descriptor: CoreIpcFile,
+): string {
   const targetPath = getIpcDescriptorPath(dataDir);
   writeJsonAtomic(targetPath, descriptor, { mode: 0o600, tempPrefix: '.ipc.' });
   return targetPath;
@@ -80,7 +83,10 @@ export function removeIpcDescriptorIfOwned(
 ): boolean {
   const current = readIpcDescriptor(dataDir);
   if (!current) return false;
-  if (current.pid !== expectedPid || !tokensMatch(current.ownerToken, expectedOwnerToken)) {
+  if (
+    current.pid !== expectedPid ||
+    !tokensMatch(current.ownerToken, expectedOwnerToken)
+  ) {
     return false;
   }
   const targetPath = getIpcDescriptorPath(dataDir);

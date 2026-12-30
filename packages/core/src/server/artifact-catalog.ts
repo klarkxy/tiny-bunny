@@ -1,6 +1,15 @@
-import { accessSync, constants as fsConstants, existsSync, realpathSync, statSync } from 'node:fs';
+import {
+  accessSync,
+  existsSync,
+  constants as fsConstants,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import path from 'node:path';
-
+import type {
+  CliArtifactPage,
+  CliArtifactQuery,
+} from '@mavis/local-runtime-v2/cli-service';
 import type {
   ArtifactFileStatus,
   ArtifactKind,
@@ -12,7 +21,6 @@ import type {
   MiniApp,
   Source,
 } from '@tiny-bunny/shared-contract';
-import type { CliArtifactPage, CliArtifactQuery } from '@mavis/local-runtime-v2/cli-service';
 
 import { HttpError } from './validation.js';
 
@@ -135,13 +143,23 @@ function normalizeCanonicalPath(inputPath: string): string {
 }
 
 function isPathInsideRoot(candidatePath: string, rootDir: string): boolean {
-  if (!rootDir || !path.isAbsolute(rootDir) || !candidatePath || !path.isAbsolute(candidatePath)) {
+  if (
+    !rootDir ||
+    !path.isAbsolute(rootDir) ||
+    !candidatePath ||
+    !path.isAbsolute(candidatePath)
+  ) {
     return false;
   }
   const normalizedRoot = normalizeCanonicalPath(rootDir);
   const normalizedCandidate = normalizeCanonicalPath(candidatePath);
   const rel = path.relative(normalizedRoot, normalizedCandidate);
-  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  return (
+    rel !== '' &&
+    rel !== '..' &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
 }
 
 function resolveAliasedCandidate(
@@ -153,16 +171,25 @@ function resolveAliasedCandidate(
     if (!isPathInsideRoot(candidatePath, aliasRoot)) continue;
     try {
       // Only rewrite when the alias root STILL resolves to the exact startup-pinned canonical target.
-      if (normalizeCanonicalPath(realpathSync(aliasRoot)) !== normalizeCanonicalPath(pinnedTarget)) {
+      if (
+        normalizeCanonicalPath(realpathSync(aliasRoot)) !==
+        normalizeCanonicalPath(pinnedTarget)
+      ) {
         continue;
       }
-      const rel = path.relative(path.resolve(aliasRoot), path.resolve(candidatePath));
-      if (rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
+      const rel = path.relative(
+        path.resolve(aliasRoot),
+        path.resolve(candidatePath),
+      );
+      if (
+        rel &&
+        rel !== '..' &&
+        !rel.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(rel)
+      ) {
         return path.resolve(pinnedTarget, rel);
       }
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   return candidatePath;
 }
@@ -212,7 +239,9 @@ export function verifyLocalFileBoundary(
     }
   }
 
-  const withinLexicalBoundary = allowedRoots.some((root) => isPathInsideRoot(candidate, root));
+  const withinLexicalBoundary = allowedRoots.some((root) =>
+    isPathInsideRoot(candidate, root),
+  );
   if (!withinLexicalBoundary) {
     return {
       fileStatus: 'unavailable',
@@ -270,7 +299,11 @@ export function verifyLocalFileBoundary(
         unavailableReason: '当前进程缺少读取该文件的权限，已拒绝访问。',
       };
     }
-    return { fileStatus: 'available', resolvedPath: realFile, candidatePath: candidate };
+    return {
+      fileStatus: 'available',
+      resolvedPath: realFile,
+      candidatePath: candidate,
+    };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') {
@@ -289,21 +322,42 @@ export function verifyLocalFileBoundary(
   }
 }
 
-function classifyArtifactKind(category: string, extension: string, rawPath: string): ArtifactKind {
+function classifyArtifactKind(
+  category: string,
+  extension: string,
+  rawPath: string,
+): ArtifactKind {
   if (category === 'link' || isHttpLink(rawPath)) return 'link';
   const ext = extension.trim().toLowerCase().replace(/^\./u, '');
   const cat = category.trim().toLowerCase();
-  if (cat === 'image' || ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico'].includes(ext)) {
+  if (
+    cat === 'image' ||
+    ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico'].includes(ext)
+  ) {
     return 'image';
   }
-  if (cat === 'table' || cat === 'spreadsheet' || ['csv', 'tsv', 'xlsx', 'xls', 'ods'].includes(ext)) {
+  if (
+    cat === 'table' ||
+    cat === 'spreadsheet' ||
+    ['csv', 'tsv', 'xlsx', 'xls', 'ods'].includes(ext)
+  ) {
     return 'table';
   }
   if (
     cat === 'document' ||
     cat === 'doc' ||
     cat === 'markdown' ||
-    ['md', 'markdown', 'txt', 'pdf', 'docx', 'doc', 'rtf', 'html', 'htm'].includes(ext)
+    [
+      'md',
+      'markdown',
+      'txt',
+      'pdf',
+      'docx',
+      'doc',
+      'rtf',
+      'html',
+      'htm',
+    ].includes(ext)
   ) {
     return 'document';
   }
@@ -324,10 +378,16 @@ export function matchMiniAppForArtifact(
 
   for (const app of miniapps) {
     const hay = `${app.id} ${app.category} ${app.purpose}`.toLowerCase();
-    if (kind === 'table' && /(table|sheet|csv|excel|budget|spreadsheet|data)/u.test(hay)) {
+    if (
+      kind === 'table' &&
+      /(table|sheet|csv|excel|budget|spreadsheet|data)/u.test(hay)
+    ) {
       return app.id;
     }
-    if (kind === 'image' && /(image|poster|design|canvas|draw|photo|media)/u.test(hay)) {
+    if (
+      kind === 'image' &&
+      /(image|poster|design|canvas|draw|photo|media)/u.test(hay)
+    ) {
       return app.id;
     }
     if (
@@ -349,18 +409,24 @@ export function buildArtifactSummary(input: {
 }): string {
   const summaryParts: string[] = [];
   if (input.role === 'evidence') summaryParts.push('验证证据');
-  if (input.sessionTitle?.trim()) summaryParts.push(`来自 ${input.sessionTitle.trim()}`);
+  if (input.sessionTitle?.trim())
+    summaryParts.push(`来自 ${input.sessionTitle.trim()}`);
   if (input.spaceName?.trim()) summaryParts.push(input.spaceName.trim());
   if (input.fileStatus === 'missing') summaryParts.push('文件已失效');
   else if (input.fileStatus === 'unavailable') summaryParts.push('不可访问');
-  return summaryParts.join(' · ') || (input.kind === 'link' ? '在线链接' : '已核验交付物');
+  return (
+    summaryParts.join(' · ') ||
+    (input.kind === 'link' ? '在线链接' : '已核验交付物')
+  );
 }
 
 export function stripArtifactStatusSuffix(summary: string): string {
   return summary
     .split(' · ')
     .map((part) => part.trim())
-    .filter((part) => part.length > 0 && part !== '文件已失效' && part !== '不可访问')
+    .filter(
+      (part) => part.length > 0 && part !== '文件已失效' && part !== '不可访问',
+    )
     .join(' · ');
 }
 
@@ -424,7 +490,9 @@ export async function syncArtifactCatalogFromRuntime(
   }
 
   const maxPages =
-    typeof input.maxPages === 'number' && Number.isFinite(input.maxPages) && input.maxPages >= 1
+    typeof input.maxPages === 'number' &&
+    Number.isFinite(input.maxPages) &&
+    input.maxPages >= 1
       ? Math.floor(input.maxPages)
       : MAX_ARTIFACT_PAGES;
   const startCursor = input.startCursor?.trim() || undefined;
@@ -469,7 +537,11 @@ export async function syncArtifactCatalogFromRuntime(
     if (page.indexing) indexing = true;
     indexErrorCount = Math.max(indexErrorCount, page.indexErrorCount ?? 0);
     for (const space of page.spaces ?? []) {
-      if (space.id?.trim() && space.name?.trim() && !spaceNames.has(space.id.trim())) {
+      if (
+        space.id?.trim() &&
+        space.name?.trim() &&
+        !spaceNames.has(space.id.trim())
+      ) {
         spaceNames.set(space.id.trim(), space.name.trim());
       }
     }
@@ -477,7 +549,8 @@ export async function syncArtifactCatalogFromRuntime(
       rawRows.push(row as unknown as RuntimeArtifactRow);
     }
 
-    const nextCursor = typeof page.nextCursor === 'string' ? page.nextCursor.trim() : '';
+    const nextCursor =
+      typeof page.nextCursor === 'string' ? page.nextCursor.trim() : '';
     if (!page.hasMore) {
       nextResumeCursor = undefined;
       break;
@@ -510,15 +583,25 @@ export async function syncArtifactCatalogFromRuntime(
     // Resolve originating Space & Task / MiniApp attribution strictly via native IDs.
     const spaceId = row.spaceId?.trim() || undefined;
     const spaceName = spaceId ? spaceNames.get(spaceId) : undefined;
-    const originAppId = sessionId ? input.miniAppSessionToAppId.get(sessionId) : undefined;
+    const originAppId = sessionId
+      ? input.miniAppSessionToAppId.get(sessionId)
+      : undefined;
     const mappedTaskId = sessionId
-      ? input.childToTaskId.get(sessionId) ??
-        (input.knownTaskSessionIds.has(sessionId) ? sessionId : undefined)
+      ? (input.childToTaskId.get(sessionId) ??
+        (input.knownTaskSessionIds.has(sessionId) ? sessionId : undefined))
       : undefined;
 
-    const kind = classifyArtifactKind(row.category ?? '', row.extension ?? '', rawPath);
-    const role: ArtifactRole = row.artifactRole === 'evidence' ? 'evidence' : 'deliverable';
-    const extension = (row.extension ?? '').trim().toLowerCase().replace(/^\./u, '');
+    const kind = classifyArtifactKind(
+      row.category ?? '',
+      row.extension ?? '',
+      rawPath,
+    );
+    const role: ArtifactRole =
+      row.artifactRole === 'evidence' ? 'evidence' : 'deliverable';
+    const extension = (row.extension ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/^\./u, '');
 
     let fileStatus: ArtifactFileStatus;
     let openable: ArtifactOpenMode;
@@ -554,7 +637,10 @@ export async function syncArtifactCatalogFromRuntime(
         fileStatus = 'missing';
         resolvedHostPath = verified.resolvedPath ?? verified.candidatePath;
         unavailableReason = '文件已移动、重命名或删除。';
-      } else if (upstreamStatus === 'unavailable' && verified.fileStatus === 'available') {
+      } else if (
+        upstreamStatus === 'unavailable' &&
+        verified.fileStatus === 'available'
+      ) {
         fileStatus = 'unavailable';
         upstreamUnavailable = true;
         resolvedHostPath = verified.resolvedPath ?? verified.candidatePath;
@@ -569,7 +655,12 @@ export async function syncArtifactCatalogFromRuntime(
 
       matchedAppId =
         fileStatus === 'available'
-          ? matchMiniAppForArtifact(kind, extension, originAppId, input.miniapps)
+          ? matchMiniAppForArtifact(
+              kind,
+              extension,
+              originAppId,
+              input.miniapps,
+            )
           : originAppId;
       openable =
         fileStatus !== 'available'
@@ -596,7 +687,10 @@ export async function syncArtifactCatalogFromRuntime(
         ? { kind: 'worker', taskId: mappedTaskId }
         : { kind: 'bunny' };
 
-    const title = row.name?.trim() || (kind === 'link' ? rawPath : path.basename(rawPath)) || id;
+    const title =
+      row.name?.trim() ||
+      (kind === 'link' ? rawPath : path.basename(rawPath)) ||
+      id;
     const sessionTitle = row.sessionTitle?.trim() || undefined;
     const summary = buildArtifactSummary({
       kind,
@@ -608,9 +702,11 @@ export async function syncArtifactCatalogFromRuntime(
 
     const existingItem = input.existingLibraryById?.get(id);
     const createdAt =
-      typeof row.deliveredAtMs === 'number' && Number.isFinite(row.deliveredAtMs) && row.deliveredAtMs > 0
+      typeof row.deliveredAtMs === 'number' &&
+      Number.isFinite(row.deliveredAtMs) &&
+      row.deliveredAtMs > 0
         ? new Date(row.deliveredAtMs).toISOString()
-        : existingItem?.createdAt ?? '1970-01-01T00:00:00.000Z';
+        : (existingItem?.createdAt ?? '1970-01-01T00:00:00.000Z');
 
     const item: LibraryItem = {
       id,
@@ -635,7 +731,9 @@ export async function syncArtifactCatalogFromRuntime(
     const record: CoreArtifactRecord = {
       item,
       ...(resolvedHostPath ? { resolvedHostPath } : {}),
-      ...(row.workspaceDir?.trim() ? { workspaceDir: row.workspaceDir.trim() } : {}),
+      ...(row.workspaceDir?.trim()
+        ? { workspaceDir: row.workspaceDir.trim() }
+        : {}),
       ...(originAppId ? { originAppId } : {}),
       ...(sessionTitle ? { sessionTitle } : {}),
       ...(upstreamUnavailable ? { upstreamUnavailable: true } : {}),
@@ -686,10 +784,15 @@ export function buildVerifiedMiniAppArtifact(input: {
   const title = input.title.trim();
   const raw = input.pathOrUrl.trim();
   if (!id || !title || !raw) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Artifact id, title, and pathOrUrl are required.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Artifact id, title, and pathOrUrl are required.',
+    );
   }
 
-  const role: ArtifactRole = input.role === 'evidence' ? 'evidence' : 'deliverable';
+  const role: ArtifactRole =
+    input.role === 'evidence' ? 'evidence' : 'deliverable';
   if (isHttpLink(raw)) {
     const item: LibraryItem = {
       id,
@@ -776,7 +879,11 @@ export function resolveAuthorizedArtifactOpen(input: {
 }): AuthorizedArtifactOpenResult {
   const item = input.record?.item ?? input.fallbackLibraryItem;
   if (!item) {
-    throw new HttpError(404, 'ARTIFACT_NOT_FOUND', `Artifact "${input.artifactId}" was not found.`);
+    throw new HttpError(
+      404,
+      'ARTIFACT_NOT_FOUND',
+      `Artifact "${input.artifactId}" was not found.`,
+    );
   }
 
   if (item.kind === 'link') {
@@ -788,7 +895,11 @@ export function resolveAuthorizedArtifactOpen(input: {
       );
     }
     if (!item.url || !isHttpLink(item.url)) {
-      throw new HttpError(403, 'ARTIFACT_UNAUTHORIZED', '该链接协议不受支持，无法打开。');
+      throw new HttpError(
+        403,
+        'ARTIFACT_UNAUTHORIZED',
+        '该链接协议不受支持，无法打开。',
+      );
     }
     return {
       mode: 'link',
@@ -819,7 +930,11 @@ export function resolveAuthorizedArtifactOpen(input: {
   const hostPath = input.record?.resolvedHostPath;
   if (!hostPath) {
     if (item.fileStatus === 'missing') {
-      throw new HttpError(410, 'ARTIFACT_MISSING', item.unavailableReason ?? '文件已失效或被删除。');
+      throw new HttpError(
+        410,
+        'ARTIFACT_MISSING',
+        item.unavailableReason ?? '文件已失效或被删除。',
+      );
     }
     throw new HttpError(
       403,
@@ -835,7 +950,11 @@ export function resolveAuthorizedArtifactOpen(input: {
     input.workspaceAliases,
   );
   if (recheck.fileStatus === 'missing') {
-    throw new HttpError(410, 'ARTIFACT_MISSING', recheck.unavailableReason ?? '文件已失效或被删除。');
+    throw new HttpError(
+      410,
+      'ARTIFACT_MISSING',
+      recheck.unavailableReason ?? '文件已失效或被删除。',
+    );
   }
   if (recheck.fileStatus !== 'available' || !recheck.resolvedPath) {
     throw new HttpError(
@@ -846,7 +965,9 @@ export function resolveAuthorizedArtifactOpen(input: {
   }
 
   const matchedApp =
-    (item.appId && input.miniapps.some((app) => app.id === item.appId) ? item.appId : undefined) ??
+    (item.appId && input.miniapps.some((app) => app.id === item.appId)
+      ? item.appId
+      : undefined) ??
     matchMiniAppForArtifact(
       item.kind,
       item.extension ?? path.extname(recheck.resolvedPath).slice(1),
@@ -854,8 +975,12 @@ export function resolveAuthorizedArtifactOpen(input: {
       input.miniapps,
     );
 
+  const resolvedPath = recheck.resolvedPath;
   const buildMiniAppResult = (appId: string): AuthorizedArtifactOpenResult => {
-    const attachment = input.registerArtifactAttachment?.(recheck.resolvedPath!, item.title);
+    const attachment = input.registerArtifactAttachment?.(
+      resolvedPath,
+      item.title,
+    );
     return {
       mode: 'miniapp',
       artifactId: item.id,
@@ -870,7 +995,11 @@ export function resolveAuthorizedArtifactOpen(input: {
 
   if (input.preferredMode === 'miniapp') {
     if (!matchedApp) {
-      throw new HttpError(422, 'ARTIFACT_NO_APP', '暂无可用的小程序支持继续编辑该成果。');
+      throw new HttpError(
+        422,
+        'ARTIFACT_NO_APP',
+        '暂无可用的小程序支持继续编辑该成果。',
+      );
     }
     return buildMiniAppResult(matchedApp);
   }

@@ -4,4 +4,4 @@
  * - `true` in `scripts/build-electron-verify.mjs` (`dist/electron-verify/*`).
  * May be `undefined` when source modules are imported directly via Node 24 native TS stripping (e.g. `node --test`).
  */
-declare const __TINY_BUNNY_ELECTRON_VERIFY_BUILD__: boolean | undefined
+declare const __TINY_BUNNY_ELECTRON_VERIFY_BUILD__: boolean | undefined;

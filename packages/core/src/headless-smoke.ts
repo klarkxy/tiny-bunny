@@ -3,7 +3,9 @@ import { runProbe, runWish } from './smoke-runner.js';
 
 function requireOptionValue(flag: string, value: string | undefined): string {
   if (value === undefined || value.trim() === '' || value.startsWith('--')) {
-    throw new Error(`Option ${flag} requires a non-empty value (got: ${value ?? '<missing>'}).`);
+    throw new Error(
+      `Option ${flag} requires a non-empty value (got: ${value ?? '<missing>'}).`,
+    );
   }
   return value;
 }
@@ -11,7 +13,9 @@ function requireOptionValue(flag: string, value: string | undefined): string {
 function parsePositiveTimeoutMs(raw: string): number {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed <= 0) {
-    throw new Error(`Option --timeout-ms requires a positive number of milliseconds (got: ${raw}).`);
+    throw new Error(
+      `Option --timeout-ms requires a positive number of milliseconds (got: ${raw}).`,
+    );
   }
   return parsed;
 }
@@ -53,11 +57,17 @@ function parseCliArgs(argv: readonly string[]): {
     } else if (arg === '--data-dir') {
       dataDir = requireOptionValue('--data-dir', argv[++i]);
     } else if (arg.startsWith('--data-dir=')) {
-      dataDir = requireOptionValue('--data-dir', arg.slice('--data-dir='.length));
+      dataDir = requireOptionValue(
+        '--data-dir',
+        arg.slice('--data-dir='.length),
+      );
     } else if (arg === '--json-out') {
       jsonOut = requireOptionValue('--json-out', argv[++i]);
     } else if (arg.startsWith('--json-out=')) {
-      jsonOut = requireOptionValue('--json-out', arg.slice('--json-out='.length));
+      jsonOut = requireOptionValue(
+        '--json-out',
+        arg.slice('--json-out='.length),
+      );
     } else if (arg === '--model') {
       model = requireOptionValue('--model', argv[++i]);
     } else if (arg.startsWith('--model=')) {
@@ -65,13 +75,21 @@ function parseCliArgs(argv: readonly string[]): {
     } else if (arg === '--planner-model') {
       plannerModel = requireOptionValue('--planner-model', argv[++i]);
     } else if (arg.startsWith('--planner-model=')) {
-      plannerModel = requireOptionValue('--planner-model', arg.slice('--planner-model='.length));
+      plannerModel = requireOptionValue(
+        '--planner-model',
+        arg.slice('--planner-model='.length),
+      );
     } else if (arg === '--worker-model') {
       workerModel = requireOptionValue('--worker-model', argv[++i]);
     } else if (arg.startsWith('--worker-model=')) {
-      workerModel = requireOptionValue('--worker-model', arg.slice('--worker-model='.length));
+      workerModel = requireOptionValue(
+        '--worker-model',
+        arg.slice('--worker-model='.length),
+      );
     } else if (arg === '--timeout-ms') {
-      timeoutMs = parsePositiveTimeoutMs(requireOptionValue('--timeout-ms', argv[++i]));
+      timeoutMs = parsePositiveTimeoutMs(
+        requireOptionValue('--timeout-ms', argv[++i]),
+      );
     } else if (arg.startsWith('--timeout-ms=')) {
       timeoutMs = parsePositiveTimeoutMs(
         requireOptionValue('--timeout-ms', arg.slice('--timeout-ms='.length)),
@@ -83,7 +101,16 @@ function parseCliArgs(argv: readonly string[]): {
     }
   }
 
-  return { mode, wish, dataDir, jsonOut, model, plannerModel, workerModel, timeoutMs };
+  return {
+    mode,
+    wish,
+    dataDir,
+    jsonOut,
+    model,
+    plannerModel,
+    workerModel,
+    timeoutMs,
+  };
 }
 
 function printUsage(): void {
@@ -157,7 +184,9 @@ async function main(): Promise<void> {
       `Result: ${report.allPassed ? 'PASS' : 'FAIL'} (${report.passedCount}/${report.checks.length})`,
     );
     for (const check of report.checks) {
-      console.log(`  [${check.passed ? 'PASS' : 'FAIL'}] ${check.id}: ${check.detail}`);
+      console.log(
+        `  [${check.passed ? 'PASS' : 'FAIL'}] ${check.id}: ${check.detail}`,
+      );
     }
     console.log('\n--- JSON M2 VERIFY REPORT ---');
     console.log(JSON.stringify(report, null, 2));
@@ -192,7 +221,9 @@ async function main(): Promise<void> {
   }
 
   if (!parsed.wish) {
-    throw new Error('--wish requires a prompt string, e.g. --wish "帮我写一首关于小兔子的短诗"');
+    throw new Error(
+      '--wish requires a prompt string, e.g. --wish "帮我写一首关于小兔子的短诗"',
+    );
   }
   await runWish({
     wish: parsed.wish,

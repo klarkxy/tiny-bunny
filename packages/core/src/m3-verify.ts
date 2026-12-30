@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   cpSync,
+  type Dirent,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -15,26 +16,25 @@ import net from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-
-import type {
-  MiniAppLaunchCoordinates,
-  MiniAppPresenterSignal,
-} from '@tiny-bunny/core-contract';
 import {
-  MINIAPP_GUARD_HEALTH_PATH,
-  MINIAPP_LOOPBACK_AUTH_HEADER,
-  PluginMcpRuntime,
   canonicalizePluginRoot,
   createMiniAppLoopbackAuthStore,
   createMiniAppNodeRuntimeAdapter,
   getMiniAppLoopbackCredential,
+  MINIAPP_GUARD_HEALTH_PATH,
+  MINIAPP_LOOPBACK_AUTH_HEADER,
+  type MiniAppCandidate,
+  type MiniAppContribution,
+  PluginMcpRuntime,
   publishedView,
   readMiniAppManifest,
   readOptionalMiniAppContribution,
   sameMiniAppCandidate,
-  type MiniAppCandidate,
-  type MiniAppContribution,
 } from '@mavis/local-runtime-v2';
+import type {
+  MiniAppLaunchCoordinates,
+  MiniAppPresenterSignal,
+} from '@tiny-bunny/core-contract';
 
 import { normalizeAppDetailAgentName } from './agents/index.js';
 import {
@@ -164,7 +164,9 @@ function sanitizeValueRecursive(
   }
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    for (const [key, entry] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
       const cleanKey = sanitizeTextForReport(key, replacements);
       out[cleanKey] = sanitizeValueRecursive(entry, replacements);
     }
@@ -201,9 +203,14 @@ function readJsonObject(filePath: string): Record<string, unknown> {
   return JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
 }
 
-function collectDeclaredMcpServers(packageRoot: string, pluginJson: Record<string, unknown>): string[] {
+function collectDeclaredMcpServers(
+  packageRoot: string,
+  pluginJson: Record<string, unknown>,
+): string[] {
   const names: string[] = [];
-  const rawFiles = Array.isArray(pluginJson.mcpServers) ? pluginJson.mcpServers : [];
+  const rawFiles = Array.isArray(pluginJson.mcpServers)
+    ? pluginJson.mcpServers
+    : [];
   for (const rel of rawFiles) {
     if (typeof rel !== 'string' || !rel.trim()) continue;
     const full = path.join(packageRoot, rel);
@@ -219,7 +226,9 @@ function collectDeclaredMcpServers(packageRoot: string, pluginJson: Record<strin
   return names;
 }
 
-function discoverOfficialSamples(samplesRoot: string): readonly DiscoveredSample[] {
+function discoverOfficialSamples(
+  samplesRoot: string,
+): readonly DiscoveredSample[] {
   const found: DiscoveredSample[] = [];
   const visit = (dir: string, depth: number): void => {
     if (depth > 4) return;
@@ -232,7 +241,8 @@ function discoverOfficialSamples(samplesRoot: string): readonly DiscoveredSample
           ? pluginJson.name.trim()
           : path.basename(dir);
       const displayName =
-        typeof pluginJson.displayName === 'string' && pluginJson.displayName.trim()
+        typeof pluginJson.displayName === 'string' &&
+        pluginJson.displayName.trim()
           ? pluginJson.displayName.trim()
           : pluginId;
       found.push({
@@ -246,7 +256,12 @@ function discoverOfficialSamples(samplesRoot: string): readonly DiscoveredSample
     }
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'docs') continue;
+      if (
+        entry.name === '.git' ||
+        entry.name === 'node_modules' ||
+        entry.name === 'docs'
+      )
+        continue;
       visit(path.join(dir, entry.name), depth + 1);
     }
   };
@@ -291,7 +306,9 @@ function rawHttpRequest(options: {
       },
     );
     req.once('timeout', () => {
-      req.destroy(new Error(`HTTP request timed out: ${options.method} ${options.path}`));
+      req.destroy(
+        new Error(`HTTP request timed out: ${options.method} ${options.path}`),
+      );
     });
     req.once('error', reject);
     if (options.body !== undefined) {
@@ -301,7 +318,11 @@ function rawHttpRequest(options: {
   });
 }
 
-function rawTcpHttpRequest(port: number, rawRequest: string, timeoutMs = 5_000): Promise<string> {
+function rawTcpHttpRequest(
+  port: number,
+  rawRequest: string,
+  timeoutMs = 5_000,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: '127.0.0.1', port });
     const chunks: Buffer[] = [];
@@ -314,7 +335,10 @@ function rawTcpHttpRequest(port: number, rawRequest: string, timeoutMs = 5_000):
       if (err) reject(err);
       else resolve(Buffer.concat(chunks).toString('utf8'));
     };
-    const timer = setTimeout(() => finish(new Error('Raw TCP HTTP request timed out')), timeoutMs);
+    const timer = setTimeout(
+      () => finish(new Error('Raw TCP HTTP request timed out')),
+      timeoutMs,
+    );
     socket.once('error', (err) => finish(err));
     socket.on('data', (chunk) => {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -432,7 +456,7 @@ function captureMinimaxSnapshot(): MinimaxDirSnapshot {
   const maxFiles = 8_000;
   const walkSubtree = (dir: string, relPrefix: string, depth: number): void => {
     if (depth > 4 || files.size >= maxFiles || !existsSync(dir)) return;
-    let entries;
+    let entries: Dirent[];
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
@@ -493,7 +517,10 @@ function diffMinimaxSnapshots(
     if (!beforeStat) {
       addedCount += 1;
       buckets.add(bucketOf(key));
-    } else if (beforeStat.size !== afterStat.size || beforeStat.mtimeMs !== afterStat.mtimeMs) {
+    } else if (
+      beforeStat.size !== afterStat.size ||
+      beforeStat.mtimeMs !== afterStat.mtimeMs
+    ) {
       modifiedCount += 1;
       buckets.add(bucketOf(key));
     }
@@ -532,7 +559,8 @@ function cleanupTempDataDirBestEffort(dataDir: string): void {
       retryDelay: 150,
     });
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN';
+    const code =
+      (error as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN';
     console.warn(
       `[tiny-bunny] Warning: temp verification dataDir cleanup deferred after retries (code=${code}); report output was preserved.`,
     );
@@ -561,7 +589,12 @@ function isTextAssetMime(mime: unknown): boolean {
  * Rewrites a text file ONLY when converting `\r\n` to `\n` yields the exact declared `bytes`.
  */
 function normalizeStagedAssetsLineEndings(stagedPluginDir: string): void {
-  const assetsJsonPath = path.join(stagedPluginDir, 'miniapp', 'node', 'assets.json');
+  const assetsJsonPath = path.join(
+    stagedPluginDir,
+    'miniapp',
+    'node',
+    'assets.json',
+  );
   if (!existsSync(assetsJsonPath)) return;
 
   let rawAssets: unknown;
@@ -570,11 +603,13 @@ function normalizeStagedAssetsLineEndings(stagedPluginDir: string): void {
   } catch {
     return;
   }
-  if (!rawAssets || typeof rawAssets !== 'object' || Array.isArray(rawAssets)) return;
+  if (!rawAssets || typeof rawAssets !== 'object' || Array.isArray(rawAssets))
+    return;
 
   const clientRoot = path.resolve(stagedPluginDir, 'miniapp', 'client');
   for (const rawEntry of Object.values(rawAssets as Record<string, unknown>)) {
-    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry))
+      continue;
     const entry = rawEntry as {
       readonly type?: unknown;
       readonly bytes?: unknown;
@@ -583,7 +618,11 @@ function normalizeStagedAssetsLineEndings(stagedPluginDir: string): void {
     };
     if (entry.gzip === true) continue;
     if (typeof entry.file !== 'string' || !entry.file.trim()) continue;
-    if (typeof entry.bytes !== 'number' || !Number.isInteger(entry.bytes) || entry.bytes < 0) {
+    if (
+      typeof entry.bytes !== 'number' ||
+      !Number.isInteger(entry.bytes) ||
+      entry.bytes < 0
+    ) {
       continue;
     }
     if (!isTextAssetMime(entry.type)) continue;
@@ -595,14 +634,20 @@ function normalizeStagedAssetsLineEndings(stagedPluginDir: string): void {
 
     const currentBuf = readFileSync(assetPath);
     if (currentBuf.length === entry.bytes) continue;
-    const lfBuf = Buffer.from(currentBuf.toString('utf8').replace(/\r\n/gu, '\n'), 'utf8');
+    const lfBuf = Buffer.from(
+      currentBuf.toString('utf8').replace(/\r\n/gu, '\n'),
+      'utf8',
+    );
     if (lfBuf.length === entry.bytes) {
       writeFileSync(assetPath, lfBuf);
     }
   }
 }
 
-function stageIsolatedSamplePackage(sourceRoot: string, destRoot: string): void {
+function stageIsolatedSamplePackage(
+  sourceRoot: string,
+  destRoot: string,
+): void {
   cpSync(sourceRoot, destRoot, { recursive: true });
   normalizeStagedAssetsLineEndings(destRoot);
 }
@@ -617,7 +662,7 @@ function resolveBundledHostRunnerPath(): string {
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
-  return candidates[0]!;
+  return candidates[0];
 }
 
 async function expectRejects(
@@ -654,7 +699,11 @@ async function verifyU1ManifestsAndNegatives(
   samples: readonly DiscoveredSample[],
   dataDir: string,
 ): Promise<M3VerifyCheckResult> {
-  assert.equal(samples.length, 21, `Expected 21 official MiniApp samples, found ${samples.length}`);
+  assert.equal(
+    samples.length,
+    21,
+    `Expected 21 official MiniApp samples, found ${samples.length}`,
+  );
 
   const parsedByPlugin = new Map<string, MiniAppContribution>();
   const nonAgentIds: string[] = [];
@@ -665,7 +714,10 @@ async function verifyU1ManifestsAndNegatives(
       sample.packageRoot,
       sample.declaredMcpServers,
     );
-    assert.ok(contribution, `Sample ${sample.pluginId} must yield a MiniAppContribution`);
+    assert.ok(
+      contribution,
+      `Sample ${sample.pluginId} must yield a MiniAppContribution`,
+    );
     parsedByPlugin.set(sample.pluginId, contribution);
     if (contribution.agentAccess && contribution.agentAccess.length > 0) {
       agentIds.push(sample.pluginId);
@@ -692,7 +744,13 @@ async function verifyU1ManifestsAndNegatives(
     packageDigest: 'pkg-1',
     clientDigest: 'cli-1',
     surfacePath: '/dashboard',
-    surfaceWindow: { width: 800, height: 600, minWidth: 400, minHeight: 300, resizable: true },
+    surfaceWindow: {
+      width: 800,
+      height: 600,
+      minWidth: 400,
+      minHeight: 300,
+      resizable: true,
+    },
     lifecycle: 'on-demand',
     nodeDigest: 'node-1',
     nodeEntry: 'miniapp/node/server.mjs',
@@ -718,13 +776,19 @@ async function verifyU1ManifestsAndNegatives(
   const fixtureRoot = path.join(dataDir, 'u1-negative-fixture');
   mkdirSync(path.join(fixtureRoot, 'miniapp', 'client'), { recursive: true });
   mkdirSync(path.join(fixtureRoot, 'miniapp', 'node'), { recursive: true });
-  writeFileSync(path.join(fixtureRoot, 'miniapp', 'client', 'index.html'), '<h1>ok</h1>', 'utf8');
+  writeFileSync(
+    path.join(fixtureRoot, 'miniapp', 'client', 'index.html'),
+    '<h1>ok</h1>',
+    'utf8',
+  );
   writeFileSync(
     path.join(fixtureRoot, 'miniapp', 'node', 'server.mjs'),
     'export async function start() {}\n',
     'utf8',
   );
-  const canonicalRoot = await canonicalizePluginRoot(fixtureRoot, { rejectSymlink: true });
+  const canonicalRoot = await canonicalizePluginRoot(fixtureRoot, {
+    rejectSymlink: true,
+  });
 
   const baseManifest = {
     schemaVersion: 1,
@@ -746,7 +810,10 @@ async function verifyU1ManifestsAndNegatives(
     () =>
       readMiniAppManifest(
         canonicalRoot,
-        { ...baseManifest, surface: { path: '/dashboard', window: { width: 100, height: 600 } } },
+        {
+          ...baseManifest,
+          surface: { path: '/dashboard', window: { width: 100, height: 600 } },
+        },
         [],
         'miniapp',
       ),
@@ -757,7 +824,13 @@ async function verifyU1ManifestsAndNegatives(
     () =>
       readMiniAppManifest(
         canonicalRoot,
-        { ...baseManifest, surface: { path: '/dashboard', window: { width: 12000, height: 600 } } },
+        {
+          ...baseManifest,
+          surface: {
+            path: '/dashboard',
+            window: { width: 12000, height: 600 },
+          },
+        },
         [],
         'miniapp',
       ),
@@ -770,7 +843,10 @@ async function verifyU1ManifestsAndNegatives(
         canonicalRoot,
         {
           ...baseManifest,
-          surface: { path: '/dashboard', window: { width: 500, minWidth: 600 } },
+          surface: {
+            path: '/dashboard',
+            window: { width: 500, minWidth: 600 },
+          },
         },
         [],
         'miniapp',
@@ -784,7 +860,10 @@ async function verifyU1ManifestsAndNegatives(
         canonicalRoot,
         {
           ...baseManifest,
-          surface: { path: '/dashboard', window: { transparent: true, frame: true } },
+          surface: {
+            path: '/dashboard',
+            window: { transparent: true, frame: true },
+          },
         },
         [],
         'miniapp',
@@ -857,7 +936,10 @@ async function verifyU1ManifestsAndNegatives(
     () =>
       readMiniAppManifest(
         canonicalRoot,
-        { ...baseManifest, mcpEndpoints: [{ server: 'demo', path: '/__mavis/mcp' }] },
+        {
+          ...baseManifest,
+          mcpEndpoints: [{ server: 'demo', path: '/__mavis/mcp' }],
+        },
         ['demo'],
         'miniapp',
       ),
@@ -890,17 +972,30 @@ async function verifyU1ManifestsAndNegatives(
   };
 }
 
-async function verifyU2LoopbackGuard(dataDir: string): Promise<M3VerifyCheckResult> {
+async function verifyU2LoopbackGuard(
+  dataDir: string,
+): Promise<M3VerifyCheckResult> {
   const authStore = createMiniAppLoopbackAuthStore();
   const runnerPath = resolveBundledHostRunnerPath();
-  assert.ok(existsSync(runnerPath), `Bundled host-runner not found at ${runnerPath}`);
+  assert.ok(
+    existsSync(runnerPath),
+    `Bundled host-runner not found at ${runnerPath}`,
+  );
 
   const createFixturePackage = (name: string, serverCode: string): string => {
     const pkgRoot = path.join(dataDir, 'u2-fixtures', name);
     mkdirSync(path.join(pkgRoot, 'miniapp', 'client'), { recursive: true });
     mkdirSync(path.join(pkgRoot, 'miniapp', 'node'), { recursive: true });
-    writeFileSync(path.join(pkgRoot, 'miniapp', 'client', 'index.html'), '<h1>u2</h1>', 'utf8');
-    writeFileSync(path.join(pkgRoot, 'miniapp', 'node', 'server.mjs'), serverCode, 'utf8');
+    writeFileSync(
+      path.join(pkgRoot, 'miniapp', 'client', 'index.html'),
+      '<h1>u2</h1>',
+      'utf8',
+    );
+    writeFileSync(
+      path.join(pkgRoot, 'miniapp', 'node', 'server.mjs'),
+      serverCode,
+      'utf8',
+    );
     return pkgRoot;
   };
 
@@ -992,7 +1087,8 @@ export async function start(context) {
     runnerPath,
     loopbackAuthStore: authStore,
     runnerStartTimeoutMs: 8_000,
-    resolvePluginDataDir: (pluginId) => path.join(dataDir, 'u2-plugin-data', pluginId),
+    resolvePluginDataDir: (pluginId) =>
+      path.join(dataDir, 'u2-plugin-data', pluginId),
     verifyCandidate: async () => true,
     materializePackage: async ({ sourceRoot, targetRoot }) => {
       cpSync(sourceRoot, targetRoot, { recursive: true });
@@ -1000,7 +1096,10 @@ export async function start(context) {
     isPortReserved: () => false,
   });
 
-  const makeCandidate = (pluginId: string, packageRoot: string): MiniAppCandidate => {
+  const makeCandidate = (
+    pluginId: string,
+    packageRoot: string,
+  ): MiniAppCandidate => {
     const digest = createHash('sha256').update(pluginId).digest('hex');
     return {
       pluginId,
@@ -1041,7 +1140,11 @@ export async function start(context) {
       path: MINIAPP_GUARD_HEALTH_PATH,
       headers: { Host: `127.0.0.1:${rt1.port}` },
     });
-    assert.equal(guardUnauth.status, 401, 'Guard-ready route without auth must return 401');
+    assert.equal(
+      guardUnauth.status,
+      401,
+      'Guard-ready route without auth must return 401',
+    );
 
     const guardAuth = await rawHttpRequest({
       port: rt1.port,
@@ -1052,8 +1155,16 @@ export async function start(context) {
         [MINIAPP_LOOPBACK_AUTH_HEADER]: token1,
       },
     });
-    assert.equal(guardAuth.status, 200, 'Guard-ready route with valid auth must return 200');
-    const guardBody = guardAuth.json<{ ok: boolean; guarded: boolean; processGeneration: string }>();
+    assert.equal(
+      guardAuth.status,
+      200,
+      'Guard-ready route with valid auth must return 200',
+    );
+    const guardBody = guardAuth.json<{
+      ok: boolean;
+      guarded: boolean;
+      processGeneration: string;
+    }>();
     assert.equal(guardBody.ok, true);
     assert.equal(guardBody.guarded, true);
     assert.equal(guardBody.processGeneration, 'gen-1');
@@ -1067,7 +1178,11 @@ export async function start(context) {
         [MINIAPP_LOOPBACK_AUTH_HEADER]: token1,
       },
     });
-    assert.equal(mavisOther.status, 404, 'Other /__mavis/* routes must return 404');
+    assert.equal(
+      mavisOther.status,
+      404,
+      'Other /__mavis/* routes must return 404',
+    );
 
     // Unauthenticated + wrong token requests MUST get 401 and MUST NOT invoke business handler
     const httpUnauth = await rawHttpRequest({
@@ -1131,7 +1246,11 @@ export async function start(context) {
       rt1.port,
       `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${rt1.port}\r\n${MINIAPP_LOOPBACK_AUTH_HEADER}: ${token1}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
     );
-    assert.equal(parseHttpStatusLine(wsAuthRaw), 101, 'Authorized WS upgrade must return 101');
+    assert.equal(
+      parseHttpStatusLine(wsAuthRaw),
+      101,
+      'Authorized WS upgrade must return 101',
+    );
     assert.ok(
       wsAuthRaw.includes('X-Upgrade-Auth-Present: false'),
       'Loopback auth header must be stripped before WS upgrade callback',
@@ -1167,14 +1286,26 @@ export async function start(context) {
       1,
       `Rejected WS upgrades must never execute upgrade handler (observed ${echo.wsUpgradeHits})`,
     );
-    assert.equal(echo.hasAuthHeader, false, 'Credential header must be stripped from req.headers');
+    assert.equal(
+      echo.hasAuthHeader,
+      false,
+      'Credential header must be stripped from req.headers',
+    );
     assert.equal(
       echo.distinctHasAuth,
       false,
       'Credential header must be stripped from req.headersDistinct',
     );
-    assert.equal(echo.rawHasAuth, false, 'Credential header must be stripped from req.rawHeaders');
-    assert.equal(echo.lastWsHadAuth, false, 'Credential header must be stripped from WS upgrade req');
+    assert.equal(
+      echo.rawHasAuth,
+      false,
+      'Credential header must be stripped from req.rawHeaders',
+    );
+    assert.equal(
+      echo.lastWsHadAuth,
+      false,
+      'Credential header must be stripped from WS upgrade req',
+    );
   } finally {
     await rt1.stop();
   }
@@ -1195,7 +1326,11 @@ export async function start(context) {
   try {
     const cred2 = authStore.get('u2-guarded-probe', 'gen-2');
     assert.ok(cred2, 'Generation 2 credential must be registered');
-    assert.notEqual(cred2.token, token1, 'Restart must rotate loopback credential token');
+    assert.notEqual(
+      cred2.token,
+      token1,
+      'Restart must rotate loopback credential token',
+    );
 
     const staleTokenRes = await rawHttpRequest({
       port: rt2.port,
@@ -1206,7 +1341,11 @@ export async function start(context) {
         [MINIAPP_LOOPBACK_AUTH_HEADER]: token1,
       },
     });
-    assert.equal(staleTokenRes.status, 401, 'Old generation token must receive 401 after restart');
+    assert.equal(
+      staleTokenRes.status,
+      401,
+      'Old generation token must receive 401 after restart',
+    );
 
     const freshTokenRes = await rawHttpRequest({
       port: rt2.port,
@@ -1217,7 +1356,11 @@ export async function start(context) {
         [MINIAPP_LOOPBACK_AUTH_HEADER]: cred2.token,
       },
     });
-    assert.equal(freshTokenRes.status, 200, 'New generation token must receive 200');
+    assert.equal(
+      freshTokenRes.status,
+      200,
+      'New generation token must receive 200',
+    );
   } finally {
     await rt2.stop();
   }
@@ -1233,7 +1376,8 @@ export async function start(context) {
     loopbackAuthStore: authStore,
     runnerStartTimeoutMs: 2_500,
     maxPortAttempts: 1,
-    resolvePluginDataDir: (pluginId) => path.join(dataDir, 'u2-plugin-data', pluginId),
+    resolvePluginDataDir: (pluginId) =>
+      path.join(dataDir, 'u2-plugin-data', pluginId),
     verifyCandidate: async () => true,
     materializePackage: async ({ sourceRoot, targetRoot }) => {
       cpSync(sourceRoot, targetRoot, { recursive: true });
@@ -1304,7 +1448,10 @@ async function verifyU3ManagedMcpAuth(
   for (const target of targets) {
     const sample = samples.find((s) => s.pluginId === target.pluginId);
     assert.ok(sample, `Missing required U3 sample ${target.pluginId}`);
-    stageIsolatedSamplePackage(sample.packageRoot, path.join(pluginsDir, target.pluginId));
+    stageIsolatedSamplePackage(
+      sample.packageRoot,
+      path.join(pluginsDir, target.pluginId),
+    );
   }
 
   const runtime = await createTinyBunnyRuntimeHost({
@@ -1320,7 +1467,10 @@ async function verifyU3ManagedMcpAuth(
 
     for (const target of targets) {
       const launched = await miniAppsApi.open({ pluginId: target.pluginId });
-      const cred = getMiniAppLoopbackCredential(target.pluginId, launched.launch.runId);
+      const cred = getMiniAppLoopbackCredential(
+        target.pluginId,
+        launched.launch.runId,
+      );
       assert.ok(cred, `Missing U2 loopback credential for ${target.pluginId}`);
 
       try {
@@ -1333,7 +1483,12 @@ async function verifyU3ManagedMcpAuth(
             Host: `127.0.0.1:${cred.port}`,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }),
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'ping',
+            params: {},
+          }),
         });
         assert.equal(
           unauthMcp.status,
@@ -1536,7 +1691,10 @@ async function verifyCoreGatewayAndPresenter(
       normalizeAppDetailAgentName('hello-miniapp'),
       'agent.md',
     );
-    assert.ok(existsSync(helloAgentMd), 'syncAppDetailAgents must materialize app-hello-miniapp');
+    assert.ok(
+      existsSync(helloAgentMd),
+      'syncAppDetailAgents must materialize app-hello-miniapp',
+    );
 
     // 3. One-time viewToken redemption + zero leakage in /v1/snapshot
     const openRes = await rawHttpRequest({
@@ -1572,7 +1730,11 @@ async function verifyCoreGatewayAndPresenter(
       headers: authHeaders(),
       body: JSON.stringify({ viewToken }),
     });
-    assert.equal(replayRes.status, 410, 'Consumed viewToken must be rejected on replay');
+    assert.equal(
+      replayRes.status,
+      410,
+      'Consumed viewToken must be rejected on replay',
+    );
 
     const snapshotRes = await rawHttpRequest({
       port: server.port,
@@ -1581,8 +1743,14 @@ async function verifyCoreGatewayAndPresenter(
       headers: authHeaders(),
     });
     assert.equal(snapshotRes.status, 200);
-    assert.ok(!snapshotRes.body.includes(viewToken), 'viewToken must never enter ShellState');
-    assert.ok(!snapshotRes.body.includes(coords.origin), 'Launch origin must never enter ShellState');
+    assert.ok(
+      !snapshotRes.body.includes(viewToken),
+      'viewToken must never enter ShellState',
+    );
+    assert.ok(
+      !snapshotRes.body.includes(coords.origin),
+      'Launch origin must never enter ShellState',
+    );
     assert.ok(
       !snapshotRes.body.includes(coords.loopbackHeader.value),
       'Loopback credential must never enter ShellState',
@@ -1597,17 +1765,26 @@ async function verifyCoreGatewayAndPresenter(
       body: JSON.stringify({ method: 'agent.run', args: { text: 'hi' } }),
     });
     assert.equal(agentRes.status, 403);
-    assert.equal(agentRes.json<{ error: { code: string } }>().error.code, 'NOT_PERMITTED');
+    assert.equal(
+      agentRes.json<{ error: { code: string } }>().error.code,
+      'NOT_PERMITTED',
+    );
 
     const unconfirmedAppend = await rawHttpRequest({
       port: server.port,
       method: 'POST',
       path: '/v1/miniapps/timezone-guard/bridge',
       headers: authHeaders(),
-      body: JSON.stringify({ method: 'message.append', args: { text: 'hello', confirmed: false } }),
+      body: JSON.stringify({
+        method: 'message.append',
+        args: { text: 'hello', confirmed: false },
+      }),
     });
     assert.equal(unconfirmedAppend.status, 403);
-    assert.equal(unconfirmedAppend.json<{ error: { code: string } }>().error.code, 'NOT_ALLOWED');
+    assert.equal(
+      unconfirmedAppend.json<{ error: { code: string } }>().error.code,
+      'NOT_ALLOWED',
+    );
 
     const tooLargeAppend = await rawHttpRequest({
       port: server.port,
@@ -1620,7 +1797,10 @@ async function verifyCoreGatewayAndPresenter(
       }),
     });
     assert.equal(tooLargeAppend.status, 413);
-    assert.equal(tooLargeAppend.json<{ error: { code: string } }>().error.code, 'TEXT_TOO_LARGE');
+    assert.equal(
+      tooLargeAppend.json<{ error: { code: string } }>().error.code,
+      'TEXT_TOO_LARGE',
+    );
 
     const cursorBeforeAppend = server.engine.events.currentCursor();
     const okAppend = await rawHttpRequest({
@@ -1634,8 +1814,14 @@ async function verifyCoreGatewayAndPresenter(
       }),
     });
     assert.equal(okAppend.status, 200);
-    assert.deepEqual(okAppend.json(), { appended: true, draftLength: 'unsent draft line'.length });
-    assert.equal(server.engine.miniAppGateway.getDraft('timezone-guard'), 'unsent draft line');
+    assert.deepEqual(okAppend.json(), {
+      appended: true,
+      draftLength: 'unsent draft line'.length,
+    });
+    assert.equal(
+      server.engine.miniAppGateway.getDraft('timezone-guard'),
+      'unsent draft line',
+    );
     assert.equal(
       server.engine.getMiniAppDetail('timezone-guard').messages.length,
       0,
@@ -1663,7 +1849,10 @@ async function verifyCoreGatewayAndPresenter(
       }),
     });
     assert.equal(badWindowCeiling.status, 403);
-    assert.equal(badWindowCeiling.json<{ error: { code: string } }>().error.code, 'NOT_PERMITTED');
+    assert.equal(
+      badWindowCeiling.json<{ error: { code: string } }>().error.code,
+      'NOT_PERMITTED',
+    );
 
     const badWindowMinDim = await rawHttpRequest({
       port: server.port,
@@ -1717,11 +1906,15 @@ async function verifyCoreGatewayAndPresenter(
       unsubscribe();
     }
     assert.ok(
-      observedSignals.some((s) => s.kind === 'open' && s.appId === 'hello-miniapp' && s.viewToken),
+      observedSignals.some(
+        (s) => s.kind === 'open' && s.appId === 'hello-miniapp' && s.viewToken,
+      ),
       'Presenter.open must emit Main-only open signal with viewToken',
     );
     assert.ok(
-      observedSignals.some((s) => s.kind === 'close' && s.appId === 'hello-miniapp'),
+      observedSignals.some(
+        (s) => s.kind === 'close' && s.appId === 'hello-miniapp',
+      ),
       'Stopping MiniApp must emit close signal',
     );
   } finally {
@@ -1740,7 +1933,10 @@ async function verifyCoreGatewayAndPresenter(
 async function verifyMatrix13NonAgentSamples(
   samples: readonly DiscoveredSample[],
   dataDir: string,
-): Promise<{ readonly check: M3VerifyCheckResult; readonly rows: readonly M3SampleMatrixRow[] }> {
+): Promise<{
+  readonly check: M3VerifyCheckResult;
+  readonly rows: readonly M3SampleMatrixRow[];
+}> {
   const matrixDataDir = path.join(dataDir, 'matrix-13-runtime');
   const pluginsDir = path.join(matrixDataDir, 'plugins');
   mkdirSync(pluginsDir, { recursive: true });
@@ -1811,7 +2007,11 @@ async function verifyMatrix13NonAgentSamples(
           headers: { Host: `127.0.0.1:${cred.port}` },
         });
         unauthStatus = unauthRes.status;
-        assert.equal(unauthStatus, 401, `${sample.pluginId} unauthenticated surface must return 401`);
+        assert.equal(
+          unauthStatus,
+          401,
+          `${sample.pluginId} unauthenticated surface must return 401`,
+        );
 
         const authRes = await rawHttpRequest({
           port: cred.port,
@@ -1829,13 +2029,17 @@ async function verifyMatrix13NonAgentSamples(
           200,
           `${sample.pluginId} authenticated surface ${surfacePath} returned HTTP ${surfaceHttpStatus}`,
         );
-        assert.ok(surfaceBytes > 0, `${sample.pluginId} surface body must not be empty`);
+        assert.ok(
+          surfaceBytes > 0,
+          `${sample.pluginId} surface body must not be empty`,
+        );
 
         const stopStart = Date.now();
         await miniAppsApi.stop({ pluginId: sample.pluginId });
         stopMs = Date.now() - stopStart;
 
-        credentialRevokedAfterStop = getMiniAppLoopbackCredential(sample.pluginId, runId) === undefined;
+        credentialRevokedAfterStop =
+          getMiniAppLoopbackCredential(sample.pluginId, runId) === undefined;
         assert.equal(
           credentialRevokedAfterStop,
           true,
@@ -1858,7 +2062,9 @@ async function verifyMatrix13NonAgentSamples(
         });
       } catch (error) {
         if (runId) {
-          await miniAppsApi.stop({ pluginId: sample.pluginId }).catch(() => undefined);
+          await miniAppsApi
+            .stop({ pluginId: sample.pluginId })
+            .catch(() => undefined);
           credentialRevokedAfterStop =
             getMiniAppLoopbackCredential(sample.pluginId, runId) === undefined;
         }
@@ -1910,7 +2116,9 @@ async function verifyMatrix13NonAgentSamples(
  * - M3-Core: Gateway one-time launch redeem, Presenter signals, /__mavis 404, bridge, app-<id>
  * - M3-13: all 13 non-Agent official MiniApps install -> cold-start -> HTTP 401/200 -> stop matrix
  */
-export async function runM3Verify(options: M3VerifyOptions = {}): Promise<M3VerifyReport> {
+export async function runM3Verify(
+  options: M3VerifyOptions = {},
+): Promise<M3VerifyReport> {
   enforceZeroTelemetryEnvironment();
   // Only auto-remove when the directory was freshly auto-generated for this run (neither explicit nor env-provided).
   const autoTemp =
@@ -1948,7 +2156,9 @@ export async function runM3Verify(options: M3VerifyOptions = {}): Promise<M3Veri
     try {
       const result = await fn();
       checks.push(result);
-      console.log(`[${result.passed ? 'PASS' : 'FAIL'}] ${result.id}: ${result.detail}`);
+      console.log(
+        `[${result.passed ? 'PASS' : 'FAIL'}] ${result.id}: ${result.detail}`,
+      );
     } catch (error) {
       const failed: M3VerifyCheckResult = {
         id,
@@ -1989,7 +2199,10 @@ export async function runM3Verify(options: M3VerifyOptions = {}): Promise<M3Veri
     );
 
     try {
-      const matrixResult = await verifyMatrix13NonAgentSamples(samples, dataDir);
+      const matrixResult = await verifyMatrix13NonAgentSamples(
+        samples,
+        dataDir,
+      );
       matrix13 = matrixResult.rows;
       checks.push(matrixResult.check);
       console.log(
@@ -2029,7 +2242,7 @@ export async function runM3Verify(options: M3VerifyOptions = {}): Promise<M3Veri
       },
     });
     console.log(
-      `[${minimaxDiff.touched ? 'FAIL' : 'PASS'}] m3-isolation-minimax-dir: ${checks[checks.length - 1]!.detail}`,
+      `[${minimaxDiff.touched ? 'FAIL' : 'PASS'}] m3-isolation-minimax-dir: ${checks[checks.length - 1].detail}`,
     );
 
     const passedCount = checks.filter((c) => c.passed).length;
@@ -2111,7 +2324,8 @@ function parseM3VerifyArgs(argv: readonly string[]): M3VerifyOptions {
 
 const isDirectEntry =
   Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  path.resolve(process.argv[1]) ===
+    path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectEntry) {
   const cliOptions = parseM3VerifyArgs(process.argv.slice(2));

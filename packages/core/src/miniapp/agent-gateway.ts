@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-
-import { writeJsonAtomic } from '../fs/atomic-write.js';
+import type {
+  MiniAppAgentCallerContext,
+  MiniAppAgentHostBridge,
+} from '@mavis/local-runtime-v2';
 
 import type {
   MiniAppAgentAccessScope,
@@ -24,13 +26,8 @@ import type {
   MiniAppAgentSessionInfo,
   MiniAppAgentSessionsResult,
 } from '@tiny-bunny/core-contract';
-
-import type {
-  MiniAppAgentHostBridge,
-  MiniAppAgentCallerContext,
-} from '@mavis/local-runtime-v2';
-
 import { normalizeAppDetailAgentName } from '../agents/app-detail.js';
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 
 export const MAX_AGENT_RUN_TEXT_LENGTH = 100_000;
 export const DEFAULT_AGENT_CONCURRENCY = 4;
@@ -38,28 +35,30 @@ export const MIN_AGENT_CONCURRENCY = 1;
 export const MAX_AGENT_CONCURRENCY = 32;
 export const QUEUE_MULTIPLIER = 4;
 
-const NODE_TO_PAGE_ERROR_CODE: Readonly<Record<MiniAppAgentErrorCode, MiniAppAgentPageErrorCode>> =
-  Object.freeze({
-    NOT_PERMITTED: 'not_permitted',
-    BUSY: 'busy',
-    SESSION_NOT_FOUND: 'session_not_found',
-    INVALID_ARGUMENTS: 'invalid_request',
-    AGENT_UNAVAILABLE: 'runtime_unavailable',
-    REQUEST_CANCELLED: 'cancelled',
-    AGENT_OUTCOME_UNKNOWN: 'result_unknown',
-    REQUEST_NOT_FOUND: 'request_not_found',
-  });
-
-const ERROR_HTTP_STATUS: Readonly<Record<MiniAppAgentErrorCode, number>> = Object.freeze({
-  INVALID_ARGUMENTS: 400,
-  NOT_PERMITTED: 403,
-  SESSION_NOT_FOUND: 404,
-  REQUEST_NOT_FOUND: 404,
-  BUSY: 409,
-  REQUEST_CANCELLED: 499,
-  AGENT_OUTCOME_UNKNOWN: 500,
-  AGENT_UNAVAILABLE: 503,
+const NODE_TO_PAGE_ERROR_CODE: Readonly<
+  Record<MiniAppAgentErrorCode, MiniAppAgentPageErrorCode>
+> = Object.freeze({
+  NOT_PERMITTED: 'not_permitted',
+  BUSY: 'busy',
+  SESSION_NOT_FOUND: 'session_not_found',
+  INVALID_ARGUMENTS: 'invalid_request',
+  AGENT_UNAVAILABLE: 'runtime_unavailable',
+  REQUEST_CANCELLED: 'cancelled',
+  AGENT_OUTCOME_UNKNOWN: 'result_unknown',
+  REQUEST_NOT_FOUND: 'request_not_found',
 });
+
+const ERROR_HTTP_STATUS: Readonly<Record<MiniAppAgentErrorCode, number>> =
+  Object.freeze({
+    INVALID_ARGUMENTS: 400,
+    NOT_PERMITTED: 403,
+    SESSION_NOT_FOUND: 404,
+    REQUEST_NOT_FOUND: 404,
+    BUSY: 409,
+    REQUEST_CANCELLED: 499,
+    AGENT_OUTCOME_UNKNOWN: 500,
+    AGENT_UNAVAILABLE: 503,
+  });
 
 export class MiniAppAgentGatewayError extends Error {
   readonly code: MiniAppAgentErrorCode;
@@ -85,8 +84,10 @@ export class MiniAppAgentGatewayError extends Error {
     this.retryable =
       code === 'AGENT_OUTCOME_UNKNOWN'
         ? false
-        : options.retryable ??
-          (code === 'BUSY' || code === 'AGENT_UNAVAILABLE' || code === 'REQUEST_CANCELLED');
+        : (options.retryable ??
+          (code === 'BUSY' ||
+            code === 'AGENT_UNAVAILABLE' ||
+            code === 'REQUEST_CANCELLED'));
     this.reason = code === 'BUSY' ? options.reason : undefined;
     this.httpStatus = ERROR_HTTP_STATUS[code];
   }
@@ -198,11 +199,15 @@ export interface MiniAppAgentExecutorTurnOutput {
 }
 
 export interface MiniAppAgentTurnExecutor {
-  executeTurn(input: MiniAppAgentExecutorTurnInput): Promise<MiniAppAgentExecutorTurnOutput>;
+  executeTurn(
+    input: MiniAppAgentExecutorTurnInput,
+  ): Promise<MiniAppAgentExecutorTurnOutput>;
 }
 
 export interface MiniAppAgentGatewayHostCallbacks {
-  readonly getManifestMeta: (appId: string) => MiniAppAgentManifestMeta | undefined;
+  readonly getManifestMeta: (
+    appId: string,
+  ) => MiniAppAgentManifestMeta | undefined;
   readonly getActiveGeneration?: (appId: string) => string | undefined;
   readonly getModels: (input: {
     readonly appId: string;
@@ -226,7 +231,9 @@ export interface MiniAppAgentGatewayHostCallbacks {
     readonly hostSessionId?: string;
     readonly inChat?: boolean;
   }) => MiniAppAgentSessionInfo | undefined;
-  readonly getUserSessionById?: (sessionId: string) => MiniAppAgentSessionInfo | undefined;
+  readonly getUserSessionById?: (
+    sessionId: string,
+  ) => MiniAppAgentSessionInfo | undefined;
   readonly listUserSessions?: () => readonly MiniAppAgentSessionInfo[];
   readonly onOpenSessionInSidePanel?: (input: {
     readonly appId: string;
@@ -376,18 +383,23 @@ interface PendingPermissionEntry {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
 
-function cloneModelSelection(model: MiniAppAgentModelSelection): MiniAppAgentModelSelection {
+function cloneModelSelection(
+  model: MiniAppAgentModelSelection,
+): MiniAppAgentModelSelection {
   return {
     providerId: model.providerId,
     modelId: model.modelId,
     // Preserve `variant: ''` explicitly — distinct from absent `variant`.
     ...(model.variant !== undefined ? { variant: model.variant } : {}),
-    ...(model.thinking !== undefined ? { thinking: { effort: model.thinking.effort } } : {}),
+    ...(model.thinking !== undefined
+      ? { thinking: { effort: model.thinking.effort } }
+      : {}),
   };
 }
 
@@ -414,10 +426,21 @@ function delayAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
  * continuation, unobserved answer outcome, delays, and confirmed/unconfirmed abort) with zero
  * network calls.
  */
-export class DeterministicOfflineMiniAppAgentExecutor implements MiniAppAgentTurnExecutor {
-  async executeTurn(input: MiniAppAgentExecutorTurnInput): Promise<MiniAppAgentExecutorTurnOutput> {
-    const { session, turnId, model, signal, emitEvent, requestPermission, registerChildSession } =
-      input;
+export class DeterministicOfflineMiniAppAgentExecutor
+  implements MiniAppAgentTurnExecutor
+{
+  async executeTurn(
+    input: MiniAppAgentExecutorTurnInput,
+  ): Promise<MiniAppAgentExecutorTurnOutput> {
+    const {
+      session,
+      turnId,
+      model,
+      signal,
+      emitEvent,
+      requestPermission,
+      registerChildSession,
+    } = input;
 
     if (input.kind === 'answer') {
       if (input.answeredQuestionContextTag === 'answer-unobserved') {
@@ -475,7 +498,9 @@ export class DeterministicOfflineMiniAppAgentExecutor implements MiniAppAgentTur
     if (text.includes('[M4_TEST:ABORT_UNCONFIRMED]')) {
       const completed = await delayAbortable(5_000, signal);
       if (!completed || signal.aborted) {
-        throw new MiniAppAgentOutcomeUnknownError('Host could not confirm abort of in-flight turn.');
+        throw new MiniAppAgentOutcomeUnknownError(
+          'Host could not confirm abort of in-flight turn.',
+        );
       }
     }
 
@@ -491,10 +516,17 @@ export class DeterministicOfflineMiniAppAgentExecutor implements MiniAppAgentTur
     }
 
     // 4. Permission approval directive (root or delegated child session)
-    if (text.includes('[M4_TEST:PERMISSION]') || text.includes('[M4_TEST:CHILD_PERMISSION]')) {
+    if (
+      text.includes('[M4_TEST:PERMISSION]') ||
+      text.includes('[M4_TEST:CHILD_PERMISSION]')
+    ) {
       const isChild = text.includes('[M4_TEST:CHILD_PERMISSION]');
-      const targetSessionId = isChild ? `${session.sessionId}-child-${randomUUID().slice(0, 6)}` : session.sessionId;
-      const targetTurnId = isChild ? `turn-child-${randomUUID().slice(0, 6)}` : turnId;
+      const targetSessionId = isChild
+        ? `${session.sessionId}-child-${randomUUID().slice(0, 6)}`
+        : session.sessionId;
+      const targetTurnId = isChild
+        ? `turn-child-${randomUUID().slice(0, 6)}`
+        : turnId;
       if (isChild) {
         registerChildSession(targetSessionId);
       }
@@ -555,7 +587,10 @@ export class DeterministicOfflineMiniAppAgentExecutor implements MiniAppAgentTur
     }
 
     // 5. Questionnaire directive: `[M4_TEST:QUESTION]` or `[M4_TEST:ANSWER_UNOBSERVED]`
-    if (text.includes('[M4_TEST:QUESTION]') || text.includes('[M4_TEST:ANSWER_UNOBSERVED]')) {
+    if (
+      text.includes('[M4_TEST:QUESTION]') ||
+      text.includes('[M4_TEST:ANSWER_UNOBSERVED]')
+    ) {
       const qId = `q-${randomUUID().slice(0, 8)}`;
       const questionnaire: MiniAppAgentQuestionnaire = {
         schemaVersion: 2,
@@ -622,8 +657,13 @@ export class DeterministicOfflineMiniAppAgentExecutor implements MiniAppAgentTur
       ok: true,
     });
 
-    const variantTag = model.variant !== undefined ? ` variant=${JSON.stringify(model.variant)}` : '';
-    const effortTag = model.thinking?.effort ? ` effort=${model.thinking.effort}` : '';
+    const variantTag =
+      model.variant !== undefined
+        ? ` variant=${JSON.stringify(model.variant)}`
+        : '';
+    const effortTag = model.thinking?.effort
+      ? ` effort=${model.thinking.effort}`
+      : '';
     const chunks = [
       `[offline:${session.agent}] `,
       `model=${model.providerId}/${model.modelId}${variantTag}${effortTag} | `,
@@ -678,7 +718,10 @@ export class MiniAppAgentGateway {
   /** Active/queued page handles indexed by `${appId}:${externalRequestId}`. */
   private readonly activeExternalRequests = new Map<string, ActiveRunHandle>();
   /** Pending permission asks indexed by `${appId}:${requestId}`. */
-  private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
+  private readonly pendingPermissions = new Map<
+    string,
+    PendingPermissionEntry
+  >();
 
   constructor(options: {
     readonly dataDir: string;
@@ -698,12 +741,14 @@ export class MiniAppAgentGateway {
     this.offlineExecutor =
       typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
       __TINY_BUNNY_CORE_VERIFY_BUILD__
-        ? (options.offlineExecutor ?? new DeterministicOfflineMiniAppAgentExecutor())
+        ? (options.offlineExecutor ??
+          new DeterministicOfflineMiniAppAgentExecutor())
         : undefined;
     this.allowOfflineTestExecutor =
       (typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
         __TINY_BUNNY_CORE_VERIFY_BUILD__) &&
-      (options.allowOfflineTestExecutor ?? options.offlineExecutor !== undefined);
+      (options.allowOfflineTestExecutor ??
+        options.offlineExecutor !== undefined);
     this.persistedGrants = this.loadGrants();
     this.loadSessions();
   }
@@ -711,11 +756,20 @@ export class MiniAppAgentGateway {
   private loadGrants(): PersistedGrantsFile {
     if (existsSync(this.grantsPath)) {
       try {
-        const parsed = JSON.parse(readFileSync(this.grantsPath, 'utf8')) as Partial<PersistedGrantsFile>;
-        if (parsed.grants && typeof parsed.grants === 'object' && !Array.isArray(parsed.grants)) {
+        const parsed = JSON.parse(
+          readFileSync(this.grantsPath, 'utf8'),
+        ) as Partial<PersistedGrantsFile>;
+        if (
+          parsed.grants &&
+          typeof parsed.grants === 'object' &&
+          !Array.isArray(parsed.grants)
+        ) {
           return {
             schemaVersion: 1,
-            updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+            updatedAt:
+              typeof parsed.updatedAt === 'string'
+                ? parsed.updatedAt
+                : new Date().toISOString(),
             grants: { ...parsed.grants },
           };
         }
@@ -738,7 +792,9 @@ export class MiniAppAgentGateway {
   private loadSessions(): void {
     if (!existsSync(this.sessionsPath)) return;
     try {
-      const parsed = JSON.parse(readFileSync(this.sessionsPath, 'utf8')) as Partial<PersistedSessionsFile>;
+      const parsed = JSON.parse(
+        readFileSync(this.sessionsPath, 'utf8'),
+      ) as Partial<PersistedSessionsFile>;
       if (!Array.isArray(parsed.sessions)) return;
       for (const item of parsed.sessions) {
         if (!item || typeof item !== 'object') continue;
@@ -757,10 +813,18 @@ export class MiniAppAgentGateway {
           agent: item.agent,
           workspaceDir: item.workspaceDir,
           model: cloneModelSelection(item.model),
-          createdAtMs: typeof item.createdAtMs === 'number' ? item.createdAtMs : Date.now(),
-          updatedAtMs: typeof item.updatedAtMs === 'number' ? item.updatedAtMs : Date.now(),
+          createdAtMs:
+            typeof item.createdAtMs === 'number'
+              ? item.createdAtMs
+              : Date.now(),
+          updatedAtMs:
+            typeof item.updatedAtMs === 'number'
+              ? item.updatedAtMs
+              : Date.now(),
           origin: item.origin === 'page' ? 'page' : 'node',
-          ...(typeof item.hostSessionId === 'string' ? { hostSessionId: item.hostSessionId } : {}),
+          ...(typeof item.hostSessionId === 'string'
+            ? { hostSessionId: item.hostSessionId }
+            : {}),
           openedInSidePanel: false,
           ...(typeof item.runtimeSessionId === 'string'
             ? { runtimeSessionId: item.runtimeSessionId }
@@ -777,7 +841,9 @@ export class MiniAppAgentGateway {
   }
 
   private persistSessions(): void {
-    const records: PersistedSessionRecord[] = [...this.ownedSessions.values()].map((s) => ({
+    const records: PersistedSessionRecord[] = [
+      ...this.ownedSessions.values(),
+    ].map((s) => ({
       sessionId: s.sessionId,
       ownerPluginId: s.ownerPluginId,
       agent: s.agent,
@@ -789,7 +855,9 @@ export class MiniAppAgentGateway {
       ...(s.hostSessionId ? { hostSessionId: s.hostSessionId } : {}),
       ...(s.runtimeSessionId ? { runtimeSessionId: s.runtimeSessionId } : {}),
       turnCount: s.turnCount,
-      ...(s.lastAssistantText !== undefined ? { lastAssistantText: s.lastAssistantText } : {}),
+      ...(s.lastAssistantText !== undefined
+        ? { lastAssistantText: s.lastAssistantText }
+        : {}),
     }));
     writeJsonAtomic(this.sessionsPath, {
       schemaVersion: 1,
@@ -842,7 +910,10 @@ export class MiniAppAgentGateway {
     return this.ownedSessions.has(sessionId);
   }
 
-  getHiddenSession(appId: string, sessionId: string): Readonly<MiniAppAgentHiddenSession> | undefined {
+  getHiddenSession(
+    appId: string,
+    sessionId: string,
+  ): Readonly<MiniAppAgentHiddenSession> | undefined {
     const session = this.ownedSessions.get(sessionId);
     if (!session || session.ownerPluginId !== appId) return undefined;
     return session;
@@ -854,7 +925,10 @@ export class MiniAppAgentGateway {
     if (!Array.isArray(raw) || raw.length === 0) return [];
     const out: MiniAppAgentAccessScope[] = [];
     for (const scope of raw) {
-      if ((scope === 'session.run' || scope === 'session.read') && !out.includes(scope)) {
+      if (
+        (scope === 'session.run' || scope === 'session.read') &&
+        !out.includes(scope)
+      ) {
         out.push(scope);
       }
     }
@@ -883,7 +957,10 @@ export class MiniAppAgentGateway {
   } {
     const appId = ctx.appId.trim();
     if (!appId) {
-      throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'MiniApp appId is required.');
+      throw new MiniAppAgentGatewayError(
+        'INVALID_ARGUMENTS',
+        'MiniApp appId is required.',
+      );
     }
 
     // Check stale generation before executing (restarted/retired process or page).
@@ -919,7 +996,9 @@ export class MiniAppAgentGateway {
     return primary?.name ?? normalizeAppDetailAgentName(ctx.appId);
   }
 
-  private listAvailableAgents(ctx: MiniAppAgentCallContext): readonly MiniAppAgentAgentOption[] {
+  private listAvailableAgents(
+    ctx: MiniAppAgentCallContext,
+  ): readonly MiniAppAgentAgentOption[] {
     const raw = this.callbacks.getAgents({
       appId: ctx.appId,
       isPage: ctx.caller === 'page',
@@ -930,9 +1009,15 @@ export class MiniAppAgentGateway {
     return raw.filter((a) => a.name.trim().toLowerCase() !== 'main');
   }
 
-  private validateRequestedAgent(ctx: MiniAppAgentCallContext, agent: unknown): string {
+  private validateRequestedAgent(
+    ctx: MiniAppAgentCallContext,
+    agent: unknown,
+  ): string {
     if (typeof agent !== 'string' || !agent.trim()) {
-      throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'agent must be a non-empty string.');
+      throw new MiniAppAgentGatewayError(
+        'INVALID_ARGUMENTS',
+        'agent must be a non-empty string.',
+      );
     }
     const trimmed = agent.trim();
     if (trimmed.toLowerCase() === 'main') {
@@ -957,9 +1042,17 @@ export class MiniAppAgentGateway {
     raw: unknown,
   ): MiniAppAgentModelSelection {
     if (!isPlainObject(raw)) {
-      throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'model must be an object.');
+      throw new MiniAppAgentGatewayError(
+        'INVALID_ARGUMENTS',
+        'model must be an object.',
+      );
     }
-    const allowedKeys = new Set(['providerId', 'modelId', 'variant', 'thinking']);
+    const allowedKeys = new Set([
+      'providerId',
+      'modelId',
+      'variant',
+      'thinking',
+    ]);
     for (const key of Object.keys(raw)) {
       if (!allowedKeys.has(key)) {
         throw new MiniAppAgentGatewayError(
@@ -968,7 +1061,8 @@ export class MiniAppAgentGateway {
         );
       }
     }
-    const providerId = typeof raw.providerId === 'string' ? raw.providerId.trim() : '';
+    const providerId =
+      typeof raw.providerId === 'string' ? raw.providerId.trim() : '';
     const modelId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
     if (!providerId || !modelId) {
       throw new MiniAppAgentGatewayError(
@@ -983,9 +1077,10 @@ export class MiniAppAgentGateway {
       inChat: ctx.inChat,
       hostSessionId: ctx.hostSessionId,
     });
-    const matchedOption: MiniAppAgentModelOption | undefined = catalog.models.find(
-      (entry) => entry.providerId === providerId && entry.modelId === modelId,
-    );
+    const matchedOption: MiniAppAgentModelOption | undefined =
+      catalog.models.find(
+        (entry) => entry.providerId === providerId && entry.modelId === modelId,
+      );
     if (!matchedOption) {
       throw new MiniAppAgentGatewayError(
         'INVALID_ARGUMENTS',
@@ -996,7 +1091,10 @@ export class MiniAppAgentGateway {
     let variant: string | undefined;
     if ('variant' in raw && raw.variant !== undefined) {
       if (typeof raw.variant !== 'string') {
-        throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'model.variant must be a string.');
+        throw new MiniAppAgentGatewayError(
+          'INVALID_ARGUMENTS',
+          'model.variant must be a string.',
+        );
       }
       if (
         matchedOption.variants &&
@@ -1014,7 +1112,10 @@ export class MiniAppAgentGateway {
 
     let thinking: { readonly effort: string } | undefined;
     if ('thinking' in raw && raw.thinking !== undefined) {
-      if (!isPlainObject(raw.thinking) || typeof raw.thinking.effort !== 'string') {
+      if (
+        !isPlainObject(raw.thinking) ||
+        typeof raw.thinking.effort !== 'string'
+      ) {
         throw new MiniAppAgentGatewayError(
           'INVALID_ARGUMENTS',
           'model.thinking must be an object with string effort.',
@@ -1071,8 +1172,12 @@ export class MiniAppAgentGateway {
       hostSessionId: ctx.hostSessionId,
     });
     const baseModel =
-      ctx.caller === 'page' && ctx.inChat && catalog.host ? catalog.host : catalog.default;
-    const model = explicitModel ? cloneModelSelection(explicitModel) : cloneModelSelection(baseModel);
+      ctx.caller === 'page' && ctx.inChat && catalog.host
+        ? catalog.host
+        : catalog.default;
+    const model = explicitModel
+      ? cloneModelSelection(explicitModel)
+      : cloneModelSelection(baseModel);
 
     const hostDir =
       ctx.caller === 'page' && ctx.inChat
@@ -1106,10 +1211,16 @@ export class MiniAppAgentGateway {
     return session;
   }
 
-  private getOwnedSessionOrThrow(appId: string, sessionId: string): MiniAppAgentHiddenSession {
+  private getOwnedSessionOrThrow(
+    appId: string,
+    sessionId: string,
+  ): MiniAppAgentHiddenSession {
     const trimmed = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!trimmed) {
-      throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'sessionId must be a non-empty string.');
+      throw new MiniAppAgentGatewayError(
+        'INVALID_ARGUMENTS',
+        'sessionId must be a non-empty string.',
+      );
     }
     const session = this.ownedSessions.get(trimmed);
     if (!session || session.ownerPluginId !== appId) {
@@ -1122,9 +1233,16 @@ export class MiniAppAgentGateway {
     return session;
   }
 
-  private validateExternalRequestId(appId: string, requestId: unknown): string | undefined {
+  private validateExternalRequestId(
+    appId: string,
+    requestId: unknown,
+  ): string | undefined {
     if (requestId === undefined) return undefined;
-    if (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 128) {
+    if (
+      typeof requestId !== 'string' ||
+      requestId.length < 1 ||
+      requestId.length > 128
+    ) {
       throw new MiniAppAgentGatewayError(
         'INVALID_ARGUMENTS',
         'requestId must be a string of 1 to 128 characters.',
@@ -1158,9 +1276,13 @@ export class MiniAppAgentGateway {
   }): Promise<void> {
     const slot = this.getOrCreateSlotState(input.appId);
     if (input.handle.controller.signal.aborted) {
-      throw new MiniAppAgentGatewayError('REQUEST_CANCELLED', 'Request was cancelled before start.', {
-        retryable: true,
-      });
+      throw new MiniAppAgentGatewayError(
+        'REQUEST_CANCELLED',
+        'Request was cancelled before start.',
+        {
+          retryable: true,
+        },
+      );
     }
 
     if (slot.activeCount < input.maxConcurrency) {
@@ -1212,13 +1334,17 @@ export class MiniAppAgentGateway {
       input.handle.cancelFromQueue = cancelFromQueue;
       slot.queue.push(waiter);
       const position = slot.queue.length;
-      input.handle.controller.signal.addEventListener('abort', onAbort, { once: true });
+      input.handle.controller.signal.addEventListener('abort', onAbort, {
+        once: true,
+      });
 
       // Emit `run.queued` once with 1-based position.
       try {
         input.onEvent?.({
           type: 'run.queued',
-          ...(input.sessionIdForQueueEvent ? { sessionId: input.sessionIdForQueueEvent } : {}),
+          ...(input.sessionIdForQueueEvent
+            ? { sessionId: input.sessionIdForQueueEvent }
+            : {}),
           position,
         });
       } catch {
@@ -1231,7 +1357,8 @@ export class MiniAppAgentGateway {
     const slot = this.appSlots.get(appId);
     if (!slot) return;
     while (slot.queue.length > 0) {
-      const next = slot.queue.shift()!;
+      const next = slot.queue.shift();
+      if (!next) break;
       if (next.handle.controller.signal.aborted) {
         next.reject(
           new MiniAppAgentGatewayError(
@@ -1346,8 +1473,10 @@ export class MiniAppAgentGateway {
         'reply.decision must be "allowOnce" or "deny" (allowAlways is never permitted).',
       );
     }
-    const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
-    const requestId = typeof input.requestId === 'string' ? input.requestId.trim() : '';
+    const sessionId =
+      typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
+    const requestId =
+      typeof input.requestId === 'string' ? input.requestId.trim() : '';
     if (!sessionId || !requestId) {
       throw new MiniAppAgentGatewayError(
         'INVALID_ARGUMENTS',
@@ -1357,7 +1486,8 @@ export class MiniAppAgentGateway {
 
     const key = `${appId}:${requestId}`;
     const pending = this.pendingPermissions.get(key);
-    const ownsRootSession = this.ownedSessions.get(sessionId)?.ownerPluginId === appId;
+    const ownsRootSession =
+      this.ownedSessions.get(sessionId)?.ownerPluginId === appId;
     const ownsChildSession = this.childSessionOwners.get(sessionId) === appId;
 
     if (!ownsRootSession && !ownsChildSession) {
@@ -1385,10 +1515,16 @@ export class MiniAppAgentGateway {
   }
 
   async run(input: MiniAppAgentRunCallInput): Promise<MiniAppAgentRunResult> {
-    const { appId, concurrency } = this.resolveManifestAndAssertAccess(input, 'session.run');
+    const { appId, concurrency } = this.resolveManifestAndAssertAccess(
+      input,
+      'session.run',
+    );
 
     if (typeof input.text !== 'string' || input.text.length === 0) {
-      throw new MiniAppAgentGatewayError('INVALID_ARGUMENTS', 'run.text must be a non-empty string.');
+      throw new MiniAppAgentGatewayError(
+        'INVALID_ARGUMENTS',
+        'run.text must be a non-empty string.',
+      );
     }
     if (input.text.length > MAX_AGENT_RUN_TEXT_LENGTH) {
       throw new MiniAppAgentGatewayError(
@@ -1406,8 +1542,13 @@ export class MiniAppAgentGateway {
     }
 
     const validatedModel =
-      input.model !== undefined ? this.validateModelSelection(input, input.model) : undefined;
-    const externalRequestId = this.validateExternalRequestId(appId, input.requestId);
+      input.model !== undefined
+        ? this.validateModelSelection(input, input.model)
+        : undefined;
+    const externalRequestId = this.validateExternalRequestId(
+      appId,
+      input.requestId,
+    );
 
     // Validate agent upfront (before slot acquisition) if starting a new session.
     const validatedAgent =
@@ -1444,8 +1585,13 @@ export class MiniAppAgentGateway {
     });
   }
 
-  async answer(input: MiniAppAgentAnswerCallInput): Promise<MiniAppAgentRunResult> {
-    const { appId, concurrency } = this.resolveManifestAndAssertAccess(input, 'session.run');
+  async answer(
+    input: MiniAppAgentAnswerCallInput,
+  ): Promise<MiniAppAgentRunResult> {
+    const { appId, concurrency } = this.resolveManifestAndAssertAccess(
+      input,
+      'session.run',
+    );
 
     const session = this.getOwnedSessionOrThrow(appId, input.sessionId);
     const questionRequestId =
@@ -1482,8 +1628,13 @@ export class MiniAppAgentGateway {
     }
 
     const validatedModel =
-      input.model !== undefined ? this.validateModelSelection(input, input.model) : undefined;
-    const externalRequestId = this.validateExternalRequestId(appId, input.cancelRequestId);
+      input.model !== undefined
+        ? this.validateModelSelection(input, input.model)
+        : undefined;
+    const externalRequestId = this.validateExternalRequestId(
+      appId,
+      input.cancelRequestId,
+    );
 
     // Calling `answer` while the paused `run` still holds the session slot MUST reject with BUSY.
     if (this.sessionBusyRuns.has(session.sessionId)) {
@@ -1494,7 +1645,10 @@ export class MiniAppAgentGateway {
       );
     }
 
-    if (!session.pendingQuestion || session.pendingQuestion.requestId !== questionRequestId) {
+    if (
+      !session.pendingQuestion ||
+      session.pendingQuestion.requestId !== questionRequestId
+    ) {
       throw new MiniAppAgentGatewayError(
         'REQUEST_NOT_FOUND',
         `Questionnaire "${questionRequestId}" is unknown or already settled for session "${session.sessionId}".`,
@@ -1541,7 +1695,9 @@ export class MiniAppAgentGateway {
       if (params.signal.aborted) {
         controller.abort();
       } else {
-        params.signal.addEventListener('abort', onExternalAbort, { once: true });
+        params.signal.addEventListener('abort', onExternalAbort, {
+          once: true,
+        });
       }
     }
 
@@ -1584,7 +1740,10 @@ export class MiniAppAgentGateway {
       slotAcquired = true;
 
       if (controller.signal.aborted) {
-        throw new MiniAppAgentGatewayError('REQUEST_CANCELLED', 'Request cancelled before turn started.');
+        throw new MiniAppAgentGatewayError(
+          'REQUEST_CANCELLED',
+          'Request cancelled before turn started.',
+        );
       }
 
       // Resolve or create hidden session now that slot is acquired.
@@ -1705,7 +1864,9 @@ export class MiniAppAgentGateway {
             }
             entry.resolve({ decision: 'deny', autoDenied: true });
           };
-          controller.signal.addEventListener('abort', onAbortPerm, { once: true });
+          controller.signal.addEventListener('abort', onAbortPerm, {
+            once: true,
+          });
           this.pendingPermissions.set(permKey, entry);
           runPermissions.push(entry);
 
@@ -1715,7 +1876,9 @@ export class MiniAppAgentGateway {
             ...(prompt.turnId ? { turnId: prompt.turnId } : {}),
             requestId: prompt.requestId,
             toolName: prompt.toolName,
-            ...(prompt.toolInput !== undefined ? { toolInput: prompt.toolInput } : {}),
+            ...(prompt.toolInput !== undefined
+              ? { toolInput: prompt.toolInput }
+              : {}),
             reason: prompt.reason,
           });
         });
@@ -1743,20 +1906,28 @@ export class MiniAppAgentGateway {
       } catch (error) {
         if (error instanceof MiniAppAgentGatewayError) throw error;
         if (error instanceof MiniAppAgentOutcomeUnknownError) {
-          throw new MiniAppAgentGatewayError('AGENT_OUTCOME_UNKNOWN', error.message, {
-            retryable: false,
-          });
+          throw new MiniAppAgentGatewayError(
+            'AGENT_OUTCOME_UNKNOWN',
+            error.message,
+            {
+              retryable: false,
+            },
+          );
         }
         if (params.kind === 'answer') {
           throw new MiniAppAgentGatewayError(
             'AGENT_OUTCOME_UNKNOWN',
-            error instanceof Error ? error.message : 'Answer continuation outcome unknown.',
+            error instanceof Error
+              ? error.message
+              : 'Answer continuation outcome unknown.',
             { retryable: false },
           );
         }
         throw new MiniAppAgentGatewayError(
           'AGENT_OUTCOME_UNKNOWN',
-          error instanceof Error ? error.message : 'Agent execution outcome unknown.',
+          error instanceof Error
+            ? error.message
+            : 'Agent execution outcome unknown.',
           { retryable: false },
         );
       } finally {
@@ -1828,10 +1999,16 @@ export class MiniAppAgentGateway {
         params.signal.removeEventListener('abort', onExternalAbort);
       }
       this.activeRuns.delete(runId);
-      if (externalKey && this.activeExternalRequests.get(externalKey) === handle) {
+      if (
+        externalKey &&
+        this.activeExternalRequests.get(externalKey) === handle
+      ) {
         this.activeExternalRequests.delete(externalKey);
       }
-      if (lockedSessionId && this.sessionBusyRuns.get(lockedSessionId) === runId) {
+      if (
+        lockedSessionId &&
+        this.sessionBusyRuns.get(lockedSessionId) === runId
+      ) {
         this.sessionBusyRuns.delete(lockedSessionId);
       }
       if (slotAcquired) {
@@ -1879,12 +2056,20 @@ export class MiniAppAgentGateway {
    * Immediately cancels in-flight and queued runs for a MiniApp, optionally scoped by
    * `generation` and/or `source` (`'page'` vs `'node'`).
    */
-  cancelAppRuns(appId: string, generation?: string, source?: 'node' | 'page'): void {
+  cancelAppRuns(
+    appId: string,
+    generation?: string,
+    source?: 'node' | 'page',
+  ): void {
     const trimmed = appId.trim();
     for (const handle of [...this.activeRuns.values()]) {
       if (handle.appId !== trimmed) continue;
       if (source !== undefined && handle.source !== source) continue;
-      if (generation !== undefined && handle.generation !== undefined && handle.generation !== generation) {
+      if (
+        generation !== undefined &&
+        handle.generation !== undefined &&
+        handle.generation !== generation
+      ) {
         continue;
       }
       if (handle.state === 'queued' && handle.cancelFromQueue) {
@@ -1899,7 +2084,11 @@ export class MiniAppAgentGateway {
       if (entry.settled) continue;
       const run = this.activeRuns.get(entry.runId);
       const entryGen = run?.generation ?? entry.generation;
-      if (generation !== undefined && entryGen !== undefined && entryGen !== generation) {
+      if (
+        generation !== undefined &&
+        entryGen !== undefined &&
+        entryGen !== generation
+      ) {
         continue;
       }
       entry.settled = true;
@@ -1974,7 +2163,9 @@ export class MiniAppAgentGateway {
    * so Node-side `context.agent` IPC calls route directly through this Core Agent Gateway.
    */
   createHostBridge(): MiniAppAgentHostBridge {
-    const toContext = (caller: MiniAppAgentCallerContext): MiniAppAgentCallContext => ({
+    const toContext = (
+      caller: MiniAppAgentCallerContext,
+    ): MiniAppAgentCallContext => ({
       appId: caller.pluginId,
       caller: 'node',
       generation: caller.processGeneration,
@@ -1991,7 +2182,9 @@ export class MiniAppAgentGateway {
         this.run({
           ...toContext(caller),
           text: input.text,
-          ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+          ...(input.sessionId !== undefined
+            ? { sessionId: input.sessionId }
+            : {}),
           ...(input.model !== undefined ? { model: input.model } : {}),
           ...(input.agent !== undefined ? { agent: input.agent } : {}),
           hasEventListener: options.hasEventListener,

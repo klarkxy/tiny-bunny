@@ -48,6 +48,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Validate Lefthook config
+        run: pnpm exec lefthook validate
+
+      - name: Run Biome checks
+        run: pnpm run check
+
       - name: Rebuild native bindings for Electron ABI
         run: pnpm run rebuild:native
 

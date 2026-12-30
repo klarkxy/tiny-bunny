@@ -12,7 +12,10 @@ import type {
   CoreSkillInstallInput,
   CoreSkillPreviewInput,
 } from '@tiny-bunny/core-contract';
-import type { CliMcpSessionOverride, CliMcpTransport } from '@tiny-bunny/shared-contract';
+import type {
+  CliMcpSessionOverride,
+  CliMcpTransport,
+} from '@tiny-bunny/shared-contract';
 import type { CliExtensionsService } from './cli-extensions-service.js';
 import { HttpError, readJsonBody } from './validation.js';
 
@@ -24,7 +27,11 @@ function decodeSegment(raw: string): string {
   try {
     return decodeURIComponent(raw);
   } catch {
-    throw new HttpError(400, 'INVALID_PATH_PARAM', 'Malformed URL path parameter.');
+    throw new HttpError(
+      400,
+      'INVALID_PATH_PARAM',
+      'Malformed URL path parameter.',
+    );
   }
 }
 
@@ -34,32 +41,55 @@ function parseOptionalStringRecord(
 ): Record<string, string> | undefined {
   if (raw === undefined) return undefined;
   if (!isPlainRecord(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', `${fieldName} must be an object.`);
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${fieldName} must be an object.`,
+    );
   }
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw)) {
     if (typeof v !== 'string') {
-      throw new HttpError(400, 'VALIDATION_ERROR', `${fieldName}.${k} must be a string.`);
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${fieldName}.${k} must be a string.`,
+      );
     }
     out[k] = v;
   }
   return out;
 }
 
-function parseOptionalStringArray(raw: unknown, fieldName: string): string[] | undefined {
+function parseOptionalStringArray(
+  raw: unknown,
+  fieldName: string,
+): string[] | undefined {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw) || !raw.every((item) => typeof item === 'string')) {
-    throw new HttpError(400, 'VALIDATION_ERROR', `${fieldName} must be an array of strings.`);
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${fieldName} must be an array of strings.`,
+    );
   }
   return [...raw];
 }
 
 function validateCreateMcpInput(raw: unknown): CoreMcpServerCreateInput {
   if (!isPlainRecord(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'MCP server create body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'MCP server create body must be an object.',
+    );
   }
   if (typeof raw.name !== 'string' || !raw.name.trim()) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'name must be a non-empty string.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'name must be a non-empty string.',
+    );
   }
   if (
     raw.transport !== 'stdio' &&
@@ -67,7 +97,11 @@ function validateCreateMcpInput(raw: unknown): CoreMcpServerCreateInput {
     raw.transport !== 'streamable-http' &&
     raw.transport !== 'sse'
   ) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'transport must be stdio, http, streamable-http, or sse.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'transport must be stdio, http, streamable-http, or sse.',
+    );
   }
   if (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') {
     throw new HttpError(400, 'VALIDATION_ERROR', 'enabled must be a boolean.');
@@ -99,7 +133,11 @@ function validateCreateMcpInput(raw: unknown): CoreMcpServerCreateInput {
 
 function validateUpdateMcpInput(raw: unknown): CoreMcpServerUpdateInput {
   if (!isPlainRecord(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'MCP server update body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'MCP server update body must be an object.',
+    );
   }
   if (raw.name !== undefined && typeof raw.name !== 'string') {
     throw new HttpError(400, 'VALIDATION_ERROR', 'name must be a string.');
@@ -111,13 +149,25 @@ function validateUpdateMcpInput(raw: unknown): CoreMcpServerUpdateInput {
     raw.transport !== 'streamable-http' &&
     raw.transport !== 'sse'
   ) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'transport must be stdio, http, streamable-http, or sse.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'transport must be stdio, http, streamable-http, or sse.',
+    );
   }
   if (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') {
     throw new HttpError(400, 'VALIDATION_ERROR', 'enabled must be a boolean.');
   }
-  if (raw.timeoutMs !== undefined && raw.timeoutMs !== null && typeof raw.timeoutMs !== 'number') {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'timeoutMs must be a number or null.');
+  if (
+    raw.timeoutMs !== undefined &&
+    raw.timeoutMs !== null &&
+    typeof raw.timeoutMs !== 'number'
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'timeoutMs must be a number or null.',
+    );
   }
   if (raw.command !== undefined && typeof raw.command !== 'string') {
     throw new HttpError(400, 'VALIDATION_ERROR', 'command must be a string.');
@@ -129,20 +179,32 @@ function validateUpdateMcpInput(raw: unknown): CoreMcpServerUpdateInput {
     throw new HttpError(400, 'VALIDATION_ERROR', 'clearEnv must be a boolean.');
   }
   if (raw.clearHeaders !== undefined && typeof raw.clearHeaders !== 'boolean') {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'clearHeaders must be a boolean.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'clearHeaders must be a boolean.',
+    );
   }
 
   const args = parseOptionalStringArray(raw.args, 'args');
   const env = parseOptionalStringRecord(raw.env, 'env');
-  const removeEnvKeys = parseOptionalStringArray(raw.removeEnvKeys, 'removeEnvKeys');
+  const removeEnvKeys = parseOptionalStringArray(
+    raw.removeEnvKeys,
+    'removeEnvKeys',
+  );
   const headers = parseOptionalStringRecord(raw.headers, 'headers');
-  const removeHeaderKeys = parseOptionalStringArray(raw.removeHeaderKeys, 'removeHeaderKeys');
+  const removeHeaderKeys = parseOptionalStringArray(
+    raw.removeHeaderKeys,
+    'removeHeaderKeys',
+  );
 
   return {
     ...(raw.name !== undefined ? { name: raw.name } : {}),
-    ...(raw.transport !== undefined ? { transport: raw.transport as CliMcpTransport } : {}),
+    ...(raw.transport !== undefined
+      ? { transport: raw.transport as CliMcpTransport }
+      : {}),
     ...(raw.enabled !== undefined ? { enabled: raw.enabled } : {}),
-    ...(Object.prototype.hasOwnProperty.call(raw, 'timeoutMs')
+    ...(Object.hasOwn(raw, 'timeoutMs')
       ? { timeoutMs: raw.timeoutMs as number | null }
       : {}),
     ...(raw.command !== undefined ? { command: raw.command } : {}),
@@ -153,40 +215,69 @@ function validateUpdateMcpInput(raw: unknown): CoreMcpServerUpdateInput {
     ...(raw.url !== undefined ? { url: raw.url } : {}),
     ...(headers !== undefined ? { headers } : {}),
     ...(removeHeaderKeys !== undefined ? { removeHeaderKeys } : {}),
-    ...(raw.clearHeaders !== undefined ? { clearHeaders: raw.clearHeaders } : {}),
+    ...(raw.clearHeaders !== undefined
+      ? { clearHeaders: raw.clearHeaders }
+      : {}),
   };
 }
 
 function validateSetEnabledInput(raw: unknown): CoreSetEnabledInput {
   if (!isPlainRecord(raw) || typeof raw.enabled !== 'boolean') {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Body must contain boolean "enabled".');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Body must contain boolean "enabled".',
+    );
   }
   return { enabled: raw.enabled };
 }
 
 function validateSessionMcpOverride(raw: unknown): CliMcpSessionOverride {
   if (!isPlainRecord(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Session MCP override body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Session MCP override body must be an object.',
+    );
   }
   if (raw.kind === 'inherit') {
     return { kind: 'inherit' };
   }
   if (raw.kind === 'replace') {
-    if (!Array.isArray(raw.serverIds) || !raw.serverIds.every((id) => typeof id === 'string')) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'serverIds must be an array of strings.');
+    if (
+      !Array.isArray(raw.serverIds) ||
+      !raw.serverIds.every((id) => typeof id === 'string')
+    ) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'serverIds must be an array of strings.',
+      );
     }
     return { kind: 'replace', serverIds: [...raw.serverIds] };
   }
-  throw new HttpError(400, 'VALIDATION_ERROR', 'kind must be "inherit" or "replace".');
+  throw new HttpError(
+    400,
+    'VALIDATION_ERROR',
+    'kind must be "inherit" or "replace".',
+  );
 }
 
 function validatePluginInstallInput(raw: unknown): CorePluginInstallInput {
   if (!isPlainRecord(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Plugin install body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Plugin install body must be an object.',
+    );
   }
   if (raw.source === 'marketplace') {
     if (typeof raw.listingId !== 'string' || !raw.listingId.trim()) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'listingId must be a non-empty string.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'listingId must be a non-empty string.',
+      );
     }
     return { source: 'marketplace', listingId: raw.listingId.trim() };
   }
@@ -194,7 +285,10 @@ function validatePluginInstallInput(raw: unknown): CorePluginInstallInput {
     if (typeof raw.listingId === 'string' && raw.listingId.trim()) {
       return { source: 'local', listingId: raw.listingId.trim() };
     }
-    if (typeof raw.localDirectoryPath === 'string' && raw.localDirectoryPath.trim()) {
+    if (
+      typeof raw.localDirectoryPath === 'string' &&
+      raw.localDirectoryPath.trim()
+    ) {
       return { source: 'local', localDirectoryPath: raw.localDirectoryPath };
     }
     throw new HttpError(
@@ -203,14 +297,23 @@ function validatePluginInstallInput(raw: unknown): CorePluginInstallInput {
       'Local plugin install requires either listingId or localDirectoryPath.',
     );
   }
-  throw new HttpError(400, 'VALIDATION_ERROR', 'source must be "marketplace" or "local".');
+  throw new HttpError(
+    400,
+    'VALIDATION_ERROR',
+    'source must be "marketplace" or "local".',
+  );
 }
 
 function validateSkillPreviewInput(raw: unknown): CoreSkillPreviewInput {
   if (!isPlainRecord(raw)) {
-    throw new HttpError(400, 'VALIDATION_ERROR', 'Skill preview body must be an object.');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Skill preview body must be an object.',
+    );
   }
-  const hasCatalog = typeof raw.catalogId === 'string' && raw.catalogId.trim().length > 0;
+  const hasCatalog =
+    typeof raw.catalogId === 'string' && raw.catalogId.trim().length > 0;
   const hasUrl = typeof raw.url === 'string' && raw.url.trim().length > 0;
   if (hasCatalog === hasUrl) {
     throw new HttpError(
@@ -249,38 +352,65 @@ export async function handleCliExtensionsHttpRoute(
     return true;
   }
 
-  const mcpEditMetaMatch = /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/edit-meta$/u.exec(pathname);
+  const mcpEditMetaMatch =
+    /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/edit-meta$/u.exec(pathname);
   if (method === 'GET' && mcpEditMetaMatch) {
-    sendJson(res, 200, await service.getMcpServerEditMeta(decodeSegment(mcpEditMetaMatch[1]!)));
+    sendJson(
+      res,
+      200,
+      await service.getMcpServerEditMeta(decodeSegment(mcpEditMetaMatch[1])),
+    );
     return true;
   }
 
-  const mcpEnabledMatch = /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/enabled$/u.exec(pathname);
+  const mcpEnabledMatch =
+    /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/enabled$/u.exec(pathname);
   if (method === 'PUT' && mcpEnabledMatch) {
     const body = validateSetEnabledInput(await readJsonBody(req));
-    sendJson(res, 200, await service.setMcpServerEnabled(decodeSegment(mcpEnabledMatch[1]!), body.enabled));
+    sendJson(
+      res,
+      200,
+      await service.setMcpServerEnabled(
+        decodeSegment(mcpEnabledMatch[1]),
+        body.enabled,
+      ),
+    );
     return true;
   }
 
-  const mcpProbeMatch = /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/probe$/u.exec(pathname);
+  const mcpProbeMatch =
+    /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/probe$/u.exec(pathname);
   if (method === 'POST' && mcpProbeMatch) {
-    sendJson(res, 200, await service.probeMcpServer(decodeSegment(mcpProbeMatch[1]!)));
+    sendJson(
+      res,
+      200,
+      await service.probeMcpServer(decodeSegment(mcpProbeMatch[1])),
+    );
     return true;
   }
 
-  const mcpAuthStartMatch = /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/auth\/start$/u.exec(pathname);
+  const mcpAuthStartMatch =
+    /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/auth\/start$/u.exec(
+      pathname,
+    );
   if (method === 'POST' && mcpAuthStartMatch) {
     const raw = await readJsonBody(req);
     const body = isPlainRecord(raw) ? (raw as CoreMcpAuthStartInput) : {};
     sendJson(
       res,
       200,
-      await service.startMcpAuth(decodeSegment(mcpAuthStartMatch[1]!), body.force === true),
+      await service.startMcpAuth(
+        decodeSegment(mcpAuthStartMatch[1]),
+        body.force === true,
+      ),
     );
     return true;
   }
 
-  const mcpAuthCompleteMatch = /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/auth\/complete$/u.exec(pathname);
+  const mcpAuthCompleteMatch =
+    /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/auth\/complete$/u.exec(
+      pathname,
+    );
   if (method === 'POST' && mcpAuthCompleteMatch) {
     const raw = await readJsonBody(req);
     if (
@@ -288,14 +418,18 @@ export async function handleCliExtensionsHttpRoute(
       typeof raw.attemptId !== 'string' ||
       typeof raw.callbackUrl !== 'string'
     ) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'attemptId and callbackUrl must be strings.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'attemptId and callbackUrl must be strings.',
+      );
     }
     const body = raw as unknown as CoreMcpAuthCompleteInput;
     sendJson(
       res,
       200,
       await service.completeMcpAuth(
-        decodeSegment(mcpAuthCompleteMatch[1]!),
+        decodeSegment(mcpAuthCompleteMatch[1]),
         body.attemptId,
         body.callbackUrl,
       ),
@@ -303,43 +437,63 @@ export async function handleCliExtensionsHttpRoute(
     return true;
   }
 
-  const mcpAuthCancelMatch = /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/auth\/cancel$/u.exec(pathname);
+  const mcpAuthCancelMatch =
+    /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/auth\/cancel$/u.exec(
+      pathname,
+    );
   if (method === 'POST' && mcpAuthCancelMatch) {
     const raw = await readJsonBody(req);
     if (!isPlainRecord(raw) || typeof raw.attemptId !== 'string') {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'attemptId must be a string.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'attemptId must be a string.',
+      );
     }
     const body = raw as unknown as CoreMcpAuthCancelInput;
     sendJson(
       res,
       200,
-      await service.cancelMcpAuth(decodeSegment(mcpAuthCancelMatch[1]!), body.attemptId),
+      await service.cancelMcpAuth(
+        decodeSegment(mcpAuthCancelMatch[1]),
+        body.attemptId,
+      ),
     );
     return true;
   }
 
   const mcpClientSecretMatch =
-    /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/auth\/client-secret$/u.exec(pathname);
+    /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/auth\/client-secret$/u.exec(
+      pathname,
+    );
   if (method === 'PUT' && mcpClientSecretMatch) {
     const raw = await readJsonBody(req);
     if (
       !isPlainRecord(raw) ||
       (raw.secret !== null && typeof raw.secret !== 'string')
     ) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'secret must be a string or null.');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'secret must be a string or null.',
+      );
     }
     const body = raw as unknown as CoreMcpClientSecretInput;
     sendJson(
       res,
       200,
-      await service.setMcpClientSecret(decodeSegment(mcpClientSecretMatch[1]!), body.secret),
+      await service.setMcpClientSecret(
+        decodeSegment(mcpClientSecretMatch[1]),
+        body.secret,
+      ),
     );
     return true;
   }
 
-  const mcpAuthMatch = /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/auth$/u.exec(pathname);
+  const mcpAuthMatch =
+    /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)\/auth$/u.exec(pathname);
   if (mcpAuthMatch) {
-    const serverId = decodeSegment(mcpAuthMatch[1]!);
+    const serverId = decodeSegment(mcpAuthMatch[1]);
     if (method === 'GET') {
       sendJson(res, 200, await service.getMcpAuth(serverId));
       return true;
@@ -350,9 +504,11 @@ export async function handleCliExtensionsHttpRoute(
     }
   }
 
-  const mcpServerMatch = /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)$/u.exec(pathname);
+  const mcpServerMatch = /^\/v1\/cli\/extensions\/mcp\/servers\/([^/]+)$/u.exec(
+    pathname,
+  );
   if (mcpServerMatch) {
-    const serverId = decodeSegment(mcpServerMatch[1]!);
+    const serverId = decodeSegment(mcpServerMatch[1]);
     if (method === 'GET') {
       sendJson(res, 200, await service.getMcpServer(serverId));
       return true;
@@ -370,9 +526,10 @@ export async function handleCliExtensionsHttpRoute(
   }
 
   // --- MCP Session Override ---
-  const mcpSessionMatch = /^\/v1\/cli\/extensions\/mcp\/sessions\/([^/]+)$/u.exec(pathname);
+  const mcpSessionMatch =
+    /^\/v1\/cli\/extensions\/mcp\/sessions\/([^/]+)$/u.exec(pathname);
   if (mcpSessionMatch) {
-    const convId = decodeSegment(mcpSessionMatch[1]!);
+    const convId = decodeSegment(mcpSessionMatch[1]);
     if (method === 'GET') {
       sendJson(res, 200, await service.getSessionMcp(convId));
       return true;
@@ -385,7 +542,10 @@ export async function handleCliExtensionsHttpRoute(
   }
 
   // --- Plugins & MiniApps ---
-  if (method === 'GET' && pathname === '/v1/cli/extensions/plugins/marketplace') {
+  if (
+    method === 'GET' &&
+    pathname === '/v1/cli/extensions/plugins/marketplace'
+  ) {
     const q = url.searchParams.get('q') ?? undefined;
     sendJson(res, 200, await service.listMarketplacePlugins(q));
     return true;
@@ -413,20 +573,26 @@ export async function handleCliExtensionsHttpRoute(
     return true;
   }
 
-  const pluginEnabledMatch = /^\/v1\/cli\/extensions\/plugins\/([^/]+)\/enabled$/u.exec(pathname);
+  const pluginEnabledMatch =
+    /^\/v1\/cli\/extensions\/plugins\/([^/]+)\/enabled$/u.exec(pathname);
   if (method === 'PUT' && pluginEnabledMatch) {
     const body = validateSetEnabledInput(await readJsonBody(req));
     sendJson(
       res,
       200,
-      await service.setPluginEnabled(decodeSegment(pluginEnabledMatch[1]!), body.enabled),
+      await service.setPluginEnabled(
+        decodeSegment(pluginEnabledMatch[1]),
+        body.enabled,
+      ),
     );
     return true;
   }
 
-  const pluginItemMatch = /^\/v1\/cli\/extensions\/plugins\/([^/]+)$/u.exec(pathname);
+  const pluginItemMatch = /^\/v1\/cli\/extensions\/plugins\/([^/]+)$/u.exec(
+    pathname,
+  );
   if (method === 'DELETE' && pluginItemMatch) {
-    await service.uninstallPlugin(decodeSegment(pluginItemMatch[1]!));
+    await service.uninstallPlugin(decodeSegment(pluginItemMatch[1]));
     sendNoContent(res);
     return true;
   }
@@ -452,21 +618,33 @@ export async function handleCliExtensionsHttpRoute(
 
   if (method === 'POST' && pathname === '/v1/cli/extensions/skills/install') {
     const raw = await readJsonBody(req);
-    if (!isPlainRecord(raw) || typeof raw.previewId !== 'string' || !raw.previewId.trim()) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'previewId must be a non-empty string.');
+    if (
+      !isPlainRecord(raw) ||
+      typeof raw.previewId !== 'string' ||
+      !raw.previewId.trim()
+    ) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'previewId must be a non-empty string.',
+      );
     }
     const body = raw as unknown as CoreSkillInstallInput;
     sendJson(res, 200, await service.installSkill(body.previewId));
     return true;
   }
 
-  const skillEnabledMatch = /^\/v1\/cli\/extensions\/skills\/([^/]+)\/enabled$/u.exec(pathname);
+  const skillEnabledMatch =
+    /^\/v1\/cli\/extensions\/skills\/([^/]+)\/enabled$/u.exec(pathname);
   if (method === 'PUT' && skillEnabledMatch) {
     const body = validateSetEnabledInput(await readJsonBody(req));
     sendJson(
       res,
       200,
-      await service.setSkillEnabled(decodeSegment(skillEnabledMatch[1]!), body.enabled),
+      await service.setSkillEnabled(
+        decodeSegment(skillEnabledMatch[1]),
+        body.enabled,
+      ),
     );
     return true;
   }

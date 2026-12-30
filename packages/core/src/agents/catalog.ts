@@ -6,17 +6,19 @@ import type { CreateLocalRuntimeHostOptions } from '@mavis/local-runtime-v2/proc
 import { writeTextAtomic } from '../fs/atomic-write.js';
 import { normalizeAppDetailAgentName } from './app-detail.js';
 import {
-  NATIVE_BUILTIN_ROLE_NAMES,
-  TINY_BUNNY_ROLE_AGENT_NAMES,
-  assertValidQualifiedModel,
-  normalizeUniqueStringList,
   type AgentModelSpec,
+  assertValidQualifiedModel,
+  NATIVE_BUILTIN_ROLE_NAMES,
   type NativeBuiltinRoleName,
+  normalizeUniqueStringList,
+  TINY_BUNNY_ROLE_AGENT_NAMES,
   type TinyBunnyRoleAgentName,
 } from './roles.js';
 
-export const CAPABILITY_CATALOG_BLOCK_START = '<!-- tiny-bunny:capability-catalog:start -->';
-export const CAPABILITY_CATALOG_BLOCK_END = '<!-- tiny-bunny:capability-catalog:end -->';
+export const CAPABILITY_CATALOG_BLOCK_START =
+  '<!-- tiny-bunny:capability-catalog:start -->';
+export const CAPABILITY_CATALOG_BLOCK_END =
+  '<!-- tiny-bunny:capability-catalog:end -->';
 
 export interface CapabilityCatalogPluginEntry {
   /** Plugin / MiniApp / MCP logical ID. */
@@ -132,9 +134,21 @@ function stripHtmlCommentDelimiters(raw: string): string {
  * and control characters so untrusted plugin metadata cannot break catalog framing or inject
  * prompt/Markdown structures.
  */
-function sanitizeCatalogInlineText(raw: string, maxChars: number, fallback: string): string {
-  const cleaned = stripHtmlCommentDelimiters(raw)
-    .replace(/[\u0000-\u001f\u007f]/gu, ' ')
+function replaceControlCharsWithSpace(input: string): string {
+  let result = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    result += code <= 0x1f || code === 0x7f ? ' ' : input[i];
+  }
+  return result;
+}
+
+function sanitizeCatalogInlineText(
+  raw: string,
+  maxChars: number,
+  fallback: string,
+): string {
+  const cleaned = replaceControlCharsWithSpace(stripHtmlCommentDelimiters(raw))
     .replace(/[`*_~[\]#>|\\]/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim();
@@ -152,7 +166,8 @@ export function renderCapabilityCatalog(
   options: RenderCapabilityCatalogOptions = {},
 ): string {
   const maxSummaryChars = options.maxSummaryChars ?? 140;
-  const defaultTaskAgent = options.defaultTaskAgent?.trim() || TINY_BUNNY_ROLE_AGENT_NAMES.workerLite;
+  const defaultTaskAgent =
+    options.defaultTaskAgent?.trim() || TINY_BUNNY_ROLE_AGENT_NAMES.workerLite;
   const mcpParam = options.mcpServersParamName?.trim() || 'mcpServers';
 
   const lines: string[] = [
@@ -179,13 +194,19 @@ export function renderCapabilityCatalog(
   ];
 
   if (entries.length === 0) {
-    lines.push('- (No plugins or MCP servers installed yet. Dispatch with 0 plugins.)');
+    lines.push(
+      '- (No plugins or MCP servers installed yet. Dispatch with 0 plugins.)',
+    );
   } else {
     const sorted = [...entries].sort((a, b) => a.id.localeCompare(b.id, 'en'));
     for (const entry of sorted) {
       const id = entry.id.trim();
       if (!id) continue;
-      const safeId = sanitizeCatalogInlineText(id, MAX_CATALOG_ID_CHARS, 'plugin');
+      const safeId = sanitizeCatalogInlineText(
+        id,
+        MAX_CATALOG_ID_CHARS,
+        'plugin',
+      );
       const safeName = entry.name?.trim()
         ? sanitizeCatalogInlineText(entry.name, MAX_CATALOG_NAME_CHARS, '')
         : '';
@@ -197,10 +218,15 @@ export function renderCapabilityCatalog(
       );
       const servers =
         entry.mcpServers !== undefined
-          ? normalizeUniqueStringList(entry.mcpServers, `catalog[${id}].mcpServers`)
+          ? normalizeUniqueStringList(
+              entry.mcpServers,
+              `catalog[${id}].mcpServers`,
+            )
           : [id];
       const serverHint =
-        servers.length > 0 ? `${mcpParam}=${JSON.stringify(servers)}` : `${mcpParam}=[]`;
+        servers.length > 0
+          ? `${mcpParam}=${JSON.stringify(servers)}`
+          : `${mcpParam}=[]`;
       const safeDetailAgent =
         entry.kind === 'miniapp'
           ? sanitizeCatalogInlineText(
@@ -225,9 +251,10 @@ export function buildBunnySystemPromptOverrides(
   catalogText: string,
   existing?: CreateLocalRuntimeHostOptions['systemPromptOverrides'],
 ): NonNullable<CreateLocalRuntimeHostOptions['systemPromptOverrides']> {
-  const parts = [existing?.appendSystemPrompt?.trim(), catalogText.trim()].filter(
-    (part): part is string => Boolean(part),
-  );
+  const parts = [
+    existing?.appendSystemPrompt?.trim(),
+    catalogText.trim(),
+  ].filter((part): part is string => Boolean(part));
   return {
     ...(existing?.customPrompt ? { customPrompt: existing.customPrompt } : {}),
     ...(parts.length > 0 ? { appendSystemPrompt: parts.join('\n\n') } : {}),
@@ -244,14 +271,21 @@ interface FencedLinePair {
  * `END` with no intervening `START`). Orphan `START` or `END` markers are ignored so user text
  * between malformed/duplicated markers is never swallowed.
  */
-function findValidManagedFencePairs(lines: readonly string[]): readonly FencedLinePair[] {
+function findValidManagedFencePairs(
+  lines: readonly string[],
+): readonly FencedLinePair[] {
   const pairs: FencedLinePair[] = [];
   let openStartLine = -1;
   for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i]!.trim();
+    const line = lines[i];
+    if (line === undefined) continue;
+    const trimmed = line.trim();
     if (trimmed === CAPABILITY_CATALOG_BLOCK_START) {
       openStartLine = i;
-    } else if (trimmed === CAPABILITY_CATALOG_BLOCK_END && openStartLine !== -1) {
+    } else if (
+      trimmed === CAPABILITY_CATALOG_BLOCK_END &&
+      openStartLine !== -1
+    ) {
       pairs.push({ startLine: openStartLine, endLine: i });
       openStartLine = -1;
     }
@@ -290,7 +324,8 @@ export function syncBunnyGlobalInstructionsCatalog(
     const segments: string[] = [];
     let cursor = 0;
     for (let idx = 0; idx < pairs.length; idx += 1) {
-      const pair = pairs[idx]!;
+      const pair = pairs[idx];
+      if (!pair) continue;
       const userChunk = lines.slice(cursor, pair.startLine).join('\n').trim();
       if (userChunk) segments.push(userChunk);
       if (idx === lastPairIndex && managedBlock) {
@@ -302,7 +337,9 @@ export function syncBunnyGlobalInstructionsCatalog(
     if (trailingChunk) segments.push(trailingChunk);
     next = segments.join('\n\n');
   } else if (managedBlock) {
-    next = [normalizedExisting.trimEnd(), managedBlock].filter(Boolean).join('\n\n');
+    next = [normalizedExisting.trimEnd(), managedBlock]
+      .filter(Boolean)
+      .join('\n\n');
   } else {
     next = normalizedExisting.trimEnd();
   }
@@ -322,18 +359,25 @@ export function syncBunnyGlobalInstructionsCatalog(
 /**
  * Validates and normalizes an on-demand `mcpServers` allowlist before dispatch.
  */
-export function validateDynamicMcpServers(mcpServers: unknown): readonly string[] {
+export function validateDynamicMcpServers(
+  mcpServers: unknown,
+): readonly string[] {
   if (!Array.isArray(mcpServers)) {
     throw new Error('mcpServers must be an array of non-empty strings.');
   }
-  return normalizeUniqueStringList(mcpServers as readonly string[], 'mcpServers');
+  return normalizeUniqueStringList(
+    mcpServers as readonly string[],
+    'mcpServers',
+  );
 }
 
 function resolveRequestedMcpServers(
   requested: readonly string[],
   catalog: readonly CapabilityCatalogPluginEntry[],
 ): readonly string[] {
-  const catalogById = new Map(catalog.map((entry) => [entry.id.trim().toLowerCase(), entry]));
+  const catalogById = new Map(
+    catalog.map((entry) => [entry.id.trim().toLowerCase(), entry]),
+  );
   const resolvedServers: string[] = [];
   for (const item of normalizeUniqueStringList(requested, 'requiredPlugins')) {
     const matched = catalogById.get(item.toLowerCase());
@@ -411,7 +455,8 @@ export function resolveDynamicMcpDispatchPlan(
     return {
       agent: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
       mcpServers: [],
-      reason: 'Complex/ambiguous task routed to read-only planner first (0 plugins).',
+      reason:
+        'Complex/ambiguous task routed to read-only planner first (0 plugins).',
     };
   }
 
@@ -443,8 +488,12 @@ export function resolveDynamicMcpDispatchPlan(
   };
 }
 
-function sanitizePromptBlock(raw: string, fieldName: string, required = true): string {
-  const cleaned = raw.replace(/\u0000/gu, '').trim();
+function sanitizePromptBlock(
+  raw: string,
+  fieldName: string,
+  required = true,
+): string {
+  const cleaned = raw.replaceAll('\0', '').trim();
   if (required && !cleaned) {
     throw new Error(`${fieldName} must not be empty.`);
   }
@@ -459,7 +508,10 @@ function sanitizePromptBlock(raw: string, fieldName: string, required = true): s
 export function formatPlannerHandoffPrompt(brief: PlannerHandoffBrief): string {
   const userWords = sanitizePromptBlock(brief.userWords, 'userWords');
   const goal = sanitizePromptBlock(brief.goal, 'goal');
-  const authorization = sanitizePromptBlock(brief.authorization, 'authorization');
+  const authorization = sanitizePromptBlock(
+    brief.authorization,
+    'authorization',
+  );
 
   const lines: string[] = [
     '# Planning Handoff',
@@ -511,7 +563,8 @@ export function formatPlannerHandoffPrompt(brief: PlannerHandoffBrief): string {
     }
     lines.push('', '## Replan Context');
     if (priorPlanPath) lines.push(`- Prior plan artifact: ${priorPlanPath}`);
-    if (priorPlanSummary) lines.push(`- Prior plan summary: ${priorPlanSummary}`);
+    if (priorPlanSummary)
+      lines.push(`- Prior plan summary: ${priorPlanSummary}`);
     lines.push(`- Changed assumption / reason: ${replanReason}`);
   }
 
@@ -538,15 +591,22 @@ export function formatPlannerHandoffPrompt(brief: PlannerHandoffBrief): string {
  * (W4 Issue #34): coordinates parallel workers with disjoint write scopes, optional Planner
  * handoff, explicit user-selected `verifier` model/effort, and owner-only `task_append` rework.
  */
-export function formatSupervisorCollaborationPrompt(brief: SupervisorCollaborationBrief): string {
+export function formatSupervisorCollaborationPrompt(
+  brief: SupervisorCollaborationBrief,
+): string {
   const userWords = sanitizePromptBlock(brief.userWords, 'userWords');
   const goal = sanitizePromptBlock(brief.goal, 'goal');
-  const authorization = sanitizePromptBlock(brief.authorization, 'authorization');
+  const authorization = sanitizePromptBlock(
+    brief.authorization,
+    'authorization',
+  );
   const doneWhen = brief.doneWhen
     .map((item) => sanitizePromptBlock(item, 'doneWhen', false))
     .filter(Boolean);
   if (doneWhen.length === 0) {
-    throw new Error('doneWhen must contain at least one non-empty acceptance criterion.');
+    throw new Error(
+      'doneWhen must contain at least one non-empty acceptance criterion.',
+    );
   }
 
   const existingPlan = brief.existingPlan
@@ -577,7 +637,9 @@ export function formatSupervisorCollaborationPrompt(brief: SupervisorCollaborati
   }
   if (rawVerifierModel) {
     const qualified = assertValidQualifiedModel(rawVerifierModel);
-    const effortPart = rawVerifierEffort ? `, effort="${rawVerifierEffort}"` : '';
+    const effortPart = rawVerifierEffort
+      ? `, effort="${rawVerifierEffort}"`
+      : '';
     verifierDirective = `Run independent read-only verification via \`task(agent_name="${NATIVE_BUILTIN_ROLE_NAMES.verifier}", model="${qualified}"${effortPart})\` before reporting completion; if that model is unavailable, surface the failure instead of silently substituting another model.`;
   }
 
@@ -602,7 +664,8 @@ export function formatSupervisorCollaborationPrompt(brief: SupervisorCollaborati
   }
   if (existingPlan || planArtifactPath) {
     lines.push('', '## Existing Plan (Skip Planner)');
-    if (planArtifactPath) lines.push(`- Plan artifact path: ${planArtifactPath}`);
+    if (planArtifactPath)
+      lines.push(`- Plan artifact path: ${planArtifactPath}`);
     if (existingPlan) lines.push(existingPlan);
   }
 

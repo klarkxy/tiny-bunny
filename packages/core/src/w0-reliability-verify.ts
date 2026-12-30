@@ -11,10 +11,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { homedir, tmpdir } from 'node:os';
-import path from 'node:path';
 import { createRequire } from 'node:module';
+import type { AddressInfo } from 'node:net';
+import { homedir } from 'node:os';
+import path from 'node:path';
 
 import type { CoreSnapshot } from '@tiny-bunny/core-contract';
 import type {
@@ -24,7 +24,6 @@ import type {
   CoreEvent,
   HistoryEntry,
   HistorySearchPage,
-  SendConversationResult,
   Task,
 } from '@tiny-bunny/shared-contract';
 
@@ -37,8 +36,11 @@ import {
   PLANNER_DISALLOWED_TOOLS,
   upsertCanonicalLocalAgent,
 } from './agents/index.js';
-import { enforceZeroTelemetryEnvironment, resolveIsolatedDataDir } from './data-dir.js';
-import { startCoreServer, type RunningCoreServer } from './server/index.js';
+import {
+  enforceZeroTelemetryEnvironment,
+  resolveIsolatedDataDir,
+} from './data-dir.js';
+import { type RunningCoreServer, startCoreServer } from './server/index.js';
 
 interface RawHttpResult {
   readonly status: number;
@@ -59,7 +61,9 @@ function rawHttpRequest(options: {
       options.body !== undefined &&
       !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
     ) {
-      headers['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
+      headers['Content-Length'] = String(
+        Buffer.byteLength(options.body, 'utf8'),
+      );
     }
     const req = http.request(
       {
@@ -97,7 +101,9 @@ interface W0BoundAssignmentToolsLike {
     readonly callerSessionId: string;
     readonly name: string;
     readonly goal?: string;
-  }) => Promise<{ readonly space: { readonly id: string; readonly name: string } }>;
+  }) => Promise<{
+    readonly space: { readonly id: string; readonly name: string };
+  }>;
   createAssignment?: (input: {
     readonly callerSessionId: string;
     readonly space?: string;
@@ -111,14 +117,20 @@ interface W0BoundAssignmentToolsLike {
 
 async function createBunnySpaceForVerify(
   host: {
-    readonly cliService: { getBunnyRoot(): Promise<{ readonly mainSessionId: string }> };
+    readonly cliService: {
+      getBunnyRoot(): Promise<{ readonly mainSessionId: string }>;
+    };
     readonly host: { readonly apiHost: unknown };
   },
   input: { readonly name: string; readonly goal?: string },
 ): Promise<{ readonly id: string; readonly name: string }> {
-  const bound = (host.host.apiHost as { boundAssignmentTools?: W0BoundAssignmentToolsLike })
-    .boundAssignmentTools;
-  assert.ok(bound?.createWorkline, 'Runtime apiHost must expose boundAssignmentTools.createWorkline');
+  const bound = (
+    host.host.apiHost as { boundAssignmentTools?: W0BoundAssignmentToolsLike }
+  ).boundAssignmentTools;
+  assert.ok(
+    bound?.createWorkline,
+    'Runtime apiHost must expose boundAssignmentTools.createWorkline',
+  );
   const bunnyRoot = await host.cliService.getBunnyRoot();
   const created = await bound.createWorkline({
     callerSessionId: bunnyRoot.mainSessionId,
@@ -140,8 +152,9 @@ async function createBunnyAssignmentForVerify(
     readonly agent?: string;
   },
 ): Promise<{ readonly sessionId: string }> {
-  const bound = (host.host.apiHost as { boundAssignmentTools?: W0BoundAssignmentToolsLike })
-    .boundAssignmentTools;
+  const bound = (
+    host.host.apiHost as { boundAssignmentTools?: W0BoundAssignmentToolsLike }
+  ).boundAssignmentTools;
   assert.ok(
     bound?.createAssignment,
     'Runtime apiHost must expose boundAssignmentTools.createAssignment',
@@ -189,7 +202,9 @@ function connectSse(options: {
       },
       (res) => {
         if (res.statusCode !== 200) {
-          reject(new Error(`SSE connection failed with status ${res.statusCode}`));
+          reject(
+            new Error(`SSE connection failed with status ${res.statusCode}`),
+          );
           return;
         }
         res.setEncoding('utf8');
@@ -280,7 +295,9 @@ interface MockOpenAiServer {
   close(): Promise<void>;
 }
 
-function flattenMessageText(messages: readonly Record<string, unknown>[]): string {
+function flattenMessageText(
+  messages: readonly Record<string, unknown>[],
+): string {
   const parts: string[] = [];
   for (const msg of messages) {
     const role = typeof msg.role === 'string' ? msg.role : '';
@@ -290,14 +307,20 @@ function flattenMessageText(messages: readonly Record<string, unknown>[]): strin
       parts.push(`[${role}] ${content}`);
     } else if (Array.isArray(content)) {
       for (const item of content) {
-        if (item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string') {
+        if (
+          item &&
+          typeof item === 'object' &&
+          typeof (item as { text?: unknown }).text === 'string'
+        ) {
           parts.push(`[${role}] ${(item as { text: string }).text}`);
         }
       }
     }
     if (Array.isArray(msg.tool_calls)) {
       for (const tc of msg.tool_calls) {
-        const fn = (tc as { function?: { name?: unknown; arguments?: unknown } })?.function;
+        const fn = (
+          tc as { function?: { name?: unknown; arguments?: unknown } }
+        )?.function;
         if (fn && typeof fn.name === 'string') {
           parts.push(
             `[tool_call:${fn.name}] ${typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? '')}`,
@@ -314,7 +337,9 @@ function lastRole(messages: readonly Record<string, unknown>[]): string {
   return typeof last?.role === 'string' ? last.role : '';
 }
 
-function lastUserMessageText(messages: readonly Record<string, unknown>[]): string {
+function lastUserMessageText(
+  messages: readonly Record<string, unknown>[],
+): string {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     if (msg?.role !== 'user') continue;
@@ -322,7 +347,9 @@ function lastUserMessageText(messages: readonly Record<string, unknown>[]): stri
     if (Array.isArray(msg.content)) {
       return msg.content
         .map((c) =>
-          c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string'
+          c &&
+          typeof c === 'object' &&
+          typeof (c as { text?: unknown }).text === 'string'
             ? (c as { text: string }).text
             : '',
         )
@@ -347,7 +374,11 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
 
     const chunks: Buffer[] = [];
     for await (const chunk of req) {
-      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer));
+      chunks.push(
+        typeof chunk === 'string'
+          ? Buffer.from(chunk, 'utf8')
+          : (chunk as Buffer),
+      );
     }
     const rawText = Buffer.concat(chunks).toString('utf8');
     let parsed: Record<string, unknown> = {};
@@ -415,7 +446,10 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
       );
       if (lastRole(record.messages) === 'tool') {
         const lastMsg = record.messages.at(-1);
-        console.log(`[mock-llm] #${record.seq} lastToolMsg=`, JSON.stringify(lastMsg).slice(0, 300));
+        console.log(
+          `[mock-llm] #${record.seq} lastToolMsg=`,
+          JSON.stringify(lastMsg).slice(0, 300),
+        );
       }
     }
 
@@ -427,7 +461,9 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
             resolve();
             return;
           }
-          reqAbort.signal.addEventListener('abort', () => resolve(), { once: true });
+          reqAbort.signal.addEventListener('abort', () => resolve(), {
+            once: true,
+          });
         }),
       ]);
       if (reqAbort.signal.aborted) {
@@ -476,7 +512,10 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
                 ? { tool_calls: toolCallsPayload }
                 : {}),
             },
-            finish_reason: toolCallsPayload && toolCallsPayload.length > 0 ? 'tool_calls' : 'stop',
+            finish_reason:
+              toolCallsPayload && toolCallsPayload.length > 0
+                ? 'tool_calls'
+                : 'stop',
           },
         ],
         usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
@@ -495,7 +534,10 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
       Connection: 'keep-alive',
     });
 
-    const writeChunk = (delta: Record<string, unknown>, finishReason: string | null = null) => {
+    const writeChunk = (
+      delta: Record<string, unknown>,
+      finishReason: string | null = null,
+    ) => {
       if (res.writableEnded || res.destroyed) return;
       const chunk = {
         id,
@@ -553,7 +595,9 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
     res.end();
   });
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  await new Promise<void>((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve()),
+  );
   const address = server.address() as AddressInfo;
 
   return {
@@ -584,14 +628,21 @@ function createDeferred<T = void>(): Deferred<T> {
   return { promise, resolve: resolveFn };
 }
 
-async function withTimeout<T>(promise: Promise<T>, label: string, timeoutMs = 15_000): Promise<T> {
+async function withTimeout<T>(
+  promise: Promise<T>,
+  label: string,
+  timeoutMs = 15_000,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<T>((_, reject) => {
         timer = setTimeout(
-          () => reject(new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`)),
+          () =>
+            reject(
+              new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`),
+            ),
           timeoutMs,
         );
       }),
@@ -611,7 +662,10 @@ interface FrozenDefRow {
   };
 }
 
-function readFrozenAgentDef(dataDir: string, sessionId: string): FrozenDefRow | undefined {
+function readFrozenAgentDef(
+  dataDir: string,
+  sessionId: string,
+): FrozenDefRow | undefined {
   const dbPath = path.join(dataDir, 'v2', 'sqlite', 'runtime-state.sqlite');
   if (!existsSync(dbPath)) return undefined;
   const req = createRequire(import.meta.url);
@@ -625,9 +679,13 @@ function readFrozenAgentDef(dataDir: string, sessionId: string): FrozenDefRow | 
   const db = new Database(dbPath, { readonly: true, fileMustExist: true });
   try {
     const row = db
-      .prepare('SELECT definition_json FROM local_runtime_session_agent_definitions WHERE session_id = ?')
+      .prepare(
+        'SELECT definition_json FROM local_runtime_session_agent_definitions WHERE session_id = ?',
+      )
       .get(sessionId) as { definition_json?: string } | undefined;
-    return row?.definition_json ? (JSON.parse(row.definition_json) as FrozenDefRow) : undefined;
+    return row?.definition_json
+      ? (JSON.parse(row.definition_json) as FrozenDefRow)
+      : undefined;
   } finally {
     db.close();
   }
@@ -693,15 +751,30 @@ const HOST_ISOLATION_ENV_KEYS = [
 interface HomeMinimaxSnapshot {
   readonly exists: boolean;
   readonly rootEntries: readonly string[];
-  readonly files: Record<string, { readonly exists: boolean; readonly size: number; readonly mtimeMs: number }>;
-  readonly subdirs: Record<string, { readonly exists: boolean; readonly entries: readonly string[] }>;
+  readonly files: Record<
+    string,
+    {
+      readonly exists: boolean;
+      readonly size: number;
+      readonly mtimeMs: number;
+    }
+  >;
+  readonly subdirs: Record<
+    string,
+    { readonly exists: boolean; readonly entries: readonly string[] }
+  >;
 }
 
 function snapshotHomeMinimaxState(homeMinimaxDir: string): HomeMinimaxSnapshot {
   const exists = existsSync(homeMinimaxDir);
   const rootEntries = exists ? readdirSync(homeMinimaxDir).sort() : [];
   const files: HomeMinimaxSnapshot['files'] = {};
-  for (const name of ['config.yaml', '.config-state.json', 'settings.json', 'auth.json']) {
+  for (const name of [
+    'config.yaml',
+    '.config-state.json',
+    'settings.json',
+    'auth.json',
+  ]) {
     const target = path.join(homeMinimaxDir, name);
     if (exists && existsSync(target)) {
       const st = statSync(target);
@@ -735,7 +808,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
   const homeMinimaxDir = path.join(homedir(), '.minimax');
   const homeMinimaxBefore = snapshotHomeMinimaxState(homeMinimaxDir);
 
-  const baseRoot = resolveIsolatedDataDir(undefined, `w0-reliability-${Date.now()}`);
+  const baseRoot = resolveIsolatedDataDir(
+    undefined,
+    `w0-reliability-${Date.now()}`,
+  );
   const baseRootExistedBefore = existsSync(baseRoot);
   mkdirSync(baseRoot, { recursive: true });
   const runRoot = mkdtempSync(path.join(baseRoot, 'suite-'));
@@ -768,10 +844,15 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         parsed.hostname !== 'localhost' &&
         parsed.hostname !== '::1'
       ) {
-        throw new TypeError(`Offline verification blocked external request: ${parsed.hostname}`);
+        throw new TypeError(
+          `Offline verification blocked external request: ${parsed.hostname}`,
+        );
       }
     } catch (err) {
-      if (err instanceof TypeError && err.message.startsWith('Offline verification blocked')) {
+      if (
+        err instanceof TypeError &&
+        err.message.startsWith('Offline verification blocked')
+      ) {
         throw err;
       }
     }
@@ -779,7 +860,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
   }) as typeof fetch;
 
   try {
-    console.log(`[tiny-bunny] Running W0 Assignment Reliability verification in ${runRoot}`);
+    console.log(
+      `[tiny-bunny] Running W0 Assignment Reliability verification in ${runRoot}`,
+    );
 
     // =========================================================================
     // CHECK GROUP 1: Upstream #669/#757 + Issue #56 End-to-End Report Reflow
@@ -826,7 +909,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         }
 
         // Wake turn driven by real `<task-report>` from upstream report.service.ts
-        if (latestUser.includes('<task-report') && latestUser.includes('DELIVERABLE-W0-56')) {
+        if (
+          latestUser.includes('<task-report') &&
+          latestUser.includes('DELIVERABLE-W0-56')
+        ) {
           if (role !== 'tool') {
             bunnyReportWakes += 1;
             const idMatch = /mvs_[a-zA-Z0-9]+/u.exec(latestUser);
@@ -991,16 +1077,23 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         0,
         `Unexpected Bunny error notices during dispatch: ${JSON.stringify(g1NoticesAfterDispatch)} (LLM reqs=${mockLlm.requests.length})`,
       );
-      await withTimeout(workerStarted.promise, 'dispatched worker turn to start');
+      await withTimeout(
+        workerStarted.promise,
+        'dispatched worker turn to start',
+      );
 
       // Verify task card reflects REAL AssignmentStatus `running` (Core Task Bug #1 fixed — NOT `failed`!)
+      const activeG1Server1 = g1Server1;
       await waitUntil(async () => {
         const tasks = (
           await rawHttpRequest({
-            port: g1Server1!.port,
+            port: activeG1Server1.port,
             method: 'GET',
             path: '/v1/tasks',
-            headers: authHeaders(g1Server1!.ownerToken, g1Server1!.port),
+            headers: authHeaders(
+              activeG1Server1.ownerToken,
+              activeG1Server1.port,
+            ),
           })
         ).json<Task[]>();
         return tasks.some((t) => t.state === 'running');
@@ -1016,7 +1109,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       ).json<Task[]>();
       const activeTask = runningTasks.find((t) => t.state === 'running');
       assert.ok(activeTask, 'Active dispatched task must map to state=running');
-      if (!dispatchedSessionId) dispatchedSessionId = activeTask.sessionId ?? activeTask.id;
+      if (!dispatchedSessionId)
+        dispatchedSessionId = activeTask.sessionId ?? activeTask.id;
 
       // Step 2: Release background worker -> real upstream status.service.ts (#669/#757) + report.service.ts
       // wakes Bunny with <task-report>, Bunny sends visible report via send_to_user -> Core projects into main chat!
@@ -1024,9 +1118,12 @@ export async function runW0ReliabilityVerify(): Promise<void> {
 
       await waitUntil(
         () =>
-          g1Server1!.engine
+          activeG1Server1.engine
             .getSnapshot()
-            .state.bunny.messages.some((m) => m.kind === 'assistant' && m.text.includes('DELIVERABLE-W0-56')),
+            .state.bunny.messages.some(
+              (m) =>
+                m.kind === 'assistant' && m.text.includes('DELIVERABLE-W0-56'),
+            ),
         'background task report to reflow into Bunny main conversation without any new user message',
         25_000,
       );
@@ -1048,13 +1145,13 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       );
       await waitUntil(
         () =>
-          sse1!.events.some(
+          sse1?.events.some(
             (ev) =>
               ev.type === 'message.upsert' &&
               ev.source.kind === 'bunny' &&
               ev.message.kind === 'assistant' &&
               ev.message.text.includes('DELIVERABLE-W0-56'),
-          ),
+          ) ?? false,
         'SSE stream to deliver message.upsert for the reflowed background report',
         5_000,
       );
@@ -1072,12 +1169,15 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       const isolatedDetail = snapAfterReport.state.details['isolated-app'];
       assert.ok(isolatedDetail, 'Isolated MiniApp detail must exist');
       assert.ok(
-        !isolatedDetail.messages.some((m) => msgText(m).includes('DELIVERABLE-W0-56')),
+        !isolatedDetail.messages.some((m) =>
+          msgText(m).includes('DELIVERABLE-W0-56'),
+        ),
         'MiniApp session must never receive Bunny background reports',
       );
 
       // Step 3: Silent wake turn produces ZERO messages & ZERO placeholders
-      const countBeforeSilent = g1Server1.engine.getSnapshot().state.bunny.messages.length;
+      const countBeforeSilent =
+        g1Server1.engine.getSnapshot().state.bunny.messages.length;
       const bunnySessionId1 = g1Server1.engine.getBunnyRuntimeSessionId();
       assert.ok(bunnySessionId1, 'Bunny main sessionId must be active');
       await g1Server1.engine.handleRuntimeGlobalEvent({
@@ -1100,7 +1200,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       // Step 4: Concurrent report + new user message arrival both preserved in order
       const liveHost1 = g1Server1.engine.getLiveRuntimeHost();
       assert.ok(liveHost1);
-      const origGetMessages1 = liveHost1.cliService.getMessages.bind(liveHost1.cliService);
+      const origGetMessages1 = liveHost1.cliService.getMessages.bind(
+        liveHost1.cliService,
+      );
       const injectedExtraMessages: Array<{
         msgId: string;
         turnId: string;
@@ -1175,39 +1277,53 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       });
       await waitUntil(
         () =>
-          sse2!.events.some(
+          sse2?.events.some(
             (ev) =>
               ev.type === 'message.upsert' &&
               ev.source.kind === 'bunny' &&
               msgText(ev.message).includes('CONCURRENT-REPORT-OK'),
-          ),
+          ) ?? false,
         'reconnected SSE client to replay missed report from afterCursor',
       );
       await sse2.close();
       sse2 = undefined;
 
-      const msgsAfterConcurrent = g1Server1.engine.getSnapshot().state.bunny.messages;
+      const msgsAfterConcurrent =
+        g1Server1.engine.getSnapshot().state.bunny.messages;
       assert.equal(
-        msgsAfterConcurrent.filter((m) => msgText(m).includes('CONCURRENT-REPORT-OK')).length,
+        msgsAfterConcurrent.filter((m) =>
+          msgText(m).includes('CONCURRENT-REPORT-OK'),
+        ).length,
         1,
         'Concurrent background report must appear exactly once',
       );
       assert.equal(
-        msgsAfterConcurrent.filter((m) => msgText(m).includes('顺便问个并发问题')).length,
+        msgsAfterConcurrent.filter((m) =>
+          msgText(m).includes('顺便问个并发问题'),
+        ).length,
         1,
         'Concurrent user message must be preserved',
       );
       assert.equal(
-        msgsAfterConcurrent.filter((m) => msgText(m).includes('CONCURRENT-USER-REPLY-OK')).length,
+        msgsAfterConcurrent.filter((m) =>
+          msgText(m).includes('CONCURRENT-USER-REPLY-OK'),
+        ).length,
         1,
         'Concurrent user reply must be preserved',
       );
 
       // Step 5: Core restart preserves report with ZERO duplication AND backfills reports missed while Core was down
       liveHost1.cliService.getMessages = origGetMessages1;
-      const g1RuntimeMsgsBeforeRestart = await origGetMessages1({ id: bunnySessionId1, limit: 100 });
-      const deliverableRuntimeMsg = (g1RuntimeMsgsBeforeRestart.messages ?? []).find(
-        (m) => m.role === 'assistant' && (m.msgContent ?? '').includes('DELIVERABLE-W0-56'),
+      const g1RuntimeMsgsBeforeRestart = await origGetMessages1({
+        id: bunnySessionId1,
+        limit: 100,
+      });
+      const deliverableRuntimeMsg = (
+        g1RuntimeMsgsBeforeRestart.messages ?? []
+      ).find(
+        (m) =>
+          m.role === 'assistant' &&
+          (m.msgContent ?? '').includes('DELIVERABLE-W0-56'),
       );
       assert.ok(
         deliverableRuntimeMsg,
@@ -1224,9 +1340,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         writeIpcFile: false,
       });
       await g1Server2.engine.waitForIdle();
-      const msgsAfterRestart = g1Server2.engine.getSnapshot().state.bunny.messages;
+      const msgsAfterRestart =
+        g1Server2.engine.getSnapshot().state.bunny.messages;
       assert.equal(
-        msgsAfterRestart.filter((m) => msgText(m).includes('DELIVERABLE-W0-56')).length,
+        msgsAfterRestart.filter((m) => msgText(m).includes('DELIVERABLE-W0-56'))
+          .length,
         1,
         'Core restart must not lose or duplicate previously projected reports',
       );
@@ -1250,7 +1368,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       const removedTurnId = deliverableRuntimeMsg.turnId?.trim();
       mutatedState.bunnyProjectedRuntimeMessageIds = (
         mutatedState.bunnyProjectedRuntimeMessageIds ?? []
-      ).filter((id) => (removedMsgId ? id !== removedMsgId : true) && !(removedTurnId && id.includes(removedTurnId)));
+      ).filter(
+        (id) =>
+          (removedMsgId ? id !== removedMsgId : true) &&
+          !(removedTurnId && id.includes(removedTurnId)),
+      );
       mutatedState.bunnyProjectedRuntimeTurnIds = (
         mutatedState.bunnyProjectedRuntimeTurnIds ?? []
       ).filter((id) => (removedTurnId ? id !== removedTurnId : true));
@@ -1263,9 +1385,12 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         writeIpcFile: false,
       });
       await g1Server2.engine.waitForIdle();
-      const msgsAfterStartupBackfill = g1Server2.engine.getSnapshot().state.bunny.messages;
+      const msgsAfterStartupBackfill =
+        g1Server2.engine.getSnapshot().state.bunny.messages;
       assert.equal(
-        msgsAfterStartupBackfill.filter((m) => msgText(m).includes('DELIVERABLE-W0-56')).length,
+        msgsAfterStartupBackfill.filter((m) =>
+          msgText(m).includes('DELIVERABLE-W0-56'),
+        ).length,
         1,
         'Core startup syncFromLiveRuntime must automatically backfill missed SQLite report without any session.finish event',
       );
@@ -1274,7 +1399,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       const liveHost2 = g1Server2.engine.getLiveRuntimeHost();
       const bunnySessionId2 = g1Server2.engine.getBunnyRuntimeSessionId();
       assert.ok(liveHost2 && bunnySessionId2);
-      const origGetMessages2 = liveHost2.cliService.getMessages.bind(liveHost2.cliService);
+      const origGetMessages2 = liveHost2.cliService.getMessages.bind(
+        liveHost2.cliService,
+      );
       liveHost2.cliService.getMessages = (async (req) => {
         const base = await origGetMessages2(req);
         if (req.id !== bunnySessionId2) return base;
@@ -1334,9 +1461,12 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         },
       });
       await g1Server2.engine.waitForIdle();
-      const msgsAfterBackfill = g1Server2.engine.getSnapshot().state.bunny.messages;
+      const msgsAfterBackfill =
+        g1Server2.engine.getSnapshot().state.bunny.messages;
       assert.equal(
-        msgsAfterBackfill.filter((m) => msgText(m).includes('BACKFILL-RESTART-OK')).length,
+        msgsAfterBackfill.filter((m) =>
+          msgText(m).includes('BACKFILL-RESTART-OK'),
+        ).length,
         1,
         'Duplicate session.finish must project report exactly once',
       );
@@ -1404,7 +1534,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         ];
         return {
           ...base,
-          messages: [...shiftedPrefix, ...(base.messages ?? []), ...multiMessages],
+          messages: [
+            ...shiftedPrefix,
+            ...(base.messages ?? []),
+            ...multiMessages,
+          ],
         };
       }) as typeof liveHost2.cliService.getMessages;
 
@@ -1421,7 +1555,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       assert.equal(
         g1Server2.engine
           .getSnapshot()
-          .state.bunny.messages.filter((m) => msgText(m).includes('MULTI-TURN-PART-1')).length,
+          .state.bunny.messages.filter((m) =>
+            msgText(m).includes('MULTI-TURN-PART-1'),
+          ).length,
         1,
         'Interim sync must project first message of an in-progress wake turn once',
       );
@@ -1447,14 +1583,19 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         },
       });
       await g1Server2.engine.waitForIdle();
-      const msgsAfterMultiTurn = g1Server2.engine.getSnapshot().state.bunny.messages;
+      const msgsAfterMultiTurn =
+        g1Server2.engine.getSnapshot().state.bunny.messages;
       assert.equal(
-        msgsAfterMultiTurn.filter((m) => msgText(m).includes('MULTI-TURN-PART-1')).length,
+        msgsAfterMultiTurn.filter((m) =>
+          msgText(m).includes('MULTI-TURN-PART-1'),
+        ).length,
         1,
         'Missing-msgId message must NEVER duplicate when sliding-window array index shifts',
       );
       assert.equal(
-        msgsAfterMultiTurn.filter((m) => msgText(m).includes('MULTI-TURN-PART-2')).length,
+        msgsAfterMultiTurn.filter((m) =>
+          msgText(m).includes('MULTI-TURN-PART-2'),
+        ).length,
         1,
         'Second message of a multi-message wake turn must NEVER be swallowed by premature turnId blacklisting',
       );
@@ -1476,7 +1617,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         1,
         'Projected Bunny background report must be auto-archived immediately with entryKind=report and structured taskId',
       );
-      assert.equal(preTurnOverReportHistory.items[0]?.taskId, dispatchedSessionId);
+      assert.equal(
+        preTurnOverReportHistory.items[0]?.taskId,
+        dispatchedSessionId,
+      );
 
       // Step 6: Turn over Bunny and verify BOTH previously projected reports AND any unprojected
       // background report pending at turn-over time flush into Pure History without internal XML.
@@ -1518,7 +1662,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         })
       ).json<HistoryEntry[]>();
       assert.equal(
-        historyReport.filter((h) => h.role === 'assistant' && h.text.includes('DELIVERABLE-W0-56')).length,
+        historyReport.filter(
+          (h) => h.role === 'assistant' && h.text.includes('DELIVERABLE-W0-56'),
+        ).length,
         1,
         'Background report must appear exactly once in Pure History after turn-over (zero duplicates)',
       );
@@ -1568,7 +1714,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         0,
         'Restarting Core after turn-over must keep the new segment empty and never re-project archived reports',
       );
-      pass('U7 #669/#757 + Issue #56 end-to-end report reflow (once, SSE replay, silent turn, concurrency, restart dedupe, Pure History, MiniApp isolation)');
+      pass(
+        'U7 #669/#757 + Issue #56 end-to-end report reflow (once, SSE replay, silent turn, concurrency, restart dedupe, Pure History, MiniApp isolation)',
+      );
     } finally {
       await sse1?.close().catch(() => undefined);
       await sse2?.close().catch(() => undefined);
@@ -1589,7 +1737,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       const fullText = flattenMessageText(req.messages);
       if (fullText.includes('LONG-RUNNING-INTERRUPT-TARGET')) {
         runningTurnStarted.resolve();
-        return { text: 'should be aborted', waitBeforeFinish: runningTurnGate.promise };
+        return {
+          text: 'should be aborted',
+          waitBeforeFinish: runningTurnGate.promise,
+        };
       }
       return { text: 'ok' };
     });
@@ -1637,7 +1788,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         doneWhen: ['stopped cleanly'],
         agent: 'worker-lite',
       });
-      await withTimeout(runningTurnStarted.promise, 'running assignment turn to start for #687');
+      await withTimeout(
+        runningTurnStarted.promise,
+        'running assignment turn to start for #687',
+      );
 
       // Directly verify `turn-mismatch` branch of #687 `interruptTurn` with a stale turnId while running
       const runtimeConv = host.host.apiHost.runtimeConversation;
@@ -1678,20 +1832,25 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'not-running',
         `interruptTurn on already-stopped task must return not-running; got ${JSON.stringify(notRunningRes)}`,
       );
+      const stopAssignment = boundTools.stopAssignment;
+      assert.ok(stopAssignment, 'stopAssignment tool must be bound');
       await assert.rejects(
         () =>
-          boundTools.stopAssignment!({
+          stopAssignment({
             callerSessionId: bunnySessionId,
             sessionId: runningAssigned.sessionId,
           }),
-        (err: unknown) => (err as { code?: string })?.code === 'ASSIGNMENT_NOT_RUNNING',
+        (err: unknown) =>
+          (err as { code?: string })?.code === 'ASSIGNMENT_NOT_RUNNING',
         'stopAssignment on idle/stopped task must reject with code=ASSIGNMENT_NOT_RUNNING',
       );
 
       // 2B. Test `stopTask` on a `queued` task calls `cancelBunnyAssignment` cleanly (NOT abortSession on unstarted turn)
       const cancelCalls: Array<{ sessionId: string; reason?: string }> = [];
       const abortCalls: string[] = [];
-      const origCancel = host.cliService.cancelBunnyAssignment.bind(host.cliService);
+      const origCancel = host.cliService.cancelBunnyAssignment.bind(
+        host.cliService,
+      );
       const origAbort = host.cliService.abortSession.bind(host.cliService);
 
       host.cliService.cancelBunnyAssignment = (async (input) => {
@@ -1727,7 +1886,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         path: '/v1/tasks/queued-task-w0-1/stop',
         headers: authHeaders(g2Server.ownerToken, g2Server.port),
       });
-      assert.equal(stopQueuedRes.status, 204, 'Stopping queued task must succeed with 204');
+      assert.equal(
+        stopQueuedRes.status,
+        204,
+        'Stopping queued task must succeed with 204',
+      );
       assert.equal(
         cancelCalls.length,
         1,
@@ -1764,7 +1927,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       assert.equal(cancelledReal.completionState, 'cancelled');
       assert.equal(cancelledReal.pendingStart, false);
 
-      pass('U7 #687 interruptTurn (not-running/turn-mismatch/aborted) & queued stopTask cancelBunnyAssignment verified');
+      pass(
+        'U7 #687 interruptTurn (not-running/turn-mismatch/aborted) & queued stopTask cancelBunnyAssignment verified',
+      );
     } finally {
       await g2Server.close().catch(() => undefined);
     }
@@ -1813,7 +1978,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       assert.equal(grantRes.status, 200);
 
       // Seed a MiniApp draft so we prove pre-send rejection preserves the draft!
-      g3Server.engine.miniAppGateway.restoreDraft('draft-preserve-app', '未发送前必须保留草稿');
+      g3Server.engine.miniAppGateway.restoreDraft(
+        'draft-preserve-app',
+        '未发送前必须保留草稿',
+      );
 
       // 3A. No model configured -> Bunny & MiniApp MUST reject pre-send with 503 MODEL_NOT_CONFIGURED (ZERO fake final!)
       const noModelBunny = await rawHttpRequest({
@@ -1890,14 +2058,22 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         headers: authHeaders(g3Server.ownerToken, g3Server.port),
         body: JSON.stringify({
           conversationId: 'bunny',
-          selection: { providerId: createdProvider.id, modelId: 'w0-bunny-model' },
+          selection: {
+            providerId: createdProvider.id,
+            modelId: 'w0-bunny-model',
+          },
         }),
       });
       assert.equal(selectModelRes.status, 200, selectModelRes.body);
 
       const liveHost3 = g3Server.engine.getLiveRuntimeHost();
-      assert.ok(liveHost3, 'Configuring provider in auto mode must activate live runtime');
-      const origSendMessage3 = liveHost3.cliService.sendMessage.bind(liveHost3.cliService);
+      assert.ok(
+        liveHost3,
+        'Configuring provider in auto mode must activate live runtime',
+      );
+      const origSendMessage3 = liveHost3.cliService.sendMessage.bind(
+        liveHost3.cliService,
+      );
 
       let g3SendCount = 0;
       let g3Mode:
@@ -1929,7 +2105,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
             })(),
           };
         }
-        if (g3Mode === 'empty-done' || g3Mode === 'empty-with-task' || g3Mode === 'empty-with-card') {
+        if (
+          g3Mode === 'empty-done' ||
+          g3Mode === 'empty-with-task' ||
+          g3Mode === 'empty-with-card'
+        ) {
           return {
             ok: true as const,
             source: (async function* () {
@@ -1944,7 +2124,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
               yield {
                 dataJson: JSON.stringify({
                   type: 'agent_message_chunk',
-                  agent_message_chunk: { role: 'assistant', content: '半截内容...' },
+                  agent_message_chunk: {
+                    role: 'assistant',
+                    content: '半截内容...',
+                  },
                 }),
               };
               // Stream ends unexpectedly WITHOUT [DONE] and WITHOUT final agent_message
@@ -1999,7 +2182,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                   agent_message: {
                     msg_id: 'msg-xml-only-1',
                     role: 'assistant',
-                    content: '<task-report>STREAM_INTERNAL_SECRET</task-report>',
+                    content:
+                      '<task-report>STREAM_INTERNAL_SECRET</task-report>',
                   },
                 }),
               };
@@ -2013,7 +2197,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
             yield {
               dataJson: JSON.stringify({
                 type: 'agent_message',
-                agent_message: { role: 'assistant', content: '真实配置后回复 OK。' },
+                agent_message: {
+                  role: 'assistant',
+                  content: '真实配置后回复 OK。',
+                },
               }),
             };
             yield { dataJson: '[DONE]' };
@@ -2034,7 +2221,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
           folders: [{ id: 'g3-folder', kind: 'folder', name: 'G3 Workspace' }],
         }),
       });
-      assert.equal(retryBunny.status, 200, 'Retry with same requestId after fixing config must succeed');
+      assert.equal(
+        retryBunny.status,
+        200,
+        'Retry with same requestId after fixing config must succeed',
+      );
       await g3Server.engine.waitForIdle();
       assert.equal(g3SendCount, 1);
 
@@ -2054,7 +2245,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       });
       assert.equal(replayAdmitted.status, 200);
       await g3Server.engine.waitForIdle();
-      assert.equal(g3SendCount, 1, 'Admitted requestId replay must never execute twice');
+      assert.equal(
+        g3SendCount,
+        1,
+        'Admitted requestId replay must never execute twice',
+      );
 
       // 3C. Enqueue a pending message behind an active upstream turn and pause the native queue
       // via `stopCurrent` so `req-45-queue-keep` sits durably pending in upstream SQLite, then verify
@@ -2087,7 +2282,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         }),
       });
       assert.equal(holdSend.status, 200);
-      await withTimeout(g3HoldTurnStarted.promise, 'hold turn to start before enqueueing');
+      await withTimeout(
+        g3HoldTurnStarted.promise,
+        'hold turn to start before enqueueing',
+      );
 
       const enqHold = await rawHttpRequest({
         port: g3Server.port,
@@ -2113,20 +2311,17 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       assert.equal(stopHold.status, 204);
       g3HoldTurnGate.resolve();
       await g3Server.engine.waitForIdle();
-      await waitUntil(
-        async () => {
-          const q = (
-            await rawHttpRequest({
-              port: g3Server.port,
-              method: 'GET',
-              path: '/v1/conversations/bunny/queue',
-              headers: authHeaders(g3Server.ownerToken, g3Server.port),
-            })
-          ).json<ConversationQueue>();
-          return q.messages.length === 1;
-        },
-        'native queue preserves pending item after stopping active turn',
-      );
+      await waitUntil(async () => {
+        const q = (
+          await rawHttpRequest({
+            port: g3Server.port,
+            method: 'GET',
+            path: '/v1/conversations/bunny/queue',
+            headers: authHeaders(g3Server.ownerToken, g3Server.port),
+          })
+        ).json<ConversationQueue>();
+        return q.messages.length === 1;
+      }, 'native queue preserves pending item after stopping active turn');
       liveHost3.cliService.sendMessage = syntheticSendMessage3;
 
       const g3Sse = await connectSse({
@@ -2136,14 +2331,46 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       });
       try {
         for (const failureCase of [
-          { mode: 'quota-error' as const, reqId: 'req-45-quota', target: 'bunny' },
-          { mode: 'empty-done' as const, reqId: 'req-45-empty', target: 'bunny' },
-          { mode: 'truncated' as const, reqId: 'req-45-trunc', target: 'bunny' },
-          { mode: 'truncated-after-agent-message' as const, reqId: 'req-45-trunc-am', target: 'bunny' },
-          { mode: 'xml-only-chunks' as const, reqId: 'req-45-xml-only', target: 'bunny' },
-          { mode: 'quota-error' as const, reqId: 'req-45-app-quota', target: 'miniapp%3Adraft-preserve-app' },
-          { mode: 'empty-done' as const, reqId: 'req-45-app-empty', target: 'miniapp%3Adraft-preserve-app' },
-          { mode: 'truncated' as const, reqId: 'req-45-app-trunc', target: 'miniapp%3Adraft-preserve-app' },
+          {
+            mode: 'quota-error' as const,
+            reqId: 'req-45-quota',
+            target: 'bunny',
+          },
+          {
+            mode: 'empty-done' as const,
+            reqId: 'req-45-empty',
+            target: 'bunny',
+          },
+          {
+            mode: 'truncated' as const,
+            reqId: 'req-45-trunc',
+            target: 'bunny',
+          },
+          {
+            mode: 'truncated-after-agent-message' as const,
+            reqId: 'req-45-trunc-am',
+            target: 'bunny',
+          },
+          {
+            mode: 'xml-only-chunks' as const,
+            reqId: 'req-45-xml-only',
+            target: 'bunny',
+          },
+          {
+            mode: 'quota-error' as const,
+            reqId: 'req-45-app-quota',
+            target: 'miniapp%3Adraft-preserve-app',
+          },
+          {
+            mode: 'empty-done' as const,
+            reqId: 'req-45-app-empty',
+            target: 'miniapp%3Adraft-preserve-app',
+          },
+          {
+            mode: 'truncated' as const,
+            reqId: 'req-45-app-trunc',
+            target: 'miniapp%3Adraft-preserve-app',
+          },
         ]) {
           g3Mode = failureCase.mode;
           const sseStartIdx = g3Sse.events.length;
@@ -2151,10 +2378,15 @@ export async function runW0ReliabilityVerify(): Promise<void> {
             failureCase.target === 'bunny'
               ? g3Server.engine
                   .getSnapshot()
-                  .state.bunny.messages.filter((m) => m.kind === 'assistant' && m.phase === 'final').length
-              : (g3Server.engine.getSnapshot().state.details['draft-preserve-app']?.messages ?? []).filter(
-                  (m) => m.kind === 'assistant' && m.phase === 'final',
-                ).length;
+                  .state.bunny.messages.filter(
+                    (m) => m.kind === 'assistant' && m.phase === 'final',
+                  ).length
+              : (
+                  g3Server.engine.getSnapshot().state.details[
+                    'draft-preserve-app'
+                  ]?.messages ?? []
+                ).filter((m) => m.kind === 'assistant' && m.phase === 'final')
+                  .length;
 
           const sendFail = await rawHttpRequest({
             port: g3Server.port,
@@ -2175,11 +2407,15 @@ export async function runW0ReliabilityVerify(): Promise<void> {
           const msgsAfter =
             failureCase.target === 'bunny'
               ? g3Server.engine.getSnapshot().state.bunny.messages
-              : g3Server.engine.getSnapshot().state.details['draft-preserve-app']?.messages ?? [];
+              : (g3Server.engine.getSnapshot().state.details[
+                  'draft-preserve-app'
+                ]?.messages ?? []);
           const statusAfter =
             failureCase.target === 'bunny'
               ? g3Server.engine.getSnapshot().state.bunny.status
-              : g3Server.engine.getSnapshot().state.details['draft-preserve-app']?.status;
+              : g3Server.engine.getSnapshot().state.details[
+                  'draft-preserve-app'
+                ]?.status;
           const finalsAfter = msgsAfter.filter(
             (m) => m.kind === 'assistant' && m.phase === 'final',
           ).length;
@@ -2199,7 +2435,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
             `${failureCase.target}/${failureCase.mode} must never synthesize placeholder text`,
           );
 
-          if (failureCase.mode === 'truncated' && failureCase.target === 'bunny') {
+          if (
+            failureCase.mode === 'truncated' &&
+            failureCase.target === 'bunny'
+          ) {
             await waitUntil(
               () =>
                 g3Sse.events
@@ -2214,7 +2453,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
             );
             const caseEvents = g3Sse.events.slice(sseStartIdx);
             const deltaEv = caseEvents.find(
-              (ev) => ev.type === 'message.delta' && ev.text.includes('半截内容'),
+              (ev) =>
+                ev.type === 'message.delta' && ev.text.includes('半截内容'),
             );
             const noticeEv = caseEvents.find(
               (ev) =>
@@ -2248,7 +2488,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
             assert.ok(
               !caseEvents.some(
                 (ev) =>
-                  ev.type === 'message.delta' && ev.text.includes('STREAM_INTERNAL_SECRET'),
+                  ev.type === 'message.delta' &&
+                  ev.text.includes('STREAM_INTERNAL_SECRET'),
               ),
               'Internal XML chunks must NEVER leak via message.delta SSE events',
             );
@@ -2261,7 +2502,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       // Verify a late silent `session.finish` NEVER clobbers Bunny `failed` status back to `idle`!
       const g3BunnySessionId = g3Server.engine.getBunnyRuntimeSessionId();
       assert.ok(g3BunnySessionId);
-      assert.equal(g3Server.engine.getSnapshot().state.bunny.status.state, 'failed');
+      assert.equal(
+        g3Server.engine.getSnapshot().state.bunny.status.state,
+        'failed',
+      );
       await g3Server.engine.handleRuntimeGlobalEvent({
         type: 'session.finish',
         payload: {
@@ -2295,9 +2539,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
 
       // 3D. Real background task vs real pending card during empty stream -> actual status (NO fake final!)
       g3Mode = 'empty-with-task';
-      const origListAssignments3 = liveHost3.cliService.listBunnyAssignmentStatuses.bind(
-        liveHost3.cliService,
-      );
+      const origListAssignments3 =
+        liveHost3.cliService.listBunnyAssignmentStatuses.bind(
+          liveHost3.cliService,
+        );
       liveHost3.cliService.listBunnyAssignmentStatuses = (async () => [
         {
           sessionId: 'real-open-bg-task',
@@ -2390,7 +2635,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         headers: authHeaders(g3Server.ownerToken, g3Server.port),
       });
       const fakeHistory = g3Server.engine.searchHistory('已收到你的请求');
-      assert.equal(fakeHistory.length, 0, 'Pure History must contain zero fake placeholder replies');
+      assert.equal(
+        fakeHistory.length,
+        0,
+        'Pure History must contain zero fake placeholder replies',
+      );
 
       // 3E. Explicit test-only offline opt-in still works cleanly
       const g3OfflineDir = path.join(runRoot, 'g3-offline-optin');
@@ -2418,14 +2667,18 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         assert.ok(
           g3Offline.engine
             .getSnapshot()
-            .state.bunny.messages.some((m) => m.kind === 'assistant' && m.phase === 'final'),
+            .state.bunny.messages.some(
+              (m) => m.kind === 'assistant' && m.phase === 'final',
+            ),
           'Explicit runtimeMode=offline test fixture must still produce deterministic reply',
         );
       } finally {
         await g3Offline.close().catch(() => undefined);
       }
 
-      pass('Issue #45 failure semantics (pre-send rejection, draft preservation, retry/dedupe, quota/empty/truncated errors, queue safety, real background status, offline test opt-in)');
+      pass(
+        'Issue #45 failure semantics (pre-send rejection, draft preservation, retry/dedupe, quota/empty/truncated errors, queue safety, real background status, offline test opt-in)',
+      );
     } finally {
       await g3Server.close().catch(() => undefined);
     }
@@ -2489,7 +2742,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         if (latestUser.includes('CUSTOM-SUPERVISOR-GAP-RECORDED')) {
           if (role !== 'tool') {
             const targetId =
-              customSupervisorSessionId || /mvs_[a-zA-Z0-9]+/u.exec(latestUser)?.[0] || '';
+              customSupervisorSessionId ||
+              /mvs_[a-zA-Z0-9]+/u.exec(latestUser)?.[0] ||
+              '';
             return {
               toolCalls: [
                 {
@@ -2498,7 +2753,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                     items: [
                       {
                         session_id: targetId,
-                        summary: '已记录自定义 Agent 缺乏 task 授权的 83d6ef8 基线差距。',
+                        summary:
+                          '已记录自定义 Agent 缺乏 task 授权的 83d6ef8 基线差距。',
                       },
                     ],
                   },
@@ -2506,7 +2762,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                 {
                   name: 'send_to_user',
                   arguments: {
-                    content: '自定义 Supervisor 能力边界已记录：CUSTOM-SUPERVISOR-GAP-RECORDED。',
+                    content:
+                      '自定义 Supervisor 能力边界已记录：CUSTOM-SUPERVISOR-GAP-RECORDED。',
                     end_turn: true,
                   },
                 },
@@ -2525,7 +2782,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                   name: 'assignment_create',
                   arguments: {
                     title: 'G4自定义监督对照',
-                    content: '探测自定义 Agent 是否具备原生 task 委派权限 CUSTOM-SUPERVISOR-PROBE。',
+                    content:
+                      '探测自定义 Agent 是否具备原生 task 委派权限 CUSTOM-SUPERVISOR-PROBE。',
                     user_words: 'RUN-G4-CUSTOM-SUPERVISOR',
                     done_when: ['如实汇报原生 task 可用性'],
                     agent_name: 'w0-supervisor',
@@ -2542,7 +2800,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
             toolCalls: [
               {
                 name: 'send_to_user',
-                arguments: { content: '已派自定义 Supervisor 探测任务。', end_turn: true },
+                arguments: {
+                  content: '已派自定义 Supervisor 探测任务。',
+                  end_turn: true,
+                },
               },
             ],
           };
@@ -2551,19 +2812,28 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         // Handle Supervisor Assignment final report
         if (latestUser.includes('SUPERVISOR-ALL-DONE')) {
           if (role !== 'tool') {
-            const targetId = supervisorSessionId || /mvs_[a-zA-Z0-9]+/u.exec(latestUser)?.[0] || '';
+            const targetId =
+              supervisorSessionId ||
+              /mvs_[a-zA-Z0-9]+/u.exec(latestUser)?.[0] ||
+              '';
             return {
               toolCalls: [
                 {
                   name: 'assignment_summary',
                   arguments: {
-                    items: [{ session_id: targetId, summary: 'Supervisor 全链路协作验收通过。' }],
+                    items: [
+                      {
+                        session_id: targetId,
+                        summary: 'Supervisor 全链路协作验收通过。',
+                      },
+                    ],
                   },
                 },
                 {
                   name: 'send_to_user',
                   arguments: {
-                    content: 'Supervisor 协作任务全部完成：SUPERVISOR-ALL-DONE。',
+                    content:
+                      'Supervisor 协作任务全部完成：SUPERVISOR-ALL-DONE。',
                     end_turn: true,
                   },
                 },
@@ -2582,7 +2852,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                   name: 'assignment_create',
                   arguments: {
                     title: 'G4监督任务',
-                    content: '执行 Supervisor 内部子任务协作 SUPERVISOR-TASK-WORK。',
+                    content:
+                      '执行 Supervisor 内部子任务协作 SUPERVISOR-TASK-WORK。',
                     user_words: 'RUN-G4-SUPERVISOR',
                     done_when: ['完成所有子任务整合与返工验证'],
                     agent_name: 'mavis',
@@ -2599,7 +2870,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
             toolCalls: [
               {
                 name: 'send_to_user',
-                arguments: { content: '已派 Supervisor 协作任务。', end_turn: true },
+                arguments: {
+                  content: '已派 Supervisor 协作任务。',
+                  end_turn: true,
+                },
               },
             ],
           };
@@ -2608,18 +2882,29 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         // Handle normal Assignment report + rework cycle
         if (latestUser.includes('NORMAL-R2-FINAL')) {
           if (role !== 'tool') {
-            const targetId = normalTaskSessionId || /mvs_[a-zA-Z0-9]+/u.exec(latestUser)?.[0] || '';
+            const targetId =
+              normalTaskSessionId ||
+              /mvs_[a-zA-Z0-9]+/u.exec(latestUser)?.[0] ||
+              '';
             return {
               toolCalls: [
                 {
                   name: 'assignment_summary',
                   arguments: {
-                    items: [{ session_id: targetId, summary: '返工验证通过 NORMAL-R2-FINAL。' }],
+                    items: [
+                      {
+                        session_id: targetId,
+                        summary: '返工验证通过 NORMAL-R2-FINAL。',
+                      },
+                    ],
                   },
                 },
                 {
                   name: 'send_to_user',
-                  arguments: { content: '普通任务返工已完成：NORMAL-R2-FINAL。', end_turn: true },
+                  arguments: {
+                    content: '普通任务返工已完成：NORMAL-R2-FINAL。',
+                    end_turn: true,
+                  },
                 },
               ],
             };
@@ -2630,7 +2915,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         if (latestUser.includes('NORMAL-R1-DRAFT') && !normalReworkDispatched) {
           if (role !== 'tool') {
             normalReworkDispatched = true;
-            const targetId = normalTaskSessionId || /mvs_[a-zA-Z0-9]+/u.exec(latestUser)?.[0] || '';
+            const targetId =
+              normalTaskSessionId ||
+              /mvs_[a-zA-Z0-9]+/u.exec(latestUser)?.[0] ||
+              '';
             return {
               toolCalls: [
                 {
@@ -2643,7 +2931,10 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                 },
                 {
                   name: 'send_to_user',
-                  arguments: { content: '初稿需补充细节，已发回返工。', end_turn: true },
+                  arguments: {
+                    content: '初稿需补充细节，已发回返工。',
+                    end_turn: true,
+                  },
                 },
               ],
             };
@@ -2659,7 +2950,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                 {
                   name: 'send_to_user',
                   arguments: {
-                    content: '重启后续派任务已完成：POST-RESTART-CONTINUED-OK。',
+                    content:
+                      '重启后续派任务已完成：POST-RESTART-CONTINUED-OK。',
                     end_turn: true,
                   },
                 },
@@ -2727,7 +3019,12 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         }
 
         return {
-          toolCalls: [{ name: 'send_to_user', arguments: { content: 'ok', end_turn: true } }],
+          toolCalls: [
+            {
+              name: 'send_to_user',
+              arguments: { content: 'ok', end_turn: true },
+            },
+          ],
         };
       }
 
@@ -2750,7 +3047,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         }
         const toolOut = fullText.slice(fullText.lastIndexOf('[tool]'));
         customSupervisorTaskBlockedError = toolOut;
-        return { text: '自定义 Agent 无法调用原生 task：CUSTOM-SUPERVISOR-GAP-RECORDED。' };
+        return {
+          text: '自定义 Agent 无法调用原生 task：CUSTOM-SUPERVISOR-GAP-RECORDED。',
+        };
       }
 
       // Native Builtin `mavis` Supervisor turns
@@ -2759,10 +3058,17 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         supervisorModelSeen = req.model;
         supervisorSystemPrompt = req.messages
           .filter((m) => m.role === 'system' || m.role === 'developer')
-          .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')))
+          .map((m) =>
+            typeof m.content === 'string'
+              ? m.content
+              : JSON.stringify(m.content ?? ''),
+          )
           .join('\n');
         // Extract child `task_id` & `session_id` strictly by explicit `tool_call_id` (not positional order!)
-        const callIdToSlot: Record<string, 'planner' | 'worker1' | 'worker2' | 'verifier'> = {
+        const callIdToSlot: Record<
+          string,
+          'planner' | 'worker1' | 'worker2' | 'verifier'
+        > = {
           call_g4_planner: 'planner',
           call_g4_worker1: 'worker1',
           call_g4_worker2: 'worker2',
@@ -2770,12 +3076,17 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         };
         for (const msg of req.messages) {
           if (msg.role !== 'tool') continue;
-          const callId = typeof msg.tool_call_id === 'string' ? msg.tool_call_id : '';
+          const callId =
+            typeof msg.tool_call_id === 'string' ? msg.tool_call_id : '';
           const slot = callIdToSlot[callId];
           if (!slot) continue;
           const contentText =
-            typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
-          const match = /task_id="([^"]+)"[^>]*session_id="([^"]+)"/u.exec(contentText);
+            typeof msg.content === 'string'
+              ? msg.content
+              : JSON.stringify(msg.content ?? '');
+          const match = /task_id="([^"]+)"[^>]*session_id="([^"]+)"/u.exec(
+            contentText,
+          );
           if (match?.[1] && match[2]) {
             childTaskIds[slot] = match[1];
             childSessionIds[slot] = match[2];
@@ -2860,11 +3171,17 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         // (proving reportGate does NOT wake Bunny prematurely while background children are active!)
         if (steerDispatched && !worker1Round1Finished) {
           worker1Gate.resolve();
-          return { text: '已启动全部子任务并完成插话，等待所有子任务完成后汇总。' };
+          return {
+            text: '已启动全部子任务并完成插话，等待所有子任务完成后汇总。',
+          };
         }
 
         // Delivery Turn (after Round 1 children finish): test `task_append` activated on idle child!
-        if (worker1Round1Finished && !activateDispatched && childTaskIds.worker1) {
+        if (
+          worker1Round1Finished &&
+          !activateDispatched &&
+          childTaskIds.worker1
+        ) {
           activateDispatched = true;
           return {
             toolCalls: [
@@ -2887,7 +3204,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
 
         // Final Delivery Turn (after activated rework round finishes): Supervisor produces final consolidated answer -> wakes Bunny ONCE!
         if (worker1Round2Finished) {
-          return { text: '所有子任务均已由 Supervisor 汇总通过：SUPERVISOR-ALL-DONE。' };
+          return {
+            text: '所有子任务均已由 Supervisor 汇总通过：SUPERVISOR-ALL-DONE。',
+          };
         }
 
         return { text: '继续等待子任务完成。' };
@@ -2956,9 +3275,18 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         body: JSON.stringify({
           kind: 'models',
           roles: {
-            bunny: { providerId: 'custom_provider:w0-mock', modelId: 'w0-bunny-model' },
-            planner: { providerId: 'custom_provider:w0-mock', modelId: 'w0-planner-model' },
-            worker: { providerId: 'custom_provider:w0-mock', modelId: 'w0-worker-model' },
+            bunny: {
+              providerId: 'custom_provider:w0-mock',
+              modelId: 'w0-bunny-model',
+            },
+            planner: {
+              providerId: 'custom_provider:w0-mock',
+              modelId: 'w0-planner-model',
+            },
+            worker: {
+              providerId: 'custom_provider:w0-mock',
+              modelId: 'w0-worker-model',
+            },
             detail: { inheritWorker: true },
           },
         }),
@@ -2979,10 +3307,12 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         {
           name: 'w0-supervisor',
           displayName: 'W0 Supervisor',
-          description: 'Baseline verification supervisor using native task tool.',
+          description:
+            'Baseline verification supervisor using native task tool.',
           model: 'custom_provider:w0-mock/w0-supervisor-model',
           mcpServers: [],
-          systemPrompt: 'Coordinate child subagents with task / task_append / task_output.',
+          systemPrompt:
+            'Coordinate child subagents with task / task_append / task_output.',
         },
       );
 
@@ -3002,13 +3332,19 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       });
       await waitUntil(
         () =>
-          g4Server1!.engine
+          g4Server1?.engine
             .getSnapshot()
-            .state.bunny.messages.some((m) => msgText(m).includes('NORMAL-R2-FINAL')),
+            .state.bunny.messages.some((m) =>
+              msgText(m).includes('NORMAL-R2-FINAL'),
+            ) ?? false,
         'normal assignment + rework cycle to complete and report back to Bunny',
         25_000,
       );
-      assert.equal(normalBunnyWakes, 2, 'Normal Assignment + 1 rework must wake Bunny exactly 2 times');
+      assert.equal(
+        normalBunnyWakes,
+        2,
+        'Normal Assignment + 1 rework must wake Bunny exactly 2 times',
+      );
       const normalBunnyWakesPreRestart = normalBunnyWakes;
 
       // 4B. Native Builtin `mavis` Supervisor Assignment spawning planner + 2 workers + verifier + task_append steered/activated
@@ -3028,9 +3364,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       });
       await waitUntil(
         () =>
-          g4Server1!.engine
+          g4Server1?.engine
             .getSnapshot()
-            .state.bunny.messages.some((m) => msgText(m).includes('SUPERVISOR-ALL-DONE')),
+            .state.bunny.messages.some((m) =>
+              msgText(m).includes('SUPERVISOR-ALL-DONE'),
+            ) ?? false,
         'native mavis supervisor assignment with planner/workers/verifier + task_append to report back to Bunny',
         35_000,
       );
@@ -3049,7 +3387,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         'Supervisor task session must NOT have nested assignment_create unlocked',
       );
       assert.ok(
-        supervisorToolsSeen.includes('task') && supervisorToolsSeen.includes('task_append'),
+        supervisorToolsSeen.includes('task') &&
+          supervisorToolsSeen.includes('task_append'),
         `Native builtin mavis Supervisor task session must expose native task and task_append tools; direct=${JSON.stringify(supervisorToolsSeen)}`,
       );
       assert.ok(
@@ -3097,7 +3436,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       );
       const plannerFrozen = readFrozenAgentDef(g4Dir, childSessionIds.planner);
       assert.equal(plannerFrozen?.model?.modelId, 'w0-planner-model');
-      assert.deepEqual(plannerFrozen?.capabilities?.mcpServers, [FROZEN_MCP_SERVERS_NONE]);
+      assert.deepEqual(plannerFrozen?.capabilities?.mcpServers, [
+        FROZEN_MCP_SERVERS_NONE,
+      ]);
       for (const denied of PLANNER_DISALLOWED_TOOLS) {
         assert.ok(
           plannerFrozen?.capabilities?.disallowedTools?.includes(denied),
@@ -3120,18 +3461,27 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         supervisorNodeBefore,
         `getSessionTree(name='mavis', includeHidden=true) must locate supervisor session ${supervisorSessionId}`,
       );
-      const childTreeIds = (supervisorNodeBefore.childSessions ?? []).map((c) => c.sessionId);
+      const childTreeIds = (supervisorNodeBefore.childSessions ?? []).map(
+        (c) => c.sessionId,
+      );
       assert.ok(
         childTreeIds.length >= 4,
         `getSessionTree must list all 4 child sessions (planner, 2 workers, verifier); got ${childTreeIds.length}`,
       );
-      for (const slot of ['planner', 'worker1', 'worker2', 'verifier'] as const) {
+      for (const slot of [
+        'planner',
+        'worker1',
+        'worker2',
+        'verifier',
+      ] as const) {
+        const slotSessionId = childSessionIds[slot];
         assert.ok(
-          childTreeIds.includes(childSessionIds[slot]!),
-          `getSessionTree must contain mapped ${slot} session ${childSessionIds[slot]}`,
+          slotSessionId !== undefined && childTreeIds.includes(slotSessionId),
+          `getSessionTree must contain mapped ${slot} session ${slotSessionId}`,
         );
       }
-      const archivedChildId = childSessionIds.worker2!;
+      const archivedChildId = childSessionIds.worker2;
+      assert.ok(archivedChildId, 'worker2 child session must exist');
       await g4Host1.cliService.archiveSession({ id: archivedChildId });
       const treeAfterArchive = await g4Host1.cliService.getSessionTree({
         name: 'mavis',
@@ -3169,7 +3519,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       });
       const g4Host2 = g4Server2.engine.getLiveRuntimeHost();
       assert.ok(g4Host2);
-      const statusesAfterRestart = await g4Host2.cliService.listBunnyAssignmentStatuses('bunny', 50);
+      const statusesAfterRestart =
+        await g4Host2.cliService.listBunnyAssignmentStatuses('bunny', 50);
       assert.ok(
         statusesAfterRestart.some((s) => s.sessionId === normalTaskSessionId),
         'Restarted Core must still query normal Assignment status (queryable)',
@@ -3187,23 +3538,31 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       const supervisorNodeAfterRestart = (treeAfterRestart.sessions ?? []).find(
         (entry) => entry.session.sessionId === supervisorSessionId,
       );
-      const childTreeIdsAfterRestart = (supervisorNodeAfterRestart?.childSessions ?? []).map(
-        (c) => c.sessionId,
-      );
+      const childTreeIdsAfterRestart = (
+        supervisorNodeAfterRestart?.childSessions ?? []
+      ).map((c) => c.sessionId);
       assert.ok(
         childTreeIdsAfterRestart.length >= 4,
         `getSessionTree must remain queryable across Core restart with all 4 children (including archived); got ${childTreeIdsAfterRestart.length}`,
       );
-      for (const slot of ['planner', 'worker1', 'worker2', 'verifier'] as const) {
+      for (const slot of [
+        'planner',
+        'worker1',
+        'worker2',
+        'verifier',
+      ] as const) {
+        const slotSessionId = childSessionIds[slot];
         assert.ok(
-          childTreeIdsAfterRestart.includes(childSessionIds[slot]!),
-          `Post-restart getSessionTree must still contain mapped ${slot} session ${childSessionIds[slot]}`,
+          slotSessionId !== undefined &&
+            childTreeIdsAfterRestart.includes(slotSessionId),
+          `Post-restart getSessionTree must still contain mapped ${slot} session ${slotSessionId}`,
         );
       }
-      const archivedChildMsgsAfterRestart = await g4Host2.cliService.getMessages({
-        id: archivedChildId,
-        limit: 50,
-      });
+      const archivedChildMsgsAfterRestart =
+        await g4Host2.cliService.getMessages({
+          id: archivedChildId,
+          limit: 50,
+        });
       assert.ok(
         (archivedChildMsgsAfterRestart.messages?.length ?? 0) > 0,
         'Restarted Core getMessages must still read archived child session messages',
@@ -3225,9 +3584,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       assert.equal(continueAfterRestartRes.status, 200);
       await waitUntil(
         () =>
-          g4Server2!.engine
+          g4Server2?.engine
             .getSnapshot()
-            .state.bunny.messages.some((m) => msgText(m).includes('POST-RESTART-CONTINUED-OK')),
+            .state.bunny.messages.some((m) =>
+              msgText(m).includes('POST-RESTART-CONTINUED-OK'),
+            ) ?? false,
         'post-restart assignment_send continuation to complete and report back to Bunny',
         25_000,
       );
@@ -3250,9 +3611,11 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       });
       await waitUntil(
         () =>
-          g4Server2!.engine
+          g4Server2?.engine
             .getSnapshot()
-            .state.bunny.messages.some((m) => msgText(m).includes('CUSTOM-SUPERVISOR-GAP-RECORDED')),
+            .state.bunny.messages.some((m) =>
+              msgText(m).includes('CUSTOM-SUPERVISOR-GAP-RECORDED'),
+            ) ?? false,
         'custom supervisor gap probe to report back to Bunny',
         25_000,
       );
@@ -3267,7 +3630,8 @@ export async function runW0ReliabilityVerify(): Promise<void> {
         `Expected Custom Agent task call to fail closed on 83d6ef8; got: ${customSupervisorTaskBlockedError}`,
       );
 
-      const normalBunnyWakesPostRestart = normalBunnyWakes - normalBunnyWakesPreRestart;
+      const normalBunnyWakesPostRestart =
+        normalBunnyWakes - normalBunnyWakesPreRestart;
       assert.equal(
         normalBunnyWakesPostRestart,
         1,
@@ -3286,11 +3650,13 @@ export async function runW0ReliabilityVerify(): Promise<void> {
           activatedAppendObserved,
           childTreeCountBeforeArchive: childTreeIds.length,
           childTreeCountAfterRestart: childTreeIdsAfterRestart.length,
-          nestedAssignmentUnlocked: supervisorToolsSeen.includes('assignment_create'),
+          nestedAssignmentUnlocked:
+            supervisorToolsSeen.includes('assignment_create'),
           customAgentDelegationGap: {
             agentName: 'w0-supervisor',
             taskToolExposed: customSupervisorToolsSeen.includes('task'),
-            reason: 'upstream 83d6ef8 local-turn-tool-authority.ts isAuthoritativeMainProfile requires trustedBuiltin=true (mavis or coordinator)',
+            reason:
+              'upstream 83d6ef8 local-turn-tool-authority.ts isAuthoritativeMainProfile requires trustedBuiltin=true (mavis or coordinator)',
           },
           recoveryCategories: {
             verifiedOffline: {
@@ -3299,13 +3665,19 @@ export async function runW0ReliabilityVerify(): Promise<void> {
                 'getMessages on archived child (post-restart)',
                 'listBunnyAssignmentStatuses (post-restart)',
               ],
-              continuable: ['assignment_send on completed/idle task (verified post-restart)'],
+              continuable: [
+                'assignment_send on completed/idle task (verified post-restart)',
+              ],
             },
-            untested: ['active-turn crash/restart interruption (ROUND_INTERRUPTED_BY_RESTART)'],
+            untested: [
+              'active-turn crash/restart interruption (ROUND_INTERRUPTED_BY_RESTART)',
+            ],
           },
         }),
       );
-      pass('Issue #28 native Assignment + task baseline (normal + rework, supervisor + 4 children, task_append steered/activated, Planner model/MCP isolation, getSessionTree/getMessages, restart queryability)');
+      pass(
+        'Issue #28 native Assignment + task baseline (normal + rework, supervisor + 4 children, task_append steered/activated, Planner model/MCP isolation, getSessionTree/getMessages, restart queryability)',
+      );
     } finally {
       await g4Server1?.close().catch(() => undefined);
       await g4Server2?.close().catch(() => undefined);
@@ -3318,7 +3690,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       homeMinimaxBefore,
       '~/.minimax root entries, key config files, and agents/plugins entries must remain completely untouched by W0 reliability verification',
     );
-    const beforeAgents = new Set(homeMinimaxBefore.subdirs.agents?.entries ?? []);
+    const beforeAgents = new Set(
+      homeMinimaxBefore.subdirs.agents?.entries ?? [],
+    );
     const addedAgents = (homeMinimaxAfter.subdirs.agents?.entries ?? []).filter(
       (name) => !beforeAgents.has(name),
     );
@@ -3327,7 +3701,9 @@ export async function runW0ReliabilityVerify(): Promise<void> {
       0,
       `~/.minimax/agents must have zero newly added entries; found ${JSON.stringify(addedAgents)}`,
     );
-    pass('Zero-touch ~/.minimax root/config/agents/plugins & isolated dataDir verified');
+    pass(
+      'Zero-touch ~/.minimax root/config/agents/plugins & isolated dataDir verified',
+    );
 
     console.log(
       `\n[tiny-bunny] W0 Assignment Reliability verification PASSED (${checks.length} check groups).`,
@@ -3338,7 +3714,12 @@ export async function runW0ReliabilityVerify(): Promise<void> {
     // Only recursively delete our own `runRoot` created via `mkdtempSync`; NEVER recursively
     // delete `baseRoot` so any external or shared parent directory is always safe.
     try {
-      rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+      rmSync(runRoot, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 80,
+      });
     } catch {
       // best-effort cleanup of runRoot
     }
@@ -3364,6 +3745,9 @@ runW0ReliabilityVerify()
     process.exit(0);
   })
   .catch((error) => {
-    console.error('[tiny-bunny] W0 Assignment Reliability verification FAILED:', error);
+    console.error(
+      '[tiny-bunny] W0 Assignment Reliability verification FAILED:',
+      error,
+    );
     process.exit(1);
   });

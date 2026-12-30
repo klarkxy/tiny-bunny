@@ -9,21 +9,45 @@ export {
 
 export {
   CliAccountService,
-  SUPPORTED_CLI_PROVIDER_PROTOCOLS,
   type CliAccountServiceDeps,
+  SUPPORTED_CLI_PROVIDER_PROTOCOLS,
 } from './cli-account-service.js';
-
+export {
+  type CoreRuntimeMode,
+  type RuntimeLifecycleBridge,
+  type RuntimeReplyBridge,
+  TinyBunnyCoreEngine,
+  type TinyBunnyCoreEngineOptions,
+} from './core-state.js';
+export {
+  type CoreDaemonCliOptions,
+  parseCoreDaemonArgs,
+  runCoreDaemon,
+} from './daemon.js';
 export {
   ConversationQueueEventHub,
   CoreEventLog,
-  formatCursor,
-  parseCursorSequence,
   type CoreEventLogOptions,
   type CoreEventPayload,
+  formatCursor,
+  parseCursorSequence,
 } from './event-log.js';
-
 export {
-  NativeQueueProjectionStore,
+  type CreateCoreHttpServerOptions,
+  createCoreHttpServer,
+  type RunningCoreServer,
+  type StartCoreServerOptions,
+  startCoreServer,
+} from './http-server.js';
+export {
+  type CoreIpcFile,
+  generateOwnerToken,
+  getIpcDescriptorPath,
+  readIpcDescriptor,
+  removeIpcDescriptorIfOwned,
+  writeIpcDescriptorAtomic,
+} from './ipc-descriptor.js';
+export {
   buildCompleteUpstreamReorderIds,
   buildInFlightOpId,
   collectUserApiQueueItemIdsForTurnOver,
@@ -33,48 +57,18 @@ export {
   hasRawHostPromptMarkers,
   hasStructuredHostFolderSuffix,
   isUserManageableNativeQueueItem,
-  mapUpstreamQueueError,
-  projectNativeQueueMessages,
-  sanitizeFallbackNativeQueueText,
   type JournaledClearedQueueItem,
+  mapUpstreamQueueError,
   type NativeQueueItemMeta,
+  NativeQueueProjectionStore,
   type NativeQueueSyncResult,
   type PendingInvalidFolderCancellation,
   type PendingNativeQueueEdit,
   type PendingTurnOverQueueClear,
   type PersistedInFlightOperation,
+  projectNativeQueueMessages,
+  sanitizeFallbackNativeQueueText,
 } from './native-queue.js';
-
-export {
-  TinyBunnyCoreEngine,
-  type CoreRuntimeMode,
-  type RuntimeLifecycleBridge,
-  type RuntimeReplyBridge,
-  type TinyBunnyCoreEngineOptions,
-} from './core-state.js';
-
-export {
-  parseCoreDaemonArgs,
-  runCoreDaemon,
-  type CoreDaemonCliOptions,
-} from './daemon.js';
-
-export {
-  createCoreHttpServer,
-  startCoreServer,
-  type CreateCoreHttpServerOptions,
-  type RunningCoreServer,
-  type StartCoreServerOptions,
-} from './http-server.js';
-
-export {
-  generateOwnerToken,
-  getIpcDescriptorPath,
-  readIpcDescriptor,
-  removeIpcDescriptorIfOwned,
-  writeIpcDescriptorAtomic,
-  type CoreIpcFile,
-} from './ipc-descriptor.js';
 
 export { SettingsStore } from './settings-store.js';
 

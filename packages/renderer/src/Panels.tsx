@@ -1,22 +1,3 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  ArrowLeft,
-  BarChart3,
-  Calendar,
-  ChevronRight,
-  FileDiff,
-  FileText,
-  FolderPlus,
-  History,
-  Images,
-  MessageSquarePlus,
-  Paintbrush,
-  RefreshCw,
-  Sheet,
-  ShieldAlert,
-  Square,
-  X,
-} from 'lucide-react'
 import type {
   ActiveMiniAppArtifact,
   ArtifactFileStatus,
@@ -44,50 +25,69 @@ import type {
   MiniApp,
   ModelRef,
   ModelSettings,
-  Settings as SettingsData,
   SettingsChange,
+  Settings as SettingsData,
   Task,
-} from '@tiny-bunny/shared-contract'
-import { CliAccountPanel } from './CliAccountPanel'
-import type { CliChatDrawerTab } from './CliChatPanels'
-import { CliExtensionsPanel } from './CliExtensionsPanel'
-import { CliSecurityPanel } from './CliSecurityPanel'
+} from '@tiny-bunny/shared-contract';
+import {
+  ArrowLeft,
+  BarChart3,
+  Calendar,
+  ChevronRight,
+  FileDiff,
+  FileText,
+  FolderPlus,
+  History,
+  Images,
+  MessageSquarePlus,
+  Paintbrush,
+  RefreshCw,
+  Sheet,
+  ShieldAlert,
+  Square,
+  X,
+} from 'lucide-react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { AccessibleTabItem, FilterChipItem } from './AccessiblePrimitives';
 import {
   AccessibleTabs,
   FilterChipGroup,
-  LiveStatusRegion,
   getAccessibleTabId,
+  LiveStatusRegion,
   useViewFocusRestore,
-} from './AccessiblePrimitives'
-import type { AccessibleTabItem, FilterChipItem } from './AccessiblePrimitives'
+} from './AccessiblePrimitives';
+import { CliAccountPanel } from './CliAccountPanel';
+import type { CliChatDrawerTab } from './CliChatPanels';
+import { CliExtensionsPanel } from './CliExtensionsPanel';
+import { CliSecurityPanel } from './CliSecurityPanel';
 
-const HISTORY_SEARCH_DEBOUNCE_MS = 150
+const HISTORY_SEARCH_DEBOUNCE_MS = 150;
 const BOARD_TABS: Record<BoardTab, string> = {
   tasks: '任务',
   library: '抽屉',
   miniapps: '小程序',
-}
+};
 const BOARD_TAB_ITEMS: readonly AccessibleTabItem<BoardTab>[] = (
   Object.keys(BOARD_TABS) as BoardTab[]
-).map(value => ({
+).map((value) => ({
   value,
   label: BOARD_TABS[value],
-}))
-const BOARD_TABS_ID_PREFIX = 'board-tabs'
-const BOARD_TABPANEL_ID = 'board-tabpanel'
+}));
+const BOARD_TABS_ID_PREFIX = 'board-tabs';
+const BOARD_TABPANEL_ID = 'board-tabpanel';
 
 function escapeCssAttrValue(value: string): string {
   if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-    return CSS.escape(value)
+    return CSS.escape(value);
   }
-  return value.replace(/["\\]/gu, '\\$&')
+  return value.replace(/["\\]/gu, '\\$&');
 }
 
 function formatHistoryExcerpt(text: string, maxLength = 24): string {
-  const normalized = text.replace(/\s+/gu, ' ').trim()
-  if (!normalized) return '该条记录'
-  if (normalized.length <= maxLength) return normalized
-  return `${normalized.slice(0, maxLength)}…`
+  const normalized = text.replace(/\s+/gu, ' ').trim();
+  if (!normalized) return '该条记录';
+  if (normalized.length <= maxLength) return normalized;
+  return `${normalized.slice(0, maxLength)}…`;
 }
 
 const TASK_STATE_LABELS: Record<Task['state'], string> = {
@@ -97,7 +97,7 @@ const TASK_STATE_LABELS: Record<Task['state'], string> = {
   completed: '已完成',
   failed: '未完成',
   stopped: '已停止',
-}
+};
 
 const MINIAPP_STATE_LABELS: Record<MiniApp['state'], string> = {
   stopped: '未运行',
@@ -105,7 +105,7 @@ const MINIAPP_STATE_LABELS: Record<MiniApp['state'], string> = {
   running: '运行中',
   stopping: '正在停止…',
   failed: '启动失败',
-}
+};
 
 const DIFF_KIND_LABELS: Record<CliDiffFile['kind'], string> = {
   added: '新增',
@@ -113,58 +113,58 @@ const DIFF_KIND_LABELS: Record<CliDiffFile['kind'], string> = {
   deleted: '删除',
   renamed: '重命名',
   unknown: '变更',
-}
+};
 
-const MINIAPP_ICONS = [FileText, Sheet, Paintbrush, Calendar, Images]
+const MINIAPP_ICONS = [FileText, Sheet, Paintbrush, Calendar, Images];
 
 const MODEL_ROLES = {
   bunny: 'Bunny · 主对话',
   worker: 'Worker · 后台任务',
   detail: 'MiniApp · 专属 Agent',
   planner: 'Planner · 规划',
-} as const
+} as const;
 
 const PRIMARY_MODEL_ROLES: readonly ('bunny' | 'worker' | 'detail')[] = [
   'bunny',
   'worker',
   'detail',
-]
+];
 
 function encodeModelRef(ref: ModelRef): string {
-  return `${encodeURIComponent(ref.providerId)}:${encodeURIComponent(ref.modelId)}`
+  return `${encodeURIComponent(ref.providerId)}:${encodeURIComponent(ref.modelId)}`;
 }
 
 function decodeModelRef(raw: string): ModelRef | undefined {
-  const sep = raw.indexOf(':')
-  if (sep <= 0) return undefined
+  const sep = raw.indexOf(':');
+  if (sep <= 0) return undefined;
   try {
-    const providerId = decodeURIComponent(raw.slice(0, sep))
-    const modelId = decodeURIComponent(raw.slice(sep + 1))
-    if (!providerId || !modelId) return undefined
-    return { providerId, modelId }
+    const providerId = decodeURIComponent(raw.slice(0, sep));
+    const modelId = decodeURIComponent(raw.slice(sep + 1));
+    if (!providerId || !modelId) return undefined;
+    return { providerId, modelId };
   } catch {
-    return undefined
+    return undefined;
   }
 }
 
 function isTaskActive(state: Task['state']): boolean {
-  return state === 'queued' || state === 'running' || state === 'waiting'
+  return state === 'queued' || state === 'running' || state === 'waiting';
 }
 
 function getTaskStateLabel(task: Task): string {
-  return task.stateUnknown ? '状态未知' : TASK_STATE_LABELS[task.state]
+  return task.stateUnknown ? '状态未知' : TASK_STATE_LABELS[task.state];
 }
 
 function canStopTask(task: Task): boolean {
-  if (task.stateUnknown || !isTaskActive(task.state)) return false
-  return task.canStop !== false
+  if (task.stateUnknown || !isTaskActive(task.state)) return false;
+  return task.canStop !== false;
 }
 
 function resolveBoardArtifactOpenAction(
   item: {
-    readonly kind?: ArtifactKind
-    readonly appId?: string
-    readonly fileStatus?: ArtifactFileStatus
+    readonly kind?: ArtifactKind;
+    readonly appId?: string;
+    readonly fileStatus?: ArtifactFileStatus;
   },
   miniappsById: ReadonlyMap<string, MiniApp>,
 ):
@@ -173,73 +173,78 @@ function resolveBoardArtifactOpenAction(
   | { readonly kind: 'miniapp'; readonly app: MiniApp }
   | { readonly kind: 'system' } {
   if (item.fileStatus === 'missing' || item.fileStatus === 'unavailable') {
-    return { kind: 'unavailable' }
+    return { kind: 'unavailable' };
   }
   if (item.kind === 'link') {
-    return { kind: 'link' }
+    return { kind: 'link' };
   }
-  const linkedApp = item.appId ? miniappsById.get(item.appId) : undefined
+  const linkedApp = item.appId ? miniappsById.get(item.appId) : undefined;
   if (linkedApp) {
-    return { kind: 'miniapp', app: linkedApp }
+    return { kind: 'miniapp', app: linkedApp };
   }
-  return { kind: 'system' }
+  return { kind: 'system' };
 }
 
-const VISIBLE_SESSION_HANDLE_RE = /^session:[a-f0-9]{16}$/u
+const VISIBLE_SESSION_HANDLE_RE = /^session:[a-f0-9]{16}$/u;
 
 function resolveDiffConversationId(task: Task): {
-  readonly conversationId: string
-  readonly taskScoped: boolean
+  readonly conversationId: string;
+  readonly taskScoped: boolean;
 } {
-  const sid = task.sessionId?.trim() ?? ''
+  const sid = task.sessionId?.trim() ?? '';
   if (sid === 'bunny' || VISIBLE_SESSION_HANDLE_RE.test(sid)) {
-    return { conversationId: sid, taskScoped: sid !== 'bunny' }
+    return { conversationId: sid, taskScoped: sid !== 'bunny' };
   }
-  return { conversationId: 'bunny', taskScoped: false }
+  return { conversationId: 'bunny', taskScoped: false };
 }
 
 export type HistoryLocateResult =
   | { readonly status: 'ok'; readonly context: HistoryEntryContext }
   | { readonly status: 'not-found' }
-  | { readonly status: 'error'; readonly message: string }
+  | { readonly status: 'error'; readonly message: string };
 
 export type HistoryJumpOutcome =
   | { readonly mode: 'jumped-active' }
-  | { readonly mode: 'archived-segment'; readonly appUnavailable?: boolean }
+  | { readonly mode: 'archived-segment'; readonly appUnavailable?: boolean };
 
 export interface BoardProps {
-  readonly tab: BoardTab
-  readonly show: (tab?: BoardTab) => void
-  readonly enter: (app?: MiniApp) => void
-  readonly history: readonly { readonly who: string; readonly text: string }[]
-  readonly historyPage?: HistorySearchPage
-  readonly historyLoadingMore?: boolean
-  readonly historyQueryPending?: boolean
-  readonly historyError?: string | null
-  readonly activeProjectId?: string
-  readonly projectLabelsById?: ReadonlyMap<string, string>
-  readonly board: BoardData
-  readonly pendingCards: readonly InlineCard[]
-  readonly selectedTaskId: string | null
-  readonly onSelectTask: (taskId: string | null) => void
-  readonly onSearch?: (query: string) => void
-  readonly onQueryHistory?: (query: string, options?: HistorySearchOptions) => void
-  readonly onLoadMoreHistory?: () => void
-  readonly onLocateHistory?: (entryId: string) => Promise<HistoryLocateResult>
+  readonly tab: BoardTab;
+  readonly show: (tab?: BoardTab) => void;
+  readonly enter: (app?: MiniApp) => void;
+  readonly history: readonly { readonly who: string; readonly text: string }[];
+  readonly historyPage?: HistorySearchPage;
+  readonly historyLoadingMore?: boolean;
+  readonly historyQueryPending?: boolean;
+  readonly historyError?: string | null;
+  readonly activeProjectId?: string;
+  readonly projectLabelsById?: ReadonlyMap<string, string>;
+  readonly board: BoardData;
+  readonly pendingCards: readonly InlineCard[];
+  readonly selectedTaskId: string | null;
+  readonly onSelectTask: (taskId: string | null) => void;
+  readonly onSearch?: (query: string) => void;
+  readonly onQueryHistory?: (
+    query: string,
+    options?: HistorySearchOptions,
+  ) => void;
+  readonly onLoadMoreHistory?: () => void;
+  readonly onLocateHistory?: (entryId: string) => Promise<HistoryLocateResult>;
   readonly onJumpToHistory?: (
     location: HistoryLocationRef,
     context: HistoryEntryContext,
-  ) => HistoryJumpOutcome
-  readonly onOpenCliPanel?: (drawer: CliChatDrawerTab) => void
-  readonly onReadTaskMessages?: (sessionId: string) => Promise<readonly ChatMessage[]>
+  ) => HistoryJumpOutcome;
+  readonly onOpenCliPanel?: (drawer: CliChatDrawerTab) => void;
+  readonly onReadTaskMessages?: (
+    sessionId: string,
+  ) => Promise<readonly ChatMessage[]>;
   readonly onOpenArtifact?: (
     artifactId: string,
     mode?: 'miniapp' | 'system' | 'link',
-  ) => Promise<void> | void
-  readonly cliBridges?: CliBridgesBridge
-  readonly onStopTask?: (taskId: string) => void
-  readonly onFocusPendingCard?: () => void
-  readonly onTellBunny?: (text: string) => void
+  ) => Promise<void> | void;
+  readonly cliBridges?: CliBridgesBridge;
+  readonly onStopTask?: (taskId: string) => void;
+  readonly onFocusPendingCard?: () => void;
+  readonly onTellBunny?: (text: string) => void;
 }
 
 export const Board = memo(function Board({
@@ -270,300 +275,329 @@ export const Board = memo(function Board({
   onFocusPendingCard,
   onTellBunny,
 }: BoardProps) {
-  const [query, setQuery] = useState('')
-  const [historyScope, setHistoryScope] = useState<HistorySearchScope>('all')
-  const [historyArtifactsOnly, setHistoryArtifactsOnly] = useState(false)
-  const [historyProjectMode, setHistoryProjectMode] = useState<'current' | 'all'>('current')
+  const [query, setQuery] = useState('');
+  const [historyScope, setHistoryScope] = useState<HistorySearchScope>('all');
+  const [historyArtifactsOnly, setHistoryArtifactsOnly] = useState(false);
+  const [historyProjectMode, setHistoryProjectMode] = useState<
+    'current' | 'all'
+  >('current');
   const [locateState, setLocateState] = useState<
     | { readonly status: 'idle' }
     | { readonly status: 'loading'; readonly entryId: string }
-    | { readonly status: 'ok'; readonly entryId: string; readonly context: HistoryEntryContext }
+    | {
+        readonly status: 'ok';
+        readonly entryId: string;
+        readonly context: HistoryEntryContext;
+      }
     | { readonly status: 'not-found'; readonly entryId: string }
-    | { readonly status: 'error'; readonly entryId: string; readonly message: string }
-  >({ status: 'idle' })
+    | {
+        readonly status: 'error';
+        readonly entryId: string;
+        readonly message: string;
+      }
+  >({ status: 'idle' });
   const [archivedSegmentView, setArchivedSegmentView] = useState<{
-    readonly context: HistoryEntryContext
-    readonly appUnavailable: boolean
-  } | null>(null)
-  const [highlightedLibraryId, setHighlightedLibraryId] = useState<string | null>(null)
-  const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null)
-  const locateSeqRef = useRef(0)
-  const boardAsideRef = useRef<HTMLElement | null>(null)
-  const taskDetailHeadingRef = useRef<HTMLHeadingElement | null>(null)
-  const archivedHeadingRef = useRef<HTMLHeadingElement | null>(null)
-  const lastSelectedTaskIdRef = useRef<string | null>(null)
+    readonly context: HistoryEntryContext;
+    readonly appUnavailable: boolean;
+  } | null>(null);
+  const [highlightedLibraryId, setHighlightedLibraryId] = useState<
+    string | null
+  >(null);
+  const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
+  const locateSeqRef = useRef(0);
+  const boardAsideRef = useRef<HTMLElement | null>(null);
+  const taskDetailHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const archivedHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const lastSelectedTaskIdRef = useRef<string | null>(null);
   const miniappsById = useMemo(() => {
-    const map = new Map<string, MiniApp>()
+    const map = new Map<string, MiniApp>();
     for (const app of board.miniapps) {
-      if (!map.has(app.id)) map.set(app.id, app)
+      if (!map.has(app.id)) map.set(app.id, app);
     }
-    return map
-  }, [board.miniapps])
+    return map;
+  }, [board.miniapps]);
   const libraryById = useMemo(() => {
-    const map = new Map<string, LibraryItem>()
+    const map = new Map<string, LibraryItem>();
     for (const item of board.library) {
-      if (!map.has(item.id)) map.set(item.id, item)
+      if (!map.has(item.id)) map.set(item.id, item);
     }
-    return map
-  }, [board.library])
+    return map;
+  }, [board.library]);
 
   const spaceFilters = useMemo(() => {
-    const nameById = new Map<string, string>()
+    const nameById = new Map<string, string>();
     for (const task of board.tasks) {
       if (task.spaceId && !nameById.has(task.spaceId)) {
-        nameById.set(task.spaceId, task.spaceName?.trim() || task.spaceId)
+        nameById.set(task.spaceId, task.spaceName?.trim() || task.spaceId);
       }
     }
     for (const item of board.library) {
       if (item.spaceId && !nameById.has(item.spaceId)) {
-        nameById.set(item.spaceId, item.spaceName?.trim() || item.spaceId)
+        nameById.set(item.spaceId, item.spaceName?.trim() || item.spaceId);
       }
     }
-    const nameCounts = new Map<string, number>()
+    const nameCounts = new Map<string, number>();
     for (const name of nameById.values()) {
-      nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
+      nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
     }
     return [...nameById.entries()].map(([id, name]) => ({
       id,
       name,
-      label: (nameCounts.get(name) ?? 0) > 1 ? `${name} (${id.slice(-6)})` : name,
-    }))
-  }, [board.tasks, board.library])
+      label:
+        (nameCounts.get(name) ?? 0) > 1 ? `${name} (${id.slice(-6)})` : name,
+    }));
+  }, [board.tasks, board.library]);
 
   useEffect(() => {
-    if (selectedSpaceId && !spaceFilters.some(s => s.id === selectedSpaceId)) {
-      setSelectedSpaceId(null)
+    if (
+      selectedSpaceId &&
+      !spaceFilters.some((s) => s.id === selectedSpaceId)
+    ) {
+      setSelectedSpaceId(null);
     }
-  }, [selectedSpaceId, spaceFilters])
-  const onSearchRef = useRef(onSearch)
-  onSearchRef.current = onSearch
-  const onQueryHistoryRef = useRef(onQueryHistory)
-  onQueryHistoryRef.current = onQueryHistory
-  const activeProjectIdRef = useRef(activeProjectId)
-  activeProjectIdRef.current = activeProjectId
+  }, [selectedSpaceId, spaceFilters]);
+  const onSearchRef = useRef(onSearch);
+  onSearchRef.current = onSearch;
+  const onQueryHistoryRef = useRef(onQueryHistory);
+  onQueryHistoryRef.current = onQueryHistory;
+  const activeProjectIdRef = useRef(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
   const latestHistoryFiltersRef = useRef({
     query,
     scope: historyScope,
     artifactsOnly: historyArtifactsOnly,
     projectMode: historyProjectMode,
-  })
+  });
   latestHistoryFiltersRef.current = {
     query,
     scope: historyScope,
     artifactsOnly: historyArtifactsOnly,
     projectMode: historyProjectMode,
-  }
-  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const lastDispatchedQueryRef = useRef('')
-  const lastDispatchedFilterDirtyRef = useRef(false)
+  };
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const lastDispatchedQueryRef = useRef('');
+  const lastDispatchedFilterDirtyRef = useRef(false);
 
-  const resolveProjectLabel = (projectId: string | undefined): string | undefined => {
-    if (!projectId) return undefined
-    return projectLabelsById?.get(projectId) ?? projectId
-  }
+  const resolveProjectLabel = (
+    projectId: string | undefined,
+  ): string | undefined => {
+    if (!projectId) return undefined;
+    return projectLabelsById?.get(projectId) ?? projectId;
+  };
 
-  const buildHistoryOptions = (
-    scope: HistorySearchScope,
-    artifactsOnly: boolean,
-    projectMode: 'current' | 'all',
-    projectIdOverride?: string,
-  ): HistorySearchOptions | undefined => {
-    // Always enforce current-project/workspace scoping by default (`'__default__'` isolates
-    // unattached workspace records from granted projects so history never silently mixes projects).
-    const effectiveProjectId =
-      projectMode === 'current'
-        ? (projectIdOverride ?? activeProjectIdRef.current ?? '__default__')
-        : undefined
-    if (scope === 'all' && !artifactsOnly && !effectiveProjectId) return undefined
-    return {
-      ...(scope !== 'all' ? { scope } : {}),
-      ...(artifactsOnly ? { hasArtifacts: true } : {}),
-      ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
-    }
-  }
+  const buildHistoryOptions = useCallback(
+    (
+      scope: HistorySearchScope,
+      artifactsOnly: boolean,
+      projectMode: 'current' | 'all',
+      projectIdOverride?: string,
+    ): HistorySearchOptions | undefined => {
+      // Always enforce current-project/workspace scoping by default (`'__default__'` isolates
+      // unattached workspace records from granted projects so history never silently mixes projects).
+      const effectiveProjectId =
+        projectMode === 'current'
+          ? (projectIdOverride ?? activeProjectIdRef.current ?? '__default__')
+          : undefined;
+      if (scope === 'all' && !artifactsOnly && !effectiveProjectId)
+        return undefined;
+      return {
+        ...(scope !== 'all' ? { scope } : {}),
+        ...(artifactsOnly ? { hasArtifacts: true } : {}),
+        ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
+      };
+    },
+    [],
+  );
 
-  const dispatchHistorySearch = (
-    nextQuery: string,
-    scope: HistorySearchScope,
-    artifactsOnly: boolean,
-    projectMode: 'current' | 'all' = historyProjectMode,
-  ) => {
-    lastDispatchedQueryRef.current = nextQuery
-    lastDispatchedFilterDirtyRef.current =
-      scope !== 'all' || artifactsOnly || projectMode !== 'current'
-    const opts = buildHistoryOptions(scope, artifactsOnly, projectMode)
-    if (onQueryHistoryRef.current) {
-      onQueryHistoryRef.current(nextQuery, opts)
-    } else {
-      onSearchRef.current?.(nextQuery)
-    }
-  }
+  const dispatchHistorySearch = useCallback(
+    (
+      nextQuery: string,
+      scope: HistorySearchScope,
+      artifactsOnly: boolean,
+      projectMode: 'current' | 'all' = historyProjectMode,
+    ) => {
+      lastDispatchedQueryRef.current = nextQuery;
+      lastDispatchedFilterDirtyRef.current =
+        scope !== 'all' || artifactsOnly || projectMode !== 'current';
+      const opts = buildHistoryOptions(scope, artifactsOnly, projectMode);
+      if (onQueryHistoryRef.current) {
+        onQueryHistoryRef.current(nextQuery, opts);
+      } else {
+        onSearchRef.current?.(nextQuery);
+      }
+    },
+    [buildHistoryOptions, historyProjectMode],
+  );
 
-  const prevActiveProjectIdRef = useRef<string | undefined>(activeProjectId)
-  useEffect(() => {
-    if (prevActiveProjectIdRef.current === activeProjectId) return
-    prevActiveProjectIdRef.current = activeProjectId
-    locateSeqRef.current += 1
-    setLocateState({ status: 'idle' })
-    skipArchivedRestore()
-    setArchivedSegmentView(null)
-    const latest = latestHistoryFiltersRef.current
-    if (latest.projectMode === 'current' && onQueryHistoryRef.current) {
-      dispatchHistorySearch(
-        latest.query,
-        latest.scope,
-        latest.artifactsOnly,
-        'current',
-      )
-    }
-  }, [activeProjectId])
+  const prevActiveProjectIdRef = useRef<string | undefined>(activeProjectId);
 
   useEffect(() => {
     return () => {
-      locateSeqRef.current += 1
-      const hadPending = searchTimerRef.current !== undefined
+      locateSeqRef.current += 1;
+      const hadPending = searchTimerRef.current !== undefined;
       if (hadPending) {
-        clearTimeout(searchTimerRef.current)
-        searchTimerRef.current = undefined
+        clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = undefined;
       }
       if (
         lastDispatchedQueryRef.current !== '' ||
         lastDispatchedFilterDirtyRef.current ||
         hadPending
       ) {
-        lastDispatchedQueryRef.current = ''
-        lastDispatchedFilterDirtyRef.current = false
-        const defaultOpts = { projectId: activeProjectIdRef.current ?? '__default__' }
+        lastDispatchedQueryRef.current = '';
+        lastDispatchedFilterDirtyRef.current = false;
+        const defaultOpts = {
+          projectId: activeProjectIdRef.current ?? '__default__',
+        };
         if (onQueryHistoryRef.current) {
-          onQueryHistoryRef.current('', defaultOpts)
+          onQueryHistoryRef.current('', defaultOpts);
         } else {
-          onSearchRef.current?.('')
+          onSearchRef.current?.('');
         }
       }
-    }
-  }, [])
+    };
+  }, []);
 
   const handleSearchChange = (value: string) => {
-    setQuery(value)
-    locateSeqRef.current += 1
-    setLocateState({ status: 'idle' })
-    skipArchivedRestore()
-    setArchivedSegmentView(null)
+    setQuery(value);
+    locateSeqRef.current += 1;
+    setLocateState({ status: 'idle' });
+    skipArchivedRestore();
+    setArchivedSegmentView(null);
     if (searchTimerRef.current !== undefined) {
-      clearTimeout(searchTimerRef.current)
-      searchTimerRef.current = undefined
+      clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = undefined;
     }
-    if (!onQueryHistoryRef.current && !onSearchRef.current) return
+    if (!onQueryHistoryRef.current && !onSearchRef.current) return;
     searchTimerRef.current = setTimeout(() => {
-      searchTimerRef.current = undefined
-      dispatchHistorySearch(value, historyScope, historyArtifactsOnly, historyProjectMode)
-    }, HISTORY_SEARCH_DEBOUNCE_MS)
-  }
+      searchTimerRef.current = undefined;
+      dispatchHistorySearch(
+        value,
+        historyScope,
+        historyArtifactsOnly,
+        historyProjectMode,
+      );
+    }, HISTORY_SEARCH_DEBOUNCE_MS);
+  };
 
   const handleScopeFilterChange = (nextScope: HistorySearchScope) => {
-    setHistoryScope(nextScope)
-    locateSeqRef.current += 1
-    setLocateState({ status: 'idle' })
-    skipArchivedRestore()
-    setArchivedSegmentView(null)
+    setHistoryScope(nextScope);
+    locateSeqRef.current += 1;
+    setLocateState({ status: 'idle' });
+    skipArchivedRestore();
+    setArchivedSegmentView(null);
     if (searchTimerRef.current !== undefined) {
-      clearTimeout(searchTimerRef.current)
-      searchTimerRef.current = undefined
+      clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = undefined;
     }
-    dispatchHistorySearch(query, nextScope, historyArtifactsOnly, historyProjectMode)
-  }
+    dispatchHistorySearch(
+      query,
+      nextScope,
+      historyArtifactsOnly,
+      historyProjectMode,
+    );
+  };
 
   const handleProjectModeChange = (nextMode: 'current' | 'all') => {
-    setHistoryProjectMode(nextMode)
-    locateSeqRef.current += 1
-    setLocateState({ status: 'idle' })
-    skipArchivedRestore()
-    setArchivedSegmentView(null)
+    setHistoryProjectMode(nextMode);
+    locateSeqRef.current += 1;
+    setLocateState({ status: 'idle' });
+    skipArchivedRestore();
+    setArchivedSegmentView(null);
     if (searchTimerRef.current !== undefined) {
-      clearTimeout(searchTimerRef.current)
-      searchTimerRef.current = undefined
+      clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = undefined;
     }
-    dispatchHistorySearch(query, historyScope, historyArtifactsOnly, nextMode)
-  }
+    dispatchHistorySearch(query, historyScope, historyArtifactsOnly, nextMode);
+  };
 
   const handleArtifactsFilterToggle = () => {
-    const next = !historyArtifactsOnly
-    setHistoryArtifactsOnly(next)
-    locateSeqRef.current += 1
-    setLocateState({ status: 'idle' })
-    skipArchivedRestore()
-    setArchivedSegmentView(null)
+    const next = !historyArtifactsOnly;
+    setHistoryArtifactsOnly(next);
+    locateSeqRef.current += 1;
+    setLocateState({ status: 'idle' });
+    skipArchivedRestore();
+    setArchivedSegmentView(null);
     if (searchTimerRef.current !== undefined) {
-      clearTimeout(searchTimerRef.current)
-      searchTimerRef.current = undefined
+      clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = undefined;
     }
-    dispatchHistorySearch(query, historyScope, next, historyProjectMode)
-  }
+    dispatchHistorySearch(query, historyScope, next, historyProjectMode);
+  };
 
   const loadHistoryContext = async (entryId: string) => {
-    const seq = ++locateSeqRef.current
-    setLocateState({ status: 'loading', entryId })
+    const seq = ++locateSeqRef.current;
+    setLocateState({ status: 'loading', entryId });
     if (!onLocateHistory) {
       setLocateState({
         status: 'error',
         entryId,
         message: '当前核心服务不支持历史前后文定位。',
-      })
-      return
+      });
+      return;
     }
-    const result = await onLocateHistory(entryId)
-    if (seq !== locateSeqRef.current) return
+    const result = await onLocateHistory(entryId);
+    if (seq !== locateSeqRef.current) return;
     if (result.status === 'ok' && result.context.entry.id === entryId) {
-      setLocateState({ status: 'ok', entryId, context: result.context })
+      setLocateState({ status: 'ok', entryId, context: result.context });
     } else if (result.status === 'not-found') {
-      setLocateState({ status: 'not-found', entryId })
-      const latest = latestHistoryFiltersRef.current
+      setLocateState({ status: 'not-found', entryId });
+      const latest = latestHistoryFiltersRef.current;
       dispatchHistorySearch(
         latest.query,
         latest.scope,
         latest.artifactsOnly,
         latest.projectMode,
-      )
+      );
     } else {
       setLocateState({
         status: 'error',
         entryId,
         message:
-          result.status === 'error' ? result.message : '加载历史前后文失败，请重试。',
-      })
+          result.status === 'error'
+            ? result.message
+            : '加载历史前后文失败，请重试。',
+      });
     }
-  }
+  };
 
   const handleToggleHistoryContext = async (entry: HistoryEntry) => {
     if (locateState.status !== 'idle' && locateState.entryId === entry.id) {
-      locateSeqRef.current += 1
-      setLocateState({ status: 'idle' })
-      return
+      locateSeqRef.current += 1;
+      setLocateState({ status: 'idle' });
+      return;
     }
-    await loadHistoryContext(entry.id)
-  }
+    await loadHistoryContext(entry.id);
+  };
 
   const formatHistoryAuthor = (entry: HistoryEntry): string => {
-    if (entry.role === 'user') return '我'
-    if (entry.entryKind === 'termination') return '终止'
-    if (entry.entryKind === 'report') return 'Bunny 汇报'
-    if (entry.source.kind === 'bunny') return 'Bunny'
-    return miniappsById.get(entry.source.appId)?.name ?? entry.source.appId
-  }
+    if (entry.role === 'user') return '我';
+    if (entry.entryKind === 'termination') return '终止';
+    if (entry.entryKind === 'report') return 'Bunny 汇报';
+    if (entry.source.kind === 'bunny') return 'Bunny';
+    return miniappsById.get(entry.source.appId)?.name ?? entry.source.appId;
+  };
 
   const formatHistoryQuoteText = (entry: HistoryEntry): string => {
-    const projectLabel = resolveProjectLabel(entry.projectId) ?? '默认工作区'
-    const meta = `${formatHistoryAuthor(entry)} · 项目：${projectLabel}`
-    return `参考历史记录（${meta}）：${entry.text}`
-  }
+    const projectLabel = resolveProjectLabel(entry.projectId) ?? '默认工作区';
+    const meta = `${formatHistoryAuthor(entry)} · 项目：${projectLabel}`;
+    return `参考历史记录（${meta}）：${entry.text}`;
+  };
 
   const renderResolvedArtifactActions = (entry: HistoryEntry) => {
-    if (entry.artifacts.length === 0) return null
+    if (entry.artifacts.length === 0) return null;
     return (
-      <div className="flex items-center gap-2" style={{ flexWrap: 'wrap', marginTop: 4 }}>
-        {entry.artifacts.map(art => {
-          const libItem = libraryById.get(art.id)
-          const linkedApp = libItem?.appId ? miniappsById.get(libItem.appId) : undefined
+      <div
+        className="flex items-center gap-2"
+        style={{ flexWrap: 'wrap', marginTop: 4 }}
+      >
+        {entry.artifacts.map((art) => {
+          const libItem = libraryById.get(art.id);
+          const linkedApp = libItem?.appId
+            ? miniappsById.get(libItem.appId)
+            : undefined;
           if (linkedApp) {
             return (
               <button
@@ -574,12 +608,12 @@ export const Board = memo(function Board({
               >
                 <FileText size={12} /> 打开「{art.title}」（{linkedApp.name}）
               </button>
-            )
+            );
           }
           if (libItem) {
             const unavailableAppHint = libItem.appId
               ? `（小程序 ${libItem.appId} 不可用 · 定位抽屉）`
-              : ''
+              : '';
             return (
               <button
                 key={art.id}
@@ -591,267 +625,329 @@ export const Board = memo(function Board({
                     : libItem.summary || art.title
                 }
                 onClick={() => {
-                  setSelectedSpaceId(null)
-                  setHighlightedLibraryId(libItem.id)
-                  show('library')
+                  setSelectedSpaceId(null);
+                  setHighlightedLibraryId(libItem.id);
+                  show('library');
                 }}
               >
-                <FileText size={12} /> 查看成果「{art.title}」{unavailableAppHint}
+                <FileText size={12} /> 查看成果「{art.title}」
+                {unavailableAppHint}
               </button>
-            )
+            );
           }
           return (
-            <span key={art.id} className="provider-badge" title="该成果不在当前成果库或关联小程序不可用">
+            <span
+              key={art.id}
+              className="provider-badge"
+              title="该成果不在当前成果库或关联小程序不可用"
+            >
               {art.title}（暂不可打开）
             </span>
-          )
+          );
         })}
       </div>
-    )
-  }
+    );
+  };
 
   const selectedTask =
     tab === 'tasks' && selectedTaskId
-      ? board.tasks.find(t => t.id === selectedTaskId) ?? null
-      : null
+      ? (board.tasks.find((t) => t.id === selectedTaskId) ?? null)
+      : null;
   if (selectedTask) {
-    lastSelectedTaskIdRef.current = selectedTask.id
+    lastSelectedTaskIdRef.current = selectedTask.id;
   }
 
-  const { captureTrigger: captureTaskTrigger, skipNextRestore: skipTaskRestore } =
-    useViewFocusRestore({
-      active: Boolean(selectedTask),
-      targetRef: taskDetailHeadingRef,
-      fallbackRef: boardAsideRef,
-      resolveTrigger: () => {
-        const taskId = lastSelectedTaskIdRef.current
-        if (!taskId || !boardAsideRef.current) return null
-        return boardAsideRef.current.querySelector<HTMLElement>(
-          `[data-task-id="${escapeCssAttrValue(taskId)}"]`,
-        )
-      },
-    })
+  const {
+    captureTrigger: captureTaskTrigger,
+    skipNextRestore: skipTaskRestore,
+  } = useViewFocusRestore({
+    active: Boolean(selectedTask),
+    targetRef: taskDetailHeadingRef,
+    fallbackRef: boardAsideRef,
+    resolveTrigger: () => {
+      const taskId = lastSelectedTaskIdRef.current;
+      if (!taskId || !boardAsideRef.current) return null;
+      return boardAsideRef.current.querySelector<HTMLElement>(
+        `[data-task-id="${escapeCssAttrValue(taskId)}"]`,
+      );
+    },
+  });
 
-  const { captureTrigger: captureArchivedTrigger, skipNextRestore: skipArchivedRestore } =
-    useViewFocusRestore({
-      active: Boolean(archivedSegmentView),
-      targetRef: archivedHeadingRef,
-      fallbackRef: boardAsideRef,
-    })
-
-  const focusedLibraryIdRef = useRef<string | null>(null)
+  const {
+    captureTrigger: captureArchivedTrigger,
+    skipNextRestore: skipArchivedRestore,
+  } = useViewFocusRestore({
+    active: Boolean(archivedSegmentView),
+    targetRef: archivedHeadingRef,
+    fallbackRef: boardAsideRef,
+  });
 
   useEffect(() => {
-    if (tab !== 'library' || !highlightedLibraryId || selectedTask) {
-      focusedLibraryIdRef.current = null
-      return
+    if (prevActiveProjectIdRef.current === activeProjectId) return;
+    prevActiveProjectIdRef.current = activeProjectId;
+    locateSeqRef.current += 1;
+    setLocateState({ status: 'idle' });
+    skipArchivedRestore();
+    setArchivedSegmentView(null);
+    const latest = latestHistoryFiltersRef.current;
+    if (latest.projectMode === 'current' && onQueryHistoryRef.current) {
+      dispatchHistorySearch(
+        latest.query,
+        latest.scope,
+        latest.artifactsOnly,
+        'current',
+      );
     }
-    if (focusedLibraryIdRef.current === highlightedLibraryId) return
+  }, [activeProjectId, dispatchHistorySearch, skipArchivedRestore]);
+
+  const focusedLibraryIdRef = useRef<string | null>(null);
+  const hasHighlightedArtifact = Boolean(
+    highlightedLibraryId &&
+      board.library.some((item) => item.id === highlightedLibraryId),
+  );
+
+  useEffect(() => {
+    if (
+      tab !== 'library' ||
+      !highlightedLibraryId ||
+      selectedTask ||
+      !hasHighlightedArtifact
+    ) {
+      focusedLibraryIdRef.current = null;
+      return;
+    }
+    if (focusedLibraryIdRef.current === highlightedLibraryId) return;
     const focusHighlightedArtifact = () => {
-      const container = boardAsideRef.current
-      if (!container) return
+      const container = boardAsideRef.current;
+      if (!container) return;
       const targetEl = container.querySelector<HTMLElement>(
         `[data-library-id="${escapeCssAttrValue(highlightedLibraryId)}"]`,
-      )
-      if (!targetEl) return
-      focusedLibraryIdRef.current = highlightedLibraryId
-      targetEl.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
-      targetEl.focus({ preventScroll: true })
+      );
+      if (!targetEl) return;
+      focusedLibraryIdRef.current = highlightedLibraryId;
+      targetEl.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+      targetEl.focus({ preventScroll: true });
+    };
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.requestAnimationFrame === 'function'
+    ) {
+      const raf = window.requestAnimationFrame(focusHighlightedArtifact);
+      return () => window.cancelAnimationFrame(raf);
     }
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      const raf = window.requestAnimationFrame(focusHighlightedArtifact)
-      return () => window.cancelAnimationFrame(raf)
-    }
-    focusHighlightedArtifact()
-    return undefined
-  }, [tab, highlightedLibraryId, selectedTask, board.library])
+    focusHighlightedArtifact();
+    return undefined;
+  }, [tab, highlightedLibraryId, selectedTask, hasHighlightedArtifact]);
 
   // Task detail async state (isolated per selected task + viewed session via sequence counters).
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
-  const [messagesSessionId, setMessagesSessionId] = useState<string | null>(null)
-  const [taskMessages, setTaskMessages] = useState<readonly ChatMessage[]>([])
-  const [messagesLoading, setMessagesLoading] = useState(false)
-  const [messagesError, setMessagesError] = useState<string | null>(null)
-  const msgSeqRef = useRef(0)
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [messagesSessionId, setMessagesSessionId] = useState<string | null>(
+    null,
+  );
+  const [taskMessages, setTaskMessages] = useState<readonly ChatMessage[]>([]);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const msgSeqRef = useRef(0);
 
-  const [diffLoaded, setDiffLoaded] = useState(false)
-  const [sessionDiff, setSessionDiff] = useState<CliSessionDiff | null>(null)
-  const [diffLoading, setDiffLoading] = useState(false)
-  const [diffError, setDiffError] = useState<string | null>(null)
-  const diffSeqRef = useRef(0)
+  const [diffLoaded, setDiffLoaded] = useState(false);
+  const [sessionDiff, setSessionDiff] = useState<CliSessionDiff | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const diffSeqRef = useRef(0);
 
-  const [followUpNote, setFollowUpNote] = useState('')
-  const onReadTaskMessagesRef = useRef(onReadTaskMessages)
-  onReadTaskMessagesRef.current = onReadTaskMessages
+  const [followUpNote, setFollowUpNote] = useState('');
+  const onReadTaskMessagesRef = useRef(onReadTaskMessages);
+  onReadTaskMessagesRef.current = onReadTaskMessages;
 
   const loadTaskMessages = useCallback(
-    async (sessionId: string, options?: { readonly clearPrevious?: boolean }) => {
-      const reader = onReadTaskMessagesRef.current
-      if (!reader) return
-      const seq = ++msgSeqRef.current
+    async (
+      sessionId: string,
+      options?: { readonly clearPrevious?: boolean },
+    ) => {
+      const reader = onReadTaskMessagesRef.current;
+      if (!reader) return;
+      const seq = ++msgSeqRef.current;
       if (options?.clearPrevious) {
-        setMessagesSessionId(sessionId)
-        setTaskMessages([])
+        setMessagesSessionId(sessionId);
+        setTaskMessages([]);
       }
-      setMessagesLoading(true)
-      setMessagesError(null)
+      setMessagesLoading(true);
+      setMessagesError(null);
       try {
-        const list = await reader(sessionId)
-        if (seq !== msgSeqRef.current) return
-        setMessagesSessionId(sessionId)
+        const list = await reader(sessionId);
+        if (seq !== msgSeqRef.current) return;
+        setMessagesSessionId(sessionId);
         setTaskMessages(
           list.filter(
-            m => m.kind === 'user' || m.kind === 'assistant' || m.kind === 'notice',
+            (m) =>
+              m.kind === 'user' ||
+              m.kind === 'assistant' ||
+              m.kind === 'notice',
           ),
-        )
+        );
       } catch (err) {
-        if (seq !== msgSeqRef.current) return
-        setMessagesSessionId(sessionId)
-        setMessagesError(err instanceof Error ? err.message : '读取任务会话记录失败')
+        if (seq !== msgSeqRef.current) return;
+        setMessagesSessionId(sessionId);
+        setMessagesError(
+          err instanceof Error ? err.message : '读取任务会话记录失败',
+        );
       } finally {
-        if (seq === msgSeqRef.current) setMessagesLoading(false)
+        if (seq === msgSeqRef.current) setMessagesLoading(false);
       }
     },
     [],
-  )
+  );
 
   const loadTaskDiff = useCallback(
     async (sessionId: string) => {
-      if (!cliBridges) return
-      const seq = ++diffSeqRef.current
-      setDiffLoading(true)
-      setDiffError(null)
+      if (!cliBridges) return;
+      const seq = ++diffSeqRef.current;
+      setDiffLoading(true);
+      setDiffError(null);
       try {
-        const diff = await cliBridges.getSessionDiff(sessionId)
-        if (seq !== diffSeqRef.current) return
-        setSessionDiff(diff)
-        setDiffLoaded(true)
+        const diff = await cliBridges.getSessionDiff(sessionId);
+        if (seq !== diffSeqRef.current) return;
+        setSessionDiff(diff);
+        setDiffLoaded(true);
       } catch (err) {
-        if (seq !== diffSeqRef.current) return
-        setDiffError(err instanceof Error ? err.message : '读取文件变更失败')
+        if (seq !== diffSeqRef.current) return;
+        setDiffError(err instanceof Error ? err.message : '读取文件变更失败');
       } finally {
-        if (seq === diffSeqRef.current) setDiffLoading(false)
+        if (seq === diffSeqRef.current) setDiffLoading(false);
       }
     },
     [cliBridges],
-  )
+  );
 
   // Validate that activeSessionId still points to the task's main session or an existing child.
   const validViewedSessionId = useMemo(() => {
-    if (!selectedTask) return null
+    if (!selectedTask) return null;
     if (
       activeSessionId &&
       (activeSessionId === selectedTask.sessionId ||
-        selectedTask.childSessions?.some(c => c.sessionId === activeSessionId))
+        selectedTask.childSessions?.some(
+          (c) => c.sessionId === activeSessionId,
+        ))
     ) {
-      return activeSessionId
+      return activeSessionId;
     }
-    return selectedTask.sessionId ?? null
-  }, [selectedTask, activeSessionId])
+    return selectedTask.sessionId ?? null;
+  }, [selectedTask, activeSessionId]);
 
   // Reset and lazily load read-only messages only when switching selected task.
   useEffect(() => {
-    msgSeqRef.current += 1
-    diffSeqRef.current += 1
-    setActiveSessionId(selectedTask?.sessionId ?? null)
-    setMessagesSessionId(selectedTask?.sessionId ?? null)
-    setTaskMessages([])
-    setMessagesLoading(false)
-    setMessagesError(null)
-    setDiffLoaded(false)
-    setSessionDiff(null)
-    setDiffLoading(false)
-    setDiffError(null)
-    setFollowUpNote('')
+    void selectedTask?.id;
+    msgSeqRef.current += 1;
+    diffSeqRef.current += 1;
+    setActiveSessionId(selectedTask?.sessionId ?? null);
+    setMessagesSessionId(selectedTask?.sessionId ?? null);
+    setTaskMessages([]);
+    setMessagesLoading(false);
+    setMessagesError(null);
+    setDiffLoaded(false);
+    setSessionDiff(null);
+    setDiffLoading(false);
+    setDiffError(null);
+    setFollowUpNote('');
 
     if (selectedTask?.sessionId && onReadTaskMessagesRef.current) {
-      void loadTaskMessages(selectedTask.sessionId, { clearPrevious: true })
+      void loadTaskMessages(selectedTask.sessionId, { clearPrevious: true });
     }
-  }, [selectedTask?.id, selectedTask?.sessionId, loadTaskMessages])
+  }, [selectedTask?.id, selectedTask?.sessionId, loadTaskMessages]);
 
   // If the currently viewed child session disappears from `selectedTask.childSessions`,
   // immediately invalidate & clear stale child messages, fall back to the main task session, and reload.
   useEffect(() => {
-    if (!selectedTask) return
+    if (!selectedTask) return;
     if (activeSessionId && activeSessionId !== validViewedSessionId) {
-      msgSeqRef.current += 1
-      setActiveSessionId(validViewedSessionId)
-      setMessagesSessionId(validViewedSessionId)
-      setTaskMessages([])
-      setMessagesError(null)
+      msgSeqRef.current += 1;
+      setActiveSessionId(validViewedSessionId);
+      setMessagesSessionId(validViewedSessionId);
+      setTaskMessages([]);
+      setMessagesError(null);
       if (validViewedSessionId && onReadTaskMessagesRef.current) {
-        void loadTaskMessages(validViewedSessionId, { clearPrevious: true })
+        void loadTaskMessages(validViewedSessionId, { clearPrevious: true });
       } else {
-        setMessagesLoading(false)
+        setMessagesLoading(false);
       }
     }
-  }, [selectedTask, activeSessionId, validViewedSessionId, loadTaskMessages])
+  }, [selectedTask, activeSessionId, validViewedSessionId, loadTaskMessages]);
 
-  const term = query.trim().toLowerCase()
+  const term = query.trim().toLowerCase();
   const historyResults = onSearch
     ? history
-    : history.filter(item => item.text.toLowerCase().includes(term))
+    : history.filter((item) => item.text.toLowerCase().includes(term));
 
   function handleSubmitTellBunny(task: Task) {
-    if (!onTellBunny) return
-    const trimmed = followUpNote.trim()
+    if (!onTellBunny) return;
+    const trimmed = followUpNote.trim();
     const draft = trimmed
       ? `关于任务「${task.title}」：${trimmed}`
-      : `关于任务「${task.title}」，请帮我跟进一下：`
-    setFollowUpNote('')
-    onTellBunny(draft)
+      : `关于任务「${task.title}」，请帮我跟进一下：`;
+    setFollowUpNote('');
+    onTellBunny(draft);
   }
 
   // ---------------- LEVEL 2: TASK DETAIL ----------------
   if (selectedTask) {
     const taskPendingCards = pendingCards.filter(
-      c => c.source.kind === 'worker' && c.source.taskId === selectedTask.id,
-    )
+      (c) => c.source.kind === 'worker' && c.source.taskId === selectedTask.id,
+    );
     const relevantPendingCards =
       taskPendingCards.length > 0
         ? taskPendingCards
         : selectedTask.state === 'waiting'
-          ? pendingCards.filter(c => c.source.kind === 'bunny')
-          : []
-    const artifactEntries = selectedTask.artifacts.map(ref => {
-      const libItem = board.library.find(item => item.id === ref.id)
-      const resolvedKind = libItem?.kind ?? ref.kind
-      const resolvedAppId = libItem?.appId ?? ref.appId
-      const role = libItem?.role ?? ref.role ?? 'deliverable'
-      const fileStatus = libItem?.fileStatus ?? ref.fileStatus ?? 'available'
+          ? pendingCards.filter((c) => c.source.kind === 'bunny')
+          : [];
+    const artifactEntries = selectedTask.artifacts.map((ref) => {
+      const libItem = board.library.find((item) => item.id === ref.id);
+      const resolvedKind = libItem?.kind ?? ref.kind;
+      const resolvedAppId = libItem?.appId ?? ref.appId;
+      const role = libItem?.role ?? ref.role ?? 'deliverable';
+      const fileStatus = libItem?.fileStatus ?? ref.fileStatus ?? 'available';
       const openAction = resolveBoardArtifactOpenAction(
         { kind: resolvedKind, appId: resolvedAppId, fileStatus },
         miniappsById,
-      )
-      return { ref, libItem, role, fileStatus, openAction }
-    })
-    const deliverableEntries = artifactEntries.filter(entry => entry.role !== 'evidence')
-    const evidenceEntries = artifactEntries.filter(entry => entry.role === 'evidence')
-    const viewedSessionId = validViewedSessionId
+      );
+      return { ref, libItem, role, fileStatus, openAction };
+    });
+    const deliverableEntries = artifactEntries.filter(
+      (entry) => entry.role !== 'evidence',
+    );
+    const evidenceEntries = artifactEntries.filter(
+      (entry) => entry.role === 'evidence',
+    );
+    const viewedSessionId = validViewedSessionId;
     const viewingChild =
       viewedSessionId && viewedSessionId !== selectedTask.sessionId
-        ? selectedTask.childSessions?.find(c => c.sessionId === viewedSessionId) ?? null
-        : null
+        ? (selectedTask.childSessions?.find(
+            (c) => c.sessionId === viewedSessionId,
+          ) ?? null)
+        : null;
     const displayedTaskMessages =
-      viewedSessionId && messagesSessionId === viewedSessionId ? taskMessages : []
+      viewedSessionId && messagesSessionId === viewedSessionId
+        ? taskMessages
+        : [];
     const displayedMessagesError =
-      viewedSessionId && messagesSessionId === viewedSessionId ? messagesError : null
-    const stoppable = canStopTask(selectedTask)
+      viewedSessionId && messagesSessionId === viewedSessionId
+        ? messagesError
+        : null;
+    const stoppable = canStopTask(selectedTask);
 
-    const childSessionItems: FilterChipItem[] = []
+    const childSessionItems: FilterChipItem[] = [];
     if (selectedTask.sessionId) {
-      const mainSessionId = selectedTask.sessionId
+      const mainSessionId = selectedTask.sessionId;
       childSessionItems.push({
         id: mainSessionId,
         label: '主任务记录',
         pressed: !viewingChild,
         onClick: () => {
-          setActiveSessionId(mainSessionId)
+          setActiveSessionId(mainSessionId);
           void loadTaskMessages(mainSessionId, {
             clearPrevious: mainSessionId !== messagesSessionId,
-          })
+          });
         },
-      })
+      });
     }
     for (const child of selectedTask.childSessions ?? []) {
       childSessionItems.push({
@@ -859,12 +955,12 @@ export const Board = memo(function Board({
         label: `${child.title}（只读）`,
         pressed: viewingChild?.sessionId === child.sessionId,
         onClick: () => {
-          setActiveSessionId(child.sessionId)
+          setActiveSessionId(child.sessionId);
           void loadTaskMessages(child.sessionId, {
             clearPrevious: child.sessionId !== messagesSessionId,
-          })
+          });
         },
-      })
+      });
     }
 
     const sessionStatusMessage = !viewedSessionId
@@ -875,7 +971,7 @@ export const Board = memo(function Board({
           ? `正在刷新${viewingChild ? '子会话' : '任务'}记录…`
           : !displayedMessagesError && displayedTaskMessages.length === 0
             ? `该${viewingChild ? '子会话' : '任务'}暂无可回看的对话摘要。`
-            : null
+            : null;
 
     return (
       <aside aria-label="任务详情">
@@ -887,7 +983,11 @@ export const Board = memo(function Board({
           >
             <ArrowLeft /> 任务
           </button>
-          <h2 ref={taskDetailHeadingRef} tabIndex={-1} className="truncate task-detail-title">
+          <h2
+            ref={taskDetailHeadingRef}
+            tabIndex={-1}
+            className="truncate task-detail-title"
+          >
             {selectedTask.title}
           </h2>
           <button
@@ -905,7 +1005,11 @@ export const Board = memo(function Board({
           {/* Q1: 现在做到哪了？ */}
           <div className="account-card">
             <div className="account-card-head">
-              <i className="task-dot" data-state={selectedTask.state} aria-hidden="true" />
+              <i
+                className="task-dot"
+                data-state={selectedTask.state}
+                aria-hidden="true"
+              />
               <h3>现在做到哪了</h3>
               {selectedTask.spaceName && (
                 <span className="provider-badge">{selectedTask.spaceName}</span>
@@ -914,12 +1018,14 @@ export const Board = memo(function Board({
                 {getTaskStateLabel(selectedTask)}
               </span>
             </div>
-            <p className="account-hint">{selectedTask.label || '暂无最新进度说明。'}</p>
+            <p className="account-hint">
+              {selectedTask.label || '暂无最新进度说明。'}
+            </p>
             {selectedTask.progress && (
               <>
                 <small>
-                  进度：{selectedTask.progress.done} / {selectedTask.progress.total}{' '}
-                  {selectedTask.progress.unit}
+                  进度：{selectedTask.progress.done} /{' '}
+                  {selectedTask.progress.total} {selectedTask.progress.unit}
                 </small>
                 <progress
                   aria-label={selectedTask.title}
@@ -929,7 +1035,9 @@ export const Board = memo(function Board({
               </>
             )}
             <div className="account-actions">
-              <small>更新于 {selectedTask.updatedAt.slice(5, 16).replace('T', ' ')}</small>
+              <small>
+                更新于 {selectedTask.updatedAt.slice(5, 16).replace('T', ' ')}
+              </small>
               {stoppable && onStopTask && (
                 <button
                   type="button"
@@ -946,14 +1054,19 @@ export const Board = memo(function Board({
                   disabled={messagesLoading}
                   onClick={() => void loadTaskMessages(viewedSessionId)}
                 >
-                  <RefreshCw size={12} /> {messagesLoading ? '读取中…' : '刷新记录'}
+                  <RefreshCw size={12} />{' '}
+                  {messagesLoading ? '读取中…' : '刷新记录'}
                 </button>
               )}
             </div>
 
-            {selectedTask.childSessions && selectedTask.childSessions.length > 0 && (
-              <FilterChipGroup label="执行子会话（只读）" items={childSessionItems} />
-            )}
+            {selectedTask.childSessions &&
+              selectedTask.childSessions.length > 0 && (
+                <FilterChipGroup
+                  label="执行子会话（只读）"
+                  items={childSessionItems}
+                />
+              )}
 
             <LiveStatusRegion
               politeness="assertive"
@@ -976,27 +1089,39 @@ export const Board = memo(function Board({
               politeness="polite"
               className="account-hint"
               message={sessionStatusMessage}
-              visuallyHidden={Boolean(messagesLoading && displayedTaskMessages.length > 0)}
+              visuallyHidden={Boolean(
+                messagesLoading && displayedTaskMessages.length > 0,
+              )}
             />
-            {viewedSessionId && !displayedMessagesError && displayedTaskMessages.length > 0 && (
-              <div className="provider-list">
-                {displayedTaskMessages.map(msg => (
-                  <div key={msg.id} className="provider-item">
-                    <div className="provider-item-head">
-                      <span className="provider-badge">
-                        {msg.kind === 'user' ? '指令' : msg.kind === 'assistant' ? '答复' : '提示'}
-                      </span>
-                      <small className="ml-auto">{msg.at.slice(11, 16)}</small>
+            {viewedSessionId &&
+              !displayedMessagesError &&
+              displayedTaskMessages.length > 0 && (
+                <div className="provider-list">
+                  {displayedTaskMessages.map((msg) => (
+                    <div key={msg.id} className="provider-item">
+                      <div className="provider-item-head">
+                        <span className="provider-badge">
+                          {msg.kind === 'user'
+                            ? '指令'
+                            : msg.kind === 'assistant'
+                              ? '答复'
+                              : '提示'}
+                        </span>
+                        <small className="ml-auto">
+                          {msg.at.slice(11, 16)}
+                        </small>
+                      </div>
+                      <p className="session-msg-body">
+                        {msg.kind === 'user' ||
+                        msg.kind === 'assistant' ||
+                        msg.kind === 'notice'
+                          ? msg.text
+                          : ''}
+                      </p>
                     </div>
-                    <p className="session-msg-body">
-                      {msg.kind === 'user' || msg.kind === 'assistant' || msg.kind === 'notice'
-                        ? msg.text
-                        : ''}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            )}
+                  ))}
+                </div>
+              )}
           </div>
 
           {/* Q2: 需要我决定什么？ */}
@@ -1015,7 +1140,7 @@ export const Board = memo(function Board({
               <p className="account-hint">当前没有待你确认或回答的事项。</p>
             ) : (
               <div className="provider-list">
-                {relevantPendingCards.map(c => (
+                {relevantPendingCards.map((c) => (
                   <div key={c.id} className="provider-item">
                     <div className="provider-item-head">
                       <strong className="truncate">{c.action}</strong>
@@ -1041,8 +1166,10 @@ export const Board = memo(function Board({
 
           {/* Q3: 改了什么（Diff）？ */}
           {(() => {
-            const diffTarget = resolveDiffConversationId(selectedTask)
-            const hasDiffFiles = Boolean(diffLoaded && sessionDiff && sessionDiff.files.length > 0)
+            const diffTarget = resolveDiffConversationId(selectedTask);
+            const hasDiffFiles = Boolean(
+              diffLoaded && sessionDiff && sessionDiff.files.length > 0,
+            );
             const diffStatusMessage = !cliBridges
               ? '当前核心服务未启用文件变更查询能力。'
               : diffLoading
@@ -1057,19 +1184,22 @@ export const Board = memo(function Board({
                       ? sessionDiff?.truncated
                         ? '变更位于受保护或工作区外路径，已按安全策略隐藏。'
                         : '暂无可展示的工作区文件改动。'
-                      : `${diffTarget.taskScoped ? '任务变更' : '当前主对话工作区累计变更'}：共 ${sessionDiff.files.length} 个文件${sessionDiff.truncated ? '（部分已截断）' : ''}`
+                      : `${diffTarget.taskScoped ? '任务变更' : '当前主对话工作区累计变更'}：共 ${sessionDiff.files.length} 个文件${sessionDiff.truncated ? '（部分已截断）' : ''}`;
             return (
               <div className="account-card">
                 <div className="account-card-head">
                   <h3>
-                    <FileDiff size={14} aria-hidden="true" /> 改了什么（文件变更）
+                    <FileDiff size={14} aria-hidden="true" />{' '}
+                    改了什么（文件变更）
                   </h3>
                   {cliBridges && (
                     <button
                       type="button"
                       className="mini-btn ml-auto"
                       disabled={diffLoading}
-                      onClick={() => void loadTaskDiff(diffTarget.conversationId)}
+                      onClick={() =>
+                        void loadTaskDiff(diffTarget.conversationId)
+                      }
                     >
                       <RefreshCw size={12} />{' '}
                       {diffLoading
@@ -1091,7 +1221,9 @@ export const Board = memo(function Board({
                     <button
                       type="button"
                       className="mini-btn"
-                      onClick={() => void loadTaskDiff(diffTarget.conversationId)}
+                      onClick={() =>
+                        void loadTaskDiff(diffTarget.conversationId)
+                      }
                     >
                       重试
                     </button>
@@ -1106,38 +1238,52 @@ export const Board = memo(function Board({
                 {cliBridges && !diffError && hasDiffFiles && sessionDiff && (
                   <div className="provider-list">
                     <small>
-                      {diffTarget.taskScoped ? '任务变更' : '当前主对话工作区累计变更'}：共{' '}
-                      {sessionDiff.files.length} 个文件
+                      {diffTarget.taskScoped
+                        ? '任务变更'
+                        : '当前主对话工作区累计变更'}
+                      ：共 {sessionDiff.files.length} 个文件
                       {sessionDiff.truncated ? '（部分已截断）' : ''}
                     </small>
-                    {sessionDiff.files.map(file => (
-                      <div key={`task-diff-${file.relativePath}`} className="diff-file-card">
+                    {sessionDiff.files.map((file) => (
+                      <div
+                        key={`task-diff-${file.relativePath}`}
+                        className="diff-file-card"
+                      >
                         <div className="account-row">
-                          <span className="provider-badge">{DIFF_KIND_LABELS[file.kind]}</span>
-                          <small style={{ wordBreak: 'break-all' }}>{file.relativePath}</small>
-                          {(file.additions !== undefined || file.deletions !== undefined) && (
+                          <span className="provider-badge">
+                            {DIFF_KIND_LABELS[file.kind]}
+                          </span>
+                          <small style={{ wordBreak: 'break-all' }}>
+                            {file.relativePath}
+                          </small>
+                          {(file.additions !== undefined ||
+                            file.deletions !== undefined) && (
                             <small className="ml-auto">
                               +{file.additions ?? 0} / -{file.deletions ?? 0}
                             </small>
                           )}
                         </div>
                         {file.patch && (
-                          <pre
+                          <textarea
+                            readOnly
                             className="diff-patch"
-                            tabIndex={0}
-                            role="region"
+                            rows={Math.min(
+                              10,
+                              Math.max(2, file.patch.split('\n').length),
+                            )}
                             aria-label={`${file.relativePath} 文件差异`}
-                          >
-                            {file.patch}
-                          </pre>
+                            value={file.patch}
+                          />
                         )}
-                        {file.truncated && <small>（该文件差异已截断展示）</small>}
+                        {file.truncated && (
+                          <small>（该文件差异已截断展示）</small>
+                        )}
                       </div>
                     ))}
                   </div>
                 )}
               </div>
-            )
+            );
           })()}
 
           {/* Q4: 成果在哪，能否用 MiniApp 打开继续改？ */}
@@ -1150,85 +1296,109 @@ export const Board = memo(function Board({
             ) : (
               <>
                 {deliverableEntries.length === 0 ? (
-                  <p className="account-hint">暂无对外交付物，下方可展开查看验证证据。</p>
+                  <p className="account-hint">
+                    暂无对外交付物，下方可展开查看验证证据。
+                  </p>
                 ) : (
                   <div className="provider-list">
-                    {deliverableEntries.map(({ ref, libItem, fileStatus, openAction }) => {
-                      const title = libItem?.title ?? ref.title
-                      const unavailable = openAction.kind === 'unavailable'
-                      return (
-                        <div key={ref.id} className="provider-item">
-                          <div className="provider-item-head">
-                            <FileText size={14} />
-                            <strong className="truncate">{title}</strong>
-                            {fileStatus === 'missing' && (
-                              <span className="provider-badge ml-auto">文件已失效</span>
+                    {deliverableEntries.map(
+                      ({ ref, libItem, fileStatus, openAction }) => {
+                        const title = libItem?.title ?? ref.title;
+                        const unavailable = openAction.kind === 'unavailable';
+                        return (
+                          <div key={ref.id} className="provider-item">
+                            <div className="provider-item-head">
+                              <FileText size={14} />
+                              <strong className="truncate">{title}</strong>
+                              {fileStatus === 'missing' && (
+                                <span className="provider-badge ml-auto">
+                                  文件已失效
+                                </span>
+                              )}
+                              {fileStatus === 'unavailable' && (
+                                <span className="provider-badge ml-auto">
+                                  不可访问
+                                </span>
+                              )}
+                            </div>
+                            {unavailable ? (
+                              <small>
+                                {libItem?.unavailableReason ||
+                                  '文件已移动、删除或超出授权范围。'}
+                              </small>
+                            ) : (
+                              libItem?.summary && (
+                                <small>{libItem.summary}</small>
+                              )
                             )}
-                            {fileStatus === 'unavailable' && (
-                              <span className="provider-badge ml-auto">不可访问</span>
-                            )}
+                            <div className="account-actions">
+                              {openAction.kind === 'miniapp' && (
+                                <button
+                                  type="button"
+                                  className="mini-btn primary-soft"
+                                  aria-label={`用 ${openAction.app.name} 打开「${title}」继续改`}
+                                  onClick={() =>
+                                    onOpenArtifact
+                                      ? void onOpenArtifact(ref.id, 'miniapp')
+                                      : enter(openAction.app)
+                                  }
+                                >
+                                  用 {openAction.app.name} 打开继续改{' '}
+                                  <ChevronRight size={13} />
+                                </button>
+                              )}
+                              {openAction.kind === 'link' && onOpenArtifact && (
+                                <button
+                                  type="button"
+                                  className="mini-btn primary-soft"
+                                  aria-label={`打开链接「${title}」`}
+                                  onClick={() =>
+                                    void onOpenArtifact(ref.id, 'link')
+                                  }
+                                >
+                                  打开链接 <ChevronRight size={13} />
+                                </button>
+                              )}
+                              {openAction.kind === 'system' &&
+                                onOpenArtifact && (
+                                  <button
+                                    type="button"
+                                    className="mini-btn primary-soft"
+                                    aria-label={`打开文件「${title}」`}
+                                    onClick={() =>
+                                      void onOpenArtifact(ref.id, 'system')
+                                    }
+                                  >
+                                    打开文件 <ChevronRight size={13} />
+                                  </button>
+                                )}
+                              {onTellBunny && (
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  aria-label={`将「${title}」交给 Bunny`}
+                                  onClick={() =>
+                                    onTellBunny(
+                                      `请帮我基于成果「${title}」（任务：${selectedTask.title}）继续处理：`,
+                                    )
+                                  }
+                                >
+                                  交给 Bunny
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          {unavailable ? (
-                            <small>{libItem?.unavailableReason || '文件已移动、删除或超出授权范围。'}</small>
-                          ) : (
-                            libItem?.summary && <small>{libItem.summary}</small>
-                          )}
-                          <div className="account-actions">
-                            {openAction.kind === 'miniapp' && (
-                              <button
-                                type="button"
-                                className="mini-btn primary-soft"
-                                aria-label={`用 ${openAction.app.name} 打开「${title}」继续改`}
-                                onClick={() =>
-                                  onOpenArtifact
-                                    ? void onOpenArtifact(ref.id, 'miniapp')
-                                    : enter(openAction.app)
-                                }
-                              >
-                                用 {openAction.app.name} 打开继续改 <ChevronRight size={13} />
-                              </button>
-                            )}
-                            {openAction.kind === 'link' && onOpenArtifact && (
-                              <button
-                                type="button"
-                                className="mini-btn primary-soft"
-                                aria-label={`打开链接「${title}」`}
-                                onClick={() => void onOpenArtifact(ref.id, 'link')}
-                              >
-                                打开链接 <ChevronRight size={13} />
-                              </button>
-                            )}
-                            {openAction.kind === 'system' && onOpenArtifact && (
-                              <button
-                                type="button"
-                                className="mini-btn primary-soft"
-                                aria-label={`打开文件「${title}」`}
-                                onClick={() => void onOpenArtifact(ref.id, 'system')}
-                              >
-                                打开文件 <ChevronRight size={13} />
-                              </button>
-                            )}
-                            {onTellBunny && (
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                aria-label={`将「${title}」交给 Bunny`}
-                                onClick={() =>
-                                  onTellBunny(`请帮我基于成果「${title}」（任务：${selectedTask.title}）继续处理：`)
-                                }
-                              >
-                                交给 Bunny
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      )
-                    })}
+                        );
+                      },
+                    )}
                   </div>
                 )}
                 {evidenceEntries.length > 0 && (
                   <details style={{ marginTop: 8 }}>
-                    <summary className="account-hint" style={{ cursor: 'pointer' }}>
+                    <summary
+                      className="account-hint"
+                      style={{ cursor: 'pointer' }}
+                    >
                       验证证据（{evidenceEntries.length}）
                     </summary>
                     <div className="provider-list" style={{ marginTop: 6 }}>
@@ -1236,7 +1406,9 @@ export const Board = memo(function Board({
                         <div key={ref.id} className="provider-item">
                           <div className="provider-item-head">
                             <FileText size={14} />
-                            <strong className="truncate">{libItem?.title ?? ref.title}</strong>
+                            <strong className="truncate">
+                              {libItem?.title ?? ref.title}
+                            </strong>
                             <span className="provider-badge ml-auto">
                               {fileStatus === 'missing'
                                 ? '已失效'
@@ -1273,11 +1445,11 @@ export const Board = memo(function Board({
                   aria-label="告诉 Bunny 关于该任务的补充说明"
                   placeholder="补充要求、调整方向或追问进度…"
                   value={followUpNote}
-                  onChange={e => setFollowUpNote(e.target.value)}
-                  onKeyDown={e => {
+                  onChange={(e) => setFollowUpNote(e.target.value)}
+                  onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                      e.preventDefault()
-                      handleSubmitTellBunny(selectedTask)
+                      e.preventDefault();
+                      handleSubmitTellBunny(selectedTask);
                     }
                   }}
                 />
@@ -1293,7 +1465,7 @@ export const Board = memo(function Board({
           )}
         </div>
       </aside>
-    )
+    );
   }
 
   // ---------------- LEVEL 1: BOARD LIST ----------------
@@ -1304,22 +1476,27 @@ export const Board = memo(function Board({
       pressed: selectedSpaceId === null,
       onClick: () => setSelectedSpaceId(null),
     },
-    ...spaceFilters.map(space => ({
+    ...spaceFilters.map((space) => ({
       id: space.id,
       label: space.label,
       pressed: selectedSpaceId === space.id,
       onClick: () => setSelectedSpaceId(space.id),
     })),
-  ]
+  ];
 
-  const historyScopeItems: FilterChipItem[] = (['all', 'bunny', 'miniapp'] as const).map(
-    scopeOption => ({
-      id: scopeOption,
-      label: scopeOption === 'all' ? '全部' : scopeOption === 'bunny' ? 'Bunny' : '小程序',
-      pressed: historyScope === scopeOption,
-      onClick: () => handleScopeFilterChange(scopeOption),
-    }),
-  )
+  const historyScopeItems: FilterChipItem[] = (
+    ['all', 'bunny', 'miniapp'] as const
+  ).map((scopeOption) => ({
+    id: scopeOption,
+    label:
+      scopeOption === 'all'
+        ? '全部'
+        : scopeOption === 'bunny'
+          ? 'Bunny'
+          : '小程序',
+    pressed: historyScope === scopeOption,
+    onClick: () => handleScopeFilterChange(scopeOption),
+  }));
 
   const historyArtifactFilterItems: FilterChipItem[] = [
     {
@@ -1328,7 +1505,7 @@ export const Board = memo(function Board({
       pressed: historyArtifactsOnly,
       onClick: handleArtifactsFilterToggle,
     },
-  ]
+  ];
 
   const historyProjectScopeItems: FilterChipItem[] = [
     {
@@ -1343,40 +1520,44 @@ export const Board = memo(function Board({
       pressed: historyProjectMode === 'all',
       onClick: () => handleProjectModeChange('all'),
     },
-  ]
+  ];
 
-  const historySearchStatusMessage = onQueryHistory && historyPage
-    ? historyQueryPending
-      ? '正在搜索历史…'
-      : historyPage.items.length > 0
-        ? `已找到 ${historyPage.totalMatched} 条历史记录`
-        : query.trim() ||
-            historyScope !== 'all' ||
-            historyArtifactsOnly ||
-            historyProjectMode === 'current'
-          ? '没找到，换个词或切换筛选条件试试。'
-          : '还没有已归档的对话历史。'
-    : onQueryHistory && historyQueryPending
-      ? '正在搜索历史…'
-      : historyResults.length === 0
-        ? query.trim()
-          ? '没找到，换个词试试。'
-          : '还没有已归档的对话历史。'
-        : null
+  const historySearchStatusMessage =
+    onQueryHistory && historyPage
+      ? historyQueryPending
+        ? '正在搜索历史…'
+        : historyPage.items.length > 0
+          ? `已找到 ${historyPage.totalMatched} 条历史记录`
+          : query.trim() ||
+              historyScope !== 'all' ||
+              historyArtifactsOnly ||
+              historyProjectMode === 'current'
+            ? '没找到，换个词或切换筛选条件试试。'
+            : '还没有已归档的对话历史。'
+      : onQueryHistory && historyQueryPending
+        ? '正在搜索历史…'
+        : historyResults.length === 0
+          ? query.trim()
+            ? '没找到，换个词试试。'
+            : '还没有已归档的对话历史。'
+          : null;
 
   const historySearchStatusHidden = Boolean(
-    onQueryHistory && historyPage && !historyQueryPending && historyPage.items.length > 0,
-  )
+    onQueryHistory &&
+      historyPage &&
+      !historyQueryPending &&
+      historyPage.items.length > 0,
+  );
 
   const historyLocateStatusMessage =
     locateState.status === 'loading'
       ? '正在加载前后文…'
       : locateState.status === 'not-found'
         ? '该历史记录已被删除或不再存在，已刷新列表。'
-        : null
+        : null;
 
   const historyLocateErrorMessage =
-    locateState.status === 'error' ? locateState.message : null
+    locateState.status === 'error' ? locateState.message : null;
 
   return (
     <aside ref={boardAsideRef} tabIndex={-1} aria-label="看板">
@@ -1384,10 +1565,10 @@ export const Board = memo(function Board({
         <AccessibleTabs
           items={BOARD_TAB_ITEMS}
           value={tab}
-          onChange={nextTab => {
-            skipTaskRestore()
-            onSelectTask(null)
-            show(nextTab)
+          onChange={(nextTab) => {
+            skipTaskRestore();
+            onSelectTask(null);
+            show(nextTab);
           }}
           label="看板分类"
           idPrefix={BOARD_TABS_ID_PREFIX}
@@ -1414,203 +1595,252 @@ export const Board = memo(function Board({
           <FilterChipGroup label="按空间筛选" items={spaceFilterItems} />
         )}
 
-        {tab === 'tasks' && (() => {
-          const visibleTasks = selectedSpaceId
-            ? board.tasks.filter(t => t.spaceId === selectedSpaceId)
-            : board.tasks
-          return visibleTasks.length === 0 ? (
-            <p className="account-hint">
-              {selectedSpaceId
-                ? '当前空间下还没有任务。'
-                : '当前还没有任务。直接向 Bunny 说出需求，后台执行中的任务与完成记录会展示在这里。'}
-            </p>
-          ) : (
-            <div className="task-list">
-              {visibleTasks.map(task => {
-                const p = task.progress
-                const hasTaskPending = pendingCards.some(
-                  c => c.source.kind === 'worker' && c.source.taskId === task.id,
-                )
-                const deliverableCount = task.artifacts.filter(a => a.role !== 'evidence').length
-                return (
-                  <button
-                    key={task.id}
-                    type="button"
-                    className="row task-list-row"
-                    data-task-id={task.id}
-                    onClick={e => {
-                      captureTaskTrigger(e.currentTarget)
-                      onSelectTask(task.id)
-                    }}
-                  >
-                    <i data-state={task.state} aria-hidden="true" />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <strong className="truncate">{task.title}</strong>
-                        {task.spaceName && (
-                          <span className="provider-badge">{task.spaceName}</span>
+        {tab === 'tasks' &&
+          (() => {
+            const visibleTasks = selectedSpaceId
+              ? board.tasks.filter((t) => t.spaceId === selectedSpaceId)
+              : board.tasks;
+            return visibleTasks.length === 0 ? (
+              <p className="account-hint">
+                {selectedSpaceId
+                  ? '当前空间下还没有任务。'
+                  : '当前还没有任务。直接向 Bunny 说出需求，后台执行中的任务与完成记录会展示在这里。'}
+              </p>
+            ) : (
+              <div className="task-list">
+                {visibleTasks.map((task) => {
+                  const p = task.progress;
+                  const hasTaskPending = pendingCards.some(
+                    (c) =>
+                      c.source.kind === 'worker' && c.source.taskId === task.id,
+                  );
+                  const deliverableCount = task.artifacts.filter(
+                    (a) => a.role !== 'evidence',
+                  ).length;
+                  return (
+                    <button
+                      key={task.id}
+                      type="button"
+                      className="row task-list-row"
+                      data-task-id={task.id}
+                      onClick={(e) => {
+                        captureTaskTrigger(e.currentTarget);
+                        onSelectTask(task.id);
+                      }}
+                    >
+                      <i data-state={task.state} aria-hidden="true" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <strong className="truncate">{task.title}</strong>
+                          {task.spaceName && (
+                            <span className="provider-badge">
+                              {task.spaceName}
+                            </span>
+                          )}
+                          {hasTaskPending && (
+                            <span className="provider-badge">待决定</span>
+                          )}
+                        </div>
+                        <p className="truncate">{task.label}</p>
+                        {p && (
+                          <progress
+                            aria-label={task.title}
+                            value={p.done}
+                            max={p.total}
+                          />
                         )}
-                        {hasTaskPending && <span className="provider-badge">待决定</span>}
+                        {(deliverableCount > 0 ||
+                          (task.childSessions?.length ?? 0) > 0) && (
+                          <small>
+                            {deliverableCount > 0
+                              ? `已产出 ${deliverableCount} 项成果`
+                              : ''}
+                            {deliverableCount > 0 &&
+                            (task.childSessions?.length ?? 0) > 0
+                              ? ' · '
+                              : ''}
+                            {(task.childSessions?.length ?? 0) > 0
+                              ? `${task.childSessions?.length} 个子会话`
+                              : ''}
+                          </small>
+                        )}
                       </div>
-                      <p className="truncate">{task.label}</p>
-                      {p && <progress aria-label={task.title} value={p.done} max={p.total} />}
-                      {(deliverableCount > 0 || (task.childSessions?.length ?? 0) > 0) && (
-                        <small>
-                          {deliverableCount > 0 ? `已产出 ${deliverableCount} 项成果` : ''}
-                          {deliverableCount > 0 && (task.childSessions?.length ?? 0) > 0 ? ' · ' : ''}
-                          {(task.childSessions?.length ?? 0) > 0
-                            ? `${task.childSessions!.length} 个子会话`
-                            : ''}
-                        </small>
+                      <small className="ml-auto shrink-0">
+                        {p ? `${p.done}/${p.total}` : getTaskStateLabel(task)} ·{' '}
+                        {task.updatedAt.slice(11, 16)}
+                      </small>
+                      <ChevronRight />
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })()}
+
+        {tab === 'library' &&
+          (() => {
+            const visibleLibrary = selectedSpaceId
+              ? board.library.filter((item) => item.spaceId === selectedSpaceId)
+              : board.library;
+            const deliverables = visibleLibrary.filter(
+              (item) => item.role !== 'evidence',
+            );
+            const evidences = visibleLibrary.filter(
+              (item) => item.role === 'evidence',
+            );
+            const renderItem = (item: BoardData['library'][number]) => {
+              const openAction = resolveBoardArtifactOpenAction(
+                item,
+                miniappsById,
+              );
+              const unavailable = openAction.kind === 'unavailable';
+              const body = (
+                <>
+                  {item.kind === 'table' ? <Sheet /> : <FileText />}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <strong className="truncate">{item.title}</strong>
+                      {item.spaceName && (
+                        <span className="provider-badge">{item.spaceName}</span>
+                      )}
+                      {item.fileStatus === 'missing' && (
+                        <span className="provider-badge">文件已失效</span>
+                      )}
+                      {item.fileStatus === 'unavailable' && (
+                        <span className="provider-badge">不可访问</span>
                       )}
                     </div>
-                    <small className="ml-auto shrink-0">
-                      {p ? `${p.done}/${p.total}` : getTaskStateLabel(task)} ·{' '}
-                      {task.updatedAt.slice(11, 16)}
-                    </small>
-                    <ChevronRight />
-                  </button>
-                )
-              })}
-            </div>
-          )
-        })()}
-
-        {tab === 'library' && (() => {
-          const visibleLibrary = selectedSpaceId
-            ? board.library.filter(item => item.spaceId === selectedSpaceId)
-            : board.library
-          const deliverables = visibleLibrary.filter(item => item.role !== 'evidence')
-          const evidences = visibleLibrary.filter(item => item.role === 'evidence')
-          const renderItem = (item: BoardData['library'][number]) => {
-            const openAction = resolveBoardArtifactOpenAction(item, miniappsById)
-            const unavailable = openAction.kind === 'unavailable'
-            const body = (
-              <>
-                {item.kind === 'table' ? <Sheet /> : <FileText />}
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <strong className="truncate">{item.title}</strong>
-                    {item.spaceName && (
-                      <span className="provider-badge">{item.spaceName}</span>
-                    )}
-                    {item.fileStatus === 'missing' && (
-                      <span className="provider-badge">文件已失效</span>
-                    )}
-                    {item.fileStatus === 'unavailable' && (
-                      <span className="provider-badge">不可访问</span>
-                    )}
+                    <p>
+                      {unavailable
+                        ? item.unavailableReason || item.summary
+                        : item.summary}
+                    </p>
                   </div>
-                  <p>{unavailable ? item.unavailableReason || item.summary : item.summary}</p>
-                </div>
-              </>
-            )
-            const isHighlighted = highlightedLibraryId === item.id
-            const highlightedAttr = isHighlighted ? 'true' : undefined
-            return openAction.kind === 'miniapp' ? (
-              <button
-                type="button"
-                className="row"
-                key={item.id}
-                data-library-id={item.id}
-                data-library-highlighted={highlightedAttr}
-                onClick={() => {
-                  setHighlightedLibraryId(null)
-                  if (onOpenArtifact) {
-                    void onOpenArtifact(item.id, 'miniapp')
-                  } else {
-                    enter(openAction.app)
-                  }
-                }}
-              >
-                {body}
-                <ChevronRight className="ml-auto" />
-              </button>
-            ) : (
-              <details key={item.id} open={isHighlighted}>
-                <summary
+                </>
+              );
+              const isHighlighted = highlightedLibraryId === item.id;
+              const highlightedAttr = isHighlighted ? 'true' : undefined;
+              return openAction.kind === 'miniapp' ? (
+                <button
+                  type="button"
                   className="row"
+                  key={item.id}
                   data-library-id={item.id}
                   data-library-highlighted={highlightedAttr}
-                  onClick={() => isHighlighted && setHighlightedLibraryId(null)}
+                  onClick={() => {
+                    setHighlightedLibraryId(null);
+                    if (onOpenArtifact) {
+                      void onOpenArtifact(item.id, 'miniapp');
+                    } else {
+                      enter(openAction.app);
+                    }
+                  }}
                 >
                   {body}
                   <ChevronRight className="ml-auto" />
-                </summary>
-                <div style={{ padding: '6px 4px 12px' }}>
-                  <p className="account-hint">
-                    {unavailable
-                      ? item.unavailableReason || '文件已移动、删除或超出已授权目录。'
-                      : item.summary || '暂无详细摘要。'}
-                    {' · '}
-                    {item.createdAt.slice(0, 16).replace('T', ' ')}
-                  </p>
-                  <div className="account-actions" style={{ marginTop: 6 }}>
-                    {openAction.kind === 'link' && onOpenArtifact && (
-                      <button
-                        type="button"
-                        className="mini-btn primary-soft"
-                        aria-label={`打开链接「${item.title}」`}
-                        onClick={() => void onOpenArtifact(item.id, 'link')}
-                      >
-                        打开链接
-                      </button>
-                    )}
-                    {openAction.kind === 'system' && onOpenArtifact && (
-                      <button
-                        type="button"
-                        className="mini-btn primary-soft"
-                        aria-label={`打开文件「${item.title}」`}
-                        onClick={() => void onOpenArtifact(item.id, 'system')}
-                      >
-                        打开文件
-                      </button>
-                    )}
-                    {onTellBunny && (
-                      <button
-                        type="button"
-                        className="mini-btn"
-                        aria-label={`将「${item.title}」交给 Bunny`}
-                        onClick={() => onTellBunny(`请帮我处理抽屉里的成果「${item.title}」：`)}
-                      >
-                        交给 Bunny
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </details>
-            )
-          }
-
-          return visibleLibrary.length === 0 ? (
-            <p className="account-hint">
-              {selectedSpaceId
-                ? '当前空间下还没有成果。'
-                : '抽屉里还没有成果。任务产出的文档、表格或可编辑作品会收纳在这里。'}
-            </p>
-          ) : (
-            <>
-              {deliverables.map(renderItem)}
-              {evidences.length > 0 && (
-                <details style={{ marginTop: 8 }}>
-                  <summary className="account-hint" style={{ cursor: 'pointer', padding: '4px 0' }}>
-                    验证证据（{evidences.length}）
+                </button>
+              ) : (
+                <details
+                  key={item.id}
+                  open={isHighlighted}
+                  onToggle={(e) => {
+                    if (isHighlighted && !e.currentTarget.open) {
+                      setHighlightedLibraryId(null);
+                    }
+                  }}
+                >
+                  <summary
+                    className="row"
+                    data-library-id={item.id}
+                    data-library-highlighted={highlightedAttr}
+                  >
+                    {body}
+                    <ChevronRight className="ml-auto" />
                   </summary>
-                  {evidences.map(renderItem)}
+                  <div style={{ padding: '6px 4px 12px' }}>
+                    <p className="account-hint">
+                      {unavailable
+                        ? item.unavailableReason ||
+                          '文件已移动、删除或超出已授权目录。'
+                        : item.summary || '暂无详细摘要。'}
+                      {' · '}
+                      {item.createdAt.slice(0, 16).replace('T', ' ')}
+                    </p>
+                    <div className="account-actions" style={{ marginTop: 6 }}>
+                      {openAction.kind === 'link' && onOpenArtifact && (
+                        <button
+                          type="button"
+                          className="mini-btn primary-soft"
+                          aria-label={`打开链接「${item.title}」`}
+                          onClick={() => void onOpenArtifact(item.id, 'link')}
+                        >
+                          打开链接
+                        </button>
+                      )}
+                      {openAction.kind === 'system' && onOpenArtifact && (
+                        <button
+                          type="button"
+                          className="mini-btn primary-soft"
+                          aria-label={`打开文件「${item.title}」`}
+                          onClick={() => void onOpenArtifact(item.id, 'system')}
+                        >
+                          打开文件
+                        </button>
+                      )}
+                      {onTellBunny && (
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          aria-label={`将「${item.title}」交给 Bunny`}
+                          onClick={() =>
+                            onTellBunny(
+                              `请帮我处理抽屉里的成果「${item.title}」：`,
+                            )
+                          }
+                        >
+                          交给 Bunny
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </details>
-              )}
-            </>
-          )
-        })()}
+              );
+            };
 
-        {tab === 'miniapps' && (
-          board.miniapps.length === 0 ? (
+            return visibleLibrary.length === 0 ? (
+              <p className="account-hint">
+                {selectedSpaceId
+                  ? '当前空间下还没有成果。'
+                  : '抽屉里还没有成果。任务产出的文档、表格或可编辑作品会收纳在这里。'}
+              </p>
+            ) : (
+              <>
+                {deliverables.map(renderItem)}
+                {evidences.length > 0 && (
+                  <details style={{ marginTop: 8 }}>
+                    <summary
+                      className="account-hint"
+                      style={{ cursor: 'pointer', padding: '4px 0' }}
+                    >
+                      验证证据（{evidences.length}）
+                    </summary>
+                    {evidences.map(renderItem)}
+                  </details>
+                )}
+              </>
+            );
+          })()}
+
+        {tab === 'miniapps' &&
+          (board.miniapps.length === 0 ? (
             <p className="account-hint">
-              还没有可用的小程序，可在「设置 → 小程序与插件」中启用或导入本地插件。
+              还没有可用的小程序，可在「设置 →
+              小程序与插件」中启用或导入本地插件。
             </p>
           ) : (
             board.miniapps.map((app, index) => {
-              const Icon = MINIAPP_ICONS[index % MINIAPP_ICONS.length] ?? FileText
+              const Icon =
+                MINIAPP_ICONS[index % MINIAPP_ICONS.length] ?? FileText;
               return (
                 <button
                   type="button"
@@ -1625,24 +1855,33 @@ export const Board = memo(function Board({
                     <div className="flex items-center gap-2">
                       <strong className="truncate">{app.name}</strong>
                       {app.state !== 'stopped' && (
-                        <span className="provider-badge">{MINIAPP_STATE_LABELS[app.state]}</span>
+                        <span className="provider-badge">
+                          {MINIAPP_STATE_LABELS[app.state]}
+                        </span>
                       )}
                     </div>
                     <p>{app.errorMessage ?? app.purpose}</p>
                   </div>
                   <ChevronRight className="ml-auto" />
                 </button>
-              )
+              );
             })
-          )
-        )}
+          ))}
 
         {tab !== 'miniapps' && (
           <details
             className="history"
-            onToggle={e => {
-              if (e.currentTarget.open && (onQueryHistoryRef.current || onSearchRef.current)) {
-                dispatchHistorySearch(query, historyScope, historyArtifactsOnly, historyProjectMode)
+            onToggle={(e) => {
+              if (
+                e.currentTarget.open &&
+                (onQueryHistoryRef.current || onSearchRef.current)
+              ) {
+                dispatchHistorySearch(
+                  query,
+                  historyScope,
+                  historyArtifactsOnly,
+                  historyProjectMode,
+                );
               }
             }}
           >
@@ -1654,13 +1893,19 @@ export const Board = memo(function Board({
               aria-label="搜索原话和最终答复"
               placeholder="搜索原话、汇报和最终答复"
               value={query}
-              onChange={e => handleSearchChange(e.target.value)}
+              onChange={(e) => handleSearchChange(e.target.value)}
             />
             {onQueryHistory && (
               <div className="history-filter-groups">
                 <FilterChipGroup label="按来源筛选" items={historyScopeItems} />
-                <FilterChipGroup label="按产物筛选" items={historyArtifactFilterItems} />
-                <FilterChipGroup label="按项目范围筛选" items={historyProjectScopeItems} />
+                <FilterChipGroup
+                  label="按产物筛选"
+                  items={historyArtifactFilterItems}
+                />
+                <FilterChipGroup
+                  label="按项目范围筛选"
+                  items={historyProjectScopeItems}
+                />
               </div>
             )}
             <LiveStatusRegion
@@ -1685,100 +1930,131 @@ export const Board = memo(function Board({
               message={historyLocateErrorMessage}
               visuallyHidden
             />
-            {archivedSegmentView && (() => {
-              const archivedExcerpt = formatHistoryExcerpt(archivedSegmentView.context.entry.text)
-              return (
-                <div className="account-card" style={{ marginTop: 6, marginBottom: 8 }}>
-                  <div className="flex items-center gap-2">
-                    <h3 ref={archivedHeadingRef} tabIndex={-1} style={{ margin: 0, fontSize: 13 }}>
-                      只读归档分段
-                    </h3>
-                    <span className="provider-badge">
-                      {archivedSegmentView.context.location.segmentId}
-                    </span>
-                    {archivedSegmentView.context.location.projectId && (
-                      <span className="provider-badge">
-                        {resolveProjectLabel(archivedSegmentView.context.location.projectId)}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className="mini-btn ml-auto"
-                      onClick={() => setArchivedSegmentView(null)}
-                    >
-                      返回列表
-                    </button>
-                  </div>
-                  <p className="account-hint" style={{ marginTop: 4 }}>
-                    {archivedSegmentView.appUnavailable
-                      ? '该记录来自历史分段，且对应小程序当前未启用或不可用；以下为只读归档上下文。'
-                      : '该记录属于已翻篇的历史分段，当前主会话已进入新分段；以下为原始轮次的只读归档上下文。'}
-                  </p>
-                  <div style={{ marginTop: 6 }}>
-                    {archivedSegmentView.context.before.map(prev => (
-                      <p key={prev.id} className="account-hint">
-                        <b>{formatHistoryAuthor(prev)}</b>　{prev.text}
-                      </p>
-                    ))}
-                    <p style={{ padding: '4px 6px', borderRadius: 6, background: 'rgba(37, 99, 235, 0.08)' }}>
-                      <b>{formatHistoryAuthor(archivedSegmentView.context.entry)}</b>　
-                      {archivedSegmentView.context.entry.text}
-                    </p>
-                    {archivedSegmentView.context.after.map(next => (
-                      <p key={next.id} className="account-hint">
-                        <b>{formatHistoryAuthor(next)}</b>　{next.text}
-                      </p>
-                    ))}
-                    {renderResolvedArtifactActions(archivedSegmentView.context.entry)}
-                  </div>
-                  <div className="account-actions" style={{ marginTop: 6 }}>
-                    {onTellBunny && (
-                      <button
-                        type="button"
-                        className="mini-btn primary-soft"
-                        aria-label={`引用到输入框：${archivedExcerpt}`}
-                        onClick={() =>
-                          onTellBunny(formatHistoryQuoteText(archivedSegmentView.context.entry))
-                        }
+            {archivedSegmentView &&
+              (() => {
+                const archivedExcerpt = formatHistoryExcerpt(
+                  archivedSegmentView.context.entry.text,
+                );
+                return (
+                  <div
+                    className="account-card"
+                    style={{ marginTop: 6, marginBottom: 8 }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <h3
+                        ref={archivedHeadingRef}
+                        tabIndex={-1}
+                        style={{ margin: 0, fontSize: 13 }}
                       >
-                        引用到输入框
-                      </button>
-                    )}
-                    {!archivedSegmentView.appUnavailable && (
+                        只读归档分段
+                      </h3>
+                      <span className="provider-badge">
+                        {archivedSegmentView.context.location.segmentId}
+                      </span>
+                      {archivedSegmentView.context.location.projectId && (
+                        <span className="provider-badge">
+                          {resolveProjectLabel(
+                            archivedSegmentView.context.location.projectId,
+                          )}
+                        </span>
+                      )}
                       <button
                         type="button"
-                        className="mini-btn"
-                        aria-label={`前往当前新分段：${archivedExcerpt}`}
-                        onClick={() => {
-                          skipArchivedRestore()
-                          const loc = archivedSegmentView.context.location
-                          if (loc.source.kind === 'bunny') {
-                            enter(undefined)
-                          } else {
-                            const targetApp = miniappsById.get(loc.source.appId)
-                            if (targetApp) enter(targetApp)
-                          }
-                          setArchivedSegmentView(null)
+                        className="mini-btn ml-auto"
+                        onClick={() => setArchivedSegmentView(null)}
+                      >
+                        返回列表
+                      </button>
+                    </div>
+                    <p className="account-hint" style={{ marginTop: 4 }}>
+                      {archivedSegmentView.appUnavailable
+                        ? '该记录来自历史分段，且对应小程序当前未启用或不可用；以下为只读归档上下文。'
+                        : '该记录属于已翻篇的历史分段，当前主会话已进入新分段；以下为原始轮次的只读归档上下文。'}
+                    </p>
+                    <div style={{ marginTop: 6 }}>
+                      {archivedSegmentView.context.before.map((prev) => (
+                        <p key={prev.id} className="account-hint">
+                          <b>{formatHistoryAuthor(prev)}</b>　{prev.text}
+                        </p>
+                      ))}
+                      <p
+                        style={{
+                          padding: '4px 6px',
+                          borderRadius: 6,
+                          background: 'rgba(37, 99, 235, 0.08)',
                         }}
                       >
-                        前往当前新分段
-                      </button>
-                    )}
+                        <b>
+                          {formatHistoryAuthor(
+                            archivedSegmentView.context.entry,
+                          )}
+                        </b>
+                        　{archivedSegmentView.context.entry.text}
+                      </p>
+                      {archivedSegmentView.context.after.map((next) => (
+                        <p key={next.id} className="account-hint">
+                          <b>{formatHistoryAuthor(next)}</b>　{next.text}
+                        </p>
+                      ))}
+                      {renderResolvedArtifactActions(
+                        archivedSegmentView.context.entry,
+                      )}
+                    </div>
+                    <div className="account-actions" style={{ marginTop: 6 }}>
+                      {onTellBunny && (
+                        <button
+                          type="button"
+                          className="mini-btn primary-soft"
+                          aria-label={`引用到输入框：${archivedExcerpt}`}
+                          onClick={() =>
+                            onTellBunny(
+                              formatHistoryQuoteText(
+                                archivedSegmentView.context.entry,
+                              ),
+                            )
+                          }
+                        >
+                          引用到输入框
+                        </button>
+                      )}
+                      {!archivedSegmentView.appUnavailable && (
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          aria-label={`前往当前新分段：${archivedExcerpt}`}
+                          onClick={() => {
+                            skipArchivedRestore();
+                            const loc = archivedSegmentView.context.location;
+                            if (loc.source.kind === 'bunny') {
+                              enter(undefined);
+                            } else {
+                              const targetApp = miniappsById.get(
+                                loc.source.appId,
+                              );
+                              if (targetApp) enter(targetApp);
+                            }
+                            setArchivedSegmentView(null);
+                          }}
+                        >
+                          前往当前新分段
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )
-            })()}
+                );
+              })()}
             {onQueryHistory && historyPage ? (
               !historyQueryPending && historyPage.items.length > 0 ? (
                 <div>
-                  {historyPage.items.map(entry => {
+                  {historyPage.items.map((entry) => {
                     const isExpanded =
-                      locateState.status !== 'idle' && locateState.entryId === entry.id
-                    const contextPanelId = `history-context-${entry.id}`
-                    const entryExcerpt = formatHistoryExcerpt(entry.text)
+                      locateState.status !== 'idle' &&
+                      locateState.entryId === entry.id;
+                    const contextPanelId = `history-context-${entry.id}`;
+                    const entryExcerpt = formatHistoryExcerpt(entry.text);
                     const entryProjectLabel =
                       resolveProjectLabel(entry.projectId) ??
-                      (historyProjectMode === 'all' ? '默认工作区' : undefined)
+                      (historyProjectMode === 'all' ? '默认工作区' : undefined);
                     return (
                       <div key={entry.id} style={{ padding: '4px 0' }}>
                         <button
@@ -1786,15 +2062,24 @@ export const Board = memo(function Board({
                           className="row"
                           style={{ width: '100%', textAlign: 'left' }}
                           aria-expanded={isExpanded}
-                          aria-controls={isExpanded ? contextPanelId : undefined}
+                          aria-controls={
+                            isExpanded ? contextPanelId : undefined
+                          }
                           onClick={() => void handleToggleHistoryContext(entry)}
                         >
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2" style={{ flexWrap: 'wrap' }}>
+                            <div
+                              className="flex items-center gap-2"
+                              style={{ flexWrap: 'wrap' }}
+                            >
                               <b>{formatHistoryAuthor(entry)}</b>
-                              <small>{entry.at.slice(0, 16).replace('T', ' ')}</small>
+                              <small>
+                                {entry.at.slice(0, 16).replace('T', ' ')}
+                              </small>
                               {entryProjectLabel && (
-                                <span className="provider-badge">{entryProjectLabel}</span>
+                                <span className="provider-badge">
+                                  {entryProjectLabel}
+                                </span>
                               )}
                               {entry.artifacts.length > 0 && (
                                 <span className="provider-badge">
@@ -1819,50 +2104,69 @@ export const Board = memo(function Board({
                               </p>
                             ) : locateState.status === 'error' ? (
                               <div className="account-actions">
-                                <span className="account-hint">{locateState.message}</span>
+                                <span className="account-hint">
+                                  {locateState.message}
+                                </span>
                                 <button
                                   type="button"
                                   className="mini-btn"
-                                  onClick={() => void loadHistoryContext(entry.id)}
+                                  onClick={() =>
+                                    void loadHistoryContext(entry.id)
+                                  }
                                 >
                                   重试
                                 </button>
                               </div>
                             ) : locateState.status === 'ok' ? (
                               <>
-                                {locateState.context.before.map(prev => (
+                                {locateState.context.before.map((prev) => (
                                   <p key={prev.id} className="account-hint">
-                                    <b>{formatHistoryAuthor(prev)}</b>　{prev.text}
+                                    <b>{formatHistoryAuthor(prev)}</b>　
+                                    {prev.text}
                                   </p>
                                 ))}
                                 <p>
-                                  <b>{formatHistoryAuthor(locateState.context.entry)}</b>　
-                                  {locateState.context.entry.text}
+                                  <b>
+                                    {formatHistoryAuthor(
+                                      locateState.context.entry,
+                                    )}
+                                  </b>
+                                  　{locateState.context.entry.text}
                                 </p>
-                                {locateState.context.after.map(next => (
+                                {locateState.context.after.map((next) => (
                                   <p key={next.id} className="account-hint">
-                                    <b>{formatHistoryAuthor(next)}</b>　{next.text}
+                                    <b>{formatHistoryAuthor(next)}</b>　
+                                    {next.text}
                                   </p>
                                 ))}
-                                {renderResolvedArtifactActions(locateState.context.entry)}
-                                <div className="account-actions" style={{ marginTop: 6 }}>
+                                {renderResolvedArtifactActions(
+                                  locateState.context.entry,
+                                )}
+                                <div
+                                  className="account-actions"
+                                  style={{ marginTop: 6 }}
+                                >
                                   {onJumpToHistory && (
                                     <button
                                       type="button"
                                       className="mini-btn primary-soft"
                                       aria-label={`定位原轮次：${entryExcerpt}`}
-                                      onClick={e => {
-                                        const triggerBtn = e.currentTarget
+                                      onClick={(e) => {
+                                        const triggerBtn = e.currentTarget;
                                         const outcome = onJumpToHistory(
                                           locateState.context.location,
                                           locateState.context,
-                                        )
-                                        if (outcome.mode === 'archived-segment') {
-                                          captureArchivedTrigger(triggerBtn)
+                                        );
+                                        if (
+                                          outcome.mode === 'archived-segment'
+                                        ) {
+                                          captureArchivedTrigger(triggerBtn);
                                           setArchivedSegmentView({
                                             context: locateState.context,
-                                            appUnavailable: Boolean(outcome.appUnavailable),
-                                          })
+                                            appUnavailable: Boolean(
+                                              outcome.appUnavailable,
+                                            ),
+                                          });
                                         }
                                       }}
                                     >
@@ -1876,7 +2180,9 @@ export const Board = memo(function Board({
                                       aria-label={`引用到输入框：${entryExcerpt}`}
                                       onClick={() =>
                                         onTellBunny(
-                                          formatHistoryQuoteText(locateState.context.entry),
+                                          formatHistoryQuoteText(
+                                            locateState.context.entry,
+                                          ),
                                         )
                                       }
                                     >
@@ -1889,7 +2195,7 @@ export const Board = memo(function Board({
                           </div>
                         )}
                       </div>
-                    )
+                    );
                   })}
                   {historyPage.hasMore && onLoadMoreHistory && (
                     <div className="account-actions" style={{ marginTop: 6 }}>
@@ -1908,8 +2214,8 @@ export const Board = memo(function Board({
                 </div>
               ) : null
             ) : historyResults.length ? (
-              historyResults.map((item, i) => (
-                <p key={i}>
+              historyResults.map((item) => (
+                <p key={`${item.who}:${item.text}`}>
                   <b>{item.who}</b>　{item.text}
                 </p>
               ))
@@ -1930,31 +2236,33 @@ export const Board = memo(function Board({
         )}
       </div>
     </aside>
-  )
-})
+  );
+});
 
 export interface SettingsProps {
-  readonly visible: boolean
-  readonly close: () => void
-  readonly theme: string
-  readonly settings: SettingsData
-  readonly onChange?: (change: SettingsChange) => Promise<boolean> | void
-  readonly cliAccount?: CliAccountBridge
-  readonly cliSecurity?: CliSecurityBridge
-  readonly cliExtensions?: CliExtensionsBridge
-  readonly cliBridges?: CliBridgesBridge
-  readonly activeConversationId?: string
-  readonly onChooseAndGrantFolder?: () => Promise<void> | void
+  readonly visible: boolean;
+  readonly close: () => void;
+  readonly theme: string;
+  readonly settings: SettingsData;
+  readonly onChange?: (change: SettingsChange) => Promise<boolean> | undefined;
+  readonly cliAccount?: CliAccountBridge;
+  readonly cliSecurity?: CliSecurityBridge;
+  readonly cliExtensions?: CliExtensionsBridge;
+  readonly cliBridges?: CliBridgesBridge;
+  readonly activeConversationId?: string;
+  readonly onChooseAndGrantFolder?: () => Promise<void> | undefined;
   readonly onUpdateFolderAccess?: (
     folder: FolderRef,
     access: FolderGrant['access'],
-  ) => Promise<boolean> | void
-  readonly onRevokeFolder?: (folderId: string) => Promise<void> | void
-  readonly onNotify?: (message: string) => void
-  readonly onAccountUpdated?: () => Promise<SettingsData | void> | void
-  readonly onExtensionsUpdated?: () => void
-  readonly onSkillsChanged?: () => void
-  readonly onOpenMiniApp?: (pluginId: string) => void
+  ) => Promise<boolean> | undefined;
+  readonly onRevokeFolder?: (folderId: string) => Promise<void> | undefined;
+  readonly onNotify?: (message: string) => void;
+  readonly onAccountUpdated?: () =>
+    | Promise<SettingsData | undefined>
+    | undefined;
+  readonly onExtensionsUpdated?: () => void;
+  readonly onSkillsChanged?: () => void;
+  readonly onOpenMiniApp?: (pluginId: string) => void;
 }
 
 export function Settings({
@@ -1978,95 +2286,114 @@ export function Settings({
   onOpenMiniApp,
 }: SettingsProps) {
   const runnableProviders = useMemo(
-    () => settings.models.providers.filter(p => p.keyConfigured && p.models.length > 0),
+    () =>
+      settings.models.providers.filter(
+        (p) => p.keyConfigured && p.models.length > 0,
+      ),
     [settings.models.providers],
-  )
+  );
   const knownModelKeys = useMemo(() => {
-    const keys = new Set<string>()
+    const keys = new Set<string>();
     for (const p of runnableProviders) {
       for (const modelId of p.models) {
-        keys.add(encodeModelRef({ providerId: p.id, modelId }))
+        keys.add(encodeModelRef({ providerId: p.id, modelId }));
       }
     }
-    return keys
-  }, [runnableProviders])
+    return keys;
+  }, [runnableProviders]);
 
-  const [folderBusy, setFolderBusy] = useState(false)
-  const [confirmUpgradeFolderId, setConfirmUpgradeFolderId] = useState<string | null>(null)
-  const [installedPluginIds, setInstalledPluginIds] = useState<readonly string[]>([])
-  const [installedPlugins, setInstalledPlugins] = useState<readonly CliInstalledPlugin[]>([])
-  const [installedPluginsLoaded, setInstalledPluginsLoaded] = useState(false)
-  const [installedExtensionsSeq, setInstalledExtensionsSeq] = useState(0)
-  const [advancedExtensionsSeq, setAdvancedExtensionsSeq] = useState(0)
-  const [accountModelsRefreshSeq, setAccountModelsRefreshSeq] = useState(0)
-  const [optimisticRoles, setOptimisticRoles] = useState<ModelSettings | null>(null)
-  const latestRolesRef = useRef<ModelSettings>(settings.models.roles)
-  const pendingRoleOpsRef = useRef(0)
-  const rolesCommitChainRef = useRef<Promise<void>>(Promise.resolve())
-  const accountRefreshFailedRef = useRef(false)
-  const mountedEpochRef = useRef(1)
+  const [folderBusy, setFolderBusy] = useState(false);
+  const [confirmUpgradeFolderId, setConfirmUpgradeFolderId] = useState<
+    string | null
+  >(null);
+  const [installedPluginIds, setInstalledPluginIds] = useState<
+    readonly string[]
+  >([]);
+  const [installedPlugins, setInstalledPlugins] = useState<
+    readonly CliInstalledPlugin[]
+  >([]);
+  const [installedPluginsLoaded, setInstalledPluginsLoaded] = useState(false);
+  const [installedExtensionsSeq, setInstalledExtensionsSeq] = useState(0);
+  const [advancedExtensionsSeq, setAdvancedExtensionsSeq] = useState(0);
+  const [accountModelsRefreshSeq, setAccountModelsRefreshSeq] = useState(0);
+  const [optimisticRoles, setOptimisticRoles] = useState<ModelSettings | null>(
+    null,
+  );
+  const latestRolesRef = useRef<ModelSettings>(settings.models.roles);
+  const pendingRoleOpsRef = useRef(0);
+  const rolesCommitChainRef = useRef<Promise<void>>(Promise.resolve());
+  const accountRefreshFailedRef = useRef(false);
+  const mountedEpochRef = useRef(1);
 
   useEffect(() => {
-    const epoch = ++mountedEpochRef.current
+    const epoch = ++mountedEpochRef.current;
     if (!visible) {
-      pendingRoleOpsRef.current = 0
-      setOptimisticRoles(null)
+      pendingRoleOpsRef.current = 0;
+      setOptimisticRoles(null);
     }
     return () => {
       if (mountedEpochRef.current === epoch) {
-        mountedEpochRef.current += 1
+        mountedEpochRef.current += 1;
       }
-    }
-  }, [visible])
+    };
+  }, [visible]);
 
   useEffect(() => {
     if (pendingRoleOpsRef.current === 0) {
-      latestRolesRef.current = settings.models.roles
-      setOptimisticRoles(null)
+      latestRolesRef.current = settings.models.roles;
+      setOptimisticRoles(null);
     }
-  }, [settings.models.roles])
+  }, [settings.models.roles]);
 
-  const effectiveRoles = optimisticRoles ?? settings.models.roles
+  const effectiveRoles = optimisticRoles ?? settings.models.roles;
 
   // Advanced section is collapsed by default; sub-tabs mount lazily on first view and stay
   // hidden (not unmounted) while Settings & Advanced stay open so unsaved drafts are never lost.
-  const [advancedOpen, setAdvancedOpen] = useState(false)
-  const [advancedTab, setAdvancedTab] = useState<'security' | 'extensions' | 'discover'>(
-    cliSecurity ? 'security' : 'extensions',
-  )
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedTab, setAdvancedTab] = useState<
+    'security' | 'extensions' | 'discover'
+  >(cliSecurity ? 'security' : 'extensions');
   const effectiveAdvancedTab: 'security' | 'extensions' | 'discover' =
     advancedTab === 'security' && !cliSecurity
       ? 'extensions'
-      : (advancedTab === 'extensions' || advancedTab === 'discover') && !cliExtensions
+      : (advancedTab === 'extensions' || advancedTab === 'discover') &&
+          !cliExtensions
         ? 'security'
-        : advancedTab
+        : advancedTab;
   const [mountedAdvancedTabs, setMountedAdvancedTabs] = useState<{
-    readonly security: boolean
-    readonly extensions: boolean
-    readonly discover: boolean
-  }>({ security: false, extensions: false, discover: false })
+    readonly security: boolean;
+    readonly extensions: boolean;
+    readonly discover: boolean;
+  }>({ security: false, extensions: false, discover: false });
 
-  const workerModel = effectiveRoles.worker.modelId
-  const folders = settings.files.folders
+  const workerModel = effectiveRoles.worker.modelId;
+  const folders = settings.files.folders;
 
   const standaloneConnections = useMemo(() => {
-    const pluginIds = new Set(installedPluginIds)
+    const pluginIds = new Set(installedPluginIds);
     return settings.connections.filter(
-      c => c.managedBy !== 'plugin' && c.kind !== 'plugin' && !pluginIds.has(c.id),
-    )
-  }, [installedPluginIds, settings.connections])
+      (c) =>
+        c.managedBy !== 'plugin' && c.kind !== 'plugin' && !pluginIds.has(c.id),
+    );
+  }, [installedPluginIds, settings.connections]);
 
   useEffect(() => {
     if (!visible) {
-      setMountedAdvancedTabs({ security: false, extensions: false, discover: false })
-      return
+      setMountedAdvancedTabs({
+        security: false,
+        extensions: false,
+        discover: false,
+      });
+      return;
     }
     if (advancedOpen) {
-      setMountedAdvancedTabs(prev =>
-        prev[effectiveAdvancedTab] ? prev : { ...prev, [effectiveAdvancedTab]: true },
-      )
+      setMountedAdvancedTabs((prev) =>
+        prev[effectiveAdvancedTab]
+          ? prev
+          : { ...prev, [effectiveAdvancedTab]: true },
+      );
     }
-  }, [visible, advancedOpen, effectiveAdvancedTab])
+  }, [visible, advancedOpen, effectiveAdvancedTab]);
 
   const handleInstalledPluginIdsChange = useCallback(
     (
@@ -2074,117 +2401,130 @@ export function Settings({
       loaded: boolean,
       plugins?: readonly CliInstalledPlugin[],
     ) => {
-      setInstalledPluginIds(ids)
-      if (plugins) setInstalledPlugins(plugins)
-      setInstalledPluginsLoaded(loaded)
+      setInstalledPluginIds(ids);
+      if (plugins) setInstalledPlugins(plugins);
+      setInstalledPluginsLoaded(loaded);
     },
     [],
-  )
+  );
 
   const handleAccountUpdated = useCallback(() => {
-    if (!onAccountUpdated) return
-    const capturedEpoch = mountedEpochRef.current
-    pendingRoleOpsRef.current += 1
+    if (!onAccountUpdated) return;
+    const capturedEpoch = mountedEpochRef.current;
+    pendingRoleOpsRef.current += 1;
     rolesCommitChainRef.current = rolesCommitChainRef.current
       .catch(() => undefined)
       .then(async () => {
-        if (mountedEpochRef.current !== capturedEpoch) return
-        const refreshed = await onAccountUpdated()
-        if (mountedEpochRef.current !== capturedEpoch) return
-        if (refreshed && typeof refreshed === 'object' && 'models' in refreshed) {
-          accountRefreshFailedRef.current = false
-          latestRolesRef.current = refreshed.models.roles
-          setOptimisticRoles(refreshed.models.roles)
+        if (mountedEpochRef.current !== capturedEpoch) return;
+        const refreshed = await onAccountUpdated();
+        if (mountedEpochRef.current !== capturedEpoch) return;
+        if (
+          refreshed &&
+          typeof refreshed === 'object' &&
+          'models' in refreshed
+        ) {
+          accountRefreshFailedRef.current = false;
+          latestRolesRef.current = refreshed.models.roles;
+          setOptimisticRoles(refreshed.models.roles);
         } else {
-          accountRefreshFailedRef.current = true
+          accountRefreshFailedRef.current = true;
         }
       })
       .finally(() => {
-        if (mountedEpochRef.current !== capturedEpoch) return
-        pendingRoleOpsRef.current = Math.max(0, pendingRoleOpsRef.current - 1)
+        if (mountedEpochRef.current !== capturedEpoch) return;
+        pendingRoleOpsRef.current = Math.max(0, pendingRoleOpsRef.current - 1);
         if (pendingRoleOpsRef.current === 0) {
-          setOptimisticRoles(null)
+          setOptimisticRoles(null);
         }
-      })
-  }, [onAccountUpdated])
+      });
+  }, [onAccountUpdated]);
 
   const enqueueRoleModelPatch = useCallback(
     (
       roleKey: keyof typeof MODEL_ROLES,
       patch: (prev: ModelSettings) => ModelSettings,
     ) => {
-      if (!onChange) return
-      const capturedEpoch = mountedEpochRef.current
-      pendingRoleOpsRef.current += 1
+      if (!onChange) return;
+      const capturedEpoch = mountedEpochRef.current;
+      pendingRoleOpsRef.current += 1;
       rolesCommitChainRef.current = rolesCommitChainRef.current
         .catch(() => undefined)
         .then(async () => {
-          if (mountedEpochRef.current !== capturedEpoch) return
+          if (mountedEpochRef.current !== capturedEpoch) return;
           if (accountRefreshFailedRef.current && onAccountUpdated) {
-            const refreshed = await onAccountUpdated()
-            if (mountedEpochRef.current !== capturedEpoch) return
-            if (refreshed && typeof refreshed === 'object' && 'models' in refreshed) {
-              accountRefreshFailedRef.current = false
-              latestRolesRef.current = refreshed.models.roles
+            const refreshed = await onAccountUpdated();
+            if (mountedEpochRef.current !== capturedEpoch) return;
+            if (
+              refreshed &&
+              typeof refreshed === 'object' &&
+              'models' in refreshed
+            ) {
+              accountRefreshFailedRef.current = false;
+              latestRolesRef.current = refreshed.models.roles;
             } else {
-              onNotify?.('未能确认最新全局模型设置，请稍后重试角色修改')
-              return
+              onNotify?.('未能确认最新全局模型设置，请稍后重试角色修改');
+              return;
             }
           }
-          const prevRoles = latestRolesRef.current
-          const nextRoles = patch(prevRoles)
+          const prevRoles = latestRolesRef.current;
+          const nextRoles = patch(prevRoles);
           const bunnyChanged =
             roleKey === 'bunny' &&
             (prevRoles.bunny.providerId !== nextRoles.bunny.providerId ||
-              prevRoles.bunny.modelId !== nextRoles.bunny.modelId)
-          latestRolesRef.current = nextRoles
-          setOptimisticRoles(nextRoles)
-          const ok = await onChange({ kind: 'models', roles: nextRoles })
-          if (mountedEpochRef.current !== capturedEpoch) return
+              prevRoles.bunny.modelId !== nextRoles.bunny.modelId);
+          latestRolesRef.current = nextRoles;
+          setOptimisticRoles(nextRoles);
+          const ok = await onChange({ kind: 'models', roles: nextRoles });
+          if (mountedEpochRef.current !== capturedEpoch) return;
           if (ok === false) {
-            latestRolesRef.current = prevRoles
-            setOptimisticRoles(prevRoles)
-            return
+            latestRolesRef.current = prevRoles;
+            setOptimisticRoles(prevRoles);
+            return;
           }
           if (bunnyChanged) {
-            setAccountModelsRefreshSeq(seq => seq + 1)
+            setAccountModelsRefreshSeq((seq) => seq + 1);
           }
         })
         .finally(() => {
-          if (mountedEpochRef.current !== capturedEpoch) return
-          pendingRoleOpsRef.current = Math.max(0, pendingRoleOpsRef.current - 1)
+          if (mountedEpochRef.current !== capturedEpoch) return;
+          pendingRoleOpsRef.current = Math.max(
+            0,
+            pendingRoleOpsRef.current - 1,
+          );
           if (pendingRoleOpsRef.current === 0) {
-            setOptimisticRoles(null)
+            setOptimisticRoles(null);
           }
-        })
+        });
     },
     [onChange, onAccountUpdated, onNotify],
-  )
+  );
 
   const handleInstalledExtensionsMutated = useCallback(() => {
-    setAdvancedExtensionsSeq(seq => seq + 1)
-    ;(onExtensionsUpdated ?? onAccountUpdated)?.()
-  }, [onExtensionsUpdated, onAccountUpdated])
+    setAdvancedExtensionsSeq((seq) => seq + 1);
+    (onExtensionsUpdated ?? onAccountUpdated)?.();
+  }, [onExtensionsUpdated, onAccountUpdated]);
 
   const handleDiscoverExtensionsMutated = useCallback(() => {
-    setInstalledExtensionsSeq(seq => seq + 1)
-    setAdvancedExtensionsSeq(seq => seq + 1)
-    ;(onExtensionsUpdated ?? onAccountUpdated)?.()
-  }, [onExtensionsUpdated, onAccountUpdated])
+    setInstalledExtensionsSeq((seq) => seq + 1);
+    setAdvancedExtensionsSeq((seq) => seq + 1);
+    (onExtensionsUpdated ?? onAccountUpdated)?.();
+  }, [onExtensionsUpdated, onAccountUpdated]);
 
   const handleOpenPluginDiscover = useCallback(() => {
-    setAdvancedOpen(true)
-    setAdvancedTab('discover')
-    setMountedAdvancedTabs(prev => (prev.discover ? prev : { ...prev, discover: true }))
-  }, [])
+    setAdvancedOpen(true);
+    setAdvancedTab('discover');
+    setMountedAdvancedTabs((prev) =>
+      prev.discover ? prev : { ...prev, discover: true },
+    );
+  }, []);
 
   async function handleGrantFolder() {
-    if (!onChooseAndGrantFolder || folderBusy) return
-    setFolderBusy(true)
+    if (!onChooseAndGrantFolder || folderBusy) return;
+    setFolderBusy(true);
     try {
-      await onChooseAndGrantFolder()
+      await onChooseAndGrantFolder();
     } finally {
-      setFolderBusy(false)
+      setFolderBusy(false);
     }
   }
 
@@ -2192,31 +2532,31 @@ export function Settings({
     grant: FolderGrant,
     nextAccess: FolderGrant['access'],
   ) {
-    if (!onUpdateFolderAccess || folderBusy) return
-    setFolderBusy(true)
+    if (!onUpdateFolderAccess || folderBusy) return;
+    setFolderBusy(true);
     try {
-      const ok = await onUpdateFolderAccess(grant.folder, nextAccess)
+      const ok = await onUpdateFolderAccess(grant.folder, nextAccess);
       if (ok !== false) {
-        setConfirmUpgradeFolderId(null)
-        onAccountUpdated?.()
+        setConfirmUpgradeFolderId(null);
+        onAccountUpdated?.();
       }
     } finally {
-      setFolderBusy(false)
+      setFolderBusy(false);
     }
   }
 
   async function handleRevokeFolder(folderId: string) {
-    if (folderBusy) return
-    setFolderBusy(true)
+    if (folderBusy) return;
+    setFolderBusy(true);
     try {
       if (onRevokeFolder) {
-        await onRevokeFolder(folderId)
+        await onRevokeFolder(folderId);
       } else if (onChange) {
-        await onChange({ kind: 'revoke-folder', folderId })
+        await onChange({ kind: 'revoke-folder', folderId });
       }
-      setConfirmUpgradeFolderId(prev => (prev === folderId ? null : prev))
+      setConfirmUpgradeFolderId((prev) => (prev === folderId ? null : prev));
     } finally {
-      setFolderBusy(false)
+      setFolderBusy(false);
     }
   }
 
@@ -2226,38 +2566,39 @@ export function Settings({
         ? effectiveRoles.detail.inheritWorker
           ? undefined
           : effectiveRoles.detail.model
-        : effectiveRoles[k]
-    const currentValue =
-      k === 'detail' && !currentRef ? 'inherit' : encodeModelRef(currentRef!)
-    const isInvalidRef = Boolean(currentRef && !knownModelKeys.has(currentValue))
+        : effectiveRoles[k];
+    const currentValue = currentRef ? encodeModelRef(currentRef) : 'inherit';
+    const isInvalidRef = Boolean(
+      currentRef && !knownModelKeys.has(currentValue),
+    );
     return (
       <div key={k}>
         <label>
           {MODEL_ROLES[k]}
           <select
             value={currentValue}
-            onChange={e => {
-              const next = e.target.value
+            onChange={(e) => {
+              const next = e.target.value;
               if (k === 'detail') {
                 if (next === 'inherit') {
-                  enqueueRoleModelPatch('detail', prev => ({
+                  enqueueRoleModelPatch('detail', (prev) => ({
                     ...prev,
                     detail: { inheritWorker: true },
-                  }))
+                  }));
                 } else {
-                  const decoded = decodeModelRef(next)
+                  const decoded = decodeModelRef(next);
                   if (decoded) {
-                    enqueueRoleModelPatch('detail', prev => ({
+                    enqueueRoleModelPatch('detail', (prev) => ({
                       ...prev,
                       detail: { inheritWorker: false, model: decoded },
-                    }))
+                    }));
                   }
                 }
-                return
+                return;
               }
-              const decoded = decodeModelRef(next)
-              if (!decoded) return
-              enqueueRoleModelPatch(k, prev => ({ ...prev, [k]: decoded }))
+              const decoded = decodeModelRef(next);
+              if (!decoded) return;
+              enqueueRoleModelPatch(k, (prev) => ({ ...prev, [k]: decoded }));
             }}
           >
             {k === 'detail' && (
@@ -2271,9 +2612,9 @@ export function Settings({
               </option>
             )}
             {runnableProviders.length > 1
-              ? runnableProviders.map(p => (
+              ? runnableProviders.map((p) => (
                   <optgroup key={p.id} label={p.name}>
-                    {p.models.map(modelId => (
+                    {p.models.map((modelId) => (
                       <option
                         key={encodeModelRef({ providerId: p.id, modelId })}
                         value={encodeModelRef({ providerId: p.id, modelId })}
@@ -2283,23 +2624,34 @@ export function Settings({
                     ))}
                   </optgroup>
                 ))
-              : runnableProviders[0]?.models.map(modelId => (
-                  <option
-                    key={encodeModelRef({ providerId: runnableProviders[0]!.id, modelId })}
-                    value={encodeModelRef({ providerId: runnableProviders[0]!.id, modelId })}
-                  >
-                    {modelId}
-                  </option>
-                ))}
+              : (() => {
+                  const onlyProvider = runnableProviders[0];
+                  return onlyProvider?.models.map((modelId) => (
+                    <option
+                      key={encodeModelRef({
+                        providerId: onlyProvider.id,
+                        modelId,
+                      })}
+                      value={encodeModelRef({
+                        providerId: onlyProvider.id,
+                        modelId,
+                      })}
+                    >
+                      {modelId}
+                    </option>
+                  ));
+                })()}
           </select>
         </label>
         {isInvalidRef && (
-          <small style={{ display: 'block', color: 'var(--rose)', marginTop: 2 }}>
+          <small
+            style={{ display: 'block', color: 'var(--rose)', marginTop: 2 }}
+          >
             当前模型不可用或来源已移除，请重新选择可用模型。
           </small>
         )}
       </div>
-    )
+    );
   }
 
   return (
@@ -2341,13 +2693,16 @@ export function Settings({
           )}
 
           <div style={{ marginTop: cliAccount ? 12 : 6 }}>
-            <small style={{ display: 'block', marginTop: 6 }}>角色分工模型</small>
+            <small style={{ display: 'block', marginTop: 6 }}>
+              角色分工模型
+            </small>
             {runnableProviders.length === 0 && (
               <p className="account-hint" style={{ marginTop: 4 }}>
-                当前尚无可用模型来源，请先在上方登录 MiniMax/Codex、填入 API 密钥或添加自定义端点。
+                当前尚无可用模型来源，请先在上方登录 MiniMax/Codex、填入 API
+                密钥或添加自定义端点。
               </p>
             )}
-            {PRIMARY_MODEL_ROLES.map(role => renderRoleModelSelect(role))}
+            {PRIMARY_MODEL_ROLES.map((role) => renderRoleModelSelect(role))}
             <p className="account-hint" style={{ marginTop: 6 }}>
               规划模型（Planner）位于下方「高级」；独立顾问在当前版本隐藏。
             </p>
@@ -2379,16 +2734,22 @@ export function Settings({
 
           {standaloneConnections.length > 0 && (
             <div style={{ marginTop: 10 }}>
-              <small style={{ display: 'block', marginBottom: 4 }}>独立连接</small>
-              {standaloneConnections.map(c => (
+              <small style={{ display: 'block', marginBottom: 4 }}>
+                独立连接
+              </small>
+              {standaloneConnections.map((c) => (
                 <label key={c.id}>
                   {c.name}
                   <input
                     className="ml-auto"
                     type="checkbox"
                     checked={c.enabled}
-                    onChange={e =>
-                      void onChange?.({ kind: 'connection', id: c.id, enabled: e.target.checked })
+                    onChange={(e) =>
+                      void onChange?.({
+                        kind: 'connection',
+                        id: c.id,
+                        enabled: e.target.checked,
+                      })
                     }
                   />
                 </label>
@@ -2418,9 +2779,12 @@ export function Settings({
             </p>
           ) : (
             <div className="provider-list" style={{ marginTop: 8 }}>
-              {folders.map(grant => {
-                const shortTag = grant.folder.id.replace(/^folder-/u, '').slice(0, 6)
-                const confirmingUpgrade = confirmUpgradeFolderId === grant.folder.id
+              {folders.map((grant) => {
+                const shortTag = grant.folder.id
+                  .replace(/^folder-/u, '')
+                  .slice(0, 6);
+                const confirmingUpgrade =
+                  confirmUpgradeFolderId === grant.folder.id;
                 return (
                   <div className="provider-item" key={grant.folder.id}>
                     <div className="provider-item-head">
@@ -2430,7 +2794,9 @@ export function Settings({
                       <span className="provider-badge">
                         {grant.access === 'read-write' ? '读写' : '只读'}
                       </span>
-                      <small className="ml-auto">{grant.grantedAt.slice(0, 10)}</small>
+                      <small className="ml-auto">
+                        {grant.grantedAt.slice(0, 10)}
+                      </small>
                     </div>
                     <div className="account-actions">
                       {onUpdateFolderAccess &&
@@ -2441,7 +2807,12 @@ export function Settings({
                                 type="button"
                                 className="mini-btn primary-soft"
                                 disabled={folderBusy}
-                                onClick={() => void handleChangeFolderAccess(grant, 'read-write')}
+                                onClick={() =>
+                                  void handleChangeFolderAccess(
+                                    grant,
+                                    'read-write',
+                                  )
+                                }
                               >
                                 确认升级读写
                               </button>
@@ -2459,7 +2830,9 @@ export function Settings({
                               type="button"
                               className="mini-btn"
                               disabled={folderBusy}
-                              onClick={() => setConfirmUpgradeFolderId(grant.folder.id)}
+                              onClick={() =>
+                                setConfirmUpgradeFolderId(grant.folder.id)
+                              }
                             >
                               升级为读写
                             </button>
@@ -2469,7 +2842,9 @@ export function Settings({
                             type="button"
                             className="mini-btn"
                             disabled={folderBusy}
-                            onClick={() => void handleChangeFolderAccess(grant, 'read')}
+                            onClick={() =>
+                              void handleChangeFolderAccess(grant, 'read')
+                            }
                           >
                             改为只读
                           </button>
@@ -2484,7 +2859,7 @@ export function Settings({
                       </button>
                     </div>
                   </div>
-                )
+                );
               })}
             </div>
           )}
@@ -2500,15 +2875,16 @@ export function Settings({
             外观
             <select
               value={theme}
-              onChange={e => {
-                const nextTheme = e.target.value as SettingsData['preferences']['theme']
+              onChange={(e) => {
+                const nextTheme = e.target
+                  .value as SettingsData['preferences']['theme'];
                 void onChange?.({
                   kind: 'preferences',
                   preferences: {
                     theme: nextTheme,
                     keepInTray: settings.preferences.keepInTray,
                   },
-                })
+                });
               }}
             >
               <option value="system">跟随系统</option>
@@ -2522,7 +2898,7 @@ export function Settings({
               className="ml-auto"
               type="checkbox"
               checked={settings.preferences.keepInTray}
-              onChange={e =>
+              onChange={(e) =>
                 void onChange?.({
                   kind: 'preferences',
                   preferences: {
@@ -2543,39 +2919,52 @@ export function Settings({
           <details
             className="settings-advanced"
             open={advancedOpen}
-            onToggle={e => {
-              const isOpen = e.currentTarget.open
-              setAdvancedOpen(isOpen)
+            onToggle={(e) => {
+              const isOpen = e.currentTarget.open;
+              setAdvancedOpen(isOpen);
               if (isOpen) {
-                setMountedAdvancedTabs(prev =>
-                  prev[effectiveAdvancedTab] ? prev : { ...prev, [effectiveAdvancedTab]: true },
-                )
+                setMountedAdvancedTabs((prev) =>
+                  prev[effectiveAdvancedTab]
+                    ? prev
+                    : { ...prev, [effectiveAdvancedTab]: true },
+                );
               } else {
-                setMountedAdvancedTabs({ security: false, extensions: false, discover: false })
+                setMountedAdvancedTabs({
+                  security: false,
+                  extensions: false,
+                  discover: false,
+                });
               }
             }}
           >
             <summary>
               <strong>高级</strong>
-              <small className="ml-auto">规划模型、权限沙箱、MCP/技能与插件市场</small>
+              <small className="ml-auto">
+                规划模型、权限沙箱、MCP/技能与插件市场
+              </small>
               <ChevronRight />
             </summary>
 
             {advancedOpen && (
               <div className="settings-advanced-body">
                 <div className="account-card" style={{ marginBottom: 10 }}>
-                  <small style={{ display: 'block', marginBottom: 4 }}>进阶角色模型</small>
+                  <small style={{ display: 'block', marginBottom: 4 }}>
+                    进阶角色模型
+                  </small>
                   {renderRoleModelSelect('planner')}
                 </div>
 
                 {(cliSecurity || cliExtensions) && (
-                  <div className="delivery-switch" role="tablist" aria-label="高级设置分组">
+                  <div
+                    className="delivery-switch"
+                    role="tablist"
+                    aria-label="高级设置分组"
+                  >
                     {cliSecurity && (
                       <button
                         type="button"
                         role="tab"
                         aria-selected={effectiveAdvancedTab === 'security'}
-                        aria-pressed={effectiveAdvancedTab === 'security'}
                         onClick={() => setAdvancedTab('security')}
                       >
                         权限与沙箱
@@ -2587,7 +2976,6 @@ export function Settings({
                           type="button"
                           role="tab"
                           aria-selected={effectiveAdvancedTab === 'extensions'}
-                          aria-pressed={effectiveAdvancedTab === 'extensions'}
                           onClick={() => setAdvancedTab('extensions')}
                         >
                           MCP 与技能
@@ -2596,7 +2984,6 @@ export function Settings({
                           type="button"
                           role="tab"
                           aria-selected={effectiveAdvancedTab === 'discover'}
-                          aria-pressed={effectiveAdvancedTab === 'discover'}
                           onClick={() => setAdvancedTab('discover')}
                         >
                           插件市场
@@ -2611,7 +2998,11 @@ export function Settings({
                     <CliSecurityPanel
                       cliSecurity={cliSecurity}
                       cliBridges={cliBridges}
-                      visible={visible && advancedOpen && effectiveAdvancedTab === 'security'}
+                      visible={
+                        visible &&
+                        advancedOpen &&
+                        effectiveAdvancedTab === 'security'
+                      }
                       activeConversationId={activeConversationId}
                       authorizedFolders={folders}
                       showFolders={false}
@@ -2625,7 +3016,11 @@ export function Settings({
                   <div hidden={effectiveAdvancedTab !== 'extensions'}>
                     <CliExtensionsPanel
                       cliExtensions={cliExtensions}
-                      visible={visible && advancedOpen && effectiveAdvancedTab === 'extensions'}
+                      visible={
+                        visible &&
+                        advancedOpen &&
+                        effectiveAdvancedTab === 'extensions'
+                      }
                       mode="advanced"
                       initialTab="mcp"
                       refreshSeq={advancedExtensionsSeq}
@@ -2642,7 +3037,11 @@ export function Settings({
                   <div hidden={effectiveAdvancedTab !== 'discover'}>
                     <CliExtensionsPanel
                       cliExtensions={cliExtensions}
-                      visible={visible && advancedOpen && effectiveAdvancedTab === 'discover'}
+                      visible={
+                        visible &&
+                        advancedOpen &&
+                        effectiveAdvancedTab === 'discover'
+                      }
                       mode="discover"
                       refreshSeq={advancedExtensionsSeq}
                       activeConversationId={activeConversationId}
@@ -2652,7 +3051,9 @@ export function Settings({
                       onExtensionsUpdated={handleDiscoverExtensionsMutated}
                       onSkillsChanged={onSkillsChanged}
                       onOpenMiniApp={onOpenMiniApp}
-                      onInstalledPluginIdsChange={handleInstalledPluginIdsChange}
+                      onInstalledPluginIdsChange={
+                        handleInstalledPluginIdsChange
+                      }
                     />
                   </div>
                 )}
@@ -2662,16 +3063,16 @@ export function Settings({
         </section>
       </div>
     </aside>
-  )
+  );
 }
 
 export interface MiniAppSurfaceProps {
-  readonly app: MiniApp
-  readonly back: () => void
-  readonly onRetryOpen?: (appId: string) => void
-  readonly onTellBunny?: (text: string) => void
-  readonly board: BoardData
-  readonly activeArtifact?: ActiveMiniAppArtifact
+  readonly app: MiniApp;
+  readonly back: () => void;
+  readonly onRetryOpen?: (appId: string) => void;
+  readonly onTellBunny?: (text: string) => void;
+  readonly board: BoardData;
+  readonly activeArtifact?: ActiveMiniAppArtifact;
 }
 
 /**
@@ -2687,9 +3088,9 @@ export const MiniAppSurface = memo(function MiniAppSurface({
   activeArtifact,
 }: MiniAppSurfaceProps) {
   const item = activeArtifact
-    ? board.library.find(i => i.id === activeArtifact.artifactId)
-    : board.library.find(i => i.appId === app.id && i.kind !== 'link')
-  const headerTitle = activeArtifact?.title ?? item?.title ?? app.name
+    ? board.library.find((i) => i.id === activeArtifact.artifactId)
+    : board.library.find((i) => i.appId === app.id && i.kind !== 'link');
+  const headerTitle = activeArtifact?.title ?? item?.title ?? app.name;
   return (
     <aside className="paper" aria-label={app.name}>
       <header>
@@ -2706,12 +3107,16 @@ export const MiniAppSurface = memo(function MiniAppSurface({
         <div className="account-card miniapp-surface-card">
           <div className="account-card-head">
             <strong>{app.name}</strong>
-            <span className="provider-badge ml-auto">{MINIAPP_STATE_LABELS[app.state]}</span>
+            <span className="provider-badge ml-auto">
+              {MINIAPP_STATE_LABELS[app.state]}
+            </span>
           </div>
           {activeArtifact && (
             <p className="account-hint">
               当前带入成果：{activeArtifact.title}
-              {activeArtifact.spaceName ? `（${activeArtifact.spaceName}）` : ''}
+              {activeArtifact.spaceName
+                ? `（${activeArtifact.spaceName}）`
+                : ''}
             </p>
           )}
           {app.purpose && <p className="account-hint">{app.purpose}</p>}
@@ -2770,7 +3175,9 @@ export const MiniAppSurface = memo(function MiniAppSurface({
                   <button
                     type="button"
                     className="mini-btn"
-                    onClick={() => onTellBunny(`关于小程序「${app.name}」的后续事项：`)}
+                    onClick={() =>
+                      onTellBunny(`关于小程序「${app.name}」的后续事项：`)
+                    }
                   >
                     <MessageSquarePlus size={12} /> 交给 Bunny
                   </button>
@@ -2781,5 +3188,5 @@ export const MiniAppSurface = memo(function MiniAppSurface({
         </div>
       </div>
     </aside>
-  )
-})
+  );
+});

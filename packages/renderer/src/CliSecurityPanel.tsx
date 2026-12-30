@@ -1,15 +1,3 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  FolderPlus,
-  Plus,
-  RefreshCw,
-  Shield,
-  ShieldAlert,
-  ShieldCheck,
-  ShieldOff,
-  Trash2,
-  X,
-} from 'lucide-react'
 import type {
   CliBridgesBridge,
   CliPermissionMode,
@@ -25,7 +13,19 @@ import type {
   CliSandboxViolation,
   CliSecurityBridge,
   FolderGrant,
-} from '@tiny-bunny/shared-contract'
+} from '@tiny-bunny/shared-contract';
+import {
+  FolderPlus,
+  Plus,
+  RefreshCw,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldOff,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 const VIOLATION_OP_LABELS: Record<CliSandboxViolation['operation'], string> = {
   delete_denied: '拦截删除',
@@ -34,7 +34,7 @@ const VIOLATION_OP_LABELS: Record<CliSandboxViolation['operation'], string> = {
   network_denied: '拦截外网访问',
   local_access_denied: '拦截本机服务访问',
   unknown: '拦截未知操作',
-}
+};
 
 const VIOLATION_TARGET_LABELS: Record<CliSandboxViolation['target'], string> = {
   workspace: '工作区',
@@ -45,37 +45,49 @@ const VIOLATION_TARGET_LABELS: Record<CliSandboxViolation['target'], string> = {
   network: '外部网络',
   'local-service': '本机服务',
   unknown: '未知目标',
-}
+};
 
 const VIOLATION_SOURCE_LABELS: Record<CliSandboxViolation['source'], string> = {
   profile: '系统策略',
   proxy: '网络代理',
   backend: '沙箱后端',
   runtime: '运行时',
-}
+};
 
 const COMMON_MODES: readonly {
-  readonly id: CliPermissionMode
-  readonly label: string
-  readonly desc: string
+  readonly id: CliPermissionMode;
+  readonly label: string;
+  readonly desc: string;
 }[] = [
   { id: 'default', label: '每次询问', desc: '读写或执行敏感操作前先问你确认' },
-  { id: 'auto', label: '智能判断', desc: '低风险操作自动放行，高风险仍请你确认' },
-  { id: 'bypassPermissions', label: '自动放行', desc: '跳过逐次弹窗，仅建议在信任环境中开启' },
-]
+  {
+    id: 'auto',
+    label: '智能判断',
+    desc: '低风险操作自动放行，高风险仍请你确认',
+  },
+  {
+    id: 'bypassPermissions',
+    label: '自动放行',
+    desc: '跳过逐次弹窗，仅建议在信任环境中开启',
+  },
+];
 
 const ADVANCED_MODES: readonly {
-  readonly id: CliPermissionMode
-  readonly label: string
-  readonly desc: string
+  readonly id: CliPermissionMode;
+  readonly label: string;
+  readonly desc: string;
 }[] = [
-  { id: 'acceptEdits', label: '自动接受编辑', desc: '自动允许文件修改，其余操作仍按规则确认' },
+  {
+    id: 'acceptEdits',
+    label: '自动接受编辑',
+    desc: '自动允许文件修改，其余操作仍按规则确认',
+  },
   {
     id: 'off',
     label: '关闭自动拦截',
     desc: '关闭权限审批拦截（注意：不等于禁用工具，工具仍可被调用）',
   },
-]
+];
 
 const MODE_LABELS: Record<CliPermissionMode, string> = {
   default: '每次询问',
@@ -83,121 +95,137 @@ const MODE_LABELS: Record<CliPermissionMode, string> = {
   bypassPermissions: '自动放行',
   acceptEdits: '自动接受编辑',
   off: '关闭自动拦截',
-}
+};
 
 const EFFECT_LABELS: Record<CliPermissionRuleEffect, string> = {
   allow: '允许',
   ask: '询问',
   deny: '拒绝',
-}
+};
 
 const SOURCE_LABELS: Record<CliPermissionRule['source'], string> = {
   user: '用户规则',
   workspace: '工作区规则',
   managed: '系统受管',
-}
+};
 
 const FS_MODE_OPTIONS: readonly {
-  readonly id: CliSandboxFilesystemMode
-  readonly label: string
+  readonly id: CliSandboxFilesystemMode;
+  readonly label: string;
 }[] = [
   { id: 'read_only', label: '只读（禁止写入文件）' },
   { id: 'workspace_write', label: '仅工作区可写' },
   { id: 'delete_guard', label: '删除保护（允许修改，拦截删除）' },
   { id: 'full_access', label: '完全访问' },
-]
+];
 
 function isValidSandboxPort(port: string | undefined): boolean {
-  if (port === undefined) return true
-  const value = Number(port)
-  return /^[1-9][0-9]{0,4}$/u.test(port) && Number.isInteger(value) && value <= 65_535
+  if (port === undefined) return true;
+  const value = Number(port);
+  return (
+    /^[1-9][0-9]{0,4}$/u.test(port) &&
+    Number.isInteger(value) &&
+    value <= 65_535
+  );
 }
 
 function isValidSandboxIpv6(host: string): boolean {
-  if (!host.includes(':') || /\s|%/u.test(host)) return false
+  if (!host.includes(':') || /\s|%/u.test(host)) return false;
   try {
-    const parsed = new URL(`http://[${host}]/`)
-    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+    const parsed = new URL(`http://[${host}]/`);
+    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
   } catch {
-    return false
+    return false;
   }
 }
 
 function isValidSandboxDomainHost(host: string): boolean {
-  if (host.includes('://') || host.includes('/') || host.includes(':') || /\s/u.test(host)) {
-    return false
+  if (
+    host.includes('://') ||
+    host.includes('/') ||
+    host.includes(':') ||
+    /\s/u.test(host)
+  ) {
+    return false;
   }
-  if (host === 'localhost') return true
+  if (host === 'localhost') return true;
   if (host.startsWith('*.')) {
-    const parts = host.slice(2).split('.')
-    return parts.length >= 2 && parts.every(part => part.length > 0 && !part.includes('*'))
+    const parts = host.slice(2).split('.');
+    return (
+      parts.length >= 2 &&
+      parts.every((part) => part.length > 0 && !part.includes('*'))
+    );
   }
-  if (host.includes('*')) return false
-  return host.includes('.') && !host.startsWith('.') && !host.endsWith('.')
+  if (host.includes('*')) return false;
+  return host.includes('.') && !host.startsWith('.') && !host.endsWith('.');
 }
 
 function isValidSandboxDeniedDomain(pattern: string): boolean {
-  const trimmed = pattern.trim()
-  if (!trimmed || trimmed.length > 255) return false
-  const bracketedIpv6 = /^\[([^\]]+)\](?::(.+))?$/u.exec(trimmed)
+  const trimmed = pattern.trim();
+  if (!trimmed || trimmed.length > 255) return false;
+  const bracketedIpv6 = /^\[([^\]]+)\](?::(.+))?$/u.exec(trimmed);
   if (bracketedIpv6) {
-    return isValidSandboxIpv6(bracketedIpv6[1] ?? '') && isValidSandboxPort(bracketedIpv6[2])
+    return (
+      isValidSandboxIpv6(bracketedIpv6[1] ?? '') &&
+      isValidSandboxPort(bracketedIpv6[2])
+    );
   }
-  if ((trimmed.match(/:/gu) ?? []).length > 1) return false
-  const portSeparator = trimmed.lastIndexOf(':')
-  const host = portSeparator > -1 ? trimmed.slice(0, portSeparator) : trimmed
-  const port = portSeparator > -1 ? trimmed.slice(portSeparator + 1) : undefined
-  if (!isValidSandboxPort(port)) return false
-  if (host === '*') return true
-  return isValidSandboxDomainHost(host)
+  if ((trimmed.match(/:/gu) ?? []).length > 1) return false;
+  const portSeparator = trimmed.lastIndexOf(':');
+  const host = portSeparator > -1 ? trimmed.slice(0, portSeparator) : trimmed;
+  const port =
+    portSeparator > -1 ? trimmed.slice(portSeparator + 1) : undefined;
+  if (!isValidSandboxPort(port)) return false;
+  if (host === '*') return true;
+  return isValidSandboxDomainHost(host);
 }
 
 function isRevisionConflictError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err)
+  const msg = err instanceof Error ? err.message : String(err);
   return /409|REVISION_CONFLICT|expectedRevision|\brevision\b|版本冲突|版本已变化|版本已过期/iu.test(
     msg,
-  )
+  );
 }
 
 function parseDeniedDomains(raw: string): {
-  readonly domains: readonly string[]
-  readonly invalid?: string
+  readonly domains: readonly string[];
+  readonly invalid?: string;
 } {
   const items = Array.from(
     new Set(
       raw
         .split(/[,，\n\s]+/u)
-        .map(s => s.trim())
+        .map((s) => s.trim())
         .filter(Boolean),
     ),
-  )
+  );
   for (const domain of items) {
     if (!isValidSandboxDeniedDomain(domain)) {
-      return { domains: [], invalid: domain }
+      return { domains: [], invalid: domain };
     }
   }
-  return { domains: items }
+  return { domains: items };
 }
 
 interface RuleEditorState {
-  readonly mode: 'create' | 'edit'
-  readonly ruleId?: string
-  readonly expectedRevision: string
-  readonly staleConflict?: boolean
-  readonly effect: CliPermissionRuleEffect
-  readonly targetKind: 'tool' | 'folder'
-  readonly toolName: string
-  readonly folderId: string
+  readonly mode: 'create' | 'edit';
+  readonly ruleId?: string;
+  readonly expectedRevision: string;
+  readonly staleConflict?: boolean;
+  readonly effect: CliPermissionRuleEffect;
+  readonly targetKind: 'tool' | 'folder';
+  readonly toolName: string;
+  readonly folderId: string;
 }
 
 interface SandboxDraft {
-  readonly enabled: boolean
-  readonly fsMode: CliSandboxFilesystemMode
-  readonly denyReadFolderIds: readonly string[]
-  readonly denyWriteFolderIds: readonly string[]
-  readonly networkMode: CliSandboxNetworkMode
-  readonly deniedDomainsText: string
-  readonly localAccess: 'open' | 'restricted'
+  readonly enabled: boolean;
+  readonly fsMode: CliSandboxFilesystemMode;
+  readonly denyReadFolderIds: readonly string[];
+  readonly denyWriteFolderIds: readonly string[];
+  readonly networkMode: CliSandboxNetworkMode;
+  readonly deniedDomainsText: string;
+  readonly localAccess: 'open' | 'restricted';
 }
 
 function sandboxConfigToDraft(config: CliSandboxConfig): SandboxDraft {
@@ -209,24 +237,24 @@ function sandboxConfigToDraft(config: CliSandboxConfig): SandboxDraft {
     networkMode: config.network.mode,
     deniedDomainsText: config.network.deniedDomains.join(', '),
     localAccess: config.localAccess,
-  }
+  };
 }
 
 export interface CliSecurityPanelProps {
-  readonly cliSecurity: CliSecurityBridge
-  readonly cliBridges?: CliBridgesBridge
-  readonly visible: boolean
-  readonly activeConversationId?: string
-  readonly authorizedFolders: readonly FolderGrant[]
-  readonly showFolders?: boolean
-  readonly onChooseAndGrantFolder?: () => Promise<void> | void
+  readonly cliSecurity: CliSecurityBridge;
+  readonly cliBridges?: CliBridgesBridge;
+  readonly visible: boolean;
+  readonly activeConversationId?: string;
+  readonly authorizedFolders: readonly FolderGrant[];
+  readonly showFolders?: boolean;
+  readonly onChooseAndGrantFolder?: () => Promise<void> | void;
   readonly onUpdateFolderAccess?: (
     folder: FolderGrant['folder'],
     access: FolderGrant['access'],
-  ) => Promise<boolean> | void
-  readonly onRevokeFolder?: (folderId: string) => Promise<void> | void
-  readonly onNotify?: (message: string) => void
-  readonly onSecurityUpdated?: () => void
+  ) => Promise<boolean> | undefined;
+  readonly onRevokeFolder?: (folderId: string) => Promise<void> | void;
+  readonly onNotify?: (message: string) => void;
+  readonly onSecurityUpdated?: () => void;
 }
 
 export function CliSecurityPanel({
@@ -241,240 +269,270 @@ export function CliSecurityPanel({
   onNotify,
   onSecurityUpdated,
 }: CliSecurityPanelProps) {
-  const [loading, setLoading] = useState(false)
-  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null)
+  const [loading, setLoading] = useState(false);
+  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  );
 
   // 1. Permission mode (process-wide global setting)
-  const [modeLoadError, setModeLoadError] = useState<string | null>(null)
-  const [modeState, setModeState] = useState<CliPermissionModeState | null>(null)
-  const [savingMode, setSavingMode] = useState(false)
+  const [modeLoadError, setModeLoadError] = useState<string | null>(null);
+  const [modeState, setModeState] = useState<CliPermissionModeState | null>(
+    null,
+  );
+  const [savingMode, setSavingMode] = useState(false);
 
   // 2. Persistent permission rules
-  const [rulesData, setRulesData] = useState<CliPermissionRules>({ revision: '', rules: [] })
-  const [ruleEditor, setRuleEditor] = useState<RuleEditorState | null>(null)
-  const [ruleBusy, setRuleBusy] = useState(false)
-  const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string>()
+  const [rulesData, setRulesData] = useState<CliPermissionRules>({
+    revision: '',
+    rules: [],
+  });
+  const [ruleEditor, setRuleEditor] = useState<RuleEditorState | null>(null);
+  const [ruleBusy, setRuleBusy] = useState(false);
+  const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string>();
 
   // 3. Cross-platform honest sandbox
-  const [sandboxStatus, setSandboxStatus] = useState<CliSandboxStatus | null>(null)
-  const [sandboxDraft, setSandboxDraft] = useState<SandboxDraft | null>(null)
-  const [savingSandbox, setSavingSandbox] = useState(false)
-  const [violations, setViolations] = useState<readonly CliSandboxViolation[]>([])
-  const [violationsLoaded, setViolationsLoaded] = useState(false)
-  const [violationsLoading, setViolationsLoading] = useState(false)
-  const [violationsError, setViolationsError] = useState<string | null>(null)
-  const violationsSeqRef = useRef(0)
+  const [sandboxStatus, setSandboxStatus] = useState<CliSandboxStatus | null>(
+    null,
+  );
+  const [sandboxDraft, setSandboxDraft] = useState<SandboxDraft | null>(null);
+  const [savingSandbox, setSavingSandbox] = useState(false);
+  const [violations, setViolations] = useState<readonly CliSandboxViolation[]>(
+    [],
+  );
+  const [violationsLoaded, setViolationsLoaded] = useState(false);
+  const [violationsLoading, setViolationsLoading] = useState(false);
+  const [violationsError, setViolationsError] = useState<string | null>(null);
+  const violationsSeqRef = useRef(0);
 
   // 4. Folder grant action state
-  const [folderBusy, setFolderBusy] = useState(false)
-  const [confirmUpgradeFolderId, setConfirmUpgradeFolderId] = useState<string | null>(null)
+  const [folderBusy, setFolderBusy] = useState(false);
+  const [confirmUpgradeFolderId, setConfirmUpgradeFolderId] = useState<
+    string | null
+  >(null);
 
-  const refreshSeqRef = useRef(0)
-  const modeLoadSeqRef = useRef(0)
-  const rulesMutationSeqRef = useRef(0)
-  const sandboxMutationSeqRef = useRef(0)
-  const sandboxDirtyRef = useRef(false)
-  const prevFoldersFingerprintRef = useRef<string | null>(null)
+  const refreshSeqRef = useRef(0);
+  const modeLoadSeqRef = useRef(0);
+  const rulesMutationSeqRef = useRef(0);
+  const sandboxMutationSeqRef = useRef(0);
+  const sandboxDirtyRef = useRef(false);
+  const prevFoldersFingerprintRef = useRef<string | null>(null);
 
   const folderNameById = useMemo(() => {
-    const map = new Map<string, string>()
+    const map = new Map<string, string>();
     for (const grant of authorizedFolders) {
-      map.set(grant.folder.id, grant.folder.name)
+      map.set(grant.folder.id, grant.folder.name);
     }
-    return map
-  }, [authorizedFolders])
+    return map;
+  }, [authorizedFolders]);
 
   const authorizedFolderIdSet = useMemo(
-    () => new Set(authorizedFolders.map(g => g.folder.id)),
+    () => new Set(authorizedFolders.map((g) => g.folder.id)),
     [authorizedFolders],
-  )
+  );
 
   const report = useCallback(
     (ok: boolean, text: string) => {
-      setBanner({ ok, text })
-      onNotify?.(text)
+      setBanner({ ok, text });
+      onNotify?.(text);
     },
     [onNotify],
-  )
+  );
 
   const loadPermissionMode = useCallback(async () => {
-    const seq = ++modeLoadSeqRef.current
-    setModeLoadError(null)
+    const seq = ++modeLoadSeqRef.current;
+    setModeLoadError(null);
     try {
-      const nextMode = await cliSecurity.getPermissionMode()
-      if (seq !== modeLoadSeqRef.current) return
-      setModeState(nextMode)
-      setModeLoadError(null)
+      const nextMode = await cliSecurity.getPermissionMode();
+      if (seq !== modeLoadSeqRef.current) return;
+      setModeState(nextMode);
+      setModeLoadError(null);
     } catch (err) {
-      if (seq !== modeLoadSeqRef.current) return
-      const msg = err instanceof Error ? err.message : '读取权限模式失败，请重试'
-      setModeLoadError(msg)
-      setBanner({ ok: false, text: msg })
+      if (seq !== modeLoadSeqRef.current) return;
+      const msg =
+        err instanceof Error ? err.message : '读取权限模式失败，请重试';
+      setModeLoadError(msg);
+      setBanner({ ok: false, text: msg });
     }
-  }, [cliSecurity])
+  }, [cliSecurity]);
 
   const refreshAll = useCallback(
     async (options?: { readonly preserveSandboxDraft?: boolean }) => {
-      const seq = ++refreshSeqRef.current
-      const modeSeq = ++modeLoadSeqRef.current
-      const startRulesSeq = rulesMutationSeqRef.current
-      const startSandboxSeq = sandboxMutationSeqRef.current
+      const seq = ++refreshSeqRef.current;
+      const modeSeq = ++modeLoadSeqRef.current;
+      const startRulesSeq = rulesMutationSeqRef.current;
+      const startSandboxSeq = sandboxMutationSeqRef.current;
       if (!options?.preserveSandboxDraft) {
-        sandboxDirtyRef.current = false
+        sandboxDirtyRef.current = false;
       }
-      setLoading(true)
+      setLoading(true);
       try {
         const [nextMode, nextRules, nextSandbox] = await Promise.all([
           cliSecurity.getPermissionMode(),
           cliSecurity.listRules(),
           cliSecurity.getSandbox(),
-        ])
-        if (seq !== refreshSeqRef.current) return
+        ]);
+        if (seq !== refreshSeqRef.current) return;
         if (modeSeq === modeLoadSeqRef.current) {
-          setModeState(nextMode)
-          setModeLoadError(null)
+          setModeState(nextMode);
+          setModeLoadError(null);
         }
         if (rulesMutationSeqRef.current === startRulesSeq) {
-          setRulesData(nextRules)
+          setRulesData(nextRules);
         }
         if (sandboxMutationSeqRef.current === startSandboxSeq) {
-          setSandboxStatus(nextSandbox)
+          setSandboxStatus(nextSandbox);
           if (!options?.preserveSandboxDraft || !sandboxDirtyRef.current) {
-            setSandboxDraft(sandboxConfigToDraft(nextSandbox.configured))
-            sandboxDirtyRef.current = false
+            setSandboxDraft(sandboxConfigToDraft(nextSandbox.configured));
+            sandboxDirtyRef.current = false;
           }
         }
       } catch (err) {
-        if (seq !== refreshSeqRef.current) return
-        const msg = err instanceof Error ? err.message : '读取权限与沙箱配置失败，请稍后重试'
+        if (seq !== refreshSeqRef.current) return;
+        const msg =
+          err instanceof Error
+            ? err.message
+            : '读取权限与沙箱配置失败，请稍后重试';
         if (modeSeq === modeLoadSeqRef.current) {
-          setModeLoadError(msg)
+          setModeLoadError(msg);
         }
-        setBanner({ ok: false, text: msg })
+        setBanner({ ok: false, text: msg });
       } finally {
-        if (seq === refreshSeqRef.current) setLoading(false)
+        if (seq === refreshSeqRef.current) setLoading(false);
       }
     },
     [cliSecurity],
-  )
+  );
 
   const loadViolations = useCallback(async () => {
-    if (!cliBridges) return
-    const seq = ++violationsSeqRef.current
-    setViolationsLoading(true)
-    setViolationsError(null)
+    if (!cliBridges) return;
+    const seq = ++violationsSeqRef.current;
+    setViolationsLoading(true);
+    setViolationsError(null);
     try {
-      const list = await cliBridges.listSandboxViolations()
-      if (seq !== violationsSeqRef.current) return
-      setViolations(list)
-      setViolationsLoaded(true)
+      const list = await cliBridges.listSandboxViolations();
+      if (seq !== violationsSeqRef.current) return;
+      setViolations(list);
+      setViolationsLoaded(true);
     } catch (err) {
-      if (seq !== violationsSeqRef.current) return
-      setViolationsError(err instanceof Error ? err.message : '读取沙箱拦截记录失败')
+      if (seq !== violationsSeqRef.current) return;
+      setViolationsError(
+        err instanceof Error ? err.message : '读取沙箱拦截记录失败',
+      );
     } finally {
-      if (seq === violationsSeqRef.current) setViolationsLoading(false)
+      if (seq === violationsSeqRef.current) setViolationsLoading(false);
     }
-  }, [cliBridges])
+  }, [cliBridges]);
 
-  const hasLoadedOnceRef = useRef(false)
+  const hasLoadedOnceRef = useRef(false);
 
   useEffect(() => {
-    if (!visible) return
+    if (!visible) return;
     if (!hasLoadedOnceRef.current) {
-      hasLoadedOnceRef.current = true
-      sandboxDirtyRef.current = false
-      void refreshAll({ preserveSandboxDraft: false })
+      hasLoadedOnceRef.current = true;
+      sandboxDirtyRef.current = false;
+      void refreshAll({ preserveSandboxDraft: false });
     } else {
-      void refreshAll({ preserveSandboxDraft: true })
+      void refreshAll({ preserveSandboxDraft: true });
     }
-  }, [visible, refreshAll])
+  }, [visible, refreshAll]);
 
   // Sync rules and prune revoked folders from sandbox draft whenever authorized folders change,
   // including revocations performed while this mounted Advanced tab was hidden.
   const authorizedFoldersFingerprint = useMemo(
     () =>
       JSON.stringify(
-        authorizedFolders.map(f => [f.folder.id, f.access, f.grantedAt] as const),
+        authorizedFolders.map(
+          (f) => [f.folder.id, f.access, f.grantedAt] as const,
+        ),
       ),
     [authorizedFolders],
-  )
+  );
 
   useEffect(() => {
     if (prevFoldersFingerprintRef.current === null) {
-      prevFoldersFingerprintRef.current = authorizedFoldersFingerprint
-      return
+      prevFoldersFingerprintRef.current = authorizedFoldersFingerprint;
+      return;
     }
     if (prevFoldersFingerprintRef.current === authorizedFoldersFingerprint) {
-      return
+      return;
     }
-    prevFoldersFingerprintRef.current = authorizedFoldersFingerprint
+    prevFoldersFingerprintRef.current = authorizedFoldersFingerprint;
 
-    setSandboxDraft(prev => {
-      if (!prev) return prev
-      const nextDenyRead = prev.denyReadFolderIds.filter(id => authorizedFolderIdSet.has(id))
-      const nextDenyWrite = prev.denyWriteFolderIds.filter(id => authorizedFolderIdSet.has(id))
+    setSandboxDraft((prev) => {
+      if (!prev) return prev;
+      const nextDenyRead = prev.denyReadFolderIds.filter((id) =>
+        authorizedFolderIdSet.has(id),
+      );
+      const nextDenyWrite = prev.denyWriteFolderIds.filter((id) =>
+        authorizedFolderIdSet.has(id),
+      );
       if (
         nextDenyRead.length === prev.denyReadFolderIds.length &&
         nextDenyWrite.length === prev.denyWriteFolderIds.length
       ) {
-        return prev
+        return prev;
       }
       return {
         ...prev,
         denyReadFolderIds: nextDenyRead,
         denyWriteFolderIds: nextDenyWrite,
-      }
-    })
-    if (!visible) return
+      };
+    });
+    if (!visible) return;
 
-    let cancelled = false
-    const startRulesSeq = rulesMutationSeqRef.current
-    const startSandboxSeq = sandboxMutationSeqRef.current
+    let cancelled = false;
+    const startRulesSeq = rulesMutationSeqRef.current;
+    const startSandboxSeq = sandboxMutationSeqRef.current;
     void Promise.all([cliSecurity.listRules(), cliSecurity.getSandbox()])
       .then(([nextRules, nextSandbox]) => {
-        if (cancelled) return
+        if (cancelled) return;
         if (rulesMutationSeqRef.current === startRulesSeq) {
-          setRulesData(nextRules)
+          setRulesData(nextRules);
         }
         if (sandboxMutationSeqRef.current === startSandboxSeq) {
-          setSandboxStatus(nextSandbox)
+          setSandboxStatus(nextSandbox);
           if (!sandboxDirtyRef.current) {
-            setSandboxDraft(sandboxConfigToDraft(nextSandbox.configured))
+            setSandboxDraft(sandboxConfigToDraft(nextSandbox.configured));
           }
         }
       })
-      .catch(() => undefined)
+      .catch(() => undefined);
     return () => {
-      cancelled = true
-    }
-  }, [visible, authorizedFoldersFingerprint, authorizedFolderIdSet, cliSecurity])
+      cancelled = true;
+    };
+  }, [
+    visible,
+    authorizedFoldersFingerprint,
+    authorizedFolderIdSet,
+    cliSecurity,
+  ]);
 
   async function handleSelectMode(nextMode: CliPermissionMode) {
-    if (savingMode) return
+    if (savingMode) return;
     if (!modeState || modeLoadError) {
-      report(false, '权限模式尚未加载完成，请稍后重试')
-      return
+      report(false, '权限模式尚未加载完成，请稍后重试');
+      return;
     }
-    const seq = ++modeLoadSeqRef.current
+    const seq = ++modeLoadSeqRef.current;
 
-    setSavingMode(true)
+    setSavingMode(true);
     try {
-      const updated = await cliSecurity.setPermissionMode(nextMode)
+      const updated = await cliSecurity.setPermissionMode(nextMode);
       if (seq === modeLoadSeqRef.current) {
-        setModeState(updated)
-        setModeLoadError(null)
+        setModeState(updated);
+        setModeLoadError(null);
       }
-      onSecurityUpdated?.()
+      onSecurityUpdated?.();
       report(
         true,
         updated.configured === updated.effective
           ? `全局权限模式已设为「${MODE_LABELS[updated.effective]}」`
           : `全局权限模式已保存为「${MODE_LABELS[updated.configured]}」（当前生效「${MODE_LABELS[updated.effective]}」）`,
-      )
+      );
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '保存权限模式失败')
+      report(false, err instanceof Error ? err.message : '保存权限模式失败');
     } finally {
-      setSavingMode(false)
+      setSavingMode(false);
     }
   }
 
@@ -486,11 +544,11 @@ export function CliSecurityPanel({
       targetKind: 'tool',
       toolName: '',
       folderId: authorizedFolders[0]?.folder.id ?? '',
-    })
+    });
   }
 
   function openEditRuleEditor(rule: CliPermissionRule) {
-    if (!rule.editable) return
+    if (!rule.editable) return;
     setRuleEditor({
       mode: 'edit',
       ruleId: rule.id,
@@ -503,31 +561,38 @@ export function CliSecurityPanel({
         rule.target.kind === 'folder'
           ? rule.target.folderId
           : (authorizedFolders[0]?.folder.id ?? ''),
-    })
+    });
   }
 
   async function handleSaveRule() {
-    if (!ruleEditor || ruleBusy || ruleEditor.staleConflict) return
-    const trimmedTool = ruleEditor.toolName.trim()
+    if (!ruleEditor || ruleBusy || ruleEditor.staleConflict) return;
+    const trimmedTool = ruleEditor.toolName.trim();
     if (!trimmedTool) {
-      report(false, '请填写要匹配的工具名称')
-      return
+      report(false, '请填写要匹配的工具名称');
+      return;
     }
     if (ruleEditor.targetKind === 'folder') {
-      if (!ruleEditor.folderId || !authorizedFolderIdSet.has(ruleEditor.folderId)) {
-        report(false, '请先选择一个已授权的文件夹')
-        return
+      if (
+        !ruleEditor.folderId ||
+        !authorizedFolderIdSet.has(ruleEditor.folderId)
+      ) {
+        report(false, '请先选择一个已授权的文件夹');
+        return;
       }
     }
     const ruleInput: CliPermissionRuleInput = {
       effect: ruleEditor.effect,
       target:
         ruleEditor.targetKind === 'folder'
-          ? { kind: 'folder', toolName: trimmedTool, folderId: ruleEditor.folderId }
+          ? {
+              kind: 'folder',
+              toolName: trimmedTool,
+              folderId: ruleEditor.folderId,
+            }
           : { kind: 'tool', toolName: trimmedTool },
-    }
-    setRuleBusy(true)
-    rulesMutationSeqRef.current += 1
+    };
+    setRuleBusy(true);
+    rulesMutationSeqRef.current += 1;
     try {
       const updated = await cliSecurity.changeRule(
         ruleEditor.mode === 'edit' && ruleEditor.ruleId
@@ -542,58 +607,67 @@ export function CliSecurityPanel({
               kind: 'create',
               rule: ruleInput,
             },
-      )
-      rulesMutationSeqRef.current += 1
-      setRulesData(updated)
-      setRuleEditor(null)
-      onSecurityUpdated?.()
-      report(true, ruleEditor.mode === 'edit' ? '权限规则已更新' : '已添加新的权限规则')
+      );
+      rulesMutationSeqRef.current += 1;
+      setRulesData(updated);
+      setRuleEditor(null);
+      onSecurityUpdated?.();
+      report(
+        true,
+        ruleEditor.mode === 'edit' ? '权限规则已更新' : '已添加新的权限规则',
+      );
     } catch (err) {
       if (isRevisionConflictError(err)) {
-        const fresh = await cliSecurity.listRules().catch(() => undefined)
-        if (fresh) setRulesData(fresh)
-        setRuleEditor(prev =>
+        const fresh = await cliSecurity.listRules().catch(() => undefined);
+        if (fresh) setRulesData(fresh);
+        setRuleEditor((prev) =>
           prev
             ? prev.mode === 'edit'
               ? { ...prev, staleConflict: true }
-              : { ...prev, expectedRevision: fresh?.revision ?? prev.expectedRevision }
+              : {
+                  ...prev,
+                  expectedRevision: fresh?.revision ?? prev.expectedRevision,
+                }
             : prev,
-        )
-        report(false, '规则列表已在别处更新，已为你刷新最新规则，请核对后再保存')
+        );
+        report(
+          false,
+          '规则列表已在别处更新，已为你刷新最新规则，请核对后再保存',
+        );
       } else {
-        report(false, err instanceof Error ? err.message : '保存权限规则失败')
+        report(false, err instanceof Error ? err.message : '保存权限规则失败');
       }
     } finally {
-      setRuleBusy(false)
+      setRuleBusy(false);
     }
   }
 
   async function handleDeleteRule(rule: CliPermissionRule) {
-    if (!rule.editable || ruleBusy) return
-    setRuleBusy(true)
-    rulesMutationSeqRef.current += 1
+    if (!rule.editable || ruleBusy) return;
+    setRuleBusy(true);
+    rulesMutationSeqRef.current += 1;
     try {
       const updated = await cliSecurity.changeRule({
         expectedRevision: rulesData.revision,
         kind: 'delete',
         id: rule.id,
-      })
-      rulesMutationSeqRef.current += 1
-      setRulesData(updated)
-      setConfirmDeleteRuleId(undefined)
-      if (ruleEditor?.ruleId === rule.id) setRuleEditor(null)
-      onSecurityUpdated?.()
-      report(true, '已删除该权限规则')
+      });
+      rulesMutationSeqRef.current += 1;
+      setRulesData(updated);
+      setConfirmDeleteRuleId(undefined);
+      if (ruleEditor?.ruleId === rule.id) setRuleEditor(null);
+      onSecurityUpdated?.();
+      report(true, '已删除该权限规则');
     } catch (err) {
       if (isRevisionConflictError(err)) {
-        const fresh = await cliSecurity.listRules().catch(() => undefined)
-        if (fresh) setRulesData(fresh)
-        report(false, '规则版本已变化，已刷新最新列表，请再次确认删除')
+        const fresh = await cliSecurity.listRules().catch(() => undefined);
+        if (fresh) setRulesData(fresh);
+        report(false, '规则版本已变化，已刷新最新列表，请再次确认删除');
       } else {
-        report(false, err instanceof Error ? err.message : '删除权限规则失败')
+        report(false, err instanceof Error ? err.message : '删除权限规则失败');
       }
     } finally {
-      setRuleBusy(false)
+      setRuleBusy(false);
     }
   }
 
@@ -601,32 +675,36 @@ export function CliSecurityPanel({
     field: 'denyReadFolderIds' | 'denyWriteFolderIds',
     folderId: string,
   ) {
-    sandboxDirtyRef.current = true
-    setSandboxDraft(prev => {
-      if (!prev) return prev
-      const current = prev[field]
-      const exists = current.includes(folderId)
+    sandboxDirtyRef.current = true;
+    setSandboxDraft((prev) => {
+      if (!prev) return prev;
+      const current = prev[field];
+      const exists = current.includes(folderId);
       return {
         ...prev,
-        [field]: exists ? current.filter(id => id !== folderId) : [...current, folderId],
-      }
-    })
+        [field]: exists
+          ? current.filter((id) => id !== folderId)
+          : [...current, folderId],
+      };
+    });
   }
 
   async function handleSaveSandbox() {
-    if (!sandboxDraft || savingSandbox) return
-    const parsedDomains = parseDeniedDomains(sandboxDraft.deniedDomainsText)
+    if (!sandboxDraft || savingSandbox) return;
+    const parsedDomains = parseDeniedDomains(sandboxDraft.deniedDomainsText);
     if (parsedDomains.invalid) {
       report(
         false,
         `域名「${parsedDomains.invalid}」格式无效，可填域名、localhost、通配符或带端口地址（如 example.com、*.internal.local:8443）`,
-      )
-      return
+      );
+      return;
     }
-    const validDenyRead = sandboxDraft.denyReadFolderIds.filter(id => authorizedFolderIdSet.has(id))
-    const validDenyWrite = sandboxDraft.denyWriteFolderIds.filter(id =>
+    const validDenyRead = sandboxDraft.denyReadFolderIds.filter((id) =>
       authorizedFolderIdSet.has(id),
-    )
+    );
+    const validDenyWrite = sandboxDraft.denyWriteFolderIds.filter((id) =>
+      authorizedFolderIdSet.has(id),
+    );
     const config: CliSandboxConfig = {
       enabled: sandboxDraft.enabled,
       filesystem: {
@@ -639,49 +717,49 @@ export function CliSecurityPanel({
         deniedDomains: parsedDomains.domains,
       },
       localAccess: sandboxDraft.localAccess,
-    }
-    setSavingSandbox(true)
-    const mutationSeq = ++sandboxMutationSeqRef.current
+    };
+    setSavingSandbox(true);
+    const mutationSeq = ++sandboxMutationSeqRef.current;
     try {
-      const updated = await cliSecurity.configureSandbox(config)
+      const updated = await cliSecurity.configureSandbox(config);
       if (mutationSeq === sandboxMutationSeqRef.current) {
-        sandboxDirtyRef.current = false
-        setSandboxStatus(updated)
-        setSandboxDraft(sandboxConfigToDraft(updated.configured))
+        sandboxDirtyRef.current = false;
+        setSandboxStatus(updated);
+        setSandboxDraft(sandboxConfigToDraft(updated.configured));
       }
-      onSecurityUpdated?.()
+      onSecurityUpdated?.();
       if (updated.state === 'enforced') {
-        report(true, `沙箱配置已保存并生效（${updated.backend}）`)
+        report(true, `沙箱配置已保存并生效（${updated.backend}）`);
       } else if (updated.state === 'disabled') {
-        report(true, '沙箱配置已保存（当前未开启）')
+        report(true, '沙箱配置已保存（当前未开启）');
       } else {
-        report(true, `沙箱配置已保存，但当前系统未强制隔离：${updated.reason}`)
+        report(true, `沙箱配置已保存，但当前系统未强制隔离：${updated.reason}`);
       }
     } catch (err) {
-      report(false, err instanceof Error ? err.message : '保存沙箱配置失败')
+      report(false, err instanceof Error ? err.message : '保存沙箱配置失败');
     } finally {
-      setSavingSandbox(false)
+      setSavingSandbox(false);
     }
   }
 
   async function handleAddFolder() {
-    if (!onChooseAndGrantFolder || folderBusy) return
-    setFolderBusy(true)
+    if (!onChooseAndGrantFolder || folderBusy) return;
+    setFolderBusy(true);
     try {
-      await onChooseAndGrantFolder()
+      await onChooseAndGrantFolder();
     } finally {
-      setFolderBusy(false)
+      setFolderBusy(false);
     }
   }
 
   async function handleRemoveFolder(folderId: string) {
-    if (!onRevokeFolder || folderBusy) return
-    setFolderBusy(true)
+    if (!onRevokeFolder || folderBusy) return;
+    setFolderBusy(true);
     try {
-      await onRevokeFolder(folderId)
-      setConfirmUpgradeFolderId(prev => (prev === folderId ? null : prev))
+      await onRevokeFolder(folderId);
+      setConfirmUpgradeFolderId((prev) => (prev === folderId ? null : prev));
     } finally {
-      setFolderBusy(false)
+      setFolderBusy(false);
     }
   }
 
@@ -689,22 +767,22 @@ export function CliSecurityPanel({
     grant: FolderGrant,
     nextAccess: FolderGrant['access'],
   ) {
-    if (!onUpdateFolderAccess || folderBusy) return
-    setFolderBusy(true)
+    if (!onUpdateFolderAccess || folderBusy) return;
+    setFolderBusy(true);
     try {
-      const ok = await onUpdateFolderAccess(grant.folder, nextAccess)
+      const ok = await onUpdateFolderAccess(grant.folder, nextAccess);
       if (ok !== false) {
-        setConfirmUpgradeFolderId(null)
-        onSecurityUpdated?.()
+        setConfirmUpgradeFolderId(null);
+        onSecurityUpdated?.();
       }
     } finally {
-      setFolderBusy(false)
+      setFolderBusy(false);
     }
   }
 
-  const modeReady = !modeLoadError && Boolean(modeState)
+  const modeReady = !modeLoadError && Boolean(modeState);
   const isAdvancedModeSelected =
-    modeState?.configured === 'acceptEdits' || modeState?.configured === 'off'
+    modeState?.configured === 'acceptEdits' || modeState?.configured === 'off';
 
   return (
     <div className="account-center">
@@ -722,7 +800,11 @@ export function CliSecurityPanel({
       </div>
 
       {banner && (
-        <div className="account-banner" role="status" data-tone={banner.ok ? 'ok' : 'error'}>
+        <div
+          className="account-banner"
+          role="status"
+          data-tone={banner.ok ? 'ok' : 'error'}
+        >
           <span>{banner.text}</span>
           <button
             type="button"
@@ -769,9 +851,13 @@ export function CliSecurityPanel({
                 {MODE_LABELS[modeState.effective]}」。
               </p>
             )}
-            <div className="security-mode-grid" role="radiogroup" aria-label="常用权限模式">
-              {COMMON_MODES.map(item => {
-                const active = modeState.configured === item.id
+            <div
+              className="security-mode-grid"
+              role="radiogroup"
+              aria-label="常用权限模式"
+            >
+              {COMMON_MODES.map((item) => {
+                const active = modeState.configured === item.id;
                 return (
                   <button
                     key={item.id}
@@ -784,15 +870,18 @@ export function CliSecurityPanel({
                     <strong>{item.label}</strong>
                     <small>{item.desc}</small>
                   </button>
-                )
+                );
               })}
             </div>
 
-            <details className="security-advanced" open={isAdvancedModeSelected}>
+            <details
+              className="security-advanced"
+              open={isAdvancedModeSelected}
+            >
               <summary>高级模式（自动接受编辑 / 关闭自动拦截）</summary>
               <div className="security-mode-grid">
-                {ADVANCED_MODES.map(item => {
-                  const active = modeState.configured === item.id
+                {ADVANCED_MODES.map((item) => {
+                  const active = modeState.configured === item.id;
                   return (
                     <button
                       key={item.id}
@@ -805,7 +894,7 @@ export function CliSecurityPanel({
                       <strong>{item.label}</strong>
                       <small>{item.desc}</small>
                     </button>
-                  )
+                  );
                 })}
               </div>
             </details>
@@ -834,12 +923,13 @@ export function CliSecurityPanel({
           <p className="account-hint">还没有持久化规则。</p>
         ) : (
           <div className="provider-list">
-            {rulesData.rules.map(rule => {
-              const confirmingDelete = confirmDeleteRuleId === rule.id
+            {rulesData.rules.map((rule) => {
+              const confirmingDelete = confirmDeleteRuleId === rule.id;
               const folderLabel =
                 rule.target.kind === 'folder'
-                  ? folderNameById.get(rule.target.folderId) ?? rule.target.folderId
-                  : undefined
+                  ? (folderNameById.get(rule.target.folderId) ??
+                    rule.target.folderId)
+                  : undefined;
               return (
                 <div key={rule.id} className="provider-item">
                   <div className="provider-item-head">
@@ -847,10 +937,14 @@ export function CliSecurityPanel({
                       {EFFECT_LABELS[rule.effect]}
                     </span>
                     <strong className="truncate">{rule.target.toolName}</strong>
-                    <small className="ml-auto">{SOURCE_LABELS[rule.source]}</small>
+                    <small className="ml-auto">
+                      {SOURCE_LABELS[rule.source]}
+                    </small>
                   </div>
                   <small className="truncate">
-                    {folderLabel ? `限定文件夹：@${folderLabel}` : '适用范围：全部位置'}
+                    {folderLabel
+                      ? `限定文件夹：@${folderLabel}`
+                      : '适用范围：全部位置'}
                     {!rule.editable ? ' · 只读' : ''}
                   </small>
                   {rule.editable && (
@@ -895,7 +989,7 @@ export function CliSecurityPanel({
                     </div>
                   )}
                 </div>
-              )
+              );
             })}
           </div>
         )}
@@ -903,7 +997,9 @@ export function CliSecurityPanel({
         {ruleEditor && (
           <div className="provider-editor">
             <div className="account-card-head">
-              <strong>{ruleEditor.mode === 'create' ? '新增权限规则' : '编辑权限规则'}</strong>
+              <strong>
+                {ruleEditor.mode === 'create' ? '新增权限规则' : '编辑权限规则'}
+              </strong>
               <button
                 type="button"
                 className="icon-xs ml-auto"
@@ -922,9 +1018,11 @@ export function CliSecurityPanel({
                     type="button"
                     className="mini-btn primary-soft"
                     onClick={() => {
-                      const latest = rulesData.rules.find(r => r.id === ruleEditor.ruleId)
-                      if (latest && latest.editable) openEditRuleEditor(latest)
-                      else setRuleEditor(null)
+                      const latest = rulesData.rules.find(
+                        (r) => r.id === ruleEditor.ruleId,
+                      );
+                      if (latest?.editable) openEditRuleEditor(latest);
+                      else setRuleEditor(null);
                     }}
                   >
                     加载最新规则
@@ -938,9 +1036,14 @@ export function CliSecurityPanel({
               <select
                 value={ruleEditor.effect}
                 disabled={ruleBusy || ruleEditor.staleConflict}
-                onChange={e =>
-                  setRuleEditor(prev =>
-                    prev ? { ...prev, effect: e.target.value as CliPermissionRuleEffect } : prev,
+                onChange={(e) =>
+                  setRuleEditor((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          effect: e.target.value as CliPermissionRuleEffect,
+                        }
+                      : prev,
                   )
                 }
               >
@@ -958,8 +1061,10 @@ export function CliSecurityPanel({
                 placeholder="例如 bash、write_file、edit_file"
                 value={ruleEditor.toolName}
                 disabled={ruleBusy || ruleEditor.staleConflict}
-                onChange={e =>
-                  setRuleEditor(prev => (prev ? { ...prev, toolName: e.target.value } : prev))
+                onChange={(e) =>
+                  setRuleEditor((prev) =>
+                    prev ? { ...prev, toolName: e.target.value } : prev,
+                  )
                 }
               />
             </label>
@@ -969,13 +1074,16 @@ export function CliSecurityPanel({
               <select
                 value={ruleEditor.targetKind}
                 disabled={ruleBusy || ruleEditor.staleConflict}
-                onChange={e =>
-                  setRuleEditor(prev =>
+                onChange={(e) =>
+                  setRuleEditor((prev) =>
                     prev
                       ? {
                           ...prev,
                           targetKind: e.target.value as 'tool' | 'folder',
-                          folderId: prev.folderId || authorizedFolders[0]?.folder.id || '',
+                          folderId:
+                            prev.folderId ||
+                            authorizedFolders[0]?.folder.id ||
+                            '',
                         }
                       : prev,
                   )
@@ -986,18 +1094,20 @@ export function CliSecurityPanel({
               </select>
             </label>
 
-            {ruleEditor.targetKind === 'folder' && (
-              authorizedFolders.length > 0 ? (
+            {ruleEditor.targetKind === 'folder' &&
+              (authorizedFolders.length > 0 ? (
                 <label>
                   已授权文件夹
                   <select
                     value={ruleEditor.folderId}
                     disabled={ruleBusy || ruleEditor.staleConflict}
-                    onChange={e =>
-                      setRuleEditor(prev => (prev ? { ...prev, folderId: e.target.value } : prev))
+                    onChange={(e) =>
+                      setRuleEditor((prev) =>
+                        prev ? { ...prev, folderId: e.target.value } : prev,
+                      )
                     }
                   >
-                    {authorizedFolders.map(grant => (
+                    {authorizedFolders.map((grant) => (
                       <option key={grant.folder.id} value={grant.folder.id}>
                         @{grant.folder.name}
                       </option>
@@ -1008,8 +1118,7 @@ export function CliSecurityPanel({
                 <p className="account-hint">
                   还没有已授权的文件夹，请先在下方授权文件夹后再按目录创建规则。
                 </p>
-              )
-            )}
+              ))}
 
             <div className="account-actions justify-end">
               <button
@@ -1055,12 +1164,17 @@ export function CliSecurityPanel({
             )}
           </div>
           {authorizedFolders.length === 0 ? (
-            <p className="account-hint">还没有已授权的文件夹，可通过上方按钮或直接拖入目录授权。</p>
+            <p className="account-hint">
+              还没有已授权的文件夹，可通过上方按钮或直接拖入目录授权。
+            </p>
           ) : (
             <div className="provider-list">
-              {authorizedFolders.map(grant => {
-                const shortTag = grant.folder.id.replace(/^folder-/u, '').slice(0, 6)
-                const confirmingUpgrade = confirmUpgradeFolderId === grant.folder.id
+              {authorizedFolders.map((grant) => {
+                const shortTag = grant.folder.id
+                  .replace(/^folder-/u, '')
+                  .slice(0, 6);
+                const confirmingUpgrade =
+                  confirmUpgradeFolderId === grant.folder.id;
                 return (
                   <div className="provider-item" key={grant.folder.id}>
                     <div className="provider-item-head">
@@ -1070,7 +1184,9 @@ export function CliSecurityPanel({
                       <span className="provider-badge">
                         {grant.access === 'read-write' ? '读写' : '只读'}
                       </span>
-                      <small className="ml-auto">{grant.grantedAt.slice(0, 10)}</small>
+                      <small className="ml-auto">
+                        {grant.grantedAt.slice(0, 10)}
+                      </small>
                     </div>
                     <div className="account-actions">
                       {onUpdateFolderAccess &&
@@ -1081,7 +1197,12 @@ export function CliSecurityPanel({
                                 type="button"
                                 className="mini-btn primary-soft"
                                 disabled={folderBusy}
-                                onClick={() => void handleChangeFolderAccess(grant, 'read-write')}
+                                onClick={() =>
+                                  void handleChangeFolderAccess(
+                                    grant,
+                                    'read-write',
+                                  )
+                                }
                               >
                                 确认升级读写
                               </button>
@@ -1099,7 +1220,9 @@ export function CliSecurityPanel({
                               type="button"
                               className="mini-btn"
                               disabled={folderBusy}
-                              onClick={() => setConfirmUpgradeFolderId(grant.folder.id)}
+                              onClick={() =>
+                                setConfirmUpgradeFolderId(grant.folder.id)
+                              }
                             >
                               升级为读写
                             </button>
@@ -1109,7 +1232,9 @@ export function CliSecurityPanel({
                             type="button"
                             className="mini-btn"
                             disabled={folderBusy}
-                            onClick={() => void handleChangeFolderAccess(grant, 'read')}
+                            onClick={() =>
+                              void handleChangeFolderAccess(grant, 'read')
+                            }
                           >
                             改为只读
                           </button>
@@ -1119,14 +1244,16 @@ export function CliSecurityPanel({
                           type="button"
                           className="mini-btn ml-auto"
                           disabled={folderBusy}
-                          onClick={() => void handleRemoveFolder(grant.folder.id)}
+                          onClick={() =>
+                            void handleRemoveFolder(grant.folder.id)
+                          }
                         >
                           撤销
                         </button>
                       )}
                     </div>
                   </div>
-                )
+                );
               })}
             </div>
           )}
@@ -1188,15 +1315,19 @@ export function CliSecurityPanel({
                 type="checkbox"
                 checked={sandboxDraft.enabled}
                 disabled={savingSandbox}
-                onChange={e => {
-                  sandboxDirtyRef.current = true
-                  const enabled = e.target.checked
-                  setSandboxDraft(prev => (prev ? { ...prev, enabled } : prev))
+                onChange={(e) => {
+                  sandboxDirtyRef.current = true;
+                  const enabled = e.target.checked;
+                  setSandboxDraft((prev) =>
+                    prev ? { ...prev, enabled } : prev,
+                  );
                 }}
               />
               <span>
                 启用系统级沙箱
-                {sandboxStatus?.state === 'unsupported' ? '（当前系统不支持强制隔离）' : ''}
+                {sandboxStatus?.state === 'unsupported'
+                  ? '（当前系统不支持强制隔离）'
+                  : ''}
               </span>
             </label>
 
@@ -1205,13 +1336,15 @@ export function CliSecurityPanel({
               <select
                 value={sandboxDraft.fsMode}
                 disabled={savingSandbox}
-                onChange={e => {
-                  sandboxDirtyRef.current = true
-                  const fsMode = e.target.value as CliSandboxFilesystemMode
-                  setSandboxDraft(prev => (prev ? { ...prev, fsMode } : prev))
+                onChange={(e) => {
+                  sandboxDirtyRef.current = true;
+                  const fsMode = e.target.value as CliSandboxFilesystemMode;
+                  setSandboxDraft((prev) =>
+                    prev ? { ...prev, fsMode } : prev,
+                  );
                 }}
               >
-                {FS_MODE_OPTIONS.map(opt => (
+                {FS_MODE_OPTIONS.map((opt) => (
                   <option key={opt.id} value={opt.id}>
                     {opt.label}
                   </option>
@@ -1224,14 +1357,22 @@ export function CliSecurityPanel({
                 <div className="sandbox-folder-group">
                   <small>禁止读取的已授权文件夹</small>
                   <div className="sandbox-folder-checks">
-                    {authorizedFolders.map(grant => (
-                      <label key={`deny-read-${grant.folder.id}`} className="account-check">
+                    {authorizedFolders.map((grant) => (
+                      <label
+                        key={`deny-read-${grant.folder.id}`}
+                        className="account-check"
+                      >
                         <input
                           type="checkbox"
-                          checked={sandboxDraft.denyReadFolderIds.includes(grant.folder.id)}
+                          checked={sandboxDraft.denyReadFolderIds.includes(
+                            grant.folder.id,
+                          )}
                           disabled={savingSandbox}
                           onChange={() =>
-                            toggleSandboxFolderList('denyReadFolderIds', grant.folder.id)
+                            toggleSandboxFolderList(
+                              'denyReadFolderIds',
+                              grant.folder.id,
+                            )
                           }
                         />
                         <span>@{grant.folder.name}</span>
@@ -1242,14 +1383,22 @@ export function CliSecurityPanel({
                 <div className="sandbox-folder-group">
                   <small>禁止写入的已授权文件夹</small>
                   <div className="sandbox-folder-checks">
-                    {authorizedFolders.map(grant => (
-                      <label key={`deny-write-${grant.folder.id}`} className="account-check">
+                    {authorizedFolders.map((grant) => (
+                      <label
+                        key={`deny-write-${grant.folder.id}`}
+                        className="account-check"
+                      >
                         <input
                           type="checkbox"
-                          checked={sandboxDraft.denyWriteFolderIds.includes(grant.folder.id)}
+                          checked={sandboxDraft.denyWriteFolderIds.includes(
+                            grant.folder.id,
+                          )}
                           disabled={savingSandbox}
                           onChange={() =>
-                            toggleSandboxFolderList('denyWriteFolderIds', grant.folder.id)
+                            toggleSandboxFolderList(
+                              'denyWriteFolderIds',
+                              grant.folder.id,
+                            )
                           }
                         />
                         <span>@{grant.folder.name}</span>
@@ -1265,10 +1414,12 @@ export function CliSecurityPanel({
               <select
                 value={sandboxDraft.networkMode}
                 disabled={savingSandbox}
-                onChange={e => {
-                  sandboxDirtyRef.current = true
-                  const networkMode = e.target.value as CliSandboxNetworkMode
-                  setSandboxDraft(prev => (prev ? { ...prev, networkMode } : prev))
+                onChange={(e) => {
+                  sandboxDirtyRef.current = true;
+                  const networkMode = e.target.value as CliSandboxNetworkMode;
+                  setSandboxDraft((prev) =>
+                    prev ? { ...prev, networkMode } : prev,
+                  );
                 }}
               >
                 <option value="deny">拒绝外网访问</option>
@@ -1284,10 +1435,12 @@ export function CliSecurityPanel({
                 placeholder="逗号分隔，例如 example.com, localhost:8080, *.internal.local:8443"
                 value={sandboxDraft.deniedDomainsText}
                 disabled={savingSandbox}
-                onChange={e => {
-                  sandboxDirtyRef.current = true
-                  const deniedDomainsText = e.target.value
-                  setSandboxDraft(prev => (prev ? { ...prev, deniedDomainsText } : prev))
+                onChange={(e) => {
+                  sandboxDirtyRef.current = true;
+                  const deniedDomainsText = e.target.value;
+                  setSandboxDraft((prev) =>
+                    prev ? { ...prev, deniedDomainsText } : prev,
+                  );
                 }}
               />
             </label>
@@ -1297,10 +1450,12 @@ export function CliSecurityPanel({
               <select
                 value={sandboxDraft.localAccess}
                 disabled={savingSandbox}
-                onChange={e => {
-                  sandboxDirtyRef.current = true
-                  const localAccess = e.target.value as 'open' | 'restricted'
-                  setSandboxDraft(prev => (prev ? { ...prev, localAccess } : prev))
+                onChange={(e) => {
+                  sandboxDirtyRef.current = true;
+                  const localAccess = e.target.value as 'open' | 'restricted';
+                  setSandboxDraft((prev) =>
+                    prev ? { ...prev, localAccess } : prev,
+                  );
                 }}
               >
                 <option value="restricted">受限（仅限必要本机服务）</option>
@@ -1324,9 +1479,13 @@ export function CliSecurityPanel({
         {cliBridges && (
           <details
             className="security-advanced"
-            onToggle={e => {
-              if (e.currentTarget.open && !violationsLoaded && !violationsLoading) {
-                void loadViolations()
+            onToggle={(e) => {
+              if (
+                e.currentTarget.open &&
+                !violationsLoaded &&
+                !violationsLoading
+              ) {
+                void loadViolations();
               }
             }}
           >
@@ -1342,7 +1501,8 @@ export function CliSecurityPanel({
                   disabled={violationsLoading}
                   onClick={() => void loadViolations()}
                 >
-                  <RefreshCw size={12} /> {violationsLoading ? '刷新中…' : '刷新'}
+                  <RefreshCw size={12} />{' '}
+                  {violationsLoading ? '刷新中…' : '刷新'}
                 </button>
               </div>
               {violationsError ? (
@@ -1351,12 +1511,17 @@ export function CliSecurityPanel({
                 <small>暂无沙箱拦截记录。</small>
               ) : (
                 <div className="provider-list">
-                  {violations.map(v => (
+                  {violations.map((v) => (
                     <div key={v.sequence} className="account-row">
-                      <span className="provider-badge">{VIOLATION_OP_LABELS[v.operation]}</span>
+                      <span className="provider-badge">
+                        {VIOLATION_OP_LABELS[v.operation]}
+                      </span>
                       <small>
-                        {VIOLATION_TARGET_LABELS[v.target]} · {VIOLATION_SOURCE_LABELS[v.source]} ·{' '}
-                        {new Date(v.timestampMs).toLocaleTimeString('zh-CN', { hour12: false })}
+                        {VIOLATION_TARGET_LABELS[v.target]} ·{' '}
+                        {VIOLATION_SOURCE_LABELS[v.source]} ·{' '}
+                        {new Date(v.timestampMs).toLocaleTimeString('zh-CN', {
+                          hour12: false,
+                        })}
                       </small>
                     </div>
                   ))}
@@ -1367,5 +1532,5 @@ export function CliSecurityPanel({
         )}
       </div>
     </div>
-  )
+  );
 }

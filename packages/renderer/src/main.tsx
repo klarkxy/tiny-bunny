@@ -1,6 +1,3 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { createRoot } from 'react-dom/client'
-import { ArrowLeft, Blocks, LayoutGrid, PanelRight, Rabbit, RefreshCw, Settings2 } from 'lucide-react'
 import type {
   AgentStatus,
   AttachmentRef,
@@ -21,111 +18,124 @@ import type {
   MiniApp,
   PluginSelection,
   QueuedMessage,
-  Settings as SettingsData,
   SettingsChange,
+  Settings as SettingsData,
   ShellState,
   Task,
   TurnOverConfirmation,
   TurnOverResult,
-} from '@tiny-bunny/shared-contract'
-import { Composer, Feed, Request, type RequestResolution } from './Chat'
-import { CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels'
+} from '@tiny-bunny/shared-contract';
+import {
+  ArrowLeft,
+  Blocks,
+  LayoutGrid,
+  PanelRight,
+  Rabbit,
+  RefreshCw,
+  Settings2,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Composer, Feed, Request, type RequestResolution } from './Chat';
+import { CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels';
 import {
   Board,
-  MiniAppSurface,
-  Settings,
   type HistoryJumpOutcome,
   type HistoryLocateResult,
-} from './Panels'
-import { normalizeCommandName } from './SlashMenu'
+  MiniAppSurface,
+  Settings,
+} from './Panels';
+import { normalizeCommandName } from './SlashMenu';
 import {
   applyCoreEvents,
+  type CoreEventBatcher,
   createCoreEventBatcher,
   ensureDetail,
-  type CoreEventBatcher,
-} from './streaming-events'
-import './style.css'
+} from './streaming-events';
+import './style.css';
 
-type LayoutMode = 'narrow' | 'expanded' | 'desk'
+type LayoutMode = 'narrow' | 'expanded' | 'desk';
 
 interface BunnyShellHost {
-  setLayoutMode(mode: LayoutMode): void
-  resolveDroppedFiles(files: readonly File[]): Promise<readonly FolderRef[]>
+  setLayoutMode(mode: LayoutMode): void;
+  resolveDroppedFiles(files: readonly File[]): Promise<readonly FolderRef[]>;
 }
 
 declare global {
   interface Window {
-    tinyBunny?: BunnyBridge
-    tinyBunnyShell?: BunnyShellHost
+    tinyBunny?: BunnyBridge;
+    tinyBunnyShell?: BunnyShellHost;
   }
 }
 
-const IDLE_STATUS: AgentStatus = { state: 'idle', label: '我在' }
-const EMPTY_MESSAGES: readonly ChatMessage[] = []
-const EMPTY_ATTACHMENTS: readonly AttachmentRef[] = []
-const EMPTY_FOLDERS: readonly FolderRef[] = []
+const IDLE_STATUS: AgentStatus = { state: 'idle', label: '我在' };
+const EMPTY_MESSAGES: readonly ChatMessage[] = [];
+const EMPTY_ATTACHMENTS: readonly AttachmentRef[] = [];
+const EMPTY_FOLDERS: readonly FolderRef[] = [];
 
 function extractMessageIdFromHistoryEntryId(
   entryId: string,
   segmentId: string,
 ): string | undefined {
-  const prefix = `hist-${segmentId}-`
-  if (!entryId.startsWith(prefix)) return undefined
-  let remainder = entryId.slice(prefix.length)
+  const prefix = `hist-${segmentId}-`;
+  if (!entryId.startsWith(prefix)) return undefined;
+  let remainder = entryId.slice(prefix.length);
   if (remainder.endsWith('-term')) {
-    remainder = remainder.slice(0, -'-term'.length)
+    remainder = remainder.slice(0, -'-term'.length);
   }
-  return remainder.length > 0 ? remainder : undefined
+  return remainder.length > 0 ? remainder : undefined;
 }
-const EMPTY_QUEUE: readonly QueuedMessage[] = []
-const EMPTY_PLUGINS: readonly PluginSelection[] = []
+const EMPTY_QUEUE: readonly QueuedMessage[] = [];
+const EMPTY_PLUGINS: readonly PluginSelection[] = [];
 
-let requestNumber = 0
+let requestNumber = 0;
 const nextRequestId = () =>
   typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
-    : `req-${Date.now()}-${++requestNumber}`
+    : `req-${Date.now()}-${++requestNumber}`;
 
 function toConversationKey(targetAppId?: string): string {
-  return targetAppId ? `miniapp:${targetAppId}` : 'bunny'
+  return targetAppId ? `miniapp:${targetAppId}` : 'bunny';
 }
 
 function toMiniAppDraftKey(rawAppOrConversationId: string): string {
   return rawAppOrConversationId.startsWith('miniapp:')
     ? rawAppOrConversationId
-    : toConversationKey(rawAppOrConversationId)
+    : toConversationKey(rawAppOrConversationId);
 }
 
 function parseQueueRevision(revision: string): number | undefined {
-  const match = /(\d+)$/.exec(revision.trim())
-  if (!match) return undefined
-  const num = Number(match[1])
-  return Number.isSafeInteger(num) ? num : undefined
+  const match = /(\d+)$/.exec(revision.trim());
+  if (!match) return undefined;
+  const num = Number(match[1]);
+  return Number.isSafeInteger(num) ? num : undefined;
 }
 
 function dedupeById<T extends { id: string }>(
   existing: readonly T[],
   incoming: readonly T[],
 ): readonly T[] {
-  if (incoming.length === 0) return existing
-  const map = new Map<string, T>()
-  for (const item of existing) map.set(item.id, item)
-  for (const item of incoming) map.set(item.id, item)
-  return [...map.values()]
+  if (incoming.length === 0) return existing;
+  const map = new Map<string, T>();
+  for (const item of existing) map.set(item.id, item);
+  for (const item of incoming) map.set(item.id, item);
+  return [...map.values()];
 }
 
-function formatTurnOverFailure(code: Extract<TurnOverResult, { status: 'failed' }>['code']): string {
+function formatTurnOverFailure(
+  code: Extract<TurnOverResult, { status: 'failed' }>['code'],
+): string {
   switch (code) {
     case 'busy':
-      return '当前回复还在进行中，已为你保留全部对话、草稿和排队消息，请等完成或停止后再试。'
+      return '当前回复还在进行中，已为你保留全部对话、草稿和排队消息，请等完成或停止后再试。';
     case 'confirmation-expired':
-      return '翻篇确认已过期，已为你保留当前内容，请再点一次确认翻篇。'
+      return '翻篇确认已过期，已为你保留当前内容，请再点一次确认翻篇。';
     case 'stale-segment':
-      return '页面状态刚刚更新，已为你保留当前内容，请重新确认翻篇。'
+      return '页面状态刚刚更新，已为你保留当前内容，请重新确认翻篇。';
     case 'runtime-unavailable':
-      return '核心服务暂不可用，已为你保留全部对话、草稿和排队消息，请稍后再试。'
+      return '核心服务暂不可用，已为你保留全部对话、草稿和排队消息，请稍后再试。';
     case 'reset-failed':
-      return '重置上下文未成功，已为你保留全部对话、草稿和排队消息，可稍后重试。'
+      return '重置上下文未成功，已为你保留全部对话、草稿和排队消息，可稍后重试。';
   }
 }
 
@@ -144,23 +154,26 @@ function formatCompactionResult(result: CompactionResult): string {
         1,
         Math.min(
           99,
-          Math.round(((result.beforeTokens - result.afterTokens) / result.beforeTokens) * 100),
+          Math.round(
+            ((result.beforeTokens - result.afterTokens) / result.beforeTokens) *
+              100,
+          ),
         ),
-      )
-      return `上下文压缩完成，节省约 ${pct}% 空间`
+      );
+      return `上下文压缩完成，节省约 ${pct}% 空间`;
     }
-    return '上下文压缩完成'
+    return '上下文压缩完成';
   }
   if (result.status === 'not-needed') {
-    return '当前上下文还很精简，暂不需要压缩'
+    return '当前上下文还很精简，暂不需要压缩';
   }
   switch (result.code) {
     case 'busy':
-      return '当前正在回复中，请等完成或停止后再压缩上下文'
+      return '当前正在回复中，请等完成或停止后再压缩上下文';
     case 'runtime-unavailable':
-      return '核心服务暂不可用，稍后再试压缩上下文'
+      return '核心服务暂不可用，稍后再试压缩上下文';
     case 'compaction-failed':
-      return '压缩上下文未成功，原有对话均已保留'
+      return '压缩上下文未成功，原有对话均已保留';
   }
 }
 
@@ -175,14 +188,18 @@ const emptyLiveSettings: SettingsData = {
     providers: [],
   },
   connections: [],
-  files: { folders: [], confirmOriginalChanges: true, isolateRepositories: true },
+  files: {
+    folders: [],
+    confirmOriginalChanges: true,
+    isolateRepositories: true,
+  },
   preferences: {
     theme: 'system',
     keepInTray: true,
     history: { searchable: true, content: 'user-and-final' },
     telemetry: false,
   },
-}
+};
 
 const emptyLiveShell: ShellState = {
   mode: { kind: 'bunny' },
@@ -197,14 +214,14 @@ const emptyLiveShell: ShellState = {
   cards: [],
   notices: [],
   settings: emptyLiveSettings,
-}
+};
 
 function appNameFromState(state: ShellState, id: string): string {
-  return state.board.miniapps.find(a => a.id === id)?.name ?? 'Bunny'
+  return state.board.miniapps.find((a) => a.id === id)?.name ?? 'Bunny';
 }
 
 function projectHistory(entries: readonly HistoryEntry[], state: ShellState) {
-  return entries.map(item => ({
+  return entries.map((item) => ({
     text: item.text,
     who:
       item.role === 'user'
@@ -212,7 +229,7 @@ function projectHistory(entries: readonly HistoryEntry[], state: ShellState) {
         : item.source.kind === 'bunny'
           ? 'Bunny'
           : appNameFromState(state, item.source.appId),
-  }))
+  }));
 }
 
 function BridgeUnavailableView() {
@@ -224,250 +241,284 @@ function BridgeUnavailableView() {
         </span>
         <strong className="brand">Tiny Bunny</strong>
         <p>
-          未检测到桌面运行桥接（<code>window.tinyBunny</code>）。请通过 Tiny Bunny Electron
-          桌面端启动应用，而非直接在普通浏览器打开静态页面。
+          未检测到桌面运行桥接（<code>window.tinyBunny</code>）。请通过 Tiny
+          Bunny Electron 桌面端启动应用，而非直接在普通浏览器打开静态页面。
         </p>
       </section>
     </main>
-  )
+  );
 }
 
 function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const shellHost = useMemo<BunnyShellHost | undefined>(
     () => (typeof window !== 'undefined' ? window.tinyBunnyShell : undefined),
     [],
-  )
-  const [liveShell, setLiveShell] = useState<ShellState>(emptyLiveShell)
-  const [coreDisconnected, setCoreDisconnected] = useState(false)
-  const [reconnectSeq, setReconnectSeq] = useState(0)
-  const [appId, setAppId] = useState<string>()
-  const [panel, setPanel] = useState<BoardTab | 'settings'>()
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
-  const [chatDrawer, setChatDrawer] = useState<CliChatDrawerTab | null>(null)
-  const [slashCommands, setSlashCommands] = useState<readonly CliSlashCommand[]>([])
-  const [slashCommandsLoading, setSlashCommandsLoading] = useState(false)
-  const [slashCommandsStatus, setSlashCommandsStatus] = useState<'loading' | 'ready' | 'error'>(
-    'loading',
-  )
-  const [composerFocusSeq, setComposerFocusSeq] = useState(0)
-  const slashLoadSeqRef = useRef(0)
+  );
+  const [liveShell, setLiveShell] = useState<ShellState>(emptyLiveShell);
+  const [coreDisconnected, setCoreDisconnected] = useState(false);
+  const [reconnectSeq, setReconnectSeq] = useState(0);
+  const [appId, setAppId] = useState<string>();
+  const [panel, setPanel] = useState<BoardTab | 'settings'>();
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [chatDrawer, setChatDrawer] = useState<CliChatDrawerTab | null>(null);
+  const [slashCommands, setSlashCommands] = useState<
+    readonly CliSlashCommand[]
+  >([]);
+  const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
+  const [slashCommandsStatus, setSlashCommandsStatus] = useState<
+    'loading' | 'ready' | 'error'
+  >('loading');
+  const [composerFocusSeq, setComposerFocusSeq] = useState(0);
+  const slashLoadSeqRef = useRef(0);
 
   const show = useCallback((next?: BoardTab | 'settings') => {
-    setPanel(next)
-    if (next) setChatDrawer(null)
-    if (next !== 'tasks') setSelectedTaskId(null)
-  }, [])
+    setPanel(next);
+    if (next) setChatDrawer(null);
+    if (next !== 'tasks') setSelectedTaskId(null);
+  }, []);
 
   const openChatDrawer = useCallback((next: CliChatDrawerTab | null) => {
-    setChatDrawer(next)
-    if (next) setPanel(undefined)
-  }, [])
+    setChatDrawer(next);
+    if (next) setPanel(undefined);
+  }, []);
 
-  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [pendingAttachments, setPendingAttachments] = useState<
     Record<string, readonly AttachmentRef[]>
-  >({})
-  const [pendingFolders, setPendingFolders] = useState<Record<string, readonly FolderRef[]>>({})
-  const [deliveryModes, setDeliveryModes] = useState<Record<string, 'steer' | 'enqueue'>>({})
-  const [queues, setQueues] = useState<Record<string, ConversationQueue>>({})
-  const [turnOverErrors, setTurnOverErrors] = useState<Record<string, string>>({})
+  >({});
+  const [pendingFolders, setPendingFolders] = useState<
+    Record<string, readonly FolderRef[]>
+  >({});
+  const [deliveryModes, setDeliveryModes] = useState<
+    Record<string, 'steer' | 'enqueue'>
+  >({});
+  const [queues, setQueues] = useState<Record<string, ConversationQueue>>({});
+  const [turnOverErrors, setTurnOverErrors] = useState<Record<string, string>>(
+    {},
+  );
   const [turnOverConfirmations, setTurnOverConfirmations] = useState<
     Record<string, TurnOverConfirmation>
-  >({})
-  const [history, setHistory] = useState<{ who: string; text: string }[]>([])
+  >({});
+  const [history, setHistory] = useState<{ who: string; text: string }[]>([]);
   const [historyPage, setHistoryPage] = useState<HistorySearchPage>({
     items: [],
     hasMore: false,
     totalMatched: 0,
-  })
+  });
   const committedHistoryRef = useRef<{
-    readonly page: HistorySearchPage
-    readonly query: string
-    readonly options?: HistorySearchOptions
-  } | null>(null)
-  const latestHistoryRequestRef = useRef<{ query: string; options?: HistorySearchOptions }>({
+    readonly page: HistorySearchPage;
+    readonly query: string;
+    readonly options?: HistorySearchOptions;
+  } | null>(null);
+  const latestHistoryRequestRef = useRef<{
+    query: string;
+    options?: HistorySearchOptions;
+  }>({
     query: '',
-  })
-  const [historyLoadingMore, setHistoryLoadingMore] = useState(false)
-  const [historyQueryPending, setHistoryQueryPending] = useState(false)
-  const historyQueryPendingRef = useRef(false)
-  historyQueryPendingRef.current = historyQueryPending
-  const [historyError, setHistoryError] = useState<string | null>(null)
-  const [focusedMessageId, setFocusedMessageId] = useState<string | null>(null)
-  const focusedMessageIdRef = useRef<string | null>(null)
-  focusedMessageIdRef.current = focusedMessageId
-  const scrolledFocusedIdRef = useRef<string | null>(null)
-  const historyBootstrappedRef = useRef(false)
-  const [answers, setAnswers] = useState<Record<string, string>>({})
-  const [toast, notify] = useState('')
-  const [preview, toggle] = useState(false)
-  const [handled, markHandled] = useState<string[]>([])
-  const [submittingCardId, setSubmittingCardId] = useState<string>()
-  const [allowAlwaysByCardId, setAllowAlwaysByCardId] = useState<Record<string, boolean>>({})
-  const feed = useRef<HTMLDivElement>(null)
-  const scrollFrameRef = useRef<number | null>(null)
-  const eventBatcherRef = useRef<CoreEventBatcher | null>(null)
-  const shellRef = useRef<ShellState>(liveShell)
-  const queuesRef = useRef<Record<string, ConversationQueue>>(queues)
-  const turnOverConfirmationsRef =
-    useRef<Record<string, TurnOverConfirmation>>(turnOverConfirmations)
-  const historySearchSeq = useRef(0)
-  const navigationSeqRef = useRef(0)
-  const tasksVersionRef = useRef(0)
-  const libraryVersionRef = useRef(0)
+  });
+  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
+  const [historyQueryPending, setHistoryQueryPending] = useState(false);
+  const historyQueryPendingRef = useRef(false);
+  historyQueryPendingRef.current = historyQueryPending;
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [focusedMessageId, setFocusedMessageId] = useState<string | null>(null);
+  const focusedMessageIdRef = useRef<string | null>(null);
+  focusedMessageIdRef.current = focusedMessageId;
+  const scrolledFocusedIdRef = useRef<string | null>(null);
+  const historyBootstrappedRef = useRef(false);
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [toast, notify] = useState('');
+  const [preview, toggle] = useState(false);
+  const [handled, markHandled] = useState<string[]>([]);
+  const [submittingCardId, setSubmittingCardId] = useState<string>();
+  const [allowAlwaysByCardId, setAllowAlwaysByCardId] = useState<
+    Record<string, boolean>
+  >({});
+  const feed = useRef<HTMLDivElement>(null);
+  const scrollFrameRef = useRef<number | null>(null);
+  const eventBatcherRef = useRef<CoreEventBatcher | null>(null);
+  const shellRef = useRef<ShellState>(liveShell);
+  const queuesRef = useRef<Record<string, ConversationQueue>>(queues);
+  const turnOverConfirmationsRef = useRef<Record<string, TurnOverConfirmation>>(
+    turnOverConfirmations,
+  );
+  const historySearchSeq = useRef(0);
+  const navigationSeqRef = useRef(0);
+  const tasksVersionRef = useRef(0);
+  const libraryVersionRef = useRef(0);
   const autoArtifactDraftsRef = useRef<
     Record<string, { readonly artifactId: string; readonly text: string }>
-  >({})
-  const autoArtifactAttachmentIdsRef = useRef<Record<string, string>>({})
-  shellRef.current = liveShell
-  queuesRef.current = queues
-  turnOverConfirmationsRef.current = turnOverConfirmations
+  >({});
+  const autoArtifactAttachmentIdsRef = useRef<Record<string, string>>({});
+  shellRef.current = liveShell;
+  queuesRef.current = queues;
+  turnOverConfirmationsRef.current = turnOverConfirmations;
 
-  const hasRealtime = Boolean(liveBridge.realtime)
-  const hasQueryHistory = Boolean(liveBridge.queryHistory)
-  const hasLocateHistory = Boolean(liveBridge.locateHistoryEntry)
-  const activeTheme = liveShell.settings.preferences.theme
-  const app = appId ? liveShell.board.miniapps.find(a => a.id === appId) : undefined
-  const appDetail = app ? liveShell.details[app.id] : undefined
+  const hasRealtime = Boolean(liveBridge.realtime);
+  const hasQueryHistory = Boolean(liveBridge.queryHistory);
+  const hasLocateHistory = Boolean(liveBridge.locateHistoryEntry);
+  const activeTheme = liveShell.settings.preferences.theme;
+  const app = appId
+    ? liveShell.board.miniapps.find((a) => a.id === appId)
+    : undefined;
+  const appDetail = app ? liveShell.details[app.id] : undefined;
   const activeProjectId = useMemo(() => {
-    const segProjectId = (app ? appDetail?.projectId : liveShell.bunny.projectId)?.trim()
-    return segProjectId && segProjectId.length > 0 ? segProjectId : undefined
-  }, [app, appDetail?.projectId, liveShell.bunny.projectId])
+    const segProjectId = (
+      app ? appDetail?.projectId : liveShell.bunny.projectId
+    )?.trim();
+    return segProjectId && segProjectId.length > 0 ? segProjectId : undefined;
+  }, [app, appDetail?.projectId, liveShell.bunny.projectId]);
   const projectLabelsById = useMemo(() => {
-    const map = new Map<string, string>()
+    const map = new Map<string, string>();
     for (const grant of liveShell.settings.files.folders) {
-      const id = grant.folder.id?.trim()
-      const name = grant.folder.name?.trim()
+      const id = grant.folder.id?.trim();
+      const name = grant.folder.name?.trim();
       if (id && name && !map.has(id)) {
-        map.set(id, name)
+        map.set(id, name);
       }
     }
-    return map
-  }, [liveShell.settings.files.folders])
-  const conversationKey = toConversationKey(app?.id)
+    return map;
+  }, [liveShell.settings.files.folders]);
+  const conversationKey = toConversationKey(app?.id);
   const conversationId: ConversationId = app
     ? (liveShell.details[app.id]?.conversationId ?? conversationKey)
-    : (liveShell.bunny.conversationId ?? 'bunny')
-  const conversationIdRef = useRef(conversationId)
-  conversationIdRef.current = conversationId
+    : (liveShell.bunny.conversationId ?? 'bunny');
+  const conversationIdRef = useRef(conversationId);
+  conversationIdRef.current = conversationId;
   const activeSegmentId = app
     ? (liveShell.details[app.id]?.segmentId ?? '')
-    : liveShell.bunny.segmentId
-  const draft = drafts[conversationKey] ?? ''
-  const attachments = pendingAttachments[conversationKey] ?? EMPTY_ATTACHMENTS
-  const folders = pendingFolders[conversationKey] ?? EMPTY_FOLDERS
-  const deliveryMode: 'steer' | 'enqueue' = deliveryModes[conversationKey] ?? 'enqueue'
-  const activeQueue = queues[conversationId]
-  const queueMessages: readonly QueuedMessage[] = activeQueue?.messages ?? EMPTY_QUEUE
-  const turnOverError = turnOverErrors[conversationKey]
-  const pendingTurnOver = turnOverConfirmations[conversationKey]
+    : liveShell.bunny.segmentId;
+  const draft = drafts[conversationKey] ?? '';
+  const attachments = pendingAttachments[conversationKey] ?? EMPTY_ATTACHMENTS;
+  const folders = pendingFolders[conversationKey] ?? EMPTY_FOLDERS;
+  const deliveryMode: 'steer' | 'enqueue' =
+    deliveryModes[conversationKey] ?? 'enqueue';
+  const activeQueue = queues[conversationId];
+  const queueMessages: readonly QueuedMessage[] =
+    activeQueue?.messages ?? EMPTY_QUEUE;
+  const turnOverError = turnOverErrors[conversationKey];
+  const pendingTurnOver = turnOverConfirmations[conversationKey];
 
   const messages: readonly ChatMessage[] = app
     ? (appDetail?.messages ?? EMPTY_MESSAGES)
-    : liveShell.bunny.messages
+    : liveShell.bunny.messages;
 
   const activePlugins: readonly PluginSelection[] = useMemo(
     () =>
       app
-        ? (appDetail?.plugins ?? [{ ...app, own: true, active: true, selected: true }])
+        ? (appDetail?.plugins ?? [
+            { ...app, own: true, active: true, selected: true },
+          ])
         : EMPTY_PLUGINS,
     [app, appDetail?.plugins],
-  )
+  );
 
   const pending = useMemo(
-    () => liveShell.cards.filter(c => c.state === 'pending' && !answers[c.id]),
+    () =>
+      liveShell.cards.filter((c) => c.state === 'pending' && !answers[c.id]),
     [liveShell.cards, answers],
-  )
-  const card = pending.find(c =>
+  );
+  const card = pending.find((c) =>
     c.source.kind !== 'miniapp' ? !app : !app || c.source.appId === app.id,
-  )
+  );
   const status = app
     ? (appDetail?.status ?? IDLE_STATUS)
-    : liveShell.bunny.status
-  const busy = status.state === 'working' || status.state === 'waiting'
+    : liveShell.bunny.status;
+  const busy = status.state === 'working' || status.state === 'waiting';
   const runningTasks = useMemo(
     () =>
       liveShell.board.tasks.filter(
-        t => t.state === 'running' || t.state === 'queued' || t.state === 'waiting',
+        (t) =>
+          t.state === 'running' ||
+          t.state === 'queued' ||
+          t.state === 'waiting',
       ),
     [liveShell.board.tasks],
-  )
-  const boardOpen = !!panel && panel !== 'settings'
+  );
+  const boardOpen = !!panel && panel !== 'settings';
   const notice = liveShell.notices.find(
-    n =>
+    (n) =>
       !handled.includes(n.id) &&
       (n.target.kind !== 'request' || !answers[n.target.requestId]),
-  )
+  );
 
-  const messagesRef = useRef<readonly ChatMessage[]>(messages)
-  messagesRef.current = messages
-  const activePluginsRef = useRef<readonly PluginSelection[]>(activePlugins)
-  activePluginsRef.current = activePlugins
-  const draftRef = useRef(draft)
-  draftRef.current = draft
-  const pendingAttachmentsRef = useRef(pendingAttachments)
-  pendingAttachmentsRef.current = pendingAttachments
-  const pendingFoldersRef = useRef(pendingFolders)
-  pendingFoldersRef.current = pendingFolders
-  const busyRef = useRef(busy)
-  busyRef.current = busy
-  const deliveryModeRef = useRef(deliveryMode)
-  deliveryModeRef.current = deliveryMode
-  const slashCommandsStatusRef = useRef(slashCommandsStatus)
-  slashCommandsStatusRef.current = slashCommandsStatus
-  const slashCommandsLoadingRef = useRef(slashCommandsLoading)
-  slashCommandsLoadingRef.current = slashCommandsLoading
-  const appRef = useRef(app)
-  appRef.current = app
-  const conversationKeyRef = useRef(conversationKey)
-  conversationKeyRef.current = conversationKey
+  const messagesRef = useRef<readonly ChatMessage[]>(messages);
+  messagesRef.current = messages;
+  const activePluginsRef = useRef<readonly PluginSelection[]>(activePlugins);
+  activePluginsRef.current = activePlugins;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const pendingAttachmentsRef = useRef(pendingAttachments);
+  pendingAttachmentsRef.current = pendingAttachments;
+  const pendingFoldersRef = useRef(pendingFolders);
+  pendingFoldersRef.current = pendingFolders;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const deliveryModeRef = useRef(deliveryMode);
+  deliveryModeRef.current = deliveryMode;
+  const slashCommandsStatusRef = useRef(slashCommandsStatus);
+  slashCommandsStatusRef.current = slashCommandsStatus;
+  const slashCommandsLoadingRef = useRef(slashCommandsLoading);
+  slashCommandsLoadingRef.current = slashCommandsLoading;
+  const appRef = useRef(app);
+  appRef.current = app;
+  const conversationKeyRef = useRef(conversationKey);
+  conversationKeyRef.current = conversationKey;
 
   const applyQueueSnapshot = useCallback(
     (incoming: ConversationQueue, options?: { force?: boolean }) => {
-      setQueues(prev => {
-        const current = prev[incoming.conversationId]
+      setQueues((prev) => {
+        const current = prev[incoming.conversationId];
         if (!options?.force && current) {
-          const currentSeq = parseQueueRevision(current.revision)
-          const incomingSeq = parseQueueRevision(incoming.revision)
-          if (currentSeq !== undefined && incomingSeq !== undefined && incomingSeq < currentSeq) {
-            return prev
+          const currentSeq = parseQueueRevision(current.revision);
+          const incomingSeq = parseQueueRevision(incoming.revision);
+          if (
+            currentSeq !== undefined &&
+            incomingSeq !== undefined &&
+            incomingSeq < currentSeq
+          ) {
+            return prev;
           }
           if (current.revision === incoming.revision) {
-            return prev
+            return prev;
           }
         }
-        const next = { ...prev, [incoming.conversationId]: incoming }
-        queuesRef.current = next
-        return next
-      })
+        const next = { ...prev, [incoming.conversationId]: incoming };
+        queuesRef.current = next;
+        return next;
+      });
     },
     [],
-  )
+  );
 
-  const settingsReadSeqRef = useRef(0)
-  const settingsWriteSeqRef = useRef(0)
-  const inFlightSettingsWritesRef = useRef(0)
-  const settingsNeedsReconcileRef = useRef(false)
-  const segmentProjectSyncSeqRef = useRef(0)
+  const settingsReadSeqRef = useRef(0);
+  const settingsWriteSeqRef = useRef(0);
+  const inFlightSettingsWritesRef = useRef(0);
+  const settingsNeedsReconcileRef = useRef(false);
+  const segmentProjectSyncSeqRef = useRef(0);
 
   const refreshSegmentProjectIdsFromCore = useCallback(() => {
-    const syncSeq = ++segmentProjectSyncSeqRef.current
+    const syncSeq = ++segmentProjectSyncSeqRef.current;
     void liveBridge
       .getSnapshot()
-      .then(snap => {
-        if (syncSeq !== segmentProjectSyncSeqRef.current) return
+      .then((snap) => {
+        if (syncSeq !== segmentProjectSyncSeqRef.current) return;
         const applyProjectIds = (prev: ShellState): ShellState => {
-          const nextDetails: Record<string, (typeof prev.details)[string]> = { ...prev.details }
-          for (const [appKey, snapDetail] of Object.entries(snap.state.details)) {
-            if (!snapDetail) continue
-            const existing = nextDetails[appKey]
+          const nextDetails: Record<string, (typeof prev.details)[string]> = {
+            ...prev.details,
+          };
+          for (const [appKey, snapDetail] of Object.entries(
+            snap.state.details,
+          )) {
+            if (!snapDetail) continue;
+            const existing = nextDetails[appKey];
             if (existing) {
               nextDetails[appKey] = {
                 ...existing,
                 ...(snapDetail.projectId
                   ? { projectId: snapDetail.projectId }
                   : { projectId: undefined }),
-              }
+              };
             }
           }
           return {
@@ -479,106 +530,116 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
                 : { projectId: undefined }),
             },
             details: nextDetails,
-          }
-        }
-        shellRef.current = applyProjectIds(shellRef.current)
-        setLiveShell(applyProjectIds)
+          };
+        };
+        shellRef.current = applyProjectIds(shellRef.current);
+        setLiveShell(applyProjectIds);
       })
-      .catch(() => undefined)
-  }, [liveBridge])
+      .catch(() => undefined);
+  }, [liveBridge]);
 
-  const refreshSettingsFromCore = useCallback(async (): Promise<SettingsData | undefined> => {
-    const readSeq = ++settingsReadSeqRef.current
-    const startWriteSeq = settingsWriteSeqRef.current
+  const refreshSettingsFromCore = useCallback(async (): Promise<
+    SettingsData | undefined
+  > => {
+    const readSeq = ++settingsReadSeqRef.current;
+    const startWriteSeq = settingsWriteSeqRef.current;
     try {
-      const updated = await liveBridge.getSettings()
+      const updated = await liveBridge.getSettings();
       if (
         readSeq === settingsReadSeqRef.current &&
         settingsWriteSeqRef.current === startWriteSeq &&
         inFlightSettingsWritesRef.current === 0
       ) {
-        shellRef.current = { ...shellRef.current, settings: updated }
-        setLiveShell(prev => ({ ...prev, settings: updated }))
+        shellRef.current = { ...shellRef.current, settings: updated };
+        setLiveShell((prev) => ({ ...prev, settings: updated }));
       }
-      refreshSegmentProjectIdsFromCore()
-      return updated
+      refreshSegmentProjectIdsFromCore();
+      return updated;
     } catch {
-      return undefined
+      return undefined;
     }
-  }, [liveBridge, refreshSegmentProjectIdsFromCore])
+  }, [liveBridge, refreshSegmentProjectIdsFromCore]);
 
   const refreshHistory = useCallback(
     async (query = '', options?: HistorySearchOptions) => {
-      const seq = ++historySearchSeq.current
-      latestHistoryRequestRef.current = { query, ...(options ? { options } : {}) }
-      setHistoryLoadingMore(false)
-      setHistoryQueryPending(true)
-      setHistoryError(null)
+      const seq = ++historySearchSeq.current;
+      latestHistoryRequestRef.current = {
+        query,
+        ...(options ? { options } : {}),
+      };
+      setHistoryLoadingMore(false);
+      setHistoryQueryPending(true);
+      setHistoryError(null);
       try {
         if (liveBridge.queryHistory) {
-          const page = await liveBridge.queryHistory(query, { limit: 30, ...options })
+          const page = await liveBridge.queryHistory(query, {
+            limit: 30,
+            ...options,
+          });
           if (seq === historySearchSeq.current) {
             committedHistoryRef.current = {
               page,
               query,
               ...(options ? { options } : {}),
-            }
-            setHistoryPage(page)
-            setHistory(projectHistory(page.items, shellRef.current))
-            setHistoryQueryPending(false)
-            setHistoryError(null)
+            };
+            setHistoryPage(page);
+            setHistory(projectHistory(page.items, shellRef.current));
+            setHistoryQueryPending(false);
+            setHistoryError(null);
           }
         } else {
-          const items = await liveBridge.searchHistory(query)
+          const items = await liveBridge.searchHistory(query);
           if (seq === historySearchSeq.current) {
             const page: HistorySearchPage = {
               items,
               hasMore: false,
               totalMatched: items.length,
-            }
-            committedHistoryRef.current = { page, query }
-            setHistoryPage(page)
-            setHistory(projectHistory(items, shellRef.current))
-            setHistoryQueryPending(false)
-            setHistoryError(null)
+            };
+            committedHistoryRef.current = { page, query };
+            setHistoryPage(page);
+            setHistory(projectHistory(items, shellRef.current));
+            setHistoryQueryPending(false);
+            setHistoryError(null);
           }
         }
       } catch (err) {
         if (seq === historySearchSeq.current) {
-          committedHistoryRef.current = null
-          setHistoryPage({ items: [], hasMore: false, totalMatched: 0 })
-          setHistory([])
-          setHistoryQueryPending(false)
-          setHistoryError(err instanceof Error ? err.message : '加载历史失败，请稍后重试')
+          committedHistoryRef.current = null;
+          setHistoryPage({ items: [], hasMore: false, totalMatched: 0 });
+          setHistory([]);
+          setHistoryQueryPending(false);
+          setHistoryError(
+            err instanceof Error ? err.message : '加载历史失败，请稍后重试',
+          );
         }
       }
     },
     [liveBridge],
-  )
+  );
 
   const handleLoadMoreHistory = useCallback(async () => {
-    if (!liveBridge.queryHistory) return
-    if (historyQueryPendingRef.current || historyLoadingMore) return
-    const committed = committedHistoryRef.current
-    const cursor = committed?.page.nextCursor
-    if (!committed || !cursor) return
-    const seq = ++historySearchSeq.current
-    setHistoryLoadingMore(true)
-    setHistoryError(null)
+    if (!liveBridge.queryHistory) return;
+    if (historyQueryPendingRef.current || historyLoadingMore) return;
+    const committed = committedHistoryRef.current;
+    const cursor = committed?.page.nextCursor;
+    if (!committed || !cursor) return;
+    const seq = ++historySearchSeq.current;
+    setHistoryLoadingMore(true);
+    setHistoryError(null);
     try {
       const nextPage = await liveBridge.queryHistory(committed.query, {
         limit: 30,
         ...committed.options,
         cursor,
-      })
-      if (seq !== historySearchSeq.current) return
-      const prevItems = committed.page.items
-      const seen = new Set(prevItems.map(item => item.id))
-      const merged = [...prevItems]
+      });
+      if (seq !== historySearchSeq.current) return;
+      const prevItems = committed.page.items;
+      const seen = new Set(prevItems.map((item) => item.id));
+      const merged = [...prevItems];
       for (const item of nextPage.items) {
         if (!seen.has(item.id)) {
-          seen.add(item.id)
-          merged.push(item)
+          seen.add(item.id);
+          merged.push(item);
         }
       }
       const combinedPage: HistorySearchPage = {
@@ -586,486 +647,591 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         ...(nextPage.nextCursor ? { nextCursor: nextPage.nextCursor } : {}),
         hasMore: nextPage.hasMore,
         totalMatched: nextPage.totalMatched,
-      }
+      };
       committedHistoryRef.current = {
         page: combinedPage,
         query: committed.query,
         ...(committed.options ? { options: committed.options } : {}),
-      }
-      setHistoryPage(combinedPage)
-      setHistory(projectHistory(merged, shellRef.current))
+      };
+      setHistoryPage(combinedPage);
+      setHistory(projectHistory(merged, shellRef.current));
     } catch (err) {
       if (seq === historySearchSeq.current) {
-        setHistoryError(err instanceof Error ? err.message : '加载更多历史失败，请稍后重试')
+        setHistoryError(
+          err instanceof Error ? err.message : '加载更多历史失败，请稍后重试',
+        );
       }
     } finally {
       if (seq === historySearchSeq.current) {
-        setHistoryLoadingMore(false)
+        setHistoryLoadingMore(false);
       }
     }
-  }, [liveBridge, historyLoadingMore])
+  }, [liveBridge, historyLoadingMore]);
 
   const handleLocateHistory = useCallback(
     async (entryId: string): Promise<HistoryLocateResult> => {
       if (!liveBridge.locateHistoryEntry) {
-        return { status: 'error', message: '当前核心服务不支持历史前后文定位' }
+        return { status: 'error', message: '当前核心服务不支持历史前后文定位' };
       }
       try {
-        const ctx = await liveBridge.locateHistoryEntry(entryId, 2)
+        const ctx = await liveBridge.locateHistoryEntry(entryId, 2);
         if (!ctx || ctx.entry.id !== entryId) {
-          return { status: 'not-found' }
+          return { status: 'not-found' };
         }
-        return { status: 'ok', context: ctx }
+        return { status: 'ok', context: ctx };
       } catch (err) {
         return {
           status: 'error',
-          message: err instanceof Error ? err.message : '加载历史前后文失败，请重试',
-        }
+          message:
+            err instanceof Error ? err.message : '加载历史前后文失败，请重试',
+        };
       }
     },
     [liveBridge],
-  )
+  );
 
   // Electron live bridge bootstrap: fetch initial snapshot + subscribe SSE from snapshot cursor.
   useEffect(() => {
-    let cancelled = false
-    let unsubscribe: (() => void) | undefined
-    let retryTimer: number | undefined
-    let batcher: CoreEventBatcher | undefined
+    void reconnectSeq;
+    let cancelled = false;
+    let unsubscribe: (() => void) | undefined;
+    let retryTimer: number | undefined;
+    let batcher: CoreEventBatcher | undefined;
 
     const connect = async () => {
       try {
-        const snapshot = await liveBridge.getSnapshot()
-        if (cancelled) return
-        setCoreDisconnected(false)
-        eventBatcherRef.current?.clear()
-        shellRef.current = snapshot.state
-        tasksVersionRef.current += 1
-        libraryVersionRef.current += 1
-        setLiveShell(snapshot.state)
-        const restoredDrafts: Record<string, string> = {}
-        for (const [detailAppId, detail] of Object.entries(snapshot.state.details)) {
-          if (detail && typeof detail.draft === 'string' && detail.draft.length > 0) {
-            restoredDrafts[toConversationKey(detailAppId)] = detail.draft
+        const snapshot = await liveBridge.getSnapshot();
+        if (cancelled) return;
+        setCoreDisconnected(false);
+        eventBatcherRef.current?.clear();
+        shellRef.current = snapshot.state;
+        tasksVersionRef.current += 1;
+        libraryVersionRef.current += 1;
+        setLiveShell(snapshot.state);
+        const restoredDrafts: Record<string, string> = {};
+        for (const [detailAppId, detail] of Object.entries(
+          snapshot.state.details,
+        )) {
+          if (
+            detail &&
+            typeof detail.draft === 'string' &&
+            detail.draft.length > 0
+          ) {
+            restoredDrafts[toConversationKey(detailAppId)] = detail.draft;
           }
         }
         if (Object.keys(restoredDrafts).length > 0) {
-          setDrafts(prev => {
-            const next = { ...prev }
+          setDrafts((prev) => {
+            const next = { ...prev };
             for (const [key, draftText] of Object.entries(restoredDrafts)) {
-              if (!next[key]) next[key] = draftText
+              if (!next[key]) next[key] = draftText;
             }
-            return next
-          })
+            return next;
+          });
         }
         if (!historyBootstrappedRef.current) {
-          historyBootstrappedRef.current = true
-          const initialProjectId = snapshot.state.bunny.projectId?.trim() ?? '__default__'
-          void refreshHistory('', { projectId: initialProjectId })
+          historyBootstrappedRef.current = true;
+          const initialProjectId =
+            snapshot.state.bunny.projectId?.trim() ?? '__default__';
+          void refreshHistory('', { projectId: initialProjectId });
         } else {
-          const activeReq = latestHistoryRequestRef.current
-          void refreshHistory(activeReq.query, activeReq.options)
+          const activeReq = latestHistoryRequestRef.current;
+          void refreshHistory(activeReq.query, activeReq.options);
         }
 
-        batcher?.dispose()
+        batcher?.dispose();
         batcher = createCoreEventBatcher({
-          onApply: batch => {
-            if (cancelled) return
+          onApply: (batch) => {
+            if (cancelled) return;
             for (const ev of batch) {
-              if (ev.type === 'task.changed') tasksVersionRef.current += 1
-              else if (ev.type === 'library.added') libraryVersionRef.current += 1
+              if (ev.type === 'task.changed') tasksVersionRef.current += 1;
+              else if (ev.type === 'library.added')
+                libraryVersionRef.current += 1;
             }
-            setLiveShell(prev => applyCoreEvents(prev, batch))
+            setLiveShell((prev) => applyCoreEvents(prev, batch));
           },
-        })
-        eventBatcherRef.current = batcher
+        });
+        eventBatcherRef.current = batcher;
 
-        unsubscribe = liveBridge.subscribe({ afterCursor: snapshot.cursor }, event => {
-          if (cancelled) return
-          batcher?.push(event)
-          if (event.type === 'composer.draft.appended') {
-            const draftKey = toMiniAppDraftKey(event.conversationId)
-            setDrafts(prev => {
-              const current = prev[draftKey] ?? ''
-              return { ...prev, [draftKey]: current + event.text }
-            })
-          }
-          if (event.type === 'segment.changed') {
-            const changedKey =
-              event.source.kind === 'bunny' ? 'bunny' : toConversationKey(event.source.appId)
-            setTurnOverConfirmations(prev => {
-              if (!prev[changedKey]) return prev
-              const next = { ...prev }
-              delete next[changedKey]
-              return next
-            })
-            setTurnOverErrors(prev => {
-              if (!prev[changedKey]) return prev
-              const next = { ...prev }
-              delete next[changedKey]
-              return next
-            })
-            const activeReq = latestHistoryRequestRef.current
-            void refreshHistory(activeReq.query, activeReq.options)
-            refreshSegmentProjectIdsFromCore()
-          }
-        })
+        unsubscribe = liveBridge.subscribe(
+          { afterCursor: snapshot.cursor },
+          (event) => {
+            if (cancelled) return;
+            batcher?.push(event);
+            if (event.type === 'composer.draft.appended') {
+              const draftKey = toMiniAppDraftKey(event.conversationId);
+              setDrafts((prev) => {
+                const current = prev[draftKey] ?? '';
+                return { ...prev, [draftKey]: current + event.text };
+              });
+            }
+            if (event.type === 'segment.changed') {
+              const changedKey =
+                event.source.kind === 'bunny'
+                  ? 'bunny'
+                  : toConversationKey(event.source.appId);
+              setTurnOverConfirmations((prev) => {
+                if (!prev[changedKey]) return prev;
+                const next = { ...prev };
+                delete next[changedKey];
+                return next;
+              });
+              setTurnOverErrors((prev) => {
+                if (!prev[changedKey]) return prev;
+                const next = { ...prev };
+                delete next[changedKey];
+                return next;
+              });
+              const activeReq = latestHistoryRequestRef.current;
+              void refreshHistory(activeReq.query, activeReq.options);
+              refreshSegmentProjectIdsFromCore();
+            }
+          },
+        );
       } catch {
-        if (cancelled) return
-        setCoreDisconnected(true)
-        setLiveShell(prev => ({
+        if (cancelled) return;
+        setCoreDisconnected(true);
+        setLiveShell((prev) => ({
           ...prev,
           bunny: {
             ...prev.bunny,
             status: { state: 'failed', label: '等待 Core 连接…' },
           },
-        }))
+        }));
         retryTimer = window.setTimeout(() => {
-          void connect()
-        }, 2000)
+          void connect();
+        }, 2000);
       }
-    }
+    };
 
-    void connect()
+    void connect();
     return () => {
-      cancelled = true
-      if (retryTimer !== undefined) window.clearTimeout(retryTimer)
-      batcher?.dispose()
+      cancelled = true;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      batcher?.dispose();
       if (eventBatcherRef.current === batcher) {
-        eventBatcherRef.current = null
+        eventBatcherRef.current = null;
       }
-      unsubscribe?.()
-    }
-  }, [liveBridge, refreshHistory, reconnectSeq])
+      unsubscribe?.();
+    };
+  }, [
+    liveBridge,
+    refreshHistory,
+    reconnectSeq,
+    refreshSegmentProjectIdsFromCore,
+  ]);
 
   // Subscribe to realtime message queue updates before fetching initial snapshot so no event is missed.
   useEffect(() => {
-    const realtime = liveBridge.realtime
-    if (!realtime || !conversationId) return
-    let cancelled = false
+    const realtime = liveBridge.realtime;
+    if (!realtime || !conversationId) return;
+    let cancelled = false;
 
-    const unsubscribe = realtime.subscribeQueue(conversationId, {}, event => {
-      if (cancelled) return
+    const unsubscribe = realtime.subscribeQueue(conversationId, {}, (event) => {
+      if (cancelled) return;
       if (event.type === 'queue.changed' && event.queue) {
-        applyQueueSnapshot(event.queue, { force: event.cursor === '' })
+        applyQueueSnapshot(event.queue, { force: event.cursor === '' });
       }
-    })
+    });
 
     void realtime
       .listQueue(conversationId)
-      .then(queue => {
-        if (cancelled) return
-        applyQueueSnapshot(queue)
+      .then((queue) => {
+        if (cancelled) return;
+        applyQueueSnapshot(queue);
       })
-      .catch(() => undefined)
+      .catch(() => undefined);
 
     return () => {
-      cancelled = true
-      unsubscribe()
-    }
-  }, [liveBridge, conversationId, applyQueueSnapshot])
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [liveBridge, conversationId, applyQueueSnapshot]);
 
   // Inform Electron Main when switching narrow rail / expanded board / MiniApp desk layout.
   useEffect(() => {
-    const mode: LayoutMode = app ? 'desk' : panel || chatDrawer ? 'expanded' : 'narrow'
-    shellHost?.setLayoutMode(mode)
-  }, [app, panel, chatDrawer, shellHost])
+    const mode: LayoutMode = app
+      ? 'desk'
+      : panel || chatDrawer
+        ? 'expanded'
+        : 'narrow';
+    shellHost?.setLayoutMode(mode);
+  }, [app, panel, chatDrawer, shellHost]);
 
   const refreshSnapshotFromCore = useCallback(() => {
     void liveBridge
       .getSnapshot()
-      .then(snap => {
-        eventBatcherRef.current?.clear()
-        shellRef.current = snap.state
-        setLiveShell(snap.state)
+      .then((snap) => {
+        eventBatcherRef.current?.clear();
+        shellRef.current = snap.state;
+        setLiveShell(snap.state);
       })
-      .catch(() => undefined)
-  }, [liveBridge])
+      .catch(() => undefined);
+  }, [liveBridge]);
 
   const loadSlashCommands = useCallback(() => {
-    const cliChat = liveBridge.cliChat
+    const cliChat = liveBridge.cliChat;
     if (!cliChat) {
-      setSlashCommands([])
-      setSlashCommandsStatus('ready')
-      return
+      setSlashCommands([]);
+      setSlashCommandsStatus('ready');
+      return;
     }
-    const targetConvId = conversationIdRef.current
-    const seq = ++slashLoadSeqRef.current
-    setSlashCommandsLoading(true)
-    setSlashCommandsStatus(prev => (prev === 'ready' ? 'ready' : 'loading'))
+    const targetConvId = conversationIdRef.current;
+    const seq = ++slashLoadSeqRef.current;
+    setSlashCommandsLoading(true);
+    setSlashCommandsStatus((prev) => (prev === 'ready' ? 'ready' : 'loading'));
     void cliChat
       .listCommands(targetConvId)
-      .then(list => {
-        if (seq !== slashLoadSeqRef.current || conversationIdRef.current !== targetConvId) return
-        setSlashCommands(list)
-        setSlashCommandsStatus('ready')
+      .then((list) => {
+        if (
+          seq !== slashLoadSeqRef.current ||
+          conversationIdRef.current !== targetConvId
+        )
+          return;
+        setSlashCommands(list);
+        setSlashCommandsStatus('ready');
       })
       .catch(() => {
-        if (seq !== slashLoadSeqRef.current || conversationIdRef.current !== targetConvId) return
-        setSlashCommandsStatus(prev => (prev === 'ready' ? 'ready' : 'error'))
+        if (
+          seq !== slashLoadSeqRef.current ||
+          conversationIdRef.current !== targetConvId
+        )
+          return;
+        setSlashCommandsStatus((prev) =>
+          prev === 'ready' ? 'ready' : 'error',
+        );
       })
       .finally(() => {
-        if (seq === slashLoadSeqRef.current && conversationIdRef.current === targetConvId) {
-          setSlashCommandsLoading(false)
+        if (
+          seq === slashLoadSeqRef.current &&
+          conversationIdRef.current === targetConvId
+        ) {
+          setSlashCommandsLoading(false);
         }
-      })
-  }, [liveBridge])
+      });
+  }, [liveBridge]);
 
   const handleExtensionsUpdated = useCallback(() => {
-    void refreshSettingsFromCore()
-    refreshSnapshotFromCore()
-  }, [refreshSettingsFromCore, refreshSnapshotFromCore])
+    void refreshSettingsFromCore();
+    refreshSnapshotFromCore();
+  }, [refreshSettingsFromCore, refreshSnapshotFromCore]);
 
   useEffect(() => {
-    loadSlashCommands()
-  }, [conversationId, loadSlashCommands])
+    void conversationId;
+    loadSlashCommands();
+  }, [conversationId, loadSlashCommands]);
 
   const handleCompact = useCallback(
-    async (customInstructions?: string): Promise<CompactionResult | void> => {
-      const trimmed = customInstructions?.trim() || undefined
-      const realtime = liveBridge.realtime
+    async (
+      customInstructions?: string,
+    ): Promise<CompactionResult | undefined> => {
+      const trimmed = customInstructions?.trim() || undefined;
+      const realtime = liveBridge.realtime;
       if (!realtime) {
-        notify('当前核心服务暂不支持手动压缩上下文')
-        return { status: 'failed', code: 'runtime-unavailable' }
+        notify('当前核心服务暂不支持手动压缩上下文');
+        return { status: 'failed', code: 'runtime-unavailable' };
       }
       try {
-        const result = await realtime.compactConversation(conversationIdRef.current, trimmed)
-        notify(formatCompactionResult(result))
-        return result
+        const result = await realtime.compactConversation(
+          conversationIdRef.current,
+          trimmed,
+        );
+        notify(formatCompactionResult(result));
+        return result;
       } catch (err) {
-        notify(err instanceof Error ? err.message : '压缩上下文失败，原对话已保留')
-        return { status: 'failed', code: 'compaction-failed' }
+        notify(
+          err instanceof Error ? err.message : '压缩上下文失败，原对话已保留',
+        );
+        return { status: 'failed', code: 'compaction-failed' };
       }
     },
     [liveBridge],
-  )
+  );
 
   const handleUnmatchedSlashCommand = useCallback(
     async (token: string) => {
-      const name = normalizeCommandName(token)
-      if (slashCommandsStatusRef.current === 'loading' || slashCommandsLoadingRef.current) {
-        notify('命令目录正在加载，已为你保留输入，请稍候再试')
-        return
+      const name = normalizeCommandName(token);
+      if (
+        slashCommandsStatusRef.current === 'loading' ||
+        slashCommandsLoadingRef.current
+      ) {
+        notify('命令目录正在加载，已为你保留输入，请稍候再试');
+        return;
       }
       if (slashCommandsStatusRef.current === 'error') {
-        loadSlashCommands()
-        notify('命令目录暂未就绪，正在重试加载，已为你保留输入')
-        return
+        loadSlashCommands();
+        notify('命令目录暂未就绪，正在重试加载，已为你保留输入');
+        return;
       }
-      notify(name ? `未找到可用命令 /${name}，输入 / 查看支持的命令` : '请输入有效的快捷命令')
+      notify(
+        name
+          ? `未找到可用命令 /${name}，输入 / 查看支持的命令`
+          : '请输入有效的快捷命令',
+      );
     },
     [loadSlashCommands],
-  )
+  );
 
   const handleExecuteSlashCommand = useCallback(
     async (command: CliSlashCommand, args: string) => {
-      const targetKey = conversationKeyRef.current
-      const targetConvId = conversationIdRef.current
-      const name = normalizeCommandName(command.name)
+      const targetKey = conversationKeyRef.current;
+      const targetConvId = conversationIdRef.current;
+      const name = normalizeCommandName(command.name);
 
       if (command.availability !== 'available') {
-        notify(command.unavailableReason ? `暂不可用：${command.unavailableReason}` : '该命令当前暂不可用')
-        return
+        notify(
+          command.unavailableReason
+            ? `暂不可用：${command.unavailableReason}`
+            : '该命令当前暂不可用',
+        );
+        return;
       }
 
-      const cliChat = liveBridge.cliChat
+      const cliChat = liveBridge.cliChat;
       if (!cliChat) {
-        notify('当前核心服务未提供快捷命令通道')
-        return
+        notify('当前核心服务未提供快捷命令通道');
+        return;
       }
 
-      const restoredDraft = args ? `/${name} ${args}` : `/${name}`
+      const restoredDraft = args ? `/${name} ${args}` : `/${name}`;
       const restoreDraftIfEmpty = (value = restoredDraft) => {
-        setDrafts(prev => (prev[targetKey] ? prev : { ...prev, [targetKey]: value }))
-      }
+        setDrafts((prev) =>
+          prev[targetKey] ? prev : { ...prev, [targetKey]: value },
+        );
+      };
 
       // Clear composer input once accepted; restore if execution fails or command becomes unavailable.
-      setDrafts(prev => ({ ...prev, [targetKey]: '' }))
+      setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
 
       if (name === 'compact') {
-        const compactResult = await handleCompact(args || undefined)
+        const compactResult = await handleCompact(args || undefined);
         if (compactResult?.status === 'failed') {
-          restoreDraftIfEmpty()
+          restoreDraftIfEmpty();
         }
-        return
+        return;
       }
 
       try {
         const result = await cliChat.executeCommand(targetConvId, {
           commandId: command.id,
           args,
-        })
+        });
         if (result.status === 'open-panel') {
-          if (result.panel === 'usage') openChatDrawer('usage')
-          else if (result.panel === 'tasks') show(name === 'library' ? 'library' : 'tasks')
-          else show('settings')
+          if (result.panel === 'usage') openChatDrawer('usage');
+          else if (result.panel === 'tasks')
+            show(name === 'library' ? 'library' : 'tasks');
+          else show('settings');
         } else if (result.status === 'handled') {
-          refreshSnapshotFromCore()
-          notify(`已执行 /${name}`)
+          refreshSnapshotFromCore();
+          notify(`已执行 /${name}`);
         } else if (result.reason === 'invalid-arguments') {
-          restoreDraftIfEmpty(`/${name} ${args}`.trimEnd() + ' ')
-          notify('命令参数不完整或格式无效，请补充后重试')
+          restoreDraftIfEmpty(`/${name} ${args}`.trimEnd() + ' ');
+          notify('命令参数不完整或格式无效，请补充后重试');
         } else if (result.reason === 'confirmation-required') {
-          notify('该操作需要二次确认，请使用输入栏下方「翻篇」或对应确认按钮操作')
+          notify(
+            '该操作需要二次确认，请使用输入栏下方「翻篇」或对应确认按钮操作',
+          );
         } else {
-          restoreDraftIfEmpty()
-          loadSlashCommands()
-          notify(command.unavailableReason ? `暂不可用：${command.unavailableReason}` : '该命令当前暂不可用')
+          restoreDraftIfEmpty();
+          loadSlashCommands();
+          notify(
+            command.unavailableReason
+              ? `暂不可用：${command.unavailableReason}`
+              : '该命令当前暂不可用',
+          );
         }
       } catch (err) {
-        restoreDraftIfEmpty()
-        notify(err instanceof Error ? err.message : `执行 /${name} 失败`)
+        restoreDraftIfEmpty();
+        notify(err instanceof Error ? err.message : `执行 /${name} 失败`);
       }
     },
-    [liveBridge, handleCompact, openChatDrawer, show, refreshSnapshotFromCore, loadSlashCommands],
-  )
+    [
+      liveBridge,
+      handleCompact,
+      openChatDrawer,
+      show,
+      refreshSnapshotFromCore,
+      loadSlashCommands,
+    ],
+  );
 
   useEffect(() => {
-    if (!toast) return
-    const timer = window.setTimeout(() => notify(''), 2300)
-    return () => clearTimeout(timer)
-  }, [toast])
+    if (!toast) return;
+    const timer = window.setTimeout(() => notify(''), 2300);
+    return () => clearTimeout(timer);
+  }, [toast]);
 
   useEffect(() => {
-    scrolledFocusedIdRef.current = null
-    if (!focusedMessageId) return
+    void conversationKey;
+    scrolledFocusedIdRef.current = null;
+    if (!focusedMessageId) return;
     const timer = window.setTimeout(() => {
-      setFocusedMessageId(prev => (prev === focusedMessageId ? null : prev))
-    }, 2600)
+      setFocusedMessageId((prev) => (prev === focusedMessageId ? null : prev));
+    }, 2600);
     return () => {
-      window.clearTimeout(timer)
-    }
-  }, [focusedMessageId, conversationKey])
+      window.clearTimeout(timer);
+    };
+  }, [focusedMessageId, conversationKey]);
 
   useEffect(() => {
-    if (!focusedMessageId || scrolledFocusedIdRef.current === focusedMessageId) return
+    void conversationKey;
+    void messages;
+    if (!focusedMessageId || scrolledFocusedIdRef.current === focusedMessageId)
+      return;
     const raf = window.requestAnimationFrame(() => {
-      const container = feed.current
-      if (!container) return
+      const container = feed.current;
+      if (!container) return;
       const escaped =
         typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
           ? CSS.escape(focusedMessageId)
-          : focusedMessageId.replace(/["\\]/gu, '\\$&')
-      const targetEl = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+          : focusedMessageId.replace(/["\\]/gu, '\\$&');
+      const targetEl = container.querySelector<HTMLElement>(
+        `[data-message-id="${escaped}"]`,
+      );
       if (targetEl) {
-        scrolledFocusedIdRef.current = focusedMessageId
-        targetEl.scrollIntoView({ block: 'center', behavior: 'smooth' })
-        targetEl.focus({ preventScroll: true })
+        scrolledFocusedIdRef.current = focusedMessageId;
+        targetEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        targetEl.focus({ preventScroll: true });
       }
-    })
+    });
     return () => {
-      window.cancelAnimationFrame(raf)
-    }
-  }, [focusedMessageId, conversationKey, messages])
+      window.cancelAnimationFrame(raf);
+    };
+  }, [focusedMessageId, conversationKey, messages]);
 
   useEffect(() => {
-    if (focusedMessageIdRef.current) return
-    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
-      feed.current?.scrollTo(0, feed.current.scrollHeight)
-      return
+    void conversationKey;
+    void messages;
+    void card?.id;
+    if (focusedMessageIdRef.current) return;
+    if (
+      typeof window === 'undefined' ||
+      typeof window.requestAnimationFrame !== 'function'
+    ) {
+      feed.current?.scrollTo(0, feed.current.scrollHeight);
+      return;
     }
     if (scrollFrameRef.current !== null) {
-      window.cancelAnimationFrame(scrollFrameRef.current)
+      window.cancelAnimationFrame(scrollFrameRef.current);
     }
     scrollFrameRef.current = window.requestAnimationFrame(() => {
-      scrollFrameRef.current = null
+      scrollFrameRef.current = null;
       if (!focusedMessageIdRef.current) {
-        feed.current?.scrollTo(0, feed.current.scrollHeight)
+        feed.current?.scrollTo(0, feed.current.scrollHeight);
       }
-    })
+    });
     return () => {
       if (scrollFrameRef.current !== null) {
-        window.cancelAnimationFrame(scrollFrameRef.current)
-        scrollFrameRef.current = null
+        window.cancelAnimationFrame(scrollFrameRef.current);
+        scrollFrameRef.current = null;
       }
-    }
-  }, [conversationKey, messages, card?.id])
+    };
+  }, [conversationKey, messages, card?.id]);
 
   const enter = useCallback(
     (
       next?: MiniApp,
       options?: { readonly artifactId?: string; readonly navSeq?: number },
     ) => {
-      const navSeq = options?.navSeq ?? ++navigationSeqRef.current
-      setFocusedMessageId(null)
-      setAppId(next?.id)
-      show(undefined)
-      toggle(false)
+      const navSeq = options?.navSeq ?? ++navigationSeqRef.current;
+      setFocusedMessageId(null);
+      setAppId(next?.id);
+      show(undefined);
+      toggle(false);
       if (next) {
-        const targetKey = toConversationKey(next.id)
+        const targetKey = toConversationKey(next.id);
         void liveBridge
           .openMiniApp(
             next.id,
-            options?.artifactId ? { artifactId: options.artifactId } : undefined,
+            options?.artifactId
+              ? { artifactId: options.artifactId }
+              : undefined,
           )
-          .catch(err => {
-            if (navSeq !== navigationSeqRef.current) return
-            notify(err instanceof Error ? err.message : `打开小程序「${next.name}」失败`)
-          })
+          .catch((err) => {
+            if (navSeq !== navigationSeqRef.current) return;
+            notify(
+              err instanceof Error
+                ? err.message
+                : `打开小程序「${next.name}」失败`,
+            );
+          });
         void liveBridge
           .getMiniAppDetail(next.id)
-          .then(detail => {
-            setLiveShell(prev => ({
+          .then((detail) => {
+            setLiveShell((prev) => ({
               ...prev,
               details: { ...prev.details, [next.id]: detail },
-            }))
+            }));
+            const detailDraft = detail.draft;
             if (
               navSeq === navigationSeqRef.current &&
-              typeof detail.draft === 'string' &&
-              detail.draft.length > 0
+              typeof detailDraft === 'string' &&
+              detailDraft.length > 0
             ) {
-              setDrafts(prev => (prev[targetKey] ? prev : { ...prev, [targetKey]: detail.draft! }))
+              setDrafts((prev) =>
+                prev[targetKey] ? prev : { ...prev, [targetKey]: detailDraft },
+              );
             }
           })
-          .catch(() => undefined)
+          .catch(() => undefined);
       }
     },
     [liveBridge, show],
-  )
+  );
 
   const handleRetryMiniApp = useCallback(
     (targetAppId: string) => {
-      const activeArtifactId = shellRef.current.details[targetAppId]?.activeArtifact?.artifactId
+      const activeArtifactId =
+        shellRef.current.details[targetAppId]?.activeArtifact?.artifactId;
       void liveBridge
         .openMiniApp(
           targetAppId,
           activeArtifactId ? { artifactId: activeArtifactId } : undefined,
         )
         .then(() => liveBridge.listMiniApps())
-        .then(list => {
-          setLiveShell(prev => ({ ...prev, board: { ...prev.board, miniapps: list } }))
+        .then((list) => {
+          setLiveShell((prev) => ({
+            ...prev,
+            board: { ...prev.board, miniapps: list },
+          }));
         })
-        .catch(err => {
-          notify(err instanceof Error ? err.message : '重新打开小程序失败，请稍后重试')
-        })
+        .catch((err) => {
+          notify(
+            err instanceof Error
+              ? err.message
+              : '重新打开小程序失败，请稍后重试',
+          );
+        });
     },
     [liveBridge],
-  )
+  );
 
   const handleReadTaskMessages = useCallback(
     (sessionId: string) => liveBridge.readMessages(sessionId),
     [liveBridge],
-  )
+  );
 
-  const boardMiniAppsRef = useRef(liveShell.board.miniapps)
-  boardMiniAppsRef.current = liveShell.board.miniapps
-  const draftsRef = useRef(drafts)
-  draftsRef.current = drafts
+  const boardMiniAppsRef = useRef(liveShell.board.miniapps);
+  boardMiniAppsRef.current = liveShell.board.miniapps;
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
 
   const handleOpenArtifact = useCallback(
     async (artifactId: string, mode?: 'miniapp' | 'system' | 'link') => {
       if (!liveBridge.openArtifact) {
-        notify('当前运行环境暂不支持打开成果。')
-        return
+        notify('当前运行环境暂不支持打开成果。');
+        return;
       }
-      const navSeq = ++navigationSeqRef.current
+      const navSeq = ++navigationSeqRef.current;
       try {
-        const opened = await liveBridge.openArtifact(artifactId, mode)
-        if (navSeq !== navigationSeqRef.current) return
+        const opened = await liveBridge.openArtifact(artifactId, mode);
+        if (navSeq !== navigationSeqRef.current) return;
         if (opened.mode === 'miniapp') {
-          const targetApp = boardMiniAppsRef.current.find(a => a.id === opened.appId)
+          const targetApp = boardMiniAppsRef.current.find(
+            (a) => a.id === opened.appId,
+          );
           if (targetApp) {
-            const targetKey = toConversationKey(targetApp.id)
+            const targetKey = toConversationKey(targetApp.id);
             const activeArtifact = {
               artifactId: opened.artifactId,
               title: opened.title,
@@ -1073,10 +1239,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               ...(opened.spaceId ? { spaceId: opened.spaceId } : {}),
               ...(opened.spaceName ? { spaceName: opened.spaceName } : {}),
               ...(opened.attachment ? { attachment: opened.attachment } : {}),
-            }
-            setLiveShell(prev => {
-              const existingDetail = prev.details[targetApp.id]
-              if (!existingDetail) return prev
+            };
+            setLiveShell((prev) => {
+              const existingDetail = prev.details[targetApp.id];
+              if (!existingDetail) return prev;
               return {
                 ...prev,
                 details: {
@@ -1086,114 +1252,129 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
                     activeArtifact,
                   },
                 },
-              }
-            })
+              };
+            });
             if (opened.attachment) {
-              const nextAttachment = opened.attachment
-              const prevAutoAttachmentId = autoArtifactAttachmentIdsRef.current[targetKey]
-              autoArtifactAttachmentIdsRef.current[targetKey] = nextAttachment.id
-              setPendingAttachments(prev => {
+              const nextAttachment = opened.attachment;
+              const prevAutoAttachmentId =
+                autoArtifactAttachmentIdsRef.current[targetKey];
+              autoArtifactAttachmentIdsRef.current[targetKey] =
+                nextAttachment.id;
+              setPendingAttachments((prev) => {
                 const kept = (prev[targetKey] ?? []).filter(
-                  item => item.id !== prevAutoAttachmentId && item.id !== nextAttachment.id,
-                )
-                return { ...prev, [targetKey]: [...kept, nextAttachment] }
-              })
+                  (item) =>
+                    item.id !== prevAutoAttachmentId &&
+                    item.id !== nextAttachment.id,
+                );
+                return { ...prev, [targetKey]: [...kept, nextAttachment] };
+              });
             }
             const autoDraft = opened.spaceName
               ? `请帮我基于成果「${opened.title}」（${opened.spaceName}）继续修改：`
-              : `请帮我基于成果「${opened.title}」继续修改：`
-            const currentDraftSnapshot = draftsRef.current[targetKey] ?? ''
-            const prevAuto = autoArtifactDraftsRef.current[targetKey]
+              : `请帮我基于成果「${opened.title}」继续修改：`;
+            const currentDraftSnapshot = draftsRef.current[targetKey] ?? '';
+            const prevAuto = autoArtifactDraftsRef.current[targetKey];
             const shouldReplaceDraft =
               !currentDraftSnapshot ||
-              (prevAuto !== undefined && currentDraftSnapshot === prevAuto.text)
+              (prevAuto !== undefined &&
+                currentDraftSnapshot === prevAuto.text);
             if (shouldReplaceDraft) {
               autoArtifactDraftsRef.current[targetKey] = {
                 artifactId: opened.artifactId,
                 text: autoDraft,
-              }
-              setDrafts(prev => ({ ...prev, [targetKey]: autoDraft }))
+              };
+              setDrafts((prev) => ({ ...prev, [targetKey]: autoDraft }));
             }
-            enter(targetApp, { artifactId: opened.artifactId, navSeq })
+            enter(targetApp, { artifactId: opened.artifactId, navSeq });
             if (!shouldReplaceDraft) {
-              notify(`已将成果「${opened.title}」带入「${targetApp.name}」（保留你已输入的草稿）`)
+              notify(
+                `已将成果「${opened.title}」带入「${targetApp.name}」（保留你已输入的草稿）`,
+              );
             }
           } else {
-            notify(`未找到可用小程序「${opened.appId}」`)
+            notify(`未找到可用小程序「${opened.appId}」`);
           }
         } else if (opened.mode === 'link') {
-          notify(`已在浏览器打开「${opened.title}」`)
+          notify(`已在浏览器打开「${opened.title}」`);
         } else {
-          notify(`已打开「${opened.title}」`)
+          notify(`已打开「${opened.title}」`);
         }
       } catch (err) {
-        notify(err instanceof Error ? err.message : '打开成果失败')
-        const libVerBeforeRefresh = libraryVersionRef.current
-        const tasksVerBeforeRefresh = tasksVersionRef.current
+        notify(err instanceof Error ? err.message : '打开成果失败');
+        const libVerBeforeRefresh = libraryVersionRef.current;
+        const tasksVerBeforeRefresh = tasksVersionRef.current;
         void liveBridge
           .listLibrary()
-          .then(library => {
-            if (libraryVersionRef.current !== libVerBeforeRefresh) return
-            setLiveShell(prev => ({
+          .then((library) => {
+            if (libraryVersionRef.current !== libVerBeforeRefresh) return;
+            setLiveShell((prev) => ({
               ...prev,
               board: { ...prev.board, library },
-            }))
+            }));
           })
-          .catch(() => undefined)
+          .catch(() => undefined);
         void liveBridge
           .listTasks()
-          .then(tasks => {
-            if (tasksVersionRef.current !== tasksVerBeforeRefresh) return
-            setLiveShell(prev => ({
+          .then((tasks) => {
+            if (tasksVersionRef.current !== tasksVerBeforeRefresh) return;
+            setLiveShell((prev) => ({
               ...prev,
               board: { ...prev.board, tasks },
-            }))
+            }));
           })
-          .catch(() => undefined)
+          .catch(() => undefined);
       }
     },
     [liveBridge, enter],
-  )
+  );
 
   const handleSearchHistory = useCallback(
     (q: string) => {
-      void refreshHistory(q, latestHistoryRequestRef.current.options)
+      void refreshHistory(q, latestHistoryRequestRef.current.options);
     },
     [refreshHistory],
-  )
+  );
 
   const handleQueryHistory = useCallback(
     (q: string, options?: HistorySearchOptions) => {
-      void refreshHistory(q, options)
+      void refreshHistory(q, options);
     },
     [refreshHistory],
-  )
+  );
 
   const handleJumpToHistory = useCallback(
-    (location: HistoryLocationRef, _context: HistoryEntryContext): HistoryJumpOutcome => {
+    (
+      location: HistoryLocationRef,
+      _context: HistoryEntryContext,
+    ): HistoryJumpOutcome => {
       const targetMsgId = extractMessageIdFromHistoryEntryId(
         location.entryId,
         location.segmentId,
-      )
+      );
       if (location.source.kind === 'bunny') {
-        const isActiveSegment = shellRef.current.bunny.segmentId === location.segmentId
+        const isActiveSegment =
+          shellRef.current.bunny.segmentId === location.segmentId;
         const messagePresent = Boolean(
-          targetMsgId && shellRef.current.bunny.messages.some(m => m.id === targetMsgId),
-        )
+          targetMsgId &&
+            shellRef.current.bunny.messages.some((m) => m.id === targetMsgId),
+        );
         if (isActiveSegment && messagePresent && targetMsgId) {
-          enter(undefined)
-          setFocusedMessageId(targetMsgId)
-          notify('已定位到 Bunny 当前分段中的该轮次')
-          return { mode: 'jumped-active' }
+          enter(undefined);
+          setFocusedMessageId(targetMsgId);
+          notify('已定位到 Bunny 当前分段中的该轮次');
+          return { mode: 'jumped-active' };
         }
-        return { mode: 'archived-segment' }
+        return { mode: 'archived-segment' };
       }
-      const targetAppId = location.source.appId
-      const targetApp = shellRef.current.board.miniapps.find(a => a.id === targetAppId)
-      const currentDetail = shellRef.current.details[targetAppId]
+      const targetAppId = location.source.appId;
+      const targetApp = shellRef.current.board.miniapps.find(
+        (a) => a.id === targetAppId,
+      );
+      const currentDetail = shellRef.current.details[targetAppId];
       const messagePresent = Boolean(
-        targetMsgId && currentDetail?.messages.some(m => m.id === targetMsgId),
-      )
+        targetMsgId &&
+          currentDetail?.messages.some((m) => m.id === targetMsgId),
+      );
       if (
         targetApp &&
         currentDetail &&
@@ -1201,266 +1382,305 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         messagePresent &&
         targetMsgId
       ) {
-        enter(targetApp)
-        setFocusedMessageId(targetMsgId)
-        notify(`已定位到小程序「${targetApp.name}」当前分段中的该轮次`)
-        return { mode: 'jumped-active' }
+        enter(targetApp);
+        setFocusedMessageId(targetMsgId);
+        notify(`已定位到小程序「${targetApp.name}」当前分段中的该轮次`);
+        return { mode: 'jumped-active' };
       }
-      return { mode: 'archived-segment', appUnavailable: !targetApp }
+      return { mode: 'archived-segment', appUnavailable: !targetApp };
     },
     [enter],
-  )
+  );
 
   const handleOpenTaskFromFeed = useCallback(
     (task: Task) => {
-      setSelectedTaskId(task.id)
-      show('tasks')
+      setSelectedTaskId(task.id);
+      show('tasks');
     },
     [show],
-  )
+  );
 
-  const handleTellBunny = useCallback((text: string) => {
-    const trimmed = text.trim()
-    if (!trimmed) return
-    navigationSeqRef.current += 1
-    setDrafts(prev => {
-      const current = prev.bunny?.trim()
-      return { ...prev, bunny: current ? `${current}\n${trimmed}` : trimmed }
-    })
-    setAppId(undefined)
-    show(undefined)
-    toggle(false)
-    setComposerFocusSeq(seq => seq + 1)
-    notify('已填入 Bunny 输入框，请确认后发送')
-  }, [show])
+  const handleTellBunny = useCallback(
+    (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      navigationSeqRef.current += 1;
+      setDrafts((prev) => {
+        const current = prev.bunny?.trim();
+        return { ...prev, bunny: current ? `${current}\n${trimmed}` : trimmed };
+      });
+      setAppId(undefined);
+      show(undefined);
+      toggle(false);
+      setComposerFocusSeq((seq) => seq + 1);
+      notify('已填入 Bunny 输入框，请确认后发送');
+    },
+    [show],
+  );
 
   const handleFocusPendingCard = useCallback(() => {
-    navigationSeqRef.current += 1
-    setAppId(undefined)
-    toggle(false)
-    show(undefined)
+    navigationSeqRef.current += 1;
+    setAppId(undefined);
+    toggle(false);
+    show(undefined);
     window.setTimeout(() => {
-      feed.current?.scrollTo(0, feed.current.scrollHeight)
-    }, 30)
-  }, [show])
+      feed.current?.scrollTo(0, feed.current.scrollHeight);
+    }, 30);
+  }, [show]);
 
   const handleBackFromMiniApp = useCallback(() => {
-    toggle(false)
-  }, [])
+    toggle(false);
+  }, []);
 
   const flip = useCallback(() => {
-    const currentApp = appRef.current
-    const hadMessages = messagesRef.current.length > 0
+    const currentApp = appRef.current;
+    const hadMessages = messagesRef.current.length > 0;
     const action = currentApp
       ? liveBridge.turnOverMiniApp(currentApp.id, {
-          pluginIds: activePluginsRef.current.filter(p => p.selected).map(p => p.id),
+          pluginIds: activePluginsRef.current
+            .filter((p) => p.selected)
+            .map((p) => p.id),
         })
-      : liveBridge.turnOver()
+      : liveBridge.turnOver();
     void action
       .then(() => {
-        const activeReq = latestHistoryRequestRef.current
-        void refreshHistory(activeReq.query, activeReq.options)
-        notify(hadMessages ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
+        const activeReq = latestHistoryRequestRef.current;
+        void refreshHistory(activeReq.query, activeReq.options);
+        notify(
+          hadMessages ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页',
+        );
       })
-      .catch(err => notify(err instanceof Error ? err.message : '翻篇失败，请稍后重试'))
-  }, [liveBridge, refreshHistory])
+      .catch((err) =>
+        notify(err instanceof Error ? err.message : '翻篇失败，请稍后重试'),
+      );
+  }, [liveBridge, refreshHistory]);
 
   const clearTurnOverConfirmation = useCallback((targetKey: string) => {
-    setTurnOverConfirmations(prev => {
-      if (!prev[targetKey]) return prev
-      const next = { ...prev }
-      delete next[targetKey]
-      return next
-    })
-  }, [])
+    setTurnOverConfirmations((prev) => {
+      if (!prev[targetKey]) return prev;
+      const next = { ...prev };
+      delete next[targetKey];
+      return next;
+    });
+  }, []);
 
-  const handlePrepareTurnOver = useCallback(async (): Promise<TurnOverConfirmation | undefined> => {
-    const targetKey = conversationKeyRef.current
-    const targetConversationId = conversationIdRef.current
-    setTurnOverErrors(prev => {
-      if (!prev[targetKey]) return prev
-      const next = { ...prev }
-      delete next[targetKey]
-      return next
-    })
-    const realtime = liveBridge.realtime
+  const handlePrepareTurnOver = useCallback(async (): Promise<
+    TurnOverConfirmation | undefined
+  > => {
+    const targetKey = conversationKeyRef.current;
+    const targetConversationId = conversationIdRef.current;
+    setTurnOverErrors((prev) => {
+      if (!prev[targetKey]) return prev;
+      const next = { ...prev };
+      delete next[targetKey];
+      return next;
+    });
+    const realtime = liveBridge.realtime;
     if (!realtime) {
-      flip()
-      return undefined
+      flip();
+      return undefined;
     }
     try {
-      const confirmation = await realtime.prepareTurnOver(targetConversationId)
-      setTurnOverConfirmations(prev => ({ ...prev, [targetKey]: confirmation }))
-      return confirmation
+      const confirmation = await realtime.prepareTurnOver(targetConversationId);
+      setTurnOverConfirmations((prev) => ({
+        ...prev,
+        [targetKey]: confirmation,
+      }));
+      return confirmation;
     } catch (err) {
-      clearTurnOverConfirmation(targetKey)
-      const message = err instanceof Error ? err.message : '准备翻篇失败，原有对话已保留。'
-      setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-      notify('准备翻篇失败，已保留当前内容')
-      return undefined
+      clearTurnOverConfirmation(targetKey);
+      const message =
+        err instanceof Error ? err.message : '准备翻篇失败，原有对话已保留。';
+      setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+      notify('准备翻篇失败，已保留当前内容');
+      return undefined;
     }
-  }, [liveBridge, flip, clearTurnOverConfirmation])
+  }, [liveBridge, flip, clearTurnOverConfirmation]);
 
   const handleConfirmTurnOver = useCallback(
-    async (expectedConfirmation: TurnOverConfirmation): Promise<TurnOverResult | void> => {
-      const targetKey = conversationKeyRef.current
-      const targetAppId = appRef.current?.id
-      const targetConversationId = conversationIdRef.current
-      const hadMessages = messagesRef.current.length > 0
-      setTurnOverErrors(prev => {
-        if (!prev[targetKey]) return prev
-        const next = { ...prev }
-        delete next[targetKey]
-        return next
-      })
+    async (
+      expectedConfirmation: TurnOverConfirmation,
+    ): Promise<TurnOverResult | undefined> => {
+      const targetKey = conversationKeyRef.current;
+      const targetAppId = appRef.current?.id;
+      const targetConversationId = conversationIdRef.current;
+      const hadMessages = messagesRef.current.length > 0;
+      setTurnOverErrors((prev) => {
+        if (!prev[targetKey]) return prev;
+        const next = { ...prev };
+        delete next[targetKey];
+        return next;
+      });
 
-      const stored = turnOverConfirmationsRef.current[targetKey]
+      const stored = turnOverConfirmationsRef.current[targetKey];
       const currentSegmentId = targetAppId
         ? (shellRef.current.details[targetAppId]?.segmentId ?? '')
-        : shellRef.current.bunny.segmentId
-      const expiresMs = Date.parse(expectedConfirmation.expiresAt)
+        : shellRef.current.bunny.segmentId;
+      const expiresMs = Date.parse(expectedConfirmation.expiresAt);
 
-      clearTurnOverConfirmation(targetKey)
+      clearTurnOverConfirmation(targetKey);
 
-      if (!stored || stored.confirmationId !== expectedConfirmation.confirmationId) {
-        const message = '翻篇确认已失效，请重新点击「翻篇」确认。'
-        setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-        notify('翻篇确认已失效，请重新确认')
-        return undefined
+      if (
+        !stored ||
+        stored.confirmationId !== expectedConfirmation.confirmationId
+      ) {
+        const message = '翻篇确认已失效，请重新点击「翻篇」确认。';
+        setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+        notify('翻篇确认已失效，请重新确认');
+        return undefined;
       }
       if (expectedConfirmation.segmentId !== currentSegmentId) {
-        const message = '当前页面已切换到新段，请重新点击「翻篇」确认。'
-        setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-        notify('页面已换段，请重新确认翻篇')
-        return undefined
+        const message = '当前页面已切换到新段，请重新点击「翻篇」确认。';
+        setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+        notify('页面已换段，请重新确认翻篇');
+        return undefined;
       }
       if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
-        const message = '翻篇确认已过期，已为你保留当前内容，请重新点击「翻篇」确认。'
-        setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-        notify('翻篇确认已过期，请重新确认')
-        return undefined
+        const message =
+          '翻篇确认已过期，已为你保留当前内容，请重新点击「翻篇」确认。';
+        setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+        notify('翻篇确认已过期，请重新确认');
+        return undefined;
       }
 
-      const realtime = liveBridge.realtime
+      const realtime = liveBridge.realtime;
       if (!realtime) {
-        flip()
-        return undefined
+        flip();
+        return undefined;
       }
 
       try {
-        const result = await realtime.turnOver(expectedConfirmation.conversationId, {
-          confirmationId: expectedConfirmation.confirmationId,
-        })
+        const result = await realtime.turnOver(
+          expectedConfirmation.conversationId,
+          {
+            confirmationId: expectedConfirmation.confirmationId,
+          },
+        );
         if (result.status === 'turned-over') {
-          const activeReq = latestHistoryRequestRef.current
-          void refreshHistory(activeReq.query, activeReq.options)
+          const activeReq = latestHistoryRequestRef.current;
+          void refreshHistory(activeReq.query, activeReq.options);
           if (targetAppId) {
             void liveBridge
               .getMiniAppDetail(targetAppId)
-              .then(detail => {
-                setLiveShell(prev => ({
+              .then((detail) => {
+                setLiveShell((prev) => ({
                   ...prev,
                   details: { ...prev.details, [targetAppId]: detail },
-                }))
+                }));
               })
-              .catch(() => undefined)
+              .catch(() => undefined);
           }
-          notify(hadMessages ? '已归档原话和最终答复，翻到新的一页' : '已翻到新的一页')
+          notify(
+            hadMessages
+              ? '已归档原话和最终答复，翻到新的一页'
+              : '已翻到新的一页',
+          );
         } else {
-          const message = formatTurnOverFailure(result.code)
-          setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-          notify('翻篇未完成，已为你保留当前内容')
+          const message = formatTurnOverFailure(result.code);
+          setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+          notify('翻篇未完成，已为你保留当前内容');
         }
-        return result
+        return result;
       } catch {
-        notify('翻篇响应超时或连接中断，正在核实页面状态…')
+        notify('翻篇响应超时或连接中断，正在核实页面状态…');
         try {
           const [freshSnapshot, freshQueue] = await Promise.all([
             liveBridge.getSnapshot(),
             realtime.listQueue(targetConversationId).catch(() => undefined),
-          ])
-          eventBatcherRef.current?.clear()
-          shellRef.current = freshSnapshot.state
-          setLiveShell(freshSnapshot.state)
+          ]);
+          eventBatcherRef.current?.clear();
+          shellRef.current = freshSnapshot.state;
+          setLiveShell(freshSnapshot.state);
           if (freshQueue) {
-            applyQueueSnapshot(freshQueue, { force: true })
+            applyQueueSnapshot(freshQueue, { force: true });
           }
-          let verifiedSegmentId = freshSnapshot.state.bunny.segmentId
+          let verifiedSegmentId = freshSnapshot.state.bunny.segmentId;
           if (targetAppId) {
             const freshDetail = await liveBridge
               .getMiniAppDetail(targetAppId)
-              .catch(() => freshSnapshot.state.details[targetAppId])
+              .catch(() => freshSnapshot.state.details[targetAppId]);
             if (freshDetail) {
-              setLiveShell(prev => ({
+              setLiveShell((prev) => ({
                 ...prev,
                 details: { ...prev.details, [targetAppId]: freshDetail },
-              }))
-              verifiedSegmentId = freshDetail.segmentId
+              }));
+              verifiedSegmentId = freshDetail.segmentId;
             } else {
-              verifiedSegmentId = ''
+              verifiedSegmentId = '';
             }
           }
 
-          if (verifiedSegmentId && verifiedSegmentId !== expectedConfirmation.segmentId) {
-            const activeReq = latestHistoryRequestRef.current
-            void refreshHistory(activeReq.query, activeReq.options)
-            notify('已核实：翻篇已完成并开启新的一页')
+          if (
+            verifiedSegmentId &&
+            verifiedSegmentId !== expectedConfirmation.segmentId
+          ) {
+            const activeReq = latestHistoryRequestRef.current;
+            void refreshHistory(activeReq.query, activeReq.options);
+            notify('已核实：翻篇已完成并开启新的一页');
           } else {
-            const message = '翻篇未完成，已核实原对话仍在当前页，可稍后重试。'
-            setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-            notify('已核实：翻篇未完成，当前内容仍在')
+            const message = '翻篇未完成，已核实原对话仍在当前页，可稍后重试。';
+            setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+            notify('已核实：翻篇未完成，当前内容仍在');
           }
         } catch {
-          const message = '与核心服务连接中断，暂无法确认翻篇结果，请恢复连接后核对当前页面。'
-          setTurnOverErrors(prev => ({ ...prev, [targetKey]: message }))
-          notify('连接中断，暂无法确认翻篇结果')
+          const message =
+            '与核心服务连接中断，暂无法确认翻篇结果，请恢复连接后核对当前页面。';
+          setTurnOverErrors((prev) => ({ ...prev, [targetKey]: message }));
+          notify('连接中断，暂无法确认翻篇结果');
         }
-        return undefined
+        return undefined;
       }
     },
-    [liveBridge, flip, clearTurnOverConfirmation, refreshHistory, applyQueueSnapshot],
-  )
+    [
+      liveBridge,
+      flip,
+      clearTurnOverConfirmation,
+      refreshHistory,
+      applyQueueSnapshot,
+    ],
+  );
 
   const send = useCallback(
     (requestedMode?: DeliveryMode) => {
-      const targetKey = conversationKeyRef.current
-      const targetConversationId = conversationIdRef.current
-      const text = draftRef.current.trim()
-      const sendAttachments = pendingAttachmentsRef.current[targetKey] ?? EMPTY_ATTACHMENTS
-      const sendFolders = pendingFoldersRef.current[targetKey] ?? EMPTY_FOLDERS
+      const targetKey = conversationKeyRef.current;
+      const targetConversationId = conversationIdRef.current;
+      const text = draftRef.current.trim();
+      const sendAttachments =
+        pendingAttachmentsRef.current[targetKey] ?? EMPTY_ATTACHMENTS;
+      const sendFolders = pendingFoldersRef.current[targetKey] ?? EMPTY_FOLDERS;
       if (!text && sendAttachments.length === 0) {
-        return
+        return;
       }
 
       const effectiveMode: DeliveryMode =
-        requestedMode ?? (busyRef.current ? deliveryModeRef.current : 'send')
-      setDrafts(prev => ({ ...prev, [targetKey]: '' }))
-      setPendingAttachments(prev => ({ ...prev, [targetKey]: [] }))
-      setPendingFolders(prev => ({ ...prev, [targetKey]: [] }))
+        requestedMode ?? (busyRef.current ? deliveryModeRef.current : 'send');
+      setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
+      setPendingAttachments((prev) => ({ ...prev, [targetKey]: [] }));
+      setPendingFolders((prev) => ({ ...prev, [targetKey]: [] }));
 
       const restoreOnFailure = (err: unknown) => {
         if (text) {
-          setDrafts(prev => ({
+          setDrafts((prev) => ({
             ...prev,
             [targetKey]: prev[targetKey] ? `${text}\n${prev[targetKey]}` : text,
-          }))
+          }));
         }
         if (sendAttachments.length > 0) {
-          setPendingAttachments(prev => ({
+          setPendingAttachments((prev) => ({
             ...prev,
             [targetKey]: dedupeById(sendAttachments, prev[targetKey] ?? []),
-          }))
+          }));
         }
         if (sendFolders.length > 0) {
-          setPendingFolders(prev => ({
+          setPendingFolders((prev) => ({
             ...prev,
             [targetKey]: dedupeById(sendFolders, prev[targetKey] ?? []),
-          }))
+          }));
         }
-        notify(err instanceof Error ? err.message : '发送失败，Core 暂不可用')
-      }
+        notify(err instanceof Error ? err.message : '发送失败，Core 暂不可用');
+      };
 
-      const realtime = liveBridge.realtime
+      const realtime = liveBridge.realtime;
       void realtime
         .send(targetConversationId, {
           requestId: nextRequestId(),
@@ -1469,298 +1689,359 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           folders: sendFolders,
           deliveryMode: effectiveMode,
         })
-        .then(result => {
+        .then((result) => {
           if (result.deliveryMode === 'enqueue') {
-            notify('已加入排队，稍后按序发送')
+            notify('已加入排队，稍后按序发送');
             void realtime
               .listQueue(targetConversationId)
-              .then(queue => applyQueueSnapshot(queue))
-              .catch(() => undefined)
+              .then((queue) => applyQueueSnapshot(queue))
+              .catch(() => undefined);
           } else if (result.deliveryMode === 'steer') {
-            notify('已插话到当前回复')
+            notify('已插话到当前回复');
           }
         })
-        .catch(restoreOnFailure)
+        .catch(restoreOnFailure);
     },
     [liveBridge, applyQueueSnapshot],
-  )
+  );
 
   const ensureLatestQueue = useCallback(
-    async (targetConversationId: ConversationId): Promise<ConversationQueue | undefined> => {
-      const existing = queuesRef.current[targetConversationId]
-      if (existing) return existing
-      const realtime = liveBridge.realtime
-      if (!realtime) return undefined
-      const fetched = await realtime.listQueue(targetConversationId)
-      applyQueueSnapshot(fetched)
-      return fetched
+    async (
+      targetConversationId: ConversationId,
+    ): Promise<ConversationQueue | undefined> => {
+      const existing = queuesRef.current[targetConversationId];
+      if (existing) return existing;
+      const realtime = liveBridge.realtime;
+      if (!realtime) return undefined;
+      const fetched = await realtime.listQueue(targetConversationId);
+      applyQueueSnapshot(fetched);
+      return fetched;
     },
     [liveBridge, applyQueueSnapshot],
-  )
+  );
 
   const handleEditQueued = useCallback(
     async (messageId: string, text: string): Promise<boolean> => {
-      const trimmed = text.trim()
-      if (!trimmed) return false
-      const targetKey = conversationKeyRef.current
-      const targetConversationId = conversationIdRef.current
-      const realtime = liveBridge.realtime
-      if (!realtime) return false
+      const trimmed = text.trim();
+      if (!trimmed) return false;
+      const targetKey = conversationKeyRef.current;
+      const targetConversationId = conversationIdRef.current;
+      const realtime = liveBridge.realtime;
+      if (!realtime) return false;
       try {
-        const current = await ensureLatestQueue(targetConversationId)
-        if (!current) return false
-        const existing = current.messages.find(m => m.id === messageId)
+        const current = await ensureLatestQueue(targetConversationId);
+        if (!current) return false;
+        const existing = current.messages.find((m) => m.id === messageId);
         if (!existing) {
-          setDrafts(prev => ({
+          setDrafts((prev) => ({
             ...prev,
-            [targetKey]: prev[targetKey] ? `${prev[targetKey]}\n${trimmed}` : trimmed,
-          }))
-          notify('该排队消息刚已发出，你的修改已放回输入框')
-          return true
+            [targetKey]: prev[targetKey]
+              ? `${prev[targetKey]}\n${trimmed}`
+              : trimmed,
+          }));
+          notify('该排队消息刚已发出，你的修改已放回输入框');
+          return true;
         }
-        const updated = await realtime.updateQueuedMessage(targetConversationId, messageId, {
-          expectedRevision: current.revision,
-          content: {
-            text: trimmed,
-            attachments: existing.attachments,
-            folders: existing.folders,
+        const updated = await realtime.updateQueuedMessage(
+          targetConversationId,
+          messageId,
+          {
+            expectedRevision: current.revision,
+            content: {
+              text: trimmed,
+              attachments: existing.attachments,
+              folders: existing.folders,
+            },
           },
-        })
-        applyQueueSnapshot(updated)
-        return true
+        );
+        applyQueueSnapshot(updated);
+        return true;
       } catch (err) {
-        const fresh = await realtime.listQueue(targetConversationId).catch(() => undefined)
+        const fresh = await realtime
+          .listQueue(targetConversationId)
+          .catch(() => undefined);
         if (fresh) {
-          applyQueueSnapshot(fresh)
-          const latest = queuesRef.current[targetConversationId] ?? fresh
-          if (!latest.messages.some(m => m.id === messageId)) {
-            setDrafts(prev => ({
+          applyQueueSnapshot(fresh);
+          const latest = queuesRef.current[targetConversationId] ?? fresh;
+          if (!latest.messages.some((m) => m.id === messageId)) {
+            setDrafts((prev) => ({
               ...prev,
-              [targetKey]: prev[targetKey] ? `${prev[targetKey]}\n${trimmed}` : trimmed,
-            }))
-            notify('该排队消息刚已发出，你的修改已放回输入框')
-            return true
+              [targetKey]: prev[targetKey]
+                ? `${prev[targetKey]}\n${trimmed}`
+                : trimmed,
+            }));
+            notify('该排队消息刚已发出，你的修改已放回输入框');
+            return true;
           }
         }
-        notify(err instanceof Error ? err.message : '保存失败，请直接重试或修改')
-        return false
+        notify(
+          err instanceof Error ? err.message : '保存失败，请直接重试或修改',
+        );
+        return false;
       }
     },
     [liveBridge, ensureLatestQueue, applyQueueSnapshot],
-  )
+  );
 
   const handleReorderQueued = useCallback(
     async (messageIds: readonly string[]): Promise<void> => {
-      const targetConversationId = conversationIdRef.current
-      const realtime = liveBridge.realtime
-      if (!realtime) return
+      const targetConversationId = conversationIdRef.current;
+      const realtime = liveBridge.realtime;
+      if (!realtime) return;
       try {
-        const current = await ensureLatestQueue(targetConversationId)
-        if (!current) return
-        const updated = await realtime.reorderQueuedMessages(targetConversationId, {
-          expectedRevision: current.revision,
-          messageIds,
-        })
-        applyQueueSnapshot(updated)
+        const current = await ensureLatestQueue(targetConversationId);
+        if (!current) return;
+        const updated = await realtime.reorderQueuedMessages(
+          targetConversationId,
+          {
+            expectedRevision: current.revision,
+            messageIds,
+          },
+        );
+        applyQueueSnapshot(updated);
       } catch (err) {
         void realtime
           .listQueue(targetConversationId)
-          .then(fresh => applyQueueSnapshot(fresh))
-          .catch(() => undefined)
-        notify(err instanceof Error ? err.message : '排队顺序刚发生变化，已刷新请重试')
+          .then((fresh) => applyQueueSnapshot(fresh))
+          .catch(() => undefined);
+        notify(
+          err instanceof Error
+            ? err.message
+            : '排队顺序刚发生变化，已刷新请重试',
+        );
       }
     },
     [liveBridge, ensureLatestQueue, applyQueueSnapshot],
-  )
+  );
 
   const handleDeleteQueued = useCallback(
     async (messageId: string): Promise<void> => {
-      const targetConversationId = conversationIdRef.current
-      const realtime = liveBridge.realtime
-      if (!realtime) return
+      const targetConversationId = conversationIdRef.current;
+      const realtime = liveBridge.realtime;
+      if (!realtime) return;
       try {
-        const current = await ensureLatestQueue(targetConversationId)
-        if (!current) return
-        const updated = await realtime.deleteQueuedMessage(targetConversationId, messageId, {
-          expectedRevision: current.revision,
-        })
-        applyQueueSnapshot(updated)
+        const current = await ensureLatestQueue(targetConversationId);
+        if (!current) return;
+        const updated = await realtime.deleteQueuedMessage(
+          targetConversationId,
+          messageId,
+          {
+            expectedRevision: current.revision,
+          },
+        );
+        applyQueueSnapshot(updated);
       } catch (err) {
         void realtime
           .listQueue(targetConversationId)
-          .then(fresh => applyQueueSnapshot(fresh))
-          .catch(() => undefined)
-        notify(err instanceof Error ? err.message : '排队列表刚发生变化，已刷新请重试')
+          .then((fresh) => applyQueueSnapshot(fresh))
+          .catch(() => undefined);
+        notify(
+          err instanceof Error
+            ? err.message
+            : '排队列表刚发生变化，已刷新请重试',
+        );
       }
     },
     [liveBridge, ensureLatestQueue, applyQueueSnapshot],
-  )
+  );
 
   const handleStopCurrent = useCallback(() => {
-    if (!liveBridge.realtime) return
+    if (!liveBridge.realtime) return;
     void liveBridge.realtime
       .stopCurrent(conversationIdRef.current)
       .then(() => notify('已停止当前回复'))
-      .catch(err => notify(err instanceof Error ? err.message : '停止当前回复失败'))
-  }, [liveBridge])
+      .catch((err) =>
+        notify(err instanceof Error ? err.message : '停止当前回复失败'),
+      );
+  }, [liveBridge]);
 
   const handleStopTask = useCallback(
     (taskId: string) => {
-      if (!liveBridge.realtime) return
+      if (!liveBridge.realtime) return;
       void liveBridge.realtime
         .stopTask(taskId)
         .then(() => notify('已停止该后台任务'))
-        .catch(err => notify(err instanceof Error ? err.message : '停止后台任务失败'))
+        .catch((err) =>
+          notify(err instanceof Error ? err.message : '停止后台任务失败'),
+        );
     },
     [liveBridge],
-  )
+  );
 
   const handleStopAll = useCallback(() => {
-    const stopAction = liveBridge.realtime?.stopAll ?? liveBridge.stopAll
+    const stopAction = liveBridge.realtime?.stopAll ?? liveBridge.stopAll;
     void stopAction()
       .then(() => notify('已停止全部运行中的回复和后台任务'))
-      .catch(err => notify(err instanceof Error ? err.message : '全部停止失败'))
-  }, [liveBridge])
+      .catch((err) =>
+        notify(err instanceof Error ? err.message : '全部停止失败'),
+      );
+  }, [liveBridge]);
 
   const handlePickAttachments = useCallback(() => {
-    const realtime = liveBridge.realtime
-    if (!realtime) return
-    const targetKey = conversationKeyRef.current
+    const realtime = liveBridge.realtime;
+    if (!realtime) return;
+    const targetKey = conversationKeyRef.current;
     void realtime
       .pickAttachments()
-      .then(picked => {
-        if (picked.length === 0) return
-        setPendingAttachments(prev => ({
+      .then((picked) => {
+        if (picked.length === 0) return;
+        setPendingAttachments((prev) => ({
           ...prev,
           [targetKey]: dedupeById(prev[targetKey] ?? [], picked),
-        }))
-        notify(`已添加附件：${picked.map(item => item.name).join('、')}`)
+        }));
+        notify(`已添加附件：${picked.map((item) => item.name).join('、')}`);
       })
-      .catch(err => notify(err instanceof Error ? err.message : '选择附件失败'))
-  }, [liveBridge])
+      .catch((err) =>
+        notify(err instanceof Error ? err.message : '选择附件失败'),
+      );
+  }, [liveBridge]);
 
   const handleRemoveAttachment = useCallback((attachmentId: string) => {
-    const targetKey = conversationKeyRef.current
-    setPendingAttachments(prev => ({
+    const targetKey = conversationKeyRef.current;
+    setPendingAttachments((prev) => ({
       ...prev,
-      [targetKey]: (prev[targetKey] ?? []).filter(item => item.id !== attachmentId),
-    }))
-  }, [])
+      [targetKey]: (prev[targetKey] ?? []).filter(
+        (item) => item.id !== attachmentId,
+      ),
+    }));
+  }, []);
 
   const handleRemoveFolder = useCallback((folderId: string) => {
-    const targetKey = conversationKeyRef.current
-    setPendingFolders(prev => ({
+    const targetKey = conversationKeyRef.current;
+    setPendingFolders((prev) => ({
       ...prev,
-      [targetKey]: (prev[targetKey] ?? []).filter(item => item.id !== folderId),
-    }))
-  }, [])
+      [targetKey]: (prev[targetKey] ?? []).filter(
+        (item) => item.id !== folderId,
+      ),
+    }));
+  }, []);
 
   function togglePlugin(pluginId: string) {
-    if (!app) return
-    const nextList = activePlugins.map(x =>
+    if (!app) return;
+    const nextList = activePlugins.map((x) =>
       x.id === pluginId ? { ...x, selected: !x.selected } : x,
-    )
-    const targetAppId = app.id
+    );
+    const targetAppId = app.id;
     void liveBridge
       .updateMiniAppPlugins(
         targetAppId,
-        nextList.filter(p => p.selected).map(p => p.id),
+        nextList.filter((p) => p.selected).map((p) => p.id),
       )
       .then(() => {
-        setLiveShell(prev => {
-          const detail = ensureDetail(prev, targetAppId)
+        setLiveShell((prev) => {
+          const detail = ensureDetail(prev, targetAppId);
           return {
             ...prev,
-            details: { ...prev.details, [targetAppId]: { ...detail, plugins: nextList } },
-          }
-        })
+            details: {
+              ...prev.details,
+              [targetAppId]: { ...detail, plugins: nextList },
+            },
+          };
+        });
       })
-      .catch(err => notify(err instanceof Error ? err.message : '更新插件选择失败'))
+      .catch((err) =>
+        notify(err instanceof Error ? err.message : '更新插件选择失败'),
+      );
   }
 
   // Query whether the currently visible pending permission card supports "allowAlways".
+  const cardId = card?.id;
+  const cardKind = card?.kind;
   useEffect(() => {
-    const cliSecurity = liveBridge.cliSecurity
-    if (!cliSecurity || !card || card.kind !== 'permission') return
-    const targetCardId = card.id
-    let cancelled = false
+    const cliSecurity = liveBridge.cliSecurity;
+    if (!cliSecurity || !cardId || cardKind !== 'permission') return;
+    const targetCardId = cardId;
+    let cancelled = false;
     void cliSecurity
       .getPermissionOptions(targetCardId)
-      .then(opts => {
-        if (cancelled) return
-        setAllowAlwaysByCardId(prev =>
+      .then((opts) => {
+        if (cancelled) return;
+        setAllowAlwaysByCardId((prev) =>
           prev[targetCardId] === opts.allowAlwaysSupported
             ? prev
             : { ...prev, [targetCardId]: opts.allowAlwaysSupported },
-        )
+        );
       })
       .catch(() => {
-        if (cancelled) return
-        setAllowAlwaysByCardId(prev =>
-          prev[targetCardId] === false ? prev : { ...prev, [targetCardId]: false },
-        )
-      })
+        if (cancelled) return;
+        setAllowAlwaysByCardId((prev) =>
+          prev[targetCardId] === false
+            ? prev
+            : { ...prev, [targetCardId]: false },
+        );
+      });
     return () => {
-      cancelled = true
-    }
-  }, [liveBridge, card?.id, card?.kind])
+      cancelled = true;
+    };
+  }, [liveBridge, cardId, cardKind]);
 
   function handleResolveCard(result: string, payload?: RequestResolution) {
-    if (!card || !payload || submittingCardId === card.id) return
-    const targetCardId = card.id
-    setSubmittingCardId(targetCardId)
+    if (!card || !payload || submittingCardId === card.id) return;
+    const targetCardId = card.id;
+    setSubmittingCardId(targetCardId);
     const action =
       payload.kind === 'permission'
         ? liveBridge.cliSecurity
           ? liveBridge.cliSecurity.replyPermission(
               targetCardId,
-              payload.decision ?? (payload.reply === 'deny' ? 'deny' : 'allowOnce'),
+              payload.decision ??
+                (payload.reply === 'deny' ? 'deny' : 'allowOnce'),
             )
           : liveBridge.replyPermission(targetCardId, { reply: payload.reply })
-        : liveBridge.answerQuestions(targetCardId, { answers: payload.answers })
+        : liveBridge.answerQuestions(targetCardId, {
+            answers: payload.answers,
+          });
     void action
       .then(() => {
-        setAnswers(prev => ({ ...prev, [targetCardId]: result }))
-        notify(result)
+        setAnswers((prev) => ({ ...prev, [targetCardId]: result }));
+        notify(result);
       })
-      .catch(err => {
-        if (payload.kind === 'permission' && payload.decision === 'allowAlways') {
-          setAllowAlwaysByCardId(prev => ({ ...prev, [targetCardId]: false }))
+      .catch((err) => {
+        if (
+          payload.kind === 'permission' &&
+          payload.decision === 'allowAlways'
+        ) {
+          setAllowAlwaysByCardId((prev) => ({
+            ...prev,
+            [targetCardId]: false,
+          }));
         }
-        notify(err instanceof Error ? err.message : '提交回复失败')
+        notify(err instanceof Error ? err.message : '提交回复失败');
       })
       .finally(() => {
-        setSubmittingCardId(prev => (prev === targetCardId ? undefined : prev))
-      })
+        setSubmittingCardId((prev) =>
+          prev === targetCardId ? undefined : prev,
+        );
+      });
   }
 
   async function handleChooseAndGrantFolder(): Promise<void> {
     try {
-      const folder = await liveBridge.chooseFolder()
-      if (!folder) return
+      const folder = await liveBridge.chooseFolder();
+      if (!folder) return;
       if (liveBridge.cliSecurity) {
-        const grants = await liveBridge.cliSecurity.grantFolder(folder, 'read')
-        setLiveShell(prev => {
+        const grants = await liveBridge.cliSecurity.grantFolder(folder, 'read');
+        setLiveShell((prev) => {
           const updatedSettings = {
             ...prev.settings,
             files: { ...prev.settings.files, folders: grants },
-          }
-          shellRef.current = { ...prev, settings: updatedSettings }
-          return { ...prev, settings: updatedSettings }
-        })
+          };
+          shellRef.current = { ...prev, settings: updatedSettings };
+          return { ...prev, settings: updatedSettings };
+        });
       } else {
         const updated = await liveBridge.updateSettings({
           kind: 'grant-folder',
           folder,
           access: 'read',
-        })
-        shellRef.current = { ...shellRef.current, settings: updated }
-        setLiveShell(prev => ({ ...prev, settings: updated }))
+        });
+        shellRef.current = { ...shellRef.current, settings: updated };
+        setLiveShell((prev) => ({ ...prev, settings: updated }));
       }
-      refreshSegmentProjectIdsFromCore()
-      notify(`已授权文件夹：@${folder.name}`)
+      refreshSegmentProjectIdsFromCore();
+      notify(`已授权文件夹：@${folder.name}`);
     } catch (err) {
-      notify(err instanceof Error ? err.message : '授权文件夹失败')
+      notify(err instanceof Error ? err.message : '授权文件夹失败');
     }
   }
 
@@ -1770,269 +2051,302 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   ): Promise<boolean> {
     try {
       if (liveBridge.cliSecurity) {
-        const grants = await liveBridge.cliSecurity.grantFolder(folder, access)
-        setLiveShell(prev => {
+        const grants = await liveBridge.cliSecurity.grantFolder(folder, access);
+        setLiveShell((prev) => {
           const updatedSettings = {
             ...prev.settings,
             files: { ...prev.settings.files, folders: grants },
-          }
-          shellRef.current = { ...prev, settings: updatedSettings }
-          return { ...prev, settings: updatedSettings }
-        })
+          };
+          shellRef.current = { ...prev, settings: updatedSettings };
+          return { ...prev, settings: updatedSettings };
+        });
       } else {
         const updated = await liveBridge.updateSettings({
           kind: 'grant-folder',
           folder,
           access,
-        })
-        shellRef.current = { ...shellRef.current, settings: updated }
-        setLiveShell(prev => ({ ...prev, settings: updated }))
+        });
+        shellRef.current = { ...shellRef.current, settings: updated };
+        setLiveShell((prev) => ({ ...prev, settings: updated }));
       }
       notify(
         access === 'read-write'
           ? `已将 @${folder.name} 升级为读写授权`
           : `已将 @${folder.name} 改为只读授权`,
-      )
-      return true
+      );
+      return true;
     } catch (err) {
-      notify(err instanceof Error ? err.message : '更新文件夹授权级别失败')
-      return false
+      notify(err instanceof Error ? err.message : '更新文件夹授权级别失败');
+      return false;
     }
   }
 
   async function handleRevokeAuthorizedFolder(folderId: string): Promise<void> {
     try {
       if (liveBridge.cliSecurity) {
-        const grants = await liveBridge.cliSecurity.revokeFolder(folderId)
-        setLiveShell(prev => {
+        const grants = await liveBridge.cliSecurity.revokeFolder(folderId);
+        setLiveShell((prev) => {
           const updatedSettings = {
             ...prev.settings,
             files: { ...prev.settings.files, folders: grants },
-          }
-          shellRef.current = { ...prev, settings: updatedSettings }
-          return { ...prev, settings: updatedSettings }
-        })
+          };
+          shellRef.current = { ...prev, settings: updatedSettings };
+          return { ...prev, settings: updatedSettings };
+        });
       } else {
-        const updated = await liveBridge.updateSettings({ kind: 'revoke-folder', folderId })
-        shellRef.current = { ...shellRef.current, settings: updated }
-        setLiveShell(prev => ({ ...prev, settings: updated }))
+        const updated = await liveBridge.updateSettings({
+          kind: 'revoke-folder',
+          folderId,
+        });
+        shellRef.current = { ...shellRef.current, settings: updated };
+        setLiveShell((prev) => ({ ...prev, settings: updated }));
       }
-      setPendingFolders(prev => {
-        let changed = false
-        const next: Record<string, readonly FolderRef[]> = {}
+      setPendingFolders((prev) => {
+        let changed = false;
+        const next: Record<string, readonly FolderRef[]> = {};
         for (const [key, list] of Object.entries(prev)) {
-          const filtered = list.filter(f => f.id !== folderId)
-          if (filtered.length !== list.length) changed = true
-          next[key] = filtered
+          const filtered = list.filter((f) => f.id !== folderId);
+          if (filtered.length !== list.length) changed = true;
+          next[key] = filtered;
         }
-        return changed ? next : prev
-      })
-      refreshSegmentProjectIdsFromCore()
-      notify('已撤销文件夹授权')
+        return changed ? next : prev;
+      });
+      refreshSegmentProjectIdsFromCore();
+      notify('已撤销文件夹授权');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '撤销文件夹授权失败')
+      notify(err instanceof Error ? err.message : '撤销文件夹授权失败');
     }
   }
 
-  async function handleSettingsChange(change: SettingsChange): Promise<boolean> {
-    const writeSeq = ++settingsWriteSeqRef.current
-    settingsReadSeqRef.current += 1
-    inFlightSettingsWritesRef.current += 1
+  async function handleSettingsChange(
+    change: SettingsChange,
+  ): Promise<boolean> {
+    const writeSeq = ++settingsWriteSeqRef.current;
+    settingsReadSeqRef.current += 1;
+    inFlightSettingsWritesRef.current += 1;
     try {
-      const updated = await liveBridge.updateSettings(change)
+      const updated = await liveBridge.updateSettings(change);
       if (writeSeq === settingsWriteSeqRef.current) {
-        settingsReadSeqRef.current += 1
-        shellRef.current = { ...shellRef.current, settings: updated }
-        setLiveShell(prev => ({ ...prev, settings: updated }))
+        settingsReadSeqRef.current += 1;
+        shellRef.current = { ...shellRef.current, settings: updated };
+        setLiveShell((prev) => ({ ...prev, settings: updated }));
       } else {
-        settingsNeedsReconcileRef.current = true
+        settingsNeedsReconcileRef.current = true;
       }
       if (change.kind === 'revoke-folder') {
-        setPendingFolders(prev => {
-          let changed = false
-          const next: Record<string, readonly FolderRef[]> = {}
+        setPendingFolders((prev) => {
+          let changed = false;
+          const next: Record<string, readonly FolderRef[]> = {};
           for (const [key, list] of Object.entries(prev)) {
-            const filtered = list.filter(f => f.id !== change.folderId)
-            if (filtered.length !== list.length) changed = true
-            next[key] = filtered
+            const filtered = list.filter((f) => f.id !== change.folderId);
+            if (filtered.length !== list.length) changed = true;
+            next[key] = filtered;
           }
-          return changed ? next : prev
-        })
+          return changed ? next : prev;
+        });
       }
-      return true
+      return true;
     } catch (err) {
-      settingsNeedsReconcileRef.current = true
-      notify(err instanceof Error ? err.message : '保存设置失败')
-      return false
+      settingsNeedsReconcileRef.current = true;
+      notify(err instanceof Error ? err.message : '保存设置失败');
+      return false;
     } finally {
-      inFlightSettingsWritesRef.current = Math.max(0, inFlightSettingsWritesRef.current - 1)
-      if (settingsNeedsReconcileRef.current && inFlightSettingsWritesRef.current === 0) {
-        settingsNeedsReconcileRef.current = false
+      inFlightSettingsWritesRef.current = Math.max(
+        0,
+        inFlightSettingsWritesRef.current - 1,
+      );
+      if (
+        settingsNeedsReconcileRef.current &&
+        inFlightSettingsWritesRef.current === 0
+      ) {
+        settingsNeedsReconcileRef.current = false;
         // Reconcile authoritative state once overlapping or failed writes settle.
-        void refreshSettingsFromCore()
+        void refreshSettingsFromCore();
       }
     }
   }
 
   const handleDropFiles = useCallback(
     (files: readonly File[]) => {
-      if ((!shellHost && !liveBridge.realtime) || files.length === 0) return
-      const targetKey = conversationKeyRef.current
-      const foldersPromise: Promise<{ items: readonly FolderRef[]; error?: string }> = shellHost
+      if ((!shellHost && !liveBridge.realtime) || files.length === 0) return;
+      const targetKey = conversationKeyRef.current;
+      const foldersPromise: Promise<{
+        items: readonly FolderRef[];
+        error?: string;
+      }> = shellHost
         ? shellHost
             .resolveDroppedFiles(files)
-            .then(items => ({ items }))
-            .catch(err => ({
+            .then((items) => ({ items }))
+            .catch((err) => ({
               items: [] as readonly FolderRef[],
               error: err instanceof Error ? err.message : '解析文件夹失败',
             }))
-        : Promise.resolve({ items: [] as readonly FolderRef[] })
+        : Promise.resolve({ items: [] as readonly FolderRef[] });
 
-      const attachmentsPromise: Promise<{ items: readonly AttachmentRef[]; error?: string }> =
-        liveBridge.realtime
-          ? liveBridge.realtime
-              .takeDroppedAttachments()
-              .then(items => ({ items }))
-              .catch(err => ({
-                items: [] as readonly AttachmentRef[],
-                error: err instanceof Error ? err.message : '添加附件失败',
-              }))
-          : Promise.resolve({ items: [] as readonly AttachmentRef[] })
+      const attachmentsPromise: Promise<{
+        items: readonly AttachmentRef[];
+        error?: string;
+      }> = liveBridge.realtime
+        ? liveBridge.realtime
+            .takeDroppedAttachments()
+            .then((items) => ({ items }))
+            .catch((err) => ({
+              items: [] as readonly AttachmentRef[],
+              error: err instanceof Error ? err.message : '添加附件失败',
+            }))
+        : Promise.resolve({ items: [] as readonly AttachmentRef[] });
 
       void Promise.all([foldersPromise, attachmentsPromise]).then(
         async ([folderOutcome, attachmentOutcome]) => {
-          const authorizedFolders: FolderRef[] = []
-          const folderErrors: string[] = []
-          if (folderOutcome.error) folderErrors.push(folderOutcome.error)
+          const authorizedFolders: FolderRef[] = [];
+          const folderErrors: string[] = [];
+          if (folderOutcome.error) folderErrors.push(folderOutcome.error);
 
           if (folderOutcome.items.length > 0) {
             const knownGrantedIds = new Set(
-              shellRef.current.settings.files.folders.map(entry => entry.folder.id),
-            )
+              shellRef.current.settings.files.folders.map(
+                (entry) => entry.folder.id,
+              ),
+            );
             for (const folder of folderOutcome.items) {
               if (knownGrantedIds.has(folder.id)) {
-                authorizedFolders.push(folder)
-                continue
+                authorizedFolders.push(folder);
+                continue;
               }
               try {
                 const updated = await liveBridge.updateSettings({
                   kind: 'grant-folder',
                   folder,
                   access: 'read',
-                })
-                shellRef.current = { ...shellRef.current, settings: updated }
-                setLiveShell(prev => ({ ...prev, settings: updated }))
-                knownGrantedIds.add(folder.id)
-                authorizedFolders.push(folder)
+                });
+                shellRef.current = { ...shellRef.current, settings: updated };
+                setLiveShell((prev) => ({ ...prev, settings: updated }));
+                knownGrantedIds.add(folder.id);
+                authorizedFolders.push(folder);
               } catch (err) {
                 folderErrors.push(
                   `文件夹「${folder.name}」授权失败：${err instanceof Error ? err.message : '请稍后重试'}`,
-                )
+                );
               }
             }
           }
 
           if (authorizedFolders.length > 0) {
-            setPendingFolders(prev => ({
+            setPendingFolders((prev) => ({
               ...prev,
               [targetKey]: dedupeById(prev[targetKey] ?? [], authorizedFolders),
-            }))
+            }));
           }
-          const droppedAttachments = attachmentOutcome.items
+          const droppedAttachments = attachmentOutcome.items;
           if (droppedAttachments.length > 0) {
-            setPendingAttachments(prev => ({
+            setPendingAttachments((prev) => ({
               ...prev,
-              [targetKey]: dedupeById(prev[targetKey] ?? [], droppedAttachments),
-            }))
+              [targetKey]: dedupeById(
+                prev[targetKey] ?? [],
+                droppedAttachments,
+              ),
+            }));
           }
 
-          const successParts: string[] = []
+          const successParts: string[] = [];
           if (droppedAttachments.length > 0) {
-            successParts.push(`附件 ${droppedAttachments.map(item => item.name).join('、')}`)
+            successParts.push(
+              `附件 ${droppedAttachments.map((item) => item.name).join('、')}`,
+            );
           }
           if (authorizedFolders.length > 0) {
-            successParts.push(`已授权文件夹 ${authorizedFolders.map(item => item.name).join('、')}`)
+            successParts.push(
+              `已授权文件夹 ${authorizedFolders.map((item) => item.name).join('、')}`,
+            );
           }
 
-          const errorParts: string[] = []
-          if (attachmentOutcome.error) errorParts.push(`附件：${attachmentOutcome.error}`)
-          if (folderErrors.length > 0) errorParts.push(folderErrors.join('；'))
+          const errorParts: string[] = [];
+          if (attachmentOutcome.error)
+            errorParts.push(`附件：${attachmentOutcome.error}`);
+          if (folderErrors.length > 0) errorParts.push(folderErrors.join('；'));
 
           if (successParts.length > 0 && errorParts.length > 0) {
-            notify(`已添加${successParts.join('，')}；部分失败（${errorParts.join('；')}）`)
+            notify(
+              `已添加${successParts.join('，')}；部分失败（${errorParts.join('；')}）`,
+            );
           } else if (successParts.length > 0) {
-            notify(`已添加${successParts.join('，')}`)
+            notify(`已添加${successParts.join('，')}`);
           } else if (errorParts.length > 0) {
-            notify(errorParts.join('；'))
+            notify(errorParts.join('；'));
           } else {
-            notify('未识别到可附加的文件或文件夹')
+            notify('未识别到可附加的文件或文件夹');
           }
         },
-      )
+      );
     },
     [liveBridge, shellHost],
-  )
+  );
 
   const handleDraftChange = useCallback((value: string) => {
-    const targetKey = conversationKeyRef.current
-    setDrafts(prev => ({ ...prev, [targetKey]: value }))
-  }, [])
+    const targetKey = conversationKeyRef.current;
+    setDrafts((prev) => ({ ...prev, [targetKey]: value }));
+  }, []);
 
   const handleDeliveryModeChange = useCallback((mode: 'steer' | 'enqueue') => {
-    const targetKey = conversationKeyRef.current
-    setDeliveryModes(prev => ({ ...prev, [targetKey]: mode }))
-  }, [])
+    const targetKey = conversationKeyRef.current;
+    setDeliveryModes((prev) => ({ ...prev, [targetKey]: mode }));
+  }, []);
 
   const handleCancelTurnOver = useCallback(() => {
-    clearTurnOverConfirmation(conversationKeyRef.current)
-  }, [clearTurnOverConfirmation])
+    clearTurnOverConfirmation(conversationKeyRef.current);
+  }, [clearTurnOverConfirmation]);
 
   const handleDismissTurnOverError = useCallback(() => {
-    const targetKey = conversationKeyRef.current
-    setTurnOverErrors(prev => {
-      if (!prev[targetKey]) return prev
-      const next = { ...prev }
-      delete next[targetKey]
-      return next
-    })
-  }, [])
+    const targetKey = conversationKeyRef.current;
+    setTurnOverErrors((prev) => {
+      if (!prev[targetKey]) return prev;
+      const next = { ...prev };
+      delete next[targetKey];
+      return next;
+    });
+  }, []);
 
   const handleUnmatchedSlashCommandProp = useCallback(
     (token: string) => {
-      void handleUnmatchedSlashCommand(token)
+      void handleUnmatchedSlashCommand(token);
     },
     [handleUnmatchedSlashCommand],
-  )
+  );
 
   const handleCloseSettings = useCallback(() => {
-    show(undefined)
-  }, [show])
+    show(undefined);
+  }, [show]);
 
   const handleCloseChatDrawer = useCallback(() => {
-    openChatDrawer(null)
-  }, [openChatDrawer])
+    openChatDrawer(null);
+  }, [openChatDrawer]);
 
   const handleOpenMiniAppFromSettings = useCallback(
     (pluginId: string) => {
-      const navSeq = ++navigationSeqRef.current
-      const matched = shellRef.current.board.miniapps.find(a => a.id === pluginId)
+      const navSeq = ++navigationSeqRef.current;
+      const matched = shellRef.current.board.miniapps.find(
+        (a) => a.id === pluginId,
+      );
       if (matched) {
-        enter(matched, { navSeq })
-        return
+        enter(matched, { navSeq });
+        return;
       }
       void liveBridge
         .listMiniApps()
-        .then(list => {
-          setLiveShell(prev => ({ ...prev, board: { ...prev.board, miniapps: list } }))
-          if (navSeq !== navigationSeqRef.current) return
-          const fresh = list.find(a => a.id === pluginId)
-          if (fresh) enter(fresh, { navSeq })
-          else notify('该插件对应的小程序尚未就绪，请稍后刷新重试')
+        .then((list) => {
+          setLiveShell((prev) => ({
+            ...prev,
+            board: { ...prev.board, miniapps: list },
+          }));
+          if (navSeq !== navigationSeqRef.current) return;
+          const fresh = list.find((a) => a.id === pluginId);
+          if (fresh) enter(fresh, { navSeq });
+          else notify('该插件对应的小程序尚未就绪，请稍后刷新重试');
         })
-        .catch(() => notify('打开小程序失败，请稍后重试'))
+        .catch(() => notify('打开小程序失败，请稍后重试'));
     },
     [liveBridge, enter],
-  )
+  );
 
   return (
     <main
@@ -2054,7 +2368,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
                 <div className="popover">
                   <strong>临时插件</strong>
                   <p>换段生效，点击「翻篇」开始新段。</p>
-                  {activePlugins.map(p => (
+                  {activePlugins.map((p) => (
                     <label key={p.id}>
                       <input
                         type="checkbox"
@@ -2068,7 +2382,11 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
                   ))}
                 </div>
               </details>
-              <button type="button" className="mobile" onClick={() => toggle(true)}>
+              <button
+                type="button"
+                className="mobile"
+                onClick={() => toggle(true)}
+              >
                 预览
               </button>
             </>
@@ -2118,7 +2436,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             <button
               type="button"
               className="mini-btn ml-auto"
-              onClick={() => setReconnectSeq(seq => seq + 1)}
+              onClick={() => setReconnectSeq((seq) => seq + 1)}
             >
               <RefreshCw size={12} /> 立即重连
             </button>
@@ -2130,14 +2448,14 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             type="button"
             className="notice"
             onClick={() => {
-              const targetNoticeId = notice.id
+              const targetNoticeId = notice.id;
               void liveBridge
                 .markNoticeRead(targetNoticeId)
                 .then(() => {
-                  markHandled(previous => [...previous, targetNoticeId])
+                  markHandled((previous) => [...previous, targetNoticeId]);
                 })
-                .catch(() => undefined)
-              enter()
+                .catch(() => undefined);
+              enter();
             }}
           >
             <Rabbit /> {notice.text}
@@ -2162,7 +2480,9 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               card={card}
               resolve={handleResolveCard}
               allowAlwaysSupported={
-                card.kind === 'permission' ? Boolean(allowAlwaysByCardId[card.id]) : false
+                card.kind === 'permission'
+                  ? Boolean(allowAlwaysByCardId[card.id])
+                  : false
               }
               submitting={submittingCardId === card.id}
             />
@@ -2249,12 +2569,16 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             onSelectTask={setSelectedTaskId}
             onSearch={handleSearchHistory}
             onQueryHistory={hasQueryHistory ? handleQueryHistory : undefined}
-            onLoadMoreHistory={hasQueryHistory ? handleLoadMoreHistory : undefined}
+            onLoadMoreHistory={
+              hasQueryHistory ? handleLoadMoreHistory : undefined
+            }
             onLocateHistory={hasLocateHistory ? handleLocateHistory : undefined}
             onJumpToHistory={hasLocateHistory ? handleJumpToHistory : undefined}
             onOpenCliPanel={openChatDrawer}
             onReadTaskMessages={handleReadTaskMessages}
-            onOpenArtifact={liveBridge.openArtifact ? handleOpenArtifact : undefined}
+            onOpenArtifact={
+              liveBridge.openArtifact ? handleOpenArtifact : undefined
+            }
             cliBridges={liveBridge.cliBridges}
             onStopTask={hasRealtime ? handleStopTask : undefined}
             onFocusPendingCard={handleFocusPendingCard}
@@ -2286,25 +2610,22 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         />
       )}
 
-      {toast && (
-        <output role="status" aria-live="polite">
-          {toast}
-        </output>
-      )}
+      {toast && <output aria-live="polite">{toast}</output>}
     </main>
-  )
+  );
 }
 
 export function App() {
   const liveBridge = useMemo(
     () => (typeof window !== 'undefined' ? window.tinyBunny : undefined),
     [],
-  )
-  if (!liveBridge) return <BridgeUnavailableView />
-  return <LiveApp liveBridge={liveBridge} />
+  );
+  if (!liveBridge) return <BridgeUnavailableView />;
+  return <LiveApp liveBridge={liveBridge} />;
 }
 
-const rootEl = typeof document !== 'undefined' ? document.getElementById('root') : null
+const rootEl =
+  typeof document !== 'undefined' ? document.getElementById('root') : null;
 if (rootEl) {
-  createRoot(rootEl).render(<App />)
+  createRoot(rootEl).render(<App />);
 }

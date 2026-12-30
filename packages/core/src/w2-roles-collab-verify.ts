@@ -12,36 +12,39 @@ import {
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 
 import type { ChatMessage } from '@tiny-bunny/shared-contract';
 
 import {
   DELEGATION_TOOL_NAMES,
+  type FourTierModelConfig,
   FROZEN_MCP_SERVERS_NONE,
+  formatPlannerHandoffPrompt,
+  formatSupervisorCollaborationPrompt,
   NATIVE_BUILTIN_ROLE_NAMES,
   PLANNER_DISALLOWED_TOOLS,
   PLANNER_READONLY_TOOLS,
+  renderCapabilityCatalog,
+  resolveDynamicMcpDispatchPlan,
+  resolveRoleModelBinding,
+  resolveSupervisorModelSpec,
+  resolveVerifierModelSpec,
   SUPERVISOR_NATIVE_DELEGATION_TOOLS,
   TASK_CONTROL_TOOL_NAMES,
   TINY_BUNNY_ROLE_AGENT_NAMES,
   TINY_BUNNY_ROLE_CAPABILITIES,
   VERIFIER_DISALLOWED_TOOLS,
   WORKER_DISALLOWED_TOOLS,
-  formatPlannerHandoffPrompt,
-  formatSupervisorCollaborationPrompt,
-  renderCapabilityCatalog,
-  resolveDynamicMcpDispatchPlan,
-  resolveRoleModelBinding,
-  resolveSupervisorModelSpec,
-  resolveVerifierModelSpec,
-  type FourTierModelConfig,
 } from './agents/index.js';
-import { enforceZeroTelemetryEnvironment, resolveIsolatedDataDir } from './data-dir.js';
-import { startCoreServer, type RunningCoreServer } from './server/index.js';
+import {
+  enforceZeroTelemetryEnvironment,
+  resolveIsolatedDataDir,
+} from './data-dir.js';
+import { type RunningCoreServer, startCoreServer } from './server/index.js';
 
 function msgText(message: ChatMessage): string {
   return 'text' in message ? message.text : '';
@@ -67,7 +70,9 @@ function rawHttpRequest(options: {
       options.body !== undefined &&
       !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
     ) {
-      headers['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
+      headers['Content-Length'] = String(
+        Buffer.byteLength(options.body, 'utf8'),
+      );
     }
     const timeoutMs = options.timeoutMs ?? 25_000;
     const req = http.request(
@@ -94,7 +99,11 @@ function rawHttpRequest(options: {
       },
     );
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`HTTP request ${options.method} ${options.path} timed out after ${timeoutMs}ms`));
+      req.destroy(
+        new Error(
+          `HTTP request ${options.method} ${options.path} timed out after ${timeoutMs}ms`,
+        ),
+      );
     });
     req.on('error', reject);
     if (options.body !== undefined) req.write(options.body);
@@ -154,7 +163,11 @@ async function withTimeout<T>(
             reject(err);
             return;
           }
-          reject(new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}`));
+          reject(
+            new Error(
+              `Timed out after ${timeoutMs}ms waiting for: ${description}`,
+            ),
+          );
         }, timeoutMs);
       }),
     ]);
@@ -211,7 +224,9 @@ interface MockOpenAiServer {
   close(): Promise<void>;
 }
 
-function flattenMessageText(messages: readonly Record<string, unknown>[]): string {
+function flattenMessageText(
+  messages: readonly Record<string, unknown>[],
+): string {
   const parts: string[] = [];
   for (const msg of messages) {
     const role = typeof msg.role === 'string' ? msg.role : '';
@@ -221,14 +236,20 @@ function flattenMessageText(messages: readonly Record<string, unknown>[]): strin
       parts.push(`[${role}] ${content}`);
     } else if (Array.isArray(content)) {
       for (const item of content) {
-        if (item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string') {
+        if (
+          item &&
+          typeof item === 'object' &&
+          typeof (item as { text?: unknown }).text === 'string'
+        ) {
           parts.push(`[${role}] ${(item as { text: string }).text}`);
         }
       }
     }
     if (Array.isArray(msg.tool_calls)) {
       for (const tc of msg.tool_calls) {
-        const fn = (tc as { function?: { name?: unknown; arguments?: unknown } })?.function;
+        const fn = (
+          tc as { function?: { name?: unknown; arguments?: unknown } }
+        )?.function;
         if (fn && typeof fn.name === 'string') {
           parts.push(
             `[tool_call:${fn.name}] ${typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? '')}`,
@@ -245,7 +266,9 @@ function lastRole(messages: readonly Record<string, unknown>[]): string {
   return typeof last?.role === 'string' ? last.role : '';
 }
 
-function lastUserMessageText(messages: readonly Record<string, unknown>[]): string {
+function lastUserMessageText(
+  messages: readonly Record<string, unknown>[],
+): string {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     if (msg?.role !== 'user') continue;
@@ -253,7 +276,9 @@ function lastUserMessageText(messages: readonly Record<string, unknown>[]): stri
     if (Array.isArray(msg.content)) {
       return msg.content
         .map((c) =>
-          c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string'
+          c &&
+          typeof c === 'object' &&
+          typeof (c as { text?: unknown }).text === 'string'
             ? (c as { text: string }).text
             : '',
         )
@@ -269,7 +294,9 @@ function findToolMessageByCallId(
 ): string | undefined {
   for (const msg of messages) {
     if (msg.role === 'tool' && msg.tool_call_id === callId) {
-      return typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
+      return typeof msg.content === 'string'
+        ? msg.content
+        : JSON.stringify(msg.content ?? '');
     }
   }
   return undefined;
@@ -293,7 +320,11 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
 
         const chunks: Buffer[] = [];
         for await (const chunk of req) {
-          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer));
+          chunks.push(
+            typeof chunk === 'string'
+              ? Buffer.from(chunk, 'utf8')
+              : (chunk as Buffer),
+          );
         }
         const rawText = Buffer.concat(chunks).toString('utf8');
         let parsed: Record<string, unknown> = {};
@@ -363,7 +394,9 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
                 resolve();
                 return;
               }
-              reqAbort.signal.addEventListener('abort', () => resolve(), { once: true });
+              reqAbort.signal.addEventListener('abort', () => resolve(), {
+                once: true,
+              });
             }),
           ]);
           if (reqAbort.signal.aborted) {
@@ -400,10 +433,17 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
                     ? { tool_calls: toolCallsPayload }
                     : {}),
                 },
-                finish_reason: toolCallsPayload && toolCallsPayload.length > 0 ? 'tool_calls' : 'stop',
+                finish_reason:
+                  toolCallsPayload && toolCallsPayload.length > 0
+                    ? 'tool_calls'
+                    : 'stop',
               },
             ],
-            usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+            usage: {
+              prompt_tokens: 20,
+              completion_tokens: 10,
+              total_tokens: 30,
+            },
           });
           res.writeHead(200, {
             'Content-Type': 'application/json; charset=utf-8',
@@ -419,7 +459,10 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
           Connection: 'keep-alive',
         });
 
-        const writeChunk = (delta: Record<string, unknown>, finishReason: string | null = null) => {
+        const writeChunk = (
+          delta: Record<string, unknown>,
+          finishReason: string | null = null,
+        ) => {
           if (res.writableEnded || res.destroyed) return;
           res.write(
             `data: ${JSON.stringify({
@@ -457,7 +500,11 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
             created,
             model: record.model,
             choices: [],
-            usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+            usage: {
+              prompt_tokens: 20,
+              completion_tokens: 10,
+              total_tokens: 30,
+            },
           })}\n\n`,
         );
         res.write('data: [DONE]\n\n');
@@ -465,10 +512,14 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
       } catch (err) {
         if (fatalError === undefined) fatalError = err;
         if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.writeHead(500, {
+            'Content-Type': 'application/json; charset=utf-8',
+          });
           res.end(
             JSON.stringify({
-              error: { message: err instanceof Error ? err.message : String(err) },
+              error: {
+                message: err instanceof Error ? err.message : String(err),
+              },
             }),
           );
         } else if (!res.writableEnded) {
@@ -478,7 +529,9 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
     })();
   });
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  await new Promise<void>((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve()),
+  );
   const address = server.address() as AddressInfo;
 
   return {
@@ -519,14 +572,19 @@ interface FrozenAgentDef {
   };
 }
 
-function readFrozenAgentDef(dataDir: string, sessionId: string): FrozenAgentDef | undefined {
+function readFrozenAgentDef(
+  dataDir: string,
+  sessionId: string,
+): FrozenAgentDef | undefined {
   const dbPath = path.join(dataDir, 'v2', 'sqlite', 'runtime-state.sqlite');
   if (!existsSync(dbPath)) return undefined;
   const BetterSqlite3 = require('better-sqlite3') as new (
     filename: string,
     options?: { readonly readonly?: boolean; readonly fileMustExist?: boolean },
   ) => {
-    prepare(sql: string): { get(...args: unknown[]): { definition_json?: string } | undefined };
+    prepare(sql: string): {
+      get(...args: unknown[]): { definition_json?: string } | undefined;
+    };
     close(): void;
   };
   const db = new BetterSqlite3(dbPath, { readonly: true, fileMustExist: true });
@@ -550,7 +608,10 @@ async function createBunnyWorklineViaHost(
 ): Promise<string> {
   const host = server.engine.getLiveRuntimeHost();
   const callerSessionId = server.engine.getBunnyRuntimeSessionId();
-  assert.ok(host && callerSessionId, 'Live runtime host and Bunny main session must exist');
+  assert.ok(
+    host && callerSessionId,
+    'Live runtime host and Bunny main session must exist',
+  );
   const bound = (
     host.host.apiHost as unknown as {
       boundAssignmentTools?: {
@@ -562,7 +623,10 @@ async function createBunnyWorklineViaHost(
       };
     }
   ).boundAssignmentTools;
-  assert.ok(bound?.createWorkline, 'Runtime apiHost must expose boundAssignmentTools.createWorkline');
+  assert.ok(
+    bound?.createWorkline,
+    'Runtime apiHost must expose boundAssignmentTools.createWorkline',
+  );
   const res = await bound.createWorkline({ callerSessionId, name, goal });
   return res.space.id;
 }
@@ -650,11 +714,19 @@ interface HomeMinimaxSnapshot {
   readonly rootEntries: readonly string[];
   readonly files: Record<
     string,
-    { readonly exists: boolean; readonly size: number; readonly mtimeMs?: number; readonly sha256?: string }
+    {
+      readonly exists: boolean;
+      readonly size: number;
+      readonly mtimeMs?: number;
+      readonly sha256?: string;
+    }
   >;
   readonly subdirs: Record<
     string,
-    { readonly exists: boolean; readonly entries: readonly RecursiveTreeEntry[] }
+    {
+      readonly exists: boolean;
+      readonly entries: readonly RecursiveTreeEntry[];
+    }
   >;
 }
 
@@ -667,7 +739,10 @@ function trySha256File(filePath: string, size: number): string | undefined {
   }
 }
 
-function snapshotTreeNoFollow(rootDir: string, prefix = ''): RecursiveTreeEntry[] {
+function snapshotTreeNoFollow(
+  rootDir: string,
+  prefix = '',
+): RecursiveTreeEntry[] {
   const entries: RecursiveTreeEntry[] = [];
   let names: string[];
   try {
@@ -678,14 +753,19 @@ function snapshotTreeNoFollow(rootDir: string, prefix = ''): RecursiveTreeEntry[
   for (const name of names) {
     const fullPath = path.join(rootDir, name);
     const relPath = prefix ? `${prefix}/${name}` : name;
-    let st;
+    let st: ReturnType<typeof lstatSync>;
     try {
       st = lstatSync(fullPath);
     } catch {
       continue;
     }
     if (st.isSymbolicLink()) {
-      entries.push({ relPath, kind: 'symlink', size: st.size, mtimeMs: st.mtimeMs });
+      entries.push({
+        relPath,
+        kind: 'symlink',
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+      });
     } else if (st.isDirectory()) {
       entries.push({ relPath, kind: 'dir', size: 0 });
       entries.push(...snapshotTreeNoFollow(fullPath, relPath));
@@ -708,7 +788,12 @@ function snapshotHomeMinimaxState(homeMinimaxDir: string): HomeMinimaxSnapshot {
   const exists = existsSync(homeMinimaxDir);
   const rootEntries = exists ? readdirSync(homeMinimaxDir).sort() : [];
   const files: HomeMinimaxSnapshot['files'] = {};
-  for (const name of ['config.yaml', '.config-state.json', 'settings.json', 'auth.json']) {
+  for (const name of [
+    'config.yaml',
+    '.config-state.json',
+    'settings.json',
+    'auth.json',
+  ]) {
     const target = path.join(homeMinimaxDir, name);
     if (exists && existsSync(target)) {
       const st = lstatSync(target);
@@ -726,7 +811,10 @@ function snapshotHomeMinimaxState(homeMinimaxDir: string): HomeMinimaxSnapshot {
   for (const dirName of ['agents', 'plugins']) {
     const target = path.join(homeMinimaxDir, dirName);
     if (exists && existsSync(target) && lstatSync(target).isDirectory()) {
-      subdirs[dirName] = { exists: true, entries: snapshotTreeNoFollow(target) };
+      subdirs[dirName] = {
+        exists: true,
+        entries: snapshotTreeNoFollow(target),
+      };
     } else {
       subdirs[dirName] = { exists: false, entries: [] };
     }
@@ -745,7 +833,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
   const homeMinimaxDir = path.join(homedir(), '.minimax');
   const homeMinimaxBefore = snapshotHomeMinimaxState(homeMinimaxDir);
 
-  const baseRoot = resolveIsolatedDataDir(undefined, `w2-roles-collab-${Date.now()}`);
+  const baseRoot = resolveIsolatedDataDir(
+    undefined,
+    `w2-roles-collab-${Date.now()}`,
+  );
   const baseRootExistedBefore = existsSync(baseRoot);
   mkdirSync(baseRoot, { recursive: true });
   const runRoot = mkdtempSync(path.join(baseRoot, 'suite-'));
@@ -777,10 +868,15 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         parsed.hostname !== 'localhost' &&
         parsed.hostname !== '::1'
       ) {
-        throw new TypeError(`Offline verification blocked external request: ${parsed.hostname}`);
+        throw new TypeError(
+          `Offline verification blocked external request: ${parsed.hostname}`,
+        );
       }
     } catch (err) {
-      if (err instanceof TypeError && err.message.startsWith('Offline verification blocked')) {
+      if (
+        err instanceof TypeError &&
+        err.message.startsWith('Offline verification blocked')
+      ) {
         throw err;
       }
     }
@@ -788,7 +884,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
   }) as typeof fetch;
 
   try {
-    console.log(`[tiny-bunny] Running W2-W4 Roles, Planning Handoff & Multi-Session Collaboration verification in ${runRoot}`);
+    console.log(
+      `[tiny-bunny] Running W2-W4 Roles, Planning Handoff & Multi-Session Collaboration verification in ${runRoot}`,
+    );
 
     // =========================================================================
     // CHECK GROUP 1 (#30): Role Capability Matrix, Model Routing & Stale Provider Safety
@@ -797,12 +895,18 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       // 1A. Pure policy & model binding checks (no fake swarm roles, supervisor inherits cheap worker NEVER planner)
       assert.ok(
         TINY_BUNNY_ROLE_CAPABILITIES.every(
-          (desc) => !desc.agentName.startsWith('swarm-') && !desc.canManageAssignments,
+          (desc) =>
+            !desc.agentName.startsWith('swarm-') && !desc.canManageAssignments,
         ),
         'Role capability matrix must never include swarm-* roles or grant assignment_* management to non-Bunny roles',
       );
-      const supervisorDesc = TINY_BUNNY_ROLE_CAPABILITIES.find((d) => d.role === 'supervisor');
-      assert.equal(supervisorDesc?.agentName, NATIVE_BUILTIN_ROLE_NAMES.supervisor);
+      const supervisorDesc = TINY_BUNNY_ROLE_CAPABILITIES.find(
+        (d) => d.role === 'supervisor',
+      );
+      assert.equal(
+        supervisorDesc?.agentName,
+        NATIVE_BUILTIN_ROLE_NAMES.supervisor,
+      );
       assert.equal(supervisorDesc?.origin, 'builtin');
       assert.equal(supervisorDesc?.canDelegateTask, true);
       assert.deepEqual(SUPERVISOR_NATIVE_DELEGATION_TOOLS, [
@@ -810,7 +914,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         ...TASK_CONTROL_TOOL_NAMES,
       ]);
 
-      const verifierDesc = TINY_BUNNY_ROLE_CAPABILITIES.find((d) => d.role === 'verifier');
+      const verifierDesc = TINY_BUNNY_ROLE_CAPABILITIES.find(
+        (d) => d.role === 'verifier',
+      );
       assert.equal(verifierDesc?.agentName, NATIVE_BUILTIN_ROLE_NAMES.verifier);
       assert.equal(verifierDesc?.origin, 'builtin');
       assert.equal(verifierDesc?.readOnly, true);
@@ -818,21 +924,36 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
       const fourTier: FourTierModelConfig = {
         bunny: { model: 'custom_provider:w2-mock/w2-bunny-model' },
-        planner: { model: 'custom_provider:w2-mock/w2-planner-reasoner', effort: 'high' },
+        planner: {
+          model: 'custom_provider:w2-mock/w2-planner-reasoner',
+          effort: 'high',
+        },
         worker: { model: 'custom_provider:w2-mock/w2-worker-cheap' },
-        verifier: { model: 'custom_provider:w2-mock/w2-verifier-model', effort: 'low' },
+        verifier: {
+          model: 'custom_provider:w2-mock/w2-verifier-model',
+          effort: 'low',
+        },
       };
 
       // Supervisor defaults to cheap worker model, NEVER expensive planner!
       const resolvedSupDefault = resolveSupervisorModelSpec(fourTier);
-      assert.equal(resolvedSupDefault?.model, 'custom_provider:w2-mock/w2-worker-cheap');
+      assert.equal(
+        resolvedSupDefault?.model,
+        'custom_provider:w2-mock/w2-worker-cheap',
+      );
       assert.notEqual(resolvedSupDefault?.model, fourTier.planner?.model);
 
       const resolvedVerifier = resolveVerifierModelSpec(fourTier);
-      assert.equal(resolvedVerifier?.model, 'custom_provider:w2-mock/w2-verifier-model');
+      assert.equal(
+        resolvedVerifier?.model,
+        'custom_provider:w2-mock/w2-verifier-model',
+      );
       assert.equal(resolvedVerifier?.effort, 'low');
       assert.equal(
-        resolveVerifierModelSpec({ planner: fourTier.planner, worker: fourTier.worker }),
+        resolveVerifierModelSpec({
+          planner: fourTier.planner,
+          worker: fourTier.worker,
+        }),
         undefined,
         'Unconfigured verifier must not silently inherit expensive planner model',
       );
@@ -854,10 +975,15 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       });
       assert.equal(staleWorker.status, 'fallback');
       assert.equal(staleWorker.staleModelKey, 'removed-provider/old-worker');
-      assert.equal(staleWorker.effectiveModel?.model, 'custom_provider:w2-mock/w2-bunny-model');
+      assert.equal(
+        staleWorker.effectiveModel?.model,
+        'custom_provider:w2-mock/w2-bunny-model',
+      );
 
       // When ONLY dedicated Planner model remains in catalog, non-planner role MUST report `unavailable` (NEVER silently escalate cost to Planner!)
-      const onlyPlannerCatalog = new Set<string>(['custom_provider:w2-mock/w2-planner-reasoner']);
+      const onlyPlannerCatalog = new Set<string>([
+        'custom_provider:w2-mock/w2-planner-reasoner',
+      ]);
       const staleSupervisorNoEscalation = resolveRoleModelBinding({
         role: 'supervisor',
         models: {
@@ -873,10 +999,20 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         'unavailable',
         'Unavailable supervisor model must NEVER silently escalate to dedicated Planner model',
       );
-      assert.equal(staleSupervisorNoEscalation.staleModelKey, 'removed-provider/old-worker');
+      assert.equal(
+        staleSupervisorNoEscalation.staleModelKey,
+        'removed-provider/old-worker',
+      );
 
       // Non-planner roles MUST NOT inherit or fall back to dedicated Planner model via fallbackModel either!
-      for (const nonPlannerRole of ['worker', 'explore', 'verifier', 'bunny', 'supervisor', 'worker-lite'] as const) {
+      for (const nonPlannerRole of [
+        'worker',
+        'explore',
+        'verifier',
+        'bunny',
+        'supervisor',
+        'worker-lite',
+      ] as const) {
         const blockedEscalation = resolveRoleModelBinding({
           role: nonPlannerRole,
           models: { planner: fourTier.planner },
@@ -902,7 +1038,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           fallbackModel: fourTier.planner,
         });
         assert.equal(pickedWorker.status, 'inherited');
-        assert.equal(pickedWorker.effectiveModel?.model, 'custom_provider:w2-mock/w2-worker-cheap');
+        assert.equal(
+          pickedWorker.effectiveModel?.model,
+          'custom_provider:w2-mock/w2-worker-cheap',
+        );
       }
       // Explicit effort without model on a role inheriting fallbackModel preserves explicit effort!
       const effortPreserved = resolveRoleModelBinding({
@@ -912,17 +1051,26 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         fallbackModel: fourTier.worker,
       });
       assert.equal(effortPreserved.status, 'inherited');
-      assert.equal(effortPreserved.effectiveModel?.model, 'custom_provider:w2-mock/w2-worker-cheap');
+      assert.equal(
+        effortPreserved.effectiveModel?.model,
+        'custom_provider:w2-mock/w2-worker-cheap',
+      );
       assert.equal(effortPreserved.effectiveModel?.effort, 'low');
 
       // Whitespace-only model override must NOT clobber valid inherited worker model!
       const blankOverride = resolveRoleModelBinding({
         role: 'supervisor',
-        models: { worker: fourTier.worker, supervisor: { model: '   ', effort: 'medium' } },
+        models: {
+          worker: fourTier.worker,
+          supervisor: { model: '   ', effort: 'medium' },
+        },
         availableModels: workerCatalog,
       });
       assert.equal(blankOverride.status, 'inherited');
-      assert.equal(blankOverride.effectiveModel?.model, 'custom_provider:w2-mock/w2-worker-cheap');
+      assert.equal(
+        blankOverride.effectiveModel?.model,
+        'custom_provider:w2-mock/w2-worker-cheap',
+      );
       assert.equal(blankOverride.effectiveModel?.effort, 'medium');
 
       // Explicit supervisor / worker-full model preserves inherited worker effort & token caps!
@@ -949,8 +1097,14 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         'custom_provider:w2-mock/w2-verifier-model',
       );
       assert.equal(supervisorInheritedLimits.effectiveModel?.effort, 'low');
-      assert.equal(supervisorInheritedLimits.effectiveModel?.contextWindow, 64_000);
-      assert.equal(supervisorInheritedLimits.effectiveModel?.maxOutputTokens, 4_096);
+      assert.equal(
+        supervisorInheritedLimits.effectiveModel?.contextWindow,
+        64_000,
+      );
+      assert.equal(
+        supervisorInheritedLimits.effectiveModel?.maxOutputTokens,
+        4_096,
+      );
 
       // Stale fallbackModel (no explicit/inherited spec) surfaces staleModelKey and uses safeFallback!
       const staleDefaultFallback = resolveRoleModelBinding({
@@ -960,7 +1114,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         fallbackModel: { model: 'removed-provider/stale-default' },
       });
       assert.equal(staleDefaultFallback.status, 'fallback');
-      assert.equal(staleDefaultFallback.staleModelKey, 'removed-provider/stale-default');
+      assert.equal(
+        staleDefaultFallback.staleModelKey,
+        'removed-provider/stale-default',
+      );
       assert.equal(
         staleDefaultFallback.effectiveModel?.model,
         'custom_provider:w2-mock/w2-worker-cheap',
@@ -968,14 +1125,21 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
       // Routing & handoff contract fail-closed guards
       assert.throws(
-        () => resolveDynamicMcpDispatchPlan({ verifyOnly: true, miniAppPluginId: 'kanban' }),
+        () =>
+          resolveDynamicMcpDispatchPlan({
+            verifyOnly: true,
+            miniAppPluginId: 'kanban',
+          }),
         /verifyOnly/u,
       );
       const multiWorkerWithMcp = resolveDynamicMcpDispatchPlan(
         { multiWorker: true, requiredPlugins: ['kanban'] },
         [{ id: 'kanban', summary: 'Kanban board', mcpServers: ['kanban-mcp'] }],
       );
-      assert.equal(multiWorkerWithMcp.agent, NATIVE_BUILTIN_ROLE_NAMES.supervisor);
+      assert.equal(
+        multiWorkerWithMcp.agent,
+        NATIVE_BUILTIN_ROLE_NAMES.supervisor,
+      );
       assert.deepEqual(multiWorkerWithMcp.mcpServers, ['kanban-mcp']);
       assert.throws(
         () =>
@@ -1041,10 +1205,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       let supervisorTaskStopResult = '';
       const g1StopChildGate = createDeferred();
 
-      const captureSystemPrompt = (messages: readonly Record<string, unknown>[]): string =>
+      const captureSystemPrompt = (
+        messages: readonly Record<string, unknown>[],
+      ): string =>
         messages
           .filter((m) => m.role === 'system' || m.role === 'developer')
-          .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')))
+          .map((m) =>
+            typeof m.content === 'string'
+              ? m.content
+              : JSON.stringify(m.content ?? ''),
+          )
           .join('\n');
 
       const roleExposesTool = (roleKey: string, toolName: string): boolean => {
@@ -1065,7 +1235,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         if (isBunny) {
           bunnyModelsObserved.push(req.model);
           const latestUser = lastUserMessageText(req.messages);
-          const lastToolText = role === 'tool' ? JSON.stringify(req.messages.at(-1) ?? {}) : '';
+          const lastToolText =
+            role === 'tool' ? JSON.stringify(req.messages.at(-1) ?? {}) : '';
           if (role === 'tool' && lastToolText.includes('delivered')) {
             return { text: 'Delivered.' };
           }
@@ -1075,14 +1246,21 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 toolCalls: [
                   {
                     name: 'send_to_user',
-                    arguments: { content: 'Supervisor 显式模型覆盖已核实：G1-SUPERVISOR-OVERRIDE-DONE。', end_turn: true },
+                    arguments: {
+                      content:
+                        'Supervisor 显式模型覆盖已核实：G1-SUPERVISOR-OVERRIDE-DONE。',
+                      end_turn: true,
+                    },
                   },
                 ],
               };
             }
             return { text: 'Done.' };
           }
-          if (!latestUser.includes('<task-report') && latestUser.includes('RUN-G1-SUPERVISOR-OVERRIDE')) {
+          if (
+            !latestUser.includes('<task-report') &&
+            latestUser.includes('RUN-G1-SUPERVISOR-OVERRIDE')
+          ) {
             if (role !== 'tool') {
               return {
                 toolCalls: [
@@ -1102,7 +1280,13 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             }
             return {
               toolCalls: [
-                { name: 'send_to_user', arguments: { content: '已启动 Supervisor 覆盖实测。', end_turn: true } },
+                {
+                  name: 'send_to_user',
+                  arguments: {
+                    content: '已启动 Supervisor 覆盖实测。',
+                    end_turn: true,
+                  },
+                },
               ],
             };
           }
@@ -1112,14 +1296,21 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 toolCalls: [
                   {
                     name: 'send_to_user',
-                    arguments: { content: '对照会话已创建真实子任务：G1-OTHER-OWNER-DONE。', end_turn: true },
+                    arguments: {
+                      content:
+                        '对照会话已创建真实子任务：G1-OTHER-OWNER-DONE。',
+                      end_turn: true,
+                    },
                   },
                 ],
               };
             }
             return { text: 'Done.' };
           }
-          if (!latestUser.includes('<task-report') && latestUser.includes('RUN-G1-OTHER-OWNER')) {
+          if (
+            !latestUser.includes('<task-report') &&
+            latestUser.includes('RUN-G1-OTHER-OWNER')
+          ) {
             if (role !== 'tool') {
               return {
                 toolCalls: [
@@ -1139,7 +1330,13 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             }
             return {
               toolCalls: [
-                { name: 'send_to_user', arguments: { content: '已启动对照归属会话。', end_turn: true } },
+                {
+                  name: 'send_to_user',
+                  arguments: {
+                    content: '已启动对照归属会话。',
+                    end_turn: true,
+                  },
+                },
               ],
             };
           }
@@ -1149,14 +1346,20 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 toolCalls: [
                   {
                     name: 'send_to_user',
-                    arguments: { content: '角色权限与模型审计通过：G1-ROLE-AUDIT-DONE。', end_turn: true },
+                    arguments: {
+                      content: '角色权限与模型审计通过：G1-ROLE-AUDIT-DONE。',
+                      end_turn: true,
+                    },
                   },
                 ],
               };
             }
             return { text: 'Done.' };
           }
-          if (!latestUser.includes('<task-report') && latestUser.includes('RUN-G1-ROLE-AUDIT')) {
+          if (
+            !latestUser.includes('<task-report') &&
+            latestUser.includes('RUN-G1-ROLE-AUDIT')
+          ) {
             if (role !== 'tool') {
               return {
                 toolCalls: [
@@ -1176,11 +1379,24 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             }
             return {
               toolCalls: [
-                { name: 'send_to_user', arguments: { content: '已启动角色审计任务。', end_turn: true } },
+                {
+                  name: 'send_to_user',
+                  arguments: {
+                    content: '已启动角色审计任务。',
+                    end_turn: true,
+                  },
+                },
               ],
             };
           }
-          return { toolCalls: [{ name: 'send_to_user', arguments: { content: 'ok', end_turn: true } }] };
+          return {
+            toolCalls: [
+              {
+                name: 'send_to_user',
+                arguments: { content: 'ok', end_turn: true },
+              },
+            ],
+          };
         }
 
         if (fullText.includes('AUDIT-SUPERVISOR-OVERRIDE')) {
@@ -1191,10 +1407,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           fullText.includes('G1-STOPPABLE-BG-CHILD') &&
           !fullText.includes('AUDIT-SUPERVISOR-ROLES')
         ) {
-          return { text: 'should be stopped via task_stop', waitBeforeFinish: g1StopChildGate.promise };
+          return {
+            text: 'should be stopped via task_stop',
+            waitBeforeFinish: g1StopChildGate.promise,
+          };
         }
         if (fullText.includes('G1-OTHER-OWNER-SUPERVISOR')) {
-          const otherChildOut = findToolMessageByCallId(req.messages, 'call_g1_other_child');
+          const otherChildOut = findToolMessageByCallId(
+            req.messages,
+            'call_g1_other_child',
+          );
           if (!otherChildOut) {
             return {
               toolCalls: [
@@ -1224,7 +1446,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
         if (fullText.includes('AUDIT-SUPERVISOR-ROLES')) {
           roleToolsObserved.set('supervisor', req.toolNames);
-          roleSystemPromptsObserved.set('supervisor', captureSystemPrompt(req.messages));
+          roleSystemPromptsObserved.set(
+            'supervisor',
+            captureSystemPrompt(req.messages),
+          );
           roleToolsSerializedObserved.set('supervisor', req.toolsSerialized);
           roleModelsObserved.set('supervisor', req.model);
 
@@ -1300,11 +1525,18 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             };
           }
 
-          const badModelOut = findToolMessageByCallId(req.messages, 'call_g1_verifier_bad_model') ?? '';
+          const badModelOut =
+            findToolMessageByCallId(
+              req.messages,
+              'call_g1_verifier_bad_model',
+            ) ?? '';
           invalidVerifierModelError = badModelOut;
 
           // Step 2: Live-verify `task_query`, `task_stop` on own child, AND real cross-session non-owner `task_append` refusal
-          const stoppableOut = findToolMessageByCallId(req.messages, 'call_g1_stoppable_bg');
+          const stoppableOut = findToolMessageByCallId(
+            req.messages,
+            'call_g1_stoppable_bg',
+          );
           if (!stoppableOut) {
             return {
               toolCalls: [
@@ -1321,10 +1553,18 @@ export async function runW2RolesCollabVerify(): Promise<void> {
               ],
             };
           }
-          if (!findToolMessageByCallId(req.messages, 'call_g1_unowned_append')) {
-            assert.ok(otherOwnerTaskId, 'Must capture real task_id from another Supervisor session');
+          if (
+            !findToolMessageByCallId(req.messages, 'call_g1_unowned_append')
+          ) {
+            assert.ok(
+              otherOwnerTaskId,
+              'Must capture real task_id from another Supervisor session',
+            );
             const stopMatch = /task_id="([^"]+)"/u.exec(stoppableOut);
-            assert.ok(stopMatch?.[1], 'Must capture own background child task_id for live task_stop');
+            assert.ok(
+              stopMatch?.[1],
+              'Must capture own background child task_id for live task_stop',
+            );
             return {
               toolCalls: [
                 {
@@ -1353,42 +1593,61 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           supervisorTaskStopResult =
             findToolMessageByCallId(req.messages, 'call_g1_task_stop') ?? '';
           supervisorNonOwnerError =
-            findToolMessageByCallId(req.messages, 'call_g1_unowned_append') ?? '';
+            findToolMessageByCallId(req.messages, 'call_g1_unowned_append') ??
+            '';
           g1StopChildGate.resolve();
           return { text: '全部角色实测完成：G1-ROLE-AUDIT-DONE。' };
         }
 
         if (fullText.includes('AUDIT-CHILD-PLANNER')) {
           roleToolsObserved.set('planner', req.toolNames);
-          roleSystemPromptsObserved.set('planner', captureSystemPrompt(req.messages));
+          roleSystemPromptsObserved.set(
+            'planner',
+            captureSystemPrompt(req.messages),
+          );
           roleToolsSerializedObserved.set('planner', req.toolsSerialized);
           roleModelsObserved.set('planner', req.model);
           return { text: 'planner-audit-ok' };
         }
         if (fullText.includes('AUDIT-CHILD-WORKER-LITE')) {
           roleToolsObserved.set('worker-lite', req.toolNames);
-          roleSystemPromptsObserved.set('worker-lite', captureSystemPrompt(req.messages));
+          roleSystemPromptsObserved.set(
+            'worker-lite',
+            captureSystemPrompt(req.messages),
+          );
           roleToolsSerializedObserved.set('worker-lite', req.toolsSerialized);
           roleModelsObserved.set('worker-lite', req.model);
           return { text: 'worker-lite-audit-ok' };
         }
         if (fullText.includes('AUDIT-CHILD-BUILTIN-WORKER')) {
           roleToolsObserved.set('builtin-worker', req.toolNames);
-          roleSystemPromptsObserved.set('builtin-worker', captureSystemPrompt(req.messages));
-          roleToolsSerializedObserved.set('builtin-worker', req.toolsSerialized);
+          roleSystemPromptsObserved.set(
+            'builtin-worker',
+            captureSystemPrompt(req.messages),
+          );
+          roleToolsSerializedObserved.set(
+            'builtin-worker',
+            req.toolsSerialized,
+          );
           roleModelsObserved.set('builtin-worker', req.model);
           return { text: 'builtin-worker-audit-ok' };
         }
         if (fullText.includes('AUDIT-CHILD-EXPLORE')) {
           roleToolsObserved.set('explore', req.toolNames);
-          roleSystemPromptsObserved.set('explore', captureSystemPrompt(req.messages));
+          roleSystemPromptsObserved.set(
+            'explore',
+            captureSystemPrompt(req.messages),
+          );
           roleToolsSerializedObserved.set('explore', req.toolsSerialized);
           roleModelsObserved.set('explore', req.model);
           return { text: 'explore-audit-ok' };
         }
         if (fullText.includes('AUDIT-CHILD-VERIFIER target=')) {
           roleToolsObserved.set('verifier', req.toolNames);
-          roleSystemPromptsObserved.set('verifier', captureSystemPrompt(req.messages));
+          roleSystemPromptsObserved.set(
+            'verifier',
+            captureSystemPrompt(req.messages),
+          );
           roleToolsSerializedObserved.set('verifier', req.toolsSerialized);
           roleModelsObserved.set('verifier', req.model);
           if (role !== 'tool') {
@@ -1407,7 +1666,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             };
           }
           verifierWriteBlockedMsg =
-            findToolMessageByCallId(req.messages, 'call_verifier_forbidden_write') ?? '';
+            findToolMessageByCallId(
+              req.messages,
+              'call_verifier_forbidden_write',
+            ) ?? '';
           return { text: 'verifier-readonly-confirmed' };
         }
         return { text: 'ok' };
@@ -1429,9 +1691,18 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           body: JSON.stringify({
             kind: 'models',
             roles: {
-              bunny: { providerId: 'custom_provider:w2-mock', modelId: 'w2-bunny-model' },
-              planner: { providerId: 'custom_provider:w2-mock', modelId: 'w2-planner-reasoner' },
-              worker: { providerId: 'custom_provider:w2-mock', modelId: 'w2-worker-cheap' },
+              bunny: {
+                providerId: 'custom_provider:w2-mock',
+                modelId: 'w2-bunny-model',
+              },
+              planner: {
+                providerId: 'custom_provider:w2-mock',
+                modelId: 'w2-planner-reasoner',
+              },
+              worker: {
+                providerId: 'custom_provider:w2-mock',
+                modelId: 'w2-worker-cheap',
+              },
               detail: { inheritWorker: true },
             },
           }),
@@ -1447,15 +1718,26 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         );
 
         // Verify frozen definitions of custom role agents on disk & in SQLite
-        const plannerSession = await g1Host.host.apiHost.agentRoutes.createSession({
-          agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
-          workspaceDir: g1Workspace,
-          sessionKind: 'task',
-          parentSessionId: g1Server.engine.getBunnyRuntimeSessionId()!,
-          title: 'g1-frozen-planner',
-        });
-        const plannerFrozen = readFrozenAgentDef(g1Dir, plannerSession.sessionId);
-        assert.deepEqual(plannerFrozen?.capabilities?.mcpServers, [FROZEN_MCP_SERVERS_NONE]);
+        const g1BunnySessionId = g1Server.engine.getBunnyRuntimeSessionId();
+        assert.ok(
+          g1BunnySessionId,
+          'G1 Bunny runtime session ID must be initialized',
+        );
+        const plannerSession =
+          await g1Host.host.apiHost.agentRoutes.createSession({
+            agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
+            workspaceDir: g1Workspace,
+            sessionKind: 'task',
+            parentSessionId: g1BunnySessionId,
+            title: 'g1-frozen-planner',
+          });
+        const plannerFrozen = readFrozenAgentDef(
+          g1Dir,
+          plannerSession.sessionId,
+        );
+        assert.deepEqual(plannerFrozen?.capabilities?.mcpServers, [
+          FROZEN_MCP_SERVERS_NONE,
+        ]);
         for (const denied of PLANNER_DISALLOWED_TOOLS) {
           assert.ok(
             plannerFrozen?.capabilities?.disallowedTools?.includes(denied),
@@ -1469,15 +1751,21 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           );
         }
 
-        const workerLiteSession = await g1Host.host.apiHost.agentRoutes.createSession({
-          agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
-          workspaceDir: g1Workspace,
-          sessionKind: 'task',
-          parentSessionId: g1Server.engine.getBunnyRuntimeSessionId()!,
-          title: 'g1-frozen-worker-lite',
-        });
-        const workerLiteFrozen = readFrozenAgentDef(g1Dir, workerLiteSession.sessionId);
-        assert.deepEqual(workerLiteFrozen?.capabilities?.mcpServers, [FROZEN_MCP_SERVERS_NONE]);
+        const workerLiteSession =
+          await g1Host.host.apiHost.agentRoutes.createSession({
+            agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+            workspaceDir: g1Workspace,
+            sessionKind: 'task',
+            parentSessionId: g1BunnySessionId,
+            title: 'g1-frozen-worker-lite',
+          });
+        const workerLiteFrozen = readFrozenAgentDef(
+          g1Dir,
+          workerLiteSession.sessionId,
+        );
+        assert.deepEqual(workerLiteFrozen?.capabilities?.mcpServers, [
+          FROZEN_MCP_SERVERS_NONE,
+        ]);
         for (const denied of WORKER_DISALLOWED_TOOLS) {
           assert.ok(
             workerLiteFrozen?.capabilities?.disallowedTools?.includes(denied),
@@ -1485,14 +1773,18 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           );
         }
 
-        const workerFullSession = await g1Host.host.apiHost.agentRoutes.createSession({
-          agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
-          workspaceDir: g1Workspace,
-          sessionKind: 'task',
-          parentSessionId: g1Server.engine.getBunnyRuntimeSessionId()!,
-          title: 'g1-frozen-worker-full',
-        });
-        const workerFullFrozen = readFrozenAgentDef(g1Dir, workerFullSession.sessionId);
+        const workerFullSession =
+          await g1Host.host.apiHost.agentRoutes.createSession({
+            agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
+            workspaceDir: g1Workspace,
+            sessionKind: 'task',
+            parentSessionId: g1BunnySessionId,
+            title: 'g1-frozen-worker-full',
+          });
+        const workerFullFrozen = readFrozenAgentDef(
+          g1Dir,
+          workerFullSession.sessionId,
+        );
         assert.deepEqual(workerFullFrozen?.capabilities?.mcpServers, []);
         for (const denied of WORKER_DISALLOWED_TOOLS) {
           assert.ok(
@@ -1519,11 +1811,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           () =>
             g1Server.engine
               .getSnapshot()
-              .state.bunny.messages.some((m) => msgText(m).includes('G1-OTHER-OWNER-DONE')),
+              .state.bunny.messages.some((m) =>
+                msgText(m).includes('G1-OTHER-OWNER-DONE'),
+              ),
           'G1 other-owner child task creation to complete',
           25_000,
         );
-        assert.ok(otherOwnerTaskId, 'Other Supervisor session must produce a real child task_id');
+        assert.ok(
+          otherOwnerTaskId,
+          'Other Supervisor session must produce a real child task_id',
+        );
 
         await rawHttpRequest({
           port: g1Server.port,
@@ -1542,7 +1839,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           () =>
             g1Server.engine
               .getSnapshot()
-              .state.bunny.messages.some((m) => msgText(m).includes('G1-ROLE-AUDIT-DONE')),
+              .state.bunny.messages.some((m) =>
+                msgText(m).includes('G1-ROLE-AUDIT-DONE'),
+              ),
           'G1 role audit to complete',
           35_000,
         );
@@ -1551,7 +1850,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         // Assert actual runtime models: Bunny keeps w2-bunny-model, Planner uses w2-planner-reasoner,
         // and native mavis Supervisor + workers/explore ALL run on cheap w2-worker-cheap (NEVER Planner or expensive Bunny)!
         assert.ok(
-          bunnyModelsObserved.length > 0 && bunnyModelsObserved.every((m) => m === 'w2-bunny-model'),
+          bunnyModelsObserved.length > 0 &&
+            bunnyModelsObserved.every((m) => m === 'w2-bunny-model'),
           `Bunny main conversation must stay on w2-bunny-model; got: ${JSON.stringify(bunnyModelsObserved)}`,
         );
         assert.equal(roleModelsObserved.get('planner'), 'w2-planner-reasoner');
@@ -1607,7 +1907,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           () =>
             g1Server.engine
               .getSnapshot()
-              .state.bunny.messages.some((m) => msgText(m).includes('G1-SUPERVISOR-OVERRIDE-DONE')),
+              .state.bunny.messages.some((m) =>
+                msgText(m).includes('G1-SUPERVISOR-OVERRIDE-DONE'),
+              ),
           'G1 explicit Supervisor model override verification',
           25_000,
         );
@@ -1629,7 +1931,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             `Native mavis Supervisor must expose delegation tool ${tool}`,
           );
         }
-        const supervisorToolsJson = roleToolsSerializedObserved.get('supervisor') ?? '';
+        const supervisorToolsJson =
+          roleToolsSerializedObserved.get('supervisor') ?? '';
         for (const ctrlTool of TASK_CONTROL_TOOL_NAMES) {
           const directOrPtc =
             (roleToolsObserved.get('supervisor') ?? []).includes(ctrlTool) ||
@@ -1659,7 +1962,13 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           );
         }
 
-        for (const nonDelegator of ['planner', 'worker-lite', 'builtin-worker', 'explore', 'verifier']) {
+        for (const nonDelegator of [
+          'planner',
+          'worker-lite',
+          'builtin-worker',
+          'explore',
+          'verifier',
+        ]) {
           for (const delTool of DELEGATION_TOOL_NAMES) {
             assert.ok(
               !roleExposesTool(nonDelegator, delTool),
@@ -1735,7 +2044,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           'Other Supervisor session child task must NEVER be re-entered by unauthorized cross-session task_append',
         );
 
-        pass('Issue #30 role matrix, real Supervisor cheap-model & override routing, read-only verifier protection, user verifier model control & stale provider detection verified');
+        pass(
+          'Issue #30 role matrix, real Supervisor cheap-model & override routing, read-only verifier protection, user verifier model control & stale provider detection verified',
+        );
       } finally {
         g1StopChildGate.resolve();
         await g1Server.close().catch(() => undefined);
@@ -1747,14 +2058,19 @@ export async function runW2RolesCollabVerify(): Promise<void> {
     // =========================================================================
     {
       // 2A. Dispatch routing unit assertions (simple / existing plan / routine rework skip Planner!)
-      assert.equal(resolveDynamicMcpDispatchPlan({}).agent, TINY_BUNNY_ROLE_AGENT_NAMES.workerLite);
       assert.equal(
-        resolveDynamicMcpDispatchPlan({ complex: true, hasExistingPlan: true }).agent,
+        resolveDynamicMcpDispatchPlan({}).agent,
+        TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+      );
+      assert.equal(
+        resolveDynamicMcpDispatchPlan({ complex: true, hasExistingPlan: true })
+          .agent,
         TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
         'Existing user plan must skip Planner',
       );
       assert.equal(
-        resolveDynamicMcpDispatchPlan({ complex: true, isRoutineRework: true }).agent,
+        resolveDynamicMcpDispatchPlan({ complex: true, isRoutineRework: true })
+          .agent,
         TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
         'Routine rework must skip Planner',
       );
@@ -1782,7 +2098,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       });
       assert.ok(sampleHandoff.includes('重构结算模块并保留兼容接口'));
       assert.ok(sampleHandoff.includes('仅允许只读检查 workspace/；禁止写盘'));
-      assert.ok(sampleHandoff.includes('Space context.md: 核心模块位于 src/billing/'));
+      assert.ok(
+        sampleHandoff.includes('Space context.md: 核心模块位于 src/billing/'),
+      );
       assert.ok(sampleHandoff.includes('Do NOT write files yourself'));
 
       // 2B. Live E2E verification: simple skips Planner, existing plan skips Planner + no 2nd Goal,
@@ -1795,7 +2113,11 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       writeW2MockConfigYaml(g2Dir, mockLlm.baseUrl, mockLlm.apiKey);
 
       let g2SpaceId = '';
-      let g2HostRef: NonNullable<ReturnType<RunningCoreServer['engine']['getLiveRuntimeHost']>> | undefined;
+      let g2HostRef:
+        | NonNullable<
+            ReturnType<RunningCoreServer['engine']['getLiveRuntimeHost']>
+          >
+        | undefined;
       let plannerCallCount = 0;
       let plannerSawUserWordsAndAuth = false;
       let plannerReplanActivatedNewTaskId = '';
@@ -1812,7 +2134,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
         if (isBunny) {
           const latestUser = lastUserMessageText(req.messages);
-          const lastToolText = role === 'tool' ? JSON.stringify(req.messages.at(-1) ?? {}) : '';
+          const lastToolText =
+            role === 'tool' ? JSON.stringify(req.messages.at(-1) ?? {}) : '';
           if (role === 'tool' && lastToolText.includes('delivered')) {
             return { text: 'Delivered.' };
           }
@@ -1820,7 +2143,13 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             if (role !== 'tool') {
               return {
                 toolCalls: [
-                  { name: 'send_to_user', arguments: { content: '简单任务直派完成：SIMPLE-DIRECT-DONE。', end_turn: true } },
+                  {
+                    name: 'send_to_user',
+                    arguments: {
+                      content: '简单任务直派完成：SIMPLE-DIRECT-DONE。',
+                      end_turn: true,
+                    },
+                  },
                 ],
               };
             }
@@ -1830,7 +2159,14 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             if (role !== 'tool') {
               return {
                 toolCalls: [
-                  { name: 'send_to_user', arguments: { content: '已有方案直接施工完成：EXISTING-PLAN-DIRECT-DONE。', end_turn: true } },
+                  {
+                    name: 'send_to_user',
+                    arguments: {
+                      content:
+                        '已有方案直接施工完成：EXISTING-PLAN-DIRECT-DONE。',
+                      end_turn: true,
+                    },
+                  },
                 ],
               };
             }
@@ -1840,7 +2176,14 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             if (role !== 'tool') {
               return {
                 toolCalls: [
-                  { name: 'send_to_user', arguments: { content: '复杂规划与重规划交接完成：COMPLEX-PLAN-LIFECYCLE-DONE。', end_turn: true } },
+                  {
+                    name: 'send_to_user',
+                    arguments: {
+                      content:
+                        '复杂规划与重规划交接完成：COMPLEX-PLAN-LIFECYCLE-DONE。',
+                      end_turn: true,
+                    },
+                  },
                 ],
               };
             }
@@ -1865,7 +2208,14 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 ],
               };
             }
-            return { toolCalls: [{ name: 'send_to_user', arguments: { content: '已直派简单任务。', end_turn: true } }] };
+            return {
+              toolCalls: [
+                {
+                  name: 'send_to_user',
+                  arguments: { content: '已直派简单任务。', end_turn: true },
+                },
+              ],
+            };
           }
           if (latestUser.includes('RUN-G2-EXISTING-PLAN')) {
             if (role !== 'tool') {
@@ -1876,7 +2226,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                     name: 'assignment_create',
                     arguments: {
                       title: 'G2已有方案直接交接',
-                      content: 'EXEC-EXISTING-PLAN: 步骤1写结果，不唤 Planner。',
+                      content:
+                        'EXEC-EXISTING-PLAN: 步骤1写结果，不唤 Planner。',
                       user_words: 'RUN-G2-EXISTING-PLAN',
                       done_when: ['按已有方案完成'],
                       agent_name: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
@@ -1886,7 +2237,17 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 ],
               };
             }
-            return { toolCalls: [{ name: 'send_to_user', arguments: { content: '已按现成方案直接派发。', end_turn: true } }] };
+            return {
+              toolCalls: [
+                {
+                  name: 'send_to_user',
+                  arguments: {
+                    content: '已按现成方案直接派发。',
+                    end_turn: true,
+                  },
+                },
+              ],
+            };
           }
           if (latestUser.includes('RUN-G2-COMPLEX-PLAN')) {
             if (role !== 'tool') {
@@ -1898,8 +2259,11 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                     arguments: {
                       title: 'G2复杂规划交接闭环',
                       content: 'RUN-SUPERVISOR-PLAN-CYCLE',
-                      user_words: '请为导出模块做规划并按方案施工，必要时重规划',
-                      done_when: ['完成规划落盘、常规返工不唤 Planner、重规划与归档重开验证'],
+                      user_words:
+                        '请为导出模块做规划并按方案施工，必要时重规划',
+                      done_when: [
+                        '完成规划落盘、常规返工不唤 Planner、重规划与归档重开验证',
+                      ],
                       agent_name: NATIVE_BUILTIN_ROLE_NAMES.supervisor,
                       ...(g2SpaceId ? { space: g2SpaceId } : {}),
                     },
@@ -1907,9 +2271,26 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 ],
               };
             }
-            return { toolCalls: [{ name: 'send_to_user', arguments: { content: '已派发复杂规划监督任务。', end_turn: true } }] };
+            return {
+              toolCalls: [
+                {
+                  name: 'send_to_user',
+                  arguments: {
+                    content: '已派发复杂规划监督任务。',
+                    end_turn: true,
+                  },
+                },
+              ],
+            };
           }
-          return { toolCalls: [{ name: 'send_to_user', arguments: { content: 'ok', end_turn: true } }] };
+          return {
+            toolCalls: [
+              {
+                name: 'send_to_user',
+                arguments: { content: 'ok', end_turn: true },
+              },
+            ],
+          };
         }
 
         if (fullText.includes('EXEC-SIMPLE-DIRECT')) {
@@ -1922,13 +2303,19 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         // Supervisor orchestrating full #32 Planner lifecycle
         if (fullText.includes('RUN-SUPERVISOR-PLAN-CYCLE')) {
           // Step 1: Call read-only Planner with structured handoff prompt
-          const plannerOut1 = findToolMessageByCallId(req.messages, 'call_g2_planner_1');
+          const plannerOut1 = findToolMessageByCallId(
+            req.messages,
+            'call_g2_planner_1',
+          );
           if (!plannerOut1) {
             const handoff = formatPlannerHandoffPrompt({
               userWords: '请为导出模块做规划并按方案施工，必要时重规划',
               goal: '设计导出模块架构、拆分范围与验收标准',
               authorization: `只读检查 ${g2Workspace}；禁止直接写文件`,
-              constraints: ['保留 JSON 导出兼容', '拆分建议仅供 Bunny 决策，不得自动扩围'],
+              constraints: [
+                '保留 JSON 导出兼容',
+                '拆分建议仅供 Bunny 决策，不得自动扩围',
+              ],
               projectContext: 'Space brief: export pipeline v2',
               planArtifactPath: g2PlanArtifact,
             });
@@ -1949,7 +2336,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
 
           if (!plannerOriginalTaskId) {
-            const m = /task_id="([^"]+)"[^>]*session_id="([^"]+)"/u.exec(plannerOut1);
+            const m = /task_id="([^"]+)"[^>]*session_id="([^"]+)"/u.exec(
+              plannerOut1,
+            );
             if (m?.[1] && m[2]) {
               plannerOriginalTaskId = m[1];
               plannerOriginalSessionId = m[2];
@@ -1957,7 +2346,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
 
           // Step 2: Authorized writer persists the ACTUAL Planner markdown body as a real artifact on disk
-          const writerOut1 = findToolMessageByCallId(req.messages, 'call_g2_writer_1');
+          const writerOut1 = findToolMessageByCallId(
+            req.messages,
+            'call_g2_writer_1',
+          );
           if (!writerOut1) {
             const planMarkerIdx = plannerOut1.indexOf('# PLAN-V1-MARKDOWN');
             assert.ok(
@@ -1985,10 +2377,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
 
           // Step 3: Routine rework on worker via task_append (MUST NOT wake Planner!)
-          const routineReworkOut = findToolMessageByCallId(req.messages, 'call_g2_routine_rework');
+          const routineReworkOut = findToolMessageByCallId(
+            req.messages,
+            'call_g2_routine_rework',
+          );
           if (!routineReworkOut) {
             const wm = /task_id="([^"]+)"/u.exec(writerOut1);
-            assert.ok(wm?.[1], 'Must capture worker task_id for routine rework');
+            assert.ok(
+              wm?.[1],
+              'Must capture worker task_id for routine rework',
+            );
             return {
               toolCalls: [
                 {
@@ -1996,21 +2394,28 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                   name: 'task_append',
                   arguments: {
                     task_id: wm[1],
-                    content: 'G2-WRITER-ROUTINE-REWORK: 补齐字段格式即可，无需重规划。',
+                    content:
+                      'G2-WRITER-ROUTINE-REWORK: 补齐字段格式即可，无需重规划。',
                   },
                 },
               ],
             };
           }
           // Wait for routine rework child completion via task_output before replanning
-          const routineOutput = findToolMessageByCallId(req.messages, 'call_g2_routine_rework_output');
+          const routineOutput = findToolMessageByCallId(
+            req.messages,
+            'call_g2_routine_rework_output',
+          );
           if (!routineOutput) {
             assert.ok(
               routineReworkOut.includes('mode="activated"'),
               `Routine rework task_append must activate completed worker; got: ${routineReworkOut}`,
             );
             const rm = /task_id="([^"]+)"/u.exec(routineReworkOut);
-            assert.ok(rm?.[1], 'Must capture activated task_id for routine rework');
+            assert.ok(
+              rm?.[1],
+              'Must capture activated task_id for routine rework',
+            );
             return {
               toolCalls: [
                 {
@@ -2029,7 +2434,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             `Routine rework task_output must confirm completion; got: ${routineOutput}`,
           );
           // Step 4: Core assumption changed -> owner continues Planner via task_append
-          const replanAppendOut = findToolMessageByCallId(req.messages, 'call_g2_planner_replan_append');
+          const replanAppendOut = findToolMessageByCallId(
+            req.messages,
+            'call_g2_planner_replan_append',
+          );
           if (!replanAppendOut) {
             // Assert Planner was still called ONLY ONCE after routine rework (before replan triggers)!
             assert.equal(
@@ -2051,14 +2459,20 @@ export async function runW2RolesCollabVerify(): Promise<void> {
               ],
             };
           }
-          const replanOutput = findToolMessageByCallId(req.messages, 'call_g2_planner_replan_output');
+          const replanOutput = findToolMessageByCallId(
+            req.messages,
+            'call_g2_planner_replan_output',
+          );
           if (!replanOutput) {
             assert.ok(
               replanAppendOut.includes('mode="activated"'),
               `Planner replan task_append must activate original Planner session; got: ${replanAppendOut}`,
             );
             const pm = /task_id="([^"]+)"/u.exec(replanAppendOut);
-            assert.ok(pm?.[1], 'Must capture activated task_id for planner replan');
+            assert.ok(
+              pm?.[1],
+              'Must capture activated task_id for planner replan',
+            );
             plannerReplanActivatedNewTaskId = pm[1];
             return {
               toolCalls: [
@@ -2085,7 +2499,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           );
           if (!archivedAttemptOut) {
             assert.ok(g2HostRef && plannerOriginalSessionId);
-            await g2HostRef.cliService.archiveSession({ id: plannerOriginalSessionId });
+            await g2HostRef.cliService.archiveSession({
+              id: plannerOriginalSessionId,
+            });
             return {
               toolCalls: [
                 {
@@ -2112,12 +2528,18 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             archivedAppendRefused = true;
           }
 
-          const reopenOut = findToolMessageByCallId(req.messages, 'call_g2_planner_reopen');
+          const reopenOut = findToolMessageByCallId(
+            req.messages,
+            'call_g2_planner_reopen',
+          );
           if (!reopenOut) {
             const v2Idx = replanOutput.indexOf('PLAN-V2-REVISED');
             const revisedSummary =
               v2Idx >= 0
-                ? replanOutput.slice(v2Idx, v2Idx + 120).replace(/\s+/gu, ' ').trim()
+                ? replanOutput
+                    .slice(v2Idx, v2Idx + 120)
+                    .replace(/\s+/gu, ' ')
+                    .trim()
                 : 'PLAN-V2-REVISED';
             const reopenHandoff = formatPlannerHandoffPrompt({
               userWords: '请为导出模块做规划并按方案施工，必要时重规划',
@@ -2125,7 +2547,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
               authorization: `只读检查 ${g2Workspace}`,
               priorPlanPath: g2PlanArtifact,
               priorPlanSummary: revisedSummary,
-              replanReason: '原 Planner 会话已归档不可恢复，且新增 Parquet 导出约束',
+              replanReason:
+                '原 Planner 会话已归档不可恢复，且新增 Parquet 导出约束',
             });
             return {
               toolCalls: [
@@ -2144,7 +2567,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
           const reopenedSessionMatch = /session_id="([^"]+)"/u.exec(reopenOut);
           assert.ok(
-            reopenedSessionMatch?.[1] && reopenedSessionMatch[1] !== plannerOriginalSessionId,
+            reopenedSessionMatch?.[1] &&
+              reopenedSessionMatch[1] !== plannerOriginalSessionId,
             `Explicitly reopened Planner must create a fresh session distinct from archived ${plannerOriginalSessionId}`,
           );
           assert.ok(
@@ -2164,7 +2588,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             fullText.includes('PLAN-V2-REVISED') &&
             fullText.includes('原 Planner 会话已归档不可恢复') &&
             fullText.includes(g2PlanArtifact);
-          return { text: 'PLAN-V3-REOPENED: 已承接 PLAN-V2-REVISED 并纳入 Parquet 导出约束。' };
+          return {
+            text: 'PLAN-V3-REOPENED: 已承接 PLAN-V2-REVISED 并纳入 Parquet 导出约束。',
+          };
         }
         if (fullText.includes('G2-PLANNER-REPLAN-APPEND')) {
           plannerCallCount += 1;
@@ -2172,7 +2598,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             fullText.includes('PLAN-V1-MARKDOWN'),
             'Owner task_append replan must retain prior Planner session context',
           );
-          return { text: 'PLAN-V2-REVISED: 基于 PLAN-V1 修订，原因：上游新增流式分片导出约束。' };
+          return {
+            text: 'PLAN-V2-REVISED: 基于 PLAN-V1 修订，原因：上游新增流式分片导出约束。',
+          };
         }
         if (fullText.includes('G2-PLANNER-ROUND1')) {
           plannerCallCount += 1;
@@ -2197,8 +2625,14 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         }
         if (fullText.includes('G2-WRITER-SAVE-PLAN')) {
           if (role !== 'tool') {
-            const bodyMatch = /<<<PLAN_BODY_START>>>\n([\s\S]+?)\n<<<PLAN_BODY_END>>>/u.exec(fullText);
-            assert.ok(bodyMatch?.[1], 'Authorized writer must receive actual Planner markdown body');
+            const bodyMatch =
+              /<<<PLAN_BODY_START>>>\n([\s\S]+?)\n<<<PLAN_BODY_END>>>/u.exec(
+                fullText,
+              );
+            assert.ok(
+              bodyMatch?.[1],
+              'Authorized writer must receive actual Planner markdown body',
+            );
             return {
               toolCalls: [
                 {
@@ -2234,9 +2668,18 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           body: JSON.stringify({
             kind: 'models',
             roles: {
-              bunny: { providerId: 'custom_provider:w2-mock', modelId: 'w2-bunny-model' },
-              planner: { providerId: 'custom_provider:w2-mock', modelId: 'w2-planner-reasoner' },
-              worker: { providerId: 'custom_provider:w2-mock', modelId: 'w2-worker-cheap' },
+              bunny: {
+                providerId: 'custom_provider:w2-mock',
+                modelId: 'w2-bunny-model',
+              },
+              planner: {
+                providerId: 'custom_provider:w2-mock',
+                modelId: 'w2-planner-reasoner',
+              },
+              worker: {
+                providerId: 'custom_provider:w2-mock',
+                modelId: 'w2-worker-cheap',
+              },
               detail: { inheritWorker: true },
             },
           }),
@@ -2267,10 +2710,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           () =>
             g2Server.engine
               .getSnapshot()
-              .state.bunny.messages.some((m) => msgText(m).includes('SIMPLE-DIRECT-DONE')),
+              .state.bunny.messages.some((m) =>
+                msgText(m).includes('SIMPLE-DIRECT-DONE'),
+              ),
           'G2 simple task to finish',
         );
-        assert.equal(plannerCallCount, 0, 'Simple task must NOT invoke Planner');
+        assert.equal(
+          plannerCallCount,
+          0,
+          'Simple task must NOT invoke Planner',
+        );
 
         // 2. Existing user plan -> skips Planner + querying native Plan/Goal routes does NOT auto-invoke Planner or create 2nd Goal!
         const goalsBefore = await rawHttpRequest({
@@ -2279,14 +2728,22 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           path: '/v1/cli/chat/conversations/bunny/goal',
           headers: authHeaders(g2Server.ownerToken, g2Server.port),
         });
-        assert.equal(goalsBefore.status, 200, 'Native GET /v1/cli/chat/conversations/bunny/goal must return 200');
+        assert.equal(
+          goalsBefore.status,
+          200,
+          'Native GET /v1/cli/chat/conversations/bunny/goal must return 200',
+        );
         const planBefore = await rawHttpRequest({
           port: g2Server.port,
           method: 'GET',
           path: '/v1/cli/chat/conversations/bunny/plan',
           headers: authHeaders(g2Server.ownerToken, g2Server.port),
         });
-        assert.equal(planBefore.status, 200, 'Native GET /v1/cli/chat/conversations/bunny/plan must return 200');
+        assert.equal(
+          planBefore.status,
+          200,
+          'Native GET /v1/cli/chat/conversations/bunny/plan must return 200',
+        );
 
         await rawHttpRequest({
           port: g2Server.port,
@@ -2305,7 +2762,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           () =>
             g2Server.engine
               .getSnapshot()
-              .state.bunny.messages.some((m) => msgText(m).includes('EXISTING-PLAN-DIRECT-DONE')),
+              .state.bunny.messages.some((m) =>
+                msgText(m).includes('EXISTING-PLAN-DIRECT-DONE'),
+              ),
           'G2 existing plan task to finish',
         );
         const goalsAfter = await rawHttpRequest({
@@ -2314,8 +2773,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           path: '/v1/cli/chat/conversations/bunny/goal',
           headers: authHeaders(g2Server.ownerToken, g2Server.port),
         });
-        assert.equal(goalsAfter.status, 200, 'Native GET /v1/cli/chat/conversations/bunny/goal after dispatch must return 200');
-        assert.equal(plannerCallCount, 0, 'Existing plan + native Plan inspection must NOT invoke Planner');
+        assert.equal(
+          goalsAfter.status,
+          200,
+          'Native GET /v1/cli/chat/conversations/bunny/goal after dispatch must return 200',
+        );
+        assert.equal(
+          plannerCallCount,
+          0,
+          'Existing plan + native Plan inspection must NOT invoke Planner',
+        );
         assert.equal(
           goalsAfter.body,
           goalsBefore.body,
@@ -2340,19 +2807,32 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           () =>
             g2Server.engine
               .getSnapshot()
-              .state.bunny.messages.some((m) => msgText(m).includes('COMPLEX-PLAN-LIFECYCLE-DONE')),
+              .state.bunny.messages.some((m) =>
+                msgText(m).includes('COMPLEX-PLAN-LIFECYCLE-DONE'),
+              ),
           'G2 complex planning lifecycle to finish',
           35_000,
         );
         await g2Server.engine.waitForIdle();
 
-        assert.equal(plannerSawUserWordsAndAuth, true, 'Planner must receive user words, authorization, and context');
-        assert.ok(existsSync(g2PlanArtifact), 'Authorized writer must persist long plan artifact to disk');
+        assert.equal(
+          plannerSawUserWordsAndAuth,
+          true,
+          'Planner must receive user words, authorization, and context',
+        );
+        assert.ok(
+          existsSync(g2PlanArtifact),
+          'Authorized writer must persist long plan artifact to disk',
+        );
         const savedPlanText = readFileSync(g2PlanArtifact, 'utf8');
         assert.ok(
           savedPlanText.includes('# PLAN-V1-MARKDOWN') &&
-            savedPlanText.includes('Disjoint scopes: worker-a -> export-json.ts, worker-b -> export-csv.ts') &&
-            savedPlanText.includes('Replan triggers: streaming chunk constraint change') &&
+            savedPlanText.includes(
+              'Disjoint scopes: worker-a -> export-json.ts, worker-b -> export-csv.ts',
+            ) &&
+            savedPlanText.includes(
+              'Replan triggers: streaming chunk constraint change',
+            ) &&
             savedPlanText.includes('Advisory split suggestion for Bunny'),
           `Persisted plan artifact must contain actual Planner markdown body; got: ${savedPlanText}`,
         );
@@ -2366,13 +2846,18 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           plannerOriginalTaskId,
           'Activated task_append replan must return a NEW task_id',
         );
-        assert.equal(archivedAppendRefused, true, 'task_append on archived Planner session must fail closed');
+        assert.equal(
+          archivedAppendRefused,
+          true,
+          'task_append on archived Planner session must fail closed',
+        );
         assert.equal(
           reopenedPlannerSawPriorAndReason,
           true,
           'Reopened Planner must carry prior revised plan reference and change reason',
         );
-        const realG2Assignments = await g2HostRef.cliService.listBunnyAssignmentStatuses('bunny', 50);
+        const realG2Assignments =
+          await g2HostRef.cliService.listBunnyAssignmentStatuses('bunny', 50);
         assert.equal(
           realG2Assignments.length,
           3,
@@ -2380,7 +2865,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         );
         assert.equal(g2AssignmentsCreated, 3);
 
-        pass('Issue #32 planning handoff (skip on simple/existing/rework, artifact persistence, task_append replan, archived reopen, no duplicate goal/auto-split) verified');
+        pass(
+          'Issue #32 planning handoff (skip on simple/existing/rework, artifact persistence, task_append replan, archived reopen, no duplicate goal/auto-split) verified',
+        );
       } finally {
         await g2Server.close().catch(() => undefined);
       }
@@ -2425,28 +2912,41 @@ export async function runW2RolesCollabVerify(): Promise<void> {
 
         if (isBunny) {
           const latestUser = lastUserMessageText(req.messages);
-          const lastToolText = role === 'tool' ? JSON.stringify(req.messages.at(-1) ?? {}) : '';
+          const lastToolText =
+            role === 'tool' ? JSON.stringify(req.messages.at(-1) ?? {}) : '';
           if (role === 'tool' && lastToolText.includes('delivered')) {
             return { text: 'Delivered.' };
           }
           if (role !== 'tool' && latestUser.includes('<task-report')) {
-            if (supervisorSessionId && latestUser.includes(supervisorSessionId)) {
+            if (
+              supervisorSessionId &&
+              latestUser.includes(supervisorSessionId)
+            ) {
               supervisorBunnyWakes += 1;
             }
-            if (stoppedSupervisorSessionId && latestUser.includes(stoppedSupervisorSessionId)) {
+            if (
+              stoppedSupervisorSessionId &&
+              latestUser.includes(stoppedSupervisorSessionId)
+            ) {
               stoppedSupervisorWakes += 1;
             }
           }
 
           // Concurrent user message genuinely overlapping with Supervisor completion report!
-          if (!latestUser.includes('<task-report') && latestUser.includes('CONCURRENT-USER-PING')) {
+          if (
+            !latestUser.includes('<task-report') &&
+            latestUser.includes('CONCURRENT-USER-PING')
+          ) {
             if (role !== 'tool') {
               concurrentUserTurnStarted.resolve();
               return {
                 toolCalls: [
                   {
                     name: 'send_to_user',
-                    arguments: { content: '主对话并发回复：CONCURRENT-USER-PONG。', end_turn: true },
+                    arguments: {
+                      content: '主对话并发回复：CONCURRENT-USER-PONG。',
+                      end_turn: true,
+                    },
                   },
                 ],
                 waitBeforeFinish: concurrentUserTurnGate.promise,
@@ -2458,7 +2958,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           // Handle Supervisor final report after Bunny assignment_send follow-up:
           // Step 1: Call assignment_summary and verify its tool result succeeded BEFORE emitting final delivery!
           if (latestUser.includes('G3-FOLLOWUP-COMPLETE')) {
-            const summaryResult = findToolMessageByCallId(req.messages, 'call_g3_assign_summary');
+            const summaryResult = findToolMessageByCallId(
+              req.messages,
+              'call_g3_assign_summary',
+            );
             if (!summaryResult) {
               return {
                 toolCalls: [
@@ -2469,7 +2972,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                       items: [
                         {
                           session_id: supervisorSessionId,
-                          summary: '双 Worker 并行施工 + 独立只读 Verifier 返工闭环 + 追加验收通过。',
+                          summary:
+                            '双 Worker 并行施工 + 独立只读 Verifier 返工闭环 + 追加验收通过。',
                           deliverables: [modAFile, modBFile],
                         },
                       ],
@@ -2479,7 +2983,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
               };
             }
             assert.ok(
-              !summaryResult.toLowerCase().includes('assignment_conclusion_not_recorded') &&
+              !summaryResult
+                .toLowerCase()
+                .includes('assignment_conclusion_not_recorded') &&
                 !summaryResult.toLowerCase().includes('error'),
               `assignment_summary must record conclusion & deliverables cleanly; got: ${summaryResult}`,
             );
@@ -2489,7 +2995,8 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                 {
                   name: 'send_to_user',
                   arguments: {
-                    content: '多会话协作与追加验收全部完成：G3-COLLAB-FINAL-DELIVERED。',
+                    content:
+                      '多会话协作与追加验收全部完成：G3-COLLAB-FINAL-DELIVERED。',
                     end_turn: true,
                   },
                 },
@@ -2498,7 +3005,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
 
           // Handle Supervisor Round 1 verified report -> Bunny sends follow-up requirement via assignment_send!
-          if (latestUser.includes('G3-SUPERVISOR-VERIFIED-DELIVERY') && !bunnyFollowupHandled) {
+          if (
+            latestUser.includes('G3-SUPERVISOR-VERIFIED-DELIVERY') &&
+            !bunnyFollowupHandled
+          ) {
             if (role !== 'tool') {
               bunnyFollowupHandled = true;
               return {
@@ -2507,14 +3017,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                     name: 'assignment_send',
                     arguments: {
                       session_id: supervisorSessionId,
-                      content: 'G3-BUNNY-FOLLOWUP: 请确认交付清单并输出 G3-FOLLOWUP-COMPLETE。',
+                      content:
+                        'G3-BUNNY-FOLLOWUP: 请确认交付清单并输出 G3-FOLLOWUP-COMPLETE。',
                       reason: 'supplement',
                     },
                   },
                   {
                     name: 'send_to_user',
                     arguments: {
-                      content: '已收到首轮验证交付，向 Supervisor 追加最终清单核对。',
+                      content:
+                        '已收到首轮验证交付，向 Supervisor 追加最终清单核对。',
                       end_turn: true,
                     },
                   },
@@ -2525,15 +3037,25 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
 
           // Dispatch 1 single Supervisor Assignment for the complex 2-worker + verifier task
-          if (!latestUser.includes('<task-report') && latestUser.includes('RUN-G3-COLLAB')) {
+          if (
+            !latestUser.includes('<task-report') &&
+            latestUser.includes('RUN-G3-COLLAB')
+          ) {
             if (role !== 'tool') {
               const brief = formatSupervisorCollaborationPrompt({
                 userWords: '并行实现 module-a 和 module-b 并由独立验证者验收',
                 goal: '交付 module-a.txt 和 module-b.txt，经 verifier 验证后汇总交付',
-                doneWhen: ['module-a.txt 含 CHECKSUM_HEADER_OK', 'module-b.txt 含 MODULE_B_OK', 'verifier PASS'],
+                doneWhen: [
+                  'module-a.txt 含 CHECKSUM_HEADER_OK',
+                  'module-b.txt 含 MODULE_B_OK',
+                  'verifier PASS',
+                ],
                 authorization: `仅允许在 ${g3Workspace} 写入指定模块文件`,
                 existingPlan: `Worker A 仅写 ${modAFile}；Worker B 仅写 ${modBFile}；Verifier 只读核验。`,
-                verifierModel: { model: 'custom_provider:w2-mock/w2-verifier-model', effort: 'low' },
+                verifierModel: {
+                  model: 'custom_provider:w2-mock/w2-verifier-model',
+                  effort: 'low',
+                },
               });
               return {
                 toolCalls: [
@@ -2543,7 +3065,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
                       title: 'G3多会话并行施工与独立核验',
                       content: `G3-SUPERVISOR-WORK\n${brief}`,
                       user_words: 'RUN-G3-COLLAB',
-                      done_when: ['module-a.txt 和 module-b.txt 经独立 verifier 验收通过'],
+                      done_when: [
+                        'module-a.txt 和 module-b.txt 经独立 verifier 验收通过',
+                      ],
                       agent_name: NATIVE_BUILTIN_ROLE_NAMES.supervisor,
                       ...(g3SpaceId ? { space: g3SpaceId } : {}),
                     },
@@ -2556,13 +3080,22 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             if (id) supervisorSessionId = id;
             return {
               toolCalls: [
-                { name: 'send_to_user', arguments: { content: '已派发单个 Supervisor 协作任务。', end_turn: true } },
+                {
+                  name: 'send_to_user',
+                  arguments: {
+                    content: '已派发单个 Supervisor 协作任务。',
+                    end_turn: true,
+                  },
+                },
               ],
             };
           }
 
           // Dispatch a second Supervisor task to verify user stop separation from completion
-          if (!latestUser.includes('<task-report') && latestUser.includes('RUN-G3-STOP-SEPARATION')) {
+          if (
+            !latestUser.includes('<task-report') &&
+            latestUser.includes('RUN-G3-STOP-SEPARATION')
+          ) {
             if (role !== 'tool') {
               return {
                 toolCalls: [
@@ -2585,12 +3118,25 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             if (id) stoppedSupervisorSessionId = id;
             return {
               toolCalls: [
-                { name: 'send_to_user', arguments: { content: '已派发待停止对照任务。', end_turn: true } },
+                {
+                  name: 'send_to_user',
+                  arguments: {
+                    content: '已派发待停止对照任务。',
+                    end_turn: true,
+                  },
+                },
               ],
             };
           }
 
-          return { toolCalls: [{ name: 'send_to_user', arguments: { content: 'ok', end_turn: true } }] };
+          return {
+            toolCalls: [
+              {
+                name: 'send_to_user',
+                arguments: { content: 'ok', end_turn: true },
+              },
+            ],
+          };
         }
 
         // Stopped Supervisor target: runs an active child task synchronously so parent Supervisor turn is actively running when user stops it
@@ -2615,7 +3161,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         }
         if (fullText.includes('G3-LONG-CHILD-TARGET')) {
           stoppedChildStarted.resolve();
-          return { text: 'should be stopped', waitBeforeFinish: stoppedChildGate.promise };
+          return {
+            text: 'should be stopped',
+            waitBeforeFinish: stoppedChildGate.promise,
+          };
         }
 
         // Main G3 Supervisor Collaboration Loop
@@ -2630,8 +3179,14 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           // Turn 1: Spawn 2 parallel workers with strictly disjoint write scopes!
           // Worker A runs in background (held by workerAGate so Supervisor ends Turn 1 while Worker A runs,
           // proving parent-turn-ended NEVER prematurely wakes Bunny!), Worker B runs in parallel!
-          const wAOut = findToolMessageByCallId(req.messages, 'call_g3_worker_a');
-          const wBOut = findToolMessageByCallId(req.messages, 'call_g3_worker_b');
+          const wAOut = findToolMessageByCallId(
+            req.messages,
+            'call_g3_worker_a',
+          );
+          const wBOut = findToolMessageByCallId(
+            req.messages,
+            'call_g3_worker_b',
+          );
           if (!wAOut && !wBOut) {
             return {
               toolCalls: [
@@ -2667,11 +3222,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           // End Turn 1 right after spawning both workers while Worker A still runs in background!
           // reportGate MUST hold back reporting to Bunny until background Worker A completes!
           if (!workerARound1Done) {
-            return { text: '双 Worker 已并行派发，等待后台 Worker A 完成后进入独立核验。' };
+            return {
+              text: '双 Worker 已并行派发，等待后台 Worker A 完成后进入独立核验。',
+            };
           }
 
           // Turn 2 (woken by Worker A completion): Read Worker A output before running Verifier Round 1
-          const wAReadOut = findToolMessageByCallId(req.messages, 'call_g3_worker_a_output');
+          const wAReadOut = findToolMessageByCallId(
+            req.messages,
+            'call_g3_worker_a_output',
+          );
           if (!wAReadOut && workerATaskId) {
             return {
               toolCalls: [
@@ -2688,7 +3248,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
 
           // Run independent read-only Verifier Round 1 (detects defect on module-a.txt!)
-          const verify1Out = findToolMessageByCallId(req.messages, 'call_g3_verify_1');
+          const verify1Out = findToolMessageByCallId(
+            req.messages,
+            'call_g3_verify_1',
+          );
           if (!verify1Out) {
             return {
               toolCalls: [
@@ -2709,10 +3272,14 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
 
           // Owner-only rework via task_append on Worker A -> verify Verifier R1 failed & track NEW activated task_id!
-          const reworkAppendOut = findToolMessageByCallId(req.messages, 'call_g3_rework_a');
+          const reworkAppendOut = findToolMessageByCallId(
+            req.messages,
+            'call_g3_rework_a',
+          );
           if (!reworkAppendOut && !workerAReworkDispatched) {
             assert.ok(
-              verify1Out.includes('VERDICT=FAIL') && verify1Out.includes('MISSING_CHECKSUM_HEADER'),
+              verify1Out.includes('VERDICT=FAIL') &&
+                verify1Out.includes('MISSING_CHECKSUM_HEADER'),
               `Verifier Round 1 must explicitly report defect before rework; got: ${verify1Out}`,
             );
             workerAReworkDispatched = true;
@@ -2739,7 +3306,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
 
           // Read rework completion output using the NEW task_id returned by task_append!
-          const reworkReadOut = findToolMessageByCallId(req.messages, 'call_g3_rework_a_output');
+          const reworkReadOut = findToolMessageByCallId(
+            req.messages,
+            'call_g3_rework_a_output',
+          );
           if (!reworkReadOut && workerAReworkTaskId) {
             return {
               toolCalls: [
@@ -2756,7 +3326,10 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           }
 
           // Verifier Round 2: requires rework task_output to confirm WORKER-A-REWORK-COMPLETE!
-          const verify2Out = findToolMessageByCallId(req.messages, 'call_g3_verify_2');
+          const verify2Out = findToolMessageByCallId(
+            req.messages,
+            'call_g3_verify_2',
+          );
           if (!verify2Out && workerAReworkFinished) {
             assert.ok(
               reworkReadOut?.includes('WORKER-A-REWORK-COMPLETE'),
@@ -2868,16 +3441,28 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             verifierRound = 1;
             return {
               toolCalls: [
-                { id: 'call_v1_read_a', name: 'read', arguments: { path: modAFile } },
-                { id: 'call_v1_read_b', name: 'read', arguments: { path: modBFile } },
+                {
+                  id: 'call_v1_read_a',
+                  name: 'read',
+                  arguments: { path: modAFile },
+                },
+                {
+                  id: 'call_v1_read_b',
+                  name: 'read',
+                  arguments: { path: modBFile },
+                },
               ],
             };
           }
-          const aContent = findToolMessageByCallId(req.messages, 'call_v1_read_a') ?? '';
-          const bContent = findToolMessageByCallId(req.messages, 'call_v1_read_b') ?? '';
+          const aContent =
+            findToolMessageByCallId(req.messages, 'call_v1_read_a') ?? '';
+          const bContent =
+            findToolMessageByCallId(req.messages, 'call_v1_read_b') ?? '';
           assert.ok(!aContent.includes('CHECKSUM_HEADER_OK'));
           assert.ok(bContent.includes('MODULE_B_OK'));
-          return { text: 'VERDICT=FAIL: module-a.txt MISSING_CHECKSUM_HEADER; module-b.txt OK.' };
+          return {
+            text: 'VERDICT=FAIL: module-a.txt MISSING_CHECKSUM_HEADER; module-b.txt OK.',
+          };
         }
 
         if (fullText.includes('G3-VERIFIER-ROUND2')) {
@@ -2886,16 +3471,28 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             verifierRound = 2;
             return {
               toolCalls: [
-                { id: 'call_v2_read_a', name: 'read', arguments: { path: modAFile } },
-                { id: 'call_v2_read_b', name: 'read', arguments: { path: modBFile } },
+                {
+                  id: 'call_v2_read_a',
+                  name: 'read',
+                  arguments: { path: modAFile },
+                },
+                {
+                  id: 'call_v2_read_b',
+                  name: 'read',
+                  arguments: { path: modBFile },
+                },
               ],
             };
           }
-          const aContent = findToolMessageByCallId(req.messages, 'call_v2_read_a') ?? '';
-          const bContent = findToolMessageByCallId(req.messages, 'call_v2_read_b') ?? '';
+          const aContent =
+            findToolMessageByCallId(req.messages, 'call_v2_read_a') ?? '';
+          const bContent =
+            findToolMessageByCallId(req.messages, 'call_v2_read_b') ?? '';
           assert.ok(aContent.includes('CHECKSUM_HEADER_OK'));
           assert.ok(bContent.includes('MODULE_B_OK'));
-          return { text: 'VERDICT=PASS: both module-a.txt and module-b.txt verified clean.' };
+          return {
+            text: 'VERDICT=PASS: both module-a.txt and module-b.txt verified clean.',
+          };
         }
 
         return { text: 'ok' };
@@ -2917,9 +3514,18 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           body: JSON.stringify({
             kind: 'models',
             roles: {
-              bunny: { providerId: 'custom_provider:w2-mock', modelId: 'w2-bunny-model' },
-              planner: { providerId: 'custom_provider:w2-mock', modelId: 'w2-planner-reasoner' },
-              worker: { providerId: 'custom_provider:w2-mock', modelId: 'w2-worker-cheap' },
+              bunny: {
+                providerId: 'custom_provider:w2-mock',
+                modelId: 'w2-bunny-model',
+              },
+              planner: {
+                providerId: 'custom_provider:w2-mock',
+                modelId: 'w2-planner-reasoner',
+              },
+              worker: {
+                providerId: 'custom_provider:w2-mock',
+                modelId: 'w2-worker-cheap',
+              },
               detail: { inheritWorker: true },
             },
           }),
@@ -2948,8 +3554,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         });
 
         // Wait until background Worker A is actively running in-flight (bounded timeout)
-        await waitUntil(() => Boolean(supervisorSessionId), 'Supervisor assignment sessionId', 15_000);
-        await withTimeout(workerAStarted.promise, 20_000, 'Worker A to start in background');
+        await waitUntil(
+          () => Boolean(supervisorSessionId),
+          'Supervisor assignment sessionId',
+          15_000,
+        );
+        await withTimeout(
+          workerAStarted.promise,
+          20_000,
+          'Worker A to start in background',
+        );
 
         // While Supervisor's parent turn has ended and Worker A is still running:
         // 1. Assert Bunny has NOT been prematurely woken!
@@ -3004,10 +3618,14 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           () =>
             g3Server.engine
               .getSnapshot()
-              .state.bunny.messages.some((m) => msgText(m).includes('CONCURRENT-USER-PONG')) &&
+              .state.bunny.messages.some((m) =>
+                msgText(m).includes('CONCURRENT-USER-PONG'),
+              ) &&
             g3Server.engine
               .getSnapshot()
-              .state.bunny.messages.some((m) => msgText(m).includes('G3-COLLAB-FINAL-DELIVERED')),
+              .state.bunny.messages.some((m) =>
+                msgText(m).includes('G3-COLLAB-FINAL-DELIVERED'),
+              ),
           'both concurrent user reply and full multi-session collaboration delivery to complete',
           40_000,
         );
@@ -3019,9 +3637,15 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         );
 
         // Verify real workspace deliverables on disk
-        assert.ok(readFileSync(modAFile, 'utf8').includes('CHECKSUM_HEADER_OK'));
+        assert.ok(
+          readFileSync(modAFile, 'utf8').includes('CHECKSUM_HEADER_OK'),
+        );
         assert.ok(readFileSync(modBFile, 'utf8').includes('MODULE_B_OK'));
-        assert.equal(verifierRound, 2, 'Independent verifier must have executed both fail and re-verify pass rounds');
+        assert.equal(
+          verifierRound,
+          2,
+          'Independent verifier must have executed both fail and re-verify pass rounds',
+        );
         assert.ok(workerATaskId && workerAReworkTaskId);
         assert.notEqual(
           workerAReworkTaskId,
@@ -3036,11 +3660,14 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         // Verify concurrent user message & background delivery both survived in Bunny conversation
         const bunnyMsgs = g3Server.engine.getSnapshot().state.bunny.messages;
         assert.equal(
-          bunnyMsgs.filter((m) => msgText(m).includes('CONCURRENT-USER-PONG')).length,
+          bunnyMsgs.filter((m) => msgText(m).includes('CONCURRENT-USER-PONG'))
+            .length,
           1,
         );
         assert.equal(
-          bunnyMsgs.filter((m) => msgText(m).includes('G3-COLLAB-FINAL-DELIVERED')).length,
+          bunnyMsgs.filter((m) =>
+            msgText(m).includes('G3-COLLAB-FINAL-DELIVERED'),
+          ).length,
           1,
         );
 
@@ -3058,8 +3685,16 @@ export async function runW2RolesCollabVerify(): Promise<void> {
             folders: [],
           }),
         });
-        await waitUntil(() => Boolean(stoppedSupervisorSessionId), 'second Supervisor sessionId', 15_000);
-        await withTimeout(stoppedChildStarted.promise, 20_000, 'second Supervisor background child to start');
+        await waitUntil(
+          () => Boolean(stoppedSupervisorSessionId),
+          'second Supervisor sessionId',
+          15_000,
+        );
+        await withTimeout(
+          stoppedChildStarted.promise,
+          20_000,
+          'second Supervisor background child to start',
+        );
 
         const stopRes = await rawHttpRequest({
           port: g3Server.port,
@@ -3070,16 +3705,25 @@ export async function runW2RolesCollabVerify(): Promise<void> {
         assert.equal(stopRes.status, 204);
         stoppedChildGate.resolve();
         // Wait for native assignment status to settle in runtime (catching any late child completion notifications)
-        let nativeStoppedRow: { readonly state: string; readonly completionState?: string } | undefined;
-        await waitUntil(async () => {
-          const statuses = await g3Host.cliService.listBunnyAssignmentStatuses('bunny', 50);
-          const row = statuses.find((s) => s.sessionId === stoppedSupervisorSessionId);
-          if (row && row.state !== 'running' && row.state !== 'queued') {
-            nativeStoppedRow = row;
-            return true;
-          }
-          return false;
-        }, 'native runtime to settle stopped Supervisor assignment status', 15_000);
+        let nativeStoppedRow:
+          | { readonly state: string; readonly completionState?: string }
+          | undefined;
+        await waitUntil(
+          async () => {
+            const statuses =
+              await g3Host.cliService.listBunnyAssignmentStatuses('bunny', 50);
+            const row = statuses.find(
+              (s) => s.sessionId === stoppedSupervisorSessionId,
+            );
+            if (row && row.state !== 'running' && row.state !== 'queued') {
+              nativeStoppedRow = row;
+              return true;
+            }
+            return false;
+          },
+          'native runtime to settle stopped Supervisor assignment status',
+          15_000,
+        );
         await new Promise((r) => setTimeout(r, 400));
         await g3Server.engine.waitForIdle();
         assert.notEqual(
@@ -3107,7 +3751,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
           'User-stopped Supervisor Assignment must NOT deliver a completion report to Bunny',
         );
 
-        pass('Issue #34 multi-session collaboration (1 Supervisor -> 2 parallel disjoint Workers -> read-only Verifier fail/rework/pass -> NEW task_id -> overlapping concurrent user chat -> assignment_send/summary -> native stop separation) verified');
+        pass(
+          'Issue #34 multi-session collaboration (1 Supervisor -> 2 parallel disjoint Workers -> read-only Verifier fail/rework/pass -> NEW task_id -> overlapping concurrent user chat -> assignment_send/summary -> native stop separation) verified',
+        );
       } finally {
         workerAGate.resolve();
         concurrentUserTurnGate.resolve();
@@ -3125,7 +3771,9 @@ export async function runW2RolesCollabVerify(): Promise<void> {
       homeMinimaxBefore,
       '~/.minimax root entries, key config files, and agents/plugins entries must remain completely untouched',
     );
-    pass('Zero-touch ~/.minimax root/config/agents/plugins & isolated dataDir verified');
+    pass(
+      'Zero-touch ~/.minimax root/config/agents/plugins & isolated dataDir verified',
+    );
 
     mockLlm.throwIfFatal();
     console.log(
@@ -3136,7 +3784,12 @@ export async function runW2RolesCollabVerify(): Promise<void> {
     globalThis.fetch = originalFetch;
     await mockLlm.close().catch(() => undefined);
     try {
-      rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+      rmSync(runRoot, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 80,
+      });
     } catch {
       // best-effort cleanup of runRoot
     }
@@ -3162,6 +3815,9 @@ runW2RolesCollabVerify()
     process.exit(0);
   })
   .catch((error) => {
-    console.error('[tiny-bunny] W2-W4 Roles, Planning Handoff & Multi-Session Collaboration verification FAILED:', error);
+    console.error(
+      '[tiny-bunny] W2-W4 Roles, Planning Handoff & Multi-Session Collaboration verification FAILED:',
+      error,
+    );
     process.exit(1);
   });

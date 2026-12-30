@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import {
   accessSync,
   closeSync,
-  constants as fsConstants,
   existsSync,
+  constants as fsConstants,
   openSync,
   readFileSync,
   readSync,
@@ -17,7 +17,10 @@ import type { AttachmentInput } from '@mavis/protocol/local';
 import type { RegisterAttachmentsInput } from '@tiny-bunny/core-contract';
 import type { AttachmentRef } from '@tiny-bunny/shared-contract';
 
-import { canonicalizePathWithExistingAncestor, isSameOrSubpath } from '../data-dir.js';
+import {
+  canonicalizePathWithExistingAncestor,
+  isSameOrSubpath,
+} from '../data-dir.js';
 import { writeJsonAtomic } from '../fs/atomic-write.js';
 import { HttpError } from './validation.js';
 
@@ -106,9 +109,11 @@ const FILE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.zip': 'application/zip',
   '.tar': 'application/x-tar',
   '.gz': 'application/gzip',
-  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.docx':
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.pptx':
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 
 function readHeaderBytes(filePath: string, length = 64): Buffer {
@@ -119,7 +124,11 @@ function readHeaderBytes(filePath: string, length = 64): Buffer {
     const bytesRead = readSync(fd, buf, 0, length, 0);
     return buf.subarray(0, bytesRead);
   } catch {
-    throw new HttpError(400, 'ATTACHMENT_UNREADABLE', 'Attachment file cannot be read.');
+    throw new HttpError(
+      400,
+      'ATTACHMENT_UNREADABLE',
+      'Attachment file cannot be read.',
+    );
   } finally {
     if (fd !== undefined) {
       try {
@@ -139,7 +148,16 @@ interface SniffedAttachmentType {
 
 const FTYP_AVIF_BRANDS = new Set(['avif', 'avis']);
 const FTYP_HEIC_BRANDS = new Set(['heic', 'heix']);
-const FTYP_HEIF_BRANDS = new Set(['hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1']);
+const FTYP_HEIF_BRANDS = new Set([
+  'hevc',
+  'hevx',
+  'heim',
+  'heis',
+  'hevm',
+  'hevs',
+  'mif1',
+  'msf1',
+]);
 const FTYP_MP4_VIDEO_BRANDS = new Set([
   'isom',
   'iso2',
@@ -164,14 +182,26 @@ const FTYP_MP4_VIDEO_BRANDS = new Set([
 ]);
 
 function sniffMimeFromMagic(header: Buffer): SniffedAttachmentType | undefined {
-  if (header.length >= 8 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47) {
+  if (
+    header.length >= 8 &&
+    header[0] === 0x89 &&
+    header[1] === 0x50 &&
+    header[2] === 0x4e &&
+    header[3] === 0x47
+  ) {
     return { mimeType: 'image/png', kind: 'image' };
   }
-  if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+  if (
+    header.length >= 3 &&
+    header[0] === 0xff &&
+    header[1] === 0xd8 &&
+    header[2] === 0xff
+  ) {
     return { mimeType: 'image/jpeg', kind: 'image' };
   }
   if (
-    (header.length >= 6 && header.subarray(0, 6).toString('ascii') === 'GIF89a') ||
+    (header.length >= 6 &&
+      header.subarray(0, 6).toString('ascii') === 'GIF89a') ||
     (header.length >= 6 && header.subarray(0, 6).toString('ascii') === 'GIF87a')
   ) {
     return { mimeType: 'image/gif', kind: 'image' };
@@ -183,7 +213,13 @@ function sniffMimeFromMagic(header: Buffer): SniffedAttachmentType | undefined {
   ) {
     return { mimeType: 'image/webp', kind: 'image' };
   }
-  if (header.length >= 4 && header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3) {
+  if (
+    header.length >= 4 &&
+    header[0] === 0x1a &&
+    header[1] === 0x45 &&
+    header[2] === 0xdf &&
+    header[3] === 0xa3
+  ) {
     const ascii = header.toString('latin1').toLowerCase();
     if (ascii.includes('matroska')) {
       return { mimeType: 'video/x-matroska', kind: 'video' };
@@ -193,7 +229,10 @@ function sniffMimeFromMagic(header: Buffer): SniffedAttachmentType | undefined {
     }
     return { mimeType: 'video/x-matroska', kind: 'video', ebmlFallback: true };
   }
-  if (header.length >= 12 && header.subarray(4, 8).toString('ascii') === 'ftyp') {
+  if (
+    header.length >= 12 &&
+    header.subarray(4, 8).toString('ascii') === 'ftyp'
+  ) {
     const brand = header.subarray(8, 12).toString('ascii').toLowerCase();
     if (FTYP_AVIF_BRANDS.has(brand)) {
       return { mimeType: 'image/avif', kind: 'image' };
@@ -213,13 +252,19 @@ function sniffMimeFromMagic(header: Buffer): SniffedAttachmentType | undefined {
     // Unknown ISO BMFF brand (e.g. audio containers like M4A): fall back to extension classification.
     return undefined;
   }
-  if (header.length >= 5 && header.subarray(0, 5).toString('ascii') === '%PDF-') {
+  if (
+    header.length >= 5 &&
+    header.subarray(0, 5).toString('ascii') === '%PDF-'
+  ) {
     return { mimeType: 'application/pdf', kind: 'file' };
   }
   return undefined;
 }
 
-function classifyAttachment(filePath: string): { mimeType: string; kind: AttachmentRef['kind'] } {
+function classifyAttachment(filePath: string): {
+  mimeType: string;
+  kind: AttachmentRef['kind'];
+} {
   const ext = path.extname(filePath).toLowerCase();
   const sniffed = sniffMimeFromMagic(readHeaderBytes(filePath, 64));
 
@@ -234,14 +279,23 @@ function classifyAttachment(filePath: string): { mimeType: string; kind: Attachm
     return { mimeType: sniffed.mimeType, kind: sniffed.kind };
   }
 
-  if (Object.prototype.hasOwnProperty.call(IMAGE_MIME_BY_EXT, ext)) {
-    return { mimeType: IMAGE_MIME_BY_EXT[ext]!, kind: 'image' };
+  if (Object.hasOwn(IMAGE_MIME_BY_EXT, ext)) {
+    const imageMime = IMAGE_MIME_BY_EXT[ext];
+    if (imageMime !== undefined) {
+      return { mimeType: imageMime, kind: 'image' };
+    }
   }
-  if (Object.prototype.hasOwnProperty.call(VIDEO_MIME_BY_EXT, ext)) {
-    return { mimeType: VIDEO_MIME_BY_EXT[ext]!, kind: 'video' };
+  if (Object.hasOwn(VIDEO_MIME_BY_EXT, ext)) {
+    const videoMime = VIDEO_MIME_BY_EXT[ext];
+    if (videoMime !== undefined) {
+      return { mimeType: videoMime, kind: 'video' };
+    }
   }
-  if (Object.prototype.hasOwnProperty.call(FILE_MIME_BY_EXT, ext)) {
-    return { mimeType: FILE_MIME_BY_EXT[ext]!, kind: 'file' };
+  if (Object.hasOwn(FILE_MIME_BY_EXT, ext)) {
+    const fileMime = FILE_MIME_BY_EXT[ext];
+    if (fileMime !== undefined) {
+      return { mimeType: fileMime, kind: 'file' };
+    }
   }
   return { mimeType: 'application/octet-stream', kind: 'file' };
 }
@@ -259,13 +313,22 @@ function normalizeStoredRealPath(filePath: string): string {
   return normalized;
 }
 
-function sameResolvedPath(currentRealPath: string, storedRealPath: string): boolean {
+function sameResolvedPath(
+  currentRealPath: string,
+  storedRealPath: string,
+): boolean {
   // Pure string/case normalization without calling realpathSync on `storedRealPath`,
   // so replacing the registered file with a symlink to another target is always detected.
-  return normalizeStoredRealPath(currentRealPath) === normalizeStoredRealPath(storedRealPath);
+  return (
+    normalizeStoredRealPath(currentRealPath) ===
+    normalizeStoredRealPath(storedRealPath)
+  );
 }
 
-function toUpstreamAttachment(ref: AttachmentRef, filePath: string): AttachmentInput {
+function toUpstreamAttachment(
+  ref: AttachmentRef,
+  filePath: string,
+): AttachmentInput {
   return {
     meta: {
       attachmentType: ref.kind,
@@ -299,8 +362,14 @@ export class AttachmentRegistry {
   private load(): void {
     if (!existsSync(this.filePath)) return;
     try {
-      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<PrivateAttachmentsFile>;
-      if (!parsed.records || typeof parsed.records !== 'object' || Array.isArray(parsed.records)) {
+      const parsed = JSON.parse(
+        readFileSync(this.filePath, 'utf8'),
+      ) as Partial<PrivateAttachmentsFile>;
+      if (
+        !parsed.records ||
+        typeof parsed.records !== 'object' ||
+        Array.isArray(parsed.records)
+      ) {
         return;
       }
       for (const [id, rec] of Object.entries(parsed.records)) {
@@ -317,7 +386,11 @@ export class AttachmentRegistry {
         ) {
           continue;
         }
-        if (rec.ref.kind !== 'image' && rec.ref.kind !== 'video' && rec.ref.kind !== 'file') {
+        if (
+          rec.ref.kind !== 'image' &&
+          rec.ref.kind !== 'video' &&
+          rec.ref.kind !== 'file'
+        ) {
           continue;
         }
         this.records.set(id, {
@@ -335,7 +408,10 @@ export class AttachmentRegistry {
               : rec.source === 'artifact'
                 ? 'artifact'
                 : 'picker',
-          registeredAt: typeof rec.registeredAt === 'string' ? rec.registeredAt : new Date().toISOString(),
+          registeredAt:
+            typeof rec.registeredAt === 'string'
+              ? rec.registeredAt
+              : new Date().toISOString(),
         });
       }
     } catch {
@@ -364,7 +440,10 @@ export class AttachmentRegistry {
       ) {
         return false;
       }
-      return isSameOrSubpath(candidatePath, canonicalWs) && !sameResolvedPath(candidatePath, canonicalWs);
+      return (
+        isSameOrSubpath(candidatePath, canonicalWs) &&
+        !sameResolvedPath(candidatePath, canonicalWs)
+      );
     } catch {
       return false;
     }
@@ -381,15 +460,28 @@ export class AttachmentRegistry {
     readonly kind: AttachmentRef['kind'];
   } {
     const canonicalInput = canonicalizePathWithExistingAncestor(rawPath);
-    const minimaxHome = canonicalizePathWithExistingAncestor(path.join(homedir(), '.minimax'));
+    const minimaxHome = canonicalizePathWithExistingAncestor(
+      path.join(homedir(), '.minimax'),
+    );
     if (isSameOrSubpath(canonicalInput, minimaxHome)) {
-      throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside ~/.minimax is not permitted.');
+      throw new HttpError(
+        400,
+        'FORBIDDEN_PATH',
+        'Registering attachments inside ~/.minimax is not permitted.',
+      );
     }
     if (
       isSameOrSubpath(canonicalInput, this.dataDir) &&
-      !this.isInsideAllowedManagedWorkspace(canonicalInput, options?.allowedManagedWorkspaceDir)
+      !this.isInsideAllowedManagedWorkspace(
+        canonicalInput,
+        options?.allowedManagedWorkspaceDir,
+      )
     ) {
-      throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside Core dataDir is not permitted.');
+      throw new HttpError(
+        400,
+        'FORBIDDEN_PATH',
+        'Registering attachments inside Core dataDir is not permitted.',
+      );
     }
 
     let realPath: string;
@@ -398,26 +490,49 @@ export class AttachmentRegistry {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'ENOENT' || code === 'ENOTDIR') {
-        throw new HttpError(400, 'ATTACHMENT_NOT_FOUND', `Attachment file does not exist.`);
+        throw new HttpError(
+          400,
+          'ATTACHMENT_NOT_FOUND',
+          `Attachment file does not exist.`,
+        );
       }
-      throw new HttpError(400, 'ATTACHMENT_UNREADABLE', `Attachment file cannot be accessed.`);
+      throw new HttpError(
+        400,
+        'ATTACHMENT_UNREADABLE',
+        `Attachment file cannot be accessed.`,
+      );
     }
 
     if (isSameOrSubpath(realPath, minimaxHome)) {
-      throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside ~/.minimax is not permitted.');
+      throw new HttpError(
+        400,
+        'FORBIDDEN_PATH',
+        'Registering attachments inside ~/.minimax is not permitted.',
+      );
     }
     if (
       isSameOrSubpath(realPath, this.dataDir) &&
-      !this.isInsideAllowedManagedWorkspace(realPath, options?.allowedManagedWorkspaceDir)
+      !this.isInsideAllowedManagedWorkspace(
+        realPath,
+        options?.allowedManagedWorkspaceDir,
+      )
     ) {
-      throw new HttpError(400, 'FORBIDDEN_PATH', 'Registering attachments inside Core dataDir is not permitted.');
+      throw new HttpError(
+        400,
+        'FORBIDDEN_PATH',
+        'Registering attachments inside Core dataDir is not permitted.',
+      );
     }
 
-    let stat;
+    let stat: ReturnType<typeof statSync>;
     try {
       stat = statSync(realPath);
     } catch {
-      throw new HttpError(400, 'ATTACHMENT_UNREADABLE', 'Attachment file metadata could not be read.');
+      throw new HttpError(
+        400,
+        'ATTACHMENT_UNREADABLE',
+        'Attachment file metadata could not be read.',
+      );
     }
     if (stat.isDirectory()) {
       throw new HttpError(
@@ -427,17 +542,28 @@ export class AttachmentRegistry {
       );
     }
     if (!stat.isFile()) {
-      throw new HttpError(400, 'ATTACHMENT_NOT_A_FILE', 'Attachment must be a regular file.');
+      throw new HttpError(
+        400,
+        'ATTACHMENT_NOT_A_FILE',
+        'Attachment must be a regular file.',
+      );
     }
 
     try {
       accessSync(realPath, fsConstants.R_OK);
     } catch {
-      throw new HttpError(400, 'ATTACHMENT_UNREADABLE', 'Attachment file is not readable.');
+      throw new HttpError(
+        400,
+        'ATTACHMENT_UNREADABLE',
+        'Attachment file is not readable.',
+      );
     }
 
     const { mimeType, kind } = classifyAttachment(realPath);
-    const maxBytes = kind === 'video' ? MAX_VIDEO_ATTACHMENT_BYTES : MAX_STANDARD_ATTACHMENT_BYTES;
+    const maxBytes =
+      kind === 'video'
+        ? MAX_VIDEO_ATTACHMENT_BYTES
+        : MAX_STANDARD_ATTACHMENT_BYTES;
     if (stat.size > maxBytes) {
       throw new HttpError(
         413,

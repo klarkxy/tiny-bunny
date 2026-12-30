@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file documents the exact local setup, build, and offline verification commands for `tiny-bunny`. Every command below mirrors `.github/workflows/ci.yml` so contributors and coding agents can reproduce CI locally.
+This file documents the local setup, code quality and Git hook guardrails, build, and offline verification commands for `tiny-bunny`. Commands mirror `.github/workflows/ci.yml` so contributors and coding agents can reproduce CI locally.
 
 ## Prerequisites
 
@@ -9,11 +9,54 @@ This file documents the exact local setup, build, and offline verification comma
 - **Git**: with submodule support for `vendor/minimax-code`.
 - **Linux GUI tests**: `xvfb-run` is required for headless Electron shell suites (`verify:electron-h5`, `verify:m3-shell`, `verify:m4-shell`).
 
+## Scope & Exclusions
+
+First-party code lives under `packages/` and `scripts/`.
+
+The following paths are excluded from linting and formatting (`biome.json` and `lefthook.yml`) and must not be modified by automated lint/format passes:
+
+- `vendor/` (including the `vendor/minimax-code/` upstream git submodule)
+- `patches/` (upstream patch files)
+- `dist/`, `out/`, `release/` (build outputs)
+- `node_modules/`, `pnpm-lock.yaml`
+- `**/*.md` (Markdown files; excluded in `biome.json` and outside `lefthook.yml`'s code-file glob)
+- Paths matched by `.gitignore` (honored automatically by `biome.json` via `vcs.useIgnoreFile: true`, e.g. `.tiny-bunny/`, `data/`, `logs/`, `*.tsbuildinfo`, `.env*`)
+
 ## Environment Hygiene
 
 - **Never set `ELECTRON_RUN_AS_NODE` globally** in your shell. Core scripts set `ELECTRON_RUN_AS_NODE=1` per process via `scripts/run-electron-node.mjs`, while desktop shell checks require GUI Electron mode.
 - **Unset `MINIMAX_DATA_DIR`, `TINY_BUNNY_DATA_DIR`, and `MINIMAX_API_KEY`** before running offline verification suites so tests do not touch your local profile or trigger live API calls.
 - **Do not run billable online checks** (`pnpm run smoke:wish` or `node scripts/run-electron-node.mjs dist/core/headless-smoke.js --m2-bench`) in CI or without an explicit request.
+
+## Git Hooks & Code Quality
+
+After cloning, syncing upstream, and installing dependencies, install the Git hooks with Lefthook:
+
+```sh
+pnpm run prepare
+```
+
+This runs `lefthook install` and activates the `pre-commit` hook defined in `lefthook.yml`. On every `git commit`, Lefthook runs Biome on staged first-party files and blocks the commit on any lint or formatting error.
+
+### Local Quality Commands
+
+Run all commands from the repository root:
+
+| Command                 | Purpose                                                                                                                                       |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pnpm run lint`         | Run Biome linter across first-party files (`biome lint --error-on-warnings .`)                                                                |
+| `pnpm run format:check` | Verify formatting without modifying files (`biome format .`)                                                                                  |
+| `pnpm run format`       | Format all first-party files in place (`biome format --write .`)                                                                              |
+| `pnpm run check`        | Run Biome lint, format, and assist checks in strict mode (`biome check --error-on-warnings .`)                                                |
+| `pnpm run typecheck`    | Typecheck `tsconfig.json`, `packages/electron/tsconfig.json`, `packages/renderer/tsconfig.json`, and `packages/shared-contract/tsconfig.json` |
+| `pnpm run build:all`    | Build Core, Renderer, and Electron bundles                                                                                                    |
+
+### Guardrails
+
+- Run `pnpm run check` and `pnpm run typecheck` before committing or opening a pull request.
+- Do not bypass pre-commit hooks with `--no-verify`.
+- Do not silence lint diagnostics with broad ignore comments or weakened global rules; fix the underlying code issue instead.
+- If a commit is blocked by formatting drift, run `pnpm run format` (formatting only) — or `pnpm exec biome check --write .` if you also want to apply safe lint fixes and import organization — then review the diff, re-stage your files, and commit again.
 
 ## Stage 1: Setup, Build, and Headless Core Checks
 
@@ -29,16 +72,20 @@ pnpm_config_verify_deps_before_run=false pnpm run sync:upstream:check
 # 2. Install workspace dependencies strictly from the lockfile
 pnpm install --frozen-lockfile
 
-# 3. Align better-sqlite3 native addon to the Electron ABI
+# 3. Validate Lefthook config and run Biome lint/format checks
+pnpm exec lefthook validate
+pnpm run check
+
+# 4. Align better-sqlite3 native addon to the Electron ABI
 pnpm run rebuild:native
 
-# 4. Typecheck all three TypeScript projects (4 GB heap prevents V8 OOM on Linux)
+# 5. Typecheck all four TypeScript projects (4 GB heap prevents V8 OOM on Linux)
 NODE_OPTIONS=--max-old-space-size=4096 pnpm run typecheck
 
-# 5. Build Core, Renderer, and Electron shell
+# 6. Build Core, Renderer, and Electron shell
 pnpm run build:all
 
-# 6. Verify production bundle isolation (static) and run Electron unit tests
+# 7. Verify production bundle isolation (static) and run Electron unit tests
 pnpm run verify:electron-isolation -- --static-only
 pnpm --filter @tiny-bunny/electron test
 ```

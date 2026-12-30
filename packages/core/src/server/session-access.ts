@@ -61,7 +61,10 @@ export function evaluateSessionAccess(
   }
 
   // 1. Primary Bunny conversation.
-  if (trimmed === 'bunny' || (context.bunnyMainSessionId && trimmed === context.bunnyMainSessionId)) {
+  if (
+    trimmed === 'bunny' ||
+    (context.bunnyMainSessionId && trimmed === context.bunnyMainSessionId)
+  ) {
     return {
       category: 'bunny-main',
       canRead: true,
@@ -150,7 +153,8 @@ export function evaluateSessionAccess(
       taskId: directTask?.id ?? trimmed,
       denyStatus: 403,
       denyCode: 'SESSION_READ_ONLY',
-      denyMessage: '后台任务会话仅支持看板只读查看，请通过主对话「告诉 Bunny」跟进。',
+      denyMessage:
+        '后台任务会话仅支持看板只读查看，请通过主对话「告诉 Bunny」跟进。',
     };
   }
 
@@ -289,7 +293,9 @@ function stripInternalRuntimeXmlBlocks(raw: string): string {
       afterNameCode === 13; // \r
 
     const rawName =
-      nameLen > 0 && nameLen <= MAX_INTERNAL_TAG_NAME_LEN && validBoundaryAfterName
+      nameLen > 0 &&
+      nameLen <= MAX_INTERNAL_TAG_NAME_LEN &&
+      validBoundaryAfterName
         ? raw.slice(nameStart, p).toLowerCase()
         : '';
 
@@ -308,10 +314,14 @@ function stripInternalRuntimeXmlBlocks(raw: string): string {
       }
       if (gt >= 0) {
         let trimEnd = gt - 1;
-        while (trimEnd >= p && (raw.charCodeAt(trimEnd) === 32 || raw.charCodeAt(trimEnd) === 9)) {
+        while (
+          trimEnd >= p &&
+          (raw.charCodeAt(trimEnd) === 32 || raw.charCodeAt(trimEnd) === 9)
+        ) {
           trimEnd -= 1;
         }
-        const isSelfClosing = !isClosing && trimEnd >= p && raw.charCodeAt(trimEnd) === 47;
+        const isSelfClosing =
+          !isClosing && trimEnd >= p && raw.charCodeAt(trimEnd) === 47;
         if (isClosing) {
           for (let i = stack.length - 1; i >= 0; i -= 1) {
             if (stack[i] === rawName) {
@@ -334,7 +344,10 @@ function stripInternalRuntimeXmlBlocks(raw: string): string {
     idx = lt + 1;
   }
 
-  return outParts.join('').replace(/\n{3,}/gu, '\n\n').trim();
+  return outParts
+    .join('')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim();
 }
 
 function isLikelyBasicAuthBase64(token: string): boolean {
@@ -351,15 +364,24 @@ function isLikelyBasicAuthBase64(token: string): boolean {
 
 const SENSITIVE_SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}\b/giu, '$1 [REDACTED]'],
-  [/\b((?:Proxy-)?Authorization\s*:\s*Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu, '$1 [REDACTED]'],
+  [
+    /\b((?:Proxy-)?Authorization\s*:\s*Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu,
+    '$1 [REDACTED]',
+  ],
   [/\b(?:sk|pk|api|tok|eyJ)[A-Za-z0-9._-]{16,}\b/gu, '[REDACTED_SECRET]'],
-  [/(["']?(?:api[_-]?key|ownerToken|access[_-]?token|refresh[_-]?token|authorization|secret)["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic)\s+)?([^"'\s,;}{]{6,})/giu, '$1[REDACTED]'],
+  [
+    /(["']?(?:api[_-]?key|ownerToken|access[_-]?token|refresh[_-]?token|authorization|secret)["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic)\s+)?([^"'\s,;}{]{6,})/giu,
+    '$1[REDACTED]',
+  ],
 ];
 
 /**
  * Redacts host credentials, bearer tokens, and API keys before exposing read-only session summaries (#33).
  */
-export function redactSensitiveText(text: string, extraSecrets: readonly string[] = []): string {
+export function redactSensitiveText(
+  text: string,
+  extraSecrets: readonly string[] = [],
+): string {
   let clean = text;
   for (const secret of extraSecrets) {
     const trimmed = secret.trim();
@@ -403,7 +425,7 @@ export interface ReadOnlyTerminalStatus {
 }
 
 function isSystemErrorRawJsonRecord(rawJson: string | undefined): boolean {
-  if (!rawJson || !rawJson.includes('system_error')) return false;
+  if (!rawJson?.includes('system_error')) return false;
   try {
     const parsed = JSON.parse(rawJson) as Record<string, unknown>;
     return (
@@ -454,7 +476,13 @@ export function projectReadOnlySessionMessages(input: {
 
   for (let idx = 0; idx < input.rawMessages.length; idx += 1) {
     const raw = input.rawMessages[idx];
-    if (!raw || raw.isSystem === true || raw.isInternal === true || raw.msgType === 3) continue;
+    if (
+      !raw ||
+      raw.isSystem === true ||
+      raw.isInternal === true ||
+      raw.msgType === 3
+    )
+      continue;
     const role = (raw.role ?? '').trim().toLowerCase();
     if (role !== 'user' && role !== 'assistant') continue;
     if (typeof raw.kind === 'string' && raw.kind.trim().length > 0) continue;
@@ -476,13 +504,24 @@ export function projectReadOnlySessionMessages(input: {
     if (!cleaned) continue;
 
     const at =
-      typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp) && raw.timestamp > 0
-        ? new Date(raw.timestamp < 1_000_000_000_000 ? raw.timestamp * 1_000 : raw.timestamp).toISOString()
+      typeof raw.timestamp === 'number' &&
+      Number.isFinite(raw.timestamp) &&
+      raw.timestamp > 0
+        ? new Date(
+            raw.timestamp < 1_000_000_000_000
+              ? raw.timestamp * 1_000
+              : raw.timestamp,
+          ).toISOString()
         : typeof raw.timestamp === 'string' && raw.timestamp.trim()
           ? raw.timestamp.trim()
           : new Date().toISOString();
-    const id = raw.msgId?.trim() ? `rt-${raw.msgId.trim()}` : `rt-${input.sessionId}-${idx}`;
-    const turnId = typeof raw.turnId === 'string' && raw.turnId.trim() ? raw.turnId.trim() : undefined;
+    const id = raw.msgId?.trim()
+      ? `rt-${raw.msgId.trim()}`
+      : `rt-${input.sessionId}-${idx}`;
+    const turnId =
+      typeof raw.turnId === 'string' && raw.turnId.trim()
+        ? raw.turnId.trim()
+        : undefined;
 
     if (role === 'user') {
       // Every new user instruction starts a fresh round whose own final reply must be evaluated
@@ -544,7 +583,11 @@ export function projectReadOnlySessionMessages(input: {
     });
   }
 
-  if (typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit > 0) {
+  if (
+    typeof input.limit === 'number' &&
+    Number.isFinite(input.limit) &&
+    input.limit > 0
+  ) {
     const cap = Math.floor(input.limit);
     if (projected.length > cap) {
       return projected.slice(-cap);

@@ -50,7 +50,10 @@ export type RoleTierId =
 export const FROZEN_MCP_SERVERS_NONE = ':none';
 
 /** Delegation tools gated to authoritative built-in main/coordinator profiles in upstream `83d6ef8`. */
-export const DELEGATION_TOOL_NAMES: readonly string[] = Object.freeze(['task', 'task_append']);
+export const DELEGATION_TOOL_NAMES: readonly string[] = Object.freeze([
+  'task',
+  'task_append',
+]);
 
 /** Task inspection/control tools paired with delegation for Supervisor orchestration. */
 export const TASK_CONTROL_TOOL_NAMES: readonly string[] = Object.freeze([
@@ -60,10 +63,8 @@ export const TASK_CONTROL_TOOL_NAMES: readonly string[] = Object.freeze([
 ]);
 
 /** Full native task-family tools available to native built-in Supervisor (`mavis`), NEVER custom agents. */
-export const SUPERVISOR_NATIVE_DELEGATION_TOOLS: readonly string[] = Object.freeze([
-  ...DELEGATION_TOOL_NAMES,
-  ...TASK_CONTROL_TOOL_NAMES,
-]);
+export const SUPERVISOR_NATIVE_DELEGATION_TOOLS: readonly string[] =
+  Object.freeze([...DELEGATION_TOOL_NAMES, ...TASK_CONTROL_TOOL_NAMES]);
 
 /** Strict read-only toolset for Planner: research and plan only, never mutate files, run shell, or delegate. */
 export const PLANNER_READONLY_TOOLS: readonly string[] = Object.freeze([
@@ -198,101 +199,110 @@ export interface RoleCapabilityDescriptor {
  *   Supervisor orchestration uses trusted built-in `mavis` (`assignment_create(agent_name="mavis")`).
  * - Built-in `worker`, `explore`, and `verifier` are reused directly with native tool ceilings.
  */
-export const TINY_BUNNY_ROLE_CAPABILITIES: readonly RoleCapabilityDescriptor[] = Object.freeze([
-  Object.freeze({
-    role: 'planner',
-    agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
-    origin: 'custom',
-    readOnly: true,
-    canDelegateTask: false,
-    canManageAssignments: false,
-    mcpPolicy: 'none',
-    modelInheritance: 'planner',
-    summary: 'Read-only research and task-decomposition specialist (0 plugins, dedicated reasoning model).',
-    runtimeBoundaryNote:
-      'Custom agent: strictly read-only, mcpServers=[":none"], no write/edit/bash/website_deploy/task tools.',
-  }),
-  Object.freeze({
-    role: 'worker-lite',
-    agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
-    origin: 'custom',
-    readOnly: false,
-    canDelegateTask: false,
-    canManageAssignments: false,
-    mcpPolicy: 'on-demand',
-    modelInheritance: 'worker',
-    summary: 'Default low-overhead execution worker (0 plugins by default; per-dispatch U5 mcpServers allowlist).',
-    runtimeBoundaryNote:
-      'Custom agent: bounded file/bash/PTC execution; no task delegation or assignment tools.',
-  }),
-  Object.freeze({
-    role: 'worker-full',
-    agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
-    origin: 'custom',
-    readOnly: false,
-    canDelegateTask: false,
-    canManageAssignments: false,
-    mcpPolicy: 'all',
-    modelInheritance: 'worker',
-    summary: 'Multi-plugin fallback worker with unrestricted enabled MCP access.',
-    runtimeBoundaryNote:
-      'Custom agent: full MCP access; explicitly denies task delegation and holds no assignment tools.',
-  }),
-  Object.freeze({
-    role: 'supervisor',
-    agentName: NATIVE_BUILTIN_ROLE_NAMES.supervisor,
-    origin: 'builtin',
-    readOnly: false,
-    canDelegateTask: true,
-    canManageAssignments: false,
-    mcpPolicy: 'inherited',
-    modelInheritance: 'worker-or-parent',
-    summary: 'Native multi-session collaboration Supervisor (`mavis`) using native `task`/`task_append`.',
-    runtimeBoundaryNote:
-      'Trusted built-in (`isAuthoritativeMainProfile=true`): exposes native task/task_append/task_query/task_output/task_stop while withholding all coordinator assignment_* tools; `ensureCapabilityRoleAgents` binds its native Bunny task model to cheap `models.worker` (or explicit `models.supervisor` override), never `models.planner`, while Bunny main conversation keeps `models.bunny`.',
-  }),
-  Object.freeze({
-    role: 'worker',
-    agentName: NATIVE_BUILTIN_ROLE_NAMES.worker,
-    origin: 'builtin',
-    readOnly: false,
-    canDelegateTask: false,
-    canManageAssignments: false,
-    mcpPolicy: 'inherited',
-    modelInheritance: 'parent',
-    summary: 'Built-in bounded execution subagent for Supervisor `task` delegation.',
-    runtimeBoundaryNote:
-      'Built-in canonical role (`canonical-tool-policy.ts`): DELEGATION_TOOL_NAMES (`task`/`task_append`) stripped; never promoted to supervisor.',
-  }),
-  Object.freeze({
-    role: 'explore',
-    agentName: NATIVE_BUILTIN_ROLE_NAMES.explore,
-    origin: 'builtin',
-    readOnly: true,
-    canDelegateTask: false,
-    canManageAssignments: false,
-    mcpPolicy: 'inherited',
-    modelInheritance: 'parent',
-    summary: 'Built-in read-only repository investigation and evidence-gathering subagent.',
-    runtimeBoundaryNote:
-      'Built-in canonical role (`canonical-tool-policy.ts`): blocks write/edit/website_deploy/task*/Space-write/computer_*.',
-  }),
-  Object.freeze({
-    role: 'verifier',
-    agentName: NATIVE_BUILTIN_ROLE_NAMES.verifier,
-    origin: 'builtin',
-    readOnly: true,
-    canDelegateTask: false,
-    canManageAssignments: false,
-    mcpPolicy: 'inherited',
-    modelInheritance: 'explicit-or-parent',
-    summary: 'Built-in read-only independent verification subagent (supports explicit user-selected model/effort).',
-    runtimeBoundaryNote:
-      'Built-in canonical role (`canonical-tool-policy.ts`): blocks write/edit/website_deploy/task/task_append/Space-write/computer_*; model controlled via native task(model, effort) or subagentModelRules.',
-  }),
-]);
+export const TINY_BUNNY_ROLE_CAPABILITIES: readonly RoleCapabilityDescriptor[] =
+  Object.freeze([
+    Object.freeze({
+      role: 'planner',
+      agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
+      origin: 'custom',
+      readOnly: true,
+      canDelegateTask: false,
+      canManageAssignments: false,
+      mcpPolicy: 'none',
+      modelInheritance: 'planner',
+      summary:
+        'Read-only research and task-decomposition specialist (0 plugins, dedicated reasoning model).',
+      runtimeBoundaryNote:
+        'Custom agent: strictly read-only, mcpServers=[":none"], no write/edit/bash/website_deploy/task tools.',
+    }),
+    Object.freeze({
+      role: 'worker-lite',
+      agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+      origin: 'custom',
+      readOnly: false,
+      canDelegateTask: false,
+      canManageAssignments: false,
+      mcpPolicy: 'on-demand',
+      modelInheritance: 'worker',
+      summary:
+        'Default low-overhead execution worker (0 plugins by default; per-dispatch U5 mcpServers allowlist).',
+      runtimeBoundaryNote:
+        'Custom agent: bounded file/bash/PTC execution; no task delegation or assignment tools.',
+    }),
+    Object.freeze({
+      role: 'worker-full',
+      agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerFull,
+      origin: 'custom',
+      readOnly: false,
+      canDelegateTask: false,
+      canManageAssignments: false,
+      mcpPolicy: 'all',
+      modelInheritance: 'worker',
+      summary:
+        'Multi-plugin fallback worker with unrestricted enabled MCP access.',
+      runtimeBoundaryNote:
+        'Custom agent: full MCP access; explicitly denies task delegation and holds no assignment tools.',
+    }),
+    Object.freeze({
+      role: 'supervisor',
+      agentName: NATIVE_BUILTIN_ROLE_NAMES.supervisor,
+      origin: 'builtin',
+      readOnly: false,
+      canDelegateTask: true,
+      canManageAssignments: false,
+      mcpPolicy: 'inherited',
+      modelInheritance: 'worker-or-parent',
+      summary:
+        'Native multi-session collaboration Supervisor (`mavis`) using native `task`/`task_append`.',
+      runtimeBoundaryNote:
+        'Trusted built-in (`isAuthoritativeMainProfile=true`): exposes native task/task_append/task_query/task_output/task_stop while withholding all coordinator assignment_* tools; `ensureCapabilityRoleAgents` binds its native Bunny task model to cheap `models.worker` (or explicit `models.supervisor` override), never `models.planner`, while Bunny main conversation keeps `models.bunny`.',
+    }),
+    Object.freeze({
+      role: 'worker',
+      agentName: NATIVE_BUILTIN_ROLE_NAMES.worker,
+      origin: 'builtin',
+      readOnly: false,
+      canDelegateTask: false,
+      canManageAssignments: false,
+      mcpPolicy: 'inherited',
+      modelInheritance: 'parent',
+      summary:
+        'Built-in bounded execution subagent for Supervisor `task` delegation.',
+      runtimeBoundaryNote:
+        'Built-in canonical role (`canonical-tool-policy.ts`): DELEGATION_TOOL_NAMES (`task`/`task_append`) stripped; never promoted to supervisor.',
+    }),
+    Object.freeze({
+      role: 'explore',
+      agentName: NATIVE_BUILTIN_ROLE_NAMES.explore,
+      origin: 'builtin',
+      readOnly: true,
+      canDelegateTask: false,
+      canManageAssignments: false,
+      mcpPolicy: 'inherited',
+      modelInheritance: 'parent',
+      summary:
+        'Built-in read-only repository investigation and evidence-gathering subagent.',
+      runtimeBoundaryNote:
+        'Built-in canonical role (`canonical-tool-policy.ts`): blocks write/edit/website_deploy/task*/Space-write/computer_*.',
+    }),
+    Object.freeze({
+      role: 'verifier',
+      agentName: NATIVE_BUILTIN_ROLE_NAMES.verifier,
+      origin: 'builtin',
+      readOnly: true,
+      canDelegateTask: false,
+      canManageAssignments: false,
+      mcpPolicy: 'inherited',
+      modelInheritance: 'explicit-or-parent',
+      summary:
+        'Built-in read-only independent verification subagent (supports explicit user-selected model/effort).',
+      runtimeBoundaryNote:
+        'Built-in canonical role (`canonical-tool-policy.ts`): blocks write/edit/website_deploy/task/task_append/Space-write/computer_*; model controlled via native task(model, effort) or subagentModelRules.',
+    }),
+  ]);
 
-export type RoleModelBindingStatus = 'configured' | 'inherited' | 'fallback' | 'unavailable';
+export type RoleModelBindingStatus =
+  'configured' | 'inherited' | 'fallback' | 'unavailable';
 
 export interface RoleModelBindingResolution {
   readonly role: RoleTierId;
@@ -365,7 +375,9 @@ export interface AgentRegistryHostHandle {
 export function assertValidCustomAgentName(name: string): string {
   const trimmed = name.trim();
   if (!trimmed || trimmed !== name) {
-    throw new Error(`Invalid custom agent name: "${name}" (cannot be empty or padded).`);
+    throw new Error(
+      `Invalid custom agent name: "${name}" (cannot be empty or padded).`,
+    );
   }
   if (trimmed.length > MAX_AGENT_NAME_LENGTH) {
     throw new Error(
@@ -378,10 +390,14 @@ export function assertValidCustomAgentName(name: string): string {
     );
   }
   if (WINDOWS_RESERVED_AGENT_NAMES.test(trimmed)) {
-    throw new Error(`Invalid custom agent name: "${name}" is a Windows reserved device name.`);
+    throw new Error(
+      `Invalid custom agent name: "${name}" is a Windows reserved device name.`,
+    );
   }
   if (RESERVED_BUILTIN_AGENT_NAMES.has(trimmed)) {
-    throw new Error(`Invalid custom agent name: "${name}" conflicts with a reserved builtin agent.`);
+    throw new Error(
+      `Invalid custom agent name: "${name}" conflicts with a reserved builtin agent.`,
+    );
   }
   return trimmed;
 }
@@ -411,7 +427,9 @@ export function normalizeUniqueStringList(
   const out: string[] = [];
   for (const item of values) {
     if (typeof item !== 'string' || item.trim().length === 0) {
-      throw new Error(`Invalid ${fieldName} entry: expected a non-empty string.`);
+      throw new Error(
+        `Invalid ${fieldName} entry: expected a non-empty string.`,
+      );
     }
     const trimmed = item.trim();
     const key = trimmed.normalize('NFKC').toLocaleLowerCase('en-US');
@@ -427,7 +445,11 @@ function yamlScalar(value: string): string {
   return JSON.stringify(value);
 }
 
-function appendYamlStringList(lines: string[], key: string, values: readonly string[]): void {
+function appendYamlStringList(
+  lines: string[],
+  key: string,
+  values: readonly string[],
+): void {
   if (values.length === 0) {
     lines.push(`${key}: []`);
     return;
@@ -442,7 +464,9 @@ function appendYamlStringList(lines: string[], key: string, values: readonly str
  * Renders a deterministic canonical `agent.md` document matching
  * `packages/local-runtime-v2/src/service/agent/storage/canonical-agent-config.ts`.
  */
-export function serializeCanonicalAgentMarkdown(spec: CanonicalAgentSpec): string {
+export function serializeCanonicalAgentMarkdown(
+  spec: CanonicalAgentSpec,
+): string {
   const name = assertValidCustomAgentName(spec.name);
   const description = spec.description.trim();
   if (!description) {
@@ -463,7 +487,11 @@ export function serializeCanonicalAgentMarkdown(spec: CanonicalAgentSpec): strin
     lines.push(`effort: ${yamlScalar(spec.effort.trim())}`);
   }
   if (spec.tools !== undefined) {
-    appendYamlStringList(lines, 'tools', normalizeUniqueStringList(spec.tools, 'tools'));
+    appendYamlStringList(
+      lines,
+      'tools',
+      normalizeUniqueStringList(spec.tools, 'tools'),
+    );
   }
   if (spec.disallowedTools !== undefined) {
     appendYamlStringList(
@@ -480,7 +508,11 @@ export function serializeCanonicalAgentMarkdown(spec: CanonicalAgentSpec): strin
     );
   }
   if (spec.skills !== undefined) {
-    appendYamlStringList(lines, 'skills', normalizeUniqueStringList(spec.skills, 'skills'));
+    appendYamlStringList(
+      lines,
+      'skills',
+      normalizeUniqueStringList(spec.skills, 'skills'),
+    );
   }
 
   const xMavisLines: string[] = [];
@@ -489,18 +521,30 @@ export function serializeCanonicalAgentMarkdown(spec: CanonicalAgentSpec): strin
   }
   if (spec.contextWindow !== undefined) {
     if (!Number.isSafeInteger(spec.contextWindow) || spec.contextWindow <= 0) {
-      throw new Error(`Agent "${name}" contextWindow must be a positive safe integer.`);
+      throw new Error(
+        `Agent "${name}" contextWindow must be a positive safe integer.`,
+      );
     }
     xMavisLines.push(`  contextWindow: ${spec.contextWindow}`);
   }
   if (spec.maxOutputTokens !== undefined) {
-    if (!Number.isSafeInteger(spec.maxOutputTokens) || spec.maxOutputTokens <= 0) {
-      throw new Error(`Agent "${name}" maxOutputTokens must be a positive safe integer.`);
+    if (
+      !Number.isSafeInteger(spec.maxOutputTokens) ||
+      spec.maxOutputTokens <= 0
+    ) {
+      throw new Error(
+        `Agent "${name}" maxOutputTokens must be a positive safe integer.`,
+      );
     }
     xMavisLines.push(`  maxOutputTokens: ${spec.maxOutputTokens}`);
   }
-  if (spec.defaultWorkspaceDir !== undefined && spec.defaultWorkspaceDir.trim() !== '') {
-    xMavisLines.push(`  defaultWorkspaceDir: ${yamlScalar(spec.defaultWorkspaceDir.trim())}`);
+  if (
+    spec.defaultWorkspaceDir !== undefined &&
+    spec.defaultWorkspaceDir.trim() !== ''
+  ) {
+    xMavisLines.push(
+      `  defaultWorkspaceDir: ${yamlScalar(spec.defaultWorkspaceDir.trim())}`,
+    );
   }
   if (xMavisLines.length > 0) {
     lines.push('x-mavis:');
@@ -509,7 +553,9 @@ export function serializeCanonicalAgentMarkdown(spec: CanonicalAgentSpec): strin
 
   lines.push('---');
   const body = spec.systemPrompt.trim();
-  return body.length > 0 ? `${lines.join('\n')}\n\n${body}\n` : `${lines.join('\n')}\n`;
+  return body.length > 0
+    ? `${lines.join('\n')}\n\n${body}\n`
+    : `${lines.join('\n')}\n`;
 }
 
 /**
@@ -527,18 +573,28 @@ export async function upsertCanonicalLocalAgent(
 ): Promise<SyncedAgentRecord> {
   const name = assertValidCustomAgentName(spec.name);
   const displayName = spec.displayName.trim() || name;
-  const serialized = serializeCanonicalAgentMarkdown({ ...spec, name, displayName });
+  const serialized = serializeCanonicalAgentMarkdown({
+    ...spec,
+    name,
+    displayName,
+  });
   const agentFilePath = path.join(runtime.dataDir, 'agents', name, 'agent.md');
 
   const existed = existsSync(agentFilePath);
-  const currentContent = existed ? readFileSync(agentFilePath, 'utf8') : undefined;
+  const currentContent = existed
+    ? readFileSync(agentFilePath, 'utf8')
+    : undefined;
 
   let action: AgentSyncAction;
   if (!existed) {
-    writeTextAtomic(agentFilePath, serialized, { tempPrefix: '.agent-md-tmp-' });
+    writeTextAtomic(agentFilePath, serialized, {
+      tempPrefix: '.agent-md-tmp-',
+    });
     action = 'created';
   } else if (currentContent !== serialized) {
-    writeTextAtomic(agentFilePath, serialized, { tempPrefix: '.agent-md-tmp-' });
+    writeTextAtomic(agentFilePath, serialized, {
+      tempPrefix: '.agent-md-tmp-',
+    });
     action = 'updated';
   } else {
     action = 'unchanged';
@@ -558,12 +614,16 @@ export async function upsertCanonicalLocalAgent(
     agentFilePath,
     ...(spec.model ? { model: spec.model } : {}),
     ...(spec.effort ? { effort: spec.effort } : {}),
-    ...(spec.mcpServers !== undefined ? { mcpServers: [...spec.mcpServers] } : {}),
+    ...(spec.mcpServers !== undefined
+      ? { mcpServers: [...spec.mcpServers] }
+      : {}),
     ...(spec.tools !== undefined ? { tools: [...spec.tools] } : {}),
   };
 }
 
-function normalizeAgentModelSpec(spec: AgentModelSpec | undefined): AgentModelSpec | undefined {
+function normalizeAgentModelSpec(
+  spec: AgentModelSpec | undefined,
+): AgentModelSpec | undefined {
   if (!spec) return undefined;
   const model = spec.model?.trim() || undefined;
   const effort = spec.effort?.trim() || undefined;
@@ -578,8 +638,12 @@ function normalizeAgentModelSpec(spec: AgentModelSpec | undefined): AgentModelSp
   return {
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
-    ...(spec.contextWindow !== undefined ? { contextWindow: spec.contextWindow } : {}),
-    ...(spec.maxOutputTokens !== undefined ? { maxOutputTokens: spec.maxOutputTokens } : {}),
+    ...(spec.contextWindow !== undefined
+      ? { contextWindow: spec.contextWindow }
+      : {}),
+    ...(spec.maxOutputTokens !== undefined
+      ? { maxOutputTokens: spec.maxOutputTokens }
+      : {}),
   };
 }
 
@@ -708,15 +772,24 @@ export function resolveRoleModelBinding(input: {
   const dedicatedPlannerModelKey = (() => {
     const plannerKey = normalizedPlanner?.model;
     if (!plannerKey) return undefined;
-    if (plannerKey === normalizedWorker?.model || plannerKey === normalizedBunny?.model) {
+    if (
+      plannerKey === normalizedWorker?.model ||
+      plannerKey === normalizedBunny?.model
+    ) {
       return undefined;
     }
     return plannerKey;
   })();
 
-  const isForbiddenPlannerEscalation = (candidate: AgentModelSpec | undefined): boolean => {
+  const isForbiddenPlannerEscalation = (
+    candidate: AgentModelSpec | undefined,
+  ): boolean => {
     const key = candidate?.model;
-    return Boolean(role !== 'planner' && dedicatedPlannerModelKey && key === dedicatedPlannerModelKey);
+    return Boolean(
+      role !== 'planner' &&
+        dedicatedPlannerModelKey &&
+        key === dedicatedPlannerModelKey,
+    );
   };
 
   const inheritedSpec: AgentModelSpec | undefined = (() => {
@@ -728,7 +801,9 @@ export function resolveRoleModelBinding(input: {
       case 'worker':
       case 'explore':
       case 'verifier': {
-        const preferredParent = !isForbiddenPlannerEscalation(normalizedFallback)
+        const preferredParent = !isForbiddenPlannerEscalation(
+          normalizedFallback,
+        )
           ? normalizedFallback
           : undefined;
         return preferredParent ?? normalizedWorker;
@@ -763,7 +838,7 @@ export function resolveRoleModelBinding(input: {
     if (isModelAvailableInCatalog(explicitSpec, availableModels)) {
       const effectiveModel =
         role === 'supervisor' || role === 'worker-full'
-          ? mergeModelSpec(inheritedSpec, explicitSpec)!
+          ? (mergeModelSpec(inheritedSpec, explicitSpec) ?? explicitSpec)
           : explicitSpec;
       return {
         role,
@@ -809,14 +884,17 @@ export function resolveRoleModelBinding(input: {
     }
     if (safeFallback) {
       const mergedFallback = mergeModelSpec(safeFallback, explicitSpec);
-      if (isModelAvailableInCatalog(mergedFallback, availableModels)) {
+      if (
+        mergedFallback &&
+        isModelAvailableInCatalog(mergedFallback, availableModels)
+      ) {
         return {
           role,
           ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
           effectiveModel: mergedFallback,
           status: 'fallback',
           staleModelKey: key,
-          reason: `Inherited model "${key}" for role "${role}" is unavailable in active catalog; falling back to ${mergedFallback!.model}.`,
+          reason: `Inherited model "${key}" for role "${role}" is unavailable in active catalog; falling back to ${mergedFallback.model}.`,
         };
       }
     }
@@ -829,7 +907,10 @@ export function resolveRoleModelBinding(input: {
     };
   }
 
-  if (normalizedFallback?.model && !isForbiddenPlannerEscalation(normalizedFallback)) {
+  if (
+    normalizedFallback?.model &&
+    !isForbiddenPlannerEscalation(normalizedFallback)
+  ) {
     const baseWithInherited = mergeModelSpec(normalizedFallback, inheritedSpec);
     const mergedDefault = mergeModelSpec(baseWithInherited, explicitSpec);
     const key = mergedDefault?.model ?? normalizedFallback.model;
@@ -843,15 +924,21 @@ export function resolveRoleModelBinding(input: {
       };
     }
     if (safeFallback) {
-      const mergedSafe = mergeModelSpec(mergeModelSpec(safeFallback, inheritedSpec), explicitSpec);
-      if (isModelAvailableInCatalog(mergedSafe, availableModels)) {
+      const mergedSafe = mergeModelSpec(
+        mergeModelSpec(safeFallback, inheritedSpec),
+        explicitSpec,
+      );
+      if (
+        mergedSafe &&
+        isModelAvailableInCatalog(mergedSafe, availableModels)
+      ) {
         return {
           role,
           ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
           effectiveModel: mergedSafe,
           status: 'fallback',
           staleModelKey: key,
-          reason: `Runtime default model "${key}" for role "${role}" is unavailable in active catalog; falling back to ${mergedSafe!.model}.`,
+          reason: `Runtime default model "${key}" for role "${role}" is unavailable in active catalog; falling back to ${mergedSafe.model}.`,
         };
       }
     }
@@ -865,14 +952,17 @@ export function resolveRoleModelBinding(input: {
   }
 
   if (safeFallback) {
-    const mergedSafe = mergeModelSpec(mergeModelSpec(safeFallback, inheritedSpec), explicitSpec);
-    if (isModelAvailableInCatalog(mergedSafe, availableModels)) {
+    const mergedSafe = mergeModelSpec(
+      mergeModelSpec(safeFallback, inheritedSpec),
+      explicitSpec,
+    );
+    if (mergedSafe && isModelAvailableInCatalog(mergedSafe, availableModels)) {
       return {
         role,
         ...(explicitSpec ? { configuredModel: explicitSpec } : {}),
         effectiveModel: mergedSafe,
         status: 'fallback',
-        reason: `Role "${role}" falls back to safe model ${mergedSafe!.model}.`,
+        reason: `Role "${role}" falls back to safe model ${mergedSafe.model}.`,
       };
     }
   }
@@ -980,14 +1070,23 @@ export function buildCapabilityRoleAgentSpecs(
 
 interface RuntimeTaskModelAdapterLike {
   readonly listTaskModels?: (input: { callerSessionId: string }) => Promise<{
-    readonly models?: ReadonlyArray<{ readonly providerId: string; readonly modelId: string }>;
+    readonly models?: ReadonlyArray<{
+      readonly providerId: string;
+      readonly modelId: string;
+    }>;
   }>;
-  readonly setTaskModel?: (input: { callerSessionId: string; model: string }) => Promise<unknown>;
+  readonly setTaskModel?: (input: {
+    callerSessionId: string;
+    model: string;
+  }) => Promise<unknown>;
 }
 
 const roleSyncQueueByDataDir = new Map<string, Promise<unknown>>();
 
-function enqueueRoleSync<T>(dataDir: string, task: () => Promise<T>): Promise<T> {
+function enqueueRoleSync<T>(
+  dataDir: string,
+  task: () => Promise<T>,
+): Promise<T> {
   const key = path.resolve(dataDir);
   const previous = roleSyncQueueByDataDir.get(key) ?? Promise.resolve();
   const next = previous.catch(() => undefined).then(task);
@@ -1038,7 +1137,9 @@ async function ensureCapabilityRoleAgentsSerialized(
       const root = await getBunnyRoot.call(runtime.host.cliService);
       if (root?.mainSessionId) {
         bunnyRootSessionId = root.mainSessionId;
-        const catalog = await taskModelTools.listTaskModels({ callerSessionId: root.mainSessionId });
+        const catalog = await taskModelTools.listTaskModels({
+          callerSessionId: root.mainSessionId,
+        });
         const keys = (catalog?.models ?? [])
           .map((entry) => `${entry.providerId}/${entry.modelId}`.trim())
           .filter(Boolean);
@@ -1053,9 +1154,10 @@ async function ensureCapabilityRoleAgentsSerialized(
 
   // Only pass Bunny's model key (not Bunny's effort/contextWindow/maxOutputTokens) as safe fallback
   // so execution roles never silently inherit Bunny-specific reasoning limits.
-  const bunnyModelOnlyFallback: AgentModelSpec | undefined = options.models?.bunny?.model?.trim()
-    ? { model: options.models.bunny.model.trim() }
-    : undefined;
+  const bunnyModelOnlyFallback: AgentModelSpec | undefined =
+    options.models?.bunny?.model?.trim()
+      ? { model: options.models.bunny.model.trim() }
+      : undefined;
 
   const plannerBinding = resolveRoleModelBinding({
     role: 'planner',
@@ -1086,7 +1188,9 @@ async function ensureCapabilityRoleAgentsSerialized(
     models: options.models,
     availableModels,
     fallbackModel:
-      supervisorBinding.effectiveModel ?? options.models?.worker ?? bunnyModelOnlyFallback,
+      supervisorBinding.effectiveModel ??
+      options.models?.worker ??
+      bunnyModelOnlyFallback,
   });
 
   // When a live model catalog was read, feed the catalog-validated effective bindings into custom
@@ -1095,21 +1199,36 @@ async function ensureCapabilityRoleAgentsSerialized(
   const effectiveModels: FourTierModelConfig | undefined = availableModels
     ? {
         ...(options.models ?? {}),
-        ...(plannerBinding.effectiveModel ? { planner: plannerBinding.effectiveModel } : {}),
-        ...(workerLiteBinding.effectiveModel ? { worker: workerLiteBinding.effectiveModel } : {}),
+        ...(plannerBinding.effectiveModel
+          ? { planner: plannerBinding.effectiveModel }
+          : {}),
+        ...(workerLiteBinding.effectiveModel
+          ? { worker: workerLiteBinding.effectiveModel }
+          : {}),
         ...(workerFullBinding.effectiveModel
           ? { workerFull: workerFullBinding.effectiveModel }
           : {}),
         ...(supervisorBinding.effectiveModel
           ? { supervisor: supervisorBinding.effectiveModel }
           : {}),
-        ...(verifierBinding.effectiveModel ? { verifier: verifierBinding.effectiveModel } : {}),
+        ...(verifierBinding.effectiveModel
+          ? { verifier: verifierBinding.effectiveModel }
+          : {}),
       }
     : options.models;
 
-  const plannerSpec = buildPlannerAgentSpec(effectiveModels, options.defaultWorkspaceDir);
-  const workerLiteSpec = buildWorkerLiteAgentSpec(effectiveModels, options.defaultWorkspaceDir);
-  const workerFullSpec = buildWorkerFullAgentSpec(effectiveModels, options.defaultWorkspaceDir);
+  const plannerSpec = buildPlannerAgentSpec(
+    effectiveModels,
+    options.defaultWorkspaceDir,
+  );
+  const workerLiteSpec = buildWorkerLiteAgentSpec(
+    effectiveModels,
+    options.defaultWorkspaceDir,
+  );
+  const workerFullSpec = buildWorkerFullAgentSpec(
+    effectiveModels,
+    options.defaultWorkspaceDir,
+  );
 
   const planner = await upsertCanonicalLocalAgent(runtime, plannerSpec);
   const workerLite = await upsertCanonicalLocalAgent(runtime, workerLiteSpec);
@@ -1128,7 +1247,9 @@ async function ensureCapabilityRoleAgentsSerialized(
     try {
       await taskModelTools.setTaskModel({
         callerSessionId: bunnyRootSessionId,
-        model: assertValidQualifiedModel(supervisorBinding.effectiveModel.model),
+        model: assertValidQualifiedModel(
+          supervisorBinding.effectiveModel.model,
+        ),
       });
     } catch {
       // Catalog may be unavailable or require provider login before dispatch; leave task model intact.

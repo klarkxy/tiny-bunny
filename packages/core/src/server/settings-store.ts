@@ -1,8 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-
-import { writeJsonAtomic } from '../fs/atomic-write.js';
-
 import type { FolderGrantInput } from '@tiny-bunny/core-contract';
 import type {
   Connection,
@@ -12,15 +9,20 @@ import type {
   Settings,
   SettingsChange,
 } from '@tiny-bunny/shared-contract';
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 import { HttpError } from './validation.js';
 
-const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const FORBIDDEN_RECORD_KEYS = new Set([
+  '__proto__',
+  'prototype',
+  'constructor',
+]);
 
 function getOwnNonEmptyString(
   record: Readonly<Record<string, string>>,
   key: string,
 ): string | undefined {
-  if (FORBIDDEN_RECORD_KEYS.has(key) || !Object.prototype.hasOwnProperty.call(record, key)) {
+  if (FORBIDDEN_RECORD_KEYS.has(key) || !Object.hasOwn(record, key)) {
     return undefined;
   }
   const value = record[key];
@@ -53,15 +55,22 @@ function normalizeModelRoles(roles: ModelSettings): ModelSettings {
 }
 
 function sanitizeStoredModelRef(raw: unknown, fallback: ModelRef): ModelRef {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return normalizeModelRef(fallback);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    return normalizeModelRef(fallback);
   const rec = raw as { providerId?: unknown; modelId?: unknown };
-  const providerId = typeof rec.providerId === 'string' ? normalizeModelProviderId(rec.providerId) : '';
+  const providerId =
+    typeof rec.providerId === 'string'
+      ? normalizeModelProviderId(rec.providerId)
+      : '';
   const modelId = typeof rec.modelId === 'string' ? rec.modelId.trim() : '';
   if (!providerId || !modelId) return normalizeModelRef(fallback);
   return { providerId, modelId };
 }
 
-function sanitizeStoredModelRoles(raw: unknown, fallback: ModelSettings): ModelSettings {
+function sanitizeStoredModelRoles(
+  raw: unknown,
+  fallback: ModelSettings,
+): ModelSettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
       bunny: { ...fallback.bunny },
@@ -172,18 +181,34 @@ export class SettingsStore {
       return fallback;
     }
     try {
-      const parsed = JSON.parse(readFileSync(this.settingsPath, 'utf8')) as Partial<StoredSettingsFile>;
-      const roles = sanitizeStoredModelRoles(parsed.models?.roles, fallback.models.roles);
+      const parsed = JSON.parse(
+        readFileSync(this.settingsPath, 'utf8'),
+      ) as Partial<StoredSettingsFile>;
+      const roles = sanitizeStoredModelRoles(
+        parsed.models?.roles,
+        fallback.models.roles,
+      );
       const connections: Connection[] = Array.isArray(parsed.connections)
         ? parsed.connections
-            .filter((c) => c && typeof c === 'object' && typeof c.id === 'string' && c.id.trim().length > 0)
+            .filter(
+              (c) =>
+                c &&
+                typeof c === 'object' &&
+                typeof c.id === 'string' &&
+                c.id.trim().length > 0,
+            )
             .map((c) => ({
               id: String(c.id).trim(),
               kind: c.kind === 'plugin' ? 'plugin' : 'miniapp',
-              name: typeof c.name === 'string' && c.name.trim() ? c.name.trim() : String(c.id).trim(),
+              name:
+                typeof c.name === 'string' && c.name.trim()
+                  ? c.name.trim()
+                  : String(c.id).trim(),
               enabled: Boolean(c.enabled),
               state:
-                c.state === 'connected' || c.state === 'disconnected' || c.state === 'needs-attention'
+                c.state === 'connected' ||
+                c.state === 'disconnected' ||
+                c.state === 'needs-attention'
                   ? c.state
                   : c.enabled
                     ? 'connected'
@@ -192,7 +217,13 @@ export class SettingsStore {
         : [];
       const folders: FolderGrant[] = Array.isArray(parsed.files?.folders)
         ? parsed.files.folders
-            .filter((f) => f && typeof f === 'object' && f.folder && typeof f.folder.id === 'string')
+            .filter(
+              (f) =>
+                f &&
+                typeof f === 'object' &&
+                f.folder &&
+                typeof f.folder.id === 'string',
+            )
             .map((f) => ({
               folder: {
                 id: String(f.folder.id),
@@ -200,14 +231,21 @@ export class SettingsStore {
                 kind: f.folder.kind === 'repository' ? 'repository' : 'folder',
               },
               access: f.access === 'read-write' ? 'read-write' : 'read',
-              grantedAt: typeof f.grantedAt === 'string' ? f.grantedAt : new Date().toISOString(),
+              grantedAt:
+                typeof f.grantedAt === 'string'
+                  ? f.grantedAt
+                  : new Date().toISOString(),
             }))
         : [];
       const rawTheme = parsed.preferences?.theme;
       const theme: Settings['preferences']['theme'] =
-        rawTheme === 'light' || rawTheme === 'dark' || rawTheme === 'system' ? rawTheme : 'system';
+        rawTheme === 'light' || rawTheme === 'dark' || rawTheme === 'system'
+          ? rawTheme
+          : 'system';
       const keepInTray =
-        typeof parsed.preferences?.keepInTray === 'boolean' ? parsed.preferences.keepInTray : true;
+        typeof parsed.preferences?.keepInTray === 'boolean'
+          ? parsed.preferences.keepInTray
+          : true;
 
       this.settingsLoadFailed = false;
       return {
@@ -240,7 +278,9 @@ export class SettingsStore {
             ? Object.fromEntries(
                 Object.entries(parsed.folderPaths).filter(
                   ([k, v]) =>
-                    !FORBIDDEN_RECORD_KEYS.has(k) && typeof v === 'string' && v.trim().length > 0,
+                    !FORBIDDEN_RECORD_KEYS.has(k) &&
+                    typeof v === 'string' &&
+                    v.trim().length > 0,
                 ),
               )
             : {},
@@ -300,7 +340,9 @@ export class SettingsStore {
    * Returns true only when the folder is currently granted in persisted settings.
    */
   isFolderGranted(folderId: string): boolean {
-    return this.stored.files.folders.some((item) => item.folder.id === folderId);
+    return this.stored.files.folders.some(
+      (item) => item.folder.id === folderId,
+    );
   }
 
   /**
@@ -317,20 +359,32 @@ export class SettingsStore {
    * Returns undefined when the folder is not currently granted.
    */
   getFolderGrantGeneration(folderId: string): number | undefined {
-    if (FORBIDDEN_RECORD_KEYS.has(folderId) || !this.isFolderGranted(folderId)) {
+    if (
+      FORBIDDEN_RECORD_KEYS.has(folderId) ||
+      !this.isFolderGranted(folderId)
+    ) {
       return undefined;
     }
-    const stored = Object.prototype.hasOwnProperty.call(this.secrets.folderGrantGenerations, folderId)
+    const stored = Object.hasOwn(this.secrets.folderGrantGenerations, folderId)
       ? this.secrets.folderGrantGenerations[folderId]
       : undefined;
-    return typeof stored === 'number' && Number.isInteger(stored) && stored >= 1 ? stored : 1;
+    return typeof stored === 'number' && Number.isInteger(stored) && stored >= 1
+      ? stored
+      : 1;
   }
 
-  private computeNextFolderGrantGeneration(folderId: string, hadExistingGrant: boolean): number {
+  private computeNextFolderGrantGeneration(
+    folderId: string,
+    hadExistingGrant: boolean,
+  ): number {
     if (FORBIDDEN_RECORD_KEYS.has(folderId)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', `Invalid folderId "${folderId}".`);
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Invalid folderId "${folderId}".`,
+      );
     }
-    const stored = Object.prototype.hasOwnProperty.call(this.secrets.folderGrantGenerations, folderId)
+    const stored = Object.hasOwn(this.secrets.folderGrantGenerations, folderId)
       ? this.secrets.folderGrantGenerations[folderId]
       : undefined;
     const current =
@@ -403,8 +457,8 @@ export class SettingsStore {
       const merged = reloaded.connections.map((c) => ({ ...c }));
       for (const pending of pendingInMemoryConnections) {
         const idx = merged.findIndex((c) => c.id === pending.id);
-        if (idx >= 0) {
-          const existing = merged[idx]!;
+        const existing = merged[idx];
+        if (idx >= 0 && existing) {
           merged[idx] = {
             ...pending,
             enabled: existing.enabled,
@@ -453,10 +507,12 @@ export class SettingsStore {
     connection: Connection,
     options?: { readonly persist?: boolean },
   ): boolean {
-    const index = this.stored.connections.findIndex((item) => item.id === connection.id);
+    const index = this.stored.connections.findIndex(
+      (item) => item.id === connection.id,
+    );
     let changed = false;
-    if (index >= 0) {
-      const existing = this.stored.connections[index]!;
+    const existing = index >= 0 ? this.stored.connections[index] : undefined;
+    if (existing) {
       const next: Connection = {
         ...connection,
         enabled: existing.enabled,
@@ -495,7 +551,9 @@ export class SettingsStore {
 
   removeConnection(id: string): void {
     const before = this.stored.connections.length;
-    this.stored.connections = this.stored.connections.filter((item) => item.id !== id);
+    this.stored.connections = this.stored.connections.filter(
+      (item) => item.id !== id,
+    );
     if (this.stored.connections.length !== before) {
       this.persistSettings();
     }
@@ -516,12 +574,19 @@ export class SettingsStore {
         return this.getSettings();
       }
       case 'connection': {
-        const idx = this.stored.connections.findIndex((c) => c.id === change.id);
-        if (idx < 0) {
-          throw new HttpError(404, 'NOT_FOUND', `Connection "${change.id}" was not found.`);
+        const idx = this.stored.connections.findIndex(
+          (c) => c.id === change.id,
+        );
+        const target = this.stored.connections[idx];
+        if (idx < 0 || !target) {
+          throw new HttpError(
+            404,
+            'NOT_FOUND',
+            `Connection "${change.id}" was not found.`,
+          );
         }
         this.stored.connections[idx] = {
-          ...this.stored.connections[idx]!,
+          ...target,
           enabled: change.enabled,
           state: change.enabled ? 'connected' : 'disconnected',
         };
@@ -538,7 +603,10 @@ export class SettingsStore {
           access: change.access,
           grantedAt: now,
         };
-        const nextGen = this.computeNextFolderGrantGeneration(change.folder.id, existingIdx >= 0);
+        const nextGen = this.computeNextFolderGrantGeneration(
+          change.folder.id,
+          existingIdx >= 0,
+        );
         const nextSecrets: PrivateHostMetadataFile = {
           ...this.secrets,
           folderGrantGenerations: {
@@ -573,10 +641,11 @@ export class SettingsStore {
         delete nextFolderPaths[change.folderId];
         const nextGenerations = { ...this.secrets.folderGrantGenerations };
         if (!FORBIDDEN_RECORD_KEYS.has(change.folderId)) {
-          nextGenerations[change.folderId] = this.computeNextFolderGrantGeneration(
-            change.folderId,
-            hadExistingGrant,
-          );
+          nextGenerations[change.folderId] =
+            this.computeNextFolderGrantGeneration(
+              change.folderId,
+              hadExistingGrant,
+            );
         }
         const nextSecrets: PrivateHostMetadataFile = {
           ...this.secrets,
@@ -616,7 +685,10 @@ export class SettingsStore {
     const existingIdx = this.stored.files.folders.findIndex(
       (item) => item.folder.id === input.folder.id,
     );
-    const nextGen = this.computeNextFolderGrantGeneration(input.folder.id, existingIdx >= 0);
+    const nextGen = this.computeNextFolderGrantGeneration(
+      input.folder.id,
+      existingIdx >= 0,
+    );
     const nextSecrets: PrivateHostMetadataFile = {
       ...this.secrets,
       folderPaths: {

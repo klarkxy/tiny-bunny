@@ -1,6 +1,15 @@
-import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import http, {
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
-
+import type {
+  MiniAppAgentPageErrorPayload,
+  MiniAppAgentRunEvent,
+  MiniAppAgentRunResult,
+  MiniAppAgentStreamFrame,
+} from '@tiny-bunny/core-contract';
 import type {
   Conversation,
   HistoryEntryKind,
@@ -8,36 +17,30 @@ import type {
   HistorySearchScope,
   HistoryTerminationReason,
 } from '@tiny-bunny/shared-contract';
-import type {
-  MiniAppAgentPageErrorPayload,
-  MiniAppAgentRunEvent,
-  MiniAppAgentRunResult,
-  MiniAppAgentStreamFrame,
-} from '@tiny-bunny/core-contract';
 import {
   InvalidHistoryCursorError,
   isValidStrictHistoryTimestamp,
 } from '../history/pure-history-store.js';
 import {
-  MiniAppAgentGatewayError,
   isHostReservedMavisPath,
+  MiniAppAgentGatewayError,
 } from '../miniapp/index.js';
-import {
-  generateOwnerToken,
-  getIpcDescriptorPath,
-  removeIpcDescriptorIfOwned,
-  writeIpcDescriptorAtomic,
-  type CoreIpcFile,
-} from './ipc-descriptor.js';
+import { handleCliAccountHttpRoute } from './cli-account-routes.js';
+import { handleCliBridgesHttpRoute } from './cli-bridges-routes.js';
+import { handleCliChatHttpRoute } from './cli-chat-routes.js';
+import { handleCliExtensionsHttpRoute } from './cli-extensions-routes.js';
+import { handleCliSecurityHttpRoute } from './cli-security-routes.js';
 import {
   TinyBunnyCoreEngine,
   type TinyBunnyCoreEngineOptions,
 } from './core-state.js';
-import { handleCliAccountHttpRoute } from './cli-account-routes.js';
-import { handleCliSecurityHttpRoute } from './cli-security-routes.js';
-import { handleCliChatHttpRoute } from './cli-chat-routes.js';
-import { handleCliExtensionsHttpRoute } from './cli-extensions-routes.js';
-import { handleCliBridgesHttpRoute } from './cli-bridges-routes.js';
+import {
+  type CoreIpcFile,
+  generateOwnerToken,
+  getIpcDescriptorPath,
+  removeIpcDescriptorIfOwned,
+  writeIpcDescriptorAtomic,
+} from './ipc-descriptor.js';
 import {
   HttpError,
   parseMiniAppAgentContextQuery,
@@ -69,8 +72,15 @@ import {
   verifyBearerToken,
 } from './validation.js';
 
-const VALID_HISTORY_SCOPES = new Set<HistorySearchScope>(['all', 'bunny', 'miniapp']);
-const VALID_HISTORY_ROLES = new Set<'user' | 'assistant'>(['user', 'assistant']);
+const VALID_HISTORY_SCOPES = new Set<HistorySearchScope>([
+  'all',
+  'bunny',
+  'miniapp',
+]);
+const VALID_HISTORY_ROLES = new Set<'user' | 'assistant'>([
+  'user',
+  'assistant',
+]);
 const VALID_HISTORY_ENTRY_KINDS = new Set<HistoryEntryKind>([
   'user',
   'reply',
@@ -110,7 +120,11 @@ function parseHistorySearchQueryParams(searchParams: URLSearchParams): {
   const scope = searchParams.get('scope')?.trim();
   if (scope) {
     if (!VALID_HISTORY_SCOPES.has(scope as HistorySearchScope)) {
-      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history scope: ${scope}`);
+      throw new HttpError(
+        400,
+        'INVALID_REQUEST',
+        `Invalid history scope: ${scope}`,
+      );
     }
     options.scope = scope as HistorySearchScope;
   }
@@ -122,11 +136,19 @@ function parseHistorySearchQueryParams(searchParams: URLSearchParams): {
     } else if (rawSource.startsWith('miniapp:')) {
       const sourceAppId = rawSource.slice('miniapp:'.length).trim();
       if (!sourceAppId) {
-        throw new HttpError(400, 'INVALID_REQUEST', `Invalid history source: ${rawSource}`);
+        throw new HttpError(
+          400,
+          'INVALID_REQUEST',
+          `Invalid history source: ${rawSource}`,
+        );
       }
       options.source = { kind: 'miniapp', appId: sourceAppId };
     } else {
-      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history source: ${rawSource}`);
+      throw new HttpError(
+        400,
+        'INVALID_REQUEST',
+        `Invalid history source: ${rawSource}`,
+      );
     }
   }
 
@@ -150,7 +172,11 @@ function parseHistorySearchQueryParams(searchParams: URLSearchParams): {
   const role = readOptStr('role');
   if (role) {
     if (!VALID_HISTORY_ROLES.has(role as 'user' | 'assistant')) {
-      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history role: ${role}`);
+      throw new HttpError(
+        400,
+        'INVALID_REQUEST',
+        `Invalid history role: ${role}`,
+      );
     }
     options.role = role as 'user' | 'assistant';
   }
@@ -158,14 +184,22 @@ function parseHistorySearchQueryParams(searchParams: URLSearchParams): {
   const entryKind = readOptStr('entryKind');
   if (entryKind) {
     if (!VALID_HISTORY_ENTRY_KINDS.has(entryKind as HistoryEntryKind)) {
-      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history entryKind: ${entryKind}`);
+      throw new HttpError(
+        400,
+        'INVALID_REQUEST',
+        `Invalid history entryKind: ${entryKind}`,
+      );
     }
     options.entryKind = entryKind as HistoryEntryKind;
   }
 
   const terminationReason = readOptStr('terminationReason');
   if (terminationReason) {
-    if (!VALID_HISTORY_TERMINATION_REASONS.has(terminationReason as HistoryTerminationReason)) {
+    if (
+      !VALID_HISTORY_TERMINATION_REASONS.has(
+        terminationReason as HistoryTerminationReason,
+      )
+    ) {
       throw new HttpError(
         400,
         'INVALID_REQUEST',
@@ -178,7 +212,11 @@ function parseHistorySearchQueryParams(searchParams: URLSearchParams): {
   const since = readOptStr('since');
   if (since) {
     if (!isValidStrictHistoryTimestamp(since)) {
-      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history since timestamp: ${since}`);
+      throw new HttpError(
+        400,
+        'INVALID_REQUEST',
+        `Invalid history since timestamp: ${since}`,
+      );
     }
     options.since = since;
   }
@@ -186,30 +224,53 @@ function parseHistorySearchQueryParams(searchParams: URLSearchParams): {
   const until = readOptStr('until');
   if (until) {
     if (!isValidStrictHistoryTimestamp(until)) {
-      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history until timestamp: ${until}`);
+      throw new HttpError(
+        400,
+        'INVALID_REQUEST',
+        `Invalid history until timestamp: ${until}`,
+      );
     }
     options.until = until;
   }
 
-  const hasArtifactsRaw = searchParams.get('hasArtifacts')?.trim().toLowerCase();
+  const hasArtifactsRaw = searchParams
+    .get('hasArtifacts')
+    ?.trim()
+    .toLowerCase();
   if (hasArtifactsRaw) {
     if (hasArtifactsRaw === 'true' || hasArtifactsRaw === '1') {
       options.hasArtifacts = true;
     } else if (hasArtifactsRaw === 'false' || hasArtifactsRaw === '0') {
       options.hasArtifacts = false;
     } else {
-      throw new HttpError(400, 'INVALID_REQUEST', `Invalid hasArtifacts value: ${hasArtifactsRaw}`);
+      throw new HttpError(
+        400,
+        'INVALID_REQUEST',
+        `Invalid hasArtifacts value: ${hasArtifactsRaw}`,
+      );
     }
   }
 
   const limitRaw = searchParams.get('limit')?.trim();
   if (limitRaw) {
     if (!/^\d+$/u.test(limitRaw)) {
-      throw new HttpError(400, 'INVALID_REQUEST', `Invalid history limit: ${limitRaw}`);
+      throw new HttpError(
+        400,
+        'INVALID_REQUEST',
+        `Invalid history limit: ${limitRaw}`,
+      );
     }
     const parsedLimit = Number(limitRaw);
-    if (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 500) {
-      throw new HttpError(400, 'INVALID_REQUEST', `History limit must be between 1 and 500.`);
+    if (
+      !Number.isSafeInteger(parsedLimit) ||
+      parsedLimit < 1 ||
+      parsedLimit > 500
+    ) {
+      throw new HttpError(
+        400,
+        'INVALID_REQUEST',
+        `History limit must be between 1 and 500.`,
+      );
     }
     options.limit = parsedLimit;
   }
@@ -286,7 +347,10 @@ function toAgentPageErrorPayload(error: unknown): MiniAppAgentPageErrorPayload {
   };
 }
 
-function writeAgentSseFrame(res: ServerResponse, frame: MiniAppAgentStreamFrame): void {
+function writeAgentSseFrame(
+  res: ServerResponse,
+  frame: MiniAppAgentStreamFrame,
+): void {
   if (res.writableEnded || res.destroyed) return;
   try {
     res.write(`data: ${JSON.stringify(frame)}\n\n`);
@@ -326,7 +390,8 @@ function sendError(res: ServerResponse, error: unknown): void {
     });
     return;
   }
-  const message = error instanceof Error ? error.message : 'Internal server error';
+  const message =
+    error instanceof Error ? error.message : 'Internal server error';
   sendJson(res, 500, {
     error: {
       code: 'INTERNAL_ERROR',
@@ -339,7 +404,11 @@ function decodeSegment(raw: string): string {
   try {
     const decoded = decodeURIComponent(raw);
     if (!decoded.trim()) {
-      throw new HttpError(400, 'INVALID_URL', 'Path parameter must not be empty.');
+      throw new HttpError(
+        400,
+        'INVALID_URL',
+        'Path parameter must not be empty.',
+      );
     }
     return decoded;
   } catch (error) {
@@ -358,7 +427,9 @@ export interface CreateCoreHttpServerOptions {
   readonly requestShutdown?: () => void;
 }
 
-export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Server {
+export function createCoreHttpServer(
+  options: CreateCoreHttpServerOptions,
+): Server {
   const defaultVerifyBuild =
     typeof __TINY_BUNNY_CORE_VERIFY_BUILD__ === 'undefined' ||
     __TINY_BUNNY_CORE_VERIFY_BUILD__;
@@ -379,7 +450,10 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     });
   });
 
-  async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async function handleRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
     const listeningPort = getListeningPort();
     validateHostHeader(req.headers.host, listeningPort);
     validateOriginHeader(req.headers.origin, listeningPort);
@@ -412,11 +486,24 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
 
     // Host-reserved /__mavis prefix always returns 404 on Core HTTP API.
     if (isHostReservedMavisPath(pathname)) {
-      throw new HttpError(404, 'NOT_FOUND', `Host-reserved route not found: ${method} ${pathname}`);
+      throw new HttpError(
+        404,
+        'NOT_FOUND',
+        `Host-reserved route not found: ${method} ${pathname}`,
+      );
     }
 
     // P1-A CLI Account, OAuth, 4-protocol Providers, Models & Advisor routes
-    if (await handleCliAccountHttpRoute(req, res, method, pathname, parsedUrl, engine.cliAccount)) {
+    if (
+      await handleCliAccountHttpRoute(
+        req,
+        res,
+        method,
+        pathname,
+        parsedUrl,
+        engine.cliAccount,
+      )
+    ) {
       return;
     }
 
@@ -560,8 +647,10 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     }
 
     if (method === 'GET' && pathname === '/v1/artifacts') {
-      const spaceId = parsedUrl.searchParams.get('spaceId')?.trim() || undefined;
-      const sessionId = parsedUrl.searchParams.get('sessionId')?.trim() || undefined;
+      const spaceId =
+        parsedUrl.searchParams.get('spaceId')?.trim() || undefined;
+      const sessionId =
+        parsedUrl.searchParams.get('sessionId')?.trim() || undefined;
       const rawRole = parsedUrl.searchParams.get('role')?.trim();
       const role =
         rawRole === 'deliverable' || rawRole === 'evidence'
@@ -588,7 +677,9 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     }
 
     if (method === 'GET' && pathname === '/v1/history/search') {
-      const { q, options } = parseHistorySearchQueryParams(parsedUrl.searchParams);
+      const { q, options } = parseHistorySearchQueryParams(
+        parsedUrl.searchParams,
+      );
       try {
         sendJson(res, 200, engine.searchHistory(q, options));
       } catch (err) {
@@ -602,7 +693,9 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     }
 
     if (method === 'GET' && pathname === '/v1/history/query') {
-      const { q, options } = parseHistorySearchQueryParams(parsedUrl.searchParams);
+      const { q, options } = parseHistorySearchQueryParams(
+        parsedUrl.searchParams,
+      );
       try {
         sendJson(res, 200, engine.queryHistory(q, options));
       } catch (err) {
@@ -615,24 +708,42 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       return;
     }
 
-    const histCtxMatch = /^\/v1\/history\/entries\/([^/]+)\/context$/u.exec(pathname);
+    const histCtxMatch = /^\/v1\/history\/entries\/([^/]+)\/context$/u.exec(
+      pathname,
+    );
     if (histCtxMatch && method === 'GET') {
       const entryId = decodeSegment(histCtxMatch[1]);
       const radiusRaw = parsedUrl.searchParams.get('radius')?.trim();
       let radius: number | undefined;
       if (radiusRaw) {
         if (!/^\d+$/u.test(radiusRaw)) {
-          throw new HttpError(400, 'INVALID_REQUEST', `Invalid history context radius: ${radiusRaw}`);
+          throw new HttpError(
+            400,
+            'INVALID_REQUEST',
+            `Invalid history context radius: ${radiusRaw}`,
+          );
         }
         const parsedRadius = Number(radiusRaw);
-        if (!Number.isSafeInteger(parsedRadius) || parsedRadius < 0 || parsedRadius > 20) {
-          throw new HttpError(400, 'INVALID_REQUEST', 'History context radius must be between 0 and 20.');
+        if (
+          !Number.isSafeInteger(parsedRadius) ||
+          parsedRadius < 0 ||
+          parsedRadius > 20
+        ) {
+          throw new HttpError(
+            400,
+            'INVALID_REQUEST',
+            'History context radius must be between 0 and 20.',
+          );
         }
         radius = parsedRadius;
       }
       const located = engine.locateHistoryEntry(entryId, radius);
       if (!located) {
-        throw new HttpError(404, 'NOT_FOUND', `History entry not found: ${entryId}`);
+        throw new HttpError(
+          404,
+          'NOT_FOUND',
+          `History entry not found: ${entryId}`,
+        );
       }
       sendJson(res, 200, located);
       return;
@@ -731,7 +842,9 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       const id = decodeSegment(match[1]);
       const messageId = decodeSegment(match[2]);
       const rawBody = await readJsonBody(req, { optional: true });
-      const fallbackExpectedRevision = parsedUrl.searchParams.get('expectedRevision')?.trim();
+      const fallbackExpectedRevision = parsedUrl.searchParams
+        .get('expectedRevision')
+        ?.trim();
       const body = validateDeleteQueuedMessageInput(
         rawBody !== undefined
           ? rawBody
@@ -754,12 +867,16 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     match = /^\/v1\/conversations\/([^/]+)\/compact$/u.exec(pathname);
     if (match && method === 'POST') {
       const id = decodeSegment(match[1]);
-      const body = validateCompactionInput(await readJsonBody(req, { optional: true }));
+      const body = validateCompactionInput(
+        await readJsonBody(req, { optional: true }),
+      );
       sendJson(res, 200, await engine.compactConversation(id, body));
       return;
     }
 
-    match = /^\/v1\/conversations\/([^/]+)\/turn-over\/prepare$/u.exec(pathname);
+    match = /^\/v1\/conversations\/([^/]+)\/turn-over\/prepare$/u.exec(
+      pathname,
+    );
     if (match && method === 'POST') {
       const id = decodeSegment(match[1]);
       sendJson(res, 200, engine.prepareTurnOver(id));
@@ -815,12 +932,24 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       let mode: 'miniapp' | 'system' | 'link' | undefined;
       let resolveSystemPath = false;
       if (rawBody !== undefined) {
-        if (typeof rawBody !== 'object' || rawBody === null || Array.isArray(rawBody)) {
-          throw new HttpError(400, 'VALIDATION_ERROR', 'Artifact open body must be an object.');
+        if (
+          typeof rawBody !== 'object' ||
+          rawBody === null ||
+          Array.isArray(rawBody)
+        ) {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'Artifact open body must be an object.',
+          );
         }
         const rec = rawBody as Record<string, unknown>;
         if (rec.mode !== undefined) {
-          if (rec.mode !== 'miniapp' && rec.mode !== 'system' && rec.mode !== 'link') {
+          if (
+            rec.mode !== 'miniapp' &&
+            rec.mode !== 'system' &&
+            rec.mode !== 'link'
+          ) {
             throw new HttpError(
               400,
               'VALIDATION_ERROR',
@@ -859,7 +988,11 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
           );
         }
         const parsedLimit = Number.parseInt(trimmedLimit, 10);
-        if (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+        if (
+          !Number.isSafeInteger(parsedLimit) ||
+          parsedLimit < 1 ||
+          parsedLimit > 200
+        ) {
           throw new HttpError(
             400,
             'VALIDATION_ERROR',
@@ -886,7 +1019,9 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     match = /^\/v1\/miniapps\/([^/]+)\/turn-over$/u.exec(pathname);
     if (match && method === 'POST') {
       const id = decodeSegment(match[1]);
-      const body = validateDetailTurnOver(await readJsonBody(req, { optional: true }));
+      const body = validateDetailTurnOver(
+        await readJsonBody(req, { optional: true }),
+      );
       await engine.turnOverMiniApp(id, body, 'manual');
       sendNoContent(res);
       return;
@@ -898,8 +1033,16 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       const rawBody = await readJsonBody(req, { optional: true });
       let artifactId: string | undefined;
       if (rawBody !== undefined) {
-        if (typeof rawBody !== 'object' || rawBody === null || Array.isArray(rawBody)) {
-          throw new HttpError(400, 'VALIDATION_ERROR', 'MiniApp open body must be an object.');
+        if (
+          typeof rawBody !== 'object' ||
+          rawBody === null ||
+          Array.isArray(rawBody)
+        ) {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'MiniApp open body must be an object.',
+          );
         }
         const rec = rawBody as Record<string, unknown>;
         if (rec.artifactId !== undefined) {
@@ -956,9 +1099,10 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
     }
 
     // M4 Core Agent Gateway routes: `/v1/miniapps/:id/agent/*`
-    match = /^\/v1\/miniapps\/([^/]+)\/agent\/(run|answer|reply|cancel|open|create|models|agents|session|sessions)$/u.exec(
-      pathname,
-    );
+    match =
+      /^\/v1\/miniapps\/([^/]+)\/agent\/(run|answer|reply|cancel|open|create|models|agents|session|sessions)$/u.exec(
+        pathname,
+      );
     if (match) {
       const id = decodeSegment(match[1]);
       const action = match[2];
@@ -1125,14 +1269,22 @@ export function createCoreHttpServer(options: CreateCoreHttpServerOptions): Serv
       }
     }
 
-    throw new HttpError(404, 'NOT_FOUND', `Route not found: ${method} ${pathname}`);
+    throw new HttpError(
+      404,
+      'NOT_FOUND',
+      `Route not found: ${method} ${pathname}`,
+    );
   }
 }
 
-export async function startCoreServer(options: StartCoreServerOptions): Promise<RunningCoreServer> {
+export async function startCoreServer(
+  options: StartCoreServerOptions,
+): Promise<RunningCoreServer> {
   const host = options.host ?? '127.0.0.1';
   if (host !== '127.0.0.1' && host !== 'localhost') {
-    throw new Error(`Tiny Bunny Core refuses to bind to non-loopback host: ${host}`);
+    throw new Error(
+      `Tiny Bunny Core refuses to bind to non-loopback host: ${host}`,
+    );
   }
   const requestedPort = options.port ?? 0;
   const ownerToken = options.ownerToken ?? generateOwnerToken();
@@ -1154,10 +1306,15 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
       ? { miniMaxOAuthClientFactory: options.miniMaxOAuthClientFactory }
       : {}),
     ...(options.miniMaxOAuthEndpointEnvironment
-      ? { miniMaxOAuthEndpointEnvironment: options.miniMaxOAuthEndpointEnvironment }
+      ? {
+          miniMaxOAuthEndpointEnvironment:
+            options.miniMaxOAuthEndpointEnvironment,
+        }
       : {}),
     ...(options.platform ? { platform: options.platform } : {}),
-    ...(options.sandboxAdapter ? { sandboxAdapter: options.sandboxAdapter } : {}),
+    ...(options.sandboxAdapter
+      ? { sandboxAdapter: options.sandboxAdapter }
+      : {}),
   });
   await engine.init();
 
@@ -1245,7 +1402,11 @@ export async function startCoreServer(options: StartCoreServerOptions): Promise<
             });
             await engine.close();
             if (writeIpcFile) {
-              removeIpcDescriptorIfOwned(engine.dataDir, process.pid, ownerToken);
+              removeIpcDescriptorIfOwned(
+                engine.dataDir,
+                process.pid,
+                ownerToken,
+              );
             }
           } finally {
             options.onClosed?.();

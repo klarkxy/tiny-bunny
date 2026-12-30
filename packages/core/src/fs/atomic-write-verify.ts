@@ -9,11 +9,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-
-import { writeJsonAtomic, writeTextAtomic } from './atomic-write.js';
 import { writeIpcDescriptorAtomic } from '../server/ipc-descriptor.js';
+import { writeJsonAtomic, writeTextAtomic } from './atomic-write.js';
 
-function createErrnoError(code: string, message: string): NodeJS.ErrnoException {
+function createErrnoError(
+  code: string,
+  message: string,
+): NodeJS.ErrnoException {
   const err = new Error(message) as NodeJS.ErrnoException;
   err.code = code;
   return err;
@@ -32,11 +34,15 @@ export function verifyAtomicWrite(baseDir: string): void {
 
   // 1. Atomic text write creates nested parent dirs, overwrites cleanly, leaves no .tmp files.
   const nestedTextPath = path.join(root, 'nested', 'dir', 'agent.md');
-  writeTextAtomic(nestedTextPath, '# Agent v1\n', { tempPrefix: '.agent-md-tmp-' });
+  writeTextAtomic(nestedTextPath, '# Agent v1\n', {
+    tempPrefix: '.agent-md-tmp-',
+  });
   assert.equal(readFileSync(nestedTextPath, 'utf8'), '# Agent v1\n');
   assert.deepEqual(listTmpFiles(path.dirname(nestedTextPath)), []);
 
-  writeTextAtomic(nestedTextPath, '# Agent v2\n', { tempPrefix: '.agent-md-tmp-' });
+  writeTextAtomic(nestedTextPath, '# Agent v2\n', {
+    tempPrefix: '.agent-md-tmp-',
+  });
   assert.equal(readFileSync(nestedTextPath, 'utf8'), '# Agent v2\n');
   assert.deepEqual(listTmpFiles(path.dirname(nestedTextPath)), []);
 
@@ -62,8 +68,15 @@ export function verifyAtomicWrite(baseDir: string): void {
     `${JSON.stringify({ ok: true, count: 42 }, null, 2)}\n`,
   );
   assert.equal(seenTempNames.length, 1);
-  assert.ok(seenTempNames[0]!.startsWith('.custom-prefix.'), `Expected tempPrefix, got ${seenTempNames[0]}`);
-  assert.ok(seenTempNames[0]!.endsWith('.tmp'), `Expected .tmp suffix, got ${seenTempNames[0]}`);
+  const firstTempName = seenTempNames[0];
+  assert.ok(
+    firstTempName?.startsWith('.custom-prefix.'),
+    `Expected tempPrefix, got ${firstTempName}`,
+  );
+  assert.ok(
+    firstTempName?.endsWith('.tmp'),
+    `Expected .tmp suffix, got ${firstTempName}`,
+  );
   assert.deepEqual(listTmpFiles(jsonDir), []);
 
   // 3. 0o600 permission enforcement (including chmodSync enforcement and best-effort chmodSync tolerance).
@@ -119,7 +132,9 @@ export function verifyAtomicWrite(baseDir: string): void {
       },
     },
   );
-  assert.deepEqual(JSON.parse(readFileSync(winLikeSecretPath, 'utf8')), { ok: true });
+  assert.deepEqual(JSON.parse(readFileSync(winLikeSecretPath, 'utf8')), {
+    ok: true,
+  });
 
   // 4. Temp-file cleanup on writeFileSync failure (e.g. partial write before error).
   const writeFailDir = path.join(root, 'write-fail');
@@ -140,7 +155,11 @@ export function verifyAtomicWrite(baseDir: string): void {
       ),
     (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ENOSPC',
   );
-  assert.deepEqual(listTmpFiles(writeFailDir), [], 'Temp file must be cleaned up on writeFileSync failure');
+  assert.deepEqual(
+    listTmpFiles(writeFailDir),
+    [],
+    'Temp file must be cleaned up on writeFileSync failure',
+  );
 
   // 5. Temp-file cleanup on non-retryable renameSync error (no retries, zero sleeps).
   const nonRetryDir = path.join(root, 'non-retry');
@@ -168,7 +187,11 @@ export function verifyAtomicWrite(baseDir: string): void {
   );
   assert.equal(nonRetryAttempts, 1, 'Non-retryable error must not retry');
   assert.deepEqual(nonRetrySleeps, []);
-  assert.deepEqual(listTmpFiles(nonRetryDir), [], 'Temp file must be cleaned up on rename failure');
+  assert.deepEqual(
+    listTmpFiles(nonRetryDir),
+    [],
+    'Temp file must be cleaned up on rename failure',
+  );
 
   // 6. Retry handling on EPERM, EBUSY, EACCES succeeds on attempt 4 with [20, 40, 60] ms backoff.
   const retryOkDir = path.join(root, 'retry-ok');
@@ -197,7 +220,9 @@ export function verifyAtomicWrite(baseDir: string): void {
   );
   assert.equal(retryOkAttempt, 4);
   assert.deepEqual(retryOkSleeps, [20, 40, 60]);
-  assert.deepEqual(JSON.parse(readFileSync(retryOkPath, 'utf8')), { recovered: true });
+  assert.deepEqual(JSON.parse(readFileSync(retryOkPath, 'utf8')), {
+    recovered: true,
+  });
   assert.deepEqual(listTmpFiles(retryOkDir), []);
 
   // 7. Exhausting 5 retryable rename attempts rethrows and cleans up temp file.
@@ -226,7 +251,11 @@ export function verifyAtomicWrite(baseDir: string): void {
   );
   assert.equal(retryFailAttempts, 5, 'Must attempt rename exactly 5 times');
   assert.deepEqual(retryFailSleeps, [20, 40, 60, 80]);
-  assert.deepEqual(listTmpFiles(retryFailDir), [], 'Temp file must be cleaned up after exhausting retries');
+  assert.deepEqual(
+    listTmpFiles(retryFailDir),
+    [],
+    'Temp file must be cleaned up after exhausting retries',
+  );
 
   // 8. writeIpcDescriptorAtomic preserves contract, return value, and 0o600 mode.
   const ipcDir = path.join(root, 'ipc-test');

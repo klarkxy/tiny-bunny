@@ -1,26 +1,26 @@
-import type { MessageAppendConfirmRequest } from '../miniapp-view-manager.js'
-import type { ElectronShellController } from '../shell-runtime.js'
+import type { MessageAppendConfirmRequest } from '../miniapp-view-manager.js';
+import type { ElectronShellController } from '../shell-runtime.js';
 import {
+  type MiniAppSampleSpec,
   resolveVerifyCoreEntry,
   runVerifyEntrypoint,
   stageMiniAppSamples,
+  type UntestedCheck,
   waitForWebContentsLoad,
   waitForWindowClosed,
   waitForWindowLoad,
-  type MiniAppSampleSpec,
-  type UntestedCheck,
-} from './harness.js'
+} from './harness.js';
 
 const M4_SHELL_SAMPLES: readonly MiniAppSampleSpec[] = [
   { pluginId: 'hello-miniapp', relPath: 'examples/hello-miniapp' },
   { pluginId: 'cq-viewer', relPath: 'plugins/hanzijie/cq-viewer' },
   { pluginId: 'momo-collab', relPath: 'plugins/amszuidas/momo-collab' },
-]
+];
 
 const shellConfirmState = {
   nextDecision: true,
   calls: [] as Array<{ appId: string; textLength: number }>,
-}
+};
 
 /**
  * Dedicated M4 Electron shell verification entrypoint (`pnpm run verify:m4-shell`):
@@ -32,25 +32,33 @@ const shellConfirmState = {
  *   out-of-chat and missing-scope rejections, page `agent.models/agents/create/run/open/cancel`,
  *   page reload auto-cancellation releasing the session slot, and H5 close/reopen draft restoration.
  */
-async function runVerifyM4Shell(controller: ElectronShellController): Promise<void> {
-  const manager = controller.coreManager
-  const viewManager = controller.miniAppViewManager
+async function runVerifyM4Shell(
+  controller: ElectronShellController,
+): Promise<void> {
+  const manager = controller.coreManager;
+  const viewManager = controller.miniAppViewManager;
 
-  const win1 = controller.createShellWindow({ showOnReady: false })
-  await waitForWindowLoad(win1)
-  controller.animateWindowWidth(win1, 'desk')
+  const win1 = controller.createShellWindow({ showOnReady: false });
+  await waitForWindowLoad(win1);
+  controller.animateWindowWidth(win1, 'desk');
 
   // 1. Concurrent openMiniApp regression check (M3 round-2 P2): overlapping opens must leave
   //    the active WebContentsView mounted and usable.
-  await Promise.all([viewManager.openMiniApp('cq-viewer'), viewManager.openMiniApp('cq-viewer')])
-  const cqHandle = viewManager.getSurfaceHandle('cq-viewer')
+  await Promise.all([
+    viewManager.openMiniApp('cq-viewer'),
+    viewManager.openMiniApp('cq-viewer'),
+  ]);
+  const cqHandle = viewManager.getSurfaceHandle('cq-viewer');
   if (!cqHandle) {
-    throw new Error('cq-viewer WebContentsView was closed or missing after concurrent openMiniApp.')
+    throw new Error(
+      'cq-viewer WebContentsView was closed or missing after concurrent openMiniApp.',
+    );
   }
-  await waitForWebContentsLoad(cqHandle.view.webContents)
+  await waitForWebContentsLoad(cqHandle.view.webContents);
 
   // 2. Verify cq-viewer `session.read`: `agent.session()` and `agent.sessions()` succeed.
-  const cqSessionRead = (await cqHandle.view.webContents.executeJavaScript(`(async () => {
+  const cqSessionRead =
+    (await cqHandle.view.webContents.executeJavaScript(`(async () => {
     const agent = window.mcode?.miniapp?.agent;
     if (!agent || typeof agent.session !== 'function' || typeof agent.sessions !== 'function') {
       throw new Error('window.mcode.miniapp.agent.session/sessions missing');
@@ -67,13 +75,13 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
       byIdMatches: byId?.sessionId === current.sessionId,
     };
   })()`)) as {
-    sessionId: string
-    hasWorkspaceDir: boolean
-    hasCreatedAtMs: boolean
-    hasAgent: boolean
-    listCount: number
-    byIdMatches: boolean
-  }
+      sessionId: string;
+      hasWorkspaceDir: boolean;
+      hasCreatedAtMs: boolean;
+      hasAgent: boolean;
+      listCount: number;
+      byIdMatches: boolean;
+    };
 
   if (
     !cqSessionRead.sessionId ||
@@ -83,29 +91,33 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
     cqSessionRead.listCount < 1 ||
     !cqSessionRead.byIdMatches
   ) {
-    throw new Error(`cq-viewer session.read probe failed: ${JSON.stringify(cqSessionRead)}`)
+    throw new Error(
+      `cq-viewer session.read probe failed: ${JSON.stringify(cqSessionRead)}`,
+    );
   }
 
   // Verify `agent.session()` rejects with `not_permitted` when MiniApp is not open in a chat.
-  viewManager.setSurfaceInChat('cq-viewer', false)
-  const outOfChatSessionErr = (await cqHandle.view.webContents.executeJavaScript(`(async () => {
+  viewManager.setSurfaceInChat('cq-viewer', false);
+  const outOfChatSessionErr =
+    (await cqHandle.view.webContents.executeJavaScript(`(async () => {
     try {
       await window.mcode.miniapp.agent.session();
       return '';
     } catch (e) {
       return e instanceof Error ? e.message : String(e);
     }
-  })()`)) as string
-  viewManager.setSurfaceInChat('cq-viewer', true)
+  })()`)) as string;
+  viewManager.setSurfaceInChat('cq-viewer', true);
   if (outOfChatSessionErr !== 'not_permitted') {
     throw new Error(
       `Expected out-of-chat agent.session() to reject not_permitted, got: ${outOfChatSessionErr}`,
-    )
+    );
   }
 
   // 3. Verify page `agent.models()`, `agent.agents()`, `agent.create()`, `agent.run()` + `onEvent`,
   //    `agent.open(sessionId)`, and `agent.cancel(requestId)` on `cq-viewer`.
-  const cqAgentApiProbe = (await cqHandle.view.webContents.executeJavaScript(`(async () => {
+  const cqAgentApiProbe =
+    (await cqHandle.view.webContents.executeJavaScript(`(async () => {
     const agent = window.mcode.miniapp.agent;
     const models = await agent.models();
     const agents = await agent.agents();
@@ -156,28 +168,39 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
       cancelEventCount: cancelEvents.length,
     };
   })()`)) as {
-    modelCount: number
-    hasDefaultModel: boolean
-    agentCount: number
-    createdSessionId: string
-    runStatus: string
-    runSessionId: string
-    eventTypes: string[]
-    cancelOutcome: string
-    cancelEventCount: number
-  }
+      modelCount: number;
+      hasDefaultModel: boolean;
+      agentCount: number;
+      createdSessionId: string;
+      runStatus: string;
+      runSessionId: string;
+      eventTypes: string[];
+      cancelOutcome: string;
+      cancelEventCount: number;
+    };
 
   if (!cqAgentApiProbe.hasDefaultModel || cqAgentApiProbe.modelCount < 1) {
-    throw new Error(`agent.models() returned invalid catalog: ${JSON.stringify(cqAgentApiProbe)}`)
+    throw new Error(
+      `agent.models() returned invalid catalog: ${JSON.stringify(cqAgentApiProbe)}`,
+    );
   }
   if (cqAgentApiProbe.agentCount < 1) {
-    throw new Error(`agent.agents() returned empty list: ${JSON.stringify(cqAgentApiProbe)}`)
+    throw new Error(
+      `agent.agents() returned empty list: ${JSON.stringify(cqAgentApiProbe)}`,
+    );
   }
-  if (!cqAgentApiProbe.createdSessionId || cqAgentApiProbe.runSessionId !== cqAgentApiProbe.createdSessionId) {
-    throw new Error(`agent.create()/run() session mismatch: ${JSON.stringify(cqAgentApiProbe)}`)
+  if (
+    !cqAgentApiProbe.createdSessionId ||
+    cqAgentApiProbe.runSessionId !== cqAgentApiProbe.createdSessionId
+  ) {
+    throw new Error(
+      `agent.create()/run() session mismatch: ${JSON.stringify(cqAgentApiProbe)}`,
+    );
   }
   if (cqAgentApiProbe.runStatus !== 'finished') {
-    throw new Error(`Expected finished run status, got: ${JSON.stringify(cqAgentApiProbe)}`)
+    throw new Error(
+      `Expected finished run status, got: ${JSON.stringify(cqAgentApiProbe)}`,
+    );
   }
   if (
     !cqAgentApiProbe.eventTypes.includes('turn.started') ||
@@ -185,17 +208,19 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
   ) {
     throw new Error(
       `Expected onEvent to receive turn.started and turn.finished, got: ${JSON.stringify(cqAgentApiProbe.eventTypes)}`,
-    )
+    );
   }
   if (
     cqAgentApiProbe.cancelOutcome !== 'resolved:aborted' &&
     cqAgentApiProbe.cancelOutcome !== 'rejected:cancelled'
   ) {
-    throw new Error(`Expected cancel(requestId) to abort or cancel run, got: ${cqAgentApiProbe.cancelOutcome}`)
+    throw new Error(
+      `Expected cancel(requestId) to abort or cancel run, got: ${cqAgentApiProbe.cancelOutcome}`,
+    );
   }
 
   // 4. Verify page reload automatically cancels in-flight Agent runs and releases the session.
-  const reloadSessionId = cqAgentApiProbe.createdSessionId
+  const reloadSessionId = cqAgentApiProbe.createdSessionId;
   await cqHandle.view.webContents.executeJavaScript(`(() => {
     window.__m4ReloadRun = window.mcode.miniapp.agent
       .run(
@@ -204,64 +229,70 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
       )
       .catch(() => undefined);
     return true;
-  })()`)
+  })()`);
 
   // Give IPC a brief beat so the in-flight run registers in MiniAppViewManager before reload.
-  const registerDeadline = Date.now() + 1_500
+  const registerDeadline = Date.now() + 1_500;
   while (
-    (viewManager.getSurfaceHandle('cq-viewer')?.activeAgentRunCount ?? 0) === 0 &&
+    (viewManager.getSurfaceHandle('cq-viewer')?.activeAgentRunCount ?? 0) ===
+      0 &&
     Date.now() < registerDeadline
   ) {
-    await new Promise((r) => setTimeout(r, 20))
+    await new Promise((r) => setTimeout(r, 20));
   }
-  const activeBeforeReload = viewManager.getSurfaceHandle('cq-viewer')?.activeAgentRunCount ?? 0
+  const activeBeforeReload =
+    viewManager.getSurfaceHandle('cq-viewer')?.activeAgentRunCount ?? 0;
   if (activeBeforeReload < 1) {
     throw new Error(
       `Expected at least 1 active in-flight run before page reload (activeBeforeReload=${activeBeforeReload}).`,
-    )
+    );
   }
 
-  cqHandle.view.webContents.reload()
-  await waitForWebContentsLoad(cqHandle.view.webContents)
+  cqHandle.view.webContents.reload();
+  await waitForWebContentsLoad(cqHandle.view.webContents);
 
-  const clearDeadline = Date.now() + 3_000
+  const clearDeadline = Date.now() + 3_000;
   while (
     (viewManager.getSurfaceHandle('cq-viewer')?.activeAgentRunCount ?? 0) > 0 &&
     Date.now() < clearDeadline
   ) {
-    await new Promise((r) => setTimeout(r, 30))
+    await new Promise((r) => setTimeout(r, 30));
   }
-  const activeAfterReload = viewManager.getSurfaceHandle('cq-viewer')?.activeAgentRunCount ?? 0
+  const activeAfterReload =
+    viewManager.getSurfaceHandle('cq-viewer')?.activeAgentRunCount ?? 0;
   if (activeAfterReload !== 0) {
     throw new Error(
       `Expected page reload to cancel all in-flight runs (activeAfterReload=${activeAfterReload}).`,
-    )
+    );
   }
 
   // Follow-up run on the same session after reload must succeed (not stuck in `busy`).
-  const postReloadStatus = (await cqHandle.view.webContents.executeJavaScript(`(async () => {
+  const postReloadStatus =
+    (await cqHandle.view.webContents.executeJavaScript(`(async () => {
     const res = await window.mcode.miniapp.agent.run({
       text: 'M4 post-reload follow-up',
       sessionId: ${JSON.stringify(reloadSessionId)},
     });
     return res.status;
-  })()`)) as string
+  })()`)) as string;
   if (postReloadStatus !== 'finished') {
     throw new Error(
       `Expected post-reload follow-up run on same session to finish, got: ${postReloadStatus}`,
-    )
+    );
   }
 
-  await viewManager.closeMiniApp('cq-viewer')
-  await manager.stopMiniApp('cq-viewer')
+  await viewManager.closeMiniApp('cq-viewer');
+  await manager.stopMiniApp('cq-viewer');
 
   // 5. Verify MiniApps without `session.read` reject `agent.session()` / `agent.sessions()` with `not_permitted`.
-  await viewManager.openMiniApp('momo-collab')
-  const momoHandle = viewManager.getSurfaceHandle('momo-collab')
-  if (!momoHandle) throw new Error('momo-collab WebContentsView was not mounted.')
-  await waitForWebContentsLoad(momoHandle.view.webContents)
+  await viewManager.openMiniApp('momo-collab');
+  const momoHandle = viewManager.getSurfaceHandle('momo-collab');
+  if (!momoHandle)
+    throw new Error('momo-collab WebContentsView was not mounted.');
+  await waitForWebContentsLoad(momoHandle.view.webContents);
 
-  const momoPermissionProbe = (await momoHandle.view.webContents.executeJavaScript(`(async () => {
+  const momoPermissionProbe =
+    (await momoHandle.view.webContents.executeJavaScript(`(async () => {
     const agent = window.mcode.miniapp.agent;
     const modelsOk = Boolean((await agent.models())?.default?.modelId);
     let sessionErr = '';
@@ -277,10 +308,12 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
       sessionsErr = e instanceof Error ? e.message : String(e);
     }
     return { modelsOk, sessionErr, sessionsErr };
-  })()`)) as { modelsOk: boolean; sessionErr: string; sessionsErr: string }
+  })()`)) as { modelsOk: boolean; sessionErr: string; sessionsErr: string };
 
   if (!momoPermissionProbe.modelsOk) {
-    throw new Error('momo-collab (session.run) should be allowed to call agent.models().')
+    throw new Error(
+      'momo-collab (session.run) should be allowed to call agent.models().',
+    );
   }
   if (
     momoPermissionProbe.sessionErr !== 'not_permitted' ||
@@ -288,21 +321,23 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
   ) {
     throw new Error(
       `momo-collab without session.read must reject session()/sessions() with not_permitted: ${JSON.stringify(momoPermissionProbe)}`,
-    )
+    );
   }
-  await viewManager.closeMiniApp('momo-collab')
-  await manager.stopMiniApp('momo-collab')
+  await viewManager.closeMiniApp('momo-collab');
+  await manager.stopMiniApp('momo-collab');
 
   // 6. Verify `hello-miniapp` (no `agentAccess`) rejects both `agent.run` and `agent.session` with `not_permitted`,
   //    AND verify H5 draft persistence across Shell window close & reopen.
-  await viewManager.openMiniApp('hello-miniapp')
-  const helloHandle = viewManager.getSurfaceHandle('hello-miniapp')
-  if (!helloHandle) throw new Error('hello-miniapp WebContentsView was not mounted.')
-  await waitForWebContentsLoad(helloHandle.view.webContents)
+  await viewManager.openMiniApp('hello-miniapp');
+  const helloHandle = viewManager.getSurfaceHandle('hello-miniapp');
+  if (!helloHandle)
+    throw new Error('hello-miniapp WebContentsView was not mounted.');
+  await waitForWebContentsLoad(helloHandle.view.webContents);
 
-  shellConfirmState.nextDecision = true
-  const draftText = 'M4-H5-persisted-draft-check'
-  const helloProbe = (await helloHandle.view.webContents.executeJavaScript(`(async () => {
+  shellConfirmState.nextDecision = true;
+  const draftText = 'M4-H5-persisted-draft-check';
+  const helloProbe =
+    (await helloHandle.view.webContents.executeJavaScript(`(async () => {
     let runErr = '';
     try {
       await window.mcode.miniapp.agent.run({ text: 'denied' });
@@ -317,26 +352,31 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
     }
     await window.mcode.miniapp.message.append(${JSON.stringify(draftText)});
     return { runErr, sessionErr };
-  })()`)) as { runErr: string; sessionErr: string }
+  })()`)) as { runErr: string; sessionErr: string };
 
-  if (helloProbe.runErr !== 'not_permitted' || helloProbe.sessionErr !== 'not_permitted') {
+  if (
+    helloProbe.runErr !== 'not_permitted' ||
+    helloProbe.sessionErr !== 'not_permitted'
+  ) {
     throw new Error(
       `hello-miniapp without agentAccess must reject agent calls with not_permitted: ${JSON.stringify(helloProbe)}`,
-    )
+    );
   }
 
-  await viewManager.closeMiniApp('hello-miniapp')
+  await viewManager.closeMiniApp('hello-miniapp');
 
   // Close Shell window #1 completely while Core stays alive, then open Shell window #2
   // and verify `detail.draft` is returned by Core snapshot AND hydrated into the Renderer composer.
-  const corePidBeforeClose = manager.getStatus().pid
-  await waitForWindowClosed(win1)
+  const corePidBeforeClose = manager.getStatus().pid;
+  await waitForWindowClosed(win1);
   if (manager.getStatus().pid !== corePidBeforeClose) {
-    throw new Error('Core sidecar did not stay alive across H5 shell close during M4 verification.')
+    throw new Error(
+      'Core sidecar did not stay alive across H5 shell close during M4 verification.',
+    );
   }
 
-  const win2 = controller.createShellWindow({ showOnReady: false })
-  await waitForWindowLoad(win2)
+  const win2 = controller.createShellWindow({ showOnReady: false });
+  await waitForWindowLoad(win2);
 
   const h5DraftProbe = (await win2.webContents.executeJavaScript(`(async () => {
     const snap = await window.tinyBunny.getSnapshot();
@@ -359,19 +399,28 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
       detailDraft: detail?.draft || '',
       composerValue,
     };
-  })()`)) as { snapshotDraft: string; detailDraft: string; composerValue: string }
+  })()`)) as {
+    snapshotDraft: string;
+    detailDraft: string;
+    composerValue: string;
+  };
 
-  await viewManager.closeMiniApp('hello-miniapp')
-  await manager.stopMiniApp('hello-miniapp')
-  await waitForWindowClosed(win2)
+  await viewManager.closeMiniApp('hello-miniapp');
+  await manager.stopMiniApp('hello-miniapp');
+  await waitForWindowClosed(win2);
 
-  if (h5DraftProbe.snapshotDraft !== draftText || h5DraftProbe.detailDraft !== draftText) {
-    throw new Error(`H5 draft was not persisted in Core DetailState: ${JSON.stringify(h5DraftProbe)}`)
+  if (
+    h5DraftProbe.snapshotDraft !== draftText ||
+    h5DraftProbe.detailDraft !== draftText
+  ) {
+    throw new Error(
+      `H5 draft was not persisted in Core DetailState: ${JSON.stringify(h5DraftProbe)}`,
+    );
   }
   if (h5DraftProbe.composerValue !== draftText) {
     throw new Error(
       `H5 draft was not hydrated into Renderer composer on reopen: ${JSON.stringify(h5DraftProbe)}`,
-    )
+    );
   }
 
   const untestedChecks: UntestedCheck[] = [
@@ -387,7 +436,7 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
       reason:
         'Draft append confirmation uses verify-build-only programmatic confirmation hook for headless determinism.',
     },
-  ]
+  ];
 
   console.log(
     JSON.stringify(
@@ -417,7 +466,7 @@ async function runVerifyM4Shell(controller: ElectronShellController): Promise<vo
       null,
       2,
     ),
-  )
+  );
 }
 
 runVerifyEntrypoint({
@@ -429,14 +478,17 @@ runVerifyEntrypoint({
     },
   },
   beforeCoreStart: (coreManager) => {
-    stageMiniAppSamples(coreManager.dataDir, M4_SHELL_SAMPLES, 'M4 shell')
+    stageMiniAppSamples(coreManager.dataDir, M4_SHELL_SAMPLES, 'M4 shell');
   },
   miniAppViewOptions: {
     showPopoutWindows: false,
     confirmMessageAppend: async (req: MessageAppendConfirmRequest) => {
-      shellConfirmState.calls.push({ appId: req.appId, textLength: req.text.length })
-      return shellConfirmState.nextDecision
+      shellConfirmState.calls.push({
+        appId: req.appId,
+        textLength: req.text.length,
+      });
+      return shellConfirmState.nextDecision;
     },
   },
   run: runVerifyM4Shell,
-})
+});

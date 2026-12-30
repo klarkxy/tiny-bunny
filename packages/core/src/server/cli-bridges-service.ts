@@ -2,10 +2,7 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-import type {
-  FileDiffInfoView,
-  TurnDiffView,
-} from '@mavis/protocol/local';
+import type { FileDiffInfoView, TurnDiffView } from '@mavis/protocol/local';
 import type {
   CoreHookCreateInput,
   CoreHookDefinitionInput,
@@ -53,12 +50,33 @@ const MAX_TOTAL_PATCH_BYTES = 256 * 1024;
 const MAX_MEMORY_PROFILE_BYTES = 256 * 1024;
 const MAX_CRON_TRIGGER_CACHE = 200;
 const CRON_TRIGGER_CACHE_TTL_MS = 10 * 60_000;
-const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u;
+function hasControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (
+      (code >= 0x00 && code <= 0x08) ||
+      code === 0x0b ||
+      code === 0x0c ||
+      (code >= 0x0e && code <= 0x1f) ||
+      code === 0x7f
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+const CONTROL_CHAR_RE = { test: hasControlChars };
 const SAFE_CHANGESET_ID_RE = /^[A-Za-z0-9._:@-]{1,160}$/u;
 const SAFE_TOPIC_HANDLE_RE = /^topic_[0-9a-f]{16}$/u;
-const VALID_MEMORY_ROLES: ReadonlySet<CliMemoryRole> = new Set(['bunny', 'planner', 'worker']);
+const VALID_MEMORY_ROLES: ReadonlySet<CliMemoryRole> = new Set([
+  'bunny',
+  'planner',
+  'worker',
+]);
 
-const VALID_VIOLATION_OPERATIONS: ReadonlySet<CliSandboxViolation['operation']> = new Set([
+const VALID_VIOLATION_OPERATIONS: ReadonlySet<
+  CliSandboxViolation['operation']
+> = new Set([
   'delete_denied',
   'write_denied',
   'read_denied',
@@ -67,23 +85,20 @@ const VALID_VIOLATION_OPERATIONS: ReadonlySet<CliSandboxViolation['operation']> 
   'unknown',
 ]);
 
-const VALID_VIOLATION_SOURCES: ReadonlySet<CliSandboxViolation['source']> = new Set([
-  'profile',
-  'proxy',
-  'backend',
-  'runtime',
-]);
+const VALID_VIOLATION_SOURCES: ReadonlySet<CliSandboxViolation['source']> =
+  new Set(['profile', 'proxy', 'backend', 'runtime']);
 
-const VALID_VIOLATION_TARGETS: ReadonlySet<CliSandboxViolation['target']> = new Set([
-  'workspace',
-  'git',
-  'runtime-data',
-  'session-temp',
-  'filesystem-other',
-  'network',
-  'local-service',
-  'unknown',
-]);
+const VALID_VIOLATION_TARGETS: ReadonlySet<CliSandboxViolation['target']> =
+  new Set([
+    'workspace',
+    'git',
+    'runtime-data',
+    'session-temp',
+    'filesystem-other',
+    'network',
+    'local-service',
+    'unknown',
+  ]);
 
 export interface CliBridgesServiceDeps {
   readonly dataDir: string;
@@ -100,7 +115,9 @@ export interface CliBridgesServiceDeps {
     runtimeSessionId: string,
   ) => Promise<ConversationId | undefined>;
   readonly resolveAuthorizedFolderPath: (folderId: string) => string;
-  readonly getFolderGrantAccess: (folderId: string) => 'read' | 'read-write' | undefined;
+  readonly getFolderGrantAccess: (
+    folderId: string,
+  ) => 'read' | 'read-write' | undefined;
   readonly getFolderGrantGeneration: (folderId: string) => number | undefined;
   readonly toRuntimeProviderId?: (providerId: string) => string;
 }
@@ -122,7 +139,8 @@ const MAX_INSPECTED_TURN_DIFFS = 200;
 const INSPECTED_TURN_DIFF_TTL_MS = 30 * 60_000;
 const SENSITIVE_KEY_SUFFIX_RE =
   /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|owner[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|password|passwd|secret|token|authorization|cookie|x-api-key)$/iu;
-const HARMLESS_SECRET_LITERAL_RE = /^(?:true|false|null|undefined|\[REDACTED\])$/iu;
+const HARMLESS_SECRET_LITERAL_RE =
+  /^(?:true|false|null|undefined|\[REDACTED\])$/iu;
 const MAX_SENSITIVE_KEY_TAIL_LEN = 32;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -131,8 +149,18 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function mapBridgeError(error: unknown, fallbackMessage: string): HttpError {
   if (error instanceof HttpError) return error;
-  const rec = error as { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown } | undefined;
-  const code = typeof rec?.code === 'string' && rec.code.trim() ? rec.code.trim() : undefined;
+  const rec = error as
+    | {
+        status?: unknown;
+        statusCode?: unknown;
+        code?: unknown;
+        message?: unknown;
+      }
+    | undefined;
+  const code =
+    typeof rec?.code === 'string' && rec.code.trim()
+      ? rec.code.trim()
+      : undefined;
   const message =
     typeof rec?.message === 'string' && rec.message.trim()
       ? rec.message.trim()
@@ -141,7 +169,11 @@ function mapBridgeError(error: unknown, fallbackMessage: string): HttpError {
   if (code === 'LOCAL_HOOK_CONFIG_CONFLICT') {
     return new HttpError(409, code, message);
   }
-  if (code === 'LOCAL_HOOK_NOT_FOUND' || code === 'CRON_NOT_FOUND' || code === 'SESSION_NOT_FOUND') {
+  if (
+    code === 'LOCAL_HOOK_NOT_FOUND' ||
+    code === 'CRON_NOT_FOUND' ||
+    code === 'SESSION_NOT_FOUND'
+  ) {
     return new HttpError(404, code, message);
   }
   if (
@@ -176,7 +208,9 @@ function mapBridgeError(error: unknown, fallbackMessage: string): HttpError {
   return new HttpError(502, code ?? 'BRIDGE_ERROR', message);
 }
 
-function parseModelRefFromRuntime(raw: string | null | undefined): ModelRef | null | undefined {
+function parseModelRefFromRuntime(
+  raw: string | null | undefined,
+): ModelRef | null | undefined {
   if (raw === undefined) return undefined;
   if (raw === null) return null;
   const trimmed = raw.trim();
@@ -199,10 +233,17 @@ function formatModelRefForRuntime(
   if (ref === null) return null;
   const rawProvider = ref.providerId.trim();
   const modelId = ref.modelId.trim();
-  if (!rawProvider || !modelId || CONTROL_CHAR_RE.test(rawProvider) || CONTROL_CHAR_RE.test(modelId)) {
+  if (
+    !rawProvider ||
+    !modelId ||
+    CONTROL_CHAR_RE.test(rawProvider) ||
+    CONTROL_CHAR_RE.test(modelId)
+  ) {
     throw new HttpError(400, 'VALIDATION_ERROR', '定时任务模型配置无效。');
   }
-  const providerId = toRuntimeProviderId ? toRuntimeProviderId(rawProvider) : rawProvider;
+  const providerId = toRuntimeProviderId
+    ? toRuntimeProviderId(rawProvider)
+    : rawProvider;
   return `${providerId}/${modelId}`;
 }
 
@@ -221,7 +262,11 @@ function validateCronSchedule(schedule: CliCronSchedule): CliCronSchedule {
       !Number.isFinite(schedule.runAtMs) ||
       schedule.runAtMs <= 0
     ) {
-      throw new HttpError(400, 'VALIDATION_ERROR', '一次性定时任务需要有效的触发时间戳。');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        '一次性定时任务需要有效的触发时间戳。',
+      );
     }
     return { kind: 'once', runAtMs: Math.trunc(schedule.runAtMs) };
   }
@@ -229,19 +274,35 @@ function validateCronSchedule(schedule: CliCronSchedule): CliCronSchedule {
     const expression = schedule.expression.trim();
     const timezone = schedule.timezone.trim();
     if (!expression || CONTROL_CHAR_RE.test(expression)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', '周期定时任务缺少有效的 Cron 表达式。');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        '周期定时任务缺少有效的 Cron 表达式。',
+      );
     }
     if (!timezone || CONTROL_CHAR_RE.test(timezone)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', '周期定时任务缺少有效的时区名称。');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        '周期定时任务缺少有效的时区名称。',
+      );
     }
     try {
       new Intl.DateTimeFormat('en-US', { timeZone: timezone });
     } catch {
-      throw new HttpError(400, 'VALIDATION_ERROR', `无效的时区 "${timezone}"。`);
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `无效的时区 "${timezone}"。`,
+      );
     }
     if (schedule.maxRuns !== undefined) {
       if (!Number.isInteger(schedule.maxRuns) || schedule.maxRuns < 1) {
-        throw new HttpError(400, 'VALIDATION_ERROR', 'maxRuns 必须是大于 0 的整数。');
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          'maxRuns 必须是大于 0 的整数。',
+        );
       }
     }
     return {
@@ -256,14 +317,31 @@ function validateCronSchedule(schedule: CliCronSchedule): CliCronSchedule {
 
 function mapDiffKind(status?: string): CliDiffFile['kind'] {
   const lower = (status ?? '').trim().toLowerCase();
-  if (lower === 'added' || lower === 'add' || lower === 'a' || lower === 'created') return 'added';
-  if (lower === 'modified' || lower === 'modify' || lower === 'm' || lower === 'changed') {
+  if (
+    lower === 'added' ||
+    lower === 'add' ||
+    lower === 'a' ||
+    lower === 'created'
+  )
+    return 'added';
+  if (
+    lower === 'modified' ||
+    lower === 'modify' ||
+    lower === 'm' ||
+    lower === 'changed'
+  ) {
     return 'modified';
   }
-  if (lower === 'deleted' || lower === 'delete' || lower === 'd' || lower === 'removed') {
+  if (
+    lower === 'deleted' ||
+    lower === 'delete' ||
+    lower === 'd' ||
+    lower === 'removed'
+  ) {
     return 'deleted';
   }
-  if (lower === 'renamed' || lower === 'rename' || lower === 'r') return 'renamed';
+  if (lower === 'renamed' || lower === 'rename' || lower === 'r')
+    return 'renamed';
   return 'unknown';
 }
 
@@ -283,11 +361,15 @@ function isForwardSlashUncLike(rawPath: string): boolean {
 }
 
 function isWindowsAbsolutePath(rawPath: string): boolean {
-  return isUnambiguousWindowsAbsolutePath(rawPath) || isForwardSlashUncLike(rawPath);
+  return (
+    isUnambiguousWindowsAbsolutePath(rawPath) || isForwardSlashUncLike(rawPath)
+  );
 }
 
 function toWin32Path(rawPath: string): string {
-  return rawPath.startsWith('//') ? `\\\\${rawPath.slice(2).replaceAll('/', '\\')}` : rawPath;
+  return rawPath.startsWith('//')
+    ? `\\\\${rawPath.slice(2).replaceAll('/', '\\')}`
+    : rawPath;
 }
 
 /**
@@ -296,20 +378,29 @@ function toWin32Path(rawPath: string): string {
  * in a POSIX `/srv/team` workspace vs `//nas//share/project/a.ts` in a Windows UNC workspace)
  * follow the workspace's root rules while rejecting foreign-OS absolute paths.
  */
-function normalizeSafeRelativePath(rawFile: string, workspaceDir?: string): string | undefined {
+function normalizeSafeRelativePath(
+  rawFile: string,
+  workspaceDir?: string,
+): string | undefined {
   const trimmed = rawFile.trim();
   if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return undefined;
 
   let relCandidate: string;
   const wsIsWin = Boolean(workspaceDir && isWindowsAbsolutePath(workspaceDir));
-  const wsIsPosix = Boolean(workspaceDir && workspaceDir.startsWith('/') && !wsIsWin);
+  const wsIsPosix = Boolean(workspaceDir?.startsWith('/') && !wsIsWin);
 
-  if (wsIsWin) {
+  if (wsIsWin && workspaceDir) {
     if (isWindowsAbsolutePath(trimmed)) {
-      const absWorkspace = path.win32.resolve(toWin32Path(workspaceDir!));
+      const absWorkspace = path.win32.resolve(toWin32Path(workspaceDir));
       const absCandidate = path.win32.resolve(toWin32Path(trimmed));
-      const rel = path.win32.relative(absWorkspace.toLowerCase(), absCandidate.toLowerCase());
-      if (!isRelativeInsideRoot(rel, path.win32.sep) || path.win32.isAbsolute(rel)) {
+      const rel = path.win32.relative(
+        absWorkspace.toLowerCase(),
+        absCandidate.toLowerCase(),
+      );
+      if (
+        !isRelativeInsideRoot(rel, path.win32.sep) ||
+        path.win32.isAbsolute(rel)
+      ) {
         return undefined;
       }
       // Preserve original casing by computing relative on the resolved non-lowercased paths.
@@ -319,15 +410,18 @@ function normalizeSafeRelativePath(rawFile: string, workspaceDir?: string): stri
     } else {
       relCandidate = trimmed;
     }
-  } else if (wsIsPosix) {
+  } else if (wsIsPosix && workspaceDir) {
     if (isUnambiguousWindowsAbsolutePath(trimmed)) {
       return undefined;
     }
     if (trimmed.startsWith('/')) {
-      const absWorkspace = path.posix.resolve(workspaceDir!);
+      const absWorkspace = path.posix.resolve(workspaceDir);
       const absCandidate = path.posix.resolve(trimmed);
       const rel = path.posix.relative(absWorkspace, absCandidate);
-      if (!isRelativeInsideRoot(rel, path.posix.sep) || path.posix.isAbsolute(rel)) {
+      if (
+        !isRelativeInsideRoot(rel, path.posix.sep) ||
+        path.posix.isAbsolute(rel)
+      ) {
         return undefined;
       }
       relCandidate = rel;
@@ -341,7 +435,9 @@ function normalizeSafeRelativePath(rawFile: string, workspaceDir?: string): stri
     relCandidate = trimmed;
   }
 
-  const posixNormalized = path.posix.normalize(relCandidate.replaceAll('\\', '/'));
+  const posixNormalized = path.posix.normalize(
+    relCandidate.replaceAll('\\', '/'),
+  );
   const cleaned = posixNormalized.replace(/^\.\//u, '');
   if (
     !cleaned ||
@@ -361,7 +457,11 @@ function renderUnifiedPatchText(file: FileDiffInfoView): string | undefined {
   if (typeof file.diff === 'string' && file.diff.length > 0) {
     return file.diff;
   }
-  if (file.patch && Array.isArray(file.patch.hunks) && file.patch.hunks.length > 0) {
+  if (
+    file.patch &&
+    Array.isArray(file.patch.hunks) &&
+    file.patch.hunks.length > 0
+  ) {
     const lines: string[] = [];
     for (const hunk of file.patch.hunks) {
       lines.push(
@@ -417,7 +517,10 @@ function isEscapedQuoteAfterBoundary(ch: string | undefined): boolean {
  * quote has an EVEN count of inner backslashes `(bsCount - openBs) / unit`, whereas an escaped
  * quote inside the secret has an ODD count.
  */
-function isMatchingEscapedClosingQuote(openBs: number, bsCount: number): boolean {
+function isMatchingEscapedClosingQuote(
+  openBs: number,
+  bsCount: number,
+): boolean {
   if (bsCount < openBs) return false;
   if (((openBs + 1) & openBs) === 0) {
     const unit = openBs + 1;
@@ -428,7 +531,11 @@ function isMatchingEscapedClosingQuote(openBs: number, bsCount: number): boolean
   return bsCount === openBs;
 }
 
-function countTrailingBackslashes(text: string, minIdx: number, endIdx: number): number {
+function countTrailingBackslashes(
+  text: string,
+  minIdx: number,
+  endIdx: number,
+): number {
   let count = 0;
   for (let k = endIdx - 1; k >= minIdx && text[k] === '\\'; k -= 1) {
     count += 1;
@@ -459,7 +566,10 @@ function endsWithSensitiveAssignment(prefix: string): boolean {
   }
   const keyEnd = left + 1;
   let fullKeyStart = keyEnd;
-  while (fullKeyStart > 0 && isKeyIdentifierCode(prefix.charCodeAt(fullKeyStart - 1))) {
+  while (
+    fullKeyStart > 0 &&
+    isKeyIdentifierCode(prefix.charCodeAt(fullKeyStart - 1))
+  ) {
     fullKeyStart -= 1;
   }
   if (keyEnd === fullKeyStart) return false;
@@ -552,7 +662,9 @@ function scanQuotedValueFrom(
     };
   }
   return {
-    replacement: endsWithLineContinuation ? `${quote}[REDACTED]\\` : `${quote}[REDACTED]`,
+    replacement: endsWithLineContinuation
+      ? `${quote}[REDACTED]\\`
+      : `${quote}[REDACTED]`,
     nextIndex: len,
     continuation: endsWithLineContinuation
       ? { kind: 'quoted', quote, diffPrefix }
@@ -614,7 +726,9 @@ function scanEscapedQuotedValueFrom(
   return {
     replacement: continues ? `${prefix}[REDACTED]\\` : `${prefix}[REDACTED]`,
     nextIndex: len,
-    continuation: continues ? { kind: 'escaped-quoted', quote, openBs, diffPrefix } : null,
+    continuation: continues
+      ? { kind: 'escaped-quoted', quote, openBs, diffPrefix }
+      : null,
     closed: false,
   };
 }
@@ -628,7 +742,10 @@ function scanEscapedQuotedValueFrom(
 function redactSensitiveAssignmentsBody(
   line: string,
   diffPrefix: DiffLinePrefix,
-): { readonly text: string; readonly continuation: PendingRedactionContinuation | null } {
+): {
+  readonly text: string;
+  readonly continuation: PendingRedactionContinuation | null;
+} {
   const len = line.length;
   let out = '';
   let lastEmit = 0;
@@ -647,7 +764,7 @@ function redactSensitiveAssignmentsBody(
   let lastQuestion = -1;
 
   const advanceLexicalChar = (idx: number): void => {
-    const ch = line[idx]!;
+    const ch = line.charAt(idx);
     if (ch === '\\') {
       consecutiveBs += 1;
       return;
@@ -713,14 +830,17 @@ function redactSensitiveAssignmentsBody(
     }
     if (ch === '}' || ch === ']' || ch === ')') {
       const want = ch === '}' ? '{' : ch === ']' ? '[' : '(';
-      if (containerStack.length > 0 && containerStack[containerStack.length - 1] === want) {
+      if (
+        containerStack.length > 0 &&
+        containerStack[containerStack.length - 1] === want
+      ) {
         containerStack.pop();
       }
     }
   };
 
   while (i < len) {
-    const ch = line[i]!;
+    const ch = line.charAt(i);
     if (ch !== ':' && ch !== '=') {
       advanceLexicalChar(i);
       i += 1;
@@ -749,11 +869,20 @@ function redactSensitiveAssignmentsBody(
     // and test only the trailing suffix window (<= MAX_SENSITIVE_KEY_TAIL_LEN chars).
     const keyEnd = left + 1;
     let fullKeyStart = keyEnd;
-    while (fullKeyStart > 0 && isKeyIdentifierCode(line.charCodeAt(fullKeyStart - 1))) {
+    while (
+      fullKeyStart > 0 &&
+      isKeyIdentifierCode(line.charCodeAt(fullKeyStart - 1))
+    ) {
       fullKeyStart -= 1;
     }
-    const tailStart = Math.max(fullKeyStart, keyEnd - MAX_SENSITIVE_KEY_TAIL_LEN);
-    if (keyEnd === fullKeyStart || !SENSITIVE_KEY_SUFFIX_RE.test(line.slice(tailStart, keyEnd))) {
+    const tailStart = Math.max(
+      fullKeyStart,
+      keyEnd - MAX_SENSITIVE_KEY_TAIL_LEN,
+    );
+    if (
+      keyEnd === fullKeyStart ||
+      !SENSITIVE_KEY_SUFFIX_RE.test(line.slice(tailStart, keyEnd))
+    ) {
       // Non-sensitive key: NEVER consume its value so nested secrets inside strings/JSON are scanned.
       i += 1;
       continue;
@@ -770,7 +899,7 @@ function redactSensitiveAssignmentsBody(
       continue;
     }
 
-    const valCh = line[v]!;
+    const valCh = line.charAt(v);
 
     // Case A: Backslash-escaped quoted value (e.g. `\"secret\"` or multi-level `\\\"secret\\\"`).
     if (valCh === '\\') {
@@ -778,9 +907,18 @@ function redactSensitiveAssignmentsBody(
       while (v + openBs < len && line[v + openBs] === '\\') {
         openBs += 1;
       }
-      if (v + openBs < len && (line[v + openBs] === '"' || line[v + openBs] === "'")) {
+      if (
+        v + openBs < len &&
+        (line[v + openBs] === '"' || line[v + openBs] === "'")
+      ) {
         const q = line[v + openBs] as '"' | "'";
-        const scanned = scanEscapedQuotedValueFrom(line, v, openBs, q, diffPrefix);
+        const scanned = scanEscapedQuotedValueFrom(
+          line,
+          v,
+          openBs,
+          q,
+          diffPrefix,
+        );
         out += line.slice(lastEmit, v) + scanned.replacement;
         lastEmit = scanned.nextIndex;
         i = scanned.nextIndex;
@@ -823,24 +961,31 @@ function redactSensitiveAssignmentsBody(
       v === i + 1 &&
       fullKeyStart > 0 &&
       (prevKeyChar === '?' ||
-        (prevKeyChar === '&' && lastQuestion > lastTokenBreak && lastQuestion < fullKeyStart));
+        (prevKeyChar === '&' &&
+          lastQuestion > lastTokenBreak &&
+          lastQuestion < fullKeyStart));
 
     let j = v;
     if (isUrlQuery) {
       const tokenStartedWithQuote =
-        lastTokenBreakChar === '"' || lastTokenBreakChar === "'" || lastTokenBreakChar === '`';
+        lastTokenBreakChar === '"' ||
+        lastTokenBreakChar === "'" ||
+        lastTokenBreakChar === '`';
       const activeUrlQuote = tokenStartedWithQuote
         ? (lastTokenBreakChar as '"' | "'" | '`')
         : enclosingQuote;
-      const activeUrlQuoteEscBs = tokenStartedWithQuote ? lastTokenBreakEscBs : 0;
-      const allowAngleStop = activeUrlQuote === null && (angleOpen || lastTokenBreakChar === '<');
+      const activeUrlQuoteEscBs = tokenStartedWithQuote
+        ? lastTokenBreakEscBs
+        : 0;
+      const allowAngleStop =
+        activeUrlQuote === null && (angleOpen || lastTokenBreakChar === '<');
       const allowParenStop =
         activeUrlQuote === null &&
         containerStack.length > 0 &&
         containerStack[containerStack.length - 1] === '(';
 
       while (j < len) {
-        const cur = line[j]!;
+        const cur = line.charAt(j);
         if (cur === ' ' || cur === '\t' || cur === '&' || cur === '#') {
           break;
         }
@@ -860,7 +1005,10 @@ function redactSensitiveAssignmentsBody(
             j = bsEnd;
             continue;
           }
-          if (cur === activeUrlQuote || (enclosingQuote !== null && cur === enclosingQuote)) {
+          if (
+            cur === activeUrlQuote ||
+            (enclosingQuote !== null && cur === enclosingQuote)
+          ) {
             break;
           }
         } else {
@@ -872,12 +1020,14 @@ function redactSensitiveAssignmentsBody(
       }
     } else {
       const topContainer =
-        containerStack.length > 0 ? containerStack[containerStack.length - 1] : undefined;
+        containerStack.length > 0
+          ? containerStack[containerStack.length - 1]
+          : undefined;
       let localParen = 0;
       let localBrace = 0;
       let localBracket = 0;
       while (j < len) {
-        const cur = line[j]!;
+        const cur = line.charAt(j);
         if (cur === ' ' || cur === '\t' || cur === '"' || cur === "'") {
           break;
         }
@@ -885,7 +1035,12 @@ function redactSensitiveAssignmentsBody(
         if (j > v) {
           if (cur === ';') break;
           if (topContainer !== undefined) {
-            if (cur === ',' && localParen === 0 && localBrace === 0 && localBracket === 0) {
+            if (
+              cur === ',' &&
+              localParen === 0 &&
+              localBrace === 0 &&
+              localBracket === 0
+            ) {
               break;
             }
             if (cur === '(') {
@@ -924,7 +1079,8 @@ function redactSensitiveAssignmentsBody(
         const trailingBs =
           !isUrlQuery && j === len ? countTrailingBackslashes(line, v, len) : 0;
         const continues = trailingBs % 2 === 1;
-        out += line.slice(lastEmit, v) + (continues ? '[REDACTED]\\' : '[REDACTED]');
+        out +=
+          line.slice(lastEmit, v) + (continues ? '[REDACTED]\\' : '[REDACTED]');
         lastEmit = j;
         if (continues) {
           continuation = { kind: 'bare', diffPrefix };
@@ -944,7 +1100,10 @@ function redactSensitiveAssignmentsBody(
 function applyContinuationToLineBody(
   body: string,
   cont: PendingRedactionContinuation,
-): { readonly text: string; readonly continuation: PendingRedactionContinuation | null } {
+): {
+  readonly text: string;
+  readonly continuation: PendingRedactionContinuation | null;
+} {
   const len = body.length;
   if (cont.kind === 'quoted') {
     let j = 0;
@@ -976,20 +1135,31 @@ function applyContinuationToLineBody(
     // If the text before the quote is actually a new sensitive assignment (e.g. comment `// token = "a\`
     // followed by `const apiKey = "secret"`), also redact the quoted value starting at `closeIdx`!
     if (endsWithSensitiveAssignment(consumed)) {
-      const nextVal = scanQuotedValueFrom(body, closeIdx, cont.quote, cont.diffPrefix);
+      const nextVal = scanQuotedValueFrom(
+        body,
+        closeIdx,
+        cont.quote,
+        cont.diffPrefix,
+      );
       if (!nextVal.closed) {
         return {
           text: `[REDACTED]${nextVal.replacement}`,
           continuation: nextVal.continuation,
         };
       }
-      const rest = redactSensitiveAssignmentsBody(body.slice(nextVal.nextIndex), cont.diffPrefix);
+      const rest = redactSensitiveAssignmentsBody(
+        body.slice(nextVal.nextIndex),
+        cont.diffPrefix,
+      );
       return {
         text: `[REDACTED]${nextVal.replacement}${rest.text}`,
         continuation: rest.continuation,
       };
     }
-    const rest = redactSensitiveAssignmentsBody(body.slice(closeIdx + 1), cont.diffPrefix);
+    const rest = redactSensitiveAssignmentsBody(
+      body.slice(closeIdx + 1),
+      cont.diffPrefix,
+    );
     return {
       text: `[REDACTED]${cont.quote}${rest.text}`,
       continuation: rest.continuation,
@@ -1045,13 +1215,19 @@ function applyContinuationToLineBody(
           continuation: nextVal.continuation,
         };
       }
-      const rest = redactSensitiveAssignmentsBody(body.slice(nextVal.nextIndex), cont.diffPrefix);
+      const rest = redactSensitiveAssignmentsBody(
+        body.slice(nextVal.nextIndex),
+        cont.diffPrefix,
+      );
       return {
         text: `[REDACTED]${nextVal.replacement}${rest.text}`,
         continuation: rest.continuation,
       };
     }
-    const rest = redactSensitiveAssignmentsBody(body.slice(closeEnd), cont.diffPrefix);
+    const rest = redactSensitiveAssignmentsBody(
+      body.slice(closeEnd),
+      cont.diffPrefix,
+    );
     return {
       text: `[REDACTED]${prefix}${rest.text}`,
       continuation: rest.continuation,
@@ -1091,7 +1267,11 @@ function redactSensitiveAssignmentsLinear(input: string): string {
 
   while (lineStart < len) {
     let lineEnd = lineStart;
-    while (lineEnd < len && input[lineEnd] !== '\n' && input[lineEnd] !== '\r') {
+    while (
+      lineEnd < len &&
+      input[lineEnd] !== '\n' &&
+      input[lineEnd] !== '\r'
+    ) {
       lineEnd += 1;
     }
     const rawLine = input.slice(lineStart, lineEnd);
@@ -1113,7 +1293,10 @@ function redactSensitiveAssignmentsLinear(input: string): string {
         ) {
           matchingCont = { ...activeContinuation, diffPrefix };
           if (diffPrefix === '-') {
-            contextBranchContinuation = { ...activeContinuation, diffPrefix: '+' };
+            contextBranchContinuation = {
+              ...activeContinuation,
+              diffPrefix: '+',
+            };
           }
         }
       }
@@ -1137,7 +1320,10 @@ function redactSensitiveAssignmentsLinear(input: string): string {
         redactedLine = diffPrefix + res.text;
         activeContinuation = res.continuation;
         if (activeContinuation && diffPrefix === ' ') {
-          contextBranchContinuation = { ...activeContinuation, diffPrefix: '+' };
+          contextBranchContinuation = {
+            ...activeContinuation,
+            diffPrefix: '+',
+          };
         }
       }
     }
@@ -1145,11 +1331,15 @@ function redactSensitiveAssignmentsLinear(input: string): string {
     if (redactedLine !== rawLine) changed = true;
     out += redactedLine;
     if (lineEnd < len) {
-      if (input[lineEnd] === '\r' && lineEnd + 1 < len && input[lineEnd + 1] === '\n') {
+      if (
+        input[lineEnd] === '\r' &&
+        lineEnd + 1 < len &&
+        input[lineEnd + 1] === '\n'
+      ) {
         out += '\r\n';
         lineStart = lineEnd + 2;
       } else {
-        out += input[lineEnd]!;
+        out += input.charAt(lineEnd);
         lineStart = lineEnd + 1;
       }
     } else {
@@ -1182,8 +1372,12 @@ interface PreparedHostRootRedactor {
 function foldUnicodeCodePoint(cp: number): number {
   const ch = String.fromCodePoint(cp);
   const lower = ch.toLowerCase();
-  if (lower.length === 1 || (lower.length === 2 && (lower.codePointAt(0) ?? 0) > 0xffff)) {
-    return lower.codePointAt(0)!;
+  const folded = lower.codePointAt(0);
+  if (
+    folded !== undefined &&
+    (lower.length === 1 || (lower.length === 2 && folded > 0xffff))
+  ) {
+    return folded;
   }
   return cp;
 }
@@ -1194,7 +1388,7 @@ function buildKmpLps(pattern: readonly number[]): number[] {
   let k = 0;
   for (let i = 1; i < n; i += 1) {
     while (k > 0 && pattern[i] !== pattern[k]) {
-      k = lps[k - 1]!;
+      k = lps[k - 1] ?? 0;
     }
     if (pattern[i] === pattern[k]) {
       k += 1;
@@ -1204,12 +1398,16 @@ function buildKmpLps(pattern: readonly number[]): number[] {
   return lps;
 }
 
-function compileHostRootMatcher(root: string, placeholder: string): CompiledHostRootMatcher | undefined {
+function compileHostRootMatcher(
+  root: string,
+  placeholder: string,
+): CompiledHostRootMatcher | undefined {
   const trimmed = root.trim();
   if (trimmed.length < 3) return undefined;
 
   const isWin = isWindowsAbsolutePath(trimmed);
-  const isUnc = isWin && (trimmed.startsWith('\\\\') || isForwardSlashUncLike(trimmed));
+  const isUnc =
+    isWin && (trimmed.startsWith('\\\\') || isForwardSlashUncLike(trimmed));
   const caseInsensitive = isWin;
 
   let replacePattern: string;
@@ -1219,35 +1417,40 @@ function compileHostRootMatcher(root: string, placeholder: string): CompiledHost
     const winNormalized = toWin32Path(trimmed);
     const sepRe = '[\\\\/]+';
     if (isUnc) {
-      const stripped = winNormalized.replace(/^[\\/]+/u, '').replace(/[\\/]+$/u, '');
+      const stripped = winNormalized
+        .replace(/^[\\/]+/u, '')
+        .replace(/[\\/]+$/u, '');
       const segments = stripped.split(/[\\/]+/u).filter(Boolean);
       if (segments.length < 2) return undefined;
       replacePattern = `[\\\\/]{2,}${segments.map(escapeRegExp).join(sepRe)}`;
       patternTokens.push(SEP_TOKEN);
-      for (let s = 0; s < segments.length; s += 1) {
+      for (const [s, seg] of segments.entries()) {
         if (s > 0) patternTokens.push(SEP_TOKEN);
-        for (const ch of segments[s]!) {
-          patternTokens.push(foldUnicodeCodePoint(ch.codePointAt(0)!));
+        for (const ch of seg) {
+          const cp = ch.codePointAt(0);
+          if (cp !== undefined) patternTokens.push(foldUnicodeCodePoint(cp));
         }
       }
     } else {
       const driveMatch = /^([A-Za-z]:)[\\/]*(.*)$/u.exec(winNormalized);
-      if (!driveMatch) return undefined;
-      const drive = driveMatch[1]!;
-      const rest = driveMatch[2]!.replace(/[\\/]+$/u, '');
+      if (!driveMatch?.[1] || driveMatch[2] === undefined) return undefined;
+      const drive = driveMatch[1];
+      const rest = driveMatch[2].replace(/[\\/]+$/u, '');
       const segments = rest ? rest.split(/[\\/]+/u).filter(Boolean) : [];
       replacePattern =
         segments.length > 0
           ? `${escapeRegExp(drive)}${sepRe}${segments.map(escapeRegExp).join(sepRe)}`
           : `${escapeRegExp(drive)}${sepRe}`;
       for (const ch of drive) {
-        patternTokens.push(foldUnicodeCodePoint(ch.codePointAt(0)!));
+        const cp = ch.codePointAt(0);
+        if (cp !== undefined) patternTokens.push(foldUnicodeCodePoint(cp));
       }
       patternTokens.push(SEP_TOKEN);
-      for (let s = 0; s < segments.length; s += 1) {
+      for (const [s, seg] of segments.entries()) {
         if (s > 0) patternTokens.push(SEP_TOKEN);
-        for (const ch of segments[s]!) {
-          patternTokens.push(foldUnicodeCodePoint(ch.codePointAt(0)!));
+        for (const ch of seg) {
+          const cp = ch.codePointAt(0);
+          if (cp !== undefined) patternTokens.push(foldUnicodeCodePoint(cp));
         }
       }
     }
@@ -1257,16 +1460,18 @@ function compileHostRootMatcher(root: string, placeholder: string): CompiledHost
     if (segments.length === 0) return undefined;
     replacePattern = `\\/+${segments.map(escapeRegExp).join('\\/+')}`;
     patternTokens.push(SEP_TOKEN);
-    for (let s = 0; s < segments.length; s += 1) {
+    for (const [s, seg] of segments.entries()) {
       if (s > 0) patternTokens.push(SEP_TOKEN);
-      for (const ch of segments[s]!) {
-        patternTokens.push(ch.codePointAt(0)!);
+      for (const ch of seg) {
+        const cp = ch.codePointAt(0);
+        if (cp !== undefined) patternTokens.push(cp);
       }
     }
   } else {
     replacePattern = escapeRegExp(trimmed);
     for (const ch of trimmed) {
-      patternTokens.push(ch.codePointAt(0)!);
+      const cp = ch.codePointAt(0);
+      if (cp !== undefined) patternTokens.push(cp);
     }
   }
 
@@ -1309,7 +1514,8 @@ function prepareHostRootRedactor(hostRoots: {
 function countCodePointsFrom(text: string, startIdx: number): number {
   let count = 0;
   for (let i = startIdx; i < text.length; ) {
-    const cp = text.codePointAt(i)!;
+    const cp = text.codePointAt(i);
+    if (cp === undefined) break;
     count += 1;
     i += cp > 0xffff ? 2 : 1;
   }
@@ -1320,7 +1526,10 @@ function countCodePointsFrom(text: string, startIdx: number): number {
  * Finds the longest suffix of `text` (>= 3 code points) that matches a prefix of `matcher`
  * under separator-equivalence and case rules, in O(|tail|) worst-case time via precomputed KMP.
  */
-function matchTruncatedTailPrefixLength(text: string, matcher: CompiledHostRootMatcher): number {
+function matchTruncatedTailPrefixLength(
+  text: string,
+  matcher: CompiledHostRootMatcher,
+): number {
   const pat = matcher.pattern;
   if (pat.length === 0 || text.length < 3) return 0;
 
@@ -1356,7 +1565,7 @@ function matchTruncatedTailPrefixLength(text: string, matcher: CompiledHostRootM
     ) {
       start -= 1;
     }
-    const rawCp = text.codePointAt(start)!;
+    const rawCp = text.codePointAt(start) ?? 0;
     const tok = matcher.caseInsensitive ? foldUnicodeCodePoint(rawCp) : rawCp;
     revTokens.push(tok);
     revStarts.push(start);
@@ -1370,14 +1579,15 @@ function matchTruncatedTailPrefixLength(text: string, matcher: CompiledHostRootM
   // Run KMP forward over the reversed buffer (`rev[streamLen - 1 - t]`).
   let k = 0;
   for (let t = 0; t < streamLen; t += 1) {
-    const tok = revTokens[streamLen - 1 - t]!;
+    const tok = revTokens[streamLen - 1 - t];
+    if (tok === undefined) continue;
     while (k > 0 && pat[k] !== tok) {
-      k = matcher.lps[k - 1]!;
+      k = matcher.lps[k - 1] ?? 0;
     }
     if (pat[k] === tok) {
       k += 1;
       if (k === pat.length && t < streamLen - 1) {
-        k = matcher.lps[k - 1]!;
+        k = matcher.lps[k - 1] ?? 0;
       }
     }
   }
@@ -1386,13 +1596,19 @@ function matchTruncatedTailPrefixLength(text: string, matcher: CompiledHostRootM
   while (k > 0) {
     const startStreamIdx = streamLen - k;
     const revIdx = streamLen - 1 - startStreamIdx;
-    const startTextIdx = revStarts[revIdx]!;
-    const startRunLen = revRunLens[revIdx]!;
-    const uncOk = !matcher.isUnc || (pat[0] === SEP_TOKEN && startRunLen >= 2);
-    if (uncOk && countCodePointsFrom(text, startTextIdx) >= 3) {
+    const startTextIdx = revStarts[revIdx];
+    const startRunLen = revRunLens[revIdx];
+    const uncOk =
+      !matcher.isUnc ||
+      (pat[0] === SEP_TOKEN && startRunLen !== undefined && startRunLen >= 2);
+    if (
+      startTextIdx !== undefined &&
+      uncOk &&
+      countCodePointsFrom(text, startTextIdx) >= 3
+    ) {
       return text.length - startTextIdx;
     }
-    k = matcher.lps[k - 1]!;
+    k = matcher.lps[k - 1] ?? 0;
   }
   return 0;
 }
@@ -1436,7 +1652,10 @@ function redactPatchText(
   return redactSensitiveAssignmentsLinear(text);
 }
 
-function truncateUtf8(input: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
+function truncateUtf8(
+  input: string,
+  maxBytes: number,
+): { readonly text: string; readonly truncated: boolean } {
   if (maxBytes <= 0) return { text: '', truncated: input.length > 0 };
   const buf = Buffer.from(input, 'utf8');
   if (buf.byteLength <= maxBytes) {
@@ -1453,7 +1672,11 @@ function truncateUtf8(input: string, maxBytes: number): { readonly text: string;
   };
 }
 
-function computeTopicHandle(role: CliMemoryRole, agentName: string, rawTopicName: string): string {
+function computeTopicHandle(
+  role: CliMemoryRole,
+  agentName: string,
+  rawTopicName: string,
+): string {
   const digest = createHash('sha256')
     .update(`${role}\0${agentName}\0${rawTopicName}`)
     .digest('hex')
@@ -1464,8 +1687,14 @@ function computeTopicHandle(role: CliMemoryRole, agentName: string, rawTopicName
 export class CliBridgesService {
   private readonly deps: CliBridgesServiceDeps;
   private readonly cronTriggerInFlight = new Map<string, Promise<CliCronRun>>();
-  private readonly cronTriggerCompleted = new Map<string, CompletedCronTrigger>();
-  private readonly inspectedTurnDiffs = new Map<string, InspectedTurnDiffRecord>();
+  private readonly cronTriggerCompleted = new Map<
+    string,
+    CompletedCronTrigger
+  >();
+  private readonly inspectedTurnDiffs = new Map<
+    string,
+    InspectedTurnDiffRecord
+  >();
   private readonly turnDiffMutationVersions = new Map<string, number>();
   private readonly activeTurnDiffReads = new Map<string, Set<Set<string>>>();
   private memoryConfigChain: Promise<void> = Promise.resolve();
@@ -1482,7 +1711,8 @@ export class CliBridgesService {
         '离线模式下暂不可用，请先启用实时运行时。',
       );
     }
-    const host = this.deps.getLiveRuntimeHost() ?? (await this.deps.ensureLiveRuntime());
+    const host =
+      this.deps.getLiveRuntimeHost() ?? (await this.deps.ensureLiveRuntime());
     if (!host) {
       throw new HttpError(
         503,
@@ -1537,15 +1767,22 @@ export class CliBridgesService {
   // ---------------------------------------------------------------------------
 
   private async resolveCronTargetToPublic(
-    target: { readonly mode: 'new' } | { readonly mode: 'sessionId'; readonly sessionId?: string },
-  ): Promise<{ readonly accessible: true; readonly target: CliCronSessionTarget } | { readonly accessible: false }> {
+    target:
+      | { readonly mode: 'new' }
+      | { readonly mode: 'sessionId'; readonly sessionId?: string },
+  ): Promise<
+    | { readonly accessible: true; readonly target: CliCronSessionTarget }
+    | { readonly accessible: false }
+  > {
     if (target.mode === 'new') {
       return { accessible: true, target: { mode: 'new' } };
     }
     if (!target.sessionId) {
       return { accessible: false };
     }
-    const publicHandle = await this.deps.toVisiblePublicSessionHandle(target.sessionId);
+    const publicHandle = await this.deps.toVisiblePublicSessionHandle(
+      target.sessionId,
+    );
     if (!publicHandle) {
       return { accessible: false };
     }
@@ -1557,13 +1794,21 @@ export class CliBridgesService {
 
   private async resolveCronSessionTargetForRuntime(
     target: CliCronSessionTarget,
-  ): Promise<{ readonly mode: 'new' } | { readonly mode: 'sessionId'; readonly sessionId: string }> {
+  ): Promise<
+    | { readonly mode: 'new' }
+    | { readonly mode: 'sessionId'; readonly sessionId: string }
+  > {
     if (target.mode === 'new') {
       return { mode: 'new' };
     }
-    const rawId = typeof target.sessionId === 'string' ? target.sessionId.trim() : '';
+    const rawId =
+      typeof target.sessionId === 'string' ? target.sessionId.trim() : '';
     if (!rawId) {
-      throw new HttpError(400, 'VALIDATION_ERROR', '指定会话模式必须提供可见会话标识。');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        '指定会话模式必须提供可见会话标识。',
+      );
     }
     const resolved = await this.deps.resolveVisibleConversationSession(rawId);
     if (!resolved) {
@@ -1605,7 +1850,9 @@ export class CliBridgesService {
             kind: 'recurring',
             expression: view.schedule.expression,
             timezone: view.schedule.timezone?.trim() || defaultTimezone(),
-            ...(view.schedule.maxRuns !== undefined ? { maxRuns: view.schedule.maxRuns } : {}),
+            ...(view.schedule.maxRuns !== undefined
+              ? { maxRuns: view.schedule.maxRuns }
+              : {}),
           };
     const model = parseModelRefFromRuntime(view.model);
     return {
@@ -1616,10 +1863,14 @@ export class CliBridgesService {
       sessionTarget,
       ...(model !== undefined ? { model } : {}),
       enabled: view.enabled,
-      ...(view.nextRunAtMs !== undefined ? { nextRunAtMs: view.nextRunAtMs } : {}),
+      ...(view.nextRunAtMs !== undefined
+        ? { nextRunAtMs: view.nextRunAtMs }
+        : {}),
       createdAtMs: view.createdAtMs,
       updatedAtMs: view.updatedAtMs,
-      ...(view.consumedAtMs !== undefined ? { consumedAtMs: view.consumedAtMs } : {}),
+      ...(view.consumedAtMs !== undefined
+        ? { consumedAtMs: view.consumedAtMs }
+        : {}),
     };
   }
 
@@ -1640,7 +1891,9 @@ export class CliBridgesService {
     let publicSessionId: string | undefined;
     if (view.sessionId) {
       try {
-        publicSessionId = await this.deps.toVisiblePublicSessionHandle(view.sessionId);
+        publicSessionId = await this.deps.toVisiblePublicSessionHandle(
+          view.sessionId,
+        );
       } catch (error) {
         if (!options?.tolerateSessionLookupFailure) {
           throw error;
@@ -1659,14 +1912,18 @@ export class CliBridgesService {
       return {
         ...base,
         status: 'delivered',
-        ...(view.deliveredAtMs !== undefined ? { deliveredAtMs: view.deliveredAtMs } : {}),
+        ...(view.deliveredAtMs !== undefined
+          ? { deliveredAtMs: view.deliveredAtMs }
+          : {}),
       };
     }
     if (view.status === 'failed') {
       return {
         ...base,
         status: 'failed',
-        ...(view.failedAtMs !== undefined ? { failedAtMs: view.failedAtMs } : {}),
+        ...(view.failedAtMs !== undefined
+          ? { failedAtMs: view.failedAtMs }
+          : {}),
         ...(view.errorCode ? { errorCode: view.errorCode } : {}),
       };
     }
@@ -1691,10 +1948,14 @@ export class CliBridgesService {
     }
   }
 
-  async listCronDefinitions(query: CliCronPageQuery = {}): Promise<CliCronPage<CliCronDefinition>> {
+  async listCronDefinitions(
+    query: CliCronPageQuery = {},
+  ): Promise<CliCronPage<CliCronDefinition>> {
     const { cron } = await this.requireCronService();
     const limit =
-      query.limit !== undefined ? Math.min(100, Math.max(1, Math.trunc(query.limit))) : undefined;
+      query.limit !== undefined
+        ? Math.min(100, Math.max(1, Math.trunc(query.limit)))
+        : undefined;
     try {
       const page = cron.listDefinitions({
         includeDeleted: false,
@@ -1703,7 +1964,9 @@ export class CliBridgesService {
       });
       const items: CliCronDefinition[] = [];
       for (const item of page.items) {
-        const resolved = await this.resolveCronTargetToPublic(item.sessionTarget);
+        const resolved = await this.resolveCronTargetToPublic(
+          item.sessionTarget,
+        );
         // Never silently disguise an inaccessible/hidden session target as `{ mode: 'new' }`.
         if (!resolved.accessible) continue;
         items.push(this.mapCronDefinitionViewWithTarget(item, resolved.target));
@@ -1724,14 +1987,18 @@ export class CliBridgesService {
     if (!trimmedId) {
       throw new HttpError(400, 'VALIDATION_ERROR', 'cronId 不能为空。');
     }
-    let found;
+    let found: ReturnType<typeof cron.getDefinition>;
     try {
       found = cron.getDefinition(trimmedId);
     } catch (error) {
       throw mapBridgeError(error, '读取定时任务详情失败。');
     }
     if (!found || found.deletedAtMs !== undefined) {
-      throw new HttpError(404, 'CRON_NOT_FOUND', `未找到定时任务 "${trimmedId}"。`);
+      throw new HttpError(
+        404,
+        'CRON_NOT_FOUND',
+        `未找到定时任务 "${trimmedId}"。`,
+      );
     }
     const resolved = await this.resolveCronTargetToPublic(found.sessionTarget);
     if (!resolved.accessible) {
@@ -1755,8 +2022,13 @@ export class CliBridgesService {
       throw new HttpError(400, 'VALIDATION_ERROR', '定时任务提示词不能为空。');
     }
     const schedule = validateCronSchedule(input.schedule);
-    const sessionTarget = await this.resolveCronSessionTargetForRuntime(input.sessionTarget);
-    const model = formatModelRefForRuntime(input.model, this.deps.toRuntimeProviderId);
+    const sessionTarget = await this.resolveCronSessionTargetForRuntime(
+      input.sessionTarget,
+    );
+    const model = formatModelRefForRuntime(
+      input.model,
+      this.deps.toRuntimeProviderId,
+    );
 
     try {
       const created = await cron.createDefinition(
@@ -1776,18 +2048,31 @@ export class CliBridgesService {
       const canonicalSubmittedTarget: CliCronSessionTarget =
         input.sessionTarget.mode === 'new'
           ? { mode: 'new' }
-          : { mode: 'sessionId', sessionId: input.sessionTarget.sessionId.trim() };
+          : {
+              mode: 'sessionId',
+              sessionId: input.sessionTarget.sessionId.trim(),
+            };
       const targetMatchesSubmitted =
-        (created.sessionTarget.mode === 'new' && canonicalSubmittedTarget.mode === 'new') ||
+        (created.sessionTarget.mode === 'new' &&
+          canonicalSubmittedTarget.mode === 'new') ||
         (created.sessionTarget.mode === 'sessionId' &&
           sessionTarget.mode === 'sessionId' &&
           created.sessionTarget.sessionId === sessionTarget.sessionId);
       if (targetMatchesSubmitted) {
-        return this.mapCronDefinitionViewWithTarget(created, canonicalSubmittedTarget);
+        return this.mapCronDefinitionViewWithTarget(
+          created,
+          canonicalSubmittedTarget,
+        );
       }
-      const resolved = await this.resolveCronTargetToPublic(created.sessionTarget);
+      const resolved = await this.resolveCronTargetToPublic(
+        created.sessionTarget,
+      );
       if (!resolved.accessible) {
-        throw new HttpError(403, 'SESSION_NOT_ALLOWED', '定时任务目标会话不可访问。');
+        throw new HttpError(
+          403,
+          'SESSION_NOT_ALLOWED',
+          '定时任务目标会话不可访问。',
+        );
       }
       return this.mapCronDefinitionViewWithTarget(created, resolved.target);
     } catch (error) {
@@ -1806,19 +2091,29 @@ export class CliBridgesService {
     }
     const existing = cron.getDefinition(trimmedId);
     if (!existing || existing.deletedAtMs !== undefined) {
-      throw new HttpError(404, 'CRON_NOT_FOUND', `未找到定时任务 "${trimmedId}"。`);
+      throw new HttpError(
+        404,
+        'CRON_NOT_FOUND',
+        `未找到定时任务 "${trimmedId}"。`,
+      );
     }
 
-    const existingTargetCheck = await this.resolveCronTargetToPublic(existing.sessionTarget);
+    const existingTargetCheck = await this.resolveCronTargetToPublic(
+      existing.sessionTarget,
+    );
     const isSafeDisableOnly =
       patch.enabled === false &&
       patch.name === undefined &&
       patch.prompt === undefined &&
       patch.schedule === undefined &&
       patch.sessionTarget === undefined &&
-      !Object.prototype.hasOwnProperty.call(patch, 'model');
+      !Object.hasOwn(patch, 'model');
 
-    if (!existingTargetCheck.accessible && !isSafeDisableOnly && patch.sessionTarget === undefined) {
+    if (
+      !existingTargetCheck.accessible &&
+      !isSafeDisableOnly &&
+      patch.sessionTarget === undefined
+    ) {
       throw new HttpError(
         403,
         'SESSION_NOT_ALLOWED',
@@ -1827,19 +2122,26 @@ export class CliBridgesService {
     }
 
     const nextName = patch.name !== undefined ? patch.name.trim() : undefined;
-    if (nextName !== undefined && (!nextName || CONTROL_CHAR_RE.test(nextName))) {
+    if (
+      nextName !== undefined &&
+      (!nextName || CONTROL_CHAR_RE.test(nextName))
+    ) {
       throw new HttpError(400, 'VALIDATION_ERROR', '定时任务名称无效。');
     }
-    const nextPrompt = patch.prompt !== undefined ? patch.prompt.trim() : undefined;
+    const nextPrompt =
+      patch.prompt !== undefined ? patch.prompt.trim() : undefined;
     if (nextPrompt !== undefined && !nextPrompt) {
       throw new HttpError(400, 'VALIDATION_ERROR', '定时任务提示词不能为空。');
     }
-    const nextSchedule = patch.schedule !== undefined ? validateCronSchedule(patch.schedule) : undefined;
+    const nextSchedule =
+      patch.schedule !== undefined
+        ? validateCronSchedule(patch.schedule)
+        : undefined;
     const nextSessionTarget =
       patch.sessionTarget !== undefined
         ? await this.resolveCronSessionTargetForRuntime(patch.sessionTarget)
         : undefined;
-    const hasModelKey = Object.prototype.hasOwnProperty.call(patch, 'model');
+    const hasModelKey = Object.hasOwn(patch, 'model');
     const nextModel = hasModelKey
       ? formatModelRefForRuntime(patch.model, this.deps.toRuntimeProviderId)
       : undefined;
@@ -1851,13 +2153,17 @@ export class CliBridgesService {
           ...(nextName !== undefined ? { name: nextName } : {}),
           ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
           ...(nextSchedule !== undefined ? { schedule: nextSchedule } : {}),
-          ...(nextSessionTarget !== undefined ? { sessionTarget: nextSessionTarget } : {}),
+          ...(nextSessionTarget !== undefined
+            ? { sessionTarget: nextSessionTarget }
+            : {}),
           ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
           ...(hasModelKey ? { model: nextModel ?? null } : {}),
         },
         { mutationSource: 'ui' },
       );
-      const finalTarget = await this.resolveCronTargetToPublic(updated.sessionTarget);
+      const finalTarget = await this.resolveCronTargetToPublic(
+        updated.sessionTarget,
+      );
       return this.mapCronDefinitionViewWithTarget(
         updated,
         finalTarget.accessible
@@ -1877,16 +2183,26 @@ export class CliBridgesService {
     }
     const existing = cron.getDefinition(trimmedId);
     if (!existing || existing.deletedAtMs !== undefined) {
-      throw new HttpError(404, 'CRON_NOT_FOUND', `未找到定时任务 "${trimmedId}"。`);
+      throw new HttpError(
+        404,
+        'CRON_NOT_FOUND',
+        `未找到定时任务 "${trimmedId}"。`,
+      );
     }
     try {
-      await cron.deleteDefinition({ cronId: trimmedId }, { mutationSource: 'ui' });
+      await cron.deleteDefinition(
+        { cronId: trimmedId },
+        { mutationSource: 'ui' },
+      );
     } catch (error) {
       throw mapBridgeError(error, '删除定时任务失败。');
     }
   }
 
-  async setCronEnabled(cronId: string, enabled: boolean): Promise<CliCronDefinition> {
+  async setCronEnabled(
+    cronId: string,
+    enabled: boolean,
+  ): Promise<CliCronDefinition> {
     return this.updateCronDefinition(cronId, { enabled });
   }
 
@@ -1897,8 +2213,16 @@ export class CliBridgesService {
     if (!trimmedId) {
       throw new HttpError(400, 'VALIDATION_ERROR', 'cronId 不能为空。');
     }
-    if (!trimmedReqId || trimmedReqId.length > 128 || CONTROL_CHAR_RE.test(trimmedReqId)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', '手动触发定时任务必须提供有效的 requestId。');
+    if (
+      !trimmedReqId ||
+      trimmedReqId.length > 128 ||
+      CONTROL_CHAR_RE.test(trimmedReqId)
+    ) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        '手动触发定时任务必须提供有效的 requestId。',
+      );
     }
 
     this.pruneCompletedCronTriggers();
@@ -1912,15 +2236,25 @@ export class CliBridgesService {
       return existingCompleted.run;
     }
     if (this.cronTriggerInFlight.size >= MAX_CRON_TRIGGER_INFLIGHT) {
-      throw new HttpError(429, 'TOO_MANY_REQUESTS', '同时执行中的手动定时任务过多，请稍后重试。');
+      throw new HttpError(
+        429,
+        'TOO_MANY_REQUESTS',
+        '同时执行中的手动定时任务过多，请稍后重试。',
+      );
     }
 
     const promise = (async () => {
       const def = cron.getDefinition(trimmedId);
       if (!def || def.deletedAtMs !== undefined) {
-        throw new HttpError(404, 'CRON_NOT_FOUND', `未找到定时任务 "${trimmedId}"。`);
+        throw new HttpError(
+          404,
+          'CRON_NOT_FOUND',
+          `未找到定时任务 "${trimmedId}"。`,
+        );
       }
-      const targetCheck = await this.resolveCronTargetToPublic(def.sessionTarget);
+      const targetCheck = await this.resolveCronTargetToPublic(
+        def.sessionTarget,
+      );
       if (!targetCheck.accessible) {
         throw new HttpError(
           403,
@@ -1935,7 +2269,9 @@ export class CliBridgesService {
         });
         // Once the manual run has been dispatched, tolerate transient session-handle lookup errors
         // by omitting optional `sessionId` so the committed result is still cached for idempotency.
-        return await this.mapCronRunView(run, { tolerateSessionLookupFailure: true });
+        return await this.mapCronRunView(run, {
+          tolerateSessionLookupFailure: true,
+        });
       } catch (error) {
         throw mapBridgeError(error, '手动触发定时任务失败。');
       }
@@ -1946,7 +2282,10 @@ export class CliBridgesService {
       const run = await promise;
       if (this.cronTriggerInFlight.get(cacheKey) === promise) {
         this.cronTriggerInFlight.delete(cacheKey);
-        this.cronTriggerCompleted.set(cacheKey, { createdAtMs: Date.now(), run });
+        this.cronTriggerCompleted.set(cacheKey, {
+          createdAtMs: Date.now(),
+          run,
+        });
         this.pruneCompletedCronTriggers();
       }
       return run;
@@ -1958,7 +2297,10 @@ export class CliBridgesService {
     }
   }
 
-  async listCronRuns(cronId: string, query: CliCronPageQuery = {}): Promise<CliCronPage<CliCronRun>> {
+  async listCronRuns(
+    cronId: string,
+    query: CliCronPageQuery = {},
+  ): Promise<CliCronPage<CliCronRun>> {
     const { cron } = await this.requireCronService();
     const trimmedId = cronId.trim();
     if (!trimmedId) {
@@ -1966,9 +2308,15 @@ export class CliBridgesService {
     }
     const existing = cron.getDefinition(trimmedId);
     if (!existing || existing.deletedAtMs !== undefined) {
-      throw new HttpError(404, 'CRON_NOT_FOUND', `未找到定时任务 "${trimmedId}"。`);
+      throw new HttpError(
+        404,
+        'CRON_NOT_FOUND',
+        `未找到定时任务 "${trimmedId}"。`,
+      );
     }
-    const targetCheck = await this.resolveCronTargetToPublic(existing.sessionTarget);
+    const targetCheck = await this.resolveCronTargetToPublic(
+      existing.sessionTarget,
+    );
     if (!targetCheck.accessible) {
       throw new HttpError(
         403,
@@ -1977,7 +2325,9 @@ export class CliBridgesService {
       );
     }
     const limit =
-      query.limit !== undefined ? Math.min(100, Math.max(1, Math.trunc(query.limit))) : undefined;
+      query.limit !== undefined
+        ? Math.min(100, Math.max(1, Math.trunc(query.limit)))
+        : undefined;
     try {
       const page = cron.listRuns({
         cronId: trimmedId,
@@ -2008,16 +2358,26 @@ export class CliBridgesService {
     accessMode: 'read' | 'write',
     expectedGrantGeneration?: number,
   ): {
-    readonly runtimeRef: { readonly scope: 'user' } | { readonly scope: 'project'; readonly projectDir: string };
+    readonly runtimeRef:
+      | { readonly scope: 'user' }
+      | { readonly scope: 'project'; readonly projectDir: string };
     readonly publicRef: CliHookScopeRef;
     readonly grantGeneration?: number;
   } {
     if (scope === 'user') {
       if (folderId !== undefined && folderId.trim().length > 0) {
-        throw new HttpError(400, 'VALIDATION_ERROR', '用户级钩子不允许指定项目文件夹。');
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '用户级钩子不允许指定项目文件夹。',
+        );
       }
       if (expectedGrantGeneration !== undefined) {
-        throw new HttpError(400, 'VALIDATION_ERROR', '用户级钩子不允许指定授权代次。');
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '用户级钩子不允许指定授权代次。',
+        );
       }
       return {
         runtimeRef: { scope: 'user' },
@@ -2027,7 +2387,11 @@ export class CliBridgesService {
     if (scope === 'project') {
       const trimmedFolder = typeof folderId === 'string' ? folderId.trim() : '';
       if (!trimmedFolder) {
-        throw new HttpError(400, 'VALIDATION_ERROR', '项目级钩子必须指定已授权的项目文件夹。');
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '项目级钩子必须指定已授权的项目文件夹。',
+        );
       }
       const projectDir = this.deps.resolveAuthorizedFolderPath(trimmedFolder);
       const grantGeneration = this.deps.getFolderGrantGeneration(trimmedFolder);
@@ -2041,10 +2405,20 @@ export class CliBridgesService {
           );
         }
         if (expectedGrantGeneration !== undefined) {
-          if (!Number.isInteger(expectedGrantGeneration) || expectedGrantGeneration < 1) {
-            throw new HttpError(400, 'VALIDATION_ERROR', 'expectedGrantGeneration 必须是正整数。');
+          if (
+            !Number.isInteger(expectedGrantGeneration) ||
+            expectedGrantGeneration < 1
+          ) {
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              'expectedGrantGeneration 必须是正整数。',
+            );
           }
-          if (grantGeneration === undefined || grantGeneration !== expectedGrantGeneration) {
+          if (
+            grantGeneration === undefined ||
+            grantGeneration !== expectedGrantGeneration
+          ) {
             throw new HttpError(
               409,
               'FOLDER_GRANT_STALE',
@@ -2059,7 +2433,11 @@ export class CliBridgesService {
         ...(grantGeneration !== undefined ? { grantGeneration } : {}),
       };
     }
-    throw new HttpError(400, 'VALIDATION_ERROR', '无效的钩子作用域（仅支持 user 或 project）。');
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      '无效的钩子作用域（仅支持 user 或 project）。',
+    );
   }
 
   private mapHookEntryToPublic(entry: {
@@ -2074,7 +2452,9 @@ export class CliBridgesService {
   }): CliHookEntry {
     return {
       hookId: entry.hookId,
-      ...(entry.definition.name?.trim() ? { name: entry.definition.name.trim() } : {}),
+      ...(entry.definition.name?.trim()
+        ? { name: entry.definition.name.trim() }
+        : {}),
       event: entry.definition.event,
       enabled: entry.enabled,
       ...(entry.definition.timeoutSeconds !== undefined
@@ -2115,7 +2495,9 @@ export class CliBridgesService {
     };
   }
 
-  private validateHookDefinitionInput(def: CoreHookDefinitionInput): CoreHookDefinitionInput {
+  private validateHookDefinitionInput(
+    def: CoreHookDefinitionInput,
+  ): CoreHookDefinitionInput {
     const event = def.event.trim();
     const command = def.command.trim();
     if (!event || CONTROL_CHAR_RE.test(event)) {
@@ -2126,16 +2508,28 @@ export class CliBridgesService {
     }
     const matcher = def.matcher !== undefined ? def.matcher.trim() : undefined;
     if (matcher !== undefined && CONTROL_CHAR_RE.test(matcher)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'matcher 包含非法控制字符。');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'matcher 包含非法控制字符。',
+      );
     }
     const commandWindows =
       def.commandWindows !== undefined ? def.commandWindows.trim() : undefined;
     if (commandWindows !== undefined && CONTROL_CHAR_RE.test(commandWindows)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'commandWindows 包含非法控制字符。');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'commandWindows 包含非法控制字符。',
+      );
     }
     const name = def.name !== undefined ? def.name.trim() : undefined;
     if (name !== undefined && CONTROL_CHAR_RE.test(name)) {
-      throw new HttpError(400, 'VALIDATION_ERROR', '钩子名称包含非法控制字符。');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        '钩子名称包含非法控制字符。',
+      );
     }
     if (def.timeoutSeconds !== undefined) {
       if (
@@ -2144,7 +2538,11 @@ export class CliBridgesService {
         def.timeoutSeconds < 1 ||
         def.timeoutSeconds > 10
       ) {
-        throw new HttpError(400, 'VALIDATION_ERROR', 'timeoutSeconds 必须是 1 到 10 秒之间的整数。');
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          'timeoutSeconds 必须是 1 到 10 秒之间的整数。',
+        );
       }
     }
     return {
@@ -2152,14 +2550,23 @@ export class CliBridgesService {
       command,
       ...(matcher ? { matcher } : {}),
       ...(commandWindows ? { commandWindows } : {}),
-      ...(def.timeoutSeconds !== undefined ? { timeoutSeconds: def.timeoutSeconds } : {}),
+      ...(def.timeoutSeconds !== undefined
+        ? { timeoutSeconds: def.timeoutSeconds }
+        : {}),
       ...(name ? { name } : {}),
     };
   }
 
-  async listHooks(scope: CliHookScope, folderId?: string): Promise<CliHookList> {
+  async listHooks(
+    scope: CliHookScope,
+    folderId?: string,
+  ): Promise<CliHookList> {
     const { hookConfig } = await this.requireHookConfig();
-    const { runtimeRef, publicRef } = this.resolveHookScope(scope, folderId, 'read');
+    const { runtimeRef, publicRef } = this.resolveHookScope(
+      scope,
+      folderId,
+      'read',
+    );
     try {
       const view = await hookConfig.list(runtimeRef);
       return this.mapHookListToPublic(view, publicRef);
@@ -2175,8 +2582,12 @@ export class CliBridgesService {
     hookId?: string,
   ): Promise<CoreHookEditMeta> {
     const { hookConfig } = await this.requireHookConfig();
-    const { runtimeRef, publicRef, grantGeneration } = this.resolveHookScope(scope, folderId, 'write');
-    let view;
+    const { runtimeRef, publicRef, grantGeneration } = this.resolveHookScope(
+      scope,
+      folderId,
+      'write',
+    );
+    let view: Awaited<ReturnType<typeof hookConfig.list>>;
     try {
       view = await hookConfig.list(runtimeRef);
     } catch (error) {
@@ -2186,7 +2597,9 @@ export class CliBridgesService {
     if (!trimmedHookId) {
       return {
         scope: publicRef.scope,
-        ...(publicRef.scope === 'project' ? { folderId: publicRef.folderId } : {}),
+        ...(publicRef.scope === 'project'
+          ? { folderId: publicRef.folderId }
+          : {}),
         ...(publicRef.scope === 'project' && grantGeneration !== undefined
           ? { grantGeneration }
           : {}),
@@ -2195,11 +2608,17 @@ export class CliBridgesService {
     }
     const found = view.hooks.find((h) => h.hookId === trimmedHookId);
     if (!found) {
-      throw new HttpError(404, 'LOCAL_HOOK_NOT_FOUND', `未找到钩子 "${trimmedHookId}"。`);
+      throw new HttpError(
+        404,
+        'LOCAL_HOOK_NOT_FOUND',
+        `未找到钩子 "${trimmedHookId}"。`,
+      );
     }
     return {
       scope: publicRef.scope,
-      ...(publicRef.scope === 'project' ? { folderId: publicRef.folderId } : {}),
+      ...(publicRef.scope === 'project'
+        ? { folderId: publicRef.folderId }
+        : {}),
       ...(publicRef.scope === 'project' && grantGeneration !== undefined
         ? { grantGeneration }
         : {}),
@@ -2209,19 +2628,25 @@ export class CliBridgesService {
       definition: {
         event: found.definition.event,
         command: found.definition.command,
-        ...(found.definition.matcher !== undefined ? { matcher: found.definition.matcher } : {}),
+        ...(found.definition.matcher !== undefined
+          ? { matcher: found.definition.matcher }
+          : {}),
         ...(found.definition.commandWindows !== undefined
           ? { commandWindows: found.definition.commandWindows }
           : {}),
         ...(found.definition.timeoutSeconds !== undefined
           ? { timeoutSeconds: found.definition.timeoutSeconds }
           : {}),
-        ...(found.definition.name !== undefined ? { name: found.definition.name } : {}),
+        ...(found.definition.name !== undefined
+          ? { name: found.definition.name }
+          : {}),
       },
     };
   }
 
-  async createHook(input: CoreHookCreateInput): Promise<CliHookList & { readonly hookId: string }> {
+  async createHook(
+    input: CoreHookCreateInput,
+  ): Promise<CliHookList & { readonly hookId: string }> {
     const { hookConfig } = await this.requireHookConfig();
     const { runtimeRef, publicRef } = this.resolveHookScope(
       input.scope,
@@ -2231,7 +2656,11 @@ export class CliBridgesService {
     );
     const definition = this.validateHookDefinitionInput(input.definition);
     try {
-      const result = await hookConfig.create(runtimeRef, input.expectedRevision, definition);
+      const result = await hookConfig.create(
+        runtimeRef,
+        input.expectedRevision,
+        definition,
+      );
       return {
         ...this.mapHookListToPublic(result, publicRef),
         hookId: result.hookId,
@@ -2273,7 +2702,10 @@ export class CliBridgesService {
     }
   }
 
-  async deleteHook(hookId: string, input: CoreHookDeleteInput): Promise<CliHookList> {
+  async deleteHook(
+    hookId: string,
+    input: CoreHookDeleteInput,
+  ): Promise<CliHookList> {
     const { hookConfig } = await this.requireHookConfig();
     const trimmedId = hookId.trim();
     if (!trimmedId) {
@@ -2286,14 +2718,21 @@ export class CliBridgesService {
       input.expectedGrantGeneration,
     );
     try {
-      const result = await hookConfig.delete(runtimeRef, trimmedId, input.expectedRevision);
+      const result = await hookConfig.delete(
+        runtimeRef,
+        trimmedId,
+        input.expectedRevision,
+      );
       return this.mapHookListToPublic(result, publicRef);
     } catch (error) {
       throw mapBridgeError(error, '删除钩子失败。');
     }
   }
 
-  async setHookEnabled(hookId: string, input: CoreHookToggleInput): Promise<CliHookList> {
+  async setHookEnabled(
+    hookId: string,
+    input: CoreHookToggleInput,
+  ): Promise<CliHookList> {
     const { hookConfig } = await this.requireHookConfig();
     const trimmedId = hookId.trim();
     if (!trimmedId) {
@@ -2318,7 +2757,9 @@ export class CliBridgesService {
     }
   }
 
-  async setHookScopeEnabled(input: CoreHookScopeToggleInput): Promise<CliHookList> {
+  async setHookScopeEnabled(
+    input: CoreHookScopeToggleInput,
+  ): Promise<CliHookList> {
     const { hookConfig } = await this.requireHookConfig();
     const { runtimeRef, publicRef } = this.resolveHookScope(
       input.scope,
@@ -2391,7 +2832,10 @@ export class CliBridgesService {
           });
           const capped = truncateUtf8(redacted, cap);
           patch = capped.text;
-          remainingTotalBytes = Math.max(0, remainingTotalBytes - Buffer.byteLength(capped.text, 'utf8'));
+          remainingTotalBytes = Math.max(
+            0,
+            remainingTotalBytes - Buffer.byteLength(capped.text, 'utf8'),
+          );
           if (preCapped.truncated || capped.truncated) {
             fileTruncated = true;
           }
@@ -2404,10 +2848,12 @@ export class CliBridgesService {
       files.push({
         relativePath: safePath,
         kind: mapDiffKind(item.status),
-        ...(typeof item.additions === 'number' && Number.isFinite(item.additions)
+        ...(typeof item.additions === 'number' &&
+        Number.isFinite(item.additions)
           ? { additions: item.additions }
           : {}),
-        ...(typeof item.deletions === 'number' && Number.isFinite(item.deletions)
+        ...(typeof item.deletions === 'number' &&
+        Number.isFinite(item.deletions)
           ? { deletions: item.deletions }
           : {}),
         ...(patch !== undefined ? { patch } : {}),
@@ -2419,12 +2865,16 @@ export class CliBridgesService {
   }
 
   private mapTurnDiffView(
-    view: Pick<TurnDiffView, 'fileChanges' | 'changeSetId' | 'canUndo' | 'canReapply' | 'undoable'>,
+    view: Pick<
+      TurnDiffView,
+      'fileChanges' | 'changeSetId' | 'canUndo' | 'canReapply' | 'undoable'
+    >,
     workspaceDir?: string,
   ): CliTurnDiff {
     const base = this.sanitizeDiffFiles(view.fileChanges, workspaceDir);
     const changeSetId =
-      typeof view.changeSetId === 'string' && SAFE_CHANGESET_ID_RE.test(view.changeSetId.trim())
+      typeof view.changeSetId === 'string' &&
+      SAFE_CHANGESET_ID_RE.test(view.changeSetId.trim())
         ? view.changeSetId.trim()
         : undefined;
     return {
@@ -2435,9 +2885,13 @@ export class CliBridgesService {
     };
   }
 
-  async getSessionDiff(conversationId: string, messageId?: string): Promise<CliSessionDiff> {
+  async getSessionDiff(
+    conversationId: string,
+    messageId?: string,
+  ): Promise<CliSessionDiff> {
     const { diff } = await this.requireDiffBridge();
-    const resolved = await this.deps.resolveVisibleConversationSession(conversationId);
+    const resolved =
+      await this.deps.resolveVisibleConversationSession(conversationId);
     if (!resolved) {
       throw new HttpError(
         403,
@@ -2479,7 +2933,11 @@ export class CliBridgesService {
     if (!turnDiff.changeSetId) return undefined;
     const key = `${runtimeSessionId}\0${turnDiff.changeSetId}`;
     // Do not register previews whose files were all filtered out as external/out-of-workspace.
-    if (!options.allowEmptyFiles && turnDiff.files.length === 0 && turnDiff.truncated) {
+    if (
+      !options.allowEmptyFiles &&
+      turnDiff.files.length === 0 &&
+      turnDiff.truncated
+    ) {
       this.inspectedTurnDiffs.delete(key);
       return undefined;
     }
@@ -2526,8 +2984,14 @@ export class CliBridgesService {
       if (!id || seen.has(id)) continue;
       seen.add(id);
       const key = `${runtimeSessionId}\0${id}`;
-      this.turnDiffMutationVersions.set(key, (this.turnDiffMutationVersions.get(key) ?? 0) + 1);
-      while (this.turnDiffMutationVersions.size > MAX_INSPECTED_TURN_DIFFS * 2) {
+      this.turnDiffMutationVersions.set(
+        key,
+        (this.turnDiffMutationVersions.get(key) ?? 0) + 1,
+      );
+      while (
+        this.turnDiffMutationVersions.size >
+        MAX_INSPECTED_TURN_DIFFS * 2
+      ) {
         const oldestKey = this.turnDiffMutationVersions.keys().next().value;
         if (!oldestKey) break;
         this.turnDiffMutationVersions.delete(oldestKey);
@@ -2542,9 +3006,13 @@ export class CliBridgesService {
     }
   }
 
-  async getTurnDiff(conversationId: string, selector: CliTurnDiffSelector): Promise<CliTurnDiff> {
+  async getTurnDiff(
+    conversationId: string,
+    selector: CliTurnDiffSelector,
+  ): Promise<CliTurnDiff> {
     const { diff } = await this.requireDiffBridge();
-    const resolved = await this.deps.resolveVisibleConversationSession(conversationId);
+    const resolved =
+      await this.deps.resolveVisibleConversationSession(conversationId);
     if (!resolved) {
       throw new HttpError(
         403,
@@ -2553,7 +3021,11 @@ export class CliBridgesService {
       );
     }
     const req: Record<string, unknown> = { id: resolved.sessionId };
-    if ('turnId' in selector && typeof selector.turnId === 'string' && selector.turnId.trim()) {
+    if (
+      'turnId' in selector &&
+      typeof selector.turnId === 'string' &&
+      selector.turnId.trim()
+    ) {
       req.turnId = selector.turnId.trim();
     } else if (
       'assistantMessageId' in selector &&
@@ -2568,7 +3040,11 @@ export class CliBridgesService {
     ) {
       req.changeSetId = selector.changeSetId.trim();
     } else {
-      throw new HttpError(400, 'VALIDATION_ERROR', '缺少有效的单轮变更选择器。');
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        '缺少有效的单轮变更选择器。',
+      );
     }
 
     try {
@@ -2596,13 +3072,22 @@ export class CliBridgesService {
         // revert/reapply microtask can interleave between registration and return.
         const mapped = this.mapTurnDiffView(resp, resolved.workspaceDir);
         lastMapped = mapped;
-        const mutatedMidFlight = Boolean(mapped.changeSetId && mutatedIds.has(mapped.changeSetId));
+        const mutatedMidFlight = Boolean(
+          mapped.changeSetId && mutatedIds.has(mapped.changeSetId),
+        );
         if (mutatedMidFlight) {
           continue;
         }
-        const capturedVersion = this.recordInspectedTurnDiff(resolved.sessionId, mapped);
+        const capturedVersion = this.recordInspectedTurnDiff(
+          resolved.sessionId,
+          mapped,
+        );
         const allFilesFiltered = mapped.files.length === 0 && mapped.truncated;
-        if (mapped.changeSetId && !allFilesFiltered && (mapped.canUndo || mapped.canReapply)) {
+        if (
+          mapped.changeSetId &&
+          !allFilesFiltered &&
+          (mapped.canUndo || mapped.canReapply)
+        ) {
           const key = `${resolved.sessionId}\0${mapped.changeSetId}`;
           const currentVersion = this.turnDiffMutationVersions.get(key) ?? 0;
           const currentRecord = this.inspectedTurnDiffs.get(key);
@@ -2631,16 +3116,26 @@ export class CliBridgesService {
   }
 
   private mapTurnDiffMutationError(error: unknown): CliTurnDiffMutationResult {
-    const rec = error as { status?: unknown; code?: unknown; message?: unknown } | undefined;
+    const rec = error as
+      | { status?: unknown; code?: unknown; message?: unknown }
+      | undefined;
     const code = typeof rec?.code === 'string' ? rec.code : '';
     const status = typeof rec?.status === 'number' ? rec.status : 0;
     if (code === 'TURN_DIFF_CONFLICT' || status === 409) {
       return { success: false, code: 'conflict' };
     }
-    if (code === 'TURN_DIFF_NOT_FOUND' || code === 'SESSION_NOT_FOUND' || status === 404) {
+    if (
+      code === 'TURN_DIFF_NOT_FOUND' ||
+      code === 'SESSION_NOT_FOUND' ||
+      status === 404
+    ) {
       return { success: false, code: 'not-found' };
     }
-    if (code === 'OPENCODE_DIFF_UNAVAILABLE' || code === 'DIFF_UNAVAILABLE' || status === 503) {
+    if (
+      code === 'OPENCODE_DIFF_UNAVAILABLE' ||
+      code === 'DIFF_UNAVAILABLE' ||
+      status === 503
+    ) {
       return { success: false, code: 'unavailable' };
     }
     return { success: false, code: 'failed' };
@@ -2651,7 +3146,8 @@ export class CliBridgesService {
     changeSetId: string,
   ): Promise<CliTurnDiffMutationResult> {
     const { diff } = await this.requireDiffBridge();
-    const resolved = await this.deps.resolveVisibleConversationSession(conversationId);
+    const resolved =
+      await this.deps.resolveVisibleConversationSession(conversationId);
     if (!resolved) {
       throw new HttpError(
         403,
@@ -2685,9 +3181,14 @@ export class CliBridgesService {
       const nextTurnDiff = resp.turnDiff
         ? this.mapTurnDiffView(resp.turnDiff, resolved.workspaceDir)
         : undefined;
-      this.notifyTurnDiffMutated(resolved.sessionId, [safeChangeSetId, nextTurnDiff?.changeSetId]);
-      if (nextTurnDiff && nextTurnDiff.changeSetId) {
-        this.recordInspectedTurnDiff(resolved.sessionId, nextTurnDiff, { allowEmptyFiles: true });
+      this.notifyTurnDiffMutated(resolved.sessionId, [
+        safeChangeSetId,
+        nextTurnDiff?.changeSetId,
+      ]);
+      if (nextTurnDiff?.changeSetId) {
+        this.recordInspectedTurnDiff(resolved.sessionId, nextTurnDiff, {
+          allowEmptyFiles: true,
+        });
       }
       return {
         success: true,
@@ -2695,7 +3196,10 @@ export class CliBridgesService {
       };
     } catch (error) {
       const mappedErr = this.mapTurnDiffMutationError(error);
-      if (!mappedErr.success && (mappedErr.code === 'not-found' || mappedErr.code === 'conflict')) {
+      if (
+        !mappedErr.success &&
+        (mappedErr.code === 'not-found' || mappedErr.code === 'conflict')
+      ) {
         this.notifyTurnDiffMutated(resolved.sessionId, [safeChangeSetId]);
         this.inspectedTurnDiffs.delete(key);
       }
@@ -2708,7 +3212,8 @@ export class CliBridgesService {
     changeSetId: string,
   ): Promise<CliTurnDiffMutationResult> {
     const { diff } = await this.requireDiffBridge();
-    const resolved = await this.deps.resolveVisibleConversationSession(conversationId);
+    const resolved =
+      await this.deps.resolveVisibleConversationSession(conversationId);
     if (!resolved) {
       throw new HttpError(
         403,
@@ -2740,9 +3245,14 @@ export class CliBridgesService {
       // Invalidate original changeSet record & notify in-flight readers targeting this changeSet.
       this.inspectedTurnDiffs.delete(key);
       const nextTurnDiff = this.mapTurnDiffView(resp, resolved.workspaceDir);
-      this.notifyTurnDiffMutated(resolved.sessionId, [safeChangeSetId, nextTurnDiff.changeSetId]);
+      this.notifyTurnDiffMutated(resolved.sessionId, [
+        safeChangeSetId,
+        nextTurnDiff.changeSetId,
+      ]);
       if (nextTurnDiff.changeSetId) {
-        this.recordInspectedTurnDiff(resolved.sessionId, nextTurnDiff, { allowEmptyFiles: true });
+        this.recordInspectedTurnDiff(resolved.sessionId, nextTurnDiff, {
+          allowEmptyFiles: true,
+        });
       }
       return {
         success: true,
@@ -2750,7 +3260,10 @@ export class CliBridgesService {
       };
     } catch (error) {
       const mappedErr = this.mapTurnDiffMutationError(error);
-      if (!mappedErr.success && (mappedErr.code === 'not-found' || mappedErr.code === 'conflict')) {
+      if (
+        !mappedErr.success &&
+        (mappedErr.code === 'not-found' || mappedErr.code === 'conflict')
+      ) {
         this.notifyTurnDiffMutated(resolved.sessionId, [safeChangeSetId]);
         this.inspectedTurnDiffs.delete(key);
       }
@@ -2762,7 +3275,10 @@ export class CliBridgesService {
   // 4. Layered Memory Config, User/Agent Profiles & Role-Bound Opaque Topics
   // ---------------------------------------------------------------------------
 
-  private resolveMemoryRoleAgentName(role: string): { readonly role: CliMemoryRole; readonly agentName: string } {
+  private resolveMemoryRoleAgentName(role: string): {
+    readonly role: CliMemoryRole;
+    readonly agentName: string;
+  } {
     const trimmed = role.trim() as CliMemoryRole;
     if (!VALID_MEMORY_ROLES.has(trimmed)) {
       throw new HttpError(
@@ -2775,12 +3291,20 @@ export class CliBridgesService {
       return { role: 'bunny', agentName: this.deps.getBunnyAgentName() };
     }
     if (trimmed === 'planner') {
-      return { role: 'planner', agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner };
+      return {
+        role: 'planner',
+        agentName: TINY_BUNNY_ROLE_AGENT_NAMES.planner,
+      };
     }
-    return { role: 'worker', agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite };
+    return {
+      role: 'worker',
+      agentName: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
+    };
   }
 
-  private projectMemoryStateFromHost(host: TinyBunnyRuntimeHost | undefined): CliMemoryState {
+  private projectMemoryStateFromHost(
+    host: TinyBunnyRuntimeHost | undefined,
+  ): CliMemoryState {
     if (!host) {
       return {
         legacy: { enabled: false, proactive: false },
@@ -2836,7 +3360,8 @@ export class CliBridgesService {
     if (this.deps.isOfflineMode()) {
       return this.projectMemoryStateFromHost(undefined);
     }
-    const host = this.deps.getLiveRuntimeHost() ?? (await this.deps.ensureLiveRuntime());
+    const host =
+      this.deps.getLiveRuntimeHost() ?? (await this.deps.ensureLiveRuntime());
     return this.projectMemoryStateFromHost(host);
   }
 
@@ -2846,64 +3371,116 @@ export class CliBridgesService {
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    this.memoryConfigChain = prev.then(() => gate, () => gate);
+    this.memoryConfigChain = prev.then(
+      () => gate,
+      () => gate,
+    );
     await prev.catch(() => undefined);
 
     try {
       const host = await this.requireLiveHost();
-      const updates: Array<{ readonly field: string; readonly set: boolean }> = [];
+      const updates: Array<{ readonly field: string; readonly set: boolean }> =
+        [];
 
       if (change.legacy !== undefined) {
         if (!isPlainRecord(change.legacy)) {
-          throw new HttpError(400, 'VALIDATION_ERROR', 'memory.legacy 必须是对象。');
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'memory.legacy 必须是对象。',
+          );
         }
         if (change.legacy.enabled !== undefined) {
           if (typeof change.legacy.enabled !== 'boolean') {
-            throw new HttpError(400, 'VALIDATION_ERROR', 'legacy.enabled 必须是布尔值。');
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              'legacy.enabled 必须是布尔值。',
+            );
           }
           updates.push({ field: 'memory.enabled', set: change.legacy.enabled });
         }
         if (change.legacy.proactive !== undefined) {
           if (typeof change.legacy.proactive !== 'boolean') {
-            throw new HttpError(400, 'VALIDATION_ERROR', 'legacy.proactive 必须是布尔值。');
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              'legacy.proactive 必须是布尔值。',
+            );
           }
-          updates.push({ field: 'memory.proactive', set: change.legacy.proactive });
+          updates.push({
+            field: 'memory.proactive',
+            set: change.legacy.proactive,
+          });
         }
       }
 
       if (change.v2 !== undefined) {
         if (!isPlainRecord(change.v2)) {
-          throw new HttpError(400, 'VALIDATION_ERROR', 'memory.v2 必须是对象。');
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'memory.v2 必须是对象。',
+          );
         }
         if (change.v2.enabled !== undefined) {
           if (typeof change.v2.enabled !== 'boolean') {
-            throw new HttpError(400, 'VALIDATION_ERROR', 'v2.enabled 必须是布尔值。');
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              'v2.enabled 必须是布尔值。',
+            );
           }
           updates.push({ field: 'memory.v2_enabled', set: change.v2.enabled });
         }
         if (change.v2.writeEnabled !== undefined) {
           if (typeof change.v2.writeEnabled !== 'boolean') {
-            throw new HttpError(400, 'VALIDATION_ERROR', 'v2.writeEnabled 必须是布尔值。');
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              'v2.writeEnabled 必须是布尔值。',
+            );
           }
-          updates.push({ field: 'memory.v2.writeEnabled', set: change.v2.writeEnabled });
+          updates.push({
+            field: 'memory.v2.writeEnabled',
+            set: change.v2.writeEnabled,
+          });
         }
         if (change.v2.recallEnabled !== undefined) {
           if (typeof change.v2.recallEnabled !== 'boolean') {
-            throw new HttpError(400, 'VALIDATION_ERROR', 'v2.recallEnabled 必须是布尔值。');
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              'v2.recallEnabled 必须是布尔值。',
+            );
           }
-          updates.push({ field: 'memory.v2.recallEnabled', set: change.v2.recallEnabled });
+          updates.push({
+            field: 'memory.v2.recallEnabled',
+            set: change.v2.recallEnabled,
+          });
         }
       }
 
       if (change.bunny !== undefined) {
         if (!isPlainRecord(change.bunny)) {
-          throw new HttpError(400, 'VALIDATION_ERROR', 'memory.bunny 必须是对象。');
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'memory.bunny 必须是对象。',
+          );
         }
         if (change.bunny.enabled !== undefined) {
           if (typeof change.bunny.enabled !== 'boolean') {
-            throw new HttpError(400, 'VALIDATION_ERROR', 'bunny.enabled 必须是布尔值。');
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              'bunny.enabled 必须是布尔值。',
+            );
           }
-          updates.push({ field: 'bunny.memory.enabled', set: change.bunny.enabled });
+          updates.push({
+            field: 'bunny.memory.enabled',
+            set: change.bunny.enabled,
+          });
         }
       }
 
@@ -2932,7 +3509,11 @@ export class CliBridgesService {
       throw new HttpError(400, 'VALIDATION_ERROR', '资料内容必须是字符串。');
     }
     if (Buffer.byteLength(content, 'utf8') > MAX_MEMORY_PROFILE_BYTES) {
-      throw new HttpError(413, 'PAYLOAD_TOO_LARGE', '资料内容不能超过 256 KB。');
+      throw new HttpError(
+        413,
+        'PAYLOAD_TOO_LARGE',
+        '资料内容不能超过 256 KB。',
+      );
     }
     return content;
   }
@@ -2951,7 +3532,10 @@ export class CliBridgesService {
     const host = await this.requireLiveHost();
     const safeContent = this.validateMemoryProfileContent(content);
     try {
-      const res = await host.host.apiHost.memoryFacade.writeUserMemoryForManagement(safeContent);
+      const res =
+        await host.host.apiHost.memoryFacade.writeUserMemoryForManagement(
+          safeContent,
+        );
       return { content: res.content };
     } catch (error) {
       throw mapBridgeError(error, '保存个人资料失败。');
@@ -2962,14 +3546,18 @@ export class CliBridgesService {
     const host = await this.requireLiveHost();
     const { agentName } = this.resolveMemoryRoleAgentName(role);
     try {
-      const res = await host.host.apiHost.memoryFacade.getAgentMemory(agentName);
+      const res =
+        await host.host.apiHost.memoryFacade.getAgentMemory(agentName);
       return { content: res.content };
     } catch (error) {
       throw mapBridgeError(error, '读取角色资料失败。');
     }
   }
 
-  async writeAgentMemory(role: string, content: string): Promise<CliMemoryProfile> {
+  async writeAgentMemory(
+    role: string,
+    content: string,
+  ): Promise<CliMemoryProfile> {
     const host = await this.requireLiveHost();
     const { agentName } = this.resolveMemoryRoleAgentName(role);
     const safeContent = this.validateMemoryProfileContent(content);
@@ -2999,7 +3587,10 @@ export class CliBridgesService {
     }
   }
 
-  async getMemoryTopic(role: string, topicId: string): Promise<CliMemoryTopicDetail> {
+  async getMemoryTopic(
+    role: string,
+    topicId: string,
+  ): Promise<CliMemoryTopicDetail> {
     const host = await this.requireLiveHost();
     const { role: safeRole, agentName } = this.resolveMemoryRoleAgentName(role);
     const trimmedTopicId = topicId.trim();
@@ -3009,12 +3600,20 @@ export class CliBridgesService {
     try {
       const topics = await host.host.apiHost.memoryFacade.listTopics(agentName);
       const matched = topics.find(
-        (t) => computeTopicHandle(safeRole, agentName, t.name) === trimmedTopicId,
+        (t) =>
+          computeTopicHandle(safeRole, agentName, t.name) === trimmedTopicId,
       );
       if (!matched) {
-        throw new HttpError(404, 'TOPIC_NOT_FOUND', '未找到该角色下的对应记忆话题。');
+        throw new HttpError(
+          404,
+          'TOPIC_NOT_FOUND',
+          '未找到该角色下的对应记忆话题。',
+        );
       }
-      const detail = await host.host.apiHost.memoryFacade.getTopic(agentName, matched.name);
+      const detail = await host.host.apiHost.memoryFacade.getTopic(
+        agentName,
+        matched.name,
+      );
       return {
         topicId: trimmedTopicId,
         name: matched.name,
@@ -3036,10 +3635,15 @@ export class CliBridgesService {
     try {
       const topics = await host.host.apiHost.memoryFacade.listTopics(agentName);
       const matched = topics.find(
-        (t) => computeTopicHandle(safeRole, agentName, t.name) === trimmedTopicId,
+        (t) =>
+          computeTopicHandle(safeRole, agentName, t.name) === trimmedTopicId,
       );
       if (!matched) {
-        throw new HttpError(404, 'TOPIC_NOT_FOUND', '未找到该角色下的对应记忆话题。');
+        throw new HttpError(
+          404,
+          'TOPIC_NOT_FOUND',
+          '未找到该角色下的对应记忆话题。',
+        );
       }
       await host.host.apiHost.memoryFacade.deleteTopic(agentName, matched.name);
     } catch (error) {
@@ -3067,15 +3671,18 @@ export class CliBridgesService {
       ) {
         continue;
       }
-      const operation: CliSandboxViolation['operation'] = VALID_VIOLATION_OPERATIONS.has(
-        item.operation,
+      const operation: CliSandboxViolation['operation'] =
+        VALID_VIOLATION_OPERATIONS.has(item.operation)
+          ? item.operation
+          : 'unknown';
+      const source: CliSandboxViolation['source'] = VALID_VIOLATION_SOURCES.has(
+        item.source,
       )
-        ? item.operation
-        : 'unknown';
-      const source: CliSandboxViolation['source'] = VALID_VIOLATION_SOURCES.has(item.source)
         ? item.source
         : 'runtime';
-      const target: CliSandboxViolation['target'] = VALID_VIOLATION_TARGETS.has(item.target)
+      const target: CliSandboxViolation['target'] = VALID_VIOLATION_TARGETS.has(
+        item.target,
+      )
         ? item.target
         : 'unknown';
       sanitized.push({

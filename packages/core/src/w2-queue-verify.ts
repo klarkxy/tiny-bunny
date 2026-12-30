@@ -26,13 +26,16 @@ import type {
   TurnOverResult,
 } from '@tiny-bunny/shared-contract';
 
-import { enforceZeroTelemetryEnvironment, resolveIsolatedDataDir } from './data-dir.js';
 import {
-  NativeQueueProjectionStore,
+  enforceZeroTelemetryEnvironment,
+  resolveIsolatedDataDir,
+} from './data-dir.js';
+import {
   buildInFlightOpId,
   computeAttachmentSignatureFromInputs,
   computeAttachmentSignatureFromUpstream,
   hasStructuredHostFolderSuffix,
+  NativeQueueProjectionStore,
   sanitizeFallbackNativeQueueText,
   startCoreServer,
 } from './server/index.js';
@@ -56,7 +59,9 @@ function rawHttpRequest(options: {
       options.body !== undefined &&
       !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')
     ) {
-      headers['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
+      headers['Content-Length'] = String(
+        Buffer.byteLength(options.body, 'utf8'),
+      );
     }
     const req = http.request(
       {
@@ -83,7 +88,11 @@ function rawHttpRequest(options: {
       },
     );
     const timer = setTimeout(() => {
-      req.destroy(new Error(`HTTP request timed out after 20s: ${options.method} ${options.path}`));
+      req.destroy(
+        new Error(
+          `HTTP request timed out after 20s: ${options.method} ${options.path}`,
+        ),
+      );
     }, 20_000);
     req.on('error', (err) => {
       clearTimeout(timer);
@@ -135,7 +144,12 @@ async function withTimeout<T>(
       promise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(
-          () => reject(new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}`)),
+          () =>
+            reject(
+              new Error(
+                `Timed out after ${timeoutMs}ms waiting for: ${description}`,
+              ),
+            ),
           timeoutMs,
         );
       }),
@@ -231,7 +245,9 @@ function msgText(message: ChatMessage): string {
   return 'text' in message ? message.text : '';
 }
 
-function lastUserMessageText(messages: readonly Record<string, unknown>[]): string {
+function lastUserMessageText(
+  messages: readonly Record<string, unknown>[],
+): string {
   const parts: string[] = [];
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
@@ -243,7 +259,9 @@ function lastUserMessageText(messages: readonly Record<string, unknown>[]): stri
       parts.push(
         msg.content
           .map((c) =>
-            c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string'
+            c &&
+            typeof c === 'object' &&
+            typeof (c as { text?: unknown }).text === 'string'
               ? (c as { text: string }).text
               : '',
           )
@@ -252,24 +270,6 @@ function lastUserMessageText(messages: readonly Record<string, unknown>[]): stri
     }
   }
   return parts.reverse().join('\n');
-}
-
-function flattenNonSystemText(messages: readonly Record<string, unknown>[]): string {
-  const parts: string[] = [];
-  for (const msg of messages) {
-    const role = typeof msg.role === 'string' ? msg.role : '';
-    if (role === 'system' || role === 'developer') continue;
-    if (typeof msg.content === 'string') {
-      parts.push(`[${role}] ${msg.content}`);
-    } else if (Array.isArray(msg.content)) {
-      for (const item of msg.content) {
-        if (item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string') {
-          parts.push(`[${role}] ${(item as { text: string }).text}`);
-        }
-      }
-    }
-  }
-  return parts.join('\n');
 }
 
 function lastRole(messages: readonly Record<string, unknown>[]): string {
@@ -326,7 +326,11 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
 
     const chunks: Buffer[] = [];
     for await (const chunk of req) {
-      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer));
+      chunks.push(
+        typeof chunk === 'string'
+          ? Buffer.from(chunk, 'utf8')
+          : (chunk as Buffer),
+      );
     }
     const rawText = Buffer.concat(chunks).toString('utf8');
     let parsed: Record<string, unknown> = {};
@@ -391,7 +395,9 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
             resolve();
             return;
           }
-          reqAbort.signal.addEventListener('abort', () => resolve(), { once: true });
+          reqAbort.signal.addEventListener('abort', () => resolve(), {
+            once: true,
+          });
         }),
       ]);
       if (reqAbort.signal.aborted) {
@@ -408,7 +414,10 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
       Connection: 'keep-alive',
     });
 
-    const writeChunk = (delta: Record<string, unknown>, finishReason: string | null = null) => {
+    const writeChunk = (
+      delta: Record<string, unknown>,
+      finishReason: string | null = null,
+    ) => {
       if (res.writableEnded || res.destroyed) return;
       res.write(
         `data: ${JSON.stringify({
@@ -442,7 +451,9 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
               resolve();
               return;
             }
-            reqAbort.signal.addEventListener('abort', () => resolve(), { once: true });
+            reqAbort.signal.addEventListener('abort', () => resolve(), {
+              once: true,
+            });
           }),
         ]);
         if (reqAbort.signal.aborted) {
@@ -474,7 +485,9 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
     res.end();
   });
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  await new Promise<void>((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve()),
+  );
   const address = server.address() as AddressInfo;
 
   return {
@@ -492,7 +505,11 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
   };
 }
 
-function writeMockConfigYaml(dataDir: string, baseUrl: string, apiKey: string): void {
+function writeMockConfigYaml(
+  dataDir: string,
+  baseUrl: string,
+  apiKey: string,
+): void {
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(
     path.join(dataDir, 'config.yaml'),
@@ -519,7 +536,11 @@ function writeMockConfigYaml(dataDir: string, baseUrl: string, apiKey: string): 
   );
 }
 
-function bunnyOrPlainReply(isBunny: boolean, text: string, chunks?: readonly string[]): MockLlmTurnPlan {
+function bunnyOrPlainReply(
+  isBunny: boolean,
+  text: string,
+  chunks?: readonly string[],
+): MockLlmTurnPlan {
   if (isBunny) {
     return {
       toolCalls: [
@@ -549,7 +570,9 @@ function snapshotHomeMinimax(): HomeMinimaxSnapshot {
     try {
       const stat = lstatSync(cfgPath);
       if (stat.isFile() && stat.size <= 4 * 1024 * 1024) {
-        configSha = createHash('sha256').update(readFileSync(cfgPath)).digest('hex');
+        configSha = createHash('sha256')
+          .update(readFileSync(cfgPath))
+          .digest('hex');
       }
     } catch {
       // ignore unreadable host config
@@ -563,7 +586,9 @@ interface BoundAssignmentToolsLike {
     readonly callerSessionId: string;
     readonly name: string;
     readonly goal?: string;
-  }) => Promise<{ readonly space: { readonly id: string; readonly name: string } }>;
+  }) => Promise<{
+    readonly space: { readonly id: string; readonly name: string };
+  }>;
   createAssignment?: (input: {
     readonly callerSessionId: string;
     readonly space?: string;
@@ -621,10 +646,15 @@ export async function runW2QueueVerification(): Promise<void> {
         parsed.hostname !== 'localhost' &&
         parsed.hostname !== '::1'
       ) {
-        throw new TypeError(`Offline verification blocked external request: ${parsed.hostname}`);
+        throw new TypeError(
+          `Offline verification blocked external request: ${parsed.hostname}`,
+        );
       }
     } catch (err) {
-      if (err instanceof TypeError && err.message.startsWith('Offline verification blocked')) {
+      if (
+        err instanceof TypeError &&
+        err.message.startsWith('Offline verification blocked')
+      ) {
         throw err;
       }
     }
@@ -638,7 +668,9 @@ export async function runW2QueueVerification(): Promise<void> {
   };
 
   try {
-    console.log(`[tiny-bunny] Running W2 Native Single Message Queue verification (#53) in ${runRoot}`);
+    console.log(
+      `[tiny-bunny] Running W2 Native Single Message Queue verification (#53) in ${runRoot}`,
+    );
 
     // =========================================================================
     // CHECK GROUP 1: Native Single Queue CRUD, Streaming Echo, Attachments,
@@ -651,7 +683,11 @@ export async function runW2QueueVerification(): Promise<void> {
       writeMockConfigYaml(g1Data, mockLlm.baseUrl, mockLlm.apiKey);
 
       const sampleAttachmentPath = path.join(g1Workspace, 'spec.txt');
-      writeFileSync(sampleAttachmentPath, 'native queue attachment payload', 'utf8');
+      writeFileSync(
+        sampleAttachmentPath,
+        'native queue attachment payload',
+        'utf8',
+      );
 
       const server = await startCoreServer({
         dataDir: g1Data,
@@ -694,18 +730,29 @@ export async function runW2QueueVerification(): Promise<void> {
             access: 'read-write',
           }),
         });
-        assert.equal(grantRes.status, 200, `grant folder failed: ${grantRes.body}`);
+        assert.equal(
+          grantRes.status,
+          200,
+          `grant folder failed: ${grantRes.body}`,
+        );
 
         const regAttRes = await rawHttpRequest({
           port: server.port,
           method: 'POST',
           path: '/v1/attachments/register',
           headers: authHeaders(server.ownerToken, server.port),
-          body: JSON.stringify({ source: 'picker', paths: [sampleAttachmentPath] }),
+          body: JSON.stringify({
+            source: 'picker',
+            paths: [sampleAttachmentPath],
+          }),
         });
-        assert.equal(regAttRes.status, 200, `register attachment failed: ${regAttRes.body}`);
-        const registeredAtt = regAttRes.json<AttachmentRef[]>()[0]!;
-        assert.ok(registeredAtt.id);
+        assert.equal(
+          regAttRes.status,
+          200,
+          `register attachment failed: ${regAttRes.body}`,
+        );
+        const registeredAtt = regAttRes.json<AttachmentRef[]>()[0];
+        assert.ok(registeredAtt?.id);
 
         const executedOrderBunny: string[] = [];
         const executedOrderMini: string[] = [];
@@ -719,7 +766,10 @@ export async function runW2QueueVerification(): Promise<void> {
 
           if (latest.includes('G1-BUNNY-T1')) {
             bunnyT1Started.resolve();
-            return { ...bunnyOrPlainReply(isBunny, 'G1-BUNNY-T1-REPLY'), waitBeforeFinish: bunnyT1Gate.promise };
+            return {
+              ...bunnyOrPlainReply(isBunny, 'G1-BUNNY-T1-REPLY'),
+              waitBeforeFinish: bunnyT1Gate.promise,
+            };
           }
           if (latest.includes('G1-BUNNY-Q2-EDITED')) {
             executedOrderBunny.push('Q2-EDITED');
@@ -731,7 +781,10 @@ export async function runW2QueueVerification(): Promise<void> {
           }
           if (latest.includes('G1-MINI-T1')) {
             miniT1Started.resolve();
-            return { text: 'G1-MINI-T1-REPLY', waitBeforeFinish: miniT1Gate.promise };
+            return {
+              text: 'G1-MINI-T1-REPLY',
+              waitBeforeFinish: miniT1Gate.promise,
+            };
           }
           if (latest.includes('G1-MINI-Q1')) {
             executedOrderMini.push('MINI-Q1');
@@ -882,7 +935,9 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.equal(enqMini1.deliveryMode, 'enqueue');
 
         // Verify ZERO dual-write into `state.json` `queues`!
-        const persistedState = JSON.parse(readFileSync(path.join(g1Data, 'state.json'), 'utf8')) as {
+        const persistedState = JSON.parse(
+          readFileSync(path.join(g1Data, 'state.json'), 'utf8'),
+        ) as {
           queues?: Record<string, { messages?: unknown[] }>;
         };
         assert.equal(
@@ -957,7 +1012,11 @@ export async function runW2QueueVerification(): Promise<void> {
           headers: authHeaders(server.ownerToken, server.port),
           body: JSON.stringify({
             expectedRevision: bQueue.revision,
-            content: { text: 'G1-BUNNY-Q2-EDITED', attachments: [], folders: [] },
+            content: {
+              text: 'G1-BUNNY-Q2-EDITED',
+              attachments: [],
+              folders: [],
+            },
           }),
         });
         assert.equal(patchRes.status, 200, `PATCH failed: ${patchRes.body}`);
@@ -974,7 +1033,11 @@ export async function runW2QueueVerification(): Promise<void> {
             messageIds: [enqQ2.message.id, enqQ1.message.id, enqQ3.message.id],
           }),
         });
-        assert.equal(reorderRes.status, 200, `PUT order failed: ${reorderRes.body}`);
+        assert.equal(
+          reorderRes.status,
+          200,
+          `PUT order failed: ${reorderRes.body}`,
+        );
         const afterReorder = reorderRes.json<ConversationQueue>();
         assert.deepEqual(
           afterReorder.messages.map((m) => m.id),
@@ -1004,7 +1067,9 @@ export async function runW2QueueVerification(): Promise<void> {
           bunnyEventsSse.events
             .filter(
               (e): e is Extract<CoreEvent, { type: 'message.delta' }> =>
-                e.type === 'message.delta' && e.source.kind === 'miniapp' && e.source.appId === 'alpha-queue',
+                e.type === 'message.delta' &&
+                e.source.kind === 'miniapp' &&
+                e.source.appId === 'alpha-queue',
             )
             .map((e) => e.text)
             .join('');
@@ -1019,8 +1084,12 @@ export async function runW2QueueVerification(): Promise<void> {
             'Chunk 2 must still be gated when chunk 1 live delta is observed',
           );
           assert.ok(
-            !(server.engine.getSnapshot().state.details['alpha-queue']?.messages ?? []).some(
-              (m) => m.kind === 'assistant' && msgText(m).includes('MINI-STREAM-A-'),
+            !(
+              server.engine.getSnapshot().state.details['alpha-queue']
+                ?.messages ?? []
+            ).some(
+              (m) =>
+                m.kind === 'assistant' && msgText(m).includes('MINI-STREAM-A-'),
             ),
             'Final assistant message must NOT be committed yet while chunk 2 is still gated',
           );
@@ -1032,11 +1101,20 @@ export async function runW2QueueVerification(): Promise<void> {
           () =>
             executedOrderBunny.length === 2 &&
             executedOrderMini.length === 1 &&
-            server.engine.getSnapshot().state.bunny.messages.some(
-              (m) => m.kind === 'assistant' && msgText(m).includes('G1-BUNNY-Q1-REPLY'),
-            ) &&
-            (server.engine.getSnapshot().state.details['alpha-queue']?.messages ?? []).some(
-              (m) => m.kind === 'assistant' && msgText(m).includes('MINI-STREAM-B-END'),
+            server.engine
+              .getSnapshot()
+              .state.bunny.messages.some(
+                (m) =>
+                  m.kind === 'assistant' &&
+                  msgText(m).includes('G1-BUNNY-Q1-REPLY'),
+              ) &&
+            (
+              server.engine.getSnapshot().state.details['alpha-queue']
+                ?.messages ?? []
+            ).some(
+              (m) =>
+                m.kind === 'assistant' &&
+                msgText(m).includes('MINI-STREAM-B-END'),
             ),
           'native auto-drain of Bunny & MiniApp queues',
           20_000,
@@ -1048,7 +1126,8 @@ export async function runW2QueueVerification(): Promise<void> {
 
         const miniDeltas = readMiniDeltas();
         assert.ok(
-          miniDeltas.includes('MINI-STREAM-A-') && miniDeltas.includes('MINI-STREAM-B-END'),
+          miniDeltas.includes('MINI-STREAM-A-') &&
+            miniDeltas.includes('MINI-STREAM-B-END'),
           `MiniApp queued-drain turn must emit live streaming message.delta SSE, got: ${JSON.stringify(miniDeltas)}`,
         );
 
@@ -1058,12 +1137,14 @@ export async function runW2QueueVerification(): Promise<void> {
           .state.bunny.messages.filter((m) => m.kind === 'assistant')
           .map(msgText);
         assert.equal(
-          bunnyFinalReplies.filter((t) => t.includes('G1-BUNNY-Q2-REPLY')).length,
+          bunnyFinalReplies.filter((t) => t.includes('G1-BUNNY-Q2-REPLY'))
+            .length,
           1,
           'Q2 reply must appear exactly once',
         );
         assert.equal(
-          bunnyFinalReplies.filter((t) => t.includes('G1-BUNNY-Q1-REPLY')).length,
+          bunnyFinalReplies.filter((t) => t.includes('G1-BUNNY-Q1-REPLY'))
+            .length,
           1,
           'Q1 reply must appear exactly once',
         );
@@ -1078,8 +1159,14 @@ export async function runW2QueueVerification(): Promise<void> {
           })
         ).json<ConversationQueue>();
         assert.equal(finalBunnyQueue.messages.length, 0);
-        assert.ok(bunnyQueueSse.events.length >= 4, 'Bunny queue SSE must receive queue.changed updates');
-        assert.ok(miniQueueSse.events.length >= 2, 'MiniApp queue SSE must receive queue.changed updates');
+        assert.ok(
+          bunnyQueueSse.events.length >= 4,
+          'Bunny queue SSE must receive queue.changed updates',
+        );
+        assert.ok(
+          miniQueueSse.events.length >= 2,
+          'MiniApp queue SSE must receive queue.changed updates',
+        );
       } finally {
         bunnyT1Gate.resolve();
         miniT1Gate.resolve();
@@ -1088,7 +1175,9 @@ export async function runW2QueueVerification(): Promise<void> {
         await miniQueueSse.close();
         await server.close();
       }
-      pass('Group 1: Live native queue CRUD, attachments, streaming echo, session.queue.updated, zero dual-write & Bunny/MiniApp isolation verified');
+      pass(
+        'Group 1: Live native queue CRUD, attachments, streaming echo, session.queue.updated, zero dual-write & Bunny/MiniApp isolation verified',
+      );
     }
 
     // =========================================================================
@@ -1126,15 +1215,24 @@ export async function runW2QueueVerification(): Promise<void> {
 
           if (latest.includes('G2-HOLD-T1')) {
             t1Started.resolve();
-            return { ...bunnyOrPlainReply(isBunny, 'G2-HOLD-T1-DONE'), waitBeforeFinish: t1Gate.promise };
+            return {
+              ...bunnyOrPlainReply(isBunny, 'G2-HOLD-T1-DONE'),
+              waitBeforeFinish: t1Gate.promise,
+            };
           }
           if (latest.includes('G2-RACE-FALLBACK-TARGET')) {
             raceTargetExecCount += 1;
-            return bunnyOrPlainReply(isBunny, `G2-RACE-EXEC-${raceTargetExecCount}`);
+            return bunnyOrPlainReply(
+              isBunny,
+              `G2-RACE-EXEC-${raceTargetExecCount}`,
+            );
           }
           if (latest.includes('G2-STEER-ACTIVATED-TARGET')) {
             activatedExecCount += 1;
-            return bunnyOrPlainReply(isBunny, `G2-ACTIVATED-EXEC-${activatedExecCount}`);
+            return bunnyOrPlainReply(
+              isBunny,
+              `G2-ACTIVATED-EXEC-${activatedExecCount}`,
+            );
           }
           return bunnyOrPlainReply(isBunny, 'G2-OK');
         });
@@ -1157,7 +1255,9 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Spy on `deleteQueueItem` & simulate `steer({ raceFallback: 'queue' })` returning `mode: 'queued'`.
         const origSteer = host.cliService.steer.bind(host.cliService);
-        const origDelete = host.cliService.deleteQueueItem.bind(host.cliService);
+        const origDelete = host.cliService.deleteQueueItem.bind(
+          host.cliService,
+        );
         let deleteCalledDuringSteer = false;
         let inSteerCall = false;
         let simulatedRaceOnce = false;
@@ -1167,18 +1267,30 @@ export async function runW2QueueVerification(): Promise<void> {
           return origDelete(req);
         };
         host.cliService.steer = async (input) => {
-          if (!simulatedRaceOnce && input.message?.content?.includes('G2-RACE-FALLBACK-TARGET')) {
+          if (
+            !simulatedRaceOnce &&
+            input.message?.content?.includes('G2-RACE-FALLBACK-TARGET')
+          ) {
             simulatedRaceOnce = true;
-            assert.equal(input.raceFallback, 'queue', 'Busy steer must request raceFallback:"queue"');
+            assert.equal(
+              input.raceFallback,
+              'queue',
+              'Busy steer must request raceFallback:"queue"',
+            );
             const enq = await host.cliService.enqueueMessage({
               id: input.sessionId,
               content: input.message.content,
               clientRequestId: `side-message:${input.producerId}:${input.idempotencyKey}`,
             });
+            assert.ok(enq.itemId, 'enqueued fallback item must have itemId');
             return {
               turnId: 'turn_simulated_race_fallback',
               mode: 'queued',
-              queue: { itemId: enq.itemId!, position: enq.position ?? 1, ahead: 1 },
+              queue: {
+                itemId: enq.itemId,
+                position: enq.position ?? 1,
+                ahead: 1,
+              },
             };
           }
           return origSteer(input);
@@ -1216,9 +1328,13 @@ export async function runW2QueueVerification(): Promise<void> {
         await waitUntil(
           () =>
             raceTargetExecCount >= 1 &&
-            server.engine.getSnapshot().state.bunny.messages.some(
-              (m) => m.kind === 'assistant' && msgText(m).includes('G2-RACE-EXEC-1'),
-            ),
+            server.engine
+              .getSnapshot()
+              .state.bunny.messages.some(
+                (m) =>
+                  m.kind === 'assistant' &&
+                  msgText(m).includes('G2-RACE-EXEC-1'),
+              ),
           'single execution of race-fallback steered item',
           15_000,
         );
@@ -1244,11 +1360,17 @@ export async function runW2QueueVerification(): Promise<void> {
           if (isBunny && role === 'tool') return { text: 'Delivered.' };
           if (latest.includes('G2-HOLD-T2')) {
             t2Started.resolve();
-            return { ...bunnyOrPlainReply(isBunny, 'G2-HOLD-T2-DONE'), waitBeforeFinish: t2Gate.promise };
+            return {
+              ...bunnyOrPlainReply(isBunny, 'G2-HOLD-T2-DONE'),
+              waitBeforeFinish: t2Gate.promise,
+            };
           }
           if (latest.includes('G2-STEER-ACTIVATED-TARGET')) {
             activatedExecCount += 1;
-            return bunnyOrPlainReply(isBunny, `G2-ACTIVATED-EXEC-${activatedExecCount}`);
+            return bunnyOrPlainReply(
+              isBunny,
+              `G2-ACTIVATED-EXEC-${activatedExecCount}`,
+            );
           }
           return bunnyOrPlainReply(isBunny, 'G2-OK');
         });
@@ -1290,8 +1412,10 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.equal(
           server.engine
             .getSnapshot()
-            .state.bunny.messages.filter((m) => m.kind === 'user' && msgText(m).includes('G2-DUP-RECEIPT-TEXT'))
-            .length,
+            .state.bunny.messages.filter(
+              (m) =>
+                m.kind === 'user' && msgText(m).includes('G2-DUP-RECEIPT-TEXT'),
+            ).length,
           0,
           'Upstream duplicate steer receipt must NOT append duplicate user history',
         );
@@ -1301,7 +1425,9 @@ export async function runW2QueueVerification(): Promise<void> {
       } finally {
         await server.close();
       }
-      pass('Group 2: Steer race-fallback (zero delete-then-copy), duplicate receipt idempotency & at-most-once execution verified');
+      pass(
+        'Group 2: Steer race-fallback (zero delete-then-copy), duplicate receipt idempotency & at-most-once execution verified',
+      );
     }
 
     // =========================================================================
@@ -1327,7 +1453,9 @@ export async function runW2QueueVerification(): Promise<void> {
         assert.ok(host);
         const bunnyRoot = await host.cliService.getBunnyRoot();
         const bound = (
-          host.host.apiHost as unknown as { boundAssignmentTools?: BoundAssignmentToolsLike }
+          host.host.apiHost as unknown as {
+            boundAssignmentTools?: BoundAssignmentToolsLike;
+          }
         ).boundAssignmentTools;
         assert.ok(bound?.createWorkline && bound?.createAssignment);
 
@@ -1357,17 +1485,26 @@ export async function runW2QueueVerification(): Promise<void> {
             // Background worker sessions
             if (latest.includes('G3-IDLE-WAKE-TASK')) {
               idleWorkerStarted.resolve();
-              return { text: 'WORKER-G3-IDLE-WAKE-OK', waitBeforeFinish: idleWorkerGate.promise };
+              return {
+                text: 'WORKER-G3-IDLE-WAKE-OK',
+                waitBeforeFinish: idleWorkerGate.promise,
+              };
             }
             workerStarted.resolve();
-            return { text: 'WORKER-G3-FINISHED-OK', waitBeforeFinish: workerGate.promise };
+            return {
+              text: 'WORKER-G3-FINISHED-OK',
+              waitBeforeFinish: workerGate.promise,
+            };
           }
 
           if (role === 'tool') return { text: 'Delivered.' };
 
           if (latest.includes('G3-HOLD-BUNNY-T1')) {
             t1Started.resolve();
-            return { ...bunnyOrPlainReply(true, 'G3-BUNNY-T1-DONE'), waitBeforeFinish: t1Gate.promise };
+            return {
+              ...bunnyOrPlainReply(true, 'G3-BUNNY-T1-DONE'),
+              waitBeforeFinish: t1Gate.promise,
+            };
           }
           if (latest.includes('G3-USER-CONCURRENT-Q1')) {
             userQueuedExecuted += 1;
@@ -1379,9 +1516,15 @@ export async function runW2QueueVerification(): Promise<void> {
           }
           if (latest.includes('G3-USER-DURING-IDLE-WAKE-Q3')) {
             thirdUserQueuedExecuted += 1;
-            return bunnyOrPlainReply(true, 'G3-USER-Q3-AFTER-IDLE-WAKE-ANSWERED');
+            return bunnyOrPlainReply(
+              true,
+              'G3-USER-Q3-AFTER-IDLE-WAKE-ANSWERED',
+            );
           }
-          if (latest.includes('WORKER-G3-IDLE-WAKE-OK') || latest.includes('G3-IDLE-WAKE-TASK')) {
+          if (
+            latest.includes('WORKER-G3-IDLE-WAKE-OK') ||
+            latest.includes('G3-IDLE-WAKE-TASK')
+          ) {
             idleWakeReportExecuted += 1;
             idleWakeReportStarted.resolve();
             return {
@@ -1389,7 +1532,11 @@ export async function runW2QueueVerification(): Promise<void> {
               waitBeforeFinish: idleWakeReportGate.promise,
             };
           }
-          if (latest.includes('WORKER-G3-FINISHED-OK') || latest.includes('task-report') || latest.includes('G3-BG-TASK')) {
+          if (
+            latest.includes('WORKER-G3-FINISHED-OK') ||
+            latest.includes('task-report') ||
+            latest.includes('G3-BG-TASK')
+          ) {
             reportWakeExecuted += 1;
             reportTurnStarted.resolve();
             return {
@@ -1410,15 +1557,25 @@ export async function runW2QueueVerification(): Promise<void> {
         let createdAssignSessionId = '';
         const g3EventWatch = (async () => {
           try {
-            for await (const ev of host.cliService.watchEvents(g3WatchAbort.signal)) {
+            for await (const ev of host.cliService.watchEvents(
+              g3WatchAbort.signal,
+            )) {
               if (g3WatchAbort.signal.aborted) break;
-              if (ev.type === 'assignment.updated' && ev.payload && typeof ev.payload === 'object') {
-                const assignment = (ev.payload as { assignment?: Record<string, unknown> })
-                  .assignment;
-                const sess = assignment?.session as { sessionId?: string } | undefined;
+              if (
+                ev.type === 'assignment.updated' &&
+                ev.payload &&
+                typeof ev.payload === 'object'
+              ) {
+                const assignment = (
+                  ev.payload as { assignment?: Record<string, unknown> }
+                ).assignment;
+                const sess = assignment?.session as
+                  | { sessionId?: string }
+                  | undefined;
                 if (
                   assignment?.reportPending === true &&
-                  (!createdAssignSessionId || sess?.sessionId === createdAssignSessionId)
+                  (!createdAssignSessionId ||
+                    sess?.sessionId === createdAssignSessionId)
                 ) {
                   reportParked.resolve();
                 }
@@ -1430,265 +1587,316 @@ export async function runW2QueueVerification(): Promise<void> {
         })();
 
         try {
-        // 1. Start Bunny Turn 1 and hold it open.
-        const startT1 = await rawHttpRequest({
-          port: server.port,
-          method: 'POST',
-          path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(server.ownerToken, server.port),
-          body: JSON.stringify({
-            requestId: 'g3-t1',
-            deliveryMode: 'send',
-            text: 'G3-HOLD-BUNNY-T1',
-            attachments: [],
-            folders: [],
-          }),
-        });
-        assert.equal(startT1.status, 200);
-        await withTimeout(t1Started.promise, 'G2 T1 to start');
-
-        // 2. Dispatch a real background assignment worker while Bunny Turn 1 is active.
-        const space = await bound.createWorkline({
-          callerSessionId: bunnyRoot.mainSessionId,
-          name: 'g3-race-space',
-        });
-        const createdAssign = await bound.createAssignment({
-          callerSessionId: bunnyRoot.mainSessionId,
-          space: space.space.id,
-          title: 'G3-BG-TASK',
-          content: 'Finish background work for G3-BG-TASK',
-          userWords: 'Run G3-BG-TASK',
-          doneWhen: ['WORKER-G3-FINISHED-OK'],
-        });
-        createdAssignSessionId = createdAssign.sessionId;
-        await withTimeout(workerStarted.promise, 'G3 background worker to start');
-
-        // 3. Enqueue user message Q1 into native queue AND finish the background worker WHILE Turn 1 is still active
-        // so BOTH `QueueDispatcher` (Q1) and `report.service.ts` (`<task-report>`) wake on Turn 1's finish!
-        const q1Res = await rawHttpRequest({
-          port: server.port,
-          method: 'POST',
-          path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(server.ownerToken, server.port),
-          body: JSON.stringify({
-            requestId: 'g3-user-q1',
-            deliveryMode: 'enqueue',
-            text: 'G3-USER-CONCURRENT-Q1',
-            attachments: [],
-            folders: [],
-          }),
-        });
-        assert.equal(q1Res.status, 200);
-
-        workerGate.resolve();
-        // Deterministically wait until `report.service.ts` has ACTUALLY registered the completed
-        // worker's report (`assignment.updated` with `reportPending === true`) AND parked it
-        // waiting on busy Bunny Turn 1 while Q1 is ALSO still pending (`55f0023e7ac7`)!
-        await withTimeout(
-          reportParked.promise,
-          'G3 background task report to register and park (reportPending=true) while T1 is busy',
-          15_000,
-        );
-        assert.equal(
-          reportWakeExecuted,
-          0,
-          'Background report wake must stay parked while Bunny Turn 1 is still active',
-        );
-        const qBeforeRelease = (
-          await rawHttpRequest({
+          // 1. Start Bunny Turn 1 and hold it open.
+          const startT1 = await rawHttpRequest({
             port: server.port,
-            method: 'GET',
-            path: '/v1/conversations/bunny/queue',
+            method: 'POST',
+            path: '/v1/conversations/bunny/messages',
             headers: authHeaders(server.ownerToken, server.port),
-          })
-        ).json<ConversationQueue>();
-        assert.ok(
-          qBeforeRelease.messages.some((m) => m.text === 'G3-USER-CONCURRENT-Q1'),
-          'Q1 must still be pending in native queue when T1 releases to race with parked <task-report>',
-        );
+            body: JSON.stringify({
+              requestId: 'g3-t1',
+              deliveryMode: 'send',
+              text: 'G3-HOLD-BUNNY-T1',
+              attachments: [],
+              folders: [],
+            }),
+          });
+          assert.equal(startT1.status, 200);
+          await withTimeout(t1Started.promise, 'G2 T1 to start');
 
-        // 4. Release Turn 1 -> both Q1 and `<task-report>` race cleanly on upstream's single TurnRepository lock!
-        t1Gate.resolve();
+          // 2. Dispatch a real background assignment worker while Bunny Turn 1 is active.
+          const space = await bound.createWorkline({
+            callerSessionId: bunnyRoot.mainSessionId,
+            name: 'g3-race-space',
+          });
+          const createdAssign = await bound.createAssignment({
+            callerSessionId: bunnyRoot.mainSessionId,
+            space: space.space.id,
+            title: 'G3-BG-TASK',
+            content: 'Finish background work for G3-BG-TASK',
+            userWords: 'Run G3-BG-TASK',
+            doneWhen: ['WORKER-G3-FINISHED-OK'],
+          });
+          createdAssignSessionId = createdAssign.sessionId;
+          await withTimeout(
+            workerStarted.promise,
+            'G3 background worker to start',
+          );
 
-        // Wait until `<task-report>` wake turn is actively running on Bunny main session!
-        await withTimeout(reportTurnStarted.promise, 'G3 report wake turn to start');
+          // 3. Enqueue user message Q1 into native queue AND finish the background worker WHILE Turn 1 is still active
+          // so BOTH `QueueDispatcher` (Q1) and `report.service.ts` (`<task-report>`) wake on Turn 1's finish!
+          const q1Res = await rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/conversations/bunny/messages',
+            headers: authHeaders(server.ownerToken, server.port),
+            body: JSON.stringify({
+              requestId: 'g3-user-q1',
+              deliveryMode: 'enqueue',
+              text: 'G3-USER-CONCURRENT-Q1',
+              attachments: [],
+              folders: [],
+            }),
+          });
+          assert.equal(q1Res.status, 200);
 
-        // 5. WHILE `<task-report>` turn is running on Bunny main session:
-        //    - Public `GET /v1/snapshot` MUST report `bunny.status.state === 'working'` so Renderer
-        //      routes concurrent input through `enqueue`/`steer` instead of `send` (Refs #38);
-        //    - Plain user `send` MUST be rejected with 409 CONVERSATION_BUSY (never clobbering `<task-report>`);
-        //    - User `enqueue` MUST queue cleanly behind `<task-report>` and execute right after!
-        await waitUntil(
-          async () => {
-            const snap = (
-              await rawHttpRequest({
-                port: server.port,
-                method: 'GET',
-                path: '/v1/snapshot',
-                headers: authHeaders(server.ownerToken, server.port),
-              })
-            ).json<{ state: { bunny: { status: { state: string } } } }>();
-            return snap.state.bunny.status.state === 'working';
-          },
-          'GET /v1/snapshot bunny.status.state === working during handoff task_report wake turn',
-          10_000,
-        );
-        const busyDuringReport = await rawHttpRequest({
-          port: server.port,
-          method: 'POST',
-          path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(server.ownerToken, server.port),
-          body: JSON.stringify({
-            requestId: 'g3-busy-during-report',
-            deliveryMode: 'send',
-            text: 'MUST-GET-409-DURING-REPORT',
-            attachments: [],
-            folders: [],
-          }),
-        });
-        assert.equal(
-          busyDuringReport.status,
-          409,
-          `Plain send during active task_report wake turn must return 409, got ${busyDuringReport.status}: ${busyDuringReport.body}`,
-        );
+          workerGate.resolve();
+          // Deterministically wait until `report.service.ts` has ACTUALLY registered the completed
+          // worker's report (`assignment.updated` with `reportPending === true`) AND parked it
+          // waiting on busy Bunny Turn 1 while Q1 is ALSO still pending (`55f0023e7ac7`)!
+          await withTimeout(
+            reportParked.promise,
+            'G3 background task report to register and park (reportPending=true) while T1 is busy',
+            15_000,
+          );
+          assert.equal(
+            reportWakeExecuted,
+            0,
+            'Background report wake must stay parked while Bunny Turn 1 is still active',
+          );
+          const qBeforeRelease = (
+            await rawHttpRequest({
+              port: server.port,
+              method: 'GET',
+              path: '/v1/conversations/bunny/queue',
+              headers: authHeaders(server.ownerToken, server.port),
+            })
+          ).json<ConversationQueue>();
+          assert.ok(
+            qBeforeRelease.messages.some(
+              (m) => m.text === 'G3-USER-CONCURRENT-Q1',
+            ),
+            'Q1 must still be pending in native queue when T1 releases to race with parked <task-report>',
+          );
 
-        const q2DuringReport = await rawHttpRequest({
-          port: server.port,
-          method: 'POST',
-          path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(server.ownerToken, server.port),
-          body: JSON.stringify({
-            requestId: 'g3-user-q2',
-            deliveryMode: 'enqueue',
-            text: 'G3-USER-BEHIND-REPORT-Q2',
-            attachments: [],
-            folders: [],
-          }),
-        });
-        assert.equal(q2DuringReport.status, 200);
+          // 4. Release Turn 1 -> both Q1 and `<task-report>` race cleanly on upstream's single TurnRepository lock!
+          t1Gate.resolve();
 
-        reportTurnGate.resolve();
+          // Wait until `<task-report>` wake turn is actively running on Bunny main session!
+          await withTimeout(
+            reportTurnStarted.promise,
+            'G3 report wake turn to start',
+          );
 
-        await waitUntil(
-          () => {
-            const replies = server.engine
-              .getSnapshot()
-              .state.bunny.messages.filter((m) => m.kind === 'assistant')
-              .map(msgText);
-            return (
-              replies.some((t) => t.includes('G3-USER-Q1-ANSWERED')) &&
-              replies.some((t) => t.includes('G3-TASK-REPORT-DELIVERED-TO-USER')) &&
-              replies.some((t) => t.includes('G3-USER-Q2-AFTER-REPORT-ANSWERED'))
-            );
-          },
-          'all three turns (user Q1, task_report wake, and user Q2 behind report) settled',
-          25_000,
-        );
-        await server.engine.waitForIdle();
+          // 5. WHILE `<task-report>` turn is running on Bunny main session:
+          //    - Public `GET /v1/snapshot` MUST report `bunny.status.state === 'working'` so Renderer
+          //      routes concurrent input through `enqueue`/`steer` instead of `send` (Refs #38);
+          //    - Plain user `send` MUST be rejected with 409 CONVERSATION_BUSY (never clobbering `<task-report>`);
+          //    - User `enqueue` MUST queue cleanly behind `<task-report>` and execute right after!
+          await waitUntil(
+            async () => {
+              const snap = (
+                await rawHttpRequest({
+                  port: server.port,
+                  method: 'GET',
+                  path: '/v1/snapshot',
+                  headers: authHeaders(server.ownerToken, server.port),
+                })
+              ).json<{ state: { bunny: { status: { state: string } } } }>();
+              return snap.state.bunny.status.state === 'working';
+            },
+            'GET /v1/snapshot bunny.status.state === working during handoff task_report wake turn',
+            10_000,
+          );
+          const busyDuringReport = await rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/conversations/bunny/messages',
+            headers: authHeaders(server.ownerToken, server.port),
+            body: JSON.stringify({
+              requestId: 'g3-busy-during-report',
+              deliveryMode: 'send',
+              text: 'MUST-GET-409-DURING-REPORT',
+              attachments: [],
+              folders: [],
+            }),
+          });
+          assert.equal(
+            busyDuringReport.status,
+            409,
+            `Plain send during active task_report wake turn must return 409, got ${busyDuringReport.status}: ${busyDuringReport.body}`,
+          );
 
-        assert.equal(userQueuedExecuted, 1, 'Concurrent user Q1 must execute exactly once');
-        assert.equal(reportWakeExecuted, 1, 'Concurrent task_report wake must execute exactly once');
-        assert.equal(secondUserQueuedExecuted, 1, 'User Q2 enqueued during task_report must execute exactly once');
+          const q2DuringReport = await rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/conversations/bunny/messages',
+            headers: authHeaders(server.ownerToken, server.port),
+            body: JSON.stringify({
+              requestId: 'g3-user-q2',
+              deliveryMode: 'enqueue',
+              text: 'G3-USER-BEHIND-REPORT-Q2',
+              attachments: [],
+              folders: [],
+            }),
+          });
+          assert.equal(q2DuringReport.status, 200);
 
-        // 6. Idle-to-wake `<task-report>` regression (exact #38 real-model bug):
-        //    When Bunny is completely idle/background and an upstream background `<task-report>`
-        //    wake turn starts on `bunnyMainSessionId`, Core MUST immediately transition
-        //    `bunny.status.state` to `'working'` AND emit `status.changed` over SSE!
-        await waitUntil(
-          () => {
-            if (server.engine.getSnapshot().state.bunny.status.state !== 'idle') return false;
-            const sawQ2Final = g3Sse.events.some(
-              (ev) =>
-                ev.type === 'message.upsert' &&
-                ev.source.kind === 'bunny' &&
-                ev.message.kind === 'assistant' &&
-                msgText(ev.message).includes('G3-USER-Q2-AFTER-REPORT-ANSWERED'),
-            );
-            if (!sawQ2Final) return false;
-            const statusEvents = g3Sse.events.filter(
-              (ev) => ev.type === 'status.changed' && ev.source.kind === 'bunny',
-            );
-            const lastStatus = statusEvents[statusEvents.length - 1];
-            return Boolean(
-              lastStatus &&
-                lastStatus.type === 'status.changed' &&
-                lastStatus.status.state === 'idle',
-            );
-          },
-          'Bunny + SSE stream to settle completely to idle after Q2 before idle-to-wake test',
-          10_000,
-        );
-        const sseCursorBeforeIdleWake = g3Sse.events.length;
-        await bound.createAssignment({
-          callerSessionId: bunnyRoot.mainSessionId,
-          space: space.space.id,
-          title: 'G3-IDLE-WAKE-TASK',
-          content: 'Finish idle-wake work for G3-IDLE-WAKE-TASK',
-          userWords: 'Run G3-IDLE-WAKE-TASK',
-          doneWhen: ['WORKER-G3-IDLE-WAKE-OK'],
-        });
-        await withTimeout(idleWorkerStarted.promise, 'G3 idle-wake worker to start');
-        idleWorkerGate.resolve();
-        await withTimeout(idleWakeReportStarted.promise, 'G3 idle-to-wake report turn to start');
+          reportTurnGate.resolve();
 
-        await waitUntil(
-          async () => {
-            const snap = (
-              await rawHttpRequest({
-                port: server.port,
-                method: 'GET',
-                path: '/v1/snapshot',
-                headers: authHeaders(server.ownerToken, server.port),
-              })
-            ).json<{ state: { bunny: { status: { state: string } } } }>();
-            const sawWorkingSse = g3Sse.events
-              .slice(sseCursorBeforeIdleWake)
-              .some(
-                (ev) =>
-                  ev.type === 'status.changed' &&
-                  ev.source.kind === 'bunny' &&
-                  ev.status.state === 'working',
+          await waitUntil(
+            () => {
+              const replies = server.engine
+                .getSnapshot()
+                .state.bunny.messages.filter((m) => m.kind === 'assistant')
+                .map(msgText);
+              return (
+                replies.some((t) => t.includes('G3-USER-Q1-ANSWERED')) &&
+                replies.some((t) =>
+                  t.includes('G3-TASK-REPORT-DELIVERED-TO-USER'),
+                ) &&
+                replies.some((t) =>
+                  t.includes('G3-USER-Q2-AFTER-REPORT-ANSWERED'),
+                )
               );
-            return snap.state.bunny.status.state === 'working' && sawWorkingSse;
-          },
-          'GET /v1/snapshot working + SSE status.changed(working) during idle-to-wake task_report',
-          10_000,
-        );
+            },
+            'all three turns (user Q1, task_report wake, and user Q2 behind report) settled',
+            25_000,
+          );
+          await server.engine.waitForIdle();
 
-        const q3DuringIdleWake = await rawHttpRequest({
-          port: server.port,
-          method: 'POST',
-          path: '/v1/conversations/bunny/messages',
-          headers: authHeaders(server.ownerToken, server.port),
-          body: JSON.stringify({
-            requestId: 'g3-user-q3-idle-wake',
-            deliveryMode: 'enqueue',
-            text: 'G3-USER-DURING-IDLE-WAKE-Q3',
-            attachments: [],
-            folders: [],
-          }),
-        });
-        assert.equal(q3DuringIdleWake.status, 200);
+          assert.equal(
+            userQueuedExecuted,
+            1,
+            'Concurrent user Q1 must execute exactly once',
+          );
+          assert.equal(
+            reportWakeExecuted,
+            1,
+            'Concurrent task_report wake must execute exactly once',
+          );
+          assert.equal(
+            secondUserQueuedExecuted,
+            1,
+            'User Q2 enqueued during task_report must execute exactly once',
+          );
 
-        idleWakeReportGate.resolve();
-        await waitUntil(
-          () => {
-            const replies = server.engine
-              .getSnapshot()
-              .state.bunny.messages.filter((m) => m.kind === 'assistant')
-              .map(msgText);
-            return (
-              replies.some((t) => t.includes('G3-IDLE-WAKE-REPORT-DELIVERED')) &&
-              replies.some((t) => t.includes('G3-USER-Q3-AFTER-IDLE-WAKE-ANSWERED')) &&
-              server.engine.getSnapshot().state.bunny.status.state === 'idle'
-            );
-          },
-          'idle-to-wake report + Q3 completed and Bunny returned to idle',
-          20_000,
-        );
-        await server.engine.waitForIdle();
-        assert.equal(idleWakeReportExecuted, 1, 'Idle-to-wake report must execute exactly once');
-        assert.equal(thirdUserQueuedExecuted, 1, 'User Q3 enqueued during idle-to-wake must execute once');
+          // 6. Idle-to-wake `<task-report>` regression (exact #38 real-model bug):
+          //    When Bunny is completely idle/background and an upstream background `<task-report>`
+          //    wake turn starts on `bunnyMainSessionId`, Core MUST immediately transition
+          //    `bunny.status.state` to `'working'` AND emit `status.changed` over SSE!
+          await waitUntil(
+            () => {
+              if (
+                server.engine.getSnapshot().state.bunny.status.state !== 'idle'
+              ) {
+                return false;
+              }
+              const sawQ2Final = g3Sse.events.some(
+                (ev) =>
+                  ev.type === 'message.upsert' &&
+                  ev.source.kind === 'bunny' &&
+                  ev.message.kind === 'assistant' &&
+                  msgText(ev.message).includes(
+                    'G3-USER-Q2-AFTER-REPORT-ANSWERED',
+                  ),
+              );
+              if (!sawQ2Final) return false;
+              const statusEvents = g3Sse.events.filter(
+                (ev) =>
+                  ev.type === 'status.changed' && ev.source.kind === 'bunny',
+              );
+              const lastStatus = statusEvents[statusEvents.length - 1];
+              return Boolean(
+                lastStatus &&
+                  lastStatus.type === 'status.changed' &&
+                  lastStatus.status.state === 'idle',
+              );
+            },
+            'Bunny + SSE stream to settle completely to idle after Q2 before idle-to-wake test',
+            10_000,
+          );
+          const sseCursorBeforeIdleWake = g3Sse.events.length;
+          await bound.createAssignment({
+            callerSessionId: bunnyRoot.mainSessionId,
+            space: space.space.id,
+            title: 'G3-IDLE-WAKE-TASK',
+            content: 'Finish idle-wake work for G3-IDLE-WAKE-TASK',
+            userWords: 'Run G3-IDLE-WAKE-TASK',
+            doneWhen: ['WORKER-G3-IDLE-WAKE-OK'],
+          });
+          await withTimeout(
+            idleWorkerStarted.promise,
+            'G3 idle-wake worker to start',
+          );
+          idleWorkerGate.resolve();
+          await withTimeout(
+            idleWakeReportStarted.promise,
+            'G3 idle-to-wake report turn to start',
+          );
+
+          await waitUntil(
+            async () => {
+              const snap = (
+                await rawHttpRequest({
+                  port: server.port,
+                  method: 'GET',
+                  path: '/v1/snapshot',
+                  headers: authHeaders(server.ownerToken, server.port),
+                })
+              ).json<{ state: { bunny: { status: { state: string } } } }>();
+              const sawWorkingSse = g3Sse.events
+                .slice(sseCursorBeforeIdleWake)
+                .some(
+                  (ev) =>
+                    ev.type === 'status.changed' &&
+                    ev.source.kind === 'bunny' &&
+                    ev.status.state === 'working',
+                );
+              return (
+                snap.state.bunny.status.state === 'working' && sawWorkingSse
+              );
+            },
+            'GET /v1/snapshot working + SSE status.changed(working) during idle-to-wake task_report',
+            10_000,
+          );
+
+          const q3DuringIdleWake = await rawHttpRequest({
+            port: server.port,
+            method: 'POST',
+            path: '/v1/conversations/bunny/messages',
+            headers: authHeaders(server.ownerToken, server.port),
+            body: JSON.stringify({
+              requestId: 'g3-user-q3-idle-wake',
+              deliveryMode: 'enqueue',
+              text: 'G3-USER-DURING-IDLE-WAKE-Q3',
+              attachments: [],
+              folders: [],
+            }),
+          });
+          assert.equal(q3DuringIdleWake.status, 200);
+
+          idleWakeReportGate.resolve();
+          await waitUntil(
+            () => {
+              const replies = server.engine
+                .getSnapshot()
+                .state.bunny.messages.filter((m) => m.kind === 'assistant')
+                .map(msgText);
+              return (
+                replies.some((t) =>
+                  t.includes('G3-IDLE-WAKE-REPORT-DELIVERED'),
+                ) &&
+                replies.some((t) =>
+                  t.includes('G3-USER-Q3-AFTER-IDLE-WAKE-ANSWERED'),
+                ) &&
+                server.engine.getSnapshot().state.bunny.status.state === 'idle'
+              );
+            },
+            'idle-to-wake report + Q3 completed and Bunny returned to idle',
+            20_000,
+          );
+          await server.engine.waitForIdle();
+          assert.equal(
+            idleWakeReportExecuted,
+            1,
+            'Idle-to-wake report must execute exactly once',
+          );
+          assert.equal(
+            thirdUserQueuedExecuted,
+            1,
+            'User Q3 enqueued during idle-to-wake must execute once',
+          );
         } finally {
           g3WatchAbort.abort();
           await g3EventWatch.catch(() => undefined);
@@ -1697,7 +1905,9 @@ export async function runW2QueueVerification(): Promise<void> {
       } finally {
         await server.close();
       }
-      pass('Group 3: Concurrent user message + task_report wake race (neither lost nor consuming each other) verified');
+      pass(
+        'Group 3: Concurrent user message + task_report wake race (neither lost nor consuming each other) verified',
+      );
     }
 
     // =========================================================================
@@ -1753,9 +1963,15 @@ export async function runW2QueueVerification(): Promise<void> {
           if (isBunny && role === 'tool') return { text: 'Delivered.' };
           if (latest.includes('G4-HOLD-FOR-REVOKE')) {
             t1Started.resolve();
-            return { ...bunnyOrPlainReply(isBunny, 'G4-T1-DONE'), waitBeforeFinish: t1Gate.promise };
+            return {
+              ...bunnyOrPlainReply(isBunny, 'G4-T1-DONE'),
+              waitBeforeFinish: t1Gate.promise,
+            };
           }
-          if (latest.includes('G4-MUST-BE-CANCELLED-ON-REVOKE') || latest.includes(g4Revokable)) {
+          if (
+            latest.includes('G4-MUST-BE-CANCELLED-ON-REVOKE') ||
+            latest.includes(g4Revokable)
+          ) {
             revokedItemExecuted += 1;
             return bunnyOrPlainReply(isBunny, 'SHOULD-NEVER-RUN');
           }
@@ -1792,7 +2008,9 @@ export async function runW2QueueVerification(): Promise<void> {
             deliveryMode: 'enqueue',
             text: 'G4-MUST-BE-CANCELLED-ON-REVOKE',
             attachments: [],
-            folders: [{ id: 'f-revokable', name: 'RevokableDir', kind: 'folder' }],
+            folders: [
+              { id: 'f-revokable', name: 'RevokableDir', kind: 'folder' },
+            ],
           }),
         });
         assert.equal(revEnq.status, 200);
@@ -1811,7 +2029,10 @@ export async function runW2QueueVerification(): Promise<void> {
           }),
         });
         assert.equal(cleanEnq.status, 200);
-        const cleanItemId = cleanEnq.json<Extract<SendConversationResult, { deliveryMode: 'enqueue' }>>().message.id;
+        const cleanItemId =
+          cleanEnq.json<
+            Extract<SendConversationResult, { deliveryMode: 'enqueue' }>
+          >().message.id;
 
         // Revoke `f-revokable` BEFORE Turn 1 ends!
         const revokeRes = await rawHttpRequest({
@@ -1819,7 +2040,10 @@ export async function runW2QueueVerification(): Promise<void> {
           method: 'PUT',
           path: '/v1/settings',
           headers: authHeaders(server.ownerToken, server.port),
-          body: JSON.stringify({ kind: 'revoke-folder', folderId: 'f-revokable' }),
+          body: JSON.stringify({
+            kind: 'revoke-folder',
+            folderId: 'f-revokable',
+          }),
         });
         assert.equal(revokeRes.status, 200);
 
@@ -1849,25 +2073,39 @@ export async function runW2QueueVerification(): Promise<void> {
             content: {
               text: 'TRY-REVOKED-FOLDER',
               attachments: [],
-              folders: [{ id: 'f-revokable', name: 'RevokableDir', kind: 'folder' }],
+              folders: [
+                { id: 'f-revokable', name: 'RevokableDir', kind: 'folder' },
+              ],
             },
           }),
         });
-        assert.equal(unauthorizedPatch.status, 403, 'PATCH with revoked folder must fail with 403');
+        assert.equal(
+          unauthorizedPatch.status,
+          403,
+          'PATCH with revoked folder must fail with 403',
+        );
 
         // Release Turn 1 -> clean item executes, revoked item NEVER executes!
         t1Gate.resolve();
         await waitUntil(
           () =>
             afterApprovalExecuted === 1 &&
-            server.engine.getSnapshot().state.bunny.messages.some(
-              (m) => m.kind === 'assistant' && msgText(m).includes('G4-SURVIVING-DONE'),
-            ),
+            server.engine
+              .getSnapshot()
+              .state.bunny.messages.some(
+                (m) =>
+                  m.kind === 'assistant' &&
+                  msgText(m).includes('G4-SURVIVING-DONE'),
+              ),
           'clean item after folder revocation',
           15_000,
         );
         await server.engine.waitForIdle();
-        assert.equal(revokedItemExecuted, 0, 'Revoked-folder queued item must NEVER execute');
+        assert.equal(
+          revokedItemExecuted,
+          0,
+          'Revoked-folder queued item must NEVER execute',
+        );
 
         // 4A: Approval pause — trigger a real `permission.ask` on MiniApp turn (`bash`), enqueue Q_AFTER_APPROVAL,
         // verify Q_AFTER_APPROVAL stays queued until user approves, then auto-drains cleanly!
@@ -1906,7 +2144,11 @@ export async function runW2QueueVerification(): Promise<void> {
           headers: authHeaders(server.ownerToken, server.port),
           body: JSON.stringify({ mode: 'default' }),
         });
-        assert.equal(setModeRes.status, 200, `set permission mode failed: ${setModeRes.status} ${setModeRes.body}`);
+        assert.equal(
+          setModeRes.status,
+          200,
+          `set permission mode failed: ${setModeRes.status} ${setModeRes.body}`,
+        );
         const rules0 = (
           await rawHttpRequest({
             port: server.port,
@@ -1926,7 +2168,11 @@ export async function runW2QueueVerification(): Promise<void> {
             rule: { effect: 'ask', target: { kind: 'tool', toolName: 'bash' } },
           }),
         });
-        assert.equal(addAskRule.status, 200, `add ask rule failed: ${addAskRule.status} ${addAskRule.body}`);
+        assert.equal(
+          addAskRule.status,
+          200,
+          `add ask rule failed: ${addAskRule.status} ${addAskRule.body}`,
+        );
 
         const permSend = await rawHttpRequest({
           port: server.port,
@@ -1966,7 +2212,8 @@ export async function runW2QueueVerification(): Promise<void> {
               c.state === 'pending' &&
               c.source.kind === 'miniapp' &&
               c.source.appId === 'perm-app',
-          )!;
+          );
+        assert.ok(permCard, 'pending permission card must exist on perm-app');
 
         // Enqueue Q_AFTER_APPROVAL while waiting on approval!
         const qDuringPerm = await rawHttpRequest({
@@ -1986,7 +2233,11 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Confirm queued item stays paused and does NOT execute while approval card is still pending.
         await new Promise((r) => setTimeout(r, 250));
-        assert.equal(afterPermExec, 0, 'Queued item must NOT run while approval card is pending');
+        assert.equal(
+          afterPermExec,
+          0,
+          'Queued item must NOT run while approval card is pending',
+        );
         const permQueueBeforeReply = (
           await rawHttpRequest({
             port: server.port,
@@ -2013,8 +2264,13 @@ export async function runW2QueueVerification(): Promise<void> {
         await waitUntil(
           () =>
             afterPermExec === 1 &&
-            (server.engine.getSnapshot().state.details['perm-app']?.messages ?? []).some(
-              (m) => m.kind === 'assistant' && msgText(m).includes('G4-AFTER-APPROVAL-DRAINED'),
+            (
+              server.engine.getSnapshot().state.details['perm-app']?.messages ??
+              []
+            ).some(
+              (m) =>
+                m.kind === 'assistant' &&
+                msgText(m).includes('G4-AFTER-APPROVAL-DRAINED'),
             ),
           'auto-drain after approval card answered',
           15_000,
@@ -2023,14 +2279,39 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // 4C: Turn-over MUST NOT delete non-user (`background-task` / `communication`) queued items,
         // and user `reorderQueue` MUST preserve coexisting non-user queued items!
-        const origListQ = host.cliService.listQueueMessages.bind(host.cliService);
+        const origListQ = host.cliService.listQueueMessages.bind(
+          host.cliService,
+        );
         const origReorderQ = host.cliService.reorderQueue.bind(host.cliService);
-        const origDeleteQ = host.cliService.deleteQueueItem.bind(host.cliService);
+        const origDeleteQ = host.cliService.deleteQueueItem.bind(
+          host.cliService,
+        );
 
         const syntheticItems = [
-          { itemId: 'api-item-1', sessionId: bunnyRoot.mainSessionId, status: 'queued', source: 'api', content: 'API-1', createdAt: Date.now() },
-          { itemId: 'bg-sys-item-1', sessionId: bunnyRoot.mainSessionId, status: 'queued', source: 'background-task', content: 'SYS-BG-DO-NOT-DELETE', createdAt: Date.now() + 1 },
-          { itemId: 'api-item-2', sessionId: bunnyRoot.mainSessionId, status: 'queued', source: 'api', content: 'API-2', createdAt: Date.now() + 2 },
+          {
+            itemId: 'api-item-1',
+            sessionId: bunnyRoot.mainSessionId,
+            status: 'queued',
+            source: 'api',
+            content: 'API-1',
+            createdAt: Date.now(),
+          },
+          {
+            itemId: 'bg-sys-item-1',
+            sessionId: bunnyRoot.mainSessionId,
+            status: 'queued',
+            source: 'background-task',
+            content: 'SYS-BG-DO-NOT-DELETE',
+            createdAt: Date.now() + 1,
+          },
+          {
+            itemId: 'api-item-2',
+            sessionId: bunnyRoot.mainSessionId,
+            status: 'queued',
+            source: 'api',
+            content: 'API-2',
+            createdAt: Date.now() + 2,
+          },
         ];
         let capturedUpstreamReorder: string[] | undefined;
         const deletedUpstreamIds: string[] = [];
@@ -2052,7 +2333,11 @@ export async function runW2QueueVerification(): Promise<void> {
             syntheticItems.splice(
               0,
               syntheticItems.length,
-              ...req.itemIds.map((id) => byId.get(id)!),
+              ...req.itemIds.map((id) => {
+                const found = byId.get(id);
+                assert.ok(found, `synthetic item ${id} must exist`);
+                return found;
+              }),
             );
             return { items: syntheticItems.map((i) => ({ ...i })) };
           }
@@ -2061,7 +2346,9 @@ export async function runW2QueueVerification(): Promise<void> {
         host.cliService.deleteQueueItem = async (req) => {
           if (req.id === bunnyRoot.mainSessionId) {
             deletedUpstreamIds.push(req.itemId);
-            const idx = syntheticItems.findIndex((i) => i.itemId === req.itemId);
+            const idx = syntheticItems.findIndex(
+              (i) => i.itemId === req.itemId,
+            );
             if (idx >= 0) syntheticItems.splice(idx, 1);
             return {};
           }
@@ -2108,9 +2395,16 @@ export async function runW2QueueVerification(): Promise<void> {
             method: 'DELETE',
             path: '/v1/conversations/bunny/queue/bg-sys-item-1',
             headers: authHeaders(server.ownerToken, server.port),
-            body: JSON.stringify({ expectedRevision: reorderWithSys.json<ConversationQueue>().revision }),
+            body: JSON.stringify({
+              expectedRevision:
+                reorderWithSys.json<ConversationQueue>().revision,
+            }),
           });
-          assert.equal(delSys.status, 404, 'User delete must never delete non-api queue items');
+          assert.equal(
+            delSys.status,
+            404,
+            'User delete must never delete non-api queue items',
+          );
 
           // Turn-over Bunny -> MUST delete ONLY `api-item-2` and `api-item-1`, NEVER `bg-sys-item-1`!
           const prep = (
@@ -2149,7 +2443,9 @@ export async function runW2QueueVerification(): Promise<void> {
       } finally {
         await server.close();
       }
-      pass('Group 4: Approval pause, folder auth revocation cancellation & turn-over non-user queue preservation verified');
+      pass(
+        'Group 4: Approval pause, folder auth revocation cancellation & turn-over non-user queue preservation verified',
+      );
     }
 
     // =========================================================================
@@ -2211,7 +2507,10 @@ export async function runW2QueueVerification(): Promise<void> {
           if (isBunny && role === 'tool') return { text: 'Delivered.' };
           if (latest.includes('G5-STOP-TARGET')) {
             tStopStarted.resolve();
-            return { ...bunnyOrPlainReply(isBunny, 'SHOULD-BE-ABORTED'), waitBeforeFinish: tStopGate.promise };
+            return {
+              ...bunnyOrPlainReply(isBunny, 'SHOULD-BE-ABORTED'),
+              waitBeforeFinish: tStopGate.promise,
+            };
           }
           if (latest.includes('G5-SURVIVE-RESTART-ITEM')) {
             surviveRanPrematurely += 1;
@@ -2266,7 +2565,11 @@ export async function runW2QueueVerification(): Promise<void> {
         await server1.engine.waitForIdle();
         await new Promise((r) => setTimeout(r, 200));
 
-        assert.equal(surviveRanPrematurely, 0, 'stopCurrent must NOT auto-drain paused queued items');
+        assert.equal(
+          surviveRanPrematurely,
+          0,
+          'stopCurrent must NOT auto-drain paused queued items',
+        );
         const queueBeforeRestart = (
           await rawHttpRequest({
             port: server1.port,
@@ -2284,20 +2587,27 @@ export async function runW2QueueVerification(): Promise<void> {
       //  (1) `op-g5-completed`: matches `completedTurnId` which ALREADY completed in SQLite (backfill ONCE, zero duplicate!)
       //  (2) `op-g5-unknown`: crashed mid-submit/turn with NO queued item & NO completed reply -> MUST surface UNKNOWN!
       const stateJsonPath = path.join(g5Data, 'state.json');
-      const stateBeforeRestart = JSON.parse(readFileSync(stateJsonPath, 'utf8')) as {
+      const stateBeforeRestart = JSON.parse(
+        readFileSync(stateJsonPath, 'utf8'),
+      ) as {
         bunny: { segmentId: string; messages: ChatMessage[] };
         bunnyProjectedRuntimeTurnIds?: string[];
         bunnyProjectedRuntimeMessageIds?: string[];
       };
       // Remove `completedTurnId` from projected messages/turnIds so reconciliation genuinely backfills it!
-      stateBeforeRestart.bunny.messages = stateBeforeRestart.bunny.messages.filter(
-        (m) => !msgText(m).includes('G5-COMPLETED-BEFORE-CRASH-REPLY'),
-      );
+      stateBeforeRestart.bunny.messages =
+        stateBeforeRestart.bunny.messages.filter(
+          (m) => !msgText(m).includes('G5-COMPLETED-BEFORE-CRASH-REPLY'),
+        );
       stateBeforeRestart.bunnyProjectedRuntimeTurnIds = (
         stateBeforeRestart.bunnyProjectedRuntimeTurnIds ?? []
       ).filter((id) => id !== completedTurnId);
       stateBeforeRestart.bunnyProjectedRuntimeMessageIds = [];
-      writeFileSync(stateJsonPath, JSON.stringify(stateBeforeRestart, null, 2), 'utf8');
+      writeFileSync(
+        stateJsonPath,
+        JSON.stringify(stateBeforeRestart, null, 2),
+        'utf8',
+      );
 
       const metaPath = path.join(g5Data, 'private-queue-meta.json');
       const metaRaw = JSON.parse(readFileSync(metaPath, 'utf8')) as {
@@ -2370,7 +2680,10 @@ export async function runW2QueueVerification(): Promise<void> {
           [savedQueuedId],
           'Native queued item must survive stop + restart intact',
         );
-        assert.equal(queueAfterRestart.messages[0]?.text, 'G5-SURVIVE-RESTART-ITEM');
+        assert.equal(
+          queueAfterRestart.messages[0]?.text,
+          'G5-SURVIVE-RESTART-ITEM',
+        );
         assert.equal(
           queueAfterRestart.revision,
           revisionBeforeRestart,
@@ -2383,7 +2696,11 @@ export async function runW2QueueVerification(): Promise<void> {
           headers: authHeaders(server2.ownerToken, server2.port),
           body: JSON.stringify({
             expectedRevision: revisionBeforeRestart,
-            content: { text: 'G5-SURVIVE-RESTART-ITEM', attachments: [], folders: [] },
+            content: {
+              text: 'G5-SURVIVE-RESTART-ITEM',
+              attachments: [],
+              folders: [],
+            },
           }),
         });
         assert.equal(
@@ -2395,7 +2712,9 @@ export async function runW2QueueVerification(): Promise<void> {
         // 2. Confirmed completed pre-crash turn was backfilled ONCE (zero duplicate history).
         const snap2 = server2.engine.getSnapshot().state.bunny;
         const backfilledReplies = snap2.messages.filter(
-          (m) => m.kind === 'assistant' && msgText(m).includes('G5-COMPLETED-BEFORE-CRASH-REPLY'),
+          (m) =>
+            m.kind === 'assistant' &&
+            msgText(m).includes('G5-COMPLETED-BEFORE-CRASH-REPLY'),
         );
         assert.equal(
           backfilledReplies.length,
@@ -2441,15 +2760,23 @@ export async function runW2QueueVerification(): Promise<void> {
             folders: [],
           }),
         });
-        assert.equal(keepRes.status, 200, `keep-and-resume send failed: ${keepRes.status} ${keepRes.body}`);
+        assert.equal(
+          keepRes.status,
+          200,
+          `keep-and-resume send failed: ${keepRes.status} ${keepRes.body}`,
+        );
 
         await waitUntil(
           () =>
             resumeKeepExecuted === 1 &&
             surviveAfterResumeExecuted === 1 &&
-            server2.engine.getSnapshot().state.bunny.messages.some(
-              (m) => m.kind === 'assistant' && msgText(m).includes('G5-SURVIVE-DRAINED-AFTER-RESTART'),
-            ),
+            server2.engine
+              .getSnapshot()
+              .state.bunny.messages.some(
+                (m) =>
+                  m.kind === 'assistant' &&
+                  msgText(m).includes('G5-SURVIVE-DRAINED-AFTER-RESTART'),
+              ),
           'keep-and-resume + surviving queued item drained',
           20_000,
         );
@@ -2470,13 +2797,21 @@ export async function runW2QueueVerification(): Promise<void> {
         const unknownCount = server3.engine
           .getSnapshot()
           .state.bunny.messages.filter(
-            (m) => m.kind === 'notice' && m.text.includes('G5-CRASHED-UNCONFIRMED-REQUEST'),
+            (m) =>
+              m.kind === 'notice' &&
+              m.text.includes('G5-CRASHED-UNCONFIRMED-REQUEST'),
           ).length;
-        assert.equal(unknownCount, 1, 'Reconciled unknown notice must NOT duplicate across restarts');
+        assert.equal(
+          unknownCount,
+          1,
+          'Reconciled unknown notice must NOT duplicate across restarts',
+        );
       } finally {
         await server3.close();
       }
-      pass('Group 5: Stop pause, restart survival, pausedQueueAction resume & crash unknown-state reconciliation verified');
+      pass(
+        'Group 5: Stop pause, restart survival, pausedQueueAction resume & crash unknown-state reconciliation verified',
+      );
     }
 
     // =========================================================================
@@ -2504,7 +2839,8 @@ export async function runW2QueueVerification(): Promise<void> {
       try {
         const host = server.engine.getLiveRuntimeHost();
         assert.ok(host);
-        const bunnySessionId = (await host.cliService.getBunnyRoot()).mainSessionId;
+        const bunnySessionId = (await host.cliService.getBunnyRoot())
+          .mainSessionId;
 
         mockLlm.setHandler(async (req) => {
           const isBunny = req.toolNames.includes('send_to_user');
@@ -2513,11 +2849,17 @@ export async function runW2QueueVerification(): Promise<void> {
           if (isBunny && role === 'tool') return { text: 'Delivered.' };
           if (latest.includes('G6-SHARED-REQ-BUNNY')) {
             bHoldStarted.resolve();
-            return { ...bunnyOrPlainReply(true, 'G6-BUNNY-DONE'), waitBeforeFinish: bHoldGate.promise };
+            return {
+              ...bunnyOrPlainReply(true, 'G6-BUNNY-DONE'),
+              waitBeforeFinish: bHoldGate.promise,
+            };
           }
           if (latest.includes('G6-SHARED-REQ-MINI')) {
             mHoldStarted.resolve();
-            return { text: 'G6-MINI-DONE', waitBeforeFinish: mHoldGate.promise };
+            return {
+              text: 'G6-MINI-DONE',
+              waitBeforeFinish: mHoldGate.promise,
+            };
           }
           return bunnyOrPlainReply(isBunny, 'G6-OK');
         });
@@ -2562,11 +2904,15 @@ export async function runW2QueueVerification(): Promise<void> {
           readFileSync(path.join(g6Data, 'private-queue-meta.json'), 'utf8'),
         ) as { inFlight?: Record<string, unknown> };
         assert.ok(
-          metaDuringBoth.inFlight?.[buildInFlightOpId('bunny', 'g6-shared-req-id')],
+          metaDuringBoth.inFlight?.[
+            buildInFlightOpId('bunny', 'g6-shared-req-id')
+          ],
           'Bunny inFlight record must be scoped by collision-free conversationId key',
         );
         assert.ok(
-          metaDuringBoth.inFlight?.[buildInFlightOpId('miniapp:g6-iso', 'g6-shared-req-id')],
+          metaDuringBoth.inFlight?.[
+            buildInFlightOpId('miniapp:g6-iso', 'g6-shared-req-id')
+          ],
           'MiniApp inFlight record must be scoped by collision-free conversationId key without colliding with Bunny',
         );
 
@@ -2574,7 +2920,10 @@ export async function runW2QueueVerification(): Promise<void> {
         // AND clear its inFlightOpId cleanly!
         const origSteer = host.cliService.steer.bind(host.cliService);
         host.cliService.steer = (async () => {
-          const err = new Error('Session is read-only') as Error & { key?: string; status?: number };
+          const err = new Error('Session is read-only') as Error & {
+            key?: string;
+            status?: number;
+          };
           err.key = 'READ_ONLY_SESSION';
           err.status = 409;
           throw err;
@@ -2602,7 +2951,9 @@ export async function runW2QueueVerification(): Promise<void> {
             readFileSync(path.join(g6Data, 'private-queue-meta.json'), 'utf8'),
           ) as { inFlight?: Record<string, unknown> };
           assert.equal(
-            metaAfterSteer4xx.inFlight?.[buildInFlightOpId('bunny', 'g6-steer-4xx-req')],
+            metaAfterSteer4xx.inFlight?.[
+              buildInFlightOpId('bunny', 'g6-steer-4xx-req')
+            ],
             undefined,
             'Deterministic 4xx steer rejection must clear inFlightOpId so restart never raises false UNKNOWN',
           );
@@ -2613,12 +2964,19 @@ export async function runW2QueueVerification(): Promise<void> {
         // Release both turns cleanly.
         bHoldGate.resolve();
         mHoldGate.resolve();
-        await withTimeout(server.engine.waitForIdle(), 'G6 waitForIdle after concurrent turns');
+        await withTimeout(
+          server.engine.waitForIdle(),
+          'G6 waitForIdle after concurrent turns',
+        );
 
         // P1-4: Missing `createdAt` on an upstream item without metadata must NOT churn revision
         // or cause 409 QUEUE_REVISION_CONFLICT across repeated GET /queue + PATCH!
-        const origListQ = host.cliService.listQueueMessages.bind(host.cliService);
-        const origUpdateQ = host.cliService.updateQueueItem.bind(host.cliService);
+        const origListQ = host.cliService.listQueueMessages.bind(
+          host.cliService,
+        );
+        const origUpdateQ = host.cliService.updateQueueItem.bind(
+          host.cliService,
+        );
         const noTimestampItems = [
           {
             itemId: 'g6-no-ts-item',
@@ -2640,8 +2998,10 @@ export async function runW2QueueVerification(): Promise<void> {
         }) as typeof host.cliService.listQueueMessages;
         host.cliService.updateQueueItem = (async (req) => {
           if (req.id === bunnySessionId && req.itemId === 'g6-no-ts-item') {
-            noTimestampItems[0]!.content = req.content ?? noTimestampItems[0]!.content;
-            return { item: { ...noTimestampItems[0]! } };
+            const firstItem = noTimestampItems[0];
+            assert.ok(firstItem, 'g6-no-ts-item must exist');
+            firstItem.content = req.content ?? firstItem.content;
+            return { item: { ...firstItem } };
           }
           return origUpdateQ(req);
         }) as typeof host.cliService.updateQueueItem;
@@ -2668,7 +3028,10 @@ export async function runW2QueueVerification(): Promise<void> {
             read1.revision,
             'Missing createdAt fallback must be deterministic and never churn revision across reads',
           );
-          assert.equal(read2.messages[0]?.enqueuedAt, read1.messages[0]?.enqueuedAt);
+          assert.equal(
+            read2.messages[0]?.enqueuedAt,
+            read1.messages[0]?.enqueuedAt,
+          );
           const patchNoTs = await rawHttpRequest({
             port: server.port,
             method: 'PATCH',
@@ -2676,7 +3039,11 @@ export async function runW2QueueVerification(): Promise<void> {
             headers: authHeaders(server.ownerToken, server.port),
             body: JSON.stringify({
               expectedRevision: read2.revision,
-              content: { text: 'G6-PATCHED-STABLY', attachments: [], folders: [] },
+              content: {
+                text: 'G6-PATCHED-STABLY',
+                attachments: [],
+                folders: [],
+              },
             }),
           });
           assert.equal(
@@ -2692,7 +3059,9 @@ export async function runW2QueueVerification(): Promise<void> {
         // P1-1 / Margo INFO #3: Gated turn-over holds `turnOverInProgressByKey` BEFORE segment switches.
         // Inject `session.start` while turn-over is paused, verify `resumeSession` is NOT called,
         // then complete the segment flip and confirm `resumeSession` was NEVER called and `waitForIdle()` resolves!
-        const origCompaction = host.cliService.requestCompaction.bind(host.cliService);
+        const origCompaction = host.cliService.requestCompaction.bind(
+          host.cliService,
+        );
         const origResume = host.cliService.resumeSession.bind(host.cliService);
         const turnOverPaused = createDeferred();
         const turnOverRelease = createDeferred();
@@ -2722,7 +3091,10 @@ export async function runW2QueueVerification(): Promise<void> {
             headers: authHeaders(server.ownerToken, server.port),
             body: JSON.stringify({ confirmationId: prepFlip.confirmationId }),
           });
-          await withTimeout(turnOverPaused.promise, 'G6 turn-over to pause inside requestCompaction');
+          await withTimeout(
+            turnOverPaused.promise,
+            'G6 turn-over to pause inside requestCompaction',
+          );
           await server.engine.handleRuntimeGlobalEvent({
             type: 'session.start',
             payload: {
@@ -2740,7 +3112,11 @@ export async function runW2QueueVerification(): Promise<void> {
           );
           turnOverRelease.resolve();
           const flipRes = await flipPromise;
-          assert.equal(flipRes.status, 200, `Gated turn-over failed: ${flipRes.body}`);
+          assert.equal(
+            flipRes.status,
+            200,
+            `Gated turn-over failed: ${flipRes.body}`,
+          );
           await withTimeout(
             server.engine.waitForIdle(),
             'P1-1 waitForIdle must NOT hang after early observer exit on segment change',
@@ -2759,7 +3135,9 @@ export async function runW2QueueVerification(): Promise<void> {
 
         // Margo P1 #2: Concurrent `POST /stop` while `enqueueMessage` holds the conversation lock
         // and triggers `session.start` (`queued-drain`) MUST NOT deadlock!
-        const origEnqueue = host.cliService.enqueueMessage.bind(host.cliService);
+        const origEnqueue = host.cliService.enqueueMessage.bind(
+          host.cliService,
+        );
         const enqEntered = createDeferred();
         const enqRelease = createDeferred();
         host.cliService.enqueueMessage = (async (req) => {
@@ -2781,7 +3159,10 @@ export async function runW2QueueVerification(): Promise<void> {
               folders: [],
             }),
           });
-          await withTimeout(enqEntered.promise, 'P1 #2 enqueueMessage to enter');
+          await withTimeout(
+            enqEntered.promise,
+            'P1 #2 enqueueMessage to enter',
+          );
           // Fire `session.start` (`queued-drain`) AND concurrent `POST /stop` while enqueue holds lock!
           await server.engine.handleRuntimeGlobalEvent({
             type: 'session.start',
@@ -2805,9 +3186,21 @@ export async function runW2QueueVerification(): Promise<void> {
             'P1 #2 concurrent enqueue + queued-drain observer + stop must complete without deadlock',
             10_000,
           );
-          assert.equal(enqOutcome.status, 200, `P1 #2 enqueue failed: ${enqOutcome.body}`);
-          assert.equal(stopOutcome.status, 204, `P1 #2 stop failed: ${stopOutcome.body}`);
-          await withTimeout(server.engine.waitForIdle(), 'P1 #2 waitForIdle after stop', 10_000);
+          assert.equal(
+            enqOutcome.status,
+            200,
+            `P1 #2 enqueue failed: ${enqOutcome.body}`,
+          );
+          assert.equal(
+            stopOutcome.status,
+            204,
+            `P1 #2 stop failed: ${stopOutcome.body}`,
+          );
+          await withTimeout(
+            server.engine.waitForIdle(),
+            'P1 #2 waitForIdle after stop',
+            10_000,
+          );
         } finally {
           host.cliService.enqueueMessage = origEnqueue;
           enqRelease.resolve();
@@ -2822,14 +3215,19 @@ export async function runW2QueueVerification(): Promise<void> {
         const pauseHoldGate = createDeferred();
         mockLlm.setHandler(async (req) => {
           if (lastRole(req.messages) === 'tool') return { text: 'Delivered.' };
-          if (lastUserMessageText(req.messages).includes('G6-P0-HOLD-FOR-PAUSE')) {
+          if (
+            lastUserMessageText(req.messages).includes('G6-P0-HOLD-FOR-PAUSE')
+          ) {
             pauseHoldStarted.resolve();
             return {
               ...bunnyOrPlainReply(true, 'G6-P0-HOLD-DONE'),
               waitBeforeFinish: pauseHoldGate.promise,
             };
           }
-          return bunnyOrPlainReply(req.toolNames.includes('send_to_user'), 'G6-OK');
+          return bunnyOrPlainReply(
+            req.toolNames.includes('send_to_user'),
+            'G6-OK',
+          );
         });
         const holdForPauseRes = await rawHttpRequest({
           port: server.port,
@@ -2882,18 +3280,31 @@ export async function runW2QueueVerification(): Promise<void> {
         });
         assert.equal(stopToPauseRes.status, 204);
         pauseHoldGate.resolve();
-        await withTimeout(server.engine.waitForIdle(), 'G6 P0 waitForIdle after pausing queue', 10_000);
-        const pausedSnap = await host.cliService.listQueueMessages({ id: bunnySessionId });
-        assert.equal(pausedSnap.paused, true, 'Bunny queue must be paused with [A, B] pending');
+        await withTimeout(
+          server.engine.waitForIdle(),
+          'G6 P0 waitForIdle after pausing queue',
+          10_000,
+        );
+        const pausedSnap = await host.cliService.listQueueMessages({
+          id: bunnySessionId,
+        });
+        assert.equal(
+          pausedSnap.paused,
+          true,
+          'Bunny queue must be paused with [A, B] pending',
+        );
         const origDelQ = host.cliService.deleteQueueItem.bind(host.cliService);
-        const segBeforeFailedFlip = server.engine.getSnapshot().state.bunny.segmentId;
+        const segBeforeFailedFlip =
+          server.engine.getSnapshot().state.bunny.segmentId;
         let delCallCount = 0;
         host.cliService.deleteQueueItem = (async (req) => {
           delCallCount += 1;
           if (delCallCount === 1) {
             return origDelQ(req);
           }
-          throw new Error('simulated sqlite busy on 2nd delete during turn-over cleanup');
+          throw new Error(
+            'simulated sqlite busy on 2nd delete during turn-over cleanup',
+          );
         }) as typeof host.cliService.deleteQueueItem;
         try {
           const prepFailFlip = (
@@ -2909,17 +3320,26 @@ export async function runW2QueueVerification(): Promise<void> {
             method: 'POST',
             path: '/v1/conversations/bunny/turn-over',
             headers: authHeaders(server.ownerToken, server.port),
-            body: JSON.stringify({ confirmationId: prepFailFlip.confirmationId }),
+            body: JSON.stringify({
+              confirmationId: prepFailFlip.confirmationId,
+            }),
           });
           const failFlipBody = failFlipRes.json<TurnOverResult>();
-          assert.equal(failFlipBody.status, 'failed', 'Partial queue cleanup failure must fail turn-over');
+          assert.equal(
+            failFlipBody.status,
+            'failed',
+            'Partial queue cleanup failure must fail turn-over',
+          );
           assert.equal(failFlipBody.code, 'reset-failed');
           assert.equal(
             server.engine.getSnapshot().state.bunny.segmentId,
             segBeforeFailedFlip,
             'Segment must stay preserved when queue cleanup fails partially',
           );
-          assert.ok(delCallCount >= 2, 'Test must exercise deleting item A before failing on item B');
+          assert.ok(
+            delCallCount >= 2,
+            'Test must exercise deleting item A before failing on item B',
+          );
         } finally {
           host.cliService.deleteQueueItem = origDelQ;
         }
@@ -2943,14 +3363,23 @@ export async function runW2QueueVerification(): Promise<void> {
         // Margo Round 3 P0 (`0fb57c36176c` recheck): an unattributed previously-projected item
         // transiently omitted from pass-0 `listQueueMessages` MUST be fetched via `getQueueItem`
         // BEFORE deletion so if a subsequent item's delete fails, it is ALSO faithfully restored!
-        const restoredItemA = qAfterPartialFail.messages.find((m) => m.text === 'G6-P0-ROLLBACK-A');
-        const restoredItemB = qAfterPartialFail.messages.find((m) => m.text === 'G6-P0-ROLLBACK-B');
+        const restoredItemA = qAfterPartialFail.messages.find(
+          (m) => m.text === 'G6-P0-ROLLBACK-A',
+        );
+        const restoredItemB = qAfterPartialFail.messages.find(
+          (m) => m.text === 'G6-P0-ROLLBACK-B',
+        );
         assert.ok(restoredItemA && restoredItemB);
-        const g6NativeQueue = (server.engine as unknown as { nativeQueue: NativeQueueProjectionStore })
-          .nativeQueue;
+        const g6NativeQueue = (
+          server.engine as unknown as {
+            nativeQueue: NativeQueueProjectionStore;
+          }
+        ).nativeQueue;
         g6NativeQueue.deleteItemMeta(restoredItemA.id);
         g6NativeQueue.deleteItemMeta(restoredItemB.id);
-        const origListForP0Recheck = host.cliService.listQueueMessages.bind(host.cliService);
+        const origListForP0Recheck = host.cliService.listQueueMessages.bind(
+          host.cliService,
+        );
         let p0ListPass = 0;
         let p0DelCount = 0;
         host.cliService.listQueueMessages = (async (req) => {
@@ -2971,7 +3400,9 @@ export async function runW2QueueVerification(): Promise<void> {
           if (req.itemId === restoredItemA.id) {
             return origDelQ(req);
           }
-          throw new Error('simulated sqlite busy after deleting unattributed omitted item A');
+          throw new Error(
+            'simulated sqlite busy after deleting unattributed omitted item A',
+          );
         }) as typeof host.cliService.deleteQueueItem;
         try {
           const prepUnattr = (
@@ -2988,7 +3419,9 @@ export async function runW2QueueVerification(): Promise<void> {
               method: 'POST',
               path: '/v1/conversations/bunny/turn-over',
               headers: authHeaders(server.ownerToken, server.port),
-              body: JSON.stringify({ confirmationId: prepUnattr.confirmationId }),
+              body: JSON.stringify({
+                confirmationId: prepUnattr.confirmationId,
+              }),
             })
           ).json<TurnOverResult>();
           assert.equal(failUnattr.status, 'failed');
@@ -3040,14 +3473,19 @@ export async function runW2QueueVerification(): Promise<void> {
         const abortFailGate = createDeferred();
         mockLlm.setHandler(async (req) => {
           if (lastRole(req.messages) === 'tool') return { text: 'Delivered.' };
-          if (lastUserMessageText(req.messages).includes('G6-ABORT-FAIL-TURNOVER')) {
+          if (
+            lastUserMessageText(req.messages).includes('G6-ABORT-FAIL-TURNOVER')
+          ) {
             abortFailStarted.resolve();
             return {
               ...bunnyOrPlainReply(true, 'G6-ABORT-FAIL-DONE'),
               waitBeforeFinish: abortFailGate.promise,
             };
           }
-          return bunnyOrPlainReply(req.toolNames.includes('send_to_user'), 'G6-OK');
+          return bunnyOrPlainReply(
+            req.toolNames.includes('send_to_user'),
+            'G6-OK',
+          );
         });
         const abortFailSend = await rawHttpRequest({
           port: server.port,
@@ -3063,10 +3501,18 @@ export async function runW2QueueVerification(): Promise<void> {
           }),
         });
         assert.equal(abortFailSend.status, 200);
-        await withTimeout(abortFailStarted.promise, 'G6 abort-fail turn to start');
-        const origAbortSess = host.cliService.abortSession.bind(host.cliService);
-        const segBeforeAbortFail = server.engine.getSnapshot().state.bunny.segmentId;
-        host.cliService.abortSession = (async () => ({ success: false })) as typeof host.cliService.abortSession;
+        await withTimeout(
+          abortFailStarted.promise,
+          'G6 abort-fail turn to start',
+        );
+        const origAbortSess = host.cliService.abortSession.bind(
+          host.cliService,
+        );
+        const segBeforeAbortFail =
+          server.engine.getSnapshot().state.bunny.segmentId;
+        host.cliService.abortSession = (async () => ({
+          success: false,
+        })) as typeof host.cliService.abortSession;
         try {
           await assert.rejects(
             () => server.engine.turnOverBunny('manual'),
@@ -3082,13 +3528,19 @@ export async function runW2QueueVerification(): Promise<void> {
             readFileSync(path.join(g6Data, 'private-queue-meta.json'), 'utf8'),
           ) as { inFlight?: Record<string, unknown> };
           assert.ok(
-            metaAfterAbortFail.inFlight?.[buildInFlightOpId('bunny', 'g6-abort-fail-req')],
+            metaAfterAbortFail.inFlight?.[
+              buildInFlightOpId('bunny', 'g6-abort-fail-req')
+            ],
             'Failed session_leave abort must preserve inFlight reconciliation record (Margo P1 d3286eb94557)',
           );
         } finally {
           host.cliService.abortSession = origAbortSess;
           abortFailGate.resolve();
-          await withTimeout(server.engine.waitForIdle(), 'G6 waitForIdle after abort-fail test', 10_000);
+          await withTimeout(
+            server.engine.waitForIdle(),
+            'G6 waitForIdle after abort-fail test',
+            10_000,
+          );
         }
 
         // Margo Round 2 + Round 3 P1/P2 unit/store invariants:
@@ -3099,11 +3551,14 @@ export async function runW2QueueVerification(): Promise<void> {
           'Hyphenated conversationId + requestId must never collide in inFlight op IDs (a5a644fbe469)',
         );
         assert.ok(
-          buildInFlightOpId('bunny', 'req-\ud800-surrogate').startsWith('op-req:'),
+          buildInFlightOpId('bunny', 'req-\ud800-surrogate').startsWith(
+            'op-req:',
+          ),
           'Lone UTF-16 surrogate in requestId must NOT throw URIError (a0bb20d85d8e)',
         );
         //  - P1 (`240fd8d218a4`): `repository` kind AND paths containing `]` must be detected & stripped!
-        const repoFolderRaw = '用户正文\n[Folders: my-repo (repository: /home/alice/private-repo)]';
+        const repoFolderRaw =
+          '用户正文\n[Folders: my-repo (repository: /home/alice/private-repo)]';
         assert.equal(
           hasStructuredHostFolderSuffix(repoFolderRaw),
           true,
@@ -3114,7 +3569,8 @@ export async function runW2QueueVerification(): Promise<void> {
           '用户正文',
           'repository folder kind host path must be stripped from public fallback projection (240fd8d218a4)',
         );
-        const bracketPathRaw = '用户正文\n[Folders: docs (folder: /home/alice/project[2026]/docs)]';
+        const bracketPathRaw =
+          '用户正文\n[Folders: docs (folder: /home/alice/project[2026]/docs)]';
         assert.equal(
           hasStructuredHostFolderSuffix(bracketPathRaw),
           true,
@@ -3134,13 +3590,15 @@ export async function runW2QueueVerification(): Promise<void> {
           '用户正文',
           'Multi-line [Folders: ...] with newline in folder name must NEVER leak host path',
         );
-        const proseWithMarkers = '请解释 [Folders: 示例] 和 [Attachments: 说明] 这两段格式';
+        const proseWithMarkers =
+          '请解释 [Folders: 示例] 和 [Attachments: 说明] 这两段格式';
         assert.equal(
           sanitizeFallbackNativeQueueText(proseWithMarkers),
           proseWithMarkers,
           'Mid-body prose mentioning [Folders: or [Attachments: must NEVER be truncated (9239db8cf840 / 1d578db03687)',
         );
-        const proseMultiParaFolders = '说明\n[Folders: 示例]\n请解释 (folder: path)\n[结束]';
+        const proseMultiParaFolders =
+          '说明\n[Folders: 示例]\n请解释 (folder: path)\n[结束]';
         assert.equal(
           hasStructuredHostFolderSuffix(proseMultiParaFolders),
           false,
@@ -3151,7 +3609,8 @@ export async function runW2QueueVerification(): Promise<void> {
           proseMultiParaFolders,
           'Multi-paragraph prose with closed [Folders: ...] line must NOT be truncated (9239db8cf840)',
         );
-        const proseMultiParaAtts = '说明\n[Attachments: a (file)]\n请比较以下内容\n[示例]';
+        const proseMultiParaAtts =
+          '说明\n[Attachments: a (file)]\n请比较以下内容\n[示例]';
         assert.equal(
           sanitizeFallbackNativeQueueText(proseMultiParaAtts),
           proseMultiParaAtts,
@@ -3163,53 +3622,88 @@ export async function runW2QueueVerification(): Promise<void> {
           'Ordinary prose mentioning [Folders: must NOT trigger unattributed folder revocation (9239db8cf840)',
         );
         assert.equal(
-          hasStructuredHostFolderSuffix('正文\n[Folders: docs (folder: /secret/docs)]'),
+          hasStructuredHostFolderSuffix(
+            '正文\n[Folders: docs (folder: /secret/docs)]',
+          ),
           true,
           'Trailing structured host [Folders: ... (folder: path)] block must be detected',
         );
         //  - Verified review prefix stripping including multi-line custom instructions (`e322205a25e1`)
         assert.equal(
-          sanitizeFallbackNativeQueueText('[Code Review Request: local_changes]\n\nCheck diff', {
-            hasReviewRequest: true,
-          }),
+          sanitizeFallbackNativeQueueText(
+            '[Code Review Request: local_changes]\n\nCheck diff',
+            {
+              hasReviewRequest: true,
+            },
+          ),
           'Check diff',
           'Fallback projection must strip host review prefix when item.reviewRequest is present (e322205a25e1)',
         );
         assert.equal(
-          sanitizeFallbackNativeQueueText('[Code Review Request: line1\nline2]\n\nCheck diff', {
-            hasReviewRequest: true,
-          }),
+          sanitizeFallbackNativeQueueText(
+            '[Code Review Request: line1\nline2]\n\nCheck diff',
+            {
+              hasReviewRequest: true,
+            },
+          ),
           'Check diff',
           'Fallback projection must strip multi-line custom review prefix when item.reviewRequest is present (e322205a25e1)',
         );
         assert.equal(
-          sanitizeFallbackNativeQueueText('[Code Review Request: local_changes]\n\nCheck diff', {
-            hasReviewRequest: false,
-          }),
+          sanitizeFallbackNativeQueueText(
+            '[Code Review Request: local_changes]\n\nCheck diff',
+            {
+              hasReviewRequest: false,
+            },
+          ),
           '[Code Review Request: local_changes]\n\nCheck diff',
           'Fallback projection must keep literal text when item.reviewRequest is absent',
         );
         //  - Attachment signature parity (`224bd30e4034`)
         const sigInputA = computeAttachmentSignatureFromInputs([
           {
-            meta: { attachmentType: 'file', fileName: 'spec.pdf', mimeType: 'application/pdf', sizeBytes: 123 },
-            local: { filePath: '/tmp/dir1/spec.pdf', desktopPath: '/tmp/dir1/spec.pdf' },
+            meta: {
+              attachmentType: 'file',
+              fileName: 'spec.pdf',
+              mimeType: 'application/pdf',
+              sizeBytes: 123,
+            },
+            local: {
+              filePath: '/tmp/dir1/spec.pdf',
+              desktopPath: '/tmp/dir1/spec.pdf',
+            },
           },
         ]);
         const sigUpstreamA = computeAttachmentSignatureFromUpstream([
           {
-            meta: { attachmentType: 'file', fileName: 'spec.pdf', mimeType: 'application/pdf' },
+            meta: {
+              attachmentType: 'file',
+              fileName: 'spec.pdf',
+              mimeType: 'application/pdf',
+            },
             local: { filePath: '/tmp/dir1/spec.pdf' },
           },
         ]);
         const sigUpstreamB = computeAttachmentSignatureFromUpstream([
           {
-            meta: { attachmentType: 'file', fileName: 'spec.pdf', mimeType: 'application/pdf' },
+            meta: {
+              attachmentType: 'file',
+              fileName: 'spec.pdf',
+              mimeType: 'application/pdf',
+            },
             local: { filePath: '/tmp/dir2/spec.pdf' },
           },
         ]);
-        assert.equal(sigInputA, sigUpstreamA, 'AttachmentInput and AttachmentView signatures must match 1-to-1');
-        assert.notEqual(sigInputA, sigUpstreamB, 'Different attachment paths with identical name/mime must be distinguished');
+        assert.equal(
+          sigInputA,
+          sigUpstreamA,
+          'AttachmentInput and AttachmentView signatures must match 1-to-1',
+        );
+        assert.notEqual(
+          sigInputA,
+          sigUpstreamB,
+          'Different attachment paths with identical name/mime must be distinguished',
+        );
 
         //  - Store invariants: rollback (`P2 #19`), loadDegraded guard (`208dc6df0ab8`),
         //    outer-key mismatch rejection (`97576e446bd0`), 500-cap self-eviction guard (`818f7f46912e`),
@@ -3264,15 +3758,21 @@ export async function runW2QueueVerification(): Promise<void> {
         );
 
         // `0f77e10cc5db`: per-conversation blockedUnknownRequests survives 250 unknown ops in another conversation!
-        store.markReconciledUnknown(buildInFlightOpId('bunny', 'u-bunny-keep'), {
-          conversationId: 'bunny',
-          requestId: 'u-bunny-keep',
-        });
+        store.markReconciledUnknown(
+          buildInFlightOpId('bunny', 'u-bunny-keep'),
+          {
+            conversationId: 'bunny',
+            requestId: 'u-bunny-keep',
+          },
+        );
         for (let i = 0; i < 250; i += 1) {
-          store.markReconciledUnknown(buildInFlightOpId('miniapp:noisy', `u-noisy-${i}`), {
-            conversationId: 'miniapp:noisy',
-            requestId: `u-noisy-${i}`,
-          });
+          store.markReconciledUnknown(
+            buildInFlightOpId('miniapp:noisy', `u-noisy-${i}`),
+            {
+              conversationId: 'miniapp:noisy',
+              requestId: `u-noisy-${i}`,
+            },
+          );
         }
         assert.equal(
           store.hasBlockedUnknownRequest('bunny', 'u-bunny-keep'),
@@ -3283,17 +3783,37 @@ export async function runW2QueueVerification(): Promise<void> {
         // `a52a9fe121ea`: forceBumpOnlyIfRevisionStillSeq must NOT double-bump after concurrent refresh!
         const revStart = store.getRevisionSeq('miniapp:rev-test');
         const firstSync = store.applyUpstreamSnapshot('miniapp:rev-test', [
-          { itemId: 'r1', sessionId: 'sr', status: 'queued', source: 'api', content: 'A', createdAt: 1000 },
+          {
+            itemId: 'r1',
+            sessionId: 'sr',
+            status: 'queued',
+            source: 'api',
+            content: 'A',
+            createdAt: 1000,
+          },
         ]);
         assert.equal(firstSync.changed, true);
         const revAfterEvent = store.getRevisionSeq('miniapp:rev-test');
         assert.equal(revAfterEvent, revStart + 1);
         const secondSync = store.applyUpstreamSnapshot(
           'miniapp:rev-test',
-          [{ itemId: 'r1', sessionId: 'sr', status: 'queued', source: 'api', content: 'A', createdAt: 1000 }],
+          [
+            {
+              itemId: 'r1',
+              sessionId: 'sr',
+              status: 'queued',
+              source: 'api',
+              content: 'A',
+              createdAt: 1000,
+            },
+          ],
           { forceBumpOnlyIfRevisionStillSeq: revStart },
         );
-        assert.equal(secondSync.changed, false, 'Concurrent event refresh already bumped revision -> no double bump (a52a9fe121ea)');
+        assert.equal(
+          secondSync.changed,
+          false,
+          'Concurrent event refresh already bumped revision -> no double bump (a52a9fe121ea)',
+        );
         assert.equal(store.getRevisionSeq('miniapp:rev-test'), revAfterEvent);
 
         // `208dc6df0ab8` + `01ed45b3d0fb` + `db0288a76562`: unreadable existing private-queue-meta.json
@@ -3301,11 +3821,26 @@ export async function runW2QueueVerification(): Promise<void> {
         // allows read-only sanitized projection on non-empty queue!
         const degradedDir = path.join(runRoot, 'g6-degraded-store');
         mkdirSync(degradedDir, { recursive: true });
-        writeFileSync(path.join(degradedDir, 'private-queue-meta.json'), '{corrupted-secret-json', 'utf8');
+        writeFileSync(
+          path.join(degradedDir, 'private-queue-meta.json'),
+          '{corrupted-secret-json',
+          'utf8',
+        );
         const degradedStore = new NativeQueueProjectionStore(degradedDir);
-        assert.equal(degradedStore.isLoadDegraded(), true, 'Corrupted existing meta file must trigger loadDegraded guard (208dc6df0ab8)');
+        assert.equal(
+          degradedStore.isLoadDegraded(),
+          true,
+          'Corrupted existing meta file must trigger loadDegraded guard (208dc6df0ab8)',
+        );
         const degradedRead = degradedStore.applyUpstreamSnapshot('bunny', [
-          { itemId: 'deg-1', sessionId: 'sd', status: 'queued', source: 'api', content: 'VisibleInDegraded', createdAt: 1000 },
+          {
+            itemId: 'deg-1',
+            sessionId: 'sd',
+            status: 'queued',
+            source: 'api',
+            content: 'VisibleInDegraded',
+            createdAt: 1000,
+          },
         ]);
         assert.equal(
           degradedRead.queue.messages[0]?.text,
@@ -3319,7 +3854,8 @@ export async function runW2QueueVerification(): Promise<void> {
             return (
               !msg.includes('corrupted-secret-json') &&
               !msg.includes(degradedDir) &&
-              (err as { code?: string; status?: number }).code === 'QUEUE_META_LOAD_DEGRADED' &&
+              (err as { code?: string; status?: number }).code ===
+                'QUEUE_META_LOAD_DEGRADED' &&
               (err as { status?: number }).status === 503
             );
           },
@@ -3327,7 +3863,10 @@ export async function runW2QueueVerification(): Promise<void> {
         );
 
         // `799c9731964c`: partially corrupted pendingTurnOverClears must enter loadDegraded instead of dropping items!
-        const corruptJournalDir = path.join(runRoot, 'g6-corrupt-journal-store');
+        const corruptJournalDir = path.join(
+          runRoot,
+          'g6-corrupt-journal-store',
+        );
         mkdirSync(corruptJournalDir, { recursive: true });
         writeFileSync(
           path.join(corruptJournalDir, 'private-queue-meta.json'),
@@ -3343,14 +3882,24 @@ export async function runW2QueueVerification(): Promise<void> {
                 sessionId: 's1',
                 segmentId: 'seg-1',
                 at: new Date().toISOString(),
-                deletedItems: [{ originalItemId: 'ok-1', originalIndex: 0, content: 'A', attachments: [] }, { broken: true }],
+                deletedItems: [
+                  {
+                    originalItemId: 'ok-1',
+                    originalIndex: 0,
+                    content: 'A',
+                    attachments: [],
+                  },
+                  { broken: true },
+                ],
               },
             },
             reconciledUnknownIds: [],
           }),
           'utf8',
         );
-        const corruptJournalStore = new NativeQueueProjectionStore(corruptJournalDir);
+        const corruptJournalStore = new NativeQueueProjectionStore(
+          corruptJournalDir,
+        );
         assert.equal(
           corruptJournalStore.isLoadDegraded(),
           true,
@@ -3419,8 +3968,10 @@ export async function runW2QueueVerification(): Promise<void> {
         let g6bBunnySessionId = '';
         let g6bAttRef!: AttachmentRef;
         try {
-          const host1 = s1.engine.getLiveRuntimeHost()!;
-          g6bBunnySessionId = (await host1.cliService.getBunnyRoot()).mainSessionId;
+          const host1 = s1.engine.getLiveRuntimeHost();
+          assert.ok(host1, 'live runtime host must be available on s1');
+          g6bBunnySessionId = (await host1.cliService.getBunnyRoot())
+            .mainSessionId;
 
           const gRes = await rawHttpRequest({
             port: s1.port,
@@ -3442,14 +3993,19 @@ export async function runW2QueueVerification(): Promise<void> {
             body: JSON.stringify({ source: 'picker', paths: [g6bAttPath] }),
           });
           assert.equal(aRes.status, 200);
-          g6bAttRef = aRes.json<AttachmentRef[]>()[0]!;
+          const registeredG6bAtt = aRes.json<AttachmentRef[]>()[0];
+          assert.ok(registeredG6bAtt, 'g6b attachment must register');
+          g6bAttRef = registeredG6bAtt;
 
           mockLlm.setHandler(async (req) => {
             const isBunny = req.toolNames.includes('send_to_user');
             const latest = lastUserMessageText(req.messages);
             if (latest.includes('G6B-HOLD-PAUSE')) {
               directCrashStarted.resolve();
-              return { ...bunnyOrPlainReply(isBunny, 'G6B-NEVER-FINISH'), waitBeforeFinish: directCrashGate.promise };
+              return {
+                ...bunnyOrPlainReply(isBunny, 'G6B-NEVER-FINISH'),
+                waitBeforeFinish: directCrashGate.promise,
+              };
             }
             return bunnyOrPlainReply(isBunny, 'G6B-OK');
           });
@@ -3472,9 +4028,13 @@ export async function runW2QueueVerification(): Promise<void> {
           assert.equal(holdRes.status, 200);
           await withTimeout(directCrashStarted.promise, 'G6B hold turn');
 
-          const g6bMiniSessionId = (
-            await s1.engine.ensureMiniAppHiddenRuntimeSession('g6b-paused')
-          )!.runtimeSessionId;
+          const g6bMiniSession =
+            await s1.engine.ensureMiniAppHiddenRuntimeSession('g6b-paused');
+          assert.ok(
+            g6bMiniSession,
+            'miniapp hidden runtime session must exist for g6b-paused',
+          );
+          const g6bMiniSessionId = g6bMiniSession.runtimeSessionId;
           g6bBunnySessionId = g6bMiniSessionId;
 
           // Enqueue item to test P2 #14 crash-between-updateQueueItem-and-setItemMeta
@@ -3497,7 +4057,9 @@ export async function runW2QueueVerification(): Promise<void> {
           savedEditItemId = enqEdit.message.id;
 
           // Margo P2 #10: Re-granting folder mid-enqueue cancels stale-path item & returns 403!
-          const origEnq1 = host1.cliService.enqueueMessage.bind(host1.cliService);
+          const origEnq1 = host1.cliService.enqueueMessage.bind(
+            host1.cliService,
+          );
           host1.cliService.enqueueMessage = (async (req) => {
             const res = await origEnq1(req);
             // Simulate concurrent folder re-bind to folderB right before enqueue returns!
@@ -3576,7 +4138,10 @@ export async function runW2QueueVerification(): Promise<void> {
             const latest = lastUserMessageText(req.messages);
             if (latest.includes('G6B-DIRECT-CLOSE-MIDTURN')) {
               midTurnStarted.resolve();
-              return { ...bunnyOrPlainReply(isBunny, 'G6B-UNREACHABLE'), waitBeforeFinish: midTurnGate.promise };
+              return {
+                ...bunnyOrPlainReply(isBunny, 'G6B-UNREACHABLE'),
+                waitBeforeFinish: midTurnGate.promise,
+              };
             }
             return bunnyOrPlainReply(isBunny, 'G6B-OK');
           });
@@ -3594,15 +4159,25 @@ export async function runW2QueueVerification(): Promise<void> {
             }),
           });
           assert.equal(directRes.status, 200);
-          await withTimeout(midTurnStarted.promise, 'G6B direct mid-turn to hit mock LLM');
+          await withTimeout(
+            midTurnStarted.promise,
+            'G6B direct mid-turn to hit mock LLM',
+          );
 
           // Close Core WHILE Bunny direct turn is mid-flight (P1 #1 + P1 #3)!
           const preCloseMeta = JSON.parse(
             readFileSync(path.join(g6bData, 'private-queue-meta.json'), 'utf8'),
           ) as { inFlight: Record<string, { turnId?: string }> };
-          const directCloseOpId = buildInFlightOpId('bunny', 'g6b-direct-close-req');
-          directCrashTurnId = preCloseMeta.inFlight[directCloseOpId]?.turnId ?? '';
-          assert.ok(directCrashTurnId, 'Direct send must persist turnId in inFlight');
+          const directCloseOpId = buildInFlightOpId(
+            'bunny',
+            'g6b-direct-close-req',
+          );
+          directCrashTurnId =
+            preCloseMeta.inFlight[directCloseOpId]?.turnId ?? '';
+          assert.ok(
+            directCrashTurnId,
+            'Direct send must persist turnId in inFlight',
+          );
 
           await s1.close();
           midTurnGate.resolve();
@@ -3622,29 +4197,41 @@ export async function runW2QueueVerification(): Promise<void> {
           bunnyProjectedRuntimeTurnIds?: string[];
         };
         assert.ok(
-          !(stateAfterClose.bunnyProjectedRuntimeTurnIds ?? []).includes(directCrashTurnId),
+          !(stateAfterClose.bunnyProjectedRuntimeTurnIds ?? []).includes(
+            directCrashTurnId,
+          ),
           'Direct send closed mid-turn must NOT prematurely persist turnId into bunnyProjectedRuntimeTurnIds (Margo P1 #1)',
         );
-        const metaAfterClosePath = path.join(g6bData, 'private-queue-meta.json');
-        const metaAfterClose = JSON.parse(readFileSync(metaAfterClosePath, 'utf8')) as {
-          items: Record<string, {
-            itemId: string;
-            conversationId: string;
-            sessionId: string;
-            segmentId: string;
-            requestId: string;
-            enqueuedAt: string;
-            text: string;
-            promptContent?: string;
-            attachments: AttachmentRef[];
-            folders: Array<{ id: string; name: string; kind: 'folder' }>;
-            folderGrantGenerations: Record<string, number>;
-          }>;
+        const metaAfterClosePath = path.join(
+          g6bData,
+          'private-queue-meta.json',
+        );
+        const metaAfterClose = JSON.parse(
+          readFileSync(metaAfterClosePath, 'utf8'),
+        ) as {
+          items: Record<
+            string,
+            {
+              itemId: string;
+              conversationId: string;
+              sessionId: string;
+              segmentId: string;
+              requestId: string;
+              enqueuedAt: string;
+              text: string;
+              promptContent?: string;
+              attachments: AttachmentRef[];
+              folders: Array<{ id: string; name: string; kind: 'folder' }>;
+              folderGrantGenerations: Record<string, number>;
+            }
+          >;
           inFlight: Record<string, unknown>;
           pendingEdits?: Record<string, unknown>;
         };
         assert.ok(
-          metaAfterClose.inFlight[buildInFlightOpId('bunny', 'g6b-direct-close-req')],
+          metaAfterClose.inFlight[
+            buildInFlightOpId('bunny', 'g6b-direct-close-req')
+          ],
           'close() mid-turn must preserve inFlight record for restart reconciliation (Margo P1 #3)',
         );
 
@@ -3653,11 +4240,22 @@ export async function runW2QueueVerification(): Promise<void> {
         //  (B) P2 #3 a second crashed request B with identical text `"G6B-SHARED-TEXT"` & NO attachments
         //      submitted BEFORE calling upstream (must NOT falsely match A's queued item!)
         //  (C) P2 #14 crash between `updateQueueItem` and `commitPendingEdit` on `savedEditItemId`
-        const miniSegId = stateAfterClose.details['g6b-paused']!.segmentId;
+        const miniDetailAfterClose = stateAfterClose.details['g6b-paused'];
+        assert.ok(
+          miniDetailAfterClose,
+          'g6b-paused detail must exist in stateAfterClose',
+        );
+        const miniSegId = miniDetailAfterClose.segmentId;
         const savedItemMeta = metaAfterClose.items[savedCrashFolderItemId];
-        assert.ok(savedItemMeta, 'savedCrashFolderItemId meta must exist before crash simulation');
+        assert.ok(
+          savedItemMeta,
+          'savedCrashFolderItemId meta must exist before crash simulation',
+        );
         delete metaAfterClose.items[savedCrashFolderItemId];
-        const crashFolderOpId = buildInFlightOpId('miniapp:g6b-paused', 'g6b-enq-folder-b');
+        const crashFolderOpId = buildInFlightOpId(
+          'miniapp:g6b-paused',
+          'g6b-enq-folder-b',
+        );
         metaAfterClose.inFlight[crashFolderOpId] = {
           id: crashFolderOpId,
           conversationId: 'miniapp:g6b-paused',
@@ -3674,7 +4272,10 @@ export async function runW2QueueVerification(): Promise<void> {
           at: savedItemMeta.enqueuedAt,
           phase: 'submitting',
         };
-        const dupCrashOpId = buildInFlightOpId('miniapp:g6b-paused', 'g6b-duplicate-text-crashed-b');
+        const dupCrashOpId = buildInFlightOpId(
+          'miniapp:g6b-paused',
+          'g6b-duplicate-text-crashed-b',
+        );
         metaAfterClose.inFlight[dupCrashOpId] = {
           id: dupCrashOpId,
           conversationId: 'miniapp:g6b-paused',
@@ -3691,6 +4292,11 @@ export async function runW2QueueVerification(): Promise<void> {
           at: new Date().toISOString(),
           phase: 'submitting',
         };
+        const savedEditItemMeta = metaAfterClose.items[savedEditItemId];
+        assert.ok(
+          savedEditItemMeta,
+          'savedEditItemId meta must exist before crash simulation',
+        );
         metaAfterClose.pendingEdits = {
           ...(metaAfterClose.pendingEdits ?? {}),
           [savedEditItemId]: {
@@ -3699,14 +4305,18 @@ export async function runW2QueueVerification(): Promise<void> {
             sessionId: g6bBunnySessionId,
             nextPromptContent: 'G6B-NEW-PUBLISHED',
             nextMeta: {
-              ...metaAfterClose.items[savedEditItemId]!,
+              ...savedEditItemMeta,
               text: 'G6B-NEW-PUBLISHED',
               promptContent: 'G6B-NEW-PUBLISHED',
             },
             at: new Date().toISOString(),
           },
         };
-        writeFileSync(metaAfterClosePath, JSON.stringify(metaAfterClose, null, 2), 'utf8');
+        writeFileSync(
+          metaAfterClosePath,
+          JSON.stringify(metaAfterClose, null, 2),
+          'utf8',
+        );
 
         // Restart Core on `g6bData` and assert ALL crash reconciliations!
         const s2 = await startCoreServer({
@@ -3718,7 +4328,8 @@ export async function runW2QueueVerification(): Promise<void> {
         });
         try {
           const snap2Bunny = s2.engine.getSnapshot().state.bunny;
-          const snap2Mini = s2.engine.getSnapshot().state.details['g6b-paused']!;
+          const snap2Mini = s2.engine.getSnapshot().state.details['g6b-paused'];
+          assert.ok(snap2Mini, 'g6b-paused detail must exist after restart');
           // 1. P1 #1 + P1 #3: Direct send closed mid-turn surfaced UNKNOWN_EXECUTION_STATUS!
           assert.ok(
             snap2Bunny.messages.some(
@@ -3748,11 +4359,23 @@ export async function runW2QueueVerification(): Promise<void> {
               headers: authHeaders(s2.ownerToken, s2.port),
             })
           ).json<ConversationQueue>();
-          const recoveredA = q2.messages.find((m) => m.id === savedCrashFolderItemId);
+          const recoveredA = q2.messages.find(
+            (m) => m.id === savedCrashFolderItemId,
+          );
           assert.ok(recoveredA, 'Recovered folder item A must remain in queue');
-          assert.equal(recoveredA.attachments[0]?.id, g6bAttRef.id, 'P1 #4 must restore attachment ref');
-          assert.equal(recoveredA.folders[0]?.id, 'f-g6b', 'P1 #4 must restore folder ref');
-          const reconciledEdit = q2.messages.find((m) => m.id === savedEditItemId);
+          assert.equal(
+            recoveredA.attachments[0]?.id,
+            g6bAttRef.id,
+            'P1 #4 must restore attachment ref',
+          );
+          assert.equal(
+            recoveredA.folders[0]?.id,
+            'f-g6b',
+            'P1 #4 must restore folder ref',
+          );
+          const reconciledEdit = q2.messages.find(
+            (m) => m.id === savedEditItemId,
+          );
           assert.equal(
             reconciledEdit?.text,
             'G6B-NEW-PUBLISHED',
@@ -3762,8 +4385,11 @@ export async function runW2QueueVerification(): Promise<void> {
           // 4. P1 #4 + P2 #2: Revoking `f-g6b` MUST find the crash-recovered item A!
           //    First simulate a transient `deleteQueueItem` failure -> must return 502, persist pending cancellation,
           //    and then succeed on retry once upstream recovers!
-          const host2 = s2.engine.getLiveRuntimeHost()!;
-          const origDel2 = host2.cliService.deleteQueueItem.bind(host2.cliService);
+          const host2 = s2.engine.getLiveRuntimeHost();
+          assert.ok(host2, 'live runtime host must be available on s2');
+          const origDel2 = host2.cliService.deleteQueueItem.bind(
+            host2.cliService,
+          );
           host2.cliService.deleteQueueItem = (async () => {
             throw new Error('transient delete error');
           }) as typeof host2.cliService.deleteQueueItem;
@@ -3773,7 +4399,10 @@ export async function runW2QueueVerification(): Promise<void> {
               method: 'PUT',
               path: '/v1/settings',
               headers: authHeaders(s2.ownerToken, s2.port),
-              body: JSON.stringify({ kind: 'revoke-folder', folderId: 'f-g6b' }),
+              body: JSON.stringify({
+                kind: 'revoke-folder',
+                folderId: 'f-g6b',
+              }),
             });
             assert.equal(
               failRevoke.status,
@@ -3818,7 +4447,9 @@ export async function runW2QueueVerification(): Promise<void> {
 
           // 5. P2 #15: Editing an item whose host metadata is missing while raw upstream carries attachments
           //    must refuse empty-array overwrite with 409 QUEUE_ITEM_METADATA_UNAVAILABLE!
-          const origList2 = host2.cliService.listQueueMessages.bind(host2.cliService);
+          const origList2 = host2.cliService.listQueueMessages.bind(
+            host2.cliService,
+          );
           host2.cliService.listQueueMessages = (async (req) => ({
             ...(await origList2(req)),
             items: [
@@ -3850,7 +4481,11 @@ export async function runW2QueueVerification(): Promise<void> {
               headers: authHeaders(s2.ownerToken, s2.port),
               body: JSON.stringify({
                 expectedRevision: qUnattr.revision,
-                content: { text: 'OverwriteDropsAttachment', attachments: [], folders: [] },
+                content: {
+                  text: 'OverwriteDropsAttachment',
+                  attachments: [],
+                  folders: [],
+                },
               }),
             });
             assert.equal(
@@ -3889,19 +4524,31 @@ export async function runW2QueueVerification(): Promise<void> {
               deliveryMode: 'enqueue',
               text: 'G6B-TRANSIENT-LIST-FAIL-FOLDER-ITEM',
               attachments: [],
-              folders: [{ id: 'f-g6b-2', name: 'g6b-folder-2', kind: 'folder' }],
+              folders: [
+                { id: 'f-g6b-2', name: 'g6b-folder-2', kind: 'folder' },
+              ],
             }),
           });
           assert.equal(enqF2Res.status, 200);
-          const f2ItemId = (enqF2Res.json<SendConversationResult>() as { message: { id: string } }).message.id;
+          const f2ItemId = (
+            enqF2Res.json<SendConversationResult>() as {
+              message: { id: string };
+            }
+          ).message.id;
           // Simulate crash between enqueueMessage and setItemMeta by removing itemMeta and putting op back in inFlight!
           const s2EnginePriv = s2.engine as unknown as {
             nativeQueue: NativeQueueProjectionStore;
           };
           const f2Meta = s2EnginePriv.nativeQueue.getItemMeta(f2ItemId);
-          assert.ok(f2Meta, 'f2Meta must exist before transient list fail test');
+          assert.ok(
+            f2Meta,
+            'f2Meta must exist before transient list fail test',
+          );
           s2EnginePriv.nativeQueue.deleteItemMeta(f2ItemId);
-          const f2OpId = buildInFlightOpId('miniapp:g6b-paused', 'g6b-transient-list-fail-req');
+          const f2OpId = buildInFlightOpId(
+            'miniapp:g6b-paused',
+            'g6b-transient-list-fail-req',
+          );
           s2EnginePriv.nativeQueue.recordInFlight({
             id: f2OpId,
             conversationId: 'miniapp:g6b-paused',
@@ -3920,7 +4567,9 @@ export async function runW2QueueVerification(): Promise<void> {
           });
           // Fail listQueueMessages during reconcileNativeQueuesAndInFlightOperations!
           host2.cliService.listQueueMessages = (async () => {
-            throw new Error('transient listQueueMessages failure during startup reconcile');
+            throw new Error(
+              'transient listQueueMessages failure during startup reconcile',
+            );
           }) as typeof host2.cliService.listQueueMessages;
           try {
             await s2.engine.reconcileNativeQueuesAndInFlightOperations(host2);
@@ -3938,7 +4587,10 @@ export async function runW2QueueVerification(): Promise<void> {
             method: 'PUT',
             path: '/v1/settings',
             headers: authHeaders(s2.ownerToken, s2.port),
-            body: JSON.stringify({ kind: 'revoke-folder', folderId: 'f-g6b-2' }),
+            body: JSON.stringify({
+              kind: 'revoke-folder',
+              folderId: 'f-g6b-2',
+            }),
           });
           assert.equal(revokeF2.status, 200);
           const qAfterF2Recover = (
@@ -3962,7 +4614,9 @@ export async function runW2QueueVerification(): Promise<void> {
           await s2.close();
         }
       }
-      pass('Group 6: Verifier + Margo Round 1 P1/P2 regressions (direct-send crash, observer/stop deadlock, close() inFlight survival, crash-before-meta folder auth, TOCTOU re-grant, pending edit reconciliation, rollback & cleanup) verified');
+      pass(
+        'Group 6: Verifier + Margo Round 1 P1/P2 regressions (direct-send crash, observer/stop deadlock, close() inFlight survival, crash-before-meta folder auth, TOCTOU re-grant, pending edit reconciliation, rollback & cleanup) verified',
+      );
     }
 
     // =========================================================================
@@ -3998,9 +4652,16 @@ export async function runW2QueueVerification(): Promise<void> {
         const sseBeforeSilent = sse.events.length;
         await s1.engine.handleRuntimeGlobalEvent({
           type: 'session.start',
-          payload: { sessionId: bunnySid, turnId: 'g6c-wake-silent-1', source: 'communication' },
+          payload: {
+            sessionId: bunnySid,
+            turnId: 'g6c-wake-silent-1',
+            source: 'communication',
+          },
         });
-        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'working');
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'working',
+        );
         await waitUntil(
           () =>
             sse.events
@@ -4016,7 +4677,11 @@ export async function runW2QueueVerification(): Promise<void> {
         );
         await s1.engine.handleRuntimeGlobalEvent({
           type: 'session.finish',
-          payload: { sessionId: bunnySid, turnId: 'g6c-wake-silent-1', silent: true },
+          payload: {
+            sessionId: bunnySid,
+            turnId: 'g6c-wake-silent-1',
+            silent: true,
+          },
         });
         assert.equal(
           s1.engine.getSnapshot().state.bunny.status.state,
@@ -4029,10 +4694,17 @@ export async function runW2QueueVerification(): Promise<void> {
           type: 'session.start',
           payload: { sessionId: bunnySid, turnId: 'g6c-wake-err-1' },
         });
-        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'working');
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'working',
+        );
         await s1.engine.handleRuntimeGlobalEvent({
           type: 'session.error',
-          payload: { sessionId: bunnySid, turnId: 'g6c-wake-err-1', error: 'simulated wake error' },
+          payload: {
+            sessionId: bunnySid,
+            turnId: 'g6c-wake-err-1',
+            error: 'simulated wake error',
+          },
         });
         assert.equal(
           s1.engine.getSnapshot().state.bunny.status.state,
@@ -4044,7 +4716,10 @@ export async function runW2QueueVerification(): Promise<void> {
           type: 'session.start',
           payload: { sessionId: bunnySid, turnId: 'g6c-wake-abort-1' },
         });
-        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'working');
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'working',
+        );
         await s1.engine.handleRuntimeGlobalEvent({
           type: 'session.abort',
           payload: { sessionId: bunnySid, turnId: 'g6c-wake-abort-1' },
@@ -4064,11 +4739,18 @@ export async function runW2QueueVerification(): Promise<void> {
           body: JSON.stringify({}),
         });
         assert.equal(stopRes.status, 204);
-        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'stopped');
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'stopped',
+        );
 
         await s1.engine.handleRuntimeGlobalEvent({
           type: 'session.finish',
-          payload: { sessionId: bunnySid, turnId: 'g6c-untracked-finish', silent: true },
+          payload: {
+            sessionId: bunnySid,
+            turnId: 'g6c-untracked-finish',
+            silent: true,
+          },
         });
         assert.equal(
           s1.engine.getSnapshot().state.bunny.status.state,
@@ -4084,10 +4766,17 @@ export async function runW2QueueVerification(): Promise<void> {
             source: 'background-task-delivery',
           },
         });
-        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'working');
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'working',
+        );
         await s1.engine.handleRuntimeGlobalEvent({
           type: 'session.finish',
-          payload: { sessionId: bunnySid, turnId: 'g6c-wake-over-stopped-1', silent: true },
+          payload: {
+            sessionId: bunnySid,
+            turnId: 'g6c-wake-over-stopped-1',
+            silent: true,
+          },
         });
         assert.equal(
           s1.engine.getSnapshot().state.bunny.status.state,
@@ -4106,7 +4795,11 @@ export async function runW2QueueVerification(): Promise<void> {
         });
         await s1.engine.handleRuntimeGlobalEvent({
           type: 'session.finish',
-          payload: { sessionId: bunnySid, turnId: 'g6c-wake-race-t1', silent: true },
+          payload: {
+            sessionId: bunnySid,
+            turnId: 'g6c-wake-race-t1',
+            silent: true,
+          },
         });
         assert.equal(
           s1.engine.getSnapshot().state.bunny.status.state,
@@ -4115,7 +4808,11 @@ export async function runW2QueueVerification(): Promise<void> {
         );
         await s1.engine.handleRuntimeGlobalEvent({
           type: 'session.finish',
-          payload: { sessionId: bunnySid, turnId: 'g6c-wake-race-t2', silent: true },
+          payload: {
+            sessionId: bunnySid,
+            turnId: 'g6c-wake-race-t2',
+            silent: true,
+          },
         });
         assert.equal(
           s1.engine.getSnapshot().state.bunny.status.state,
@@ -4135,7 +4832,10 @@ export async function runW2QueueVerification(): Promise<void> {
             command: 'echo hi',
           },
         });
-        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'waiting');
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'waiting',
+        );
         const stopWithPendingCard = await rawHttpRequest({
           port: s1.port,
           method: 'POST',
@@ -4144,7 +4844,10 @@ export async function runW2QueueVerification(): Promise<void> {
           body: JSON.stringify({}),
         });
         assert.equal(stopWithPendingCard.status, 204);
-        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'stopped');
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'stopped',
+        );
         await s1.engine.handleRuntimeGlobalEvent({
           type: 'session.start',
           payload: { sessionId: bunnySid, turnId: 'g6c-wake-with-card-1' },
@@ -4165,7 +4868,11 @@ export async function runW2QueueVerification(): Promise<void> {
         );
         await s1.engine.handleRuntimeGlobalEvent({
           type: 'session.finish',
-          payload: { sessionId: bunnySid, turnId: 'g6c-wake-with-card-1', silent: true },
+          payload: {
+            sessionId: bunnySid,
+            turnId: 'g6c-wake-with-card-1',
+            silent: true,
+          },
         });
         assert.equal(
           s1.engine.getSnapshot().state.bunny.status.state,
@@ -4178,14 +4885,19 @@ export async function runW2QueueVerification(): Promise<void> {
           type: 'session.start',
           payload: { sessionId: bunnySid, turnId: 'g6c-wake-close-1' },
         });
-        assert.equal(s1.engine.getSnapshot().state.bunny.status.state, 'working');
+        assert.equal(
+          s1.engine.getSnapshot().state.bunny.status.state,
+          'working',
+        );
       } finally {
         await sse.close().catch(() => undefined);
         await s1.close();
       }
 
       const stateJsonPath = path.join(g6cData, 'state.json');
-      const persistedAfterClose = JSON.parse(readFileSync(stateJsonPath, 'utf8')) as {
+      const persistedAfterClose = JSON.parse(
+        readFileSync(stateJsonPath, 'utf8'),
+      ) as {
         bunny: { status: { state: string; label: string } };
       };
       assert.equal(
@@ -4196,8 +4908,15 @@ export async function runW2QueueVerification(): Promise<void> {
 
       // 6. Crash recovery: stale persisted `status.state === 'working'` with no active upstream turn
       //    MUST normalize cleanly on restart.
-      persistedAfterClose.bunny.status = { state: 'working', label: '正在处理中' };
-      writeFileSync(stateJsonPath, JSON.stringify(persistedAfterClose, null, 2), 'utf8');
+      persistedAfterClose.bunny.status = {
+        state: 'working',
+        label: '正在处理中',
+      };
+      writeFileSync(
+        stateJsonPath,
+        JSON.stringify(persistedAfterClose, null, 2),
+        'utf8',
+      );
       const s2 = await startCoreServer({
         dataDir: g6cData,
         runtimeMode: 'live',
@@ -4214,7 +4933,9 @@ export async function runW2QueueVerification(): Promise<void> {
       } finally {
         await s2.close();
       }
-      pass('Group 6C: External wake-turn busy status edge cases (silent/error/abort exit, stopped preservation, superseded T1/T2 race, graceful close & crash recovery) verified');
+      pass(
+        'Group 6C: External wake-turn busy status edge cases (silent/error/abort exit, stopped preservation, superseded T1/T2 race, graceful close & crash recovery) verified',
+      );
     }
 
     // =========================================================================
@@ -4253,6 +4974,9 @@ runW2QueueVerification()
     process.exit(0);
   })
   .catch((error) => {
-    console.error('[tiny-bunny] W2 Native Single Message Queue verification FAILED:', error);
+    console.error(
+      '[tiny-bunny] W2 Native Single Message Queue verification FAILED:',
+      error,
+    );
     process.exit(1);
   });
