@@ -68,10 +68,13 @@ export interface ToasterHostProps {
 }
 
 /**
- * Anchors Sonner toasts inside the left chat rail (`position="bottom-left"`,
- * `offset={{ bottom: 88, left: 12 }}`) and constrains width strictly within `.chat`
- * so right-side Electron `WebContentsView` surfaces in `desk` mode never clip them.
- * Keeps a visually-hidden `<output aria-live="polite">` for screen-reader and test parity.
+ * Anchors Sonner toasts at `<main>` level inside `.tb-toaster-layer`
+ * (`position="bottom-left"`, `offset={{ bottom: 88, left: 12 }}`).
+ * In 2-column / `desk` modes (>756px), `.tb-toaster-layer` constrains width to
+ * the left chat rail (`min(460px, 48%)`) so right-side Electron `WebContentsView`
+ * surfaces never clip toasts; at narrow viewports (`<=756px`) when `.chat` is
+ * hidden (`display: none`), `.tb-toaster-layer` spans the visible panel width so
+ * both visual toasts and `<output aria-live="polite">` remain accessible.
  */
 export function ToasterHost({ theme, announcement }: ToasterHostProps) {
   const [systemDark, setSystemDark] = useState<boolean>(() => {
@@ -112,7 +115,7 @@ export function ToasterHost({ theme, announcement }: ToasterHostProps) {
   const mountVisualToaster = canMountSonnerToaster();
 
   return (
-    <>
+    <div className="tb-toaster-layer">
       {mountVisualToaster && (
         <Toaster
           position="bottom-left"
@@ -134,6 +137,6 @@ export function ToasterHost({ theme, announcement }: ToasterHostProps) {
       <output className="sr-only" aria-live="polite" aria-atomic="true">
         {announcement}
       </output>
-    </>
+    </div>
   );
 }

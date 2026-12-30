@@ -107,6 +107,10 @@ const LANGUAGE_ALIASES: Readonly<Record<string, OfflineLang>> = {
   yml: 'yaml',
 };
 
+const LANGUAGE_ALIAS_MAP = new Map<string, OfflineLang>(
+  Object.entries(LANGUAGE_ALIASES),
+);
+
 const jsRegexEngine = createJavaScriptRegexEngine({ forgiving: true });
 
 const createOfflineShikiHighlighter = createBundledHighlighter({
@@ -124,7 +128,7 @@ export const SUPPORTED_CODE_LANGUAGES: readonly string[] =
 function resolveLanguageId(rawLanguage: string): OfflineLang | 'text' {
   const normalized = rawLanguage.trim().toLowerCase();
   if (!normalized) return 'text';
-  const aliased = LANGUAGE_ALIASES[normalized];
+  const aliased = LANGUAGE_ALIAS_MAP.get(normalized);
   if (aliased) return aliased;
   if (SUPPORTED_LANGUAGE_SET.has(normalized)) {
     return normalized as OfflineLang;
@@ -248,11 +252,12 @@ function evictCacheKey(key: string): void {
 function writeCache(key: string, code: string, result: HighlightResult): void {
   evictCacheKey(key);
   const cost = computeCacheCost(code, result);
+  if (cost > MAX_CACHE_COST) return;
   tokenCache.set(key, { cost, result });
   totalCacheCost += cost;
   while (
     (totalCacheCost > MAX_CACHE_COST || tokenCache.size > MAX_CACHE_ENTRIES) &&
-    tokenCache.size > 1
+    tokenCache.size > 0
   ) {
     const oldestKey = tokenCache.keys().next().value;
     if (oldestKey === undefined) break;
@@ -261,6 +266,9 @@ function writeCache(key: string, code: string, result: HighlightResult): void {
 }
 
 interface PrefixSnapshot {
+  readonly id: number;
+  readonly bucketKey: string;
+  readonly cost: number;
   readonly grammarState: GrammarState | undefined;
   readonly prefix: string;
   readonly rows: ThemedToken[][];
@@ -268,8 +276,31 @@ interface PrefixSnapshot {
   readonly darkKey: string;
 }
 
-const prefixSnapshots = new Map<string, PrefixSnapshot[]>();
-const MAX_PREFIX_SNAPSHOTS = 4;
+const MAX_PREFIX_SNAPSHOT_COST = 40_000;
+const MAX_PREFIX_SNAPSHOT_ENTRIES = 16;
+const MAX_PREFIX_SNAPSHOTS_PER_BUCKET = 2;
+const prefixSnapshots = new Map<number, PrefixSnapshot>();
+let totalPrefixSnapshotCost = 0;
+let nextPrefixSnapshotId = 1;
+
+function computePrefixSnapshotCost(
+  prefix: string,
+  rows: ThemedToken[][],
+): number {
+  let cost = rows.length + Math.ceil(prefix.length / CHARS_PER_TOKEN_COST);
+  for (const row of rows) {
+    cost += row.length;
+  }
+  return cost;
+}
+
+function removePrefixSnapshot(id: number): PrefixSnapshot | undefined {
+  const existing = prefixSnapshots.get(id);
+  if (!existing) return undefined;
+  prefixSnapshots.delete(id);
+  totalPrefixSnapshotCost -= existing.cost;
+  return existing;
+}
 
 function takePrefixSnapshot(
   bucketKey: string,
@@ -277,28 +308,86 @@ function takePrefixSnapshot(
   lightKey: string,
   darkKey: string,
 ): PrefixSnapshot | undefined {
-  const list = prefixSnapshots.get(bucketKey);
-  if (!list) return undefined;
-  const idx = list.findIndex(
-    (snap) =>
+  const entries = Array.from(prefixSnapshots.values());
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const snap = entries[i];
+    if (
+      snap &&
+      snap.bucketKey === bucketKey &&
       snap.lightKey === lightKey &&
       snap.darkKey === darkKey &&
-      code.startsWith(snap.prefix),
-  );
-  if (idx === -1) return undefined;
-  return list.splice(idx, 1)[0];
+      code.startsWith(snap.prefix)
+    ) {
+      return removePrefixSnapshot(snap.id);
+    }
+  }
+  return undefined;
 }
 
-function savePrefixSnapshot(bucketKey: string, snap: PrefixSnapshot): void {
-  let list = prefixSnapshots.get(bucketKey);
-  if (!list) {
-    list = [];
-    prefixSnapshots.set(bucketKey, list);
+function savePrefixSnapshot(
+  bucketKey: string,
+  snap: Omit<PrefixSnapshot, 'id' | 'bucketKey' | 'cost'>,
+): void {
+  const cost = computePrefixSnapshotCost(snap.prefix, snap.rows);
+  if (cost > MAX_PREFIX_SNAPSHOT_COST) return;
+
+  // Enforce per-bucket cap (oldest matching bucket entries first).
+  const sameBucketIds: number[] = [];
+  for (const existing of prefixSnapshots.values()) {
+    if (existing.bucketKey === bucketKey) {
+      sameBucketIds.push(existing.id);
+    }
   }
-  list.unshift(snap);
-  if (list.length > MAX_PREFIX_SNAPSHOTS) {
-    list.pop();
+  while (sameBucketIds.length >= MAX_PREFIX_SNAPSHOTS_PER_BUCKET) {
+    const oldestBucketId = sameBucketIds.shift();
+    if (oldestBucketId !== undefined) {
+      removePrefixSnapshot(oldestBucketId);
+    }
   }
+
+  const id = nextPrefixSnapshotId++;
+  prefixSnapshots.set(id, { ...snap, id, bucketKey, cost });
+  totalPrefixSnapshotCost += cost;
+
+  // Enforce global entry count and global cost budget via LRU eviction.
+  while (
+    (totalPrefixSnapshotCost > MAX_PREFIX_SNAPSHOT_COST ||
+      prefixSnapshots.size > MAX_PREFIX_SNAPSHOT_ENTRIES) &&
+    prefixSnapshots.size > 0
+  ) {
+    const oldestId = prefixSnapshots.keys().next().value;
+    if (oldestId === undefined) break;
+    removePrefixSnapshot(oldestId);
+  }
+}
+
+export interface OfflineCodeCacheStats {
+  readonly tokenEntries: number;
+  readonly tokenCost: number;
+  readonly maxTokenCost: number;
+  readonly prefixSnapshotEntries: number;
+  readonly prefixSnapshotCost: number;
+  readonly maxPrefixSnapshotEntries: number;
+  readonly maxPrefixSnapshotCost: number;
+}
+
+export function getOfflineCodeCacheStats(): OfflineCodeCacheStats {
+  return {
+    tokenEntries: tokenCache.size,
+    tokenCost: totalCacheCost,
+    maxTokenCost: MAX_CACHE_COST,
+    prefixSnapshotEntries: prefixSnapshots.size,
+    prefixSnapshotCost: totalPrefixSnapshotCost,
+    maxPrefixSnapshotEntries: MAX_PREFIX_SNAPSHOT_ENTRIES,
+    maxPrefixSnapshotCost: MAX_PREFIX_SNAPSHOT_COST,
+  };
+}
+
+export function clearOfflineCodeCaches(): void {
+  tokenCache.clear();
+  totalCacheCost = 0;
+  prefixSnapshots.clear();
+  totalPrefixSnapshotCost = 0;
 }
 
 function shiftTokenOffsets(rows: ThemedToken[][], offset: number): void {
@@ -317,6 +406,7 @@ function highlightWithPrefixCache(
   lang: OfflineLang | 'text',
   light: NormalizedThemeEntry,
   dark: NormalizedThemeEntry,
+  isIncomplete: boolean,
 ): HighlightResult {
   const themes = {
     light: light.value,
@@ -342,15 +432,23 @@ function highlightWithPrefixCache(
     rows = rows.concat(chunkRows);
     grammarState = chunk.grammarState;
     prefix = code.slice(0, lastNewlineEnd);
+    if (isIncomplete) {
+      savePrefixSnapshot(bucketKey, {
+        grammarState,
+        prefix,
+        rows,
+        lightKey: light.key,
+        darkKey: dark.key,
+      });
+    }
+  } else if (snapshot && isIncomplete) {
     savePrefixSnapshot(bucketKey, {
-      grammarState,
-      prefix,
-      rows,
-      lightKey: light.key,
-      darkKey: dark.key,
+      grammarState: snapshot.grammarState,
+      prefix: snapshot.prefix,
+      rows: snapshot.rows,
+      lightKey: snapshot.lightKey,
+      darkKey: snapshot.darkKey,
     });
-  } else if (snapshot) {
-    savePrefixSnapshot(bucketKey, snapshot);
   }
 
   const tail = highlighter.codeToTokens(code.slice(lastNewlineEnd), {
@@ -447,6 +545,7 @@ export function createOfflineCodePlugin(
               effectiveLang,
               light,
               dark,
+              isIncomplete,
             );
             if (!isIncomplete) {
               writeCache(cacheKey, code, result);

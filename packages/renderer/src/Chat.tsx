@@ -42,6 +42,7 @@ import { m } from 'motion/react';
 import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AnimatedNumber } from './components/AnimatedNumber';
 import { MarkdownReply } from './components/MarkdownReply';
+import { isLocalBtwCommand } from './lib/btw';
 import {
   MOTION_CARD_ANIMATE,
   MOTION_CARD_EXIT,
@@ -804,7 +805,9 @@ export const Composer = memo(function Composer({
     const normalized = normalizeCommandName(cmd.name);
     if (
       cmd.availability === 'available' &&
-      (normalized === 'steer' || normalized === 'plan' || normalized === 'btw')
+      (isLocalBtwCommand(cmd) ||
+        (cmd.source === 'builtin' &&
+          (normalized === 'steer' || normalized === 'plan')))
     ) {
       change(`/${normalized} `);
       return;

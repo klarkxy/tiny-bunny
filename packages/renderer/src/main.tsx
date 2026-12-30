@@ -43,6 +43,11 @@ import { CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels';
 import { BtwCard, type BtwCardState } from './components/BtwCard';
 import { emitToastNotification, ToasterHost } from './components/ToasterHost';
 import {
+  executeBtwFlow,
+  isLocalBtwCommand,
+  mergeLocalSlashCommands,
+} from './lib/btw';
+import {
   MOTION_EASE_OUT,
   MOTION_FLOAT_ANIMATE,
   MOTION_FLOAT_EXIT,
@@ -344,6 +349,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const [toastAnnouncement, setToastAnnouncement] = useState('');
   const [btwCard, setBtwCard] = useState<BtwCardState | null>(null);
   const btwSeqRef = useRef(0);
+  const btwRetryRequestRef = useRef<{
+    readonly scopeKey: string;
+    readonly requestId: string;
+  } | null>(null);
   const toastTimerRef = useRef<number | undefined>(undefined);
   const notify = useCallback((message: string) => {
     const trimmed = message.trim();
@@ -428,6 +437,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const activeSegmentId = app
     ? (liveShell.details[app.id]?.segmentId ?? '')
     : liveShell.bunny.segmentId;
+  const activeSegmentIdRef = useRef(activeSegmentId);
+  activeSegmentIdRef.current = activeSegmentId;
   const draft = drafts[conversationKey] ?? '';
   const attachments = pendingAttachments[conversationKey] ?? EMPTY_ATTACHMENTS;
   const folders = pendingFolders[conversationKey] ?? EMPTY_FOLDERS;
@@ -1012,21 +1023,33 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     [loadSlashCommands, notify],
   );
 
+  const effectiveSlashCommands = useMemo(
+    () =>
+      slashCommandsStatus === 'ready'
+        ? mergeLocalSlashCommands(slashCommands, Boolean(liveBridge.cliChat))
+        : slashCommands,
+    [slashCommands, slashCommandsStatus, liveBridge.cliChat],
+  );
+
   const handleDismissBtw = useCallback(() => {
     btwSeqRef.current += 1;
+    btwRetryRequestRef.current = null;
     setBtwCard(null);
   }, []);
 
   useEffect(() => {
     void conversationKey;
+    void activeSegmentId;
     btwSeqRef.current += 1;
+    btwRetryRequestRef.current = null;
     setBtwCard(null);
-  }, [conversationKey]);
+  }, [conversationKey, activeSegmentId]);
 
   const handleExecuteSlashCommand = useCallback(
     async (command: CliSlashCommand, args: string) => {
       const targetKey = conversationKeyRef.current;
       const targetConvId = conversationIdRef.current;
+      const targetSegmentId = activeSegmentIdRef.current;
       const name = normalizeCommandName(command.name);
 
       if (command.availability !== 'available') {
@@ -1054,7 +1077,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       // Clear composer input once accepted; restore if execution fails or command becomes unavailable.
       setDrafts((prev) => ({ ...prev, [targetKey]: '' }));
 
-      if (name === 'compact') {
+      if (command.source === 'builtin' && name === 'compact') {
         const compactResult = await handleCompact(args || undefined);
         if (compactResult?.status === 'failed') {
           restoreDraftIfEmpty();
@@ -1062,7 +1085,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         return;
       }
 
-      if (name === 'btw') {
+      if (isLocalBtwCommand(command)) {
         const question = args.trim();
         if (!question) {
           restoreDraftIfEmpty('/btw ');
@@ -1070,56 +1093,50 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           return;
         }
         const seq = ++btwSeqRef.current;
-        try {
-          const initial = await cliChat.askBtw(targetConvId, {
-            text: question,
-            requestId: nextRequestId(),
-          });
-          if (seq !== btwSeqRef.current) return;
-          setBtwCard({
-            id: initial.id,
-            question,
-            state: initial.state,
-            ...(initial.text !== undefined ? { text: initial.text } : {}),
-          });
-          if (initial.state === 'accepted' || initial.state === 'running') {
-            const poll = async () => {
-              let currentState = initial.state;
-              let attempts = 0;
-              while (
-                seq === btwSeqRef.current &&
-                (currentState === 'accepted' || currentState === 'running') &&
-                attempts < 90
-              ) {
-                attempts += 1;
-                await new Promise<void>((resolve) => {
-                  window.setTimeout(resolve, 600);
-                });
-                if (seq !== btwSeqRef.current) return;
-                const next = await cliChat.getBtw(targetConvId, initial.id);
-                if (seq !== btwSeqRef.current) return;
-                currentState = next.state;
-                setBtwCard({
-                  id: next.id,
-                  question,
-                  state: next.state,
-                  ...(next.text !== undefined ? { text: next.text } : {}),
-                });
-              }
-            };
-            void poll().catch(() => {
-              if (seq !== btwSeqRef.current) return;
-              setBtwCard((prev) =>
-                prev && prev.id === initial.id
-                  ? { ...prev, state: 'failed' }
-                  : prev,
-              );
-            });
-          }
-        } catch (err) {
-          restoreDraftIfEmpty();
-          notify(err instanceof Error ? err.message : '发起旁问失败');
+        const retryScopeKey = `${targetKey}|${targetSegmentId}|${question}`;
+        const existingRetry = btwRetryRequestRef.current;
+        const requestId =
+          existingRetry?.scopeKey === retryScopeKey
+            ? existingRetry.requestId
+            : nextRequestId();
+        if (existingRetry && existingRetry.scopeKey !== retryScopeKey) {
+          btwRetryRequestRef.current = null;
         }
+        const isCurrentBtw = () =>
+          seq === btwSeqRef.current &&
+          conversationKeyRef.current === targetKey &&
+          activeSegmentIdRef.current === targetSegmentId;
+        await executeBtwFlow({
+          cliChat,
+          conversationId: targetConvId,
+          question,
+          requestId,
+          isCurrent: isCurrentBtw,
+          onUpdate: (nextCard) => {
+            if (!isCurrentBtw()) return;
+            setBtwCard(nextCard);
+          },
+          onRestoreDraft: () => {
+            if (!isCurrentBtw()) return;
+            restoreDraftIfEmpty();
+          },
+          onNotify: (message) => {
+            if (!isCurrentBtw()) return;
+            notify(message);
+          },
+          onKeepRetryRequestId: (id) => {
+            if (!isCurrentBtw()) return;
+            btwRetryRequestRef.current = {
+              scopeKey: retryScopeKey,
+              requestId: id,
+            };
+          },
+          onClearRetryRequestId: () => {
+            if (btwRetryRequestRef.current?.scopeKey === retryScopeKey) {
+              btwRetryRequestRef.current = null;
+            }
+          },
+        });
         return;
       }
 
@@ -2630,7 +2647,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         <MotionPresence initial={false}>
           {btwCard && (
             <BtwCard
-              key={btwCard.id}
+              key={btwCard.clientKey ?? btwCard.id}
               card={btwCard}
               onDismiss={handleDismissBtw}
             />
@@ -2670,7 +2687,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           onCancelTurnOver={handleCancelTurnOver}
           turnOverError={turnOverError}
           onDismissTurnOverError={handleDismissTurnOverError}
-          slashCommands={slashCommands}
+          slashCommands={effectiveSlashCommands}
           slashCommandsLoading={slashCommandsLoading}
           slashCommandsReady={slashCommandsStatus === 'ready'}
           onSlashMenuOpen={loadSlashCommands}
@@ -2678,7 +2695,6 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           onUnmatchedSlashCommand={handleUnmatchedSlashCommandProp}
           inputFocusSeq={composerFocusSeq}
         />
-        <ToasterHost theme={activeTheme} announcement={toastAnnouncement} />
       </section>
 
       {chatDrawer ? (
@@ -2758,6 +2774,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           onOpenMiniApp={handleOpenMiniAppFromSettings}
         />
       )}
+
+      <ToasterHost theme={activeTheme} announcement={toastAnnouncement} />
     </main>
   );
 }

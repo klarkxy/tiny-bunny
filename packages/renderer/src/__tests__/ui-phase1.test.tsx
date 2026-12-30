@@ -2,7 +2,9 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  CliBtwResult,
   CliChatBridge,
+  CliSlashCommand,
   CliUsageSummary,
   QueuedMessage,
 } from '@tiny-bunny/shared-contract';
@@ -21,9 +23,17 @@ import {
   TOASTER_OFFSET,
   ToasterHost,
 } from '../components/ToasterHost';
+import {
+  executeBtwFlow,
+  isLocalBtwCommand,
+  LOCAL_BTW_COMMAND,
+  mergeLocalSlashCommands,
+} from '../lib/btw';
 import { MotionRoot } from '../lib/motion';
 import {
+  clearOfflineCodeCaches,
   createOfflineCodePlugin,
+  getOfflineCodeCacheStats,
   offlineCodePlugin,
 } from '../lib/shiki-code-plugin';
 import { useChatStickToBottom } from '../lib/use-chat-scroll';
@@ -307,6 +317,22 @@ class TestElement extends TestNode {
   }
   blur(): void {}
   scrollIntoView(): void {}
+  querySelector(selector: string): TestElement | null {
+    const attrMatch = /^\[([^=\]]+)="([^"]*)"\]$/u.exec(selector.trim());
+    if (attrMatch) {
+      const attrName = attrMatch[1];
+      const attrVal = attrMatch[2];
+      if (attrName !== undefined && attrVal !== undefined) {
+        return (
+          findElements(
+            this,
+            (el) => el.getAttribute(attrName) === attrVal,
+          )[0] ?? null
+        );
+      }
+    }
+    return null;
+  }
 }
 
 class TestDocument extends TestNode {
@@ -824,10 +850,16 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
     expect(jumpButtons).toHaveLength(1);
 
     // Growing content height while detached must NOT yank scrollTop back to bottom.
+    const contentObserver = MockResizeObserver.instances.find((inst) =>
+      inst.observed.some((target) =>
+        (target as unknown as TestElement).className.includes('feed-content'),
+      ),
+    );
+    expect(contentObserver).toBeDefined();
     feedEl.scrollTop = 420;
     feedEl.scrollHeight = 1800;
     act(() => {
-      MockResizeObserver.instances[0]?.trigger(1800);
+      contentObserver?.trigger(1800);
       while (rafQueue.length > 0) {
         rafQueue.shift()?.(performance.now());
       }
@@ -856,18 +888,23 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
     });
   });
 
-  it('anchors Sonner Toaster to bottom-left inside left rail bounds with warm/dark theme and a11y live output', async () => {
+  it('anchors Sonner Toaster inside .tb-toaster-layer with rail bounds, narrow-viewport visibility, dark theme, and distinct a11y live output', async () => {
     const root = createRoot(container as unknown as Element);
     act(() => {
-      root.render(<ToasterHost theme="dark" announcement="已保存外观设置" />);
+      root.render(<ToasterHost theme="dark" announcement="无障碍朗读通知" />);
     });
 
     await act(async () => {
-      emitToastNotification('已保存外观设置');
+      emitToastNotification('视觉 Toast 通知');
       await new Promise<void>((resolveTimer) => {
         setTimeout(resolveTimer, 10);
       });
     });
+
+    const layer = findElements(container, (el) =>
+      el.className.includes('tb-toaster-layer'),
+    )[0];
+    expect(layer).toBeDefined();
 
     const toasterList = findElements(
       container,
@@ -880,7 +917,9 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
     expect(toasterList?.style.position).toBe('absolute');
     expect(toasterList?.style.maxWidth).toBe('calc(100% - 24px)');
     expect(TOASTER_OFFSET).toEqual({ bottom: 88, left: 12 });
-    expect(container.textContent).toContain('已保存外观设置');
+    // Verify Sonner <ol> itself renders the emitted toast independently of <output>.
+    expect(toasterList?.textContent).toContain('视觉 Toast 通知');
+    expect(toasterList?.textContent).not.toContain('无障碍朗读通知');
 
     const liveOutput = findElements(
       container,
@@ -888,7 +927,26 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
     )[0];
     expect(liveOutput).toBeDefined();
     expect(liveOutput?.getAttribute('aria-live')).toBe('polite');
-    expect(liveOutput?.textContent).toBe('已保存外观设置');
+    expect(liveOutput?.textContent).toBe('无障碍朗读通知');
+
+    // Verify CSS constrains .tb-toaster-layer to the left rail in 2-col/desk modes
+    // and widens back to 100% at <=756px where .chat is hidden (display: none).
+    const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+    const css = readFileSync(resolve(srcDir, 'style.css'), 'utf8');
+    expect(css).toContain('main.expanded > .tb-toaster-layer');
+    expect(css).toContain('main.desk > .tb-toaster-layer');
+    expect(css).toMatch(
+      /main\.expanded > \.tb-toaster-layer,\s*main\.desk > \.tb-toaster-layer\s*\{\s*width:\s*min\(460px,\s*48%\);/u,
+    );
+    expect(css).toMatch(
+      /@media \(max-width:\s*756px\)[\s\S]*?main\.expanded > \.tb-toaster-layer,\s*main\.desk > \.tb-toaster-layer\s*\{\s*width:\s*100%;/u,
+    );
+
+    // Verify main.tsx mounts ToasterHost at <main> level (outside <section className="chat">).
+    const mainSource = readFileSync(resolve(srcDir, 'main.tsx'), 'utf8');
+    expect(mainSource).toMatch(
+      /<ToasterHost theme=\{activeTheme\} announcement=\{toastAnnouncement\} \/>\s*<\/main>/u,
+    );
 
     act(() => {
       root.unmount();
@@ -998,7 +1056,8 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
     });
     expect(container.textContent).toBe('12,345 tokens');
 
-    // 2. With customElements available -> mounts real <number-flow-react> custom element.
+    // 2. With customElements available -> mounts <number-flow-react> custom element
+    //    carrying serialized NumberFlow `data` JSON (value + formatted string), not fallback <span>.
     (globalThis as Record<string, unknown>).customElements = {
       get: () => undefined,
       define: () => {},
@@ -1011,7 +1070,13 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
       (el) => el.tagName === 'NUMBER-FLOW-REACT',
     )[0];
     expect(nfEl).toBeDefined();
-    expect(nfEl?.getAttribute('data')).toContain('9,876');
+    const rawData = nfEl?.getAttribute('data') ?? '';
+    const parsedData = JSON.parse(rawData) as {
+      value?: number;
+      valueAsString?: string;
+    };
+    expect(parsedData.value).toBe(9876);
+    expect(parsedData.valueAsString).toBe('9,876');
 
     // 3. CliChatDrawer usage panel renders token counts cleanly without fabricating $0.
     (globalThis as Record<string, unknown>).customElements = undefined;
@@ -1058,5 +1123,329 @@ describe('UI Phase 0 + Phase 1: Tailwind v4, Streamdown pure-JS Shiki, Stick-to-
     act(() => {
       root.unmount();
     });
+  });
+
+  it('bounds offline Shiki prefixSnapshots & oversized caches and rejects prototype property names', async () => {
+    clearOfflineCodeCaches();
+
+    // Prototype property names must never resolve as supported languages.
+    expect(offlineCodePlugin.supportsLanguage('constructor')).toBe(false);
+    expect(offlineCodePlugin.supportsLanguage('__proto__')).toBe(false);
+    expect(offlineCodePlugin.supportsLanguage('toString')).toBe(false);
+    expect(offlineCodePlugin.supportsLanguage('hasOwnProperty')).toBe(false);
+    expect(offlineCodePlugin.supportsLanguage('ts')).toBe(true);
+
+    const runHighlight = (
+      code: string,
+      isIncomplete: boolean,
+      language = 'typescript',
+    ) =>
+      new Promise<number>((resolveCount) => {
+        const sync = offlineCodePlugin.highlight(
+          {
+            code,
+            language,
+            themes: ['github-light', 'github-dark'],
+            isIncomplete,
+          },
+          (res) => resolveCount(res.tokens.length),
+        );
+        if (sync) resolveCount(sync.tokens.length);
+      });
+
+    // 1. Streaming multi-line block retains a prefix snapshot while incomplete...
+    await runHighlight('const a = 1;\nconst b = 2;\nconst c', true);
+    expect(getOfflineCodeCacheStats().prefixSnapshotEntries).toBe(1);
+
+    // ...and releases that prefix snapshot once the block completes.
+    await runHighlight('const a = 1;\nconst b = 2;\nconst c = 3;', false);
+    expect(getOfflineCodeCacheStats().prefixSnapshotEntries).toBe(0);
+
+    // 2. Direct completed multi-line highlight never leaks prefix snapshots.
+    await runHighlight('const x = 10;\nconst y = 20;\nexport { x, y };', false);
+    expect(getOfflineCodeCacheStats().prefixSnapshotEntries).toBe(0);
+
+    // 3. Many distinct incomplete blocks stay within global prefix snapshot caps.
+    for (let i = 0; i < 24; i++) {
+      await runHighlight(`const v${i} = ${i};\nconst next${i}`, true);
+    }
+    const statsAfterBurst = getOfflineCodeCacheStats();
+    expect(statsAfterBurst.prefixSnapshotEntries).toBeLessThanOrEqual(
+      statsAfterBurst.maxPrefixSnapshotEntries,
+    );
+    expect(statsAfterBurst.prefixSnapshotCost).toBeLessThanOrEqual(
+      statsAfterBurst.maxPrefixSnapshotCost,
+    );
+
+    // 4. Oversized completed block exceeding MAX_CACHE_COST is highlighted without being cached.
+    clearOfflineCodeCaches();
+    const hugeBlock = 'x\n'.repeat(105_000);
+    const hugeLines = await runHighlight(hugeBlock, false, 'text');
+    expect(hugeLines).toBeGreaterThan(100_000);
+    expect(getOfflineCodeCacheStats().tokenEntries).toBe(0);
+    expect(getOfflineCodeCacheStats().tokenCost).toBe(0);
+  });
+
+  it('registers local /btw when absent from Core catalog while preserving user skill:btw without hijacking', () => {
+    const coreCatalog: readonly CliSlashCommand[] = [
+      {
+        id: 'builtin:compact',
+        name: 'compact',
+        aliases: [],
+        source: 'builtin',
+        description: '压缩当前上下文',
+        availability: 'available',
+      },
+      {
+        id: 'builtin:usage',
+        name: 'usage',
+        aliases: ['cost'],
+        source: 'builtin',
+        description: '查看用量',
+        availability: 'available',
+      },
+    ];
+    const skillBtw: CliSlashCommand = {
+      id: 'skill:btw',
+      name: 'btw',
+      aliases: [],
+      source: 'skill',
+      description: '运行自定义技能 /btw',
+      availability: 'available',
+    };
+
+    // Default Core catalog -> local:btw is merged and identified as local.
+    const mergedDefault = mergeLocalSlashCommands(coreCatalog, true);
+    const localBtw = mergedDefault.find((cmd) => cmd.id === 'local:btw');
+    expect(localBtw).toEqual(LOCAL_BTW_COMMAND);
+    expect(localBtw ? isLocalBtwCommand(localBtw) : false).toBe(true);
+    expect(mergeLocalSlashCommands(coreCatalog, false)).toEqual(coreCatalog);
+
+    // Catalog containing user skill:btw -> NOT overridden, NOT identified as local /btw.
+    const mergedWithSkill = mergeLocalSlashCommands(
+      [...coreCatalog, skillBtw],
+      true,
+    );
+    expect(mergedWithSkill.some((cmd) => cmd.id === 'local:btw')).toBe(false);
+    expect(mergedWithSkill.some((cmd) => cmd.id === 'skill:btw')).toBe(true);
+    expect(isLocalBtwCommand(skillBtw)).toBe(false);
+
+    // Verify Composer slash menu prefill vs direct execution:
+    // - Clicking local:btw prefills "/btw "
+    // - Clicking skill:btw calls onExecuteSlashCommand(skillBtw, '') without prefilling
+    const root = createRoot(container as unknown as Element);
+    const onChangeDefault = vi.fn();
+    const onExecDefault = vi.fn();
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <Composer
+            value="/b"
+            change={onChangeDefault}
+            send={() => {}}
+            flip={() => {}}
+            detail={false}
+            slashCommands={mergedDefault}
+            onExecuteSlashCommand={onExecDefault}
+          />
+        </MotionRoot>,
+      );
+    });
+    const localOpt = findElements(
+      container,
+      (el) =>
+        el.getAttribute('role') === 'option' && el.textContent.includes('/btw'),
+    )[0];
+    expect(localOpt).toBeDefined();
+    act(() => {
+      localOpt?.dispatchEvent({
+        type: 'mousedown',
+        bubbles: true,
+        target: localOpt,
+      });
+    });
+    expect(onChangeDefault).toHaveBeenCalledWith('/btw ');
+    expect(onExecDefault).not.toHaveBeenCalled();
+
+    const onChangeSkill = vi.fn();
+    const onExecSkill = vi.fn();
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <Composer
+            value="/b"
+            change={onChangeSkill}
+            send={() => {}}
+            flip={() => {}}
+            detail={false}
+            slashCommands={mergedWithSkill}
+            onExecuteSlashCommand={onExecSkill}
+          />
+        </MotionRoot>,
+      );
+    });
+    const skillOpt = findElements(
+      container,
+      (el) =>
+        el.getAttribute('role') === 'option' && el.textContent.includes('/btw'),
+    )[0];
+    expect(skillOpt).toBeDefined();
+    act(() => {
+      skillOpt?.dispatchEvent({
+        type: 'mousedown',
+        bubbles: true,
+        target: skillOpt,
+      });
+    });
+    expect(onChangeSkill).not.toHaveBeenCalled();
+    expect(onExecSkill).toHaveBeenCalledWith(skillBtw, '');
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('recovers >30s /btw timeouts idempotently with same requestId and ignores stale segment/rejection updates', async () => {
+    const instantSleep = () => Promise.resolve();
+
+    // 1. >30s timeout on initial askBtw -> reconciles with the EXACT SAME requestId
+    //    and polls getBtw until finished without restoring draft or showing error toast.
+    const askBtwMock = vi
+      .fn<CliChatBridge['askBtw']>()
+      .mockRejectedValueOnce(
+        new Error('Core request timed out: POST /v1/cli-chat/bunny/btw'),
+      )
+      .mockResolvedValueOnce({
+        id: 'btw-42',
+        state: 'running',
+      });
+    const getBtwMock = vi
+      .fn<CliChatBridge['getBtw']>()
+      .mockResolvedValueOnce({
+        id: 'btw-42',
+        state: 'running',
+      })
+      .mockResolvedValueOnce({
+        id: 'btw-42',
+        state: 'finished',
+        text: '延迟 45 秒后的答案',
+      });
+
+    const cardUpdates: (BtwCardState | null)[] = [];
+    const onRestoreDraft = vi.fn();
+    const onNotify = vi.fn();
+    const keptRetryIds: string[] = [];
+    const clearedRetry = vi.fn();
+
+    await executeBtwFlow({
+      cliChat: { askBtw: askBtwMock, getBtw: getBtwMock },
+      conversationId: 'bunny',
+      question: '总结当前上下文',
+      requestId: 'req-stable-1',
+      isCurrent: () => true,
+      onUpdate: (card) => cardUpdates.push(card),
+      onRestoreDraft,
+      onNotify,
+      onKeepRetryRequestId: (id) => keptRetryIds.push(id),
+      onClearRetryRequestId: clearedRetry,
+      sleep: instantSleep,
+    });
+
+    expect(askBtwMock).toHaveBeenCalledTimes(2);
+    expect(askBtwMock).toHaveBeenNthCalledWith(1, 'bunny', {
+      text: '总结当前上下文',
+      requestId: 'req-stable-1',
+    });
+    expect(askBtwMock).toHaveBeenNthCalledWith(2, 'bunny', {
+      text: '总结当前上下文',
+      requestId: 'req-stable-1',
+    });
+    expect(getBtwMock).toHaveBeenCalledTimes(2);
+    expect(keptRetryIds).toEqual(['req-stable-1']);
+    expect(clearedRetry).toHaveBeenCalledTimes(1);
+    expect(onRestoreDraft).not.toHaveBeenCalled();
+    expect(onNotify).not.toHaveBeenCalled();
+    expect(cardUpdates.at(-1)).toEqual({
+      id: 'btw-42',
+      clientKey: 'req-stable-1',
+      question: '总结当前上下文',
+      state: 'finished',
+      text: '延迟 45 秒后的答案',
+    });
+
+    // 2. Stale rejection after segment flip ("翻篇") must NOT restore draft, clear new card, or notify.
+    let activeSegment = 'seg-1';
+    let rejectInFlight: ((err: Error) => void) | undefined;
+    const staleAskBtw = vi.fn<CliChatBridge['askBtw']>(
+      () =>
+        new Promise<CliBtwResult>((_resolve, reject) => {
+          rejectInFlight = reject;
+        }),
+    );
+    const staleUpdates: (BtwCardState | null)[] = [];
+    const staleRestore = vi.fn();
+    const staleNotify = vi.fn();
+
+    const pendingRejectionFlow = executeBtwFlow({
+      cliChat: {
+        askBtw: staleAskBtw,
+        getBtw: vi.fn<CliChatBridge['getBtw']>(),
+      },
+      conversationId: 'bunny',
+      question: '旧段问题',
+      requestId: 'req-stale-reject',
+      isCurrent: () => activeSegment === 'seg-1',
+      onUpdate: (card) => staleUpdates.push(card),
+      onRestoreDraft: staleRestore,
+      onNotify: staleNotify,
+      sleep: instantSleep,
+    });
+
+    // Optimistic running card shown while still on seg-1.
+    expect(staleUpdates).toHaveLength(1);
+    // User flips segment ("翻篇") before request rejects.
+    activeSegment = 'seg-2';
+    rejectInFlight?.(new Error('后端返回 503'));
+    await pendingRejectionFlow;
+
+    expect(staleUpdates).toHaveLength(1);
+    expect(staleRestore).not.toHaveBeenCalled();
+    expect(staleNotify).not.toHaveBeenCalled();
+
+    // 3. Stale success after segment flip ("翻篇") must also be ignored.
+    let activeSeg2 = 'seg-10';
+    let resolveInFlight: ((res: CliBtwResult) => void) | undefined;
+    const staleSuccessAskBtw = vi.fn<CliChatBridge['askBtw']>(
+      () =>
+        new Promise<CliBtwResult>((resolve) => {
+          resolveInFlight = resolve;
+        }),
+    );
+    const staleSuccessUpdates: (BtwCardState | null)[] = [];
+
+    const pendingSuccessFlow = executeBtwFlow({
+      cliChat: {
+        askBtw: staleSuccessAskBtw,
+        getBtw: vi.fn<CliChatBridge['getBtw']>(),
+      },
+      conversationId: 'bunny',
+      question: '翻篇前的问题',
+      requestId: 'req-stale-ok',
+      isCurrent: () => activeSeg2 === 'seg-10',
+      onUpdate: (card) => staleSuccessUpdates.push(card),
+      onRestoreDraft: vi.fn(),
+      onNotify: vi.fn(),
+      sleep: instantSleep,
+    });
+
+    expect(staleSuccessUpdates).toHaveLength(1);
+    activeSeg2 = 'seg-11';
+    resolveInFlight?.({
+      id: 'btw-old',
+      state: 'finished',
+      text: '迟到的旧段回复',
+    });
+    await pendingSuccessFlow;
+    expect(staleSuccessUpdates).toHaveLength(1);
   });
 });

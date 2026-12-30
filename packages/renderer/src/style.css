@@ -2076,6 +2076,19 @@
     line-height: 2;
   }
 
+  .tb-toaster-layer {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 100%;
+    pointer-events: none;
+    z-index: 40;
+  }
+
+  main.expanded > .tb-toaster-layer,
+  main.desk > .tb-toaster-layer {
+    width: min(460px, 48%);
+  }
+
   .tb-sonner-toaster {
     margin-top: 0;
     font-size: 13px;
@@ -2083,6 +2096,7 @@
 
   .tb-sonner-toaster [data-sonner-toast] {
     font-family: inherit;
+    pointer-events: auto;
   }
 
   .tb-sonner-toaster [data-sonner-toast] svg {
@@ -2097,6 +2111,11 @@
     main.expanded,
     main.desk {
       grid-template-columns: minmax(0, 1fr);
+    }
+
+    main.expanded > .tb-toaster-layer,
+    main.desk > .tb-toaster-layer {
+      width: 100%;
     }
 
     .expanded .chat,

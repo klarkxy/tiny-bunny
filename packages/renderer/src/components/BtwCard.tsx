@@ -20,6 +20,7 @@ const BTW_STATE_LABELS: Record<CliBtwResult['state'], string> = {
 
 export interface BtwCardState {
   readonly id: string;
+  readonly clientKey?: string;
   readonly question: string;
   readonly state: CliBtwResult['state'];
   readonly text?: string;
