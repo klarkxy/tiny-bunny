@@ -1337,6 +1337,65 @@ async function testDecisionInboxIsolationAndWaitingSlotPolicy(
       'completed',
     );
 
+    // Fail-closed per-request signal abort proof: if an adapter's per-request timeout signal
+    // aborts while the turn keeps running, decision denies AND lease STILL resumes (0 slot leak)!
+    const reqAbortDir = path.join(rootDir, 'suite6-req-abort');
+    const { workerService: wsReqAbort } = createTestWorkerService(reqAbortDir);
+    let activeAfterReqAbort = -1;
+    let waitingAfterReqAbort = -1;
+    let reqAbortReply: string | undefined;
+    const reqAbortDriver = createMockWorkerDriver(
+      'builtin',
+      async (req, hooks) => {
+        const perRequestController = new AbortController();
+        setTimeout(() => perRequestController.abort(), 40);
+        reqAbortReply = await hooks.requestPermission(
+          {
+            requestId: 'perm-per-req-timeout',
+            toolName: 'bash',
+            target: 'echo hi',
+            action: 'bash',
+          },
+          perRequestController.signal,
+        );
+        const occ = wsReqAbort.getOccupancySnapshot();
+        activeAfterReqAbort = occ.globalActive;
+        waitingAfterReqAbort = occ.waitingCount;
+        return { runId: req.runId, status: 'completed', text: 'continued' };
+      },
+      { waitingSlotPolicy: 'release-all' },
+    );
+    const swarmReqAbort = new SwarmService({
+      dataDir: reqAbortDir,
+      workerService: wsReqAbort,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: reqAbortDriver,
+      autoStartMonitor: false,
+    });
+    try {
+      swarmReqAbort.startSwarm({
+        mode: 'direct-worker',
+        goal: 'Per-request abort resumes lease',
+        profileId: 'builtin:worker',
+      });
+      await swarmReqAbort.waitForIdle(3_000);
+      assert.equal(reqAbortReply, 'deny');
+      assert.equal(
+        activeAfterReqAbort,
+        1,
+        'Continuing turn after per-request signal timeout MUST reacquire its concurrency slot',
+      );
+      assert.equal(
+        waitingAfterReqAbort,
+        0,
+        'Lease must no longer be suspended after per-request timeout resumes',
+      );
+      assert.equal(wsReqAbort.getOccupancySnapshot().globalActive, 0);
+    } finally {
+      await swarmReqAbort.shutdown();
+      await wsReqAbort.close();
+    }
+
     // Fail-closed timeout proof: a pending decision timing out auto-denies cleanly!
     const timeoutDir = path.join(rootDir, 'suite6-timeout');
     const { workerService: wsTimeout } = createTestWorkerService(timeoutDir);
@@ -1600,6 +1659,62 @@ async function testShutdownVsStopKillAndWorktreeRetention(
       force: true,
     });
     assert.equal(existsSync(dirtyDev.worktreePath), false);
+    // Part C: Unconfirmed cancel where `done` resolves `status: 'failed'` (e.g. BuiltinPiWorkerDriver
+    // abortSession failure) MUST NOT prematurely release SlotLease!
+    const unconfFailDir = path.join(rootDir, 'suite7-unconfirmed-fail');
+    const { workerService: wsC } = createTestWorkerService(unconfFailDir);
+    let failTurnStarted!: () => void;
+    const failTurnStartedPromise = new Promise<void>((r) => {
+      failTurnStarted = r;
+    });
+    let resolveUnconfDone!: (res: WorkerRunResult) => void;
+    const unconfFailDriver = createMockWorkerDriver(
+      'builtin',
+      async () => {
+        failTurnStarted();
+        return new Promise<WorkerRunResult>((resolve) => {
+          resolveUnconfDone = resolve;
+        });
+      },
+      {
+        onCancel: async (runId) => {
+          // Mimic BuiltinPiWorkerDriver resolving `done` as `failed` before returning confirmed=false!
+          resolveUnconfDone({
+            runId,
+            status: 'failed',
+            error: 'Runtime did not confirm aborting turn',
+          });
+          return { confirmed: false };
+        },
+      },
+    );
+    const swarmC = new SwarmService({
+      dataDir: unconfFailDir,
+      workerService: wsC,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: unconfFailDriver,
+      autoStartMonitor: false,
+    });
+    try {
+      const sC = swarmC.startSwarm({
+        mode: 'direct-worker',
+        goal: 'Unconfirmed abort fail test',
+        profileId: 'builtin:worker',
+      });
+      await failTurnStartedPromise;
+      const mC = sC.members[0];
+      assert.ok(mC);
+      await swarmC.stopMember(sC.swarm.id, mC.id);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(
+        wsC.getOccupancySnapshot().globalActive,
+        1,
+        'Unconfirmed abort resolving done as failed MUST NOT prematurely release SlotLease',
+      );
+    } finally {
+      await swarmC.shutdown();
+      await wsC.close();
+    }
   } finally {
     await swarmB.shutdown();
     await wsB.close();

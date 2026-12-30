@@ -77,6 +77,7 @@ interface ActiveMemberRun {
   claimedDeliveryIds: string[];
   postedDuringRun: boolean;
   stopKind?: 'manual' | 'killed' | 'shutdown';
+  cancelConfirmed: boolean;
 }
 
 const DEFAULT_SHUTDOWN_ABORT_TIMEOUT_MS = 5_000;
@@ -320,6 +321,7 @@ export class SwarmScheduler {
       phase: 'queued',
       claimedDeliveryIds: [],
       postedDuringRun: false,
+      cancelConfirmed: false,
     };
     this.activeRuns.set(memberId, entry);
 
@@ -547,7 +549,6 @@ export class SwarmScheduler {
         }
       },
       requestPermission: (permReq, permSignal) => {
-        const effectiveSignal = permSignal ?? entry.controller.signal;
         return this.decisionInbox.requestApproval({
           swarmId: latestSwarm.id,
           memberId: member.id,
@@ -555,7 +556,10 @@ export class SwarmScheduler {
           access: member.access,
           request: permReq,
           lease,
-          signal: effectiveSignal,
+          signal: entry.controller.signal,
+          ...(permSignal && permSignal !== entry.controller.signal
+            ? { requestSignal: permSignal }
+            : {}),
         });
       },
     };
@@ -605,14 +609,17 @@ export class SwarmScheduler {
         .cancel(entry.stopKind ?? 'shutdown')
         .catch(() => ({ confirmed: false }));
       if (cancelRes.confirmed) {
+        entry.cancelConfirmed = true;
         lease.release();
       } else {
-        // Defer lease release until `handle.done` actually settles (release-after-exit invariant).
+        // Release ONLY if the underlying turn later exits cleanly without an unconfirmed failure.
         void handle.done
-          .catch(() => undefined)
-          .finally(() => {
-            lease.release();
-          });
+          .then((lateRes) => {
+            if (lateRes.status !== 'failed') {
+              lease.release();
+            }
+          })
+          .catch(() => undefined);
       }
       return;
     }
@@ -634,8 +641,19 @@ export class SwarmScheduler {
     }
 
     entry.phase = 'finishing';
-    // Turn has settled: confirmed exit -> safe to release SlotLease now!
-    lease.release();
+    // Strict release-after-exit invariant:
+    // - Normal turn finish (`!entry.stopKind`): release lease.
+    // - Confirmed cancel (`entry.cancelConfirmed`): release lease.
+    // - Unconfirmed cancel where `done` later genuinely exits (`result.status !== 'failed'`): release lease.
+    // - Unconfirmed cancel where `done` resolved `status: 'failed'` (e.g. runtime refused abort):
+    //   DO NOT release `SlotLease` prematurely while the underlying process may still run!
+    if (
+      !entry.stopKind ||
+      entry.cancelConfirmed ||
+      result.status !== 'failed'
+    ) {
+      lease.release();
+    }
 
     // Never touch a closed store or overwrite newer generations / shutdown / manual stop state!
     if (this.shuttingDown || this.store.isClosed()) {
@@ -889,12 +907,12 @@ export class SwarmScheduler {
         .cancel(reason)
         .catch(() => ({ confirmed: false }));
       if (cancelRes.confirmed) {
+        active.cancelConfirmed = true;
         active.lease?.release();
         await active.donePromise.catch(() => undefined);
         return { confirmed: true };
       }
       // Driver has NOT confirmed exit: do NOT release `active.lease` prematurely!
-      // When `handle.done` eventually settles, `executeMemberRun` will release the lease.
       return { confirmed: false };
     }
 
@@ -939,6 +957,7 @@ export class SwarmScheduler {
             .cancel('shutdown')
             .then((res) => {
               if (res.confirmed) {
+                active.cancelConfirmed = true;
                 lease?.release();
               }
             })

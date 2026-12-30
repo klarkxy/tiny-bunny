@@ -43,7 +43,10 @@ export interface SwarmApprovalRequestInput {
   readonly access: WorkerAccessMode;
   readonly request: WorkerPermissionRequest;
   readonly lease?: SlotLease;
+  /** Turn-level abort signal (member stop/kill/shutdown). */
   readonly signal?: AbortSignal;
+  /** Optional per-request abort signal (e.g. adapter prompt timeout) that does NOT abort the whole turn. */
+  readonly requestSignal?: AbortSignal;
   readonly timeoutMs?: number;
 }
 
@@ -69,6 +72,7 @@ export class SwarmDecisionInbox {
   private readonly defaultTimeoutMs: number;
   private readonly hooks: SwarmDecisionInboxHooks;
   private readonly pendingWaiters = new Map<string, PendingWaiter>();
+  private readonly pendingCountByLease = new WeakMap<SlotLease, number>();
 
   constructor(options: SwarmDecisionInboxOptions) {
     this.store = options.store;
@@ -117,7 +121,13 @@ export class SwarmDecisionInbox {
   async requestApproval(
     input: SwarmApprovalRequestInput,
   ): Promise<PermissionReply> {
-    if (this.store.isClosed() || input.signal?.aborted) {
+    const turnSignal = input.signal;
+    const reqSignal =
+      input.requestSignal && input.requestSignal !== turnSignal
+        ? input.requestSignal
+        : undefined;
+
+    if (this.store.isClosed() || turnSignal?.aborted || reqSignal?.aborted) {
       return 'deny';
     }
 
@@ -163,10 +173,15 @@ export class SwarmDecisionInbox {
     });
     this.safeEmitCreated(decision);
 
-    // Suspend concurrency slots per driver's waitingSlotPolicy while waiting for human input.
+    // Track concurrent pending approvals per lease: suspend on 0 -> 1 so concurrent
+    // prompts on the same turn never drop slot accounting.
     const lease = input.lease;
-    if (lease && !lease.released && !lease.suspended) {
-      lease.suspendForWaiting();
+    if (lease && !lease.released) {
+      const prevCount = this.pendingCountByLease.get(lease) ?? 0;
+      this.pendingCountByLease.set(lease, prevCount + 1);
+      if (prevCount === 0 && !lease.suspended) {
+        lease.suspendForWaiting();
+      }
     }
 
     const timeoutMs =
@@ -178,27 +193,32 @@ export class SwarmDecisionInbox {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
 
-      const onAbort = () => {
+      const handleAbortSignal = (reason: string) => {
         if (settled) return;
         const canceled = this.store.resolveDecisionIfPending({
           decisionId: decision.id,
           state: 'canceled',
           reply: 'deny',
-          resolutionReason: 'turn_aborted',
+          resolutionReason: reason,
         });
         if (canceled) {
           this.safeEmitResolved(canceled);
         }
         finish('deny');
       };
+      const onTurnAbort = () => handleAbortSignal('turn_aborted');
+      const onRequestAbort = () => handleAbortSignal('request_aborted');
 
       const cleanup = () => {
         if (timer !== undefined) {
           clearTimeout(timer);
           timer = undefined;
         }
-        if (input.signal) {
-          input.signal.removeEventListener('abort', onAbort);
+        if (turnSignal) {
+          turnSignal.removeEventListener('abort', onTurnAbort);
+        }
+        if (reqSignal) {
+          reqSignal.removeEventListener('abort', onRequestAbort);
         }
         this.pendingWaiters.delete(decision.id);
       };
@@ -218,12 +238,19 @@ export class SwarmDecisionInbox {
         cleanup,
       });
 
-      if (input.signal) {
-        if (input.signal.aborted) {
-          onAbort();
+      if (turnSignal) {
+        if (turnSignal.aborted) {
+          onTurnAbort();
           return;
         }
-        input.signal.addEventListener('abort', onAbort, { once: true });
+        turnSignal.addEventListener('abort', onTurnAbort, { once: true });
+      }
+      if (reqSignal) {
+        if (reqSignal.aborted) {
+          onRequestAbort();
+          return;
+        }
+        reqSignal.addEventListener('abort', onRequestAbort, { once: true });
       }
 
       timer = setTimeout(() => {
@@ -242,21 +269,36 @@ export class SwarmDecisionInbox {
       timer.unref?.();
     });
 
-    // If the turn is still alive and the lease was suspended, atomically reacquire released
-    // concurrency slots BEFORE letting the worker resume execution.
-    if (lease && !lease.released && lease.suspended) {
-      if (input.signal?.aborted || this.store.isClosed()) {
-        return 'deny';
+    // Decrement concurrent pending count for this lease and gate resume strictly on `turnSignal`
+    // (NOT per-request `reqSignal`) so a per-request timeout while the turn continues still
+    // reacquires concurrency slots before letting the worker proceed!
+    if (lease) {
+      const remaining = Math.max(
+        0,
+        (this.pendingCountByLease.get(lease) ?? 1) - 1,
+      );
+      if (remaining === 0) {
+        this.pendingCountByLease.delete(lease);
+      } else {
+        this.pendingCountByLease.set(lease, remaining);
       }
-      try {
-        await lease.resumeFromWaiting(input.signal);
-      } catch {
-        // Failed or aborted while reacquiring slots -> fail-closed deny.
-        return 'deny';
+
+      if (!lease.released && lease.suspended) {
+        if (turnSignal?.aborted || this.store.isClosed()) {
+          return 'deny';
+        }
+        if (reply === 'allow-once' || remaining === 0) {
+          try {
+            await lease.resumeFromWaiting(turnSignal);
+          } catch {
+            // Failed or aborted while reacquiring slots -> fail-closed deny.
+            return 'deny';
+          }
+        }
       }
     }
 
-    if (input.signal?.aborted || this.store.isClosed()) {
+    if (turnSignal?.aborted || reqSignal?.aborted || this.store.isClosed()) {
       return 'deny';
     }
     return reply;
