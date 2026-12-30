@@ -104,7 +104,7 @@ flowchart TB
 | 3. `adapter` | `adapter:<backendId>` | 外部适配器专用；`acp:*` 与 `native:*` 默认均为 `2` |
 | 4. `provider` | `provider:<providerId>:<authMode>` | 支持精确键与 `*:<authMode>` 通配；默认 `*:local-cli-session: 2`、`*:api-key: 4`、`*:cloud-iam: 4` |
 | 5. `model` | `model:<providerId>/<modelId>` | 自动规范化 `minimax_api -> minimax`，支持限定名或短模型名匹配 |
-| 6. `profile` | `profile:<profileId>` | 取 `profileLimits[id]`、注册表 `maxConcurrencyOverride` 与请求覆写的最小值 |
+| 6. `profile` | `profile:<profileId>` | 注册表 `maxConcurrencyOverride` 优先于 `profileLimits[id]`（若同时存在请求覆写则取 `min(registeredOverride, requestOverride)`）；无注册表覆写时，若有请求覆写则取 `min(profileLimits[id], requestOverride)`（未配置 `profileLimits[id]` 时取 `requestOverride`），否则回退 `profileLimits[id] ?? globalMaxConcurrent` |
 | 7. `external-pool` | `external-pool` | 外部适配器专用；`externalPoolMaxProcesses = 4`（范围 `1..32`），`externalPoolIdleTtlMs = 300_000`（范围 `5_000..3_600_000`） |
 | 8. `workspace` | `workspace:<canonicalPath>` | 限额恒为 `1`；**仅对非隔离 Git Worktree 的可写任务生效**（只读任务与隔离 Git Worktree 跳过该写锁） |
 
@@ -123,7 +123,7 @@ flowchart TB
 
 ### 2.4 `WorkspaceManager`（`workspace-manager.ts`）
 
-- **外部隔离 Git Worktree**：默认根目录为 `<dataDir>/worktrees`（`resolveSafeWorktreeBaseRoot` 校验隔离目录、阻止逃逸到源仓库或 `~/.minimax` 等受保护目录），分支名固定为 `worker/<owner>/<label>`，单工作树元数据原子写入 `.worktree-meta/<sha256>.json`（防符号链接/NTFS junction 与路径穿越，并兼容读取遗留 `.worktrees-registry.json`）。
+- **外部隔离 Git Worktree**：默认根目录为 `<dataDir>/worktrees`（`resolveSafeWorktreeBaseRoot` 校验隔离目录、阻止逃逸到源仓库或 `~/.minimax` 等受保护目录），分支名固定为 `worker/<owner>/<label>`，单工作树元数据原子写入 `.worktree-meta/<sha256-24>.json`（防符号链接/NTFS junction 与路径穿越，并兼容读取遗留 `.worktrees-registry.json`）。
 - **绝不静默降级**：对非 Git 目录或无提交仓库显式拒绝创建 `'share'` worktree，从不悄悄退回共享写入。
 - **终止与清理严格解耦**：成员 `kill` 或蜂群终止时仅将 `workspaceLifecycle` 置为 `'retained'`；目录与分支清理独立由 `inspectSafety()` + `cleanupWorktree()` 执行——只要检测到脏文件、`unmergedCommits > 0`、检查失败或存在活跃/未确认取消的持有者，默认拒绝删除并安全保留，仅在显式 `force: true` 且持有者确认退出后才强制移除。
 
@@ -165,7 +165,7 @@ flowchart TB
 
 1. **stdout 协议净化**：`createJsonRpcStdioBridge()` 在进入 `ndJsonStream` 前过滤非 JSON-RPC 噪音行（单行上限 `16 MiB`），诊断日志写入有界环缓冲。
 2. **子进程环境卫生**：剥离宿主继承的 `NODE_OPTIONS`、`npm_lifecycle_event`、`ELECTRON_RUN_AS_NODE` 并设置 `NPM_CONFIG_LOGLEVEL=error`。
-3. **握手超时分层与退出竞速**：`initialize` 诚实声明 `clientCapabilities`（`fs: false`, `terminal: false`, `plan: {}`），与子进程退出竞速，区分常规热启动（`30s`）与冷 `npx` 启动（`120s`）。
+3. **握手超时分层与退出竞速**：`initialize` 诚实声明 `clientCapabilities`（`fs: { readTextFile: false, writeTextFile: false }`, `terminal: false`, `plan: {}`），与子进程退出竞速，区分常规热启动（`30s`）与冷 `npx` 启动（`120s`）。
 4. **会话加载重放抑制**：`session/load` 期间通过 `isReplayingHistory` 屏蔽历史消息/工具回放事件，避免重复落盘，同时保留配置与用量更新。
 5. **配置协商与向下兼容**：优先使用 `session/set_config_option`（配单调 `configWriteRevision` 防乱序覆盖），遇 `-32601`/`-32602` 自动降级到 legacy `session/set_model` / `session/set_mode`（在 SDK Zod 解析前预捕获原始 `models`/`modes` 字段）；透传的 `mcpServers` 按 `agentCapabilities.mcpCapabilities` 过滤。
 6. **反向审批 Fail-Closed**：`session/request_permission` 默认 `5 min` 超时自动取消；只读模式下直接拒绝变更类工具；仅匹配 `allow_once`（若代理只提供 `allow_always` 则 fail-closed 拒绝）。
