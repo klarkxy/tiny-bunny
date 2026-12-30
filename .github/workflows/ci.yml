@@ -71,6 +71,9 @@ jobs:
       - name: Run Electron unit tests
         run: pnpm --filter @tiny-bunny/electron test
 
+      - name: Run Renderer unit tests
+        run: pnpm --filter @tiny-bunny/renderer test
+
       - name: Run headless core verification suites
         run: |
           unset MINIMAX_DATA_DIR TINY_BUNNY_DATA_DIR MINIMAX_API_KEY
@@ -88,6 +91,7 @@ jobs:
           pnpm run verify:workers
           pnpm run verify:external-workers
           pnpm run verify:swarm-v2
+          pnpm run verify:p2-bridges
 
   miniapp-and-shell-checks:
     name: MiniApp & Electron Shell Checks
