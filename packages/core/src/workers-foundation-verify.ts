@@ -2270,8 +2270,12 @@ async function testCoreHttpWorkerRoutesAndDtoHygiene(
       'Local executable path MUST NEVER leak in /v1/workers/adapters response',
     );
     const adaptersPayload = adaptersRes.json<CoreWorkerAdaptersResponse>();
-    assert.equal(adaptersPayload.adapters.length, 1);
-    assert.equal(adaptersPayload.adapters[0]?.backendId, 'acp:claude');
+    assert.ok(adaptersPayload.adapters.length >= 1);
+    const claudeProbe = adaptersPayload.adapters.find(
+      (entry) => entry.backendId === 'acp:claude',
+    );
+    assert.ok(claudeProbe, 'acp:claude adapter probe must be present');
+    assert.equal(claudeProbe.healthy, true);
 
     // 2. GET /v1/workers/profiles returns 4 built-in defaults + profiles-only mode.
     const profilesRes = await rawHttpRequest({
