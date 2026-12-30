@@ -2112,40 +2112,46 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       .fn()
       .mockRejectedValue(new Error('删除失败：权限不足'));
     const root2 = createRoot(container as unknown as Element);
-    act(() => {
-      root2.render(
-        <AsyncConfirmHarness
-          portalLayer={portalLayer as unknown as HTMLElement}
-          onConfirm={failingConfirm}
-          onError={onError}
-        />,
+    try {
+      act(() => {
+        root2.render(
+          <AsyncConfirmHarness
+            portalLayer={portalLayer as unknown as HTMLElement}
+            onConfirm={failingConfirm}
+            onError={onError}
+          />,
+        );
+      });
+      const failConfirmBtn = must(
+        findElements(
+          portalLayer,
+          (el) =>
+            el.tagName === 'BUTTON' && el.textContent.trim() === '确认执行',
+        )[0],
+        'failConfirmBtn',
       );
-    });
-    const failConfirmBtn = must(
-      findElements(
-        portalLayer,
-        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '确认执行',
-      )[0],
-      'failConfirmBtn',
-    );
-    await act(async () => {
-      failConfirmBtn.click();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(onError).toHaveBeenCalledTimes(1);
-    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
-    const errorAlert = must(
-      findElements(portalLayer, (el) => el.getAttribute('role') === 'alert')[0],
-      'confirmErrorAlert',
-    );
-    expect(errorAlert.textContent).toContain('删除失败：权限不足');
-    expect(failConfirmBtn.disabled).toBe(false);
-    consoleErrorSpy.mockRestore();
-
-    act(() => {
-      root2.unmount();
-    });
+      await act(async () => {
+        failConfirmBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+      const errorAlert = must(
+        findElements(
+          portalLayer,
+          (el) => el.getAttribute('role') === 'alert',
+        )[0],
+        'confirmErrorAlert',
+      );
+      expect(errorAlert.textContent).toContain('删除失败：权限不足');
+      expect(failConfirmBtn.disabled).toBe(false);
+    } finally {
+      consoleErrorSpy.mockRestore();
+      act(() => {
+        root2.unmount();
+      });
+    }
   });
 
   it('keeps AgentPlanCard progress honest, preserves full target/path visibility in Confirmation & Tool cards, and includes scope/short-id in CliSecurityPanel dialogs', async () => {
@@ -2671,7 +2677,30 @@ describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, 
       'theme',
     ]);
 
-    // 6. Launching a MiniApp while Usage drawer is open must close the drawer and re-enter 'desk' mode.
+    // 6. Re-open Usage drawer (confirming 'expanded'), then launch MiniApp from CommandPalette:
+    //    must close Usage drawer and genuinely transition 'expanded' -> 'desk'.
+    act(() => {
+      win.dispatchWindowKeyDown('k', { ctrlKey: true });
+    });
+    const paletteUsage = must(
+      findElements(container, (el) => el.getAttribute('role') === 'dialog')[0],
+      'paletteUsage',
+    );
+    const usageNavItem = must(
+      findElements(
+        paletteUsage,
+        (el) =>
+          el.hasAttribute('cmdk-item') && el.textContent.includes('用量统计'),
+      )[0],
+      'usageNavItem',
+    );
+    await act(async () => {
+      usageNavItem.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(setLayoutMode).toHaveBeenLastCalledWith('expanded');
+
     act(() => {
       win.dispatchWindowKeyDown('k', { ctrlKey: true });
     });

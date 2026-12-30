@@ -260,13 +260,15 @@ export function AgentPlanCard({
 
   // Always keep a stable outer container + inner detail button so keyboard
   // focus is never dropped when child sessions appear or disappear dynamically.
+  // When selectable, move the card padding and hover highlight onto the inner
+  // button so the full card edge remains clickable with hover feedback.
   return (
     <div
       data-slot="agent-plan-card"
       data-state={resolvedState}
       className={cn(
-        'progress-card flex flex-col gap-1.5',
-        onSelect && 'progress-card-btn',
+        'progress-card flex flex-col',
+        onSelect ? 'overflow-hidden p-0' : 'gap-1.5',
         className,
       )}
     >
@@ -274,7 +276,7 @@ export function AgentPlanCard({
         <button
           ref={selectButtonRef}
           type="button"
-          className="flex w-full flex-col items-stretch rounded-[10px] p-0 text-left text-foreground hover:bg-transparent"
+          className="progress-card-btn flex w-full flex-col items-stretch rounded-none bg-transparent px-4 py-[13px] text-left text-foreground transition-colors"
           onClick={onSelect}
         >
           {headerContent}
@@ -284,7 +286,10 @@ export function AgentPlanCard({
       )}
 
       {derivedSteps.length > 0 && (
-        <div ref={stepsContainerRef}>
+        <div
+          ref={stepsContainerRef}
+          className={cn(onSelect && 'border-t border-border/60 px-4 pt-2 pb-3')}
+        >
           <Collapsible open={stepsOpen} onOpenChange={setStepsOpen}>
             <CollapsibleTrigger
               type="button"

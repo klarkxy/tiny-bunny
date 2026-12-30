@@ -327,6 +327,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     null,
   );
   const slashLoadSeqRef = useRef(0);
+  const panelNavSeqRef = useRef(0);
   const miniAppOpenChainRef = useRef<Promise<void>>(Promise.resolve());
   const preferencesWriteChainRef = useRef<Promise<boolean>>(
     Promise.resolve(true),
@@ -366,12 +367,14 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, []);
 
   const show = useCallback((next?: BoardTab | 'settings') => {
+    panelNavSeqRef.current += 1;
     setPanel(next);
     if (next) setChatDrawer(null);
     if (next !== 'tasks') setSelectedTaskId(null);
   }, []);
 
   const openChatDrawer = useCallback((next: CliChatDrawerTab | null) => {
+    panelNavSeqRef.current += 1;
     setChatDrawer(next);
     if (next) setPanel(undefined);
   }, []);
@@ -1372,6 +1375,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
       try {
         const navSeqBefore = navigationSeqRef.current;
+        const panelNavSeqBefore = panelNavSeqRef.current;
         const result = await cliChat.executeCommand(targetConvId, {
           commandId: command.id,
           args,
@@ -1379,6 +1383,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
         if (result.status === 'open-panel') {
           if (
             navSeqBefore !== navigationSeqRef.current ||
+            panelNavSeqBefore !== panelNavSeqRef.current ||
             conversationKeyRef.current !== targetKey
           ) {
             return;
@@ -1562,26 +1567,33 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   const handleRetryMiniApp = useCallback(
     (targetAppId: string) => {
+      const navSeq = ++navigationSeqRef.current;
       const activeArtifactId =
         shellRef.current.details[targetAppId]?.activeArtifact?.artifactId;
-      void liveBridge
-        .openMiniApp(
-          targetAppId,
-          activeArtifactId ? { artifactId: activeArtifactId } : undefined,
-        )
-        .then(() => liveBridge.listMiniApps())
-        .then((list) => {
-          setLiveShell((prev) => ({
-            ...prev,
-            board: { ...prev.board, miniapps: list },
-          }));
-        })
-        .catch((err) => {
-          notify(
-            err instanceof Error
-              ? err.message
-              : '重新打开小程序失败，请稍后重试',
-          );
+      miniAppOpenChainRef.current = miniAppOpenChainRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          if (navSeq !== navigationSeqRef.current) return;
+          try {
+            await liveBridge.openMiniApp(
+              targetAppId,
+              activeArtifactId ? { artifactId: activeArtifactId } : undefined,
+            );
+            if (navSeq !== navigationSeqRef.current) return;
+            const list = await liveBridge.listMiniApps();
+            if (navSeq !== navigationSeqRef.current) return;
+            setLiveShell((prev) => ({
+              ...prev,
+              board: { ...prev.board, miniapps: list },
+            }));
+          } catch (err) {
+            if (navSeq !== navigationSeqRef.current) return;
+            notify(
+              err instanceof Error
+                ? err.message
+                : '重新打开小程序失败，请稍后重试',
+            );
+          }
         });
     },
     [liveBridge, notify],
