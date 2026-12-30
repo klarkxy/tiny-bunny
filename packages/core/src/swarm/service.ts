@@ -74,7 +74,10 @@ import {
   SwarmStore,
   toPublicSwarmMember,
 } from './store.js';
-import { createSwarmHostToolContributor } from './tools.js';
+import {
+  createSwarmHostToolContributor,
+  type SwarmToolCallerScope,
+} from './tools.js';
 
 export type SwarmCoreEventPayload =
   | { readonly type: 'swarm.created'; readonly swarm: SwarmRecord }
@@ -297,7 +300,29 @@ function validateSwarmWorkspacePath(
   }
   const canonical = canonicalizePathWithExistingAncestor(trimmed);
 
-  const home = homedir();
+  // Reject filesystem roots (`/`, `C:\`, etc.) and the user's home directory itself
+  // (or any ancestor of home) so sensitive dotfiles can never be exposed as workspace children.
+  const parsedRoot = path.parse(canonical).root;
+  const isFsRoot =
+    process.platform === 'win32'
+      ? canonical.toLowerCase() === parsedRoot.toLowerCase()
+      : canonical === parsedRoot;
+  if (isFsRoot) {
+    throw new HttpError(
+      400,
+      'INVALID_WORKSPACE_PATH',
+      `Refusing to use filesystem root "${canonical}" as a Swarm workspace.`,
+    );
+  }
+
+  const home = canonicalizePathWithExistingAncestor(homedir());
+  if (isSameOrSubpath(home, canonical)) {
+    throw new HttpError(
+      400,
+      'INVALID_WORKSPACE_PATH',
+      'Refusing to use the user home directory or its ancestor as a Swarm workspace.',
+    );
+  }
   for (const subdir of SENSITIVE_HOME_SUBDIRS) {
     if (isSameOrSubpath(canonical, path.join(home, subdir))) {
       throw new HttpError(
@@ -405,6 +430,8 @@ export class SwarmService {
           this.handleTeamTurnCompleted(info);
         },
         isMemberSwitching: (memberId) => this.switchingMembers.has(memberId),
+        hasUnthrottledPendingDelivery: (swarmId, memberId) =>
+          this.monitor.hasUnthrottledPendingDelivery(swarmId, memberId),
       },
     });
 
@@ -438,6 +465,26 @@ export class SwarmService {
 
     if (deps.autoStartMonitor !== false) {
       this.monitor.start();
+    }
+
+    // Replay completion reflow for any terminal swarms whose process crashed or closed
+    // between terminal transition and `claimCompletionReflow` (deferred to next microtask so
+    // CoreState finishes constructor initialization before `onCompletionReflow` fires).
+    const pendingReflowSwarms = this.store.listTerminalSwarmsPendingReflow();
+    if (pendingReflowSwarms.length > 0) {
+      const replayTask = Promise.resolve()
+        .then(() => {
+          if (this.closed || this.store.isClosed()) return;
+          for (const terminalSwarm of pendingReflowSwarms) {
+            if (this.closed || this.store.isClosed()) break;
+            this.emitCompletionReflowForTerminalSwarm(terminalSwarm);
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.pendingFinalizations.delete(replayTask);
+        });
+      this.pendingFinalizations.add(replayTask);
     }
   }
 
@@ -492,6 +539,11 @@ export class SwarmService {
   ): SwarmMemberInternalRecord | undefined {
     if (this.store.isClosed()) return undefined;
     return this.store.findMemberByRuntimeSessionId(runtimeSessionId);
+  }
+
+  isTombstonedMemberSession(runtimeSessionId: string): boolean {
+    if (this.store.isClosed()) return false;
+    return this.store.isMemberSessionTombstoned(runtimeSessionId);
   }
 
   // --- Profile & Concurrency Headroom Discovery (`swarm(action="profiles")`) ---
@@ -1112,7 +1164,7 @@ export class SwarmService {
           brief: `${baseBrief}\n\nAssigned slice: ${sliceTarget}`,
         });
       }
-    } else if (input.n !== undefined && input.n > 1) {
+    } else if (input.n !== undefined) {
       const baseName = validateSwarmMemberName(rawName);
       const shardNames = buildShardedMemberNames(baseName, input.n);
       for (const shardName of shardNames) {
@@ -1144,103 +1196,150 @@ export class SwarmService {
     const callerMember = options?.callerMemberId
       ? this.store.getMemberInternal(options.callerMemberId)
       : undefined;
-    const parentMemberId =
-      input.parentMemberId ?? callerMember?.id ?? swarm.coordinatorMemberId;
+
+    let parentMemberId: string | undefined;
+    if (input.parentMemberId !== undefined) {
+      const cleanParentId = readOptionalTrimmedString(
+        input.parentMemberId,
+        'parentMemberId',
+        128,
+      );
+      if (!cleanParentId) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          'Field "parentMemberId" must be a non-empty string when provided.',
+        );
+      }
+      const parentMember = this.store.getMemberInternal(cleanParentId);
+      if (!parentMember || parentMember.swarmId !== swarmId) {
+        throw new HttpError(
+          400,
+          'INVALID_PARENT_MEMBER',
+          `parentMemberId "${cleanParentId}" does not belong to swarm "${swarmId}".`,
+        );
+      }
+      parentMemberId = parentMember.id;
+    } else {
+      parentMemberId = callerMember?.id ?? swarm.coordinatorMemberId;
+    }
+
     const author = callerMember?.name ?? 'user';
     const authorType: 'member' | 'user' = callerMember ? 'member' : 'user';
 
-    const createdMembers: SwarmMemberRecord[] = [];
-    for (const item of planned) {
-      let worktreeInfo:
-        | {
-            readonly path: string;
-            readonly branch: string;
-            readonly baseRevision: string;
-          }
-        | undefined;
-      if (workspaceKind === 'share') {
-        const wt = this.deps.workerService.workspaceManager.createWorktree({
-          ownerId: swarm.id,
-          label: item.name,
-          sourcePath: swarm.rootWorkspacePath,
-        });
-        worktreeInfo = {
-          path: wt.path,
-          branch: wt.branch,
-          baseRevision: wt.baseRevision,
-        };
-      }
-
-      let member: SwarmMemberInternalRecord;
-      let postedBrief: SwarmMessage;
-      try {
-        member = this.store.createMember({
-          swarmId: swarm.id,
-          name: item.name,
-          role,
-          brief: item.brief,
-          ...(parentMemberId ? { parentMemberId } : {}),
-          ...(item.groupId ? { groupId: item.groupId } : {}),
-          profileId: routed.resolvedProfileId,
-          ...(routed.fallbackFrom
-            ? { fallbackFromProfileId: routed.fallbackFrom }
-            : {}),
-          resolvedModel: formatTargetModelSummary(routed.target),
-          backendKind: toSwarmBackendKind(routed.target),
-          target: routed.target,
-          access: deriveEffectiveAccess(
-            role,
-            input.access,
-            routed.target.access,
-          ),
-          workspaceKind,
-          ...(worktreeInfo
-            ? {
-                worktreePath: worktreeInfo.path,
-                branch: worktreeInfo.branch,
-                baseRevision: worktreeInfo.baseRevision,
-              }
-            : {}),
-          workspaceLifecycle: 'active',
-          state: 'pending',
-          priority,
-        });
-
-        postedBrief = this.store.appendMessageWithDeliveries({
-          swarmId: swarm.id,
-          author,
-          ...(callerMember ? { authorMemberId: callerMember.id } : {}),
-          authorType,
-          kind: 'brief',
-          mentions: [member.name],
-          body: `@${member.name} ${item.brief}`,
-          recipientMemberIds: [member.id],
-        }).message;
-      } catch (error) {
-        if (worktreeInfo) {
-          try {
-            this.deps.workerService.workspaceManager.cleanupWorktree({
-              kind: 'share',
-              path: worktreeInfo.path,
-              sourcePath: swarm.rootWorkspacePath,
-              baseRevision: worktreeInfo.baseRevision,
-              branch: worktreeInfo.branch,
-              lifecycle: 'retained',
-              hasActiveOwner: false,
-              force: true,
-            });
-          } catch {
-            // Best-effort rollback of freshly provisioned worktree on DB failure.
-          }
+    // Phase 1: Provision isolated worktrees for the whole batch before persisting any DB rows.
+    // On any error mid-batch, roll back all worktrees already created in this call.
+    type ProvisionedWorktree = {
+      readonly path: string;
+      readonly branch: string;
+      readonly baseRevision: string;
+    };
+    const provisionedWorktrees: Array<ProvisionedWorktree | undefined> = [];
+    const rollbackWorktrees = (): void => {
+      for (const wt of provisionedWorktrees) {
+        if (!wt) continue;
+        try {
+          this.deps.workerService.workspaceManager.cleanupWorktree({
+            kind: 'share',
+            path: wt.path,
+            sourcePath: swarm.rootWorkspacePath,
+            baseRevision: wt.baseRevision,
+            branch: wt.branch,
+            lifecycle: 'retained',
+            hasActiveOwner: false,
+            force: true,
+          });
+        } catch {
+          // Best-effort rollback of freshly provisioned worktrees on batch failure.
         }
-        throw error;
       }
+    };
 
+    try {
+      for (const item of planned) {
+        if (workspaceKind === 'share') {
+          const wt = this.deps.workerService.workspaceManager.createWorktree({
+            ownerId: swarm.id,
+            label: item.name,
+            sourcePath: swarm.rootWorkspacePath,
+          });
+          provisionedWorktrees.push({
+            path: wt.path,
+            branch: wt.branch,
+            baseRevision: wt.baseRevision,
+          });
+        } else {
+          provisionedWorktrees.push(undefined);
+        }
+      }
+    } catch (error) {
+      rollbackWorktrees();
+      throw error;
+    }
+
+    // Phase 2: Persist ALL members and their brief deliveries in ONE atomic SQLite transaction.
+    // If any insert fails (e.g. concurrent UNIQUE(swarm_id, name)), the DB transaction rolls back
+    // completely and we clean up every worktree provisioned in Phase 1.
+    const effectiveMemberAccess = deriveEffectiveAccess(
+      role,
+      input.access,
+      routed.target.access,
+    );
+    const resolvedModelSummary = formatTargetModelSummary(routed.target);
+    const backendKind = toSwarmBackendKind(routed.target);
+
+    let batchResults: readonly {
+      readonly member: SwarmMemberInternalRecord;
+      readonly briefMessage: SwarmMessage;
+    }[];
+    try {
+      batchResults = this.store.createMembersWithBriefsAtomic({
+        swarmId: swarm.id,
+        author,
+        ...(callerMember ? { authorMemberId: callerMember.id } : {}),
+        authorType,
+        entries: planned.map((item, idx) => {
+          const wt = provisionedWorktrees[idx];
+          return {
+            name: item.name,
+            role,
+            brief: item.brief,
+            ...(parentMemberId ? { parentMemberId } : {}),
+            ...(item.groupId ? { groupId: item.groupId } : {}),
+            profileId: routed.resolvedProfileId,
+            ...(routed.fallbackFrom
+              ? { fallbackFromProfileId: routed.fallbackFrom }
+              : {}),
+            resolvedModel: resolvedModelSummary,
+            backendKind,
+            target: routed.target,
+            access: effectiveMemberAccess,
+            workspaceKind,
+            ...(wt
+              ? {
+                  worktreePath: wt.path,
+                  branch: wt.branch,
+                  baseRevision: wt.baseRevision,
+                }
+              : {}),
+            workspaceLifecycle: 'active',
+            state: 'pending',
+            priority,
+          };
+        }),
+      });
+    } catch (error) {
+      rollbackWorktrees();
+      throw error;
+    }
+
+    // Phase 3: Only after atomic commit succeeds, emit events and schedule runs.
+    const createdMembers: SwarmMemberRecord[] = [];
+    for (const { member, briefMessage } of batchResults) {
       const pubMember = toPublicSwarmMember(member);
       createdMembers.push(pubMember);
       this.emitEvent({ type: 'swarm.member.updated', member: pubMember });
-      this.emitEvent({ type: 'swarm.message.posted', message: postedBrief });
-
+      this.emitEvent({ type: 'swarm.message.posted', message: briefMessage });
       this.scheduler.scheduleMember(swarm.id, member.id);
     }
 
@@ -1493,6 +1592,33 @@ export class SwarmService {
         `Swarm "${swarmId}" was not found.`,
       );
     }
+    if (swarm.status !== 'active') {
+      throw new HttpError(
+        409,
+        'SWARM_NOT_ACTIVE',
+        `Cannot switch member model in non-active swarm "${swarmId}" (status="${swarm.status}").`,
+      );
+    }
+    const profileId = readOptionalTrimmedString(
+      input.profileId,
+      'profileId',
+      128,
+    );
+    const model = readOptionalTrimmedString(input.model, 'model', 256);
+    const reasoningEffort = readOptionalTrimmedString(
+      input.reasoningEffort,
+      'reasoningEffort',
+      64,
+    );
+    if (input.variant !== undefined && typeof input.variant !== 'string') {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'Field "variant" must be a string.',
+      );
+    }
+    const variant = input.variant?.trim();
+
     const member = this.resolveMemberOrThrow(swarmId, memberIdOrName);
     if (member.state === 'killed') {
       throw new HttpError(
@@ -1514,12 +1640,10 @@ export class SwarmService {
     }
 
     const routed = this.resolveValidatedRoute({
-      ...(input.profileId ? { profileId: input.profileId } : {}),
-      ...(input.model ? { model: input.model } : {}),
-      ...(input.reasoningEffort
-        ? { reasoningEffort: input.reasoningEffort }
-        : {}),
-      ...(input.variant !== undefined ? { variant: input.variant } : {}),
+      ...(profileId ? { profileId } : {}),
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(variant !== undefined ? { variant } : {}),
       roleHint: roleHintForSwarmRole(member.role),
       access: member.access,
     });
@@ -1630,6 +1754,22 @@ export class SwarmService {
     swarmId: string,
     memberIdOrName: string,
   ): Promise<SwarmMemberRecord> {
+    this.assertOpen();
+    const swarm = this.store.getSwarm(swarmId);
+    if (!swarm) {
+      throw new HttpError(
+        404,
+        'SWARM_NOT_FOUND',
+        `Swarm "${swarmId}" was not found.`,
+      );
+    }
+    if (swarm.status !== 'active') {
+      throw new HttpError(
+        409,
+        'SWARM_NOT_ACTIVE',
+        `Cannot stop member in non-active swarm "${swarmId}" (status="${swarm.status}").`,
+      );
+    }
     const member = this.resolveMemberOrThrow(swarmId, memberIdOrName);
     if (member.state === 'killed') {
       throw new HttpError(
@@ -1668,6 +1808,22 @@ export class SwarmService {
     swarmId: string,
     memberIdOrName: string,
   ): Promise<SwarmSnapshot> {
+    this.assertOpen();
+    const swarm = this.store.getSwarm(swarmId);
+    if (!swarm) {
+      throw new HttpError(
+        404,
+        'SWARM_NOT_FOUND',
+        `Swarm "${swarmId}" was not found.`,
+      );
+    }
+    if (swarm.status !== 'active') {
+      throw new HttpError(
+        409,
+        'SWARM_NOT_ACTIVE',
+        `Cannot kill member in non-active swarm "${swarmId}" (status="${swarm.status}").`,
+      );
+    }
     const member = this.resolveMemberOrThrow(swarmId, memberIdOrName);
     if (member.role === 'coordinator') {
       throw new HttpError(
@@ -1707,6 +1863,7 @@ export class SwarmService {
   }
 
   async stopSwarm(swarmId: string): Promise<SwarmSnapshot> {
+    this.assertOpen();
     const swarm = this.store.getSwarm(swarmId);
     if (!swarm) {
       throw new HttpError(
@@ -1715,6 +1872,21 @@ export class SwarmService {
         `Swarm "${swarmId}" was not found.`,
       );
     }
+    // Terminal swarms are immutable: return current snapshot idempotently without overwriting
+    // completed/failed status or member stopReason.
+    if (swarm.status !== 'active') {
+      return this.getSwarmSnapshot(swarmId);
+    }
+
+    const updatedSwarm = this.store.transitionSwarmFromActive(
+      swarmId,
+      'stopped',
+    );
+    if (!updatedSwarm) {
+      // Lost concurrent race to finish/stop; return current terminal snapshot idempotently.
+      return this.getSwarmSnapshot(swarmId);
+    }
+    this.emitEvent({ type: 'swarm.updated', swarm: updatedSwarm });
 
     this.store.cancelDeliveriesForSwarm(swarmId);
     this.decisionInbox.cancelPendingForSwarm(swarmId, 'swarm_stopped');
@@ -1749,10 +1921,6 @@ export class SwarmService {
       members.map((m) => this.scheduler.cancelMemberRun(m.id, 'manual')),
     );
 
-    const updatedSwarm = this.store.updateSwarm(swarmId, { status: 'stopped' });
-    if (updatedSwarm) {
-      this.emitEvent({ type: 'swarm.updated', swarm: updatedSwarm });
-    }
     return this.getSwarmSnapshot(swarmId);
   }
 
@@ -1784,21 +1952,28 @@ export class SwarmService {
       ? this.store.getMemberInternal(options.authorMemberId)
       : undefined;
 
-    const { message } = this.store.appendMessageWithDeliveries({
-      swarmId: swarm.id,
-      author: authorMember?.name ?? 'user',
-      ...(authorMember ? { authorMemberId: authorMember.id } : {}),
-      authorType: authorMember ? 'member' : 'user',
-      kind: 'finish',
-      mentions: [],
-      body: `[done] ${cleanSummary}`,
-      recipientMemberIds: [],
-    });
-    this.emitEvent({ type: 'swarm.message.posted', message });
-
-    await this.finalizeSwarmAndReflowAsync(swarmId, 'completed', cleanSummary, {
-      ...(authorMember ? { excludeCancelMemberId: authorMember.id } : {}),
-    });
+    const won = await this.finalizeSwarmAndReflowAsync(
+      swarmId,
+      'completed',
+      cleanSummary,
+      {
+        ...(authorMember ? { excludeCancelMemberId: authorMember.id } : {}),
+        finishMessage: {
+          author: authorMember?.name ?? 'user',
+          ...(authorMember ? { authorMemberId: authorMember.id } : {}),
+          authorType: authorMember ? 'member' : 'user',
+          body: `[done] ${cleanSummary}`,
+        },
+      },
+    );
+    if (!won) {
+      const latest = this.store.getSwarm(swarmId);
+      throw new HttpError(
+        409,
+        'SWARM_NOT_ACTIVE',
+        `Cannot finish swarm "${swarmId}" in status "${latest?.status ?? 'missing'}".`,
+      );
+    }
     return this.getSwarmSnapshot(swarmId);
   }
 
@@ -1886,6 +2061,18 @@ export class SwarmService {
       } catch {
         // Fail-safe retention: never silently discard a worktree if safety check or removal fails.
         retainedWorktrees.push(member.worktreePath);
+      }
+    }
+
+    // Record tombstones for every bound member session before deleting the swarm row
+    // so a still-running zombie member session can NEVER escalate to top-level Bunny permissions.
+    for (const member of members) {
+      if (member.runtimeSessionId) {
+        this.store.recordMemberSessionTombstone(
+          member.runtimeSessionId,
+          swarmId,
+          member.id,
+        );
       }
     }
 
@@ -2037,6 +2224,7 @@ export class SwarmService {
       summary,
       options,
     )
+      .then(() => undefined)
       .catch(() => undefined)
       .finally(() => {
         this.pendingFinalizations.delete(task);
@@ -2045,44 +2233,75 @@ export class SwarmService {
   }
 
   /**
-   * Transitions a swarm to terminal status (`completed` | `failed`), cancels all active/queued
-   * non-caller worker runs and awaits their termination BEFORE snapshotting worktree diffs &
-   * emitting Main Conversation Completion Reflow so no live worker mutates files post-reflow.
+   * Atomically transitions a swarm from `'active'` to terminal status (`completed` | `failed`),
+   * persists terminal state on all non-killed members (including a calling Coordinator, while
+   * keeping it excluded from cancellation), cancels and awaits all other active/queued worker
+   * runs BEFORE snapshotting worktree diffs & emitting Main Conversation Completion Reflow.
+   * Returns `true` if this call won the atomic `active -> terminal` transition.
    */
   private async finalizeSwarmAndReflowAsync(
     swarmId: string,
     finalStatus: 'completed' | 'failed',
     summary: string,
-    options?: { readonly excludeCancelMemberId?: string },
-  ): Promise<void> {
-    if (this.store.isClosed()) return;
-    const swarm = this.store.getSwarm(swarmId);
-    if (!swarm) return;
+    options?: {
+      readonly excludeCancelMemberId?: string;
+      readonly finishMessage?: {
+        readonly author: string;
+        readonly authorMemberId?: string;
+        readonly authorType: 'member' | 'user';
+        readonly body: string;
+      };
+    },
+  ): Promise<boolean> {
+    if (this.store.isClosed()) return false;
+
+    // Atomically claim the `active -> terminal` transition FIRST so concurrent finalizations
+    // can NEVER overwrite each other's terminal status/summary or post duplicate finish messages.
+    const updatedSwarm = this.store.transitionSwarmFromActive(
+      swarmId,
+      finalStatus,
+      summary,
+    );
+    if (!updatedSwarm) {
+      return false;
+    }
+
+    if (options?.finishMessage) {
+      const { message } = this.store.appendMessageWithDeliveries({
+        swarmId,
+        author: options.finishMessage.author,
+        ...(options.finishMessage.authorMemberId
+          ? { authorMemberId: options.finishMessage.authorMemberId }
+          : {}),
+        authorType: options.finishMessage.authorType,
+        kind: 'finish',
+        mentions: [],
+        body: options.finishMessage.body,
+        recipientMemberIds: [],
+      });
+      this.emitEvent({ type: 'swarm.message.posted', message });
+    }
 
     this.decisionInbox.cancelPendingForSwarm(
       swarmId,
       finalStatus === 'completed' ? 'swarm_completed' : 'swarm_failed',
     );
     this.store.cancelDeliveriesForSwarm(swarmId);
-
-    // Immediately mark swarm terminal and stop non-caller members BEFORE cancelling runs
-    // so racing completions see terminal status + bumped generation.
-    const updatedSwarm = this.store.updateSwarm(swarmId, {
-      status: finalStatus,
-      summary,
-    });
-    if (updatedSwarm) {
-      this.emitEvent({ type: 'swarm.updated', swarm: updatedSwarm });
-    }
+    this.emitEvent({ type: 'swarm.updated', swarm: updatedSwarm });
 
     const initialMembers = this.store.listMembersInternal(swarmId);
     const toCancelIds: string[] = [];
     for (const member of initialMembers) {
       if (member.state === 'killed') continue;
-      if (member.id === options?.excludeCancelMemberId) continue;
-      if (this.scheduler.isMemberActiveOrQueued(member.id)) {
+      const isExcludedCaller = member.id === options?.excludeCancelMemberId;
+      if (
+        !isExcludedCaller &&
+        this.scheduler.isMemberActiveOrQueued(member.id)
+      ) {
         toCancelIds.push(member.id);
       }
+      // Persist terminal `stopped` state for EVERY non-killed member (including the calling
+      // Coordinator, while keeping it out of `toCancelIds` so its own in-flight turn finishes cleanly).
       const stopped = this.store.updateMember(member.id, {
         state: 'stopped',
         stopReason: finalStatus === 'completed' ? 'completed' : 'failure',
@@ -2108,9 +2327,22 @@ export class SwarmService {
       );
     }
 
-    if (this.store.isClosed()) return;
+    if (this.store.isClosed()) return true;
 
-    const members = this.store.listMembersInternal(swarmId);
+    this.emitCompletionReflowForTerminalSwarm(updatedSwarm);
+    return true;
+  }
+
+  /**
+   * Snapshots worktrees and atomically claims & emits idempotent Main Conversation Completion
+   * Reflow for a terminal (`completed` | `failed`) swarm. Reused by both live finalization
+   * and restart recovery for any terminal swarm with `reflowed_at IS NULL`.
+   */
+  private emitCompletionReflowForTerminalSwarm(swarm: SwarmRecord): void {
+    if (this.store.isClosed()) return;
+    if (swarm.status !== 'completed' && swarm.status !== 'failed') return;
+
+    const members = this.store.listMembersInternal(swarm.id);
     const worktrees: SwarmReflowWorktreeSummary[] = [];
 
     for (const member of members) {
@@ -2157,19 +2389,24 @@ export class SwarmService {
     }
 
     // Idempotent completion reflow into the owning Bunny main conversation.
-    if (!this.store.claimCompletionReflow(swarmId)) {
+    if (!this.store.claimCompletionReflow(swarm.id)) {
       return;
     }
 
-    const refreshedMembers = this.store.listMembersInternal(swarmId);
+    const refreshedMembers = this.store.listMembersInternal(swarm.id);
+    const summaryText =
+      swarm.summary?.trim() ||
+      (swarm.status === 'completed'
+        ? `Completed: ${swarm.goal}`
+        : `Failed: ${swarm.goal}`);
     const basePayload = {
       swarmId: swarm.id,
       mode: swarm.mode,
-      title: updatedSwarm?.title ?? swarm.title,
+      title: swarm.title,
       goal: swarm.goal,
-      status: finalStatus,
+      status: swarm.status,
       sourceConversationId: swarm.sourceConversationId,
-      summary,
+      summary: summaryText,
       members: refreshedMembers.map((m) => ({
         name: m.name,
         role: m.role,
@@ -2200,11 +2437,47 @@ export class SwarmService {
   async executeSwarmTool(
     sessionId: string,
     rawInput: Record<string, unknown>,
+    boundScope?: SwarmToolCallerScope,
   ): Promise<Record<string, unknown>> {
     assertNoIdentitySpoofFields(rawInput);
     const action =
       typeof rawInput.action === 'string' ? rawInput.action.trim() : '';
-    const callerMember = this.findMemberByRuntimeSessionId(sessionId);
+    const liveMember = this.findMemberByRuntimeSessionId(sessionId);
+
+    // Fail-closed caller identity resolution:
+    // - If the tool was contributed with a member scope, require the exact live member row to still exist
+    //   (NEVER fall back to top-level Bunny permissions if the swarm/member was deleted!).
+    // - Even without a boundScope, if `sessionId` was ever bound to a Swarm member (tombstone),
+    //   refuse fallback to top-level Bunny permissions.
+    let callerMember: SwarmMemberInternalRecord | undefined;
+    if (boundScope?.kind === 'member') {
+      if (
+        !liveMember ||
+        liveMember.id !== boundScope.memberId ||
+        liveMember.swarmId !== boundScope.swarmId
+      ) {
+        throw new HttpError(
+          403,
+          'SWARM_MEMBER_SESSION_INVALID',
+          'Swarm member session is no longer active or has been deleted; refusing to escalate permissions.',
+        );
+      }
+      callerMember = liveMember;
+    } else if (liveMember) {
+      callerMember = liveMember;
+    } else if (this.isTombstonedMemberSession(sessionId)) {
+      throw new HttpError(
+        403,
+        'SWARM_MEMBER_SESSION_INVALID',
+        'Deleted or revoked Swarm member session cannot invoke top-level Swarm control actions.',
+      );
+    } else if (!sessionId.trim()) {
+      throw new HttpError(
+        403,
+        'SWARM_SESSION_REQUIRED',
+        'Authenticated session ID is required for Swarm control actions.',
+      );
+    }
 
     // Leaf team members must NEVER invoke `swarm` control actions (anti-recursion guard).
     if (callerMember && callerMember.role !== 'coordinator') {
@@ -2505,10 +2778,16 @@ export class SwarmService {
   executeBoardTool(
     sessionId: string,
     rawInput: Record<string, unknown>,
+    boundScope?: Extract<SwarmToolCallerScope, { kind: 'member' }>,
   ): Record<string, unknown> {
     assertNoIdentitySpoofFields(rawInput);
     const member = this.findMemberByRuntimeSessionId(sessionId);
-    if (!member) {
+    if (
+      !member ||
+      (boundScope &&
+        (member.id !== boundScope.memberId ||
+          member.swarmId !== boundScope.swarmId))
+    ) {
       throw new HttpError(
         403,
         'NOT_A_SWARM_MEMBER',
@@ -2552,6 +2831,27 @@ export class SwarmService {
     }
 
     if (action === 'post') {
+      if (swarm.status !== 'active') {
+        throw new HttpError(
+          409,
+          'SWARM_NOT_ACTIVE',
+          `Cannot post to swarm_board on non-active swarm "${swarm.id}" (status="${swarm.status}").`,
+        );
+      }
+      if (member.state === 'killed') {
+        throw new HttpError(
+          403,
+          'MEMBER_KILLED',
+          `Killed member "${member.name}" cannot post to swarm_board.`,
+        );
+      }
+      if (member.state === 'stopped') {
+        throw new HttpError(
+          409,
+          'MEMBER_STOPPED',
+          `Stopped member "${member.name}" cannot post to swarm_board.`,
+        );
+      }
       const text = typeof rawInput.text === 'string' ? rawInput.text : '';
       const mentions = Array.isArray(rawInput.mentions)
         ? rawInput.mentions.filter((m): m is string => typeof m === 'string')
@@ -2666,7 +2966,9 @@ export class SwarmService {
    * 1. Stops monitor timer.
    * 2. Awaits scheduler shutdown (`dispatched -> pending`, fails-closed pending decisions,
    *    bounded abort wait, closed-DB guard).
-   * 3. Closes `swarm.sqlite` cleanly AFTER all pending writes settle.
+   * 3. Awaits any in-flight completion finalizations/reflows (bounded) so terminal reflows
+   *    are not silently dropped when closing Core.
+   * 4. Closes `swarm.sqlite` cleanly AFTER all pending writes settle.
    */
   async shutdown(timeoutMs?: number): Promise<{
     readonly revertedDeliveries: number;
@@ -2678,6 +2980,21 @@ export class SwarmService {
     this.closed = true;
     this.monitor.stop();
     const report = await this.scheduler.shutdown(timeoutMs);
+    if (this.pendingFinalizations.size > 0) {
+      const finalizationBudgetMs = Math.max(
+        100,
+        Math.min(timeoutMs ?? 3_000, 3_000),
+      );
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled([...this.pendingFinalizations]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, finalizationBudgetMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+    }
     this.store.close();
     this.eventListeners.clear();
     return report;

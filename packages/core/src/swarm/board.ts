@@ -162,7 +162,7 @@ export function stripCodeBlocksAndInlineCode(text: string): string {
         i = closeIdx + tickCount;
         continue;
       }
-      // Unmatched backtick run: keep a space so `@foo` immediately after stray `` ` `` isn't confused.
+      // Unmatched backtick run: preserve raw backticks (a following @token is still excluded because '`' is not a valid mention prefix).
       out += withoutFences.slice(i, i + tickCount);
       i += tickCount;
       continue;
@@ -175,14 +175,14 @@ export function stripCodeBlocksAndInlineCode(text: string): string {
 }
 
 /**
- * Matches `@mention` tokens only at safe natural-language boundaries:
- * - Preceded by start-of-string, whitespace, opening/CJK punctuation, or CJK script chars
- *   (NEVER ASCII word chars, `.`, `/`, `_`, `-`, `@`, or `` ` ``).
- * - Followed by end-of-string, whitespace, closing/sentence punctuation, CJK script chars,
- *   or a trailing sentence period (NEVER `.tld`, `/pkg`, or `@host`).
+ * Matches `@mention` tokens only at safe natural-language / Markdown boundaries:
+ * - Preceded by start-of-string, whitespace, opening/CJK/Markdown punctuation (`*`, `>`, `~`, `<`, `:`, `,`),
+ *   or CJK script chars (NEVER ASCII word chars, `.`, `/`, `_`, `-`, `@`, or `` ` ``).
+ * - Followed by end-of-string, whitespace, closing/sentence/Markdown punctuation (`*`, `~`, `>`, `<`, `:`, `,`),
+ *   CJK script chars, or a trailing sentence period (NEVER `.tld`, `/pkg`, or `@host`).
  */
 const SAFE_MENTION_TOKEN_PATTERN =
-  /(?:^|[\s(["'{\uFF0C\u3002\uFF01\uFF1F\uFF1A\uFF1B\u3001\uFF08\u3010\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])@([a-z0-9][a-z0-9_-]{0,23})(?=$|[\s)\]"'},;:!?\uFF0C\u3002\uFF01\uFF1F\uFF1A\uFF1B\u3001\uFF09\u3011\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|\.(?=$|\s))/giu;
+  /(?:^|[\s(["'{*>~<:,\uFF0C\u3002\uFF01\uFF1F\uFF1A\uFF1B\u3001\uFF08\u3010\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])@([a-z0-9][a-z0-9_-]{0,23})(?=$|[\s)\]"'}*~><,;:!?\uFF0C\u3002\uFF01\uFF1F\uFF1A\uFF1B\u3001\uFF09\u3011\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|\.(?=$|\s))/giu;
 
 /**
  * Extracts normalized lowercase `@mentions` from free text, ignoring code blocks, inline code,
@@ -325,6 +325,7 @@ export function formatTeamInitialBriefPrompt(input: {
   readonly brief: string;
   readonly briefSeq: number;
   readonly parentName?: string;
+  readonly additionalMessages?: readonly SwarmMessage[];
 }): string {
   const replyTarget = input.parentName || 'coordinator';
   const lines = [
@@ -352,6 +353,13 @@ export function formatTeamInitialBriefPrompt(input: {
       `- Start your completion report with \`@${replyTarget} [done] ...\` when your assignment is finished.`,
       '- Do not spawn sub-swarms; stay strictly within your brief and access scope.',
     );
+  }
+
+  if (input.additionalMessages && input.additionalMessages.length > 0) {
+    lines.push('', 'Additional Board Updates Received Before Your First Turn:');
+    for (const msg of input.additionalMessages) {
+      lines.push(`#${msg.seq} ${msg.author} (${msg.kind}): ${msg.body}`);
+    }
   }
   return lines.join('\n');
 }

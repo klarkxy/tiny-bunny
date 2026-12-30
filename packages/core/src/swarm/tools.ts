@@ -1,3 +1,4 @@
+import type { SwarmMemberRole } from '@tiny-bunny/shared-contract';
 import type {
   LocalRuntimeHostToolContributionContext,
   LocalRuntimeHostToolContributor,
@@ -6,6 +7,15 @@ import type {
 } from '../runtime-host.js';
 import { FORBIDDEN_IDENTITY_SPOOF_FIELDS } from './board.js';
 import type { SwarmService } from './service.js';
+
+export type SwarmToolCallerScope =
+  | { readonly kind: 'bunny-main' }
+  | {
+      readonly kind: 'member';
+      readonly swarmId: string;
+      readonly memberId: string;
+      readonly role: SwarmMemberRole;
+    };
 
 const START_ELIGIBLE_AGENT_NAMES: ReadonlySet<string> = new Set([
   'bunny',
@@ -258,7 +268,10 @@ const SWARM_BOARD_TOOL_SCHEMA = {
   },
 } as const;
 
-export function createSwarmNativeTool(service: SwarmService): LocalRuntimeTool {
+export function createSwarmNativeTool(
+  service: SwarmService,
+  boundScope?: SwarmToolCallerScope,
+): LocalRuntimeTool {
   return {
     def: {
       name: 'swarm',
@@ -275,7 +288,11 @@ export function createSwarmNativeTool(service: SwarmService): LocalRuntimeTool {
         const spoofErr = checkIdentitySpoofFields(input, 'swarm');
         if (spoofErr) return spoofErr;
         try {
-          const result = await service.executeSwarmTool(ctx.sessionId, input);
+          const result = await service.executeSwarmTool(
+            ctx.sessionId,
+            input,
+            boundScope,
+          );
           return jsonToolResult('swarm', { ok: true, ...result }, false);
         } catch (error) {
           const code =
@@ -303,7 +320,10 @@ export function createSwarmNativeTool(service: SwarmService): LocalRuntimeTool {
   };
 }
 
-export function createSwarmBoardTool(service: SwarmService): LocalRuntimeTool {
+export function createSwarmBoardTool(
+  service: SwarmService,
+  boundScope?: Extract<SwarmToolCallerScope, { kind: 'member' }>,
+): LocalRuntimeTool {
   return {
     def: {
       name: 'swarm_board',
@@ -320,7 +340,11 @@ export function createSwarmBoardTool(service: SwarmService): LocalRuntimeTool {
         const spoofErr = checkIdentitySpoofFields(input, 'swarm_board');
         if (spoofErr) return spoofErr;
         try {
-          const result = service.executeBoardTool(ctx.sessionId, input);
+          const result = service.executeBoardTool(
+            ctx.sessionId,
+            input,
+            boundScope,
+          );
           return jsonToolResult('swarm_board', { ok: true, ...result }, false);
         } catch (error) {
           const code =
@@ -344,17 +368,14 @@ export function createSwarmBoardTool(service: SwarmService): LocalRuntimeTool {
 
 /**
  * U8 `hostToolContributor` for Swarm v2:
- * - Bunny / Main (`bunny`, `mavis`, `main`) -> `[swarm]` (`ptcDirectOnly: true`).
- * - Active `team` Swarm Coordinator -> `[swarm]` (`ptcDirectOnly: true`).
- * - Active `team` Leaf Member (`worker`, `verifier`, `readonly`) -> ONLY `[swarm_board]` (`read`/`post` only; NEVER recursive `swarm`!).
- * - `direct-worker` members, killed members, and non-Swarm subagents -> `[]`.
+ * - Bunny / Main (`bunny`, `mavis`, `main`) -> `[swarm]` (`ptcDirectOnly: true`, bound to `'bunny-main'`).
+ * - Active `team` Swarm Coordinator -> `[swarm]` (`ptcDirectOnly: true`, bound strictly to `{ kind: 'member', ... }`).
+ * - Active `team` Leaf Member (`worker`, `verifier`, `readonly`) -> ONLY `[swarm_board]` (`read`/`post` only, bound strictly to `{ kind: 'member', ... }`; NEVER recursive `swarm`!).
+ * - `direct-worker` members, killed/tombstoned member sessions, and non-Swarm subagents -> `[]`.
  */
 export function createSwarmHostToolContributor(
   service: SwarmService,
 ): LocalRuntimeHostToolContributor {
-  const swarmTool = createSwarmNativeTool(service);
-  const boardTool = createSwarmBoardTool(service);
-
   return (
     context: LocalRuntimeHostToolContributionContext,
   ): readonly LocalRuntimeTool[] => {
@@ -372,16 +393,27 @@ export function createSwarmHostToolContributor(
       if (swarm.mode === 'direct-worker') {
         return [];
       }
+      const scope: Extract<SwarmToolCallerScope, { kind: 'member' }> = {
+        kind: 'member',
+        swarmId: member.swarmId,
+        memberId: member.id,
+        role: member.role,
+      };
       if (member.role === 'coordinator') {
-        return [swarmTool];
+        return [createSwarmNativeTool(service, scope)];
       }
       // Team leaf workers receive scoped board read/post ONLY — never recursive `swarm` spawn.
-      return [boardTool];
+      return [createSwarmBoardTool(service, scope)];
+    }
+
+    // Fail-closed: a tombstoned (deleted/revoked) Swarm member session MUST NEVER receive top-level Bunny tools.
+    if (service.isTombstonedMemberSession(context.sessionId)) {
+      return [];
     }
 
     const agentLower = context.agentName.trim().toLowerCase();
     if (START_ELIGIBLE_AGENT_NAMES.has(agentLower)) {
-      return [swarmTool];
+      return [createSwarmNativeTool(service, { kind: 'bunny-main' })];
     }
 
     return [];

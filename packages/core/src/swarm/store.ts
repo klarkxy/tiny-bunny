@@ -197,6 +197,13 @@ CREATE TABLE IF NOT EXISTS swarm_decisions (
 
 CREATE INDEX IF NOT EXISTS idx_decisions_swarm_state ON swarm_decisions(swarm_id, state);
 CREATE INDEX IF NOT EXISTS idx_decisions_member_state ON swarm_decisions(member_id, state);
+
+CREATE TABLE IF NOT EXISTS member_session_tombstones (
+  runtime_session_id TEXT PRIMARY KEY,
+  swarm_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  recorded_at TEXT NOT NULL
+);
 `;
 
 function openSwarmSqlite(dbPath: string): BetterSqlite3Database {
@@ -558,6 +565,46 @@ export class SwarmStore {
   }
 
   /**
+   * Atomically transitions a swarm from `'active'` to a terminal status (`completed` | `failed` | `stopped`).
+   * Returns `undefined` when the swarm does not exist or is already non-active, preventing concurrent
+   * finalizations from clobbering each other's terminal status or summary.
+   */
+  transitionSwarmFromActive(
+    swarmId: string,
+    nextStatus: Exclude<SwarmStatus, 'active'>,
+    summary?: string,
+  ): SwarmRecord | undefined {
+    if (this.closed) return undefined;
+    const db = this.requireDb();
+    const now = new Date().toISOString();
+    const res = db
+      .prepare(
+        `UPDATE swarms
+         SET status = ?, summary = COALESCE(?, summary), updated_at = ?
+         WHERE id = ? AND status = 'active'`,
+      )
+      .run(nextStatus, summary ?? null, now, swarmId);
+    if (res.changes === 0) return undefined;
+    return this.getSwarm(swarmId);
+  }
+
+  /**
+   * Lists terminal (`completed` | `failed`) swarms whose completion reflow was never claimed
+   * (e.g. process crashed between terminal transition and reflow claim).
+   */
+  listTerminalSwarmsPendingReflow(): readonly SwarmRecord[] {
+    const db = this.requireDb();
+    const rows = db
+      .prepare(
+        `SELECT * FROM swarms
+         WHERE status IN ('completed', 'failed') AND reflowed_at IS NULL
+         ORDER BY updated_at ASC, id ASC`,
+      )
+      .all() as Record<string, unknown>[];
+    return rows.map(mapSwarmRow);
+  }
+
+  /**
    * Atomically stamps `reflowed_at` once per swarm so completion reflow is strictly idempotent.
    */
   claimCompletionReflow(swarmId: string): boolean {
@@ -575,6 +622,99 @@ export class SwarmStore {
     const db = this.requireDb();
     const res = db.prepare('DELETE FROM swarms WHERE id = ?').run(swarmId);
     return res.changes > 0;
+  }
+
+  recordMemberSessionTombstone(
+    runtimeSessionId: string,
+    swarmId: string,
+    memberId: string,
+  ): void {
+    if (this.closed) return;
+    const clean = runtimeSessionId.trim();
+    if (!clean) return;
+    const db = this.requireDb();
+    db.prepare(
+      `INSERT OR REPLACE INTO member_session_tombstones (
+        runtime_session_id, swarm_id, member_id, recorded_at
+      ) VALUES (?, ?, ?, ?)`,
+    ).run(clean, swarmId, memberId, new Date().toISOString());
+  }
+
+  isMemberSessionTombstoned(runtimeSessionId: string): boolean {
+    if (this.closed) return false;
+    const clean = runtimeSessionId.trim();
+    if (!clean) return false;
+    const db = this.requireDb();
+    const row = db
+      .prepare(
+        'SELECT 1 AS found FROM member_session_tombstones WHERE runtime_session_id = ? LIMIT 1',
+      )
+      .get(clean) as { readonly found?: number } | undefined;
+    return Boolean(row?.found);
+  }
+
+  /**
+   * Atomically creates a batch of members along with their initial brief messages and pending
+   * deliveries inside a single IMMEDIATE SQLite transaction. Any constraint/DB error rolls back
+   * the entire batch so no partial members are left behind.
+   */
+  createMembersWithBriefsAtomic(input: {
+    readonly swarmId: string;
+    readonly author: string;
+    readonly authorMemberId?: string;
+    readonly authorType: 'member' | 'user';
+    readonly entries: readonly {
+      readonly name: string;
+      readonly role: SwarmMemberRole;
+      readonly brief: string;
+      readonly parentMemberId?: string;
+      readonly groupId?: string;
+      readonly profileId: string;
+      readonly fallbackFromProfileId?: string;
+      readonly resolvedModel?: string;
+      readonly backendKind: SwarmBackendKind;
+      readonly target: WorkerTargetSpec;
+      readonly access: WorkerAccessMode;
+      readonly workspaceKind: SwarmWorkspaceKind;
+      readonly worktreePath?: string;
+      readonly branch?: string;
+      readonly baseRevision?: string;
+      readonly workspaceLifecycle?: SwarmWorkspaceLifecycle;
+      readonly state?: SwarmMemberState;
+      readonly priority?: SwarmPriority;
+    }[];
+  }): readonly {
+    readonly member: SwarmMemberInternalRecord;
+    readonly briefMessage: SwarmMessage;
+  }[] {
+    const db = this.requireDb();
+    const tx = db.transaction(() => {
+      const results: Array<{
+        readonly member: SwarmMemberInternalRecord;
+        readonly briefMessage: SwarmMessage;
+      }> = [];
+      for (const entry of input.entries) {
+        const member = this.createMember({
+          swarmId: input.swarmId,
+          ...entry,
+        });
+        const { message: briefMessage } = this.appendMessageWithDeliveries({
+          swarmId: input.swarmId,
+          author: input.author,
+          ...(input.authorMemberId
+            ? { authorMemberId: input.authorMemberId }
+            : {}),
+          authorType: input.authorType,
+          kind: 'brief',
+          mentions: [member.name],
+          body: `@${member.name} ${entry.brief}`,
+          recipientMemberIds: [member.id],
+        });
+        results.push({ member, briefMessage });
+      }
+      return results;
+    });
+    return tx.immediate();
   }
 
   // --- Members ---
@@ -770,6 +910,16 @@ export class SwarmStore {
       now,
       memberId,
     );
+    if (
+      typeof patch.runtimeSessionId === 'string' &&
+      patch.runtimeSessionId.trim().length > 0
+    ) {
+      this.recordMemberSessionTombstone(
+        patch.runtimeSessionId,
+        current.swarmId,
+        current.id,
+      );
+    }
     return this.getMemberInternal(memberId);
   }
 
@@ -1049,6 +1199,48 @@ export class SwarmStore {
     return rows.map(mapDeliveryRow);
   }
 
+  hasDeliveredDeliveryForMember(memberId: string): boolean {
+    if (this.closed) return false;
+    const db = this.requireDb();
+    const row = db
+      .prepare(
+        `SELECT 1 AS found FROM deliveries WHERE recipient_member_id = ? AND state = 'delivered' LIMIT 1`,
+      )
+      .get(memberId) as { readonly found?: number } | undefined;
+    return Boolean(row?.found);
+  }
+
+  listPendingDeliveryAuthorIdsByMember(
+    swarmId: string,
+  ): Map<string, Set<string | null>> {
+    const db = this.requireDb();
+    const rows = db
+      .prepare(
+        `SELECT d.recipient_member_id, m.author_member_id
+         FROM deliveries d
+         JOIN messages m ON m.id = d.message_id
+         WHERE d.swarm_id = ? AND d.state = 'pending'`,
+      )
+      .all(swarmId) as Array<{
+      readonly recipient_member_id: string;
+      readonly author_member_id: string | null;
+    }>;
+    const map = new Map<string, Set<string | null>>();
+    for (const row of rows) {
+      let authors = map.get(row.recipient_member_id);
+      if (!authors) {
+        authors = new Set<string | null>();
+        map.set(row.recipient_member_id, authors);
+      }
+      authors.add(
+        typeof row.author_member_id === 'string' && row.author_member_id
+          ? row.author_member_id
+          : null,
+      );
+    }
+    return map;
+  }
+
   countPendingDeliveriesByMember(swarmId: string): Map<string, number> {
     const db = this.requireDb();
     const rows = db
@@ -1121,6 +1313,15 @@ export class SwarmStore {
              AND swarm_id IN (SELECT id FROM swarms WHERE status = 'active')`,
         )
         .run(now);
+      // Also clear any stray `working` rows on terminal swarms so they never remain stuck `working`.
+      db.prepare(
+        `UPDATE members
+         SET state = 'stopped',
+             stop_reason = COALESCE(stop_reason, 'completed'),
+             active_run_id = NULL, queue_position = NULL, blocked_by_json = NULL, updated_at = ?
+         WHERE state = 'working'
+           AND swarm_id IN (SELECT id FROM swarms WHERE status != 'active')`,
+      ).run(now);
       return {
         revertedDeliveries: delRes.changes,
         pausedMembers: memRes.changes,
@@ -1155,6 +1356,14 @@ export class SwarmStore {
              AND swarm_id IN (SELECT id FROM swarms WHERE status = 'active')`,
         )
         .run(now);
+      db.prepare(
+        `UPDATE members
+         SET state = 'stopped',
+             stop_reason = COALESCE(stop_reason, 'completed'),
+             active_run_id = NULL, queue_position = NULL, blocked_by_json = NULL, updated_at = ?
+         WHERE state = 'working'
+           AND swarm_id IN (SELECT id FROM swarms WHERE status != 'active')`,
+      ).run(now);
       const decRes = db
         .prepare(
           `UPDATE swarm_decisions

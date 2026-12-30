@@ -12,16 +12,48 @@ import type { SwarmStore } from './store.js';
 
 export const DEFAULT_SWARM_DECISION_TIMEOUT_MS = 5 * 60_000;
 
-const READONLY_DENIED_TOOL_PATTERN =
-  /(?:^|[_.:-])(?:write|edit|multi_edit|patch|delete|remove|unlink|mkdir|rmdir|move|rename|chmod|chown|bash|shell|exec|terminal|run_command|website_deploy|computer)(?:$|[_.:-])/iu;
+const READONLY_DENIED_TOOL_TOKEN_PATTERN =
+  /(?:^|[_.:/\s-])(?:write|edit|editor|patch|create|update|replace|delete|remove|unlink|mkdir|rmdir|move|rename|chmod|chown|truncate|append|insert|bash|shell|powershell|pwsh|cmd|exec|execute|terminal|run_command|command|spawn|deploy|website_deploy|computer|install|uninstall|commit|push|merge|rebase|checkout|reset)(?:$|[_.:/\s-])/iu;
+
+const READONLY_DENIED_COMPACT_TOOLS: ReadonlySet<string> = new Set([
+  'writefile',
+  'createfile',
+  'editfile',
+  'deletefile',
+  'updatefile',
+  'multiedit',
+  'notebookedit',
+  'todowrite',
+  'applypatch',
+  'strreplaceeditor',
+  'runcommand',
+  'shellcommand',
+  'bashcommand',
+  'websitedeploy',
+]);
+
+function matchesMutatingToolToken(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  // Split camelCase / PascalCase boundaries so `writeFile`, `NotebookEdit`, `MultiEdit`,
+  // `TodoWrite`, `create_file`, `str_replace_editor` are all caught reliably without false positives on reads.
+  const snakeNormalized = trimmed
+    .replace(/([a-z0-9])([A-Z])/gu, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1_$2')
+    .toLowerCase();
+  if (READONLY_DENIED_TOOL_TOKEN_PATTERN.test(snakeNormalized)) {
+    return true;
+  }
+  const compact = trimmed.toLowerCase().replace(/[^a-z0-9]/gu, '');
+  return READONLY_DENIED_COMPACT_TOOLS.has(compact);
+}
 
 export function isMutatingToolForReadOnlyGuard(
   toolName: string,
   action?: string,
 ): boolean {
-  const cleanTool = toolName.trim();
-  if (READONLY_DENIED_TOOL_PATTERN.test(cleanTool)) return true;
-  if (action && READONLY_DENIED_TOOL_PATTERN.test(action.trim())) return true;
+  if (matchesMutatingToolToken(toolName)) return true;
+  if (action && matchesMutatingToolToken(action)) return true;
   return false;
 }
 
@@ -202,13 +234,13 @@ export class SwarmDecisionInbox {
     });
     this.safeEmitCreated(decision);
 
-    // Track concurrent pending approvals per lease: suspend on 0 -> 1 so concurrent
-    // prompts on the same turn never drop slot accounting.
+    // Track concurrent pending approvals per lease: keep the lease suspended whenever
+    // at least one human decision is outstanding so waitingSlotPolicy frees slots reliably.
     const lease = input.lease;
     if (lease && !lease.released) {
       const prevCount = this.pendingCountByLease.get(lease) ?? 0;
       this.pendingCountByLease.set(lease, prevCount + 1);
-      if (prevCount === 0 && !lease.suspended) {
+      if (!lease.suspended) {
         lease.suspendForWaiting();
       }
     }
@@ -298,9 +330,10 @@ export class SwarmDecisionInbox {
       timer.unref?.();
     });
 
-    // Decrement concurrent pending count for this lease and gate resume strictly on `turnSignal`
-    // (NOT per-request `reqSignal`) so a per-request timeout while the turn continues still
-    // reacquires concurrency slots before letting the worker proceed!
+    // Decrement concurrent pending count for this lease. Resume concurrency slots ONLY when
+    // ALL pending approvals for this lease have settled (`remaining === 0`), gated strictly on
+    // `turnSignal` (NOT per-request `reqSignal`) so a per-request timeout while the turn continues
+    // still reacquires slots once no other approvals remain pending.
     if (lease) {
       const remaining = Math.max(
         0,
@@ -316,12 +349,21 @@ export class SwarmDecisionInbox {
         if (turnSignal?.aborted || this.store.isClosed()) {
           return 'deny';
         }
-        if (reply === 'allow-once' || remaining === 0) {
+        if (remaining === 0) {
           try {
             await this.resumeLeaseCoalesced(lease, turnSignal);
           } catch {
             // Failed or aborted while reacquiring slots -> fail-closed deny.
             return 'deny';
+          }
+          // If a new approval arrived while `resumeLeaseCoalesced` was awaiting slots,
+          // re-suspend immediately so waitingSlotPolicy stays accurate.
+          if (
+            (this.pendingCountByLease.get(lease) ?? 0) > 0 &&
+            !lease.released &&
+            !lease.suspended
+          ) {
+            lease.suspendForWaiting();
           }
         }
       }

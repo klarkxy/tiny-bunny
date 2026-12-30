@@ -51,6 +51,10 @@ export interface SwarmSchedulerHooks {
     readonly diffStat?: string;
   }) => void;
   readonly isMemberSwitching?: (memberId: string) => boolean;
+  readonly hasUnthrottledPendingDelivery?: (
+    swarmId: string,
+    memberId: string,
+  ) => boolean;
 }
 
 export interface SwarmSchedulerOptions {
@@ -347,39 +351,53 @@ export class SwarmScheduler {
     };
     this.activeRuns.set(memberId, entry);
 
-    void this.executeMemberRun(swarm, member, entry).finally(() => {
-      if (this.activeRuns.get(memberId) === entry) {
-        this.activeRuns.delete(memberId);
-      }
-      resolveDone();
-
-      // If more pending deliveries arrived while this member was running, schedule next batch!
-      if (!this.shuttingDown && !this.store.isClosed() && !entry.stopKind) {
-        const latestSwarm = this.store.getSwarm(swarmId);
-        const latestMember = this.store.getMemberInternal(memberId);
-        if (
-          latestSwarm?.status === 'active' &&
-          latestMember &&
-          latestMember.state !== 'killed' &&
-          !(
-            latestMember.state === 'stopped' &&
-            latestMember.stopReason === 'manual'
-          ) &&
-          !(
-            latestMember.state === 'stopped' &&
-            latestMember.stopReason === 'failure'
-          )
-        ) {
-          const nextPending =
-            this.store.countPendingDeliveriesByMember(swarmId);
-          if ((nextPending.get(memberId) ?? 0) > 0) {
-            queueMicrotask(() => {
-              this.scheduleMember(swarmId, memberId);
-            });
+    void this.executeMemberRun(swarm, member, entry)
+      .catch(() => undefined)
+      .finally(() => {
+        try {
+          if (this.activeRuns.get(memberId) === entry) {
+            this.activeRuns.delete(memberId);
           }
+        } finally {
+          resolveDone();
         }
-      }
-    });
+
+        // If more pending deliveries arrived while this member was running, schedule next batch
+        // (respecting directed ping-pong cooldowns so a throttled pair is never re-woken early).
+        try {
+          if (!this.shuttingDown && !this.store.isClosed() && !entry.stopKind) {
+            const latestSwarm = this.store.getSwarm(swarmId);
+            const latestMember = this.store.getMemberInternal(memberId);
+            if (
+              latestSwarm?.status === 'active' &&
+              latestMember &&
+              latestMember.state !== 'killed' &&
+              !(
+                latestMember.state === 'stopped' &&
+                latestMember.stopReason === 'manual'
+              ) &&
+              !(
+                latestMember.state === 'stopped' &&
+                latestMember.stopReason === 'failure'
+              )
+            ) {
+              const hasEligiblePending = this.hooks
+                .hasUnthrottledPendingDelivery
+                ? this.hooks.hasUnthrottledPendingDelivery(swarmId, memberId)
+                : (this.store
+                    .countPendingDeliveriesByMember(swarmId)
+                    .get(memberId) ?? 0) > 0;
+              if (hasEligiblePending) {
+                queueMicrotask(() => {
+                  this.scheduleMember(swarmId, memberId);
+                });
+              }
+            }
+          }
+        } catch {
+          // Isolate post-run follow-up checks from unhandled promise rejections.
+        }
+      });
   }
 
   private async executeMemberRun(
@@ -726,24 +744,32 @@ export class SwarmScheduler {
       if (updated) this.emitMemberUpdated(updated);
 
       if (postSwarm.mode === 'direct-worker') {
-        this.hooks.onDirectWorkerFinished?.({
-          swarmId: postSwarm.id,
-          member: finalMember,
-          result,
-        });
+        try {
+          this.hooks.onDirectWorkerFinished?.({
+            swarmId: postSwarm.id,
+            member: finalMember,
+            result,
+          });
+        } catch {
+          // Isolate completion callback failures from scheduler state machine.
+        }
       } else {
         const diffStat =
           finalMember.workspaceKind === 'share'
             ? collectWorktreeDiffStatSafe(finalMember.worktreePath)
             : undefined;
-        this.hooks.onTeamTurnCompleted?.({
-          swarmId: postSwarm.id,
-          member: finalMember,
-          runId: entry.runId,
-          result,
-          postedDuringRun: entry.postedDuringRun,
-          ...(diffStat ? { diffStat } : {}),
-        });
+        try {
+          this.hooks.onTeamTurnCompleted?.({
+            swarmId: postSwarm.id,
+            member: finalMember,
+            runId: entry.runId,
+            result,
+            postedDuringRun: entry.postedDuringRun,
+            ...(diffStat ? { diffStat } : {}),
+          });
+        } catch {
+          // Isolate completion callback failures from scheduler state machine.
+        }
       }
       return;
     }
@@ -762,15 +788,19 @@ export class SwarmScheduler {
       if (updated) this.emitMemberUpdated(updated);
       this.store.cancelDeliveriesForMember(postMember.id);
       if (postSwarm.mode === 'direct-worker') {
-        this.hooks.onDirectWorkerFinished?.({
-          swarmId: postSwarm.id,
-          member: updated ?? postMember,
-          result: {
-            ...result,
-            status: 'failed',
-            error: result.error ?? 'Worker turn was aborted.',
-          },
-        });
+        try {
+          this.hooks.onDirectWorkerFinished?.({
+            swarmId: postSwarm.id,
+            member: updated ?? postMember,
+            result: {
+              ...result,
+              status: 'failed',
+              error: result.error ?? 'Worker turn was aborted.',
+            },
+          });
+        } catch {
+          // Isolate completion callback failures from scheduler state machine.
+        }
       }
       return;
     }
@@ -798,15 +828,19 @@ export class SwarmScheduler {
     const finalMember = updated ?? member;
     if (updated) this.emitMemberUpdated(updated);
     if (swarm.mode === 'direct-worker') {
-      this.hooks.onDirectWorkerFinished?.({
-        swarmId: swarm.id,
-        member: finalMember,
-        result: {
-          runId: entry.runId,
-          status: 'failed',
-          error: errorMessage,
-        },
-      });
+      try {
+        this.hooks.onDirectWorkerFinished?.({
+          swarmId: swarm.id,
+          member: finalMember,
+          result: {
+            runId: entry.runId,
+            status: 'failed',
+            error: errorMessage,
+          },
+        });
+      } catch {
+        // Isolate completion callback failures from scheduler state machine.
+      }
     }
   }
 
@@ -830,11 +864,15 @@ export class SwarmScheduler {
     const finalMember = updated ?? member;
     if (updated) this.emitMemberUpdated(updated);
     if (swarm.mode === 'direct-worker') {
-      this.hooks.onDirectWorkerFinished?.({
-        swarmId: swarm.id,
-        member: finalMember,
-        result: { ...result, status: 'failed', error: errorMessage },
-      });
+      try {
+        this.hooks.onDirectWorkerFinished?.({
+          swarmId: swarm.id,
+          member: finalMember,
+          result: { ...result, status: 'failed', error: errorMessage },
+        });
+      } catch {
+        // Isolate completion callback failures from scheduler state machine.
+      }
     }
   }
 
@@ -845,15 +883,16 @@ export class SwarmScheduler {
     claimed: readonly ClaimedDeliveryBatchItem[],
   ): string {
     const first = claimed[0];
-    const isInitialBrief =
-      claimed.length === 1 &&
-      first?.message.kind === 'brief' &&
-      !this.memberLastCompletedSeq.has(member.id);
+    const briefItem = claimed.find((c) => c.message.kind === 'brief');
+    const hasCompletedBefore =
+      this.memberLastCompletedSeq.has(member.id) ||
+      this.store.hasDeliveredDeliveryForMember(member.id);
+    const isInitialBrief = briefItem !== undefined && !hasCompletedBefore;
 
     if (swarm.mode === 'direct-worker') {
       return formatDirectWorkerPrompt({
         title: swarm.title,
-        goal: first?.message.body ?? member.brief,
+        goal: briefItem?.message.body ?? first?.message.body ?? member.brief,
         workerName: member.name,
         workspacePath,
         workspaceKind: member.workspaceKind,
@@ -862,10 +901,13 @@ export class SwarmScheduler {
       });
     }
 
-    if (isInitialBrief && first) {
+    if (isInitialBrief && briefItem) {
       const parentName = member.parentMemberId
         ? this.store.getMemberInternal(member.parentMemberId)?.name
         : undefined;
+      const additionalMessages = claimed
+        .filter((c) => c.delivery.id !== briefItem.delivery.id)
+        .map((c) => c.message);
       return formatTeamInitialBriefPrompt({
         swarmTitle: swarm.title,
         swarmGoal: swarm.goal,
@@ -876,8 +918,9 @@ export class SwarmScheduler {
         ...(member.branch ? { branch: member.branch } : {}),
         access: member.access,
         brief: member.brief,
-        briefSeq: first.message.seq,
+        briefSeq: briefItem.message.seq,
         ...(parentName ? { parentName } : {}),
+        ...(additionalMessages.length > 0 ? { additionalMessages } : {}),
       });
     }
 

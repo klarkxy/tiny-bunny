@@ -56,21 +56,18 @@ function hasDoneMarker(body: string): boolean {
 
 /**
  * Checks whether a historical board message explicitly directed a peer mention
- * to `targetName` (excluding `@all` broadcasts and messages lacking the target mention).
+ * to `targetName` (excluding `@all` broadcasts, group-only broadcasts, and messages lacking exact target mention).
  */
 function messageDirectedToMember(
   msg: SwarmMessage,
   targetNameLower: string,
-  targetGroupLower?: string,
 ): boolean {
   if (msg.authorType !== 'member') return false;
   if (msg.kind === 'finish' || msg.kind === 'system') return false;
   if (hasDoneMarker(msg.body)) return false;
   if (msg.mentions.includes('all')) return false;
   for (const mention of msg.mentions) {
-    const lower = mention.toLowerCase();
-    if (lower === targetNameLower) return true;
-    if (targetGroupLower && lower === targetGroupLower) return true;
+    if (mention.toLowerCase() === targetNameLower) return true;
   }
   return false;
 }
@@ -145,6 +142,47 @@ export class SwarmMonitor {
   }
 
   /**
+   * Returns `true` when directed ping-pong cooldown between `memberAId` and `memberBId`
+   * is still active at `now`. Expired entries are pruned lazily.
+   */
+  isPairThrottled(
+    swarmId: string,
+    memberAId: string,
+    memberBId: string,
+    now = this.nowMs(),
+  ): boolean {
+    const key = canonicalPairKey(swarmId, memberAId, memberBId);
+    const until = this.throttledPairsUntil.get(key);
+    if (until === undefined) return false;
+    if (until <= now) {
+      this.throttledPairsUntil.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Returns `true` when `memberId` has at least one pending delivery whose author is NOT
+   * currently in directed ping-pong cooldown with `memberId`.
+   */
+  hasUnthrottledPendingDelivery(
+    swarmId: string,
+    memberId: string,
+    now = this.nowMs(),
+  ): boolean {
+    if (this.store.isClosed()) return false;
+    const pendingAuthorsByMember =
+      this.store.listPendingDeliveryAuthorIdsByMember(swarmId);
+    const pendingAuthors = pendingAuthorsByMember.get(memberId);
+    if (!pendingAuthors || pendingAuthors.size === 0) return false;
+    return [...pendingAuthors].some(
+      (authorId) =>
+        authorId === null ||
+        !this.isPairThrottled(swarmId, authorId, memberId, now),
+    );
+  }
+
+  /**
    * Evaluates directed `(author -> recipient)` ping-pong loops right after a member posts.
    * Returns any recipient member IDs whose auto-wake should be throttled due to a live loop.
    */
@@ -176,7 +214,6 @@ export class SwarmMonitor {
       return { throttled: false, blockedRecipientIds: [] };
     }
     const authorNameLower = author.name.toLowerCase();
-    const authorGroupLower = author.groupId?.toLowerCase();
 
     const recentMessages = this.store.listMessages(input.swarmId, {
       limit: 64,
@@ -196,15 +233,20 @@ export class SwarmMonitor {
         input.authorMemberId,
         recipientId,
       );
-      const existingCooldown = this.throttledPairsUntil.get(key);
-      if (existingCooldown !== undefined && existingCooldown > now) {
+      if (
+        this.isPairThrottled(
+          input.swarmId,
+          input.authorMemberId,
+          recipientId,
+          now,
+        )
+      ) {
         blockedRecipientIds.push(recipientId);
         detectedPairNames ??= [author.name, recipient.name];
         continue;
       }
 
       const recipientNameLower = recipient.name.toLowerCase();
-      const recipientGroupLower = recipient.groupId?.toLowerCase();
 
       // Collect strictly directed edges between (author <-> recipient) inside the time window.
       // Any message between them containing `[done]` resets the chain.
@@ -231,7 +273,7 @@ export class SwarmMonitor {
         }
         if (
           msg.authorMemberId === input.authorMemberId &&
-          messageDirectedToMember(msg, recipientNameLower, recipientGroupLower)
+          messageDirectedToMember(msg, recipientNameLower)
         ) {
           directedChain.push({
             fromId: input.authorMemberId,
@@ -240,7 +282,7 @@ export class SwarmMonitor {
           });
         } else if (
           msg.authorMemberId === recipientId &&
-          messageDirectedToMember(msg, authorNameLower, authorGroupLower)
+          messageDirectedToMember(msg, authorNameLower)
         ) {
           directedChain.push({
             fromId: recipientId,
@@ -292,8 +334,13 @@ export class SwarmMonitor {
         const coordinator = swarm?.coordinatorMemberId
           ? memberById.get(swarm.coordinatorMemberId)
           : undefined;
+        const coordinatorIsInThrottledPair =
+          coordinator !== undefined &&
+          (coordinator.id === input.authorMemberId ||
+            coordinator.id === recipientId);
         if (
           coordinator &&
+          !coordinatorIsInThrottledPair &&
           coordinator.state !== 'killed' &&
           !(
             coordinator.state === 'stopped' &&
@@ -308,6 +355,20 @@ export class SwarmMonitor {
               monitorReason: 'ping-pong',
               pair: [author.name, recipient.name],
               latestSeq,
+            },
+          });
+        } else if (coordinatorIsInThrottledPair) {
+          // Coordinator itself is part of the throttled pair: log the notice on the board
+          // WITHOUT @mentioning/re-waking the coordinator during its own cooldown window.
+          this.hooks.postSystemNotice({
+            swarmId: input.swarmId,
+            mentionNames: [],
+            body: `[monitor] ${detail} Auto-wake is suppressed during cooldown.`,
+            metadata: {
+              monitorReason: 'ping-pong',
+              pair: [author.name, recipient.name],
+              latestSeq,
+              coordinatorWakeSuppressed: true,
             },
           });
         }
@@ -339,18 +400,25 @@ export class SwarmMonitor {
     for (const swarm of this.store.listSwarms()) {
       if (swarm.status !== 'active') continue;
       const members = this.store.listMembersInternal(swarm.id);
-      const pendingByMember = this.store.countPendingDeliveriesByMember(
-        swarm.id,
-      );
+      const pendingAuthorsByMember =
+        this.store.listPendingDeliveryAuthorIdsByMember(swarm.id);
 
-      // 1. Nudge eligible idle/restart-stopped members with pending Inbox deliveries.
+      // 1. Nudge eligible idle/restart-stopped members with pending Inbox deliveries,
+      //    strictly honoring active directed ping-pong pair cooldowns (skip members whose
+      //    ONLY pending deliveries originate from a currently throttled partner until cooldown expires).
       for (const member of members) {
         if (member.state === 'killed') continue;
         if (member.state === 'stopped' && member.stopReason === 'manual') {
           continue;
         }
-        const pendingCount = pendingByMember.get(member.id) ?? 0;
-        if (pendingCount === 0) continue;
+        const pendingAuthors = pendingAuthorsByMember.get(member.id);
+        if (!pendingAuthors || pendingAuthors.size === 0) continue;
+        const hasUnthrottledDelivery = [...pendingAuthors].some(
+          (authorId) =>
+            authorId === null ||
+            !this.isPairThrottled(swarm.id, authorId, member.id, now),
+        );
+        if (!hasUnthrottledDelivery) continue;
         if (this.hooks.isMemberActiveOrQueued(member.id)) continue;
         if (
           member.state === 'pending' ||

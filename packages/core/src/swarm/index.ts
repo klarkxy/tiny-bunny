@@ -68,4 +68,5 @@ export {
   createSwarmBoardTool,
   createSwarmHostToolContributor,
   createSwarmNativeTool,
+  type SwarmToolCallerScope,
 } from './tools.js';

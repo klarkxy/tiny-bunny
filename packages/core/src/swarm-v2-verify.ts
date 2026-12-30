@@ -33,6 +33,7 @@ import {
   assertBroadcastAllowed,
   assertNoIdentitySpoofFields,
   extractMentions,
+  isMutatingToolForReadOnlyGuard,
   type SwarmCompletionReflowPayload,
   SwarmService,
   SwarmStore,
@@ -3036,6 +3037,648 @@ async function testQaAuditP0P1Regressions(rootDir: string): Promise<void> {
   }
 }
 
+// --- Suite 12: Margo P2/P3 Polish Regressions (#360) ---
+
+async function testMargoP2P3PolishRegressions(rootDir: string): Promise<void> {
+  const repoDir = createTempGitRepo(rootDir, 'suite12-repo');
+
+  // 10. Markdown boundaries around @mention (2ad1e9d22d11)
+  {
+    const extracted = extractMentions(
+      '**@coordinator** >@alice note:@bob, ~~@charlie~~ <@dave> foo@bar.com @scope/pkg `@ghost` `@stray',
+    );
+    assert.deepEqual(extracted, [
+      'coordinator',
+      'alice',
+      'bob',
+      'charlie',
+      'dave',
+    ]);
+  }
+  for (const mutating of [
+    'writeFile',
+    'create_file',
+    'str_replace_editor',
+    'NotebookEdit',
+    'MultiEdit',
+    'TodoWrite',
+    'apply_patch',
+    'runCommand',
+    'bash',
+  ]) {
+    assert.equal(
+      isMutatingToolForReadOnlyGuard(mutating),
+      true,
+      `Expected "${mutating}" to be blocked under read-only access`,
+    );
+  }
+  for (const readonlyTool of [
+    'read_file',
+    'readFile',
+    'view_file',
+    'grep_search',
+    'list_dir',
+    'swarm_board',
+  ]) {
+    assert.equal(
+      isMutatingToolForReadOnlyGuard(readonlyTool),
+      false,
+      `Expected read-only tool "${readonlyTool}" to be allowed`,
+    );
+  }
+
+  // 1, 3, 4, 8, 9: Identity fail-closed, workspacePath root/home, board tool guards,
+  // coordinator terminal state, atomic finish, n=1, parentMemberId, switchMemberModel validation,
+  // terminal swarm immutability, mid-batch addMembers rollback, & restart reflow replay.
+  {
+    const dirA = path.join(rootDir, 'suite12-core');
+    const { workerService: wsA } = createTestWorkerService(dirA);
+    const reflows: SwarmCompletionReflowPayload[] = [];
+    let coordSessionBound = false;
+    let releaseCoord: (() => void) | undefined;
+    const coordInFlight = new Promise<void>((r) => {
+      releaseCoord = r;
+    });
+
+    const driverA = createMockWorkerDriver('builtin', async (req, hooks) => {
+      const mName = String(req.metadata?.memberName ?? '');
+      const sid = `sess-s12-${mName}-${req.runId}`;
+      hooks.onStreamEvent?.({ type: 'session.ready', sessionId: sid });
+      if (mName === 'coordinator' && !coordSessionBound) {
+        coordSessionBound = true;
+        await coordInFlight;
+        return { runId: req.runId, status: 'completed', text: '' };
+      }
+      return { runId: req.runId, status: 'completed', text: '' };
+    });
+
+    const swarmA = new SwarmService({
+      dataDir: dirA,
+      workerService: wsA,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: driverA,
+      autoStartMonitor: false,
+      onCompletionReflow: (payload) => {
+        reflows.push(payload);
+      },
+    });
+
+    try {
+      // 4. Reject os.homedir() and filesystem root in workspacePath (4f6cb72b6d79)
+      assert.throws(
+        () =>
+          swarmA.startSwarm({
+            mode: 'direct-worker',
+            goal: 'Reject homedir',
+            workspacePath: homedir(),
+            profileId: 'builtin:worker',
+          }),
+        { code: 'INVALID_WORKSPACE_PATH', status: 400 },
+      );
+      assert.throws(
+        () =>
+          swarmA.startSwarm({
+            mode: 'direct-worker',
+            goal: 'Reject fs root',
+            workspacePath: path.parse(repoDir).root,
+            profileId: 'builtin:worker',
+          }),
+        { code: 'INVALID_WORKSPACE_PATH', status: 400 },
+      );
+
+      // Start two team swarms so we can test cross-swarm parentMemberId & caller identity isolation.
+      const team1 = swarmA.startSwarm({
+        mode: 'team',
+        goal: 'Team 1 polish checks',
+        profileId: 'builtin:worker',
+      });
+      const team2 = swarmA.startSwarm({
+        mode: 'team',
+        goal: 'Team 2 foreign swarm',
+        profileId: 'builtin:worker',
+      });
+      const coord1Id = team1.swarm.coordinatorMemberId;
+      const coord2Id = team2.swarm.coordinatorMemberId;
+      assert.ok(coord1Id && coord2Id);
+
+      // Wait until coord1 binds its runtimeSessionId while still working.
+      const boundOk = await waitForCondition(
+        () =>
+          Boolean(swarmA.store.getMemberInternal(coord1Id)?.runtimeSessionId),
+        5_000,
+      );
+      assert.equal(boundOk, true);
+      const coord1SessionId =
+        swarmA.store.getMemberInternal(coord1Id)?.runtimeSessionId ?? '';
+      assert.ok(coord1SessionId);
+
+      // 9. n === 1 generates `<name>-1` with groupId `<name>` (06cb1ba3011e)
+      const n1Added = swarmA.addMembers(team1.swarm.id, {
+        name: 'shard',
+        brief: 'Single shard check',
+        profileId: 'builtin:worker',
+        n: 1,
+      });
+      assert.equal(n1Added.members.length, 1);
+      assert.equal(n1Added.members[0]?.name, 'shard-1');
+      assert.equal(n1Added.members[0]?.groupId, 'shard');
+      const shard1Id = n1Added.members[0]?.id ?? '';
+      assert.ok(shard1Id);
+
+      // 9. Foreign parentMemberId rejects 400 INVALID_PARENT_MEMBER (b33f7ad2ecbc)
+      assert.throws(
+        () =>
+          swarmA.addMembers(team1.swarm.id, {
+            name: 'badparent',
+            brief: 'Should reject foreign parent',
+            profileId: 'builtin:worker',
+            parentMemberId: coord2Id,
+          }),
+        { code: 'INVALID_PARENT_MEMBER', status: 400 },
+      );
+
+      // 9. switchMemberModel non-string field validation returns 400 VALIDATION_ERROR (e7d8714466a9)
+      await assert.rejects(
+        swarmA.switchMemberModel(team1.swarm.id, shard1Id, {
+          profileId: 12345 as unknown as string,
+        }),
+        { code: 'VALIDATION_ERROR', status: 400 },
+      );
+      await assert.rejects(
+        swarmA.switchMemberModel(team1.swarm.id, shard1Id, {
+          variant: { bad: true } as unknown as string,
+        }),
+        { code: 'VALIDATION_ERROR', status: 400 },
+      );
+
+      // 9. Mid-batch addMembers failure rolls back earlier members AND freshly created worktrees (292d22436dab)
+      const worktreesBeforeFail: string[] = [];
+      const origCreateMembersAtomic =
+        swarmA.store.createMembersWithBriefsAtomic.bind(swarmA.store);
+      swarmA.store.createMembersWithBriefsAtomic = ((input) => {
+        for (const e of input.entries) {
+          if (e.worktreePath) worktreesBeforeFail.push(e.worktreePath);
+        }
+        throw new Error('Injected mid-batch SQLite failure');
+      }) as typeof swarmA.store.createMembersWithBriefsAtomic;
+      try {
+        assert.throws(
+          () =>
+            swarmA.addMembers(team1.swarm.id, {
+              name: 'rollbackwt',
+              brief: 'Should rollback worktrees and DB',
+              profileId: 'builtin:worker',
+              workspace: 'share',
+              n: 2,
+            }),
+          /Injected mid-batch SQLite failure/,
+        );
+      } finally {
+        swarmA.store.createMembersWithBriefsAtomic = origCreateMembersAtomic;
+      }
+      assert.equal(worktreesBeforeFail.length, 2);
+      for (const wtPath of worktreesBeforeFail) {
+        assert.equal(
+          existsSync(wtPath),
+          false,
+          `Rolled-back worktree ${wtPath} MUST be removed on batch failure`,
+        );
+      }
+      assert.equal(
+        swarmA.store.getMemberByNameInternal(team1.swarm.id, 'rollbackwt-1'),
+        undefined,
+      );
+
+      // 3. executeBoardTool post rejects stopped member (409 MEMBER_STOPPED) (19165a30c2e7)
+      swarmA.store.updateMember(shard1Id, {
+        runtimeSessionId: 'sess-s12-shard1-board',
+      });
+      await swarmA.stopMember(team1.swarm.id, shard1Id);
+      assert.throws(
+        () =>
+          swarmA.executeBoardTool('sess-s12-shard1-board', {
+            action: 'post',
+            text: 'stopped member should fail',
+          }),
+        { code: 'MEMBER_STOPPED', status: 409 },
+      );
+
+      // 8. Calling Coordinator finishes team1 while in-flight -> Coordinator persisted as `stopped` (completed),
+      //    never stuck `working`; concurrent/second finishSwarm rejects 409 without duplicate finish message!
+      const [fin1, fin2] = await Promise.allSettled([
+        swarmA.finishSwarm(team1.swarm.id, 'Verified all polish checks', {
+          authorMemberId: coord1Id,
+        }),
+        swarmA.finishSwarm(team1.swarm.id, 'Duplicate finish race', {
+          authorMemberId: coord1Id,
+        }),
+      ]);
+      const fulfilledFin = [fin1, fin2].filter((r) => r.status === 'fulfilled');
+      const rejectedFin = [fin1, fin2].filter((r) => r.status === 'rejected');
+      assert.equal(fulfilledFin.length, 1);
+      assert.equal(rejectedFin.length, 1);
+
+      const coordAfterFinish = swarmA.store.getMemberInternal(coord1Id);
+      assert.equal(
+        coordAfterFinish?.state,
+        'stopped',
+        'Calling Coordinator MUST transition to stopped (not remain working) on finishSwarm',
+      );
+      assert.equal(coordAfterFinish?.stopReason, 'completed');
+      assert.equal(coordAfterFinish?.activeRunId, undefined);
+
+      const finishMsgs = swarmA
+        .listMessages(team1.swarm.id)
+        .filter((m) => m.kind === 'finish');
+      assert.equal(finishMsgs.length, 1, 'Exactly one finish message emitted');
+
+      // 3. executeBoardTool post rejects non-active swarm (409 SWARM_NOT_ACTIVE), while read still succeeds
+      assert.throws(
+        () =>
+          swarmA.executeBoardTool('sess-s12-shard1-board', {
+            action: 'post',
+            text: 'terminal swarm post should fail',
+          }),
+        { code: 'SWARM_NOT_ACTIVE', status: 409 },
+      );
+      const boardReadAfterFinish = swarmA.executeBoardTool(
+        'sess-s12-shard1-board',
+        { action: 'read' },
+      );
+      assert.ok(Array.isArray(boardReadAfterFinish.messages));
+
+      // 9. Terminal swarm immutability (517d40d44cd2): stopSwarm is idempotent & preserves completed;
+      //    stopMember/killMember/switchMemberModel reject 409 SWARM_NOT_ACTIVE.
+      const stopAfterCompleted = await swarmA.stopSwarm(team1.swarm.id);
+      assert.equal(stopAfterCompleted.swarm.status, 'completed');
+      assert.equal(
+        stopAfterCompleted.members.find((m) => m.id === coord1Id)?.stopReason,
+        'completed',
+      );
+      await assert.rejects(swarmA.stopMember(team1.swarm.id, shard1Id), {
+        code: 'SWARM_NOT_ACTIVE',
+        status: 409,
+      });
+      await assert.rejects(swarmA.killMember(team1.swarm.id, shard1Id), {
+        code: 'SWARM_NOT_ACTIVE',
+        status: 409,
+      });
+      await assert.rejects(
+        swarmA.switchMemberModel(team1.swarm.id, shard1Id, {
+          profileId: 'builtin:worker',
+        }),
+        { code: 'SWARM_NOT_ACTIVE', status: 409 },
+      );
+
+      // Release coord1 turn cleanly
+      releaseCoord?.();
+      await swarmA.waitForIdle(5_000);
+
+      // 1. Fail-closed caller identity after swarm deletion (1ece5ce949fb):
+      //    Obtain contributor-bound tool while team2 coordinator is active, then delete team2 ->
+      //    BOTH bound tool execution AND direct executeSwarmTool(tombstonedSession) MUST fail closed!
+      swarmA.store.updateMember(coord2Id, {
+        runtimeSessionId: 'sess-s12-coord2-live',
+      });
+      const contributor = swarmA.createHostToolContributor();
+      const coord2Tools = await contributor({
+        sessionId: 'sess-s12-coord2-live',
+        turnId: 'turn-s12-1',
+        agentName: 'worker-lite',
+        workspaceDir: repoDir,
+      });
+      assert.equal(coord2Tools.length, 1);
+      const coord2SwarmTool = coord2Tools[0];
+      assert.ok(coord2SwarmTool && coord2SwarmTool.def.name === 'swarm');
+
+      await swarmA.deleteSwarm(team2.swarm.id);
+
+      // Contributed tool invocation after deletion MUST fail closed (NOT fall back to Bunny!)
+      const zombieToolResult = await coord2SwarmTool.impl.execute(
+        {
+          sessionId: 'sess-s12-coord2-live',
+          turnId: 'turn-s12-2',
+          toolCallId: 'tc-zombie',
+        } as never,
+        { action: 'start', mode: 'direct-worker', goal: 'Escalate as Bunny' },
+      );
+      assert.equal(zombieToolResult.isError, true);
+      assert.equal(
+        zombieToolResult.details?.code,
+        'SWARM_MEMBER_SESSION_INVALID',
+      );
+
+      // Direct executeSwarmTool with tombstoned session MUST also fail closed!
+      await assert.rejects(
+        swarmA.executeSwarmTool('sess-s12-coord2-live', {
+          action: 'start',
+          mode: 'direct-worker',
+          goal: 'Escalate directly',
+        }),
+        { code: 'SWARM_MEMBER_SESSION_INVALID', status: 403 },
+      );
+
+      // Contributor for tombstoned session MUST return [] even with agentName='bunny'!
+      const tombstonedTools = await contributor({
+        sessionId: 'sess-s12-coord2-live',
+        turnId: 'turn-s12-3',
+        agentName: 'bunny',
+        workspaceDir: repoDir,
+      });
+      assert.equal(tombstonedTools.length, 0);
+
+      // 8. Restart recovery replays completion reflow for terminal swarms with `reflowed_at IS NULL` (ee65c65495e7)
+      const crashSwarm = swarmA.store.createSwarm({
+        mode: 'direct-worker',
+        title: 'Crash-before-reflow Swarm',
+        goal: 'Test restart reflow replay',
+        sourceConversationId: 'bunny',
+        rootWorkspacePath: repoDir,
+      });
+      swarmA.store.transitionSwarmFromActive(
+        crashSwarm.id,
+        'completed',
+        'Finished right before crash',
+      );
+      assert.equal(swarmA.store.getSwarm(crashSwarm.id)?.reflowedAt, undefined);
+      await swarmA.shutdown();
+
+      const replayedReflows: SwarmCompletionReflowPayload[] = [];
+      const swarmRestarted = new SwarmService({
+        dataDir: dirA,
+        workerService: wsA,
+        getDefaultWorkspaceDir: () => repoDir,
+        builtinDriverOverride: driverA,
+        autoStartMonitor: false,
+        onCompletionReflow: (payload) => {
+          replayedReflows.push(payload);
+        },
+      });
+      try {
+        await swarmRestarted.waitForIdle(5_000);
+        assert.equal(replayedReflows.length, 1);
+        assert.equal(replayedReflows[0]?.swarmId, crashSwarm.id);
+        assert.ok(swarmRestarted.store.getSwarm(crashSwarm.id)?.reflowedAt);
+      } finally {
+        await swarmRestarted.shutdown();
+      }
+    } finally {
+      releaseCoord?.();
+      await swarmA.shutdown();
+      await wsA.close();
+    }
+  }
+
+  // 5. SlotLease resumes ONLY when remaining === 0 (98b04ba0bdf8)
+  {
+    const dir5 = path.join(rootDir, 'suite12-remaining-zero');
+    const defaults5 = createDefaultWorkerSettings();
+    const { workerService: ws5 } = createTestWorkerService(dir5, {
+      workerSettings: {
+        ...defaults5,
+        concurrency: { ...defaults5.concurrency, globalMaxConcurrent: 1 },
+      },
+    });
+    let replies: string[] = [];
+    const dualDriver = createMockWorkerDriver(
+      'builtin',
+      async (req, hooks) => {
+        const [r1, r2] = await Promise.all([
+          hooks.requestPermission(
+            {
+              requestId: 'rem-1',
+              toolName: 'bash',
+              target: 'cmd1',
+              action: 'bash',
+            },
+            req.signal,
+          ),
+          hooks.requestPermission(
+            {
+              requestId: 'rem-2',
+              toolName: 'bash',
+              target: 'cmd2',
+              action: 'bash',
+            },
+            req.signal,
+          ),
+        ]);
+        replies = [r1, r2];
+        return { runId: req.runId, status: 'completed', text: 'ok' };
+      },
+      { waitingSlotPolicy: 'release-all' },
+    );
+    const swarm5 = new SwarmService({
+      dataDir: dir5,
+      workerService: ws5,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: dualDriver,
+      autoStartMonitor: false,
+    });
+    try {
+      const s = swarm5.startSwarm({
+        mode: 'direct-worker',
+        goal: 'Two pending decisions',
+        workerName: 'rem-worker',
+        profileId: 'builtin:worker',
+      });
+      const bothUp = await waitForCondition(
+        () =>
+          swarm5.listDecisions(s.swarm.id, { pendingOnly: true }).length === 2,
+        5_000,
+      );
+      assert.equal(bothUp, true);
+      assert.equal(ws5.getOccupancySnapshot().waitingCount, 1);
+
+      const [d1, d2] = swarm5.listDecisions(s.swarm.id, { pendingOnly: true });
+      assert.ok(d1 && d2);
+
+      // Resolve ONLY the first with allow-once -> lease MUST stay suspended (waitingCount === 1)!
+      swarm5.resolveDecision(s.swarm.id, d1.id, 'allow-once');
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(
+        ws5.getOccupancySnapshot().waitingCount,
+        1,
+        'Lease MUST stay suspended while second pending approval is still outstanding',
+      );
+      assert.equal(ws5.getOccupancySnapshot().globalActive, 0);
+
+      // Resolve the second -> remaining === 0 -> lease resumes and turn completes!
+      swarm5.resolveDecision(s.swarm.id, d2.id, 'allow-once');
+      await swarm5.waitForIdle(5_000);
+      assert.deepEqual(replies, ['allow-once', 'allow-once']);
+      assert.equal(ws5.getOccupancySnapshot().globalActive, 0);
+      assert.equal(ws5.getOccupancySnapshot().waitingCount, 0);
+    } finally {
+      await swarm5.shutdown();
+      await ws5.close();
+    }
+  }
+
+  // 6. Directed ping-pong cooldown authoritative across monitor.tick() (4e5d85a0e88e, 263677d3bb78)
+  {
+    const dir6 = path.join(rootDir, 'suite12-pingpong-tick');
+    const { workerService: ws6 } = createTestWorkerService(dir6);
+    let fakeNow = Date.now();
+    const wokenMembers: string[] = [];
+    const driver6 = createMockWorkerDriver('builtin', async (req) => {
+      wokenMembers.push(String(req.metadata?.memberName ?? ''));
+      return { runId: req.runId, status: 'completed', text: '' };
+    });
+    const swarm6 = new SwarmService({
+      dataDir: dir6,
+      workerService: ws6,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: driver6,
+      autoStartMonitor: false,
+      monitorOptions: {
+        pingPongThreshold: 4,
+        pingPongWindowMs: 60_000,
+        pingPongCooldownMs: 30_000,
+        nowMs: () => fakeNow,
+      },
+    });
+    try {
+      const team = swarm6.startSwarm({
+        mode: 'team',
+        goal: 'Ping pong cooldown test',
+        profileId: 'builtin:worker',
+      });
+      const addedA = swarm6.addMembers(team.swarm.id, {
+        name: 'alice',
+        brief: 'Alice',
+        profileId: 'builtin:worker',
+      });
+      const addedB = swarm6.addMembers(team.swarm.id, {
+        name: 'bob',
+        brief: 'Bob',
+        profileId: 'builtin:worker',
+      });
+      await swarm6.waitForIdle(5_000);
+      const aliceId = addedA.members[0]?.id ?? '';
+      const bobId = addedB.members[0]?.id ?? '';
+      assert.ok(aliceId && bobId);
+
+      // Simulate 4 alternating directed posts A->B, B->A, A->B, B->A (4th triggers cooldown!).
+      wokenMembers.length = 0;
+      swarm6.postMemberMessage(team.swarm.id, aliceId, { text: '@bob hop 1' });
+      await swarm6.waitForIdle(5_000);
+      swarm6.postMemberMessage(team.swarm.id, bobId, { text: '@alice hop 2' });
+      await swarm6.waitForIdle(5_000);
+      swarm6.postMemberMessage(team.swarm.id, aliceId, { text: '@bob hop 3' });
+      await swarm6.waitForIdle(5_000);
+
+      wokenMembers.length = 0;
+      swarm6.postMemberMessage(team.swarm.id, bobId, { text: '@alice hop 4' });
+      await swarm6.waitForIdle(5_000);
+      assert.equal(
+        wokenMembers.includes('alice'),
+        false,
+        '4th alternating directed post MUST throttle immediate wake of alice',
+      );
+
+      // Calling tickMonitor() DURING the 30s cooldown MUST NOT resurrect alice!
+      fakeNow += 15_000;
+      const midTick = swarm6.tickMonitor();
+      await swarm6.waitForIdle(5_000);
+      assert.equal(midTick.nudgedPendingMembers, 0);
+      assert.equal(
+        wokenMembers.includes('alice'),
+        false,
+        'monitor.tick() during cooldown MUST NOT wake throttled recipient',
+      );
+
+      // Advancing past 30s cooldown allows monitor.tick() to deliver the deferred pending message!
+      fakeNow += 20_000;
+      const postCooldownTick = swarm6.tickMonitor();
+      await swarm6.waitForIdle(5_000);
+      assert.equal(postCooldownTick.nudgedPendingMembers, 1);
+      assert.equal(wokenMembers.includes('alice'), true);
+    } finally {
+      await swarm6.shutdown();
+      await ws6.close();
+    }
+  }
+
+  // 7. Initial brief prompt preserved even when first claimed batch has >1 message (a8e14e39684d)
+  {
+    const dir7 = path.join(rootDir, 'suite12-initial-brief-batch');
+    const defaults7 = createDefaultWorkerSettings();
+    const { workerService: ws7 } = createTestWorkerService(dir7, {
+      workerSettings: {
+        ...defaults7,
+        concurrency: { ...defaults7.concurrency, globalMaxConcurrent: 1 },
+      },
+    });
+    let releaseBlocker: (() => void) | undefined;
+    let blockerStarted!: () => void;
+    const blockerStartedPromise = new Promise<void>((r) => {
+      blockerStarted = r;
+    });
+    let capturedHelperPrompt = '';
+
+    const driver7 = createMockWorkerDriver('builtin', async (req) => {
+      const mName = String(req.metadata?.memberName ?? '');
+      if (mName === 'coordinator') {
+        blockerStarted();
+        await new Promise<void>((r) => {
+          releaseBlocker = r;
+        });
+        return { runId: req.runId, status: 'completed', text: '' };
+      }
+      if (mName === 'helper') {
+        capturedHelperPrompt = req.prompt;
+        return { runId: req.runId, status: 'completed', text: '' };
+      }
+      return { runId: req.runId, status: 'completed', text: '' };
+    });
+
+    const swarm7 = new SwarmService({
+      dataDir: dir7,
+      workerService: ws7,
+      getDefaultWorkspaceDir: () => repoDir,
+      builtinDriverOverride: driver7,
+      autoStartMonitor: false,
+    });
+    try {
+      const team = swarm7.startSwarm({
+        mode: 'team',
+        goal: 'Test multi-message initial brief batch',
+        profileId: 'builtin:worker',
+      });
+      await blockerStartedPromise;
+
+      // Add helper while single global slot is held by coordinator -> helper stays queued!
+      swarm7.addMembers(team.swarm.id, {
+        name: 'helper',
+        brief: 'Implement the parser carefully',
+        profileId: 'builtin:worker',
+      });
+      // Send an extra @helper message BEFORE helper claims its first delivery!
+      swarm7.postUserMessage(team.swarm.id, {
+        text: '@helper also include edge case tests',
+      });
+
+      // Release coordinator -> helper claims BOTH brief + extra user message in batch #1!
+      releaseBlocker?.();
+      await swarm7.waitForIdle(5_000);
+
+      assert.match(capturedHelperPrompt, /Swarm Team Assignment/);
+      assert.match(capturedHelperPrompt, /Collaboration Rules:/);
+      assert.match(capturedHelperPrompt, /Implement the parser carefully/);
+      assert.match(
+        capturedHelperPrompt,
+        /Additional Board Updates Received Before Your First Turn:/,
+      );
+      assert.match(capturedHelperPrompt, /also include edge case tests/);
+    } finally {
+      releaseBlocker?.();
+      await swarm7.shutdown();
+      await ws7.close();
+    }
+  }
+}
+
 async function main(): Promise<void> {
   // Strip inherited host data dirs, credentials, and Git repo selectors before running!
   for (const key of HOST_ISOLATION_ENV_KEYS) {
@@ -3100,6 +3743,10 @@ async function main(): Promise<void> {
     {
       name: '11. QA audit P0/P1 regressions (unconfirmed cancel/shutdown retry, workspacePath guard, finishSwarm cancel order, switch lock + ext session reset, coalesced concurrent resume)',
       fn: () => testQaAuditP0P1Regressions(rootDir),
+    },
+    {
+      name: '12. Margo P2/P3 polish regressions (fail-closed caller identity/tombstone, readonly tool guard, board/terminal guards, root/home guard, remaining===0 lease resume, tick cooldown, multi-msg brief, atomic finish/rollback/reflow replay, markdown mentions)',
+      fn: () => testMargoP2P3PolishRegressions(rootDir),
     },
   ];
 
