@@ -1,0 +1,2144 @@
+import type {
+  BunnyBridge,
+  CoreEvent,
+  ExternalWorkerProbePublic,
+  ShellState,
+  SwarmDecisionRecord,
+  SwarmMemberRecord,
+  SwarmMessage,
+  SwarmSnapshot,
+  SwarmSummary,
+  Task,
+  WorkerConcurrencyConfig,
+  WorkerOccupancySnapshot,
+  WorkerProfilesResponse,
+} from '@tiny-bunny/shared-contract';
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AgentPlanCard } from '../components/agent/AgentPlanCard';
+import { SwarmPanel } from '../components/SwarmPanel';
+import { SwarmStrip } from '../components/SwarmStrip';
+import { PortalContainerProvider } from '../components/ui';
+import { WorkersConfigPanel } from '../components/WorkersConfigPanel';
+import { MotionRoot } from '../lib/motion';
+import { App } from '../main';
+import { TASK_STATE_LABELS } from '../Panels';
+import { applyCoreEvent } from '../streaming-events';
+
+class TestNode {
+  static readonly ELEMENT_NODE = 1;
+  static readonly TEXT_NODE = 3;
+  static readonly COMMENT_NODE = 8;
+  static readonly DOCUMENT_NODE = 9;
+  static readonly DOCUMENT_FRAGMENT_NODE = 11;
+
+  private _nodeType: number;
+  nodeName: string;
+  private _parentNode: TestNode | null = null;
+  childNodes: TestNode[] = [];
+  ownerDocument: TestDocument;
+  listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor(nodeType: number, nodeName: string, doc: TestDocument) {
+    this._nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = doc;
+  }
+
+  get nodeType(): number {
+    return this._nodeType;
+  }
+  set nodeType(v: number) {
+    this._nodeType = v;
+  }
+  get parentNode(): TestNode | null {
+    return this._parentNode;
+  }
+  set parentNode(v: TestNode | null) {
+    this._parentNode = v;
+  }
+
+  get parentElement(): TestElement | null {
+    return this.parentNode instanceof TestElement ? this.parentNode : null;
+  }
+  get children(): TestElement[] {
+    return this.childNodes.filter(
+      (child): child is TestElement => child instanceof TestElement,
+    );
+  }
+  get firstElementChild(): TestElement | null {
+    return this.children[0] ?? null;
+  }
+  get firstChild(): TestNode | null {
+    return this.childNodes[0] ?? null;
+  }
+  get lastChild(): TestNode | null {
+    return this.childNodes[this.childNodes.length - 1] ?? null;
+  }
+  get nextSibling(): TestNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+  }
+  get previousSibling(): TestNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx > 0 ? (this.parentNode.childNodes[idx - 1] ?? null) : null;
+  }
+  get nextElementSibling(): TestElement | null {
+    let cur = this.nextSibling;
+    while (cur) {
+      if (cur instanceof TestElement) return cur;
+      cur = cur.nextSibling;
+    }
+    return null;
+  }
+  get previousElementSibling(): TestElement | null {
+    let cur = this.previousSibling;
+    while (cur) {
+      if (cur instanceof TestElement) return cur;
+      cur = cur.previousSibling;
+    }
+    return null;
+  }
+  get isConnected(): boolean {
+    let cur: TestNode | null = this;
+    while (cur) {
+      if (cur === this.ownerDocument.body || cur === this.ownerDocument) {
+        return true;
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  getRootNode(): TestNode {
+    let cur: TestNode = this;
+    while (cur.parentNode) cur = cur.parentNode;
+    return cur;
+  }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+  dispatchEvent(event: {
+    type: string;
+    bubbles?: boolean;
+    cancelable?: boolean;
+    key?: string;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+    altKey?: boolean;
+    shiftKey?: boolean;
+    button?: number;
+    target?: unknown;
+    currentTarget?: unknown;
+  }): boolean {
+    let stopped = false;
+    const path: unknown[] = [];
+    let walk: TestNode | null = this;
+    while (walk) {
+      path.push(walk);
+      walk = walk.parentNode;
+    }
+    if (this.ownerDocument?.defaultView) {
+      path.push(this.ownerDocument.defaultView);
+    }
+    const evt = {
+      ...event,
+      type: event.type,
+      bubbles: Boolean(event.bubbles),
+      cancelable: Boolean(event.cancelable),
+      target: event.target ?? this,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {
+        stopped = true;
+      },
+      composedPath() {
+        return path;
+      },
+    };
+    let node: TestNode | null = this;
+    while (node && !stopped) {
+      const set = node.listeners.get(evt.type);
+      if (set) {
+        evt.currentTarget = node;
+        for (const fn of [...set]) fn(evt);
+      }
+      if (!evt.bubbles) break;
+      node = node.parentNode;
+    }
+    if (evt.bubbles && !stopped && this.ownerDocument?.defaultView) {
+      const winListeners = (
+        this.ownerDocument.defaultView as {
+          _listeners?: Map<string, Set<(event: unknown) => void>>;
+        }
+      )._listeners?.get(evt.type);
+      if (winListeners) {
+        evt.currentTarget = this.ownerDocument.defaultView;
+        for (const fn of [...winListeners]) fn(evt);
+      }
+    }
+    return !evt.defaultPrevented;
+  }
+  appendChild<T extends TestNode>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  insertBefore<T extends TestNode>(child: T, ref: TestNode | null): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    if (!ref) {
+      this.childNodes.push(child);
+      return child;
+    }
+    const idx = this.childNodes.indexOf(ref);
+    if (idx < 0) this.childNodes.push(child);
+    else this.childNodes.splice(idx, 0, child);
+    return child;
+  }
+  removeChild<T extends TestNode>(child: T): T {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+  remove(): void {
+    this.parentNode?.removeChild(this);
+  }
+  contains(node: TestNode | null): boolean {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  get textContent(): string {
+    return this.childNodes.map((c) => c.textContent).join('');
+  }
+  set textContent(value: string) {
+    for (const c of this.childNodes) c.parentNode = null;
+    this.childNodes = [];
+    if (value) this.appendChild(this.ownerDocument.createTextNode(value));
+  }
+}
+
+class TestText extends TestNode {
+  private _data: string;
+  constructor(data: string, doc: TestDocument) {
+    super(3, '#text', doc);
+    this._data = data;
+  }
+  get nodeValue(): string {
+    return this._data;
+  }
+  set nodeValue(v: string) {
+    this._data = String(v);
+  }
+  get data(): string {
+    return this._data;
+  }
+  set data(v: string) {
+    this._data = String(v);
+  }
+  override get textContent(): string {
+    return this._data;
+  }
+  override set textContent(v: string) {
+    this._data = String(v);
+  }
+}
+
+function matchesSingle(el: TestElement, raw: string): boolean {
+  const sel = raw.trim();
+  if (!sel) return false;
+  if (sel === '*') return true;
+  const notMatch = /^([^:]*):not\(([^)]+)\)$/u.exec(sel);
+  if (notMatch) {
+    const base = notMatch[1]?.trim() ?? '';
+    const inner = notMatch[2]?.trim() ?? '';
+    if (base && !matchesSingle(el, base)) return false;
+    return !matchesSingle(el, inner);
+  }
+  if (sel === ':disabled') return el.disabled || el.hasAttribute('disabled');
+  let rest = sel;
+  const tagMatch = /^([a-zA-Z][a-zA-Z0-9-]*)/u.exec(rest);
+  if (tagMatch?.[1]) {
+    if (el.tagName !== tagMatch[1].toUpperCase()) return false;
+    rest = rest.slice(tagMatch[1].length);
+  }
+  while (rest.length > 0) {
+    if (rest.startsWith('.')) {
+      const m = /^\.([a-zA-Z0-9_-]+)/u.exec(rest);
+      if (!m?.[1]) return false;
+      if (!el.className.split(/\s+/u).includes(m[1])) return false;
+      rest = rest.slice(m[0].length);
+      continue;
+    }
+    if (rest.startsWith('#')) {
+      const m = /^#([a-zA-Z0-9_-]+)/u.exec(rest);
+      if (!m?.[1] || el.id !== m[1]) return false;
+      rest = rest.slice(m[0].length);
+      continue;
+    }
+    if (rest.startsWith('[')) {
+      const m = /^\[([a-zA-Z0-9_:-]+)(?:="([^"]*)")?\]/u.exec(rest);
+      if (!m?.[1]) return false;
+      if (m[2] === undefined) {
+        if (!el.hasAttribute(m[1])) return false;
+      } else if (el.getAttribute(m[1]) !== m[2]) {
+        return false;
+      }
+      rest = rest.slice(m[0].length);
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function matchesSelector(el: TestElement, selector: string): boolean {
+  return selector
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .some((part) => {
+      const childParts = part.split('>').map((s) => s.trim());
+      if (childParts.length === 2) {
+        return (
+          matchesSingle(el, childParts[1] ?? '') &&
+          Boolean(
+            el.parentElement &&
+              matchesSingle(el.parentElement, childParts[0] ?? ''),
+          )
+        );
+      }
+      return matchesSingle(el, part);
+    });
+}
+
+class TestElement extends TestNode {
+  tagName: string;
+  namespaceURI: string;
+  attributes = new Map<string, string>();
+  style: Record<string, string> & {
+    setProperty: (p: string, v: string) => void;
+    getPropertyValue: (p: string) => string;
+    removeProperty: (p: string) => void;
+  };
+  value = '';
+  checked = false;
+  disabled = false;
+  hidden = false;
+  open = false;
+  type = '';
+  name = '';
+  offsetHeight = 40;
+  offsetWidth = 320;
+  clientHeight = 400;
+  scrollHeight = 800;
+  scrollTop = 0;
+
+  override get firstElementChild(): TestElement | null {
+    return this.children[0] ?? null;
+  }
+  override get nextElementSibling(): TestElement | null {
+    return super.nextElementSibling;
+  }
+
+  constructor(
+    tagName: string,
+    doc: TestDocument,
+    ns = 'http://www.w3.org/1999/xhtml',
+  ) {
+    super(1, tagName.toUpperCase(), doc);
+    this.tagName = tagName.toUpperCase();
+    this.namespaceURI = ns;
+    const store: Record<string, string> = {};
+    this.style = Object.assign(store, {
+      setProperty(p: string, v: string) {
+        store[p] = v;
+      },
+      getPropertyValue(p: string) {
+        return store[p] ?? '';
+      },
+      removeProperty(p: string) {
+        delete store[p];
+      },
+    });
+  }
+  get localName(): string {
+    return this.tagName.toLowerCase();
+  }
+  get id(): string {
+    return this.attributes.get('id') ?? '';
+  }
+  set id(v: string) {
+    this.attributes.set('id', String(v));
+  }
+  get className(): string {
+    return this.attributes.get('class') ?? '';
+  }
+  set className(v: string) {
+    this.attributes.set('class', String(v));
+  }
+  get tabIndex(): number {
+    const raw = this.attributes.get('tabindex');
+    if (raw !== undefined) return Number(raw);
+    return ['BUTTON', 'INPUT', 'TEXTAREA', 'SELECT', 'A'].includes(this.tagName)
+      ? 0
+      : -1;
+  }
+  set tabIndex(v: number) {
+    this.attributes.set('tabindex', String(v));
+  }
+  get options(): TestElement[] {
+    return findElements(this, (el) => el.tagName === 'OPTION');
+  }
+  setAttribute(name: string, value: string): void {
+    const str = String(value);
+    this.attributes.set(name, str);
+    if (name === 'disabled') this.disabled = true;
+    if (name === 'hidden') this.hidden = true;
+    if (name === 'type') this.type = str;
+    if (name === 'name') this.name = str;
+  }
+  setAttributeNS(_ns: string | null, name: string, value: string): void {
+    this.setAttribute(name, value);
+  }
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name);
+  }
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name === 'disabled') this.disabled = false;
+    if (name === 'hidden') this.hidden = false;
+  }
+  matches(selector: string): boolean {
+    return matchesSelector(this, selector);
+  }
+  closest(selector: string): TestElement | null {
+    let cur: TestElement | null = this;
+    while (cur) {
+      if (cur.matches(selector)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  querySelector(selector: string): TestElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+  querySelectorAll(selector: string): TestElement[] {
+    return findElements(this, (el) => el.matches(selector));
+  }
+  getBoundingClientRect() {
+    return {
+      top: 0,
+      left: 0,
+      bottom: this.offsetHeight,
+      right: this.offsetWidth,
+      width: this.offsetWidth,
+      height: this.offsetHeight,
+      x: 0,
+      y: 0,
+      toJSON() {
+        return this;
+      },
+    };
+  }
+  checkVisibility(): boolean {
+    return !this.hidden && this.style.display !== 'none';
+  }
+  click(): void {
+    if (this.disabled) return;
+    this.focus();
+    this.dispatchEvent({
+      type: 'pointerdown',
+      bubbles: true,
+      button: 0,
+      ctrlKey: false,
+    });
+    this.dispatchEvent({
+      type: 'mousedown',
+      bubbles: true,
+      button: 0,
+      ctrlKey: false,
+    });
+    this.dispatchEvent({
+      type: 'click',
+      bubbles: true,
+      button: 0,
+      ctrlKey: false,
+    });
+  }
+  focus(): void {
+    this.ownerDocument.activeElement = this;
+    this.dispatchEvent({ type: 'focusin', bubbles: true });
+    this.dispatchEvent({ type: 'focus', bubbles: false });
+  }
+  blur(): void {
+    if (this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+    this.dispatchEvent({ type: 'focusout', bubbles: true });
+    this.dispatchEvent({ type: 'blur', bubbles: false });
+  }
+  scrollIntoView(): void {}
+  insertAdjacentElement(
+    position: 'beforebegin' | 'afterbegin' | 'beforeend' | 'afterend',
+    element: TestElement,
+  ): TestElement | null {
+    switch (position) {
+      case 'beforebegin':
+        return this.parentNode
+          ? this.parentNode.insertBefore(element, this)
+          : null;
+      case 'afterbegin':
+        return this.insertBefore(element, this.firstChild);
+      case 'beforeend':
+        return this.appendChild(element);
+      case 'afterend':
+        return this.parentNode
+          ? this.parentNode.insertBefore(element, this.nextSibling)
+          : null;
+    }
+  }
+}
+
+class TestDocument extends TestNode {
+  defaultView: Record<string, unknown>;
+  documentElement: TestElement;
+  head: TestElement;
+  body: TestElement;
+  activeElement: TestElement | null = null;
+
+  constructor(win: Record<string, unknown>) {
+    super(9, '#document', null as unknown as TestDocument);
+    this.ownerDocument = this;
+    this.defaultView = win;
+    this.documentElement = new TestElement('html', this);
+    this.head = new TestElement('head', this);
+    this.body = new TestElement('body', this);
+    this.appendChild(this.documentElement);
+    this.documentElement.appendChild(this.head);
+    this.documentElement.appendChild(this.body);
+    this.activeElement = this.body;
+  }
+  getElementById(id: string): TestElement | null {
+    return findElements(this.documentElement, (el) => el.id === id)[0] ?? null;
+  }
+  querySelector(selector: string): TestElement | null {
+    return this.documentElement.querySelector(selector);
+  }
+  querySelectorAll(selector: string): TestElement[] {
+    return this.documentElement.querySelectorAll(selector);
+  }
+  createElement(tag: string): TestElement {
+    return new TestElement(tag, this);
+  }
+  createElementNS(ns: string, tag: string): TestElement {
+    return new TestElement(tag, this, ns);
+  }
+  createTextNode(text: string): TestText {
+    return new TestText(text, this);
+  }
+  createComment(text: string): TestText {
+    const node = new TestText(text, this);
+    node.nodeType = 8;
+    node.nodeName = '#comment';
+    return node;
+  }
+  createDocumentFragment(): TestNode {
+    return new TestNode(11, '#document-fragment', this);
+  }
+  createTreeWalker(
+    root: TestNode,
+    _whatToShow: number,
+    filter?: { acceptNode?: (node: TestElement) => number },
+  ) {
+    const elements = findElements(root, () => true);
+    let idx = -1;
+    let current: TestElement | null = null;
+    return {
+      get currentNode() {
+        return current;
+      },
+      nextNode() {
+        while (idx + 1 < elements.length) {
+          idx += 1;
+          const candidate = elements[idx];
+          if (!candidate) continue;
+          if (!filter?.acceptNode || filter.acceptNode(candidate) === 1) {
+            current = candidate;
+            return candidate;
+          }
+        }
+        return null;
+      },
+    };
+  }
+}
+
+function findElements(
+  root: TestNode,
+  predicate: (el: TestElement) => boolean,
+): TestElement[] {
+  const results: TestElement[] = [];
+  const walk = (node: TestNode) => {
+    for (const child of node.childNodes) {
+      if (child instanceof TestElement) {
+        if (predicate(child)) results.push(child);
+        walk(child);
+      }
+    }
+  };
+  walk(root);
+  return results;
+}
+
+function setInputValue(input: TestElement, nextValue: string): void {
+  input.value = nextValue;
+  input.setAttribute('value', nextValue);
+  input.dispatchEvent({ type: 'input', bubbles: true, target: input });
+  input.dispatchEvent({ type: 'change', bubbles: true, target: input });
+}
+
+function must<T>(value: T | null | undefined, label: string): T {
+  if (value === null || value === undefined) {
+    throw new Error(`Expected ${label} to be defined`);
+  }
+  return value;
+}
+
+function createDeferred<T>() {
+  let resolveFn: ((value: T) => void) | undefined;
+  let rejectFn: ((reason?: unknown) => void) | undefined;
+  const promise = new Promise<T>((res, rej) => {
+    resolveFn = res;
+    rejectFn = rej;
+  });
+  return {
+    promise,
+    resolve(value: T) {
+      resolveFn?.(value);
+    },
+    reject(reason?: unknown) {
+      rejectFn?.(reason);
+    },
+  };
+}
+
+function makeSampleMember(
+  overrides: Partial<SwarmMemberRecord> = {},
+): SwarmMemberRecord {
+  return {
+    id: 'mem-worker-1',
+    swarmId: 'sw-alpha',
+    name: 'worker-1',
+    role: 'worker',
+    brief: 'Implement M-S3 UI',
+    profileId: 'gemini-acp-pro',
+    resolvedModel: 'acp:gemini:gemini-2.5-pro',
+    backendKind: 'external-acp',
+    access: 'read-write',
+    workspaceKind: 'share',
+    branch:
+      'swarm/sw-alpha/worker-1-very-long-branch-suffix-verify-no-truncation',
+    worktreePath:
+      'H:\\Worktrees\\swarm-alpha\\nested\\worker-1-complete-tail-segment-visible',
+    workspaceLifecycle: 'active',
+    state: 'pending',
+    stopReason: null,
+    generation: 1,
+    queuePosition: 2,
+    blockedBy: ['adapter:acp:gemini', 'provider:gemini:local-cli-session'],
+    createdAt: '2026-04-12T10:00:00.000Z',
+    updatedAt: '2026-04-12T10:01:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeSampleDecision(
+  overrides: Partial<SwarmDecisionRecord> = {},
+): SwarmDecisionRecord {
+  return {
+    id: 'dec-1',
+    swarmId: 'sw-alpha',
+    memberId: 'mem-worker-1',
+    memberName: 'worker-1',
+    swarmMeta: {
+      swarmId: 'sw-alpha',
+      memberId: 'mem-worker-1',
+      memberName: 'worker-1',
+    },
+    requestId: 'req-1',
+    toolName: 'bash',
+    action: '执行测试命令',
+    target:
+      'pnpm --filter @tiny-bunny/renderer test -- --reporter=verbose packages/renderer/src/__tests__/swarm-ui-tail-visible.test.tsx',
+    reason: '需要验证前端组件无回归',
+    items: [
+      'packages/renderer/src/components/SwarmPanel.tsx#full-tail-check',
+      'packages/renderer/src/components/WorkersConfigPanel.tsx#full-tail-check',
+    ],
+    state: 'pending',
+    createdAt: '2026-04-12T10:02:00.000Z',
+    updatedAt: '2026-04-12T10:02:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeSampleMessage(
+  overrides: Partial<SwarmMessage> = {},
+): SwarmMessage {
+  return {
+    id: 'msg-1',
+    swarmId: 'sw-alpha',
+    seq: 1,
+    author: 'coordinator',
+    authorMemberId: 'mem-coord',
+    authorType: 'member',
+    kind: 'post',
+    mentions: ['worker-1'],
+    body: '@worker-1 请优先检查 **SwarmDecisionInbox** 目标展示。',
+    createdAt: '2026-04-12T10:01:30.000Z',
+    ...overrides,
+  };
+}
+
+function makeSampleSummary(
+  overrides: Partial<SwarmSummary> = {},
+): SwarmSummary {
+  const member = makeSampleMember();
+  return {
+    id: 'sw-alpha',
+    mode: 'team',
+    title: 'M-S3 集成蜂群',
+    goal: '完成 Swarm v2 与 8 维并发面板集成',
+    status: 'active',
+    coordinatorMemberId: 'mem-coord',
+    sourceConversationId: 'bunny',
+    rootWorkspacePath: 'H:\\Code\\tiny-bunny',
+    createdAt: '2026-04-12T10:00:00.000Z',
+    updatedAt: '2026-04-12T10:02:00.000Z',
+    memberCounts: {
+      total: 2,
+      pending: 1,
+      working: 1,
+      waiting: 0,
+      stopped: 0,
+      killed: 0,
+    },
+    pendingDecisions: 1,
+    lastSeq: 1,
+    members: [member],
+    ...overrides,
+  };
+}
+
+function makeSampleSnapshot(
+  overrides: Partial<SwarmSnapshot> = {},
+): SwarmSnapshot {
+  const summary = makeSampleSummary();
+  return {
+    swarm: summary,
+    members: [makeSampleMember()],
+    messages: [makeSampleMessage()],
+    decisions: [makeSampleDecision()],
+    memberCounts: summary.memberCounts,
+    pendingDecisions: summary.pendingDecisions,
+    lastSeq: summary.lastSeq,
+    ...overrides,
+  };
+}
+
+function makeSampleProfilesResponse(): WorkerProfilesResponse {
+  return {
+    routingPolicy: {
+      mode: 'profiles-only',
+      autoFallback: false,
+      allowCostTierUpgradeOnFallback: false,
+    },
+    profiles: [
+      {
+        id: 'builtin:worker',
+        name: 'Worker (内置)',
+        enabled: true,
+        builtinDefault: true,
+        roleHint: 'worker',
+        costTier: 'medium',
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.5',
+        },
+      },
+      {
+        id: 'gemini-acp-pro',
+        name: 'Gemini ACP 专员',
+        enabled: true,
+        roleHint: 'verifier',
+        costTier: 'high',
+        target: {
+          kind: 'external',
+          backendId: 'acp:gemini',
+          authMode: 'local-cli-session',
+          model: { modelId: 'gemini-2.5-pro' },
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'host-interactive',
+        },
+      },
+    ],
+    customProfiles: [
+      {
+        id: 'gemini-acp-pro',
+        name: 'Gemini ACP 专员',
+        enabled: true,
+        roleHint: 'verifier',
+        costTier: 'high',
+        target: {
+          kind: 'external',
+          backendId: 'acp:gemini',
+          authMode: 'local-cli-session',
+          model: { modelId: 'gemini-2.5-pro' },
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'host-interactive',
+        },
+      },
+    ],
+  };
+}
+
+function makeSampleOccupancy(): WorkerOccupancySnapshot {
+  return {
+    updatedAt: '2026-04-12T10:02:00.000Z',
+    globalActive: 2,
+    globalMirroredActive: 1,
+    globalLimit: 4,
+    queuedCount: 1,
+    waitingCount: 1,
+    buckets: [
+      {
+        bucketKey: 'global',
+        dimension: 'global',
+        limit: 4,
+        active: 2,
+        mirroredActive: 1,
+        queued: 1,
+      },
+      {
+        bucketKey: 'backend:external-acp',
+        dimension: 'backend',
+        limit: 2,
+        active: 2,
+        mirroredActive: 0,
+        queued: 1,
+      },
+      {
+        bucketKey: 'adapter:acp:gemini',
+        dimension: 'adapter',
+        limit: 2,
+        active: 2,
+        mirroredActive: 0,
+        queued: 1,
+        cooldownUntil: '2026-04-12T10:03:00.000Z',
+      },
+      {
+        bucketKey: 'provider:gemini:local-cli-session',
+        dimension: 'provider',
+        limit: 2,
+        active: 1,
+        mirroredActive: 0,
+        queued: 0,
+      },
+      {
+        bucketKey: 'model:gemini/gemini-2.5-pro',
+        dimension: 'model',
+        limit: 2,
+        active: 1,
+        mirroredActive: 0,
+        queued: 0,
+      },
+      {
+        bucketKey: 'profile:gemini-acp-pro',
+        dimension: 'profile',
+        limit: 2,
+        active: 1,
+        mirroredActive: 0,
+        queued: 0,
+      },
+      {
+        bucketKey: 'external-pool',
+        dimension: 'external-pool',
+        limit: 4,
+        active: 2,
+        mirroredActive: 0,
+        queued: 0,
+      },
+      {
+        bucketKey: 'workspace:h:\\code\\tiny-bunny',
+        dimension: 'workspace',
+        limit: 1,
+        active: 1,
+        mirroredActive: 0,
+        queued: 0,
+      },
+    ],
+  };
+}
+
+function makeSampleConcurrency(): WorkerConcurrencyConfig {
+  return {
+    globalMaxConcurrent: 4,
+    backendLimits: { builtin: 4, 'external-acp': 2 },
+    adapterLimits: { 'acp:gemini': 2 },
+    providerAuthLimits: { '*:local-cli-session': 2 },
+    modelLimits: {},
+    profileLimits: {},
+    externalPoolMaxProcesses: 4,
+    externalPoolIdleTtlMs: 300_000,
+  };
+}
+
+function makeSampleAdapters(): readonly ExternalWorkerProbePublic[] {
+  return [
+    {
+      backendId: 'acp:gemini',
+      available: true,
+      healthy: true,
+      version: '0.8.2',
+      authStatus: 'ready',
+      supportsDynamicModel: true,
+      supportsEffort: true,
+      checkedAt: '2026-04-12T10:02:00.000Z',
+    },
+    {
+      backendId: 'acp:codex',
+      available: false,
+      healthy: false,
+      authStatus: 'unauthenticated',
+      supportsDynamicModel: false,
+      supportsEffort: false,
+      reason: 'Binary not found in PATH',
+      checkedAt: '2026-04-12T10:02:00.000Z',
+    },
+  ];
+}
+
+describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
+  let prevWindow: unknown;
+  let prevDocument: unknown;
+  let prevNode: unknown;
+  let prevDocumentFragment: unknown;
+  let prevEventTarget: unknown;
+  let prevElement: unknown;
+  let prevHTMLElement: unknown;
+  let prevSVGElement: unknown;
+  let prevNodeFilter: unknown;
+  let prevResizeObserver: unknown;
+  let prevMutationObserver: unknown;
+  let prevGetComputedStyle: unknown;
+  let prevRaf: unknown;
+  let prevCancelRaf: unknown;
+  let prevCustomElements: unknown;
+  let prevActEnv: unknown;
+
+  let doc: TestDocument;
+  let win: Record<string, unknown> & {
+    _listeners: Map<string, Set<(event: unknown) => void>>;
+    dispatchWindowKeyDown: (
+      key: string,
+      mods?: { ctrlKey?: boolean; metaKey?: boolean },
+    ) => void;
+    tinyBunny?: BunnyBridge;
+    tinyBunnyShell?: {
+      setLayoutMode: (mode: 'narrow' | 'expanded' | 'desk') => void;
+      resolveDroppedFiles: (files: readonly File[]) => Promise<readonly []>;
+    };
+  };
+  let container: TestElement;
+  let portalLayer: TestElement;
+
+  beforeEach(() => {
+    const g = globalThis as Record<string, unknown>;
+    prevWindow = g.window;
+    prevDocument = g.document;
+    prevNode = g.Node;
+    prevDocumentFragment = g.DocumentFragment;
+    prevEventTarget = g.EventTarget;
+    prevElement = g.Element;
+    prevHTMLElement = g.HTMLElement;
+    prevSVGElement = g.SVGElement;
+    prevNodeFilter = g.NodeFilter;
+    prevResizeObserver = g.ResizeObserver;
+    prevMutationObserver = g.MutationObserver;
+    prevGetComputedStyle = g.getComputedStyle;
+    prevRaf = g.requestAnimationFrame;
+    prevCancelRaf = g.cancelAnimationFrame;
+    prevCustomElements = g.customElements;
+    prevActEnv = g.IS_REACT_ACT_ENVIRONMENT;
+
+    class FakeSelectElement extends TestElement {
+      private _selectedVal = '';
+      get selectValue(): string {
+        return this._selectedVal;
+      }
+    }
+    Object.defineProperty(FakeSelectElement.prototype, 'value', {
+      configurable: true,
+      get(this: TestElement) {
+        return this.attributes.get('value') ?? '';
+      },
+      set(this: TestElement, v: string) {
+        this.attributes.set('value', String(v));
+      },
+    });
+    class FakeInputElement extends TestElement {}
+    class FakeIFrameElement extends TestElement {}
+
+    const listeners = new Map<string, Set<(event: unknown) => void>>();
+    win = {
+      _listeners: listeners,
+      addEventListener(type: string, fn: (event: unknown) => void) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: (event: unknown) => void) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchWindowKeyDown(
+        key: string,
+        mods: { ctrlKey?: boolean; metaKey?: boolean } = {},
+      ) {
+        const evt = {
+          type: 'keydown',
+          key,
+          ctrlKey: Boolean(mods.ctrlKey),
+          metaKey: Boolean(mods.metaKey),
+          altKey: false,
+          shiftKey: false,
+          isComposing: false,
+          defaultPrevented: false,
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+          stopPropagation() {},
+        };
+        for (const fn of [...(listeners.get('keydown') ?? [])]) fn(evt);
+      },
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame: () => {},
+      matchMedia: () => ({
+        matches: false,
+        media: '(prefers-color-scheme: dark)',
+        addEventListener() {},
+        removeEventListener() {},
+      }),
+      getComputedStyle: (el: unknown) => {
+        const target = el as TestElement | undefined;
+        return {
+          getPropertyValue: (prop: string) => target?.style[prop] ?? '',
+          display: target?.hidden ? 'none' : 'block',
+          visibility: 'visible',
+          overflow: 'visible',
+          position: 'static',
+          transform: 'none',
+          animationName: 'none',
+          transitionDuration: '0s',
+          animationDuration: '0s',
+          pointerEvents: 'auto',
+        };
+      },
+      Node: TestNode,
+      Element: TestElement,
+      HTMLElement: TestElement,
+      SVGElement: TestElement,
+      HTMLSelectElement: FakeSelectElement,
+      HTMLInputElement: FakeInputElement,
+      HTMLIFrameElement: FakeIFrameElement,
+      NodeFilter: {
+        SHOW_ELEMENT: 1,
+        FILTER_ACCEPT: 1,
+        FILTER_REJECT: 2,
+        FILTER_SKIP: 3,
+      },
+    };
+    win.window = win;
+    win.self = win;
+    win.top = win;
+    doc = new TestDocument(win);
+    win.document = doc;
+
+    class BoundDocumentFragment extends TestNode {
+      constructor() {
+        super(11, '#document-fragment', doc);
+      }
+    }
+    win.DocumentFragment = BoundDocumentFragment;
+
+    container = doc.createElement('div');
+    portalLayer = doc.createElement('div');
+    doc.body.appendChild(container);
+    doc.body.appendChild(portalLayer);
+
+    g.window = win;
+    g.document = doc;
+    g.Node = TestNode;
+    g.DocumentFragment = BoundDocumentFragment;
+    g.EventTarget = TestNode;
+    g.Element = TestElement;
+    g.HTMLElement = TestElement;
+    g.SVGElement = TestElement;
+    g.NodeFilter = win.NodeFilter;
+    g.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+    g.MutationObserver = class {
+      observe() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+    };
+    g.getComputedStyle = win.getComputedStyle;
+    g.requestAnimationFrame = win.requestAnimationFrame;
+    g.cancelAnimationFrame = win.cancelAnimationFrame;
+    g.customElements = undefined;
+    g.IS_REACT_ACT_ENVIRONMENT = true;
+  });
+
+  afterEach(() => {
+    const g = globalThis as Record<string, unknown>;
+    g.window = prevWindow;
+    g.document = prevDocument;
+    g.Node = prevNode;
+    g.DocumentFragment = prevDocumentFragment;
+    g.EventTarget = prevEventTarget;
+    g.Element = prevElement;
+    g.HTMLElement = prevHTMLElement;
+    g.SVGElement = prevSVGElement;
+    g.NodeFilter = prevNodeFilter;
+    g.ResizeObserver = prevResizeObserver;
+    g.MutationObserver = prevMutationObserver;
+    g.getComputedStyle = prevGetComputedStyle;
+    g.requestAnimationFrame = prevRaf;
+    g.cancelAnimationFrame = prevCancelRaf;
+    g.customElements = prevCustomElements;
+    g.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  });
+
+  it('renders SwarmStrip only when active Swarms or pending decisions exist and routes one-click jumps', () => {
+    const onOpenSwarm = vi.fn();
+    const root = createRoot(container as unknown as Element);
+
+    // Idle state -> nothing rendered
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <SwarmStrip swarms={[]} onOpenSwarm={onOpenSwarm} />
+        </MotionRoot>,
+      );
+    });
+    expect(container.querySelector('[data-slot="swarm-strip"]')).toBeNull();
+
+    // Active swarm + pending decision -> shows counters & jumps
+    const summary = makeSampleSummary({
+      pendingDecisions: 2,
+      memberCounts: {
+        total: 4,
+        working: 2,
+        pending: 1,
+        waiting: 1,
+        stopped: 0,
+        killed: 0,
+      },
+    });
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <SwarmStrip swarms={[summary]} onOpenSwarm={onOpenSwarm} />
+        </MotionRoot>,
+      );
+    });
+
+    const strip = must(
+      container.querySelector('[data-slot="swarm-strip"]'),
+      'swarmStrip',
+    );
+    expect(strip.textContent).toContain('蜂群 1');
+    expect(strip.textContent).toContain('2 运行');
+    expect(strip.textContent).toContain('1 排队');
+    expect(strip.textContent).toContain('1 等待');
+    expect(strip.textContent).toContain('待审批 2');
+
+    const decisionBtn = must(
+      strip.querySelector('[data-swarm-action="open-decisions"]'),
+      'decisionBtn',
+    );
+    act(() => {
+      decisionBtn.click();
+    });
+    expect(onOpenSwarm).toHaveBeenCalledWith({
+      swarmId: 'sw-alpha',
+      tab: 'decisions',
+    });
+
+    act(() => root.unmount());
+  });
+
+  it('renders SwarmPanel roster badges, monotonic board timeline + post, SwarmDecisionInbox (allow-once/deny only, full target), and Stop/Delete ConfirmAlertDialog', async () => {
+    const snapshot = makeSampleSnapshot();
+    const summary = makeSampleSummary();
+    const postSwarmMessage = vi.fn().mockResolvedValue(
+      makeSampleMessage({
+        id: 'msg-2',
+        seq: 2,
+        author: 'user',
+        authorType: 'user',
+        mentions: ['coordinator'],
+        body: '@coordinator 请先跑验证',
+      }),
+    );
+    const replySwarmDecision = vi
+      .fn()
+      .mockResolvedValue(
+        makeSampleDecision({ state: 'answered', reply: 'allow-once' }),
+      );
+    const stopSwarm = vi.fn().mockResolvedValue({
+      ...snapshot,
+      swarm: { ...snapshot.swarm, status: 'stopped' },
+    });
+    const deleteSwarm = vi.fn().mockResolvedValue({
+      deleted: true,
+      swarmId: 'sw-alpha',
+      retainedWorktrees: ['H:\\Worktrees\\swarm-alpha\\worker-1'],
+    });
+
+    const bridge = {
+      listSwarms: vi.fn().mockResolvedValue([summary]),
+      getSwarm: vi.fn().mockResolvedValue(snapshot),
+      listSwarmMessages: vi.fn().mockResolvedValue(snapshot.messages),
+      postSwarmMessage,
+      listSwarmDecisions: vi.fn().mockResolvedValue(snapshot.decisions),
+      replySwarmDecision,
+      stopSwarm,
+      deleteSwarm,
+      listWorkerProfiles: vi
+        .fn()
+        .mockResolvedValue(makeSampleProfilesResponse()),
+    } as unknown as BunnyBridge;
+
+    const onNotify = vi.fn();
+    const onSwarmsUpdated = vi.fn();
+    const root = createRoot(container as unknown as Element);
+
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <SwarmPanel
+              bridge={bridge}
+              swarms={[summary]}
+              initialSwarmId="sw-alpha"
+              initialTab="members"
+              onSwarmsUpdated={onSwarmsUpdated}
+              onClose={() => {}}
+              onNotify={onNotify}
+            />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Member roster: resolvedModel, backendKind, access, full worktree branch/path, queuePosition & blockedBy
+    const roster = must(
+      container.querySelector('[data-slot="swarm-member-roster"]'),
+      'roster',
+    );
+    expect(roster.textContent).toContain('@worker-1');
+    expect(roster.textContent).toContain('外部 ACP');
+    expect(roster.textContent).toContain('读写');
+    expect(roster.textContent).toContain('acp:gemini:gemini-2.5-pro');
+    expect(roster.textContent).toContain(
+      'swarm/sw-alpha/worker-1-very-long-branch-suffix-verify-no-truncation',
+    );
+    expect(roster.textContent).toContain(
+      'worker-1-complete-tail-segment-visible',
+    );
+    expect(roster.textContent).toContain('队列位次 #2');
+    expect(roster.textContent).toContain('adapter:acp:gemini');
+    expect(roster.textContent).toContain('provider:gemini:local-cli-session');
+
+    // 2. Board Timeline & human post
+    const boardTab = must(
+      findElements(
+        container,
+        (el) =>
+          el.getAttribute('role') === 'tab' &&
+          el.textContent.includes('留言板'),
+      )[0],
+      'boardTab',
+    );
+    await act(async () => {
+      boardTab.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const timeline = must(
+      container.querySelector('[data-slot="swarm-board-timeline"]'),
+      'timeline',
+    );
+    expect(timeline.textContent).toContain('#1');
+    expect(timeline.textContent).toContain('@worker-1');
+
+    const composerArea = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '发送蜂群指导消息',
+      )[0],
+      'composerArea',
+    );
+    act(() => {
+      setInputValue(composerArea, '@coordinator 请先跑验证');
+    });
+    const sendBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('发送到留言板'),
+      )[0],
+      'sendBtn',
+    );
+    await act(async () => {
+      sendBtn.click();
+      await Promise.resolve();
+    });
+    expect(postSwarmMessage).toHaveBeenCalledWith(
+      'sw-alpha',
+      '@coordinator 请先跑验证',
+      { mentions: ['coordinator'] },
+    );
+
+    // 3. SwarmDecisionInbox: scoped to swarmId/memberId/memberName, full unwrapped target & items, strictly allow-once | deny (no allowAlways!)
+    const decisionsTab = must(
+      findElements(
+        container,
+        (el) =>
+          el.getAttribute('role') === 'tab' &&
+          el.textContent.includes('待审批'),
+      )[0],
+      'decisionsTab',
+    );
+    await act(async () => {
+      decisionsTab.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const inbox = must(
+      container.querySelector('[data-slot="swarm-decision-inbox"]'),
+      'decisionInbox',
+    );
+    expect(inbox.textContent).toContain('sw-alpha');
+    expect(inbox.textContent).toContain('mem-worker-1');
+    expect(inbox.textContent).toContain('@worker-1');
+    expect(inbox.textContent).toContain('swarm-ui-tail-visible.test.tsx');
+    expect(inbox.textContent).toContain(
+      'WorkersConfigPanel.tsx#full-tail-check',
+    );
+    expect(inbox.textContent).not.toContain('始终允许');
+
+    const allowOnceBtn = must(
+      findElements(
+        inbox,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('仅允许这次'),
+      )[0],
+      'allowOnceBtn',
+    );
+    await act(async () => {
+      allowOnceBtn.click();
+      await Promise.resolve();
+    });
+    expect(replySwarmDecision).toHaveBeenCalledWith(
+      'sw-alpha',
+      'dec-1',
+      'allow-once',
+    );
+
+    // 4. Stop & Delete ConfirmAlertDialog (dirty-worktree awareness!)
+    const stopBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('停止蜂群'),
+      )[0],
+      'stopBtn',
+    );
+    await act(async () => {
+      stopBtn.click();
+      await Promise.resolve();
+    });
+    expect(stopSwarm).toHaveBeenCalledWith('sw-alpha');
+
+    const deleteBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '删除蜂群',
+      )[0],
+      'deleteBtn',
+    );
+    act(() => {
+      deleteBtn.click();
+    });
+    const alertDialog = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      )[0],
+      'deleteAlertDialog',
+    );
+    expect(alertDialog.textContent).toContain('Worktree 安全保护');
+    expect(alertDialog.textContent).toContain(
+      'worker-1-complete-tail-segment-visible',
+    );
+
+    const confirmDeleteBtn = must(
+      findElements(
+        alertDialog,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('确认删除'),
+      )[0],
+      'confirmDeleteBtn',
+    );
+    await act(async () => {
+      confirmDeleteBtn.click();
+      await Promise.resolve();
+    });
+    expect(deleteSwarm).toHaveBeenCalledWith('sw-alpha', { force: false });
+    expect(onNotify).toHaveBeenCalledWith(
+      expect.stringContaining('安全保留 1 个'),
+    );
+
+    act(() => root.unmount());
+  });
+
+  it('guards SwarmPanel against out-of-order async responses via monotonic requestSeq', async () => {
+    const swarmA = makeSampleSummary({ id: 'sw-a', title: 'Swarm A' });
+    const swarmB = makeSampleSummary({ id: 'sw-b', title: 'Swarm B' });
+    const deferredA = createDeferred<SwarmSnapshot>();
+    const deferredB = createDeferred<SwarmSnapshot>();
+
+    const bridge = {
+      listSwarms: vi.fn().mockResolvedValue([swarmA, swarmB]),
+      getSwarm: vi.fn((id: string) =>
+        id === 'sw-a' ? deferredA.promise : deferredB.promise,
+      ),
+      listWorkerProfiles: vi
+        .fn()
+        .mockResolvedValue(makeSampleProfilesResponse()),
+    } as unknown as BunnyBridge;
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <SwarmPanel
+              bridge={bridge}
+              swarms={[swarmA, swarmB]}
+              initialSwarmId="sw-a"
+              initialTab="members"
+              onSwarmsUpdated={() => {}}
+              onClose={() => {}}
+            />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+    });
+
+    // Rapidly switch from Swarm A -> Swarm B while Swarm A is still pending!
+    const btnB = must(
+      container.querySelector('[data-swarm-id="sw-b"]'),
+      'swarmBButton',
+    );
+    act(() => {
+      btnB.click();
+    });
+
+    // Swarm B resolves FIRST with fresh data
+    await act(async () => {
+      deferredB.resolve(
+        makeSampleSnapshot({
+          swarm: swarmB,
+          members: [
+            makeSampleMember({
+              id: 'mem-b',
+              swarmId: 'sw-b',
+              name: 'fresh-member-b',
+            }),
+          ],
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('@fresh-member-b');
+
+    // Now Swarm A's stale response arrives LATE -> MUST NOT overwrite Swarm B!
+    await act(async () => {
+      deferredA.resolve(
+        makeSampleSnapshot({
+          swarm: swarmA,
+          members: [
+            makeSampleMember({
+              id: 'mem-a',
+              swarmId: 'sw-a',
+              name: 'stale-member-a',
+            }),
+          ],
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('@fresh-member-b');
+    expect(container.textContent).not.toContain('@stale-member-a');
+
+    act(() => root.unmount());
+  });
+
+  it('renders WorkersConfigPanel 8-dim occupancy watermarks, sends clean concurrency payload, handles profile CRUD & sanitized adapters', async () => {
+    const updateWorkerConcurrency = vi.fn().mockResolvedValue({
+      ...makeSampleConcurrency(),
+      globalMaxConcurrent: 8,
+    });
+    const updateWorkerProfiles = vi.fn().mockImplementation(async (input) => ({
+      ...makeSampleProfilesResponse(),
+      ...(input.customProfiles ? { customProfiles: input.customProfiles } : {}),
+      ...(input.routingPolicy ? { routingPolicy: input.routingPolicy } : {}),
+    }));
+
+    const bridge = {
+      listWorkerProfiles: vi
+        .fn()
+        .mockResolvedValue(makeSampleProfilesResponse()),
+      updateWorkerProfiles,
+      getWorkerOccupancy: vi.fn().mockResolvedValue(makeSampleOccupancy()),
+      getWorkerConcurrency: vi.fn().mockResolvedValue(makeSampleConcurrency()),
+      updateWorkerConcurrency,
+      listWorkerAdapters: vi.fn().mockResolvedValue(makeSampleAdapters()),
+    };
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <WorkersConfigPanel bridge={bridge} visible />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. All 8 concurrency dimensions & live buckets rendered
+    for (const dim of [
+      'global',
+      'backend',
+      'adapter',
+      'provider',
+      'model',
+      'profile',
+      'external-pool',
+      'workspace',
+    ]) {
+      expect(
+        container.querySelector(`[data-concurrency-dim="${dim}"]`),
+      ).not.toBeNull();
+    }
+    expect(container.textContent).toContain('adapter:acp:gemini');
+    expect(container.textContent).toContain('workspace:h:\\code\\tiny-bunny');
+
+    // 2. Update globalMaxConcurrent -> strictly writable concurrency fields ONLY!
+    const globalInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '全局并发上限',
+      )[0],
+      'globalMaxInput',
+    );
+    act(() => {
+      setInputValue(globalInput, '8');
+    });
+    const saveConcBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('保存并发上限'),
+      )[0],
+      'saveConcBtn',
+    );
+    await act(async () => {
+      saveConcBtn.click();
+      await Promise.resolve();
+    });
+    expect(updateWorkerConcurrency).toHaveBeenCalledTimes(1);
+    const sentPayload = updateWorkerConcurrency.mock.calls[0]?.[0] as Record<
+      string,
+      unknown
+    >;
+    expect(sentPayload.globalMaxConcurrent).toBe(8);
+    expect('routingPolicy' in sentPayload).toBe(false);
+    expect('customProfiles' in sentPayload).toBe(false);
+
+    // 3. Sanitized external adapter probes shown without expecting resolvedExecutable
+    const adaptersSection = must(
+      container.querySelector('[data-section="external-adapters"]'),
+      'adaptersSection',
+    );
+    expect(adaptersSection.textContent).toContain('acp:gemini');
+    expect(adaptersSection.textContent).toContain('v0.8.2');
+    expect(adaptersSection.textContent).toContain('Binary not found in PATH');
+    expect(adaptersSection.textContent).not.toContain('resolvedExecutable');
+
+    // 4. Custom profile deletion guarded by ConfirmAlertDialog
+    const deleteProfileBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '删除 Gemini ACP 专员',
+      )[0],
+      'deleteProfileBtn',
+    );
+    act(() => {
+      deleteProfileBtn.click();
+    });
+    const confirmDialog = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      )[0],
+      'deleteProfileDialog',
+    );
+    const confirmBtn = must(
+      findElements(
+        confirmDialog,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('确认删除'),
+      )[0],
+      'confirmProfileDeleteBtn',
+    );
+    await act(async () => {
+      confirmBtn.click();
+      await Promise.resolve();
+    });
+    expect(updateWorkerProfiles).toHaveBeenCalledWith({ customProfiles: [] });
+
+    act(() => root.unmount());
+  });
+
+  it('promotes cancelling task state label and safely handles WorkerCoreEvent & SwarmCoreEvent in applyCoreEvent', () => {
+    expect(TASK_STATE_LABELS.cancelling).toBe('正在停止…');
+
+    const cancellingTask: Task = {
+      id: 'task-c1',
+      title: '后台分析任务',
+      label: '正在停止…',
+      state: 'cancelling',
+      updatedAt: '2026-04-12T10:00:00.000Z',
+      artifacts: [],
+      canStop: false,
+    };
+
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <AgentPlanCard task={cancellingTask} />
+        </MotionRoot>,
+      );
+    });
+    expect(container.textContent).toContain('正在停止…');
+    expect(
+      container
+        .querySelector('[data-slot="agent-plan-card"]')
+        ?.getAttribute('data-state'),
+    ).toBe('cancelling');
+    act(() => root.unmount());
+
+    const baseShell: ShellState = {
+      mode: { kind: 'bunny' },
+      bunny: {
+        source: { kind: 'bunny' },
+        segmentId: 'bunny-1',
+        status: { state: 'idle', label: '我在' },
+        messages: [],
+      },
+      board: { tasks: [], library: [], miniapps: [] },
+      details: {},
+      cards: [],
+      notices: [],
+      settings: {
+        models: {
+          roles: {
+            bunny: { providerId: '', modelId: '' },
+            planner: { providerId: '', modelId: '' },
+            worker: { providerId: '', modelId: '' },
+            detail: { inheritWorker: true },
+          },
+          providers: [],
+        },
+        connections: [],
+        files: {
+          folders: [],
+          confirmOriginalChanges: true,
+          isolateRepositories: true,
+        },
+        preferences: {
+          theme: 'light',
+          keepInTray: true,
+          history: { searchable: true, content: 'user-and-final' },
+          telemetry: false,
+        },
+      },
+    };
+
+    const workerEv: CoreEvent = {
+      type: 'worker.occupancy.changed',
+      cursor: 'ev-10',
+      at: '2026-04-12T10:00:00.000Z',
+      occupancy: makeSampleOccupancy(),
+    };
+    const swarmEv: CoreEvent = {
+      type: 'swarm.message.posted',
+      cursor: 'ev-11',
+      at: '2026-04-12T10:00:01.000Z',
+      message: makeSampleMessage(),
+    };
+    expect(applyCoreEvent(baseShell, workerEv)).toBe(baseShell);
+    expect(applyCoreEvent(baseShell, swarmEv)).toBe(baseShell);
+  });
+
+  it('exits inline MiniApp desk layout (hides WebContentsView) when jumping to Swarm via CommandPalette and restores desk on close', async () => {
+    const setLayoutMode = vi.fn();
+    const summary = makeSampleSummary();
+    const snapshot = makeSampleSnapshot();
+    const snapshotState: ShellState = {
+      mode: { kind: 'bunny' },
+      bunny: {
+        source: { kind: 'bunny' },
+        segmentId: 'seg-1',
+        messages: [],
+        status: { state: 'idle', label: '我在' },
+      },
+      board: {
+        tasks: [],
+        library: [],
+        miniapps: [
+          {
+            id: 'repo-xray',
+            name: 'Repo X-Ray',
+            purpose: '代码仓透视',
+            category: 'tool',
+            state: 'running',
+          },
+        ],
+      },
+      details: {
+        'repo-xray': {
+          source: { kind: 'miniapp', appId: 'repo-xray' },
+          sessionId: 'session-app-1',
+          segmentId: 'seg-app-1',
+          messages: [],
+          status: { state: 'idle', label: '我在' },
+          draft: '',
+          plugins: [],
+        },
+      },
+      cards: [],
+      notices: [],
+      settings: {
+        models: {
+          roles: {
+            bunny: { providerId: '', modelId: '' },
+            planner: { providerId: '', modelId: '' },
+            worker: { providerId: '', modelId: '' },
+            detail: { inheritWorker: true },
+          },
+          providers: [],
+        },
+        preferences: {
+          theme: 'light',
+          keepInTray: false,
+          history: { searchable: true, content: 'user-and-final' },
+          telemetry: false,
+        },
+        files: {
+          folders: [],
+          confirmOriginalChanges: true,
+          isolateRepositories: true,
+        },
+        connections: [],
+      },
+    };
+
+    const bridge = {
+      getSnapshot: vi
+        .fn()
+        .mockResolvedValue({ cursor: 'ev-1', state: snapshotState }),
+      subscribe: vi.fn().mockReturnValue(() => {}),
+      searchHistory: vi.fn().mockResolvedValue([]),
+      openMiniApp: vi.fn().mockResolvedValue(undefined),
+      getMiniAppDetail: vi
+        .fn()
+        .mockResolvedValue(snapshotState.details['repo-xray']),
+      listMiniApps: vi.fn().mockResolvedValue(snapshotState.board.miniapps),
+      getSettings: vi.fn().mockResolvedValue(snapshotState.settings),
+      updateSettings: vi.fn().mockResolvedValue(snapshotState.settings),
+      listSwarms: vi.fn().mockResolvedValue([summary]),
+      getSwarm: vi.fn().mockResolvedValue(snapshot),
+      listWorkerProfiles: vi
+        .fn()
+        .mockResolvedValue(makeSampleProfilesResponse()),
+    } as unknown as BunnyBridge;
+
+    win.tinyBunny = bridge;
+    win.tinyBunnyShell = {
+      setLayoutMode,
+      resolveDroppedFiles: vi.fn().mockResolvedValue([]),
+    };
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(<App />);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Open Ctrl+K CommandPalette -> enter MiniApp Repo X-Ray -> layout becomes 'desk'
+    act(() => {
+      win.dispatchWindowKeyDown('k', { ctrlKey: true });
+    });
+    const palette1 = must(
+      findElements(container, (el) => el.getAttribute('role') === 'dialog')[0],
+      'palette1',
+    );
+    const miniAppItem = must(
+      findElements(
+        palette1,
+        (el) =>
+          el.hasAttribute('cmdk-item') && el.textContent.includes('Repo X-Ray'),
+      )[0],
+      'miniAppItem',
+    );
+    await act(async () => {
+      miniAppItem.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(setLayoutMode).toHaveBeenLastCalledWith('desk');
+    expect(container.querySelector('main')?.className).toContain('desk');
+
+    // 2. Open Ctrl+K CommandPalette -> jump to '蜂群协同' -> MUST exit 'desk' to 'expanded'!
+    act(() => {
+      win.dispatchWindowKeyDown('k', { ctrlKey: true });
+    });
+    const palette2 = must(
+      findElements(container, (el) => el.getAttribute('role') === 'dialog')[0],
+      'palette2',
+    );
+    const swarmNavItem = must(
+      findElements(
+        palette2,
+        (el) =>
+          el.hasAttribute('cmdk-item') && el.textContent.includes('蜂群协同'),
+      )[0],
+      'swarmNavItem',
+    );
+    await act(async () => {
+      swarmNavItem.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(setLayoutMode).toHaveBeenLastCalledWith('expanded');
+    expect(container.querySelector('main')?.className).toContain('expanded');
+    expect(container.querySelector('main')?.className).not.toContain('desk');
+    expect(container.querySelector('[data-slot="swarm-panel"]')).not.toBeNull();
+
+    // 3. Close SwarmPanel -> cleanly restores MiniApp 'desk' layout!
+    const closeSwarmBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '关闭蜂群面板',
+      )[0],
+      'closeSwarmBtn',
+    );
+    await act(async () => {
+      closeSwarmBtn.click();
+      await Promise.resolve();
+    });
+    expect(setLayoutMode).toHaveBeenLastCalledWith('desk');
+    expect(container.querySelector('main')?.className).toContain('desk');
+
+    act(() => root.unmount());
+  });
+
+  it('guards WorkersConfigPanel against out-of-order occupancy & adapter probe responses via requestSeq', async () => {
+    const occ1 = createDeferred<WorkerOccupancySnapshot>();
+    const occ2 = createDeferred<WorkerOccupancySnapshot>();
+    const adapters1 = createDeferred<readonly ExternalWorkerProbePublic[]>();
+    const adapters2 = createDeferred<readonly ExternalWorkerProbePublic[]>();
+    let occCalls = 0;
+    let adapterCalls = 0;
+
+    const bridge = {
+      listWorkerProfiles: vi
+        .fn()
+        .mockResolvedValue(makeSampleProfilesResponse()),
+      getWorkerConcurrency: vi.fn().mockResolvedValue(makeSampleConcurrency()),
+      getWorkerOccupancy: vi.fn(() => {
+        occCalls += 1;
+        return occCalls === 1 ? occ1.promise : occ2.promise;
+      }),
+      listWorkerAdapters: vi.fn(() => {
+        adapterCalls += 1;
+        return adapterCalls === 1 ? adapters1.promise : adapters2.promise;
+      }),
+    };
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <WorkersConfigPanel bridge={bridge} visible />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+    });
+
+    // Trigger a second refresh while the first occupancy & adapter requests are still pending!
+    const refreshBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('刷新'),
+      )[0],
+      'refreshBtn',
+    );
+    act(() => {
+      refreshBtn.click();
+    });
+
+    // Second (newer) responses resolve FIRST
+    await act(async () => {
+      occ2.resolve({
+        ...makeSampleOccupancy(),
+        globalActive: 3,
+        globalLimit: 8,
+        buckets: [
+          {
+            bucketKey: 'profile:fresh-bucket',
+            dimension: 'profile',
+            limit: 8,
+            active: 3,
+            mirroredActive: 0,
+            queued: 0,
+          },
+        ],
+      });
+      adapters2.resolve([
+        {
+          backendId: 'acp:claude',
+          available: true,
+          healthy: true,
+          version: '2.0.0-fresh',
+          authStatus: 'ready',
+          supportsDynamicModel: true,
+          supportsEffort: true,
+          checkedAt: '2026-04-12T10:05:00.000Z',
+        },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('profile:fresh-bucket');
+    expect(container.textContent).toContain('2.0.0-fresh');
+
+    // First (stale) responses resolve LATE -> MUST be ignored!
+    await act(async () => {
+      occ1.resolve({
+        ...makeSampleOccupancy(),
+        buckets: [
+          {
+            bucketKey: 'profile:stale-bucket',
+            dimension: 'profile',
+            limit: 1,
+            active: 1,
+            mirroredActive: 0,
+            queued: 0,
+          },
+        ],
+      });
+      adapters1.resolve([
+        {
+          backendId: 'acp:codex',
+          available: false,
+          healthy: false,
+          version: '0.0.1-stale',
+          authStatus: 'unknown',
+          supportsDynamicModel: false,
+          supportsEffort: false,
+          checkedAt: '2026-04-12T10:00:00.000Z',
+        },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('profile:fresh-bucket');
+    expect(container.textContent).not.toContain('profile:stale-bucket');
+    expect(container.textContent).toContain('2.0.0-fresh');
+    expect(container.textContent).not.toContain('0.0.1-stale');
+
+    act(() => root.unmount());
+  });
+
+  it('launches Swarm from SwarmPanel Start Form strictly using enabled WorkerProfiles (zero hardcoded fake models)', async () => {
+    const startSwarm = vi.fn().mockResolvedValue(
+      makeSampleSnapshot({
+        swarm: makeSampleSummary({
+          id: 'sw-launched',
+          title: '新蜂群',
+          goal: '审查 PR #75',
+        }),
+      }),
+    );
+    const bridge = {
+      listSwarms: vi.fn().mockResolvedValue([]),
+      startSwarm,
+      getSwarm: vi.fn().mockResolvedValue(makeSampleSnapshot()),
+      listWorkerProfiles: vi
+        .fn()
+        .mockResolvedValue(makeSampleProfilesResponse()),
+    } as unknown as BunnyBridge;
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <SwarmPanel
+              bridge={bridge}
+              swarms={[]}
+              onSwarmsUpdated={() => {}}
+              onClose={() => {}}
+            />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const openFormBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('发起蜂群'),
+      )[0],
+      'openStartFormBtn',
+    );
+    await act(async () => {
+      openFormBtn.click();
+      await Promise.resolve();
+    });
+
+    const profileSelect = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '选择工作器配置档',
+      )[0],
+      'profileSelect',
+    );
+    const optionValues = profileSelect.options.map((opt) =>
+      opt.getAttribute('value'),
+    );
+    expect(optionValues).toEqual(['builtin:worker', 'gemini-acp-pro']);
+
+    const goalInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '蜂群任务目标',
+      )[0],
+      'goalInput',
+    );
+    act(() => {
+      setInputValue(goalInput, '审查 PR #75');
+    });
+
+    const submitBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes('立即启动'),
+      )[0],
+      'launchSubmitBtn',
+    );
+    await act(async () => {
+      submitBtn.click();
+      await Promise.resolve();
+    });
+
+    expect(startSwarm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: 'team',
+        goal: '审查 PR #75',
+        profileId: 'builtin:worker',
+        access: 'read-write',
+        workspace: 'share',
+      }),
+    );
+
+    act(() => root.unmount());
+  });
+});

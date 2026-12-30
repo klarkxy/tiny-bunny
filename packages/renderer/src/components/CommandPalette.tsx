@@ -18,9 +18,11 @@ import {
   PanelRight,
   Paperclip,
   Settings2,
+  Sliders,
   Square,
   Sun,
   Terminal,
+  Users,
 } from 'lucide-react';
 import { useEffect } from 'react';
 import { Badge } from '@/components/ui/badge';
@@ -63,6 +65,8 @@ export interface CommandPaletteProps {
   readonly onPrefillSlashCommand?: (draft: string) => void;
   readonly onNavigateChat: () => void;
   readonly onOpenBoard: (tab: BoardTab) => void;
+  readonly onOpenSwarm?: () => void;
+  readonly onOpenWorkers?: () => void;
   readonly onOpenHistory: () => void;
   readonly onOpenUsage: () => void;
   readonly onOpenSettings: () => void;
@@ -99,6 +103,8 @@ export function CommandPalette({
   onPrefillSlashCommand,
   onNavigateChat,
   onOpenBoard,
+  onOpenSwarm,
+  onOpenWorkers,
   onOpenHistory,
   onOpenUsage,
   onOpenSettings,
@@ -242,6 +248,33 @@ export function CommandPalette({
             <LayoutGrid aria-hidden="true" />
             <span>小程序列表</span>
           </CommandItem>
+          {onOpenSwarm && (
+            <CommandItem
+              value="nav:swarm 蜂群协同 swarm agents team workers"
+              keywords={['swarm', '蜂群', '协同', '多智能体', 'team']}
+              onSelect={() => runAndClose(onOpenSwarm)}
+            >
+              <Users aria-hidden="true" />
+              <span>蜂群协同</span>
+            </CommandItem>
+          )}
+          {onOpenWorkers && (
+            <CommandItem
+              value="nav:workers 工作器 并发配额 外部适配器 workers concurrency adapters"
+              keywords={[
+                'workers',
+                'concurrency',
+                'adapters',
+                '工作器',
+                '并发',
+                '适配器',
+              ]}
+              onSelect={() => runAndClose(onOpenWorkers)}
+            >
+              <Sliders aria-hidden="true" />
+              <span>工作器与 8 维并发</span>
+            </CommandItem>
+          )}
           <CommandItem
             value="nav:history 纯净历史 搜索历史 history"
             keywords={['history', '纯历史', '纯净历史', '搜索']}

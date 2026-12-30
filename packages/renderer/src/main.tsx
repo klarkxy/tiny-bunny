@@ -21,9 +21,12 @@ import type {
   SettingsChange,
   Settings as SettingsData,
   ShellState,
+  SwarmCoreEvent,
+  SwarmSummary,
   Task,
   TurnOverConfirmation,
   TurnOverResult,
+  WorkerOccupancySnapshot,
 } from '@tiny-bunny/shared-contract';
 import {
   ArrowDown,
@@ -35,6 +38,7 @@ import {
   Rabbit,
   RefreshCw,
   Settings2,
+  Users,
 } from 'lucide-react';
 import { m } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -44,6 +48,8 @@ import { CliChatDrawer, type CliChatDrawerTab } from './CliChatPanels';
 import { BtwCard, type BtwCardState } from './components/BtwCard';
 import { CommandPalette } from './components/CommandPalette';
 import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
+import { SwarmPanel, type SwarmPanelTab } from './components/SwarmPanel';
+import { SwarmStrip } from './components/SwarmStrip';
 import { emitToastNotification, ToasterHost } from './components/ToasterHost';
 import { Badge } from './components/ui/badge';
 import {
@@ -88,6 +94,8 @@ import {
   type CoreEventBatcher,
   createCoreEventBatcher,
   ensureDetail,
+  isSwarmCoreEvent,
+  isWorkerCoreEvent,
 } from './streaming-events';
 import './style.css';
 
@@ -295,7 +303,20 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   const [coreDisconnected, setCoreDisconnected] = useState(false);
   const [reconnectSeq, setReconnectSeq] = useState(0);
   const [appId, setAppId] = useState<string>();
-  const [panel, setPanel] = useState<BoardTab | 'settings'>();
+  const [panel, setPanel] = useState<BoardTab | 'settings' | 'swarm'>();
+  const [swarmSummaries, setSwarmSummaries] = useState<readonly SwarmSummary[]>(
+    [],
+  );
+  const [swarmViewTarget, setSwarmViewTarget] = useState<{
+    readonly swarmId?: string | null;
+    readonly tab?: SwarmPanelTab;
+  }>({});
+  const [lastSwarmEvent, setLastSwarmEvent] = useState<SwarmCoreEvent | null>(
+    null,
+  );
+  const [liveWorkerOccupancy, setLiveWorkerOccupancy] =
+    useState<WorkerOccupancySnapshot | null>(null);
+  const swarmSummariesSeqRef = useRef(0);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [chatDrawer, setChatDrawer] = useState<CliChatDrawerTab | null>(null);
   const [slashCommands, setSlashCommands] = useState<
@@ -366,12 +387,52 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     setComposerFocusReq((prev) => (prev?.seq === seq ? null : prev));
   }, []);
 
-  const show = useCallback((next?: BoardTab | 'settings') => {
+  const show = useCallback((next?: BoardTab | 'settings' | 'swarm') => {
     panelNavSeqRef.current += 1;
     setPanel(next);
     if (next) setChatDrawer(null);
     if (next !== 'tasks') setSelectedTaskId(null);
   }, []);
+
+  const refreshSwarmSummaries = useCallback(() => {
+    if (!liveBridge.listSwarms) return;
+    const seq = ++swarmSummariesSeqRef.current;
+    void liveBridge
+      .listSwarms()
+      .then((list) => {
+        if (seq === swarmSummariesSeqRef.current) {
+          setSwarmSummaries(list);
+        }
+      })
+      .catch(() => undefined);
+  }, [liveBridge]);
+
+  const handleOpenSwarmPanel = useCallback(
+    (options?: { readonly swarmId?: string; readonly tab?: SwarmPanelTab }) => {
+      panelNavSeqRef.current += 1;
+      setSwarmViewTarget({
+        ...(options?.swarmId ? { swarmId: options.swarmId } : {}),
+        ...(options?.tab ? { tab: options.tab } : {}),
+      });
+      setChatDrawer(null);
+      setSelectedTaskId(null);
+      setPanel('swarm');
+      refreshSwarmSummaries();
+    },
+    [refreshSwarmSummaries],
+  );
+
+  const handleOpenSwarmFromPalette = useCallback(() => {
+    handleOpenSwarmPanel();
+  }, [handleOpenSwarmPanel]);
+
+  const handleOpenWorkersFromPalette = useCallback(() => {
+    handleOpenSwarmPanel({ tab: 'workers' });
+  }, [handleOpenSwarmPanel]);
+
+  const handleCloseSwarmPanel = useCallback(() => {
+    show(undefined);
+  }, [show]);
 
   const openChatDrawer = useCallback((next: CliChatDrawerTab | null) => {
     panelNavSeqRef.current += 1;
@@ -576,7 +637,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       ),
     [liveShell.board.tasks],
   );
-  const boardOpen = !!panel && panel !== 'settings';
+  const boardOpen = !!panel && panel !== 'settings' && panel !== 'swarm';
   const notice = liveShell.notices.find(
     (n) =>
       !handled.includes(n.id) &&
@@ -879,6 +940,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
           const activeReq = latestHistoryRequestRef.current;
           void refreshHistory(activeReq.query, activeReq.options);
         }
+        refreshSwarmSummaries();
 
         batcher?.dispose();
         batcher = createCoreEventBatcher({
@@ -905,6 +967,15 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
                 const current = prev[draftKey] ?? '';
                 return { ...prev, [draftKey]: current + event.text };
               });
+            }
+            if (isWorkerCoreEvent(event)) {
+              if (event.type === 'worker.occupancy.changed') {
+                setLiveWorkerOccupancy(event.occupancy);
+              }
+            }
+            if (isSwarmCoreEvent(event)) {
+              setLastSwarmEvent(event);
+              refreshSwarmSummaries();
             }
             if (event.type === 'segment.changed') {
               const changedKey =
@@ -960,6 +1031,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     refreshHistory,
     reconnectSeq,
     refreshSegmentProjectIdsFromCore,
+    refreshSwarmSummaries,
   ]);
 
   // Subscribe to realtime message queue updates before fetching initial snapshot so no event is missed.
@@ -990,17 +1062,19 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
   }, [liveBridge, conversationId, applyQueueSnapshot]);
 
   // Inform Electron Main when switching narrow rail / expanded board / MiniApp desk layout.
-  // `chatDrawer` (e.g. Usage drawer opened inside an inline MiniApp) takes priority over
-  // `desk` so Electron detaches the native `WebContentsView` while keeping `appId` intact.
-  const isDeskLayout = Boolean(app && !chatDrawer);
+  // `chatDrawer` (e.g. Usage drawer) and `panel === 'swarm'` (Swarm / Workers view) take priority
+  // over `desk` so Electron detaches the native `WebContentsView` (zero occlusion) while keeping
+  // `appId` intact for clean restoration when returning to the MiniApp.
+  const isDeskLayout = Boolean(app && !chatDrawer && panel !== 'swarm');
   useEffect(() => {
-    const mode: LayoutMode = chatDrawer
-      ? 'expanded'
-      : app
-        ? 'desk'
-        : panel
-          ? 'expanded'
-          : 'narrow';
+    const mode: LayoutMode =
+      chatDrawer || panel === 'swarm'
+        ? 'expanded'
+        : app
+          ? 'desk'
+          : panel
+            ? 'expanded'
+            : 'narrow';
     shellHost?.setLayoutMode(mode);
   }, [app, panel, chatDrawer, shellHost]);
 
@@ -2838,6 +2912,24 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
                       <TooltipTrigger asChild>
                         <button
                           type="button"
+                          title="蜂群协同"
+                          aria-label="蜂群协同"
+                          aria-pressed={panel === 'swarm'}
+                          onClick={() =>
+                            panel === 'swarm'
+                              ? show(undefined)
+                              : handleOpenSwarmPanel()
+                          }
+                        >
+                          <Users size={15} />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">蜂群协同</TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
                           title="命令面板 (Ctrl+K)"
                           aria-label="命令面板"
                           onClick={() => {
@@ -2962,6 +3054,24 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
                       <TooltipTrigger asChild>
                         <button
                           type="button"
+                          title="蜂群协同"
+                          aria-label="蜂群协同"
+                          aria-pressed={panel === 'swarm'}
+                          onClick={() =>
+                            panel === 'swarm'
+                              ? show(undefined)
+                              : handleOpenSwarmPanel()
+                          }
+                        >
+                          <Users />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">蜂群协同</TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
                           title="小程序"
                           aria-label="小程序"
                           aria-pressed={panel === 'miniapps'}
@@ -3003,6 +3113,11 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
                 </button>
               </div>
             )}
+
+            <SwarmStrip
+              swarms={swarmSummaries}
+              onOpenSwarm={handleOpenSwarmPanel}
+            />
 
             {app && notice && (
               <button
@@ -3152,7 +3267,20 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             />
           </section>
 
-          {chatDrawer ? (
+          {panel === 'swarm' ? (
+            <SwarmPanel
+              bridge={liveBridge}
+              swarms={swarmSummaries}
+              initialSwarmId={swarmViewTarget.swarmId}
+              initialTab={swarmViewTarget.tab}
+              lastSwarmEvent={lastSwarmEvent}
+              liveOccupancy={liveWorkerOccupancy}
+              providers={liveShell.settings.models.providers}
+              onSwarmsUpdated={setSwarmSummaries}
+              onClose={handleCloseSwarmPanel}
+              onNotify={notify}
+            />
+          ) : chatDrawer ? (
             <CliChatDrawer
               tab={chatDrawer}
               onClose={handleCloseChatDrawer}
@@ -3227,6 +3355,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               cliSecurity={liveBridge.cliSecurity}
               cliExtensions={liveBridge.cliExtensions}
               cliBridges={liveBridge.cliBridges}
+              workersBridge={liveBridge}
+              liveOccupancy={liveWorkerOccupancy}
               activeConversationId={conversationId}
               onChooseAndGrantFolder={handleChooseAndGrantFolder}
               onUpdateFolderAccess={handleUpdateAuthorizedFolderAccess}
@@ -3258,6 +3388,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
             onPrefillSlashCommand={handlePrefillSlashFromPalette}
             onNavigateChat={handleNavigateChatFromPalette}
             onOpenBoard={handleOpenBoardFromPalette}
+            onOpenSwarm={handleOpenSwarmFromPalette}
+            onOpenWorkers={handleOpenWorkersFromPalette}
             onOpenHistory={handleOpenHistoryFromPalette}
             onOpenUsage={handleOpenUsageFromPalette}
             onOpenSettings={handleOpenSettingsFromPalette}

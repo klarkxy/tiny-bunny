@@ -28,6 +28,7 @@ import type {
   SettingsChange,
   Settings as SettingsData,
   Task,
+  WorkerOccupancySnapshot,
 } from '@tiny-bunny/shared-contract';
 import {
   ArrowLeft,
@@ -80,6 +81,10 @@ import {
   SelectValue,
 } from './components/ui/select';
 import { Switch } from './components/ui/switch';
+import {
+  type WorkersBridgeSlice,
+  WorkersConfigPanel,
+} from './components/WorkersConfigPanel';
 import { MotionSwitchPill } from './lib/motion';
 
 const HISTORY_SEARCH_DEBOUNCE_MS = 150;
@@ -111,10 +116,11 @@ function formatHistoryExcerpt(text: string, maxLength = 24): string {
   return `${normalized.slice(0, maxLength)}…`;
 }
 
-const TASK_STATE_LABELS: Record<Task['state'], string> = {
+export const TASK_STATE_LABELS: Record<Task['state'], string> = {
   queued: '排队中',
   running: '进行中',
   waiting: '等你决定',
+  cancelling: '正在停止…',
   completed: '已完成',
   failed: '未完成',
   stopped: '已停止',
@@ -2335,6 +2341,8 @@ export interface SettingsProps {
   readonly cliSecurity?: CliSecurityBridge;
   readonly cliExtensions?: CliExtensionsBridge;
   readonly cliBridges?: CliBridgesBridge;
+  readonly workersBridge?: WorkersBridgeSlice;
+  readonly liveOccupancy?: WorkerOccupancySnapshot | null;
   readonly activeConversationId?: string;
   readonly onChooseAndGrantFolder?: () => Promise<void> | undefined;
   readonly onUpdateFolderAccess?: (
@@ -2362,6 +2370,8 @@ export function Settings({
   cliSecurity,
   cliExtensions,
   cliBridges,
+  workersBridge,
+  liveOccupancy,
   activeConversationId,
   onChooseAndGrantFolder,
   onUpdateFolderAccess,
@@ -2437,22 +2447,41 @@ export function Settings({
 
   // Advanced section is collapsed by default; sub-tabs mount lazily on first view and stay
   // hidden (not unmounted) while Settings & Advanced stay open so unsaved drafts are never lost.
+  const hasWorkersBridge = Boolean(
+    workersBridge?.listWorkerProfiles ||
+      workersBridge?.getWorkerOccupancy ||
+      workersBridge?.getWorkerConcurrency ||
+      workersBridge?.listWorkerAdapters,
+  );
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [advancedTab, setAdvancedTab] = useState<
-    'security' | 'extensions' | 'discover'
-  >(cliSecurity ? 'security' : 'extensions');
-  const effectiveAdvancedTab: 'security' | 'extensions' | 'discover' =
+    'security' | 'extensions' | 'discover' | 'workers'
+  >(cliSecurity ? 'security' : cliExtensions ? 'extensions' : 'workers');
+  const effectiveAdvancedTab:
+    | 'security'
+    | 'extensions'
+    | 'discover'
+    | 'workers' =
     advancedTab === 'security' && !cliSecurity
-      ? 'extensions'
+      ? cliExtensions
+        ? 'extensions'
+        : 'workers'
       : (advancedTab === 'extensions' || advancedTab === 'discover') &&
           !cliExtensions
-        ? 'security'
-        : advancedTab;
+        ? cliSecurity
+          ? 'security'
+          : 'workers'
+        : advancedTab === 'workers' && !hasWorkersBridge
+          ? cliSecurity
+            ? 'security'
+            : 'extensions'
+          : advancedTab;
   const [mountedAdvancedTabs, setMountedAdvancedTabs] = useState<{
     readonly security: boolean;
     readonly extensions: boolean;
     readonly discover: boolean;
-  }>({ security: false, extensions: false, discover: false });
+    readonly workers: boolean;
+  }>({ security: false, extensions: false, discover: false, workers: false });
 
   const workerModel = effectiveRoles.worker.modelId;
   const folders = settings.files.folders;
@@ -2471,6 +2500,7 @@ export function Settings({
         security: false,
         extensions: false,
         discover: false,
+        workers: false,
       });
       return;
     }
@@ -3007,6 +3037,7 @@ export function Settings({
                   security: false,
                   extensions: false,
                   discover: false,
+                  workers: false,
                 });
               }
             }}
@@ -3014,7 +3045,7 @@ export function Settings({
             <summary>
               <strong>高级</strong>
               <small className="ml-auto">
-                规划模型、权限沙箱、MCP/技能与插件市场
+                规划模型、工作器并发、权限沙箱、MCP/技能与插件市场
               </small>
               <ChevronRight />
             </summary>
@@ -3028,7 +3059,7 @@ export function Settings({
                   {renderRoleModelSelect('planner')}
                 </div>
 
-                {(cliSecurity || cliExtensions) && (
+                {(cliSecurity || cliExtensions || hasWorkersBridge) && (
                   <div
                     className="delivery-switch"
                     role="tablist"
@@ -3047,6 +3078,23 @@ export function Settings({
                           />
                         )}
                         <span className="motion-switch-label">权限与沙箱</span>
+                      </button>
+                    )}
+                    {hasWorkersBridge && (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={effectiveAdvancedTab === 'workers'}
+                        onClick={() => setAdvancedTab('workers')}
+                      >
+                        {effectiveAdvancedTab === 'workers' && (
+                          <MotionSwitchPill
+                            layoutId={`${advancedTabsPillId}-pill`}
+                          />
+                        )}
+                        <span className="motion-switch-label">
+                          工作器与并发
+                        </span>
                       </button>
                     )}
                     {cliExtensions && (
@@ -3123,6 +3171,24 @@ export function Settings({
                     />
                   </div>
                 )}
+
+                {hasWorkersBridge &&
+                  workersBridge &&
+                  mountedAdvancedTabs.workers && (
+                    <div hidden={effectiveAdvancedTab !== 'workers'}>
+                      <WorkersConfigPanel
+                        bridge={workersBridge}
+                        providers={settings.models.providers}
+                        visible={
+                          visible &&
+                          advancedOpen &&
+                          effectiveAdvancedTab === 'workers'
+                        }
+                        liveOccupancy={liveOccupancy}
+                        onNotify={onNotify}
+                      />
+                    </div>
+                  )}
 
                 {cliExtensions && mountedAdvancedTabs.discover && (
                   <div hidden={effectiveAdvancedTab !== 'discover'}>

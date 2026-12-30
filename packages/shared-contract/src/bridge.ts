@@ -1,4 +1,8 @@
-import type { PermissionResponse, QuestionResponse } from './cards.js';
+import type {
+  PermissionReply,
+  PermissionResponse,
+  QuestionResponse,
+} from './cards.js';
 import type {
   ChatMessage,
   HistoryEntry,
@@ -8,6 +12,23 @@ import type {
 } from './conversation.js';
 import type { CoreEvent, EventSubscription } from './events.js';
 import type { Settings, SettingsChange } from './settings.js';
+import type {
+  SwarmDecisionRecord,
+  SwarmDeleteResult,
+  SwarmMessage,
+  SwarmPostMessageInput,
+  SwarmSnapshot,
+  SwarmStartInput,
+  SwarmSummary,
+} from './swarm.js';
+import type {
+  ExternalWorkerProbePublic,
+  WorkerConcurrencyConfig,
+  WorkerConcurrencyUpdateInput,
+  WorkerOccupancySnapshot,
+  WorkerProfilesResponse,
+  WorkerProfilesUpdateInput,
+} from './workers.js';
 import type {
   ArtifactOpenResult,
   DetailState,
@@ -75,4 +96,48 @@ export interface BunnyBridge {
   turnOverMiniApp(appId: string, input?: DetailTurnOver): Promise<void>;
   getSettings(): Promise<Settings>;
   updateSettings(change: SettingsChange): Promise<Settings>;
+
+  // Unified Workers, External Adapters & 8-Dim Concurrency (M-S3)
+  listWorkerProfiles?(): Promise<WorkerProfilesResponse>;
+  updateWorkerProfiles?(
+    input: WorkerProfilesUpdateInput,
+  ): Promise<WorkerProfilesResponse>;
+  getWorkerOccupancy?(): Promise<WorkerOccupancySnapshot>;
+  getWorkerConcurrency?(): Promise<WorkerConcurrencyConfig>;
+  updateWorkerConcurrency?(
+    input: WorkerConcurrencyUpdateInput,
+  ): Promise<WorkerConcurrencyConfig>;
+  listWorkerAdapters?(): Promise<readonly ExternalWorkerProbePublic[]>;
+
+  // Swarm v2 Orchestration & Decision Inbox (M-S3)
+  listSwarms?(): Promise<readonly SwarmSummary[]>;
+  startSwarm?(input: SwarmStartInput): Promise<SwarmSnapshot>;
+  getSwarm?(id: string): Promise<SwarmSnapshot>;
+  listSwarmMessages?(
+    id: string,
+    sinceSeq?: number,
+    limit?: number,
+  ): Promise<readonly SwarmMessage[]>;
+  postSwarmMessage?(
+    id: string,
+    text: string,
+    options?: {
+      readonly mentions?: readonly string[];
+      readonly kind?: SwarmPostMessageInput['kind'];
+    },
+  ): Promise<SwarmMessage>;
+  stopSwarm?(id: string): Promise<SwarmSnapshot>;
+  deleteSwarm?(
+    id: string,
+    options?: { readonly force?: boolean },
+  ): Promise<SwarmDeleteResult>;
+  listSwarmDecisions?(
+    id: string,
+    options?: { readonly pendingOnly?: boolean },
+  ): Promise<readonly SwarmDecisionRecord[]>;
+  replySwarmDecision?(
+    swarmId: string,
+    decisionId: string,
+    decision: PermissionReply,
+  ): Promise<SwarmDecisionRecord>;
 }

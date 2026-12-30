@@ -171,6 +171,21 @@ export const IPC_CHANNELS = {
   cliBridgesDeleteMemoryTopic: 'tiny-bunny:cli-bridges:memory:delete-topic',
   cliBridgesListSandboxViolations:
     'tiny-bunny:cli-bridges:sandbox:list-violations',
+  workersListProfiles: 'tiny-bunny:workers:list-profiles',
+  workersUpdateProfiles: 'tiny-bunny:workers:update-profiles',
+  workersGetOccupancy: 'tiny-bunny:workers:get-occupancy',
+  workersGetConcurrency: 'tiny-bunny:workers:get-concurrency',
+  workersUpdateConcurrency: 'tiny-bunny:workers:update-concurrency',
+  workersListAdapters: 'tiny-bunny:workers:list-adapters',
+  swarmList: 'tiny-bunny:swarm:list',
+  swarmStart: 'tiny-bunny:swarm:start',
+  swarmGet: 'tiny-bunny:swarm:get',
+  swarmListMessages: 'tiny-bunny:swarm:list-messages',
+  swarmPostMessage: 'tiny-bunny:swarm:post-message',
+  swarmStop: 'tiny-bunny:swarm:stop',
+  swarmDelete: 'tiny-bunny:swarm:delete',
+  swarmListDecisions: 'tiny-bunny:swarm:list-decisions',
+  swarmReplyDecision: 'tiny-bunny:swarm:reply-decision',
 } as const;
 
 /**

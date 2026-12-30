@@ -56,6 +56,12 @@ import type {
   CoreTriggerCronRunInput,
   CoreTurnDiffMutationInput,
   CoreUpdateSessionInput,
+  CoreWorkerAdaptersResponse,
+  CoreWorkerConcurrencyResponse,
+  CoreWorkerConcurrencyUpdateInput,
+  CoreWorkerOccupancyResponse,
+  CoreWorkerProfilesResponse,
+  CoreWorkerProfilesUpdateInput,
   CoreWriteMemoryProfileInput,
   FolderGrantInput,
   MiniAppAgentAgents,
@@ -157,6 +163,7 @@ import type {
   DetailState,
   DetailTurnOver,
   EventSubscription,
+  ExternalWorkerProbePublic,
   HistoryEntry,
   HistoryEntryContext,
   HistorySearchOptions,
@@ -164,6 +171,7 @@ import type {
   LibraryItem,
   MiniApp,
   MiniMaxModelSource,
+  PermissionReply,
   PermissionResponse,
   QuestionResponse,
   ReorderQueuedMessagesInput,
@@ -171,12 +179,24 @@ import type {
   SendConversationResult,
   Settings,
   SettingsChange,
+  SwarmDecisionRecord,
+  SwarmDeleteResult,
+  SwarmMessage,
+  SwarmMessagesQuery,
+  SwarmPostMessageInput,
+  SwarmSnapshot,
+  SwarmStartInput,
+  SwarmSummary,
   Task,
   TurnOverConfirmation,
   TurnOverResult,
   UpdateQueuedMessageInput,
 } from '@tiny-bunny/shared-contract';
 import { buildCoreChildEnv } from './env-guard.ts';
+import {
+  assertSafePathSegment,
+  sanitizePublicExternalWorkerProbe,
+} from './swarm-workers-validation.ts';
 
 export interface CoreManagerOptions {
   /** Isolated data directory holding ipc.json, history, and runtime data. */
@@ -2898,6 +2918,157 @@ export class CoreManager {
 
   grantFolder(input: FolderGrantInput): Promise<Settings> {
     return this.request<Settings>('POST', '/v1/folders/grants', input);
+  }
+
+  // Unified Workers, External Adapters & 8-Dim Concurrency (M-S3)
+  listWorkerProfiles(): Promise<CoreWorkerProfilesResponse> {
+    return this.request<CoreWorkerProfilesResponse>(
+      'GET',
+      '/v1/workers/profiles',
+    );
+  }
+
+  updateWorkerProfiles(
+    input: CoreWorkerProfilesUpdateInput,
+  ): Promise<CoreWorkerProfilesResponse> {
+    return this.request<CoreWorkerProfilesResponse>(
+      'PUT',
+      '/v1/workers/profiles',
+      input,
+    );
+  }
+
+  getWorkerOccupancy(): Promise<CoreWorkerOccupancyResponse> {
+    return this.request<CoreWorkerOccupancyResponse>(
+      'GET',
+      '/v1/workers/occupancy',
+    );
+  }
+
+  getWorkerConcurrency(): Promise<CoreWorkerConcurrencyResponse> {
+    return this.request<CoreWorkerConcurrencyResponse>(
+      'GET',
+      '/v1/workers/concurrency',
+    );
+  }
+
+  updateWorkerConcurrency(
+    input: CoreWorkerConcurrencyUpdateInput,
+  ): Promise<CoreWorkerConcurrencyResponse> {
+    return this.request<CoreWorkerConcurrencyResponse>(
+      'PUT',
+      '/v1/workers/concurrency',
+      input,
+    );
+  }
+
+  async listWorkerAdapters(): Promise<readonly ExternalWorkerProbePublic[]> {
+    const raw = await this.request<CoreWorkerAdaptersResponse>(
+      'GET',
+      '/v1/workers/adapters',
+    );
+    const items = Array.isArray(raw?.adapters) ? raw.adapters : [];
+    const sanitized: ExternalWorkerProbePublic[] = [];
+    for (const item of items) {
+      const safe = sanitizePublicExternalWorkerProbe(item);
+      if (safe) sanitized.push(safe);
+    }
+    return sanitized;
+  }
+
+  // Swarm v2 Orchestration & Decision Inbox (M-S3)
+  listSwarms(): Promise<readonly SwarmSummary[]> {
+    return this.request<readonly SwarmSummary[]>('GET', '/v1/swarms');
+  }
+
+  startSwarm(input: SwarmStartInput): Promise<SwarmSnapshot> {
+    return this.request<SwarmSnapshot>('POST', '/v1/swarms', input);
+  }
+
+  async getSwarm(id: string): Promise<SwarmSnapshot> {
+    const safeId = assertSafePathSegment(id, 'swarmId');
+    return this.request<SwarmSnapshot>(
+      'GET',
+      `/v1/swarms/${encodeURIComponent(safeId)}`,
+    );
+  }
+
+  async listSwarmMessages(
+    id: string,
+    query?: SwarmMessagesQuery,
+  ): Promise<readonly SwarmMessage[]> {
+    const safeId = assertSafePathSegment(id, 'swarmId');
+    const params = new URLSearchParams();
+    if (query?.since !== undefined) {
+      params.set('since', String(query.since));
+    }
+    if (query?.limit !== undefined) {
+      params.set('limit', String(query.limit));
+    }
+    const qs = params.toString();
+    return this.request<readonly SwarmMessage[]>(
+      'GET',
+      `/v1/swarms/${encodeURIComponent(safeId)}/messages${qs ? `?${qs}` : ''}`,
+    );
+  }
+
+  async postSwarmMessage(
+    id: string,
+    input: SwarmPostMessageInput,
+  ): Promise<SwarmMessage> {
+    const safeId = assertSafePathSegment(id, 'swarmId');
+    return this.request<SwarmMessage>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(safeId)}/messages`,
+      input,
+    );
+  }
+
+  async stopSwarm(id: string): Promise<SwarmSnapshot> {
+    const safeId = assertSafePathSegment(id, 'swarmId');
+    return this.request<SwarmSnapshot>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(safeId)}/stop`,
+      {},
+    );
+  }
+
+  async deleteSwarm(
+    id: string,
+    options?: { readonly force?: boolean },
+  ): Promise<SwarmDeleteResult> {
+    const safeId = assertSafePathSegment(id, 'swarmId');
+    const qs = options?.force ? '?force=true' : '';
+    return this.request<SwarmDeleteResult>(
+      'DELETE',
+      `/v1/swarms/${encodeURIComponent(safeId)}${qs}`,
+    );
+  }
+
+  async listSwarmDecisions(
+    id: string,
+    options?: { readonly pendingOnly?: boolean },
+  ): Promise<readonly SwarmDecisionRecord[]> {
+    const safeId = assertSafePathSegment(id, 'swarmId');
+    const qs = options?.pendingOnly ? '?pendingOnly=true' : '';
+    return this.request<readonly SwarmDecisionRecord[]>(
+      'GET',
+      `/v1/swarms/${encodeURIComponent(safeId)}/decisions${qs}`,
+    );
+  }
+
+  async replySwarmDecision(
+    swarmId: string,
+    decisionId: string,
+    reply: PermissionReply,
+  ): Promise<SwarmDecisionRecord> {
+    const safeSwarmId = assertSafePathSegment(swarmId, 'swarmId');
+    const safeDecisionId = assertSafePathSegment(decisionId, 'decisionId');
+    return this.request<SwarmDecisionRecord>(
+      'POST',
+      `/v1/swarms/${encodeURIComponent(safeSwarmId)}/decisions/${encodeURIComponent(safeDecisionId)}`,
+      { reply },
+    );
   }
 
   private subscribeSseStream(options: SseStreamOptions): () => void {

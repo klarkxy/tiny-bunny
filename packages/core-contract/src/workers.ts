@@ -1,43 +1,20 @@
 /** Private Electron Main ↔ Core contract for Unified Worker profiles, concurrency, and adapter probes. */
 
 import type {
-  ExternalWorkerProbePublic,
-  WorkerBuiltinProfileOverride,
+  WorkerAdaptersResponse,
   WorkerConcurrencyConfig,
+  WorkerConcurrencyUpdateInput,
   WorkerOccupancySnapshot,
-  WorkerProfile,
-  WorkerRoutingPolicy,
+  WorkerProfilesResponse,
+  WorkerProfilesUpdateInput,
 } from '../../shared-contract/src/workers.js';
 
-export interface CoreWorkerProfilesResponse {
-  readonly routingPolicy: WorkerRoutingPolicy;
-  /** Full effective catalog: built-in 4-tier role profiles + validated custom profiles. */
-  readonly profiles: readonly WorkerProfile[];
-  /** Persisted user-defined custom profiles only. */
-  readonly customProfiles: readonly WorkerProfile[];
-  readonly builtinProfileOverrides?: Readonly<
-    Record<string, WorkerBuiltinProfileOverride>
-  >;
-}
-
-export interface CoreWorkerProfilesUpdateInput {
-  readonly routingPolicy?: WorkerRoutingPolicy;
-  readonly customProfiles?: readonly WorkerProfile[];
-  readonly builtinProfileOverrides?: Readonly<
-    Record<string, WorkerBuiltinProfileOverride>
-  >;
-}
-
+export type CoreWorkerProfilesResponse = WorkerProfilesResponse;
+export type CoreWorkerProfilesUpdateInput = WorkerProfilesUpdateInput;
 export type CoreWorkerOccupancyResponse = WorkerOccupancySnapshot;
-
 export type CoreWorkerConcurrencyResponse = WorkerConcurrencyConfig;
-
-export type CoreWorkerConcurrencyUpdateInput = Partial<WorkerConcurrencyConfig>;
-
-export interface CoreWorkerAdaptersResponse {
-  /** Strictly Renderer-safe public adapter probes (never includes `resolvedExecutable`). */
-  readonly adapters: readonly ExternalWorkerProbePublic[];
-}
+export type CoreWorkerConcurrencyUpdateInput = WorkerConcurrencyUpdateInput;
+export type CoreWorkerAdaptersResponse = WorkerAdaptersResponse;
 
 export interface CoreWorkersApi {
   'GET /v1/workers/profiles': { response: CoreWorkerProfilesResponse };

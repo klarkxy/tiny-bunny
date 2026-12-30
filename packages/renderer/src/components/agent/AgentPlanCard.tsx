@@ -24,6 +24,7 @@ export type AgentPlanStepStatus =
   | 'pending'
   | 'running'
   | 'waiting'
+  | 'cancelling'
   | 'completed'
   | 'failed'
   | 'stopped'
@@ -44,6 +45,7 @@ const PLAN_STATE_META: Record<
   pending: { label: '待执行', variant: 'secondary' },
   running: { label: '进行中', variant: 'default' },
   waiting: { label: '等你决定', variant: 'warning' },
+  cancelling: { label: '正在停止…', variant: 'warning' },
   completed: { label: '已完成', variant: 'success' },
   failed: { label: '未完成', variant: 'destructive' },
   stopped: { label: '已停止', variant: 'secondary' },
@@ -70,6 +72,13 @@ function PlanStepIcon({ status }: { readonly status: AgentPlanStepStatus }) {
       return (
         <AlertCircle
           className="size-3.5 shrink-0 text-warning"
+          aria-hidden="true"
+        />
+      );
+    case 'cancelling':
+      return (
+        <Loader2
+          className="size-3.5 shrink-0 animate-spin text-warning"
           aria-hidden="true"
         />
       );
