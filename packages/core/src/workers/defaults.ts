@@ -1,0 +1,1017 @@
+import type {
+  AuthMode,
+  BuiltinWorkerTargetSpec,
+  ExternalBackendId,
+  ExternalWorkerTargetSpec,
+  WorkerAccessMode,
+  WorkerApprovalPolicy,
+  WorkerBuiltinProfileOverride,
+  WorkerConcurrencyConfig,
+  WorkerCostTier,
+  WorkerProfile,
+  WorkerRoleHint,
+  WorkerRoutingMode,
+  WorkerRoutingPolicy,
+  WorkerSandboxMode,
+  WorkerSettings,
+} from '@tiny-bunny/shared-contract';
+import { HttpError } from '../server/validation.js';
+
+export const MIN_WORKER_CONCURRENCY = 1;
+export const MAX_WORKER_CONCURRENCY = 32;
+export const DEFAULT_GLOBAL_MAX_CONCURRENT = 4;
+export const DEFAULT_EXTERNAL_POOL_MAX_PROCESSES = 4;
+export const DEFAULT_EXTERNAL_POOL_IDLE_TTL_MS = 300_000;
+export const MIN_EXTERNAL_POOL_IDLE_TTL_MS = 5_000;
+export const MAX_EXTERNAL_POOL_IDLE_TTL_MS = 3_600_000;
+export const DEFAULT_LOCAL_CLI_SESSION_LIMIT = 2;
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
+const VALID_AUTH_MODES = new Set<AuthMode>([
+  'api-key',
+  'cloud-iam',
+  'local-cli-session',
+]);
+
+const VALID_ROUTING_MODES = new Set<WorkerRoutingMode>([
+  'static-roles',
+  'profiles-only',
+  'profiles-and-allowlist',
+]);
+
+const VALID_COST_TIERS = new Set<WorkerCostTier>(['low', 'medium', 'high']);
+
+const VALID_ROLE_HINTS = new Set<WorkerRoleHint>([
+  'bunny',
+  'planner',
+  'worker',
+  'detail',
+  'verifier',
+  'custom',
+]);
+
+const VALID_ACCESS_MODES = new Set<WorkerAccessMode>(['read', 'read-write']);
+
+const VALID_SANDBOX_MODES = new Set<WorkerSandboxMode>([
+  'read-only',
+  'workspace-write',
+  'host-controlled',
+]);
+
+const VALID_APPROVAL_POLICIES = new Set<WorkerApprovalPolicy>([
+  'host-interactive',
+  'auto-edit',
+  'read-only',
+]);
+
+const VALID_EXTERNAL_BACKENDS = new Set<ExternalBackendId>([
+  'acp:agy',
+  'acp:gemini',
+  'acp:claude',
+  'acp:codex',
+  'acp:opencode',
+  'native:claude-sdk',
+  'native:codex-app-server',
+  'cli-ndjson:agy',
+  'cli-ndjson:codex',
+  'cli-ndjson:claude',
+  'cli-ndjson:gemini',
+]);
+
+const PROFILE_ID_PATTERN = /^[a-z0-9][a-z0-9:._-]{0,63}$/u;
+
+export const BUILTIN_DEFAULT_PROFILE_IDS = {
+  bunny: 'builtin:bunny',
+  planner: 'builtin:planner',
+  worker: 'builtin:worker',
+  detail: 'builtin:detail',
+} as const;
+
+export const RESERVED_BUILTIN_PROFILE_ID_SET = new Set<string>(
+  Object.values(BUILTIN_DEFAULT_PROFILE_IDS),
+);
+
+export function createDefaultWorkerRoutingPolicy(): WorkerRoutingPolicy {
+  return {
+    mode: 'profiles-only',
+    autoFallback: false,
+    allowCostTierUpgradeOnFallback: false,
+  };
+}
+
+export function createDefaultWorkerConcurrencyConfig(): WorkerConcurrencyConfig {
+  return {
+    globalMaxConcurrent: DEFAULT_GLOBAL_MAX_CONCURRENT,
+    backendLimits: {
+      builtin: 4,
+      'external-acp': 2,
+      'external-native': 2,
+      'external-cli': 2,
+    },
+    adapterLimits: {
+      'acp:agy': 2,
+      'acp:gemini': 2,
+      'acp:claude': 2,
+      'acp:codex': 2,
+      'acp:opencode': 2,
+      'native:claude-sdk': 2,
+      'native:codex-app-server': 2,
+    },
+    providerAuthLimits: {
+      '*:local-cli-session': DEFAULT_LOCAL_CLI_SESSION_LIMIT,
+      '*:api-key': 4,
+      '*:cloud-iam': 4,
+    },
+    modelLimits: {},
+    profileLimits: {},
+    externalPoolMaxProcesses: DEFAULT_EXTERNAL_POOL_MAX_PROCESSES,
+    externalPoolIdleTtlMs: DEFAULT_EXTERNAL_POOL_IDLE_TTL_MS,
+  };
+}
+
+export function createDefaultWorkerSettings(): WorkerSettings {
+  return {
+    routingPolicy: createDefaultWorkerRoutingPolicy(),
+    concurrency: createDefaultWorkerConcurrencyConfig(),
+    customProfiles: [],
+  };
+}
+
+export function isValidExternalBackendId(
+  value: unknown,
+): value is ExternalBackendId {
+  return (
+    typeof value === 'string' &&
+    VALID_EXTERNAL_BACKENDS.has(value as ExternalBackendId)
+  );
+}
+
+export function normalizeWorkerProviderId(providerId: string): string {
+  const trimmed = providerId.trim();
+  return trimmed === 'minimax_api' ? 'minimax' : trimmed;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function assertPositiveConcurrencyInt(
+  value: unknown,
+  field: string,
+  min = MIN_WORKER_CONCURRENCY,
+  max = MAX_WORKER_CONCURRENCY,
+): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${field} must be an integer between ${min} and ${max}.`,
+    );
+  }
+  return value;
+}
+
+function validateLimitRecord(
+  raw: unknown,
+  field: string,
+): Record<string, number> {
+  if (raw === undefined) return {};
+  if (!isPlainRecord(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${field} must be an object.`);
+  }
+  const out: Record<string, number> = {};
+  for (const [rawKey, val] of Object.entries(raw)) {
+    const key = rawKey.trim();
+    if (!key || FORBIDDEN_KEYS.has(key) || key.length > 160) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Invalid key "${rawKey}" in ${field}.`,
+      );
+    }
+    out[key] = assertPositiveConcurrencyInt(val, `${field}["${key}"]`);
+  }
+  return out;
+}
+
+function sanitizeLimitRecord(
+  raw: unknown,
+  fallback: Readonly<Record<string, number>>,
+): Record<string, number> {
+  if (!isPlainRecord(raw)) {
+    return { ...fallback };
+  }
+  const out: Record<string, number> = {};
+  for (const [rawKey, val] of Object.entries(raw)) {
+    const key = rawKey.trim();
+    if (!key || FORBIDDEN_KEYS.has(key) || key.length > 160) continue;
+    if (
+      typeof val === 'number' &&
+      Number.isInteger(val) &&
+      val >= MIN_WORKER_CONCURRENCY &&
+      val <= MAX_WORKER_CONCURRENCY
+    ) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function validateOptionalStringList(
+  raw: unknown,
+  field: string,
+  maxItems = 64,
+  maxItemLen = 160,
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${field} must be an array.`);
+  }
+  if (raw.length > maxItems) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${field} exceeds maximum length (${maxItems}).`,
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (typeof item !== 'string') {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${field}[${i}] must be a string.`,
+      );
+    }
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > maxItemLen || /[\r\n\0]/u.test(trimmed)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${field}[${i}] must be a single-line non-empty string (<= ${maxItemLen} chars).`,
+      );
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+export function validateWorkerConcurrencyConfig(
+  raw: unknown,
+  base?: WorkerConcurrencyConfig,
+): WorkerConcurrencyConfig {
+  if (!isPlainRecord(raw)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Worker concurrency config must be an object.',
+    );
+  }
+  const defaults = base ?? createDefaultWorkerConcurrencyConfig();
+
+  const globalMaxConcurrent =
+    raw.globalMaxConcurrent !== undefined
+      ? assertPositiveConcurrencyInt(
+          raw.globalMaxConcurrent,
+          'concurrency.globalMaxConcurrent',
+        )
+      : defaults.globalMaxConcurrent;
+
+  const backendLimits =
+    raw.backendLimits !== undefined
+      ? validateLimitRecord(raw.backendLimits, 'concurrency.backendLimits')
+      : { ...defaults.backendLimits };
+
+  const adapterLimits =
+    raw.adapterLimits !== undefined
+      ? validateLimitRecord(raw.adapterLimits, 'concurrency.adapterLimits')
+      : { ...defaults.adapterLimits };
+
+  const providerAuthLimits =
+    raw.providerAuthLimits !== undefined
+      ? validateLimitRecord(
+          raw.providerAuthLimits,
+          'concurrency.providerAuthLimits',
+        )
+      : { ...defaults.providerAuthLimits };
+
+  const modelLimits =
+    raw.modelLimits !== undefined
+      ? validateLimitRecord(raw.modelLimits, 'concurrency.modelLimits')
+      : { ...defaults.modelLimits };
+
+  const profileLimits =
+    raw.profileLimits !== undefined
+      ? validateLimitRecord(raw.profileLimits, 'concurrency.profileLimits')
+      : { ...defaults.profileLimits };
+
+  const externalPoolMaxProcesses =
+    raw.externalPoolMaxProcesses !== undefined
+      ? assertPositiveConcurrencyInt(
+          raw.externalPoolMaxProcesses,
+          'concurrency.externalPoolMaxProcesses',
+        )
+      : defaults.externalPoolMaxProcesses;
+
+  const externalPoolIdleTtlMs =
+    raw.externalPoolIdleTtlMs !== undefined
+      ? assertPositiveConcurrencyInt(
+          raw.externalPoolIdleTtlMs,
+          'concurrency.externalPoolIdleTtlMs',
+          MIN_EXTERNAL_POOL_IDLE_TTL_MS,
+          MAX_EXTERNAL_POOL_IDLE_TTL_MS,
+        )
+      : defaults.externalPoolIdleTtlMs;
+
+  return {
+    globalMaxConcurrent,
+    backendLimits,
+    adapterLimits,
+    providerAuthLimits,
+    modelLimits,
+    profileLimits,
+    externalPoolMaxProcesses,
+    externalPoolIdleTtlMs,
+  };
+}
+
+export function validateWorkerRoutingPolicy(raw: unknown): WorkerRoutingPolicy {
+  if (!isPlainRecord(raw)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Worker routingPolicy must be an object.',
+    );
+  }
+  const mode = raw.mode;
+  if (
+    typeof mode !== 'string' ||
+    !VALID_ROUTING_MODES.has(mode as WorkerRoutingMode)
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'routingPolicy.mode must be "static-roles", "profiles-only", or "profiles-and-allowlist".',
+    );
+  }
+  if (raw.autoFallback !== undefined && typeof raw.autoFallback !== 'boolean') {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'routingPolicy.autoFallback must be a boolean.',
+    );
+  }
+  if (
+    raw.allowCostTierUpgradeOnFallback !== undefined &&
+    typeof raw.allowCostTierUpgradeOnFallback !== 'boolean'
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'routingPolicy.allowCostTierUpgradeOnFallback must be a boolean.',
+    );
+  }
+  const modelAllowlist = validateOptionalStringList(
+    raw.modelAllowlist,
+    'routingPolicy.modelAllowlist',
+    128,
+    160,
+  );
+  const modelDenylist = validateOptionalStringList(
+    raw.modelDenylist,
+    'routingPolicy.modelDenylist',
+    128,
+    160,
+  );
+
+  return {
+    mode: mode as WorkerRoutingMode,
+    autoFallback: raw.autoFallback === true,
+    allowCostTierUpgradeOnFallback: raw.allowCostTierUpgradeOnFallback === true,
+    ...(modelAllowlist !== undefined ? { modelAllowlist } : {}),
+    ...(modelDenylist !== undefined ? { modelDenylist } : {}),
+  };
+}
+
+function validateBuiltinTargetSpec(
+  raw: Record<string, unknown>,
+  label: string,
+): BuiltinWorkerTargetSpec {
+  if (typeof raw.providerId !== 'string' || !raw.providerId.trim()) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.providerId must be a non-empty string.`,
+    );
+  }
+  if (typeof raw.modelId !== 'string' || !raw.modelId.trim()) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.modelId must be a non-empty string.`,
+    );
+  }
+  if (raw.variant !== undefined && typeof raw.variant !== 'string') {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.variant must be a string.`,
+    );
+  }
+  if (raw.effort !== undefined) {
+    if (
+      typeof raw.effort !== 'string' ||
+      !/^[a-z0-9_-]{1,32}$/iu.test(raw.effort.trim())
+    ) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${label}.effort must be an alphanumeric/hyphen/underscore token.`,
+      );
+    }
+  }
+  if (raw.agentName !== undefined) {
+    if (typeof raw.agentName !== 'string' || !raw.agentName.trim()) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${label}.agentName must be a non-empty string.`,
+      );
+    }
+  }
+  if (
+    raw.access !== undefined &&
+    (typeof raw.access !== 'string' ||
+      !VALID_ACCESS_MODES.has(raw.access as WorkerAccessMode))
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.access must be "read" or "read-write".`,
+    );
+  }
+  if (
+    raw.authMode !== undefined &&
+    (typeof raw.authMode !== 'string' ||
+      !VALID_AUTH_MODES.has(raw.authMode as AuthMode))
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.authMode must be "api-key", "cloud-iam", or "local-cli-session".`,
+    );
+  }
+  return {
+    kind: 'builtin',
+    providerId: normalizeWorkerProviderId(raw.providerId),
+    modelId: raw.modelId.trim(),
+    ...(raw.variant !== undefined ? { variant: raw.variant } : {}),
+    ...(typeof raw.effort === 'string' ? { effort: raw.effort.trim() } : {}),
+    ...(typeof raw.agentName === 'string'
+      ? { agentName: raw.agentName.trim() }
+      : {}),
+    ...(raw.access !== undefined
+      ? { access: raw.access as WorkerAccessMode }
+      : {}),
+    ...(raw.authMode !== undefined
+      ? { authMode: raw.authMode as AuthMode }
+      : {}),
+  };
+}
+
+function validateExternalTargetSpec(
+  raw: Record<string, unknown>,
+  label: string,
+): ExternalWorkerTargetSpec {
+  if (!isValidExternalBackendId(raw.backendId)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.backendId is not a supported external backend.`,
+    );
+  }
+  if (
+    typeof raw.authMode !== 'string' ||
+    !VALID_AUTH_MODES.has(raw.authMode as AuthMode)
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.authMode must be "api-key", "cloud-iam", or "local-cli-session".`,
+    );
+  }
+  if (
+    typeof raw.access !== 'string' ||
+    !VALID_ACCESS_MODES.has(raw.access as WorkerAccessMode)
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.access must be "read" or "read-write".`,
+    );
+  }
+  if (
+    typeof raw.sandboxMode !== 'string' ||
+    !VALID_SANDBOX_MODES.has(raw.sandboxMode as WorkerSandboxMode)
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.sandboxMode must be "read-only", "workspace-write", or "host-controlled".`,
+    );
+  }
+  if (
+    typeof raw.approvalPolicy !== 'string' ||
+    !VALID_APPROVAL_POLICIES.has(raw.approvalPolicy as WorkerApprovalPolicy)
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.approvalPolicy must be "host-interactive", "auto-edit", or "read-only".`,
+    );
+  }
+
+  let model: ExternalWorkerTargetSpec['model'];
+  if (raw.model !== undefined) {
+    if (!isPlainRecord(raw.model)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${label}.model must be an object.`,
+      );
+    }
+    if (typeof raw.model.modelId !== 'string' || !raw.model.modelId.trim()) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${label}.model.modelId must be a non-empty string.`,
+      );
+    }
+    if (
+      raw.model.providerId !== undefined &&
+      (typeof raw.model.providerId !== 'string' || !raw.model.providerId.trim())
+    ) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${label}.model.providerId must be a non-empty string.`,
+      );
+    }
+    if (
+      raw.model.variant !== undefined &&
+      typeof raw.model.variant !== 'string'
+    ) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${label}.model.variant must be a string.`,
+      );
+    }
+    if (
+      raw.model.effort !== undefined &&
+      (typeof raw.model.effort !== 'string' ||
+        !/^[a-z0-9_-]{1,32}$/iu.test(raw.model.effort.trim()))
+    ) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${label}.model.effort must be an alphanumeric/hyphen/underscore token.`,
+      );
+    }
+    model = {
+      ...(typeof raw.model.providerId === 'string'
+        ? { providerId: normalizeWorkerProviderId(raw.model.providerId) }
+        : {}),
+      modelId: raw.model.modelId.trim(),
+      ...(raw.model.variant !== undefined
+        ? { variant: raw.model.variant }
+        : {}),
+      ...(typeof raw.model.effort === 'string'
+        ? { effort: raw.model.effort.trim() }
+        : {}),
+    };
+  }
+
+  let extraArgs: readonly string[] | undefined;
+  if (raw.extraArgs !== undefined) {
+    if (!Array.isArray(raw.extraArgs) || raw.extraArgs.length > 32) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${label}.extraArgs must be an array of up to 32 strings.`,
+      );
+    }
+    const parsedArgs: string[] = [];
+    for (let i = 0; i < raw.extraArgs.length; i += 1) {
+      const arg = raw.extraArgs[i];
+      if (
+        typeof arg !== 'string' ||
+        arg.length === 0 ||
+        arg.length > 512 ||
+        /[\r\n\0]/u.test(arg)
+      ) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          `${label}.extraArgs[${i}] must be a safe single-line string.`,
+        );
+      }
+      parsedArgs.push(arg);
+    }
+    extraArgs = parsedArgs;
+  }
+
+  return {
+    kind: 'external',
+    backendId: raw.backendId,
+    authMode: raw.authMode as AuthMode,
+    ...(model ? { model } : {}),
+    access: raw.access as WorkerAccessMode,
+    sandboxMode: raw.sandboxMode as WorkerSandboxMode,
+    approvalPolicy: raw.approvalPolicy as WorkerApprovalPolicy,
+    ...(extraArgs !== undefined ? { extraArgs } : {}),
+  };
+}
+
+export function validateWorkerProfile(
+  raw: unknown,
+  label = 'workerProfile',
+): WorkerProfile {
+  if (!isPlainRecord(raw)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `${label} must be an object.`);
+  }
+  if (typeof raw.id !== 'string' || !PROFILE_ID_PATTERN.test(raw.id.trim())) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.id must match /^[a-z0-9][a-z0-9:._-]{0,63}$/.`,
+    );
+  }
+  const id = raw.id.trim();
+  if (FORBIDDEN_KEYS.has(id) || RESERVED_BUILTIN_PROFILE_ID_SET.has(id)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.id "${id}" is reserved for built-in default profiles.`,
+    );
+  }
+  if (
+    typeof raw.name !== 'string' ||
+    !raw.name.trim() ||
+    raw.name.trim().length > 80
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.name must be a non-empty string (<= 80 chars).`,
+    );
+  }
+  if (
+    raw.description !== undefined &&
+    (typeof raw.description !== 'string' || raw.description.length > 280)
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.description must be a string (<= 280 chars).`,
+    );
+  }
+  if (typeof raw.enabled !== 'boolean') {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.enabled must be a boolean.`,
+    );
+  }
+  const roleHint =
+    raw.roleHint !== undefined ? raw.roleHint : ('custom' as WorkerRoleHint);
+  if (
+    typeof roleHint !== 'string' ||
+    !VALID_ROLE_HINTS.has(roleHint as WorkerRoleHint)
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.roleHint must be one of bunny, planner, worker, detail, verifier, custom.`,
+    );
+  }
+  if (
+    typeof raw.costTier !== 'string' ||
+    !VALID_COST_TIERS.has(raw.costTier as WorkerCostTier)
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.costTier must be "low", "medium", or "high".`,
+    );
+  }
+  if (!isPlainRecord(raw.target)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      `${label}.target must be an object.`,
+    );
+  }
+  const target =
+    raw.target.kind === 'builtin'
+      ? validateBuiltinTargetSpec(raw.target, `${label}.target`)
+      : raw.target.kind === 'external'
+        ? validateExternalTargetSpec(raw.target, `${label}.target`)
+        : (() => {
+            throw new HttpError(
+              400,
+              'VALIDATION_ERROR',
+              `${label}.target.kind must be "builtin" or "external".`,
+            );
+          })();
+
+  const strengths = validateOptionalStringList(
+    raw.strengths,
+    `${label}.strengths`,
+    16,
+    80,
+  );
+  const fallbackProfileIds = validateOptionalStringList(
+    raw.fallbackProfileIds,
+    `${label}.fallbackProfileIds`,
+    16,
+    64,
+  );
+  const maxConcurrencyOverride =
+    raw.maxConcurrencyOverride !== undefined
+      ? assertPositiveConcurrencyInt(
+          raw.maxConcurrencyOverride,
+          `${label}.maxConcurrencyOverride`,
+        )
+      : undefined;
+
+  let budgetCapUsdPerTask: number | undefined;
+  if (raw.budgetCapUsdPerTask !== undefined) {
+    if (
+      typeof raw.budgetCapUsdPerTask !== 'number' ||
+      !Number.isFinite(raw.budgetCapUsdPerTask) ||
+      raw.budgetCapUsdPerTask <= 0 ||
+      raw.budgetCapUsdPerTask > 10_000
+    ) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `${label}.budgetCapUsdPerTask must be a finite number in (0, 10000].`,
+      );
+    }
+    budgetCapUsdPerTask = raw.budgetCapUsdPerTask;
+  }
+
+  return {
+    id,
+    name: raw.name.trim(),
+    ...(typeof raw.description === 'string' && raw.description.trim()
+      ? { description: raw.description.trim() }
+      : {}),
+    enabled: raw.enabled,
+    roleHint: roleHint as WorkerRoleHint,
+    target,
+    costTier: raw.costTier as WorkerCostTier,
+    ...(strengths !== undefined ? { strengths } : {}),
+    ...(fallbackProfileIds !== undefined ? { fallbackProfileIds } : {}),
+    ...(maxConcurrencyOverride !== undefined ? { maxConcurrencyOverride } : {}),
+    ...(budgetCapUsdPerTask !== undefined ? { budgetCapUsdPerTask } : {}),
+  };
+}
+
+export function validateCustomWorkerProfiles(
+  raw: unknown,
+): readonly WorkerProfile[] {
+  if (!Array.isArray(raw)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'customProfiles must be an array.',
+    );
+  }
+  if (raw.length > 64) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'customProfiles exceeds maximum limit of 64 profiles.',
+    );
+  }
+  const seen = new Set<string>();
+  const out: WorkerProfile[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const profile = validateWorkerProfile(raw[i], `customProfiles[${i}]`);
+    if (seen.has(profile.id)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Duplicate custom worker profile id "${profile.id}".`,
+      );
+    }
+    seen.add(profile.id);
+    out.push(profile);
+  }
+  return out;
+}
+
+export function validateBuiltinProfileOverrides(
+  raw: unknown,
+): Readonly<Record<string, WorkerBuiltinProfileOverride>> | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPlainRecord(raw)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'builtinProfileOverrides must be an object.',
+    );
+  }
+  const out: Record<string, WorkerBuiltinProfileOverride> = {};
+  for (const [rawKey, entry] of Object.entries(raw)) {
+    const key = rawKey.trim();
+    if (!RESERVED_BUILTIN_PROFILE_ID_SET.has(key)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Unknown built-in profile id "${rawKey}" in builtinProfileOverrides.`,
+      );
+    }
+    if (!isPlainRecord(entry)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `builtinProfileOverrides["${key}"] must be an object.`,
+      );
+    }
+    if (entry.enabled !== undefined && typeof entry.enabled !== 'boolean') {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `builtinProfileOverrides["${key}"].enabled must be a boolean.`,
+      );
+    }
+    const maxConcurrencyOverride =
+      entry.maxConcurrencyOverride !== undefined
+        ? assertPositiveConcurrencyInt(
+            entry.maxConcurrencyOverride,
+            `builtinProfileOverrides["${key}"].maxConcurrencyOverride`,
+          )
+        : undefined;
+    const fallbackProfileIds = validateOptionalStringList(
+      entry.fallbackProfileIds,
+      `builtinProfileOverrides["${key}"].fallbackProfileIds`,
+      16,
+      64,
+    );
+    out[key] = {
+      ...(entry.enabled !== undefined ? { enabled: entry.enabled } : {}),
+      ...(maxConcurrencyOverride !== undefined
+        ? { maxConcurrencyOverride }
+        : {}),
+      ...(fallbackProfileIds !== undefined ? { fallbackProfileIds } : {}),
+    };
+  }
+  return out;
+}
+
+export function validateWorkerSettings(raw: unknown): WorkerSettings {
+  if (!isPlainRecord(raw)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'workers settings must be an object.',
+    );
+  }
+  const routingPolicy = validateWorkerRoutingPolicy(raw.routingPolicy);
+  const concurrency = validateWorkerConcurrencyConfig(raw.concurrency);
+  const customProfiles = validateCustomWorkerProfiles(raw.customProfiles ?? []);
+  const builtinProfileOverrides = validateBuiltinProfileOverrides(
+    raw.builtinProfileOverrides,
+  );
+  return {
+    routingPolicy,
+    concurrency,
+    customProfiles,
+    ...(builtinProfileOverrides !== undefined
+      ? { builtinProfileOverrides }
+      : {}),
+  };
+}
+
+/**
+ * Tolerantly sanitizes persisted `workers` settings from `settings.json` on startup,
+ * falling back cleanly to safe defaults on missing or corrupted subfields.
+ */
+export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
+  const defaults = createDefaultWorkerSettings();
+  if (!isPlainRecord(raw)) {
+    return defaults;
+  }
+
+  let routingPolicy = defaults.routingPolicy;
+  if (raw.routingPolicy !== undefined) {
+    try {
+      routingPolicy = validateWorkerRoutingPolicy(raw.routingPolicy);
+    } catch {
+      routingPolicy = defaults.routingPolicy;
+    }
+  }
+
+  const rawConc = isPlainRecord(raw.concurrency) ? raw.concurrency : undefined;
+  const concurrency: WorkerConcurrencyConfig = rawConc
+    ? {
+        globalMaxConcurrent:
+          typeof rawConc.globalMaxConcurrent === 'number' &&
+          Number.isInteger(rawConc.globalMaxConcurrent) &&
+          rawConc.globalMaxConcurrent >= MIN_WORKER_CONCURRENCY &&
+          rawConc.globalMaxConcurrent <= MAX_WORKER_CONCURRENCY
+            ? rawConc.globalMaxConcurrent
+            : defaults.concurrency.globalMaxConcurrent,
+        backendLimits: sanitizeLimitRecord(
+          rawConc.backendLimits,
+          defaults.concurrency.backendLimits,
+        ),
+        adapterLimits: sanitizeLimitRecord(
+          rawConc.adapterLimits,
+          defaults.concurrency.adapterLimits,
+        ),
+        providerAuthLimits: sanitizeLimitRecord(
+          rawConc.providerAuthLimits,
+          defaults.concurrency.providerAuthLimits,
+        ),
+        modelLimits: sanitizeLimitRecord(
+          rawConc.modelLimits,
+          defaults.concurrency.modelLimits,
+        ),
+        profileLimits: sanitizeLimitRecord(
+          rawConc.profileLimits,
+          defaults.concurrency.profileLimits,
+        ),
+        externalPoolMaxProcesses:
+          typeof rawConc.externalPoolMaxProcesses === 'number' &&
+          Number.isInteger(rawConc.externalPoolMaxProcesses) &&
+          rawConc.externalPoolMaxProcesses >= MIN_WORKER_CONCURRENCY &&
+          rawConc.externalPoolMaxProcesses <= MAX_WORKER_CONCURRENCY
+            ? rawConc.externalPoolMaxProcesses
+            : defaults.concurrency.externalPoolMaxProcesses,
+        externalPoolIdleTtlMs:
+          typeof rawConc.externalPoolIdleTtlMs === 'number' &&
+          Number.isInteger(rawConc.externalPoolIdleTtlMs) &&
+          rawConc.externalPoolIdleTtlMs >= MIN_EXTERNAL_POOL_IDLE_TTL_MS &&
+          rawConc.externalPoolIdleTtlMs <= MAX_EXTERNAL_POOL_IDLE_TTL_MS
+            ? rawConc.externalPoolIdleTtlMs
+            : defaults.concurrency.externalPoolIdleTtlMs,
+      }
+    : defaults.concurrency;
+
+  const customProfiles: WorkerProfile[] = [];
+  if (Array.isArray(raw.customProfiles)) {
+    const seen = new Set<string>();
+    for (const item of raw.customProfiles) {
+      try {
+        const validated = validateWorkerProfile(item);
+        if (!seen.has(validated.id)) {
+          seen.add(validated.id);
+          customProfiles.push(validated);
+        }
+      } catch {
+        // Drop malformed persisted entry without failing startup.
+      }
+    }
+  }
+
+  let builtinProfileOverrides:
+    | Readonly<Record<string, WorkerBuiltinProfileOverride>>
+    | undefined;
+  if (raw.builtinProfileOverrides !== undefined) {
+    try {
+      builtinProfileOverrides = validateBuiltinProfileOverrides(
+        raw.builtinProfileOverrides,
+      );
+    } catch {
+      builtinProfileOverrides = undefined;
+    }
+  }
+
+  return {
+    routingPolicy,
+    concurrency,
+    customProfiles,
+    ...(builtinProfileOverrides !== undefined
+      ? { builtinProfileOverrides }
+      : {}),
+  };
+}

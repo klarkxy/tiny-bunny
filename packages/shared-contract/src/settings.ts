@@ -1,4 +1,5 @@
 import type { FolderRef, Timestamp } from './conversation.js';
+import type { WorkerSettings } from './workers.js';
 
 export interface ModelRef {
   providerId: string;
@@ -47,6 +48,8 @@ export interface Settings {
     history: { searchable: true; content: 'user-and-final' };
     telemetry: false;
   };
+  /** Optional Unified Worker routing, profiles, and 8-dim concurrency configuration. */
+  workers?: WorkerSettings;
 }
 
 /**
@@ -62,4 +65,5 @@ export type SettingsChange =
   | {
       kind: 'preferences';
       preferences: Pick<Settings['preferences'], 'theme' | 'keepInTray'>;
-    };
+    }
+  | { kind: 'workers'; workers: WorkerSettings };

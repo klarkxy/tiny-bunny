@@ -10,6 +10,13 @@ import type {
   CreatedLocalRuntimeHost,
   CreateLocalRuntimeHostOptions,
   LocalRuntimeConfig,
+  LocalRuntimeHostToolContributionContext,
+  LocalRuntimeHostToolContributor,
+  LocalRuntimeTool,
+  LocalRuntimeToolDefinition,
+  LocalRuntimeToolExecutionContext,
+  LocalRuntimeToolResult,
+  LocalRuntimeToolSchema,
 } from '@mavis/local-runtime-v2/process-local';
 import {
   buildBunnySystemPromptOverrides,
@@ -33,6 +40,15 @@ import {
   resolveIsolatedDataDir,
 } from './data-dir.js';
 
+export type {
+  LocalRuntimeHostToolContributionContext,
+  LocalRuntimeHostToolContributor,
+  LocalRuntimeTool,
+  LocalRuntimeToolDefinition,
+  LocalRuntimeToolExecutionContext,
+  LocalRuntimeToolResult,
+  LocalRuntimeToolSchema,
+};
 export {
   assertSafeIsolatedDataDir,
   enforceZeroTelemetryEnvironment,
@@ -138,6 +154,8 @@ export interface TinyBunnyRuntimeHostOptions {
   readonly authContextGetter?: CreateLocalRuntimeHostOptions['authContextGetter'];
   /** Optional 401 auth context invalidation/recovery hook wired into local-runtime-v2. */
   readonly authContextInvalidator?: CreateLocalRuntimeHostOptions['authContextInvalidator'];
+  /** Optional process-local host tool contributor (U8) supplying host-owned native tools per Turn. */
+  readonly hostToolContributor?: CreateLocalRuntimeHostOptions['hostToolContributor'];
   /** Optional config transformer applied after base defaults and isolation guards. */
   readonly configTransform?: (
     config: TinyBunnyRuntimeConfig,
@@ -413,6 +431,9 @@ export async function createTinyBunnyRuntimeHost(
       : {}),
     ...(options.authContextInvalidator
       ? { authContextInvalidator: options.authContextInvalidator }
+      : {}),
+    ...(options.hostToolContributor
+      ? { hostToolContributor: options.hostToolContributor }
       : {}),
     isContextWindowUsageEnabled: () => true,
     telemetry: NOOP_TELEMETRY,

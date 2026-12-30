@@ -21,6 +21,7 @@ import {
   setMiniAppAgentHostBridge,
 } from '@mavis/local-runtime-v2';
 import type { SessionStreamFrameView } from '@mavis/local-runtime-v2/cli-service';
+import type { CreateLocalRuntimeHostOptions } from '@mavis/local-runtime-v2/process-local';
 import type {
   MCodeOAuthEndpointEnvironment,
   OAuthClient,
@@ -112,6 +113,7 @@ import type {
   TurnOverReason,
   TurnOverResult,
   UpdateQueuedMessageInput,
+  WorkerTaskState,
 } from '@tiny-bunny/shared-contract';
 
 import {
@@ -147,6 +149,7 @@ import type {
   TinyBunnyRuntimeConfig,
   TinyBunnyRuntimeHost,
 } from '../runtime-host.js';
+import { WorkerService } from '../workers/service.js';
 import {
   type AuthorizedArtifactOpenResult,
   buildArtifactSummary,
@@ -294,6 +297,8 @@ export interface TinyBunnyCoreEngineOptions {
   /** Optional platform/sandbox adapter override for cross-platform sandbox verification. */
   readonly platform?: NodeJS.Platform;
   readonly sandboxAdapter?: CliSandboxEnforcementAdapter;
+  /** Optional process-local host tool contributor (U8) forwarded to local-runtime-v2. */
+  readonly hostToolContributor?: CreateLocalRuntimeHostOptions['hostToolContributor'];
 }
 
 interface RuntimeCardMeta {
@@ -1258,6 +1263,7 @@ export class TinyBunnyCoreEngine {
   readonly cliChat: CliChatService;
   readonly cliExtensions: CliExtensionsService;
   readonly cliBridges: CliBridgesService;
+  readonly workers: WorkerService;
   readonly events: CoreEventLog;
   readonly queueEvents: ConversationQueueEventHub;
   readonly nativeQueue: NativeQueueProjectionStore;
@@ -1278,6 +1284,8 @@ export class TinyBunnyCoreEngine {
   >();
   private readonly runtimeReplyBridgeOverride?: RuntimeReplyBridge;
   private readonly runtimeLifecycleBridgeOverride?: RuntimeLifecycleBridge;
+  private readonly hostToolContributor?: CreateLocalRuntimeHostOptions['hostToolContributor'];
+  private readonly cancellingTaskIds = new Set<string>();
   private readonly offlineTurnDelayMs: number;
   private readonly turnOverConfirmationTtlMs: number;
 
@@ -1520,6 +1528,7 @@ export class TinyBunnyCoreEngine {
     }
     this.runtimeReplyBridgeOverride = options.runtimeReplyBridge;
     this.runtimeLifecycleBridgeOverride = options.runtimeLifecycleBridge;
+    this.hostToolContributor = options.hostToolContributor;
     this.offlineTurnDelayMs =
       typeof options.offlineTurnDelayMs === 'number' &&
       options.offlineTurnDelayMs >= 0
@@ -1881,6 +1890,31 @@ export class TinyBunnyCoreEngine {
       getFolderGrantGeneration: (folderId) =>
         this.settings.getFolderGrantGeneration(folderId),
       toRuntimeProviderId: (providerId) => providerId.trim(),
+    });
+    this.workers = new WorkerService({
+      dataDir: this.dataDir,
+      getModelRoles: () => this.settings.getSettings().models.roles,
+      getWorkerSettings: () => this.settings.getWorkerSettings(),
+      persistWorkerSettings: (next) => {
+        this.settings.setWorkerSettings(next);
+      },
+      getRunnableCliModelCatalog: () =>
+        this.cliAccount.getRunnableCliModelCatalog(),
+      getLiveRuntimeHost: () => this.runtimeHost,
+      ensureLiveRuntime: () => this.ensureLiveRuntime(),
+      resolveRuntimeProviderId: (providerId) => {
+        const trimmed = providerId.trim();
+        return trimmed === 'minimax_api' ? 'minimax' : trimmed;
+      },
+      onProfilesUpdated: async () => {
+        if (this.runtimeHost) {
+          await this.runtimeHost
+            .syncCapabilityCatalog(undefined, {
+              workerProfilesSummary: this.workers.renderAgentsMdSummary(),
+            })
+            .catch(() => undefined);
+        }
+      },
     });
     this.events = new CoreEventLog(this.dataDir, {
       ...(options.maxRetainedEvents !== undefined
@@ -2702,7 +2736,11 @@ export class TinyBunnyCoreEngine {
    * already staged under `<dataDir>/plugins`). In offline mode, starts immediately.
    */
   async init(): Promise<void> {
-    if (this.closed || this.runtimeMode === 'offline') return;
+    if (this.closed) return;
+    await this.workers.processManager
+      .recoverOrphanedRuns()
+      .catch(() => undefined);
+    if (this.runtimeMode === 'offline') return;
     await this.cliAccount.ensureRestoredAuthState();
     if (!this.shouldRunLiveRuntime()) return;
     await this.ensureLiveRuntime();
@@ -2777,6 +2815,9 @@ export class TinyBunnyCoreEngine {
           defaultTaskAgent: TINY_BUNNY_ROLE_AGENT_NAMES.workerLite,
           enablePtc: true,
           models: this.buildFourTierModelConfig(),
+          capabilityCatalogOptions: {
+            workerProfilesSummary: this.workers.renderAgentsMdSummary(),
+          },
           miniAppSurface: this.miniAppPresenter,
           authContextGetter: () => this.cliAccount.getRuntimeAuthContext(),
           authContextInvalidator: (rejectedToken, loginEpoch) =>
@@ -2784,6 +2825,9 @@ export class TinyBunnyCoreEngine {
               rejectedToken,
               loginEpoch,
             ),
+          ...(this.hostToolContributor
+            ? { hostToolContributor: this.hostToolContributor }
+            : {}),
           configTransform: (config) => this.applyRuntimeProviderConfig(config),
           ...(this.defaultWorkspaceDir
             ? { defaultWorkspaceDir: this.defaultWorkspaceDir }
@@ -3895,7 +3939,11 @@ export class TinyBunnyCoreEngine {
         ? { defaultWorkspaceDir: this.defaultWorkspaceDir }
         : {}),
     });
-    await host.syncCapabilityCatalog().catch(() => undefined);
+    await host
+      .syncCapabilityCatalog(undefined, {
+        workerProfilesSummary: this.workers.renderAgentsMdSummary(),
+      })
+      .catch(() => undefined);
     this.lastAppDetailsSyncFingerprint = fingerprint;
   }
 
@@ -5172,6 +5220,15 @@ export class TinyBunnyCoreEngine {
           }
         }
       }
+
+      const activeNativeCount = this.state.board.tasks.filter(
+        (t) =>
+          !t.stateUnknown && (t.state === 'running' || t.state === 'waiting'),
+      ).length;
+      this.workers.scheduler.setExternalOccupancy(
+        'native-bunny',
+        activeNativeCount > 0 ? { global: activeNativeCount } : {},
+      );
 
       const hasBoardOpenTasks = this.state.board.tasks.some(
         (t) =>
@@ -7206,6 +7263,18 @@ export class TinyBunnyCoreEngine {
         ? this.settings.getFolderPath(change.folderId)
         : undefined;
     this.settings.applyChange(change);
+
+    if (change.kind === 'workers') {
+      this.workers.syncConcurrencyFromSettings(change.workers.concurrency);
+      if (this.runtimeHost) {
+        await this.runtimeHost
+          .syncCapabilityCatalog(undefined, {
+            workerProfilesSummary: this.workers.renderAgentsMdSummary(),
+          })
+          .catch(() => undefined);
+      }
+      return this.getSettings();
+    }
 
     if (change.kind === 'revoke-folder') {
       this.folderAuthVersion += 1;
@@ -16640,8 +16709,23 @@ export class TinyBunnyCoreEngine {
   }
 
   /**
+   * Returns the internal Unified Worker task state including transient `'cancelling'`
+   * while `stopTask()` is awaiting runtime termination confirmation.
+   */
+  getTaskWorkerState(taskId: string): WorkerTaskState | undefined {
+    const task = this.state.board.tasks.find((t) => t.id === taskId);
+    if (!task) return undefined;
+    if (this.cancellingTaskIds.has(taskId)) {
+      return 'cancelling';
+    }
+    return task.state;
+  }
+
+  /**
    * Stops ONLY the specified background task.
-   * Explicitly cancels `queued` (`pendingStart`) assignments instead of aborting unstarted turns,
+   * Tracks internal `'cancelling'` state while awaiting runtime confirmation (projecting
+   * `'running'` + `'正在停止…'` onto the 6-state `Task` contract for Wave 1 Renderer safety),
+   * explicitly cancels `queued` (`pendingStart`) assignments instead of aborting unstarted turns,
    * propagates live runtime failures, and re-locates the task by ID after awaiting.
    */
   async stopTask(taskId: string): Promise<void> {
@@ -16668,21 +16752,41 @@ export class TinyBunnyCoreEngine {
       initialTask.state === 'queued' ||
       initialTask.state === 'waiting'
     ) {
-      if (this.runtimeHost && initialTask.sessionId) {
-        try {
-          await this.stopTaskInRuntime(initialTask);
-        } catch (error) {
-          await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(
-            () => undefined,
-          );
-          const message =
-            error instanceof Error ? error.message : String(error);
-          throw new HttpError(
-            502,
-            'TASK_STOP_FAILED',
-            `Failed to stop task "${taskId}" in runtime: ${message}`,
-          );
+      this.cancellingTaskIds.add(taskId);
+      const cancellingIdx = this.state.board.tasks.findIndex(
+        (t) => t.id === taskId,
+      );
+      if (cancellingIdx >= 0) {
+        const cancellingProjection: Task = {
+          ...initialTask,
+          state: 'running',
+          label: '正在停止…',
+          canStop: false,
+          updatedAt: new Date().toISOString(),
+        };
+        this.state.board.tasks[cancellingIdx] = cancellingProjection;
+        this.events.emit({ type: 'task.changed', task: cancellingProjection });
+      }
+
+      try {
+        if (this.runtimeHost && initialTask.sessionId) {
+          try {
+            await this.stopTaskInRuntime(initialTask);
+          } catch (error) {
+            await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(
+              () => undefined,
+            );
+            const message =
+              error instanceof Error ? error.message : String(error);
+            throw new HttpError(
+              502,
+              'TASK_STOP_FAILED',
+              `Failed to stop task "${taskId}" in runtime: ${message}`,
+            );
+          }
         }
+      } finally {
+        this.cancellingTaskIds.delete(taskId);
       }
 
       // Re-locate by task ID after await in case concurrent task sync shifted array indices.
@@ -17417,6 +17521,7 @@ export class TinyBunnyCoreEngine {
       this.runtimeEventPump = undefined;
     }
 
+    await this.workers.close().catch(() => undefined);
     await this.cliAccount.close().catch(() => undefined);
     this.events.closeAll();
     this.queueEvents.closeAll();

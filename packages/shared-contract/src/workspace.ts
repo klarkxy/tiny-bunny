@@ -22,11 +22,14 @@ export interface TaskChildSession {
   readonly readOnly: true;
 }
 
+export type TaskState =
+  'queued' | 'running' | 'waiting' | 'completed' | 'failed' | 'stopped';
+
 export interface Task {
   id: string;
   title: string;
   label: string;
-  state: 'queued' | 'running' | 'waiting' | 'completed' | 'failed' | 'stopped';
+  state: TaskState;
   /** Omit for indeterminate work. Never synthesize a percentage. */
   progress?: { done: number; total: number; unit: string };
   updatedAt: Timestamp;
@@ -48,6 +51,10 @@ export interface Task {
   archived?: boolean;
   /** Explicitly true when native assignment state is unavailable (never fabricated). */
   stateUnknown?: boolean;
+  /** Effective Worker profile ID resolved at dispatch time, when dispatched via Unified Worker routing. */
+  resolvedProfileId?: string;
+  /** Original requested Worker profile ID when controlled auto-fallback occurred. */
+  fallbackFrom?: string;
 }
 export interface ActiveMiniAppArtifact {
   readonly artifactId: string;

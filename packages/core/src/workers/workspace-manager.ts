@@ -1,0 +1,512 @@
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import path from 'node:path';
+import {
+  assertSafeIsolatedDataDir,
+  canonicalizePathWithExistingAncestor,
+  isSameOrSubpath,
+} from '../data-dir.js';
+import { HttpError } from '../server/validation.js';
+
+export type ManagedWorkspaceKind = 'inherit' | 'share';
+export type ManagedWorkspaceLifecycle = 'active' | 'retained' | 'cleaned';
+
+export interface GitWorkspaceInfo {
+  readonly isGit: boolean;
+  readonly repoRoot?: string;
+  readonly headRevision?: string;
+  readonly branch?: string;
+}
+
+export interface CreatedWorktreeWorkspace {
+  readonly kind: 'share';
+  readonly lifecycle: 'active';
+  readonly path: string;
+  readonly repoRoot: string;
+  readonly baseRevision: string;
+  readonly branch: string;
+}
+
+export interface WorkspaceSafetyStatus {
+  readonly exists: boolean;
+  readonly dirty: boolean;
+  readonly unmergedCommits: number;
+  readonly retainReason?: string;
+  readonly canCleanup: boolean;
+}
+
+export interface CleanupWorktreeResult {
+  readonly removed: boolean;
+  readonly lifecycle: ManagedWorkspaceLifecycle;
+}
+
+export interface PruneWorktreesResult {
+  readonly pruned: boolean;
+  readonly managedDirs: readonly string[];
+}
+
+export interface WorkspaceManagerOptions {
+  /** Isolated Core dataDir; worktrees default to `<dataDir>/worktrees`. */
+  readonly dataDir: string;
+  /** Optional explicit override for worktree base directory (still checked against forbidden paths). */
+  readonly worktreeBaseRoot?: string;
+}
+
+const MAIN_REPO_FORBIDDEN_WIN = 'H:\\Code\\tiny-bunny';
+
+function runGit(
+  cwd: string,
+  args: readonly string[],
+): { readonly ok: boolean; readonly stdout: string; readonly stderr: string } {
+  try {
+    const stdout = execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    return { ok: true, stdout: stdout.trim(), stderr: '' };
+  } catch (error) {
+    const err = error as {
+      stdout?: Buffer | string;
+      stderr?: Buffer | string;
+      message?: string;
+    };
+    const stdout =
+      typeof err.stdout === 'string'
+        ? err.stdout.trim()
+        : Buffer.isBuffer(err.stdout)
+          ? err.stdout.toString('utf8').trim()
+          : '';
+    const stderr =
+      typeof err.stderr === 'string'
+        ? err.stderr.trim()
+        : Buffer.isBuffer(err.stderr)
+          ? err.stderr.toString('utf8').trim()
+          : (err.message ?? 'git failed');
+    return { ok: false, stdout, stderr };
+  }
+}
+
+function assertNoPathTraversalToken(raw: string, field: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new HttpError(
+      400,
+      'INVALID_WORKSPACE_IDENTIFIER',
+      `${field} must be a non-empty string without null bytes.`,
+    );
+  }
+  if (
+    trimmed.includes('..') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes(':')
+  ) {
+    throw new HttpError(
+      400,
+      'PATH_TRAVERSAL_REJECTED',
+      `${field} "${raw}" contains forbidden path traversal or separator characters.`,
+    );
+  }
+  return trimmed;
+}
+
+function sanitizeSlug(raw: string, maxLen: number): string {
+  const slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/gu, '-')
+    .replace(/^-+|-+$/gu, '')
+    .slice(0, maxLen);
+  return slug || 'worker';
+}
+
+export function resolveSafeWorktreeBaseRoot(
+  options: WorkspaceManagerOptions,
+): string {
+  const safeDataDir = assertSafeIsolatedDataDir(options.dataDir);
+  const candidate = options.worktreeBaseRoot?.trim()
+    ? options.worktreeBaseRoot.trim()
+    : path.join(safeDataDir, 'worktrees');
+  if (candidate.includes('\0')) {
+    throw new HttpError(
+      400,
+      'FORBIDDEN_WORKTREE_ROOT',
+      'Worktree root path must not contain null bytes.',
+    );
+  }
+  const resolved = canonicalizePathWithExistingAncestor(candidate);
+  if (
+    process.platform === 'win32' &&
+    isSameOrSubpath(resolved, MAIN_REPO_FORBIDDEN_WIN)
+  ) {
+    throw new HttpError(
+      400,
+      'FORBIDDEN_WORKTREE_ROOT',
+      `Refusing to place managed worktrees inside ${MAIN_REPO_FORBIDDEN_WIN} (${resolved}).`,
+    );
+  }
+  return resolved;
+}
+
+export function inspectGitWorkspace(dirPath: string): GitWorkspaceInfo {
+  if (!dirPath.trim() || dirPath.includes('\0')) {
+    return { isGit: false };
+  }
+  const resolved = canonicalizePathWithExistingAncestor(dirPath);
+  if (!existsSync(resolved)) {
+    return { isGit: false };
+  }
+  try {
+    if (!statSync(resolved).isDirectory()) {
+      return { isGit: false };
+    }
+  } catch {
+    return { isGit: false };
+  }
+  const top = runGit(resolved, ['rev-parse', '--show-toplevel']);
+  if (!top.ok || !top.stdout) {
+    return { isGit: false };
+  }
+  const head = runGit(resolved, ['rev-parse', 'HEAD']);
+  const branch = runGit(resolved, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  return {
+    isGit: true,
+    repoRoot: canonicalizePathWithExistingAncestor(top.stdout),
+    ...(head.ok && head.stdout ? { headRevision: head.stdout } : {}),
+    ...(branch.ok && branch.stdout ? { branch: branch.stdout } : {}),
+  };
+}
+
+/**
+ * Unified WorkspaceManager for isolated worker & swarm Git worktrees:
+ * - Creates external Git worktrees strictly under `<dataDir>/worktrees` (outside the source repo).
+ * - Decouples member/worker termination (`kill` -> `'retained'`) from directory deletion.
+ * - Retains dirty/unmerged worktrees safely unless explicit `force: true` is passed.
+ * - Enforces path-traversal and containment guards on every create/inspect/cleanup call.
+ */
+export class WorkspaceManager {
+  private readonly baseRoot: string;
+
+  constructor(options: WorkspaceManagerOptions) {
+    this.baseRoot = resolveSafeWorktreeBaseRoot(options);
+  }
+
+  getWorktreeBaseRoot(): string {
+    return this.baseRoot;
+  }
+
+  /**
+   * Verifies `candidatePath` is strictly contained beneath `this.baseRoot` (not equal to `baseRoot`
+   * and not escaping via `..` or symlinks).
+   */
+  assertPathInsideWorktreeRoot(candidatePath: string): string {
+    if (!candidatePath.trim() || candidatePath.includes('\0')) {
+      throw new HttpError(
+        400,
+        'PATH_TRAVERSAL_REJECTED',
+        'Workspace path must be non-empty and free of null bytes.',
+      );
+    }
+    const resolved = canonicalizePathWithExistingAncestor(candidatePath);
+    const normResolved =
+      process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const normBase =
+      process.platform === 'win32'
+        ? this.baseRoot.toLowerCase()
+        : this.baseRoot;
+    if (
+      normResolved === normBase ||
+      !isSameOrSubpath(resolved, this.baseRoot)
+    ) {
+      throw new HttpError(
+        400,
+        'PATH_TRAVERSAL_REJECTED',
+        `Refusing operation outside managed worktree root "${this.baseRoot}": "${candidatePath}".`,
+      );
+    }
+    return resolved;
+  }
+
+  /**
+   * Provisions an isolated Git worktree (`kind: 'share'`) outside the source repository.
+   * Refuses non-Git directories and repos without commits (never silently downgrades to shared write).
+   */
+  createWorktree(input: {
+    readonly ownerId: string;
+    readonly label: string;
+    readonly sourcePath: string;
+  }): CreatedWorktreeWorkspace {
+    const ownerToken = assertNoPathTraversalToken(input.ownerId, 'ownerId');
+    const labelToken = assertNoPathTraversalToken(input.label, 'label');
+
+    const git = inspectGitWorkspace(input.sourcePath);
+    if (!git.isGit || !git.repoRoot) {
+      throw new HttpError(
+        400,
+        'WORKSPACE_NOT_GIT',
+        `Cannot create isolated worktree for "${labelToken}": "${input.sourcePath}" is not a Git repository.`,
+      );
+    }
+    if (!git.headRevision) {
+      throw new HttpError(
+        400,
+        'WORKSPACE_NO_COMMITS',
+        `Cannot create isolated worktree for "${labelToken}": Git repository at "${git.repoRoot}" has no committed HEAD revision.`,
+      );
+    }
+
+    mkdirSync(this.baseRoot, { recursive: true });
+
+    const shortOwner = sanitizeSlug(ownerToken, 12);
+    const shortLabel = sanitizeSlug(labelToken, 20);
+    let candidateDir = path.join(
+      this.baseRoot,
+      `wt-${shortOwner}-${shortLabel}`,
+    );
+    let branchName = `worker/${shortOwner}/${shortLabel}`;
+
+    if (existsSync(candidateDir)) {
+      const suffix = randomBytes(3).toString('hex');
+      candidateDir = path.join(
+        this.baseRoot,
+        `wt-${shortOwner}-${shortLabel}-${suffix}`,
+      );
+      branchName = `worker/${shortOwner}/${shortLabel}-${suffix}`;
+    } else {
+      const branchCheck = runGit(git.repoRoot, [
+        'show-ref',
+        '--verify',
+        '--quiet',
+        `refs/heads/${branchName}`,
+      ]);
+      if (branchCheck.ok) {
+        const suffix = randomBytes(3).toString('hex');
+        branchName = `worker/${shortOwner}/${shortLabel}-${suffix}`;
+      }
+    }
+
+    const resolvedTarget = this.assertPathInsideWorktreeRoot(candidateDir);
+    if (isSameOrSubpath(resolvedTarget, git.repoRoot)) {
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_LOCATION',
+        `Refusing to create worktree "${resolvedTarget}" inside source repository "${git.repoRoot}".`,
+      );
+    }
+    if (
+      process.platform === 'win32' &&
+      isSameOrSubpath(resolvedTarget, MAIN_REPO_FORBIDDEN_WIN)
+    ) {
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_LOCATION',
+        `Refusing to create worktree inside ${MAIN_REPO_FORBIDDEN_WIN}.`,
+      );
+    }
+
+    const added = runGit(git.repoRoot, [
+      'worktree',
+      'add',
+      '-b',
+      branchName,
+      resolvedTarget,
+      git.headRevision,
+    ]);
+    if (!added.ok) {
+      throw new HttpError(
+        500,
+        'WORKTREE_CREATE_FAILED',
+        `Failed to create Git worktree at "${resolvedTarget}": ${added.stderr}`,
+      );
+    }
+
+    return {
+      kind: 'share',
+      lifecycle: 'active',
+      path: resolvedTarget,
+      repoRoot: git.repoRoot,
+      baseRevision: git.headRevision,
+      branch: branchName,
+    };
+  }
+
+  /**
+   * Decouples worker/member `kill` from directory deletion: transitions an active worktree
+   * to `'retained'` while preserving all uncommitted or unmerged changes on disk.
+   */
+  markOwnerTerminated<
+    T extends { readonly lifecycle: ManagedWorkspaceLifecycle },
+  >(workspace: T): T {
+    if (workspace.lifecycle === 'cleaned') {
+      return workspace;
+    }
+    return {
+      ...workspace,
+      lifecycle: 'retained',
+    };
+  }
+
+  inspectSafety(input: {
+    readonly kind: ManagedWorkspaceKind;
+    readonly path: string;
+    readonly baseRevision?: string;
+    readonly lifecycle: ManagedWorkspaceLifecycle;
+    readonly hasActiveOwner: boolean;
+  }): WorkspaceSafetyStatus {
+    if (input.kind !== 'share' || input.lifecycle === 'cleaned') {
+      return {
+        exists: existsSync(input.path),
+        dirty: false,
+        unmergedCommits: 0,
+        canCleanup: false,
+      };
+    }
+
+    const resolved = this.assertPathInsideWorktreeRoot(input.path);
+    const exists = existsSync(resolved);
+    if (!exists) {
+      return {
+        exists: false,
+        dirty: false,
+        unmergedCommits: 0,
+        canCleanup: !input.hasActiveOwner,
+      };
+    }
+
+    const status = runGit(resolved, ['status', '--porcelain']);
+    const dirty = status.ok && status.stdout.length > 0;
+
+    let unmergedCommits = 0;
+    if (input.baseRevision) {
+      const ahead = runGit(resolved, [
+        'rev-list',
+        '--count',
+        `${input.baseRevision}..HEAD`,
+      ]);
+      if (ahead.ok) {
+        const parsed = Number.parseInt(ahead.stdout, 10);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          unmergedCommits = parsed;
+        }
+      }
+    }
+
+    const reasons: string[] = [];
+    if (dirty) reasons.push('uncommitted changes');
+    if (unmergedCommits > 0) {
+      reasons.push(`${unmergedCommits} unmerged commit(s)`);
+    }
+
+    let retainReason: string | undefined;
+    if (input.lifecycle === 'retained') {
+      retainReason =
+        reasons.length > 0
+          ? `Retained for safety: ${reasons.join(' and ')} present.`
+          : 'Owner terminated; worktree is clean and ready for cleanup.';
+    } else if (reasons.length > 0) {
+      retainReason = `Contains ${reasons.join(' and ')}.`;
+    }
+
+    return {
+      exists,
+      dirty,
+      unmergedCommits,
+      ...(retainReason ? { retainReason } : {}),
+      canCleanup: !input.hasActiveOwner,
+    };
+  }
+
+  /**
+   * Explicitly removes an isolated worktree once no active owner holds it.
+   * Refuses deletion when dirty or unmerged commits exist unless `force: true` is explicitly passed.
+   */
+  cleanupWorktree(input: {
+    readonly kind: ManagedWorkspaceKind;
+    readonly path: string;
+    readonly sourcePath: string;
+    readonly baseRevision?: string;
+    readonly branch?: string;
+    readonly lifecycle: ManagedWorkspaceLifecycle;
+    readonly hasActiveOwner: boolean;
+    readonly force?: boolean;
+  }): CleanupWorktreeResult {
+    if (input.kind !== 'share') {
+      throw new HttpError(
+        400,
+        'WORKSPACE_CLEANUP_FORBIDDEN',
+        'Only isolated "share" Git worktrees can be cleaned up; inherited workspaces are never deleted.',
+      );
+    }
+    if (input.hasActiveOwner) {
+      throw new HttpError(
+        409,
+        'WORKSPACE_IN_USE',
+        'Cannot clean up a workspace while an active owner still holds it.',
+      );
+    }
+    if (input.lifecycle === 'cleaned') {
+      return { removed: false, lifecycle: 'cleaned' };
+    }
+
+    const resolvedTarget = this.assertPathInsideWorktreeRoot(input.path);
+    const safety = this.inspectSafety({
+      kind: input.kind,
+      path: resolvedTarget,
+      ...(input.baseRevision ? { baseRevision: input.baseRevision } : {}),
+      lifecycle: input.lifecycle,
+      hasActiveOwner: false,
+    });
+
+    if ((safety.dirty || safety.unmergedCommits > 0) && !input.force) {
+      throw new HttpError(
+        409,
+        'WORKSPACE_HAS_UNMERGED_WORK',
+        `Refusing to remove worktree "${resolvedTarget}": ${safety.retainReason ?? 'uncommitted or unmerged work detected'}. Pass force=true after reviewing or landing your changes.`,
+      );
+    }
+
+    const sourceGit = inspectGitWorkspace(input.sourcePath);
+    const repoRoot = sourceGit.repoRoot ?? input.sourcePath;
+
+    if (existsSync(resolvedTarget)) {
+      const removeArgs = input.force
+        ? ['worktree', 'remove', '--force', resolvedTarget]
+        : ['worktree', 'remove', resolvedTarget];
+      const removed = runGit(repoRoot, removeArgs);
+      if (!removed.ok) {
+        throw new HttpError(
+          500,
+          'WORKTREE_CLEANUP_FAILED',
+          `Failed to remove Git worktree "${resolvedTarget}": ${removed.stderr}`,
+        );
+      }
+    } else if (sourceGit.isGit) {
+      runGit(repoRoot, ['worktree', 'prune']);
+    }
+
+    if (input.branch && sourceGit.isGit) {
+      runGit(repoRoot, ['branch', input.force ? '-D' : '-d', input.branch]);
+    }
+
+    return { removed: true, lifecycle: 'cleaned' };
+  }
+
+  pruneWorktrees(sourcePath: string): PruneWorktreesResult {
+    const git = inspectGitWorkspace(sourcePath);
+    let pruned = false;
+    if (git.isGit && git.repoRoot) {
+      pruned = runGit(git.repoRoot, ['worktree', 'prune']).ok;
+    }
+    const managedDirs: string[] = [];
+    if (existsSync(this.baseRoot)) {
+      for (const entry of readdirSync(this.baseRoot, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          managedDirs.push(path.join(this.baseRoot, entry.name));
+        }
+      }
+    }
+    return { pruned, managedDirs };
+  }
+}

@@ -49,3 +49,5 @@ export type CoreEvent = { cursor: Cursor; at: Timestamp } & (
     }
   | { type: 'notice.read'; noticeId: string }
 );
+
+export type { WorkerCoreEvent } from './workers.js';

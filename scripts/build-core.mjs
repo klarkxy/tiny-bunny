@@ -117,7 +117,7 @@ const bundleBanner =
   'const __tb_bundleRoot = __tb_isChunk ? __tb_dirname(__tb_currentModuleDir) : __tb_currentModuleDir; ' +
   'const __tb_bundleEntryUrl = __tb_isChunk ? __tb_pathToFileURL(__tb_join(__tb_bundleRoot, "index.js")).href : __tb_rawModuleUrl; ' +
   'const require = __tb_cR(__tb_bundleEntryUrl); ' +
-  'const __dirname = __tb_bundleRoot;';
+  'var __dirname = __tb_bundleRoot;';
 
 // Self-contained banner for standalone child-process / worker entrypoints:
 // preserves real `import.meta.url` so direct CLI/IPC entrypoint guards always match.
@@ -126,7 +126,7 @@ const standaloneBanner =
   'import { dirname as __tb_dirname } from "path"; ' +
   'import { fileURLToPath as __tb_fileURLToPath } from "url"; ' +
   'const require = __tb_cR(import.meta.url); ' +
-  'const __dirname = __tb_dirname(__tb_fileURLToPath(import.meta.url));';
+  'var __dirname = __tb_dirname(__tb_fileURLToPath(import.meta.url));';
 
 const productionCoreEntries = {
   'core-daemon': 'packages/core/src/core-daemon.ts',
@@ -149,6 +149,7 @@ const sharedCoreEntries = {
   'w2-board-artifacts-access-verify':
     'packages/core/src/w2-board-artifacts-access-verify.ts',
   'w2-queue-verify': 'packages/core/src/w2-queue-verify.ts',
+  'workers-foundation-verify': 'packages/core/src/workers-foundation-verify.ts',
 };
 
 const standaloneWorkerEntries = {

@@ -124,6 +124,9 @@ import type {
   MiniApp,
   Task,
 } from '../../shared-contract/src/workspace.js';
+import type { CoreWorkersApi } from './workers.js';
+
+export type * from './workers.js';
 
 /** Only Electron Main may supply paths verified from a native picker or a trusted OS drop. */
 export interface RegisterAttachmentsInput {
@@ -859,7 +862,7 @@ export interface CoreArtifactOpenInput {
 export interface CoreApi<
   Call extends MiniAppCall = MiniAppCall,
   Result = unknown,
-> {
+> extends CoreWorkersApi {
   'GET /v1/events': { query: EventSubscription; event: CoreEvent };
   'GET /v1/snapshot': Get<CoreSnapshot>;
   'POST /v1/turn-over': Command;

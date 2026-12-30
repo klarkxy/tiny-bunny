@@ -267,7 +267,9 @@ export function isTaskRecordEqual(a: Task, b: Task): boolean {
     a.canStop !== b.canStop ||
     a.readOnly !== b.readOnly ||
     a.archived !== b.archived ||
-    a.stateUnknown !== b.stateUnknown
+    a.stateUnknown !== b.stateUnknown ||
+    a.resolvedProfileId !== b.resolvedProfileId ||
+    a.fallbackFrom !== b.fallbackFrom
   ) {
     return false;
   }
