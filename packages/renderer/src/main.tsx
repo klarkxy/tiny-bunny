@@ -308,15 +308,18 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     [],
   );
   const [swarmViewTarget, setSwarmViewTarget] = useState<{
+    readonly seq: number;
     readonly swarmId?: string | null;
     readonly tab?: SwarmPanelTab;
-  }>({});
-  const [lastSwarmEvent, setLastSwarmEvent] = useState<SwarmCoreEvent | null>(
-    null,
-  );
+  }>({ seq: 0 });
   const [liveWorkerOccupancy, setLiveWorkerOccupancy] =
     useState<WorkerOccupancySnapshot | null>(null);
   const swarmSummariesSeqRef = useRef(0);
+  const swarmNavSeqRef = useRef(0);
+  const swarmRefreshTimerRef = useRef<number | undefined>(undefined);
+  const swarmEventListenersRef = useRef(
+    new Set<(event: SwarmCoreEvent) => void>(),
+  );
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [chatDrawer, setChatDrawer] = useState<CliChatDrawerTab | null>(null);
   const [slashCommands, setSlashCommands] = useState<
@@ -396,6 +399,10 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
 
   const refreshSwarmSummaries = useCallback(() => {
     if (!liveBridge.listSwarms) return;
+    if (swarmRefreshTimerRef.current !== undefined) {
+      window.clearTimeout(swarmRefreshTimerRef.current);
+      swarmRefreshTimerRef.current = undefined;
+    }
     const seq = ++swarmSummariesSeqRef.current;
     void liveBridge
       .listSwarms()
@@ -407,10 +414,42 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
       .catch(() => undefined);
   }, [liveBridge]);
 
+  const scheduleRefreshSwarmSummaries = useCallback(() => {
+    if (!liveBridge.listSwarms) return;
+    if (swarmRefreshTimerRef.current !== undefined) {
+      window.clearTimeout(swarmRefreshTimerRef.current);
+    }
+    swarmRefreshTimerRef.current = window.setTimeout(() => {
+      swarmRefreshTimerRef.current = undefined;
+      refreshSwarmSummaries();
+    }, 200);
+  }, [liveBridge, refreshSwarmSummaries]);
+
+  const subscribeSwarmEvents = useCallback(
+    (listener: (event: SwarmCoreEvent) => void) => {
+      swarmEventListenersRef.current.add(listener);
+      return () => {
+        swarmEventListenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (swarmRefreshTimerRef.current !== undefined) {
+        window.clearTimeout(swarmRefreshTimerRef.current);
+        swarmRefreshTimerRef.current = undefined;
+      }
+    };
+  }, []);
+
   const handleOpenSwarmPanel = useCallback(
     (options?: { readonly swarmId?: string; readonly tab?: SwarmPanelTab }) => {
       panelNavSeqRef.current += 1;
+      const nextSeq = ++swarmNavSeqRef.current;
       setSwarmViewTarget({
+        seq: nextSeq,
         ...(options?.swarmId ? { swarmId: options.swarmId } : {}),
         ...(options?.tab ? { tab: options.tab } : {}),
       });
@@ -974,8 +1013,14 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               }
             }
             if (isSwarmCoreEvent(event)) {
-              setLastSwarmEvent(event);
-              refreshSwarmSummaries();
+              for (const listener of [...swarmEventListenersRef.current]) {
+                try {
+                  listener(event);
+                } catch {
+                  // Ignore subscriber errors so other listeners keep receiving events.
+                }
+              }
+              scheduleRefreshSwarmSummaries();
             }
             if (event.type === 'segment.changed') {
               const changedKey =
@@ -1032,6 +1077,7 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
     reconnectSeq,
     refreshSegmentProjectIdsFromCore,
     refreshSwarmSummaries,
+    scheduleRefreshSwarmSummaries,
   ]);
 
   // Subscribe to realtime message queue updates before fetching initial snapshot so no event is missed.
@@ -3273,7 +3319,8 @@ function LiveApp({ liveBridge }: { readonly liveBridge: BunnyBridge }) {
               swarms={swarmSummaries}
               initialSwarmId={swarmViewTarget.swarmId}
               initialTab={swarmViewTarget.tab}
-              lastSwarmEvent={lastSwarmEvent}
+              navSeq={swarmViewTarget.seq}
+              subscribeSwarmEvents={subscribeSwarmEvents}
               liveOccupancy={liveWorkerOccupancy}
               providers={liveShell.settings.models.providers}
               onSwarmsUpdated={setSwarmSummaries}

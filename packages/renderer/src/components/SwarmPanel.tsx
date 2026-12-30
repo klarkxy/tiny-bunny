@@ -68,7 +68,10 @@ export interface SwarmPanelProps {
   readonly swarms: readonly SwarmSummary[];
   readonly initialSwarmId?: string | null;
   readonly initialTab?: SwarmPanelTab;
-  readonly lastSwarmEvent?: SwarmCoreEvent | null;
+  readonly navSeq?: number;
+  readonly subscribeSwarmEvents?: (
+    listener: (event: SwarmCoreEvent) => void,
+  ) => () => void;
   readonly liveOccupancy?: WorkerOccupancySnapshot | null;
   readonly providers?: Settings['models']['providers'];
   readonly onSwarmsUpdated: (swarms: readonly SwarmSummary[]) => void;
@@ -183,15 +186,14 @@ function toSwarmPermissionCard(record: SwarmDecisionRecord): PermissionCard {
   };
 }
 
-function extractInlineMentions(text: string): readonly string[] {
-  const found = new Set<string>();
-  const re = /(?:^|\s)@([a-z0-9][a-z0-9_-]{0,23})(?=$|\s|[,.;:!?])/giu;
-  let match = re.exec(text);
-  while (match !== null) {
-    if (match[1]) found.add(match[1].toLowerCase());
-    match = re.exec(text);
-  }
-  return [...found];
+function snapshotToSwarmSummary(snap: SwarmSnapshot): SwarmSummary {
+  return {
+    ...snap.swarm,
+    memberCounts: snap.memberCounts,
+    pendingDecisions: snap.pendingDecisions,
+    lastSeq: snap.lastSeq,
+    members: snap.members,
+  };
 }
 
 /**
@@ -208,7 +210,8 @@ export const SwarmPanel = memo(function SwarmPanel({
   swarms,
   initialSwarmId,
   initialTab,
-  lastSwarmEvent,
+  navSeq,
+  subscribeSwarmEvents,
   liveOccupancy,
   providers,
   onSwarmsUpdated,
@@ -221,6 +224,11 @@ export const SwarmPanel = memo(function SwarmPanel({
   const listMessagesSeqRef = useRef(0);
   const listDecisionsSeqRef = useRef(0);
   const listProfilesSeqRef = useRef(0);
+  const skipNextDetailFetchIdRef = useRef<string | null>(null);
+  const swarmsRef = useRef(swarms);
+  swarmsRef.current = swarms;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
 
   const [selectedSwarmId, setSelectedSwarmId] = useState<string | null>(
     () => initialSwarmId ?? swarms[0]?.id ?? null,
@@ -277,19 +285,25 @@ export const SwarmPanel = memo(function SwarmPanel({
   }, []);
 
   useEffect(() => {
+    void navSeq;
     if (initialSwarmId) {
       setSelectedSwarmId(initialSwarmId);
     }
-  }, [initialSwarmId]);
+  }, [initialSwarmId, navSeq]);
 
   useEffect(() => {
+    void navSeq;
     if (initialTab) {
       setActiveTab(initialTab);
     }
-  }, [initialTab]);
+  }, [initialTab, navSeq]);
 
-  // Keep a valid selectedSwarmId when the list updates.
+  // Keep a valid selectedSwarmId when the list updates, without wiping a freshly
+  // launched Swarm whose snapshot is already active locally before the parent list catches up.
   useEffect(() => {
+    if (selectedSwarmId && snapshot?.swarm.id === selectedSwarmId) {
+      return;
+    }
     if (swarms.length === 0) {
       if (selectedSwarmId !== null) {
         setSelectedSwarmId(null);
@@ -302,7 +316,7 @@ export const SwarmPanel = memo(function SwarmPanel({
     if (!selectedSwarmId || !swarms.some((s) => s.id === selectedSwarmId)) {
       setSelectedSwarmId(swarms[0]?.id ?? null);
     }
-  }, [swarms, selectedSwarmId]);
+  }, [swarms, selectedSwarmId, snapshot]);
 
   const loadEnabledProfiles = useCallback(async () => {
     if (!bridge.listWorkerProfiles) return;
@@ -462,80 +476,80 @@ export const SwarmPanel = memo(function SwarmPanel({
       setDecisions([]);
       return;
     }
+    if (skipNextDetailFetchIdRef.current === selectedSwarmId) {
+      skipNextDetailFetchIdRef.current = null;
+      return;
+    }
     void loadSwarmDetail(selectedSwarmId);
   }, [selectedSwarmId, loadSwarmDetail]);
 
-  // React smoothly to live SwarmCoreEvent updates streamed over `/v1/events`.
+  // Subscribe losslessly to every live SwarmCoreEvent streamed over `/v1/events`
+  // so bursts (e.g. message.posted + member.updated + decision.created in one tick)
+  // are applied in exact arrival order without dropping intermediate events.
   useEffect(() => {
-    if (!lastSwarmEvent) return;
-    const currentId = selectedSwarmIdRef.current;
-    switch (lastSwarmEvent.type) {
-      case 'swarm.created':
-        void refreshSwarmList();
-        return;
-      case 'swarm.updated':
-        if (currentId === lastSwarmEvent.swarm.id) {
-          setSnapshot((prev) =>
-            prev ? { ...prev, swarm: lastSwarmEvent.swarm } : prev,
-          );
-        }
-        return;
-      case 'swarm.deleted':
-        if (currentId === lastSwarmEvent.swarmId) {
-          setSnapshot(null);
-          setMessages([]);
-          setDecisions([]);
-        }
-        return;
-      case 'swarm.member.updated':
-        if (currentId === lastSwarmEvent.member.swarmId) {
-          setSnapshot((prev) => {
-            if (!prev) return prev;
-            const exists = prev.members.some(
-              (item) => item.id === lastSwarmEvent.member.id,
+    if (!subscribeSwarmEvents) return;
+    return subscribeSwarmEvents((event) => {
+      if (!mountedRef.current) return;
+      const currentId = selectedSwarmIdRef.current;
+      switch (event.type) {
+        case 'swarm.created':
+          return;
+        case 'swarm.updated':
+          if (currentId === event.swarm.id) {
+            setSnapshot((prev) =>
+              prev ? { ...prev, swarm: event.swarm } : prev,
             );
-            const nextMembers = exists
-              ? prev.members.map((item) =>
-                  item.id === lastSwarmEvent.member.id
-                    ? lastSwarmEvent.member
-                    : item,
-                )
-              : [...prev.members, lastSwarmEvent.member];
-            return { ...prev, members: nextMembers };
-          });
-        }
-        return;
-      case 'swarm.message.posted':
-        if (currentId === lastSwarmEvent.message.swarmId) {
-          setMessages((prev) =>
-            mergeMessagesBySeq(prev, [lastSwarmEvent.message]),
-          );
-        }
-        return;
-      case 'swarm.decision.created':
-      case 'swarm.decision.resolved':
-        if (currentId === lastSwarmEvent.decision.swarmId) {
-          setDecisions((prev) => {
-            const exists = prev.some(
-              (item) => item.id === lastSwarmEvent.decision.id,
-            );
-            return exists
-              ? prev.map((item) =>
-                  item.id === lastSwarmEvent.decision.id
-                    ? lastSwarmEvent.decision
-                    : item,
-                )
-              : [lastSwarmEvent.decision, ...prev];
-          });
-        }
-        return;
-      case 'swarm.monitor.alert':
-        if (currentId === lastSwarmEvent.swarmId) {
-          onNotify?.(`蜂群监控提醒：${lastSwarmEvent.detail}`);
-        }
-        return;
-    }
-  }, [lastSwarmEvent, refreshSwarmList, onNotify]);
+          }
+          return;
+        case 'swarm.deleted':
+          if (currentId === event.swarmId) {
+            setSnapshot(null);
+            setMessages([]);
+            setDecisions([]);
+          }
+          return;
+        case 'swarm.member.updated':
+          if (currentId === event.member.swarmId) {
+            setSnapshot((prev) => {
+              if (!prev) return prev;
+              const exists = prev.members.some(
+                (item) => item.id === event.member.id,
+              );
+              const nextMembers = exists
+                ? prev.members.map((item) =>
+                    item.id === event.member.id ? event.member : item,
+                  )
+                : [...prev.members, event.member];
+              return { ...prev, members: nextMembers };
+            });
+          }
+          return;
+        case 'swarm.message.posted':
+          if (currentId === event.message.swarmId) {
+            setMessages((prev) => mergeMessagesBySeq(prev, [event.message]));
+          }
+          return;
+        case 'swarm.decision.created':
+        case 'swarm.decision.resolved':
+          if (currentId === event.decision.swarmId) {
+            setDecisions((prev) => {
+              const exists = prev.some((item) => item.id === event.decision.id);
+              return exists
+                ? prev.map((item) =>
+                    item.id === event.decision.id ? event.decision : item,
+                  )
+                : [event.decision, ...prev];
+            });
+          }
+          return;
+        case 'swarm.monitor.alert':
+          if (currentId === event.swarmId) {
+            onNotifyRef.current?.(`蜂群监控提醒：${event.detail}`);
+          }
+          return;
+      }
+    });
+  }, [subscribeSwarmEvents]);
 
   const handleStartSwarm = async () => {
     if (!bridge.startSwarm || startingSwarm) return;
@@ -566,12 +580,18 @@ export const SwarmPanel = memo(function SwarmPanel({
           : {}),
       });
       if (!mountedRef.current) return;
+      const optimisticSummary = snapshotToSwarmSummary(created);
+      onSwarmsUpdated([
+        optimisticSummary,
+        ...swarmsRef.current.filter((item) => item.id !== optimisticSummary.id),
+      ]);
+      skipNextDetailFetchIdRef.current = created.swarm.id;
       setStartFormOpen(false);
       setStartTitle('');
       setStartGoal('');
       setStartWorkerName('');
-      setSelectedSwarmId(created.swarm.id);
       setSnapshot(created);
+      setSelectedSwarmId(created.swarm.id);
       setMessages([...created.messages].sort((a, b) => a.seq - b.seq));
       setDecisions(created.decisions);
       setActiveTab('members');
@@ -595,12 +615,9 @@ export const SwarmPanel = memo(function SwarmPanel({
     setPostingMessage(true);
     setPanelError(null);
     try {
-      const mentions = extractInlineMentions(text);
-      const posted = await bridge.postSwarmMessage(
-        targetSwarmId,
-        text,
-        mentions.length > 0 ? { mentions } : undefined,
-      );
+      // Omit explicit `mentions` so Core's authoritative code-fence-aware parser
+      // (`extractMentions`) extracts `@mentions` safely without waking members mentioned in code blocks.
+      const posted = await bridge.postSwarmMessage(targetSwarmId, text);
       if (!mountedRef.current || selectedSwarmIdRef.current !== targetSwarmId) {
         return;
       }

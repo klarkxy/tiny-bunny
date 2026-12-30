@@ -1050,8 +1050,10 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
         };
         for (const fn of [...(listeners.get('keydown') ?? [])]) fn(evt);
       },
-      setTimeout: globalThis.setTimeout.bind(globalThis),
-      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      setTimeout: (fn: (...args: unknown[]) => void, ms?: number) =>
+        globalThis.setTimeout(fn, ms),
+      clearTimeout: (id: ReturnType<typeof setTimeout> | undefined) =>
+        globalThis.clearTimeout(id),
       requestAnimationFrame: (cb: () => void) => {
         cb();
         return 1;
@@ -1351,7 +1353,6 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
     expect(postSwarmMessage).toHaveBeenCalledWith(
       'sw-alpha',
       '@coordinator 请先跑验证',
-      { mentions: ['coordinator'] },
     );
 
     // 3. SwarmDecisionInbox: scoped to swarmId/memberId/memberName, full unwrapped target & items, strictly allow-once | deny (no allowAlways!)
@@ -2138,6 +2139,452 @@ describe('M-S3 Swarm v2 & 8-Dim Concurrency Observability UI', () => {
         workspace: 'share',
       }),
     );
+
+    // P1 #2 regression: newly launched Swarm must remain selected & visible immediately
+    // even if parent `swarms` prop has not re-fetched yet (and must not wipe snapshot!).
+    expect(container.textContent).toContain('新蜂群');
+    expect(container.textContent).toContain('审查 PR #75');
+    expect(bridge.getSwarm).not.toHaveBeenCalled();
+
+    act(() => root.unmount());
+  });
+
+  it('delivers same-tick SwarmCoreEvent bursts losslessly and coalesces /v1/swarms refreshes (P1 #1 + P2 #5)', async () => {
+    vi.useFakeTimers();
+    try {
+      let sseCallback: ((ev: CoreEvent) => void) | undefined;
+      const summary = makeSampleSummary({
+        id: 'sw-burst',
+        title: '突发事件蜂群',
+      });
+      const snap = makeSampleSnapshot({
+        swarm: summary,
+        members: [
+          makeSampleMember({
+            id: 'mem-1',
+            swarmId: 'sw-burst',
+            name: 'worker-1',
+            state: 'working',
+          }),
+        ],
+        messages: [],
+        decisions: [],
+      });
+      const listSwarms = vi.fn().mockResolvedValue([summary]);
+      const snapshotState: ShellState = {
+        mode: { kind: 'bunny' },
+        bunny: {
+          source: { kind: 'bunny' },
+          segmentId: 'seg-1',
+          messages: [],
+          status: { state: 'idle', label: '我在' },
+        },
+        board: { tasks: [], library: [], miniapps: [] },
+        details: {},
+        cards: [],
+        notices: [],
+        settings: {
+          models: {
+            roles: {
+              bunny: { providerId: '', modelId: '' },
+              planner: { providerId: '', modelId: '' },
+              worker: { providerId: '', modelId: '' },
+              detail: { inheritWorker: true },
+            },
+            providers: [],
+          },
+          preferences: {
+            theme: 'light',
+            keepInTray: false,
+            history: { searchable: true, content: 'user-and-final' },
+            telemetry: false,
+          },
+          files: {
+            folders: [],
+            confirmOriginalChanges: true,
+            isolateRepositories: true,
+          },
+          connections: [],
+        },
+      };
+
+      const bridge = {
+        getSnapshot: vi
+          .fn()
+          .mockResolvedValue({ cursor: 'ev-1', state: snapshotState }),
+        subscribe: vi.fn((_opts, cb: (ev: CoreEvent) => void) => {
+          sseCallback = cb;
+          return () => {};
+        }),
+        searchHistory: vi.fn().mockResolvedValue([]),
+        getSettings: vi.fn().mockResolvedValue(snapshotState.settings),
+        updateSettings: vi.fn().mockResolvedValue(snapshotState.settings),
+        listSwarms,
+        getSwarm: vi.fn().mockResolvedValue(snap),
+        listSwarmMessages: vi.fn().mockResolvedValue([]),
+        listSwarmDecisions: vi.fn().mockResolvedValue([]),
+        listWorkerProfiles: vi
+          .fn()
+          .mockResolvedValue(makeSampleProfilesResponse()),
+      } as unknown as BunnyBridge;
+
+      win.tinyBunny = bridge;
+      win.tinyBunnyShell = {
+        setLayoutMode: vi.fn(),
+        resolveDroppedFiles: vi.fn().mockResolvedValue([]),
+      };
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(<App />);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Open SwarmPanel via header nav button
+      const swarmNavBtn = must(
+        findElements(
+          container,
+          (el) => el.getAttribute('aria-label') === '蜂群协同',
+        )[0],
+        'swarmNavBtn',
+      );
+      await act(async () => {
+        swarmNavBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const listCallsBeforeBurst = listSwarms.mock.calls.length;
+
+      // Emit a 3-event burst synchronously in the same tick: message + member update + decision!
+      act(() => {
+        sseCallback?.({
+          type: 'swarm.message.posted',
+          cursor: 'ev-100',
+          at: '2026-04-12T10:05:00.000Z',
+          message: makeSampleMessage({
+            id: 'msg-burst-1',
+            swarmId: 'sw-burst',
+            seq: 1,
+            body: 'BURST_MSG_ONE',
+          }),
+        });
+        sseCallback?.({
+          type: 'swarm.member.updated',
+          cursor: 'ev-101',
+          at: '2026-04-12T10:05:00.100Z',
+          member: makeSampleMember({
+            id: 'mem-1',
+            swarmId: 'sw-burst',
+            name: 'worker-1',
+            state: 'waiting',
+          }),
+        });
+        sseCallback?.({
+          type: 'swarm.decision.created',
+          cursor: 'ev-102',
+          at: '2026-04-12T10:05:00.200Z',
+          decision: makeSampleDecision({
+            id: 'dec-burst-1',
+            swarmId: 'sw-burst',
+            target: 'BURST_DECISION_TARGET',
+          }),
+        });
+      });
+
+      // Debounced listSwarms has NOT flooded immediately (0 immediate calls during burst),
+      // and advancing past 200ms coalesces all 3 events into exactly 1 refresh!
+      expect(listSwarms.mock.calls.length).toBe(listCallsBeforeBurst);
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+        await Promise.resolve();
+      });
+      expect(listSwarms.mock.calls.length).toBe(listCallsBeforeBurst + 1);
+
+      // Member state updated from burst
+      expect(
+        container
+          .querySelector('[data-member-id="mem-1"]')
+          ?.getAttribute('data-member-state'),
+      ).toBe('waiting');
+
+      // Switch to Board tab -> BURST_MSG_ONE was NOT dropped!
+      const boardTab = must(
+        findElements(
+          container,
+          (el) =>
+            el.getAttribute('role') === 'tab' &&
+            el.textContent.includes('留言板'),
+        )[0],
+        'boardTab',
+      );
+      act(() => {
+        boardTab.click();
+      });
+      expect(container.textContent).toContain('BURST_MSG_ONE');
+
+      // Switch to Decisions tab -> BURST_DECISION_TARGET was NOT dropped!
+      const decisionsTab = must(
+        findElements(
+          container,
+          (el) =>
+            el.getAttribute('role') === 'tab' &&
+            el.textContent.includes('待审批'),
+        )[0],
+        'decisionsTab',
+      );
+      act(() => {
+        decisionsTab.click();
+      });
+      expect(container.textContent).toContain('BURST_DECISION_TARGET');
+
+      // P2 #5 regression: while SwarmPanel is mounted on 'decisions', repeated Ctrl+K
+      // jump to '工作器与 8 维并发' switches tab reliably even after manual switching!
+      act(() => {
+        win.dispatchWindowKeyDown('k', { ctrlKey: true });
+      });
+      const palette = must(
+        findElements(
+          container,
+          (el) => el.getAttribute('role') === 'dialog',
+        )[0],
+        'paletteWorkers',
+      );
+      const workersItem = must(
+        findElements(
+          palette,
+          (el) =>
+            el.hasAttribute('cmdk-item') &&
+            el.textContent.includes('工作器与 8 维并发'),
+        )[0],
+        'workersItem',
+      );
+      act(() => {
+        workersItem.click();
+      });
+      expect(
+        container.querySelector('[data-slot="workers-config-panel"]'),
+      ).not.toBeNull();
+
+      act(() => root.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('defaults new builtin custom profiles to api-key, preserves unedited fields on edit, hides expired cooldowns, and rolls back routing policy on error (P1 #3 + P2 #6)', async () => {
+    const richExistingProfile: WorkerProfilesResponse['customProfiles'][number] =
+      {
+        id: 'custom-rich-ext',
+        name: '原始高级配置',
+        enabled: true,
+        roleHint: 'verifier',
+        costTier: 'high',
+        strengths: ['deep-audit', 'security'],
+        fallbackProfileIds: ['builtin:worker'],
+        budgetCapUsdPerTask: 3.5,
+        target: {
+          kind: 'external',
+          backendId: 'acp:claude',
+          authMode: 'api-key',
+          model: {
+            providerId: 'anthropic',
+            modelId: 'claude-sonnet-4',
+            variant: 'thinking',
+            effort: 'high',
+          },
+          access: 'read',
+          sandboxMode: 'read-only',
+          approvalPolicy: 'host-interactive',
+          extraArgs: ['--strict-mode'],
+        },
+      };
+
+    const updateWorkerProfiles = vi
+      .fn()
+      .mockImplementationOnce(async (input) => ({
+        ...makeSampleProfilesResponse(),
+        customProfiles: input.customProfiles,
+      }))
+      .mockImplementationOnce(async (input) => ({
+        ...makeSampleProfilesResponse(),
+        customProfiles: input.customProfiles,
+      }))
+      .mockRejectedValueOnce(new Error('routing policy rejected'));
+
+    const bridge = {
+      listWorkerProfiles: vi.fn().mockResolvedValue({
+        ...makeSampleProfilesResponse(),
+        customProfiles: [richExistingProfile],
+      }),
+      updateWorkerProfiles,
+      getWorkerOccupancy: vi.fn().mockResolvedValue({
+        ...makeSampleOccupancy(),
+        buckets: [
+          {
+            bucketKey: 'adapter:acp:expired',
+            dimension: 'adapter',
+            limit: 2,
+            active: 0,
+            mirroredActive: 0,
+            queued: 0,
+            cooldownUntil: '2020-01-01T00:00:00.000Z',
+          },
+        ],
+      }),
+      getWorkerConcurrency: vi.fn().mockResolvedValue(makeSampleConcurrency()),
+      updateWorkerConcurrency: vi
+        .fn()
+        .mockResolvedValue(makeSampleConcurrency()),
+      listWorkerAdapters: vi.fn().mockResolvedValue(makeSampleAdapters()),
+    };
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <WorkersConfigPanel bridge={bridge} visible />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // P2 #6: Expired cooldown timestamp must NOT render a destructive "冷却结束" badge
+    expect(container.textContent).not.toContain('冷却结束');
+
+    // P1 #3a: Creating a new builtin custom profile defaults authMode to 'api-key' (not local-cli-session!)
+    const newProfileBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('新建配置档'),
+      )[0],
+      'newProfileBtn',
+    );
+    act(() => {
+      newProfileBtn.click();
+    });
+    const idInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '配置档 ID',
+      )[0],
+      'idInput',
+    );
+    const nameInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '配置档名称',
+      )[0],
+      'nameInput',
+    );
+    const providerInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === 'Provider ID',
+      )[0],
+      'providerInput',
+    );
+    const modelInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === 'Model ID',
+      )[0],
+      'modelInput',
+    );
+    act(() => {
+      setInputValue(idInput, 'builtin-fast');
+      setInputValue(nameInput, '内置极速');
+      setInputValue(providerInput, 'minimax');
+      setInputValue(modelInput, 'MiniMax-M2.5');
+    });
+    const saveProfileBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('保存配置档'),
+      )[0],
+      'saveProfileBtn',
+    );
+    await act(async () => {
+      saveProfileBtn.click();
+      await Promise.resolve();
+    });
+    const createdList = updateWorkerProfiles.mock.calls[0]?.[0]
+      ?.customProfiles as WorkerProfilesResponse['customProfiles'];
+    const createdBuiltin = createdList.find((p) => p.id === 'builtin-fast');
+    expect(createdBuiltin?.target.kind).toBe('builtin');
+    expect(createdBuiltin?.target.authMode).toBe('api-key');
+
+    // P1 #3b: Editing richExistingProfile preserves strengths, fallbackProfileIds, budgetCapUsdPerTask, extraArgs, model.variant & model.effort!
+    const editBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '编辑 原始高级配置',
+      )[0],
+      'editRichBtn',
+    );
+    act(() => {
+      editBtn.click();
+    });
+    const editNameInput = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '配置档名称',
+      )[0],
+      'editNameInput',
+    );
+    act(() => {
+      setInputValue(editNameInput, '重命名后的高级配置');
+    });
+    const saveEditBtn = must(
+      findElements(
+        container,
+        (el) =>
+          el.tagName === 'BUTTON' && el.textContent.includes('保存配置档'),
+      )[0],
+      'saveEditBtn',
+    );
+    await act(async () => {
+      saveEditBtn.click();
+      await Promise.resolve();
+    });
+    const editedList = updateWorkerProfiles.mock.calls[1]?.[0]
+      ?.customProfiles as WorkerProfilesResponse['customProfiles'];
+    const editedProfile = editedList.find((p) => p.id === 'custom-rich-ext');
+    expect(editedProfile?.name).toBe('重命名后的高级配置');
+    expect(editedProfile?.strengths).toEqual(['deep-audit', 'security']);
+    expect(editedProfile?.fallbackProfileIds).toEqual(['builtin:worker']);
+    expect(editedProfile?.budgetCapUsdPerTask).toBe(3.5);
+    expect(editedProfile?.target.kind).toBe('external');
+    if (editedProfile?.target.kind === 'external') {
+      expect(editedProfile.target.extraArgs).toEqual(['--strict-mode']);
+      expect(editedProfile.target.model?.variant).toBe('thinking');
+      expect(editedProfile.target.model?.effort).toBe('high');
+    }
+
+    // P2 #6: Routing policy toggle rolls back on updateWorkerProfiles rejection
+    const autoFallbackSwitch = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '自动回退',
+      )[0],
+      'autoFallbackSwitch',
+    );
+    expect(autoFallbackSwitch.getAttribute('aria-checked')).toBe('false');
+    await act(async () => {
+      autoFallbackSwitch.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(autoFallbackSwitch.getAttribute('aria-checked')).toBe('false');
 
     act(() => root.unmount());
   });

@@ -172,6 +172,21 @@ interface ProfileDraft {
   readonly maxConcurrencyOverride: string;
 }
 
+function defaultAuthModeForTarget(
+  targetKind: 'builtin' | 'external',
+  backendId?: ExternalBackendId,
+): AuthMode {
+  if (targetKind === 'builtin') return 'api-key';
+  if (
+    backendId === 'acp:claude' ||
+    backendId === 'native:claude-sdk' ||
+    backendId === 'cli-ndjson:claude'
+  ) {
+    return 'api-key';
+  }
+  return 'local-cli-session';
+}
+
 function createEmptyProfileDraft(
   providers?: readonly WorkerProviderOption[],
 ): ProfileDraft {
@@ -190,7 +205,7 @@ function createEmptyProfileDraft(
     providerId: firstProvider?.id ?? '',
     modelId: firstProvider?.models[0] ?? '',
     backendId: 'acp:gemini',
-    authMode: 'local-cli-session',
+    authMode: defaultAuthModeForTarget('builtin'),
     access: 'read-write',
     sandboxMode: 'workspace-write',
     approvalPolicy: 'host-interactive',
@@ -255,12 +270,13 @@ function formatTargetBadge(profile: WorkerProfile): string {
   return `${profile.target.backendId}${modelPart}`;
 }
 
-function formatCooldownShort(iso: string): string {
+function getActiveCooldownLabel(iso: string | undefined): string | null {
+  if (!iso) return null;
   const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return iso;
-  const remainingSec = Math.max(0, Math.ceil((ms - Date.now()) / 1000));
-  if (remainingSec > 0) return `冷却 ${remainingSec}s`;
-  return '冷却结束';
+  if (!Number.isFinite(ms)) return null;
+  const remainingSec = Math.ceil((ms - Date.now()) / 1000);
+  if (remainingSec <= 0) return null;
+  return `冷却 ${remainingSec}s`;
 }
 
 function clampConcurrencyValue(raw: string, fallback: number): number {
@@ -528,6 +544,8 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
     nextAutoFallback: boolean,
   ) => {
     if (!bridge.updateWorkerProfiles || savingProfiles) return;
+    const prevMode = profilesData?.routingPolicy.mode ?? 'profiles-only';
+    const prevAutoFallback = profilesData?.routingPolicy.autoFallback ?? false;
     setSavingProfiles(true);
     setErrorMessage(null);
     try {
@@ -550,6 +568,8 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       onNotify?.('已更新工作器路由策略');
     } catch (err) {
       if (!mountedRef.current) return;
+      setRoutingModeDraft(prevMode);
+      setAutoFallbackDraft(prevAutoFallback);
       const msg = err instanceof Error ? err.message : '更新路由策略失败';
       setErrorMessage(msg);
       onNotify?.(msg);
@@ -638,6 +658,17 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
       ? clampConcurrencyValue(profileDraft.maxConcurrencyOverride, 2)
       : undefined;
 
+    const existingCustom = profilesData?.customProfiles ?? [];
+    const existingProfile = existingCustom.find((p) => p.id === id);
+    const existingBuiltinTarget =
+      existingProfile?.target.kind === 'builtin'
+        ? existingProfile.target
+        : undefined;
+    const existingExternalTarget =
+      existingProfile?.target.kind === 'external'
+        ? existingProfile.target
+        : undefined;
+
     const builtProfile: WorkerProfile = {
       id,
       name,
@@ -653,6 +684,15 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
               kind: 'builtin',
               providerId: profileDraft.providerId.trim(),
               modelId: profileDraft.modelId.trim(),
+              ...(existingBuiltinTarget?.variant !== undefined
+                ? { variant: existingBuiltinTarget.variant }
+                : {}),
+              ...(existingBuiltinTarget?.effort
+                ? { effort: existingBuiltinTarget.effort }
+                : {}),
+              ...(existingBuiltinTarget?.agentName
+                ? { agentName: existingBuiltinTarget.agentName }
+                : {}),
               access: profileDraft.access,
               authMode: profileDraft.authMode,
             }
@@ -667,21 +707,38 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                         ? { providerId: profileDraft.providerId.trim() }
                         : {}),
                       modelId: profileDraft.modelId.trim(),
+                      ...(existingExternalTarget?.model?.variant !== undefined
+                        ? { variant: existingExternalTarget.model.variant }
+                        : {}),
+                      ...(existingExternalTarget?.model?.effort
+                        ? { effort: existingExternalTarget.model.effort }
+                        : {}),
                     },
                   }
                 : {}),
               access: profileDraft.access,
               sandboxMode: profileDraft.sandboxMode,
               approvalPolicy: profileDraft.approvalPolicy,
+              ...(existingExternalTarget?.extraArgs
+                ? { extraArgs: existingExternalTarget.extraArgs }
+                : {}),
             },
+      ...(existingProfile?.strengths
+        ? { strengths: existingProfile.strengths }
+        : {}),
+      ...(existingProfile?.fallbackProfileIds
+        ? { fallbackProfileIds: existingProfile.fallbackProfileIds }
+        : {}),
       ...(parsedMax !== undefined ? { maxConcurrencyOverride: parsedMax } : {}),
+      ...(existingProfile?.budgetCapUsdPerTask !== undefined
+        ? { budgetCapUsdPerTask: existingProfile.budgetCapUsdPerTask }
+        : {}),
     };
 
     setSavingProfiles(true);
     setErrorMessage(null);
     try {
-      const existingCustom = profilesData?.customProfiles ?? [];
-      const exists = existingCustom.some((p) => p.id === builtProfile.id);
+      const exists = Boolean(existingProfile);
       const nextCustom = exists
         ? existingCustom.map((p) =>
             p.id === builtProfile.id ? builtProfile : p,
@@ -873,10 +930,13 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                 bucket.limit > 0
                   ? Math.min(100, Math.round((effActive / bucket.limit) * 100))
                   : 0;
+              const activeCooldown = getActiveCooldownLabel(
+                bucket.cooldownUntil,
+              );
               const saturated =
                 effActive >= bucket.limit ||
                 bucket.queued > 0 ||
-                Boolean(bucket.cooldownUntil);
+                Boolean(activeCooldown);
               return (
                 <div
                   key={bucket.bucketKey}
@@ -900,10 +960,8 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                         排队 <AnimatedNumber value={bucket.queued} />
                       </Badge>
                     )}
-                    {bucket.cooldownUntil && (
-                      <Badge variant="destructive">
-                        {formatCooldownShort(bucket.cooldownUntil)}
-                      </Badge>
+                    {activeCooldown && (
+                      <Badge variant="destructive">{activeCooldown}</Badge>
                     )}
                   </div>
                   <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
@@ -1197,12 +1255,14 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                   aria-label="目标类型"
                   className="ml-0 w-full max-w-none text-xs"
                   value={profileDraft.targetKind}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextKind = e.target.value as 'builtin' | 'external';
                     setProfileDraft((p) => ({
                       ...p,
-                      targetKind: e.target.value as 'builtin' | 'external',
-                    }))
-                  }
+                      targetKind: nextKind,
+                      authMode: defaultAuthModeForTarget(nextKind, p.backendId),
+                    }));
+                  }}
                 >
                   <option value="builtin">内置模型</option>
                   <option value="external">外部 ACP/CLI</option>
@@ -1288,6 +1348,41 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     }
                   />
                 </label>
+                <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                  <span>认证模式</span>
+                  <select
+                    aria-label="内置认证模式"
+                    className="ml-0 w-full max-w-none text-xs"
+                    value={profileDraft.authMode}
+                    onChange={(e) =>
+                      setProfileDraft((p) => ({
+                        ...p,
+                        authMode: e.target.value as AuthMode,
+                      }))
+                    }
+                  >
+                    <option value="api-key">api-key</option>
+                    <option value="cloud-iam">cloud-iam</option>
+                    <option value="local-cli-session">local-cli-session</option>
+                  </select>
+                </label>
+                <label className="flex flex-col items-start gap-1 text-[11.5px] text-muted-foreground">
+                  <span>权限访问</span>
+                  <select
+                    aria-label="内置权限访问"
+                    className="ml-0 w-full max-w-none text-xs"
+                    value={profileDraft.access}
+                    onChange={(e) =>
+                      setProfileDraft((p) => ({
+                        ...p,
+                        access: e.target.value as WorkerAccessMode,
+                      }))
+                    }
+                  >
+                    <option value="read-write">读写 (read-write)</option>
+                    <option value="read">只读 (read)</option>
+                  </select>
+                </label>
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2">
@@ -1297,12 +1392,16 @@ export const WorkersConfigPanel = memo(function WorkersConfigPanel({
                     aria-label="外部适配器"
                     className="ml-0 w-full max-w-none text-xs"
                     value={profileDraft.backendId}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextBackend = e.target.value as ExternalBackendId;
                       setProfileDraft((p) => ({
                         ...p,
-                        backendId: e.target.value as ExternalBackendId,
-                      }))
-                    }
+                        backendId: nextBackend,
+                        authMode: p.isEditing
+                          ? p.authMode
+                          : defaultAuthModeForTarget('external', nextBackend),
+                      }));
+                    }}
                   >
                     {EXTERNAL_BACKENDS.map((bid) => (
                       <option key={bid} value={bid}>
