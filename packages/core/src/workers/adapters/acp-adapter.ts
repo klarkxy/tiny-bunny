@@ -715,8 +715,16 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
     const trackedToolStarted = new Set<string>();
     const workspaceAbs = path.resolve(request.workspaceDir);
     let accumulatedText = '';
-    let latestModelValue: string | undefined = request.target.model?.modelId;
-    let latestEffortValue: string | undefined = request.target.model?.effort;
+    // Only report `effectiveModel` when advertised by the agent, confirmed applied via
+    // `set_config_option`/`set_model`, or passed via startup CLI flag (#355 #9).
+    let latestModelValue: string | undefined =
+      this.descriptor.cliModelFlag && request.target.model?.modelId
+        ? request.target.model.modelId
+        : undefined;
+    let latestEffortValue: string | undefined =
+      this.descriptor.cliEffortFlag && request.target.model?.effort
+        ? request.target.model.effort
+        : undefined;
     let latestUsage: WorkerRunResult['usage'];
     let isReplayingHistory = false;
     let receivedConfigOptionUpdate = false;
@@ -1091,13 +1099,6 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
     const connection = app.connect(stream);
     activeConnection = connection;
 
-    const onExternalSignalAbort = () => {
-      void cancelTurn('signal_aborted');
-    };
-    request.signal?.addEventListener('abort', onExternalSignalAbort, {
-      once: true,
-    });
-
     let exitConfirmed = false;
 
     const shutdownChildAndConfirmExit = async (): Promise<boolean> => {
@@ -1158,6 +1159,17 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
       }
       return res;
     };
+
+    const onExternalSignalAbort = () => {
+      void cancelTurn('signal_aborted');
+    };
+    request.signal?.addEventListener('abort', onExternalSignalAbort, {
+      once: true,
+    });
+    // Re-check abort immediately after spawnManaged + listener registration so aborts during spawn are never lost (#355 #4).
+    if (request.signal?.aborted) {
+      void cancelTurn('signal_aborted');
+    }
 
     const buildEffectiveModel = (): WorkerEffectiveModel | undefined => {
       const modelId = latestModelValue?.trim();
@@ -1520,26 +1532,27 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
         const finalText = accumulatedText.trim();
         const effectiveModel = buildEffectiveModel();
 
+        if (!shutdownConfirmed && !exitConfirmed) {
+          const error =
+            'UNCONFIRMED_PROCESS_EXIT: ACP subprocess exit was not confirmed after turn completion.';
+          safeEmitStream(hooks, {
+            type: 'turn.finished',
+            status: 'failed',
+            ...(finalText ? { text: finalText } : {}),
+            error,
+          });
+          return {
+            runId: request.runId,
+            status: 'failed',
+            ...(finalText ? { text: finalText } : {}),
+            error,
+            ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+            ...(effectiveModel ? { effectiveModel } : {}),
+            ...(latestUsage ? { usage: latestUsage } : {}),
+          };
+        }
+
         if (cancelRequested || promptResult.stopReason === 'cancelled') {
-          if (!shutdownConfirmed && !exitConfirmed) {
-            const error =
-              'ACP turn cancellation was not confirmed; subprocess tree termination remains pending.';
-            safeEmitStream(hooks, {
-              type: 'turn.finished',
-              status: 'failed',
-              ...(finalText ? { text: finalText } : {}),
-              error,
-            });
-            return {
-              runId: request.runId,
-              status: 'failed',
-              ...(finalText ? { text: finalText } : {}),
-              error,
-              ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-              ...(effectiveModel ? { effectiveModel } : {}),
-              ...(latestUsage ? { usage: latestUsage } : {}),
-            };
-          }
           safeEmitStream(hooks, { type: 'turn.finished', status: 'aborted' });
           return {
             runId: request.runId,
@@ -1589,7 +1602,7 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
             exitConfirmed || (await shutdownChildAndConfirmExit());
           if (!confirmed) {
             const errMsg =
-              'ACP turn cancellation was not confirmed; subprocess tree termination remains pending.';
+              'UNCONFIRMED_PROCESS_EXIT: ACP turn cancellation was not confirmed; subprocess tree termination remains pending.';
             safeEmitStream(hooks, {
               type: 'turn.finished',
               status: 'failed',
@@ -1625,7 +1638,7 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           };
         }
 
-        await shutdownChildAndConfirmExit();
+        const catchShutdownConfirmed = await shutdownChildAndConfirmExit();
 
         const rpcCode = getJsonRpcErrorCode(error);
         const rawMessage =
@@ -1659,6 +1672,9 @@ export class AcpWorkerAdapter implements ExternalAgentAdapter {
           sanitizedError =
             sanitizePublicProbeReason(rawMessage) ??
             redactWorkerText(rawMessage, { workspaceDir: workspaceAbs });
+        }
+        if (!catchShutdownConfirmed && !exitConfirmed) {
+          sanitizedError = `UNCONFIRMED_PROCESS_EXIT: ${sanitizedError}`;
         }
 
         safeEmitStream(hooks, {

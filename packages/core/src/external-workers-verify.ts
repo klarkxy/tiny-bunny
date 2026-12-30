@@ -35,6 +35,7 @@ import {
   type ExternalAgentAdapter,
   ExternalAgentWorkerDriver,
   ExternalProcessPool,
+  isMutatingToolRequest,
   type ManagedProcessHandle,
   normalizeSafeRelativePath,
   synthesizeFallbackWorktreeDiff,
@@ -656,6 +657,7 @@ let threadCounter = 0;
 let turnCounter = 0;
 const activeTurns = new Map();
 const threadConfigs = new Map();
+const pendingApprovals = new Map();
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + '\\n');
@@ -672,6 +674,13 @@ rl.on('line', (line) => {
     return;
   }
 
+  if (!msg.method && msg.id && pendingApprovals.has(msg.id)) {
+    const resolveApproval = pendingApprovals.get(msg.id);
+    pendingApprovals.delete(msg.id);
+    resolveApproval(msg.result || {});
+    return;
+  }
+
   if (msg.method === 'initialize') {
     send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'fake-codex', version: '0.179.0' }, pid: process.pid } });
     return;
@@ -682,6 +691,15 @@ rl.on('line', (line) => {
   if (msg.method === 'thread/start') {
     threadCounter += 1;
     const threadId = 'thr-' + threadCounter;
+    threadConfigs.set(threadId, {
+      sandbox: msg.params?.sandbox,
+      approvalPolicy: msg.params?.approvalPolicy,
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId } } });
+    return;
+  }
+  if (msg.method === 'thread/resume') {
+    const threadId = msg.params?.threadId || ('thr-' + (++threadCounter));
     threadConfigs.set(threadId, {
       sandbox: msg.params?.sandbox,
       approvalPolicy: msg.params?.approvalPolicy,
@@ -703,6 +721,35 @@ rl.on('line', (line) => {
         process.stderr.write('simulated crash\\n');
         process.exit(99);
       }, 40);
+      return;
+    }
+
+    if (promptText.includes('HANG_INTERRUPT')) {
+      const state = { threadId, turnId, hangInterrupt: true, done: false };
+      activeTurns.set(turnId, state);
+      send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, delta: 'hanging:' + process.pid } });
+      return;
+    }
+
+    if (promptText.includes('AMBIGUOUS_APPROVAL')) {
+      const state = { threadId, turnId, done: false };
+      activeTurns.set(turnId, state);
+      setTimeout(() => {
+        const reqId = 'srv-req-ambig-' + turnId;
+        pendingApprovals.set(reqId, (res) => {
+          state.done = true;
+          activeTurns.delete(turnId);
+          send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId, delta: 'AMBIG_DECISION=' + (res.decision || 'missing') } });
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+        });
+        // Deliberately omit turnId while two observers share threadId (#355 #7).
+        send({
+          jsonrpc: '2.0',
+          id: reqId,
+          method: 'item/commandExecution/requestApproval',
+          params: { threadId, command: 'echo ambig' },
+        });
+      }, 60);
       return;
     }
 
@@ -755,6 +802,10 @@ rl.on('line', (line) => {
   if (msg.method === 'turn/interrupt') {
     const turnId = msg.params?.turnId;
     const state = activeTurns.get(turnId);
+    if (state?.hangInterrupt) {
+      // Deliberately never respond to turn/interrupt to verify bounded cancelGraceMs timeout (#355 #7).
+      return;
+    }
     if (state?.ignoreInterrupt) {
       send({ jsonrpc: '2.0', id: msg.id, result: { interrupted: false } });
       // Send a late approval request for the stuck turn AND an unmatched turnId to verify strict fail-closed routing (#347 #2)!
@@ -857,7 +908,11 @@ rl.on('line', async (line) => {
     emit({
       type: 'control_request',
       request_id: 'cr-1',
-      request: { subtype: 'can_use_tool', tool_name: 'edit', input: { file_path: 'src/index.ts' } },
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: process.env.FAKE_CLAUDE_TOOL_NAME || 'edit',
+        input: { file_path: 'src/index.ts' },
+      },
     });
     const permReply = await permPromise;
 
@@ -2226,6 +2281,7 @@ async function testDriverFallbackDiffRedactionAndLeakChecks(
             'export const v = 2;',
             'export const key = "sk-ant-supersecretvalue1234567890";',
             'export const token = "OPENAI_API_KEY=sk-proj-abc1234567890xyz987654";',
+            'export const bareOpenAi = "sk-proj-baresecret9876543210abcd";',
             `export const root = ${JSON.stringify(req.workspaceDir)};`,
           ].join('\n')}\n`,
           'utf8',
@@ -2359,8 +2415,24 @@ async function testDriverFallbackDiffRedactionAndLeakChecks(
       'Anthropic secret must be redacted',
     );
     assert.ok(
+      cfgDiff.includes('[REDACTED_ANTHROPIC_KEY]'),
+      'Anthropic secret must be replaced with [REDACTED_ANTHROPIC_KEY]',
+    );
+    assert.ok(
       !cfgDiff.includes('sk-proj-abc1234567890xyz987654'),
       'OpenAI secret must be redacted',
+    );
+    assert.ok(
+      cfgDiff.includes('OPENAI_API_KEY=[REDACTED]'),
+      'OPENAI_API_KEY value must be replaced with [REDACTED]',
+    );
+    assert.ok(
+      !cfgDiff.includes('sk-proj-baresecret9876543210abcd'),
+      'Bare OpenAI sk-proj secret must be redacted',
+    );
+    assert.ok(
+      cfgDiff.includes('[REDACTED_OPENAI_KEY]'),
+      'Bare OpenAI secret must be replaced with [REDACTED_OPENAI_KEY]',
     );
     assert.ok(
       !cfgDiff.includes(repoDir),
@@ -3158,6 +3230,738 @@ async function testQaAuditRegressions(tempRoot: string): Promise<void> {
   }
 }
 
+async function testMargoPolishRegressions(
+  tempRoot: string,
+  acpSdkUrl: string,
+): Promise<void> {
+  const polishDir = path.join(tempRoot, 'margo-polish');
+  const binDir = path.join(polishDir, 'bins');
+  mkdirSync(binDir, { recursive: true });
+
+  // Polish #1: Normalized mutating tool detection + Claude CLI read-only flags under `approvalPolicy: 'read-only'`
+  assert.equal(isMutatingToolRequest('NotebookEdit'), true);
+  assert.equal(isMutatingToolRequest('MultiEdit'), true);
+  assert.equal(isMutatingToolRequest('TodoWrite'), true);
+  assert.equal(isMutatingToolRequest('create_file'), true);
+  assert.equal(isMutatingToolRequest('read_file'), false);
+  assert.equal(isMutatingToolRequest('grep'), false);
+
+  const pm = new WindowsSafeProcessManager({
+    dataDir: path.join(polishDir, 'pm-data'),
+  });
+  const fakeClaude = writeFakeExecutable(
+    binDir,
+    'fake-claude-polish',
+    createFakeClaudeBareScript(),
+    { wrapCmdShimOnWin: true },
+  );
+  const fakeCli = writeFakeExecutable(
+    binDir,
+    'fake-cli-polish',
+    createFakeCliNdjsonScript(),
+    { wrapCmdShimOnWin: true },
+  );
+  const fakeAcp = writeFakeExecutable(
+    binDir,
+    'fake-acp-polish',
+    createFakeAcpServerScript(acpSdkUrl),
+    { wrapCmdShimOnWin: true },
+  );
+  const fakeCodex = writeFakeExecutable(
+    binDir,
+    'fake-codex-polish',
+    createFakeCodexAppServerScript(),
+    { wrapCmdShimOnWin: true },
+  );
+
+  try {
+    // Polish #1 + #6: Claude `approvalPolicy: 'read-only'` with `NotebookEdit` + `--resume` validation
+    const claudeAdapter = new ClaudeBareAdapter({
+      processManager: pm,
+      commandOverride: {
+        command: fakeClaude.command,
+        baseArgs: fakeClaude.baseArgs,
+        nodeExecutable: fakeClaude.nodeExecutable,
+        env: {
+          ANTHROPIC_API_KEY: 'sk-ant-valid-byok-key-9876543210',
+          FAKE_CLAUDE_TOOL_NAME: 'NotebookEdit',
+        },
+      },
+    });
+    // Reject flag-like `sessionId` (#355 #6)
+    await assert.rejects(
+      () =>
+        claudeAdapter.startTurn(
+          {
+            runId: 'claude-bad-resume',
+            profileId: 'claude-p',
+            prompt: 'bad resume',
+            workspaceDir: polishDir,
+            sessionId: '--dangerously-skip-permissions',
+            access: 'read-write',
+            target: {
+              kind: 'external',
+              backendId: 'native:claude-sdk',
+              authMode: 'api-key',
+              access: 'read-write',
+              sandboxMode: 'workspace-write',
+              approvalPolicy: 'host-interactive',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        ),
+      (err: unknown) =>
+        err instanceof HttpError &&
+        err.status === 400 &&
+        err.code === 'INVALID_SESSION_ID',
+    );
+
+    let hostPermCalledForNotebookEdit = false;
+    const claudeRoHandle = await claudeAdapter.startTurn(
+      {
+        runId: 'claude-ro-policy-resume',
+        profileId: 'claude-p',
+        prompt: 'check read-only policy and resume',
+        workspaceDir: polishDir,
+        sessionId: 'claude-sess-prev_42',
+        access: 'read-write',
+        target: {
+          kind: 'external',
+          backendId: 'native:claude-sdk',
+          authMode: 'api-key',
+          access: 'read-write',
+          sandboxMode: 'workspace-write',
+          approvalPolicy: 'read-only',
+        },
+      },
+      {
+        requestPermission: async () => {
+          hostPermCalledForNotebookEdit = true;
+          return 'allow-once';
+        },
+      },
+    );
+    const claudeRoRes = await claudeRoHandle.done;
+    assert.equal(claudeRoRes.status, 'completed', claudeRoRes.error);
+    const claudeRoPayload = JSON.parse(claudeRoRes.text ?? '{}') as {
+      argv: string[];
+      permBehavior: string;
+    };
+    assert.equal(
+      hostPermCalledForNotebookEdit,
+      false,
+      'NotebookEdit under approvalPolicy=read-only must auto-deny without calling host hook',
+    );
+    assert.equal(claudeRoPayload.permBehavior, 'deny');
+    assert.ok(claudeRoPayload.argv.includes('--permission-mode'));
+    assert.ok(claudeRoPayload.argv.includes('plan'));
+    const disallowedIdx = claudeRoPayload.argv.indexOf('--disallowedTools');
+    assert.ok(disallowedIdx >= 0);
+    assert.ok(
+      claudeRoPayload.argv[disallowedIdx + 1]?.includes('NotebookEdit') &&
+        claudeRoPayload.argv[disallowedIdx + 1]?.includes('MultiEdit') &&
+        claudeRoPayload.argv[disallowedIdx + 1]?.includes('TodoWrite'),
+      'Claude read-only disallowedTools must include NotebookEdit, MultiEdit, TodoWrite',
+    );
+    const resumeIdx = claudeRoPayload.argv.indexOf('--resume');
+    assert.ok(
+      resumeIdx >= 0,
+      'Claude must pass --resume when sessionId is set',
+    );
+    assert.equal(claudeRoPayload.argv[resumeIdx + 1], 'claude-sess-prev_42');
+
+    // Polish #2: `cli-ndjson` read-only enforcement across agy, codex, gemini, claude
+    const agyCli = new CliNdjsonAdapter({
+      backendId: 'cli-ndjson:agy',
+      processManager: pm,
+      commandOverride: {
+        command: fakeCli.command,
+        baseArgs: fakeCli.baseArgs,
+        nodeExecutable: fakeCli.nodeExecutable,
+      },
+    });
+    await assert.rejects(
+      () =>
+        agyCli.startTurn(
+          {
+            runId: 'cli-agy-ro-reject',
+            profileId: 'agy-cli',
+            prompt: 'reject ro',
+            workspaceDir: polishDir,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'cli-ndjson:agy',
+              authMode: 'api-key',
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        ),
+      (err: unknown) =>
+        err instanceof HttpError &&
+        err.status === 400 &&
+        err.code === 'READONLY_UNSUPPORTED_FOR_CLI_NDJSON',
+    );
+
+    const codexCli = new CliNdjsonAdapter({
+      backendId: 'cli-ndjson:codex',
+      processManager: pm,
+      commandOverride: {
+        command: fakeCli.command,
+        baseArgs: fakeCli.baseArgs,
+        nodeExecutable: fakeCli.nodeExecutable,
+      },
+    });
+    const codexCliRes = await (
+      await codexCli.startTurn(
+        {
+          runId: 'cli-codex-approval-ro',
+          profileId: 'codex-cli',
+          prompt: 'approval ro',
+          workspaceDir: polishDir,
+          access: 'read-write',
+          target: {
+            kind: 'external',
+            backendId: 'cli-ndjson:codex',
+            authMode: 'api-key',
+            access: 'read-write',
+            sandboxMode: 'workspace-write',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(codexCliRes.status, 'completed', codexCliRes.error);
+    assert.ok(
+      codexCliRes.text?.includes('"--sandbox","read-only"'),
+      `cli-ndjson:codex must map approvalPolicy=read-only to --sandbox read-only, got: ${codexCliRes.text}`,
+    );
+
+    const geminiCli = new CliNdjsonAdapter({
+      backendId: 'cli-ndjson:gemini',
+      processManager: pm,
+      commandOverride: {
+        command: fakeCli.command,
+        baseArgs: fakeCli.baseArgs,
+        nodeExecutable: fakeCli.nodeExecutable,
+      },
+    });
+    const geminiCliRes = await (
+      await geminiCli.startTurn(
+        {
+          runId: 'cli-gemini-ro',
+          profileId: 'gemini-cli',
+          prompt: 'gemini ro',
+          workspaceDir: polishDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'cli-ndjson:gemini',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      )
+    ).done;
+    assert.equal(geminiCliRes.status, 'completed', geminiCliRes.error);
+    assert.ok(
+      geminiCliRes.text?.includes('"--approval-mode","plan"'),
+      `cli-ndjson:gemini must pass --approval-mode plan under read-only, got: ${geminiCliRes.text}`,
+    );
+
+    // Polish #3 + #4 + #5: Cross-chunk tool.output redaction, tool.started/finished summary redaction,
+    // post-startTurn abort re-check, and UNCONFIRMED_PROCESS_EXIT non-cancel SlotLease retention!
+    {
+      const splitWorkspace = path.join(polishDir, 'redact-ws');
+      mkdirSync(splitWorkspace, { recursive: true });
+      const wsMid = Math.floor(splitWorkspace.length / 2);
+      const wsPart1 = splitWorkspace.slice(0, wsMid);
+      const wsPart2 = splitWorkspace.slice(wsMid);
+
+      const redactAdapter: ExternalAgentAdapter = {
+        backendId: 'acp:codex',
+        waitingSlotPolicy: 'release-llm-keep-process',
+        processOwnership: 'per-session',
+        probe: async () => ({
+          backendId: 'acp:codex',
+          available: true,
+          healthy: true,
+          authStatus: 'ready',
+          supportsDynamicModel: false,
+          supportsEffort: false,
+          checkedAt: new Date().toISOString(),
+        }),
+        startTurn: async (req, hooks) => {
+          const done = (async () => {
+            hooks.onStreamEvent?.({
+              type: 'tool.started',
+              toolCallId: 'split-1',
+              toolName: 'exec',
+              inputSummary: `ANTHROPIC_API_KEY=sk-ant-summarysecret123456 at ${splitWorkspace}`,
+            });
+            // Split both an Anthropic secret AND host workspace path across two adjacent chunks!
+            hooks.onStreamEvent?.({
+              type: 'tool.output',
+              toolCallId: 'split-1',
+              chunk: `token=sk-ant-split`,
+            });
+            hooks.onStreamEvent?.({
+              type: 'tool.output',
+              toolCallId: 'split-1',
+              chunk: `secretvalue987654321 path=${wsPart1}`,
+            });
+            hooks.onStreamEvent?.({
+              type: 'tool.output',
+              toolCallId: 'split-1',
+              chunk: `${wsPart2}/file.ts\n`,
+            });
+            hooks.onStreamEvent?.({
+              type: 'tool.finished',
+              toolCallId: 'split-1',
+              toolName: 'exec',
+              ok: true,
+              outputSummary: `wrote sk-ant-finishsecret123456 in ${splitWorkspace}`,
+            });
+            return {
+              runId: req.runId,
+              status: 'completed' as const,
+              text: 'ok',
+            };
+          })();
+          return {
+            runId: req.runId,
+            done,
+            cancel: async () => ({ confirmed: true }),
+          };
+        },
+        dispose: async () => undefined,
+      };
+      const redactDriver = new ExternalAgentWorkerDriver({
+        getAdapter: (id) => (id === 'acp:codex' ? redactAdapter : undefined),
+        toolOutputThrottleMs: 50,
+      });
+      const redactEvents: AdapterStreamEvent[] = [];
+      const rh = await redactDriver.startTurn(
+        {
+          runId: 'polish-redact-1',
+          profileId: 'codex-r',
+          prompt: 'test redaction',
+          workspaceDir: splitWorkspace,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'acp:codex',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        {
+          onStreamEvent: (e) => redactEvents.push(e),
+          requestPermission: async () => 'deny',
+        },
+      );
+      await rh.done;
+
+      const startedEv = redactEvents.find(
+        (e): e is Extract<AdapterStreamEvent, { type: 'tool.started' }> =>
+          e.type === 'tool.started',
+      );
+      const outputEv = redactEvents.find(
+        (e): e is Extract<AdapterStreamEvent, { type: 'tool.output' }> =>
+          e.type === 'tool.output',
+      );
+      const finishedEv = redactEvents.find(
+        (e): e is Extract<AdapterStreamEvent, { type: 'tool.finished' }> =>
+          e.type === 'tool.finished',
+      );
+      assert.ok(startedEv?.inputSummary);
+      assert.ok(!startedEv.inputSummary.includes('sk-ant-summarysecret123456'));
+      assert.ok(!startedEv.inputSummary.includes(splitWorkspace));
+      assert.ok(startedEv.inputSummary.includes('<workspace>'));
+
+      assert.ok(outputEv?.chunk);
+      assert.ok(
+        !outputEv.chunk.includes('sk-ant-splitsecretvalue987654321'),
+        'Cross-chunk secret must be redacted',
+      );
+      assert.ok(
+        outputEv.chunk.includes('[REDACTED_ANTHROPIC_KEY]'),
+        'Cross-chunk Anthropic key must become [REDACTED_ANTHROPIC_KEY]',
+      );
+      assert.ok(
+        !outputEv.chunk.includes(splitWorkspace) &&
+          outputEv.chunk.includes('<workspace>/file.ts'),
+        'Cross-chunk workspace path must be redacted to <workspace>',
+      );
+
+      assert.ok(finishedEv?.outputSummary);
+      assert.ok(
+        !finishedEv.outputSummary.includes('sk-ant-finishsecret123456'),
+      );
+      assert.ok(!finishedEv.outputSummary.includes(splitWorkspace));
+      assert.ok(finishedEv.outputSummary.includes('[REDACTED_ANTHROPIC_KEY]'));
+    }
+
+    // Polish #4 (abort during adapter.startTurn) & #5 (non-cancel UNCONFIRMED_PROCESS_EXIT lease retention)
+    {
+      const scheduler = new WorkerConcurrencyScheduler();
+      const abortCtrl = new AbortController();
+      let postStartCancelCalled = false;
+      const raceAdapter: ExternalAgentAdapter = {
+        backendId: 'acp:agy',
+        waitingSlotPolicy: 'release-llm-keep-process',
+        processOwnership: 'per-session',
+        probe: async () => ({
+          backendId: 'acp:agy',
+          available: true,
+          healthy: true,
+          authStatus: 'ready',
+          supportsDynamicModel: false,
+          supportsEffort: false,
+          checkedAt: new Date().toISOString(),
+        }),
+        startTurn: async (req) => {
+          if (req.runId === 'polish-abort-in-start') {
+            // Abort external signal DURING startTurn() before handle is returned!
+            abortCtrl.abort(new Error('aborted during spawn'));
+            let finish: () => void = () => undefined;
+            const done = new Promise<{
+              readonly runId: string;
+              readonly status: 'aborted';
+            }>((resolve) => {
+              finish = () => resolve({ runId: req.runId, status: 'aborted' });
+            });
+            return {
+              runId: req.runId,
+              done,
+              cancel: async () => {
+                postStartCancelCalled = true;
+                finish();
+                return { confirmed: true };
+              },
+            };
+          }
+          // Non-cancel UNCONFIRMED_PROCESS_EXIT failure retains SlotLease until dispose confirms!
+          let cancelCount = 0;
+          return {
+            runId: req.runId,
+            done: Promise.resolve({
+              runId: req.runId,
+              status: 'failed' as const,
+              error:
+                'UNCONFIRMED_PROCESS_EXIT: ACP subprocess exit was not confirmed after turn completion.',
+            }),
+            cancel: async () => {
+              cancelCount += 1;
+              return { confirmed: cancelCount >= 1 };
+            },
+          };
+        },
+        dispose: async () => undefined,
+      };
+      const driver = new ExternalAgentWorkerDriver({
+        getAdapter: (id) => (id === 'acp:agy' ? raceAdapter : undefined),
+        scheduler,
+        manageConcurrency: true,
+      });
+
+      const hAbort = await driver.startTurn(
+        {
+          runId: 'polish-abort-in-start',
+          profileId: 'agy-race',
+          prompt: 'abort mid-start',
+          workspaceDir: polishDir,
+          access: 'read',
+          signal: abortCtrl.signal,
+          target: {
+            kind: 'external',
+            backendId: 'acp:agy',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      );
+      const rAbort = await hAbort.done;
+      assert.equal(rAbort.status, 'aborted');
+      assert.equal(
+        postStartCancelCalled,
+        true,
+        'Driver must re-check request.signal.aborted immediately after adapter.startTurn()',
+      );
+
+      const hUnconf = await driver.startTurn(
+        {
+          runId: 'polish-unconfirmed-noncancel',
+          profileId: 'agy-unconf',
+          prompt: 'unconfirmed non-cancel',
+          workspaceDir: polishDir,
+          access: 'read',
+          target: {
+            kind: 'external',
+            backendId: 'acp:agy',
+            authMode: 'api-key',
+            access: 'read',
+            sandboxMode: 'read-only',
+            approvalPolicy: 'read-only',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      );
+      const rUnconf = await hUnconf.done;
+      assert.equal(rUnconf.status, 'failed');
+      assert.equal(
+        scheduler.getOccupancySnapshot().globalActive,
+        1,
+        'Non-cancel UNCONFIRMED_PROCESS_EXIT must retain SlotLease until confirmed cleanup (#355 #5)',
+      );
+      await driver.dispose('confirm_unconfirmed_exit');
+      assert.equal(
+        scheduler.getOccupancySnapshot().globalActive,
+        0,
+        'SlotLease must release once dispose() confirms exit',
+      );
+      scheduler.dispose();
+    }
+
+    // Polish #7: Codex bounded `turn/interrupt` timeout + ambiguous `threadId`-only approval fail-closed
+    {
+      const codexAdapter = new CodexAppServerAdapter({
+        processManager: pm,
+        poolMaxProcesses: 1,
+        poolIdleTtlMs: 60_000,
+        cancelGraceMs: 120,
+        commandOverride: {
+          command: fakeCodex.command,
+          baseArgs: fakeCodex.baseArgs,
+          nodeExecutable: fakeCodex.nodeExecutable,
+        },
+      });
+      const codexTarget: ExternalWorkerTargetSpec = {
+        kind: 'external',
+        backendId: 'native:codex-app-server',
+        authMode: 'api-key',
+        access: 'read-write',
+        sandboxMode: 'workspace-write',
+        approvalPolicy: 'host-interactive',
+      };
+      try {
+        // 7a. Ambiguous `threadId`-only approval when 2 turns share the same `threadId` MUST fail closed (`decline`)!
+        let ambigHookCalls = 0;
+        const tLong = await codexAdapter.startTurn(
+          {
+            runId: 'codex-ambig-1',
+            profileId: 'codex',
+            prompt: 'LONG_TURN hold thread',
+            workspaceDir: polishDir,
+            sessionId: 'thr-shared-ambig',
+            access: 'read-write',
+            target: codexTarget,
+          },
+          {
+            requestPermission: async () => {
+              ambigHookCalls += 1;
+              return 'allow-once';
+            },
+          },
+        );
+        await waitForCondition(() => Boolean(tLong.sessionId), 2_000, 15);
+        const tAmbig = await codexAdapter.startTurn(
+          {
+            runId: 'codex-ambig-2',
+            profileId: 'codex',
+            prompt: 'AMBIGUOUS_APPROVAL test',
+            workspaceDir: polishDir,
+            sessionId: 'thr-shared-ambig',
+            access: 'read-write',
+            target: codexTarget,
+          },
+          {
+            requestPermission: async () => {
+              ambigHookCalls += 1;
+              return 'allow-once';
+            },
+          },
+        );
+        const ambigRes = await tAmbig.done;
+        assert.equal(ambigRes.status, 'completed', ambigRes.error);
+        assert.ok(
+          ambigRes.text?.includes('AMBIG_DECISION=decline'),
+          `Ambiguous threadId-only approval must fail-closed with decline, got: ${ambigRes.text}`,
+        );
+        assert.equal(
+          ambigHookCalls,
+          0,
+          'Neither observer requestPermission hook may be called for ambiguous threadId-only approval',
+        );
+        await tLong.cancel('done_ambig');
+        await tLong.done;
+
+        // 7b. Hung `turn/interrupt` (daemon never responds) MUST return `{ confirmed: false }` within bounded time!
+        const tHang = await codexAdapter.startTurn(
+          {
+            runId: 'codex-hang-int',
+            profileId: 'codex',
+            prompt: 'HANG_INTERRUPT test',
+            workspaceDir: polishDir,
+            access: 'read-write',
+            target: codexTarget,
+          },
+          { requestPermission: async () => 'deny' },
+        );
+        await waitForCondition(() => Boolean(tHang.sessionId), 2_000, 15);
+        await new Promise((r) => setTimeout(r, 40));
+        const cancelStart = Date.now();
+        const hangCancel = await tHang.cancel('bounded_timeout');
+        const cancelElapsed = Date.now() - cancelStart;
+        assert.equal(hangCancel.confirmed, false);
+        assert.ok(
+          cancelElapsed < 2_500,
+          `Hung turn/interrupt must time out promptly via cancelGraceMs, took ${cancelElapsed}ms`,
+        );
+        const hangRes = await tHang.done;
+        assert.equal(hangRes.status, 'failed');
+        assert.ok(hangRes.error?.includes('UNCONFIRMED_PROCESS_EXIT'));
+      } finally {
+        await codexAdapter.dispose('polish_codex_done');
+      }
+    }
+
+    // Polish #8: `WorkerService.probeAdaptersPublic()` runs probes concurrently preserving sorted order!
+    {
+      const svcData = path.join(polishDir, 'svc-concurrent-probe');
+      mkdirSync(svcData, { recursive: true });
+      let ws: WorkerSettings = createDefaultWorkerSettings();
+      const roles: ModelSettings = {
+        bunny: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+        planner: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+        worker: { providerId: 'minimax', modelId: 'MiniMax-M2.5' },
+        detail: { inheritWorker: true },
+      };
+      const catalog: RunnableCliModelCatalog = {
+        minimaxSource: 'minimax_api_key',
+        minimaxReady: false,
+        minimaxModels: [],
+        defaultModel: { providerId: 'minimax', modelId: 'MiniMax-M2.7' },
+        providers: [],
+      };
+      const service = new WorkerService({
+        dataDir: svcData,
+        getModelRoles: () => roles,
+        getWorkerSettings: () => ws,
+        persistWorkerSettings: (next) => {
+          ws = next;
+        },
+        getRunnableCliModelCatalog: () => catalog,
+        getLiveRuntimeHost: () => undefined,
+        ensureLiveRuntime: async () => undefined,
+        resolveRuntimeProviderId: (id) => id,
+        registerDefaultExternalAdapters: false,
+      });
+      const makeSlowProbeAdapter = (
+        backendId: ExternalBackendId,
+      ): ExternalAgentAdapter => ({
+        backendId,
+        waitingSlotPolicy: 'release-llm-keep-process',
+        processOwnership: 'per-session',
+        probe: async () => {
+          await new Promise((r) => setTimeout(r, 150));
+          return {
+            backendId,
+            available: true,
+            healthy: true,
+            authStatus: 'ready',
+            supportsDynamicModel: false,
+            supportsEffort: false,
+            checkedAt: new Date().toISOString(),
+          };
+        },
+        startTurn: async () => {
+          throw new Error('unused');
+        },
+        dispose: async () => undefined,
+      });
+      service.registerExternalAdapter(makeSlowProbeAdapter('acp:opencode'));
+      service.registerExternalAdapter(makeSlowProbeAdapter('acp:agy'));
+      service.registerExternalAdapter(makeSlowProbeAdapter('acp:gemini'));
+      try {
+        const t0 = Date.now();
+        const results = await service.probeAdaptersPublic();
+        const elapsed = Date.now() - t0;
+        assert.deepEqual(
+          results.map((r) => r.backendId),
+          ['acp:agy', 'acp:gemini', 'acp:opencode'],
+        );
+        assert.ok(
+          elapsed < 380,
+          `Concurrent probe of 3 x 150ms adapters must complete in parallel (<380ms), took ${elapsed}ms`,
+        );
+      } finally {
+        await service.close();
+      }
+    }
+
+    // Polish #9: `AcpWorkerAdapter` MUST NOT report unapplied requested model as `effectiveModel`
+    // when `-32601` degrades on a backend without `cliModelFlag` (`acp:opencode`)!
+    {
+      const opencodeAdapter = new AcpWorkerAdapter({
+        backendId: 'acp:opencode',
+        processManager: pm,
+        commandOverride: {
+          command: fakeAcp.command,
+          baseArgs: fakeAcp.baseArgs,
+          nodeExecutable: fakeAcp.nodeExecutable,
+          env: { FAKE_ACP_MODE: 'no_config_32601' },
+        },
+      });
+      const ocRes = await (
+        await opencodeAdapter.startTurn(
+          {
+            runId: 'acp-opencode-unapplied-model',
+            profileId: 'opencode-p',
+            prompt: 'test unapplied model',
+            workspaceDir: polishDir,
+            access: 'read',
+            target: {
+              kind: 'external',
+              backendId: 'acp:opencode',
+              authMode: 'api-key',
+              model: {
+                providerId: 'opencode',
+                modelId: 'requested-unapplied-model',
+                effort: 'high',
+              },
+              access: 'read',
+              sandboxMode: 'read-only',
+              approvalPolicy: 'read-only',
+            },
+          },
+          { requestPermission: async () => 'deny' },
+        )
+      ).done;
+      assert.equal(ocRes.status, 'completed', ocRes.error);
+      assert.equal(
+        ocRes.effectiveModel,
+        undefined,
+        'Unapplied requested model on backend without CLI flag must NOT be echoed as effectiveModel (#355 #9)',
+      );
+    }
+  } finally {
+    await pm.disposeAll('polish_done');
+  }
+}
+
 async function main(): Promise<void> {
   scrubInheritedEnvironment();
   enforceZeroTelemetryEnvironment();
@@ -3167,42 +3971,49 @@ async function main(): Promise<void> {
   );
   isolatedGitConfigPath = path.join(tempRoot, 'isolated.gitconfig');
   writeFileSync(isolatedGitConfigPath, '', 'utf8');
+  process.env.GIT_CONFIG_GLOBAL = isolatedGitConfigPath;
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
 
   const acpSdkUrl = resolveAcpSdkModuleUrl();
 
   try {
     await testAcpWorkerAdapterEndToEnd(tempRoot, acpSdkUrl);
     console.log(
-      '[verify:external-workers] 1/6 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit, Claude OAuth rejection)',
+      '[verify:external-workers] 1/7 PASS: AcpWorkerAdapter (@agentclientprotocol/sdk, .cmd shim, banner pre-filter, set_config_option + -32601 degrade, -32000 auth, permissions + timeout + waitingSlotPolicy, session/cancel confirmed exit, Claude OAuth rejection)',
     );
 
     await testCodexAppServerPooledDaemon(tempRoot);
     console.log(
-      '[verify:external-workers] 2/6 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
+      '[verify:external-workers] 2/7 PASS: CodexAppServerAdapter (pooled-daemon reuse, turn/steer, turn/interrupt preserves shared daemon PID, sandbox/approval mapping, idle TTL eviction)',
     );
 
     await testClaudeBareComplianceAndCircuitBreaker(tempRoot);
     console.log(
-      '[verify:external-workers] 3/6 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
+      '[verify:external-workers] 3/7 PASS: ClaudeBareAdapter (--bare mandatory, hard reject local-cli-session, BYOK & cloud IAM, control_request, turn-count circuit breaker, isolated 429 bucket cooldown)',
     );
 
     await testCliNdjsonOneShotAndCancel(tempRoot);
     console.log(
-      '[verify:external-workers] 4/6 PASS: CliNdjsonAdapter (immediate stdin EOF, NDJSON normalization, Claude --bare/OAuth guard, per-run tree-kill cancel)',
+      '[verify:external-workers] 4/7 PASS: CliNdjsonAdapter (immediate stdin EOF, NDJSON normalization, Claude --bare/OAuth guard, per-run tree-kill cancel)',
     );
 
     await testDriverFallbackDiffRedactionAndLeakChecks(tempRoot);
     await testWorkerServiceDefaultAdaptersAndProbeSmoke(tempRoot);
     console.log(
-      '[verify:external-workers] 5/6 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 11-adapter WorkerService wiring & read-only probe smoke)',
+      '[verify:external-workers] 5/7 PASS: ExternalAgentWorkerDriver (tool output throttle/truncation, fallback worktree git diff + path confinement + secret redaction, binary/oversized skip, DTO leak checks, 11-adapter WorkerService wiring & read-only probe smoke)',
     );
 
     await testQaAuditRegressions(tempRoot);
     console.log(
-      '[verify:external-workers] 6/6 PASS: QA audit regressions (unconfirmed cancel lease retention, Codex stdin-close crash recovery + tombstone + cross-turn approval isolation, permission timeout/concurrent lease resume, symlink diff containment, extraArgs privilege blocking + codex trailing -, pool capacity race & neutral CWD)',
+      '[verify:external-workers] 6/7 PASS: QA audit regressions (unconfirmed cancel lease retention, Codex stdin-close crash recovery + tombstone + cross-turn approval isolation, permission timeout/concurrent lease resume, symlink diff containment, extraArgs privilege blocking + codex trailing -, pool capacity race & neutral CWD)',
     );
 
-    console.log('[verify:external-workers] ALL CHECKS PASSED (6/6)');
+    await testMargoPolishRegressions(tempRoot, acpSdkUrl);
+    console.log(
+      '[verify:external-workers] 7/7 PASS: Margo P2/P3 polish regressions (NotebookEdit/MultiEdit/TodoWrite read-only + --resume validation, cli-ndjson read-only guards, cross-chunk + summary redaction, post-start abort & non-cancel unconfirmed-exit lease retention, Codex bounded interrupt timeout & ambiguous threadId fail-closed, concurrent probeAdaptersPublic, unapplied effectiveModel omission)',
+    );
+
+    console.log('[verify:external-workers] ALL CHECKS PASSED (7/7)');
   } finally {
     try {
       rmSync(tempRoot, {

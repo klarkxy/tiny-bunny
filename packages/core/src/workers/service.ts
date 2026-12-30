@@ -242,12 +242,14 @@ export class WorkerService {
   }
 
   /**
-   * Probes all registered external adapters and returns strictly Renderer-safe public DTOs
+   * Probes all registered external adapters concurrently (preserving deterministic order &
+   * per-adapter staleness checks) and returns strictly Renderer-safe public DTOs
    * (`resolvedExecutable` and host paths are stripped unconditionally).
    */
   async probeAdaptersPublic(
     signal?: AbortSignal,
   ): Promise<readonly ExternalWorkerProbePublic[]> {
+    if (signal?.aborted) return [];
     const entries = [...this.externalAdapters.values()]
       .sort((a, b) => a.backendId.localeCompare(b.backendId, 'en'))
       .map((adapter) => ({
@@ -255,49 +257,50 @@ export class WorkerService {
         generation: this.adapterGenerations.get(adapter.backendId) ?? 0,
         seq: ++this.probeSeq,
       }));
-    const results: ExternalWorkerProbePublic[] = [];
+
     let appliedAnyProbeUpdate = false;
-
-    for (const { adapter, generation, seq } of entries) {
-      if (signal?.aborted) break;
-      let publicResult: ExternalWorkerProbePublic;
-      try {
-        const rawProbe = await adapter.probe(signal);
-        publicResult = toPublicExternalWorkerProbe(rawProbe);
-      } catch (error) {
-        publicResult = {
-          backendId: adapter.backendId,
-          available: false,
-          healthy: false,
-          authStatus: 'unknown',
-          supportsDynamicModel: false,
-          supportsEffort: false,
-          reason: classifyPublicProbeErrorReason(error),
-          checkedAt: new Date().toISOString(),
-        };
-      }
-
-      if (signal?.aborted) break;
-      const currentGen = this.adapterGenerations.get(adapter.backendId);
-      const currentAdapter = this.externalAdapters.get(adapter.backendId);
-      const lastSeq = this.lastAppliedProbeSeq.get(adapter.backendId) ?? 0;
-
-      // Drop stale result if the adapter was unregistered or replaced while probing.
-      if (currentAdapter !== adapter || currentGen !== generation) {
-        continue;
-      }
-      if (seq > lastSeq) {
-        this.lastAppliedProbeSeq.set(adapter.backendId, seq);
-        this.lastAdapterProbes.set(adapter.backendId, publicResult);
-        appliedAnyProbeUpdate = true;
-        results.push(publicResult);
-      } else {
-        const newerCached = this.lastAdapterProbes.get(adapter.backendId);
-        if (newerCached) {
-          results.push(newerCached);
+    const settled = await Promise.all(
+      entries.map(async ({ adapter, generation, seq }) => {
+        if (signal?.aborted) return undefined;
+        let publicResult: ExternalWorkerProbePublic;
+        try {
+          const rawProbe = await adapter.probe(signal);
+          publicResult = toPublicExternalWorkerProbe(rawProbe);
+        } catch (error) {
+          publicResult = {
+            backendId: adapter.backendId,
+            available: false,
+            healthy: false,
+            authStatus: 'unknown',
+            supportsDynamicModel: false,
+            supportsEffort: false,
+            reason: classifyPublicProbeErrorReason(error),
+            checkedAt: new Date().toISOString(),
+          };
         }
-      }
-    }
+
+        if (signal?.aborted) return undefined;
+        const currentGen = this.adapterGenerations.get(adapter.backendId);
+        const currentAdapter = this.externalAdapters.get(adapter.backendId);
+        const lastSeq = this.lastAppliedProbeSeq.get(adapter.backendId) ?? 0;
+
+        // Drop stale result if the adapter was unregistered or replaced while probing.
+        if (currentAdapter !== adapter || currentGen !== generation) {
+          return undefined;
+        }
+        if (seq > lastSeq) {
+          this.lastAppliedProbeSeq.set(adapter.backendId, seq);
+          this.lastAdapterProbes.set(adapter.backendId, publicResult);
+          appliedAnyProbeUpdate = true;
+          return publicResult;
+        }
+        return this.lastAdapterProbes.get(adapter.backendId);
+      }),
+    );
+
+    const results = settled.filter(
+      (item): item is ExternalWorkerProbePublic => item !== undefined,
+    );
 
     if (appliedAnyProbeUpdate) {
       await Promise.resolve(this.deps.onProfilesUpdated?.()).catch(

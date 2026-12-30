@@ -67,7 +67,17 @@ export const CLI_NDJSON_DESCRIPTORS: Readonly<
     command: 'agy',
     supportsDynamicModel: true,
     supportsEffort: true,
-    buildArgs: (req) => {
+    buildArgs: (req, effectiveAccess) => {
+      if (
+        effectiveAccess === 'read' ||
+        req.target.approvalPolicy === 'read-only'
+      ) {
+        throw new HttpError(
+          400,
+          'READONLY_UNSUPPORTED_FOR_CLI_NDJSON',
+          'Backend "cli-ndjson:agy" cannot enforce read-only execution in stateless CLI mode; use "acp:agy" instead.',
+        );
+      }
       const args = ['-p', '--output-format', 'stream-json', '--no-server'];
       if (req.target.model?.modelId) {
         args.push('--model', req.target.model.modelId);
@@ -85,7 +95,9 @@ export const CLI_NDJSON_DESCRIPTORS: Readonly<
     supportsEffort: false,
     buildArgs: (req, effectiveAccess) => {
       const sandbox =
-        effectiveAccess === 'read' || req.target.sandboxMode === 'read-only'
+        effectiveAccess === 'read' ||
+        req.target.sandboxMode === 'read-only' ||
+        req.target.approvalPolicy === 'read-only'
           ? 'read-only'
           : 'workspace-write';
       const args = ['exec', '--json', '--sandbox', sandbox];
@@ -116,12 +128,15 @@ export const CLI_NDJSON_DESCRIPTORS: Readonly<
       if (req.target.model?.effort) {
         args.push('--effort', req.target.model.effort);
       }
-      if (effectiveAccess === 'read') {
+      if (
+        effectiveAccess === 'read' ||
+        req.target.approvalPolicy === 'read-only'
+      ) {
         args.push(
           '--permission-mode',
           'plan',
           '--disallowedTools',
-          'Edit,Write,NotebookEdit,Bash',
+          'Edit,Write,NotebookEdit,MultiEdit,TodoWrite,Bash',
         );
       }
       return args;
@@ -132,10 +147,16 @@ export const CLI_NDJSON_DESCRIPTORS: Readonly<
     command: 'gemini',
     supportsDynamicModel: true,
     supportsEffort: false,
-    buildArgs: (req) => {
+    buildArgs: (req, effectiveAccess) => {
       const args = ['-p', '--output-format', 'stream-json'];
       if (req.target.model?.modelId) {
         args.push('-m', req.target.model.modelId);
+      }
+      if (
+        effectiveAccess === 'read' ||
+        req.target.approvalPolicy === 'read-only'
+      ) {
+        args.push('--approval-mode', 'plan');
       }
       return args;
     },
@@ -575,6 +596,9 @@ export class CliNdjsonAdapter implements ExternalAgentAdapter {
       void cancelTurn('signal_aborted');
     };
     request.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (request.signal?.aborted) {
+      void cancelTurn('signal_aborted');
+    }
 
     const done = (async (): Promise<WorkerRunResult> => {
       try {

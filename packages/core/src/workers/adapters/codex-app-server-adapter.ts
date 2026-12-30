@@ -510,8 +510,14 @@ class CodexJsonRpcDaemonClient {
         if (obs.turnId === turnId) return obs;
       }
       if (threadId) {
+        const unassignedMatches: CodexTurnObserver[] = [];
         for (const obs of this.turnsByRunId.values()) {
-          if (obs.threadId === threadId && !obs.turnId) return obs;
+          if (obs.threadId === threadId && !obs.turnId) {
+            unassignedMatches.push(obs);
+          }
+        }
+        if (unassignedMatches.length === 1) {
+          return unassignedMatches[0];
         }
       }
       // NEVER route a mismatched `turnId` to an unrelated turn!
@@ -519,10 +525,17 @@ class CodexJsonRpcDaemonClient {
     }
 
     if (threadId) {
+      // Only route by `threadId` alone when unambiguously matched by exactly ONE observer;
+      // if >1 observer shares `threadId`, fail closed / drop ambiguous frames (#355 #7).
+      const threadMatches: CodexTurnObserver[] = [];
       for (const obs of this.turnsByRunId.values()) {
-        if (obs.threadId === threadId) return obs;
+        if (obs.threadId === threadId) {
+          threadMatches.push(obs);
+        }
       }
-      // NEVER route a mismatched `threadId` to an unrelated turn!
+      if (threadMatches.length === 1) {
+        return threadMatches[0];
+      }
       return undefined;
     }
 
@@ -1285,7 +1298,11 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
     };
 
     let unconfirmedInterrupt = false;
+    let turnStartSent = false;
     let poolTurnReleased = false;
+    let inFlightInterruptPromise:
+      | Promise<{ readonly confirmed: boolean }>
+      | undefined;
     const releasePoolTurnOnce = () => {
       if (poolTurnReleased) return;
       poolTurnReleased = true;
@@ -1319,58 +1336,84 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
       });
     };
 
-    const interruptTurnWithoutKillingDaemon = async (
+    const interruptTurnWithoutKillingDaemon = (
       reason?: string,
     ): Promise<{ readonly confirmed: boolean }> => {
-      cancelRequested = true;
-      if (!turnAbort.signal.aborted) {
-        turnAbort.abort(new Error(reason ?? 'cancelled'));
+      if (inFlightInterruptPromise) {
+        return inFlightInterruptPromise;
       }
-      if (turnSettled && !unconfirmedInterrupt) {
-        return { confirmed: true };
-      }
-      if (!daemonEntry.alive) {
-        unconfirmedInterrupt = false;
-        resolveTurnSettled({ status: 'aborted' });
-        releasePoolTurnOnce();
-        return { confirmed: true };
-      }
-      if (threadId && turnId) {
-        try {
-          await client.request('turn/interrupt', {
-            threadId,
-            turnId,
-          });
-        } catch {
-          // Proceed to wait for turn settlement.
+      const attempt = (async (): Promise<{ readonly confirmed: boolean }> => {
+        cancelRequested = true;
+        if (!turnAbort.signal.aborted) {
+          turnAbort.abort(new Error(reason ?? 'cancelled'));
         }
-      }
-      const settledWithinGrace = await Promise.race([
-        turnSettledPromise.then(() => !unconfirmedInterrupt),
-        new Promise<boolean>((resolve) => {
-          const timer = setTimeout(() => resolve(false), this.cancelGraceMs);
-          timer.unref?.();
-        }),
-      ]);
-      if (settledWithinGrace) {
-        return { confirmed: true };
-      }
-      // NOTE: NEVER kill the shared `codex app-server` PID on single-turn cancel!
-      // Fail closed: resolve `done` as `'failed'`, keep a fail-closed deny-only tombstone
-      // observer for `(threadId, turnId)`, and hold the pool turn reservation until `turn/completed` or daemon exit (#347 #2).
-      unconfirmedInterrupt = true;
-      resolveTurnSettled({
-        status: 'failed',
-        error:
-          'Codex turn/interrupt timed out without confirmed completion; turn remains fail-closed until exit.',
+        if (turnSettled && !unconfirmedInterrupt) {
+          return { confirmed: true };
+        }
+        if (!daemonEntry.alive) {
+          unconfirmedInterrupt = false;
+          resolveTurnSettled({ status: 'aborted' });
+          releasePoolTurnOnce();
+          return { confirmed: true };
+        }
+        if (threadId && turnId) {
+          // Bound `turn/interrupt` RPC with `cancelGraceMs` timeout so an unresponsive daemon
+          // can never hang `cancel()` or `dispose()` (#355 #7).
+          const interruptTimeout = buildTimeoutAbortSignal(
+            undefined,
+            this.cancelGraceMs,
+          );
+          try {
+            await client.request(
+              'turn/interrupt',
+              {
+                threadId,
+                turnId,
+              },
+              interruptTimeout.signal,
+            );
+          } catch {
+            // Proceed to wait for turn settlement.
+          } finally {
+            interruptTimeout.cleanup();
+          }
+        }
+        const settledWithinGrace = await Promise.race([
+          turnSettledPromise.then(() => !unconfirmedInterrupt),
+          new Promise<boolean>((resolve) => {
+            const timer = setTimeout(() => resolve(false), this.cancelGraceMs);
+            timer.unref?.();
+          }),
+        ]);
+        if (settledWithinGrace) {
+          return { confirmed: true };
+        }
+        // NOTE: NEVER kill the shared `codex app-server` PID on single-turn cancel!
+        // Fail closed: resolve `done` as `'failed'`, keep a fail-closed deny-only tombstone
+        // observer for `(threadId, turnId)`, and hold the pool turn reservation until `turn/completed` or daemon exit (#347 #2).
+        unconfirmedInterrupt = true;
+        resolveTurnSettled({
+          status: 'failed',
+          error:
+            'UNCONFIRMED_PROCESS_EXIT: Codex turn/interrupt timed out without confirmed completion; turn remains fail-closed until exit.',
+        });
+        return { confirmed: false };
+      })().finally(() => {
+        if (inFlightInterruptPromise === attempt) {
+          inFlightInterruptPromise = undefined;
+        }
       });
-      return { confirmed: false };
+      inFlightInterruptPromise = attempt;
+      return attempt;
     };
 
     const onExternalAbort = () => {
       void interruptTurnWithoutKillingDaemon('signal_aborted');
     };
     request.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (request.signal?.aborted) {
+      void interruptTurnWithoutKillingDaemon('signal_aborted');
+    }
 
     const done = (async (): Promise<WorkerRunResult> => {
       client.registerTurn(observer);
@@ -1444,6 +1487,7 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
         });
 
         // 2. Start turn.
+        turnStartSent = true;
         const turnStartRes = await client.request<Record<string, unknown>>(
           'turn/start',
           {
@@ -1490,6 +1534,40 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
         };
       } catch (error) {
         if (cancelRequested || turnAbort.signal.aborted) {
+          if (!turnStartSent) {
+            // Cancelled before `turn/start` was ever dispatched: no turn is running on the daemon.
+            resolveTurnSettled({ status: 'aborted' });
+          } else {
+            // `turn/start` was already dispatched; wait for the interrupt outcome before settling
+            // so `done` and `finally` agree on confirmed abort vs unconfirmed tombstone (#355 #7).
+            const pendingInterrupt =
+              inFlightInterruptPromise ??
+              interruptTurnWithoutKillingDaemon('signal_aborted');
+            await pendingInterrupt.catch(() => undefined);
+          }
+          if (unconfirmedInterrupt && daemonEntry.alive) {
+            const unconfirmedErr =
+              'UNCONFIRMED_PROCESS_EXIT: Codex turn/interrupt timed out without confirmed completion; turn remains fail-closed until exit.';
+            safeEmitStream(hooks, {
+              type: 'turn.finished',
+              status: 'failed',
+              ...(accumulatedText.trim()
+                ? { text: accumulatedText.trim() }
+                : {}),
+              error: unconfirmedErr,
+            });
+            return {
+              runId: request.runId,
+              status: 'failed',
+              error: unconfirmedErr,
+              ...(accumulatedText.trim()
+                ? { text: accumulatedText.trim() }
+                : {}),
+              ...(threadId ? { sessionId: threadId } : {}),
+              ...(effectiveModel ? { effectiveModel } : {}),
+              ...(latestUsage ? { usage: latestUsage } : {}),
+            };
+          }
           safeEmitStream(hooks, { type: 'turn.finished', status: 'aborted' });
           return {
             runId: request.runId,
@@ -1531,6 +1609,11 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
         };
       } finally {
         request.signal?.removeEventListener('abort', onExternalAbort);
+        // Wait for any in-flight interrupt outcome before releasing pool reservation so cancels
+        // during `turn/start` keep the deny-only tombstone + reservation if unconfirmed (#355 #7).
+        if (inFlightInterruptPromise) {
+          await inFlightInterruptPromise.catch(() => undefined);
+        }
         if (unconfirmedInterrupt && daemonEntry.alive) {
           installDenyOnlyTombstoneObserver();
         } else {
@@ -1563,11 +1646,23 @@ export class CodexAppServerAdapter implements ExternalAgentAdapter {
             `Cannot steer Codex turn "${request.runId}": turn has not started yet.`,
           );
         }
-        await client.request('turn/steer', {
-          threadId,
-          turnId,
-          input: [{ type: 'text', text }],
-        });
+        const steerTimeout = buildTimeoutAbortSignal(
+          turnAbort.signal,
+          this.cancelGraceMs,
+        );
+        try {
+          await client.request(
+            'turn/steer',
+            {
+              threadId,
+              turnId,
+              input: [{ type: 'text', text }],
+            },
+            steerTimeout.signal,
+          );
+        } finally {
+          steerTimeout.cleanup();
+        }
       },
       cancel: async (reason?: string) => {
         const res = await interruptTurnWithoutKillingDaemon(reason);

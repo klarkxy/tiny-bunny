@@ -40,6 +40,23 @@ import {
 
 export const DEFAULT_CLAUDE_MAX_TURNS = 25;
 
+const SAFE_CLAUDE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u;
+
+function validateClaudeResumeSessionId(
+  rawSessionId: string | undefined,
+): string | undefined {
+  const trimmed = rawSessionId?.trim();
+  if (!trimmed) return undefined;
+  if (!SAFE_CLAUDE_SESSION_ID_RE.test(trimmed)) {
+    throw new HttpError(
+      400,
+      'INVALID_SESSION_ID',
+      `Invalid Claude sessionId "${rawSessionId}": must match ${SAFE_CLAUDE_SESSION_ID_RE.source} and must not start with "-".`,
+    );
+  }
+  return trimmed;
+}
+
 export interface ClaudeBareAdapterOptions {
   readonly processManager: WindowsSafeProcessManager;
   readonly commandOverride?: ExternalCommandOverride;
@@ -226,6 +243,8 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       parsePositiveNumber(request.metadata?.budgetCapUsd) ??
       this.defaultMaxBudgetUsd;
 
+    const resumeSessionId = validateClaudeResumeSessionId(request.sessionId);
+
     const command = this.commandOverride?.command ?? 'claude';
     const baseArgs = this.commandOverride?.baseArgs ?? [];
     const spawnArgs: string[] = [
@@ -239,6 +258,9 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       '--verbose',
     ];
 
+    if (resumeSessionId) {
+      spawnArgs.push('--resume', resumeSessionId);
+    }
     if (request.target.model?.modelId) {
       spawnArgs.push('--model', request.target.model.modelId);
     }
@@ -248,12 +270,15 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
     if (maxBudgetUsd !== undefined) {
       spawnArgs.push('--max-budget-usd', String(maxBudgetUsd));
     }
-    if (effectiveAccess === 'read') {
+    if (
+      effectiveAccess === 'read' ||
+      request.target.approvalPolicy === 'read-only'
+    ) {
       spawnArgs.push(
         '--permission-mode',
         'plan',
         '--disallowedTools',
-        'Edit,Write,NotebookEdit,Bash',
+        'Edit,Write,NotebookEdit,MultiEdit,TodoWrite,Bash',
       );
     }
     for (const extra of validatedExtraArgs) {
@@ -715,15 +740,6 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       },
     });
 
-    // Send initial stream-json user prompt over stdin.
-    writeStdinJson({
-      type: 'user',
-      message: {
-        role: 'user',
-        content: request.prompt,
-      },
-    });
-
     const cancelTurn = async (
       reason?: string,
     ): Promise<{ readonly confirmed: boolean }> => {
@@ -739,6 +755,18 @@ export class ClaudeBareAdapter implements ExternalAgentAdapter {
       void cancelTurn('signal_aborted');
     };
     request.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (request.signal?.aborted) {
+      void cancelTurn('signal_aborted');
+    } else {
+      // Send initial stream-json user prompt over stdin only when not already aborted during spawn.
+      writeStdinJson({
+        type: 'user',
+        message: {
+          role: 'user',
+          content: request.prompt,
+        },
+      });
+    }
 
     const done = (async (): Promise<WorkerRunResult> => {
       try {

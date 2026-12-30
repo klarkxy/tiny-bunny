@@ -40,7 +40,9 @@ export const CLAUDE_FORBIDDEN_OAUTH_ENV_KEYS = [
 ] as const;
 
 export const MUTATING_TOOL_NAME_RE =
-  /^(?:write|edit|multi_edit|patch|apply_patch|bash|shell|exec|run_command|terminal|command|delete|remove|rm|rename|move|mkdir|create_file|write_file|notebook_edit|website_deploy|computer_|git_(?:commit|push|reset|checkout|clean))/iu;
+  /^(?:write|edit|multiedit|todowrite|notebookedit|patch|applypatch|bash|shell|exec|runcommand|terminal|command|delete|remove|rm|rename|move|mkdir|createfile|writefile|editfile|deletefile|websitedeploy|computer|git(?:commit|push|reset|checkout|clean))/iu;
+
+const MUTATING_TOOL_SUFFIX_RE = /(?:write|edit|delete|patch)$/iu;
 
 const MUTATING_TOOL_KINDS = new Set(['edit', 'delete', 'move', 'execute']);
 
@@ -585,6 +587,10 @@ export async function probeExternalCommand(
   };
 }
 
+function normalizeToolIdentifier(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[_-]+/gu, '');
+}
+
 export function isMutatingToolRequest(
   toolName: string,
   toolKind?: string | null,
@@ -593,11 +599,23 @@ export function isMutatingToolRequest(
   if (toolKind && MUTATING_TOOL_KINDS.has(toolKind.toLowerCase())) {
     return true;
   }
-  if (MUTATING_TOOL_NAME_RE.test(toolName.trim())) {
+  const normTool = normalizeToolIdentifier(toolName);
+  if (
+    normTool &&
+    (MUTATING_TOOL_NAME_RE.test(normTool) ||
+      MUTATING_TOOL_SUFFIX_RE.test(normTool))
+  ) {
     return true;
   }
-  if (action && MUTATING_TOOL_NAME_RE.test(action.trim())) {
-    return true;
+  if (action) {
+    const normAction = normalizeToolIdentifier(action);
+    if (
+      normAction &&
+      (MUTATING_TOOL_NAME_RE.test(normAction) ||
+        MUTATING_TOOL_SUFFIX_RE.test(normAction))
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -1210,6 +1228,10 @@ const EXTRA_DIFF_SECRET_PATTERNS: readonly [RegExp, string][] = [
   [
     /(\b(?:PASSWORD|PASSWD|PRIVATE_KEY|SECRET_KEY|CLIENT_SECRET|DATABASE_URL|ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|MINIMAX_API_KEY)\s*[:=]\s*["']?)([^"'\s,;}{]{4,})/giu,
     '$1[REDACTED]',
+  ],
+  [
+    /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{16,}\b/gu,
+    '[REDACTED_OPENAI_KEY]',
   ],
 ];
 

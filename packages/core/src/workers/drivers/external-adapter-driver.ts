@@ -440,11 +440,9 @@ class ToolOutputThrottler {
     }
     if (state.exhausted) return;
 
-    const cleanChunk = redactWorkerText(chunk, {
-      workspaceDir: this.options.workspaceDir,
-      extraSecrets: this.options.extraSecrets,
-    });
-    state.pendingText += cleanChunk;
+    // Accumulate raw chunks and redact the concatenated buffer in `flushTool()` so secrets or
+    // host paths split across adjacent chunks are always caught (#355 #3).
+    state.pendingText += chunk;
 
     if (
       this.options.throttleMs <= 0 ||
@@ -492,13 +490,20 @@ class ToolOutputThrottler {
       return;
     }
 
-    const capped = truncateUtf8Bytes(raw, eventCap);
+    const preBounded = truncateUtf8Bytes(raw, eventCap * 2);
+    const redacted = redactWorkerText(preBounded.text, {
+      workspaceDir: this.options.workspaceDir,
+      extraSecrets: this.options.extraSecrets,
+    });
+    const capped = truncateUtf8Bytes(redacted, eventCap);
     state.emittedBytes += Buffer.byteLength(capped.text, 'utf8');
     const hitToolCap = state.emittedBytes >= this.options.maxBytesPerTool;
     if (hitToolCap) {
       state.exhausted = true;
     }
-    const truncated = Boolean(markTruncated || capped.truncated || hitToolCap);
+    const truncated = Boolean(
+      markTruncated || preBounded.truncated || capped.truncated || hitToolCap,
+    );
 
     this.emit({
       type: 'tool.output',
@@ -867,13 +872,37 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
       requestPermission: wrappedPermission,
       onScheduleEvent: hooks.onScheduleEvent,
       onStreamEvent: (event: AdapterStreamEvent) => {
+        if (event.type === 'tool.started') {
+          safeEmitStream(hooks, {
+            ...event,
+            ...(event.inputSummary !== undefined
+              ? {
+                  inputSummary: redactWorkerText(event.inputSummary, {
+                    workspaceDir: workspaceAbs,
+                    extraSecrets,
+                  }),
+                }
+              : {}),
+          });
+          return;
+        }
         if (event.type === 'tool.output') {
           throttler.push(event.toolCallId, event.chunk, event.truncated);
           return;
         }
         if (event.type === 'tool.finished') {
           throttler.flushTool(event.toolCallId, false);
-          safeEmitStream(hooks, event);
+          safeEmitStream(hooks, {
+            ...event,
+            ...(event.outputSummary !== undefined
+              ? {
+                  outputSummary: redactWorkerText(event.outputSummary, {
+                    workspaceDir: workspaceAbs,
+                    extraSecrets,
+                  }),
+                }
+              : {}),
+          });
           return;
         }
         if (event.type === 'diff.updated') {
@@ -1025,10 +1054,13 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
           });
         }
 
-        // Strict invariant (#347 #1): NEVER mark `exitConfirmed = true` inside `done` when
-        // `cancelRequested` is true — only `cancel()` confirming `{ confirmed: true }` may
-        // authorize releasing `ownedLease`!
-        if (!cancelRequested) {
+        // Strict invariant (#347 #1 & #355 #5): NEVER mark `exitConfirmed = true` inside `done`
+        // when `cancelRequested` is true OR when the adapter explicitly signaled unconfirmed exit —
+        // retain `ownedLease` & `activeTurns` until `cancel()`/`dispose()` confirms exit!
+        const hasUnconfirmedExit =
+          result.status === 'failed' &&
+          Boolean(result.error?.includes('UNCONFIRMED_PROCESS_EXIT'));
+        if (!cancelRequested && !hasUnconfirmedExit) {
           exitConfirmed = true;
         }
         return result;
@@ -1079,6 +1111,10 @@ export class ExternalAgentWorkerDriver implements WorkerDriver {
     request.signal?.addEventListener('abort', onRequestSignalAbort, {
       once: true,
     });
+    // Re-check abort immediately after `adapter.startTurn()` + listener registration (#355 #4).
+    if (request.signal?.aborted) {
+      void cancel('signal_aborted');
+    }
     void done.finally(() => {
       request.signal?.removeEventListener('abort', onRequestSignalAbort);
     });
