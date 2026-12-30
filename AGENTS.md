@@ -87,10 +87,10 @@ NODE_OPTIONS=--max-old-space-size=4096 pnpm run typecheck
 # 6. Build Core, Renderer, and Electron shell
 pnpm run build:all
 
-# 7. Verify production bundle isolation (static), run Electron unit tests, and run Renderer unit tests
+# 7. Verify production bundle isolation (static) and run Electron unit tests
 pnpm run verify:electron-isolation -- --static-only
 pnpm --filter @tiny-bunny/electron test
-# Optional local Renderer unit test suite (Vitest; not currently in CI):
+# Optional local Renderer unit test suite (not currently in CI; resolves `vitest` from workspace `pnpm install --frozen-lockfile`):
 pnpm --filter @tiny-bunny/renderer test
 ```
 

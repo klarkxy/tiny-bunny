@@ -123,7 +123,7 @@ flowchart TB
 
 ### 2.4 `WorkspaceManager`（`workspace-manager.ts`）
 
-- **外部隔离 Git Worktree**：默认根目录为 `<dataDir>/worktrees`（`resolveSafeWorktreeBaseRoot` 校验隔离目录、阻止逃逸到源仓库或 `~/.minimax` 等受保护目录），分支名固定为 `worker/<owner>/<label>`，单工作树元数据原子写入 `.worktree-meta/<sha256-24>.json`（防符号链接/NTFS junction 与路径穿越，并兼容读取遗留 `.worktrees-registry.json`）。
+- **外部隔离 Git Worktree**：默认根目录为 `<dataDir>/worktrees`（`resolveSafeWorktreeBaseRoot` 校验隔离目录、阻止逃逸到源仓库或 `~/.minimax` 等受保护目录），基础分支名为 `worker/<owner>/<label>`（目录或分支冲突时自动追加 6 位随机十六进制后缀 `worker/<owner>/<label>-<hex6>`，创建与清理统一受 `MANAGED_WORKTREE_BRANCH_PATTERN` 与记录元数据校验），单工作树元数据原子写入 `.worktree-meta/<sha256-24>.json`（防符号链接/NTFS junction 与路径穿越，并兼容读取遗留 `.worktrees-registry.json`）。
 - **绝不静默降级**：对非 Git 目录或无提交仓库显式拒绝创建 `'share'` worktree，从不悄悄退回共享写入。
 - **终止与清理严格解耦**：成员 `kill` 或蜂群终止时仅将 `workspaceLifecycle` 置为 `'retained'`；目录与分支清理独立由 `inspectSafety()` + `cleanupWorktree()` 执行——只要检测到脏文件、`unmergedCommits > 0`、检查失败或存在活跃/未确认取消的持有者，默认拒绝删除并安全保留，仅在显式 `force: true` 且持有者确认退出后才强制移除。
 
