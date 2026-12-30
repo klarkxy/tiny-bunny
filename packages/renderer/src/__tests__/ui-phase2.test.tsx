@@ -1,0 +1,1793 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type {
+  CliAccountBridge,
+  CliProviderView,
+  CliSlashCommand,
+  InlineCard,
+  MiniApp,
+  QueuedMessage,
+  Task,
+} from '@tiny-bunny/shared-contract';
+import { act, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FeedRow } from '../Chat';
+import { CliAccountPanel } from '../CliAccountPanel';
+import {
+  AgentConfirmationCard,
+  AgentPlanCard,
+  AgentQueueBar,
+  AgentReasoning,
+  AgentToolCard,
+  parseAssistantReasoning,
+  TextShimmer,
+} from '../components/agent';
+import { CommandPalette } from '../components/CommandPalette';
+import { ConfirmAlertDialog } from '../components/ConfirmAlertDialog';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  PortalContainerProvider,
+} from '../components/ui';
+import { LOCAL_BTW_COMMAND, mergeLocalSlashCommands } from '../lib/btw';
+import { MotionRoot } from '../lib/motion';
+
+class Phase2Node {
+  static readonly ELEMENT_NODE = 1;
+  static readonly TEXT_NODE = 3;
+  static readonly COMMENT_NODE = 8;
+  static readonly DOCUMENT_NODE = 9;
+  static readonly DOCUMENT_FRAGMENT_NODE = 11;
+
+  private _nodeType: number;
+  nodeName: string;
+  private _parentNode: Phase2Node | null = null;
+  childNodes: Phase2Node[] = [];
+  ownerDocument: Phase2Document;
+  listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor(nodeType: number, nodeName: string, doc: Phase2Document) {
+    this._nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = doc;
+  }
+
+  get nodeType(): number {
+    return this._nodeType;
+  }
+
+  set nodeType(v: number) {
+    this._nodeType = v;
+  }
+
+  get parentNode(): Phase2Node | null {
+    return this._parentNode;
+  }
+
+  set parentNode(v: Phase2Node | null) {
+    this._parentNode = v;
+  }
+
+  get parentElement(): Phase2Element | null {
+    return this._parentNode instanceof Phase2Element ? this._parentNode : null;
+  }
+
+  get children(): Phase2Element[] {
+    return this.childNodes.filter(
+      (child): child is Phase2Element => child instanceof Phase2Element,
+    );
+  }
+
+  get firstElementChild(): Phase2Element | null {
+    return this.children[0] ?? null;
+  }
+
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  dispatchEvent(event: {
+    type: string;
+    bubbles?: boolean;
+    cancelable?: boolean;
+    key?: string;
+    code?: string;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+    altKey?: boolean;
+    shiftKey?: boolean;
+    button?: number;
+    pointerType?: string;
+    target?: unknown;
+    currentTarget?: unknown;
+    defaultPrevented?: boolean;
+    preventDefault?: () => void;
+    stopPropagation?: () => void;
+    composedPath?: () => unknown[];
+  }): boolean {
+    let stopped = false;
+    const path: unknown[] = [];
+    let walkNode: Phase2Node | null = this;
+    while (walkNode) {
+      path.push(walkNode);
+      walkNode = walkNode.parentNode;
+    }
+    if (this.ownerDocument?.defaultView) {
+      path.push(this.ownerDocument.defaultView);
+    }
+
+    const evt = {
+      ...event,
+      type: event.type,
+      bubbles: Boolean(event.bubbles),
+      cancelable: Boolean(event.cancelable),
+      key: event.key,
+      code: event.code,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      altKey: event.altKey,
+      shiftKey: event.shiftKey,
+      button: event.button,
+      pointerType: event.pointerType,
+      target: event.target ?? this,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {
+        stopped = true;
+      },
+      composedPath() {
+        return path;
+      },
+    };
+
+    let node: Phase2Node | null = this;
+    while (node && !stopped) {
+      const set = node.listeners.get(evt.type);
+      if (set) {
+        evt.currentTarget = node;
+        for (const listener of [...set]) {
+          listener(evt);
+        }
+      }
+      if (!evt.bubbles) break;
+      node = node.parentNode;
+    }
+
+    if (evt.bubbles && !stopped && this.ownerDocument?.defaultView) {
+      const winListeners = (
+        this.ownerDocument.defaultView as {
+          _listeners?: Map<string, Set<(event: unknown) => void>>;
+        }
+      )._listeners?.get(evt.type);
+      if (winListeners) {
+        evt.currentTarget = this.ownerDocument.defaultView;
+        for (const listener of [...winListeners]) {
+          listener(evt);
+        }
+      }
+    }
+
+    return !evt.defaultPrevented;
+  }
+
+  get isConnected(): boolean {
+    let cur: Phase2Node | null = this;
+    while (cur) {
+      if (cur === this.ownerDocument.body || cur === this.ownerDocument) {
+        return true;
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  get firstChild(): Phase2Node | null {
+    return this.childNodes[0] ?? null;
+  }
+
+  get lastChild(): Phase2Node | null {
+    return this.childNodes[this.childNodes.length - 1] ?? null;
+  }
+
+  get nextSibling(): Phase2Node | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+  }
+
+  get previousSibling(): Phase2Node | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx > 0 ? (this.parentNode.childNodes[idx - 1] ?? null) : null;
+  }
+
+  get nextElementSibling(): Phase2Element | null {
+    let cur = this.nextSibling;
+    while (cur) {
+      if (cur instanceof Phase2Element) return cur;
+      cur = cur.nextSibling;
+    }
+    return null;
+  }
+
+  get previousElementSibling(): Phase2Element | null {
+    let cur = this.previousSibling;
+    while (cur) {
+      if (cur instanceof Phase2Element) return cur;
+      cur = cur.previousSibling;
+    }
+    return null;
+  }
+
+  getRootNode(): Phase2Node {
+    let cur: Phase2Node = this;
+    while (cur.parentNode) cur = cur.parentNode;
+    return cur;
+  }
+
+  appendChild<T extends Phase2Node>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+
+  insertBefore<T extends Phase2Node>(child: T, ref: Phase2Node | null): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    if (!ref) {
+      this.childNodes.push(child);
+      return child;
+    }
+    const idx = this.childNodes.indexOf(ref);
+    if (idx < 0) this.childNodes.push(child);
+    else this.childNodes.splice(idx, 0, child);
+    return child;
+  }
+
+  removeChild<T extends Phase2Node>(child: T): T {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  remove(): void {
+    this.parentNode?.removeChild(this);
+  }
+
+  contains(node: Phase2Node | null): boolean {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  get textContent(): string {
+    return this.childNodes.map((c) => c.textContent).join('');
+  }
+
+  set textContent(value: string) {
+    for (const c of this.childNodes) c.parentNode = null;
+    this.childNodes = [];
+    if (value) {
+      this.appendChild(this.ownerDocument.createTextNode(value));
+    }
+  }
+}
+
+class Phase2Text extends Phase2Node {
+  private _data: string;
+  constructor(data: string, doc: Phase2Document) {
+    super(3, '#text', doc);
+    this._data = data;
+  }
+  get nodeValue(): string {
+    return this._data;
+  }
+  set nodeValue(v: string) {
+    this._data = String(v);
+  }
+  get data(): string {
+    return this._data;
+  }
+  set data(v: string) {
+    this._data = String(v);
+  }
+  override get textContent(): string {
+    return this._data;
+  }
+  override set textContent(v: string) {
+    this._data = String(v);
+  }
+}
+
+function matchesSingleSelector(
+  el: Phase2Element,
+  rawSelector: string,
+): boolean {
+  const selector = rawSelector.trim();
+  if (!selector) return false;
+  if (selector === '*') return true;
+
+  // Handle simple `:not(...)` suffix (e.g. `[cmdk-item=""]:not([aria-disabled="true"])`).
+  const notMatch = /^([^:]*):not\(([^)]+)\)$/u.exec(selector);
+  if (notMatch) {
+    const base = notMatch[1]?.trim() ?? '';
+    const inner = notMatch[2]?.trim() ?? '';
+    if (base && !matchesSingleSelector(el, base)) return false;
+    return !matchesSingleSelector(el, inner);
+  }
+
+  if (selector === ':disabled') {
+    return el.disabled || el.hasAttribute('disabled');
+  }
+
+  let rest = selector;
+  const tagMatch = /^([a-zA-Z][a-zA-Z0-9-]*)/u.exec(rest);
+  if (tagMatch?.[1]) {
+    if (el.tagName !== tagMatch[1].toUpperCase()) return false;
+    rest = rest.slice(tagMatch[1].length);
+  }
+
+  while (rest.length > 0) {
+    if (rest.startsWith('.')) {
+      const m = /^\.([a-zA-Z0-9_-]+)/u.exec(rest);
+      if (!m?.[1]) return false;
+      const classes = el.className.split(/\s+/u).filter(Boolean);
+      if (!classes.includes(m[1])) return false;
+      rest = rest.slice(m[0].length);
+      continue;
+    }
+    if (rest.startsWith('#')) {
+      const m = /^#([a-zA-Z0-9_-]+)/u.exec(rest);
+      if (!m?.[1]) return false;
+      if (el.id !== m[1]) return false;
+      rest = rest.slice(m[0].length);
+      continue;
+    }
+    if (rest.startsWith('[')) {
+      const m = /^\[([a-zA-Z0-9_:-]+)(?:="([^"]*)")?\]/u.exec(rest);
+      if (!m?.[1]) return false;
+      const attrName = m[1];
+      const expected = m[2];
+      if (expected === undefined) {
+        if (!el.hasAttribute(attrName)) return false;
+      } else if (el.getAttribute(attrName) !== expected) {
+        return false;
+      }
+      rest = rest.slice(m[0].length);
+      continue;
+    }
+    return false;
+  }
+
+  return true;
+}
+
+function matchesSelector(el: Phase2Element, selector: string): boolean {
+  const parts = selector
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.some((part) => {
+    const childCombinator = part.split('>').map((s) => s.trim());
+    if (childCombinator.length === 2) {
+      const parentSel = childCombinator[0] ?? '';
+      const childSel = childCombinator[1] ?? '';
+      return (
+        matchesSingleSelector(el, childSel) &&
+        Boolean(
+          el.parentElement &&
+            matchesSingleSelector(el.parentElement, parentSel),
+        )
+      );
+    }
+    return matchesSingleSelector(el, part);
+  });
+}
+
+class Phase2Element extends Phase2Node {
+  tagName: string;
+  namespaceURI: string;
+  attributes = new Map<string, string>();
+  style: Record<string, string> & {
+    setProperty: (prop: string, value: string) => void;
+    getPropertyValue: (prop: string) => string;
+    removeProperty: (prop: string) => void;
+  };
+  value = '';
+  checked = false;
+  disabled = false;
+  hidden = false;
+  open = false;
+  type = '';
+  name = '';
+  form: Phase2Element | null = null;
+  offsetParent: Phase2Element | null = null;
+  offsetHeight = 40;
+  offsetWidth = 320;
+  clientHeight = 400;
+  scrollHeight = 800;
+  scrollTop = 0;
+  selected = false;
+  selectedIndex = 0;
+  focusSpy = vi.fn();
+  scrollIntoViewSpy = vi.fn();
+
+  get localName(): string {
+    return this.tagName.toLowerCase();
+  }
+
+  override get firstElementChild(): Phase2Element | null {
+    return this.children[0] ?? null;
+  }
+
+  override get nextElementSibling(): Phase2Element | null {
+    return super.nextElementSibling;
+  }
+
+  get options(): Phase2Element[] {
+    return findElements(this, (el) => el.tagName === 'OPTION');
+  }
+
+  getElementsByTagName(tag: string): Phase2Element[] {
+    const upper = tag.toUpperCase();
+    return findElements(this, (el) => upper === '*' || el.tagName === upper);
+  }
+
+  constructor(
+    tagName: string,
+    doc: Phase2Document,
+    ns = 'http://www.w3.org/1999/xhtml',
+  ) {
+    super(1, tagName.toUpperCase(), doc);
+    this.tagName = tagName.toUpperCase();
+    this.namespaceURI = ns;
+    const store: Record<string, string> = {};
+    this.style = Object.assign(store, {
+      setProperty(prop: string, val: string) {
+        store[prop] = val;
+      },
+      getPropertyValue(prop: string) {
+        return store[prop] ?? '';
+      },
+      removeProperty(prop: string) {
+        delete store[prop];
+      },
+    });
+  }
+
+  get id(): string {
+    return this.attributes.get('id') ?? '';
+  }
+  set id(v: string) {
+    this.attributes.set('id', String(v));
+  }
+
+  get className(): string {
+    return this.attributes.get('class') ?? '';
+  }
+  set className(v: string) {
+    this.attributes.set('class', String(v));
+  }
+
+  get tabIndex(): number {
+    const raw = this.attributes.get('tabindex');
+    if (raw !== undefined) return Number(raw);
+    if (
+      this.tagName === 'BUTTON' ||
+      this.tagName === 'INPUT' ||
+      this.tagName === 'TEXTAREA' ||
+      this.tagName === 'SELECT' ||
+      this.tagName === 'A'
+    ) {
+      return 0;
+    }
+    return -1;
+  }
+  set tabIndex(v: number) {
+    this.attributes.set('tabindex', String(v));
+  }
+
+  get dataset(): Record<string, string | undefined> {
+    const out: Record<string, string | undefined> = {};
+    for (const [k, v] of this.attributes.entries()) {
+      if (k.startsWith('data-')) {
+        const camel = k
+          .slice(5)
+          .replace(/-([a-z])/gu, (_, ch: string) => ch.toUpperCase());
+        out[camel] = v;
+      }
+    }
+    return out;
+  }
+
+  setAttribute(name: string, value: string): void {
+    const str = String(value);
+    this.attributes.set(name, str);
+    if (name === 'disabled') this.disabled = true;
+    if (name === 'hidden') this.hidden = true;
+    if (name === 'type') this.type = str;
+    if (name === 'name') this.name = str;
+  }
+  setAttributeNS(_ns: string | null, name: string, value: string): void {
+    this.setAttribute(name, value);
+  }
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name);
+  }
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name === 'disabled') this.disabled = false;
+    if (name === 'hidden') this.hidden = false;
+  }
+
+  matches(selector: string): boolean {
+    return matchesSelector(this, selector);
+  }
+
+  closest(selector: string): Phase2Element | null {
+    let cur: Phase2Element | null = this;
+    while (cur) {
+      if (cur.matches(selector)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  querySelector(selector: string): Phase2Element | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+
+  querySelectorAll(selector: string): Phase2Element[] {
+    return findElements(this, (el) => el.matches(selector));
+  }
+
+  getBoundingClientRect() {
+    return {
+      top: 0,
+      left: 0,
+      bottom: this.offsetHeight,
+      right: this.offsetWidth,
+      width: this.offsetWidth,
+      height: this.offsetHeight,
+      x: 0,
+      y: 0,
+      toJSON() {
+        return this;
+      },
+    };
+  }
+
+  checkVisibility(): boolean {
+    return !this.hidden && this.style.display !== 'none';
+  }
+
+  click(): void {
+    if (this.disabled) return;
+    this.focus();
+    this.dispatchEvent({ type: 'pointerdown', bubbles: true, button: 0 });
+    this.dispatchEvent({ type: 'mousedown', bubbles: true, button: 0 });
+    this.dispatchEvent({ type: 'click', bubbles: true, button: 0 });
+  }
+
+  keyDown(
+    key: string,
+    mods: {
+      ctrlKey?: boolean;
+      metaKey?: boolean;
+      altKey?: boolean;
+      shiftKey?: boolean;
+    } = {},
+  ): void {
+    this.dispatchEvent({
+      type: 'keydown',
+      bubbles: true,
+      cancelable: true,
+      key,
+      ...mods,
+    });
+  }
+
+  focus(options?: { preventScroll?: boolean }): void {
+    this.ownerDocument.activeElement = this;
+    this.focusSpy(options);
+    this.dispatchEvent({ type: 'focusin', bubbles: true });
+    this.dispatchEvent({ type: 'focus', bubbles: false });
+  }
+
+  blur(): void {
+    if (this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+    this.dispatchEvent({ type: 'focusout', bubbles: true });
+    this.dispatchEvent({ type: 'blur', bubbles: false });
+  }
+
+  scrollIntoView(options?: unknown): void {
+    this.scrollIntoViewSpy(options);
+  }
+
+  insertAdjacentElement(
+    position: 'beforebegin' | 'afterbegin' | 'beforeend' | 'afterend',
+    element: Phase2Element,
+  ): Phase2Element | null {
+    switch (position) {
+      case 'beforebegin':
+        return this.parentNode
+          ? this.parentNode.insertBefore(element, this)
+          : null;
+      case 'afterbegin':
+        return this.insertBefore(element, this.firstChild);
+      case 'beforeend':
+        return this.appendChild(element);
+      case 'afterend':
+        return this.parentNode
+          ? this.parentNode.insertBefore(element, this.nextSibling)
+          : null;
+    }
+  }
+}
+
+class Phase2Document extends Phase2Node {
+  defaultView: Record<string, unknown>;
+  documentElement: Phase2Element;
+  head: Phase2Element;
+  body: Phase2Element;
+  activeElement: Phase2Element | null = null;
+
+  constructor(win: Record<string, unknown>) {
+    super(9, '#document', null as unknown as Phase2Document);
+    this.ownerDocument = this;
+    this.defaultView = win;
+    this.documentElement = new Phase2Element('html', this);
+    this.head = new Phase2Element('head', this);
+    this.body = new Phase2Element('body', this);
+    this.documentElement.appendChild(this.head);
+    this.documentElement.appendChild(this.body);
+    this.activeElement = this.body;
+  }
+
+  getElementById(id: string): Phase2Element | null {
+    return findElements(this.documentElement, (el) => el.id === id)[0] ?? null;
+  }
+
+  querySelector(selector: string): Phase2Element | null {
+    return this.documentElement.querySelector(selector);
+  }
+
+  querySelectorAll(selector: string): Phase2Element[] {
+    return this.documentElement.querySelectorAll(selector);
+  }
+
+  createElement(tag: string): Phase2Element {
+    return new Phase2Element(tag, this);
+  }
+
+  createElementNS(ns: string, tag: string): Phase2Element {
+    return new Phase2Element(tag, this, ns);
+  }
+
+  createTextNode(text: string): Phase2Text {
+    return new Phase2Text(text, this);
+  }
+
+  createComment(text: string): Phase2Text {
+    const node = new Phase2Text(text, this);
+    node.nodeType = 8;
+    node.nodeName = '#comment';
+    return node;
+  }
+
+  createTreeWalker(
+    root: Phase2Node,
+    _whatToShow: number,
+    filter?: { acceptNode?: (node: Phase2Element) => number },
+  ) {
+    const elements = findElements(root, () => true);
+    let idx = -1;
+    let current: Phase2Element | null = null;
+    return {
+      get currentNode() {
+        return current;
+      },
+      nextNode() {
+        while (idx + 1 < elements.length) {
+          idx += 1;
+          const candidate = elements[idx];
+          if (!candidate) continue;
+          if (!filter?.acceptNode || filter.acceptNode(candidate) === 1) {
+            current = candidate;
+            return candidate;
+          }
+        }
+        return null;
+      },
+    };
+  }
+}
+
+function findElements(
+  root: Phase2Node,
+  predicate: (el: Phase2Element) => boolean,
+): Phase2Element[] {
+  const results: Phase2Element[] = [];
+  const walk = (node: Phase2Node) => {
+    for (const child of node.childNodes) {
+      if (child instanceof Phase2Element) {
+        if (predicate(child)) results.push(child);
+        walk(child);
+      }
+    }
+  };
+  walk(root);
+  return results;
+}
+
+function setInputValue(input: Phase2Element, nextValue: string): void {
+  input.value = nextValue;
+  input.setAttribute('value', nextValue);
+  input.dispatchEvent({ type: 'input', bubbles: true, target: input });
+  input.dispatchEvent({ type: 'change', bubbles: true, target: input });
+}
+
+class MockResizeObserver {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+
+class MockMutationObserver {
+  observe() {}
+  disconnect() {}
+  takeRecords() {
+    return [];
+  }
+}
+
+function must<T>(value: T | null | undefined, label = 'value'): T {
+  if (value === null || value === undefined) {
+    throw new Error(`Expected ${label} to be defined`);
+  }
+  return value;
+}
+
+function DialogHarness({
+  portalLayer,
+  onConfirm,
+}: {
+  readonly portalLayer: HTMLElement;
+  readonly onConfirm: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  return (
+    <PortalContainerProvider container={portalLayer} isDeskMode>
+      <button
+        type="button"
+        data-trigger="open-confirm"
+        onClick={() => setOpen(true)}
+      >
+        删除项目
+      </button>
+      <button
+        type="button"
+        data-trigger="toggle-busy"
+        onClick={() => setBusy((b) => !b)}
+      >
+        切换忙碌
+      </button>
+      <ConfirmAlertDialog
+        open={open}
+        onOpenChange={setOpen}
+        title="确认删除模型来源？"
+        description="删除后本地配置将立即移除。"
+        confirmLabel="确认删除"
+        destructive
+        busy={busy}
+        onConfirm={onConfirm}
+      />
+      <Popover open>
+        <PopoverTrigger asChild>
+          <button type="button">插件</button>
+        </PopoverTrigger>
+        <PopoverContent>
+          <span>临时插件弹层内容</span>
+        </PopoverContent>
+      </Popover>
+      <DropdownMenu open>
+        <DropdownMenuTrigger asChild>
+          <button type="button">停止</button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent>
+          <DropdownMenuGroup>
+            <DropdownMenuItem>停当前</DropdownMenuItem>
+          </DropdownMenuGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </PortalContainerProvider>
+  );
+}
+
+function PaletteHarness({
+  portalLayer,
+  commands,
+  miniapps,
+  onExecSlash,
+  onPrefillSlash,
+  onOpenBoard,
+  onOpenHistory,
+  onChangeTheme,
+  onEnterMiniApp,
+}: {
+  readonly portalLayer: HTMLElement;
+  readonly commands: readonly CliSlashCommand[];
+  readonly miniapps: readonly MiniApp[];
+  readonly onExecSlash: (cmd: CliSlashCommand, args: string) => void;
+  readonly onPrefillSlash: (draft: string) => void;
+  readonly onOpenBoard: (tab: 'tasks' | 'library' | 'miniapps') => void;
+  readonly onOpenHistory: () => void;
+  readonly onChangeTheme: (theme: 'light' | 'dark' | 'system') => void;
+  readonly onEnterMiniApp: (app: MiniApp) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <PortalContainerProvider container={portalLayer} isDeskMode>
+      <CommandPalette
+        open={open}
+        onOpenChange={setOpen}
+        slashCommands={commands}
+        miniapps={miniapps}
+        activeTheme="light"
+        onExecuteSlashCommand={onExecSlash}
+        onPrefillSlashCommand={onPrefillSlash}
+        onNavigateChat={() => {}}
+        onOpenBoard={onOpenBoard}
+        onOpenHistory={onOpenHistory}
+        onOpenUsage={() => {}}
+        onOpenSettings={() => {}}
+        onEnterMiniApp={onEnterMiniApp}
+        onChangeTheme={onChangeTheme}
+      />
+    </PortalContainerProvider>
+  );
+}
+
+describe('UI Phase 2: shadcn/ui Radix primitives, WebContentsView-safe portals, Agentic blocks, and Ctrl+K Command Palette', () => {
+  let prevWindow: unknown;
+  let prevDocument: unknown;
+  let prevNavigator: unknown;
+  let prevNode: unknown;
+  let prevEventTarget: unknown;
+  let prevElement: unknown;
+  let prevHTMLElement: unknown;
+  let prevSVGElement: unknown;
+  let prevNodeFilter: unknown;
+  let prevResizeObserver: unknown;
+  let prevMutationObserver: unknown;
+  let prevGetComputedStyle: unknown;
+  let prevRaf: unknown;
+  let prevCancelRaf: unknown;
+  let prevCustomElements: unknown;
+  let prevActEnv: unknown;
+  let doc: Phase2Document;
+  let win: Record<string, unknown> & {
+    _listeners: Map<string, Set<(event: unknown) => void>>;
+    dispatchWindowKeyDown: (
+      key: string,
+      mods?: {
+        ctrlKey?: boolean;
+        metaKey?: boolean;
+        altKey?: boolean;
+        shiftKey?: boolean;
+      },
+    ) => void;
+  };
+  let container: Phase2Element;
+
+  beforeEach(() => {
+    const g = globalThis as Record<string, unknown>;
+    prevWindow = g.window;
+    prevDocument = g.document;
+    prevNavigator = g.navigator;
+    prevNode = g.Node;
+    prevEventTarget = g.EventTarget;
+    prevElement = g.Element;
+    prevHTMLElement = g.HTMLElement;
+    prevSVGElement = g.SVGElement;
+    prevNodeFilter = g.NodeFilter;
+    prevResizeObserver = g.ResizeObserver;
+    prevMutationObserver = g.MutationObserver;
+    prevGetComputedStyle = g.getComputedStyle;
+    prevRaf = g.requestAnimationFrame;
+    prevCancelRaf = g.cancelAnimationFrame;
+    prevCustomElements = g.customElements;
+    prevActEnv = g.IS_REACT_ACT_ENVIRONMENT;
+
+    const winListeners = new Map<string, Set<(event: unknown) => void>>();
+    const computedStyle = (el: unknown) => {
+      const target = el as Phase2Element | undefined;
+      return {
+        display: target?.hidden ? 'none' : 'block',
+        visibility: 'visible',
+        overflow: 'visible',
+        position: 'static',
+        transform: 'none',
+        animationName: 'none',
+        transitionDuration: '0s',
+        animationDuration: '0s',
+        getPropertyValue: (prop: string) => target?.style[prop] ?? '',
+      };
+    };
+
+    class FakeSelectElement extends Phase2Element {}
+    class FakeInputElement extends Phase2Element {}
+    class FakeIFrameElement extends Phase2Element {}
+
+    win = {
+      _listeners: winListeners,
+      setTimeout,
+      clearTimeout,
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        let set = winListeners.get(type);
+        if (!set) {
+          set = new Set();
+          winListeners.set(type, set);
+        }
+        set.add(listener);
+      },
+      removeEventListener(type: string, listener: (event: unknown) => void) {
+        winListeners.get(type)?.delete(listener);
+      },
+      dispatchWindowKeyDown(key, mods = {}) {
+        const evt = {
+          type: 'keydown',
+          key,
+          ctrlKey: Boolean(mods.ctrlKey),
+          metaKey: Boolean(mods.metaKey),
+          altKey: Boolean(mods.altKey),
+          shiftKey: Boolean(mods.shiftKey),
+          defaultPrevented: false,
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+          stopPropagation() {},
+        };
+        const set = winListeners.get('keydown');
+        if (set) {
+          for (const listener of [...set]) {
+            listener(evt);
+          }
+        }
+      },
+      getComputedStyle: computedStyle,
+      matchMedia: () => ({
+        matches: false,
+        media: '(prefers-color-scheme: dark)',
+        addEventListener() {},
+        removeEventListener() {},
+      }),
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame: () => {},
+      ResizeObserver: MockResizeObserver,
+      MutationObserver: MockMutationObserver,
+      Node: Phase2Node,
+      Element: Phase2Element,
+      HTMLElement: Phase2Element,
+      SVGElement: Phase2Element,
+      HTMLSelectElement: FakeSelectElement,
+      HTMLInputElement: FakeInputElement,
+      HTMLIFrameElement: FakeIFrameElement,
+    };
+
+    doc = new Phase2Document(win);
+    win.document = doc;
+    win.window = win;
+
+    g.window = win;
+    g.document = doc;
+    g.Node = Phase2Node;
+    g.EventTarget = Phase2Node;
+    g.Element = Phase2Element;
+    g.HTMLElement = Phase2Element;
+    g.SVGElement = Phase2Element;
+    g.NodeFilter = {
+      SHOW_ELEMENT: 1,
+      FILTER_ACCEPT: 1,
+      FILTER_REJECT: 2,
+      FILTER_SKIP: 3,
+    };
+    g.ResizeObserver = MockResizeObserver;
+    g.MutationObserver = MockMutationObserver;
+    g.getComputedStyle = computedStyle;
+    g.requestAnimationFrame = win.requestAnimationFrame;
+    g.cancelAnimationFrame = win.cancelAnimationFrame;
+    g.customElements = undefined;
+    g.IS_REACT_ACT_ENVIRONMENT = true;
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { userAgent: 'node' },
+      configurable: true,
+    });
+
+    container = doc.createElement('div');
+    doc.body.appendChild(container);
+  });
+
+  afterEach(() => {
+    const g = globalThis as Record<string, unknown>;
+    g.window = prevWindow;
+    g.document = prevDocument;
+    g.Node = prevNode;
+    g.EventTarget = prevEventTarget;
+    g.Element = prevElement;
+    g.HTMLElement = prevHTMLElement;
+    g.SVGElement = prevSVGElement;
+    g.NodeFilter = prevNodeFilter;
+    g.ResizeObserver = prevResizeObserver;
+    g.MutationObserver = prevMutationObserver;
+    g.getComputedStyle = prevGetComputedStyle;
+    g.requestAnimationFrame = prevRaf;
+    g.cancelAnimationFrame = prevCancelRaf;
+    g.customElements = prevCustomElements;
+    g.IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: prevNavigator,
+        configurable: true,
+      });
+    }
+  });
+
+  it('ships shadcn/ui Radix components.json and keeps WebContentsView-safe desk-rail portal rules intact', () => {
+    const rendererRoot = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../..',
+    );
+    const componentsJson = JSON.parse(
+      readFileSync(resolve(rendererRoot, 'components.json'), 'utf8'),
+    ) as {
+      rsc?: boolean;
+      tailwind?: { css?: string };
+      aliases?: Record<string, string>;
+      iconLibrary?: string;
+    };
+
+    expect(componentsJson.rsc).toBe(false);
+    expect(componentsJson.tailwind?.css).toBe('src/style.css');
+    expect(componentsJson.aliases?.ui).toBe('@/components/ui');
+    expect(componentsJson.iconLibrary).toBe('lucide');
+
+    const css = readFileSync(resolve(rendererRoot, 'src/style.css'), 'utf8');
+    expect(css).toMatch(
+      /main\.desk > \.tb-portal-layer\s*\{\s*width:\s*min\(clamp\(320px,\s*40%,\s*420px\),\s*max\(0px,\s*calc\(100% - 200px\)\)\);/u,
+    );
+    expect(css).not.toMatch(
+      /@media \(max-width:\s*756px\)[\s\S]*?main\.desk > \.tb-portal-layer\s*\{\s*width:\s*100%;/u,
+    );
+    expect(css).toMatch(
+      /@media \(prefers-reduced-motion: no-preference\)[\s\S]*?\.tb-text-shimmer\s*\{/u,
+    );
+
+    // Ensure ad-hoc <details className="plugins"> and manual stop-menu document listeners were removed.
+    const mainSrc = readFileSync(resolve(rendererRoot, 'src/main.tsx'), 'utf8');
+    const chatSrc = readFileSync(resolve(rendererRoot, 'src/Chat.tsx'), 'utf8');
+    expect(mainSrc).not.toContain(
+      '<details key={conversationKey} className="plugins">',
+    );
+    expect(mainSrc).toContain('<PortalContainerProvider');
+    expect(mainSrc).toContain('className="tb-portal-layer"');
+    expect(chatSrc).not.toContain("document.addEventListener('mousedown'");
+    expect(chatSrc).toContain('<DropdownMenu');
+  });
+
+  it('portals ConfirmAlertDialog, Popover, and DropdownMenu into the desk-mode rail container with focus trap, Esc dismiss, and confirm action', async () => {
+    const portalLayer = doc.createElement('div');
+    portalLayer.className = 'tb-portal-layer';
+    doc.body.appendChild(portalLayer);
+
+    const onConfirm = vi.fn();
+
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(
+        <DialogHarness
+          portalLayer={portalLayer as unknown as HTMLElement}
+          onConfirm={onConfirm}
+        />,
+      );
+    });
+
+    // Popover and DropdownMenu content are strictly portaled inside portalLayer (safe from WebContentsView).
+    expect(portalLayer.textContent).toContain('临时插件弹层内容');
+    expect(portalLayer.textContent).toContain('停当前');
+    expect(container.textContent).not.toContain('临时插件弹层内容');
+
+    // Open ConfirmAlertDialog.
+    const openBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-trigger') === 'open-confirm',
+      )[0],
+      'openBtn',
+    );
+    act(() => {
+      openBtn.click();
+    });
+
+    const alertDialog = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      )[0],
+      'alertDialog',
+    );
+    expect(portalLayer.contains(alertDialog)).toBe(true);
+    expect(alertDialog.getAttribute('data-portal-scoped')).toBe('true');
+    expect(alertDialog.getAttribute('data-desk-rail')).toBe('true');
+    expect(alertDialog.className).toContain('absolute');
+    expect(alertDialog.className).not.toContain('fixed');
+    expect(alertDialog.textContent).toContain('确认删除模型来源？');
+    // Focus moved inside the alert dialog (focus trap engaged).
+    expect(doc.activeElement && alertDialog.contains(doc.activeElement)).toBe(
+      true,
+    );
+
+    // Escape dismisses without triggering onConfirm.
+    act(() => {
+      doc.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    });
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      ),
+    ).toHaveLength(0);
+
+    // Re-open, toggle busy=true -> Escape must NOT dismiss while mutation is in flight.
+    act(() => {
+      openBtn.click();
+    });
+    const busyBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-trigger') === 'toggle-busy',
+      )[0],
+      'busyBtn',
+    );
+    act(() => {
+      busyBtn.click();
+    });
+    act(() => {
+      doc.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+    });
+    expect(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      ),
+    ).toHaveLength(1);
+
+    // Clear busy and click confirm action -> invokes onConfirm and closes dialog.
+    act(() => {
+      busyBtn.click();
+    });
+    const confirmBtn = must(
+      findElements(
+        portalLayer,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '确认删除',
+      )[0],
+      'confirmBtn',
+    );
+    act(() => {
+      confirmBtn.click();
+    });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      ),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    act(() => {
+      root.unmount();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+  });
+
+  it('consolidates CLI panel delete confirmations onto ConfirmAlertDialog (CliAccountPanel provider delete)', async () => {
+    const portalLayer = doc.createElement('div');
+    doc.body.appendChild(portalLayer);
+
+    const sampleProvider: CliProviderView = {
+      id: 'custom-openai',
+      name: 'OpenRouter 端点',
+      protocol: 'openai-completions',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      enabled: true,
+      keyConfigured: true,
+      revision: 'rev-1',
+      models: [{ id: 'anthropic/claude-3.5' }],
+    };
+
+    const deleteProvider = vi.fn().mockResolvedValue(undefined);
+    const cliAccount = {
+      getStatus: vi.fn().mockResolvedValue({
+        minimax: {
+          modelSource: 'api_key',
+          apiKeyConfigured: false,
+          apiKeySource: 'none',
+          oauth: { state: 'signed-out' },
+        },
+        codex: { state: 'signed-out' },
+      }),
+      listProviderPresets: vi.fn().mockResolvedValue([]),
+      listProviders: vi.fn().mockResolvedValue([sampleProvider]),
+      listModels: vi.fn().mockResolvedValue([]),
+      getAdvisor: vi.fn().mockResolvedValue({ enabled: false }),
+      deleteProvider,
+    } as unknown as CliAccountBridge;
+
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        <MotionRoot>
+          <PortalContainerProvider
+            container={portalLayer as unknown as HTMLElement}
+          >
+            <CliAccountPanel cliAccount={cliAccount} visible />
+          </PortalContainerProvider>
+        </MotionRoot>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const deleteBtn = must(
+      findElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '删除',
+      )[0],
+      'deleteBtn',
+    );
+    act(() => {
+      deleteBtn.click();
+    });
+
+    const dialog = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'alertdialog',
+      )[0],
+      'providerDeleteDialog',
+    );
+    expect(dialog.textContent).toContain('OpenRouter 端点');
+
+    const confirmBtn = must(
+      findElements(
+        dialog,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '确认删除',
+      )[0],
+      'providerConfirmBtn',
+    );
+    await act(async () => {
+      confirmBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(deleteProvider).toHaveBeenCalledWith('custom-openai', 'rev-1');
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('renders AgentReasoning, AgentToolCard, AgentQueueBar, AgentConfirmationCard, AgentPlanCard, and TextShimmer cleanly', async () => {
+    // 1. parseAssistantReasoning unit coverage
+    expect(parseAssistantReasoning('普通答复', false)).toEqual({
+      reasoning: null,
+      reasoningStreaming: false,
+      content: '普通答复',
+    });
+    expect(
+      parseAssistantReasoning('<think>先检查依赖</think>\n最终结果', false),
+    ).toEqual({
+      reasoning: '先检查依赖',
+      reasoningStreaming: false,
+      content: '最终结果',
+    });
+    expect(parseAssistantReasoning('<thinking>正在推理步骤', true)).toEqual({
+      reasoning: '正在推理步骤',
+      reasoningStreaming: true,
+      content: '',
+    });
+
+    const onEdit = vi.fn().mockResolvedValue(true);
+    const onReorder = vi.fn().mockResolvedValue(undefined);
+    const onDelete = vi.fn().mockResolvedValue(undefined);
+    const onResolve = vi.fn();
+    const onSelectTask = vi.fn();
+
+    const sampleQueue: readonly QueuedMessage[] = [
+      {
+        id: 'q-1',
+        text: '先跑 lint',
+        attachments: [],
+        folders: [],
+        enqueuedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'q-2',
+        text: '再跑 typecheck',
+        attachments: [],
+        folders: [],
+        enqueuedAt: '2026-01-01T00:00:01Z',
+      },
+    ];
+
+    const permissionCard: InlineCard = {
+      id: 'card-perm-1',
+      kind: 'permission',
+      state: 'pending',
+      source: { kind: 'bunny' },
+      requester: 'Worker',
+      target: 'packages/renderer',
+      action: '写入组件文件',
+      reason: '需要更新 UI 原语',
+      items: ['src/components/ui/button.tsx', 'src/components/ui/dialog.tsx'],
+      at: '2026-01-01T00:00:00Z',
+    };
+
+    const sampleTask: Task = {
+      id: 'task-plan-1',
+      title: '落地 UI Phase 2',
+      label: '正在验证组件与无障碍焦点',
+      state: 'running',
+      progress: { done: 3, total: 5, unit: '项' },
+      updatedAt: '2026-01-01T00:00:00Z',
+      spaceName: '前端工作区',
+      artifacts: [{ id: 'art-1', title: '组件清单.md' }],
+      childSessions: [
+        {
+          sessionId: 'session:1111111111111111',
+          title: '搭建 Radix 原语',
+          state: 'completed',
+          updatedAt: '2026-01-01T00:00:00Z',
+          readOnly: true,
+        },
+        {
+          sessionId: 'session:2222222222222222',
+          title: '集成 CommandPalette',
+          state: 'running',
+          updatedAt: '2026-01-01T00:00:01Z',
+          readOnly: true,
+        },
+      ],
+    };
+
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(
+        <MotionRoot>
+          <TextShimmer>微光状态文案</TextShimmer>
+          <AgentReasoning content="正在分析调用栈…" isStreaming />
+          <FeedRow
+            message={{
+              id: 'm-think',
+              kind: 'assistant',
+              phase: 'final',
+              text: '<think>核对 token 映射</think>已完成主题映射。',
+              artifacts: [],
+              at: '2026-01-01T00:00:00Z',
+            }}
+            detail={false}
+            enter={() => {}}
+            libraryById={new Map()}
+            miniappsById={new Map()}
+            tasksById={new Map()}
+            cardsById={new Map()}
+          />
+          <AgentToolCard
+            name="read_file"
+            status="running"
+            summary="读取 packages/renderer/src/style.css"
+            input='{"path":"src/style.css"}'
+            output="ok"
+            defaultOpen
+          />
+          <AgentQueueBar
+            queue={sampleQueue}
+            busy
+            deliveryMode="steer"
+            onEditQueued={onEdit}
+            onReorderQueued={onReorder}
+            onDeleteQueued={onDelete}
+          />
+          <AgentConfirmationCard
+            card={permissionCard}
+            resolve={onResolve}
+            allowAlwaysSupported
+          />
+          <AgentPlanCard
+            task={sampleTask}
+            onSelect={onSelectTask}
+            defaultStepsOpen
+          />
+        </MotionRoot>,
+      );
+    });
+
+    // TextShimmer & AgentReasoning
+    expect(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-slot') === 'text-shimmer',
+      ).length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(container.textContent).toContain('正在分析调用栈…');
+    expect(container.textContent).toContain('已完成主题映射。');
+
+    // AgentToolCard
+    const toolCard = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-slot') === 'agent-tool-card',
+      )[0],
+      'toolCard',
+    );
+    expect(toolCard.getAttribute('data-status')).toBe('running');
+    expect(toolCard.textContent).toContain('read_file');
+    expect(toolCard.textContent).toContain('运行中');
+    expect(toolCard.textContent).toContain('{"path":"src/style.css"}');
+
+    // AgentQueueBar expand, reorder, delete
+    expect(container.textContent).toContain('排队中（2）');
+    expect(container.textContent).toContain('插话模式');
+    const queueToggle = must(
+      findElements(container, (el) =>
+        el.className.includes('queue-strip-toggle'),
+      )[0],
+      'queueToggle',
+    );
+    act(() => {
+      queueToggle.click();
+    });
+    expect(container.textContent).toContain('先跑 lint');
+    expect(container.textContent).toContain('再跑 typecheck');
+
+    const moveDownBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '下移排队消息',
+      )[0],
+      'moveDownBtn',
+    );
+    await act(async () => {
+      moveDownBtn.click();
+      await Promise.resolve();
+    });
+    expect(onReorder).toHaveBeenCalledWith(['q-2', 'q-1']);
+
+    const delQueueBtn = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('aria-label') === '删除排队消息',
+      )[0],
+      'delQueueBtn',
+    );
+    await act(async () => {
+      delQueueBtn.click();
+      await Promise.resolve();
+    });
+    expect(onDelete).toHaveBeenCalledWith('q-1');
+
+    // AgentConfirmationCard shows elevated risk, items, and resolves allowAlways
+    const confCard = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-slot') === 'agent-confirmation-card',
+      )[0],
+      'confCard',
+    );
+    expect(confCard.getAttribute('data-risk')).toBe('elevated');
+    expect(confCard.textContent).toContain('敏感操作');
+    expect(confCard.textContent).toContain('src/components/ui/button.tsx');
+
+    const allowAlwaysBtn = must(
+      findElements(
+        confCard,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === '始终允许',
+      )[0],
+      'allowAlwaysBtn',
+    );
+    act(() => {
+      allowAlwaysBtn.click();
+    });
+    expect(onResolve).toHaveBeenCalledWith('已设为始终允许', {
+      kind: 'permission',
+      reply: 'allow-once',
+      decision: 'allowAlways',
+    });
+
+    // AgentPlanCard displays progress, steps, and opens task detail on click
+    const planCard = must(
+      findElements(
+        container,
+        (el) => el.getAttribute('data-slot') === 'agent-plan-card',
+      )[0],
+      'planCard',
+    );
+    expect(planCard.textContent).toContain('落地 UI Phase 2');
+    expect(planCard.textContent).toContain('3 / 5 项');
+    expect(planCard.textContent).toContain('搭建 Radix 原语');
+    expect(planCard.textContent).toContain('集成 CommandPalette');
+    const planSteps = findElements(
+      planCard,
+      (el) => el.getAttribute('data-slot') === 'agent-plan-step',
+    );
+    expect(planSteps.map((s) => s.getAttribute('data-step-status'))).toEqual([
+      'completed',
+      'running',
+    ]);
+
+    const planTriggerBtn = must(
+      findElements(planCard, (el) => el.tagName === 'BUTTON')[0],
+      'planTriggerBtn',
+    );
+    act(() => {
+      planTriggerBtn.click();
+    });
+    expect(onSelectTask).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('toggles CommandPalette via Ctrl+K/Cmd+K in desk rail, filters with cmdk keyboard navigation, and preserves local:btw vs skill:btw scoping', () => {
+    const portalLayer = doc.createElement('div');
+    portalLayer.className = 'tb-portal-layer';
+    doc.body.appendChild(portalLayer);
+
+    const coreCommands: readonly CliSlashCommand[] = [
+      {
+        id: 'builtin:compact',
+        name: 'compact',
+        aliases: [],
+        source: 'builtin',
+        description: '压缩当前上下文',
+        availability: 'available',
+      },
+      {
+        id: 'builtin:usage',
+        name: 'usage',
+        aliases: ['cost'],
+        source: 'builtin',
+        description: '查看实时 Token 用量',
+        availability: 'available',
+      },
+    ];
+    const skillBtw: CliSlashCommand = {
+      id: 'skill:btw',
+      name: 'btw',
+      aliases: [],
+      source: 'skill',
+      description: '运行自定义技能 btw',
+      availability: 'available',
+    };
+    const miniapps: readonly MiniApp[] = [
+      {
+        id: 'repo-xray',
+        name: 'Repo X-Ray',
+        purpose: '代码仓结构透视',
+        category: 'tool',
+        state: 'stopped',
+      },
+    ];
+
+    const onExecSlash = vi.fn();
+    const onPrefillSlash = vi.fn();
+    const onOpenBoard = vi.fn();
+    const onOpenHistory = vi.fn();
+    const onChangeTheme = vi.fn();
+    const onEnterMiniApp = vi.fn();
+
+    const defaultCommands = mergeLocalSlashCommands(coreCommands, true);
+    expect(defaultCommands.some((c) => c.id === LOCAL_BTW_COMMAND.id)).toBe(
+      true,
+    );
+
+    const root = createRoot(container as unknown as Element);
+    act(() => {
+      root.render(
+        <PaletteHarness
+          portalLayer={portalLayer as unknown as HTMLElement}
+          commands={defaultCommands}
+          miniapps={miniapps}
+          onExecSlash={onExecSlash}
+          onPrefillSlash={onPrefillSlash}
+          onOpenBoard={onOpenBoard}
+          onOpenHistory={onOpenHistory}
+          onChangeTheme={onChangeTheme}
+          onEnterMiniApp={onEnterMiniApp}
+        />,
+      );
+    });
+
+    // Initially closed
+    expect(
+      findElements(portalLayer, (el) => el.getAttribute('role') === 'dialog'),
+    ).toHaveLength(0);
+
+    // Ctrl+K opens CommandPalette inside desk-safe portalLayer
+    act(() => {
+      win.dispatchWindowKeyDown('k', { ctrlKey: true });
+    });
+    const dialog = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'dialog',
+      )[0],
+      'commandDialog',
+    );
+    expect(dialog.getAttribute('data-portal-scoped')).toBe('true');
+    expect(dialog.getAttribute('data-desk-rail')).toBe('true');
+    expect(dialog.className).toContain('absolute');
+
+    // Type "btw" into CommandInput -> cmdk filters to /btw (local:btw)
+    const input = must(
+      findElements(dialog, (el) => el.hasAttribute('cmdk-input'))[0],
+      'cmdkInput',
+    );
+    act(() => {
+      setInputValue(input, 'btw');
+    });
+
+    const visibleItems = findElements(dialog, (el) =>
+      el.hasAttribute('cmdk-item'),
+    );
+    expect(visibleItems).toHaveLength(1);
+    expect(visibleItems[0]?.getAttribute('data-command-id')).toBe('local:btw');
+
+    // Press Enter on cmdk root -> prefills "/btw " without calling executeCommand
+    const cmdkRoot = must(
+      findElements(dialog, (el) => el.hasAttribute('cmdk-root'))[0],
+      'cmdkRoot',
+    );
+    act(() => {
+      cmdkRoot.keyDown('Enter');
+    });
+    expect(onPrefillSlash).toHaveBeenCalledWith('/btw ');
+    expect(onExecSlash).not.toHaveBeenCalled();
+    // Palette closes after selection
+    expect(
+      findElements(portalLayer, (el) => el.getAttribute('role') === 'dialog'),
+    ).toHaveLength(0);
+
+    // Re-open with Cmd+K, filter for dark theme ("夜梅") and select -> calls onChangeTheme('dark')
+    act(() => {
+      win.dispatchWindowKeyDown('k', { metaKey: true });
+    });
+    const dialog2 = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'dialog',
+      )[0],
+      'commandDialog2',
+    );
+    const input2 = must(
+      findElements(dialog2, (el) => el.hasAttribute('cmdk-input'))[0],
+      'cmdkInput2',
+    );
+    act(() => {
+      setInputValue(input2, '夜梅');
+    });
+    const themeItem = must(
+      findElements(
+        dialog2,
+        (el) => el.hasAttribute('cmdk-item') && el.textContent.includes('夜梅'),
+      )[0],
+      'themeItem',
+    );
+    act(() => {
+      themeItem.click();
+    });
+    expect(onChangeTheme).toHaveBeenCalledWith('dark');
+
+    // Now test PR #70 skill:btw preservation: catalog with user skill:btw must NOT hijack to local:btw
+    onPrefillSlash.mockClear();
+    onExecSlash.mockClear();
+    const skillCommands = mergeLocalSlashCommands(
+      [...coreCommands, skillBtw],
+      true,
+    );
+    expect(skillCommands.some((c) => c.id === 'local:btw')).toBe(false);
+
+    act(() => {
+      root.render(
+        <PaletteHarness
+          portalLayer={portalLayer as unknown as HTMLElement}
+          commands={skillCommands}
+          miniapps={miniapps}
+          onExecSlash={onExecSlash}
+          onPrefillSlash={onPrefillSlash}
+          onOpenBoard={onOpenBoard}
+          onOpenHistory={onOpenHistory}
+          onChangeTheme={onChangeTheme}
+          onEnterMiniApp={onEnterMiniApp}
+        />,
+      );
+    });
+    act(() => {
+      win.dispatchWindowKeyDown('k', { ctrlKey: true });
+    });
+    const dialog3 = must(
+      findElements(
+        portalLayer,
+        (el) => el.getAttribute('role') === 'dialog',
+      )[0],
+      'commandDialog3',
+    );
+    const input3 = must(
+      findElements(dialog3, (el) => el.hasAttribute('cmdk-input'))[0],
+      'cmdkInput3',
+    );
+    act(() => {
+      setInputValue(input3, 'btw');
+    });
+    const skillBtwItem = must(
+      findElements(
+        dialog3,
+        (el) => el.getAttribute('data-command-id') === 'skill:btw',
+      )[0],
+      'skillBtwItem',
+    );
+    act(() => {
+      skillBtwItem.click();
+    });
+    expect(onPrefillSlash).not.toHaveBeenCalled();
+    expect(onExecSlash).toHaveBeenCalledWith(skillBtw, '');
+
+    act(() => {
+      root.unmount();
+    });
+  });
+});

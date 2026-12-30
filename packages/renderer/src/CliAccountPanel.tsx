@@ -36,6 +36,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
 import { MotionSwitchPill } from './lib/motion';
 
 const PROTOCOL_LABELS: Record<CliProviderProtocol, string> = {
@@ -1514,7 +1515,6 @@ export function CliAccountPanel({
             {providers.map((provider) => {
               const fbKey = providerFeedbackKey(provider.id, provider.revision);
               const fb = testFeedback[fbKey];
-              const confirmingDelete = confirmDeleteId === provider.id;
               return (
                 <div key={provider.id} className="provider-item">
                   <div className="provider-item-head">
@@ -1564,35 +1564,14 @@ export function CliAccountPanel({
                     >
                       编辑
                     </button>
-                    {confirmingDelete ? (
-                      <>
-                        <button
-                          type="button"
-                          className="mini-btn primary-soft"
-                          disabled={editorBusy}
-                          onClick={() => void handleDeleteProvider(provider)}
-                        >
-                          确认删除
-                        </button>
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          disabled={editorBusy}
-                          onClick={() => setConfirmDeleteId(undefined)}
-                        >
-                          取消
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        className="mini-btn"
-                        disabled={editorBusy}
-                        onClick={() => setConfirmDeleteId(provider.id)}
-                      >
-                        删除
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      disabled={editorBusy}
+                      onClick={() => setConfirmDeleteId(provider.id)}
+                    >
+                      删除
+                    </button>
                   </div>
                 </div>
               );
@@ -2136,6 +2115,35 @@ export function CliAccountPanel({
           </>
         )}
       </div>
+
+      {(() => {
+        const deleteTarget = confirmDeleteId
+          ? providers.find((p) => p.id === confirmDeleteId)
+          : undefined;
+        return (
+          <ConfirmAlertDialog
+            open={Boolean(deleteTarget)}
+            onOpenChange={(open) => {
+              if (!open) setConfirmDeleteId(undefined);
+            }}
+            title="确认删除模型来源？"
+            description={
+              deleteTarget
+                ? `将移除自定义模型来源「${deleteTarget.name}」及其本地密钥配置，此操作不可撤销。`
+                : ''
+            }
+            confirmLabel="确认删除"
+            destructive
+            busy={editorBusy}
+            onConfirm={() => {
+              if (deleteTarget) {
+                return handleDeleteProvider(deleteTarget);
+              }
+              return undefined;
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

@@ -2084,6 +2084,15 @@
     z-index: 40;
   }
 
+  .tb-portal-layer {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 50;
+  }
+
   main.expanded > .tb-toaster-layer {
     width: min(460px, 48%);
   }
@@ -2093,6 +2102,19 @@
      clip underneath the native right-side WebContentsView at any width. */
   main.desk > .tb-toaster-layer {
     width: min(clamp(320px, 40%, 420px), max(0px, calc(100% - 200px)));
+  }
+
+  /* In desk mode, Radix Portals (AlertDialog, Popover, DropdownMenu, Select,
+     Tooltip, CommandDialog) stay strictly within the unoccluded left rail at
+     every viewport width so the native right-side WebContentsView never clips
+     or covers dialogs and popovers. */
+  main.desk > .tb-portal-layer {
+    width: min(clamp(320px, 40%, 420px), max(0px, calc(100% - 200px)));
+  }
+
+  .tb-text-shimmer {
+    display: inline-block;
+    color: var(--muted);
   }
 
   .tb-sonner-toaster {
@@ -2180,6 +2202,32 @@
       from {
         opacity: 0.35;
         transform: translateY(4px);
+      }
+    }
+
+    .tb-text-shimmer {
+      background-image: linear-gradient(
+        90deg,
+        var(--muted) 0%,
+        var(--muted) 34%,
+        var(--rose) 50%,
+        var(--muted) 66%,
+        var(--muted) 100%
+      );
+      background-size: 240% 100%;
+      background-position: 100% 0;
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      animation: tb-shimmer var(--tb-shimmer-duration, 2.1s) linear infinite;
+    }
+
+    @keyframes tb-shimmer {
+      from {
+        background-position: 100% 0;
+      }
+      to {
+        background-position: -100% 0;
       }
     }
   }

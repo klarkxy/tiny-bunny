@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
 
 const VIOLATION_OP_LABELS: Record<CliSandboxViolation['operation'], string> = {
   delete_denied: '拦截删除',
@@ -924,7 +925,6 @@ export function CliSecurityPanel({
         ) : (
           <div className="provider-list">
             {rulesData.rules.map((rule) => {
-              const confirmingDelete = confirmDeleteRuleId === rule.id;
               const folderLabel =
                 rule.target.kind === 'folder'
                   ? (folderNameById.get(rule.target.folderId) ??
@@ -957,35 +957,14 @@ export function CliSecurityPanel({
                       >
                         编辑
                       </button>
-                      {confirmingDelete ? (
-                        <>
-                          <button
-                            type="button"
-                            className="mini-btn primary-soft"
-                            disabled={ruleBusy}
-                            onClick={() => void handleDeleteRule(rule)}
-                          >
-                            确认删除
-                          </button>
-                          <button
-                            type="button"
-                            className="mini-btn"
-                            disabled={ruleBusy}
-                            onClick={() => setConfirmDeleteRuleId(undefined)}
-                          >
-                            取消
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          disabled={ruleBusy}
-                          onClick={() => setConfirmDeleteRuleId(rule.id)}
-                        >
-                          <Trash2 size={12} /> 删除
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={ruleBusy}
+                        onClick={() => setConfirmDeleteRuleId(rule.id)}
+                      >
+                        <Trash2 size={12} /> 删除
+                      </button>
                     </div>
                   )}
                 </div>
@@ -1173,8 +1152,6 @@ export function CliSecurityPanel({
                 const shortTag = grant.folder.id
                   .replace(/^folder-/u, '')
                   .slice(0, 6);
-                const confirmingUpgrade =
-                  confirmUpgradeFolderId === grant.folder.id;
                 return (
                   <div className="provider-item" key={grant.folder.id}>
                     <div className="provider-item-head">
@@ -1191,42 +1168,16 @@ export function CliSecurityPanel({
                     <div className="account-actions">
                       {onUpdateFolderAccess &&
                         (grant.access === 'read' ? (
-                          confirmingUpgrade ? (
-                            <>
-                              <button
-                                type="button"
-                                className="mini-btn primary-soft"
-                                disabled={folderBusy}
-                                onClick={() =>
-                                  void handleChangeFolderAccess(
-                                    grant,
-                                    'read-write',
-                                  )
-                                }
-                              >
-                                确认升级读写
-                              </button>
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                disabled={folderBusy}
-                                onClick={() => setConfirmUpgradeFolderId(null)}
-                              >
-                                取消
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              disabled={folderBusy}
-                              onClick={() =>
-                                setConfirmUpgradeFolderId(grant.folder.id)
-                              }
-                            >
-                              升级为读写
-                            </button>
-                          )
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            disabled={folderBusy}
+                            onClick={() =>
+                              setConfirmUpgradeFolderId(grant.folder.id)
+                            }
+                          >
+                            升级为读写
+                          </button>
                         ) : (
                           <button
                             type="button"
@@ -1531,6 +1482,61 @@ export function CliSecurityPanel({
           </details>
         )}
       </div>
+
+      {(() => {
+        const ruleTarget = confirmDeleteRuleId
+          ? rulesData.rules.find((r) => r.id === confirmDeleteRuleId)
+          : undefined;
+        const folderTarget = confirmUpgradeFolderId
+          ? authorizedFolders.find(
+              (f) => f.folder.id === confirmUpgradeFolderId,
+            )
+          : undefined;
+        return (
+          <>
+            <ConfirmAlertDialog
+              open={Boolean(ruleTarget)}
+              onOpenChange={(open) => {
+                if (!open) setConfirmDeleteRuleId(undefined);
+              }}
+              title="确认删除权限规则？"
+              description={
+                ruleTarget
+                  ? `将删除针对「${ruleTarget.target.toolName}」的持久化权限规则（${EFFECT_LABELS[ruleTarget.effect]}）。`
+                  : ''
+              }
+              confirmLabel="确认删除"
+              destructive
+              busy={ruleBusy}
+              onConfirm={() => {
+                if (ruleTarget) return handleDeleteRule(ruleTarget);
+                return undefined;
+              }}
+            />
+            <ConfirmAlertDialog
+              open={Boolean(folderTarget)}
+              onOpenChange={(open) => {
+                if (!open) setConfirmUpgradeFolderId(null);
+              }}
+              title="确认升级为读写授权？"
+              description={
+                folderTarget
+                  ? `升级后，Bunny 与后台任务将可以在「@${folderTarget.folder.name}」中直接修改文件。`
+                  : ''
+              }
+              confirmLabel="确认升级读写"
+              destructive={false}
+              busy={folderBusy}
+              onConfirm={() => {
+                if (folderTarget) {
+                  return handleChangeFolderAccess(folderTarget, 'read-write');
+                }
+                return undefined;
+              }}
+            />
+          </>
+        );
+      })()}
     </div>
   );
 }

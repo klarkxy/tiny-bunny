@@ -40,6 +40,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { ConfirmAlertDialog } from './components/ConfirmAlertDialog';
 import { MotionSwitchPill } from './lib/motion';
 
 export type ExtensionsTab = 'mcp' | 'plugins' | 'skills';
@@ -1429,7 +1430,6 @@ export function CliExtensionsPanel({
                     attempt?.state === 'authorizing'
                       ? attempt.state
                       : server.auth;
-                  const confirmingDelete = confirmDeleteMcpId === server.id;
                   return (
                     <div key={server.id} className="provider-item">
                       <div className="provider-item-head">
@@ -1527,35 +1527,14 @@ export function CliExtensionsPanel({
                             >
                               <Pencil size={12} /> 编辑
                             </button>
-                            {confirmingDelete ? (
-                              <>
-                                <button
-                                  type="button"
-                                  className="mini-btn primary-soft"
-                                  disabled={Boolean(mcpBusyId)}
-                                  onClick={() => void handleDeleteMcp(server)}
-                                >
-                                  确认删除
-                                </button>
-                                <button
-                                  type="button"
-                                  className="mini-btn"
-                                  disabled={Boolean(mcpBusyId)}
-                                  onClick={() => setConfirmDeleteMcpId(null)}
-                                >
-                                  取消
-                                </button>
-                              </>
-                            ) : (
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                disabled={Boolean(mcpBusyId)}
-                                onClick={() => setConfirmDeleteMcpId(server.id)}
-                              >
-                                <Trash2 size={12} /> 删除
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              disabled={Boolean(mcpBusyId)}
+                              onClick={() => setConfirmDeleteMcpId(server.id)}
+                            >
+                              <Trash2 size={12} /> 删除
+                            </button>
                           </>
                         )}
                       </div>
@@ -1768,7 +1747,6 @@ export function CliExtensionsPanel({
                   .map((plugin) => {
                     const anyPluginBusy = Boolean(pluginBusyId);
                     const enabled = plugin.state === 'enabled';
-                    const confirming = confirmUninstallId === plugin.id;
                     return (
                       <div
                         key={`${plugin.source}:${plugin.id}`}
@@ -1819,37 +1797,14 @@ export function CliExtensionsPanel({
                             </span>
                           </label>
                           <div className="account-actions ml-auto">
-                            {confirming ? (
-                              <>
-                                <button
-                                  type="button"
-                                  className="mini-btn primary-soft"
-                                  disabled={anyPluginBusy}
-                                  onClick={() =>
-                                    void handleUninstallPlugin(plugin)
-                                  }
-                                >
-                                  确认卸载
-                                </button>
-                                <button
-                                  type="button"
-                                  className="mini-btn"
-                                  disabled={anyPluginBusy}
-                                  onClick={() => setConfirmUninstallId(null)}
-                                >
-                                  取消
-                                </button>
-                              </>
-                            ) : (
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                disabled={anyPluginBusy}
-                                onClick={() => setConfirmUninstallId(plugin.id)}
-                              >
-                                <Trash2 size={12} /> 卸载
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              disabled={anyPluginBusy}
+                              onClick={() => setConfirmUninstallId(plugin.id)}
+                            >
+                              <Trash2 size={12} /> 卸载
+                            </button>
                           </div>
                         </div>
                       </div>
@@ -2188,6 +2143,57 @@ export function CliExtensionsPanel({
           </div>
         </>
       )}
+
+      {(() => {
+        const mcpTarget = confirmDeleteMcpId
+          ? mcpServers.find((s) => s.id === confirmDeleteMcpId)
+          : undefined;
+        const pluginTarget = confirmUninstallId
+          ? installedPlugins.find((p) => p.id === confirmUninstallId)
+          : undefined;
+        return (
+          <>
+            <ConfirmAlertDialog
+              open={Boolean(mcpTarget)}
+              onOpenChange={(open) => {
+                if (!open) setConfirmDeleteMcpId(null);
+              }}
+              title="确认删除外部工具？"
+              description={
+                mcpTarget
+                  ? `将移除 MCP 外部工具「${mcpTarget.name}」的配置与授权状态。`
+                  : ''
+              }
+              confirmLabel="确认删除"
+              destructive
+              busy={Boolean(mcpBusyId)}
+              onConfirm={() => {
+                if (mcpTarget) return handleDeleteMcp(mcpTarget);
+                return undefined;
+              }}
+            />
+            <ConfirmAlertDialog
+              open={Boolean(pluginTarget)}
+              onOpenChange={(open) => {
+                if (!open) setConfirmUninstallId(null);
+              }}
+              title="确认卸载插件？"
+              description={
+                pluginTarget
+                  ? `将卸载「${pluginTarget.name}」${pluginTarget.hasMiniApp ? '及其附带的小程序' : ''}，不会删除已归档的成果文件。`
+                  : ''
+              }
+              confirmLabel="确认卸载"
+              destructive
+              busy={Boolean(pluginBusyId)}
+              onConfirm={() => {
+                if (pluginTarget) return handleUninstallPlugin(pluginTarget);
+                return undefined;
+              }}
+            />
+          </>
+        );
+      })()}
     </div>
   );
 }
