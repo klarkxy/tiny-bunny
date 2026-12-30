@@ -1,12 +1,19 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+} from 'node:fs';
 import path from 'node:path';
 import {
   assertSafeIsolatedDataDir,
   canonicalizePathWithExistingAncestor,
   isSameOrSubpath,
 } from '../data-dir.js';
+import { writeJsonAtomic } from '../fs/atomic-write.js';
 import { HttpError } from '../server/validation.js';
 
 export type ManagedWorkspaceKind = 'inherit' | 'share';
@@ -58,6 +65,63 @@ const MAIN_REPO_FORBIDDEN_WIN = 'H:\\Code\\tiny-bunny';
 const VALID_GIT_HEX_REV_PATTERN = /^[0-9a-f]{7,64}$/iu;
 const MANAGED_WORKTREE_BRANCH_PATTERN =
   /^worker\/[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9_-]*$/u;
+const WORKTREE_REGISTRY_FILENAME = '.worktrees-registry.json';
+
+const GIT_REPO_SELECTION_ENV_KEYS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_PREFIX',
+] as const;
+
+interface TrackedWorktreeRecord {
+  readonly path: string;
+  readonly repoRoot: string;
+  readonly branch: string;
+  readonly baseRevision: string;
+  readonly createdAt: string;
+}
+
+interface WorktreeRegistryFile {
+  readonly schemaVersion: 1;
+  readonly worktrees: readonly TrackedWorktreeRecord[];
+}
+
+interface PorcelainWorktreeEntry {
+  readonly worktreePath: string;
+  readonly head?: string;
+  readonly branch?: string;
+  readonly detached: boolean;
+  readonly prunable: boolean;
+}
+
+function normalizePathForCompare(rawPath: string): string {
+  const canonical = canonicalizePathWithExistingAncestor(rawPath);
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+function pathsEqual(a: string, b: string): boolean {
+  return normalizePathForCompare(a) === normalizePathForCompare(b);
+}
+
+function buildSanitizedGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of GIT_REPO_SELECTION_ENV_KEYS) {
+    delete env[key];
+    if (process.platform === 'win32') {
+      const lower = key.toLowerCase();
+      for (const existing of Object.keys(env)) {
+        if (existing.toLowerCase() === lower) {
+          delete env[existing];
+        }
+      }
+    }
+  }
+  return env;
+}
 
 function assertValidGitBaseRevision(raw: string): string {
   const trimmed = raw.trim();
@@ -90,6 +154,7 @@ function runGit(
   try {
     const stdout = execFileSync('git', args, {
       cwd,
+      env: buildSanitizedGitEnv(),
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -115,6 +180,57 @@ function runGit(
           : (err.message ?? 'git failed');
     return { ok: false, stdout, stderr };
   }
+}
+
+function listGitWorktreesPorcelain(repoRoot: string): {
+  readonly ok: boolean;
+  readonly entries: readonly PorcelainWorktreeEntry[];
+  readonly stderr: string;
+} {
+  const res = runGit(repoRoot, ['worktree', 'list', '--porcelain']);
+  if (!res.ok) {
+    return { ok: false, entries: [], stderr: res.stderr };
+  }
+  const entries: PorcelainWorktreeEntry[] = [];
+  const blocks = res.stdout
+    .split(/\r?\n\r?\n/u)
+    .map((b) => b.trim())
+    .filter(Boolean);
+  for (const block of blocks) {
+    let worktreePath: string | undefined;
+    let head: string | undefined;
+    let branch: string | undefined;
+    let detached = false;
+    let prunable = false;
+    for (const line of block.split(/\r?\n/u)) {
+      if (line.startsWith('worktree ')) {
+        worktreePath = canonicalizePathWithExistingAncestor(
+          line.slice('worktree '.length).trim(),
+        );
+      } else if (line.startsWith('HEAD ')) {
+        head = line.slice('HEAD '.length).trim();
+      } else if (line.startsWith('branch ')) {
+        const ref = line.slice('branch '.length).trim();
+        branch = ref.startsWith('refs/heads/')
+          ? ref.slice('refs/heads/'.length)
+          : ref;
+      } else if (line === 'detached') {
+        detached = true;
+      } else if (line.startsWith('prunable')) {
+        prunable = true;
+      }
+    }
+    if (worktreePath) {
+      entries.push({
+        worktreePath,
+        ...(head ? { head } : {}),
+        ...(branch ? { branch } : {}),
+        detached,
+        prunable,
+      });
+    }
+  }
+  return { ok: true, entries, stderr: '' };
 }
 
 function assertNoPathTraversalToken(raw: string, field: string): string {
@@ -145,17 +261,22 @@ function sanitizeSlug(raw: string, maxLen: number): string {
   const slug = raw
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/gu, '-')
-    .replace(/^-+|-+$/gu, '')
-    .slice(0, maxLen);
-  return slug || 'worker';
+    .replace(/^[-_]+|[-_]+$/gu, '')
+    .slice(0, maxLen)
+    .replace(/^[-_]+|[-_]+$/gu, '');
+  if (!slug || !/^[a-z0-9]/u.test(slug)) {
+    return 'worker';
+  }
+  return slug;
 }
 
 export function resolveSafeWorktreeBaseRoot(
   options: WorkspaceManagerOptions,
 ): string {
   const safeDataDir = assertSafeIsolatedDataDir(options.dataDir);
-  const candidate = options.worktreeBaseRoot?.trim()
-    ? options.worktreeBaseRoot.trim()
+  const explicitOverride = options.worktreeBaseRoot?.trim();
+  const candidate = explicitOverride
+    ? explicitOverride
     : path.join(safeDataDir, 'worktrees');
   if (candidate.includes('\0')) {
     throw new HttpError(
@@ -165,6 +286,16 @@ export function resolveSafeWorktreeBaseRoot(
     );
   }
   const resolved = canonicalizePathWithExistingAncestor(candidate);
+  // Enforce full protected-directory isolation on the resolved worktree root itself
+  // (protects `~/.minimax` and protected repo roots even through symlinks or explicit overrides).
+  assertSafeIsolatedDataDir(resolved);
+  if (!explicitOverride && !isSameOrSubpath(resolved, safeDataDir)) {
+    throw new HttpError(
+      400,
+      'FORBIDDEN_WORKTREE_ROOT',
+      `Default worktree root "${candidate}" resolved outside isolated dataDir "${safeDataDir}" (${resolved}).`,
+    );
+  }
   if (
     process.platform === 'win32' &&
     isSameOrSubpath(resolved, MAIN_REPO_FORBIDDEN_WIN)
@@ -215,10 +346,87 @@ export function inspectGitWorkspace(dirPath: string): GitWorkspaceInfo {
  * - Enforces path-traversal and containment guards on every create/inspect/cleanup call.
  */
 export class WorkspaceManager {
+  private readonly options: WorkspaceManagerOptions;
   private readonly baseRoot: string;
+  private readonly registryPath: string;
 
   constructor(options: WorkspaceManagerOptions) {
+    this.options = options;
     this.baseRoot = resolveSafeWorktreeBaseRoot(options);
+    this.registryPath = path.join(this.baseRoot, WORKTREE_REGISTRY_FILENAME);
+  }
+
+  private assertBaseRootUnchanged(): void {
+    const current = resolveSafeWorktreeBaseRoot(this.options);
+    if (!pathsEqual(current, this.baseRoot)) {
+      throw new HttpError(
+        400,
+        'FORBIDDEN_WORKTREE_ROOT',
+        `Managed worktree root changed unexpectedly from "${this.baseRoot}" to "${current}".`,
+      );
+    }
+  }
+
+  private readTrackedWorktrees(): TrackedWorktreeRecord[] {
+    if (!existsSync(this.registryPath)) return [];
+    try {
+      const parsed = JSON.parse(
+        readFileSync(this.registryPath, 'utf8'),
+      ) as Partial<WorktreeRegistryFile>;
+      if (!Array.isArray(parsed.worktrees)) return [];
+      return parsed.worktrees.filter(
+        (entry): entry is TrackedWorktreeRecord =>
+          Boolean(entry) &&
+          typeof entry.path === 'string' &&
+          entry.path.trim().length > 0 &&
+          typeof entry.repoRoot === 'string' &&
+          entry.repoRoot.trim().length > 0 &&
+          typeof entry.branch === 'string' &&
+          MANAGED_WORKTREE_BRANCH_PATTERN.test(entry.branch.trim()) &&
+          typeof entry.baseRevision === 'string' &&
+          VALID_GIT_HEX_REV_PATTERN.test(entry.baseRevision.trim()) &&
+          typeof entry.createdAt === 'string',
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  private writeTrackedWorktrees(
+    records: readonly TrackedWorktreeRecord[],
+  ): void {
+    const payload: WorktreeRegistryFile = {
+      schemaVersion: 1,
+      worktrees: records,
+    };
+    writeJsonAtomic(this.registryPath, payload);
+  }
+
+  private getTrackedRecord(
+    worktreePath: string,
+  ): TrackedWorktreeRecord | undefined {
+    return this.readTrackedWorktrees().find((entry) =>
+      pathsEqual(entry.path, worktreePath),
+    );
+  }
+
+  private upsertTrackedRecord(record: TrackedWorktreeRecord): void {
+    const existing = this.readTrackedWorktrees().filter(
+      (entry) => !pathsEqual(entry.path, record.path),
+    );
+    existing.push(record);
+    this.writeTrackedWorktrees(existing);
+  }
+
+  private removeTrackedRecord(worktreePath: string): void {
+    if (!existsSync(this.registryPath)) return;
+    const existing = this.readTrackedWorktrees();
+    const filtered = existing.filter(
+      (entry) => !pathsEqual(entry.path, worktreePath),
+    );
+    if (filtered.length !== existing.length) {
+      this.writeTrackedWorktrees(filtered);
+    }
   }
 
   getWorktreeBaseRoot(): string {
@@ -285,6 +493,7 @@ export class WorkspaceManager {
       );
     }
 
+    this.assertBaseRootUnchanged();
     mkdirSync(this.baseRoot, { recursive: true });
 
     const shortOwner = sanitizeSlug(ownerToken, 12);
@@ -314,6 +523,9 @@ export class WorkspaceManager {
         branchName = `worker/${shortOwner}/${shortLabel}-${suffix}`;
       }
     }
+
+    // Enforce identical managed-branch naming invariant across create and cleanup.
+    branchName = assertManagedWorktreeBranch(branchName);
 
     const resolvedTarget = this.assertPathInsideWorktreeRoot(candidateDir);
     if (isSameOrSubpath(resolvedTarget, git.repoRoot)) {
@@ -349,6 +561,14 @@ export class WorkspaceManager {
         `Failed to create Git worktree at "${resolvedTarget}": ${added.stderr}`,
       );
     }
+
+    this.upsertTrackedRecord({
+      path: resolvedTarget,
+      repoRoot: git.repoRoot,
+      branch: branchName,
+      baseRevision: git.headRevision,
+      createdAt: new Date().toISOString(),
+    });
 
     return {
       kind: 'share',
@@ -414,26 +634,43 @@ export class WorkspaceManager {
     }
     const dirty = !status.ok || status.stdout.length > 0;
 
-    let unmergedCommits = 0;
+    const tracked = this.getTrackedRecord(resolved);
+    const candidateBaseRevs = new Set<string>();
     if (input.baseRevision) {
-      const validBase = assertValidGitBaseRevision(input.baseRevision);
-      const ahead = runGit(resolved, [
-        'rev-list',
-        '--count',
-        `${validBase}..HEAD`,
-      ]);
-      if (!ahead.ok) {
-        inspectionFailed = true;
-        inspectionErrors.push(
-          `git rev-list failed (${ahead.stderr || 'unknown error'})`,
-        );
-      } else {
-        const parsed = Number.parseInt(ahead.stdout, 10);
-        if (!Number.isFinite(parsed) || parsed < 0) {
+      candidateBaseRevs.add(assertValidGitBaseRevision(input.baseRevision));
+    }
+    if (tracked?.baseRevision) {
+      candidateBaseRevs.add(tracked.baseRevision);
+    }
+
+    let unmergedCommits = 0;
+    if (candidateBaseRevs.size === 0) {
+      // Fail closed: without a trusted baseRevision, commit reachability (especially detached HEAD)
+      // cannot be proven safe for non-force cleanup.
+      inspectionFailed = true;
+      inspectionErrors.push(
+        'missing trusted baseRevision to verify commit reachability',
+      );
+    } else {
+      for (const validBase of candidateBaseRevs) {
+        const ahead = runGit(resolved, [
+          'rev-list',
+          '--count',
+          `${validBase}..HEAD`,
+        ]);
+        if (!ahead.ok) {
           inspectionFailed = true;
-          inspectionErrors.push('git rev-list returned non-numeric count');
+          inspectionErrors.push(
+            `git rev-list failed (${ahead.stderr || 'unknown error'})`,
+          );
         } else {
-          unmergedCommits = parsed;
+          const parsed = Number.parseInt(ahead.stdout, 10);
+          if (!Number.isFinite(parsed) || parsed < 0) {
+            inspectionFailed = true;
+            inspectionErrors.push('git rev-list returned non-numeric count');
+          } else if (parsed > unmergedCommits) {
+            unmergedCommits = parsed;
+          }
         }
       }
     }
@@ -462,7 +699,7 @@ export class WorkspaceManager {
 
     return {
       exists,
-      dirty,
+      dirty: dirty || inspectionFailed,
       unmergedCommits,
       ...(inspectionFailed ? { inspectionFailed: true } : {}),
       ...(retainReason ? { retainReason } : {}),
@@ -472,6 +709,8 @@ export class WorkspaceManager {
 
   /**
    * Explicitly removes an isolated worktree once no active owner holds it.
+   * Verifies worktree & branch ownership against tracked creation metadata and
+   * `git worktree list --porcelain` before removing any worktree or deleting any branch.
    * Refuses deletion when dirty, unmerged commits, or failed Git inspection exist unless `force: true` is explicitly passed.
    */
   cleanupWorktree(input: {
@@ -509,7 +748,93 @@ export class WorkspaceManager {
       ? assertValidGitBaseRevision(input.baseRevision)
       : undefined;
 
+    this.assertBaseRootUnchanged();
     const resolvedTarget = this.assertPathInsideWorktreeRoot(input.path);
+    const sourceGit = inspectGitWorkspace(input.sourcePath);
+    if (!sourceGit.isGit || !sourceGit.repoRoot) {
+      throw new HttpError(
+        400,
+        'WORKSPACE_NOT_GIT',
+        `Cannot clean up worktree "${resolvedTarget}": "${input.sourcePath}" is not a valid Git repository.`,
+      );
+    }
+    const repoRoot = sourceGit.repoRoot;
+    const trackedRecord = this.getTrackedRecord(resolvedTarget);
+
+    if (trackedRecord && !pathsEqual(trackedRecord.repoRoot, repoRoot)) {
+      throw new HttpError(
+        409,
+        'WORKSPACE_OWNERSHIP_MISMATCH',
+        `Refusing cleanup of "${resolvedTarget}": tracked source repo "${trackedRecord.repoRoot}" does not match "${repoRoot}".`,
+      );
+    }
+    if (
+      validatedBranch &&
+      trackedRecord &&
+      trackedRecord.branch !== validatedBranch
+    ) {
+      throw new HttpError(
+        409,
+        'WORKSPACE_OWNERSHIP_MISMATCH',
+        `Refusing to delete branch "${validatedBranch}": worktree "${resolvedTarget}" owns branch "${trackedRecord.branch}".`,
+      );
+    }
+
+    const porcelain = listGitWorktreesPorcelain(repoRoot);
+    if (!porcelain.ok) {
+      throw new HttpError(
+        500,
+        'WORKTREE_INSPECT_FAILED',
+        `Failed to inspect Git worktrees for "${repoRoot}": ${porcelain.stderr}`,
+      );
+    }
+    const porcelainEntry = porcelain.entries.find((entry) =>
+      pathsEqual(entry.worktreePath, resolvedTarget),
+    );
+    const targetExists = existsSync(resolvedTarget);
+
+    if (targetExists) {
+      if (!porcelainEntry) {
+        throw new HttpError(
+          409,
+          'WORKSPACE_OWNERSHIP_MISMATCH',
+          `Refusing cleanup of "${resolvedTarget}": path is not a registered Git worktree of "${repoRoot}".`,
+        );
+      }
+      if (validatedBranch) {
+        const matchesCheckedOutBranch =
+          porcelainEntry.branch === validatedBranch;
+        const matchesDetachedTrackedBranch =
+          porcelainEntry.detached && trackedRecord?.branch === validatedBranch;
+        if (!matchesCheckedOutBranch && !matchesDetachedTrackedBranch) {
+          throw new HttpError(
+            409,
+            'WORKSPACE_OWNERSHIP_MISMATCH',
+            `Refusing to delete branch "${validatedBranch}": worktree "${resolvedTarget}" is currently bound to ${
+              porcelainEntry.branch
+                ? `branch "${porcelainEntry.branch}"`
+                : 'detached HEAD without matching tracked branch ownership'
+            }.`,
+          );
+        }
+      }
+    } else if (validatedBranch) {
+      const provenByTracked =
+        trackedRecord !== undefined &&
+        pathsEqual(trackedRecord.repoRoot, repoRoot) &&
+        trackedRecord.branch === validatedBranch;
+      const provenByPorcelain =
+        porcelainEntry !== undefined &&
+        porcelainEntry.branch === validatedBranch;
+      if (!provenByTracked && !provenByPorcelain) {
+        throw new HttpError(
+          409,
+          'WORKSPACE_OWNERSHIP_MISMATCH',
+          `Refusing to delete branch "${validatedBranch}": missing worktree "${resolvedTarget}" has no verified ownership binding to that branch in "${repoRoot}".`,
+        );
+      }
+    }
+
     const safety = this.inspectSafety({
       kind: input.kind,
       path: resolvedTarget,
@@ -529,10 +854,42 @@ export class WorkspaceManager {
       );
     }
 
-    const sourceGit = inspectGitWorkspace(input.sourcePath);
-    const repoRoot = sourceGit.repoRoot ?? input.sourcePath;
+    // If directory already vanished on disk, still verify the owned branch has no unmerged commits
+    // before deleting it in non-force mode.
+    if (!targetExists && validatedBranch && !input.force) {
+      const branchRefExists = runGit(repoRoot, [
+        'show-ref',
+        '--verify',
+        '--quiet',
+        `refs/heads/${validatedBranch}`,
+      ]).ok;
+      if (branchRefExists) {
+        const effectiveBase =
+          validatedBaseRevision ?? trackedRecord?.baseRevision;
+        if (!effectiveBase) {
+          throw new HttpError(
+            409,
+            'WORKSPACE_HAS_UNMERGED_WORK',
+            `Refusing to delete branch "${validatedBranch}" without a trusted baseRevision to verify commit reachability.`,
+          );
+        }
+        const ahead = runGit(repoRoot, [
+          'rev-list',
+          '--count',
+          `${effectiveBase}..refs/heads/${validatedBranch}`,
+        ]);
+        const count = ahead.ok ? Number.parseInt(ahead.stdout, 10) : Number.NaN;
+        if (!ahead.ok || !Number.isFinite(count) || count > 0) {
+          throw new HttpError(
+            409,
+            'WORKSPACE_HAS_UNMERGED_WORK',
+            `Refusing to delete branch "${validatedBranch}": branch still contains unmerged or unverified commits.`,
+          );
+        }
+      }
+    }
 
-    if (existsSync(resolvedTarget)) {
+    if (targetExists) {
       const removeArgs = input.force
         ? ['worktree', 'remove', '--force', '--', resolvedTarget]
         : ['worktree', 'remove', '--', resolvedTarget];
@@ -544,19 +901,42 @@ export class WorkspaceManager {
           `Failed to remove Git worktree "${resolvedTarget}": ${removed.stderr}`,
         );
       }
-    } else if (sourceGit.isGit) {
-      runGit(repoRoot, ['worktree', 'prune']);
+    } else {
+      const pruned = runGit(repoRoot, ['worktree', 'prune']);
+      if (!pruned.ok) {
+        throw new HttpError(
+          500,
+          'WORKTREE_CLEANUP_FAILED',
+          `Failed to prune missing Git worktree "${resolvedTarget}": ${pruned.stderr}`,
+        );
+      }
     }
 
-    if (validatedBranch && sourceGit.isGit) {
-      runGit(repoRoot, [
-        'branch',
-        input.force ? '-D' : '-d',
-        '--',
-        validatedBranch,
-      ]);
+    if (validatedBranch) {
+      const branchStillExists = runGit(repoRoot, [
+        'show-ref',
+        '--verify',
+        '--quiet',
+        `refs/heads/${validatedBranch}`,
+      ]).ok;
+      if (branchStillExists) {
+        const branchDel = runGit(repoRoot, [
+          'branch',
+          input.force ? '-D' : '-d',
+          '--',
+          validatedBranch,
+        ]);
+        if (!branchDel.ok) {
+          throw new HttpError(
+            500,
+            'WORKTREE_BRANCH_CLEANUP_FAILED',
+            `Removed worktree "${resolvedTarget}", but failed to delete branch "${validatedBranch}": ${branchDel.stderr}`,
+          );
+        }
+      }
     }
 
+    this.removeTrackedRecord(resolvedTarget);
     return { removed: true, lifecycle: 'cleaned' };
   }
 

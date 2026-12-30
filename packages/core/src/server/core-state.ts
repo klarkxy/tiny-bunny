@@ -95,6 +95,7 @@ import type {
   MiniApp,
   ModelRef,
   PermissionCard,
+  PermissionReply,
   PermissionResponse,
   PluginSelection,
   Question,
@@ -149,6 +150,7 @@ import type {
   TinyBunnyRuntimeConfig,
   TinyBunnyRuntimeHost,
 } from '../runtime-host.js';
+import type { WorkerPermissionRequest } from '../workers/contracts.js';
 import { WorkerService } from '../workers/service.js';
 import {
   type AuthorizedArtifactOpenResult,
@@ -1285,7 +1287,15 @@ export class TinyBunnyCoreEngine {
   private readonly runtimeReplyBridgeOverride?: RuntimeReplyBridge;
   private readonly runtimeLifecycleBridgeOverride?: RuntimeLifecycleBridge;
   private readonly hostToolContributor?: CreateLocalRuntimeHostOptions['hostToolContributor'];
-  private readonly cancellingTaskIds = new Set<string>();
+  private readonly cancellingTaskOverlays = new Map<string, string>();
+  private readonly workerSessionPermissionHandlers = new Map<
+    string,
+    (
+      request: WorkerPermissionRequest,
+      signal?: AbortSignal,
+    ) => Promise<PermissionReply>
+  >();
+  private lastWorkerCatalogSummary: string | undefined;
   private readonly offlineTurnDelayMs: number;
   private readonly turnOverConfirmationTtlMs: number;
 
@@ -1898,6 +1908,8 @@ export class TinyBunnyCoreEngine {
       persistWorkerSettings: (next) => {
         this.settings.setWorkerSettings(next);
       },
+      updateWorkerSettings: (updater) =>
+        this.settings.updateWorkerSettings(updater),
       getRunnableCliModelCatalog: () =>
         this.cliAccount.getRunnableCliModelCatalog(),
       getLiveRuntimeHost: () => this.runtimeHost,
@@ -1906,15 +1918,25 @@ export class TinyBunnyCoreEngine {
         const trimmed = providerId.trim();
         return trimmed === 'minimax_api' ? 'minimax' : trimmed;
       },
+      bindSessionPermissionHandler: (sessionId, handler) =>
+        this.bindWorkerSessionPermissionHandler(sessionId, handler),
       onProfilesUpdated: async () => {
         if (this.runtimeHost) {
-          await this.runtimeHost
-            .syncCapabilityCatalog(undefined, {
-              workerProfilesSummary: this.workers.renderAgentsMdSummary(),
-            })
-            .catch(() => undefined);
+          await this.syncWorkerCapabilityCatalog(this.runtimeHost).catch(
+            () => undefined,
+          );
         }
       },
+    });
+    this.settings.setOnSettingsReloaded((reloaded) => {
+      if (reloaded.workers) {
+        this.workers.syncConcurrencyFromSettings(reloaded.workers.concurrency);
+      }
+      if (this.runtimeHost) {
+        void this.syncWorkerCapabilityCatalog(this.runtimeHost).catch(
+          () => undefined,
+        );
+      }
     });
     this.events = new CoreEventLog(this.dataDir, {
       ...(options.maxRetainedEvents !== undefined
@@ -3376,6 +3398,43 @@ export class TinyBunnyCoreEngine {
         typeof payload.reason === 'string' && payload.reason.trim()
           ? payload.reason.trim()
           : undefined;
+
+      // Intercept permission requests belonging to an active Unified Worker session and route
+      // EXCLUSIVELY through the worker's scoped permission gate (never via generic Bunny cards).
+      const workerPermissionHandler = sessionId
+        ? this.workerSessionPermissionHandlers.get(sessionId)
+        : undefined;
+      if (workerPermissionHandler) {
+        let decision: PermissionReply = 'deny';
+        try {
+          const reply = await workerPermissionHandler({
+            requestId,
+            toolName,
+            target,
+            action: toolName,
+            ...(reason ? { reason } : {}),
+            ...(ruleContents.length > 1 ? { items: ruleContents } : {}),
+          });
+          decision = reply === 'allow-once' ? 'allow-once' : 'deny';
+        } catch {
+          decision = 'deny';
+        }
+        const bridge = this.getActiveReplyBridge();
+        if (bridge) {
+          await bridge
+            .replyPermission({
+              name: agentName,
+              requestId,
+              reply:
+                decision === 'allow-once'
+                  ? RuntimePermissionReply.AllowOnce
+                  : RuntimePermissionReply.Deny,
+            })
+            .catch(() => undefined);
+        }
+        return;
+      }
+
       const createdAtMs =
         typeof payload.createdAt === 'number' ? payload.createdAt : Date.now();
       const source = this.resolveRuntimeSource(sessionId);
@@ -3893,6 +3952,9 @@ export class TinyBunnyCoreEngine {
       ),
     });
     if (!options.force && fingerprint === this.lastAppDetailsSyncFingerprint) {
+      // Even when MiniApp details are unchanged, refresh AGENTS.md if planner/bunny models,
+      // credentials, routing policy, or external adapter health changed the worker catalog summary.
+      await this.syncWorkerCapabilityCatalog(host).catch(() => undefined);
       return;
     }
 
@@ -3939,12 +4001,70 @@ export class TinyBunnyCoreEngine {
         ? { defaultWorkspaceDir: this.defaultWorkspaceDir }
         : {}),
     });
-    await host
-      .syncCapabilityCatalog(undefined, {
-        workerProfilesSummary: this.workers.renderAgentsMdSummary(),
-      })
-      .catch(() => undefined);
+    await this.syncWorkerCapabilityCatalog(host, { force: true }).catch(
+      () => undefined,
+    );
     this.lastAppDetailsSyncFingerprint = fingerprint;
+  }
+
+  private bindWorkerSessionPermissionHandler(
+    sessionId: string,
+    handler: (
+      request: WorkerPermissionRequest,
+      signal?: AbortSignal,
+    ) => Promise<PermissionReply>,
+  ): () => void {
+    const cleanId = sessionId.trim();
+    this.workerSessionPermissionHandlers.set(cleanId, handler);
+    return () => {
+      if (this.workerSessionPermissionHandlers.get(cleanId) === handler) {
+        this.workerSessionPermissionHandlers.delete(cleanId);
+      }
+    };
+  }
+
+  private async syncWorkerCapabilityCatalog(
+    host: TinyBunnyRuntimeHost,
+    options?: { readonly force?: boolean },
+  ): Promise<void> {
+    const summary = this.workers.renderAgentsMdSummary();
+    if (!options?.force && summary === this.lastWorkerCatalogSummary) {
+      return;
+    }
+    await host.syncCapabilityCatalog(undefined, {
+      workerProfilesSummary: summary,
+    });
+    this.lastWorkerCatalogSummary = summary;
+  }
+
+  private projectTaskForClient(task: Task): Task {
+    const cancellingAt = this.cancellingTaskOverlays.get(task.id);
+    if (
+      cancellingAt &&
+      (task.state === 'running' ||
+        task.state === 'queued' ||
+        task.state === 'waiting')
+    ) {
+      return {
+        ...task,
+        state: 'running',
+        label: '正在停止…',
+        canStop: false,
+        updatedAt: cancellingAt,
+      };
+    }
+    return task;
+  }
+
+  private syncNativeBunnyOccupancyMirror(): void {
+    const activeNativeCount = this.state.board.tasks.filter(
+      (t) =>
+        !t.stateUnknown && (t.state === 'running' || t.state === 'waiting'),
+    ).length;
+    this.workers.scheduler.setExternalOccupancy(
+      'native-bunny',
+      activeNativeCount > 0 ? { global: activeNativeCount } : {},
+    );
   }
 
   private recordBunnyProjectedRuntimeIds(input: {
@@ -5221,14 +5341,7 @@ export class TinyBunnyCoreEngine {
         }
       }
 
-      const activeNativeCount = this.state.board.tasks.filter(
-        (t) =>
-          !t.stateUnknown && (t.state === 'running' || t.state === 'waiting'),
-      ).length;
-      this.workers.scheduler.setExternalOccupancy(
-        'native-bunny',
-        activeNativeCount > 0 ? { global: activeNativeCount } : {},
-      );
+      this.syncNativeBunnyOccupancyMirror();
 
       const hasBoardOpenTasks = this.state.board.tasks.some(
         (t) =>
@@ -5309,7 +5422,10 @@ export class TinyBunnyCoreEngine {
     if (options?.persist !== false) {
       this.persistState();
     }
-    this.events.emit({ type: 'task.changed', task });
+    this.events.emit({
+      type: 'task.changed',
+      task: this.projectTaskForClient(task),
+    });
     return true;
   }
 
@@ -5863,7 +5979,7 @@ export class TinyBunnyCoreEngine {
         messages: [...this.state.bunny.messages],
       },
       board: {
-        tasks: [...this.state.board.tasks],
+        tasks: this.state.board.tasks.map((t) => this.projectTaskForClient(t)),
         library: [...this.state.board.library],
         miniapps: [...this.state.board.miniapps],
       },
@@ -5901,7 +6017,7 @@ export class TinyBunnyCoreEngine {
   }
 
   listTasks(): readonly Task[] {
-    return [...this.state.board.tasks];
+    return this.state.board.tasks.map((t) => this.projectTaskForClient(t));
   }
 
   isBoardProjectionIncomplete(): boolean {
@@ -7267,11 +7383,9 @@ export class TinyBunnyCoreEngine {
     if (change.kind === 'workers') {
       this.workers.syncConcurrencyFromSettings(change.workers.concurrency);
       if (this.runtimeHost) {
-        await this.runtimeHost
-          .syncCapabilityCatalog(undefined, {
-            workerProfilesSummary: this.workers.renderAgentsMdSummary(),
-          })
-          .catch(() => undefined);
+        await this.syncWorkerCapabilityCatalog(this.runtimeHost).catch(
+          () => undefined,
+        );
       }
       return this.getSettings();
     }
@@ -16715,7 +16829,7 @@ export class TinyBunnyCoreEngine {
   getTaskWorkerState(taskId: string): WorkerTaskState | undefined {
     const task = this.state.board.tasks.find((t) => t.id === taskId);
     if (!task) return undefined;
-    if (this.cancellingTaskIds.has(taskId)) {
+    if (this.cancellingTaskOverlays.has(taskId)) {
       return 'cancelling';
     }
     return task.state;
@@ -16723,10 +16837,10 @@ export class TinyBunnyCoreEngine {
 
   /**
    * Stops ONLY the specified background task.
-   * Tracks internal `'cancelling'` state while awaiting runtime confirmation (projecting
-   * `'running'` + `'正在停止…'` onto the 6-state `Task` contract for Wave 1 Renderer safety),
-   * explicitly cancels `queued` (`pendingStart`) assignments instead of aborting unstarted turns,
-   * propagates live runtime failures, and re-locates the task by ID after awaiting.
+   * Tracks transient `'cancelling'` overlay separately from persisted `this.state.board.tasks`
+   * (projecting `'running'` + `'正在停止…'` onto the 6-state `Task` contract for Wave 1 Renderer safety),
+   * preserves original `queued` state for `cancelBunnyAssignment`, restores true task projection on
+   * stop failure even when resync fails, and immediately refreshes the native occupancy mirror on stop.
    */
   async stopTask(taskId: string): Promise<void> {
     const initialTask = this.state.board.tasks.find((t) => t.id === taskId);
@@ -16747,35 +16861,41 @@ export class TinyBunnyCoreEngine {
         `Task "${taskId}" native state is unknown and cannot be stopped safely.`,
       );
     }
+    if (this.cancellingTaskOverlays.has(taskId)) {
+      throw new HttpError(
+        409,
+        'TASK_ALREADY_CANCELLING',
+        `Task "${taskId}" is already being stopped.`,
+      );
+    }
     if (
       initialTask.state === 'running' ||
       initialTask.state === 'queued' ||
       initialTask.state === 'waiting'
     ) {
-      this.cancellingTaskIds.add(taskId);
-      const cancellingIdx = this.state.board.tasks.findIndex(
-        (t) => t.id === taskId,
-      );
-      if (cancellingIdx >= 0) {
-        const cancellingProjection: Task = {
-          ...initialTask,
-          state: 'running',
-          label: '正在停止…',
-          canStop: false,
-          updatedAt: new Date().toISOString(),
-        };
-        this.state.board.tasks[cancellingIdx] = cancellingProjection;
-        this.events.emit({ type: 'task.changed', task: cancellingProjection });
-      }
+      this.cancellingTaskOverlays.set(taskId, new Date().toISOString());
+      this.events.emit({
+        type: 'task.changed',
+        task: this.projectTaskForClient(initialTask),
+      });
 
       try {
         if (this.runtimeHost && initialTask.sessionId) {
           try {
             await this.stopTaskInRuntime(initialTask);
           } catch (error) {
+            this.cancellingTaskOverlays.delete(taskId);
             await this.syncTasksFromLiveRuntime(this.runtimeHost).catch(
               () => undefined,
             );
+            // Always re-emit the real underlying task record so clients are never stuck on '正在停止…'
+            // even when runtime resync fails or omits the task.
+            const restored = this.state.board.tasks.find(
+              (t) => t.id === taskId,
+            );
+            if (restored) {
+              this.events.emit({ type: 'task.changed', task: restored });
+            }
             const message =
               error instanceof Error ? error.message : String(error);
             throw new HttpError(
@@ -16786,20 +16906,24 @@ export class TinyBunnyCoreEngine {
           }
         }
       } finally {
-        this.cancellingTaskIds.delete(taskId);
+        this.cancellingTaskOverlays.delete(taskId);
       }
 
       // Re-locate by task ID after await in case concurrent task sync shifted array indices.
       const currentIdx = this.state.board.tasks.findIndex(
         (t) => t.id === taskId,
       );
-      if (currentIdx < 0) return;
+      if (currentIdx < 0) {
+        this.syncNativeBunnyOccupancyMirror();
+        return;
+      }
       const currentTask = this.state.board.tasks[currentIdx];
       if (
         currentTask.state !== 'running' &&
         currentTask.state !== 'queued' &&
         currentTask.state !== 'waiting'
       ) {
+        this.syncNativeBunnyOccupancyMirror();
         return;
       }
       const stopped: Task = {
@@ -16812,6 +16936,7 @@ export class TinyBunnyCoreEngine {
       this.state.board.tasks[currentIdx] = stopped;
       this.persistState();
       this.events.emit({ type: 'task.changed', task: stopped });
+      this.syncNativeBunnyOccupancyMirror();
 
       if (this.state.bunny.status.state === 'background') {
         const hasOtherOpenTasks = this.state.board.tasks.some(
@@ -17068,6 +17193,7 @@ export class TinyBunnyCoreEngine {
       .filter(
         (t) =>
           !t.stateUnknown &&
+          !this.cancellingTaskOverlays.has(t.id) &&
           (t.state === 'running' ||
             t.state === 'queued' ||
             t.state === 'waiting'),
@@ -17076,6 +17202,7 @@ export class TinyBunnyCoreEngine {
 
     const now = new Date().toISOString();
     for (const taskId of activeTaskIds) {
+      if (this.cancellingTaskOverlays.has(taskId)) continue;
       const taskBefore = this.state.board.tasks.find((t) => t.id === taskId);
       if (
         !taskBefore ||
@@ -17117,7 +17244,9 @@ export class TinyBunnyCoreEngine {
       this.state.board.tasks[currentIdx] = stopped;
       this.persistState();
       this.events.emit({ type: 'task.changed', task: stopped });
+      this.syncNativeBunnyOccupancyMirror();
     }
+    this.syncNativeBunnyOccupancyMirror();
 
     if (!this.isConversationBusy(BUNNY_CONVERSATION_ID)) {
       this.setConversationStatus({ kind: 'bunny' }, STOPPED_STATUS);

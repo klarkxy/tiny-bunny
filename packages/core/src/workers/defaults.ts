@@ -25,6 +25,7 @@ export const DEFAULT_EXTERNAL_POOL_IDLE_TTL_MS = 300_000;
 export const MIN_EXTERNAL_POOL_IDLE_TTL_MS = 5_000;
 export const MAX_EXTERNAL_POOL_IDLE_TTL_MS = 3_600_000;
 export const DEFAULT_LOCAL_CLI_SESSION_LIMIT = 2;
+export const MAX_CUSTOM_WORKER_PROFILES = 64;
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 
@@ -152,6 +153,80 @@ export function normalizeWorkerProviderId(providerId: string): string {
   return trimmed === 'minimax_api' ? 'minimax' : trimmed;
 }
 
+export function inferExternalProviderKey(backendId: ExternalBackendId): string {
+  if (backendId === 'acp:agy' || backendId === 'cli-ndjson:agy') return 'agy';
+  if (backendId === 'acp:gemini' || backendId === 'cli-ndjson:gemini')
+    return 'gemini';
+  if (
+    backendId === 'acp:claude' ||
+    backendId === 'native:claude-sdk' ||
+    backendId === 'cli-ndjson:claude'
+  ) {
+    return 'anthropic';
+  }
+  if (
+    backendId === 'acp:codex' ||
+    backendId === 'native:codex-app-server' ||
+    backendId === 'cli-ndjson:codex'
+  ) {
+    return 'openai';
+  }
+  return 'opencode';
+}
+
+export function normalizeModelPattern(pattern: string): string {
+  const trimmed = pattern.trim();
+  const slash = trimmed.indexOf('/');
+  if (slash <= 0) return trimmed;
+  return `${normalizeWorkerProviderId(trimmed.slice(0, slash))}/${trimmed.slice(slash + 1).trim()}`;
+}
+
+export function normalizeProviderAuthLimitKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  const lastColon = trimmed.lastIndexOf(':');
+  if (lastColon <= 0 || lastColon >= trimmed.length - 1) return trimmed;
+  const providerPart = trimmed.slice(0, lastColon).trim();
+  const authModePart = trimmed.slice(lastColon + 1).trim();
+  const normalizedProvider =
+    providerPart === '*' ? '*' : normalizeWorkerProviderId(providerPart);
+  return `${normalizedProvider}:${authModePart}`;
+}
+
+export function normalizeModelLimitKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  const slash = trimmed.indexOf('/');
+  if (slash <= 0 || slash >= trimmed.length - 1) return trimmed;
+  const providerPart = normalizeWorkerProviderId(trimmed.slice(0, slash));
+  const modelPart = trimmed.slice(slash + 1).trim();
+  return `${providerPart}/${modelPart}`;
+}
+
+export function checkProfileDenylist(
+  profile: WorkerProfile,
+  policy: WorkerRoutingPolicy,
+): string | undefined {
+  const denylist = policy.modelDenylist;
+  if (!denylist || denylist.length === 0) return undefined;
+  const deniedSet = new Set(denylist.map(normalizeModelPattern));
+  if (profile.target.kind === 'builtin') {
+    const modelId = profile.target.modelId.trim();
+    const key = `${normalizeWorkerProviderId(profile.target.providerId)}/${modelId}`;
+    if (deniedSet.has(key) || deniedSet.has(modelId)) {
+      return `Model "${key}" is blocked by routingPolicy.modelDenylist.`;
+    }
+  } else if (profile.target.model?.modelId) {
+    const modelId = profile.target.model.modelId.trim();
+    const providerId = profile.target.model.providerId
+      ? normalizeWorkerProviderId(profile.target.model.providerId)
+      : inferExternalProviderKey(profile.target.backendId);
+    const key = `${providerId}/${modelId}`;
+    if (deniedSet.has(key) || deniedSet.has(modelId)) {
+      return `Model "${key}" is blocked by routingPolicy.modelDenylist.`;
+    }
+  }
+  return undefined;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
@@ -184,6 +259,7 @@ function assertPositiveConcurrencyInt(
 function validateLimitRecord(
   raw: unknown,
   field: string,
+  normalizeKey?: (rawKey: string) => string,
 ): Record<string, number> {
   if (raw === undefined) return {};
   if (!isPlainRecord(raw)) {
@@ -191,7 +267,8 @@ function validateLimitRecord(
   }
   const out: Record<string, number> = {};
   for (const [rawKey, val] of Object.entries(raw)) {
-    const key = rawKey.trim();
+    const trimmed = rawKey.trim();
+    const key = normalizeKey ? normalizeKey(trimmed) : trimmed;
     if (!key || FORBIDDEN_KEYS.has(key) || key.length > 160) {
       throw new HttpError(
         400,
@@ -199,7 +276,15 @@ function validateLimitRecord(
         `Invalid key "${rawKey}" in ${field}.`,
       );
     }
-    out[key] = assertPositiveConcurrencyInt(val, `${field}["${key}"]`);
+    const parsedVal = assertPositiveConcurrencyInt(val, `${field}["${key}"]`);
+    if (Object.hasOwn(out, key) && out[key] !== parsedVal) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Conflicting concurrency limits in ${field} for canonical key "${key}".`,
+      );
+    }
+    out[key] = parsedVal;
   }
   return out;
 }
@@ -207,13 +292,16 @@ function validateLimitRecord(
 function sanitizeLimitRecord(
   raw: unknown,
   fallback: Readonly<Record<string, number>>,
+  normalizeKey?: (rawKey: string) => string,
 ): Record<string, number> {
   if (!isPlainRecord(raw)) {
     return { ...fallback };
   }
   const out: Record<string, number> = {};
+  const exactCanonicalKeys = new Set<string>();
   for (const [rawKey, val] of Object.entries(raw)) {
-    const key = rawKey.trim();
+    const trimmed = rawKey.trim();
+    const key = normalizeKey ? normalizeKey(trimmed) : trimmed;
     if (!key || FORBIDDEN_KEYS.has(key) || key.length > 160) continue;
     if (
       typeof val === 'number' &&
@@ -221,7 +309,36 @@ function sanitizeLimitRecord(
       val >= MIN_WORKER_CONCURRENCY &&
       val <= MAX_WORKER_CONCURRENCY
     ) {
-      out[key] = val;
+      const isCanonical = trimmed === key;
+      if (isCanonical || !exactCanonicalKeys.has(key)) {
+        out[key] = val;
+        if (isCanonical) {
+          exactCanonicalKeys.add(key);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function sanitizeOptionalStringList(
+  raw: unknown,
+  maxItems = 128,
+  maxItemLen = 160,
+): readonly string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (out.length >= maxItems) break;
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > maxItemLen || /[\r\n\0]/u.test(trimmed)) {
+      continue;
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
     }
   }
   return out;
@@ -307,12 +424,17 @@ export function validateWorkerConcurrencyConfig(
       ? validateLimitRecord(
           raw.providerAuthLimits,
           'concurrency.providerAuthLimits',
+          normalizeProviderAuthLimitKey,
         )
       : { ...defaults.providerAuthLimits };
 
   const modelLimits =
     raw.modelLimits !== undefined
-      ? validateLimitRecord(raw.modelLimits, 'concurrency.modelLimits')
+      ? validateLimitRecord(
+          raw.modelLimits,
+          'concurrency.modelLimits',
+          normalizeModelLimitKey,
+        )
       : { ...defaults.modelLimits };
 
   const profileLimits =
@@ -804,11 +926,11 @@ export function validateCustomWorkerProfiles(
       'customProfiles must be an array.',
     );
   }
-  if (raw.length > 64) {
+  if (raw.length > MAX_CUSTOM_WORKER_PROFILES) {
     throw new HttpError(
       400,
       'VALIDATION_ERROR',
-      'customProfiles exceeds maximum limit of 64 profiles.',
+      `customProfiles exceeds maximum limit of ${MAX_CUSTOM_WORKER_PROFILES} profiles.`,
     );
   }
   const seen = new Set<string>();
@@ -897,7 +1019,7 @@ export function validateWorkerSettings(raw: unknown): WorkerSettings {
   }
   const routingPolicy = validateWorkerRoutingPolicy(raw.routingPolicy);
   const concurrency = validateWorkerConcurrencyConfig(raw.concurrency);
-  const customProfiles = validateCustomWorkerProfiles(raw.customProfiles ?? []);
+  const customProfiles = validateCustomWorkerProfiles(raw.customProfiles);
   const builtinProfileOverrides = validateBuiltinProfileOverrides(
     raw.builtinProfileOverrides,
   );
@@ -922,12 +1044,38 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
   }
 
   let routingPolicy = defaults.routingPolicy;
-  if (raw.routingPolicy !== undefined) {
-    try {
-      routingPolicy = validateWorkerRoutingPolicy(raw.routingPolicy);
-    } catch {
-      routingPolicy = defaults.routingPolicy;
-    }
+  if (isPlainRecord(raw.routingPolicy)) {
+    const rawRp = raw.routingPolicy;
+    const mode: WorkerRoutingMode =
+      typeof rawRp.mode === 'string' &&
+      VALID_ROUTING_MODES.has(rawRp.mode as WorkerRoutingMode)
+        ? (rawRp.mode as WorkerRoutingMode)
+        : defaults.routingPolicy.mode;
+    const autoFallback =
+      typeof rawRp.autoFallback === 'boolean'
+        ? rawRp.autoFallback
+        : defaults.routingPolicy.autoFallback;
+    const allowCostTierUpgradeOnFallback =
+      typeof rawRp.allowCostTierUpgradeOnFallback === 'boolean'
+        ? rawRp.allowCostTierUpgradeOnFallback
+        : defaults.routingPolicy.allowCostTierUpgradeOnFallback;
+    const modelAllowlist = sanitizeOptionalStringList(
+      rawRp.modelAllowlist,
+      128,
+      160,
+    );
+    const modelDenylist = sanitizeOptionalStringList(
+      rawRp.modelDenylist,
+      128,
+      160,
+    );
+    routingPolicy = {
+      mode,
+      autoFallback,
+      allowCostTierUpgradeOnFallback,
+      ...(modelAllowlist !== undefined ? { modelAllowlist } : {}),
+      ...(modelDenylist !== undefined ? { modelDenylist } : {}),
+    };
   }
 
   const rawConc = isPlainRecord(raw.concurrency) ? raw.concurrency : undefined;
@@ -951,10 +1099,12 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
         providerAuthLimits: sanitizeLimitRecord(
           rawConc.providerAuthLimits,
           defaults.concurrency.providerAuthLimits,
+          normalizeProviderAuthLimitKey,
         ),
         modelLimits: sanitizeLimitRecord(
           rawConc.modelLimits,
           defaults.concurrency.modelLimits,
+          normalizeModelLimitKey,
         ),
         profileLimits: sanitizeLimitRecord(
           rawConc.profileLimits,
@@ -981,6 +1131,9 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
   if (Array.isArray(raw.customProfiles)) {
     const seen = new Set<string>();
     for (const item of raw.customProfiles) {
+      if (customProfiles.length >= MAX_CUSTOM_WORKER_PROFILES) {
+        break;
+      }
       try {
         const validated = validateWorkerProfile(item);
         if (!seen.has(validated.id)) {
@@ -996,13 +1149,43 @@ export function sanitizeStoredWorkerSettings(raw: unknown): WorkerSettings {
   let builtinProfileOverrides:
     | Readonly<Record<string, WorkerBuiltinProfileOverride>>
     | undefined;
-  if (raw.builtinProfileOverrides !== undefined) {
-    try {
-      builtinProfileOverrides = validateBuiltinProfileOverrides(
-        raw.builtinProfileOverrides,
+  if (isPlainRecord(raw.builtinProfileOverrides)) {
+    const sanitizedOverrides: Record<string, WorkerBuiltinProfileOverride> = {};
+    for (const [rawKey, entry] of Object.entries(raw.builtinProfileOverrides)) {
+      const key = rawKey.trim();
+      if (!RESERVED_BUILTIN_PROFILE_ID_SET.has(key) || !isPlainRecord(entry)) {
+        continue;
+      }
+      const enabled =
+        typeof entry.enabled === 'boolean' ? entry.enabled : undefined;
+      const maxConcurrencyOverride =
+        typeof entry.maxConcurrencyOverride === 'number' &&
+        Number.isInteger(entry.maxConcurrencyOverride) &&
+        entry.maxConcurrencyOverride >= MIN_WORKER_CONCURRENCY &&
+        entry.maxConcurrencyOverride <= MAX_WORKER_CONCURRENCY
+          ? entry.maxConcurrencyOverride
+          : undefined;
+      const fallbackProfileIds = sanitizeOptionalStringList(
+        entry.fallbackProfileIds,
+        16,
+        64,
       );
-    } catch {
-      builtinProfileOverrides = undefined;
+      if (
+        enabled !== undefined ||
+        maxConcurrencyOverride !== undefined ||
+        fallbackProfileIds !== undefined
+      ) {
+        sanitizedOverrides[key] = {
+          ...(enabled !== undefined ? { enabled } : {}),
+          ...(maxConcurrencyOverride !== undefined
+            ? { maxConcurrencyOverride }
+            : {}),
+          ...(fallbackProfileIds !== undefined ? { fallbackProfileIds } : {}),
+        };
+      }
+    }
+    if (Object.keys(sanitizedOverrides).length > 0) {
+      builtinProfileOverrides = sanitizedOverrides;
     }
   }
 

@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -30,6 +31,7 @@ import {
 import { createTinyBunnyRuntimeHost } from './runtime-host.js';
 import type { RunnableCliModelCatalog } from './server/cli-account-service.js';
 import { startCoreServer } from './server/http-server.js';
+import { SettingsStore } from './server/settings-store.js';
 import { HttpError } from './server/validation.js';
 import {
   BUILTIN_DEFAULT_PROFILE_IDS,
@@ -41,9 +43,12 @@ import {
   defaultIsPidAlive,
   type ExternalAgentAdapter,
   resolveWindowsSafeCommand,
+  sanitizeStoredWorkerSettings,
   toPublicExternalWorkerProbe,
   unpackCmdShim,
   unpackPs1Shim,
+  validateWorkerConcurrencyConfig,
+  validateWorkerSettings,
   WindowsSafeProcessManager,
   WorkerConcurrencyScheduler,
   WorkerProfileRegistry,
@@ -114,9 +119,37 @@ function authHeaders(token: string, port: number): Record<string, string> {
   };
 }
 
+const HOST_ISOLATION_ENV_KEYS = [
+  'MINIMAX_DATA_DIR',
+  'TINY_BUNNY_DATA_DIR',
+  'MINIMAX_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_PREFIX',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+] as const;
+
+function buildCleanGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of HOST_ISOLATION_ENV_KEYS) {
+    delete env[key];
+  }
+  return env;
+}
+
 function runGitChecked(cwd: string, args: readonly string[]): string {
   return execFileSync('git', args, {
     cwd,
+    env: buildCleanGitEnv(),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -1152,7 +1185,8 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
   const pruned = manager.pruneWorktrees(repoDir);
   assert.equal(pruned.pruned, true);
 
-  // P1 regression: fail-closed when Git inspection errors on an existing directory inside worktree root.
+  // P1/P0 regression: unregistered broken dir fails closed with WORKSPACE_OWNERSHIP_MISMATCH,
+  // and a real registered worktree with corrupted `.git` fails closed with WORKSPACE_HAS_UNMERGED_WORK.
   const corruptedDir = path.join(manager.getWorktreeBaseRoot(), 'wt-corrupt-1');
   mkdirSync(corruptedDir, { recursive: true });
   writeFileSync(
@@ -1178,8 +1212,39 @@ async function testWorkspaceManagerHardening(dataDir: string): Promise<void> {
         hasActiveOwner: false,
       }),
     (err: unknown) =>
+      err instanceof HttpError && err.code === 'WORKSPACE_OWNERSHIP_MISMATCH',
+  );
+
+  const corruptRegisteredWt = manager.createWorktree({
+    ownerId: 'corrupt-reg',
+    label: 'coder',
+    sourcePath: repoDir,
+  });
+  // Non-existent baseRevision causes git rev-list inspection failure -> must fail closed!
+  assert.throws(
+    () =>
+      manager.cleanupWorktree({
+        kind: 'share',
+        path: corruptRegisteredWt.path,
+        sourcePath: repoDir,
+        baseRevision: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
+        branch: corruptRegisteredWt.branch,
+        lifecycle: 'retained',
+        hasActiveOwner: false,
+      }),
+    (err: unknown) =>
       err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
   );
+  manager.cleanupWorktree({
+    kind: 'share',
+    path: corruptRegisteredWt.path,
+    sourcePath: repoDir,
+    baseRevision: corruptRegisteredWt.baseRevision,
+    branch: corruptRegisteredWt.branch,
+    lifecycle: 'retained',
+    hasActiveOwner: false,
+    force: true,
+  });
   rmSync(corruptedDir, { recursive: true, force: true });
 
   // P1 regression: refuse non-managed branches (`main`, flag-injection `--all`) and invalid baseRevision.
@@ -1550,10 +1615,11 @@ async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
 
   // 5. Crash-recovery PID-reuse guard on `active-runs.json`.
   const killedPids: number[] = [];
+  const alivePids = new Set<number>([40001, 40002, 40003]);
   const fakePm = new WindowsSafeProcessManager({
     dataDir: path.join(dataDir, 'pid-reuse-test'),
     pidStartTimeToleranceMs: 2_000,
-    isPidAlive: (pid) => pid === 40001 || pid === 40002 || pid === 40003,
+    isPidAlive: (pid) => alivePids.has(pid),
     queryProcessStartTimeMs: async (pid) => {
       if (pid === 40001) return 1_700_000_060_000; // Reused PID: 60s newer than persisted!
       if (pid === 40002) return 1_700_000_000_500; // Matches persisted within tolerance
@@ -1562,6 +1628,7 @@ async function testWindowsSafeProcessManager(dataDir: string): Promise<void> {
     },
     killProcessTree: async (pid) => {
       killedPids.push(pid);
+      alivePids.delete(pid);
     },
   });
   mkdirSync(path.dirname(fakePm.activeRunsPath), { recursive: true });
@@ -1682,6 +1749,7 @@ async function testBuiltinPiDriverReadbackAndReadonly(): Promise<void> {
 
   const driver = new BuiltinPiWorkerDriver({
     getCliService: async () => fakeCliService,
+    bindSessionPermissionHandler: () => () => undefined,
   });
 
   // 1. Happy path verifies model + variant + effort.
@@ -2322,18 +2390,1047 @@ async function testCoreHttpWorkerRoutesAndDtoHygiene(
       server.engine.getTaskWorkerState('task-cancel-probe'),
       'stopped',
     );
+    // Verify P2 17063ab3b9a0: stopping native task clears native-bunny mirrored occupancy immediately.
+    assert.equal(
+      server.engine.workers.getOccupancySnapshot().globalMirroredActive,
+      0,
+    );
   } finally {
     await server.close();
   }
 }
 
+async function testMargoHardeningRegressions(dataDir: string): Promise<void> {
+  // 1. P0 7708f1c75771 & P2 c550cd36d661: atomic worker updates & scheduler sync after settings.json recovery.
+  {
+    const recoveryDir = path.join(dataDir, 'settings-recovery-p0');
+    mkdirSync(recoveryDir, { recursive: true });
+    const settingsPath = path.join(recoveryDir, 'settings.json');
+    const persistedProfile: WorkerProfile = {
+      id: 'recovered_fast',
+      name: 'Recovered Fast',
+      enabled: true,
+      roleHint: 'worker',
+      costTier: 'low',
+      target: {
+        kind: 'builtin',
+        providerId: 'minimax',
+        modelId: 'MiniMax-M2.5',
+      },
+    };
+    const originalSettingsJson = JSON.stringify({
+      models: {
+        roles: createSampleRoles(),
+      },
+      connections: [],
+      files: { folders: [] },
+      preferences: { theme: 'system', keepInTray: true },
+      workers: {
+        routingPolicy: {
+          mode: 'static-roles',
+          autoFallback: false,
+          allowCostTierUpgradeOnFallback: false,
+        },
+        concurrency: {
+          ...createDefaultWorkerConcurrencyConfig(),
+          globalMaxConcurrent: 1,
+        },
+        customProfiles: [persistedProfile],
+      },
+    });
+    // Start with transiently corrupt settings.json on disk.
+    writeFileSync(settingsPath, '{corrupted json', 'utf8');
+    const server = await startCoreServer({
+      dataDir: recoveryDir,
+      runtimeMode: 'offline',
+      port: 0,
+    });
+    try {
+      // File recovers on disk; partial PUT /v1/workers/concurrency MUST NOT clobber customProfiles or routingPolicy!
+      writeFileSync(settingsPath, originalSettingsJson, 'utf8');
+      const putConcRes = await rawHttpRequest({
+        port: server.port,
+        method: 'PUT',
+        path: '/v1/workers/concurrency',
+        headers: authHeaders(server.ownerToken, server.port),
+        body: JSON.stringify({ globalMaxConcurrent: 2 }),
+      });
+      assert.equal(putConcRes.status, 200);
+      assert.equal(
+        putConcRes.json<WorkerConcurrencyConfig>().globalMaxConcurrent,
+        2,
+      );
+      const afterSettings = server.engine.getSettings();
+      assert.equal(afterSettings.workers?.routingPolicy.mode, 'static-roles');
+      assert.equal(afterSettings.workers?.customProfiles.length, 1);
+      assert.equal(
+        afterSettings.workers?.customProfiles[0]?.id,
+        'recovered_fast',
+      );
+    } finally {
+      await server.close();
+    }
+
+    // Verify P2 c550cd36d661: non-worker write recovering settings.json syncs scheduler concurrency too!
+    const recoveryDir2 = path.join(dataDir, 'settings-recovery-p2');
+    mkdirSync(recoveryDir2, { recursive: true });
+    const settingsPath2 = path.join(recoveryDir2, 'settings.json');
+    writeFileSync(settingsPath2, '{corrupted json', 'utf8');
+    const server2 = await startCoreServer({
+      dataDir: recoveryDir2,
+      runtimeMode: 'offline',
+      port: 0,
+    });
+    try {
+      assert.equal(
+        server2.engine.workers.getConcurrencyConfig().globalMaxConcurrent,
+        4,
+      );
+      writeFileSync(settingsPath2, originalSettingsJson, 'utf8');
+      await server2.engine.updateSettings({
+        kind: 'models',
+        roles: createSampleRoles(),
+      });
+      assert.equal(
+        server2.engine.workers.getConcurrencyConfig().globalMaxConcurrent,
+        1,
+        'Recovering settings.json via non-worker write must sync worker scheduler concurrency',
+      );
+    } finally {
+      await server2.close();
+    }
+  }
+
+  // 2. P0 12567bf6d0ce, P0 dd820035fe17, P2 79f109c7cbcf: WorkspaceManager safety & ownership checks.
+  {
+    const wmRoot = path.join(dataDir, 'wm-hardening');
+    const repoDir = path.join(wmRoot, 'repo');
+    const wmDataDir = path.join(wmRoot, 'data');
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(wmDataDir, { recursive: true });
+    runGitChecked(repoDir, ['init']);
+    runGitChecked(repoDir, ['config', 'user.email', 'verify@tiny-bunny.local']);
+    runGitChecked(repoDir, ['config', 'user.name', 'Tiny Bunny Verify']);
+    writeFileSync(path.join(repoDir, 'README.md'), 'init\n', 'utf8');
+    runGitChecked(repoDir, ['add', 'README.md']);
+    runGitChecked(repoDir, ['commit', '-m', 'init']);
+
+    const wm = new WorkspaceManager({ dataDir: wmDataDir });
+
+    // P2 79f109c7cbcf: leading underscores sanitize cleanly so cleanup accepts created branch.
+    const underscoreWt = wm.createWorktree({
+      ownerId: '_run1',
+      label: '_coder',
+      sourcePath: repoDir,
+    });
+    assert.match(
+      underscoreWt.branch,
+      /^worker\/[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9_-]*$/u,
+    );
+    const cleanedUnderscore = wm.cleanupWorktree({
+      kind: 'share',
+      path: underscoreWt.path,
+      sourcePath: repoDir,
+      baseRevision: underscoreWt.baseRevision,
+      branch: underscoreWt.branch,
+      lifecycle: 'retained',
+      hasActiveOwner: false,
+    });
+    assert.equal(cleanedUnderscore.removed, true);
+
+    // P0 12567bf6d0ce: detached HEAD commit + omitted baseRevision MUST fail closed!
+    const detachedWt = wm.createWorktree({
+      ownerId: 'det1',
+      label: 'worker',
+      sourcePath: repoDir,
+    });
+    runGitChecked(detachedWt.path, ['switch', '--detach']);
+    writeFileSync(path.join(detachedWt.path, 'unique.txt'), 'unique\n', 'utf8');
+    runGitChecked(detachedWt.path, ['add', 'unique.txt']);
+    runGitChecked(detachedWt.path, ['commit', '-m', 'detached-only']);
+    assert.throws(
+      () =>
+        wm.cleanupWorktree({
+          kind: 'share',
+          path: detachedWt.path,
+          sourcePath: repoDir,
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'WORKSPACE_HAS_UNMERGED_WORK',
+    );
+    // Clean up with explicit force=true.
+    wm.cleanupWorktree({
+      kind: 'share',
+      path: detachedWt.path,
+      sourcePath: repoDir,
+      branch: detachedWt.branch,
+      lifecycle: 'retained',
+      hasActiveOwner: false,
+      force: true,
+    });
+
+    // P0 dd820035fe17: missing worktree with mismatched branch MUST NOT delete unrelated branch!
+    runGitChecked(repoDir, ['branch', 'worker/run-b/coder']);
+    const missingPath = path.join(wm.getWorktreeBaseRoot(), 'wt-run-a-coder');
+    assert.throws(
+      () =>
+        wm.cleanupWorktree({
+          kind: 'share',
+          path: missingPath,
+          sourcePath: repoDir,
+          branch: 'worker/run-b/coder',
+          lifecycle: 'retained',
+          hasActiveOwner: false,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'WORKSPACE_OWNERSHIP_MISMATCH',
+    );
+    const branchStillThere = runGitChecked(repoDir, [
+      'branch',
+      '--list',
+      'worker/run-b/coder',
+    ]);
+    assert.ok(
+      branchStillThere.includes('worker/run-b/coder'),
+      'Unrelated branch worker/run-b/coder must be preserved on ownership mismatch',
+    );
+  }
+
+  // 3. P1 6da538463e66 + P2 scheduler hardening (observer throw isolation, dispose resume, sync abort, snapshot override).
+  {
+    const sched = new WorkerConcurrencyScheduler({
+      config: {
+        ...createDefaultWorkerConcurrencyConfig(),
+        globalMaxConcurrent: 4,
+        modelLimits: { 'anthropic/claude-sonnet': 1 },
+      },
+    });
+    const r1 = sched.tryAcquireOrEnqueue({
+      runId: 'ext-model-1',
+      profileId: 'p-claude',
+      access: 'read',
+      target: {
+        kind: 'external',
+        backendId: 'acp:claude',
+        authMode: 'api-key',
+        access: 'read',
+        sandboxMode: 'read-only',
+        approvalPolicy: 'read-only',
+        model: { providerId: 'anthropic', modelId: 'claude-sonnet' },
+      },
+    });
+    assert.equal(r1.acquired, true);
+    const r2 = sched.tryAcquireOrEnqueue({
+      runId: 'ext-model-2',
+      profileId: 'p-claude',
+      access: 'read',
+      target: {
+        kind: 'external',
+        backendId: 'acp:claude',
+        authMode: 'api-key',
+        access: 'read',
+        sandboxMode: 'read-only',
+        approvalPolicy: 'read-only',
+        model: { modelId: 'claude-sonnet' }, // omitted providerId!
+      },
+    });
+    assert.equal(
+      r2.acquired,
+      false,
+      'External model omitting providerId must share model:anthropic/claude-sonnet bucket',
+    );
+    if (!r2.acquired) {
+      assert.ok(r2.blockedBy.includes('model:anthropic/claude-sonnet'));
+      r2.cancel();
+      await assert.rejects(r2.wait);
+    }
+    if (r1.acquired) r1.lease.release();
+
+    // P2 8457fcf530a7: throwing onScheduleEvent must NOT leak slots or hang queued wait!
+    const schedThrow = new WorkerConcurrencyScheduler({
+      config: {
+        ...createDefaultWorkerConcurrencyConfig(),
+        globalMaxConcurrent: 1,
+      },
+    });
+    const a = schedThrow.tryAcquireOrEnqueue({
+      runId: 'throw-a',
+      profileId: 'builtin:worker',
+      access: 'read',
+      target: {
+        kind: 'builtin',
+        providerId: 'minimax',
+        modelId: 'MiniMax-M2.5',
+      },
+    });
+    assert.equal(a.acquired, true);
+    const b = schedThrow.tryAcquireOrEnqueue({
+      runId: 'throw-b',
+      profileId: 'builtin:worker',
+      access: 'read',
+      target: {
+        kind: 'builtin',
+        providerId: 'minimax',
+        modelId: 'MiniMax-M2.5',
+      },
+      onScheduleEvent: (ev) => {
+        if (ev.type === 'run.started') throw new Error('observer boom');
+      },
+    });
+    assert.equal(b.acquired, false);
+    if (a.acquired) a.lease.release();
+    if (!b.acquired) {
+      const bLease = await b.wait;
+      bLease.release();
+    }
+    assert.equal(schedThrow.getOccupancySnapshot().globalActive, 0);
+
+    // P2 b76e92c351f2 & 6c4b5f685230: sync abort during resume doesn't jam retries; dispose rejects resume.
+    let abortOnQueued: AbortController | undefined;
+    const schedResume = new WorkerConcurrencyScheduler({
+      config: {
+        ...createDefaultWorkerConcurrencyConfig(),
+        globalMaxConcurrent: 1,
+      },
+      onOccupancyChanged: (snap) => {
+        if (snap.queuedCount === 1 && abortOnQueued) {
+          const ctrl = abortOnQueued;
+          abortOnQueued = undefined;
+          ctrl.abort();
+        }
+      },
+    });
+    const ra = schedResume.tryAcquireOrEnqueue({
+      runId: 'res-a',
+      profileId: 'builtin:worker',
+      access: 'read',
+      waitingSlotPolicy: 'release-all',
+      target: {
+        kind: 'builtin',
+        providerId: 'minimax',
+        modelId: 'MiniMax-M2.5',
+      },
+    });
+    assert.equal(ra.acquired, true);
+    if (ra.acquired) {
+      ra.lease.suspendForWaiting();
+      const rb = schedResume.tryAcquireOrEnqueue({
+        runId: 'res-b',
+        profileId: 'builtin:worker',
+        access: 'read',
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.5',
+        },
+      });
+      assert.equal(rb.acquired, true);
+      abortOnQueued = new AbortController();
+      await assert.rejects(ra.lease.resumeFromWaiting(abortOnQueued.signal));
+      if (rb.acquired) rb.lease.release();
+      // Retry MUST succeed instead of stuck 'already has a resumeFromWaiting() operation in flight'.
+      const reacquired = await ra.lease.resumeFromWaiting();
+      assert.ok(reacquired.includes('global'));
+      ra.lease.suspendForWaiting();
+      schedResume.dispose('shutdown');
+      await assert.rejects(ra.lease.resumeFromWaiting());
+      ra.lease.release();
+    }
+
+    // P2 928924a59fc6: removed profile override reflects updated profile limit in snapshot.
+    const schedOverride = new WorkerConcurrencyScheduler({
+      config: {
+        ...createDefaultWorkerConcurrencyConfig(),
+        globalMaxConcurrent: 4,
+        profileLimits: { p: 3 },
+      },
+    });
+    const o1 = schedOverride.tryAcquireOrEnqueue({
+      runId: 'o1',
+      profileId: 'p',
+      access: 'read',
+      profileMaxConcurrencyOverride: 1,
+      target: {
+        kind: 'builtin',
+        providerId: 'minimax',
+        modelId: 'MiniMax-M2.5',
+      },
+    });
+    const o2 = schedOverride.tryAcquireOrEnqueue({
+      runId: 'o2',
+      profileId: 'p',
+      access: 'read',
+      target: {
+        kind: 'builtin',
+        providerId: 'minimax',
+        modelId: 'MiniMax-M2.5',
+      },
+    });
+    assert.equal(o1.acquired, true);
+    assert.equal(o2.acquired, true);
+    const pBucket = schedOverride
+      .getOccupancySnapshot()
+      .buckets.find((bucket) => bucket.bucketKey === 'profile:p');
+    assert.equal(pBucket?.limit, 3);
+    assert.equal(pBucket?.active, 2);
+    if (o1.acquired) o1.lease.release();
+    if (o2.acquired) o2.lease.release();
+  }
+
+  // 4. BuiltinPiWorkerDriver P1s (8bca8c0f527e, 47d9c21ae23d, b05c61f79d87, 4e6c446fcca5, 3cdfd193351b) & P2s.
+  {
+    const wsA = path.join(dataDir, 'ws-a');
+    const wsB = path.join(dataDir, 'ws-b');
+    mkdirSync(wsA, { recursive: true });
+    mkdirSync(wsB, { recursive: true });
+
+    let abortCalls = 0;
+    let abortSuccess = true;
+    const permReplies: unknown[] = [];
+
+    const makeMockCli = (
+      streamFactory: () =>
+        | AsyncIterable<{ dataJson?: string }>
+        | Iterable<{ dataJson?: string }>,
+    ): BuiltinPiCliServiceLike => ({
+      createSession: async () => ({ sessionId: 'sess-new' }),
+      getSession: async ({ id }) => {
+        if (id === 'sess-writable-a') {
+          return {
+            session: { agentName: 'worker-lite', workspaceDir: wsA },
+          };
+        }
+        return { session: { agentName: 'planner', workspaceDir: wsA } };
+      },
+      listModels: async () => [
+        {
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.7',
+          selected: true,
+          selectedVariant: 'high',
+          selectedEffort: 'high',
+        },
+      ],
+      selectModel: async () => true,
+      sendMessage: async () => ({
+        ok: true,
+        source: streamFactory(),
+      }),
+      abortSession: async () => {
+        abortCalls += 1;
+        return { success: abortSuccess };
+      },
+    });
+
+    // P1 b05c61f79d87: fail closed when no permission interceptor is available.
+    const unguardedDriver = new BuiltinPiWorkerDriver({
+      getCliService: async () => makeMockCli(() => [{ dataJson: '[DONE]' }]),
+    });
+    await assert.rejects(
+      unguardedDriver.startTurn(
+        {
+          runId: 'no-perm-gate',
+          profileId: 'builtin:worker',
+          prompt: 'hi',
+          workspaceDir: wsA,
+          access: 'read-write',
+          target: {
+            kind: 'builtin',
+            providerId: 'minimax',
+            modelId: 'MiniMax-M2.7',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      ),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'PERMISSION_GATE_UNAVAILABLE',
+    );
+
+    // P1 8bca8c0f527e: reusing writable session under access='read' OR wrong workspace fails closed!
+    const reuseDriver = new BuiltinPiWorkerDriver({
+      getCliService: async () => makeMockCli(() => [{ dataJson: '[DONE]' }]),
+      bindSessionPermissionHandler: () => () => undefined,
+    });
+    await assert.rejects(
+      reuseDriver.startTurn(
+        {
+          runId: 'reuse-ro-violation',
+          profileId: 'builtin:planner',
+          prompt: 'hi',
+          workspaceDir: wsA,
+          access: 'read',
+          sessionId: 'sess-writable-a',
+          target: {
+            kind: 'builtin',
+            providerId: 'minimax',
+            modelId: 'MiniMax-M2.7',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      ),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'READONLY_ACCESS_VIOLATION',
+    );
+    await assert.rejects(
+      reuseDriver.startTurn(
+        {
+          runId: 'reuse-ws-mismatch',
+          profileId: 'builtin:planner',
+          prompt: 'hi',
+          workspaceDir: wsB,
+          access: 'read',
+          sessionId: 'sess-ro-a',
+          target: {
+            kind: 'builtin',
+            providerId: 'minimax',
+            modelId: 'MiniMax-M2.7',
+          },
+        },
+        { requestPermission: async () => 'deny' },
+      ),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'SESSION_WORKSPACE_MISMATCH',
+    );
+
+    // P1 4e6c446fcca5: premature EOF without [DONE] MUST fail, NOT complete!
+    const eofDriver = new BuiltinPiWorkerDriver({
+      getCliService: async () =>
+        makeMockCli(() => [
+          {
+            dataJson: JSON.stringify({
+              type: 'agent_message_chunk',
+              agent_message_chunk: { msg_content: 'truncated...' },
+            }),
+          },
+        ]),
+      bindSessionPermissionHandler: () => () => undefined,
+    });
+    const eofHandle = await eofDriver.startTurn(
+      {
+        runId: 'premature-eof',
+        profileId: 'builtin:planner',
+        prompt: 'hi',
+        workspaceDir: wsA,
+        access: 'read',
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.7',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    const eofRes = await eofHandle.done;
+    assert.equal(eofRes.status, 'failed');
+    assert.ok(eofRes.error?.includes('[DONE]'));
+
+    // P2 7eb183062d34: system_error assistant message MUST fail, NOT complete!
+    const sysErrDriver = new BuiltinPiWorkerDriver({
+      getCliService: async () =>
+        makeMockCli(() => [
+          {
+            dataJson: JSON.stringify({
+              type: 'agent_message',
+              agent_message: {
+                role: 'assistant',
+                msg_content_source: 'system_error',
+                msg_content: 'Quota exhausted',
+              },
+            }),
+          },
+          { dataJson: '[DONE]' },
+        ]),
+      bindSessionPermissionHandler: () => () => undefined,
+    });
+    const sysErrHandle = await sysErrDriver.startTurn(
+      {
+        runId: 'sys-err-msg',
+        profileId: 'builtin:planner',
+        prompt: 'hi',
+        workspaceDir: wsA,
+        access: 'read',
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.7',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    const sysErrRes = await sysErrHandle.done;
+    assert.equal(sysErrRes.status, 'failed');
+    assert.equal(sysErrRes.error, 'Quota exhausted');
+
+    // P1 47d9c21ae23d & P1 3cdfd193351b: external signal invokes abortSession, and abortSession{success:false} => confirmed:false!
+    const hangingStream = () => ({
+      async *[Symbol.asyncIterator]() {
+        yield {
+          dataJson: JSON.stringify({
+            type: 'agent_message_chunk',
+            agent_message_chunk: { msg_content: 'working' },
+          }),
+        };
+        await new Promise(() => undefined);
+      },
+    });
+    abortCalls = 0;
+    abortSuccess = true;
+    const sigDriver = new BuiltinPiWorkerDriver({
+      getCliService: async () => makeMockCli(hangingStream),
+      bindSessionPermissionHandler: () => () => undefined,
+    });
+    const extCtrl = new AbortController();
+    const sigHandle = await sigDriver.startTurn(
+      {
+        runId: 'sig-abort-run',
+        profileId: 'builtin:planner',
+        prompt: 'hang',
+        workspaceDir: wsA,
+        access: 'read',
+        signal: extCtrl.signal,
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.7',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    extCtrl.abort();
+    const sigRes = await sigHandle.done;
+    assert.equal(sigRes.status, 'aborted');
+    assert.equal(
+      abortCalls,
+      1,
+      'External signal abort must call cliService.abortSession',
+    );
+
+    abortCalls = 0;
+    abortSuccess = false;
+    const rejectAbortHandle = await sigDriver.startTurn(
+      {
+        runId: 'abort-false-run',
+        profileId: 'builtin:planner',
+        prompt: 'hang',
+        workspaceDir: wsA,
+        access: 'read',
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.7',
+        },
+      },
+      { requestPermission: async () => 'deny' },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const cancelRes = await rejectAbortHandle.cancel('stop');
+    assert.equal(cancelRes.confirmed, false);
+    assert.equal(abortCalls, 1);
+
+    // P1 b05c61f79d87 end-to-end CoreState permission interception (never leaks to Bunny cards!).
+    const permDir = path.join(dataDir, 'core-perm-intercept');
+    mkdirSync(permDir, { recursive: true });
+    const permServer = await startCoreServer({
+      dataDir: permDir,
+      runtimeMode: 'offline',
+      port: 0,
+      runtimeReplyBridge: {
+        replyPermission: async (input) => {
+          permReplies.push(input);
+          return { success: true };
+        },
+        replyQuestionnaire: async (input) => ({
+          ok: true,
+          requestId: input.requestId,
+          sessionId: 'sess-new',
+          answeredAt: Date.now(),
+        }),
+      },
+    });
+    try {
+      let hookCalled = false;
+      const permCli: BuiltinPiCliServiceLike = {
+        ...makeMockCli(() => ({
+          async *[Symbol.asyncIterator]() {
+            await permServer.engine.handleRuntimeGlobalEvent({
+              type: 'permission.ask',
+              payload: {
+                requestId: 'req-worker-1',
+                sessionId: 'sess-new',
+                agentName: 'worker-lite',
+                toolName: 'bash',
+                toolDescription: 'rm -rf /tmp/x',
+              },
+            });
+            yield { dataJson: '[DONE]' };
+          },
+        })),
+      };
+      const scopedDriver = new BuiltinPiWorkerDriver({
+        getCliService: async () => permCli,
+        bindSessionPermissionHandler: (sid, handler) =>
+          (
+            permServer.engine as unknown as {
+              bindWorkerSessionPermissionHandler: (
+                s: string,
+                h: typeof handler,
+              ) => () => void;
+            }
+          ).bindWorkerSessionPermissionHandler(sid, handler),
+      });
+      const h = await scopedDriver.startTurn(
+        {
+          runId: 'worker-perm-run',
+          profileId: 'builtin:worker',
+          prompt: 'run bash',
+          workspaceDir: wsA,
+          access: 'read-write',
+          target: {
+            kind: 'builtin',
+            providerId: 'minimax',
+            modelId: 'MiniMax-M2.7',
+          },
+        },
+        {
+          requestPermission: async (req) => {
+            hookCalled = true;
+            assert.equal(req.requestId, 'req-worker-1');
+            return 'deny';
+          },
+        },
+      );
+      await h.done;
+      assert.equal(hookCalled, true, 'Worker hooks.requestPermission must run');
+      assert.equal(permReplies.length, 1);
+      assert.equal(
+        permServer.engine.getSnapshot().state.cards.length,
+        0,
+        'Worker permission request must NOT leak as generic Bunny permission card',
+      );
+    } finally {
+      await permServer.close();
+    }
+  }
+
+  // 5. Security P2 d238c55c1c74 (readonly fallback), ddab6c9d437b (probe path leak), router & registry P2s.
+  {
+    const catalogWithSlash: RunnableCliModelCatalog = {
+      ...createSampleCatalog(),
+      providers: [
+        ...createSampleCatalog().providers,
+        {
+          id: 'custom_provider:openrouter',
+          name: 'OpenRouter',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          keyConfigured: true,
+          models: ['openai/gpt-4o'],
+        },
+      ],
+    };
+    const readonlyProfile: WorkerProfile = {
+      id: 'review_only',
+      name: 'Review Only',
+      enabled: true,
+      roleHint: 'verifier',
+      costTier: 'low',
+      fallbackProfileIds: ['builtin:worker'],
+      target: {
+        kind: 'builtin',
+        providerId: 'minimax',
+        modelId: 'Missing-Model',
+        access: 'read',
+      },
+    };
+    const slashProfile: WorkerProfile = {
+      id: 'fast_coder',
+      name: 'Fast Coder',
+      enabled: true,
+      roleHint: 'worker',
+      costTier: 'low',
+      target: {
+        kind: 'builtin',
+        providerId: 'custom_provider:openrouter',
+        modelId: 'openai/gpt-4o',
+      },
+    };
+    const extNoModelProfile: WorkerProfile = {
+      id: 'ext_no_model',
+      name: 'External No Model',
+      enabled: true,
+      roleHint: 'worker',
+      costTier: 'low',
+      target: {
+        kind: 'external',
+        backendId: 'acp:claude',
+        authMode: 'api-key',
+        access: 'read-write',
+        sandboxMode: 'workspace-write',
+        approvalPolicy: 'host-interactive',
+      },
+    };
+    let wsSettings: WorkerSettings = {
+      routingPolicy: {
+        mode: 'profiles-and-allowlist',
+        autoFallback: true,
+        allowCostTierUpgradeOnFallback: false,
+        modelAllowlist: ['custom_provider:openrouter/openai/gpt-4o'],
+        modelDenylist: ['minimax/MiniMax-M2.7'],
+      },
+      concurrency: createDefaultWorkerConcurrencyConfig(),
+      customProfiles: [readonlyProfile, slashProfile, extNoModelProfile],
+    };
+    const reg = new WorkerProfileRegistry({
+      getModelRoles: () => createSampleRoles(),
+      getWorkerSettings: () => wsSettings,
+      getRunnableCliModelCatalog: () => catalogWithSlash,
+      getExternalAdapterProbe: (id) =>
+        id === 'acp:claude'
+          ? {
+              backendId: 'acp:claude',
+              available: true,
+              healthy: true,
+              authStatus: 'ready',
+              supportsDynamicModel: true,
+              supportsEffort: true,
+              checkedAt: new Date().toISOString(),
+            }
+          : undefined,
+    });
+    const rtr = new WorkerRouter({
+      registry: reg,
+      getRoutingPolicy: () => wsSettings.routingPolicy,
+      getRunnableCliModelCatalog: () => catalogWithSlash,
+    });
+
+    // Security P2 d238c55c1c74: read-only profile MUST NOT fall back to writable builtin:worker!
+    const roFallback = rtr.resolve({ workerProfileId: 'review_only' });
+    assert.equal(roFallback.ok, false);
+    if (!roFallback.ok) {
+      assert.equal(roFallback.code, 'NO_HEALTHY_FALLBACK');
+    }
+
+    // P2 727127ad3734: model IDs containing `/` route cleanly!
+    const slashRoute = rtr.resolve({
+      model: 'custom_provider:openrouter/openai/gpt-4o',
+    });
+    assert.equal(slashRoute.ok, true);
+
+    // P2 7fef3e2a45de: external profile without `model` rejects reasoningEffort/variant instead of silently dropping.
+    const extOverride = rtr.resolve({
+      workerProfileId: 'ext_no_model',
+      reasoningEffort: 'high',
+    });
+    assert.equal(extOverride.ok, false);
+
+    // P2 2ab1ba6427ea & cb861a8716d7: AGENTS.md filters denylisted profiles and preserves exact underscores/colons/slashes!
+    const summary = reg.renderAgentsMdSummary();
+    assert.ok(summary.includes('`fast_coder`'));
+    assert.ok(summary.includes('`custom_provider:openrouter/openai/gpt-4o`'));
+    assert.ok(
+      !summary.includes('`builtin:planner`'),
+      'Denylisted builtin:planner must not appear in AGENTS.md summary',
+    );
+
+    // P2 11a36e66a31f: static-roles never falls back to custom profiles!
+    wsSettings = {
+      ...wsSettings,
+      routingPolicy: {
+        mode: 'static-roles',
+        autoFallback: true,
+        allowCostTierUpgradeOnFallback: false,
+      },
+      builtinProfileOverrides: {
+        'builtin:worker': {
+          enabled: false,
+          fallbackProfileIds: ['fast_coder'],
+        },
+      },
+    };
+    const staticFallback = rtr.resolve({ roleHint: 'worker' });
+    assert.equal(staticFallback.ok, false);
+
+    // Security P2 ddab6c9d437b: probe reason & thrown error NEVER leak local host paths!
+    const leakyProbe = toPublicExternalWorkerProbe({
+      backendId: 'acp:claude',
+      available: false,
+      healthy: false,
+      authStatus: 'unknown',
+      supportsDynamicModel: false,
+      supportsEffort: false,
+      resolvedExecutable: 'C:\\Users\\secret\\bin\\claude.exe',
+      reason: 'spawn C:\\Users\\secret\\bin\\claude.exe ENOENT',
+      checkedAt: new Date().toISOString(),
+    });
+    assert.equal('resolvedExecutable' in leakyProbe, false);
+    assert.equal(leakyProbe.reason?.includes('secret'), false);
+    assert.equal(leakyProbe.reason?.includes('claude.exe'), false);
+  }
+
+  // 6. ProcessManager P2s (pre-entry flags, quoted args with spaces, dotted win32 bin, pooled-daemon cancel fail, retained records).
+  {
+    const pmDir = path.join(dataDir, 'pm-hardening');
+    mkdirSync(pmDir, { recursive: true });
+    const entryJs = path.join(pmDir, 'worker.js');
+    writeFileSync(entryJs, 'console.log("ok");\n', 'utf8');
+
+    // Pre-entry Node flags + quoted args with spaces + explicit empty arg ""
+    const flagCmd = path.join(pmDir, 'flags.cmd');
+    writeFileSync(
+      flagCmd,
+      '@ECHO off\r\nnode --no-warnings "%~dp0\\worker.js" --config "C:\\Program Files\\worker.json" "" %*\r\n',
+      'utf8',
+    );
+    const unpackedFlags = unpackCmdShim(flagCmd, process.env, process.execPath);
+    assert.deepEqual(unpackedFlags.args, [
+      '--no-warnings',
+      entryJs,
+      '--config',
+      'C:\\Program Files\\worker.json',
+      '',
+    ]);
+
+    // Dotted Windows command resolves `.cmd` instead of sibling POSIX script!
+    const dotPosix = path.join(pmDir, 'worker.cli');
+    const dotCmd = path.join(pmDir, 'worker.cli.cmd');
+    writeFileSync(dotPosix, '#!/bin/sh\necho posix\n', 'utf8');
+    writeFileSync(
+      dotCmd,
+      '@ECHO off\r\nnode "%~dp0\\worker.js" %*\r\n',
+      'utf8',
+    );
+    const resolvedDot = resolveWindowsSafeCommand(
+      'worker.cli',
+      [],
+      { PATH: pmDir, PATHEXT: '.EXE;.CMD' },
+      process.execPath,
+      'win32',
+    );
+    assert.equal(resolvedDot.unpackedFromShim, true);
+    assert.equal(resolvedDot.resolvedExecutable, entryJs);
+
+    // Pooled daemon with missing or throwing onGracefulCancel returns confirmed: false!
+    const pm = new WindowsSafeProcessManager({
+      dataDir: path.join(pmDir, 'pm-data'),
+    });
+    const sleeper = path.join(pmDir, 'sleep.cjs');
+    writeFileSync(sleeper, 'setInterval(() => {}, 1000);\n', 'utf8');
+    const daemonFail = await pm.spawnManaged({
+      runId: 'daemon-fail-cancel',
+      command: process.execPath,
+      args: [sleeper],
+      cwd: pmDir,
+      ownership: 'pooled-daemon',
+      env:
+        typeof process.versions.electron === 'string'
+          ? { ELECTRON_RUN_AS_NODE: '1' }
+          : undefined,
+      onGracefulCancel: async () => {
+        throw new Error('protocol disconnected');
+      },
+    });
+    const failCancel = await daemonFail.cancel('interrupt');
+    assert.equal(failCancel.confirmed, false);
+    assert.equal(defaultIsPidAlive(daemonFail.pid), true);
+    await pm.disposeAll();
+  }
+
+  // 7. Defaults P2s (9e134b674d57, 044b848ea837, 98c8f66a3bd0, c3f67642b6b0).
+  {
+    const normalizedConc = validateWorkerConcurrencyConfig({
+      providerAuthLimits: { 'minimax_api:api-key': 1 },
+      modelLimits: { 'minimax_api/MiniMax-M2.7': 1 },
+    });
+    assert.equal(normalizedConc.providerAuthLimits['minimax:api-key'], 1);
+    assert.equal(normalizedConc.modelLimits['minimax/MiniMax-M2.7'], 1);
+
+    assert.throws(
+      () =>
+        validateWorkerSettings({
+          routingPolicy: { mode: 'profiles-only', autoFallback: false },
+          concurrency: {},
+          customProfiles: null,
+        }),
+      (err: unknown) =>
+        err instanceof HttpError && err.code === 'VALIDATION_ERROR',
+    );
+
+    const sanitizedPartial = sanitizeStoredWorkerSettings({
+      routingPolicy: {
+        mode: 'static-roles',
+        autoFallback: 'not-a-bool',
+        modelDenylist: ['minimax/MiniMax-M2.7'],
+      },
+      customProfiles: Array.from({ length: 70 }, (_, idx) => ({
+        id: `prof-${idx}`,
+        name: `Profile ${idx}`,
+        enabled: true,
+        roleHint: 'worker',
+        costTier: 'low',
+        target: {
+          kind: 'builtin',
+          providerId: 'minimax',
+          modelId: 'MiniMax-M2.5',
+        },
+      })),
+    });
+    assert.equal(sanitizedPartial.routingPolicy.mode, 'static-roles');
+    assert.deepEqual(sanitizedPartial.routingPolicy.modelDenylist, [
+      'minimax/MiniMax-M2.7',
+    ]);
+    assert.equal(sanitizedPartial.customProfiles.length, 64);
+
+    // Confirm SettingsStore persists after sanitizing >64 profiles.
+    const capDir = path.join(dataDir, 'cap-64-store');
+    mkdirSync(capDir, { recursive: true });
+    writeFileSync(
+      path.join(capDir, 'settings.json'),
+      JSON.stringify({
+        workers: {
+          routingPolicy: { mode: 'profiles-only', autoFallback: false },
+          concurrency: createDefaultWorkerConcurrencyConfig(),
+          customProfiles: Array.from({ length: 70 }, (_, idx) => ({
+            id: `prof-${idx}`,
+            name: `Profile ${idx}`,
+            enabled: true,
+            roleHint: 'worker',
+            costTier: 'low',
+            target: {
+              kind: 'builtin',
+              providerId: 'minimax',
+              modelId: 'MiniMax-M2.5',
+            },
+          })),
+        },
+      }),
+      'utf8',
+    );
+    const store = new SettingsStore(capDir);
+    const updated = store.updateWorkerSettings((cur) => ({
+      ...cur,
+      concurrency: { ...cur.concurrency, globalMaxConcurrent: 2 },
+    }));
+    assert.equal(updated.concurrency.globalMaxConcurrent, 2);
+    assert.equal(updated.customProfiles.length, 64);
+  }
+}
+
 async function main(): Promise<void> {
+  // Isolate from inherited host user data directories, credentials, and Git repo selectors
+  // so standalone `pnpm run verify:workers` can NEVER touch or delete user data or external repos.
+  for (const key of HOST_ISOLATION_ENV_KEYS) {
+    delete process.env[key];
+  }
   enforceZeroTelemetryEnvironment();
-  const dataDir = resolveIsolatedDataDir(
+  const baseRoot = resolveIsolatedDataDir(
     undefined,
     `workers-verify-${Date.now()}`,
   );
-  mkdirSync(dataDir, { recursive: true });
+  const baseRootExistedBefore = existsSync(baseRoot);
+  mkdirSync(baseRoot, { recursive: true });
+  const dataDir = mkdtempSync(path.join(baseRoot, 'run-'));
 
   const checks: Array<{
     readonly name: string;
@@ -2371,6 +3468,10 @@ async function main(): Promise<void> {
       name: '8. Core HTTP /v1/workers/* routes, settings persistence & DTO hygiene',
       fn: () => testCoreHttpWorkerRoutesAndDtoHygiene(dataDir),
     },
+    {
+      name: '9. Margo P0/P1/P2 hardening regressions (recovery, worktree ownership, permissions, stream EOF, shim args)',
+      fn: () => testMargoHardeningRegressions(dataDir),
+    },
   ];
 
   try {
@@ -2389,6 +3490,14 @@ async function main(): Promise<void> {
         maxRetries: 5,
         retryDelay: 100,
       });
+      if (!baseRootExistedBefore) {
+        rmSync(baseRoot, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 100,
+        });
+      }
     } catch {
       // Best-effort cleanup on Windows when SQLite WAL handles linger briefly.
     }

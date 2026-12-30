@@ -7,6 +7,7 @@ import type {
   ExternalBackendId,
   ExternalWorkerProbePublic,
   ModelSettings,
+  PermissionReply,
   WorkerConcurrencyConfig,
   WorkerOccupancySnapshot,
   WorkerSettings,
@@ -18,8 +19,10 @@ import {
   type WorkerConcurrencySchedulerOptions,
 } from './concurrency-scheduler.js';
 import {
+  classifyPublicProbeErrorReason,
   type ExternalAgentAdapter,
   toPublicExternalWorkerProbe,
+  type WorkerPermissionRequest,
 } from './contracts.js';
 import {
   validateBuiltinProfileOverrides,
@@ -45,10 +48,24 @@ export interface WorkerServiceDeps {
   readonly getModelRoles: () => ModelSettings;
   readonly getWorkerSettings: () => WorkerSettings;
   readonly persistWorkerSettings: (next: WorkerSettings) => void;
+  /**
+   * Optional atomic read-modify-write updater that confirms `settings.json` snapshot
+   * BEFORE computing partial profile/concurrency merges.
+   */
+  readonly updateWorkerSettings?: (
+    updater: (current: WorkerSettings) => WorkerSettings,
+  ) => WorkerSettings;
   readonly getRunnableCliModelCatalog: () => RunnableCliModelCatalog;
   readonly getLiveRuntimeHost: () => TinyBunnyRuntimeHost | undefined;
   readonly ensureLiveRuntime: () => Promise<TinyBunnyRuntimeHost | undefined>;
   readonly resolveRuntimeProviderId: (providerId: string) => string;
+  readonly bindSessionPermissionHandler?: (
+    sessionId: string,
+    handler: (
+      request: WorkerPermissionRequest,
+      signal?: AbortSignal,
+    ) => Promise<PermissionReply>,
+  ) => () => void;
   readonly onProfilesUpdated?: () => Promise<void> | void;
   readonly schedulerOptions?: Omit<WorkerConcurrencySchedulerOptions, 'config'>;
   readonly processManagerOptions?: Omit<
@@ -80,6 +97,9 @@ export class WorkerService {
     ExternalBackendId,
     ExternalWorkerProbePublic
   >();
+  private readonly adapterGenerations = new Map<ExternalBackendId, number>();
+  private readonly lastAppliedProbeSeq = new Map<ExternalBackendId, number>();
+  private probeSeq = 0;
 
   constructor(deps: WorkerServiceDeps) {
     this.deps = deps;
@@ -113,16 +133,47 @@ export class WorkerService {
       getLiveRuntimeHost: deps.getLiveRuntimeHost,
       ensureLiveRuntime: deps.ensureLiveRuntime,
       resolveRuntimeProviderId: deps.resolveRuntimeProviderId,
+      ...(deps.bindSessionPermissionHandler
+        ? { bindSessionPermissionHandler: deps.bindSessionPermissionHandler }
+        : {}),
     });
+    this.syncProfileOverridesToScheduler();
+  }
+
+  private syncProfileOverridesToScheduler(): void {
+    const overrides: Record<string, number> = {};
+    for (const profile of this.registry.listProfiles()) {
+      if (profile.maxConcurrencyOverride !== undefined) {
+        overrides[profile.id] = profile.maxConcurrencyOverride;
+      }
+    }
+    this.scheduler.setProfileConcurrencyOverrides(overrides);
   }
 
   registerExternalAdapter(adapter: ExternalAgentAdapter): void {
+    const hadPrevious = this.externalAdapters.has(adapter.backendId);
+    const hadProbe = this.lastAdapterProbes.has(adapter.backendId);
+    const nextGen = (this.adapterGenerations.get(adapter.backendId) ?? 0) + 1;
+    this.adapterGenerations.set(adapter.backendId, nextGen);
     this.externalAdapters.set(adapter.backendId, adapter);
+    if (hadPrevious || hadProbe) {
+      this.lastAdapterProbes.delete(adapter.backendId);
+      void Promise.resolve(this.deps.onProfilesUpdated?.()).catch(
+        () => undefined,
+      );
+    }
   }
 
   unregisterExternalAdapter(backendId: ExternalBackendId): void {
-    this.externalAdapters.delete(backendId);
-    this.lastAdapterProbes.delete(backendId);
+    const hadAdapter = this.externalAdapters.delete(backendId);
+    const hadProbe = this.lastAdapterProbes.delete(backendId);
+    const nextGen = (this.adapterGenerations.get(backendId) ?? 0) + 1;
+    this.adapterGenerations.set(backendId, nextGen);
+    if (hadAdapter || hadProbe) {
+      void Promise.resolve(this.deps.onProfilesUpdated?.()).catch(
+        () => undefined,
+      );
+    }
   }
 
   getExternalAdapter(
@@ -133,36 +184,60 @@ export class WorkerService {
 
   /**
    * Probes all registered external adapters and returns strictly Renderer-safe public DTOs
-   * (`resolvedExecutable` is stripped unconditionally via `toPublicExternalWorkerProbe`).
+   * (`resolvedExecutable` and host paths are stripped unconditionally).
    */
   async probeAdaptersPublic(
     signal?: AbortSignal,
   ): Promise<readonly ExternalWorkerProbePublic[]> {
-    const adapters = [...this.externalAdapters.values()].sort((a, b) =>
-      a.backendId.localeCompare(b.backendId, 'en'),
-    );
+    const summaryBefore = this.registry.renderAgentsMdSummary();
+    const entries = [...this.externalAdapters.values()]
+      .sort((a, b) => a.backendId.localeCompare(b.backendId, 'en'))
+      .map((adapter) => ({
+        adapter,
+        generation: this.adapterGenerations.get(adapter.backendId) ?? 0,
+        seq: ++this.probeSeq,
+      }));
     const results: ExternalWorkerProbePublic[] = [];
-    for (const adapter of adapters) {
+
+    for (const { adapter, generation, seq } of entries) {
+      if (signal?.aborted) break;
+      let publicResult: ExternalWorkerProbePublic;
       try {
         const rawProbe = await adapter.probe(signal);
-        const safePublic = toPublicExternalWorkerProbe(rawProbe);
-        this.lastAdapterProbes.set(adapter.backendId, safePublic);
-        results.push(safePublic);
+        publicResult = toPublicExternalWorkerProbe(rawProbe);
       } catch (error) {
-        const fallback: ExternalWorkerProbePublic = {
+        publicResult = {
           backendId: adapter.backendId,
           available: false,
           healthy: false,
           authStatus: 'unknown',
           supportsDynamicModel: false,
           supportsEffort: false,
-          reason:
-            error instanceof Error ? error.message : 'Adapter probe failed.',
+          reason: classifyPublicProbeErrorReason(error),
           checkedAt: new Date().toISOString(),
         };
-        this.lastAdapterProbes.set(adapter.backendId, fallback);
-        results.push(fallback);
       }
+
+      if (signal?.aborted) break;
+      const currentGen = this.adapterGenerations.get(adapter.backendId);
+      const currentAdapter = this.externalAdapters.get(adapter.backendId);
+      const lastSeq = this.lastAppliedProbeSeq.get(adapter.backendId) ?? 0;
+      if (
+        currentAdapter === adapter &&
+        currentGen === generation &&
+        seq > lastSeq
+      ) {
+        this.lastAppliedProbeSeq.set(adapter.backendId, seq);
+        this.lastAdapterProbes.set(adapter.backendId, publicResult);
+      }
+      results.push(publicResult);
+    }
+
+    const summaryAfter = this.registry.renderAgentsMdSummary();
+    if (summaryAfter !== summaryBefore) {
+      await Promise.resolve(this.deps.onProfilesUpdated?.()).catch(
+        () => undefined,
+      );
     }
     return results;
   }
@@ -179,32 +254,50 @@ export class WorkerService {
     };
   }
 
+  private commitWorkerSettingsUpdate(
+    updater: (current: WorkerSettings) => WorkerSettings,
+  ): WorkerSettings {
+    if (this.deps.updateWorkerSettings) {
+      return this.deps.updateWorkerSettings(updater);
+    }
+    const current = this.deps.getWorkerSettings();
+    const next = updater(current);
+    this.deps.persistWorkerSettings(next);
+    return next;
+  }
+
   async updateProfiles(
     input: CoreWorkerProfilesUpdateInput,
   ): Promise<CoreWorkerProfilesResponse> {
-    const current = this.deps.getWorkerSettings();
-    const nextRoutingPolicy =
+    const validatedRoutingPolicy =
       input.routingPolicy !== undefined
         ? validateWorkerRoutingPolicy(input.routingPolicy)
-        : current.routingPolicy;
-    const nextCustomProfiles =
+        : undefined;
+    const validatedCustomProfiles =
       input.customProfiles !== undefined
         ? validateCustomWorkerProfiles(input.customProfiles)
-        : current.customProfiles;
-    const nextBuiltinOverrides =
+        : undefined;
+    const validatedBuiltinOverrides =
       input.builtinProfileOverrides !== undefined
         ? validateBuiltinProfileOverrides(input.builtinProfileOverrides)
-        : current.builtinProfileOverrides;
+        : undefined;
 
-    const nextSettings: WorkerSettings = {
-      routingPolicy: nextRoutingPolicy,
-      concurrency: current.concurrency,
-      customProfiles: nextCustomProfiles,
-      ...(nextBuiltinOverrides !== undefined
-        ? { builtinProfileOverrides: nextBuiltinOverrides }
-        : {}),
-    };
-    this.deps.persistWorkerSettings(nextSettings);
+    const committed = this.commitWorkerSettingsUpdate((current) => {
+      const nextBuiltinOverrides =
+        validatedBuiltinOverrides !== undefined
+          ? validatedBuiltinOverrides
+          : current.builtinProfileOverrides;
+      return {
+        routingPolicy: validatedRoutingPolicy ?? current.routingPolicy,
+        concurrency: current.concurrency,
+        customProfiles: validatedCustomProfiles ?? current.customProfiles,
+        ...(nextBuiltinOverrides !== undefined
+          ? { builtinProfileOverrides: nextBuiltinOverrides }
+          : {}),
+      };
+    });
+    this.scheduler.updateConfig(committed.concurrency);
+    this.syncProfileOverridesToScheduler();
     await this.deps.onProfilesUpdated?.();
     return this.getProfilesResponse();
   }
@@ -216,19 +309,22 @@ export class WorkerService {
   updateConcurrency(
     input: CoreWorkerConcurrencyUpdateInput,
   ): WorkerConcurrencyConfig {
-    const current = this.deps.getWorkerSettings();
-    const validated = validateWorkerConcurrencyConfig(
-      input,
-      current.concurrency,
-    );
-    this.deps.persistWorkerSettings({
-      ...current,
-      concurrency: validated,
+    const committed = this.commitWorkerSettingsUpdate((current) => {
+      const validated = validateWorkerConcurrencyConfig(
+        input,
+        current.concurrency,
+      );
+      return {
+        ...current,
+        concurrency: validated,
+      };
     });
-    return this.scheduler.updateConfig(validated);
+    this.syncProfileOverridesToScheduler();
+    return this.scheduler.updateConfig(committed.concurrency);
   }
 
   syncConcurrencyFromSettings(config: WorkerConcurrencyConfig): void {
+    this.syncProfileOverridesToScheduler();
     this.scheduler.updateConfig(config);
   }
 

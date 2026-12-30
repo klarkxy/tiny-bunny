@@ -1,9 +1,14 @@
 import type { SessionStreamFrameView } from '@mavis/local-runtime-v2/cli-service';
-import type { BuiltinWorkerTargetSpec } from '@tiny-bunny/shared-contract';
+import { PermissionReply as RuntimePermissionReply } from '@mavis/protocol/local';
+import type {
+  BuiltinWorkerTargetSpec,
+  PermissionReply,
+} from '@tiny-bunny/shared-contract';
 import {
   NATIVE_BUILTIN_ROLE_NAMES,
   TINY_BUNNY_ROLE_AGENT_NAMES,
 } from '../../agents/roles.js';
+import { canonicalizePathWithExistingAncestor } from '../../data-dir.js';
 import type { TinyBunnyRuntimeHost } from '../../runtime-host.js';
 import { HttpError } from '../../server/validation.js';
 import type {
@@ -32,6 +37,11 @@ export const READONLY_BUILTIN_WORKER_AGENTS = new Set<string>([
 const WRITE_OR_EXEC_TOOL_NAME_RE =
   /^(?:write|edit|multi_edit|bash|shell|exec|run_command|delete|remove|website_deploy|computer_)/iu;
 
+export interface BuiltinPiRuntimeGlobalEvent {
+  readonly type: string;
+  readonly payload?: unknown;
+}
+
 export interface BuiltinPiCliServiceLike {
   createSession(input: {
     readonly name: string;
@@ -39,6 +49,15 @@ export interface BuiltinPiCliServiceLike {
     readonly visibility?: 'visible' | 'hidden';
     readonly title?: string;
   }): Promise<{ readonly sessionId?: string }>;
+  getSession?(input: { readonly id: string }): Promise<
+    | {
+        readonly session?: {
+          readonly agentName?: string;
+          readonly workspaceDir?: string;
+        };
+      }
+    | undefined
+  >;
   listModels(input?: {
     readonly sessionId?: string;
   }): Promise<readonly unknown[]>;
@@ -69,6 +88,14 @@ export interface BuiltinPiCliServiceLike {
     readonly id: string;
     readonly reason?: string;
   }): Promise<{ readonly success?: boolean } | undefined>;
+  watchEvents?(
+    signal?: AbortSignal,
+  ): AsyncIterable<BuiltinPiRuntimeGlobalEvent>;
+  replyPermission?(input: {
+    readonly name: string;
+    readonly requestId: string;
+    readonly reply: RuntimePermissionReply;
+  }): Promise<{ readonly success?: boolean } | undefined>;
 }
 
 export interface BuiltinPiWorkerDriverDeps {
@@ -77,6 +104,18 @@ export interface BuiltinPiWorkerDriverDeps {
   /** Optional direct CliService injection for deterministic unit/contract verification. */
   readonly getCliService?: () => Promise<BuiltinPiCliServiceLike | undefined>;
   readonly resolveRuntimeProviderId?: (providerId: string) => string;
+  /**
+   * Optional host-level scoped permission interceptor (wired by CoreState) so runtime
+   * `permission.ask` events for an active worker session route EXCLUSIVELY through
+   * `wrapPermissionGate(effectiveAccess, hooks)` instead of generic Bunny permission cards.
+   */
+  readonly bindSessionPermissionHandler?: (
+    sessionId: string,
+    handler: (
+      request: WorkerPermissionRequest,
+      signal?: AbortSignal,
+    ) => Promise<PermissionReply>,
+  ) => () => void;
 }
 
 export interface VerifiedModelSelectionResult {
@@ -158,13 +197,13 @@ function extractStreamUpdate(frame: SessionStreamFrameView): {
   const event = parsed as Record<string, unknown>;
 
   if (event.type === 'error') {
-    const msg =
-      typeof event.error === 'string'
-        ? event.error
-        : typeof event.message === 'string'
-          ? event.message
+    const rawMsg =
+      typeof event.error === 'string' && event.error.trim()
+        ? event.error.trim()
+        : typeof event.message === 'string' && event.message.trim()
+          ? event.message.trim()
           : 'Builtin worker stream error';
-    return { error: msg };
+    return { error: rawMsg };
   }
 
   if (event.type === 6 || event.type === 'agent_message_chunk') {
@@ -185,10 +224,17 @@ function extractStreamUpdate(frame: SessionStreamFrameView): {
       | undefined;
     if (msg && typeof msg === 'object' && msg.role === 'assistant') {
       const content = msg.msg_content ?? msg.msgContent ?? msg.content;
-      if (msg.finish_reason === 'error' || msg.finishReason === 'error') {
+      const contentSource = msg.msg_content_source ?? msg.msgContentSource;
+      if (
+        msg.finish_reason === 'error' ||
+        msg.finishReason === 'error' ||
+        contentSource === 'system_error'
+      ) {
         return {
           error:
-            typeof content === 'string' ? content : 'Assistant turn failed',
+            typeof content === 'string' && content.trim()
+              ? content.trim()
+              : 'Assistant turn failed',
         };
       }
       if (typeof content === 'string' && content.trim()) {
@@ -198,6 +244,36 @@ function extractStreamUpdate(frame: SessionStreamFrameView): {
   }
 
   return {};
+}
+
+function normalizeWorkspaceForCompare(dir: string): string {
+  const canonical = canonicalizePathWithExistingAncestor(dir);
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+function isModelSelectionEqual(
+  actual: WorkerEffectiveModel,
+  expected: WorkerEffectiveModel,
+): boolean {
+  if (
+    normalizeWorkerProviderId(actual.providerId) !==
+      normalizeWorkerProviderId(expected.providerId) ||
+    actual.modelId !== expected.modelId
+  ) {
+    return false;
+  }
+  if (expected.variant !== undefined && actual.variant !== expected.variant) {
+    return false;
+  }
+  if (expected.effort !== undefined && actual.effort !== expected.effort) {
+    return false;
+  }
+  return true;
+}
+
+interface ActiveBuiltinTurnEntry {
+  readonly controller: AbortController;
+  cancelRuntime: (reason?: string) => Promise<{ readonly confirmed: boolean }>;
 }
 
 /**
@@ -214,10 +290,46 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
   readonly processOwnership: ProcessOwnership = 'per-session';
 
   private readonly deps: BuiltinPiWorkerDriverDeps;
-  private readonly activeAbortControllers = new Map<string, AbortController>();
+  private readonly activeTurns = new Map<string, ActiveBuiltinTurnEntry>();
+  private readonly sessionModelLocks = new Map<string, Promise<void>>();
+  private disposed = false;
 
   constructor(deps: BuiltinPiWorkerDriverDeps) {
     this.deps = deps;
+  }
+
+  private async acquireSessionModelLock(
+    sessionId: string,
+  ): Promise<() => void> {
+    const prev = this.sessionModelLocks.get(sessionId) ?? Promise.resolve();
+    let releaseLock!: () => void;
+    const current = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const tail = prev.catch(() => undefined).then(() => current);
+    this.sessionModelLocks.set(sessionId, tail);
+    await prev.catch(() => undefined);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      releaseLock();
+      if (this.sessionModelLocks.get(sessionId) === tail) {
+        this.sessionModelLocks.delete(sessionId);
+      }
+    };
+  }
+
+  private async withSessionModelLock<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const release = await this.acquireSessionModelLock(sessionId);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
   }
 
   private async resolveCliService(): Promise<BuiltinPiCliServiceLike> {
@@ -296,6 +408,19 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
       'providerId' | 'modelId' | 'variant' | 'effort'
     >,
   ): Promise<VerifiedModelSelectionResult> {
+    return this.withSessionModelLock(sessionId, () =>
+      this.selectAndVerifySessionModelUnlocked(cliService, sessionId, target),
+    );
+  }
+
+  private async selectAndVerifySessionModelUnlocked(
+    cliService: BuiltinPiCliServiceLike,
+    sessionId: string,
+    target: Pick<
+      BuiltinWorkerTargetSpec,
+      'providerId' | 'modelId' | 'variant' | 'effort'
+    >,
+  ): Promise<VerifiedModelSelectionResult> {
     const runtimeProviderId = this.deps.resolveRuntimeProviderId
       ? this.deps.resolveRuntimeProviderId(target.providerId)
       : target.providerId.trim();
@@ -314,9 +439,17 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
     }
 
     // 1. Snapshot prior effective selection before mutation so mismatch can roll back atomically.
-    const priorCatalog = await cliService
-      .listModels({ sessionId })
-      .catch(() => []);
+    let priorCatalog: readonly unknown[];
+    try {
+      priorCatalog = await cliService.listModels({ sessionId });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new HttpError(
+        502,
+        'MODEL_SNAPSHOT_FAILED',
+        `Failed to inspect prior model selection for session "${sessionId}": ${msg}`,
+      );
+    }
     const priorSelection = extractSelectedModelFromCatalog(priorCatalog);
 
     const rollbackToPrior = async (): Promise<boolean> => {
@@ -333,7 +466,16 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
             : {}),
           sessionId,
         });
-        return Boolean(ok);
+        if (!ok) return false;
+        // Verify restored model + variant + effort on readback before claiming rolledBack: true.
+        const afterRollbackCatalog = await cliService.listModels({
+          sessionId,
+        });
+        const afterRollback =
+          extractSelectedModelFromCatalog(afterRollbackCatalog);
+        return Boolean(
+          afterRollback && isModelSelectionEqual(afterRollback, priorSelection),
+        );
       } catch {
         return false;
       }
@@ -350,21 +492,23 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
         sessionId,
       });
     } catch (error) {
-      await rollbackToPrior();
+      const rolledBack = await rollbackToPrior();
       const msg = error instanceof Error ? error.message : String(error);
       throw new HttpError(
         400,
         'MODEL_SELECT_FAILED',
         `Failed to select model "${runtimeProviderId}/${expectedModelId}" on session "${sessionId}": ${msg}`,
+        { rolledBack },
       );
     }
 
     if (!selectOk) {
-      await rollbackToPrior();
+      const rolledBack = await rollbackToPrior();
       throw new HttpError(
         400,
         'MODEL_SELECT_FAILED',
         `Runtime rejected model selection "${runtimeProviderId}/${expectedModelId}" on session "${sessionId}".`,
+        { rolledBack },
       );
     }
 
@@ -431,15 +575,139 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
     return { effectiveModel: effective, rolledBack: false };
   }
 
+  private bindScopedPermissionGate(
+    cliService: BuiltinPiCliServiceLike,
+    sessionId: string,
+    effectiveAccess: 'read' | 'read-write',
+    hooks: WorkerDriverHooks,
+    turnSignal: AbortSignal,
+  ): () => void {
+    const rawGate = this.wrapPermissionGate(effectiveAccess, hooks);
+    const strictGate: WorkerDriverHooks['requestPermission'] = async (
+      permRequest,
+      signal,
+    ) => {
+      try {
+        const decision = await rawGate(permRequest, signal ?? turnSignal);
+        return decision === 'allow-once' ? 'allow-once' : 'deny';
+      } catch {
+        return 'deny';
+      }
+    };
+
+    if (this.deps.bindSessionPermissionHandler) {
+      return this.deps.bindSessionPermissionHandler(sessionId, strictGate);
+    }
+
+    if (
+      typeof cliService.watchEvents === 'function' &&
+      typeof cliService.replyPermission === 'function'
+    ) {
+      const watchAbort = new AbortController();
+      const watchEvents = cliService.watchEvents.bind(cliService);
+      const replyPermission = cliService.replyPermission.bind(cliService);
+      void (async () => {
+        try {
+          for await (const event of watchEvents(watchAbort.signal)) {
+            if (watchAbort.signal.aborted) break;
+            if (event.type !== 'permission.ask') continue;
+            const payload =
+              event.payload &&
+              typeof event.payload === 'object' &&
+              !Array.isArray(event.payload)
+                ? (event.payload as Record<string, unknown>)
+                : undefined;
+            if (!payload) continue;
+            const eventSessionId =
+              typeof payload.sessionId === 'string'
+                ? payload.sessionId.trim()
+                : '';
+            if (eventSessionId !== sessionId) continue;
+            const requestId =
+              typeof payload.requestId === 'string'
+                ? payload.requestId.trim()
+                : '';
+            if (!requestId) continue;
+            const agentName =
+              typeof payload.agentName === 'string' && payload.agentName.trim()
+                ? payload.agentName.trim()
+                : 'worker-lite';
+            const toolName =
+              typeof payload.toolName === 'string' && payload.toolName.trim()
+                ? payload.toolName.trim()
+                : 'tool';
+            const ruleContents = Array.isArray(payload.ruleContents)
+              ? payload.ruleContents.map((item) => String(item)).filter(Boolean)
+              : [];
+            const target =
+              (typeof payload.toolDescription === 'string' &&
+                payload.toolDescription.trim()) ||
+              ruleContents[0] ||
+              toolName;
+            const reason =
+              typeof payload.reason === 'string' && payload.reason.trim()
+                ? payload.reason.trim()
+                : undefined;
+
+            const decision = await strictGate(
+              {
+                requestId,
+                toolName,
+                target,
+                action: toolName,
+                ...(reason ? { reason } : {}),
+                ...(ruleContents.length > 1 ? { items: ruleContents } : {}),
+              },
+              turnSignal,
+            );
+            await replyPermission({
+              name: agentName,
+              requestId,
+              reply:
+                decision === 'allow-once'
+                  ? RuntimePermissionReply.AllowOnce
+                  : RuntimePermissionReply.Deny,
+            }).catch(() => undefined);
+          }
+        } catch {
+          // Stopped on abort or runtime close.
+        }
+      })();
+      return () => {
+        watchAbort.abort();
+      };
+    }
+
+    throw new HttpError(
+      503,
+      'PERMISSION_GATE_UNAVAILABLE',
+      `Cannot start builtin worker session "${sessionId}": no scoped runtime permission interceptor is available (fail-closed).`,
+    );
+  }
+
   async startTurn(
     request: WorkerTurnRequest,
     hooks: WorkerDriverHooks,
   ): Promise<WorkerRunHandle> {
+    if (this.disposed) {
+      throw new HttpError(
+        503,
+        'DRIVER_DISPOSED',
+        'BuiltinPiWorkerDriver has been disposed and cannot accept new turns.',
+      );
+    }
     if (request.target.kind !== 'builtin') {
       throw new HttpError(
         400,
         'INVALID_DRIVER_TARGET',
         `BuiltinPiWorkerDriver cannot execute target kind "${request.target.kind}".`,
+      );
+    }
+    if (request.signal?.aborted) {
+      throw new HttpError(
+        499,
+        'TURN_ABORTED',
+        `Builtin worker turn "${request.runId}" was aborted before initialization.`,
       );
     }
 
@@ -451,114 +719,305 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
       request.target,
       effectiveAccess,
     );
-    const cliService = await this.resolveCliService();
 
-    let sessionId = request.sessionId?.trim();
-    if (!sessionId) {
-      const created = await cliService.createSession({
-        name: agentName,
-        workspaceDir: request.workspaceDir,
-        visibility: 'hidden',
-        title: request.title ?? `Worker ${request.profileId}`,
-      });
-      sessionId = created.sessionId?.trim();
-      if (!sessionId) {
-        throw new HttpError(
-          502,
-          'SESSION_CREATE_FAILED',
-          `Runtime did not return a sessionId for builtin worker "${request.profileId}".`,
-        );
+    const controller = new AbortController();
+    let runtimeStarted = false;
+    let runtimeTerminated = false;
+    let runtimeAbortPromise:
+      | Promise<{ readonly confirmed: boolean }>
+      | undefined;
+
+    let cliService: BuiltinPiCliServiceLike | undefined;
+    let boundSessionId: string | undefined;
+
+    const cancelRuntime = (
+      reason?: string,
+    ): Promise<{ readonly confirmed: boolean }> => {
+      controller.abort();
+      if (!runtimeStarted || runtimeTerminated) {
+        return Promise.resolve({ confirmed: true });
       }
+      if (!cliService || !boundSessionId) {
+        return Promise.resolve({ confirmed: false });
+      }
+      if (!runtimeAbortPromise) {
+        const activeCli = cliService;
+        const activeSessionId = boundSessionId;
+        runtimeAbortPromise = activeCli
+          .abortSession({
+            id: activeSessionId,
+            reason: reason ?? 'cancelled',
+          })
+          .then((res) => ({ confirmed: res?.success === true }))
+          .catch(() => ({ confirmed: false }));
+      }
+      return runtimeAbortPromise;
+    };
+
+    const turnEntry: ActiveBuiltinTurnEntry = {
+      controller,
+      cancelRuntime,
+    };
+    this.activeTurns.set(request.runId, turnEntry);
+
+    const onExternalAbort = () => {
+      void cancelRuntime('signal_aborted');
+    };
+    if (request.signal) {
+      request.signal.addEventListener('abort', onExternalAbort, { once: true });
     }
 
-    const verified = await this.selectAndVerifySessionModel(
-      cliService,
-      sessionId,
-      request.target,
-    );
+    const cleanupInitRegistration = () => {
+      if (request.signal) {
+        request.signal.removeEventListener('abort', onExternalAbort);
+      }
+      this.activeTurns.delete(request.runId);
+    };
+
+    const assertStillActive = () => {
+      if (this.disposed) {
+        throw new HttpError(
+          503,
+          'DRIVER_DISPOSED',
+          `BuiltinPiWorkerDriver was disposed while initializing turn "${request.runId}".`,
+        );
+      }
+      if (controller.signal.aborted || request.signal?.aborted) {
+        throw new HttpError(
+          499,
+          'TURN_ABORTED',
+          `Builtin worker turn "${request.runId}" was aborted during initialization.`,
+        );
+      }
+    };
+
+    let verified: VerifiedModelSelectionResult;
+    let unbindPermission: (() => void) | undefined;
+    let releaseSessionLock: (() => void) | undefined;
+
+    try {
+      cliService = await this.resolveCliService();
+      assertStillActive();
+
+      const requestedSessionId = request.sessionId?.trim();
+      if (requestedSessionId) {
+        // Verify existing session's frozen agent & canonical workspace BEFORE reusing it.
+        if (typeof cliService.getSession !== 'function') {
+          throw new HttpError(
+            502,
+            'SESSION_INSPECT_UNAVAILABLE',
+            `Cannot safely reuse session "${requestedSessionId}": runtime does not support getSession inspection.`,
+          );
+        }
+        const inspected = await cliService.getSession({
+          id: requestedSessionId,
+        });
+        assertStillActive();
+        if (!inspected?.session) {
+          throw new HttpError(
+            404,
+            'SESSION_NOT_FOUND',
+            `Cannot reuse builtin worker session "${requestedSessionId}": session was not found.`,
+          );
+        }
+        const actualAgent = inspected.session.agentName?.trim();
+        if (!actualAgent) {
+          throw new HttpError(
+            403,
+            'SESSION_BINDING_MISMATCH',
+            `Refusing to reuse session "${requestedSessionId}": bound agentName is unknown.`,
+          );
+        }
+        if (
+          effectiveAccess === 'read' &&
+          !READONLY_BUILTIN_WORKER_AGENTS.has(actualAgent)
+        ) {
+          throw new HttpError(
+            403,
+            'READONLY_ACCESS_VIOLATION',
+            `Refusing to reuse writable session "${requestedSessionId}" (agent="${actualAgent}") under access="read".`,
+          );
+        }
+        const explicitRequestedAgent = request.target.agentName?.trim();
+        if (explicitRequestedAgent && actualAgent !== explicitRequestedAgent) {
+          throw new HttpError(
+            409,
+            'SESSION_AGENT_MISMATCH',
+            `Session "${requestedSessionId}" is bound to agent "${actualAgent}", not requested "${explicitRequestedAgent}".`,
+          );
+        }
+        const actualWorkspace = inspected.session.workspaceDir?.trim();
+        if (
+          !actualWorkspace ||
+          normalizeWorkspaceForCompare(actualWorkspace) !==
+            normalizeWorkspaceForCompare(request.workspaceDir)
+        ) {
+          throw new HttpError(
+            409,
+            'SESSION_WORKSPACE_MISMATCH',
+            `Session "${requestedSessionId}" workspace "${actualWorkspace ?? ''}" does not match requested workspace "${request.workspaceDir}".`,
+          );
+        }
+        boundSessionId = requestedSessionId;
+      } else {
+        const created = await cliService.createSession({
+          name: agentName,
+          workspaceDir: request.workspaceDir,
+          visibility: 'hidden',
+          title: request.title ?? `Worker ${request.profileId}`,
+        });
+        boundSessionId = created.sessionId?.trim();
+        if (!boundSessionId) {
+          throw new HttpError(
+            502,
+            'SESSION_CREATE_FAILED',
+            `Runtime did not return a sessionId for builtin worker "${request.profileId}".`,
+          );
+        }
+        assertStillActive();
+      }
+
+      // Hold the per-session model lock across select+verify AND initial sendMessage submission
+      // so concurrent model writes cannot interleave before this turn is submitted.
+      releaseSessionLock = await this.acquireSessionModelLock(boundSessionId);
+      assertStillActive();
+
+      verified = await this.selectAndVerifySessionModelUnlocked(
+        cliService,
+        boundSessionId,
+        request.target,
+      );
+      assertStillActive();
+
+      // Bind scoped single-source permission gate BEFORE sending the turn to runtime.
+      unbindPermission = this.bindScopedPermissionGate(
+        cliService,
+        boundSessionId,
+        effectiveAccess,
+        hooks,
+        controller.signal,
+      );
+      assertStillActive();
+    } catch (error) {
+      unbindPermission?.();
+      releaseSessionLock?.();
+      cleanupInitRegistration();
+      throw error;
+    }
+
+    const activeCliService = cliService;
+    const activeSessionId = boundSessionId;
+    const activeUnbindPermission = unbindPermission;
+    const activeReleaseSessionLock = releaseSessionLock;
 
     hooks.onStreamEvent?.({
       type: 'session.ready',
-      sessionId,
+      sessionId: activeSessionId,
       model: `${verified.effectiveModel.providerId}/${verified.effectiveModel.modelId}`,
     });
 
-    const controller = new AbortController();
-    this.activeAbortControllers.set(request.runId, controller);
-    if (request.signal) {
-      if (request.signal.aborted) {
-        controller.abort();
-      } else {
-        request.signal.addEventListener('abort', () => controller.abort(), {
-          once: true,
-        });
-      }
-    }
-
-    const boundSessionId = sessionId;
     const done = (async (): Promise<WorkerRunResult> => {
-      if (controller.signal.aborted) {
-        hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
-        return {
-          runId: request.runId,
-          status: 'aborted',
-          sessionId: boundSessionId,
-          effectiveModel: verified.effectiveModel,
-        };
-      }
-
-      const opened = await cliService.sendMessage({
-        id: boundSessionId,
-        content: request.prompt,
-        turnId: request.runId,
-      });
-
-      if (!opened.ok) {
-        const error = `${opened.body.key}: ${opened.body.message}`;
-        hooks.onStreamEvent?.({
-          type: 'turn.finished',
-          status: 'failed',
-          error,
-        });
-        return {
-          runId: request.runId,
-          status: 'failed',
-          error,
-          sessionId: boundSessionId,
-          effectiveModel: verified.effectiveModel,
-        };
-      }
-
-      let streamedText = '';
-      let finalText = '';
-      const source = opened.source;
-      const iterator:
+      let iterator:
         | AsyncIterator<SessionStreamFrameView>
-        | Iterator<SessionStreamFrameView> =
-        Symbol.asyncIterator in source
-          ? source[Symbol.asyncIterator]()
-          : source[Symbol.iterator]();
-
+        | Iterator<SessionStreamFrameView>
+        | undefined;
       let resolveAbort: (() => void) | undefined;
-      const abortPromise = new Promise<'aborted'>((resolve) => {
-        if (controller.signal.aborted) {
-          resolve('aborted');
-          return;
-        }
-        resolveAbort = () => resolve('aborted');
-        controller.signal.addEventListener('abort', resolveAbort, {
-          once: true,
-        });
-      });
 
       try {
-        while (true) {
+        if (controller.signal.aborted || this.disposed) {
+          activeReleaseSessionLock?.();
+          hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
+          return {
+            runId: request.runId,
+            status: 'aborted',
+            sessionId: activeSessionId,
+            effectiveModel: verified.effectiveModel,
+          };
+        }
+
+        runtimeStarted = true;
+        let opened: Awaited<ReturnType<BuiltinPiCliServiceLike['sendMessage']>>;
+        try {
+          opened = await activeCliService.sendMessage({
+            id: activeSessionId,
+            content: request.prompt,
+            turnId: request.runId,
+          });
+        } catch (error) {
+          runtimeTerminated = true;
           if (controller.signal.aborted) {
+            await cancelRuntime('send_aborted');
             hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
             return {
               runId: request.runId,
               status: 'aborted',
-              sessionId: boundSessionId,
+              sessionId: activeSessionId,
+              effectiveModel: verified.effectiveModel,
+            };
+          }
+          const message =
+            error instanceof Error ? error.message : String(error);
+          hooks.onStreamEvent?.({
+            type: 'turn.finished',
+            status: 'failed',
+            error: message,
+          });
+          return {
+            runId: request.runId,
+            status: 'failed',
+            error: message,
+            sessionId: activeSessionId,
+            effectiveModel: verified.effectiveModel,
+          };
+        } finally {
+          activeReleaseSessionLock?.();
+        }
+
+        if (!opened.ok) {
+          runtimeTerminated = true;
+          const error = `${opened.body.key}: ${opened.body.message}`;
+          hooks.onStreamEvent?.({
+            type: 'turn.finished',
+            status: 'failed',
+            error,
+          });
+          return {
+            runId: request.runId,
+            status: 'failed',
+            error,
+            sessionId: activeSessionId,
+            effectiveModel: verified.effectiveModel,
+          };
+        }
+
+        let streamedText = '';
+        let finalText = '';
+        let streamCompleted = false;
+        const source = opened.source;
+        iterator =
+          Symbol.asyncIterator in source
+            ? source[Symbol.asyncIterator]()
+            : source[Symbol.iterator]();
+
+        const abortPromise = new Promise<'aborted'>((resolve) => {
+          if (controller.signal.aborted) {
+            resolve('aborted');
+            return;
+          }
+          resolveAbort = () => resolve('aborted');
+          controller.signal.addEventListener('abort', resolveAbort, {
+            once: true,
+          });
+        });
+
+        while (true) {
+          if (controller.signal.aborted) {
+            await cancelRuntime('aborted');
+            hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
+            return {
+              runId: request.runId,
+              status: 'aborted',
+              sessionId: activeSessionId,
               effectiveModel: verified.effectiveModel,
             };
           }
@@ -567,17 +1026,19 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
             abortPromise,
           ]);
           if (step === 'aborted' || controller.signal.aborted) {
+            await cancelRuntime('aborted');
             hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
             return {
               runId: request.runId,
               status: 'aborted',
-              sessionId: boundSessionId,
+              sessionId: activeSessionId,
               effectiveModel: verified.effectiveModel,
             };
           }
           if (step.done) break;
           const update = extractStreamUpdate(step.value);
           if (update.error) {
+            runtimeTerminated = true;
             hooks.onStreamEvent?.({
               type: 'turn.finished',
               status: 'failed',
@@ -587,7 +1048,7 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
               runId: request.runId,
               status: 'failed',
               error: update.error,
-              sessionId: boundSessionId,
+              sessionId: activeSessionId,
               effectiveModel: verified.effectiveModel,
             };
           }
@@ -601,18 +1062,57 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           if (update.finalText) {
             finalText = update.finalText;
           }
-          if (update.done) break;
+          if (update.done) {
+            streamCompleted = true;
+            break;
+          }
         }
+
+        runtimeTerminated = true;
+        const text = (finalText || streamedText).trim();
+        if (!streamCompleted) {
+          const error =
+            'Builtin worker response stream ended prematurely without [DONE] completion frame.';
+          hooks.onStreamEvent?.({
+            type: 'turn.finished',
+            status: 'failed',
+            ...(text ? { text } : {}),
+            error,
+          });
+          return {
+            runId: request.runId,
+            status: 'failed',
+            ...(text ? { text } : {}),
+            error,
+            sessionId: activeSessionId,
+            effectiveModel: verified.effectiveModel,
+          };
+        }
+
+        hooks.onStreamEvent?.({
+          type: 'turn.finished',
+          status: 'completed',
+          ...(text ? { text } : {}),
+        });
+        return {
+          runId: request.runId,
+          status: 'completed',
+          ...(text ? { text } : {}),
+          sessionId: activeSessionId,
+          effectiveModel: verified.effectiveModel,
+        };
       } catch (error) {
         if (controller.signal.aborted) {
+          await cancelRuntime('aborted');
           hooks.onStreamEvent?.({ type: 'turn.finished', status: 'aborted' });
           return {
             runId: request.runId,
             status: 'aborted',
-            sessionId: boundSessionId,
+            sessionId: activeSessionId,
             effectiveModel: verified.effectiveModel,
           };
         }
+        runtimeTerminated = true;
         const message = error instanceof Error ? error.message : String(error);
         hooks.onStreamEvent?.({
           type: 'turn.finished',
@@ -623,37 +1123,25 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           runId: request.runId,
           status: 'failed',
           error: message,
-          sessionId: boundSessionId,
+          sessionId: activeSessionId,
           effectiveModel: verified.effectiveModel,
         };
       } finally {
         if (resolveAbort) {
           controller.signal.removeEventListener('abort', resolveAbort);
         }
-        if (controller.signal.aborted) {
-          void Promise.resolve(iterator.return?.()).catch(() => undefined);
+        if (iterator?.return) {
+          void Promise.resolve(iterator.return()).catch(() => undefined);
         }
-        this.activeAbortControllers.delete(request.runId);
+        activeUnbindPermission?.();
+        activeReleaseSessionLock?.();
+        cleanupInitRegistration();
       }
-
-      const text = (finalText || streamedText).trim();
-      hooks.onStreamEvent?.({
-        type: 'turn.finished',
-        status: 'completed',
-        ...(text ? { text } : {}),
-      });
-      return {
-        runId: request.runId,
-        status: 'completed',
-        ...(text ? { text } : {}),
-        sessionId: boundSessionId,
-        effectiveModel: verified.effectiveModel,
-      };
     })();
 
     return {
       runId: request.runId,
-      sessionId: boundSessionId,
+      sessionId: activeSessionId,
       done,
       cancel: async (reason?: string) => {
         hooks.onScheduleEvent?.({
@@ -661,26 +1149,25 @@ export class BuiltinPiWorkerDriver implements WorkerDriver {
           runId: request.runId,
           ...(reason ? { reason } : {}),
         });
-        controller.abort();
-        await cliService
-          .abortSession({ id: boundSessionId, reason: reason ?? 'cancelled' })
-          .catch(() => undefined);
+        const { confirmed } = await cancelRuntime(reason ?? 'cancelled');
         await done.catch(() => undefined);
         hooks.onScheduleEvent?.({
           type: 'run.aborted',
           runId: request.runId,
-          confirmed: true,
+          confirmed,
           ...(reason ? { reason } : {}),
         });
-        return { confirmed: true };
+        return { confirmed };
       },
     };
   }
 
-  async dispose(): Promise<void> {
-    for (const controller of this.activeAbortControllers.values()) {
-      controller.abort();
-    }
-    this.activeAbortControllers.clear();
+  async dispose(reason = 'driver_disposed'): Promise<void> {
+    this.disposed = true;
+    const active = [...this.activeTurns.values()];
+    await Promise.allSettled(
+      active.map((entry) => entry.cancelRuntime(reason)),
+    );
+    this.activeTurns.clear();
   }
 }

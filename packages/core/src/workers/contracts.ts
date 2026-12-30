@@ -36,13 +36,89 @@ export interface ExternalWorkerProbe extends ExternalWorkerProbePublic {
   readonly resolvedExecutable?: string;
 }
 
+const HOST_PATH_LEAK_RE =
+  /(?:[A-Za-z]:\\[^\s'"]*)|(?:\\\\[^\s'"]+)|(?:(?:^|[\s'"(=])\/(?:[^\s'"()]+))|(?:~\/[^\s'"]*)/u;
+
+/**
+ * Classifies and sanitizes adapter probe error/reason text so host-private executable
+ * paths or raw OS spawn errors NEVER leak across IPC/HTTP boundaries.
+ */
+export function sanitizePublicProbeReason(
+  rawReason: string | undefined,
+  privateExecutable?: string,
+): string | undefined {
+  if (typeof rawReason !== 'string') return undefined;
+  const trimmed = rawReason.trim();
+  if (!trimmed) return undefined;
+
+  const lower = trimmed.toLowerCase();
+  const containsPrivateExec =
+    Boolean(privateExecutable?.trim()) &&
+    trimmed.includes(privateExecutable?.trim() ?? '');
+  const containsHostPath = HOST_PATH_LEAK_RE.test(trimmed);
+
+  if (containsPrivateExec || containsHostPath) {
+    if (lower.includes('enoent') || lower.includes('not found')) {
+      return 'External adapter executable was not found on this host.';
+    }
+    if (lower.includes('eacces') || lower.includes('eperm')) {
+      return 'External adapter executable is not permitted to run on this host.';
+    }
+    if (lower.includes('timeout') || lower.includes('etimedout')) {
+      return 'External adapter probe timed out.';
+    }
+    if (lower.includes('abort')) {
+      return 'External adapter probe was aborted.';
+    }
+    return 'External adapter probe failed.';
+  }
+
+  // Strip control characters and clamp length for Renderer safety.
+  const clean = trimmed.replace(/[\r\n\0]+/gu, ' ').slice(0, 240);
+  return clean || undefined;
+}
+
+export function classifyPublicProbeErrorReason(error: unknown): string {
+  const code =
+    error && typeof error === 'object'
+      ? (error as { code?: unknown }).code
+      : undefined;
+  if (code === 'ENOENT') {
+    return 'External adapter executable was not found on this host.';
+  }
+  if (code === 'EACCES' || code === 'EPERM') {
+    return 'External adapter executable is not permitted to run on this host.';
+  }
+  if (code === 'ETIMEDOUT') {
+    return 'External adapter probe timed out.';
+  }
+  const msg = error instanceof Error ? error.message.toLowerCase() : '';
+  if (msg.includes('enoent') || msg.includes('not found')) {
+    return 'External adapter executable was not found on this host.';
+  }
+  if (msg.includes('eacces') || msg.includes('eperm')) {
+    return 'External adapter executable is not permitted to run on this host.';
+  }
+  if (msg.includes('timeout') || msg.includes('etimedout')) {
+    return 'External adapter probe timed out.';
+  }
+  if (msg.includes('abort')) {
+    return 'External adapter probe was aborted.';
+  }
+  return 'External adapter probe failed.';
+}
+
 /**
  * Projects a Core-internal `ExternalWorkerProbe` into the Renderer-safe `ExternalWorkerProbePublic` DTO,
- * strictly stripping `resolvedExecutable` and any non-public properties.
+ * strictly stripping `resolvedExecutable`, host paths, and any non-public properties.
  */
 export function toPublicExternalWorkerProbe(
   probe: ExternalWorkerProbe,
 ): ExternalWorkerProbePublic {
+  const safeReason = sanitizePublicProbeReason(
+    probe.reason,
+    probe.resolvedExecutable,
+  );
   return {
     backendId: probe.backendId,
     available: probe.available,
@@ -51,7 +127,7 @@ export function toPublicExternalWorkerProbe(
     authStatus: probe.authStatus,
     supportsDynamicModel: probe.supportsDynamicModel,
     supportsEffort: probe.supportsEffort,
-    ...(probe.reason !== undefined ? { reason: probe.reason } : {}),
+    ...(safeReason !== undefined ? { reason: safeReason } : {}),
     checkedAt: probe.checkedAt,
   };
 }

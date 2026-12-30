@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
   AuthMode,
-  ExternalBackendId,
   WorkerAccessMode,
   WorkerBucketOccupancy,
   WorkerConcurrencyConfig,
@@ -19,9 +18,12 @@ import type {
 import {
   createDefaultWorkerConcurrencyConfig,
   DEFAULT_LOCAL_CLI_SESSION_LIMIT,
+  inferExternalProviderKey,
   normalizeWorkerProviderId,
   validateWorkerConcurrencyConfig,
 } from './defaults.js';
+
+export { inferExternalProviderKey } from './defaults.js';
 
 export const DEFAULT_AGING_INTERVAL_MS = 60_000;
 export const DEFAULT_RATE_LIMIT_BASE_BACKOFF_MS = 1_000;
@@ -107,6 +109,7 @@ interface ActiveLeaseRecord {
   readonly acquiredAtMs: number;
   suspended: boolean;
   released: boolean;
+  pendingResumeToken?: symbol;
   pendingResumeCancel?: () => boolean;
   pendingResumePromise?: Promise<readonly string[]>;
 }
@@ -116,27 +119,6 @@ export function classifyBackendKind(target: WorkerTargetSpec): string {
   if (target.backendId.startsWith('acp:')) return 'external-acp';
   if (target.backendId.startsWith('native:')) return 'external-native';
   return 'external-cli';
-}
-
-export function inferExternalProviderKey(backendId: ExternalBackendId): string {
-  if (backendId === 'acp:agy' || backendId === 'cli-ndjson:agy') return 'agy';
-  if (backendId === 'acp:gemini' || backendId === 'cli-ndjson:gemini')
-    return 'gemini';
-  if (
-    backendId === 'acp:claude' ||
-    backendId === 'native:claude-sdk' ||
-    backendId === 'cli-ndjson:claude'
-  ) {
-    return 'anthropic';
-  }
-  if (
-    backendId === 'acp:codex' ||
-    backendId === 'native:codex-app-server' ||
-    backendId === 'cli-ndjson:codex'
-  ) {
-    return 'openai';
-  }
-  return 'opencode';
 }
 
 export function normalizeWorkspaceLockKey(workspaceDir: string): string {
@@ -195,10 +177,10 @@ export function computeRequiredConcurrencyBuckets(input: {
       : inferExternalProviderKey(input.target.backendId);
     buckets.push(`provider:${providerId}:${input.target.authMode}`);
     if (input.target.model?.modelId) {
-      const modelKey = input.target.model.providerId
-        ? `${normalizeWorkerProviderId(input.target.model.providerId)}/${input.target.model.modelId}`
-        : input.target.model.modelId;
-      buckets.push(`model:${modelKey}`);
+      const modelId = input.target.model.modelId.trim();
+      if (modelId) {
+        buckets.push(`model:${providerId}/${modelId}`);
+      }
     }
     buckets.push(`profile:${input.profileId}`);
     buckets.push('external-pool');
@@ -206,18 +188,19 @@ export function computeRequiredConcurrencyBuckets(input: {
     const providerId = normalizeWorkerProviderId(input.target.providerId);
     const authMode: AuthMode = input.target.authMode ?? 'api-key';
     buckets.push(`provider:${providerId}:${authMode}`);
-    buckets.push(`model:${providerId}/${input.target.modelId}`);
+    buckets.push(`model:${providerId}/${input.target.modelId.trim()}`);
     buckets.push(`profile:${input.profileId}`);
   }
 
   if (
     input.access === 'read-write' &&
     input.isIsolatedGitWorktree !== true &&
-    input.workspaceDir?.trim()
+    input.workspaceDir &&
+    input.workspaceDir.trim().length > 0
   ) {
-    buckets.push(
-      `workspace:${normalizeWorkspaceLockKey(input.workspaceDir.trim())}`,
-    );
+    // Pass the raw workspaceDir (without stripping trailing spaces) so symlinks and direct paths
+    // to directories with trailing spaces on POSIX resolve to the identical canonical lock key.
+    buckets.push(`workspace:${normalizeWorkspaceLockKey(input.workspaceDir)}`);
   }
 
   return [...new Set(buckets)];
@@ -250,6 +233,8 @@ export class WorkerConcurrencyScheduler {
   private readonly mirroredTotals = new Map<string, number>();
   private readonly cooldowns = new Map<string, CooldownRecord>();
   private readonly activeLeases = new Map<string, ActiveLeaseRecord>();
+  private readonly profileOverrides = new Map<string, number>();
+  private readonly latestProfileRequestOverrides = new Map<string, number>();
   private readonly queue: QueuedWaiter[] = [];
   private disposed = false;
 
@@ -296,6 +281,24 @@ export class WorkerConcurrencyScheduler {
     this.drainQueue();
     this.emitOccupancy();
     return this.getConfig();
+  }
+
+  /**
+   * Synchronizes per-profile `maxConcurrencyOverride` declarations from the active profile registry
+   * so admission, queueing, resume, and occupancy snapshots always agree on the current effective limit.
+   */
+  setProfileConcurrencyOverrides(
+    overrides: Readonly<Record<string, number>>,
+  ): void {
+    this.profileOverrides.clear();
+    for (const [profileId, limit] of Object.entries(overrides)) {
+      const key = profileId.trim();
+      if (key && Number.isInteger(limit) && limit >= 1) {
+        this.profileOverrides.set(key, limit);
+      }
+    }
+    this.drainQueue();
+    this.emitOccupancy();
   }
 
   /**
@@ -442,6 +445,17 @@ export class WorkerConcurrencyScheduler {
       this.drainQueue();
     }
 
+    // Re-check disposed & abort signal after drainQueue(), because synchronous schedule/occupancy
+    // observers triggered while waking prior waiters may have aborted this request or disposed us.
+    if (this.disposed) {
+      throw new Error('WorkerConcurrencyScheduler has been disposed.');
+    }
+    if (request.signal?.aborted) {
+      throw new Error(
+        `Worker run "${request.runId}" was aborted before scheduling.`,
+      );
+    }
+
     const buckets = computeRequiredConcurrencyBuckets({
       profileId: request.profileId,
       target: request.target,
@@ -451,6 +465,16 @@ export class WorkerConcurrencyScheduler {
         ? { isIsolatedGitWorktree: request.isIsolatedGitWorktree }
         : {}),
     });
+
+    const profileBucket = `profile:${request.profileId}`;
+    if (request.profileMaxConcurrencyOverride !== undefined) {
+      this.latestProfileRequestOverrides.set(
+        profileBucket,
+        request.profileMaxConcurrencyOverride,
+      );
+    } else {
+      this.latestProfileRequestOverrides.delete(profileBucket);
+    }
 
     const waitingSlotPolicy: WaitingSlotPolicy =
       request.waitingSlotPolicy ??
@@ -519,7 +543,7 @@ export class WorkerConcurrencyScheduler {
     this.queue.push(waiter);
     const queuePosition = this.computeQueuePosition(waiter.waiterId);
 
-    request.onScheduleEvent?.({
+    this.safeEmitScheduleEvent(request.onScheduleEvent, {
       type: 'run.queued',
       runId: request.runId,
       queuePosition,
@@ -593,6 +617,10 @@ export class WorkerConcurrencyScheduler {
         if (profileMaxConcurrencyOverride !== undefined) {
           return profileMaxConcurrencyOverride;
         }
+        const registeredOverride = this.profileOverrides.get(key);
+        if (registeredOverride !== undefined) {
+          return registeredOverride;
+        }
         return (
           this.config.profileLimits[key] ?? this.config.globalMaxConcurrent
         );
@@ -602,12 +630,15 @@ export class WorkerConcurrencyScheduler {
 
   getOccupancySnapshot(): WorkerOccupancySnapshot {
     const nowMs = this.now();
-    this.pruneExpiredCooldowns();
 
     const bucketSet = new Set<string>(['global', 'external-pool']);
     for (const k of this.activeCounts.keys()) bucketSet.add(k);
     for (const k of this.mirroredTotals.keys()) bucketSet.add(k);
-    for (const k of this.cooldowns.keys()) bucketSet.add(k);
+    for (const [k, record] of this.cooldowns.entries()) {
+      if (record.untilMs > nowMs) {
+        bucketSet.add(k);
+      }
+    }
     for (const k of Object.keys(this.config.backendLimits)) {
       bucketSet.add(`backend:${k}`);
     }
@@ -623,34 +654,13 @@ export class WorkerConcurrencyScheduler {
     for (const k of Object.keys(this.config.profileLimits)) {
       bucketSet.add(`profile:${k}`);
     }
-
-    const overrideByProfileBucket = new Map<string, number>();
-    for (const lease of this.activeLeases.values()) {
-      if (
-        !lease.released &&
-        lease.profileMaxConcurrencyOverride !== undefined
-      ) {
-        for (const b of lease.allBuckets) {
-          if (b.startsWith('profile:')) {
-            overrideByProfileBucket.set(b, lease.profileMaxConcurrencyOverride);
-          }
-        }
-      }
+    for (const k of this.profileOverrides.keys()) {
+      bucketSet.add(`profile:${k}`);
     }
 
     const queuedByBucket = new Map<string, number>();
     for (const waiter of this.queue) {
       if (waiter.settled) continue;
-      if (waiter.profileMaxConcurrencyOverride !== undefined) {
-        for (const b of waiter.buckets) {
-          if (b.startsWith('profile:') && !overrideByProfileBucket.has(b)) {
-            overrideByProfileBucket.set(
-              b,
-              waiter.profileMaxConcurrencyOverride,
-            );
-          }
-        }
-      }
       const blockers = this.findBlockingBuckets(
         waiter.buckets,
         waiter.profileMaxConcurrencyOverride,
@@ -670,13 +680,13 @@ export class WorkerConcurrencyScheduler {
         const cooldown = this.cooldowns.get(bucketKey);
         const cooldownActive =
           cooldown !== undefined && cooldown.untilMs > nowMs;
+        const snapshotOverride = bucketKey.startsWith('profile:')
+          ? this.latestProfileRequestOverrides.get(bucketKey)
+          : undefined;
         return {
           bucketKey,
           dimension: parseBucketDimension(bucketKey),
-          limit: this.getBucketLimit(
-            bucketKey,
-            overrideByProfileBucket.get(bucketKey),
-          ),
+          limit: this.getBucketLimit(bucketKey, snapshotOverride),
           active: this.activeCounts.get(bucketKey) ?? 0,
           mirroredActive: this.mirroredTotals.get(bucketKey) ?? 0,
           queued: queuedByBucket.get(bucketKey) ?? 0,
@@ -805,8 +815,9 @@ export class WorkerConcurrencyScheduler {
       released: false,
     };
     this.activeLeases.set(leaseId, record);
+    const leaseFacade = this.createLeaseFacade(record);
 
-    input.onScheduleEvent?.({
+    this.safeEmitScheduleEvent(input.onScheduleEvent, {
       type: 'run.started',
       runId: input.runId,
       leaseId,
@@ -814,7 +825,7 @@ export class WorkerConcurrencyScheduler {
     });
     this.emitOccupancy();
 
-    return this.createLeaseFacade(record);
+    return leaseFacade;
   }
 
   private createLeaseFacade(record: ActiveLeaseRecord): SlotLease {
@@ -871,7 +882,7 @@ export class WorkerConcurrencyScheduler {
       this.drainQueue();
     }
 
-    record.onScheduleEvent?.({
+    this.safeEmitScheduleEvent(record.onScheduleEvent, {
       type: 'run.suspended',
       runId: record.runId,
       policy: record.waitingSlotPolicy,
@@ -885,6 +896,11 @@ export class WorkerConcurrencyScheduler {
     record: ActiveLeaseRecord,
     signal?: AbortSignal,
   ): Promise<readonly string[]> {
+    if (this.disposed) {
+      return Promise.reject(
+        new Error('WorkerConcurrencyScheduler has been disposed.'),
+      );
+    }
     if (record.released) {
       return Promise.reject(
         new Error(`SlotLease "${record.leaseId}" has already been released.`),
@@ -893,26 +909,13 @@ export class WorkerConcurrencyScheduler {
     if (!record.suspended) {
       return Promise.resolve([]);
     }
-    if (record.pendingResumePromise) {
+    if (record.pendingResumeToken || record.pendingResumePromise) {
       return Promise.reject(
         new Error(
           `SlotLease "${record.leaseId}" already has a resumeFromWaiting() operation in flight.`,
         ),
       );
     }
-
-    const needed = [...record.releasedWhileWaiting];
-    if (needed.length === 0) {
-      record.suspended = false;
-      record.onScheduleEvent?.({
-        type: 'run.resumed',
-        runId: record.runId,
-        reacquiredBuckets: [],
-      });
-      this.emitOccupancy();
-      return Promise.resolve([]);
-    }
-
     if (signal?.aborted) {
       return Promise.reject(
         new Error(
@@ -921,32 +924,94 @@ export class WorkerConcurrencyScheduler {
       );
     }
 
-    // Drain any already-eligible waiters first before checking immediate resume capacity.
-    if (this.queue.length > 0) {
-      this.drainQueue();
-    }
-
-    const blockers = this.findBlockingBuckets(
-      needed,
-      record.profileMaxConcurrencyOverride,
-    );
-    if (blockers.length === 0) {
-      this.reserveBucketsAtomically(needed);
-      for (const b of needed) {
-        record.releasedWhileWaiting.delete(b);
-        record.heldBuckets.add(b);
+    // Claim exclusive resume lock BEFORE any synchronous drainQueue()/observer callback
+    // so re-entrant resumeFromWaiting() calls cannot double-reserve the same lease's slots.
+    const token = Symbol('resume');
+    record.pendingResumeToken = token;
+    const clearToken = () => {
+      if (record.pendingResumeToken === token) {
+        record.pendingResumeToken = undefined;
+        record.pendingResumeCancel = undefined;
+        record.pendingResumePromise = undefined;
       }
-      record.suspended = false;
-      record.onScheduleEvent?.({
-        type: 'run.resumed',
-        runId: record.runId,
-        reacquiredBuckets: needed,
-      });
-      this.emitOccupancy();
-      return Promise.resolve(needed);
-    }
+    };
 
-    const resumePromise = new Promise<readonly string[]>((resolve, reject) => {
+    try {
+      // Drain any already-eligible waiters first before checking immediate resume capacity.
+      if (this.queue.length > 0) {
+        this.drainQueue();
+      }
+
+      // Re-verify all invariants after drainQueue(), since synchronous observers may have
+      // disposed the scheduler, released the lease, or aborted the caller's signal.
+      if (this.disposed) {
+        clearToken();
+        return Promise.reject(
+          new Error('WorkerConcurrencyScheduler has been disposed.'),
+        );
+      }
+      if (record.released) {
+        clearToken();
+        return Promise.reject(
+          new Error(`SlotLease "${record.leaseId}" has already been released.`),
+        );
+      }
+      if (!record.suspended || record.pendingResumeToken !== token) {
+        clearToken();
+        return Promise.resolve([]);
+      }
+      if (signal?.aborted) {
+        clearToken();
+        return Promise.reject(
+          new Error(
+            `SlotLease "${record.leaseId}" resume aborted before reacquisition.`,
+          ),
+        );
+      }
+
+      const needed = [...record.releasedWhileWaiting];
+      if (needed.length === 0) {
+        record.suspended = false;
+        clearToken();
+        this.safeEmitScheduleEvent(record.onScheduleEvent, {
+          type: 'run.resumed',
+          runId: record.runId,
+          reacquiredBuckets: [],
+        });
+        this.emitOccupancy();
+        return Promise.resolve([]);
+      }
+
+      const blockers = this.findBlockingBuckets(
+        needed,
+        record.profileMaxConcurrencyOverride,
+      );
+      if (blockers.length === 0) {
+        this.reserveBucketsAtomically(needed);
+        for (const b of needed) {
+          record.releasedWhileWaiting.delete(b);
+          record.heldBuckets.add(b);
+        }
+        record.suspended = false;
+        clearToken();
+        this.safeEmitScheduleEvent(record.onScheduleEvent, {
+          type: 'run.resumed',
+          runId: record.runId,
+          reacquiredBuckets: needed,
+        });
+        this.emitOccupancy();
+        return Promise.resolve(needed);
+      }
+
+      let resolveResume!: (buckets: readonly string[]) => void;
+      let rejectResume!: (error: Error) => void;
+      const resumePromise = new Promise<readonly string[]>(
+        (resolve, reject) => {
+          resolveResume = resolve;
+          rejectResume = reject;
+        },
+      );
+
       const waiterId = `resume-${randomUUID().slice(0, 12)}`;
       const waiter: QueuedWaiter = {
         waiterId,
@@ -964,13 +1029,12 @@ export class WorkerConcurrencyScheduler {
         waitingSlotPolicy: record.waitingSlotPolicy,
         isResume: true,
         resolve: () => {
-          record.pendingResumeCancel = undefined;
-          record.pendingResumePromise = undefined;
+          clearToken();
           if (record.released || !record.suspended) {
             // Lease was released or already resumed concurrently; immediately return reserved slots.
             this.releaseBuckets(needed);
             this.drainQueue();
-            reject(
+            rejectResume(
               new Error(
                 `SlotLease "${record.leaseId}" is no longer suspended while resuming.`,
               ),
@@ -982,18 +1046,17 @@ export class WorkerConcurrencyScheduler {
             record.heldBuckets.add(b);
           }
           record.suspended = false;
-          record.onScheduleEvent?.({
+          resolveResume(needed);
+          this.safeEmitScheduleEvent(record.onScheduleEvent, {
             type: 'run.resumed',
             runId: record.runId,
             reacquiredBuckets: needed,
           });
           this.emitOccupancy();
-          resolve(needed);
         },
         reject: (err) => {
-          record.pendingResumeCancel = undefined;
-          record.pendingResumePromise = undefined;
-          reject(err);
+          clearToken();
+          rejectResume(err);
         },
         settled: false,
       };
@@ -1007,13 +1070,22 @@ export class WorkerConcurrencyScheduler {
           signal.removeEventListener('abort', onAbort);
         };
       }
+
+      // Bind pendingResumePromise & pendingResumeCancel BEFORE emitting occupancy so a
+      // synchronous abort inside onOccupancyChanged cleanly clears them without overwrite.
       record.pendingResumeCancel = () =>
         this.cancelWaiter(waiter, 'lease-released');
+      record.pendingResumePromise = resumePromise;
       this.queue.push(waiter);
       this.emitOccupancy();
-    });
-    record.pendingResumePromise = resumePromise;
-    return resumePromise;
+
+      return resumePromise;
+    } catch (error) {
+      clearToken();
+      return Promise.reject(
+        error instanceof Error ? error : new Error(String(error)),
+      );
+    }
   }
 
   private releaseLease(record: ActiveLeaseRecord): void {
@@ -1021,6 +1093,7 @@ export class WorkerConcurrencyScheduler {
     record.released = true;
     record.suspended = false;
     record.pendingResumeCancel?.();
+    record.pendingResumeToken = undefined;
     record.pendingResumeCancel = undefined;
     record.pendingResumePromise = undefined;
     this.activeLeases.delete(record.leaseId);
@@ -1139,8 +1212,24 @@ export class WorkerConcurrencyScheduler {
     }
   }
 
+  private safeEmitScheduleEvent(
+    cb: ((event: CoreScheduleEvent) => void) | undefined,
+    event: CoreScheduleEvent,
+  ): void {
+    if (!cb) return;
+    try {
+      cb(event);
+    } catch {
+      // Isolate observer callback failures so scheduler leases and waiter promises never leak or hang.
+    }
+  }
+
   private emitOccupancy(): void {
     if (!this.onOccupancyChanged) return;
-    this.onOccupancyChanged(this.getOccupancySnapshot());
+    try {
+      this.onOccupancyChanged(this.getOccupancySnapshot());
+    } catch {
+      // Isolate observer callback failures so scheduler state transitions always complete safely.
+    }
   }
 }

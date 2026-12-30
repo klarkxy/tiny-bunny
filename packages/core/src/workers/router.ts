@@ -7,12 +7,14 @@ import type {
   WorkerTargetSpec,
 } from '@tiny-bunny/shared-contract';
 import type { RunnableCliModelCatalog } from '../server/cli-account-service.js';
-import { inferExternalProviderKey } from './concurrency-scheduler.js';
 import {
   BUILTIN_DEFAULT_PROFILE_IDS,
+  checkProfileDenylist,
   createDefaultWorkerRoutingPolicy,
+  normalizeModelPattern,
   normalizeWorkerProviderId,
 } from './defaults.js';
+import { READONLY_BUILTIN_WORKER_AGENTS } from './drivers/builtin-pi-driver.js';
 import {
   isBuiltinModelRunnableInCatalog,
   type WorkerProfileRegistry,
@@ -28,7 +30,9 @@ export type WorkerRouteErrorCode =
   | 'INVALID_MODEL_SPEC'
   | 'MODEL_DENIED'
   | 'MODEL_NOT_ALLOWLISTED'
-  | 'MODEL_NOT_RUNNABLE';
+  | 'MODEL_NOT_RUNNABLE'
+  | 'UNSUPPORTED_OVERRIDE'
+  | 'ACCESS_CONSTRAINT_UNSATISFIED';
 
 export interface AvailableWorkerProfileSummary {
   readonly id: string;
@@ -119,38 +123,97 @@ function parseQualifiedModel(
   if (slash <= 0 || slash >= trimmed.length - 1) return undefined;
   const providerId = normalizeWorkerProviderId(trimmed.slice(0, slash));
   const modelId = trimmed.slice(slash + 1).trim();
-  if (!providerId || !modelId || modelId.includes('/')) return undefined;
+  if (!providerId || !modelId || /[\r\n\0]/u.test(modelId)) return undefined;
   return { providerId, modelId };
 }
 
-function normalizeModelPattern(pattern: string): string {
-  const trimmed = pattern.trim();
-  const slash = trimmed.indexOf('/');
-  if (slash <= 0) return trimmed;
-  return `${normalizeWorkerProviderId(trimmed.slice(0, slash))}/${trimmed.slice(slash + 1).trim()}`;
-}
-
-function applyOptionalEffortAndVariant(
+function applyTargetConstraints(
   target: WorkerTargetSpec,
-  effort: string | undefined,
-  variant: string | undefined,
-): WorkerTargetSpec {
-  const cleanEffort = effort?.trim();
-  if (!cleanEffort && variant === undefined) return target;
-  if (target.kind === 'builtin') {
+  options: {
+    readonly requiredAccess?: WorkerAccessMode;
+    readonly effort?: string;
+    readonly variant?: string;
+    readonly rejectWritableFallback?: boolean;
+  },
+):
+  | { readonly ok: true; readonly target: WorkerTargetSpec }
+  | {
+      readonly ok: false;
+      readonly code: 'ACCESS_CONSTRAINT_UNSATISFIED' | 'UNSUPPORTED_OVERRIDE';
+      readonly reason: string;
+    } {
+  let nextTarget: WorkerTargetSpec = target;
+  const effectiveAccess: WorkerAccessMode =
+    options.requiredAccess === 'read' || target.access === 'read'
+      ? 'read'
+      : (target.access ?? 'read-write');
+
+  if (effectiveAccess === 'read') {
+    if (options.rejectWritableFallback && target.access !== 'read') {
+      return {
+        ok: false,
+        code: 'ACCESS_CONSTRAINT_UNSATISFIED',
+        reason:
+          'Fallback candidate does not declare read-only access and cannot replace a read-only profile.',
+      };
+    }
+    if (nextTarget.kind === 'builtin') {
+      const explicitAgent = nextTarget.agentName?.trim();
+      if (explicitAgent && !READONLY_BUILTIN_WORKER_AGENTS.has(explicitAgent)) {
+        return {
+          ok: false,
+          code: 'ACCESS_CONSTRAINT_UNSATISFIED',
+          reason: `Builtin target uses writable agent "${explicitAgent}" and cannot satisfy read-only access.`,
+        };
+      }
+      nextTarget = { ...nextTarget, access: 'read' };
+    } else {
+      nextTarget = {
+        ...nextTarget,
+        access: 'read',
+        sandboxMode: 'read-only' as const,
+        approvalPolicy: 'read-only' as const,
+      };
+    }
+  } else if (options.requiredAccess) {
+    nextTarget = { ...nextTarget, access: effectiveAccess };
+  }
+
+  const cleanEffort = options.effort?.trim();
+  const hasEffortOrVariant =
+    Boolean(cleanEffort) || options.variant !== undefined;
+  if (!hasEffortOrVariant) {
+    return { ok: true, target: nextTarget };
+  }
+
+  if (nextTarget.kind === 'builtin') {
     return {
-      ...target,
-      ...(cleanEffort ? { effort: cleanEffort } : {}),
-      ...(variant !== undefined ? { variant } : {}),
+      ok: true,
+      target: {
+        ...nextTarget,
+        ...(cleanEffort ? { effort: cleanEffort } : {}),
+        ...(options.variant !== undefined ? { variant: options.variant } : {}),
+      },
     };
   }
-  if (!target.model) return target;
+
+  if (!nextTarget.model) {
+    return {
+      ok: false,
+      code: 'UNSUPPORTED_OVERRIDE',
+      reason: `External backend "${nextTarget.backendId}" has no explicit model and cannot apply requested reasoningEffort/variant overrides.`,
+    };
+  }
+
   return {
-    ...target,
-    model: {
-      ...target.model,
-      ...(cleanEffort ? { effort: cleanEffort } : {}),
-      ...(variant !== undefined ? { variant } : {}),
+    ok: true,
+    target: {
+      ...nextTarget,
+      model: {
+        ...nextTarget.model,
+        ...(cleanEffort ? { effort: cleanEffort } : {}),
+        ...(options.variant !== undefined ? { variant: options.variant } : {}),
+      },
     },
   };
 }
@@ -170,8 +233,8 @@ export class WorkerRouter {
   resolve(request: WorkerRouteRequest = {}): WorkerRouteResult {
     const policy =
       this.deps.getRoutingPolicy() ?? createDefaultWorkerRoutingPolicy();
-    const healthyEnabled = this.deps.registry.listHealthyEnabledProfiles();
-    const availableProfiles = summarizeAvailableProfiles(healthyEnabled);
+    const selectable = this.deps.registry.listSelectableProfiles(policy);
+    const availableProfiles = summarizeAvailableProfiles(selectable);
 
     const requestedProfileId = request.workerProfileId?.trim() || undefined;
     const requestedModel = request.model?.trim() || undefined;
@@ -266,35 +329,50 @@ export class WorkerRouter {
       };
     }
 
+    const requiredAccess: WorkerAccessMode | undefined =
+      request.access === 'read' || requested.target.access === 'read'
+        ? 'read'
+        : request.access;
+
     const health = this.deps.registry.evaluateProfileHealth(requested);
     const deniedReason =
       requested.enabled && health.healthy
-        ? this.checkDenylistForProfile(requested, policy)
+        ? checkProfileDenylist(requested, policy)
         : undefined;
-    if (requested.enabled && health.healthy && !deniedReason) {
-      return {
-        ok: true,
-        resolvedProfileId: requested.id,
-        profile: requested,
-        target: applyOptionalEffortAndVariant(
-          requested.target,
-          request.reasoningEffort,
-          request.variant,
-        ),
-        costTier: requested.costTier,
-      };
-    }
 
-    const primaryReason = !requested.enabled
-      ? `Worker profile "${requested.id}" is disabled.`
-      : deniedReason
-        ? deniedReason
-        : (health.reason ?? `Worker profile "${requested.id}" is unhealthy.`);
-    const primaryCode: WorkerRouteErrorCode = !requested.enabled
-      ? 'PROFILE_DISABLED'
-      : deniedReason
-        ? 'MODEL_DENIED'
-        : 'PROFILE_UNHEALTHY';
+    let primaryCode: WorkerRouteErrorCode | undefined;
+    let primaryReason: string | undefined;
+
+    if (!requested.enabled) {
+      primaryCode = 'PROFILE_DISABLED';
+      primaryReason = `Worker profile "${requested.id}" is disabled.`;
+    } else if (!health.healthy) {
+      primaryCode = 'PROFILE_UNHEALTHY';
+      primaryReason =
+        health.reason ?? `Worker profile "${requested.id}" is unhealthy.`;
+    } else if (deniedReason) {
+      primaryCode = 'MODEL_DENIED';
+      primaryReason = deniedReason;
+    } else {
+      const constrained = applyTargetConstraints(requested.target, {
+        ...(requiredAccess ? { requiredAccess } : {}),
+        ...(request.reasoningEffort !== undefined
+          ? { effort: request.reasoningEffort }
+          : {}),
+        ...(request.variant !== undefined ? { variant: request.variant } : {}),
+      });
+      if (constrained.ok) {
+        return {
+          ok: true,
+          resolvedProfileId: requested.id,
+          profile: requested,
+          target: constrained.target,
+          costTier: requested.costTier,
+        };
+      }
+      primaryCode = constrained.code;
+      primaryReason = constrained.reason;
+    }
 
     if (!policy.autoFallback) {
       return {
@@ -305,19 +383,20 @@ export class WorkerRouter {
       };
     }
 
-    const fallbackOutcome = this.findControlledFallback(requested, policy);
-    if (fallbackOutcome.selected) {
+    const fallbackOutcome = this.findControlledFallback(
+      requested,
+      policy,
+      request,
+      requiredAccess,
+    );
+    if (fallbackOutcome.selected && fallbackOutcome.target) {
       const selected = fallbackOutcome.selected;
       return {
         ok: true,
         resolvedProfileId: selected.id,
         fallbackFrom: requested.id,
         profile: selected,
-        target: applyOptionalEffortAndVariant(
-          selected.target,
-          request.reasoningEffort,
-          request.variant,
-        ),
+        target: fallbackOutcome.target,
         costTier: selected.costTier,
         ...(fallbackOutcome.rejected.length > 0
           ? { rejectedFallbacks: fallbackOutcome.rejected }
@@ -338,14 +417,20 @@ export class WorkerRouter {
 
   /**
    * Walks `fallbackProfileIds` deterministically with cycle detection.
-   * Strictly prevents silent cost-tier upgrades (`low` -> `medium`/`high`, `medium` -> `high`)
-   * unless `policy.allowCostTierUpgradeOnFallback === true`.
+   * Strictly prevents:
+   * - silent cost-tier upgrades (`low` -> `medium`/`high`, `medium` -> `high`) unless allowed;
+   * - escalating a read-only origin/request into a read-write fallback;
+   * - routing to custom profiles when `policy.mode === 'static-roles'`;
+   * - silently dropping requested `reasoningEffort`/`variant` overrides.
    */
   private findControlledFallback(
     origin: WorkerProfile,
     policy: WorkerRoutingPolicy,
+    request: WorkerRouteRequest,
+    requiredAccess: WorkerAccessMode | undefined,
   ): {
     readonly selected?: WorkerProfile;
+    readonly target?: WorkerTargetSpec;
     readonly rejected: readonly RejectedFallbackCandidate[];
   } {
     const allowUpgrade = policy.allowCostTierUpgradeOnFallback === true;
@@ -368,6 +453,15 @@ export class WorkerRouter {
         continue;
       }
 
+      if (policy.mode === 'static-roles' && candidate.builtinDefault !== true) {
+        rejected.push({
+          profileId: candidate.id,
+          reason:
+            'Custom fallback profiles are forbidden while routingPolicy.mode is "static-roles".',
+        });
+        continue;
+      }
+
       if (
         !allowUpgrade &&
         COST_TIER_RANK[candidate.costTier] > maxAllowedRank
@@ -379,7 +473,7 @@ export class WorkerRouter {
         continue;
       }
 
-      const deniedReason = this.checkDenylistForProfile(candidate, policy);
+      const deniedReason = checkProfileDenylist(candidate, policy);
       if (deniedReason) {
         rejected.push({ profileId: candidate.id, reason: deniedReason });
         for (const nextId of candidate.fallbackProfileIds ?? []) {
@@ -411,36 +505,29 @@ export class WorkerRouter {
         continue;
       }
 
-      return { selected: candidate, rejected };
+      const constrained = applyTargetConstraints(candidate.target, {
+        ...(requiredAccess ? { requiredAccess } : {}),
+        ...(request.reasoningEffort !== undefined
+          ? { effort: request.reasoningEffort }
+          : {}),
+        ...(request.variant !== undefined ? { variant: request.variant } : {}),
+        rejectWritableFallback: requiredAccess === 'read',
+      });
+      if (!constrained.ok) {
+        rejected.push({
+          profileId: candidate.id,
+          reason: constrained.reason,
+        });
+        for (const nextId of candidate.fallbackProfileIds ?? []) {
+          if (!visited.has(nextId)) queue.push(nextId);
+        }
+        continue;
+      }
+
+      return { selected: candidate, target: constrained.target, rejected };
     }
 
     return { rejected };
-  }
-
-  private checkDenylistForProfile(
-    profile: WorkerProfile,
-    policy: WorkerRoutingPolicy,
-  ): string | undefined {
-    const denylist = policy.modelDenylist;
-    if (!denylist || denylist.length === 0) return undefined;
-    const deniedSet = new Set(denylist.map(normalizeModelPattern));
-    if (profile.target.kind === 'builtin') {
-      const modelId = profile.target.modelId.trim();
-      const key = `${normalizeWorkerProviderId(profile.target.providerId)}/${modelId}`;
-      if (deniedSet.has(key) || deniedSet.has(modelId)) {
-        return `Model "${key}" is blocked by routingPolicy.modelDenylist.`;
-      }
-    } else if (profile.target.model?.modelId) {
-      const modelId = profile.target.model.modelId.trim();
-      const providerId = profile.target.model.providerId
-        ? normalizeWorkerProviderId(profile.target.model.providerId)
-        : inferExternalProviderKey(profile.target.backendId);
-      const key = `${providerId}/${modelId}`;
-      if (deniedSet.has(key) || deniedSet.has(modelId)) {
-        return `Model "${key}" is blocked by routingPolicy.modelDenylist.`;
-      }
-    }
-    return undefined;
   }
 
   private resolveAdHocModel(

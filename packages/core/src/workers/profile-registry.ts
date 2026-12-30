@@ -6,11 +6,13 @@ import type {
   WorkerCostTier,
   WorkerProfile,
   WorkerRoutingMode,
+  WorkerRoutingPolicy,
   WorkerSettings,
 } from '@tiny-bunny/shared-contract';
 import type { RunnableCliModelCatalog } from '../server/cli-account-service.js';
 import {
   BUILTIN_DEFAULT_PROFILE_IDS,
+  checkProfileDenylist,
   createDefaultWorkerSettings,
   normalizeWorkerProviderId,
 } from './defaults.js';
@@ -47,23 +49,55 @@ function stripHtmlCommentDelimiters(raw: string): string {
   return current;
 }
 
-function sanitizeInlineMarkdown(
-  raw: string,
-  maxChars: number,
-  fallback: string,
-): string {
+function stripControlCharsAndComments(raw: string): string {
   let stripped = '';
   for (let i = 0; i < raw.length; i += 1) {
     const code = raw.charCodeAt(i);
     stripped += code <= 0x1f || code === 0x7f ? ' ' : raw[i];
   }
-  const cleaned = stripHtmlCommentDelimiters(stripped)
+  return stripHtmlCommentDelimiters(stripped);
+}
+
+function sanitizeInlineMarkdown(
+  raw: string,
+  maxChars: number,
+  fallback: string,
+): string {
+  const cleaned = stripControlCharsAndComments(raw)
     .replace(/[`*_~[\]#>|\\]/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim();
   if (!cleaned) return fallback;
   if (cleaned.length <= maxChars) return cleaned;
   return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+/**
+ * Formats a machine-readable identifier (profile ID or model key) as a Markdown inline
+ * code span WITHOUT replacing underscores, colons, or slashes, and without truncating.
+ */
+function formatInlineCodeIdentifier(raw: string, fallback: string): string {
+  const clean = stripControlCharsAndComments(raw).trim();
+  const value = clean || fallback;
+  let longestBacktickRun = 0;
+  let currentRun = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    if (value[i] === '`') {
+      currentRun += 1;
+      if (currentRun > longestBacktickRun) longestBacktickRun = currentRun;
+    } else {
+      currentRun = 0;
+    }
+  }
+  const fence = '`'.repeat(longestBacktickRun + 1);
+  const needsPadding =
+    value.startsWith('`') ||
+    value.endsWith('`') ||
+    value.startsWith(' ') ||
+    value.endsWith(' ');
+  return needsPadding
+    ? `${fence} ${value} ${fence}`
+    : `${fence}${value}${fence}`;
 }
 
 export function isBuiltinModelRunnableInCatalog(
@@ -332,6 +366,25 @@ export class WorkerProfileRegistry {
   }
 
   /**
+   * Lists profiles actually selectable under the active (or specified) `WorkerRoutingPolicy`:
+   * enabled, healthy, not blocked by `modelDenylist`, and restricted to built-in default roles
+   * when `policy.mode === 'static-roles'`.
+   */
+  listSelectableProfiles(
+    policyOverride?: WorkerRoutingPolicy,
+  ): readonly WorkerProfile[] {
+    const settings =
+      this.deps.getWorkerSettings() ?? createDefaultWorkerSettings();
+    const policy = policyOverride ?? settings.routingPolicy;
+    return this.listHealthyEnabledProfiles().filter((profile) => {
+      if (policy.mode === 'static-roles' && profile.builtinDefault !== true) {
+        return false;
+      }
+      return checkProfileDenylist(profile, policy) === undefined;
+    });
+  }
+
+  /**
    * Lists all runnable `<providerId>/<modelId>` identifiers currently available in `CliAccountService`.
    */
   listRunnableBuiltinModelKeys(): readonly string[] {
@@ -361,22 +414,26 @@ export class WorkerProfileRegistry {
     const settings =
       this.deps.getWorkerSettings() ?? createDefaultWorkerSettings();
     const mode = options?.routingMode ?? settings.routingPolicy.mode;
-    const healthyProfiles = this.listHealthyEnabledProfiles();
+    const effectivePolicy: WorkerRoutingPolicy = {
+      ...settings.routingPolicy,
+      mode,
+    };
+    const selectableProfiles = this.listSelectableProfiles(effectivePolicy);
 
     const lines: string[] = [
       '## Available Worker Profiles & Dynamic Routing',
       `- Routing mode: \`${mode}\`${
         mode === 'static-roles'
-          ? ' (dynamic profile/model override disabled; static 4-tier roles only)'
+          ? ' (dynamic profile/model override disabled; select by static role hint only: bunny/planner/worker/detail)'
           : mode === 'profiles-only'
             ? ' (select strictly from enabled healthy profile IDs below; raw model strings forbidden)'
             : ' (select from enabled healthy profile IDs below, or allowlisted runnable `<provider>/<model>` specs)'
       }.`,
     ];
 
-    if (healthyProfiles.length === 0) {
+    if (selectableProfiles.length === 0) {
       lines.push(
-        '- (No enabled healthy worker profiles are currently runnable; configure model credentials or external adapters first.)',
+        '- (No enabled healthy worker profiles are currently runnable under the active routing policy; configure model credentials, routing policy, or external adapters first.)',
       );
       return lines.join('\n');
     }
@@ -386,41 +443,34 @@ export class WorkerProfileRegistry {
       medium: 1,
       high: 2,
     };
-    const sorted = [...healthyProfiles].sort((a, b) => {
+    const sorted = [...selectableProfiles].sort((a, b) => {
       const tierDiff = tierOrder[a.costTier] - tierOrder[b.costTier];
       if (tierDiff !== 0) return tierDiff;
       return a.id.localeCompare(b.id, 'en');
     });
 
     for (const profile of sorted) {
-      const safeId = sanitizeInlineMarkdown(
-        profile.id,
-        MAX_SUMMARY_FIELD_CHARS,
-        'worker',
-      );
+      const codeId = formatInlineCodeIdentifier(profile.id, 'worker');
       const safeName = sanitizeInlineMarkdown(
         profile.name,
         MAX_SUMMARY_FIELD_CHARS,
-        safeId,
+        sanitizeInlineMarkdown(profile.id, MAX_SUMMARY_FIELD_CHARS, 'worker'),
       );
       const targetDesc =
         profile.target.kind === 'builtin'
-          ? `builtin ${sanitizeInlineMarkdown(
+          ? `builtin ${formatInlineCodeIdentifier(
               `${profile.target.providerId}/${profile.target.modelId}`,
-              MAX_SUMMARY_FIELD_CHARS,
               'model',
             )}`
-          : `external ${sanitizeInlineMarkdown(
+          : `external ${formatInlineCodeIdentifier(
               profile.target.backendId,
-              MAX_SUMMARY_FIELD_CHARS,
               'external',
             )}${
               profile.target.model
-                ? ` (${sanitizeInlineMarkdown(
+                ? ` (${formatInlineCodeIdentifier(
                     profile.target.model.providerId
                       ? `${profile.target.model.providerId}/${profile.target.model.modelId}`
                       : profile.target.model.modelId,
-                    MAX_SUMMARY_FIELD_CHARS,
                     'model',
                   )})`
                 : ''
@@ -436,8 +486,12 @@ export class WorkerProfileRegistry {
       const desc = profile.description
         ? ` — ${sanitizeInlineMarkdown(profile.description, MAX_SUMMARY_DESC_CHARS, '')}`
         : '';
+      const selectorLead =
+        mode === 'static-roles'
+          ? `role=${profile.roleHint} (${codeId})`
+          : codeId;
       lines.push(
-        `- \`${safeId}\` (${safeName}): ${targetDesc} [tier=${profile.costTier}; role=${profile.roleHint}${strengths}]${desc}`,
+        `- ${selectorLead} (${safeName}): ${targetDesc} [tier=${profile.costTier}; role=${profile.roleHint}${strengths}]${desc}`,
       );
     }
 
