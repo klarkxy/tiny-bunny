@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -2534,6 +2535,151 @@ async function run(): Promise<void> {
 
     pass(
       'Group 4: Tasks, Spaces, child sessions, Artifact Library, and read-only session guards persist across Core restart',
+    );
+
+    // Group 5: Event-loop responsiveness regression test for multi-thousand-artifact catalog sync.
+    // Verifies that a 5 ms timer fires during syncArtifactCatalogFromRuntime (would be 0 if synchronous
+    // verification were restored), while preserving deterministic ordering, deduplication, and symlink rejection.
+    const asyncBenchRoot = path.join(tempRoot, 'async-responsiveness');
+    const asyncRoots: string[] = [];
+    for (let r = 0; r < 5; r += 1) {
+      const rootDir = path.join(asyncBenchRoot, `root-${r}`);
+      mkdirSync(rootDir, { recursive: true });
+      asyncRoots.push(rootDir);
+    }
+    const asyncTargetRoot = asyncRoots[asyncRoots.length - 1] ?? asyncBenchRoot;
+    const asyncRows: Array<{
+      id: string;
+      name: string;
+      path: string;
+      extension: string;
+      category: string;
+      sessionId: string;
+      sessionTitle: string;
+      workspaceDir: string;
+      deliveredAtMs: number;
+    }> = [];
+    const asyncFileCount = 2000;
+    for (let i = 0; i < asyncFileCount; i += 1) {
+      const filePath = path.join(
+        asyncTargetRoot,
+        `async-doc-${String(i).padStart(4, '0')}.md`,
+      );
+      writeFileSync(filePath, `# Async Doc ${i}\n`, 'utf8');
+      asyncRows.push({
+        id: `async-art-${String(i).padStart(4, '0')}`,
+        name: `async-doc-${String(i).padStart(4, '0')}.md`,
+        path: filePath,
+        extension: 'md',
+        category: 'document',
+        sessionId: 'task-async-bench',
+        sessionTitle: 'Async Bench Task',
+        workspaceDir: asyncTargetRoot,
+        deliveredAtMs: baseTime + i,
+      });
+    }
+    // Add a duplicate path row (must be deduplicated in favor of async-art-0000) and a symlink escape row.
+    const firstAsyncFile = asyncRows[0]?.path;
+    assert.ok(firstAsyncFile, 'Expected first async fixture file');
+    asyncRows.push({
+      id: 'async-art-dup',
+      name: 'async-doc-dup.md',
+      path: firstAsyncFile,
+      extension: 'md',
+      category: 'document',
+      sessionId: 'task-async-bench',
+      sessionTitle: 'Async Bench Task',
+      workspaceDir: asyncTargetRoot,
+      deliveredAtMs: baseTime + asyncFileCount + 1,
+    });
+    const escapeSymlinkPath = path.join(asyncTargetRoot, 'escape-link.txt');
+    symlinkSync(outsideFile, escapeSymlinkPath);
+    asyncRows.push({
+      id: 'async-art-escape',
+      name: 'escape-link.txt',
+      path: escapeSymlinkPath,
+      extension: 'txt',
+      category: 'document',
+      sessionId: 'task-async-bench',
+      sessionTitle: 'Async Bench Task',
+      workspaceDir: asyncTargetRoot,
+      deliveredAtMs: baseTime + asyncFileCount + 2,
+    });
+
+    let timerTicksDuringSync = 0;
+    const responsivenessTimer = setInterval(() => {
+      timerTicksDuringSync += 1;
+    }, 5);
+    let asyncSyncResult: Awaited<
+      ReturnType<typeof syncArtifactCatalogFromRuntime>
+    >;
+    try {
+      const pageSize = 200;
+      asyncSyncResult = await syncArtifactCatalogFromRuntime({
+        cliService: {
+          listArtifacts: async (query) => {
+            const offset = query?.cursor ? Number(query.cursor) : 0;
+            const slice = asyncRows.slice(offset, offset + pageSize);
+            const nextOffset = offset + slice.length;
+            return {
+              artifacts: slice,
+              hasMore: nextOffset < asyncRows.length,
+              ...(nextOffset < asyncRows.length
+                ? { nextCursor: String(nextOffset) }
+                : {}),
+              indexing: false,
+              indexErrorCount: 0,
+              spaces: [],
+            };
+          },
+        },
+        spaceNamesById: new Map(),
+        childToTaskId: new Map(),
+        knownTaskSessionIds: new Set(['task-async-bench']),
+        miniAppSessionToAppId: new Map(),
+        miniapps: [],
+        authorizedFolderPaths: asyncRoots,
+      });
+    } finally {
+      clearInterval(responsivenessTimer);
+    }
+
+    assert.equal(asyncSyncResult.supported, true);
+    assert.equal(
+      asyncSyncResult.items.length,
+      asyncFileCount + 1,
+      'Duplicate row must be deduplicated while retaining all unique valid files and the unavailable escape row',
+    );
+    assert.equal(
+      asyncSyncResult.items[0]?.id,
+      'async-art-0000',
+      'First row must preserve deterministic order and win deduplication',
+    );
+    assert.equal(
+      asyncSyncResult.items[asyncFileCount - 1]?.id,
+      `async-art-${String(asyncFileCount - 1).padStart(4, '0')}`,
+      'Last valid row must preserve deterministic order',
+    );
+    assert.equal(
+      asyncSyncResult.recordsById.has('async-art-dup'),
+      false,
+      'Duplicate artifact row must be deduplicated',
+    );
+    const escapeItem =
+      asyncSyncResult.recordsById.get('async-art-escape')?.item;
+    assert.equal(
+      escapeItem?.fileStatus,
+      'unavailable',
+      'Symlink pointing outside authorized roots must remain unavailable under async verification',
+    );
+    assert.equal(escapeItem?.openable, 'unavailable');
+    assert.ok(
+      timerTicksDuringSync >= 2,
+      `Expected 5 ms timer to fire during ${asyncFileCount}-artifact sync (got ${timerTicksDuringSync} ticks); synchronous verification may have been restored`,
+    );
+
+    pass(
+      `Group 5: Async bounded artifact sync yielded to event loop (${timerTicksDuringSync} x 5 ms timer ticks across ${asyncFileCount} artifacts / ${asyncRoots.length} roots) with deterministic order, deduplication, and symlink rejection`,
     );
     console.log('ALL W2 BOARD / ARTIFACTS / SESSION-ACCESS CHECKS PASSED');
   } finally {

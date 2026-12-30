@@ -5,6 +5,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
+import { access, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   CliArtifactPage,
@@ -26,6 +27,13 @@ import { HttpError } from './validation.js';
 
 const ARTIFACT_PAGE_LIMIT = 200;
 const MAX_ARTIFACT_PAGES = 50;
+export const ARTIFACT_BOUNDARY_BATCH_CONCURRENCY = 24;
+
+export function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+}
 
 export interface ArtifactCatalogCliService {
   listArtifacts?(query?: CliArtifactQuery): Promise<CliArtifactPage>;
@@ -194,18 +202,240 @@ function resolveAliasedCandidate(
   return candidatePath;
 }
 
-export function verifyLocalFileBoundary(
-  rawFilePath: string,
-  workspaceDir: string | undefined,
-  authorizedFolderPaths: readonly string[],
-  workspaceAliases?: ReadonlyMap<string, string>,
-): {
+export interface LocalFileBoundaryResult {
   readonly fileStatus: ArtifactFileStatus;
   readonly resolvedPath?: string;
   /** Core-private lexical candidate path retained even when unavailable so later folder re-grants can restore it. */
   readonly candidatePath?: string;
   readonly unavailableReason?: string;
-} {
+}
+
+interface PreparedWorkspaceAlias {
+  readonly aliasRoot: string;
+  readonly resolvedAliasRoot: string;
+  readonly pinnedTarget: string;
+}
+
+export interface PreparedArtifactBoundaryRoots {
+  readonly lexicalRoots: readonly string[];
+  readonly pinnedRealRoots: readonly string[];
+  readonly verifiedAliases: readonly PreparedWorkspaceAlias[];
+}
+
+export async function prepareArtifactBoundaryRoots(
+  authorizedFolderPaths: readonly string[],
+  workspaceAliases?: ReadonlyMap<string, string>,
+): Promise<PreparedArtifactBoundaryRoots> {
+  const lexicalRoots: string[] = [];
+  const uniqueNormalizedRoots = new Map<string, string>();
+  for (const folder of authorizedFolderPaths) {
+    if (folder && path.isAbsolute(folder)) {
+      lexicalRoots.push(folder);
+      const pinnedRoot = normalizeCanonicalPath(folder);
+      if (!uniqueNormalizedRoots.has(pinnedRoot)) {
+        uniqueNormalizedRoots.set(pinnedRoot, folder);
+      }
+    }
+  }
+
+  const pinnedEntries = await Promise.all(
+    Array.from(uniqueNormalizedRoots.entries()).map(
+      async ([pinnedRoot, rawFolder]): Promise<string | undefined> => {
+        try {
+          const currentRealRoot = normalizeCanonicalPath(
+            await realpath(rawFolder),
+          );
+          return currentRealRoot === pinnedRoot ? pinnedRoot : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+    ),
+  );
+  const pinnedRealRoots: string[] = [];
+  for (const pinned of pinnedEntries) {
+    if (pinned) {
+      pinnedRealRoots.push(pinned);
+    }
+  }
+
+  const verifiedAliases: PreparedWorkspaceAlias[] = [];
+  if (workspaceAliases && workspaceAliases.size > 0) {
+    const aliasResults = await Promise.all(
+      Array.from(workspaceAliases.entries()).map(
+        async ([aliasRoot, pinnedTarget]): Promise<
+          PreparedWorkspaceAlias | undefined
+        > => {
+          try {
+            // Only rewrite when the alias root STILL resolves to the exact startup-pinned canonical target.
+            if (
+              normalizeCanonicalPath(await realpath(aliasRoot)) !==
+              normalizeCanonicalPath(pinnedTarget)
+            ) {
+              return undefined;
+            }
+            return {
+              aliasRoot,
+              resolvedAliasRoot: path.resolve(aliasRoot),
+              pinnedTarget,
+            };
+          } catch {
+            return undefined;
+          }
+        },
+      ),
+    );
+    for (const entry of aliasResults) {
+      if (entry) {
+        verifiedAliases.push(entry);
+      }
+    }
+  }
+
+  return {
+    lexicalRoots,
+    pinnedRealRoots,
+    verifiedAliases,
+  };
+}
+
+function resolveAliasedCandidatePrepared(
+  candidatePath: string,
+  verifiedAliases: readonly PreparedWorkspaceAlias[],
+): string {
+  if (verifiedAliases.length === 0) return candidatePath;
+  for (const entry of verifiedAliases) {
+    if (!isPathInsideRoot(candidatePath, entry.aliasRoot)) continue;
+    const rel = path.relative(
+      entry.resolvedAliasRoot,
+      path.resolve(candidatePath),
+    );
+    if (
+      rel &&
+      rel !== '..' &&
+      !rel.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(rel)
+    ) {
+      return path.resolve(entry.pinnedTarget, rel);
+    }
+  }
+  return candidatePath;
+}
+
+export async function verifyLocalFileBoundaryAsync(
+  rawFilePath: string,
+  workspaceDir: string | undefined,
+  authorizedFolderPaths: readonly string[],
+  workspaceAliases?: ReadonlyMap<string, string>,
+  preparedRoots?: PreparedArtifactBoundaryRoots,
+): Promise<LocalFileBoundaryResult> {
+  const trimmed = rawFilePath.trim();
+  if (!trimmed || isDangerousUriScheme(trimmed)) {
+    return {
+      fileStatus: 'unavailable',
+      unavailableReason: '交付物路径无效或协议不受支持。',
+    };
+  }
+
+  let rawCandidate: string;
+  if (path.isAbsolute(rawFilePath)) {
+    rawCandidate = path.resolve(rawFilePath);
+  } else if (path.isAbsolute(trimmed)) {
+    rawCandidate = path.resolve(trimmed);
+  } else if (workspaceDir && path.isAbsolute(workspaceDir)) {
+    rawCandidate = path.resolve(workspaceDir, rawFilePath);
+  } else {
+    return {
+      fileStatus: 'unavailable',
+      unavailableReason: '缺少有效工作区上下文，无法校验文件路径。',
+    };
+  }
+
+  const roots =
+    preparedRoots ??
+    (await prepareArtifactBoundaryRoots(
+      authorizedFolderPaths,
+      workspaceAliases,
+    ));
+
+  const candidate = resolveAliasedCandidatePrepared(
+    rawCandidate,
+    roots.verifiedAliases,
+  );
+
+  // `workspaceDir` is only used above to resolve relative paths; authorization roots MUST come
+  // strictly from Core's active authorized folder set so revoked/untrusted directories cannot bypass.
+  const withinLexicalBoundary = roots.lexicalRoots.some((root) =>
+    isPathInsideRoot(candidate, root),
+  );
+  if (!withinLexicalBoundary) {
+    return {
+      fileStatus: 'unavailable',
+      candidatePath: candidate,
+      unavailableReason: '文件位于未授权目录之外，已拒绝访问。',
+    };
+  }
+
+  try {
+    const realFile = await realpath(candidate);
+    // Pin each authorized root to its fixed canonical path; reject roots that were swapped to
+    // symlinks pointing elsewhere so redirecting an authorized directory cannot bypass boundary.
+    const realAllowed = roots.pinnedRealRoots.some((pinnedRoot) =>
+      isPathInsideRoot(realFile, pinnedRoot),
+    );
+    if (!realAllowed) {
+      return {
+        fileStatus: 'unavailable',
+        candidatePath: candidate,
+        unavailableReason: '文件符号链接指向未授权目录之外，已拒绝访问。',
+      };
+    }
+    const st = await stat(realFile);
+    if (!st.isFile()) {
+      return {
+        fileStatus: 'unavailable',
+        candidatePath: candidate,
+        unavailableReason: '目标路径不是常规文件。',
+      };
+    }
+    try {
+      await access(realFile, fsConstants.R_OK);
+    } catch {
+      return {
+        fileStatus: 'unavailable',
+        candidatePath: candidate,
+        unavailableReason: '当前进程缺少读取该文件的权限，已拒绝访问。',
+      };
+    }
+    return {
+      fileStatus: 'available',
+      resolvedPath: realFile,
+      candidatePath: candidate,
+    };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return {
+        fileStatus: 'missing',
+        resolvedPath: candidate,
+        candidatePath: candidate,
+        unavailableReason: '文件已移动、重命名或删除。',
+      };
+    }
+    return {
+      fileStatus: 'unavailable',
+      candidatePath: candidate,
+      unavailableReason: '文件当前无法读取或缺少访问权限。',
+    };
+  }
+}
+
+export function verifyLocalFileBoundary(
+  rawFilePath: string,
+  workspaceDir: string | undefined,
+  authorizedFolderPaths: readonly string[],
+  workspaceAliases?: ReadonlyMap<string, string>,
+): LocalFileBoundaryResult {
   const trimmed = rawFilePath.trim();
   if (!trimmed || isDangerousUriScheme(trimmed)) {
     return {
@@ -574,177 +804,222 @@ export async function syncArtifactCatalogFromRuntime(
   const recordsById = new Map<string, CoreArtifactRecord>();
   const artifactsByTaskId = new Map<string, ArtifactRef[]>();
 
-  for (const row of rawRows) {
-    const id = row.id?.trim();
-    const rawPath = row.path?.trim() ?? '';
-    const sessionId = row.sessionId?.trim() ?? '';
-    if (!id || !rawPath) continue;
+  const preparedRoots = await prepareArtifactBoundaryRoots(
+    input.authorizedFolderPaths,
+    input.workspaceAliases,
+  );
 
-    // Resolve originating Space & Task / MiniApp attribution strictly via native IDs.
-    const spaceId = row.spaceId?.trim() || undefined;
-    const spaceName = spaceId ? spaceNames.get(spaceId) : undefined;
-    const originAppId = sessionId
-      ? input.miniAppSessionToAppId.get(sessionId)
-      : undefined;
-    const mappedTaskId = sessionId
-      ? (input.childToTaskId.get(sessionId) ??
-        (input.knownTaskSessionIds.has(sessionId) ? sessionId : undefined))
-      : undefined;
-
-    const kind = classifyArtifactKind(
-      row.category ?? '',
-      row.extension ?? '',
-      rawPath,
+  for (
+    let chunkStart = 0;
+    chunkStart < rawRows.length;
+    chunkStart += ARTIFACT_BOUNDARY_BATCH_CONCURRENCY
+  ) {
+    const chunk = rawRows.slice(
+      chunkStart,
+      chunkStart + ARTIFACT_BOUNDARY_BATCH_CONCURRENCY,
     );
-    const role: ArtifactRole =
-      row.artifactRole === 'evidence' ? 'evidence' : 'deliverable';
-    const extension = (row.extension ?? '')
-      .trim()
-      .toLowerCase()
-      .replace(/^\./u, '');
+    const chunkVerified = await Promise.all(
+      chunk.map(async (row): Promise<LocalFileBoundaryResult | undefined> => {
+        const id = row.id?.trim();
+        const rawPath = row.path?.trim() ?? '';
+        if (!id || !rawPath) return undefined;
+        const kind = classifyArtifactKind(
+          row.category ?? '',
+          row.extension ?? '',
+          rawPath,
+        );
+        if (kind === 'link') return undefined;
+        return verifyLocalFileBoundaryAsync(
+          row.path,
+          row.workspaceDir?.trim() || undefined,
+          input.authorizedFolderPaths,
+          input.workspaceAliases,
+          preparedRoots,
+        );
+      }),
+    );
 
-    let fileStatus: ArtifactFileStatus;
-    let openable: ArtifactOpenMode;
-    let unavailableReason: string | undefined;
-    let resolvedHostPath: string | undefined;
-    let upstreamUnavailable = false;
-    let url: string | undefined;
-    let dedupeTarget: string;
-    let matchedAppId: string | undefined;
+    for (let i = 0; i < chunk.length; i += 1) {
+      const row = chunk[i];
+      if (!row) continue;
+      const id = row.id?.trim();
+      const rawPath = row.path?.trim() ?? '';
+      const sessionId = row.sessionId?.trim() ?? '';
+      if (!id || !rawPath) continue;
 
-    if (kind === 'link') {
-      if (isHttpLink(rawPath)) {
-        url = rawPath;
-        fileStatus = 'available';
-        openable = 'link';
-        dedupeTarget = rawPath;
-      } else {
-        fileStatus = 'unavailable';
-        openable = 'unavailable';
-        unavailableReason = '链接协议不受支持。';
-        dedupeTarget = rawPath;
-      }
-    } else {
-      // Respect upstream missing/unavailable status AND verify realpath + boundary locally.
-      const upstreamStatus = row.fileStatus;
-      const verified = verifyLocalFileBoundary(
-        row.path,
-        row.workspaceDir?.trim() || undefined,
-        input.authorizedFolderPaths,
-        input.workspaceAliases,
+      // Resolve originating Space & Task / MiniApp attribution strictly via native IDs.
+      const spaceId = row.spaceId?.trim() || undefined;
+      const spaceName = spaceId ? spaceNames.get(spaceId) : undefined;
+      const originAppId = sessionId
+        ? input.miniAppSessionToAppId.get(sessionId)
+        : undefined;
+      const mappedTaskId = sessionId
+        ? (input.childToTaskId.get(sessionId) ??
+          (input.knownTaskSessionIds.has(sessionId) ? sessionId : undefined))
+        : undefined;
+
+      const kind = classifyArtifactKind(
+        row.category ?? '',
+        row.extension ?? '',
+        rawPath,
       );
-      if (upstreamStatus === 'missing') {
-        fileStatus = 'missing';
-        resolvedHostPath = verified.resolvedPath ?? verified.candidatePath;
-        unavailableReason = '文件已移动、重命名或删除。';
-      } else if (
-        upstreamStatus === 'unavailable' &&
-        verified.fileStatus === 'available'
-      ) {
-        fileStatus = 'unavailable';
-        upstreamUnavailable = true;
-        resolvedHostPath = verified.resolvedPath ?? verified.candidatePath;
-        unavailableReason = '文件位于工作区权限边界之外，无法访问。';
+      const role: ArtifactRole =
+        row.artifactRole === 'evidence' ? 'evidence' : 'deliverable';
+      const extension = (row.extension ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/^\./u, '');
+
+      let fileStatus: ArtifactFileStatus;
+      let openable: ArtifactOpenMode;
+      let unavailableReason: string | undefined;
+      let resolvedHostPath: string | undefined;
+      let upstreamUnavailable = false;
+      let url: string | undefined;
+      let dedupeTarget: string;
+      let matchedAppId: string | undefined;
+
+      if (kind === 'link') {
+        if (isHttpLink(rawPath)) {
+          url = rawPath;
+          fileStatus = 'available';
+          openable = 'link';
+          dedupeTarget = rawPath;
+        } else {
+          fileStatus = 'unavailable';
+          openable = 'unavailable';
+          unavailableReason = '链接协议不受支持。';
+          dedupeTarget = rawPath;
+        }
       } else {
-        fileStatus = verified.fileStatus;
-        // Retain Core-private candidate path even when unavailable (e.g. after folder revoke)
-        // so subsequent folder re-grant can revalidate and restore availability immediately.
-        resolvedHostPath = verified.resolvedPath ?? verified.candidatePath;
-        unavailableReason = verified.unavailableReason;
+        // Respect upstream missing/unavailable status AND verify realpath + boundary locally.
+        const upstreamStatus = row.fileStatus;
+        const verified =
+          chunkVerified[i] ??
+          (await verifyLocalFileBoundaryAsync(
+            row.path,
+            row.workspaceDir?.trim() || undefined,
+            input.authorizedFolderPaths,
+            input.workspaceAliases,
+            preparedRoots,
+          ));
+        if (upstreamStatus === 'missing') {
+          fileStatus = 'missing';
+          resolvedHostPath = verified.resolvedPath ?? verified.candidatePath;
+          unavailableReason = '文件已移动、重命名或删除。';
+        } else if (
+          upstreamStatus === 'unavailable' &&
+          verified.fileStatus === 'available'
+        ) {
+          fileStatus = 'unavailable';
+          upstreamUnavailable = true;
+          resolvedHostPath = verified.resolvedPath ?? verified.candidatePath;
+          unavailableReason = '文件位于工作区权限边界之外，无法访问。';
+        } else {
+          fileStatus = verified.fileStatus;
+          // Retain Core-private candidate path even when unavailable (e.g. after folder revoke)
+          // so subsequent folder re-grant can revalidate and restore availability immediately.
+          resolvedHostPath = verified.resolvedPath ?? verified.candidatePath;
+          unavailableReason = verified.unavailableReason;
+        }
+
+        matchedAppId =
+          fileStatus === 'available'
+            ? matchMiniAppForArtifact(
+                kind,
+                extension,
+                originAppId,
+                input.miniapps,
+              )
+            : originAppId;
+        openable =
+          fileStatus !== 'available'
+            ? 'unavailable'
+            : matchedAppId
+              ? 'miniapp'
+              : 'system';
+        dedupeTarget = resolvedHostPath
+          ? normalizeCanonicalPath(resolvedHostPath)
+          : normalizeCanonicalPath(rawPath);
       }
 
-      matchedAppId =
-        fileStatus === 'available'
-          ? matchMiniAppForArtifact(
-              kind,
-              extension,
-              originAppId,
-              input.miniapps,
-            )
-          : originAppId;
-      openable =
-        fileStatus !== 'available'
-          ? 'unavailable'
-          : matchedAppId
-            ? 'miniapp'
-            : 'system';
-      dedupeTarget = resolvedHostPath
-        ? normalizeCanonicalPath(resolvedHostPath)
-        : normalizeCanonicalPath(rawPath);
+      // Deduplicate within the same Space + Task/Session so repeated declarations never duplicate,
+      // while keeping distinct Spaces isolated even for identical filenames.
+      const dedupeKey = `${spaceId ?? ''}|${mappedTaskId ?? sessionId}|${role}|${dedupeTarget}`;
+      if (dedupeKeys.has(dedupeKey) || recordsById.has(id)) {
+        continue;
+      }
+      dedupeKeys.add(dedupeKey);
+
+      const source: Source = originAppId
+        ? { kind: 'miniapp', appId: originAppId }
+        : mappedTaskId
+          ? { kind: 'worker', taskId: mappedTaskId }
+          : { kind: 'bunny' };
+
+      const title =
+        row.name?.trim() ||
+        (kind === 'link' ? rawPath : path.basename(rawPath)) ||
+        id;
+      const sessionTitle = row.sessionTitle?.trim() || undefined;
+      const summary = buildArtifactSummary({
+        kind,
+        role,
+        fileStatus,
+        ...(sessionTitle ? { sessionTitle } : {}),
+        ...(spaceName ? { spaceName } : {}),
+      });
+
+      const existingItem = input.existingLibraryById?.get(id);
+      const createdAt =
+        typeof row.deliveredAtMs === 'number' &&
+        Number.isFinite(row.deliveredAtMs) &&
+        row.deliveredAtMs > 0
+          ? new Date(row.deliveredAtMs).toISOString()
+          : (existingItem?.createdAt ?? '1970-01-01T00:00:00.000Z');
+
+      const item: LibraryItem = {
+        id,
+        title,
+        kind,
+        source,
+        summary,
+        createdAt,
+        ...(matchedAppId ? { appId: matchedAppId } : {}),
+        role,
+        fileStatus,
+        ...(spaceId ? { spaceId } : {}),
+        ...(spaceName ? { spaceName } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(mappedTaskId ? { taskId: mappedTaskId } : {}),
+        ...(url ? { url } : {}),
+        ...(extension ? { extension } : {}),
+        openable,
+        ...(unavailableReason ? { unavailableReason } : {}),
+      };
+
+      const record: CoreArtifactRecord = {
+        item,
+        ...(resolvedHostPath ? { resolvedHostPath } : {}),
+        ...(row.workspaceDir?.trim()
+          ? { workspaceDir: row.workspaceDir.trim() }
+          : {}),
+        ...(originAppId ? { originAppId } : {}),
+        ...(sessionTitle ? { sessionTitle } : {}),
+        ...(upstreamUnavailable ? { upstreamUnavailable: true } : {}),
+      };
+      records.push(record);
+      recordsById.set(id, record);
+
+      if (mappedTaskId) {
+        const taskList = artifactsByTaskId.get(mappedTaskId) ?? [];
+        taskList.push(toArtifactRef(item));
+        artifactsByTaskId.set(mappedTaskId, taskList);
+      }
     }
 
-    // Deduplicate within the same Space + Task/Session so repeated declarations never duplicate,
-    // while keeping distinct Spaces isolated even for identical filenames.
-    const dedupeKey = `${spaceId ?? ''}|${mappedTaskId ?? sessionId}|${role}|${dedupeTarget}`;
-    if (dedupeKeys.has(dedupeKey) || recordsById.has(id)) {
-      continue;
-    }
-    dedupeKeys.add(dedupeKey);
-
-    const source: Source = originAppId
-      ? { kind: 'miniapp', appId: originAppId }
-      : mappedTaskId
-        ? { kind: 'worker', taskId: mappedTaskId }
-        : { kind: 'bunny' };
-
-    const title =
-      row.name?.trim() ||
-      (kind === 'link' ? rawPath : path.basename(rawPath)) ||
-      id;
-    const sessionTitle = row.sessionTitle?.trim() || undefined;
-    const summary = buildArtifactSummary({
-      kind,
-      role,
-      fileStatus,
-      ...(sessionTitle ? { sessionTitle } : {}),
-      ...(spaceName ? { spaceName } : {}),
-    });
-
-    const existingItem = input.existingLibraryById?.get(id);
-    const createdAt =
-      typeof row.deliveredAtMs === 'number' &&
-      Number.isFinite(row.deliveredAtMs) &&
-      row.deliveredAtMs > 0
-        ? new Date(row.deliveredAtMs).toISOString()
-        : (existingItem?.createdAt ?? '1970-01-01T00:00:00.000Z');
-
-    const item: LibraryItem = {
-      id,
-      title,
-      kind,
-      source,
-      summary,
-      createdAt,
-      ...(matchedAppId ? { appId: matchedAppId } : {}),
-      role,
-      fileStatus,
-      ...(spaceId ? { spaceId } : {}),
-      ...(spaceName ? { spaceName } : {}),
-      ...(sessionId ? { sessionId } : {}),
-      ...(mappedTaskId ? { taskId: mappedTaskId } : {}),
-      ...(url ? { url } : {}),
-      ...(extension ? { extension } : {}),
-      openable,
-      ...(unavailableReason ? { unavailableReason } : {}),
-    };
-
-    const record: CoreArtifactRecord = {
-      item,
-      ...(resolvedHostPath ? { resolvedHostPath } : {}),
-      ...(row.workspaceDir?.trim()
-        ? { workspaceDir: row.workspaceDir.trim() }
-        : {}),
-      ...(originAppId ? { originAppId } : {}),
-      ...(sessionTitle ? { sessionTitle } : {}),
-      ...(upstreamUnavailable ? { upstreamUnavailable: true } : {}),
-    };
-    records.push(record);
-    recordsById.set(id, record);
-
-    if (mappedTaskId) {
-      const taskList = artifactsByTaskId.get(mappedTaskId) ?? [];
-      taskList.push(toArtifactRef(item));
-      artifactsByTaskId.set(mappedTaskId, taskList);
+    if (chunkStart + ARTIFACT_BOUNDARY_BATCH_CONCURRENCY < rawRows.length) {
+      await yieldToEventLoop();
     }
   }
 
