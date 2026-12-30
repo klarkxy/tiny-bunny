@@ -968,8 +968,7 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
       el => el.tagName === 'BUTTON' && el.hasAttribute('aria-expanded'),
     )[0]!
     expect(historyRowBtn.getAttribute('aria-expanded')).toBe('false')
-    const controlsId = historyRowBtn.getAttribute('aria-controls')
-    expect(controlsId).toBe('history-context-hist-1')
+    expect(historyRowBtn.getAttribute('aria-controls')).toBeNull()
 
     await act(async () => {
       historyRowBtn.click()
@@ -977,6 +976,8 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
       await Promise.resolve()
     })
     expect(historyRowBtn.getAttribute('aria-expanded')).toBe('true')
+    const controlsId = historyRowBtn.getAttribute('aria-controls')
+    expect(controlsId).toBe('history-context-hist-1')
     expect(doc.getElementById(controlsId!)).not.toBeNull()
 
     const jumpBtn = findElements(
@@ -1057,9 +1058,44 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
       el => el.getAttribute('data-library-id') === 'lib-file-3',
     )[0]!
     expect(highlightedSummary).toBeDefined()
-    expect(highlightedSummary.scrollIntoViewSpy).toHaveBeenCalled()
+    expect(highlightedSummary.scrollIntoViewSpy).toHaveBeenCalledTimes(1)
+    expect(highlightedSummary.focusSpy).toHaveBeenCalledTimes(1)
     expect(highlightedSummary.focusSpy).toHaveBeenCalledWith({ preventScroll: true })
     expect(doc.activeElement).toBe(highlightedSummary)
+
+    // Subsequent board.library refresh must not steal focus back to the highlighted artifact
+    const otherControl = findElements(
+      container,
+      el => el.tagName === 'BUTTON' && el.getAttribute('role') === 'tab',
+    )[0]!
+    act(() => {
+      otherControl.focus()
+    })
+    expect(doc.activeElement).toBe(otherControl)
+    act(() => {
+      setBoardExternal({
+        ...initialBoard,
+        library: [
+          ...initialBoard.library,
+          {
+            id: 'lib-file-new',
+            kind: 'file',
+            title: '新产出文件.md',
+            summary: '后台新产出文件',
+            source: { kind: 'bunny' },
+            spaceId: 'space-a',
+            spaceName: '研发空间',
+            createdAt: '2026-01-01T12:15:00Z',
+          },
+        ],
+      })
+    })
+    act(() => {
+      while (rafQueue.length > 0) rafQueue.shift()!()
+    })
+    expect(doc.activeElement).toBe(otherControl)
+    expect(highlightedSummary.focusSpy).toHaveBeenCalledTimes(1)
+    expect(highlightedSummary.scrollIntoViewSpy).toHaveBeenCalledTimes(1)
 
     act(() => {
       root.unmount()
@@ -1176,7 +1212,8 @@ describe('Accessible UI primitives for Board, Task Detail, Artifact Catalog, Pur
       boardAside,
       el =>
         el.tagName === 'BUTTON' &&
-        el.getAttribute('aria-controls') === `history-context-${entry.id}`,
+        el.hasAttribute('aria-expanded') &&
+        el.textContent.includes(entry.text),
     )[0]!
     expect(historyRowBtn).toBeDefined()
     await act(async () => {

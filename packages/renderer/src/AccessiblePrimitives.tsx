@@ -154,6 +154,17 @@ export function LiveStatusRegion({
   const isHidden = !text || visuallyHidden
   const role = politeness === 'assertive' ? 'alert' : 'status'
 
+  if (visuallyHidden && text && action) {
+    return (
+      <div className={className} data-tone={dataTone} style={style}>
+        <span role={role} aria-live={politeness} aria-atomic="true" className="sr-only">
+          {text}
+        </span>
+        {action}
+      </div>
+    )
+  }
+
   return (
     <div
       role={role}
@@ -180,7 +191,12 @@ function focusElementSafely(element: HTMLElement | null | undefined): boolean {
   if (!element) return false
   if (typeof element.isConnected === 'boolean' && !element.isConnected) return false
   if (typeof element.focus !== 'function') return false
+  if ('disabled' in element && Boolean((element as HTMLButtonElement).disabled)) return false
   element.focus({ preventScroll: true })
+  const doc = element.ownerDocument ?? (typeof document !== 'undefined' ? document : null)
+  if (doc && 'activeElement' in doc) {
+    return doc.activeElement === element
+  }
   return true
 }
 
@@ -205,7 +221,11 @@ export function useViewFocusRestore({
       capturedTriggerRef.current = element
       return
     }
-    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+    if (
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body
+    ) {
       capturedTriggerRef.current = document.activeElement
     }
   }, [])

@@ -639,8 +639,14 @@ export const Board = memo(function Board({
       fallbackRef: boardAsideRef,
     })
 
+  const focusedLibraryIdRef = useRef<string | null>(null)
+
   useEffect(() => {
-    if (tab !== 'library' || !highlightedLibraryId || selectedTask) return
+    if (tab !== 'library' || !highlightedLibraryId || selectedTask) {
+      focusedLibraryIdRef.current = null
+      return
+    }
+    if (focusedLibraryIdRef.current === highlightedLibraryId) return
     const focusHighlightedArtifact = () => {
       const container = boardAsideRef.current
       if (!container) return
@@ -648,6 +654,7 @@ export const Board = memo(function Board({
         `[data-library-id="${escapeCssAttrValue(highlightedLibraryId)}"]`,
       )
       if (!targetEl) return
+      focusedLibraryIdRef.current = highlightedLibraryId
       targetEl.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
       targetEl.focus({ preventScroll: true })
     }
@@ -1349,11 +1356,13 @@ export const Board = memo(function Board({
             historyProjectMode === 'current'
           ? '没找到，换个词或切换筛选条件试试。'
           : '还没有已归档的对话历史。'
-    : !onQueryHistory && historyResults.length === 0
-      ? query.trim()
-        ? '没找到，换个词试试。'
-        : '还没有已归档的对话历史。'
-      : null
+    : onQueryHistory && historyQueryPending
+      ? '正在搜索历史…'
+      : historyResults.length === 0
+        ? query.trim()
+          ? '没找到，换个词试试。'
+          : '还没有已归档的对话历史。'
+        : null
 
   const historySearchStatusHidden = Boolean(
     onQueryHistory && historyPage && !historyQueryPending && historyPage.items.length > 0,
@@ -1777,7 +1786,7 @@ export const Board = memo(function Board({
                           className="row"
                           style={{ width: '100%', textAlign: 'left' }}
                           aria-expanded={isExpanded}
-                          aria-controls={contextPanelId}
+                          aria-controls={isExpanded ? contextPanelId : undefined}
                           onClick={() => void handleToggleHistoryContext(entry)}
                         >
                           <div className="min-w-0 flex-1">
